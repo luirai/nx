@@ -121,9 +121,35 @@ check('wallet rows and summary round the original decimal amount to cents',()=>{
  const wallet=amount=>({currency:'CNY',amount});
  const formatWalletMoney=vm.runInContext('formatWalletMoney',ctx);
  const moneyTotals=vm.runInContext('moneyTotals',ctx);
+ const parseWalletMoney=vm.runInContext('parseWalletMoney',ctx);
  assert.equal(formatWalletMoney(wallet('8.3637357600000000')),'¥8.36');
  assert.equal(formatWalletMoney(wallet('9007199254740993.995')),'¥9007199254740994.00');
  assert.equal(formatWalletMoney(wallet('-0.004')),'¥0.00');
- assert.deepEqual(Array.from(moneyTotals([wallet('8.3637357600000000'),wallet('0.004')])),['¥8.37']);
+ assert.deepEqual(Array.from(moneyTotals(['8.3637357600000000','0.004'].map(amount=>parseWalletMoney(wallet(amount))))),['¥8.37']);
+});
+const wallet=amount=>({currency:'CNY',amount});
+const providerWallet=(status,amount)=>({provider:'deepseek',status,
+ snapshot:{wallets:[{available:wallet(amount)}]}});
+check('DSH counts the union of eligible window and wallet participants',()=>{
+ const windows={...zcode,platform:'dsh'};
+ const balance={platform:'dsh',wallet_status:'ready',wallets:[wallet('0.00'),wallet('3')]};
+ assert.match(quotaSummaryCard(summaryContext,'dsh',[],[],[windows,balance]),/共 2 个账号/);
+ assert.match(quotaSummaryCard(summaryContext,'dsh',[],[],[{...windows,...balance}]),/共 1 个账号/);
+});
+check('DeepSeek counts only accounts with balances that enter the sum',()=>{
+ const html=quotaSummaryCard(summaryContext,'deepseek',[],[
+  providerWallet('fresh','8.3637357600000000'),providerWallet('pending','7'),providerWallet('fresh','invalid')
+ ],[]);
+ assert.match(html,/共 1 个账号/);
+ assert.match(html,/¥8\.36/);
+});
+check('all platforms include wallet-only contributors and deduplicate accounts with both',()=>{
+ const withBoth={...antigravity,wallet_status:'ready',wallets:[wallet('2')]};
+ const walletOnly={platform:'dsh',wallet_status:'ready',wallets:[wallet('4')]};
+ const stale={...walletOnly,stale:true,wallets:[wallet('99')]};
+ const html=quotaSummaryCard(summaryContext,'all',[account([codexWindow])],
+  [providerWallet('fresh','8')],[withBoth,walletOnly,stale]);
+ assert.match(html,/共 4 个账号/);
+ assert.match(html,/¥14\.00/);
 });
 console.log(JSON.stringify(results,null,2));

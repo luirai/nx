@@ -143,7 +143,7 @@ function quotaPool(accounts,local,duration,now) {
       }
     }
   }
-  return {groups:[...groups.values()],count:participants.size};
+  return {groups:[...groups.values()],participants};
 }
 
 function quotaPercentage(fractions) {
@@ -170,8 +170,8 @@ function formatWalletMoney(value) {
   return amount?walletAtTwoDecimals(amount.currency,amount.units,amount.places):'—';
 }
 
-function moneyTotals(values) {
-  const amounts=values.map(parseWalletMoney).filter(Boolean),totals=new Map();
+function moneyTotals(amounts) {
+  const totals=new Map();
   const places=amounts.reduce((max,amount)=>Math.max(max,amount.places),0);
   for(const amount of amounts){
     const units=amount.units*10n**BigInt(places-amount.places);
@@ -198,12 +198,22 @@ function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now
   const {esc,duration}=context;
   const all=platform==='all';
   const title=all?'综合额度换算':quotaPlatformTitle(platform);
-  const {groups,count}=quotaPool(accounts,local,duration,now);
-  const balances=moneyTotals([
-    ...providers.filter(row=>row.status==='fresh'&&!row.snapshot?.stale&&!row.snapshot?.billing)
-      .flatMap(row=>row.snapshot?.wallets?.map(wallet=>wallet.available)||[]),
-    ...local.filter(row=>!row.archived&&!row.stale&&row.wallet_status==='ready').flatMap(row=>row.wallets||[])
-  ]);
+  const {groups,participants}=quotaPool(accounts,local,duration,now);
+  const amounts=[];
+  function addWallets(row,values) {
+    const valid=values.map(parseWalletMoney).filter(Boolean);
+    if(!valid.length)return;
+    participants.add(row);
+    amounts.push(...valid);
+  }
+  for(const row of providers){
+    if(row.status==='fresh'&&!row.snapshot?.stale&&!row.snapshot?.billing)
+      addWallets(row,(row.snapshot?.wallets||[]).map(wallet=>wallet.available));
+  }
+  for(const row of local){
+    if(!row.archived&&!row.stale&&row.wallet_status==='ready')addWallets(row,row.wallets||[]);
+  }
+  const balances=moneyTotals(amounts);
   const windows=groups.map(({platform,name,windows})=>{
     const label=quotaPlatformTitle(platform);
     const source=[label,name].filter(Boolean).join(' · ');
@@ -218,7 +228,7 @@ function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now
             :window.NXComponents.progressTrack(percentage,{label})+`<b class="mono" aria-hidden="true">${percentage}%</b>`}</div>`;
       }).join('')}</div>`;
   }).join('');
-  const accountCount=count||(!all&&balances.length?providers.length+local.length:0);
+  const accountCount=participants.size;
   return `<section class="quota-summary surface-card" aria-label="${esc(title)}">
     <div class="quota-summary-head"><strong>${esc(title)}</strong>${accountCount?`<small>共 ${accountCount} 个账号</small>`:''}${all||platform==='codex'?quotaSort(context):''}</div>
     <div class="quota-summary-metrics">

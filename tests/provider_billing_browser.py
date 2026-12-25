@@ -141,7 +141,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         combined = page.locator('.quota-overview-body > .quota-summary')
         expect(combined).to_have_class('quota-summary surface-card')
         expect(group.locator('.quota-summary')).to_have_count(0)
-        expect(combined.get_by_text('共 6 个账号', exact=True)).to_be_visible()
+        expect(combined.get_by_text('共 9 个账号', exact=True)).to_be_visible()
         for window, value in [('5h', '60.3%'), ('weekly', '41.5%')]:
             bar = combined.locator(f'[data-summary-platform=codex] [data-summary-window="{window}"]')
             expect(bar.locator('b')).to_have_text(value)
@@ -245,7 +245,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         all_accounts.click()
         page.evaluate('async()=>{window.expireCodexWindows=true;await NXPreview.refresh()}')
         expect(combined.locator('[data-summary-platform=codex]')).to_have_count(0)
-        expect(combined.get_by_text('共 2 个账号', exact=True)).to_be_visible()
+        expect(combined.get_by_text('共 5 个账号', exact=True)).to_be_visible()
         expect(antigravity.locator('b')).to_have_text(['84%', '7%'])
         expect(combined.get_by_text('暂无可汇总额度')).to_have_count(0)
         page.evaluate('async()=>{window.expireCodexWindows=false;await NXPreview.refresh()}')
