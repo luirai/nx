@@ -557,11 +557,11 @@ check('floating popup refresh never replays its entrance and reverses on dismiss
   e.disclosure.popup(node,'');e.tick(140);assert.equal(node.hidden,true);assert.equal(node.innerHTML,'');assert.equal(e.inspect.popups.size,0);
 });
 const viewCtx={window:{NX_CONFIG:require('./ui_config_fixture.cjs'),NX_BRAND_MARK:'<svg viewBox="0 0 32 32"></svg>'}};vm.createContext(viewCtx);
-for(const file of ['components.js','usage.js','views/usage.js','views/accounts.js'])vm.runInContext(fs.readFileSync(path.join(root,'src/ui',file),'utf8'),viewCtx);
+for(const file of ['components.js','agent-marks.js','usage.js','views/usage.js','views/accounts.js'])vm.runInContext(fs.readFileSync(path.join(root,'src/ui',file),'utf8'),viewCtx);
 const C=viewCtx.window.NXComponents,M=viewCtx.window.NXMath;
 const appSource=fs.readFileSync(path.join(root,'src/ui/app.js'),'utf8');
-const accountSection=appSource.slice(appSource.indexOf('  function failure(a)'),appSource.indexOf('  function header()'));
-Object.assign(viewCtx,{esc:C.esc,icon:C.icon,tool:C.tool,accountIdentity:C.accountIdentity,displayWindows:C.displayWindows,remaining:C.remaining,disabled:()=>'',now:()=>1900000000,dateTime:()=>'',reset:()=>'',compactReset:()=>'',});
+const accountSection=appSource.slice(appSource.indexOf('  function quotaFailure(a)'),appSource.indexOf('  function header()'));
+Object.assign(viewCtx,C,{disabled:()=>'',now:()=>1900000000,dateTime:()=>'',resetTitle:()=>'',reset:()=>'',compactReset:()=>''});
 vm.runInContext(accountSection+'\nwindow.testAccountCard=accountCard;',viewCtx);
 const live={email:'fixture@example.test',alias:'测试账号',plan:'plus',ok:true,windows:[{label:'5h',duration_mins:300,used:17,resets_at:1900003600},{label:'周',duration_mins:10080,used:29,resets_at:1900300000}]};
 Object.assign(viewCtx,{math:M});
@@ -573,7 +573,17 @@ check('overview uses the shared brand and a single scrolling account list',()=>{
 check('overview drill-down uses the page back button; direct usage can open all accounts',()=>{const withHistory=viewCtx.window.NXViews.usage({...base,ui:{...base.ui,history:[{page:'usage',scope:'all'}]}});assert(!withHistory.includes('usage-bottom-back'));const fromDetail=viewCtx.window.NXViews.usage({...base,ui:{...base.ui,history:[{page:'detail',scope:'all'}]}});assert(fromDetail.includes('全部账号'));assert(fromDetail.includes('data-action="usage-all"'));});
 check('missing account data renders a safe identity instead of throwing',()=>{const text=viewCtx.window.NXViews.usage({...base,data:{accounts:[],current:null}});assert(text.includes('current-card'));assert(text.includes('未选择账号'));assert(!text.includes('data-action="usage-refresh"'))});
 check('archived usage never offers a live refresh control',()=>{for(const ok of[true,false]){const archived={...live,archived:true,ok,windows:ok?live.windows:[]};const text=viewCtx.window.NXViews.usage({...base,data:{accounts:[],current:null},ui:{...base.ui,usage:{rows:[archived]}}});assert(text.includes('已归档'));assert(!text.includes('data-action="usage-refresh"'));assert(!text.includes('data-action="refresh-one"'));assert(!text.includes('data-action="reauth"'))}});
-check('quota overview keeps known windows in explicit columns',()=>{const text=viewCtx.window.NXViews.accounts({...base,ui:{quotaScope:'relay',quotaMetric:'quota'}});assert(text.includes('data-window-minutes="300"'));assert(text.includes('data-window-minutes="10080"'));assert(text.includes('data-action="detail"'));const weekly={...live,windows:[live.windows[1]]};const single=viewCtx.window.NXViews.accounts({...base,data:{accounts:[weekly]},ui:{quotaScope:'week',quotaMetric:'quota'}});assert(single.includes('data-window-minutes="10080"'));assert(!single.includes('data-window-minutes="300"'))});
+check('quota overview keeps known windows in explicit columns',()=>{
+  const context={...base,resetTitle:viewCtx.resetTitle,ui:{quotaScope:'relay',quotaMetric:'quota'}};
+  const {body}=viewCtx.window.NXViews.accounts(context);
+  assert(body.includes('data-window-minutes="300"'));
+  assert(body.includes('data-window-minutes="10080"'));
+  assert(body.includes('data-action="detail"'));
+  const weekly={...live,windows:[live.windows[1]]};
+  const single=viewCtx.window.NXViews.accounts({...context,data:{accounts:[weekly]},ui:{quotaScope:'week',quotaMetric:'quota'}});
+  assert(single.body.includes('data-window-minutes="10080"'));
+  assert(!single.body.includes('data-window-minutes="300"'));
+});
 check('add-account demo scenes initialize the expected isolated login',()=>{
   const demo=['demo-authenticator.js','demo.js']
     .map(file=>fs.readFileSync(path.join(root,'src/ui',file),'utf8')).join('\n');

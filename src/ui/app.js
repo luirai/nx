@@ -826,10 +826,11 @@
       rail.scrollLeft+=Math.min(0,box.left-view.left)+Math.max(0,box.right-view.right);
       sync();
     };
-    for(const button of rail.children)button.onfocus=reveal;
+    for(const button of rail.querySelectorAll('button'))button.onfocus=reveal;
     sync();
   }
   function renderSheet(preserve=true,usageTransition=false) {
+    if(ui.page!=='quota-overview')window.NXLocalMotion?.stopQuota();
     const oldRail=sheet.querySelector('.usage-platform-rail');
     if(oldRail)usageOffset=oldRail.scrollLeft;
     if(preserve&&composingField?.isConnected&&sheet.contains(composingField)){deferredSheet=true;return;}
@@ -1841,8 +1842,11 @@
       case 'quota-platform':
         if(ui.quotaPlatform!==val){
           window.NXMotion?.settlePage();
-          ui.quotaPlatform=val;renderSheet();
+          const from=window.NXLocalMotion?.quotaHeight(sheet);
+          ui.quotaPlatform=val;ui.quotaSortOpen=false;renderSheet();
+          sheet.querySelector('.quota-summary-metrics').scrollTop=0;
           sheet.querySelector('.quota-overview-list').scrollTop=0;
+          window.NXLocalMotion?.animateQuota(sheet,from);
         }
         break;
       case 'manage-provider':show('add',null,true,null,val);break;

@@ -218,6 +218,14 @@
   }
   async function inspectMotion(steps){
     const app=document.getElementById('app'),results=[];
+    const quotaState=()=>{
+      const rail=app.querySelector('#sheet .quota-platform-rail'),summary=app.querySelector('#sheet .quota-summary');
+      if(!rail||!summary)return null;
+      const indicator=bounds(rail.querySelector('.quota-platform-indicator'));
+      const active=bounds(rail.querySelector('[aria-pressed="true"]'));
+      return {indicator,active,rail:bounds(rail),scroll:rail.scrollLeft,extent:rail.scrollWidth,
+        summary:bounds(summary),list:bounds(summary.nextElementSibling),body:bounds(summary.parentElement)};
+    };
     const rangeState=()=>{
       const group=app.querySelector('.usage-filter');if(!group)return null;
       const plot=app.querySelector('.trend'),layer=plot?.querySelector('.range-morph-layer'),pieces=layer?[...layer.children]:[];
@@ -246,10 +254,12 @@
       if(step.shared&&!originalLocal)originalLocal=inspectLocalState();
       const before=inspectLayout(),frames=[],start=performance.now();
       const beforeRange=rangeState();
+      const beforeQuota=step.quotaPlatform?quotaState():null,quotaFrames=[];
       const beforeLocal=step.shared?inspectLocalState():null;
       let recording=true;
       const capture=()=>{
         if(!recording)return;
+        if(step.quotaPlatform)quotaFrames.push(quotaState());
         const moving=[...app.querySelectorAll('*')].filter(n=>n.__nxMotionOwned&&n.style.position==='fixed'&&!n.__nxMotionDecoration);
         const body=app.querySelector('#sheet').hidden?app.querySelector('#home'):app.querySelector('#sheet .sheet-body');
         const secondary=[...app.querySelectorAll('#sheet .sheet-foot > .secondary')].filter(n=>n.getBoundingClientRect().height>0&&!n.closest('[hidden]')).map(n=>{const range=document.createRange();range.selectNodeContents(n);const text=range.getBoundingClientRect(),base=app.getBoundingClientRect();return {text:n.textContent,box:bounds(n),textBox:{x:text.x-base.x,y:text.y-base.y,w:text.width,h:text.height},flex:getComputedStyle(n).flex,opacity:Number(getComputedStyle(n).opacity)};});
@@ -264,6 +274,16 @@
       if(!step.interrupt)await waitForRest();
       recording=false;
       const after=inspectLayout(),problems=after.problems.filter(p=>!(step.interrupt&&p==='动画结束后样式未释放'));
+      if(beforeQuota){
+        const afterQuota=quotaState();
+        const issue=quotaFrames.some(({indicator,rail,scroll,extent,summary,list,body})=>
+          indicator.x<rail.x-scroll-.75||indicator.x+indicator.w>rail.x-scroll+extent+.75||
+          summary.y<body.y-.75||summary.y+summary.h>list.y+.75||list.y+list.h>body.y+body.h+.75);
+        if(issue)problems.push('额度总览转场越界');
+        if(!step.interrupt&&Math.abs(afterQuota.indicator.x-afterQuota.active.x)>.75)problems.push('筛选指示器未停在选中项');
+        if(!step.immediateQuota&&Math.abs(afterQuota.active.x-beforeQuota.active.x)>1&&
+          !quotaFrames.some(({indicator,active})=>Math.abs(indicator.x-active.x)>1))problems.push('筛选指示器缺少衔接动画');
+      }
       if(frames.some(f=>f.moving.length>3||f.slots>3||new Set(f.moving.map(n=>n.role)).size!==f.moving.length||f.moving.some(n=>n.role==='primary')&&f.moving.some(n=>n.role==='surface')))problems.push('转场重复移动同一角色或抢占主按钮');
       if(frames.some(f=>f.moving.some(n=>n.x<-.75||n.y<-.75||n.x+n.w>app.clientWidth+.75||n.y+n.h>app.clientHeight+.75)))problems.push('移动元素超出面板');
       if(frames.some(f=>f.moving.some(n=>n.role==='primary'&&n.transform!=='none'&&!/^matrix\(1, 0, 0, 1,/.test(n.transform))))problems.push('主按钮文字发生缩放');

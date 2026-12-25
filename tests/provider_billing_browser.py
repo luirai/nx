@@ -117,10 +117,11 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         rail = page.get_by_role('group', name='按平台筛选')
         all_accounts = rail.get_by_role('button', name='全部账号')
         expect(all_accounts).to_have_attribute('aria-pressed', 'true')
-        expect(all_accounts.locator('.mark svg')).to_have_count(1)
+        expect(all_accounts.locator('.quota-mark svg')).to_have_count(1)
         assert rail.locator('button svg').evaluate_all("""icons=>icons.every(svg=>{
-          const height=svg.getBBox().height*svg.getScreenCTM().d;
-          return height>=17&&height<=19.5;
+          const box=svg.getBBox(),matrix=svg.getScreenCTM();
+          const extent=Math.max(box.width*matrix.a,box.height*matrix.d);
+          return extent>=13&&extent<=16;
         })""")
         assert rail.evaluate('(node)=>node.scrollWidth>node.clientWidth')
         assert rail.evaluate("""node=>{
@@ -142,14 +143,14 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(group.locator('.quota-summary')).to_have_count(0)
         expect(combined.get_by_text('共 6 个账号', exact=True)).to_be_visible()
         for window, value in [('5h', '60.3%'), ('weekly', '41.5%')]:
-            bar = combined.locator(f'.quota-summary-group [data-summary-window="{window}"]')
+            bar = combined.locator(f'[data-summary-platform=codex] [data-summary-window="{window}"]')
             expect(bar.locator('b')).to_have_text(value)
             assert bar.locator('.track > span').evaluate('node=>node.style.width') == value
-        local = combined.locator('.quota-summary-local')
-        antigravity = local.filter(has_text='Antigravity · Gemini')
+        local = combined.locator('.quota-summary-metric[data-summary-platform]')
+        antigravity = local.filter(has=page.locator('[title="Antigravity · Gemini"]'))
         expect(antigravity.locator('b')).to_have_text(['84%', '7%'])
         expect(local.filter(has_text='ZCode').locator('b')).to_have_text(['73%', '46%'])
-        assert local.evaluate_all('rows=>rows.every(row=>row.offsetHeight<=16&&row.scrollWidth<=row.clientWidth)'), 'local quota rows must fit on one line'
+        assert local.evaluate_all('rows=>rows.every(row=>row.offsetHeight===21&&row.scrollWidth<=row.clientWidth)'), 'all quota rows must share one grid'
         expect(combined).not_to_contain_text('满额周期')
         expect(combined.locator('.quota-summary-money small')).to_have_text('可用余额')
         expect(combined.locator('.quota-summary-money strong')).to_have_text('¥191.64 · $9.20')
@@ -160,15 +161,15 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         copilot = group.locator('[data-platform=copilot]')
         expect(deepseek.locator('.badge')).to_have_text('按量')
         expect(copilot.locator('.badge')).to_have_text('Pro')
-        expect(deepseek.locator('.quota-source-values')).to_contain_text('¥128.64 · $9.20')
-        expect(copilot.locator('.quota-source-values')).to_contain_text('$3.18 · 318 credits')
+        expect(deepseek.locator('.quota-source-values strong')).to_have_text(['¥128.64', '$9.20'])
+        expect(copilot.locator('.quota-source-values strong')).to_have_text(['$3.18', '318 credits'])
         expect(group.locator('[data-platform=antigravity]').first).to_be_attached()
         expect(group.locator('[data-platform=dsh]').get_by_text('¥12.80', exact=True)).to_be_attached()
         expect(group.locator('button:not([data-action=detail]), form, select')).to_have_count(0)
         if prior:
             detail = '2026-11 账单 · 请求受限' if unavailable else '2026-11 账单'
             expect(copilot.locator('small')).to_have_text(detail)
-            assert '2026-11-01–2026-12-01' in copilot.locator('.quota-source-values').get_attribute('title')
+            assert '2026-11-01–2026-12-01' in copilot.locator('.quota-account-metrics').get_attribute('title')
         else:
             expect(copilot.locator('small')).to_contain_text(' 更新')
         assert group.evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
@@ -225,6 +226,9 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(combined.locator('[data-summary-window="5h"] b')).to_have_text(['84%', '100%'])
         expect(combined.locator('[data-summary-window="weekly"] b')).to_have_text(['7%', '62%'])
         expect(group.locator('[data-platform]')).to_have_count(2)
+        expect(group.locator('.quota-window-group')).to_have_text(['Gemini', 'Claude & GPT', 'Gemini', 'Claude & GPT'])
+        expect(group.locator('.quota-overview-window [data-reset]')).to_have_count(7)
+        expect(group).not_to_contain_text('·')
         rail.get_by_role('button', name='DeepSeek', exact=True).click()
         expect(group.locator('[data-platform]')).to_have_count(1)
         expect(combined.locator('.quota-summary-money strong')).to_have_text('¥128.64 · $9.20')
@@ -236,7 +240,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(combined.locator('.quota-summary-money')).to_have_count(0)
         all_accounts.click()
         page.evaluate('async()=>{window.expireCodexWindows=true;await NXPreview.refresh()}')
-        expect(combined.locator('.quota-summary-group')).to_have_count(0)
+        expect(combined.locator('[data-summary-platform=codex]')).to_have_count(0)
         expect(combined.get_by_text('共 2 个账号', exact=True)).to_be_visible()
         expect(antigravity.locator('b')).to_have_text(['84%', '7%'])
         expect(combined.get_by_text('暂无可汇总额度')).to_have_count(0)

@@ -602,6 +602,7 @@ window.NXDemo = (() => {
   }
   function scenario(which){
     seed();
+    if(which==='quota-platforms')state.accounts=state.accounts.slice(0,2);
     if(which==='provider-accounts')state.provider_accounts=[
       {id:'demo-deepseek',provider:'deepseek',account:'日常调用',region:'intl',status:'fresh',
         snapshot:{captured_at:sec(),wallets:[{available:{currency:'CNY',amount:'128.64'}}]}},

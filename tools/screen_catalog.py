@@ -70,7 +70,7 @@ add(G,'detail-recovery-waiting','详情 · 取消恢复后接力',route='detail'
 
 G='04 · 额度总览'
 add(G,'quota-overview','额度总览 · 接力顺序',route='quota-overview')
-add(G,'quota-platforms','额度总览 · 多平台额度',route='quota-overview',scenario='provider-accounts')
+add(G,'quota-platforms','额度总览 · 多平台额度',route='quota-overview',scenario='quota-platforms')
 add(G,'quota-sort','额度总览 · 排序选项',route='quota-overview',steps=[click('toggle-quota-sort')])
 for scope,label in [('five','5h'),('week','周')]:
  add(G,'quota-'+scope,'额度总览 · '+label+'额度排序',route='quota-overview',steps=[click('toggle-quota-sort'),selector(f'[data-action="quota-scope"][data-value="{scope}"]')])

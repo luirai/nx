@@ -325,7 +325,9 @@
       let goal=rect(prior?.live===live&&prior.slot?prior.slot:live);
       if(goal&&(prior||capturePart(live,surface)))upsert(key,'fixed',source.avatar.box,goal,live);
       if(source.label&&target.label){
-        const key=source.identity+':label',prior=models.get(key),goal=rect(prior?.live===target.label&&prior.slot?prior.slot:target.label);
+        const key=source.identity+':label',prior=models.get(key);
+        const slot=prior?.live===target.label&&prior.slot?prior.slot:target.label;
+        const goal=capturePart(slot,surface)?.box;
         if(goal)upsert(key,'label',source.label.box,goal,target.label);
       }
       if(chosen==='control'&&models.has(source.identity+':label')){

@@ -237,6 +237,15 @@ const motionFlows=[
     {motion:true,shared:true},
     {click:'[data-action="quota-scope"][data-value="relay"]',shared:true,localReturn:true}
   ])},
+  {id:'quota-platforms',key:'quota-platform',steps:[
+    {click:'[data-action="quota-platform"][data-value="codex"]',quotaPlatform:true},
+    {click:'[data-action="quota-platform"][data-value="all"]',quotaPlatform:true,wait:60,interrupt:true},
+    {click:'[data-action="quota-platform"][data-value="antigravity"]',quotaPlatform:true,wait:60,interrupt:true},
+    {click:'[data-action="quota-platform"][data-value="dsh"]',quotaPlatform:true},
+    {click:'[data-action="quota-platform"][data-value="all"]',quotaPlatform:true},
+    {motion:false},
+    {click:'[data-action="quota-platform"][data-value="codex"]',quotaPlatform:true,immediateQuota:true}
+  ]},
   {id:'quota-many',key:'quota-sort',steps:quotaSortSteps([
     {click:'[data-action="quota-scope"][data-value="week"]',shared:true,rowMove:true},
     {click:'[data-action="quota-metric"][data-value="time"]',shared:true,wait:65,interrupt:true},

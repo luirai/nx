@@ -5,6 +5,7 @@
 window.NXLocalMotion=(()=>{
   const models=new Map();let frame=0;
   const loginAnimations=new Map();
+  const quotaAnimations=new Set();
   const enabled=()=>window.NXMotion?.enabled();
   const find=(root,selector)=>[...(root.matches?.(selector)?[root]:[]),...root.querySelectorAll(selector)];
   const segmentKey=node=>'segment:'+node.dataset.segment;
@@ -46,6 +47,33 @@ window.NXLocalMotion=(()=>{
     for(const model of models.values())release(model);models.clear();
     for(const animation of loginAnimations.values())animation.cancel();
     loginAnimations.clear();
+    stopQuota();
+  }
+  function stopQuota(){
+    for(const animation of quotaAnimations)animation.cancel();
+    quotaAnimations.clear();
+  }
+  function quotaHeight(root){
+    return enabled()?root.querySelector('.quota-summary')?.getBoundingClientRect().height:null;
+  }
+  function animateQuota(root,from){
+    stopQuota();
+    if(!from||!enabled())return;
+    const summary=root.querySelector('.quota-summary');
+    if(!summary)return;
+    const height=summary.getBoundingClientRect().height,growing=height>from+.5;
+    const ease={duration:190,easing:'cubic-bezier(0.22, 1, 0.36, 1)'};
+    const resize=growing?{...ease,duration:120}:ease;
+    const play=(node,frames,timing)=>{
+      const animation=node.animate(frames,timing);
+      quotaAnimations.add(animation);
+      animation.oncancel=animation.onfinish=()=>quotaAnimations.delete(animation);
+    };
+    if(Math.abs(height-from)>.5)play(summary,[{height:from+'px'},{height:height+'px'}],resize);
+    // Reveal new metrics once the expanding card has room for their full height.
+    play(summary.querySelector('.quota-summary-metrics'),[{opacity:growing?0:.7},{opacity:1}],
+      growing?{...ease,duration:110,delay:resize.duration,fill:'backwards'}:ease);
+    play(root.querySelector('.quota-overview-list'),[{opacity:.78},{opacity:1}],ease);
   }
   function animateLogin(node,frames){
     if(node.__nxMotionOwned)return; // Navigation already owns this element's presentation.
@@ -238,6 +266,6 @@ window.NXLocalMotion=(()=>{
     buttons.forEach((node,i)=>{node.classList.toggle('active',i===index);node.setAttribute('aria-pressed',String(i===index));});
     group.style.setProperty('--segment-index',index);afterPatch(group,prior);
   }
-  return {beforePatch,afterPatch,beforeLogin,afterLogin,loginStatus,select,stop,
-    active:()=>models.size+loginAnimations.size>0};
+  return {beforePatch,afterPatch,beforeLogin,afterLogin,loginStatus,select,stop,stopQuota,quotaHeight,animateQuota,
+    active:()=>models.size+loginAnimations.size+quotaAnimations.size>0};
 })();
