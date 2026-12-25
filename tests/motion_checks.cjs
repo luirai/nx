@@ -507,6 +507,31 @@ check('usage scope changes translate the shared report without fading or scaling
   assert.equal(e.test.models.get('report:.usage-summary'),model);assert.deepEqual({...model.pose},pose);assert.deepEqual({...model.velocity},velocity);assert.deepEqual({...model.acceleration},acceleration);
   e.tick(320);assert.equal(returned.style.transform,'');assert.equal(back.filter.style.transform,'');assert.equal(e.test.models.size,0);assert.equal(rafs.size,0);
 });
+check('interrupted quota fades continue from their computed opacity',()=>{
+  const e=setup(),surface=e.surface('quota-overview');
+  e.mount(surface.node);
+  const code=fs.readFileSync(path.join(root,'src/ui/local-motion.js'),'utf8');
+  vm.runInNewContext(code,{window:e.window,getComputedStyle:computed});
+  const motion=e.window.NXLocalMotion;
+  const card=e.el('section','quota-summary',14,52,299,170),metrics=e.el('div','quota-summary-metrics',14,76,299,146);
+  const list=e.el('div','quota-overview-list',14,222,299,220);
+  card.append(metrics);surface.body.append(card,list);
+  const first=motion.beforeQuota(surface.node);
+  card._box.height=90;
+  motion.animateQuota(surface.node,first);
+  assert.equal(metrics.animateCalls.at(-1).frames[0].opacity,.7);
+  e.tick(45);
+  const second=motion.beforeQuota(surface.node);
+  assert(second.metrics>.7&&second.metrics<1);
+  assert(second.list>.78&&second.list<1);
+  card._box.height=170;
+  motion.animateQuota(surface.node,second);
+  assert(Math.abs(Number(computed(metrics).opacity)-second.metrics)<1e-8);
+  assert(Math.abs(Number(computed(list).opacity)-second.list)<1e-8);
+  e.tick(250);
+  assert.equal(Number(computed(metrics).opacity),1);
+  assert.equal(Number(computed(list).opacity),1);
+});
 function disclosureFixture(kind='details'){
   const e=setup(),surface=e.surface('detail','b');e.mount(surface.node);
   const source=fs.readFileSync(path.join(root,'src/ui/disclosure.js'),'utf8').replace('  return {transact,afterPatch,popup,stop,isOpen:desired};','  window.__disclosureTest={models,popups};\n  return {transact,afterPatch,popup,stop,isOpen:desired};');

@@ -805,7 +805,7 @@
   function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
     copy:(node,value)=>copyValue(node,value,{duration:1500}),
     notify:(message,options)=>notify(message,options)};}
-  let composingField=null, deferredSheet=false;
+  let composingField=null, deferredSheet=false, localQuotaFreshness=0;
   let usageOffset=0;
   function bindPlatformRail(rail,offset=rail?.scrollLeft){
     if(!rail)return;
@@ -850,6 +850,7 @@
         body=usageContent();foot='';break;
       }
       case 'quota-overview': {
+        localQuotaFreshness=window.NXViews.localQuotaFreshness(ui.accountSources?.rows);
         const overview=quotaOverviewContent();
         title='额度总览';headActions=overview.rail+tool('plus','add','添加账号',disabled());
         body=overview.body;cls='quota-overview-body';break;
@@ -1842,7 +1843,7 @@
       case 'quota-platform':
         if(ui.quotaPlatform!==val){
           window.NXMotion?.settlePage();
-          const from=window.NXLocalMotion?.quotaHeight(sheet);
+          const from=window.NXLocalMotion?.beforeQuota(sheet);
           ui.quotaPlatform=val;ui.quotaSortOpen=false;renderSheet();
           sheet.querySelector('.quota-summary-metrics').scrollTop=0;
           sheet.querySelector('.quota-overview-list').scrollTop=0;
@@ -2118,6 +2119,7 @@
     }
     const sig=data.accounts.map(a=>`${a.email}:${valid(a)}:${displayWindows(a).map(historicalWindow)}`).join('|');
     if(sig!==freshSignature){freshSignature=sig;renderHome();if(['detail','quota-overview','usage'].includes(ui.page))renderSheet();}
+    else if(ui.page==='quota-overview'&&localQuotaFreshness!==window.NXViews.localQuotaFreshness(ui.accountSources?.rows))renderSheet();
   },1000);
   function schedulePoll(delay=null){
     clearTimeout(pollTimer);pollTimer=null;

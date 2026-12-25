@@ -53,27 +53,33 @@ window.NXLocalMotion=(()=>{
     for(const animation of quotaAnimations)animation.cancel();
     quotaAnimations.clear();
   }
-  function quotaHeight(root){
-    return enabled()?root.querySelector('.quota-summary')?.getBoundingClientRect().height:null;
+  function beforeQuota(root){
+    const summary=enabled()&&root.querySelector('.quota-summary');
+    if(!summary)return null;
+    const from={height:summary.getBoundingClientRect().height};
+    if(quotaAnimations.size){
+      from.metrics=Number(getComputedStyle(summary.querySelector('.quota-summary-metrics')).opacity);
+      from.list=Number(getComputedStyle(root.querySelector('.quota-overview-list')).opacity);
+    }
+    return from;
   }
   function animateQuota(root,from){
     stopQuota();
     if(!from||!enabled())return;
     const summary=root.querySelector('.quota-summary');
     if(!summary)return;
-    const height=summary.getBoundingClientRect().height,growing=height>from+.5;
-    const ease={duration:190,easing:'cubic-bezier(0.22, 1, 0.36, 1)'};
-    const resize=growing?{...ease,duration:120}:ease;
+    const height=summary.getBoundingClientRect().height,growing=height>from.height+.5;
+    const ease={duration:220,easing:'cubic-bezier(0.22, 1, 0.36, 1)'};
     const play=(node,frames,timing)=>{
       const animation=node.animate(frames,timing);
       quotaAnimations.add(animation);
       animation.oncancel=animation.onfinish=()=>quotaAnimations.delete(animation);
     };
-    if(Math.abs(height-from)>.5)play(summary,[{height:from+'px'},{height:height+'px'}],resize);
-    // Reveal new metrics once the expanding card has room for their full height.
-    play(summary.querySelector('.quota-summary-metrics'),[{opacity:growing?0:.7},{opacity:1}],
-      growing?{...ease,duration:110,delay:resize.duration,fill:'backwards'}:ease);
-    play(root.querySelector('.quota-overview-list'),[{opacity:.78},{opacity:1}],ease);
+    if(Math.abs(height-from.height)>.5)play(summary,[{height:from.height+'px'},{height:height+'px'}],ease);
+    // Let the expanding card open before bringing the new metrics into view.
+    play(summary.querySelector('.quota-summary-metrics'),[{opacity:from.metrics??(growing?0:.7)},{opacity:1}],
+      growing?{...ease,duration:ease.duration/2,delay:ease.duration/2,fill:'backwards'}:ease);
+    play(root.querySelector('.quota-overview-list'),[{opacity:from.list??.78},{opacity:1}],ease);
   }
   function animateLogin(node,frames){
     if(node.__nxMotionOwned)return; // Navigation already owns this element's presentation.
@@ -266,6 +272,6 @@ window.NXLocalMotion=(()=>{
     buttons.forEach((node,i)=>{node.classList.toggle('active',i===index);node.setAttribute('aria-pressed',String(i===index));});
     group.style.setProperty('--segment-index',index);afterPatch(group,prior);
   }
-  return {beforePatch,afterPatch,beforeLogin,afterLogin,loginStatus,select,stop,stopQuota,quotaHeight,animateQuota,
+  return {beforePatch,afterPatch,beforeLogin,afterLogin,loginStatus,select,stop,stopQuota,beforeQuota,animateQuota,
     active:()=>models.size+loginAnimations.size+quotaAnimations.size>0};
 })();

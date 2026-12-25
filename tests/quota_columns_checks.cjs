@@ -94,4 +94,36 @@ check('all accounts retain valid local windows when Codex has expired',()=>{
  assert.match(html,/\b84%[\s\S]*?\b7%/);
  assert.doesNotMatch(html,/data-summary-platform="codex"|暂无可汇总额度/);
 });
+check('local ISO and native millisecond resets agree at the expiry boundary',()=>{
+ const now=Date.UTC(2026,11,26);
+ const localQuotaSources=vm.runInContext('localQuotaSources',ctx);
+ const buckets=[
+  {window:'5h',remaining_fraction:.42,reset_time:now+2000},
+  {window:'weekly',remaining_fraction:.19,reset_time:new Date(now+1000).toISOString()}
+ ];
+ const row={platform:'antigravity',quota:{groups:[{name:'Gemini',buckets}]}};
+ const windowsAt=time=>localQuotaSources([row],time)[0].groups[0].windows;
+ assert.deepEqual(Array.from(windowsAt(now),w=>w.reset),[(now+2000)/1000,(now+1000)/1000]);
+ assert.deepEqual(Array.from(windowsAt(now+1000),w=>w.historical),[false,true]);
+ assert.deepEqual(Array.from(windowsAt(now+2000),w=>w.historical),[true,true]);
+ assert.match(quotaSummaryCard(summaryContext,'all',[],[],[row],now+1000),/\b42%/);
+ assert.doesNotMatch(quotaSummaryCard(summaryContext,'all',[],[],[row],now+1000),/\b19%/);
+ assert.match(quotaSummaryCard(summaryContext,'all',[],[],[row],now+2000),/暂无可汇总额度/);
+ assert.deepEqual([now,now+1000,now+2000].map(t=>ctx.window.NXViews.localQuotaFreshness([row],t)),[2,1,0]);
+});
+check('summary exposes named progress bars and describes missing windows',()=>{
+ const html=quotaSummaryCard(summaryContext,'codex',[account([codexWindow])],[],[]);
+ assert.match(html,/role="progressbar" aria-label="Codex 5h 剩余" aria-valuenow="60"/);
+ assert.match(html,/class="sr-only">Codex 周 剩余未提供<\/span><span aria-hidden="true">—/);
+ assert.equal((html.match(/role="progressbar"/g)||[]).length,1);
+});
+check('wallet rows and summary round the original decimal amount to cents',()=>{
+ const wallet=amount=>({currency:'CNY',amount});
+ const formatWalletMoney=vm.runInContext('formatWalletMoney',ctx);
+ const moneyTotals=vm.runInContext('moneyTotals',ctx);
+ assert.equal(formatWalletMoney(wallet('8.3637357600000000')),'¥8.36');
+ assert.equal(formatWalletMoney(wallet('9007199254740993.995')),'¥9007199254740994.00');
+ assert.equal(formatWalletMoney(wallet('-0.004')),'¥0.00');
+ assert.deepEqual(Array.from(moneyTotals([wallet('8.3637357600000000'),wallet('0.004')])),['¥8.37']);
+});
 console.log(JSON.stringify(results,null,2));

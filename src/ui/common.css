@@ -525,7 +525,8 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 
 /* Relay home: one action-first visual system. */
-.current-card { --quota-slot-height:29px; --quota-slot-gap:9px; position:relative; isolation:isolate; height:var(--account-card-height); min-height:var(--account-card-height); flex:0 0 var(--account-card-height); padding:10px 12px; }
+.current-card,.quota-summary,.quota-account-card { padding:var(--space-5) var(--space-6); }
+.current-card { --quota-slot-height:29px; --quota-slot-gap:9px; position:relative; isolation:isolate; height:var(--account-card-height); min-height:var(--account-card-height); flex:0 0 var(--account-card-height); }
 .motion-surface { pointer-events:none; }
 .current-identity { display: flex; align-items: center; width: calc(100% + 16px); margin: 0 -8px;
   height:50px; min-height:50px; padding:5px 12px; border:1px solid transparent; text-align:left; }
@@ -1049,7 +1050,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .quota-mark.agent-mark > svg { width:var(--quota-glyph-size); height:var(--quota-glyph-size); }
 
 .sheet-body.quota-overview-body { display:flex; flex-direction:column; overflow:hidden; padding:6px var(--panel-edge) 12px; }
-.quota-summary { flex:none; display:flex; flex-direction:column; min-width:0; padding:8px 11px; }
+.quota-summary { flex:none; display:flex; flex-direction:column; min-width:0; }
 .quota-summary:has(.quota-sort-trigger[aria-expanded="true"]) { position:relative; z-index:2; }
 .quota-summary-head { display:flex; flex:none; align-items:center; gap:6px; min-height:24px; }
 .quota-summary-head > strong { margin-inline-end:auto; font-size:var(--font-title); font-weight:600; }
@@ -1079,7 +1080,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .quota-sort-row { display:grid; grid-template-columns:54px repeat(3,36px); align-items:center; gap:3px; }
 .quota-sort-row > span { padding-inline-start:4px; color:var(--muted); font-size:var(--font-caption); }
 .quota-account-card {
-  display:flex; align-items:center; gap:9px; width:100%; min-height:52px; padding:6px 11px;
+  display:flex; align-items:center; gap:9px; width:100%; min-height:52px; border:0;
   text-align:start;
 }
 .quota-account-card > .avatar { flex:none; width:26px; height:26px; color:var(--ink); opacity:.84; }

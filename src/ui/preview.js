@@ -256,10 +256,10 @@
       const beforeRange=rangeState();
       const beforeQuota=step.quotaPlatform?quotaState():null,quotaFrames=[];
       const beforeLocal=step.shared?inspectLocalState():null;
-      let recording=true;
+      let recording=true,quotaClicked=false;
       const capture=()=>{
         if(!recording)return;
-        if(step.quotaPlatform)quotaFrames.push(quotaState());
+        if(quotaClicked)quotaFrames.push(quotaState());
         const moving=[...app.querySelectorAll('*')].filter(n=>n.__nxMotionOwned&&n.style.position==='fixed'&&!n.__nxMotionDecoration);
         const body=app.querySelector('#sheet').hidden?app.querySelector('#home'):app.querySelector('#sheet .sheet-body');
         const secondary=[...app.querySelectorAll('#sheet .sheet-foot > .secondary')].filter(n=>n.getBoundingClientRect().height>0&&!n.closest('[hidden]')).map(n=>{const range=document.createRange();range.selectNodeContents(n);const text=range.getBoundingClientRect(),base=app.getBoundingClientRect();return {text:n.textContent,box:bounds(n),textBox:{x:text.x-base.x,y:text.y-base.y,w:text.width,h:text.height},flex:getComputedStyle(n).flex,opacity:Number(getComputedStyle(n).opacity)};});
@@ -268,7 +268,10 @@
         if(recording)requestAnimationFrame(capture);
       };
       capture();
-      const action=applyStep({...step,wait:step.wait??420});
+      const action=applyStep({...step,wait:step.wait??420},beforeQuota?()=>{
+        quotaClicked=true;
+        quotaFrames.push(quotaState());
+      }:null);
       const immediateReport=step.report&&step.click?rangeState():null;
       await action;
       if(!step.interrupt)await waitForRest();
@@ -280,6 +283,7 @@
           indicator.x<rail.x-scroll-.75||indicator.x+indicator.w>rail.x-scroll+extent+.75||
           summary.y<body.y-.75||summary.y+summary.h>list.y+.75||list.y+list.h>body.y+body.h+.75);
         if(issue)problems.push('额度总览转场越界');
+        if(quotaFrames.some(({summary})=>Math.abs(summary.y-beforeQuota.summary.y)>.5))problems.push('额度汇总顶部位置偏移');
         if(!step.interrupt&&Math.abs(afterQuota.indicator.x-afterQuota.active.x)>.75)problems.push('筛选指示器未停在选中项');
         if(!step.immediateQuota&&Math.abs(afterQuota.active.x-beforeQuota.active.x)>1&&
           !quotaFrames.some(({indicator,active})=>Math.abs(indicator.x-active.x)>1))problems.push('筛选指示器缺少衔接动画');
@@ -409,7 +413,7 @@
   }
   addEventListener('error',event=>report('error',{message:event.message||'页面脚本异常'}));
   addEventListener('unhandledrejection',event=>report('error',{message:String(event.reason?.message||event.reason||'异步操作异常')}));
-  async function applyStep(step) {
+  async function applyStep(step,afterClick) {
     if(step.example){window.NXDemoQR.example(step.example);return;}
     if(typeof step.motion==='boolean'){window.NXMotion.setEnabled(step.motion);await wait(step.wait??40);return;}
     if(step.simulate){window.NXDemo.simulate(step.simulate);await window.NXPreview.refresh();await wait(step.wait??80);return;}
@@ -421,7 +425,7 @@
       await wait(50);
     }
     if(!node||node.disabled)throw new Error('演示步骤找不到可用控件：'+target);
-    if(step.click)node.click();
+    if(step.click){node.click();afterClick?.();}
     if(step.fill){node.value=step.value;node.dispatchEvent(new Event('input',{bubbles:true}));}
     if(step.scroll)node.scrollTop=step.top==='bottom'?node.scrollHeight:(step.top||0);
     if(step.hover){node.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));}

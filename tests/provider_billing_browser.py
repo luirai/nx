@@ -23,7 +23,7 @@ def data(*, prior=False, rate_limited=False):
     captured = int(time.time())
     return [
         dict(id='a' * 32, provider='deepseek', account='日常调用', region='intl', status='fresh',
-             snapshot=dict(captured_at=captured, wallets=[wallet('128.64'), wallet('9.2', 'USD')])),
+             snapshot=dict(captured_at=captured, wallets=[wallet('128.6437357600000000'), wallet('9.2', 'USD')])),
         dict(id='b' * 32, provider='moonshot', account='研究工作区', region='cn', status='fresh',
              snapshot=dict(captured_at=captured, wallets=[wallet('48.2')])),
         dict(id='c' * 32, provider='copilot', account='fixture', region='intl', plan='Pro',
@@ -217,10 +217,12 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         sort.press('Escape')
         expect(popup).to_be_hidden()
         rail.get_by_role('button', name='ChatGPT / Codex').click()
+        expect(combined.locator('.quota-summary-head > strong')).to_have_text('Codex')
         expect(combined.get_by_text('共 4 个账号', exact=True)).to_be_visible()
         expect(group.locator('.quota-source-row')).to_have_count(0)
         expect(combined.locator('.quota-summary-money')).to_have_count(0)
         rail.get_by_role('button', name='Antigravity').click()
+        expect(combined.locator('.quota-summary-head > strong')).to_have_text('Antigravity')
         expect(sort).to_have_count(0)
         expect(combined.get_by_text('共 1 个账号', exact=True)).to_be_visible()
         expect(combined.locator('[data-summary-window="5h"] b')).to_have_text(['84%', '100%'])
@@ -230,6 +232,8 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(group.locator('.quota-overview-window [data-reset]')).to_have_count(7)
         expect(group).not_to_contain_text('·')
         rail.get_by_role('button', name='DeepSeek', exact=True).click()
+        expect(combined.locator('.quota-summary-head > strong')).to_have_text('DeepSeek')
+        expect(combined.get_by_text('共 1 个账号', exact=True)).to_be_visible()
         expect(group.locator('[data-platform]')).to_have_count(1)
         expect(combined.locator('.quota-summary-money strong')).to_have_text('¥128.64 · $9.20')
         rail.get_by_role('button', name='ZCode').focus()

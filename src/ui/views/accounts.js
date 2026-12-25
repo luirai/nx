@@ -69,6 +69,7 @@ function quotaAccountCard({esc,icon},{platform,account,membership,current=false,
 }
 
 const quotaWindowLabels={weekly:'周',mcp:'MCP'};
+const quotaPlatformTitle=platform=>platform==='codex'?'Codex':accountPlatforms[platform]||platform;
 function quotaAccountWindows({esc,resetTitle,compactReset},windows,group='') {
   return `<span class="quota-overview-windows">${group?`<span class="quota-window-group" title="${esc(group)}">${esc(group)}</span>`:''}${windows.map(({label,value,minutes,reset,historical})=>
     `<span class="quota-overview-window ${historical?'quota-history':value<=10?'danger':''}" data-window-minutes="${esc(minutes)}">
@@ -79,20 +80,31 @@ function quotaAccountValues({esc},values,detail) {
   return `<span class="quota-source-values">${values.map(value=>`<strong class="mono">${esc(value)}</strong>`).join('')}${detail?`<small>${esc(detail)}</small>`:''}</span>`;
 }
 
-function localQuotaSources(rows) {
+function localQuotaReset(bucket) {
+  const value=bucket.reset_time;
+  return Number.isFinite(value)?value:typeof value==='string'?Date.parse(value):NaN;
+}
+
+window.NXViews.localQuotaFreshness = (rows=[],now=Date.now()) =>
+  rows.reduce((count,row)=>count+(row.quota?.groups||[]).reduce((total,group)=>
+    total+group.buckets.filter(bucket=>localQuotaReset(bucket)>now).length,0),0);
+
+function localQuotaSources(rows,now=Date.now()) {
   return rows.flatMap(row=>{
     const label=accountPlatforms[row.platform];
     if(!label)return [];
-    const values=(row.wallets||[]).map(formatBillingMoney);
+    const values=(row.wallets||[]).map(formatWalletMoney);
     const groups=(row.quota?.groups||[]).map(group=>({
       name:group.name,
-      windows:group.buckets.filter(bucket=>Number.isFinite(bucket.remaining_fraction)).map(bucket=>({
-        label:quotaWindowLabels[bucket.window]||bucket.window,
-        value:Math.min(100,Math.max(0,Number((bucket.remaining_fraction*100).toFixed(1)))),
-        minutes:({'5h':300,weekly:10080})[bucket.window],
-        reset:Date.parse(bucket.reset_time)/1000,
-        historical:row.stale||row.quota?.stale
-      }))
+      windows:group.buckets.filter(bucket=>Number.isFinite(bucket.remaining_fraction)).map(bucket=>{
+        const reset=localQuotaReset(bucket);
+        return {
+          label:quotaWindowLabels[bucket.window]||bucket.window,
+          value:Math.min(100,Math.max(0,Number((bucket.remaining_fraction*100).toFixed(1)))),
+          minutes:({'5h':300,weekly:10080})[bucket.window],
+          reset:reset/1000,historical:row.stale||row.quota?.stale||reset<=now
+        };
+      })
     })).filter(group=>group.windows.length);
     const status={reauth:'需重新授权',failed:'查询失败','signed-out':'未登录'}[row.wallet_status];
     if(!values.length&&!groups.length&&!status)return [];
@@ -103,7 +115,7 @@ function localQuotaSources(rows) {
 
 const quotaWindows=[['5h','5h'],['weekly','周']];
 
-function quotaPool(accounts,local,duration) {
+function quotaPool(accounts,local,duration,now) {
   const groups=new Map(),participants=new Set();
   function add(account,platform,name,window,fraction) {
     if(!quotaWindows.some(([id])=>id===window)||!Number.isFinite(fraction))return;
@@ -126,7 +138,7 @@ function quotaPool(accounts,local,duration) {
     if(row.archived||row.stale||row.quota?.stale)continue;
     for(const group of row.quota?.groups||[]){
       for(const bucket of group.buckets){
-        if(bucket.reset_time&&Date.parse(bucket.reset_time)<=Date.now())continue;
+        if(localQuotaReset(bucket)<=now)continue;
         add(row,row.platform,group.name||'',bucket.window,bucket.remaining_fraction);
       }
     }
@@ -139,22 +151,33 @@ function quotaPercentage(fractions) {
   return Number(([...fractions.values()].reduce((sum,value)=>sum+value,0)*100/fractions.size).toFixed(1));
 }
 
+function parseWalletMoney(value) {
+  if(!value||!['CNY','USD'].includes(value.currency))return null;
+  const match=/^(-?)(\d+)(?:\.(\d+))?$/.exec(String(value.amount));
+  if(!match)return null;
+  const [_,sign,whole,fraction='']=match;
+  return {currency:value.currency,units:BigInt(sign+whole+fraction),places:fraction.length};
+}
+
+function walletAtTwoDecimals(currency,units,places) {
+  const scale=10n**BigInt(places),absolute=units<0n?-units:units;
+  const cents=(absolute*100n+scale/2n)/scale;
+  return formatBillingMoney({currency,amount:`${units<0n&&cents?'-':''}${cents/100n}.${String(cents%100n).padStart(2,'0')}`});
+}
+
+function formatWalletMoney(value) {
+  const amount=parseWalletMoney(value);
+  return amount?walletAtTwoDecimals(amount.currency,amount.units,amount.places):'—';
+}
+
 function moneyTotals(values) {
-  // The provider bridge serializes decimal amounts with up to 12 fractional digits.
-  const scale=1_000_000_000_000n,totals=new Map();
-  for(const value of values){
-    if(!value||!['CNY','USD'].includes(value.currency))continue;
-    const match=/^(-?)(\d+)(?:\.(\d{1,12}))?$/.exec(String(value.amount));
-    if(!match)continue;
-    const [_,sign,whole,fraction='']=match;
-    const amount=(BigInt(whole)*scale+BigInt(fraction.padEnd(12,'0')))*(sign?-1n:1n);
-    totals.set(value.currency,(totals.get(value.currency)||0n)+amount);
+  const amounts=values.map(parseWalletMoney).filter(Boolean),totals=new Map();
+  const places=amounts.reduce((max,amount)=>Math.max(max,amount.places),0);
+  for(const amount of amounts){
+    const units=amount.units*10n**BigInt(places-amount.places);
+    totals.set(amount.currency,(totals.get(amount.currency)||0n)+units);
   }
-  return [...totals].sort(([a],[b])=>a.localeCompare(b)).map(([currency,amount])=>{
-    const absolute=amount<0n?-amount:amount;
-    const fraction=String(absolute%scale).padStart(12,'0').replace(/0+$/,'').padEnd(2,'0');
-    return formatBillingMoney({currency,amount:`${amount<0n?'-':''}${absolute/scale}.${fraction}`});
-  });
+  return [...totals].sort(([a],[b])=>a.localeCompare(b)).map(([currency,units])=>walletAtTwoDecimals(currency,units,places));
 }
 
 function quotaSort({ui,icon}) {
@@ -171,29 +194,33 @@ function quotaSort({ui,icon}) {
     </div></div>`;
 }
 
-function quotaSummaryCard(context,platform,accounts,providers,local) {
+function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now()) {
   const {esc,duration}=context;
   const all=platform==='all';
-  const {groups,count}=quotaPool(accounts,local,duration);
+  const title=all?'综合额度换算':quotaPlatformTitle(platform);
+  const {groups,count}=quotaPool(accounts,local,duration,now);
   const balances=moneyTotals([
     ...providers.filter(row=>row.status==='fresh'&&!row.snapshot?.stale&&!row.snapshot?.billing)
       .flatMap(row=>row.snapshot?.wallets?.map(wallet=>wallet.available)||[]),
     ...local.filter(row=>!row.archived&&!row.stale&&row.wallet_status==='ready').flatMap(row=>row.wallets||[])
   ]);
   const windows=groups.map(({platform,name,windows})=>{
-    const label=platform==='codex'?'Codex':accountPlatforms[platform]||platform;
+    const label=quotaPlatformTitle(platform);
     const source=[label,name].filter(Boolean).join(' · ');
     return `<div class="quota-summary-metric" data-summary-platform="${esc(platform)}">
       <small class="quota-summary-label" title="${esc(source)}">${esc(!all&&name?name:source)}</small>
       ${quotaWindows.map(([id,period])=>{
         const percentage=quotaPercentage(windows.get(id));
-        return `<div data-summary-window="${id}" class="quota-summary-value ${percentage!==null&&percentage<=10?'low':''}" aria-label="${period} 剩余">
-          ${percentage===null?'':window.NXComponents.progressTrack(percentage)}
-          <b class="mono">${percentage===null?'—':percentage+'%'}</b></div>`;
+        const label=`${source} ${period} 剩余`;
+        return `<div data-summary-window="${id}" class="quota-summary-value ${percentage!==null&&percentage<=10?'low':''}">
+          ${percentage===null
+            ?`<b class="mono"><span class="sr-only">${esc(label)}未提供</span><span aria-hidden="true">—</span></b>`
+            :window.NXComponents.progressTrack(percentage,{label})+`<b class="mono" aria-hidden="true">${percentage}%</b>`}</div>`;
       }).join('')}</div>`;
   }).join('');
-  return `<section class="quota-summary surface-card" aria-label="综合额度换算">
-    <div class="quota-summary-head"><strong>综合额度换算</strong>${count?`<small>共 ${count} 个账号</small>`:''}${all||platform==='codex'?quotaSort(context):''}</div>
+  const accountCount=count||(!all&&balances.length?providers.length+local.length:0);
+  return `<section class="quota-summary surface-card" aria-label="${esc(title)}">
+    <div class="quota-summary-head"><strong>${esc(title)}</strong>${accountCount?`<small>共 ${accountCount} 个账号</small>`:''}${all||platform==='codex'?quotaSort(context):''}</div>
     <div class="quota-summary-metrics">
       ${windows?`<div class="quota-summary-metric quota-summary-periods"><span></span>${quotaWindows.map(([,label])=>`<small>${label} 剩余</small>`).join('')}</div>${windows}`:''}
       ${balances.length?`<div class="quota-summary-metric quota-summary-money"><small>可用余额</small><strong class="mono">${esc(balances.join(' · '))}</strong></div>`:''}
@@ -205,7 +232,8 @@ function quotaSummaryCard(context,platform,accounts,providers,local) {
 window.NXViews.accounts = context => {
   const {data,ui,name,plan,duration,quotaValue,resetValue,remaining} = context;
   function quotaOverviewContent(){
-    const providers=data.provider_accounts||[],local=localQuotaSources(ui.accountSources?.rows||[]);
+    const now=Date.now();
+    const providers=data.provider_accounts||[],local=localQuotaSources(ui.accountSources?.rows||[],now);
     const ordered=[...new Set(['antigravity','deepseek','moonshot','copilot',...Object.keys(accountPlatforms)])];
     const sources=new Set([...providers.map(row=>row.provider),...local.map(source=>source.platform)]);
     const platforms=['all','codex',...ordered.filter(id=>id!=='codex'&&sources.has(id))];
@@ -249,7 +277,7 @@ window.NXViews.accounts = context => {
         data-value="${id}" aria-pressed="${id===platform}" aria-label="${label}" title="${label}">${window.NXAgentMark(id,'quota-mark')}</button>`;
     }).join('');
     const rail=`<div class="quota-platform-rail" role="group" aria-label="按平台筛选" style="--quota-selection:${platforms.indexOf(platform)}"><span class="quota-platform-indicator" aria-hidden="true"></span>${filters}</div>`;
-    const summary=quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row));
+    const summary=quotaSummaryCard(context,platform,sorted,selectedProviders,selectedLocal.map(source=>source.row),now);
     const body=summary+`<div class="quota-overview-list" data-motion-list="quota">${cards||'<div class="empty surface-card"><h3>暂无账号</h3></div>'}</div>`;
     return {rail,body};
   }
@@ -261,7 +289,7 @@ function providerQuota(row) {
     forbidden:'权限不足',identity_mismatch:'账号不匹配',unavailable:'刷新失败',vault:'凭据不可用',
     disconnected:'已解绑',unsupported_platform:'平台暂不支持'};
   const snapshot=row.snapshot,billing=snapshot?.billing;
-  const values=(billing?[billing.net_amount]:snapshot?.wallets?.map(w=>w.available)||[]).map(formatBillingMoney);
+  const values=billing?[formatBillingMoney(billing.net_amount)]:(snapshot?.wallets||[]).map(w=>formatWalletMoney(w.available));
   if(billing?.net_credits!=null)values.push(billing.net_credits+' credits');
   const captured=snapshot?.captured_at?new Date(snapshot.captured_at*1000):null;
   const time=captured?.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
