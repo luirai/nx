@@ -132,7 +132,11 @@ export function surface(){
   resize();
   syncFullscreen();
 
-  const split=$('split'),work=$('work'),picture=$('stage');
+  const split=$('split'),work=$('work'),picture=$('stage'),editor=$('kbdSheet');
+  if(window.ResizeObserver)new ResizeObserver(([entry])=>{
+    const height=entry.target.offsetHeight;
+    if(height)work.style.setProperty('--editor-height',height+'px');
+  }).observe(editor,{box:'border-box'});
   let drag,scale=1;
   const horizontal=()=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');

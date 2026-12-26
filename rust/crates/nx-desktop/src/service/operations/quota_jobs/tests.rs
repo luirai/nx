@@ -928,12 +928,13 @@ fn settings_contention_does_not_lose_the_verified_zero_switch() {
     service.retry_quota_cache(&f.store, f.clock.monotonic_ms() + 500);
     assert!(service.extra.pending_quota.is_empty());
     let state = super::super::raw_state(&f.store).unwrap();
-    assert!(!state
+    assert!(state
         .get_path(&["cache", "accounts"])
         .and_then(Json::as_array)
         .unwrap_or_default()
         .iter()
-        .any(|q| q.str_at("email") == Some(ACTIVE)));
+        .any(|q| q.str_at("email") == Some(ACTIVE)
+            && q.get("quota_attempt").and_then(|a| a.int_at("quota_round")) == Some(8)));
 }
 
 #[test]

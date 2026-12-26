@@ -220,8 +220,13 @@ def continuity(browser, remote):
 
     send(controls[-1], dict(type='pong', inputPaused='focus_lost', epoch=17,
                             media_epoch=attachments[-1]['media_epoch']))
-    returned_to_list()
-    attach('third', 18, 'blue')
+    wait_for(lambda: len(attachments) == 5)
+    no_input()
+    assert not page.locator('#screen').evaluate("el=>el.classList.contains('landing')")
+    assert attachments[-1]['windowId'] == 'third'
+    frame(attachments[-1]['media_epoch'], 18, 'blue')
+    page.locator('#keyboard:enabled').wait_for()
+    assert claims()[-1]['automatic'] is True
 
     controls[-1].close()
     wait_for(lambda: len(attachments) == 6)

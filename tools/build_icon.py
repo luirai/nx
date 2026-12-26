@@ -4,6 +4,17 @@ import shutil
 import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
+def build_mobile(raster):
+    from PIL import Image
+    with Image.open(raster) as rendered:
+        mark = rendered.convert('RGBA')
+    for size in (32, 180, 192, 512):
+        inner = round(size * .8)
+        inset = (size - inner) // 2
+        icon = Image.new('RGBA', (size, size))
+        icon.paste(mark.resize((inner, inner), Image.Resampling.LANCZOS), (inset, inset))
+        icon.save(ROOT / f'src/ui/remote-mobile/nx-icon-{size}.png')
+
 def build(output=None):
     from PIL import Image
     folder = ROOT / '_wip/icon-render'
@@ -15,6 +26,8 @@ def build(output=None):
             '-Output', str(raster), '-Theme', theme], check=True)
         with Image.open(raster) as rendered:
             image = rendered.convert('RGBA')
+        if theme == 'dark':
+            build_mobile(raster)
         image.save(ROOT/f'src/assets/nx-{theme}.ico', format='ICO',
                    sizes=[(n,n) for n in (16,20,24,32,40,48,64,128,256)])
         image.resize((256,256), Image.Resampling.LANCZOS).save(ROOT/f'docs/images/nx-mark-{theme}.png')

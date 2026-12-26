@@ -148,7 +148,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
   let activeTitle='';
   let versioned=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
-  let claimSerial=0,staleRebindUsed=false;
+  let claimSerial=0,staleRebindUsed=false,focusRebindUsed=false;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
   function stopRecovery(){
     clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
@@ -583,6 +583,21 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const delay=Math.min(8000,500*2**Math.min(failures++,4));
     reconnectTimer=setTimeout(open,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
   }
+  function recoverInput(reason){
+    if(!versioned||!writable||!active||selected!==active||selection||target||masked||
+       restoring||privateMode||protectedMedia||suspended||document.hidden||page.hidden)return false;
+    if(reason==='focus_lost'){
+      if(focusRebindUsed)return false;
+      focusRebindUsed=true;
+    }else if(reason==='stale_frame'){
+      if(staleRebindUsed)return false;
+      staleRebindUsed=true;
+    }else return false;
+    retireMedia();
+    expectFirstPaint();
+    scheduleMedia();
+    return true;
+  }
   function selectVersioned(id){
     const request={type:'selectTarget',windowId:id,request_id:crypto.randomUUID?.()??
       crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++nextMediaEpoch};
@@ -867,7 +882,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(id===active&&frames&&!selection&&(!versioned||frame))return;
     cancelFirstPaint();
     if(!versioned&&active)leave(false,true);
-    selected=id;staleRebindUsed=false;
+    selected=id;staleRebindUsed=focusRebindUsed=false;
     activation={id,mediaEpoch:nextMediaEpoch+1,until:performance.now()+5000};
     updateCatalog();
     if(versioned){
@@ -949,15 +964,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(versioned&&m.type==='pong'&&m.inputPaused&&lease&&m.media_epoch===mediaEpoch){
       // Drop the old lease, gestures and activation. Only a new paint of the
       // same foreground window may reclaim input, once per explicit selection.
-      if(m.inputPaused==='stale_frame'&&!staleRebindUsed&&writable&&active&&selected===active&&
-         !selection&&!target&&!masked&&!restoring&&!privateMode&&!protectedMedia&&
-         !suspended&&!document.hidden&&!page.hidden){
-        staleRebindUsed=true;
-        retireMedia();
-        expectFirstPaint();
-        scheduleMedia();
-        return;
-      }
+      if(recoverInput(m.inputPaused))return;
       return endControl(m.inputPaused==='focus_lost'?'窗口已失去焦点，请重新选择':'操控已中断，请重新选择窗口');
     }
     if(versioned&&['acquired','released','focus','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
@@ -994,6 +1001,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(m.type==='rejected'&&m.error==='focus_lost'){
       if(target||!lease||m.leaseId!==lease||m.windowId!==active||
          m.epoch!==frame?.epoch||m.generation!==control?.generation||m.protection!==frame.protection)return;
+      if(recoverInput(m.error))return;
       return endControl('窗口已失去焦点，请重新选择');
     }
     if(m.type==='rejected'&&active&&!lease&&attempt&&requested&&

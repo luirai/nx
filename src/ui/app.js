@@ -243,7 +243,6 @@
   const disabled = () => busy() ? 'disabled' : '';
   const valid = a => displayWindows(a).length>0 && Number.isFinite(a.fetched_at) && a.fetched_at>=0 && a.fetched_at<=now()+60 && displayWindows(a).every(w=>w.resets_at>now());
   const duration = w => w.duration_mins || ({'5h':300,'周':10080}[w.label] || w.label);
-  const remainingFor = (a,minutes) => {const w=displayWindows(a).find(w=>duration(w)===minutes);return w?100-w.used:null;};
   function relay() {
     return data.accounts.find(a=>a.email===data.relay_email && a.email!==data.current) || null;
   }
@@ -317,8 +316,10 @@
     const refreshing=quotaRefreshOperation()||quotaRefreshRequested()||backgroundRefreshKey;
     return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
-  const quotaValue=(a,minutes)=>remainingFor(a,minutes) ?? -1;
-  const resetValue=(a,minutes)=>displayWindows(a).find(w=>duration(w)===minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
+  const quotaSortWindow=(a,minutes)=>!a.quota_retained&&!a.quota_legacy&&!a.error_code&&
+    displayWindows(a).find(w=>duration(w)===minutes&&!historicalWindow(w));
+  const quotaValue=(a,minutes)=>{const w=quotaSortWindow(a,minutes);return w?100-w.used:-1;};
+  const resetValue=(a,minutes)=>quotaSortWindow(a,minutes)?.resets_at ?? Number.MAX_SAFE_INTEGER;
   const quotaOverviewContent=()=>window.NXViews.accounts(viewContext());
   function resumeKey(){
     const {id,phase}=data.resume;

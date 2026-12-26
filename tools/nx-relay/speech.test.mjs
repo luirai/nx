@@ -84,6 +84,20 @@ test('mobile entry and versioned scripts work without microphone or worker acces
     assert.ok(asset.body.length > 0);
     assert.doesNotMatch(asset.body.toString(), /new Worker\(|SpeechRecognition|\/assets\/speech\//);
   }
+  const base = '/assets/' + version + '/';
+  assert.ok(page.body.toString().includes('href="' + base + 'manifest.webmanifest"'));
+  const manifest = await get(base + 'manifest.webmanifest');
+  assert.equal(manifest.code, 200);
+  assert.match(manifest.headers['content-type'], /^application\/manifest\+json/);
+  assert.equal(JSON.parse(manifest.body).name, 'ChatGPTnx');
+  for (const size of [32, 180, 192, 512]) {
+    const icon = await get(base + 'nx-icon-' + size + '.png');
+    assert.equal(icon.code, 200);
+    assert.equal(icon.headers['content-type'], 'image/png');
+    assert.equal(icon.body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(icon.body.readUInt32BE(16), size);
+    assert.equal(icon.body.readUInt32BE(20), size);
+  }
 });
 
 test('legacy speech URLs stay unavailable including document navigations', async t => {

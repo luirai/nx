@@ -2089,7 +2089,7 @@ impl BackupSession {
         {
             return Err(VaultError::new("请选择 .nxbackup 文件"));
         }
-        atomic::atomic_replace(&destination, &encrypted, true)?;
+        atomic::atomic_export(&destination, &encrypted)?;
         let name = destination
             .file_name()
             .and_then(|value| value.to_str())

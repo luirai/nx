@@ -39,7 +39,7 @@ else
     install -m 755 "$(command -v node)" "$target/node"
     install -m 644 server.mjs package*.json nx-relay.service "$target/"
     install -d "$target/public"
-    install -m 644 ../../src/ui/tokens.css ../../src/ui/remote-mobile/index.html ../../src/ui/remote-mobile/mobile.css ../../src/ui/remote-mobile/*.js "$target/public/"
+    install -m 644 ../../src/ui/tokens.css ../../src/ui/remote-mobile/index.html ../../src/ui/remote-mobile/mobile.css ../../src/ui/remote-mobile/*.js ../../src/ui/remote-mobile/manifest.webmanifest ../../src/ui/remote-mobile/nx-icon-*.png "$target/public/"
     if [ -n "$previous" ] && [ -f "$previous/server.mjs" ] && [ -d "$previous/public" ]; then
         previous_pin=$(sed -n "s/.*source.digest('hex') === '\([0-9a-f]\{64\}\)'.*/\1/p" "$previous/server.mjs")
         if [ "${#previous_pin}" -eq 64 ]; then

@@ -1099,12 +1099,10 @@ fn handle_http(
             if query.is_some_and(|q| q != format!("v={version}")) {
                 return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
             }
-            let mime = if name.ends_with(".js") {
-                "text/javascript"
-            } else {
-                "text/css"
+            let Some(body) = assets.get(name) else {
+                return HttpOutcome::Reply(Reply::text(404, "", "text/plain"));
             };
-            let mut reply = Reply::bytes(200, assets.get(name).unwrap_or_default().to_vec(), mime);
+            let mut reply = Reply::bytes(200, body.to_vec(), crate::assets::content_type(name));
             reply.immutable = true;
             return HttpOutcome::Reply(reply);
         }
@@ -1163,13 +1161,7 @@ fn handle_http(
         let Some(assets) = assets else {
             return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
         };
-        let content_type = if file.ends_with(".js") {
-            "text/javascript"
-        } else if file.ends_with(".css") {
-            "text/css"
-        } else {
-            "text/html"
-        };
+        let content_type = crate::assets::content_type(file);
         let body = assets.get(file).unwrap_or(&[]).to_vec();
         return HttpOutcome::Reply(Reply::bytes(200, body, content_type));
     }

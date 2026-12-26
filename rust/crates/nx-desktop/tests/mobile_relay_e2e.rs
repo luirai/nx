@@ -608,7 +608,7 @@ fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let session = request(state, desktop, &get("/v2/session", &cookie), 105);
     assert_eq!(session.code, 200);
     let session = data(&session);
-    assert_eq!(session.as_object().unwrap().len(), 6);
+    assert_eq!(session.as_object().unwrap().len(), 7);
     assert_eq!(session.str_at("route"), Some("wifi"));
     assert_eq!(session.bool_at("write"), Some(true));
     (cookie, session.str_at("csrf").unwrap().to_owned())
@@ -764,6 +764,49 @@ fn http_rejection_matrix_and_assets() {
         assert_eq!(module.code, 200, "{name}");
         assert!(!asset.body.is_empty(), "{name}");
         assert_eq!(module.body, asset.body, "{name}");
+    }
+    let base = format!("/assets/{version}/");
+    assert!(html.contains(&format!(
+        "rel=\"manifest\" href=\"{base}manifest.webmanifest\""
+    )));
+    assert!(html.contains("rel=\"apple-touch-icon\" sizes=\"180x180\""));
+    let manifest = request(
+        &mut state,
+        &mut desktop,
+        &get(&format!("{base}manifest.webmanifest"), ""),
+        226,
+    );
+    assert_eq!(manifest.code, 200);
+    let mut wire = Vec::new();
+    manifest.write(&mut wire, Mode::Private).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json"));
+    let manifest = Json::parse_bytes(&manifest.body).unwrap();
+    assert_eq!(manifest.str_at("name"), Some("ChatGPTnx"));
+    assert_eq!(manifest.str_at("short_name"), Some("nx"));
+    assert_eq!(manifest.str_at("display"), Some("standalone"));
+    for size in [32u32, 180, 192, 512] {
+        let name = format!("nx-icon-{size}.png");
+        let icon = request(
+            &mut state,
+            &mut desktop,
+            &get(&format!("{base}{name}"), ""),
+            226,
+        );
+        assert_eq!(icon.code, 200, "{name}");
+        wire.clear();
+        icon.write(&mut wire, Mode::Private).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
+        assert_eq!(&icon.body[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&icon.body[16..20], &size.to_be_bytes());
+        assert_eq!(&icon.body[20..24], &size.to_be_bytes());
+        if size >= 192 {
+            assert!(manifest
+                .get("icons")
+                .and_then(Json::as_array)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.str_at("src") == Some(name.as_str())));
+        }
     }
 }
 

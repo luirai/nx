@@ -3,7 +3,7 @@ use crate::crypto::{self, Sha256};
 use std::fs;
 use std::path::Path;
 
-pub const NAMES: [&str; 17] = [
+pub const NAMES: [&str; 22] = [
     "index.html",
     "app.js",
     "relay.js",
@@ -21,11 +21,26 @@ pub const NAMES: [&str; 17] = [
     "viewport.js",
     "surface.js",
     "mobile.css",
+    "manifest.webmanifest",
+    "nx-icon-32.png",
+    "nx-icon-180.png",
+    "nx-icon-192.png",
+    "nx-icon-512.png",
 ];
+
+pub fn content_type(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("js") => "text/javascript",
+        Some("css") => "text/css",
+        Some("png") => "image/png",
+        Some("webmanifest") => "application/manifest+json",
+        _ => "text/html",
+    }
+}
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "af9119aa53dd555c5c5069dad9083366897caca3f509963766cfbd0edcfb5d28";
+pub const SOURCE_SHA256: &str = "f422c3affc1338849edb8a0426c31582a9d60f91985fa95fc5cd8f7fb59ba2c2";
 
 fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -72,7 +87,11 @@ pub fn source_digest(files: &[(&str, &[u8])]) -> String {
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, bytes)| *bytes)
             .unwrap_or(&[]);
-        let normalized = normalized_lf(bytes);
+        let normalized = if name.ends_with(".png") {
+            bytes.to_vec()
+        } else {
+            normalized_lf(bytes)
+        };
         hasher.update(name.as_bytes());
         hasher.update(&[0]);
         hasher.update(&normalized);
@@ -111,6 +130,11 @@ impl Assets {
             "shortcuts.js",
             "files.js",
             "vendor.js",
+            "manifest.webmanifest",
+            "nx-icon-32.png",
+            "nx-icon-180.png",
+            "nx-icon-192.png",
+            "nx-icon-512.png",
         ];
         let mut raw: Vec<(&'static str, Vec<u8>)> = NAMES
             .iter()
@@ -133,9 +157,10 @@ impl Assets {
         }
         let version = crypto::hex(&hasher.finalize())[..12].to_owned();
 
-        for (_, bytes) in &mut raw {
-            let replaced = replace_all(bytes, b"__NXV__", version.as_bytes());
-            *bytes = replaced;
+        for (name, bytes) in &mut raw {
+            if !name.ends_with(".png") {
+                *bytes = replace_all(bytes, b"__NXV__", version.as_bytes());
+            }
         }
         let sri: Vec<(&str, String)> = ["app.js", "tokens.css", "mobile.css"]
             .iter()

@@ -177,7 +177,6 @@ pub(in crate::service) fn cached_quota(
 // replay the observation, or write a pending row under changed credentials.
 #[derive(PartialEq)]
 struct QuotaBinding {
-    current: Option<String>,
     identity: String,
     fingerprint: String,
 }
@@ -189,12 +188,13 @@ fn quota_binding(s: &Store, email: &str) -> Option<QuotaBinding> {
     } else {
         s.snapshot_path(email).ok()?
     };
-    let (raw, fingerprint) = s.read_credential_file_with_fingerprint(&path).ok()?;
+    let raw = s.read_credential_file(&path).ok()?;
     let identity = crate::vault_store::credential_identity_key(&raw, email).ok()?;
     Some(QuotaBinding {
-        current,
         identity,
-        fingerprint,
+        // The switch saves the same credential into an encrypted snapshot.
+        // A reply remains bound to its credential, regardless of storage form.
+        fingerprint: nx_vault::sha256::digest_hex(&raw),
     })
 }
 
@@ -944,17 +944,22 @@ impl Service {
         let Some(mut p) = self.extra.pending_quota.remove(&email) else {
             return;
         };
-        if quota_binding(s, &email).as_ref() != Some(&p.binding)
-            || !s.read_accounts().is_ok_and(|names| names.contains(&email))
+        let binding = quota_binding(s, &email);
+        let accounts = s.read_accounts();
+        if binding
+            .as_ref()
+            .is_some_and(|binding| binding != &p.binding)
+            || accounts.as_ref().is_ok_and(|names| !names.contains(&email))
         {
             return;
         }
-        if now >= p.deadline {
-            self.quota_cache_warning();
-            return;
-        }
-        if let Err(reason) = persist_quota(s, &email, &p.binding, &p.value) {
-            if matches!(reason, "busy" | "state_write_failed") {
+        let result = if binding.is_none() || accounts.is_err() {
+            Err("busy")
+        } else {
+            persist_quota(s, &email, &p.binding, &p.value)
+        };
+        if let Err(reason) = result {
+            if now < p.deadline && matches!(reason, "busy" | "state_write_failed") {
                 p.retry_at = now.saturating_add(500);
                 self.extra.pending_quota.insert(email, p);
             } else {

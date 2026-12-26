@@ -262,7 +262,11 @@ fn source_digest(files: &[(&str, &[u8])]) -> String {
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, bytes)| *bytes)
             .unwrap_or(&[]);
-        let normalized = normalized_lf(bytes);
+        let normalized = if name.ends_with(".png") {
+            bytes.to_vec()
+        } else {
+            normalized_lf(bytes)
+        };
         hasher.update(name.as_bytes());
         hasher.update(&[0]);
         hasher.update(&normalized);

@@ -77,9 +77,10 @@ class MobileAssetTests(unittest.TestCase):
         ui = ROOT / 'src/ui'
         files = {name: (ui / ('' if name == 'tokens.css' else 'remote-mobile') / name).read_bytes()
                  for name in FILES}
-        files = {name: data.replace(b'\r\n', b'\n') for name, data in files.items()}
+        files = {name: data if name.endswith('.png') else data.replace(b'\r\n', b'\n')
+                 for name, data in files.items()}
         self.assertEqual(source_digest(files), SOURCE_SHA256)
-        self.assertEqual(source_digest({name: data.replace(b'\n', b'\r\n')
+        self.assertEqual(source_digest({name: data if name.endswith('.png') else data.replace(b'\n', b'\r\n')
                                         for name, data in files.items()}), SOURCE_SHA256)
         relay = (ROOT / 'tools/nx-relay/server.mjs').read_text(encoding='utf-8')
         self.assertIn("source.digest('hex') === '" + SOURCE_SHA256 + "'", relay)
@@ -118,8 +119,9 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotIn('voiceWave', html)
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
-        for action in ('filmstripTray', 'accountSheet'):
-            self.assertNotIn(f'data-open="{action}"', settings)
+        self.assertNotIn('data-open="filmstripTray"', settings)
+        for action in ('accountSheet', 'connectionSheet', 'shortcutSheet', 'aboutSheet'):
+            self.assertIn(f'data-open="{action}"', settings)
         self.assertEqual(html.count('<video'), 2)
         for removed in ('retryFocus', 'viewBar', 'releaseControl', 'motionToggle', '仅观看', '激活并接管'):
             self.assertNotIn(removed, html)

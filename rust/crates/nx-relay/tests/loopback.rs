@@ -12,25 +12,7 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 17] = [
-    "index.html",
-    "app.js",
-    "relay.js",
-    "tokens.css",
-    "control.js",
-    "keyboard.js",
-    "icons.js",
-    "shortcuts.js",
-    "files.js",
-    "notifications.js",
-    "vendor.js",
-    "media.js",
-    "window.js",
-    "rtc.js",
-    "viewport.js",
-    "surface.js",
-    "mobile.css",
-];
+const ASSET_FILES: [&str; 22] = nx_relay::assets::NAMES;
 
 struct TempDir(PathBuf);
 
@@ -591,12 +573,10 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert_eq!(health.header("referrer-policy"), Some("no-referrer"));
     assert_eq!(health.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(health.header("x-nx"), Some("2"));
-    assert!(
-        health
-            .header("content-security-policy")
-            .unwrap()
-            .contains("connect-src 'self' wss://relay.example.com")
-    );
+    assert!(health
+        .header("content-security-policy")
+        .unwrap()
+        .contains("connect-src 'self' wss://relay.example.com"));
     assert_eq!(health.header("transfer-encoding"), Some("chunked"));
 
     let mut host = connect_host(&fixture);
@@ -622,6 +602,39 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert!(!text.contains("__NXV__"));
     assert!(!text.contains("__SRI_"));
     assert!(text.contains(&format!("app.js?v={version}")));
+    let public_base = format!("/assets/{version}/");
+    assert!(text.contains(&format!(
+        "rel=\"manifest\" href=\"{public_base}manifest.webmanifest\""
+    )));
+    let manifest = simple_get(
+        fixture.addr,
+        &format!("{public_base}manifest.webmanifest"),
+        Some(ORIGIN_HOST),
+    );
+    assert_eq!(manifest.status, 200);
+    assert_eq!(
+        manifest.header("content-type"),
+        Some("application/manifest+json; charset=utf-8")
+    );
+    let manifest = Json::parse_bytes(&manifest.body).unwrap();
+    assert_eq!(
+        manifest.get("short_name").and_then(Json::as_str),
+        Some("nx")
+    );
+    for size in [32u32, 180, 192, 512] {
+        let name = format!("nx-icon-{size}.png");
+        let icon = simple_get(
+            fixture.addr,
+            &format!("{public_base}{name}"),
+            Some(ORIGIN_HOST),
+        );
+        assert_eq!(icon.status, 200, "{name}");
+        assert_eq!(icon.header("content-type"), Some("image/png"));
+        assert_eq!(icon.body, fs::read(fixture.public.join(name)).unwrap());
+        assert_eq!(&icon.body[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&icon.body[16..20], &size.to_be_bytes());
+        assert_eq!(&icon.body[20..24], &size.to_be_bytes());
+    }
     for name in ["app.js", "tokens.css", "mobile.css"] {
         let asset = simple_get(
             fixture.addr,
@@ -700,6 +713,7 @@ fn healthz_and_asset_digest_verification_fail_closed() {
         ("missing", "index.html"),
         ("missing", "vendor.js"),
         ("tamper", "vendor.js"),
+        ("tamper", "nx-icon-192.png"),
     ] {
         let broken = Fixture::new("broken", Some(damage));
         let health = simple_get(broken.addr, "/healthz", None);
@@ -742,6 +756,11 @@ fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
             "shortcuts.js",
             "files.js",
             "vendor.js",
+            "manifest.webmanifest",
+            "nx-icon-32.png",
+            "nx-icon-180.png",
+            "nx-icon-192.png",
+            "nx-icon-512.png",
         ];
         for name in added {
             fs::remove_file(previous.join(name)).unwrap();

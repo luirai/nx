@@ -585,6 +585,12 @@ impl CaptureSource for WgcSource {
             bytes
         }
         .ok_or_else(|| io::Error::other("invalid D3D11 row pitch"))?;
+        // A cleared capture texture is not a rendered window. Leave the
+        // stream waiting for the compositor and let the bounded WGC retry
+        // reopen this target. Opaque black is valid window content.
+        if !self.target.is_display() && bgra.iter().all(|&byte| byte == 0) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let sample_us = u64::try_from(timestamp / 10).map_err(|_| io::ErrorKind::InvalidData)?;
         Ok(Surface {
             width,

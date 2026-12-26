@@ -310,7 +310,8 @@ class Route:
             if source_digest(files) != SOURCE_SHA256:
                 return None
             revision = hashlib.sha256(b''.join(files[name] for name in sorted(files))).hexdigest()[:12]
-            assets = {name:data.replace(VERSION_TOKEN,revision.encode()) for name,data in files.items()}
+            assets = {name: data if name.endswith('.png') else data.replace(VERSION_TOKEN, revision.encode())
+                      for name, data in files.items()}
             # Pin the entry module and styles even if a cache or older server ignores ?v.
             for name in ('app.js','tokens.css','mobile.css'):
                 digest = base64.b64encode(hashlib.sha256(assets[name]).digest())
@@ -326,7 +327,7 @@ class Route:
         if script:
             digest = base64.b64encode(hashlib.sha256(script[1].replace(b'\r\n', b'\n')).digest()).decode()
             policy = f"script-src 'self' 'sha256-{digest}'; "
-        headers = Headers({'Content-Type':mime+'; charset=utf-8', 'Content-Length':str(len(body)),
+        headers = Headers({'Content-Type':mime if mime=='image/png' else mime+'; charset=utf-8', 'Content-Length':str(len(body)),
                            'Connection':'close','Cache-Control':'no-store, no-cache, must-revalidate',
                            'Pragma':'no-cache','Expires':'0','X-NX':'2',
                            'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
@@ -363,8 +364,12 @@ class Route:
             if channel != ('Upgrade' in h):
                 raise PermissionError
             name = 'index.html' if path=='/' else path[1:]
-            if not post and path.startswith('/') and name in FILES:
-                mime = {'html':'text/html','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
+            published = re.fullmatch(r'/assets/([a-f0-9]{12})/([\w.-]+)', path)
+            if published:
+                generation, name = published.groups()
+            if not post and name in FILES and not (published and name == 'index.html'):
+                mime = {'html':'text/html','js':'text/javascript','css':'text/css',
+                        'webmanifest':'application/manifest+json','png':'image/png'}[name.split('.')[-1]]
                 try:
                     snapshot = self.static()
                 except OSError:
@@ -372,6 +377,10 @@ class Route:
                 if snapshot is None:
                     return self.reply(503,ASSET_ERROR if name=='index.html' else b'',mime)
                 version, assets = snapshot
+                if published:
+                    if version != 'v=' + generation or query and query != version:
+                        return self.reply(409, b'', mime)
+                    return self.reply(200, assets[name], mime)
                 if (query or name != 'index.html') and query != version:
                     return self.reply(409,b'',mime)
                 return self.reply(200,assets[name],mime)

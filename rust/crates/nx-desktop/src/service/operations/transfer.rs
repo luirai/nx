@@ -136,8 +136,7 @@ fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
         }
     }
     let filename = path.file_name().ok_or("invalid_filename")?;
-    s.write_raw_private(path, bytes)
-        .map_err(|_| "save_failed")?;
+    nx_vault::atomic::atomic_export(path, bytes).map_err(|_| "save_failed")?;
     Ok(Json::object([
         ("ok", true.into()),
         ("filename", filename.to_string_lossy().as_ref().into()),

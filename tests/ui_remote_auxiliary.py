@@ -14,7 +14,8 @@ from sync_mobile_assets import source_files
 def offline_assets():
     files = source_files()
     version = hashlib.sha256(b''.join(files[k] for k in sorted(files))).hexdigest()[:12]
-    files = {k: data.replace(b'__NXV__', version.encode()) for k, data in files.items()}
+    files = {k: data if k.endswith('.png') else data.replace(b'__NXV__', version.encode())
+             for k, data in files.items()}
     for name in ('app.js', 'mobile.css', 'tokens.css'):
         digest = base64.b64encode(hashlib.sha256(files[name]).digest())
         files['index.html'] = files['index.html'].replace(f'__SRI_{name}__'.encode(), digest)
@@ -71,8 +72,9 @@ def run(browser):
             request.fulfill(headers={'X-NX': '2'}, json=dict(
                 csrf='fixture', write=True, route='wifi', capabilities=caps))
         elif name in files:
-            mime = {'css':'text/css', 'html':'text/html', 'js':'text/javascript'}
-            request.fulfill(content_type=mime[name.split('.')[-1]] + '; charset=utf-8', body=files[name])
+            mime = {'css':'text/css', 'html':'text/html', 'js':'text/javascript',
+                    'png':'image/png', 'webmanifest':'application/manifest+json'}
+            request.fulfill(content_type=mime[name.split('.')[-1]], body=files[name])
         else:
             request.abort()
 

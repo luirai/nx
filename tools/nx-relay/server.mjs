@@ -14,6 +14,9 @@ const {
   NX_BIND = '127.0.0.1',
 } = process.env;
 if (new URL(origin).origin !== origin || !origin.startsWith('https://')) throw Error('Invalid origin');
+const installAssets = ['manifest.webmanifest', 'nx-icon-32.png', 'nx-icon-180.png', 'nx-icon-192.png', 'nx-icon-512.png'];
+const assetTypes = {js: 'text/javascript', css: 'text/css', png: 'image/png', webmanifest: 'application/manifest+json'};
+const assetType = name => assetTypes[name.split('.').at(-1)] ?? 'text/html';
 function loadAssets(folder, reviewed, pin) {
   const assets = new Map(
     [
@@ -34,13 +37,14 @@ function loadAssets(folder, reviewed, pin) {
       'viewport.js',
       'surface.js',
       'mobile.css',
+      ...installAssets,
     ].map((n) => {
       try { return [n, readFileSync(join(folder,n))]; }
       catch { return [n, Buffer.alloc(0)]; }
     }),
   );
   if (!reviewed) {
-    for (const name of ['media.js', 'icons.js', 'shortcuts.js', 'files.js', 'vendor.js']) {
+    for (const name of ['media.js', 'icons.js', 'shortcuts.js', 'files.js', 'vendor.js', ...installAssets]) {
       if (!existsSync(join(folder, name))) assets.delete(name);
     }
   }
@@ -48,10 +52,11 @@ function loadAssets(folder, reviewed, pin) {
   // generating versioned URLs or SRI from the local copy.
   const source = createHash('sha256');
   for (const name of [...assets.keys()].sort()) {
-    const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
+    const data = assets.get(name);
+    const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'af9119aa53dd555c5c5069dad9083366897caca3f509963766cfbd0edcfb5d28' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'f422c3affc1338849edb8a0426c31582a9d60f91985fa95fc5cd8f7fb59ba2c2' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -59,6 +64,7 @@ function loadAssets(folder, reviewed, pin) {
     .digest('hex')
     .slice(0, 12);
   for (const [name, body] of assets) {
+    if (name.endsWith('.png')) continue;
     const text = body.toString('latin1').replaceAll('__NXV__', version);
     assets.set(name, Buffer.from(text, 'latin1'));
   }
@@ -253,7 +259,7 @@ const immutable = { 'Cache-Control':'public, max-age=31536000, immutable' };
 function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}) {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
-    'Content-Type': type + '; charset=utf-8',
+    'Content-Type': type === 'image/png' ? type : type + '; charset=utf-8',
     ...(extra['Cache-Control'] ? {} : {
       'Cache-Control': 'no-store, no-cache, must-revalidate', Pragma: 'no-cache', Expires: '0',
     }),
@@ -324,7 +330,8 @@ async function request(req, res) {
       const files = generationFor(generation);
       if (!files) return reply(res, complete ? 409 : 503, '');
       if (query && query !== generation) return reply(res, 409, '');
-      return reply(res, 200, files.get(file), file.endsWith('.js') ? 'text/javascript' : 'text/css', immutable);
+      if (!files.has(file)) return reply(res, 404, '');
+      return reply(res, 200, files.get(file), assetType(file), immutable);
     }
     const info = verify(req);
     if (info?.landing) return reply(res, 200, startup(complete ? 'missing' : 'assets'), 'text/html');
@@ -340,7 +347,7 @@ async function request(req, res) {
         res,
         200,
         files.get(file),
-        file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
+        assetType(file),
       );
     }
     if (info.authorization) {

@@ -589,7 +589,16 @@ pub fn encode_response(
     );
     output.extend_from_slice(status_line.as_bytes());
     output.extend_from_slice(
-        format!("Content-Type: {}; charset=utf-8\r\n", reply.content_type).as_bytes(),
+        format!(
+            "Content-Type: {}{}\r\n",
+            reply.content_type,
+            if reply.content_type == "image/png" {
+                ""
+            } else {
+                "; charset=utf-8"
+            },
+        )
+        .as_bytes(),
     );
     if reply.immutable {
         output.extend_from_slice(b"Cache-Control: public, max-age=31536000, immutable\r\n");

@@ -1,4 +1,5 @@
 import {motion,presence} from './surface.js?v=__NXV__';
+import {icon} from './icons.js?v=__NXV__';
 import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
@@ -564,7 +565,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel);
-      if(origin===track&&(velocity<.28||py<.09||py>.91||px>.94||px<.06))showAim();
+      if(origin===track&&precise&&velocity<.16)showAim();
       else clearAim();
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
@@ -728,6 +729,14 @@ export function tools(cancel,film,keyboard){
     for(const region of [deck,$('#stage'),$('#bar'),dockRow])sizes.observe(region);
   }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
+  const parents=[];
+  for(const sheet of page.querySelectorAll('.overlay-sheet:not(#filmstripTray)')){
+    const back=document.createElement('button');
+    back.type='button';back.className='icon-button';back.dataset.back='';
+    back.setAttribute('aria-label','返回');
+    back.append(icon('back'));
+    sheet.querySelector('.sh-head').prepend(back);
+  }
   function close(restore=false,replacing=false){
     cancel();
     if(dialog){
@@ -738,6 +747,7 @@ export function tools(cancel,film,keyboard){
       opener?.setAttribute('aria-expanded','false');
       dialog=null;
       if(!replacing){
+        parents.length=0;
         presence(backdrop,false);
         header.inert=deck.inert=$('#windowHome').inert=false;
       }
@@ -752,6 +762,7 @@ export function tools(cancel,film,keyboard){
   function open(id,from,back=false){
     if(dialog?.id===id){close(true);return}
     const root=workspaceOpener||from,nested=!!dialog;
+    if(nested&&!back)parents.push({id:dialog.id,from:opener,returnFocus:from});
     close(false,true);
     dialog=$('#'+id);opener=from;workspaceOpener=root;
     dialog.style.removeProperty('--exit-travel');
@@ -767,6 +778,12 @@ export function tools(cancel,film,keyboard){
     dialog.dispatchEvent(new Event('sheetopen'));
     dialog.tabIndex=-1;
     dialog.focus({preventScroll:true});
+  }
+  function goBack(){
+    const parent=parents.pop();
+    if(!parent)return close(true);
+    open(parent.id,parent.from,true);
+    parent.returnFocus?.focus({preventScroll:true});
   }
   $('#pick').onclick=()=>{
     if(page.classList.contains('landing'))$('#pick').dispatchEvent(new Event('searchwindows'));
@@ -786,14 +803,14 @@ export function tools(cancel,film,keyboard){
     const source=e.target.closest('[data-open]');
     if(source)open(source.dataset.open,source);
     const back=e.target.closest('[data-back]');
-    if(back)open(back.dataset.back,workspaceOpener,true);
+    if(back)goBack();
     const dismiss=e.target.closest('[data-close]');
     if(dismiss&&!(e.detail&&dismiss===suppressClick))close(true);
   });
   // Completing a transfer can disable the focused button and move focus to body.
   document.addEventListener('keydown',e=>{
     if(!dialog||page.hidden||e.defaultPrevented)return;
-    if(e.key==='Escape'){e.preventDefault();close(true)}
+    if(e.key==='Escape'){e.preventDefault();goBack()}
     if(e.key!=='Tab')return;
     const stops=[...dialog.querySelectorAll('button, input, a[href]')]
       .filter(el=>!el.disabled&&el.tabIndex>=0&&el.getClientRects().length);

@@ -233,7 +233,12 @@ impl Response {
         } else {
             "no-store"
         };
-        write!(output, "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-NX: 2\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; {scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'\r\n", self.code, reason, self.mime, self.body.len())?;
+        let charset = if self.mime == "image/png" {
+            ""
+        } else {
+            "; charset=utf-8"
+        };
+        write!(output, "HTTP/1.1 {} {}\r\nContent-Type: {}{charset}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-NX: 2\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; {scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'\r\n", self.code, reason, self.mime, self.body.len())?;
         if self.secret.is_some() || self.clear_cookie {
             let secret = self.secret.as_deref().unwrap_or("");
             let max_age = if self.clear_cookie { 0 } else { MAX_AGE };
@@ -2007,10 +2012,13 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
     if (query.is_some() || name != "index.html") && query != Some(&format!("v={version}")) {
         return Some(Response::error(409));
     }
-    let Ok(text) = std::str::from_utf8(file.bytes) else {
-        return Some(Response::error(503));
-    };
-    let mut data = text.replace("__NXV__", &version);
+    let mut data = String::new();
+    if !name.ends_with(".png") {
+        let Ok(text) = std::str::from_utf8(file.bytes) else {
+            return Some(Response::error(503));
+        };
+        data = text.replace("__NXV__", &version);
+    }
     if name == "index.html" {
         for name in ["app.js", "tokens.css", "mobile.css"] {
             let Some(asset) = crate::assets::mobile_asset(name) else {
@@ -2031,12 +2039,20 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
         "text/html"
     } else if name.ends_with(".css") {
         "text/css"
+    } else if name.ends_with(".webmanifest") {
+        "application/manifest+json"
+    } else if name.ends_with(".png") {
+        "image/png"
     } else {
         "text/javascript"
     };
     Some(Response {
         code: 200,
-        body: data.into_bytes(),
+        body: if mime == "image/png" {
+            file.bytes.to_vec()
+        } else {
+            data.into_bytes()
+        },
         secret: None,
         clear_cookie: false,
         upgrade: None,
