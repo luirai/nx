@@ -132,13 +132,69 @@ def worker(source, integrity, size):
     return '// Adapted from vosk-browser 0.0.8 for nx. See LICENSE.txt.\n' + code
 
 
+# Smaller immutable requests keep completed parts in the browser HTTP cache.
+# Keep at most three requests in flight, with one sequential reader for MEMFS.
+PARTS = r"""
+function nxDownloadModel(){
+  const total=__SIZE__, step=1024*1024, count=Math.ceil(total/step);
+  const jobs=[];
+  let index=0,failed=false;
+  async function part(i){
+    for(let attempt=0; ;attempt++){
+      if(failed)throw Error("Cancelled");
+      const token=new AbortController();
+      const timer=setTimeout(()=>token.abort(),90000);
+      try{
+        const response=await fetch(new URL("model-part-"+i,location.href),{
+          credentials:"omit",redirect:"error",signal:token.signal
+        });
+        if(!response.ok)throw Error("Model part unavailable");
+        const bytes=new Uint8Array(await response.arrayBuffer());
+        if(bytes.length!==Math.min(step,total-i*step))throw Error("Incomplete model part");
+        return bytes;
+      }catch(error){
+        if(attempt>=2)throw error;
+        await new Promise(resolve=>setTimeout(resolve,400*(attempt+1)));
+      }finally{
+        clearTimeout(timer);
+      }
+    }
+  }
+  function schedule(i){
+    if(i<count)jobs.push(part(i).then(bytes=>({bytes}),error=>({error})));
+  }
+  for(let i=0;i<3;i++)schedule(i);
+  const body=new ReadableStream({
+    async pull(controller){
+      const job=await jobs.shift();
+      if(job.error){failed=true;throw job.error}
+      controller.enqueue(job.bytes);
+      schedule(index+3);
+      if(++index===count)controller.close();
+    },
+    cancel(){failed=true}
+  });
+  return new Response(body,{headers:{"Content-Length":String(total)}});
+}
+"""
+
+
+def paged_worker(code, size):
+    fetch = 'fetch(new URL("model.tar.gz",location.href),{credentials:"omit",redirect:"error"})'
+    if code.count(fetch) != 1:
+        raise ValueError('Unexpected model loader')
+    return code.replace(fetch, 'nxDownloadModel()') + PARTS.replace('__SIZE__', str(size))
+
+
 def build(source, output):
     dest = output / 'cn-022-v1'
     dest.mkdir(parents=True, exist_ok=True)
     model = dest / 'model.tar.gz'
     bundle(source, model)
     sri = base64.b64encode(hashlib.sha256(model.read_bytes()).digest()).decode()
-    (dest / 'recognizer.js').write_bytes(worker(source, sri, model.stat().st_size).encode())
+    code = worker(source, sri, model.stat().st_size)
+    (dest / 'recognizer.js').write_bytes(code.encode())
+    (dest / 'recognizer-v2.js').write_bytes(paged_worker(code, model.stat().st_size).encode())
     license_file = checked(source / 'apache.txt', 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
     (dest / 'LICENSE.txt').write_bytes(NOTICE.encode() + license_file.read_bytes())
     for path in sorted(dest.iterdir()):

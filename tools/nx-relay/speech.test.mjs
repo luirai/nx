@@ -10,9 +10,11 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 
 const prefix = '/assets/speech/cn-022-v1/';
+const partSize = 1024 * 1024;
 const data = new Map([
   ['recognizer.js', Buffer.from('self.onmessage = () => {};\n')],
-  ['model.tar.gz', Buffer.concat([Buffer.from('\r\n__NXV__'), Buffer.alloc(768 * 1024, 0xff)])],
+  ['recognizer-v2.js', Buffer.from('self.onmessage = () => postMessage(2);\n')],
+  ['model.tar.gz', Buffer.concat([Buffer.alloc(partSize, 0xff), Buffer.from('\r\n__NXV__')])],
   ['LICENSE.txt', Buffer.from('Fixture license\n')],
 ]);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -37,7 +39,7 @@ async function fixture(t) {
   let pinned = 0;
   const server = (await readFile(new URL('./server.mjs', import.meta.url), 'utf8'))
     .replace("import { WebSocketServer } from 'ws';", 'class WebSocketServer {}')
-    .replace(/\['(recognizer\.js|model\.tar\.gz|LICENSE\.txt)', \{ size: [\d_]+, sha256: '[^']+'/g, (_, name) => {
+    .replace(/\['(recognizer(?:-v2)?\.js|model\.tar\.gz|LICENSE\.txt)', \{ size: [\d_]+, sha256: '[^']+'/g, (_, name) => {
       const bytes = data.get(name);
       pinned++;
       return "['" + name + "', { size: " + bytes.length + ", sha256: '" + digest(bytes) + "'";
@@ -102,7 +104,7 @@ test('optional speech assets use exact URLs, isolated CSP and raw immutable byte
     assert.equal(headers['set-cookie'], undefined);
     assert.equal(headers['access-control-allow-origin'], undefined);
     const policy = headers['content-security-policy'];
-    if (name === 'recognizer.js') {
+    if (name === 'recognizer.js' || name === 'recognizer-v2.js') {
       assert.match(headers['content-type'], /^text\/javascript/);
       assert.match(policy, /script-src 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'/);
       assert.doesNotMatch(policy, /'unsafe-eval'|blob:/);
@@ -121,6 +123,34 @@ test('optional speech assets use exact URLs, isolated CSP and raw immutable byte
   assert.equal((await get(worker, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).code, 403);
   assert.equal(await get(prefix + 'model.tar.gz', { abort: true }), 200);
   assert.equal((await get(worker)).code, 200);
+});
+
+test('numbered speech parts are exact slices of the pinned archive', { timeout: 15000 }, async t => {
+  const { dir, get } = await fixture(t);
+  const name = 'model.tar.gz', model = data.get(name);
+  const part = index => get(prefix + 'model-part-' + index);
+  // A valid first MiB cannot be served from an incomplete or corrupted archive.
+  const damaged = Buffer.from(model);
+  damaged[partSize] ^= 1;
+  await writeFile(join(dir, name), damaged);
+  assert.equal((await part(0)).code, 503);
+  await writeFile(join(dir, name), model);
+  const pieces = await Promise.all([part(0), part(1)]);
+  for (const [index, { code, body, headers }] of pieces.entries()) {
+    const expected = model.subarray(index * partSize, (index + 1) * partSize);
+    assert.equal(code, 200);
+    assert.equal(headers['content-length'], String(expected.length));
+    assert.equal(headers['content-type'], 'application/octet-stream');
+    assert.equal(headers['content-encoding'], undefined);
+    assert.equal(headers['cross-origin-resource-policy'], 'same-origin');
+    assert.match(headers['cache-control'], /immutable/);
+    assert.doesNotMatch(headers['content-security-policy'], /unsafe-eval/);
+    assert.equal(digest(body), digest(expected));
+  }
+  assert.equal(digest(Buffer.concat(pieces.map(piece => piece.body))), digest(model));
+  for (const index of ['2', '41', '42', '99999', '', '00', '01', '-1', '+1', '1.0', '%30', '0?v=1', '0/']) {
+    assert.equal((await part(index)).code, 404, 'model-part-' + index);
+  }
 });
 
 test('untrusted replacements and linked sidecars fail closed without affecting the page', { timeout: 15000 }, async t => {

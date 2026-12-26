@@ -1,5 +1,7 @@
 """Chrome file transfers against a loopback desktop with an optional relay."""
 from hashlib import sha256
+import os
+from pathlib import Path
 import re
 import sys
 import unittest
@@ -12,7 +14,7 @@ from ui_remote_mobile_hd import SOCKETS
 from ui_remote_mobile_phase4 import CATALOG, ROOT, WINDOW_ART, layout, stage
 
 
-OUTPUT = ROOT / '_wip/phase4-upload-screenshots'
+OUTPUT = Path(os.environ.get('NX_SCREENSHOTS', ROOT / '_wip/phase4-upload-screenshots'))
 PAYLOAD = bytes(range(256)) * 300
 
 
@@ -100,19 +102,26 @@ class Upload(network.Rescan):
         hold = False
         for route in held:
             route.continue_()
-        expect(page.locator('#fileStatus')).to_have_text('已保存 1 个文件。')
+        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
         expect(page.locator('#fileLocation')).to_contain_text('手机收件箱')
         expect(page.locator('#savedFiles')).to_contain_text('协作记录.bin')
+        expect(page.locator('#fileSheet')).to_be_hidden()
+        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin'])
+        expect(page.locator('#commitText')).to_be_enabled()
         layout(page, theme)
         screenshot(page, '04-file-success', theme)
         self.verify_bytes('协作记录.bin', PAYLOAD)
 
+        page.locator('#files').tap()
         self.choose(page, data=b'different data')
         page.locator('#sendFiles').tap()
         expect(page.locator('#savedFiles')).to_contain_text('协作记录 (1).bin')
         self.verify_bytes('协作记录.bin', PAYLOAD)
         self.verify_bytes('协作记录 (1).bin', b'different data')
 
+        expect(page.locator('#fileSheet')).to_be_hidden()
+        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin', '协作记录 (1).bin'])
+        page.locator('#files').tap()
         held.clear()
         hold = True
         self.choose(page, '取消.bin')
@@ -153,7 +162,9 @@ class Upload(network.Rescan):
         page.locator('#sendFiles').tap()
         expect(page.locator('#fileProgressPanel')).to_be_visible()
         page.wait_for_function('() => document.querySelector("#fileCurrent").value > 0')
-        expect(page.locator('#fileStatus')).to_have_text('已保存 1 个文件。')
+        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
+        expect(page.locator('#fileSheet')).to_be_hidden()
+        expect(page.locator('#attachments .attachment')).to_have_text(['中继校验.bin'])
         self.verify_bytes('中继校验.bin', PAYLOAD)
 
     def concurrent_relay_upload(self, web_locks):
@@ -191,7 +202,7 @@ class Upload(network.Rescan):
             held[0].continue_()
         self.assertEqual(resumed.value.status, 200)
         expect(toggle).to_have_attribute('aria-checked', 'true')
-        expect(page.locator('#fileStatus')).to_have_text('已保存 1 个文件。')
+        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
         self.assertEqual({code for path, code in responses if path == 'files/upload'}, {200})
         self.assertLess(responses.index(('status', 200)), responses.index(('files/upload', 200)))
         self.verify_bytes(name, PAYLOAD)
@@ -233,7 +244,7 @@ class Upload(network.Rescan):
 
         self.choose(page, '中继重试.bin', b'retry after cancellation')
         page.locator('#sendFiles').tap()
-        expect(page.locator('#fileStatus')).to_have_text('已保存 1 个文件。')
+        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
         self.verify_bytes('中继重试.bin', b'retry after cancellation')
 
 

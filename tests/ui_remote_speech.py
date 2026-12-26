@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic
 from unittest.mock import patch
 
@@ -19,6 +19,9 @@ from ui_remote_mobile_phase4 import setup, stage
 
 
 MODEL = 'cn-022-v1'
+WORKER = 'recognizer-v2.js'
+PART_SIZE = 1 << 20
+PART_COUNT = 42
 CSP = "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'self'"
 
 
@@ -26,27 +29,50 @@ CSP = "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'self'"
 def local_assets(root):
     # Sending a 44 MB model through Playwright's synchronous route.fulfill
     # blocks the test driver for seconds and delays the simulated finger lift.
+    prefix = f'/assets/speech/{MODEL}/'
+    worker, model = root / WORKER, root / 'model.tar.gz'
+    size = model.stat().st_size
+    assert (PART_COUNT - 1) * PART_SIZE < size <= PART_COUNT * PART_SIZE
+    names = {prefix + WORKER: (worker, 0, worker.stat().st_size)}
+    attempts = {}
+    for index in range(PART_COUNT):
+        path = prefix + f'model-part-{index}'
+        offset = index * PART_SIZE
+        names[path] = (model, offset, min(PART_SIZE, size - offset))
+        attempts[path] = 0
+    retry = prefix + f'model-part-{PART_COUNT // 2}'
+    lock = Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            asset = names.get(self.path)
-            if not asset:
+            if self.path not in names:
                 self.send_error(404)
                 return
+            asset, offset, length = names[self.path]
+            if asset == model:
+                with lock:
+                    attempts[self.path] += 1
+                    fail = self.path == retry and attempts[self.path] == 1
+                if fail:
+                    self.send_response(503)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
             self.send_response(200)
-            if asset.suffix == '.js':
+            if asset == worker:
                 self.send_header('Content-Type', 'text/javascript')
                 self.send_header('Content-Security-Policy', CSP)
             else:
-                self.send_header('Content-Type', 'application/gzip')
-            self.send_header('Content-Length', str(asset.stat().st_size))
+                self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(length))
             self.end_headers()
             with asset.open('rb') as source:
-                self.connection.sendfile(source)
+                self.connection.sendfile(source, offset=offset, count=length)
 
         def log_message(self, *args):
             pass
 
-    names = {f'/assets/speech/{MODEL}/{file}': root / file for file in ('recognizer.js', 'model.tar.gz')}
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         origin = f'http://127.0.0.1:{server.server_port}'
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -58,6 +84,10 @@ def local_assets(root):
         finally:
             server.shutdown()
             thread.join()
+    # Only the failed part is fetched twice. A retry must not restart the whole model.
+    for path, count in attempts.items():
+        assert count == (2 if path == retry else 1), (path, count)
+    print(f'Model: {PART_COUNT} parts, one 503 retried successfully.')
 
 
 def exercise(browser, origin, assets):
@@ -209,7 +239,7 @@ def main():
     if root.name != MODEL:
         root /= MODEL
     wav = Path(os.environ['NX_TEST_WAV']).resolve(strict=True)
-    for name in ('recognizer.js', 'model.tar.gz'):
+    for name in (WORKER, 'model.tar.gz'):
         if not (root / name).is_file():
             raise FileNotFoundError(name)
     with sync_playwright() as pw:

@@ -16,7 +16,7 @@ addEventListener('pagehide',releaseDecoder);
 function acquireDecoder(owner){
   clearTimeout(idleTimeout);
   if(!decoder){
-    const worker=new Worker(speechRoot+'recognizer.js');
+    const worker=new Worker(speechRoot+'recognizer-v2.js');
     const engine=decoder={worker,ready:false};
     const failed=()=>{
       if(decoder!==engine)return;
@@ -338,6 +338,15 @@ export function keyboard(send,can,note){
     if(!text||error)note(error||'未听到语音，请重试');
     if(!editTalk(text,!!text))syncTalk();
   }
+  function waitForVoice(current){
+    // Allow slow first-use downloads as long as they make progress.
+    clearTimeout(current.timer);
+    current.timer=setTimeout(()=>{
+      if(mic!==current)return;
+      finishVoice(current,'语音识别超时，请重试');
+      try{current.api.abort()}catch{}
+    },current.api instanceof LocalSpeech?(current.api.created?30000:210000):4200);
+  }
   function stopVoice(){
     const current=mic;
     if(!current)return;
@@ -345,13 +354,7 @@ export function keyboard(send,can,note){
     if(current.stopping)return;
     current.stopping=true;
     syncTalk();
-    // Some engines never call onend after stop(). Keep final text only.
-    clearTimeout(current.timer);
-    current.timer=setTimeout(()=>{
-      if(mic!==current)return;
-      finishVoice(current,'语音识别超时，请重试');
-      try{current.api.abort()}catch{}
-    },current.api instanceof LocalSpeech?210000:4200);
+    waitForVoice(current);
     try{current.api.stop()}catch{cancelVoice();editTalk();note('语音中断，请直接输入文字')}
   }
   function dictate(){
@@ -362,7 +365,11 @@ export function keyboard(send,can,note){
     try{
       const api=current.api=new SR();
       api.lang='zh-CN';
-      if(api instanceof LocalSpeech)api.onprogress=()=>{if(mic===current&&current.stopping)syncTalk()};
+      if(api instanceof LocalSpeech)api.onprogress=()=>{
+        if(mic!==current||!current.stopping)return;
+        waitForVoice(current);
+        syncTalk();
+      };
       api.interimResults=false;
       api.continuous=!(api instanceof LocalSpeech);
       // A permission prompt may keep the recognizer pending after the hold.
