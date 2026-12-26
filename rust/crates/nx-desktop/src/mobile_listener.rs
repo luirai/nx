@@ -8,6 +8,8 @@ use std::time::Duration;
 use crate::mobile_http::{Mode, Request, Response};
 use crate::mobile_ws::Listener;
 
+const MAX_CONNECTIONS: usize = 16;
+
 pub struct ListenerTask {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -28,7 +30,9 @@ pub(crate) struct Incoming {
 impl ListenerTask {
     pub fn start(listener: Listener) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let (send, requests) = mpsc::sync_channel(4);
+        // Browsers fetch a burst of modules before the next desktop poll.
+        // Each active worker can have at most one request awaiting a reply.
+        let (send, requests) = mpsc::sync_channel(MAX_CONNECTIONS);
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
         let address = listener.addr()?;
@@ -41,7 +45,7 @@ impl ListenerTask {
                 let active = Arc::new(AtomicUsize::new(0));
                 while !running.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, peer)) if active.load(Ordering::Acquire) < 16 => {
+                        Ok((stream, peer)) if active.load(Ordering::Acquire) < MAX_CONNECTIONS => {
                             let send = send.clone();
                             let active = active.clone();
                             active.fetch_add(1, Ordering::AcqRel);
@@ -105,6 +109,9 @@ fn receive(
     mode: Mode,
     send: &mpsc::SyncSender<Incoming>,
 ) -> io::Result<()> {
+    // Windows can inherit nonblocking mode from the listener. Only the
+    // per-connection worker should wait for the browser's request bytes.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
     let request = match Request::read(&mut stream) {
         Ok(request) => request,
@@ -125,5 +132,46 @@ fn receive(
     match response.recv_timeout(Duration::from_secs(4)) {
         Ok(response) => response.serve(stream, mode),
         Err(_) => Response::error(503).write(&mut stream, mode),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn browser_module_burst_waits_for_desktop_poll() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let listener = Listener::bind(Mode::Private, SocketAddrV4::new(ip, 0), ip, 32, "").unwrap();
+        let task = ListenerTask::start(listener).unwrap();
+        let mut clients = Vec::new();
+        for i in 0..6 {
+            let mut client = TcpStream::connect(task.address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(client, "GET /module-{i}.js HTTP/1.1\r\n").unwrap();
+            clients.push(client);
+        }
+        // Split requests across packets, then leave the queue undrained for a poll interval.
+        thread::sleep(Duration::from_millis(80));
+        for client in &mut clients {
+            client.write_all(b"Host: localhost\r\n\r\n").unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        for _ in &clients {
+            let incoming = task.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(incoming
+                .reply
+                .send(Response::json(200, nx_vault::json::Json::Null))
+                .is_ok());
+        }
+        for mut client in clients {
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+        }
     }
 }
