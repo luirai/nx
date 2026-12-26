@@ -246,7 +246,7 @@ def visual(browser, theme):
     expect(page.locator('#choices [aria-current=true]')).to_have_attribute('data-target', 'editor')
     assert 'blur(' in page.locator('#filmstripTray').evaluate('(el) => getComputedStyle(el).backdropFilter')
     assert page.locator('#mainDisplay').bounding_box()['height'] >= 44
-    expect(page.locator('#filmstripTray .sh-head')).to_have_count(0)
+    expect(page.locator('#filmstripTray .sh-head')).to_have_count(1)
     screenshot(page, '03-window-sheet', theme)
     search = page.locator('#windowSearch')
     search.fill('浏览器')
@@ -317,7 +317,7 @@ def visual(browser, theme):
     theme_group = page.get_by_role('radiogroup', name='外观主题')
     expect(theme_group.get_by_role('radio', name='跟随系统', checked=True)).to_be_visible()
     expect(page.locator('#shortcutCount')).to_have_text('6 项')
-    expect(page.locator('#overlaySheet .sh-head')).to_have_count(0)
+    expect(page.locator('#overlaySheet .sh-head')).to_have_count(1)
     assert page.locator('#overlaySheet .settings-row').evaluate_all('(rows) => rows.every(r => r.offsetHeight >= 44)')
     assert page.locator('#overlaySheet .sh-handle').evaluate(
         "(handle) => parseFloat(getComputedStyle(handle,'::before').height) >= 4")

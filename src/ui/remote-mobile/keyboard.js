@@ -1,11 +1,172 @@
+import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
+// The mobile relay serves a pinned Vosk worker and a Chinese model. The worker
+// receives mono PCM via postMessage; neither audio nor partial text leaves the page.
+const speechRoot='/speech/cn-022-v1/';
+const audioEngine=()=>window.AudioContext||window.webkitAudioContext;
+let decoder,idleTimeout,nextRecognizer=0;
+
+function releaseDecoder(){
+  clearTimeout(idleTimeout);
+  decoder?.worker.terminate();
+  decoder=null;
+}
+addEventListener('pagehide',releaseDecoder);
+
+function acquireDecoder(owner){
+  clearTimeout(idleTimeout);
+  if(!decoder){
+    const worker=new Worker(speechRoot+'recognizer.js');
+    const engine=decoder={worker,ready:false};
+    const failed=()=>{
+      if(decoder!==engine)return;
+      const client=engine.client;
+      releaseDecoder();
+      client?.fail('speech-model');
+    };
+    worker.onerror=worker.onmessageerror=failed;
+    worker.onmessage=({data})=>{
+      if(decoder!==engine||!data)return;
+      const client=engine.client;
+      if(data.recognizerId!=null&&data.recognizerId!==client?.id)return;
+      if(data.event==='error')return failed();
+      if(data.event==='progress'){
+        engine.progress=data.progress;
+        client?.onprogress?.();
+        return;
+      }
+      if(data.event==='load'){
+        if(!data.result)return failed();
+        engine.ready=true;
+        client?.decode();
+        client?.onprogress?.();
+      }else client?.receive(data);
+    };
+    worker.postMessage({action:'load',modelUrl:speechRoot+'model.tar.gz'});
+  }
+  decoder.client=owner;
+  return decoder;
+}
+
+class LocalSpeech {
+  onstart=null;
+  constructor(){
+    this.id=++nextRecognizer;
+    this.samples=[];
+    this.words='';
+  }
+  async start(){
+    let stream;
+    try{
+      const Engine=audioEngine();
+      try{this.context=new Engine({sampleRate:16000})}catch{this.context=new Engine()}
+      const resumed=this.context.resume();
+      resumed.catch(()=>{});
+      stream=await navigator.mediaDevices.getUserMedia({
+        audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true},
+        video:false
+      });
+      if(this.closed){stream.getTracks().forEach(t=>t.stop());return}
+      this.stream=stream;
+      const ctx=this.context;
+      await resumed;
+      if(this.closed)return;
+      this.source=ctx.createMediaStreamSource(stream);
+      // Use the input device's actual rate. Vosk resamples internally.
+      this.rate=ctx.sampleRate;
+      this.capture=ctx.createScriptProcessor(4096,1,1);
+      this.capture.onaudioprocess=e=>{
+        if(this.closed||this.stopped)return;
+        const data=e.inputBuffer.getChannelData(0).map(v=>Math.max(-32768,Math.min(32767,v*32768)));
+        if(this.created)this.chunk(data);
+        else this.samples.push(data);
+        // Leave the output buffer silent. Never play the microphone back.
+      };
+      this.source.connect(this.capture);
+      this.capture.connect(ctx.destination);
+      stream.getAudioTracks()[0].onended=()=>this.fail('audio-capture');
+      this.engine=acquireDecoder(this);
+      this.onstart?.();
+      if(this.engine.ready)this.decode();
+    }catch(error){
+      if(this.closed)return;
+      this.fail(error.name==='NotAllowedError'?'mic-blocked':stream?'speech-model':'audio-capture');
+    }
+  }
+  post(action,extra={},transfer=[]){
+    this.engine.worker.postMessage({action,recognizerId:this.id,sampleRate:this.rate,...extra},transfer);
+  }
+  chunk(data){this.post('audioChunk',{data},[data.buffer])}
+  decode(){
+    if(this.closed||this.created)return;
+    this.created=true;
+    this.post('create');
+    this.samples.forEach(data=>this.chunk(data));
+    this.samples.length=0;
+    if(this.stopped)this.post('remove');
+  }
+  receive({event,result}){
+    if(this.closed||!['result','finalresult'].includes(event))return;
+    this.words+=(result?.text||'').replace(/\s+(?=[\u3400-\u9fff])/g,'');
+    if(event==='finalresult'){
+      const text=this.words.trim();
+      this.cleanup();
+      if(text)this.onresult?.({results:[Object.assign([{transcript:text}],{isFinal:true})]});
+      this.onend?.();
+    }
+  }
+  stopCapture(){
+    this.stream?.getTracks().forEach(track=>{track.onended=null;track.stop()});
+    if(this.capture)this.capture.onaudioprocess=null;
+    this.source?.disconnect();
+    this.capture?.disconnect();
+    this.context?.close().catch(()=>{});
+    this.stream=this.context=this.capture=this.source=null;
+  }
+  stop(){
+    if(this.closed||this.stopped)return;
+    if(!this.stream||!this.engine)return this.fail('mic-pending');
+    this.stopped=true;
+    this.stopCapture();
+    if(this.created)this.post('remove');
+  }
+  cleanup(){
+    this.closed=true;
+    this.stopCapture();
+    this.samples.length=0;
+    if(decoder?.client===this){
+      decoder.client=null;
+      idleTimeout=setTimeout(releaseDecoder,120000);
+    }
+  }
+  abort(){
+    if(this.closed)return;
+    if(this.created&&!this.stopped)this.post('remove');
+    this.cleanup();
+  }
+  fail(error){
+    if(this.closed)return;
+    this.abort();
+    this.onerror?.({error});
+  }
+}
+
+function speechAPI(){
+  if(!window.isSecureContext)return;
+  const builtin=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(location.pathname.startsWith('/h/')||!builtin){
+    if(navigator.mediaDevices?.getUserMedia&&audioEngine()&&window.Worker&&window.WebAssembly)return LocalSpeech;
+    return;
+  }
+  return builtin;
+}
+
 export function keyboard(send,can,note){
   const $=id=>document.getElementById(id);
   const talk=$('talkBar'),hold=$('talkHold'),review=$('talkReview');
   const draft=$('talkDraft'),discard=$('talkDiscard'),submit=$('talkSend');
   const holdDelay=260;
   hold.style.setProperty('--talk-hold-delay',holdDelay+'ms');
-  const speechAPI=()=>window.isSecureContext&&(window.SpeechRecognition||window.webkitSpeechRecognition);
   const history=[];
   let mic,gesture,dictated=false,editing=false,sending=false;
   const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
@@ -24,16 +185,105 @@ export function keyboard(send,can,note){
   function syncTalk(){
     const state=talkState(),active=state==='listening';
     talk.dataset.state=state;
-    hold.disabled=!ready()||sending||state==='finishing';
+    const loading=state==='finishing'&&mic?.api instanceof LocalSpeech;
+    hold.disabled=!ready()||sending||(state==='finishing'&&!loading);
+    const progress=decoder?.progress;
+    const preparing=progress==null?'加载语音 · 46 MB':progress===100?'准备识别':'加载语音 '+progress+'%';
     hold.hidden=!review.hidden;
     hold.querySelector('span').textContent={
-      cancel:'松开取消',starting:'正在启动…',finishing:'正在识别…',
+      cancel:'松开取消',starting:'正在启动…',finishing:loading&&!mic.api.created?preparing+' · 取消':'正在识别…',
       ended:mic?.text.trim()?'松开查看草稿':'松开输入文字',
       listening:gesture?'松开结束 · 上滑取消':'正在聆听'
     }[state]||'按住说话';
     hold.setAttribute('aria-pressed',String(active));
+    if(loading)hold.setAttribute('aria-label',hold.querySelector('span').textContent+'，点按取消');
+    else hold.removeAttribute('aria-label');
     draft.readOnly=discard.disabled=sending;
-    submit.disabled=review.hidden||!ready()||sending||editing||!draft.value.trim();
+    submit.disabled=review.hidden||!ready()||sending||editing||(!draft.value.trim()&&!attachments.length);
+  }
+  // Attachments are per-window, local draft state. The host resolves the actual
+  // filename after collision handling. Never derive a path from a phone filename.
+  const tray=$('attachments');
+  let attachments=[];
+  function renderAttachments(){
+    tray.replaceChildren();
+    tray.hidden=!attachments.length;
+    for(const item of attachments){
+      const row=document.createElement('div');
+      row.className='attachment';
+      const name=document.createElement('span');
+      name.textContent=item.name;
+      name.title=item.name;
+      const remove=document.createElement('button');
+      remove.type='button';
+      remove.setAttribute('aria-label','移除附件 '+item.name);
+      remove.append(icon('close'));
+      remove.onclick=()=>{
+        if(sending||submitting)return;
+        attachments=attachments.filter(a=>a!==item);
+        renderAttachments();
+        syncField();
+      };
+      row.append(item.preview||icon('file'),name,remove);
+      tray.append(row);
+    }
+  }
+  function attachmentBatch(){
+    if(!ready())return;
+    const target=draftTarget,session=draftSession,list=attachments;
+    return ({name,reference,file})=>{
+      if(!ready()||session!==draftSession||target!==draftTarget||attachments!==list||
+          submitting||sending||list.length>=10||!reference||list.some(a=>a.reference===reference))return false;
+      const item={name,reference};
+      list.push(item);
+      renderAttachments();
+      syncField();
+      if(file.size<=6*1024*1024&&/^image\/(jpeg|png|webp)$/.test(file.type)&&window.createImageBitmap){
+        createImageBitmap(file,{resizeWidth:88,resizeQuality:'medium'}).then(bitmap=>{
+          const canvas=document.createElement('canvas');
+          canvas.width=canvas.height=80;
+          const side=Math.min(bitmap.width,bitmap.height);
+          canvas.getContext('2d')?.drawImage(bitmap,(bitmap.width-side)/2,(bitmap.height-side)/2,side,side,0,0,80,80);
+          bitmap.close();
+          item.preview=canvas;
+          if(list===attachments&&list.includes(item))renderAttachments();
+        }).catch(()=>{});
+      }
+      return true;
+    };
+  }
+  // Each path is one ordinary, checked text input. Await the host receipt
+  // before advancing, and retain every unacknowledged item on interruption.
+  function submitDraft(value,voice){
+    if(submitting||sending||!ready()||(!value&&!attachments.length))return;
+    if(flight||pending.length)return note('请等待上一条输入确认');
+    const queue=attachments.map(item=>({item,text:'"'+item.reference+'" '}));
+    if(value)queue.push({text:value});
+    if(queue.some(part=>!validText(part.text)))return note('文字和每个文件路径需为单行，最长 256 字');
+    const target=draftTarget,session=draftSession;
+    if(voice)sending=true;else submitting=true;
+    const stop=()=>{sending=submitting=false;syncField()};
+    function next(){
+      if(target!==draftTarget||session!==draftSession||!(voice?sending:submitting))return;
+      const part=queue.shift();
+      if(!part){
+        if(value)remember(value,voice&&dictated);
+        if(voice)clearTalk();
+        else if(!composing&&field.value===value){field.value='';fitField()}
+        stop();
+        return;
+      }
+      if(!input('text',part.text,voice,()=>{
+        if(target!==draftTarget||session!==draftSession)return;
+        if(part.item){
+          attachments=attachments.filter(item=>item!==part.item);
+          renderAttachments();
+        }
+        next();
+      }))stop();
+    }
+    syncField();
+    next();
   }
   function abortMic(){
     const old=mic;
@@ -85,7 +335,7 @@ export function keyboard(send,can,note){
     mic=null;
     if(!ready())return syncTalk();
     const text=current.text.trim();
-    if(!text||error)note(error||'未听到语音，可直接输入文字');
+    if(!text||error)note(error||'未听到语音，请重试');
     if(!editTalk(text,!!text))syncTalk();
   }
   function stopVoice(){
@@ -99,21 +349,22 @@ export function keyboard(send,can,note){
     clearTimeout(current.timer);
     current.timer=setTimeout(()=>{
       if(mic!==current)return;
-      finishVoice(current);
+      finishVoice(current,'语音识别超时，请重试');
       try{current.api.abort()}catch{}
-    },1800);
+    },current.api instanceof LocalSpeech?210000:4200);
     try{current.api.stop()}catch{cancelVoice();editTalk();note('语音中断，请直接输入文字')}
   }
   function dictate(){
     if(!gesture||!canDraft()||!review.hidden||mic)return;
     const current=mic={text:'',committed:0};
     const SR=speechAPI();
-    if(!SR)return finishVoice(current,'当前浏览器不支持语音，请直接输入文字');
+    if(!SR)return finishVoice(current,window.isSecureContext?'此浏览器暂不支持语音，请用输入法听写':'请在 HTTPS 页面使用麦克风');
     try{
       const api=current.api=new SR();
       api.lang='zh-CN';
+      if(api instanceof LocalSpeech)api.onprogress=()=>{if(mic===current&&current.stopping)syncTalk()};
       api.interimResults=false;
-      api.continuous=true;
+      api.continuous=!(api instanceof LocalSpeech);
       // A permission prompt may keep the recognizer pending after the hold.
       if('onstart' in api){
         current.starting=true;
@@ -133,7 +384,7 @@ export function keyboard(send,can,note){
       };
       api.onerror=e=>{
         if(mic!==current||current.ended)return;
-        finishVoice(current,globalThis.NXNotifications.failure(e.error,'语音中断')+'，可直接输入文字');
+        finishVoice(current,globalThis.NXNotifications.failure(e.error,'语音中断，请重试'));
       };
       api.onend=()=>{if(!current.ended)finishVoice(current)};
       current.timer=setTimeout(()=>{if(mic===current)stopVoice()},60000);
@@ -143,6 +394,12 @@ export function keyboard(send,can,note){
   }
   hold.oncontextmenu=e=>e.preventDefault();
   hold.onpointerdown=e=>{
+    if(e.isPrimary&&e.button===0&&mic?.stopping&&mic.api instanceof LocalSpeech){
+      e.preventDefault();
+      cancelVoice();
+      if(decoder&&!decoder.ready)releaseDecoder();
+      return;
+    }
     if(!e.isPrimary||e.button!==0||gesture||mic||!canDraft())return;
     e.preventDefault();
     hold.setPointerCapture(e.pointerId);
@@ -173,7 +430,11 @@ export function keyboard(send,can,note){
     else if(!editTalk())syncTalk();
   };
   hold.onpointercancel=hold.onlostpointercapture=e=>{if(gesture?.id===e.pointerId)cancelVoice()};
-  hold.onclick=e=>{if(!e.detail&&!gesture&&!mic&&review.hidden)editTalk()};
+  hold.onclick=e=>{
+    if(e.detail||gesture||!review.hidden)return;
+    if(mic?.stopping&&mic.api instanceof LocalSpeech){cancelVoice();return}
+    if(!mic)editTalk();
+  };
   draft.oncompositionstart=()=>{editing=true;syncTalk()};
   draft.oncompositionend=()=>{editing=false;syncTalk()};
   draft.oninput=syncTalk;
@@ -186,15 +447,7 @@ export function keyboard(send,can,note){
   submit.onpointerdown=e=>e.preventDefault();
   submit.onclick=()=>{
     if(submit.disabled||review.hidden||editing||!canDraft())return;
-    if(flight||pending.length)return note('请等待上一条输入确认');
-    const value=draft.value,session=draftSession,target=draftTarget;
-    sending=true;
-    if(!input('text',value,true,()=>{
-      if(session!==draftSession||target!==draftTarget)return;
-      remember(value,dictated);
-      clearTalk();
-    }))sending=false;
-    syncTalk();
+    submitDraft(draft.value,true);
   };
   // Composition and drafts stay on the phone until explicitly submitted.
   const sheet=$('kbdSheet');
@@ -222,10 +475,11 @@ export function keyboard(send,can,note){
     // Dropping the overflowing key alone would let the tail start another command.
     interrupt();
   }
+  const validText=value=>value&&!/(?![ \u200d])[\p{C}\p{Z}]/u.test(value)&&Array.from(value).length<=256;
   function input(kind,value,shortcut=false,accepted){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(shortcut&&(composing||field.value)){note('请先输入或清空文字');return false}
-    if(kind==='text'&&(!value||/(?![ \u200d])[\p{C}\p{Z}]/u.test(value)||Array.from(value).length>256)){
+    if(kind==='text'&&!validText(value)){
       note('仅支持单行文字，每次最多 256 字');return false;
     }
     if(pending.length>=32){failed();return false}
@@ -262,23 +516,33 @@ export function keyboard(send,can,note){
     if(session!==draftSession){drafts.clear();history.length=0}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
-      drafts.set(draftTarget,field.value);
+      drafts.set(draftTarget,{value:field.value,attachments});
     }
     draftSession=session;
     draftTarget=target;
     field.blur();
     composing=false;
     submitting=false;
-    field.value=drafts.get(target)||'';
+    const saved=drafts.get(target);
+    field.value=saved?.value||'';
+    attachments=saved?.attachments||[];
+    renderAttachments();
+    fitField();
     syncField();
   }
   function syncField(){
-    commit.disabled=submitting||composing||!field.value||!enabled();
+    commit.disabled=submitting||composing||(!field.value&&!attachments.length)||!enabled();
+    for(const remove of tray.querySelectorAll('button'))remove.disabled=submitting||sending;
     syncTalk();
   }
   field.addEventListener('compositionstart',()=>{composing=true;syncField()});
   field.addEventListener('compositionend',()=>{composing=false;syncField()});
-  field.oninput=syncField;
+  function fitField(){
+    if(sheet.inert)return;
+    field.style.height='auto';
+    field.style.height=Math.min(92,field.scrollHeight)+'px';
+  }
+  field.oninput=()=>{fitField();syncField()};
   field.onkeydown=e=>{
     if(composing||e.isComposing||e.keyCode===229)return;
     if(e.key==='Enter'){e.preventDefault();field.blur()}
@@ -289,15 +553,7 @@ export function keyboard(send,can,note){
   commit.onpointerdown=e=>e.preventDefault();
   commit.onclick=()=>{
     if(submitting||composing||!enabled())return;
-    const value=field.value,target=draftTarget,session=draftSession;
-    submitting=true;
-    if(!input('text',value,false,()=>{
-      if(target!==draftTarget||session!==draftSession)return;
-      if(session&&target)remember(value,false);
-      if(!composing&&field.value===value)field.value='';
-      submitting=false;syncField();
-    }))submitting=false;
-    syncField();
+    submitDraft(field.value,false);
   };
   function interrupt(){
     draft.blur();editing=sending=false;
@@ -338,7 +594,7 @@ export function keyboard(send,can,note){
   }
   addEventListener('online',refreshGuard);
   addEventListener('focus',refreshGuard);
-  function toggle(open){
+  function toggle(open,focus=true){
     stopLocal();
     if(open&&!review.hidden){
       if(sending||draft.value){
@@ -352,6 +608,8 @@ export function keyboard(send,can,note){
     const key=$('keyboard'),dock=open?$('systemBar'):talk;
     if(key.parentElement!==dock)dock.append(key);
     key.setAttribute('aria-label',open?'收起键盘':'键盘');
+    const container=open?sheet:talk;
+    if(tray.parentElement!==container)container.prepend(tray);
     sheet.inert=!open;
     syncField();
     if(!open){
@@ -359,7 +617,10 @@ export function keyboard(send,can,note){
       composing=false;
       $('quickBar').hidden=true;
       $('fnKey').setAttribute('aria-expanded','false');
-    }else if(enabled())field.focus({preventScroll:true});
+    }else if(enabled()){
+      fitField();
+      if(focus)field.focus({preventScroll:true});
+    }
     $('keyboard').setAttribute('aria-expanded',String(open));
     $('keyboard').classList.toggle('active',open);
   }
@@ -410,6 +671,6 @@ export function keyboard(send,can,note){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {cancelVoice,toggle,refreshGuard,clear,runShortcut,targetDraft,paste,
+  return {cancelVoice,toggle,refreshGuard,clear,runShortcut,targetDraft,paste,attachmentBatch,
     editTalk,history:()=>history.map(entry=>({...entry})),clearHistory:()=>{history.length=0}};
 }

@@ -41,3 +41,9 @@
 桌面和中继在生成版本号与 SRI 前，按源码的独立 SHA-256 核对手机资源。只对该校验统一 LF 与 CRLF。缺文件或内容不符时仅显示手动恢复页，中继健康检查返回 503。
 
 修改手机页面后，先审阅完整源码，再从仓库根目录运行 `python -B tools/sync_mobile_assets.py`，同步 Python 加载器、Node 中继和 Rust 中继的固定摘要。用 `python -B tools/sync_mobile_assets.py --check` 核对三处摘要。服务端和全部静态资源应来自同一提交。
+
+## 手机浏览器中文语音
+
+通过 HTTPS 打开的云中继页面在手机浏览器内录音并识别普通话。首次使用时按需加载约 46 MiB 的同源资源，缓存由浏览器管理。录音不发给中继或电脑，用户确认草稿后才向电脑输入文字。
+
+部署时按 `tools/build_mobile_speech.py` 开头的清单准备原始文件，运行 `python -B tools/build_mobile_speech.py SOURCE OUTPUT`。把输出的 `cn-022-v1` 目录放到当前版本的 `speech/` 下，与 `public/` 同级。每次更换版本都要带上该目录中的 `recognizer.js`、`model.tar.gz` 和 `LICENSE.txt`。反向代理需要将 `/speech/` 转给中继。中继校验这些文件的 SHA-256，文件缺失或不匹配时语音不可用，文字输入仍可用。

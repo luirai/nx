@@ -5,13 +5,13 @@
 <body>
 <!-- nx-startup -->
 <style>
-#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#F8F8F9;color:#111215;font:16px/1.55 system-ui,sans-serif}
+#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:linear-gradient(145deg,#f8f9fa,#dadde1 45%,#eef0f2);color:#191c1f;font:16px/1.55 system-ui,sans-serif}
 #startup[hidden],#screen[hidden]{display:none!important}
-#startup section{max-width:360px;margin:8vh auto;padding:24px;background:#fff;border:1px solid #dedee1;border-radius:18px}
+#startup section{max-width:360px;margin:8vh auto;padding:24px;background:#ffffffbf;border:1px solid #edeff1;border-radius:22px;box-shadow:inset 0 1px #fff,0 8px 22px #222b3614}
 #startup h1{margin:12px 0;font-size:24px}
-#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:#111215;color:#fff;font:inherit;cursor:pointer}
+#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:linear-gradient(166deg,#464b50,#191b1e);color:#fff;font:inherit;cursor:pointer}
 #startup small{display:block;margin-top:12px;overflow-wrap:anywhere}
-@media(prefers-color-scheme:dark){#startup{background:#0E0F12;color:#F5F6F8}#startup section{background:#181A1F;border-color:#34363b}#startup button{background:#F5F6F8;color:#111215}}
+@media(prefers-color-scheme:dark){#startup{background:#0E0F12;color:#F5F6F8}#startup section{background:#22262a;border-color:#34363b;box-shadow:inset 0 1px #fff2}#startup button{background:#F5F6F8;color:#111215}}
 </style>
 <div id="startup" data-build="__NXV__" data-state="boot">
   <section>
@@ -134,10 +134,11 @@
         <span id="edgeWheel" aria-hidden="true"></span>
       </div>
       <div id="talkBar">
+        <div id="attachments" role="group" aria-label="待输入的文件引用" hidden></div>
         <div id="talkReview" hidden>
           <button id="talkDiscard" class="icon-button" aria-label="清除草稿"><i data-icon="close"></i></button>
           <textarea rows="2" id="talkDraft" aria-label="编辑指令" placeholder="输入到电脑…" maxlength="256" enterkeyhint="done" autocomplete="off" spellcheck="false"></textarea>
-          <button id="talkSend" aria-label="输入到电脑">输入</button>
+          <button id="talkSend" aria-label="输入到电脑"><i data-icon="insertText"></i></button>
         </div>
         <button id="talkHold" type="button" disabled><i data-icon="voice"></i><span>按住说话</span></button>
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
@@ -145,8 +146,8 @@
       <div id="kbdSheet" class="kbd-sheet" inert>
         <div id="systemBar">
           <button id="fnKey" type="button" aria-expanded="false" aria-controls="quickBar">Fn</button>
-          <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入到电脑…">
-          <button id="commitText" class="btn-brand" disabled><span>输入</span></button>
+          <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
+          <button id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
         <div id="quickBar" hidden>
           <div id="keys" role="group" aria-label="快捷键"><div class="quick-track"></div></div>
@@ -157,13 +158,14 @@
     </div>
   </div>
   <div class="sheet-backdrop" hidden></div>
-  <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-label="选择窗口" hidden>
-    <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
-    <div class="window-actions">
-      <h2>选择窗口</h2>
+  <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowTitle" hidden>
+    <div class="sh-handle"></div>
+    <header class="sh-head window-actions">
+      <h2 id="windowTitle">选择窗口</h2>
       <button id="mainDisplay"><i data-icon="desktop"></i><span>主屏幕</span></button>
       <button class="icon-button" id="refresh" aria-label="刷新窗口列表"><i data-icon="refresh"></i></button>
-    </div>
+      <button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button>
+    </header>
     <div class="sh-body" id="choices"></div>
     <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="搜索应用或窗口"></label>
   </section>
@@ -175,10 +177,10 @@
       <div id="panel"></div>
     </div>
   </section>
-  <section class="overlay-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-label="设置" hidden>
-    <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
+  <section class="overlay-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="settingsTitle">设置</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
-      <h2 class="settings-title">设置</h2>
       <section class="card settings-list">
         <div class="settings-row settings-choice-row">
           <i data-icon="theme"></i><span id="themeTitle">外观主题</span>
@@ -189,7 +191,7 @@
           </div>
         </div>
         <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
-        <button class="settings-row" data-open="connectionSheet"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
       </section>
     </div>
     <div class="settings-version">nx · v<span id="mobileVersion">2.4.5</span></div>
@@ -265,7 +267,7 @@
     </section>
     <section class="overlay-sheet" id="fileSheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle" hidden>
       <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="filesTitle">文件传输</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+      <header class="sh-head"><h2 id="filesTitle">添加文件</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
       <div class="sh-body sheet-content">
         <div id="fileTarget" class="file-target"></div>
         <input id="fileInput" type="file" multiple hidden>

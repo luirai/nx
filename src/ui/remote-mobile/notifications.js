@@ -93,7 +93,10 @@
   phrases('登录未完成', 'login_start', 'login_failed');
   phrases('重登其他账号', 'identity_mismatch', '登录的账号与目标账号不一致');
   phrases('需要重新配对', 'pair_expired', 'pair_invalid');
-  phrases('请允许麦克风', 'not-allowed');
+  phrases('浏览器未能启动语音识别，请用输入法听写', 'not-allowed');
+  phrases('浏览器未能访问麦克风，请检查网站和系统权限', 'mic-blocked');
+  phrases('麦克风还没就绪，请重新按住说话', 'mic-pending');
+  phrases('中文语音模型未加载，请重试或用输入法听写', 'speech-model');
   phrases('语音服务不可用', 'service-not-allowed');
   phrases('未听到语音', 'no-speech');
   phrases('语音已取消', 'aborted');

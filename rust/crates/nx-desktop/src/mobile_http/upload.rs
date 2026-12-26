@@ -35,20 +35,34 @@ impl Drop for Upload {
     }
 }
 
+// A reference is a single line of editable text. Preserve ordinary spaces and
+// emoji joiners, but reject line breaks and invisible direction overrides.
+fn unsafe_text(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
+
 fn safe_filename(name: &str) -> bool {
     if name.is_empty()
         || name.encode_utf16().count() > 120
         || name.starts_with([' ', '.'])
         || name.ends_with([' ', '.'])
         || name.contains("..")
-        || name.chars().any(|c| {
-            c.is_control()
-                || r#"<>:"/\|?*"#.contains(c)
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        || name
+            .chars()
+            .any(|c| unsafe_text(c) || r#"<>:"/\|?*"#.contains(c))
     {
         return false;
     }
+    !reserved_component(name)
+}
+
+fn reserved_component(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -59,9 +73,9 @@ fn safe_filename(name: &str) -> bool {
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) {
-        return false;
+        return true;
     }
-    !["COM", "LPT"].iter().any(|prefix| {
+    ["COM", "LPT"].iter().any(|prefix| {
         stem.strip_prefix(prefix).is_some_and(|suffix| {
             matches!(
                 suffix,
@@ -69,6 +83,34 @@ fn safe_filename(name: &str) -> bool {
             )
         })
     })
+}
+
+// Only the desktop chooses the inbox. Do not turn a device/UNC namespace
+// into a link, or silently change the filename through lossy conversion.
+fn file_reference(target: &Path) -> Option<&str> {
+    let text = target.to_str()?;
+    if !target.is_absolute() || text.chars().any(unsafe_text) {
+        return None;
+    }
+    #[cfg(windows)]
+    let text = {
+        let path = text.strip_prefix(r"\\?\").unwrap_or(text);
+        let [drive, b':', b'\\', ..] = path.as_bytes() else {
+            return None;
+        };
+        if !drive.is_ascii_alphabetic()
+            || path[3..].split('\\').any(|part| {
+                part.is_empty()
+                    || part.ends_with([' ', '.'])
+                    || part.chars().any(|c| r#"<>:"/|?*"#.contains(c))
+                    || reserved_component(part)
+            })
+        {
+            return None;
+        }
+        path
+    };
+    Some(text)
 }
 
 // Commit the complete file in one same-directory operation without replacing
@@ -119,11 +161,13 @@ impl Upload {
                 format!("{stem} ({n}).{extension}")
             };
             let target = self.root.join(&name);
+            let reference = file_reference(&target).ok_or("upload_storage")?;
             match publish(&self.path, &target) {
                 Ok(()) => {
                     return Ok(Json::object([
                         ("ok", true.into()),
                         ("name", name.into()),
+                        ("reference", reference.into()),
                         ("location", "电脑端数据目录 / 手机收件箱".into()),
                     ]));
                 }
@@ -407,6 +451,9 @@ mod tests {
             ".hidden",
             "trailing.",
             "line\nfeed",
+            "line\u{2028}break",
+            "photo\u{202e}gpj.exe",
+            "hidden\u{200b}.txt",
         ] {
             assert_eq!(
                 fixture.send(start(name, 0)).str_at("error"),
@@ -433,10 +480,66 @@ mod tests {
         }
         fixture.mobile.test_locked = true;
         assert_eq!(
-            fixture.call(Some("owner"), "csrf", start("test.txt", 1)).code,
+            fixture
+                .call(Some("owner"), "csrf", start("test.txt", 1))
+                .code,
             403
         );
         assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_references_use_plain_drive_paths_only() {
+        let plain = r"D:\App Lab\手机收件箱\报告 (1).pdf";
+        let extended = format!(r"\\?\{plain}");
+        assert_eq!(file_reference(Path::new(plain)), Some(plain));
+        assert_eq!(file_reference(Path::new(&extended)), Some(plain));
+        for invalid in [
+            r"relative\file",
+            r"D:relative.txt",
+            r"\\server\share\file",
+            r"\\?\UNC\server\share\file",
+            r"\\.\C:\file",
+            r"\\?\GLOBALROOT\Device\file",
+            r"\\?\D:\folder.\file",
+            r"\\?\D:\folder\..\file",
+            r"D:\folder\file:stream",
+            r"D:\folder\NUL.txt",
+            "D:\\folder\u{2066}\\file",
+        ] {
+            assert_eq!(file_reference(Path::new(invalid)), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn only_the_owner_receives_a_reference_on_successful_finish() {
+        let mut fixture = Fixture::new();
+        let name = "测试 资料.txt";
+        let started = fixture.send(start(name, 3));
+        assert_eq!(started.bool_at("ok"), Some(true));
+        assert!(started.get("reference").is_none());
+        let progress = fixture.send(chunk(b"abc", 0));
+        assert_eq!(progress.int_at("received"), Some(3));
+        assert!(progress.get("reference").is_none());
+        let other = fixture.call(Some("other"), "csrf", action("finish"));
+        let denied = Json::parse_bytes(&other.body).unwrap();
+        assert_eq!(denied.str_at("error"), Some("upload_gone"));
+        assert!(denied.get("reference").is_none());
+        let mut forged = action("finish");
+        forged.set("reference", r"D:\elsewhere\file".into());
+        let invalid = fixture.send(forged);
+        assert_eq!(invalid.str_at("error"), Some("upload_request"));
+        assert!(invalid.get("reference").is_none());
+
+        let result = fixture.send(action("finish"));
+        let reference = result.str_at("reference").unwrap();
+        assert_eq!(result.str_at("name"), Some(name));
+        assert_eq!(Path::new(reference), fixture.root.join(name));
+        assert_eq!(fs::read(reference).unwrap(), b"abc");
+        let replay = fixture.send(action("finish"));
+        assert_eq!(replay.str_at("error"), Some("upload_gone"));
+        assert!(replay.get("reference").is_none());
     }
 
     #[test]
@@ -472,10 +575,9 @@ mod tests {
         );
         let done = fixture.send(action("finish"));
         assert_eq!(done.str_at("name"), Some("bytes (2).dat"));
-        assert_eq!(
-            sha256(&fs::read(fixture.root.join("bytes (2).dat")).unwrap()),
-            sha256(&payload)
-        );
+        let reference = done.str_at("reference").unwrap();
+        assert_eq!(Path::new(reference), fixture.root.join("bytes (2).dat"));
+        assert_eq!(sha256(&fs::read(reference).unwrap()), sha256(&payload));
         assert_eq!(
             fs::read(fixture.root.join("bytes.dat")).unwrap(),
             b"existing"
@@ -504,10 +606,9 @@ mod tests {
                 "idle" => fixture.mobile.expire(100 + IDLE),
                 "revoke" => fixture.mobile.revoke_control(),
                 "finish" => {
-                    assert_eq!(
-                        fixture.send(action("finish")).str_at("error"),
-                        Some("upload_incomplete")
-                    );
+                    let failed = fixture.send(action("finish"));
+                    assert_eq!(failed.str_at("error"), Some("upload_incomplete"));
+                    assert!(failed.get("reference").is_none());
                 }
                 _ => unreachable!(),
             }

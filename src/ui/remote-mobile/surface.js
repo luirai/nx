@@ -418,8 +418,8 @@ export function directory(select){
     if(rows.includes(w)&&!document.hidden)select(w.id);
   }
   function identity(w){
-    const badge=el('win-icon',isScreen(w)?'':Array.from(w.app||w.label)[0]);
-    if(isScreen(w))badge.append(icon('desktop'));
+    const badge=el('win-icon');
+    badge.append(icon(isScreen(w)?'desktop':'window'));
     if(!isScreen(w)&&typeof w.iconPng==='string'&&w.iconPng.length<=3200&&w.iconPng.startsWith('iVBORw0KGgo')){
       try{
         const bytes=Uint8Array.from(atob(w.iconPng),c=>c.charCodeAt(0));

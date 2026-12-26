@@ -286,6 +286,16 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true,()=>caps.sustainedMouse===true),reset=view.reset;
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
+  const fileSheet=$('#fileSheet');
+  fileSheet.addEventListener('uploadstart',event=>{
+    event.detail.attach=keyboardUI.attachmentBatch();
+  });
+  fileSheet.addEventListener('uploadend',({detail})=>{
+    if(!detail.added||!detail.complete||!fileSheet.classList.contains('is-shown')||
+        !canType()||$('#attachments').hidden)return;
+    close();
+    if($('#talkReview').hidden)keyboardUI.toggle(true,false);
+  });
   const fn=$('#fnKey'),rail=$('#quickBar');
   fn.onclick=()=>{
     rail.hidden=!rail.hidden;

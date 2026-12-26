@@ -105,6 +105,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function endSwipe(){
     if(swipe?.edge){
+      clearTimeout(swipe.idle);
       delete track.dataset.edgeScroll;
       track.style.removeProperty('--edge-lift');
     }
@@ -112,6 +113,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function cancel(finished=false){
     marker.hidden=true;
+    cancelAnimationFrame(edgeFrame);edgeFrame=0;
     endSwipe();
     two=gestureLease=null;
     track.classList.remove('drag-on');
@@ -138,7 +140,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     work.style.removeProperty('--frame-aspect');
     visibility();draw();
   }
-  let lastTick=-Infinity;
+  let lastTick=-Infinity,edgeFrame=0;
   function wheel(state,y,axis){
     const ticks=Math.max(-4,Math.min(4,Math.trunc((y-state.line)/22)));
     const now=performance.now();
@@ -148,6 +150,64 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       lastTick=now;
       state.line=Math.abs(ticks)===4?y:state.line+ticks*22;
     }
+  }
+  // Keep at most one trailing packet across a normal lift. A different contact,
+  // interrupted gesture or lease change must never inherit the pending ticks.
+  function queueEdge(state,lease){
+    if(edgeFrame)return;
+    const target={x:px,y:py},deadline=performance.now()+96;
+    let due=lastTick+32,retry=true;
+    function flush(){
+      edgeFrame=0;
+      const now=performance.now();
+      if(!controlled||lease!==inputLease()||document.hidden||now>deadline){
+        state.pending=0;
+        return;
+      }
+      // Mobile browsers can defer timers until a touch ends.
+      if(now<due){edgeFrame=requestAnimationFrame(flush);return}
+      if(send('wheel',state.dir*state.pending,target))lastTick=now;
+      else if(retry){
+        retry=false;
+        due=now+32;
+        edgeFrame=requestAnimationFrame(flush);
+        return;
+      }
+      state.pending=0;
+    }
+    flush();
+  }
+  function edgeMove(state,e,prev){
+    const dy=e.clientY-prev.clientY;
+    if(!dy)return;
+    const speed=Math.abs(dy)/Math.max(4,e.timeStamp-prev.timeStamp);
+    track.dataset.edgeScroll=dy<0?'up':'down';
+    track.style.setProperty('--edge-lift',Math.sign(dy)*(3+9*Math.tanh(speed))+'px');
+    clearTimeout(state.idle);
+    state.idle=setTimeout(()=>{
+      track.dataset.edgeScroll='idle';
+      track.style.removeProperty('--edge-lift');
+    },100);
+
+    // Measure a reversal from the last peak. Ignore 7px of finger jitter and
+    // avoid making the user unwind a partial tick before changing direction.
+    const delta=e.clientY-state.line,dir=Math.sign(delta);
+    if(!dir)return;
+    if(!state.pending&&e.timeStamp-prev.timeStamp>180)state.dir=0;
+    if(state.dir!==dir){
+      if(Math.abs(delta)<8)return;
+      state.dir=dir;
+      state.pending=0;
+      state.fraction=1+(Math.abs(delta)-8)/26;
+    }else{
+      // A slow deliberate stroke needs less travel per whole desktop notch.
+      state.fraction+=Math.abs(delta)/(18+8*Math.min(1,speed/.4));
+    }
+    state.line=e.clientY;
+    const ticks=Math.trunc(state.fraction);
+    state.fraction-=ticks;
+    state.pending=Math.min(2,state.pending+ticks);
+    if(state.pending)queueEdge(state,gestureLease);
   }
   function dragTo(next){
     if(!authorized()||!sustainedMouse())return cancel();
@@ -174,6 +234,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   // Never convert an interrupted pinch or a second contact on a toolbar into a tap.
   document.addEventListener('pointerdown',e=>{
+    cancelAnimationFrame(edgeFrame);edgeFrame=0;
     if(!fingers.size)return;
     if(swipe?.edge||!origin.contains(e.target)||fingers.size>1||multi||drag){
       cancel();e.stopPropagation();e.preventDefault();
@@ -218,11 +279,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(!authorized())return cancel();
       const prev=fingers.get(e.pointerId);
       fingers.set(e.pointerId,e);
-      if(e.clientY!==prev.clientY){
-        track.dataset.edgeScroll=e.clientY<prev.clientY?'up':'down';
-        track.style.setProperty('--edge-lift',12*Math.tanh((e.clientY-start.clientY)/55)+'px');
-      }
-      return wheel(swipe,e.clientY);
+      return edgeMove(swipe,e,prev);
     }
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
@@ -330,7 +387,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   addEventListener('blur',cancel);
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
-    if(fingers.size||drag)cancel();
+    if(fingers.size||drag||edgeFrame)cancel();
     draw();
   }
   if(typeof ResizeObserver==='function'){

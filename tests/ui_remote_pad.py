@@ -14,10 +14,10 @@ def run(browser,w,h):
             constructor(...args){super(...args);if(args[0].endsWith('/control'))window.socket=this}
         }""")
         c=p.context.new_cdp_session(p)
-        def touch(kind,*points):
+        def touch(kind,*points,wait=65):
             c.send('Input.dispatchTouchEvent',dict(type='touch'+kind,
                 touchPoints=[dict(x=x,y=y,id=i+1) for i,(x,y) in enumerate(points)]))
-            p.wait_for_timeout(65)
+            p.wait_for_timeout(wait)
         def events():
             return [(m['type'],m.get('value')) for m in remote.messages
                     if m['type'] in ('wheel','move','tap','mouse_down','mouse_up','key','text')]
@@ -67,7 +67,7 @@ def run(browser,w,h):
             n=len(events())
             touch('Start',(right-dist,sy))
             assert pad.get_attribute('data-edge-scroll')=='idle'
-            touch('Move',(x,sy+dy))
+            touch('Move',(x,sy+dy),wait=20)
             assert pad.get_attribute('data-edge-scroll')==('up' if dy<0 else 'down')
             touch('End')
             assert only(n,'wheel')==[('wheel',-1 if dy<0 else 1)]
@@ -96,6 +96,43 @@ def run(browser,w,h):
         touch('Start',(right-16,y))
         touch('Cancel')
         assert pad.get_attribute('data-edge-scroll') is None and len(events())==n,events()[n:]
+        if w==390:
+            # Small samples count toward a notch. A reversal starts at the peak.
+            touch('Start',(right-15,y))
+            for dy in (3,5,7):
+                touch('Move',(right-15,y+dy))
+            assert len(events())==n,events()[n:]
+            touch('Move',(right-15,y+8))
+            assert only(n,'wheel')==[('wheel',1)]
+            for dy in (11,15,19,23,27,31):
+                touch('Move',(right-15,y+dy))
+            assert only(n,'wheel')==[('wheel',1)]*2
+            touch('Move',(right-15,y+23),wait=20)
+            assert pad.evaluate("e=>parseFloat(e.style.getPropertyValue('--edge-lift'))<0")
+            p.wait_for_timeout(205)
+            assert pad.get_attribute('data-edge-scroll')=='idle'
+            assert not pad.evaluate("e=>e.style.getPropertyValue('--edge-lift')")
+            touch('Move',(right-15,y+19))
+            touch('Move',(right-15,y+15))
+            touch('End')
+            assert only(n,'wheel')==[('wheel',1)]*2+[('wheel',-1)]*2
+
+            # Deliver samples in a single task, inside the wheel rate limit.
+            # A normal lift keeps one bounded packet. Cancellation discards it.
+            for end,values in (('up',[1,2]),('reverse',[1,-1]),('cancel',[1])):
+                n=len(events())
+                pad.evaluate("""(pad,end)=>pad.addEventListener('pointerdown',e=>{
+                    const emit=(kind,dy)=>pad.dispatchEvent(new PointerEvent('pointer'+kind,{
+                        pointerId:e.pointerId,clientX:e.clientX,clientY:e.clientY+dy
+                    }));
+                    for(const dy of [10,36,75,120])emit('move',dy);
+                    if(end==='reverse')emit('move',110);
+                    emit(end==='cancel'?'cancel':'up',end==='reverse'?110:120);
+                },{once:true})""",end)
+                touch('Start',(right-15,y))
+                touch('End')
+                assert only(n,'wheel')==[('wheel',value) for value in values]
+                assert pad.get_attribute('data-edge-scroll') is None
         # Long-press followed by movement owns one drag until release.
         n=len(events())
         touch('Start',(x,y))

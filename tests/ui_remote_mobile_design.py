@@ -280,7 +280,7 @@ def run_theme(browser, theme, out):
             hold_to_speak()
             page.evaluate("mic.onerror({error:'not-allowed'})")
             page.mouse.up()
-            page.wait_for_selector('#notice:has-text("请允许麦克风")')
+            page.wait_for_selector('#notice:has-text("浏览器未能启动语音识别")')
             assert not page.input_value('#talkDraft') and transcripts()[-2:]==['请','继续执行回归测试']
             page.click('#talkDiscard')
             page.wait_for_selector('#notice',state='hidden')

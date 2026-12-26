@@ -1,4 +1,5 @@
 const paths = {
+  insertText: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
   history: '<path d="M3 5v5h5M3.4 10a9 9 0 1 1 2 8M12 7v5l3.5 2"/>',
   grip: '<path stroke-width="3" d="M9 6h.1M15 6h.1M9 12h.1M15 12h.1M9 18h.1M15 18h.1"/>',
   back: '<path d="m14 6-6 6 6 6"/>',

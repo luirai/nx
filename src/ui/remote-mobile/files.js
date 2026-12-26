@@ -19,12 +19,27 @@ const transferId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
 const pack = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
   .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+// Use the final desktop name, including any suffix added to avoid a collision.
+// A display location, network share or multiline string is not a file reference.
+function localFile({reference,name}) {
+  if (typeof reference !== 'string' || !/^[A-Za-z]:\\/.test(reference)) return false;
+  const parts = reference.slice(3).split('\\');
+  return parts.at(-1) === name && parts.every(part => part && !/[ .]$/.test(part)
+    && !/[<>:"/|?*\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]|[^\S ]/u.test(part)
+    && !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part));
+}
+
 export function files(request) {
   const $ = id => document.getElementById(id);
   const input = $('fileInput'), list = $('selectedFiles'), send = $('sendFiles'), status = $('fileStatus');
   const choose = $('chooseFiles'), cancel = $('cancelFiles'), panel = $('fileProgressPanel');
   const current = $('fileCurrent'), total = $('fileTotal'), saved = $('savedFiles');
+  const sheet = $('fileSheet');
   let session, selected = [], run;
+  const owns = active => active === run && session?.csrf === active.owner;
+  function check(active) {
+    if (!owns(active) || active.controller.signal.aborted) throw new DOMException('Aborted','AbortError');
+  }
 
   function message(text, error = false) {
     status.textContent = text;
@@ -72,7 +87,9 @@ export function files(request) {
     if (batch) $('fileTotalSize').textContent = number(completed + received) + ' / ' + number(size);
   }
   async function exchange(active, action, fields = {}) {
+    check(active);
     const value = await request({id:active.id, action, ...fields}, active.controller.signal, active.owner);
+    check(active);
     if (!value?.ok) throw Error(errors[value?.error] || '电脑未能完成文件传输。');
     return value;
   }
@@ -85,14 +102,22 @@ export function files(request) {
   async function start() {
     if (send.disabled || run) return;
     const active = run = {controller:new AbortController(), owner:session.csrf, relay:session.route === 'relay'};
+    sheet.dispatchEvent(new CustomEvent('uploadstart',{detail:active}));
     const batch = [...selected], size = batch.reduce((sum, file) => sum + file.size, 0);
-    let completed = 0;
+    let completed = 0, count = 0, added = 0, complete = false, references = false;
+    function summary() {
+      if (!count) return '';
+      if (!references) return '已保存 ' + count + ' 个文件。';
+      return count + ' 个文件已存入电脑收件箱。' +
+        (added ? added + ' 个已加入草稿，尚未发送。' : '未加入草稿。');
+    }
     saved.replaceChildren();
+    $('fileLocation').textContent = '';
     message('');
     render();
     try {
       for (const [index,file] of batch.entries()) {
-        if (active.controller.signal.aborted) break;
+        check(active);
         active.id = transferId();
         progress(file,index,batch.length,0,completed,size);
         await exchange(active,'start',{name:file.name,size:file.size});
@@ -108,28 +133,37 @@ export function files(request) {
         active.finishing = true;
         cancel.disabled = true;
         const result = await exchange(active,'finish');
+        check(active);
         active.id = null;
         active.finishing = false;
         cancel.disabled = false;
         completed += file.size;
+        count++;
         selected = selected.filter(candidate => candidate !== file);
         const row = el('saved-file');
         row.append(icon('check'), el('file-name',result.name,'span'));
         saved.append(row);
         $('fileLocation').textContent = result.location;
+        if (result.reference != null) references = true;
+        if (localFile(result) && active.attach?.({reference:result.reference,name:result.name,file}) === true) added++;
       }
-      if (active.controller.signal.aborted) message('上传已取消。');
-      else message('已保存 ' + batch.length + ' 个文件。');
+      complete = true;
+      message(summary());
     } catch (error) {
-      if (active.controller.signal.aborted) message('上传已取消。');
-      else message(error?.message || '文件上传失败，请重试。', true);
+      if (owns(active)) {
+        const cancelled = active.controller.signal.aborted;
+        message(summary() + (cancelled ? '上传已取消。' : error?.message || '文件上传失败，请重试。'), !cancelled);
+      }
     } finally {
-      if (active.id) {
+      if (active.id && owns(active)) {
         try { await request({action:'cancel',id:active.id},undefined,active.owner); } catch {}
       }
-      run = undefined;
-      panel.hidden = true;
-      render();
+      if (owns(active)) {
+        run = undefined;
+        panel.hidden = true;
+        render();
+        sheet.dispatchEvent(new CustomEvent('uploadend',{detail:{added,complete}}));
+      }
     }
   }
   function stop() {
@@ -165,6 +199,8 @@ export function files(request) {
   return {stop, bind(next) {
     if (session?.csrf !== next.csrf) {
       stop();
+      run = undefined;
+      panel.hidden = true;
       selected = [];
       saved.replaceChildren();
       $('fileLocation').textContent = '';
