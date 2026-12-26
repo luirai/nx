@@ -82,12 +82,16 @@ def run(browser,name,follow=False):
                 constructor(...a){super(...a);if(a[0].endsWith('/control'))window.ctl=this}
               };
             }""")
-            p.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
             p.goto(remote.url)
+            p.tap('#pick')
             p.click('#choices [data-target=fixture]')
             p.wait_for_selector('#keyboard:enabled')
             p.tap('#keyboard')
-            p.wait_for_timeout(350)
+            p.wait_for_selector('#keyRows button')
+            assert p.is_visible('#systemKeys') and p.is_hidden('#systemText')
+            if name!='voice':
+                p.tap('#fnKey')
+                p.wait_for_selector('#keys button')
             def tap(k,bar=False):
                 p.locator('#keys' if bar else '#keyRows').get_by_text(k,exact=True).tap()
             def messages():
@@ -136,22 +140,65 @@ def run(browser,name,follow=False):
                 print('held after blur',messages(),flush=True)
                 assert not messages()
             elif name=='voice':
+                # Install a synthetic recognizer before invoking either microphone.
                 p.evaluate("""()=>{window.SpeechRecognition=class {
                   start(){window.current=this}
                   abort(){this.aborted=true}
-                  stop(){}
+                  stop(){this.stopped=true}
                   result(transcript){this.onresult({results:[Object.assign([{transcript}],{isFinal:true})]})}
                 }}""")
                 p.tap('#voice')
-                p.evaluate('window.prev=current')
+                p.evaluate("window.prev=current;prev.result('失焦前');dispatchEvent(new Event('blur'))")
+                assert p.evaluate('prev.aborted')
                 p.tap('#voice')
+                p.evaluate("prev.result('迟到');prev.onend();current.result('待核对')")
+                assert not messages()
                 p.tap('#voice')
-                p.evaluate("prev.result('旧');prev.onend()")
-                p.wait_for_timeout(1650)
-                p.evaluate("current.result('新')")
-                p.wait_for_timeout(200)
-                print(name,messages())
-                assert messages()==['新']
+                assert p.evaluate('current.stopped')
+                p.evaluate('current.onend()')
+                p.wait_for_selector('#talkDraft')
+                assert p.input_value('#talkDraft')=='待核对' and not messages()
+                p.tap('#talkDiscard')
+
+                def hold():
+                    bar=p.locator('#talkHold')
+                    bar.wait_for()
+                    rect=bar.bounding_box()
+                    x,y=rect['x']+rect['width']/2,rect['y']+rect['height']/2
+                    p.mouse.move(x,y)
+                    p.mouse.down()
+                    p.wait_for_selector('#talkBar[data-state=listening]')
+                    return x,y
+
+                x,y=hold()
+                p.evaluate("current.result('作废')")
+                p.mouse.move(x,y-70)
+                p.mouse.up()
+                assert p.evaluate('current.aborted') and p.is_hidden('#talkReview')
+                hold()
+                p.mouse.up()
+                assert p.evaluate('current.stopped')
+                p.evaluate("current.result('草稿');current.onend()")
+                assert p.input_value('#talkDraft')=='草稿'
+                p.fill('#talkDraft','修改后')
+                p.evaluate("current.result('录音结束后');current.onend()")
+                assert p.input_value('#talkDraft')=='修改后' and not messages()
+                p.tap('#talkSend')
+                p.wait_for_selector('#talkReview',state='hidden')
+                assert messages()==['修改后']
+                p.tap('#historyButton')
+                assert '修改后' in p.inner_text('#historyList')
+                p.tap('#historyList button')
+                assert p.input_value('#talkDraft')=='修改后'
+                p.tap('#talkDiscard')
+                p.tap('#talkHold')
+                p.wait_for_selector('#talkDraft:focus')
+                p.tap('#talkDiscard')
+                hold()
+                p.evaluate("current.onerror({error:'not-allowed'})")
+                p.mouse.up()
+                p.wait_for_selector('#talkDraft')
+                assert p.input_value('#talkDraft')=='' and messages()==['修改后']
             elif name=='pinyin':
                 tap('n');tap('i')
                 p.tap('#keyboard');p.wait_for_timeout(300)
@@ -176,7 +223,8 @@ def run(browser,name,follow=False):
                       inject({...ack,generation:ack.generation+1});
                     }""")
                 if name=='rapid':
-                    p.evaluate("()=>{keyboard.click();keyboard.click();keyboard.click()}")
+                    # Fn shortcuts now live inside the open keyboard.
+                    p.evaluate("()=>{keyboard.click();keyboard.click();keyboard.click();keyboard.click()}")
                     p.wait_for_timeout(280)
                     tap('Enter',True)
                 elif name=='fold':
@@ -209,6 +257,7 @@ def run(browser,name,follow=False):
                             if p.evaluate("ctl!==oldCtl&&ctl.readyState===1"):break
                             p.wait_for_timeout(100)
                         else:raise AssertionError('no new socket')
+                        p.tap('#pick',timeout=6500)
                         p.wait_for_selector('#choices [data-target=fixture]',timeout=6500)
                         p.evaluate("oldConfirm.click();release()")
                         assert p.is_disabled('#keyboard')
@@ -270,28 +319,24 @@ def run(browser,name,follow=False):
                     assert not overlap, overlap
                 if name=='foldedLandscape':
                     p.tap('#keyboard')
-                    p.wait_for_timeout(300)
-                    p.tap('#grip')
-                    p.wait_for_timeout(350)
-                    assert p.evaluate("()=>document.querySelector('#screen').classList.contains('collapsed')&&document.querySelector('#kbdSheet').inert")
+                    p.wait_for_selector('#kbdSheet[inert]',state='attached')
+                    assert p.is_hidden('#keyRows') and p.is_visible('#talkHold')
                     assert p.is_visible('#notice')
                     overlap=p.evaluate("""()=>{
                       const a=document.querySelector('#notice').getBoundingClientRect();
-                      return ['.c-top','#bar','#grip'].filter(s=>{
+                      return ['#trackpad','#bar','#talkHold'].filter(s=>{
                         const b=document.querySelector(s).getBoundingClientRect();
                         return Math.min(a.right,b.right)>Math.max(a.left,b.left)&&
                                Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
                       });
                     }""")
                     assert not overlap, overlap
-                    placement=p.evaluate("""()=>{
-                      const rect=s=>document.querySelector(s).getBoundingClientRect();
-                      const a=rect('#notice'),stage=rect('#stage');
-                      const toolbarBottom=Math.max(...['.c-top','#bar','#grip'].map(s=>rect(s).bottom));
-                      return {clear:a.top>=toolbarBottom-0.5,
-                              inStage:a.left>=stage.left-0.5&&a.right<=stage.right+0.5&&a.top>=stage.top-0.5&&a.bottom<=stage.bottom+0.5};
+                    # The notice floats above the header. The keyboard action must
+                    # remain reachable while the acknowledgement is visible.
+                    assert p.evaluate("""()=>{
+                      const a=document.querySelector('#keyboard').getBoundingClientRect();
+                      return document.elementFromPoint(a.x+a.width/2,a.y+a.height/2)?.closest('#keyboard')!=null;
                     }""")
-                    assert placement['clear'] and placement['inStage'], placement
                 if name in ('Enter','继续','fold','timeout','overflow','rapid'):snap()
                 assert pre==['a']
                 if name in ('reject','overflow','timeout','blur','revoke','focus','switch','stale'):

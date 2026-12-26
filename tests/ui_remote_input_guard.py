@@ -44,6 +44,7 @@ def run(browser,case):
                 p=browser.new_page(viewport=dict(width=390,height=844),has_touch=True,is_mobile=True)
                 try:
                     p.goto(remote.url)
+                    p.tap('#pick')
                     p.tap('#choices [data-target=fixture]')
                     p.wait_for_selector('#inputUpdate:visible',timeout=4000)
                     assert p.is_disabled('#keyboard')
@@ -106,6 +107,7 @@ def run(browser,case):
             p.locator('#suggestions').get_by_text('粘贴',exact=True).tap()
         try:
             p.goto(host.url)
+            p.tap('#pick')
             p.tap('#choices [data-target=fixture]')
             if case=='timeout':
                 p.evaluate('window.oldCtl=ctl')
@@ -125,7 +127,8 @@ def run(browser,case):
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'retired',generation:1})")
                     assert p.is_visible('#pick')
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'demo',generation:1})")
-                assert p.is_visible('#retryFocus') and p.is_disabled('#keyboard') and '激活' in p.inner_text('#notice')
+                assert p.is_visible('#retryFocus') and p.is_disabled('#keyboard') and p.is_disabled('#talkHold')
+                assert '激活' in p.inner_text('#retryFocus') and '仅观看' in p.inner_text('#stageStatus')
                 return
             p.wait_for_selector('#keyboard:enabled')
             if case=='lost':
@@ -150,9 +153,13 @@ def run(browser,case):
                 assert p.is_visible('#pick') and p.is_enabled('#keyboard')
                 return
             p.tap('#keyboard')
-            p.tap('#fallbackKeys')
-            p.wait_for_timeout(300)
+            p.wait_for_selector('#keyRows button')
+            assert p.is_visible('#systemKeys') and p.is_hidden('#systemText')
             if case=='async':
+                p.tap('#systemKeys')
+                p.wait_for_selector('#systemText:focus')
+                p.tap('#fallbackKeys')
+                p.wait_for_selector('#keyRows button')
                 p.evaluate('window.waitPaste=true')
                 paste()
                 p.evaluate("dispatchEvent(new Event('blur'));deliver('迟到')")
@@ -174,6 +181,7 @@ def run(browser,case):
             else:
                 p.evaluate("dispatchEvent(new Event('blur'))")
             p.wait_for_selector('#resumeInput')
+            assert p.is_disabled('#talkHold')
             p.evaluate("late()")
             key('b');key('⌫');key('回车')
             if case!='stalled':key('中');key('n');key('i')

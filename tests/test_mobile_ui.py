@@ -94,7 +94,7 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotRegex(html, r'(?i)<select\b')
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
-                        'anchorDrag', 'anchorScroll', 'link', 'bar', 'pick', 'scan', 'split',
+                        'talkHold', 'talkBar', 'talkReview', 'talkDraft', 'talkSend', 'talkDiscard', 'link', 'bar', 'pick', 'scan', 'split',
                         'shortcuts', 'voice', 'keyboard', 'full', 'choices', 'notice', 'panel',
                         'windowSearch', 'addShortcut', 'fileSheet', 'candidateBar', 'keyRows'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
@@ -103,11 +103,19 @@ class MobileAssetTests(unittest.TestCase):
         order = ['keyboard', 'pick', 'work', 'stage', 'bar', 'trackpad', 'quickBar', 'viewBar', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
-        self.assertGreater(html.index('id="qualityPreset"'), html.index('id="overlaySheet"'))
-        self.assertEqual(html.count('<canvas'), 1)
+        for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
+            self.assertNotIn(f'id="{removed}"', html)
+        self.assertRegex(html, r'<button id="talkHold"[^>]*>按住说话</button>')
+        self.assertEqual(html.count('<canvas'), 2)
+        self.assertEqual(html.count('<textarea'), 1)
+        self.assertIn('id="fnKey"', html)
+        self.assertIn('id="nxCloud" aria-hidden="true"', html)
+        settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
+        for action in ('fileSheet', 'filmstripTray', 'accountSheet'):
+            self.assertNotIn(f'data-open="{action}"', settings)
         self.assertEqual(html.count('<video'), 2)
         self.assertRegex(html, r'<button id="retryFocus"[^>]*><span>激活并接管</span></button>')
-        for removed in ('draftInput', 'btn-draft-fill', 'btn-draft-send', '<textarea', 'wheelStrip',
+        for removed in ('draftInput', 'btn-draft-fill', 'btn-draft-send', 'wheelStrip',
                         'pillDrag', 'pillScroll', 'hubShell', 'consoleShell', 'dock-btn', 'stageTarget'):
             self.assertNotIn(removed, html)
 
@@ -116,7 +124,7 @@ class MobileAssetTests(unittest.TestCase):
         official = (ROOT / 'src/assets/nx-mark.svg').read_text(encoding='utf-8').strip()
         mobile = re.search(r'<svg id="nx-brand".*?</svg>', html, re.S).group()
         self.assertEqual(mobile.replace(' id="nx-brand"', ''), official)
-        self.assertIn('<use href="#nx-brand"/>', html)
+        self.assertIn('id="nxCloud"', html)
 
     def test_connected_ui_has_no_manual_control_resume(self):
         source = ROOT / 'src/ui/remote-mobile'
@@ -134,7 +142,7 @@ class MobileAssetTests(unittest.TestCase):
                       '#screen:is(:fullscreen,.immersive)', '--tap: 44px',
                       '--radius-sheet: 28px', 'backdrop-filter: blur(28px)', 'radial-gradient(',
                       '--bg-canvas', '--surface-card', '--border-subtle',
-                      '.drag-on #anchorDrag', 'data-appearance="dark"'):
+                      '#trackpad.drag-on', '#talkHold', '--split-horizontal', 'data-appearance="dark"'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 

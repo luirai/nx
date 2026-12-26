@@ -32,15 +32,19 @@ def state(page):
         return {x:e.x,y:e.y,w:e.width,h:e.height}};
       const work=document.querySelector('#work');
       return {stage:box('stage'),plane:box('plane'),trackpad:box('trackpad'),work:box('work'),
-        tools:box('bar'),fit:work.dataset.fit||'',stageVar:work.style.getPropertyValue('--stage-h'),
-        gap:parseFloat(getComputedStyle(work).rowGap)||0,
+        tools:box('bar'),talk:box('talkBar'),keys:box('kbdSheet'),split:box('split'),
+        orientation:document.querySelector('#split').getAttribute('aria-orientation'),
+        ratio:Number(work.style.getPropertyValue('--frame-aspect')),
         transform:document.getElementById('plane').style.transform};
     }""")
 
 
 def expected_stage(s, image_w, image_h):
     work = s['work']
-    return min(s['stage']['w']*image_h/image_w, work['h']-58-min(228,(work['h']+50)*.32))
+    # The outer gutters are 12px on each side. Tall windows leave a minimum
+    # area for the toolbar, gesture pad and hold-to-talk button.
+    reserved = 166 if work['h'] <= 420 else 235
+    return min((work['w']-24)*image_h/image_w, max(40, work['h']-reserved))
 
 
 def near(a, b, tolerance=1.0):
@@ -55,8 +59,27 @@ def complete_image(s):
     assert plane['w'] > 0 and plane['h'] > 0, s
 
 
+def vertical_stack(s):
+    stage, bar, pad, talk = (s[k] for k in ('stage', 'tools', 'trackpad', 'talk'))
+    assert s['orientation'] == 'horizontal', s
+    near(stage['y'] + stage['h'], bar['y'])
+    near(bar['y'] + bar['h'], pad['y'])
+    near(pad['y'] + pad['h'], talk['y'])
+    near(talk['y'] + talk['h'], s['work']['y'] + s['work']['h'])
+    assert bar['h'] >= 44 and talk['h'] >= 44, s
+
+
+def side_by_side(s):
+    stage, bar, pad, split = (s[k] for k in ('stage', 'tools', 'trackpad', 'split'))
+    assert s['orientation'] == 'vertical', s
+    assert stage['x'] + stage['w'] <= min(pad['x'], bar['x']), s
+    assert split['h'] > split['w'] and split['h'] >= 44, s
+    assert stage['x'] + stage['w'] <= split['x'] + split['w']/2 <= pad['x'], s
+    assert bar['y'] + bar['h'] <= pad['y'] + .5, s
+
+
 def touch_controls(page):
-    return page.evaluate("""()=>[...document.querySelectorAll('.micro-anchor-hit,#trackpad')]
+    return page.evaluate("""()=>[...document.querySelectorAll('#files,#extras,#full,#trackpad,#talkHold')]
       .filter(e=>e.offsetWidth).map(e=>{const r=e.getBoundingClientRect();
         return [e.id||e.tagName,r.width,r.height]})""")
 
@@ -68,10 +91,10 @@ def open_active(browser, remote, viewport=(390, 844), theme='light'):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(remote.url)
-    page.wait_for_selector('#choices button')
+    page.click('#pick')
     page.click('#choices [data-target=fixture]')
     page.wait_for_selector('#keyboard:enabled')
-    page.wait_for_selector('canvas')
+    page.wait_for_selector('#videoStage canvas:visible')
     page.wait_for_timeout(340)
     return page, errors
 
@@ -108,16 +131,16 @@ def wide_formula(browser, out):
         try:
             s = state(page)
             target = expected_stage(s, 960, 540)
-            assert s['fit'] == '', s
+            vertical_stack(s)
+            near(s['ratio'], 960/540, .001)
             near(s['stage']['w'], 366)
-            near(s['work']['h'], 794)
+            near(s['work']['h'], 844 - s['work']['y'])
             near(target, 205.875, .05)
             near(s['stage']['h'], target, .75)
-            near(s['trackpad']['h'], s['work']['h'] - 68 - s['stage']['h'], .75)
-            near(s['trackpad']['h'], 520.125, 1.0)
-            assert s['trackpad']['h'] >= 96
-            near(s['plane']['w'], s['stage']['w']-2, 2)
-            near(s['plane']['h'], target-2, .75)
+            near(s['trackpad']['h'], s['work']['h'] - s['tools']['h'] - s['talk']['h'] - target, 1)
+            assert s['trackpad']['h'] >= 300
+            near(s['plane']['w'], s['stage']['w'], 1)
+            near(s['plane']['h'], target, 1)
             complete_image(s)
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
             controls = touch_controls(page)
@@ -142,7 +165,10 @@ def wide_formula(browser, out):
             typing = state(page)
             assert 0 < typing['trackpad']['h'] < s['trackpad']['h'], typing
             assert typing['stage']['h'] > 0
-            assert typing['fit'] == '' and typing['stageVar'] == s['stageVar'], typing
+            near(typing['ratio'], s['ratio'], .001)
+            assert typing['keys']['h'] > 120 and typing['talk']['h'] == 0, typing
+            assert typing['tools']['y'] + typing['tools']['h'] <= typing['keys']['y'] + .5
+            assert typing['keys']['y'] + typing['keys']['h'] <= typing['trackpad']['y'] + .5
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
             page.click('#keyboard')
@@ -152,12 +178,16 @@ def wide_formula(browser, out):
             near(restored['trackpad']['h'], s['trackpad']['h'], .75)
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
-            page.click('[aria-controls=overlaySheet]:visible')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(340)
-            assert page.evaluate("document.querySelector('#trackpad').offsetHeight") > 0
-            page.click('[aria-controls=overlaySheet]:visible')
+            assert not page.is_visible('#trackpad') and not page.is_visible('#split')
+            assert page.is_visible('#dockGrip') and page.is_visible('#floatKeys')
+            near(page.locator('#stage').bounding_box()['height'], 844)
+            page.click('#floatKeys')
+            page.wait_for_selector('#kbdSheet:not([inert])')
+            page.click('#floatKeys')
+            page.wait_for_selector('#kbdSheet', state='hidden')
             page.click('#full')
             page.wait_for_timeout(200)
             restored = state(page)
@@ -167,12 +197,18 @@ def wide_formula(browser, out):
             page.set_viewport_size(dict(width=844, height=390))
             page.wait_for_timeout(340)
             landscape = state(page)
-            assert landscape['fit'] == '' and landscape['stageVar'] == '', landscape
-            assert landscape['stage']['x'] + landscape['stage']['w'] <= landscape['trackpad']['x'] + .5
+            side_by_side(landscape)
+            page.locator('#split').press('ArrowLeft')
+            adjusted = state(page)
+            side_by_side(adjusted)
+            assert adjusted['stage']['w'] < landscape['stage']['w']
+            assert adjusted['trackpad']['w'] > landscape['trackpad']['w']
+            page.locator('#split').press('End')
+            near(state(page)['stage']['w'], landscape['stage']['w'])
             page.set_viewport_size(dict(width=366, height=480))
             page.wait_for_timeout(340)
             short = state(page)
-            assert short['fit'] == '' and short['stageVar'] == '', short
+            vertical_stack(short)
             assert short['work']['h'] < 440
             assert short['stage']['y'] + short['stage']['h'] <= short['trackpad']['y'] + .5
             assert short['tools']['y'] + short['tools']['h'] <= short['trackpad']['y'] + .5
@@ -181,7 +217,7 @@ def wide_formula(browser, out):
             page.wait_for_timeout(340)
             small = state(page)
             target_small = expected_stage(small, 960, 540)
-            assert small['fit'] == '', small
+            vertical_stack(small)
             near(small['stage']['h'], target_small, .75)
             near(small['stage']['h'], 166.5, 1.0)
             assert small['trackpad']['h'] >= 96
@@ -194,10 +230,10 @@ def wide_formula(browser, out):
 
 
 def aspect_bounds(browser, out):
-    cases = [((1024, 768), 273, 'fit-4x3-390x844.png'),
-             ((2560, 1080), 153.5625, 'fit-ultrawide-390x844.png'),
-             ((540, 960), None, 'fit-portrait-390x844.png')]
-    for (width, height), plane_height, filename in cases:
+    cases = [((1024, 768), 'fit-4x3-390x844.png'),
+             ((2560, 1080), 'fit-ultrawide-390x844.png'),
+             ((540, 960), 'fit-portrait-390x844.png')]
+    for (width, height), filename in cases:
         with sized_fixture(width, height) as remote:
             page, errors = open_active(browser, remote)
             try:
@@ -205,9 +241,10 @@ def aspect_bounds(browser, out):
                 target = expected_stage(s, width, height)
                 near(s['stage']['h'], target, .75)
                 assert s['trackpad']['h'] >= 96
-                if plane_height is not None:
-                    near(s['plane']['h'], target-2, 1)
-                    near(s['plane']['w'], s['stage']['w']-2, 3)
+                near(s['stage']['w'], target*width/height, 1)
+                near(s['plane']['h'], target, 1)
+                near(s['plane']['w'], s['stage']['w'], 1)
+                vertical_stack(s)
                 complete_image(s)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                 page.screenshot(path=str(out / filename))
@@ -249,7 +286,7 @@ def size_change_only(browser, out):
                 page.wait_for_timeout(120)
                 changed = state(page)
                 near(changed['stage']['h'], expected_stage(changed, 800, 520), .75)
-                near(changed['plane']['h'], changed['stage']['h']-2, .75)
+                near(changed['plane']['h'], changed['stage']['h'], .75)
                 assert changed['trackpad']['h'] < initial['trackpad']['h']
                 complete_image(changed)
                 writes = page.evaluate('fitWrites')
@@ -312,7 +349,7 @@ def size_change_during_gesture(browser, out):
                 page.wait_for_timeout(280)
                 after = state(page)
                 near(after['stage']['h'], during['stage']['h'], .75)
-                near(after['trackpad']['h'], after['work']['h'] - 68 - after['stage']['h'], .75)
+                vertical_stack(after)
                 writes = page.evaluate('fitWrites')
                 assert writes == ['work:style'], writes
                 assert after['plane']['h'] > initial['plane']['h']
@@ -326,6 +363,7 @@ def size_change_during_gesture(browser, out):
 
 def small_landscape(browser, out):
     for width, height, name in ((568, 320, 'landscape-568x320'),
+                                (560, 320, 'landscape-560x320'),
                                 (480, 320, 'landscape-480x320')):
         with sized_fixture(960, 540) as remote:
             page = browser.new_page(viewport=dict(width=width, height=height),
@@ -335,17 +373,29 @@ def small_landscape(browser, out):
             page.on('pageerror', lambda error: errors.append(str(error)))
             try:
                 page.goto(remote.url)
-                page.wait_for_selector('#choices button')
+                page.click('#pick')
                 page.click('#choices [data-target=fixture]')
                 page.wait_for_selector('#keyboard:enabled')
                 page.wait_for_timeout(340)
                 s = state(page)
-                assert s['fit'] == '' and s['stageVar'] == '', s
-                assert s['stage']['x'] + s['stage']['w'] <= s['trackpad']['x'] + .5, s
-                near(s['stage']['h'], height-8, .75)
-                assert s['stage']['h'] >= 200, s
-                assert s['stage']['h'] > 134, s
-                assert s['trackpad']['w'] >= width*.32, s
+                if width >= 560:
+                    side_by_side(s)
+                    near(s['stage']['h'], s['work']['h'] - 5)
+                    assert s['stage']['h'] >= 200 and s['trackpad']['w'] >= width*.32, s
+                    grip = s['split']
+                    x, y = grip['x'] + grip['w']/2, grip['y'] + grip['h']/2
+                    page.mouse.move(x, y)
+                    page.mouse.down()
+                    page.mouse.move(x - 30, y)
+                    page.mouse.up()
+                    resized = state(page)
+                    side_by_side(resized)
+                    near(resized['stage']['w'], s['stage']['w'] - 30)
+                    near(resized['trackpad']['w'], s['trackpad']['w'] + 30)
+                    page.locator('#split').press('End')
+                else:
+                    vertical_stack(s)
+                    assert s['stage']['h'] >= 48 and s['trackpad']['h'] >= 44, s
                 complete_image(s)
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                 controls = touch_controls(page)
@@ -365,12 +415,12 @@ def portrait_keyboard_guard(browser, out):
         page.on('pageerror', lambda error: errors.append(str(error)))
         try:
             page.goto(remote.url)
-            page.wait_for_selector('#choices button')
+            page.click('#pick')
             page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#keyboard:enabled')
             page.wait_for_timeout(340)
             portrait = state(page)
-            assert portrait['fit'] == '', portrait
+            vertical_stack(portrait)
             assert portrait['stage']['y'] + portrait['stage']['h'] <= portrait['trackpad']['y'] + .5
             page.click('#keyboard')
             page.wait_for_selector('#kbdSheet:not([inert])', state='attached')
@@ -378,16 +428,22 @@ def portrait_keyboard_guard(browser, out):
             page.set_viewport_size(dict(width=320, height=400))
             page.wait_for_timeout(340)
             short = state(page)
-            assert short['stage']['h'] >= 72 and short['trackpad']['h'] >= 54, short
-            assert short['tools']['y'] + short['tools']['h'] <= short['trackpad']['y'] + .5
-            assert page.locator('#kbdSheet').bounding_box()['height'] >= 120
+            assert short['stage']['h'] >= 72 and short['keys']['h'] >= 95, short
+            assert short['tools']['y'] + short['tools']['h'] <= short['keys']['y'] + .5
+            assert short['keys']['y'] + short['keys']['h'] <= 400.5, short
+            assert page.locator('#kbdSheet').evaluate('el=>el.scrollHeight>el.clientHeight')
+            page.locator('#keyRows .space').scroll_into_view_if_needed()
+            assert page.locator('#kbdSheet').evaluate('el=>el.scrollTop>0')
             page.screenshot(path=str(out / 'portrait-keyboard-320x400.png'))
             page.set_viewport_size(dict(width=568, height=320))
             page.wait_for_timeout(340)
             assert not page.is_visible('input:focus,textarea:focus')
             assert page.is_visible('#trackpad')
             shrunk = state(page)
-            assert shrunk['stage']['h'] >= 72 and shrunk['trackpad']['h'] >= 80, shrunk
+            side_by_side(shrunk)
+            assert shrunk['stage']['h'] >= 200 and shrunk['trackpad']['h'] >= 28, shrunk
+            assert shrunk['stage']['x'] + shrunk['stage']['w'] <= shrunk['keys']['x']
+            assert shrunk['keys']['y'] + shrunk['keys']['h'] <= shrunk['trackpad']['y'] + .5
             page.screenshot(path=str(out / 'portrait-keyboard-shrunk-568x320.png'))
             page.click('#keyboard')
             page.wait_for_timeout(300)
@@ -397,7 +453,7 @@ def portrait_keyboard_guard(browser, out):
             page.set_viewport_size(dict(width=568, height=700))
             page.wait_for_timeout(300)
             restored = state(page)
-            assert restored['fit'] == '', restored
+            vertical_stack(restored)
             assert restored['stage']['y'] + restored['stage']['h'] <= restored['trackpad']['y'] + .5
             near(restored['stage']['h'], portrait['stage']['h'], 1.0)
             near(restored['trackpad']['h'], portrait['trackpad']['h'], 1.0)

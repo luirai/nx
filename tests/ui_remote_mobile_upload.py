@@ -179,9 +179,10 @@ class Upload(network.Rescan):
         with page.expect_request('**/v2/session'):
             page.locator('#sendFiles').tap()
         page.locator('#fileSheet [data-close]').tap()
-        page.locator('#home' if web_locks else '#more').tap()
-        toggle = (page.locator('#panel').get_by_role('switch', name='自动接续') if web_locks
-                  else page.locator('#settingsResume'))
+        page.locator('#home').tap()
+        toggle = page.locator('#panel').get_by_role('switch', name='任务接续')
+        expect(toggle).to_have_id('settingsResume')
+        expect(page.locator('#panel .relay-options')).to_contain_text('自动接力')
         expect(toggle).to_have_attribute('aria-checked', 'false')
         toggle.tap()
         expect(toggle).to_be_disabled()

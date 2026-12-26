@@ -119,6 +119,8 @@ function showRoute(){
   $('#link span:last-child').textContent=label;
   badge.textContent=label.replace(/直连$/,'');
   badge.hidden=false;
+  $('#connectionHost').textContent=$('#computerName').textContent;
+  $('#connectionRoute').textContent=label;
   $('#home').classList.toggle('live',online);
   $('#home').setAttribute('aria-label',['电脑与账号接力',$('#computerName').textContent,label].join(' '));
 }
@@ -165,7 +167,7 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
 surface();
 scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);
-$('#overlaySheet').addEventListener('sheetopen',refreshStatus);
+$('#connectionSheet').addEventListener('sheetopen',showRoute);
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
 function retryControl(){
   const delay=Math.min(8000,500*2**Math.min(retryCount++,4));

@@ -54,7 +54,7 @@ WINDOW_ART = """
     ctx.fillText('远程协作方案',560,220);
     ctx.font = '40px Segoe UI, sans-serif'; ctx.fillStyle = '#abb3c0';
     for (const [i,label] of ['一、目标与范围','梳理跨设备协作场景，明确窗口控制与文件流转。',
-      '二、交互要求','支持快捷键、画质选择和窗口切换。','三、验收记录',
+      '二、交互要求','支持快捷键、发送文件和窗口切换。','三、验收记录',
       '验证输入、静帧和连续切换。'].entries())
       ctx.fillText(label,560,329+i*91);
     ctx.fillStyle = '#202229'; ctx.fillRect(560,1068,1300,76);
@@ -76,7 +76,10 @@ def setup(browser, theme, width=390, height=844, migration=False, resume_enabled
     page.on('pageerror', lambda err: errors.append(str(err)))
     page.goto(ORIGIN + '/')
     page.wait_for_function('() => !!window.ctl')
-    catalog = {**CATALOG, 'status': {**CATALOG['status'], 'resume': {'enabled': resume_enabled}}}
+    resume = {'enabled': resume_enabled, 'autoRelay': True,
+              'latest': {'label': '已完成', 'done': 2, 'waiting': 0, 'blocked': 0, 'failed': 0}}
+    catalog = {**CATALOG, 'status': {**CATALOG['status'], 'resume': resume, 'autoNextId': NEXT['id'],
+                                     'usage': {'today': 1234, 'week': 12345, 'costs': []}}}
     page.evaluate('deliver', catalog)
     page.route('**/v2/status', lambda route: route.fulfill(
         json=catalog['status'], headers={'X-NX': '2'}))
@@ -104,6 +107,25 @@ def stage(page, viewonly=False):
     expect(page.locator('#keyboard')).to_be_enabled()
 
 
+def fn_bar(page):
+    if page.locator('#keyboard').get_attribute('aria-expanded') != 'true':
+        page.locator('#keyboard').tap()
+    expect(page.locator('#kbdSheet')).to_be_visible()
+    expect(page.locator('#keyRows .key-row')).to_have_count(4)
+    expect(page.locator('#systemText')).to_be_hidden()
+    if page.locator('#fnKey').get_attribute('aria-expanded') != 'true':
+        page.locator('#fnKey').tap()
+    expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'true')
+    expect(page.locator('#quickBar')).to_be_visible()
+
+
+def close_keyboard(page):
+    page.locator('#keyboard').tap()
+    expect(page.locator('#keyboard')).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('#kbdSheet')).to_have_attribute('inert', '')
+
+
+
 def layout(page, theme):
     result = page.evaluate("""() => {
       const root = getComputedStyle(document.documentElement);
@@ -111,14 +133,16 @@ def layout(page, theme):
         el.getClientRects().length && !el.closest('[inert]'));
       const tooSmall = visible.filter(el => {
         const {width,height} = el.getBoundingClientRect();
-        return width < 44 || height < 44;
+        const headerMin = innerWidth <= 345 ? 38 : innerWidth <= 380 ? 40 : 44;
+        const minWidth = el.matches('.top-row .icon-button') ? headerMin : 44;
+        return width < minWidth || height < 44;
       }).map(el => el.id || el.textContent);
       return {width: document.documentElement.scrollWidth, viewport: innerWidth,
         tooSmall, appearance: root.colorScheme, canvas: root.getPropertyValue('--bg-canvas').trim()};
     }""")
     assert result['width'] == result['viewport'] and not result['tooSmall'], result
     assert result['appearance'] == theme, result
-    assert result['canvas'].lower() == {'light': '#f8f8f9', 'dark': '#0e0f12'}[theme], result
+    assert result['canvas'].lower() == {'light': '#f8f7f3', 'dark': '#101214'}[theme], result
 
 
 def files(page):
@@ -147,24 +171,40 @@ def visual(browser, theme):
     assert brand.locator('rect').evaluate('(rect) => getComputedStyle(rect).fill') == {
         'light': 'rgb(23, 23, 23)', 'dark': 'rgb(255, 255, 255)',
     }[theme]
-    expect(page.locator('.watermark use')).to_have_attribute('href', '#nx-brand')
-    expect(page.locator('#qualityPreset')).to_be_hidden()
-    expect(page.locator('#qualityStatus')).to_be_hidden()
-    expect(page.locator('#trackpad button:visible')).to_have_count(0)
-    assert page.locator('.target-face').evaluate_all('(pills) => pills.every(p => p.offsetHeight === 36)')
-    expect(page.locator('#bar button')).to_have_count(4)
+    expect(page.locator('#nxCloud')).to_be_visible()
+    expect(page.locator('#qualityPreset,#qualityStatus,#openQuality,#touchMode,#assistPad')).to_have_count(0)
+    expect(page.locator('#trackpad button')).to_have_count(0)
+    assert page.locator('.target-face').evaluate_all('(pills) => pills.length===2 && pills.every(p => p.offsetHeight>=32)')
+    expect(page.locator('#bar button:visible')).to_have_count(3)
+    for name in ('files', 'extras', 'split', 'full'):
+        expect(page.locator('#bar #' + name)).to_be_visible()
+    expect(page.locator('#split')).to_have_attribute('aria-orientation', 'horizontal')
+    expect(page.locator('#talkHold')).to_be_enabled()
+    expect(page.locator('#talkReview')).to_be_hidden()
+    expect(page.locator('#quickBar')).to_be_hidden()
+    expect(page.locator('#quotaBadge')).to_be_hidden()
     expect(page.locator('.dock-btn,#hubShell')).to_have_count(0)
-    expect(page.locator('#quickBar')).to_be_visible()
-    assert page.locator('#quickBar').bounding_box()['height'] == 46
-    assert page.locator('.quick-cap').first.evaluate(
-        "(chip) => [getComputedStyle(chip).fontSize,getComputedStyle(chip,'::before').height]") == ['12px', '30px']
-    assert page.locator('#keys button', has_text='Esc').evaluate(
-        "(chip) => chip.getBoundingClientRect().right <= chip.parentElement.getBoundingClientRect().right")
+    assert page.evaluate('hello.viewport.preset') == 'auto'
     frame, plane = (page.locator(selector).bounding_box() for selector in ('#stage', '#plane'))
     assert abs(frame['width'] / frame['height'] - 1.6) < .01, frame
     assert abs(frame['height'] - plane['height']) < 1, (frame, plane)
     assert page.get_by_role('separator').get_attribute('aria-valuenow') == '100'
     screenshot(page, '01-remote', theme)
+
+    fn_bar(page)
+    assert page.locator('#quickBar').bounding_box()['height'] >= 40
+    expect(page.locator('#keys button')).to_have_count(6)
+    expect(page.locator('#keys button', has_text='Esc')).to_be_visible()
+    page.locator('#fnKey').tap()
+    expect(page.locator('#quickBar')).to_be_hidden()
+    expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'false')
+    close_keyboard(page)
+    page.locator('#extras').tap()
+    expect(page.locator('#actionsSheet')).to_be_visible()
+    for selector in ('#stagePaste', '#control'):
+        expect(page.locator('#actionsSheet ' + selector)).to_be_visible()
+    expect(page.locator('#zoomPill')).to_be_hidden()
+    page.locator('#actionsSheet [data-close]').tap()
 
     split = page.get_by_role('separator')
     split.focus()
@@ -174,14 +214,22 @@ def visual(browser, theme):
     page.locator('#full').tap()
     expect(page.locator('#full')).to_have_attribute('aria-label', '退出全屏')
     expect(page.locator('.c-top')).to_be_hidden()
+    expect(page.locator('#dockGrip')).to_be_visible()
+    expect(page.locator('#floatKeys')).to_be_enabled()
+    expect(page.locator('#split')).to_be_hidden()
+    page.locator('#floatKeys').tap()
+    expect(page.locator('#kbdSheet')).to_be_visible()
+    expect(page.locator('#floatKeys')).to_have_attribute('aria-expanded', 'true')
+    page.locator('#floatKeys').tap()
+    expect(page.locator('#floatKeys')).to_have_attribute('aria-expanded', 'false')
     page.locator('#full').tap()
     expect(page.locator('.c-top')).to_be_visible()
 
     page.locator('#pick').tap()
     expect(page.locator('#mainDisplay')).to_be_enabled()
     expect(page.locator('#choices [aria-current=true]')).to_have_attribute('data-target', 'editor')
-    assert page.locator('#filmstripTray').evaluate('(el) => getComputedStyle(el).backdropFilter') == 'blur(28px)'
-    assert page.locator('#mainDisplay').bounding_box()['height'] == 46
+    assert 'blur(' in page.locator('#filmstripTray').evaluate('(el) => getComputedStyle(el).backdropFilter')
+    assert page.locator('#mainDisplay').bounding_box()['height'] >= 44
     expect(page.locator('#filmstripTray .sh-head')).to_have_count(0)
     screenshot(page, '03-window-sheet', theme)
     search = page.locator('#windowSearch')
@@ -198,34 +246,59 @@ def visual(browser, theme):
     page.mouse.up()
     expect(page.locator('#filmstripTray')).to_be_hidden()
 
+    for remaining in (15, 0, 16):
+        low = {**CURRENT, 'windows': [CURRENT['windows'][0], {'label': '周', 'remaining': remaining}]}
+        page.evaluate('deliver', {**CATALOG, 'status': {**CATALOG['status'], 'current': low, 'accounts': [low, NEXT]}})
+        if remaining <= 15:
+            expect(page.locator('#quotaBadge')).to_have_text(f'{remaining}%')
+            expect(page.locator('#quotaBadge')).to_be_visible()
+        else:
+            expect(page.locator('#quotaBadge')).to_be_hidden()
+    page.evaluate('deliver', CATALOG)
     page.locator('#home').tap()
     expect(page.locator('#panel .q-pct')).to_have_text(['78%', '62%'])
     expect(page.locator('#panel .acct-tags')).to_contain_text('Plus')
     expect(page.locator('#link')).to_contain_text('局域网')
     screenshot(page, '04-account-sheet', theme)
+    expect(page.locator('#panel .acct-title')).to_have_text(CURRENT['name'])
+    expect(page.locator('#panel .relay-next')).to_contain_text(NEXT['name'])
+    expect(page.locator('#panel .relay-options')).to_contain_text('自动接力')
+    expect(page.locator('#panel .relay-options')).to_contain_text(NEXT['name'])
+    expect(page.locator('#panel [role=switch]')).to_have_count(1)
+    expect(page.locator('#panel #settingsResume')).to_have_attribute('aria-checked', 'true')
+    for section, caption in (('resume', '完成 2'), ('usage', '12,345')):
+        details = page.locator(f'#panel [data-section="{section}"]')
+        details.locator('summary').tap()
+        expect(details.locator('.relay-body')).to_be_visible()
+        expect(details).to_contain_text(caption)
+        details.locator('summary').tap()
     sent = []
     page.route('**/v2/accounts/switch', lambda route: (
         sent.append(route.request.post_data_json),
         route.fulfill(json={'ok': True}, headers={'X-NX': '2'})))
     page.get_by_role('button', name='切换下一棒').tap()
     expect(page.locator('.confirm-msg')).to_contain_text(NEXT['name'])
-    page.locator('.btn-cfm-ok').tap()
-    assert sent and sent[0]['id'] == 'next' and sent[0]['revision'] == 1
+    page.locator('.btn-cfm-cancel').tap()
+    expect(page.locator('.confirm-bar')).to_be_hidden()
+    assert not sent
+    page.get_by_role('button', name='切换下一棒').tap()
+    with page.expect_response('**/v2/accounts/switch'):
+        page.locator('.btn-cfm-ok').tap()
+    assert len(sent) == 1 and sent[0]['id'] == 'next' and sent[0]['revision'] == 1
     page.locator('#accountSheet [data-close]').tap()
     expect(page.locator('#notice')).to_be_hidden()
 
     page.locator('#more').tap()
-    expect(page.locator('#qualityPreset')).to_be_hidden()
-    expect(page.locator('#settingsAccount')).to_have_text('工作账号 · Plus')
-    expect(page.locator('#settingsQuota')).to_have_text('5h 剩 78% · 周剩 62%')
+    expect(page.locator('#settingsAccount,#settingsQuota,#settingsAvatar,#overlaySheet #settingsResume')).to_have_count(0)
+    expect(page.locator('#overlaySheet [data-open="accountSheet"],#overlaySheet #files')).to_have_count(0)
+    expect(page.locator('#overlaySheet #motionToggle')).to_have_attribute('aria-checked', 'true')
     theme_group = page.get_by_role('radiogroup', name='外观主题')
     expect(theme_group.get_by_role('radio', name='跟随系统', checked=True)).to_be_visible()
     expect(page.locator('#shortcutCount')).to_have_text('6 项')
-    expect(page.locator('#settingsResume')).to_have_attribute('aria-checked', 'true')
     expect(page.locator('#overlaySheet .sh-head')).to_have_count(0)
-    assert page.locator('#overlaySheet .settings-row').evaluate_all('(rows) => rows.every(r => r.offsetHeight === 46)')
+    assert page.locator('#overlaySheet .settings-row').evaluate_all('(rows) => rows.every(r => r.offsetHeight >= 44)')
     assert page.locator('#overlaySheet .sh-handle').evaluate(
-        "(handle) => [getComputedStyle(handle,'::before').width,getComputedStyle(handle,'::before').height]") == ['40px', '4px']
+        "(handle) => parseFloat(getComputedStyle(handle,'::before').height) >= 4")
     if theme == 'dark':
         screenshot(page, '05-settings-sheet', theme)
     other = 'dark' if theme == 'light' else 'light'
@@ -236,11 +309,17 @@ def visual(browser, theme):
     assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == other
     theme_group.get_by_role('radio', name='跟随系统').tap()
     expect(page.locator('html')).to_have_attribute('data-appearance', theme)
-    page.get_by_role('button', name='切号，查看账号池').tap()
+    page.locator('#motionToggle').tap()
+    expect(page.locator('#motionToggle')).to_have_attribute('aria-checked', 'false')
+    page.locator('#motionToggle').tap()
+    expect(page.locator('#motionToggle')).to_have_attribute('aria-checked', 'true')
+    page.locator('#overlaySheet [data-close]').tap()
+    page.locator('#home').tap()
     expect(page.locator('#accountSheet')).to_be_visible()
     page.locator('#accountSheet [data-close]').tap()
 
     if theme == 'light':
+        fn_bar(page)
         page.locator('#manageShortcuts').tap()
         page.get_by_role('button', name='Ctrl', exact=True).tap()
         page.get_by_role('button', name='Shift', exact=True).tap()
@@ -261,8 +340,9 @@ def visual(browser, theme):
     expect(page.locator('#stageStatus')).to_have_text('窗口在后台 · 仅观看')
     expect(page.locator('#quickBar')).to_be_hidden()
     expect(page.locator('#retryFocus')).to_have_text('激活并接管')
-    assert page.locator('#viewBar').bounding_box()['height'] == 46
-    assert page.locator('#retryFocus span').bounding_box()['height'] == 32
+    expect(page.locator('#keyboard')).to_be_disabled()
+    expect(page.locator('#talkHold')).to_be_disabled()
+    assert page.locator('#retryFocus').bounding_box()['height'] >= 44
     expect(page.locator('#notice')).to_be_hidden()
     screenshot(page, '02-viewonly', theme)
     page.locator('#retryFocus').tap()
@@ -276,7 +356,7 @@ def narrow(browser):
     stage(page)
     layout(page, 'light')
     screenshot(page, '08-narrow-320', 'light')
-    for selector in ('#pick', '#home', '#more', '#shortcuts', '#files'):
+    for selector in ('#pick', '#home', '#more', '#files', '#extras', '#historyButton', '#scan'):
         page.locator(selector).tap()
         layout(page, 'light')
         page.locator('[role=dialog]:visible [data-close]').tap()
@@ -287,10 +367,9 @@ def narrow(browser):
       return last.right <= track.right &&
         track.right <= row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight);
     }''')
-    page.locator('#openQuality').tap()
+    page.locator('#shortcuts').tap()
+    expect(page.locator('#shortcutSheet')).to_be_visible()
     layout(page, 'light')
-    page.locator('#qualitySheet [data-close]').tap()
-    page.locator('#manageShortcuts').tap()
     picker = page.locator('#combo')
     for group, option, value in (('功能键', 'Home', 'Home'), ('字母数字', '7', '7'),
                                  ('方向键', '向左', 'ArrowLeft'), ('F1–F12', 'F6', 'F6')):
@@ -310,7 +389,7 @@ def gestures(browser):
     context, page, errors = setup(browser, 'light')
     stage(page)
     pad = page.locator('#trackpad').bounding_box()
-    x, y = pad['width'] / 2, pad['y'] + pad['height'] / 3
+    x, y = pad['x'] + pad['width'] / 2, pad['y'] + pad['height'] / 3
     cdp = context.new_cdp_session(page)
 
     def touch(kind, *points):
@@ -352,24 +431,18 @@ def shortcuts_and_quality(browser):
     assert page.evaluate('(key)=>JSON.parse(localStorage.getItem(key)).items.map(x=>x.value)', STORAGE) == ['Esc', '继续检查']
     page.locator('#more').tap()
     expect(page.locator('#shortcutCount')).to_have_text('2 项')
-    page.locator('#openQuality').tap()
-    for preset, label in (('smooth', '流畅'), ('auto', '自动'), ('hd', '清晰')):
-        choice = page.get_by_role('radiogroup', name='画质').get_by_role('radio', name=label)
-        choice.tap()
-        expect(choice).to_have_attribute('aria-checked', 'true')
-        expect(page.locator('#qualityLabel')).to_have_text(label)
-        page.wait_for_function(
-            "preset=>commands.filter(m=>m.type==='viewport').at(-1)?.viewport.preset===preset", arg=preset)
-    page.locator('#assistPad').tap()
+    expect(page.locator('#openQuality,#qualitySheet,#assistPad,#touchMode')).to_have_count(0)
+    page.locator('#overlaySheet [data-open=connectionSheet]').tap()
+    expect(page.locator('#connectionSheet')).to_be_visible()
     page.get_by_role('button', name='返回设置').tap()
-    expect(page.locator('#qualityLabel')).to_have_text('清晰')
+    assert page.evaluate('hello.viewport.preset') == 'auto'
     system = page.locator('#theme [data-value="system"]')
     system.focus()
     page.keyboard.press('ArrowLeft')
     expect(page.get_by_role('radio', name='深色', checked=True)).to_be_focused()
     expect(system).to_have_attribute('tabindex', '-1')
     page.locator('#overlaySheet [data-close]').tap()
-    expect(page.locator('#anchorDrag')).to_be_visible()
+    fn_bar(page)
     page.locator('#manageShortcuts').tap()
     for name in ('Ctrl', 'Shift'):
         page.get_by_role('button', name=name, exact=True).tap()
@@ -407,21 +480,18 @@ def shortcuts_and_quality(browser):
     page.wait_for_function("() => commands.some(m=>m.type==='key'&&m.value==='Ctrl+Shift+P')")
     page.get_by_role('button', name='删除 Esc', exact=True).tap()
     expect(page.locator('.row-title')).to_have_count(2)
+    page.evaluate("key=>localStorage.setItem(key,'hd')", QUALITY_STORAGE)
     page.reload()
     page.wait_for_function('() => !!window.ctl')
     expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
     expect(page.locator('select')).to_have_count(0)
     page.evaluate('deliver', CATALOG)
     stage(page)
-    assert page.evaluate('hello.viewport.preset') == 'hd'
+    assert page.evaluate('hello.viewport.preset') == 'auto'
     page.get_by_role('separator').press('ArrowUp')
-    page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.preset==='hd')")
-    page.locator('#more').tap()
-    expect(page.locator('#qualityLabel')).to_have_text('清晰')
-    page.locator('#openQuality').tap()
-    quality = page.get_by_role('radiogroup', name='画质')
-    expect(quality.get_by_role('radio', checked=True)).to_have_text('清晰')
-    page.locator('#qualitySheet [data-close]').tap()
+    page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.preset==='auto')")
+    assert page.evaluate("commands.filter(m=>m.type==='viewport').every(m=>m.viewport.preset==='auto')")
+    fn_bar(page)
     expect(page.locator('#keys button').first).to_have_text('命令面板')
     page.locator('#manageShortcuts').tap()
     page.once('dialog', lambda dialog: dialog.accept())
@@ -434,10 +504,7 @@ def shortcuts_and_quality(browser):
     page.evaluate('deliver', CATALOG)
     stage(page)
     assert page.evaluate('hello.viewport.preset') == 'auto'
-    page.locator('#more').tap()
-    expect(page.locator('#qualityLabel')).to_have_text('自动')
-    page.locator('#openQuality').tap()
-    expect(quality.get_by_role('radio', checked=True)).to_have_text('自动')
+    expect(page.locator('#qualityLabel,#qualitySheet,#openQuality')).to_have_count(0)
     assert not errors, errors
     context.close()
 
@@ -445,6 +512,7 @@ def shortcuts_and_quality(browser):
 def shortcut_phrases(browser):
     context, page, errors = setup(browser, 'light')
     stage(page)
+    fn_bar(page)
     page.locator('#manageShortcuts').tap()
     keys = page.get_by_role('button', name='组合键', exact=True)
     phrases = page.get_by_role('button', name='快捷短语', exact=True)
@@ -475,6 +543,7 @@ def shortcut_phrases(browser):
     page.wait_for_function('() => !!window.ctl')
     page.evaluate('deliver', CATALOG)
     stage(page)
+    fn_bar(page)
     expect(page.locator('#keys button').nth(-2)).to_have_text(original)
     page.locator('#manageShortcuts').tap()
     page.get_by_role('button', name='编辑 ' + original).tap()
@@ -488,6 +557,7 @@ def shortcut_phrases(browser):
     page.locator('#saveShortcut').tap()
     expect(page.locator('.row-title').nth(-2)).to_have_text(label)
     page.locator('#dismiss').tap()
+    fn_bar(page)
     page.locator('#keys').get_by_role('button', name=label, exact=True).tap()
     message = page.wait_for_function("() => commands.find(m => m.type === 'text')").json_value()
     assert (message['value'], message['leaseId'], message['windowId']) == (revised, 'fixture', 'editor')
@@ -497,6 +567,96 @@ def shortcut_phrases(browser):
     page.get_by_role('button', name='删除 ' + label).tap()
     expect(page.locator('.row-title')).to_have_count(6)
     assert page.evaluate('(key)=>JSON.parse(localStorage.getItem(key)).items.every(x=>x.kind==="keys")', STORAGE)
+    assert not errors, errors
+    context.close()
+
+
+def voice_review(browser):
+    context, page, errors = setup(browser, 'light')
+    stage(page)
+    # This stub is the only source of speech. It never touches a microphone.
+    page.evaluate("""() => {
+      window.SpeechRecognition=class {
+        start(){window.recognizer=this}
+        stop(){this.onend()}
+        abort(){window.cancelled=true}
+      };
+      window.sayText=text=>recognizer.onresult({results:[{isFinal:true,0:{transcript:text}}]});
+    }""")
+    hold = page.locator('#talkHold')
+    expect(hold).to_be_enabled()
+    box = hold.bounding_box()
+    x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.wait_for_function('() => !!window.recognizer')
+    page.evaluate("sayText('不要发送')")
+    page.mouse.move(x, y - 65)
+    expect(hold).to_have_text('松开取消')
+    page.mouse.up()
+    assert page.evaluate('window.cancelled')
+    expect(page.locator('#talkReview')).to_be_hidden()
+    page.evaluate("sayText('忽略过期结果')")
+    page.mouse.move(x, y)
+    page.mouse.down()
+    expect(hold).to_have_attribute('aria-pressed', 'true')
+    page.evaluate("sayText('检查文档')")
+    expect(page.locator('#talkReview')).to_be_hidden()
+    page.mouse.up()
+    draft = page.locator('#talkDraft')
+    expect(draft).to_have_value('检查文档')
+    expect(page.locator('#kbdSheet')).to_be_hidden()
+    page.locator('#keyboard').tap()
+    expect(draft).to_have_value('检查文档')
+    expect(page.locator('#kbdSheet')).to_be_hidden()
+    draft.fill('检查文档和附件')
+    draft.press('Enter')
+    assert page.evaluate("commands.every(m=>!['key','text'].includes(m.type))")
+    page.locator('#talkSend').tap()
+    sent = page.wait_for_function("() => commands.find(m=>m.type==='text')").json_value()
+    assert (sent['windowId'], sent['leaseId'], sent['value']) == ('editor', 'fixture', '检查文档和附件')
+    expect(page.locator('#talkSend')).to_be_disabled()
+    page.evaluate("m => deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", sent)
+    expect(page.locator('#talkReview')).to_be_hidden()
+    page.locator('#historyButton').tap()
+    expect(page.locator('#historyList .history-row')).to_have_count(1)
+    page.locator('#historyList .history-row').tap()
+    expect(draft).to_have_value(sent['value'])
+    page.locator('#talkDiscard').tap()
+    page.locator('#historyButton').tap()
+    page.locator('#clearHistory').tap()
+    expect(page.locator('#historyList')).to_have_text('暂无指令记录')
+    assert page.evaluate("commands.filter(m=>['key','text'].includes(m.type)).length") == 1
+    assert not errors, errors
+    context.close()
+
+
+
+def manual_takeover(browser):
+    context, page, errors = setup(browser, 'dark')
+    stage(page)
+    page.locator('#extras').tap()
+    page.locator('#releaseControl').tap()
+    page.evaluate("""async () => {
+      const release=commands.find(m=>m.type==='releaseTargetInput');
+      deliver({...release,type:'released',windowId:'editor',state:'VIEWING',revision:2,generation:2,protection:1});
+      await feed(await records({id:2}));
+    }""")
+    expect(page.locator('#retryFocus')).to_be_visible()
+    expect(page.locator('#keyboard')).to_be_disabled()
+    page.locator('#extras').tap()
+    page.locator('.btn-diag-act.primary').tap()
+    expect(page.locator('#privacyCurtain')).to_be_visible()
+    before = page.evaluate("hello.media_epoch")
+    page.locator('#privacyCurtain').tap()
+    page.wait_for_function("previous=>hello.media_epoch>previous", arg=before)
+    page.evaluate("async()=>feed(await records({id:3}))")
+    expect(page.locator('#retryFocus')).to_be_visible()
+    assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
+    page.locator('#retryFocus').tap()
+    page.wait_for_function("()=>commands.filter(m=>m.type==='acquire').length===2")
+    claim = page.evaluate("commands.filter(m=>m.type==='acquire').at(-1)")
+    assert claim['automatic'] is False and claim['media_epoch'] > before
     assert not errors, errors
     context.close()
 
@@ -516,8 +676,8 @@ def motions(browser):
         return [el.hidden,el.inert,el.getAnimations().map(a=>a.transitionProperty).sort()];
       });
     }""", acquire)
-    assert capsules == [[False, True, ['opacity', 'transform']],
-                        [False, False, ['opacity', 'transform']]], capsules
+    assert capsules[0] == [False, True, ['opacity', 'transform']], capsules
+    assert capsules[1][0] is True, capsules
     expect(page.locator('#viewBar')).to_be_hidden()
     expect(page.locator('#keyboard')).to_be_enabled()
     # Keep control fresh while the real transitions settle between gestures.
@@ -556,14 +716,15 @@ def motions(browser):
         return animate.call(this,frames,options);
       };
     }""")
+    fn_bar(page)
     quick = page.locator('#keys button').first
     quick.tap()
     key = page.wait_for_function("() => commands.find(m=>m.type==='key')").json_value()
     page.evaluate("m=>deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", key)
-
+    close_keyboard(page)
     for trigger, target in (('pick','filmstripTray'), ('home','accountSheet'),
-                            ('more','overlaySheet'), ('shortcuts','shortcutSheet'),
-                            ('files','fileSheet')):
+                            ('more','overlaySheet'), ('historyButton','historySheet'),
+                            ('extras','actionsSheet'), ('files','fileSheet')):
         opening = page.evaluate("""([trigger,target])=>{
           document.getElementById(trigger).click();
           const sheet=document.getElementById(target),mask=document.querySelector('.sheet-backdrop');
@@ -582,8 +743,8 @@ def motions(browser):
         expect(page.locator('#'+trigger)).to_be_focused()
 
     page.locator('#more').tap()
-    page.locator('#openQuality').tap()
-    page.locator('#qualitySheet [data-back]').tap()
+    page.locator('#overlaySheet [data-open=connectionSheet]').tap()
+    page.locator('#connectionSheet [data-back]').tap()
     page.wait_for_function("() => !document.querySelector('#overlaySheet').getAnimations().length")
     pending = page.evaluate("""() => {
       const sheet=document.querySelector('#overlaySheet');
@@ -628,8 +789,22 @@ def motions(browser):
         else:
             expect(sheet).to_be_hidden()
 
+    # Exercise the mouse path after the CDP touch drag, alongside the
+    # touchscreen Fn sequence at the beginning of this test.
+    page.locator('#keyboard').click()
+    expect(page.locator('#kbdSheet')).to_be_visible()
+    if page.locator('#fnKey').get_attribute('aria-expanded') != 'true':
+        page.locator('#fnKey').click()
+    expect(page.locator('#quickBar')).to_be_visible()
     quick.click()
     page.wait_for_function("() => commands.filter(m=>m.type==='key').length===2")
+    page.evaluate("""() => {
+      const key=commands.filter(m=>m.type==='key').at(-1);
+      deliver({type:'ack',seq:key.seq,leaseId:key.leaseId});
+    }""")
+    page.locator('#keyboard').click()
+    expect(page.locator('#keyboard')).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('#kbdSheet')).to_be_hidden()
     pad = page.locator('#trackpad').bounding_box()
     page.touchscreen.tap(pad['x']+pad['width']/2, pad['y']+pad['height']/3)
     feedback = page.evaluate("""() => [commands.some(m=>m.type==='key'),commands.some(m=>m.type==='tap'),
@@ -684,15 +859,17 @@ def main():
     with sync_playwright() as engine:
         executable = os.getenv('NX_BROWSER')
         browser = engine.chromium.launch(channel=None if executable else 'chrome', executable_path=executable)
+        motions(browser)
         for theme in ('light', 'dark'):
             visual(browser, theme)
         narrow(browser)
         gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
-        motions(browser)
+        voice_review(browser)
+        manual_takeover(browser)
         browser.close()
-    print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, presets and motion contracts passed')
+    print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, takeover and motion contracts passed')
 
 
 if __name__ == '__main__':

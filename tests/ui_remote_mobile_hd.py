@@ -19,8 +19,12 @@ window.WebSocket = class {
   }
   send(raw) {
     const message = JSON.parse(raw);
-    if (this.control) commands.push(message);
-    else if (message.windowId) window.hello = message;
+    if (this.control) {
+      commands.push(message);
+      if (message.type === 'ping') queueMicrotask(() => {
+        if (this.readyState === 1) this.onmessage?.({data:JSON.stringify({type:'pong'})});
+      });
+    } else if (message.windowId) window.hello = message;
   }
   close() { this.readyState = 3; }
 };
@@ -111,20 +115,17 @@ def main():
             const claim=commands.find(m=>m.type==='acquire');
             deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,leaseId:'fixture',inputAck:'lease-v1'});
         }''')
-        expect(page.locator('#qualityStatus')).to_be_hidden()
-        page.locator('#more').tap()
-        page.locator('#openQuality').tap()
-        page.get_by_role('radiogroup', name='画质').get_by_role('radio', name='清晰').tap()
-        page.locator('#qualitySheet [data-close]').tap()
-        page.locator('#touchMode').tap()
-        expect(page.locator('#overlaySheet')).to_be_hidden()
+        assert hello['viewport']['preset'] == 'auto'
+        expect(page.locator('#qualitySheet,#openQuality,#touchMode,#assistPad')).to_have_count(0)
+        expect(page.locator('#trackpad')).to_be_visible()
+        expect(page.locator('#pad')).to_be_visible()
         box = page.locator('#pad').bounding_box()
         x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
         cdp = context.new_cdp_session(page)
         for kind, distance in (('Start', 35), ('Move', 100), ('End', 0)):
             points = [{'x': x + sign * distance, 'y': y, 'id': i} for i, sign in enumerate((-1, 1), 1)] if distance else []
             cdp.send('Input.dispatchTouchEvent', {'type': 'touch' + kind, 'touchPoints': points})
-        page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.zoom>105&&m.viewport.preset==='hd')")
+        page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.zoom>105&&m.viewport.preset==='auto')")
         view = page.evaluate("commands.filter(m=>m.type==='viewport'&&m.viewport.zoom>105).at(-1).viewport")
         assert view['roi'][2] - view['roi'][0] < 5000, view
         roi = [round(n * scale / 10000) for n, scale in zip(view['roi'], (1920, 1080, 1920, 1080))]
@@ -165,6 +166,8 @@ def main():
         assert page.evaluate('pixel()[0]>200&&pixel()[1]>200')
         page.set_viewport_size({'width': 844, 'height': 390})
         page.wait_for_function("() => commands.some(m=>m.type==='viewport'&&m.viewport.orientation==='landscape')")
+        expect(page.locator('#split')).to_have_attribute('aria-orientation', 'vertical')
+        assert page.evaluate("commands.filter(m=>m.type==='viewport').every(m=>m.viewport.preset==='auto')")
         page.locator('#pick').evaluate('button => button.click()')
         page.locator('#filmstripTray [data-target=a]').tap()
         page.wait_for_function("() => commands.some(m=>m.type==='selectTarget'&&m.windowId==='a')")

@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {directory,presence,segmentedChoice} from './surface.js?v=__NXV__';
+import {directory,presence} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -126,25 +126,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   mountIcons();
   let acquireTimeouts=0,viewOnly=false,draftSession='';
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
-  const picture=physicalPicture(canvas),qualityStatus=$('#qualityStatus');
-  const qualityGroup=$('#qualityPreset'),qualityLabel=$('#qualityLabel');
-  const qualityStorage='nx-mobile-quality-preset';
-  const preset=segmentedChoice(qualityGroup,(value,label)=>{
-    try{localStorage.setItem(qualityStorage,value)}catch{}
-    qualityLabel.textContent=label;
-    viewportChanged(view.geometry());
-  });
-  let savedPreset;
-  try{savedPreset=localStorage.getItem(qualityStorage)}catch{}
-  const initialPreset=['auto','hd','smooth'].includes(savedPreset)?savedPreset:'auto';
-  preset.set(initialPreset);
-  qualityLabel.textContent=qualityGroup.querySelector('[aria-checked="true"]').textContent;
-  let qualityNoticeTimer;
+  const picture=physicalPicture(canvas);
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
   function viewportChanged(layout){
     if(!layout)return;
     const {cssWidth,cssHeight,dpr,zoom,orientation,roi}=layout;
-    const report={cssWidth,cssHeight,dpr,zoom,orientation,roi,preset:preset.value};
+    const report={cssWidth,cssHeight,dpr,zoom,orientation,roi,preset:'auto'};
     const key=JSON.stringify(report),changed=key!==viewportKey;
     if(changed){
       viewportKey=key;
@@ -168,7 +155,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const video=$('video'),catalog=directory(select),receipts=new Map();
   function badge(){
     syncCapsules();
-    $('#releaseControl').hidden=!lease;
+    $('#releaseControl').hidden=!lease||!permitted;
     $('#stagePaste').disabled=!canType();
   }
   function privacy(value){
@@ -187,6 +174,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   $('#privacyCurtain').onclick=()=>privacy(false);
   $('.btn-diag-act:not(.primary)').onclick=()=>{
     if(!active)return;
+    close(true);
     if(versioned){retireMedia();scheduleMedia()}
     else {leave(false,true);open()}
   };
@@ -290,36 +278,64 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const canType=()=>permitted&&inputAck;
   function capabilities(){
     shortcutUI.capabilities(caps,canType());
-    $('#anchorDrag').hidden=!caps.sustainedMouse;
-    const needed=['multiClick',null,'middleButton','xButtons'];
-    document.querySelectorAll('.aux-btn:not(#slowBtn)').forEach((b,i)=>{
-      b.disabled=!permitted||!!needed[i]&&!caps[needed[i]];
-    });
   }
   let screenLease;
   const keyboardUI=keyboard(send,canType,note);
   const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
-  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true),reset=view.reset;
+  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true,()=>caps.sustainedMouse===true),reset=view.reset;
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
+  const fn=$('#fnKey'),rail=$('#quickBar');
+  fn.onclick=()=>{
+    rail.hidden=!rail.hidden;
+    fn.setAttribute('aria-expanded',String(!rail.hidden));
+  };
+  const historyList=$('#historyList');
+  function syncHistory(){
+    if($('#historySheet').classList.contains('is-shown'))renderHistory();
+  }
+  function renderHistory(){
+    const entries=keyboardUI.history();
+    $('#clearHistory').disabled=!entries.length;
+    historyList.replaceChildren();
+    if(!entries.length)historyList.textContent='暂无指令记录';
+    for(const entry of entries){
+      const row=document.createElement('button'),time=document.createElement('small');
+      row.className='card history-row';
+      row.disabled=!canType();
+      time.textContent=(entry.voice?'语音':'输入')+' · '+new Date(entry.time).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+      row.append(time,entry.text);
+      row.onclick=()=>{
+        if(!canType())return;
+        close(true);
+        keyboardUI.editTalk(entry.text);
+      };
+      historyList.append(row);
+    }
+  }
+  $('#historySheet').addEventListener('sheetopen',renderHistory);
+  $('#historySheet').addEventListener('sheetclose',()=>historyList.replaceChildren());
+  $('#clearHistory').onclick=()=>{keyboardUI.clearHistory();renderHistory()};
   $('#stagePaste').onclick=()=>{close(true);keyboardUI.paste()};
   $('#reconnectStage').onclick=()=>{close(true);reconnectControl()};
   $('#releaseControl').onclick=()=>{
     const current=inputLease();
     if(!current)return;
-    viewOnly=true;
     close(true);
-    if(versioned)command({type:'releaseTargetInput',...mediaVersion(),epoch:frame.epoch});
-    else player.send({type:'release',leaseId:current,windowId:active,epoch:frame.epoch});
+    const sent=versioned?command({type:'releaseTargetInput',...mediaVersion(),epoch:frame.epoch}):
+      player.send({type:'release',leaseId:current,windowId:active,epoch:frame.epoch,...binding(frame)});
+    if(sent===false)return note('未能释放控制，请重试');
+    viewOnly=true;requested=false;attempt=null;
     setLease(null);
-    attempt={epoch:frame.epoch,generation:frame.generation,frameId:frame.frameId};
-    setTakeover(true,'仅观看');
+    claimControl();
   };
   function enableInput(enabled){
     permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
-    $('#voice').disabled=$('#keyboard').disabled=!canType();
+    $('#voice').disabled=$('#keyboard').disabled=$('#floatKeys').disabled=!canType();
+    syncHistory();
+    $('#talkBar').hidden=!canType();
+    if(!canType()&&!$('#kbdSheet').inert)keyboardUI.toggle(false);
     $('#inputUpdate').hidden=!enabled||inputAck;
-    for(const b of document.querySelectorAll('.micro-anchor-hit'))b.disabled=!enabled;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
     if(!enabled)keyboardUI.clear();
     else keyboardUI.refreshGuard();
@@ -363,7 +379,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function clearCanvas(){
     fragments?.clear();
     picture.reset();hdPicture=false;
-    clearTimeout(qualityNoticeTimer);qualityStatus.hidden=true;
     canvas.hidden=true;
     canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
   }
@@ -388,7 +403,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const status=$('#stageStatus');
     status.textContent=restoring?'重新连接中':privateMode||masked?'隐私遮罩':takeoverStatus||'仅观看';
     presence($('#viewBar'),!!active&&!permitted);
-    presence($('#quickBar'),permitted);
+    $('#extras').disabled=!active;
+    $('#full').disabled=!active&&!page.classList.contains('immersive')&&!document.fullscreenElement;
   }
   function setTakeover(visible,text=''){
     retryFocus.hidden=!visible;
@@ -423,12 +439,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!e.detail||press?.released&&press.attempt===attempt)retryControl();
   };
   function retryControl(){
-    if(!active||target||lease||!attempt||!frameReady(frame)||privateMode||suspended)
+    if(!active||(target&&!viewOnly)||lease||!attempt||!frameReady(frame)||privateMode||suspended)
       return note('等待最新画面后重试');
-    viewOnly=false;recoveryView=false;attempt=null;close(true);claimControl(true);
+    if(!viewOnly)attempt=null;
+    recoveryView=false;close(true);claimControl(true);
   }
   function claimControl(explicit=false){
-    if(viewOnly||selection||lease||releasing||privateMode||suspended||!frameReady(frame))return;
+    if(selection||lease||releasing||privateMode||suspended||!frameReady(frame))return;
     const proof=target||versioned?rendered:frame;
     if(!proof||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
        proof.protection!==frame.protection||performance.now()-renderedAt>=2000)))return;
@@ -441,7 +458,17 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(target&&m&&proof.generation!==m.generation)return;
     const generation=m?.generation??proof.generation;
     const previous=sameAttempt({...proof,generation});
-    if(previous&&(!attempt.retry||attempt.frameId===proof.frameId))return;
+    // Rebuild the explicit takeover affordance after a reconnect or privacy
+    // transition. A fresh frame by itself never ends an intentional view-only session.
+    if(viewOnly){
+      if(!explicit||!previous||!attempt.viewOnly){
+        if(!previous||!attempt.viewOnly)
+          attempt={viewOnly:true,epoch:proof.epoch,generation,targetId:proof.targetId};
+        if(retryFocus.hidden)setTakeover(true,'仅观看');
+        return;
+      }
+      viewOnly=false;
+    }else if(previous&&(!attempt.retry||attempt.frameId===proof.frameId))return;
     const resume=m?.state==='LOCAL_READY';
     // Only the takeover button carries activation intent across the wire.
     const automatic=versioned?!explicit:recoveryView||resume||m?.confirm||proof.confirm||attempt?.retry;
@@ -475,7 +502,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const sent=player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
       ...(versioned||automatic?{automatic}:{}),...evidence,...binding(proof),...mediaVersion(),
       ...(versioned?{claim_id:attempt.claimId}:{}),shown:proof.shown});
-    if(sent===false){attempt=null;requested=false}
+    if(sent===false){attempt=null;requested=false;if(explicit)viewOnly=true}
   }
   function binding(m){
     return m?.targetId?{followId,targetId:m.targetId,targetRev:m.targetRev}:{};
@@ -545,7 +572,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     protectedMedia=restoring=releasing=false;
     close();view.remember();
     if(!switching){selected='';viewOnly=false;privateMode=false;$('#privacyCurtain').classList.add('hidden')}
-    if(disconnected){catalog.clear();choices=[]}
+    if(disconnected){catalog.clear();choices=[];keyboardUI.targetDraft('','')}
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
@@ -707,7 +734,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     viewportChanged(view.geometry());
     // A hidden or just-mounted stage can have a zero layout until the next paint.
     const initialViewport=viewportReport??{cssWidth:Math.max(1,innerWidth),cssHeight:Math.max(1,innerHeight),
-      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:preset.value,revision:++viewportRevision};
+      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:'auto',revision:++viewportRevision};
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
       ...(versioned?{mediaFragments:fragmentsProtocol,viewport:initialViewport}:{})});
@@ -747,11 +774,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     let orderedEpoch,lastPing=-Infinity;
     const ackFrame=(ack,video,meta)=>{
       if(ws!==frames)return;
-      if(video==='jpeg'&&selectedOffer){
-        qualityStatus.hidden=false;
-        clearTimeout(qualityNoticeTimer);
-        qualityNoticeTimer=setTimeout(()=>{qualityStatus.hidden=true},2600);
-      }
       if(versioned){
         if(meta&&accepts(meta))command({type:'painted',windowId:active,epoch:meta.epoch,ack,video,...mediaVersion()});
         return;
@@ -889,11 +911,14 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     catalog.bind(session);fileUI.bind(session);
     draftSession=session.csrf;
     keyboardUI.targetDraft(selected,draftSession);
+    syncHistory();
     caps=session.capabilities||{};capabilities();badge();
   },suspend(value){
+    const wasSuspended=suspended;
     suspended=value;
     if(value){stopRecovery();view.cancel();}
     enableInput(!!lease&&!masked&&!screenLease?.paused);
+    if(wasSuspended&&!value&&versioned&&selected&&!frames&&!document.hidden)open();
     if(!value)claimControl();
   },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
@@ -944,6 +969,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         setTakeover(true,'窗口在后台 · 仅观看');
       }
     }
+    if(viewOnly&&m.type==='acquired')return;
     if(versioned&&['acquired','released','focus','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
     if(versioned&&['acquired','focus'].includes(m.type)&&
        (!requested||!attempt||m.claim_id!==attempt.claimId||!frameReady(frame)))return;

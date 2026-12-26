@@ -102,12 +102,13 @@
   </g>
 </svg><strong>ChatGPTnx</strong></div>
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
+        <button id="historyButton" class="icon-button" data-open="historySheet" aria-controls="historySheet" aria-label="指令记录" aria-expanded="false"><i data-icon="history"></i></button>
         <button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button>
         <button id="more" class="icon-button" data-open="overlaySheet" aria-label="设置" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button>
       </div>
       <div class="target-row">
-        <button id="pick" class="target-pill" aria-label="选择窗口" aria-controls="filmstripTray" aria-expanded="false"><span class="target-face"><i data-icon="window"></i><span id="cTargetName" class="target-label">选择窗口</span><i data-icon="updown"></i></span></button>
-        <button id="home" class="target-pill" data-open="accountSheet" aria-label="电脑与账号接力" aria-expanded="false" aria-controls="accountSheet"><span class="target-face"><i data-icon="desktop"></i><span id="computerName" class="target-label">电脑</span><span id="routeBadge" hidden></span><i data-icon="down"></i></span></button>
+        <button id="pick" class="target-pill" aria-label="选择窗口" aria-controls="filmstripTray" aria-expanded="false"><span class="target-face"><span id="targetIcon"><i data-icon="window"></i></span><span id="cTargetName" class="target-label">选择窗口</span><i data-icon="updown"></i></span></button>
+        <button id="home" class="target-pill" data-open="accountSheet" aria-label="电脑与账号接力" aria-expanded="false" aria-controls="accountSheet"><span class="target-face"><i data-icon="desktop"></i><span id="computerName" class="target-label">电脑</span><span id="quotaBadge" hidden></span><i data-icon="down"></i></span></button>
       </div>
     </header>
     <div id="work" class="c-main">
@@ -122,37 +123,44 @@
       </div>
       <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
       <nav id="bar" aria-label="画面工具">
+        <button id="dockGrip" aria-label="移动工具栏"><i data-icon="grip"></i></button>
         <button class="icon-button" id="files" data-open="fileSheet" aria-label="发送文件到电脑" aria-controls="fileSheet" aria-expanded="false"><i data-icon="fileAdd"></i></button>
+        <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
+        <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
+        <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"></div>
         <button class="icon-button" id="full" aria-label="全屏"><i data-icon="full"></i></button>
-        <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"></div>
-        <button class="icon-button" id="touchMode" aria-label="切换直触与触控板" aria-pressed="false"><i data-icon="trackpad"></i></button>
-        <button class="icon-button" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="shortcuts"></i></button>
-        <small id="qualityStatus" role="status" hidden>画质已降级</small>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，滑动移动，双指滚动">
-        <svg class="watermark" viewBox="0 0 32 32" aria-hidden="true"><use href="#nx-brand"/></svg>
+        <canvas id="nxCloud" aria-hidden="true"></canvas>
         <span id="padRipple" aria-hidden="true"></span>
-        <button class="micro-anchor-hit" id="anchorDrag" aria-label="按住拖动"><i data-icon="touch"></i></button>
-        <button class="micro-anchor-hit" id="anchorScroll" aria-label="滑动滚动"><i data-icon="list"></i></button>
+      </div>
+      <div id="talkBar">
+        <div id="talkReview" hidden>
+          <button id="talkDiscard" class="icon-button" aria-label="清除草稿"><i data-icon="close"></i></button>
+          <textarea rows="2" id="talkDraft" aria-label="编辑指令" placeholder="输入到电脑…" maxlength="256" enterkeyhint="done" autocomplete="off" spellcheck="false"></textarea>
+          <button id="talkSend" aria-label="输入到电脑">输入</button>
+        </div>
+        <button id="talkHold" type="button" disabled>按住说话</button>
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
         <div id="systemBar">
           <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字">
           <button id="commitText" class="btn-brand" disabled><span>输入</span></button>
-          <button id="fallbackKeys">备用</button>
+          <button id="fallbackKeys">内置键盘</button>
         </div>
         <div id="candidateBar">
+          <button id="fnKey" aria-expanded="false" aria-controls="quickBar">Fn</button>
           <button id="systemKeys">系统</button>
           <div id="suggestions"></div>
           <button id="voice" class="icon-button" aria-label="语音" aria-pressed="false"><i data-icon="voice"></i><span class="sr-only">语音</span></button>
         </div>
         <div id="keyRows"></div>
+        <div id="quickBar" hidden>
+          <div id="keys" aria-label="快捷键"></div>
+          <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="settings"></i></button>
+        </div>
       </div>
       <span id="inputUpdate" role="status" hidden>直输停用，请更新电脑端</span>
-      <div id="quickBar" class="quick-bar" hidden>
-        <div class="quick-rail"><div id="keys" aria-label="快捷键"></div></div>
-        <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="添加快捷键"><i data-icon="add"></i></button>
-      </div>
       <div id="viewBar" class="quick-bar" hidden><span id="stageStatus" role="status">仅观看</span><button id="retryFocus" hidden><span>激活并接管</span></button></div>
     </div>
   </div>
@@ -177,11 +185,7 @@
   <section class="overlay-sheet compact-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-label="设置" hidden>
     <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
     <div class="sh-body sheet-content">
-      <section class="card settings-account">
-        <span class="win-icon" id="settingsAvatar" aria-hidden="true"><i data-icon="account"></i></span>
-        <span class="settings-account-copy"><span id="settingsAccount">暂无主用账号</span><small id="settingsQuota">额度暂不可用</small></span>
-        <button data-open="accountSheet" aria-label="切号，查看账号池"><span>切号</span></button>
-      </section>
+      <h2 class="settings-title">设置</h2>
       <section class="card settings-list">
         <div class="settings-row settings-choice-row">
           <i data-icon="theme"></i><span id="themeTitle">外观主题</span>
@@ -191,44 +195,43 @@
             <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
           </div>
         </div>
-        <button class="settings-row" id="openQuality" data-open="qualitySheet"><i data-icon="network"></i><span>连接与画质</span><span class="settings-value"><span id="qualityLabel">自动</span><i data-icon="next"></i></span></button>
-        <button class="settings-row" data-open="shortcutSheet"><i data-icon="shortcuts"></i><span>自定义快捷键</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" id="motionToggle" role="switch" aria-checked="true"><i data-icon="spark"></i><span>NX 粒子动效</span><span class="settings-value"></span></button>
+        <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>键盘与快捷键</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
       </section>
       <section class="card settings-list">
-        <button class="settings-row" data-open="fileSheet"><i data-icon="file"></i><span>发送文件到电脑</span><span class="settings-value"><i data-icon="next"></i></span></button>
-        <button class="settings-row" id="settingsResume" role="switch" aria-checked="false" disabled><i data-icon="activity"></i><span>任务接续</span><span class="settings-value">未开启</span></button>
+        <button class="settings-row" data-open="connectionSheet"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" data-open="pairSheet"><i data-icon="scan"></i><span>设备配对</span><span class="settings-value"><i data-icon="next"></i></span></button>
       </section>
     </div>
-    <div class="card settings-version"><span>当前版本</span><span>v<span id="mobileVersion">2.4.3</span></span></div>
+    <div class="card settings-version"><span>ChatGPTnx 手机 Web</span><span>v<span id="mobileVersion">2.4.5</span></span></div>
   </section>
-  <section class="overlay-sheet" id="qualitySheet" role="dialog" aria-modal="true" aria-labelledby="qualityTitle" hidden>
+  <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="qualityTitle">连接与画质</h2><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><h2 id="connectionTitle">连接</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
-      <section class="card settings-list">
-        <div class="settings-row settings-choice-row">
-          <span id="qualityPresetTitle">画质</span>
-          <div id="qualityPreset" class="choice-seg" role="radiogroup" aria-labelledby="qualityPresetTitle">
-            <button type="button" role="radio" data-value="auto" aria-checked="true"><span>自动</span></button>
-            <button type="button" role="radio" data-value="hd" aria-checked="false" tabindex="-1"><span>清晰</span></button>
-            <button type="button" role="radio" data-value="smooth" aria-checked="false" tabindex="-1"><span>流畅</span></button>
-          </div>
-        </div>
-        <button class="settings-row" id="reconnectStage">重新连接<i data-icon="refresh"></i></button>
-      </section>
-      <section class="card">
-          <button class="settings-row" id="assistPad" role="switch" aria-checked="false">辅助拖动与滚轮<span class="settings-value">未开启</span></button>
-          <div class="more-actions">
-            <button id="releaseControl" hidden>释放控制</button>
-            <button id="stagePaste">发送剪贴板</button>
-            <button id="zoomPill"><span>缩放复原</span></button>
-            <button class="btn-diag-act"><i data-icon="refresh"></i><span>刷新画面</span></button>
-            <button class="btn-diag-act primary"><i data-icon="privacy"></i><span>隐私遮罩</span></button>
-            <button class="aux-btn">双击</button><button class="aux-btn">右键</button>
-            <button class="aux-btn">中键</button><button class="aux-btn">后退</button><button class="aux-btn" id="slowBtn">慢速</button>
-            <button class="c-stop-btn" id="control">结束远控</button>
-          </div>
-      </section>
+      <div class="card connection-line"><i data-icon="desktop"></i><strong id="connectionHost"></strong><span id="connectionRoute"></span></div>
+      <button class="settings-row card" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
+    </div>
+  </section>
+  <section class="overlay-sheet" id="historySheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle" hidden>
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="historyTitle">指令记录</h2><button id="clearHistory">清空</button><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <div class="sh-body sheet-content" id="historyList"></div>
+  </section>
+  <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="actionTitle">更多操作</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <div class="sh-body sheet-content">
+      <div class="card settings-list">
+        <button class="settings-row" id="stagePaste"><i data-icon="list"></i>发送剪贴板</button>
+        <button class="settings-row" id="zoomPill"><i data-icon="shrink"></i><span>缩放复原</span></button>
+        <button class="settings-row btn-diag-act"><i data-icon="refresh"></i>刷新画面</button>
+        <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>
+      </div>
+      <div class="card settings-list">
+        <button class="settings-row" id="releaseControl" hidden><i data-icon="desktop"></i>仅观看</button>
+        <button class="settings-row c-stop-btn" id="control"><i data-icon="close"></i>结束远控</button>
+      </div>
     </div>
   </section>
   <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>

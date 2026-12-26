@@ -1,63 +1,175 @@
 import {el,button} from './control.js?v=__NXV__';
 export function keyboard(send,can,note){
-  const voice=document.querySelector('#voice');
-  let recognition,finishing;
-  function indicator(active){
+  const $=id=>document.getElementById(id);
+  const voice=$('voice'),talk=$('talkBar'),hold=$('talkHold'),review=$('talkReview');
+  const draft=$('talkDraft'),discard=$('talkDiscard'),submit=$('talkSend');
+  const history=[];
+  let mic,gesture,dictated=false,editing=false,sending=false;
+  const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
+  function remember(text,voice){
+    history.unshift({text,time:Date.now(),voice});
+    if(history.length>20)history.pop();
+  }
+  function syncTalk(){
+    const state=gesture?.cancel?'cancel':mic?.stopping?'finishing':mic?'listening':review.hidden?'idle':'review';
+    const active=state==='listening';
+    talk.dataset.state=state;
+    hold.disabled=!ready()||sending||state==='finishing';
+    hold.hidden=!review.hidden;
+    hold.textContent=state==='cancel'?'松开取消':state==='finishing'?'正在识别…':
+      active?(mic.ended?'松开查看草稿':gesture?'松开结束 · 上滑取消':'正在聆听'):'按住说话';
+    hold.setAttribute('aria-pressed',String(active));
     voice.setAttribute('aria-pressed',String(active));
     voice.querySelector('span').textContent=active?'聆听中':'语音';
+    draft.readOnly=discard.disabled=sending;
+    submit.disabled=review.hidden||!ready()||sending||editing||!draft.value.trim();
+  }
+  function abortMic(){
+    const old=mic;
+    mic=null;
+    if(!old)return;
+    clearTimeout(old.timer);
+    try{old.api?.abort()}catch{}
   }
   function cancelVoice(){
-    const current=recognition;
-    recognition=null;
-    clearTimeout(finishing);
-    indicator(false);
-    try{current?.abort()}catch{}
+    clearTimeout(gesture?.timer);
+    gesture=null;
+    abortMic();
+    syncTalk();
+  }
+  function clearTalk(){
+    draft.blur();
+    draft.value='';
+    review.hidden=true;
+    sending=editing=dictated=false;
+    syncTalk();
+  }
+  function canDraft(){
+    if(!ready()||sending)return false;
+    if(raw){note('请先选字或清除拼音');return false}
+    if(composing||field.value){note('请先输入或清空文字');return false}
+    return true;
+  }
+  function editTalk(text='',speech=false){
+    if(!canDraft())return false;
+    if(!review.hidden&&draft.value&&draft.value!==text){
+      note('请先处理当前草稿');
+      return false;
+    }
+    toggle(false);
+    draft.value=text;
+    dictated=speech;
+    review.hidden=false;
+    syncTalk();
+    if(!speech)draft.focus({preventScroll:true});
+    return true;
+  }
+  // Speech never enters the remote input queue. Wait for both release and
+  // recognition completion, then detach the recognizer before editing.
+  function finishVoice(current,error){
+    if(mic!==current)return;
+    current.ended=true;
+    current.error=error;
+    clearTimeout(current.timer);
+    if(gesture)return syncTalk();
+    mic=null;
+    if(!ready())return syncTalk();
+    const text=current.text.trim();
+    if(!text||error)note(error||'未听到语音，可直接输入文字');
+    if(!editTalk(text,!!text))syncTalk();
   }
   function stopVoice(){
-    const current=recognition;
-    if(!current)return;
-    indicator(false);
-    // Allow the final transcript, but never let a late result overwrite an edit.
-    finishing=setTimeout(()=>{if(recognition===current)cancelVoice()},1500);
-    try{current.stop()}catch{cancelVoice();note('语音已停止')}
+    const current=mic;
+    if(!current||current.stopping)return;
+    if(current.ended)return finishVoice(current,current.error);
+    current.stopping=true;
+    syncTalk();
+    // Some engines never call onend after stop(). Keep final text only.
+    clearTimeout(current.timer);
+    current.timer=setTimeout(()=>{
+      if(mic!==current)return;
+      finishVoice(current);
+      try{current.api.abort()}catch{}
+    },1800);
+    try{current.api.stop()}catch{cancelVoice();editTalk();note('语音中断，请直接输入文字')}
   }
   function dictate(){
-    if(!enabled())return;
-    cancelVoice();
+    if(!(gesture?ready():enabled())||!canDraft()||!review.hidden||mic)return;
+    const current=mic={text:'',committed:0};
     const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-    if(!window.isSecureContext||!SR){
-      note('当前浏览器不支持语音，请使用内置键盘');
-      return;
-    }
-    if(raw)return note('请先选字或清除拼音');
-    let committed=0;
+    if(!window.isSecureContext||!SR)return finishVoice(current,'当前浏览器不支持语音，请直接输入文字');
     try{
-      const current=recognition=new SR();
-      current.lang='zh-CN';
-      current.interimResults=false;
-      current.continuous=true;
-      current.onresult=e=>{
-        if(current!==recognition)return;
-        while(committed<e.results.length&&e.results[committed].isFinal){
-          const text=e.results[committed++][0].transcript;
-          if(text&&!input('text',text))return cancelVoice();
+      const api=current.api=new SR();
+      api.lang='zh-CN';
+      api.interimResults=false;
+      api.continuous=true;
+      api.onresult=e=>{
+        if(mic!==current||current.ended)return;
+        if(!ready())return cancelVoice();
+        while(current.committed<e.results.length&&e.results[current.committed].isFinal){
+          current.text+=e.results[current.committed++][0].transcript;
         }
       };
-      current.onerror=e=>{
-        if(current!==recognition)return;
-        cancelVoice();
-        note(globalThis.NXNotifications.failure(e.error,'语音中断'));
+      api.onerror=e=>{
+        if(mic!==current||current.ended)return;
+        finishVoice(current,globalThis.NXNotifications.failure(e.error,'语音中断')+'，可直接输入文字');
       };
-      current.onend=()=>{
-        if(current!==recognition)return;
-        recognition=null;
-        cancelVoice();
-      };
-      indicator(true);
-      current.start();
-    }catch{cancelVoice();note('无法启动语音，请使用键盘听写')}
+      api.onend=()=>{if(!current.ended)finishVoice(current)};
+      current.timer=setTimeout(()=>{if(mic===current)stopVoice()},60000);
+      syncTalk();
+      api.start();
+    }catch{finishVoice(current,'无法启动语音，请直接输入文字')}
   }
-  const $=id=>document.getElementById(id);
+  hold.oncontextmenu=e=>e.preventDefault();
+  hold.onpointerdown=e=>{
+    if(!e.isPrimary||e.button!==0||gesture||mic||!canDraft())return;
+    e.preventDefault();
+    hold.setPointerCapture(e.pointerId);
+    const token=gesture={id:e.pointerId,y:e.clientY};
+    token.timer=setTimeout(()=>{if(gesture===token&&!token.cancel)dictate()},260);
+  };
+  function checkSlide(e){
+    if(gesture?.id!==e.pointerId||gesture.cancel||gesture.y-e.clientY<48)return;
+    gesture.cancel=true;
+    clearTimeout(gesture.timer);
+    abortMic();
+    syncTalk();
+  }
+  hold.onpointermove=checkSlide;
+  hold.onpointerup=e=>{
+    if(gesture?.id!==e.pointerId)return;
+    checkSlide(e);
+    const token=gesture;
+    clearTimeout(token.timer);
+    gesture=null;
+    if(token.cancel||!ready())return cancelVoice();
+    if(mic)stopVoice();
+    else editTalk();
+  };
+  hold.onpointercancel=hold.onlostpointercapture=e=>{if(gesture?.id===e.pointerId)cancelVoice()};
+  hold.onclick=e=>{if(!e.detail&&!mic&&review.hidden)editTalk()};
+  draft.oncompositionstart=()=>{editing=true;syncTalk()};
+  draft.oncompositionend=()=>{editing=false;syncTalk()};
+  draft.oninput=syncTalk;
+  draft.onkeydown=e=>{
+    if(e.isComposing||editing)return;
+    if(e.key==='Enter')e.preventDefault();
+    if(e.key==='Escape'&&!sending)clearTalk();
+  };
+  discard.onclick=()=>{if(!sending)clearTalk()};
+  submit.onpointerdown=e=>e.preventDefault();
+  submit.onclick=()=>{
+    if(submit.disabled||review.hidden||editing||!canDraft())return;
+    if(flight||pending.length)return note('请等待上一条输入确认');
+    const value=draft.value,session=draftSession,target=draftTarget;
+    sending=true;
+    if(!input('text',value,true,()=>{
+      if(session!==draftSession||target!==draftTarget)return;
+      remember(value,dictated);
+      clearTalk();
+    }))sending=false;
+    syncTalk();
+  };
   // Composition and drafts stay on the phone until explicitly submitted.
   const sheet=$('kbdSheet'),suggest=$('suggestions'),rows=$('keyRows');
   const segmenter=typeof Intl!=='undefined'&&typeof Intl.Segmenter==='function'&&
@@ -210,7 +322,9 @@ export function keyboard(send,can,note){
   const drafts=new Map();
   function targetDraft(target,session=draftSession){
     if(target===draftTarget&&session===draftSession)return;
-    if(session!==draftSession)drafts.clear();
+    cancelVoice();
+    clearTalk();
+    if(session!==draftSession){drafts.clear();history.length=0}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
       drafts.set(draftTarget,field.value);
@@ -225,6 +339,7 @@ export function keyboard(send,can,note){
   }
   function syncField(){
     commit.disabled=submitting||composing||!field.value||!enabled();
+    syncTalk();
   }
   field.addEventListener('compositionstart',()=>{composing=true;syncField()});
   field.addEventListener('compositionend',()=>{composing=false;syncField()});
@@ -238,6 +353,7 @@ export function keyboard(send,can,note){
     submitting=true;
     if(!input('text',value,false,()=>{
       if(target!==draftTarget||session!==draftSession)return;
+      if(session&&target)remember(value,false);
       if(field.value===value)field.value='';
       submitting=false;syncField();
     }))submitting=false;
@@ -252,12 +368,13 @@ export function keyboard(send,can,note){
     try{sessionStorage.setItem('nx-keyboard',native?'system':'fallback')}catch{}
     raw='';candidates();nativeMode(native);
   }
-  let useSystem=true;
-  try{useSystem=sessionStorage.getItem('nx-keyboard')!=='fallback'}catch{}
+  let useSystem=false;
+  try{useSystem=sessionStorage.getItem('nx-keyboard')==='system'}catch{}
   nativeMode(useSystem);
   $('fallbackKeys').onclick=()=>chooseMode(false);
   $('systemKeys').onclick=()=>chooseMode(true);
   function interrupt(){
+    draft.blur();editing=sending=false;
     field.blur();composing=false;submitting=false;syncField();
     stopLocal();
     const interrupted=flight||pending.length;
@@ -281,7 +398,9 @@ export function keyboard(send,can,note){
       refreshGuard();
     });
     local.id='resumeInput';
-    $('keys').before(local);
+    // The Fn rail lives inside the inert keyboard when collapsed.
+    // Recovery must remain operable even while direct input is suspended.
+    talk.before(local);
   }
   function clearWarning(){
     const toast=$('notice');
@@ -289,12 +408,21 @@ export function keyboard(send,can,note){
   }
   function clear(){
     interrupt();
+    clearTalk();
     clearWarning();
   }
   addEventListener('online',refreshGuard);
   addEventListener('focus',refreshGuard);
   function toggle(open){
     stopLocal();
+    if(open&&!review.hidden){
+      if(sending||draft.value){
+        note(sending?'正在等待电脑确认':'请先输入或清除草稿');
+        if(!sending)draft.focus({preventScroll:true});
+        return;
+      }
+      clearTalk();
+    }
     sheet.inert=!open;
     syncField();
     if(!open)field.blur();
@@ -303,10 +431,14 @@ export function keyboard(send,can,note){
     $('keyboard').classList.toggle('active',open);
   }
   document.addEventListener('pointerdown',e=>{
+    if(gesture&&gesture.id!==e.pointerId){
+      cancelVoice();e.preventDefault();e.stopPropagation();return;
+    }
     if(e.target===field)return;
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
+    if(talk.contains(e.target))return;
     const shortcut=e.target.closest('#keys button,#resumeInput');
     if(e.target.closest('#shortcutSheet,[data-open]'))return;
     if(!sheet.contains(e.target)&&!shortcut){
@@ -358,9 +490,11 @@ export function keyboard(send,can,note){
   drawKeys();candidates();
   addEventListener('blur',interrupt);
   addEventListener('offline',interrupt);
+  addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
   return {dictate,cancelVoice,stopVoice,listening:()=>voice.getAttribute('aria-pressed')==='true',
-    toggle,refreshGuard,clear,runShortcut,targetDraft,paste:()=>paste(true)};
+    toggle,refreshGuard,clear,runShortcut,targetDraft,paste:()=>paste(true),
+    editTalk,history:()=>history.map(entry=>({...entry})),clearHistory:()=>{history.length=0}};
 }
 
 // Generated by tools/build_pinyin.py

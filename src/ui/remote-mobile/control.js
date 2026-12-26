@@ -15,17 +15,17 @@ const percent=w=>Number.isFinite(w?.remaining)?w.remaining+'%':'—';
 function quota(w,mini){
   const track=el(mini?'m-track':'q-track'),fill=el(mini?'m-fill':'q-fill');
   fill.style.width=Number.isFinite(w.remaining)?percent(w):'0';
-  if(w.remaining!=null&&w.remaining<=10)fill.style.background='var(--danger)';
+  if(Number.isFinite(w.remaining)&&w.remaining<=15)fill.style.background='var(--danger)';
   track.append(fill);
   if(mini){
     const line=el('m-bar',w.label);
     line.append(track,percent(w));return line;
   }
   const head=el('q-head'),box=el('');
-  head.append(el('q-lbl',w.label+' 剩余'),el('q-pct',percent(w)));
+  head.append(el('q-lbl',({'5h':'5 小时','周':'本周'}[w.label]||w.label)+' 剩余'),el('q-pct',percent(w)));
   box.append(head,track);
-  if(w.resetsAt)box.append(el('q-reset',new Date(w.resetsAt*1000).toLocaleString('zh-CN',
-    {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})+' 重置'));
+  const reset=stamp(w.resetsAt);
+  if(reset)box.append(el('q-reset',reset+' 重置'));
   return box;
 }
 function billingMoney(value){
@@ -108,77 +108,146 @@ function usageCard(usage){
   }
   return card;
 }
-export function render(s,write,post,refresh){
-  const a=s.current,r=s.resume;
-  const setResume=()=>{
+function stamp(seconds){
+  if(!Number.isFinite(seconds)||seconds<=0)return '';
+  const time=new Date(seconds*1000);
+  return Number.isNaN(time.getTime())?'':time.toLocaleString('zh-CN',
+    {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+}
+function badge(account){
+  const node=$('#quotaBadge');
+  if(!node)return;
+  const low=(account?.windows||[]).filter(w=>Number.isFinite(w.remaining)&&w.remaining<=15)
+    .sort((a,b)=>a.remaining-b.remaining)[0];
+  node.hidden=!low;
+  node.textContent=low?percent(low):'';
+  node.title=low?low.label+' 剩余 '+percent(low):'';
+}
+function description(title,hint){
+  const box=el('');
+  box.append(el('pool-name',title));
+  if(hint)box.append(el('target-sub',hint));
+  return box;
+}
+function relayOptions({resume:r,autoNextId},others,write,post){
+  const section=el('card relay-options'),relay=el('pool-main'),resume=el('pool-main');
+  const auto=others.find(o=>o.id===autoNextId);
+  const hint=!r.autoRelay?'可在电脑端设置':auto?'额度用尽后切换至 '+auto.name:
+    autoNextId===''?'当前没有自动接力目标':'额度用尽时自动切换账号';
+  const state=typeof r.autoRelay!=='boolean'?'状态未知':r.autoRelay?'已开启':'已关闭';
+  relay.append(description('自动接力',hint),el('settings-value',state+' · 电脑端','span'));
+  const toggle=button('toggle'+(r.enabled?' on':''),'',()=>{
     if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
     post('resume/toggle',{enabled:!r.enabled});
-  };
-  const resume=$('#settingsResume');
-  resume.disabled=!write;
-  resume.onclick=setResume;
-  resume.setAttribute('aria-checked',String(r.enabled));
-  resume.querySelector('.settings-value').textContent=r.enabled?'已开启':'未开启';
-  $('#settingsAccount').textContent=a?[a.name,a.plan].filter(Boolean).join(' · '):'暂无主用账号';
-  $('#settingsAvatar').textContent=a?.name?Array.from(a.name)[0]:'—';
-  const quotas=(a?.windows||[]).filter(w=>Number.isFinite(w.remaining));
-  $('#settingsQuota').textContent=quotas.map(w=>w.label+(w.label==='5h'?' ':'')+'剩 '+percent(w)).join(' · ')||'额度暂不可用';
-  const panel=$('#panel');
-  // The tab refresh and the catalogue can deliver the same revision while
-  // a tap is in flight. Keep confirmation only for this unchanged account set.
-  const pending=write&&!s.switching.active&&s.revision!=null&&panel.dataset.revision===String(s.revision)
-     &&panel.querySelector('.confirm-bar:not([hidden])')?.dataset.account;
-  panel.dataset.revision=String(s.revision);
+  });
+  toggle.id='settingsResume';
+  toggle.disabled=!write;
+  toggle.setAttribute('role','switch');
+  toggle.setAttribute('aria-label','任务接续');
+  toggle.setAttribute('aria-checked',String(!!r.enabled));
+  toggle.append(el('toggle-knob'));
+  resume.append(description('任务接续','切号后继续未完成的任务'),toggle);
+  section.append(relay,resume);
+  return section;
+}
+function activity(s){
+  const body=el('relay-body'),last=s.lastSwitch;
+  if(last){
+    const target=s.accounts.find(o=>o.id===last.target);
+    const label=last.ok?'最近切换成功':'最近切换未完成';
+    body.append(description(label,[target?.name,stamp(last.at)].filter(Boolean).join(' · ')));
+  }
+  const r=s.resume;
+  for(const [title,group] of [['最近接续',r.latest],['此前待接续',r.active]]){
+    if(!group)continue;
+    const summary=[['done','完成'],['waiting','等待'],['blocked','受阻'],['failed','失败']]
+      .filter(([key])=>group[key]>0).map(([key,label])=>label+' '+group[key]);
+    body.append(description(title+' · '+group.label,[stamp(group.updatedAt),...summary].filter(Boolean).join(' · ')));
+  }
+  if(r.unavailable||!body.childElementCount)body.append(el('target-sub',r.unavailable?'暂时无法读取接续状态':'暂无接续记录'));
+  return body;
+}
+function candidate(other,next,write,revision,pending,post){
+  const item=el(next?'pool-item relay-next':'pool-item'),row=el('pool-main'),bars=el('pool-bars');
+  const box=description((next?'下一棒 · ':'')+other.name);
+  if(other.plan&&!next)box.append(el('tag',other.plan));
+  for(const w of other.windows||[])bars.append(quota(w,true));
+  if(!bars.childElementCount)bars.textContent='额度暂不可用';
+  box.append(bars);
+  const bar=el('confirm-bar'),actions=el('confirm-btns');
+  bar.dataset.account=other.id;
+  bar.hidden=pending!==String(other.id);
+  const accept=button('btn-cfm-ok','确认切换',()=>{
+    if(!bar.hidden&&bar.isConnected&&write){
+      bar.hidden=true;
+      post('accounts/switch',{id:other.id,revision});
+    }
+  });
+  const change=button('btn-sw'+(next?'':' alt'),'切换',()=>{
+    for(const b of document.querySelectorAll('#panel .confirm-bar'))b.hidden=true;
+    bar.hidden=false;
+    bar.scrollIntoView({block:'nearest'});
+  });
+  change.setAttribute('aria-label',next?'切换下一棒':'切换至'+other.name);
+  change.disabled=!write;
+  actions.append(button('btn-cfm-cancel','取消',()=>{bar.hidden=true;change.focus()}),accept);
+  bar.append(el('confirm-msg','确认切换至「'+other.name+'」？'),actions);
+  row.append(box,change);
+  item.append(row,bar);
+  return item;
+}
+export function render(s,write,post,refresh){
+  const panel=$('#panel'),a=s.current;
+  badge(a);
+  if(panel.dataset.revision===undefined)$('#accountSheet').addEventListener('sheetclose',()=>{
+    for(const bar of panel.querySelectorAll('.confirm-bar'))bar.hidden=true;
+  });
+  // A status refresh may arrive between pressing Switch and confirming. Never
+  // carry approval across revisions, lost write access, or a switch in progress.
+  const canSwitch=write&&!s.switching.active&&s.revision!=null;
+  const pending=canSwitch&&panel.dataset.revision===String(s.revision)
+    &&panel.querySelector('.confirm-bar:not([hidden])')?.dataset.account;
+  const previous=new Map(Array.from(panel.querySelectorAll('details[data-section]'),d=>[d.dataset.section,d.open]));
+  function detail(key,label,body,startOpen=false){
+    const box=el('card relay-detail','','details');
+    box.dataset.section=key;
+    box.open=previous.get(key)??startOpen;
+    box.append(el('',label,'summary'),body);
+    return box;
+  }
   const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
-  if(a)tags.append(el('tag ok','当前主用'),el('tag',a.plan||'—'));
+  if(a&&a.plan)tags.append(el('tag',a.plan));
+  if(s.switching.active)tags.append(el('tag',s.switching.target?'正在切换至 '+s.switching.target:'切换中'));
   name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
   const sync=button('btn-refresh','刷新',async()=>{
     sync.disabled=true;sync.classList.add('spin');
     try{await refresh()}finally{sync.disabled=false;sync.classList.remove('spin')}
   });
-  sync.prepend($('#refresh svg').cloneNode(true));
+  const icon=$('#refresh svg');
+  if(icon)sync.prepend(icon.cloneNode(true));
   top.append(name,sync);
   const stack=el('q-stack');
   for(const w of a?.windows||[])stack.append(quota(w,false));
   if(!stack.childElementCount)stack.append(el('q-reset','额度暂不可用'));
   hero.append(top,stack);
-  panel.replaceChildren(hero);
-  const pool=el('card pool-list'),section=el(''),title=el('sec-title','账号池'),heading=el('sec-head');
-  for(const other of s.accounts.filter(o=>!o.current&&o.id!==a?.id).sort((x,y)=>(y.id===s.nextId)-(x.id===s.nextId))){
-    const next=other.id===s.nextId,item=el('pool-item'),row=el('pool-main'),box=el(''),bars=el('pool-bars');
-    box.append(el('pool-name',other.name,'span'));
-    if(next)box.append(el('tag ok','下一棒'));
-    if(other.plan)box.append(el('tag',other.plan));
-    for(const w of other.windows)bars.append(quota(w,true));
-    if(!bars.childElementCount)bars.textContent='额度暂不可用';
-    box.append(bars);
-    const bar=el('confirm-bar'),actions=el('confirm-btns');
-    bar.dataset.account=other.id;
-    bar.hidden=pending!==String(other.id);
-    const confirm=button('btn-cfm-ok','',()=>{if(!bar.hidden&&bar.isConnected)post('accounts/switch',{id:other.id,revision:s.revision})});
-    confirm.append(el('','确认','span'));
-    actions.append(button('btn-cfm-cancel','取消',()=>bar.hidden=true),confirm);
-    bar.append(el('confirm-msg','确认切换至「'+other.name+'」？'),actions);
-    const change=button('btn-sw'+(next?'':' alt'),next?'切换下一棒':'切换',()=>{
-      for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
-      bar.hidden=false;
-    });
-    change.disabled=!write||s.switching.active;
-    row.append(box,change);item.append(row,bar);pool.append(item);
+  const others=s.accounts.filter(o=>!o.current&&o.id!==a?.id);
+  const next=others.find(o=>o.id===s.nextId),pool=el('relay-body pool-list');
+  for(const other of others){
+    const item=candidate(other,other===next,canSwitch,s.revision,pending,post);
+    if(other===next)hero.append(item);
+    else pool.append(item);
   }
-  heading.append(title);
-  section.append(heading,pool);
-  if(!pool.childElementCount)pool.append(el('target-sub','暂无其他账号'));
-  panel.append(section);
-  if(s.switching.active)tags.append(el('tag','切换中'));
-  const card=el('card'),line=el('pool-main'),desc=el('');
-  desc.append(el('pool-name','任务接续'));
-  const toggle=button('toggle'+(r.enabled?' on':''),'',setResume);
-  toggle.disabled=!write;toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','自动接续');
-  toggle.setAttribute('aria-checked',String(r.enabled));toggle.append(el('toggle-knob'));
-  line.append(desc,toggle);card.append(line);
-  panel.append(card);
-  if(s.provider_accounts?.length)panel.append(providerAccounts(s.provider_accounts,write,post));
-  if(s.provider_savings?.ok)panel.append(subscriptionCard(s.provider_savings));
-  if(s.usage)panel.append(usageCard(s.usage));
+  if(!next)hero.append(el('target-sub',others.length?'暂无推荐的下一棒':'暂无其他账号'));
+  const sections=[hero,relayOptions(s,others,write,post)];
+  if(pool.childElementCount)sections.push(detail('accounts','更多账号（'+pool.childElementCount+'）',pool,!next));
+  sections.push(detail('resume','接续记录',activity(s)));
+  if(s.usage){
+    const body=el('relay-body');
+    body.append(el('target-sub','电脑端各工具合计'),usageCard(s.usage));
+    sections.push(detail('usage','用量详情',body));
+  }
+  if(s.provider_accounts?.length)sections.push(providerAccounts(s.provider_accounts,write,post));
+  if(s.provider_savings?.ok)sections.push(subscriptionCard(s.provider_savings));
+  panel.dataset.revision=String(s.revision);
+  panel.replaceChildren(...sections);
 }
