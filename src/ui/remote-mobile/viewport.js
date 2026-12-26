@@ -4,109 +4,41 @@ const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 
 // Presentation only: never delay cursor packets on painting or a layout read.
-function padFeedback(work){
-  const field=$('#nxCloud'),ticks=$('#edgeWheel');
-  const c=field.getContext('2d'),edge=ticks.getContext('2d');
-  if(!c||!edge||!window.ResizeObserver)return;
+function padFeedback(){
+  const ticks=$('#edgeWheel'),edge=ticks.getContext('2d');
+  if(!edge||!window.ResizeObserver)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-  const {min,max,sin,cos,PI,exp}=Math;
-  let w=0,h=0,tw=0,th=0,ink,pressed=false;
-  let x=0,y=0,dx=0,dy=0,weight=0,last=0,frame=0,timer=0;
-
-  function drawTicks(lift=0){
-    if(!tw||!th)return;
-    edge.clearRect(0,0,tw,th);
-    const gap=min(12.2,th/9),center=th*.47;
-    const r=max(-2.85,min(2.85,lift/12));
-    edge.lineCap='round';
-    for(let i=-3;i<=3;i++){
-      const strength=max(0,1-Math.abs(r-i));
-      const p=center+gap*i,width=5.5+strength*(lift?8:5);
-      edge.strokeStyle='rgba(40,45,51,'+(.25+strength*(lift ? .61 : .33))+')';
-      edge.lineWidth=.9+strength*.9;
-      edge.beginPath();
-      edge.moveTo(tw-11-width,p);
-      edge.lineTo(tw-11,p);
-      edge.stroke();
-    }
-  }
-
-  function wake(){
-    clearTimeout(timer);
-    if(!frame&&!document.hidden&&!work.inert&&w&&h)frame=requestAnimationFrame(draw);
-  }
-  function draw(now){
+  let width=0,height=0,position=0,goal=0,frame=0,last=0;
+  function paint(now){
     frame=0;
-    if(!w||!h||document.hidden||work.inert)return;
-    const still=reduced.matches;
-    const time=still?0:now/1000,mix=still?1:1-exp(-min(70,now-last)/84);
+    if(!width||!height)return;
+    const dt=Math.min(50,now-last);
     last=now;
-    dx+=(x-dx)*mix;
-    dy+=(y-dy)*mix;
-    weight+=(Number(pressed)-weight)*mix;
-    const scale=min(1,w/293,h/100),breath=sin(time*.86);
-    c.clearRect(0,0,w,h);
-    c.save();
-    c.translate(w/2+11*dx,h/2+7*dy);
-    c.scale(scale,scale);
-    c.lineWidth=.39+.12*weight;
-    c.strokeStyle=ink;
-    // Threads meet near the crests and separate as the slope increases.
-    for(let k=-5;k<=5;k++){
-      const lane=k/5;
-      const phase=lane*(.61+.04*breath+.17*weight)+.09*sin(.71*time)+.4*dx;
-      const height=18.4+.85*breath+weight*3+lane*.8;
-      c.beginPath();
-      for(let u=-110;u<=110;u+=2){
-        const v=height*sin(u*PI/(81+lane*4)+phase)
-          +2.4*dy*cos(.06*u+lane)+.7*sin(.045*u+time+lane);
-        c.lineTo(u,v);
-      }
-      c.stroke();
+    const remaining=goal-position;
+    position+=reduced.matches||Math.abs(remaining)<.025?remaining:remaining*(1-Math.exp(-dt/32));
+    edge.clearRect(0,0,width,height);
+    const gap=Math.min(15,height/13),center=height*.45;
+    for(let i=-5;i<=5;i++){
+      const weight=Math.max(0,1-Math.abs(i-position)/1.9);
+      edge.fillStyle='rgba(24,24,24,'+(.19+weight*(position ? .66 : .18))+')';
+      edge.beginPath();
+      edge.arc(width-15,center+i*gap,1.75+weight*(position?1.25:.3),0,2*Math.PI);
+      edge.fill();
     }
-    c.restore();
-    if(still)return;
-    if(Math.abs(x-dx)+Math.abs(y-dy)+Math.abs(Number(pressed)-weight)>.005)wake();
-    else timer=setTimeout(wake,56);
+    if(position!==goal)frame=requestAnimationFrame(paint);
   }
-  function size(canvas,ctx,dpr){
-    const width=canvas.clientWidth,height=canvas.clientHeight;
-    canvas.width=Math.round(width*dpr);
-    canvas.height=Math.round(height*dpr);
-    if(width&&height)ctx.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
-    return [width,height];
+  function drawTicks(lift=0){
+    goal=Math.max(-5,Math.min(5,lift/7));
+    if(!frame)frame=requestAnimationFrame(paint);
   }
-  function measure(){
-    const dpr=min(3,devicePixelRatio||1);
-    [w,h]=size(field,c,max(2,dpr));
-    [tw,th]=size(ticks,edge,dpr);
-    ink=c.createLinearGradient(-110,0,110,0);
-    for(const [at,alpha] of [[0,0],[.13,.11],[.34,.42],[.55,.4],[.78,.29],[1,0]])
-      ink.addColorStop(at,'rgba(92,108,129,'+alpha+')');
+  new ResizeObserver(()=>{
+    const dpr=Math.min(3,devicePixelRatio||1);
+    width=ticks.clientWidth;height=ticks.clientHeight;
+    ticks.width=Math.round(width*dpr);ticks.height=Math.round(height*dpr);
+    edge.setTransform(dpr,0,0,dpr,0,0);
     drawTicks();
-    wake();
-  }
-  const resize=new ResizeObserver(measure);
-  resize.observe(field);
-  resize.observe(ticks);
-  new MutationObserver(wake).observe(work,{attributeFilter:['inert']});
-  document.addEventListener('visibilitychange',wake);
-  reduced.addEventListener?.('change',wake);
-  return {
-    drawTicks,
-    touch(e,rect){
-      if(reduced.matches)return;
-      pressed=true;
-      x=clamp(2*(e.clientX-rect.left)/rect.width,2)-1;
-      y=clamp(2*(e.clientY-rect.top)/rect.height,2)-1;
-      wake();
-    },
-    release(){
-      if(!pressed)return;
-      pressed=false;x=y=0;
-      wake();
-    }
-  };
+  }).observe(ticks);
+  return {drawTicks};
 }
 
 export function viewport(send,discardMove,release,inputLease,changed,horizontalWheel,sustainedMouse=()=>false){
@@ -114,7 +46,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   const split=$('#split');
   let controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
-  const feedback=padFeedback(work);
+  const feedback=padFeedback();
   let origin,gestureLease,held,drag,two,swipe,padWidth;
   let full=stage.matches(':fullscreen,.immersive');
   const direct=()=>origin===area&&!full;
@@ -212,7 +144,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function endSwipe(){
-    feedback?.release();
     if(swipe?.edge){
       clearTimeout(swipe.idle);
       delete track.dataset.edgeScroll;
@@ -365,7 +296,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
       held=false;multi=true;track.classList.remove('drag-on');
-      feedback?.release();
       const [cx,cy,gap]=pair();
       two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:!moved};
       return;
@@ -381,7 +311,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       track.dataset.edgeScroll='idle';
       return;
     }
-    if(pad)feedback?.touch(e,rect);
     if(gestureLease)hold=setTimeout(()=>{
       if(!authorized()||!sustainedMouse())return;
       held=true;
@@ -396,7 +325,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       fingers.set(e.pointerId,e);
       return edgeMove(swipe,e,prev);
     }
-    if(!multi&&origin===track)feedback?.touch(e,swipe.rect);
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
       if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)two.tap=false;
@@ -579,6 +507,28 @@ function anchorActions(trigger,menu){
 
 export function tools(cancel,film,keyboard){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
+  // Reuse one selector: search on the landing page, switch windows in the dock.
+  const selector=$('#pick'),dockRow=$('#inputBar');
+  function placeControls(){
+    const home=page.classList.contains('landing');
+    if(home&&selector.parentNode!==header)header.append(selector);
+    if(!home&&selector.parentNode!==dockRow)$('#more').after(selector);
+  }
+  placeControls();
+  new MutationObserver(placeControls).observe(page,{attributeFilter:['class']});
+  // Anchor the picker to the divider without animating the live video or its hit map.
+  function measureDeck(){
+    const row=$('#bar').getBoundingClientRect(),bounds=page.getBoundingClientRect();
+    if(!row.width||page.classList.contains('landing')||fullscreen())return;
+    const wide=getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()==='1';
+    if(dockRow.offsetHeight)page.style.setProperty('--dock-height',dockRow.offsetHeight+'px');
+    page.style.setProperty('--pad-top',wide?'0px':Math.round(row.top-bounds.top)+'px');
+    page.style.setProperty('--pad-left',wide?Math.round(row.left-bounds.left-12)+'px':'0px');
+  }
+  if(window.ResizeObserver){
+    const sizes=new ResizeObserver(measureDeck);
+    for(const region of [deck,$('#stage'),$('#bar')])sizes.observe(region);
+  }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
   function close(restore=false,replacing=false){
     cancel();
@@ -608,7 +558,9 @@ export function tools(cancel,film,keyboard){
     dialog=$('#'+id);opener=from;workspaceOpener=root;
     presence(backdrop,true);
     presence(dialog,true);
-    if(id==='actionsSheet'||id==='filmstripTray')unpin=anchorActions(from,dialog);
+    // Physical contact can interrupt an opening transition at any point.
+    if(id==='filmstripTray'||id==='overlaySheet')measureDeck();
+    if(id==='actionsSheet'&&fullscreen())unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=$('#windowHome').inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
@@ -620,7 +572,16 @@ export function tools(cancel,film,keyboard){
     if(page.classList.contains('landing'))$('#pick').dispatchEvent(new Event('searchwindows'));
     else open('filmstripTray',$('#pick'));
   };
-  backdrop.onclick=()=>close(true);
+  backdrop.onclick=event=>{
+    // The dock remains visible under the picker. Activate the tapped control
+    // in this gesture so mobile browsers can open the system keyboard.
+    const action=dialog?.id==='filmstripTray'&&['#keyboard','#more'].find(id=>{
+      const b=$(id).getBoundingClientRect();
+      return event.clientX>=b.left&&event.clientX<b.right&&event.clientY>=b.top&&event.clientY<b.bottom;
+    });
+    close(true);
+    if(action)$(action).click();
+  };
   page.addEventListener('click',e=>{
     const source=e.target.closest('[data-open]');
     if(source)open(source.dataset.open,source);

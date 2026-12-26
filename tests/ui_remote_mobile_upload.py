@@ -11,7 +11,7 @@ from playwright.sync_api import expect
 
 import ui_remote_mobile_rescan as network
 from ui_remote_mobile_hd import SOCKETS
-from ui_remote_mobile_phase4 import CATALOG, ROOT, WINDOW_ART, layout, stage
+from ui_remote_mobile_phase4 import CATALOG, ROOT, WINDOW_ART, grant, layout, stage
 
 
 OUTPUT = Path(os.environ.get('NX_SCREENSHOTS', ROOT / '_wip/phase4-upload-screenshots'))
@@ -62,6 +62,7 @@ class Upload(network.Rescan):
         page.wait_for_function('() => !!window.ctl')
         page.evaluate('deliver', CATALOG)
         stage(page)
+        page.locator('#keyboard').tap()
         page.locator('#files').tap()
         return page
 
@@ -153,6 +154,40 @@ class Upload(network.Rescan):
         expect(page.locator('#fileStatus')).to_contain_text('25 MiB')
         expect(page.locator('#sendFiles')).to_be_disabled()
 
+    def test_attachment_stays_with_its_window(self):
+        page = self.start_page('light')
+        self.choose(page)
+        page.locator('#sendFiles').tap()
+        expect(page.locator('#fileSheet')).to_be_hidden()
+        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin'])
+        page.locator('#systemText').fill('仅属于项目笔记')
+
+        def switch(app, target, sequence):
+            page.locator('#keyboard').tap()
+            page.locator('#pick').tap()
+            page.locator(f'.app-slide[aria-label^="{app}"]').tap()
+            page.locator(f'.win-row[data-target="{target}"]').tap()
+            # The fixture does not fire the two WebSocket close events itself.
+            page.evaluate("""() => {
+              const previous = media;
+              deliver({type:'released',left:true});
+              previous.onclose?.();
+            }""")
+            page.wait_for_function('id=>hello.windowId===id', arg=target)
+            page.evaluate('async id => feed(await records({id}))', sequence)
+            msg = page.wait_for_function(
+                "n=>commands.filter(m=>m.type==='acquire')[n-1]", arg=sequence).json_value()
+            self.assertEqual(msg['windowId'], target)
+            grant(page, msg)
+            page.locator('#keyboard').tap()
+
+        switch('浏览器', 'browser', 2)
+        expect(page.locator('#attachments .attachment')).to_have_count(0)
+        expect(page.locator('#systemText')).to_have_value('')
+        switch('项目笔记', 'editor', 3)
+        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin'])
+        expect(page.locator('#systemText')).to_have_value('仅属于项目笔记')
+
     def test_upload_direct_light(self):
         self.direct('light')
 
@@ -193,7 +228,9 @@ class Upload(network.Rescan):
         with page.expect_request('**/v2/session'):
             page.locator('#sendFiles').tap()
         page.keyboard.press('Escape')
-        page.locator('#home').tap()
+        page.locator('#more').tap()
+        page.locator('#options').tap()
+        page.locator('#devicesButton').tap()
         toggle = page.locator('#panel').get_by_role('switch', name='任务接续')
         expect(toggle).to_have_id('settingsResume')
         expect(page.locator('#panel .relay-options')).to_contain_text('自动接力')
@@ -254,7 +291,7 @@ class Upload(network.Rescan):
 if __name__ == '__main__':
     OUTPUT.mkdir(parents=True, exist_ok=True)
     unittest.main(argv=sys.argv if len(sys.argv) > 1 else [
-        __file__, '-v', 'Upload.test_upload_direct_light',
+        __file__, '-v', 'Upload.test_upload_direct_light', 'Upload.test_attachment_stays_with_its_window',
         'Upload.test_upload_direct_dark', 'Upload.test_upload_through_relay',
         'Upload.test_relay_upload_serializes_with_resume_toggle',
         'Upload.test_relay_upload_serializes_without_web_locks',

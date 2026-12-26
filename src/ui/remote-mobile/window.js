@@ -155,7 +155,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const video=$('video'),catalog=directory(select),receipts=new Map();
   function badge(){
     syncCapsules();
-    $('#stagePaste').disabled=!canType();
   }
   function privacy(value){
     privateMode=value;
@@ -301,40 +300,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     rail.hidden=!rail.hidden;
     fn.setAttribute('aria-expanded',String(!rail.hidden));
   };
-  const historyList=$('#historyList');
-  function syncHistory(){
-    if($('#historySheet').classList.contains('is-shown'))renderHistory();
-  }
-  function renderHistory(){
-    const entries=keyboardUI.history();
-    $('#clearHistory').disabled=!entries.length;
-    historyList.replaceChildren();
-    if(!entries.length)historyList.textContent='暂无指令记录';
-    for(const entry of entries){
-      const row=document.createElement('button'),time=document.createElement('small');
-      row.className='card history-row';
-      row.disabled=!canType();
-      time.textContent=new Date(entry.time).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
-      row.append(time,entry.text);
-      row.onclick=()=>{
-        if(!canType())return;
-        close(true);
-        keyboardUI.editDraft(entry.text);
-      };
-      historyList.append(row);
-    }
-  }
-  $('#historySheet').addEventListener('sheetopen',renderHistory);
-  $('#historySheet').addEventListener('sheetclose',()=>historyList.replaceChildren());
-  $('#clearHistory').onclick=()=>{keyboardUI.clearHistory();renderHistory()};
-  $('#stagePaste').onclick=()=>{close(true);keyboardUI.paste()};
   $('#reconnectStage').onclick=()=>{close(true);reconnectControl()};
   function enableInput(enabled){
     permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
     $('#keyboard').disabled=$('#floatKeys').disabled=!canType();
-    syncHistory();
-    $('#inputBar').hidden=!canType();
     if(!canType()&&!$('#kbdSheet').inert)keyboardUI.toggle(false);
     $('#inputUpdate').hidden=!enabled||inputAck;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
@@ -639,8 +609,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     syncScreenLease();
     view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
     view.control(permitted);
-    if(!privateMode&&!suspended&&control?.state!=='TERMINATED'&&(!control||control.protection===meta.protection))
-      catalog.snapshot(hdPicture?picture.base()||canvas:canvas,{...meta,contentRect:null});
     if(first)badge();
     if(meta.targetId||versioned){
       if(!lease)painted(meta);
@@ -851,7 +819,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     catalog.bind(session);fileUI.bind(session);
     draftSession=session.csrf;
     keyboardUI.targetDraft(selected,draftSession);
-    syncHistory();
     caps=session.capabilities||{};capabilities();badge();
   },suspend(value){
     const wasSuspended=suspended;

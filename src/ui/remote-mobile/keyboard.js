@@ -5,12 +5,7 @@ export function keyboard(send,can,note){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
-  const history=[];
   const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
-  function remember(text){
-    history.unshift({text,time:Date.now()});
-    if(history.length>20)history.pop();
-  }
   // Attachments are per-window, local draft state. The host resolves the actual
   // filename after collision handling. Never derive a path from a phone filename.
   const tray=$('attachments');
@@ -89,7 +84,6 @@ export function keyboard(send,can,note){
       if(target!==draftTarget||session!==draftSession||!submitting)return;
       const part=queue.shift();
       if(!part){
-        if(value)remember(value);
         if(!composing&&field.value===value){
           field.value='';
           fitField();
@@ -158,15 +152,6 @@ export function keyboard(send,can,note){
     if(!available()||uncertain||blocked&&e.detail&&e.target.closest('#keys'))return;
     return input(item.kind==='keys'?'key':'text',item.value,true);
   }
-  async function paste(){
-    if(!ready())return;
-    if(composing||field.value)return note('请先输入或清空文字');
-    const token=revision;
-    try{
-      const text=await navigator.clipboard.readText();
-      if(token===revision&&ready()&&text)input('text',text,true);
-    }catch{if(token===revision&&ready())note('当前浏览器无法读取剪贴板')}
-  }
   function stopLocal(){
     if(press)blocked=true;
     revision++;clearTimeout(holdGuard);press=null;
@@ -175,7 +160,7 @@ export function keyboard(send,can,note){
   const drafts=new Map();
   function targetDraft(target,session=draftSession){
     if(target===draftTarget&&session===draftSession)return;
-    if(session!==draftSession){drafts.clear();history.length=0}
+    if(session!==draftSession){drafts.clear();}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
       drafts.set(draftTarget,{value:field.value,attachments});
@@ -338,6 +323,5 @@ export function keyboard(send,can,note){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {toggle,refreshGuard,clear,runShortcut,targetDraft,paste,attachmentBatch,
-    editDraft,history:()=>history.map(entry=>({...entry})),clearHistory:()=>{history.length=0}};
+  return {toggle,refreshGuard,clear,runShortcut,targetDraft,attachmentBatch};
 }

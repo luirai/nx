@@ -1,5 +1,6 @@
 import {icon} from './icons.js?v=__NXV__';
 import {el,button} from './control.js?v=__NXV__';
+import {EmblaCarousel} from './vendor.js?v=__NXV__';
 
 const visibility=new WeakMap(),feedback=new Map();
 const reducedMotion=globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -111,7 +112,7 @@ export function surface(){
     // Keep a single fullscreen control with the same activation handler.
     const full=$('full');
     if(next)$('bar').append(full);
-    else if(full.parentNode===$('bar'))$('more').before(full);
+    else if(full.parentNode===$('bar'))$('fullSlot').prepend(full);
     full.setAttribute('aria-label',next?'退出全屏':'全屏');
     full.replaceChildren(icon(next?'shrink':'full'));
   }
@@ -181,55 +182,46 @@ export function surface(){
 
 const $=s=>document.querySelector(s);
 export function directory(select){
-  const list=$('#choices'),search=$('#windowSearch'),main=$('#mainDisplay');
-  const cache=new Map();
-  let rows=[],current='',session,revision;
+  const list=$('#choices'),search=$('#windowSearch');
+  let rows=[],current='',session,landing,carousel,focusedKey;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
-  const key=id=>JSON.stringify([session?.hostName,session?.csrf,id,revision]);
-  function expire(id){
-    const record=cache.get(id);
-    if(!record)return;
-    clearTimeout(record.timer);
-    record.image.width=0;
-    cache.delete(id);
-  }
-  function clear(){
-    for(const id of cache.keys())expire(id);
-  }
-  $('#screen').addEventListener('clearpreview',clear);
-  function snapshot(source,meta){
-    if(!current||document.hidden||meta.depth>0)return;
-    if(revision!==meta.protection){clear();revision=meta.protection}
-    const id=key(current),now=performance.now(),previous=cache.get(id);
-    if(now-previous?.time<400)return;
-    const [l,t,w,h]=meta.contentRect||[0,0,source.videoWidth||source.width,source.videoHeight||source.height];
-    const scale=Math.min(1,560/Math.max(w,h)),image=previous?.image||document.createElement('canvas');
-    image.width=Math.max(1,Math.round(w*scale));image.height=Math.max(1,Math.round(h*scale));
-    try{image.getContext('2d').drawImage(source,l,t,w,h,0,0,image.width,image.height)}catch{return}
-    clearTimeout(previous?.timer);cache.delete(id);
-    cache.set(id,{image,time:now,timer:setTimeout(()=>expire(id),60000)});
-    if(cache.size>8)expire(cache.keys().next().value);
-  }
+  const groupKey=w=>isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
+  const title=w=>isScreen(w)&&w.primary?'主屏幕':w.title||w.label||w.app||'未命名窗口';
+  function clear(){focusedKey=undefined}
   function enter(w){
-    if(rows.includes(w)&&!document.hidden)select(w.id);
+    if(rows.some(row=>row.id===w.id&&row.control!==false)&&!document.hidden)select(w.id);
   }
   // Keep the very same controls on the landing page and in the switcher.
   // This way selection, refresh, permissions and search always share a catalogue.
   const page=$('#screen'),home=$('#windowHome'),tray=$('#filmstripTray'),pick=$('#pick');
   const searchRow=search.closest('label'),refresh=$('#refresh'),state=$('#stateCard');
-  const listHead=home.querySelector('.list-head'),switchHead=tray.querySelector('.sh-head');
-  let landing;
-  function searchHome(open){
-    searchRow.hidden=!open;
-    home.classList.toggle('searching',open);
-    pick.setAttribute('aria-label',open?'取消搜索':'搜索窗口');
-    pick.setAttribute('aria-expanded',String(open));
+  const controls=el('window-filters'),wheel=el('app-wheel'),track=el('app-track');
+  const caption=el('app-caption'),results=el('win-index');
+  const find=button('icon-button window-find','',()=>showSearch(true));
+  find.append(icon('search'));
+  find.setAttribute('aria-label','搜索窗口');
+  const cancel=button('window-cancel','取消',()=>showSearch(false));
+  controls.append(searchRow,cancel,refresh);
+  tray.append(find);
+  wheel.append(track);
+  wheel.setAttribute('role','group');
+  wheel.setAttribute('aria-label','切换应用');
+  caption.setAttribute('aria-live','polite');
+  list.append(wheel,caption,results);
+  function showSearch(open){
+    (landing?home:tray).classList.toggle('searching',open);
+    if(landing){
+      pick.setAttribute('aria-expanded',String(open));
+      pick.setAttribute('aria-label',open?'取消搜索':'搜索窗口');
+    }
+    search.value='';
+    film();
     if(open)search.focus({preventScroll:true});
-    else {search.value='';search.blur();film()}
+    else (landing?pick:find).focus({preventScroll:true});
   }
-  pick.addEventListener('searchwindows',()=>searchHome(searchRow.hidden));
+  pick.addEventListener('searchwindows',()=>showSearch(!home.classList.contains('searching')));
   search.addEventListener('keydown',e=>{
-    if(landing&&e.key==='Escape'){e.preventDefault();searchHome(false);pick.focus({preventScroll:true})}
+    if(e.key==='Escape'){e.preventDefault();showSearch(false)}
   });
   function mount(atHome){
     if(landing===atHome)return;
@@ -237,19 +229,16 @@ export function directory(select){
     search.value='';
     page.classList.toggle('landing',landing);
     home.classList.remove('searching');
+    tray.classList.remove('searching');
     pick.setAttribute('aria-label',landing?'搜索窗口':'选择窗口');
     pick.setAttribute('aria-controls',landing?'windowSearch':'filmstripTray');
     pick.setAttribute('aria-expanded','false');
-    searchRow.hidden=landing;
     if(landing){
       pick.removeAttribute('aria-haspopup');
-      $('#displaySlot').append(main);
-      listHead.append(refresh);
-      $('#appList').append(searchRow,state,list);
+      $('#appList').append(controls,state,list);
     }else{
       pick.setAttribute('aria-haspopup','dialog');
-      switchHead.querySelector('[data-close]').before(main,refresh);
-      tray.append(list,searchRow);
+      tray.append(controls,list);
       $('#bar').before(state);
     }
   }
@@ -305,70 +294,135 @@ export function directory(select){
     }
     return badge;
   }
-  let primary;
-  main.onclick=()=>{if(primary)enter(primary)};
-  function film(){
-    const offset=list.scrollTop,query=search.value.trim().toLocaleLowerCase();
-    const groups=new Map();
-    for(const row of rows){
-      const screen=isScreen(row),name=screen?'其他屏幕':'应用窗口';
-      if((row===primary&&(landing||!query))||!([row.label,row.title,row.app].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)))continue;
-      if(!groups.has(name))groups.set(name,[]);
-      groups.get(name).push(row);
+  function showRows(items,withIcons,animate=false){
+    const content=document.createDocumentFragment();
+    for(const w of items){
+      const active=w.id===current,b=button('target-item fs-card win-row','',()=>enter(w));
+      b.dataset.target=w.id;
+      b.disabled=w.control===false;
+      if(active)b.setAttribute('aria-current','true');
+      if(withIcons)b.append(identity(w));
+      const name=el('target-name',title(w),'span');
+      if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
+      b.append(name,icon(active?'check':'launch'));
+      content.append(b);
     }
-    list.replaceChildren();
-    $('#appCount').textContent=String(groups.get('应用窗口')?.length||'');
-    home.classList.toggle('with-display',!!primary);
-    for(const [label,items] of groups){
-      const group=el('win-section'),card=el('card win-list');
-      for(const w of items){
-        const active=w.id===current,b=button('target-item fs-card win-row','',()=>enter(w));
-        b.dataset.target=w.id;
-        if(active)b.setAttribute('aria-current','true');
-        const title=el('target-name',w.app||w.label,'span');
-        if(w.app&&w.app!==w.label)title.append(el('window-title',w.title||w.label,'small'));
-        b.append(identity(w),title);
-        if(active)b.append(icon('check'));
-        const preview=cache.get(key(w.id))?.image;
-        if(preview){
-          preview.className='window-preview';
-          b.insertBefore(preview,active?b.lastChild:null);
-        }
-        card.append(b);
-      }
-      if((!landing&&groups.size>1)||(landing&&label==='其他屏幕'))group.append(el('section-label',label,'h3'));
-      group.append(card);list.append(group);
-    }
-    if(!groups.size)list.append(el('empty-windows',query?'没有匹配的窗口':'暂无可选窗口'));
-    list.scrollTop=offset;
+    if(!items.length)content.append(el('empty-windows',search.value.trim()?'没有匹配的窗口':'暂无可选窗口'));
+    results.replaceChildren(content);
+    results.scrollTop=0;
+    if(animate)motion(results,[{opacity:.2,transform:'translateY(7px)'},{opacity:1,transform:'none'}],
+      '--dur-ui','--ease-spring');
   }
-  search.oninput=film;
-  $('#filmstripTray').addEventListener('sheetclose',()=>{search.value=''});
-  main.disabled=true;
-  return {clear,snapshot,film,bind(next){
+  function matches(){
+    const query=search.value.trim().toLocaleLowerCase();
+    showRows(rows.filter(w=>[title(w),w.label,w.app].join(' ').toLocaleLowerCase().includes(query)),true);
+  }
+  function film(){
+    carousel?.destroy();
+    carousel=null;
+    track.replaceChildren();
+    const searching=(landing?home:tray).classList.contains('searching');
+    searchRow.hidden=!searching;
+    cancel.hidden=landing||!searching;
+    controls.hidden=!searching&&!!rows.length;
+    find.hidden=searching||!rows.length;
+    wheel.hidden=caption.hidden=searching||!rows.length||!window.ResizeObserver||!window.IntersectionObserver;
+    $('#appCount').textContent=String(rows.length);
+    if(wheel.hidden){matches();return}
+
+    // A desktop lacking app metadata still exposes every window in one group.
+    const groups=new Map();
+    for(const w of rows){
+      const key=groupKey(w);
+      if(!groups.has(key))groups.set(key,{key,items:[],name:isScreen(w)?'屏幕':w.app||'应用窗口'});
+      groups.get(key).items.push(w);
+    }
+    const apps=[...groups.values()].sort((a,b)=>Number(a.key==='display')-Number(b.key==='display'));
+    const count=apps.length;
+    const activeKey=groups.has(focusedKey)?focusedKey:apps[0].key;
+    // With too few applications for continuous looping, give the first
+    // application a visible neighbour on each side wherever possible.
+    if(count===3||count===4)apps.unshift(apps.pop());
+    const initial=apps.findIndex(app=>app.key===activeKey);
+    const slides=apps.map((app,i)=>{
+      const slide=button('app-slide','',()=>carousel?.scrollTo(i));
+      slide.setAttribute('aria-label',app.name+'，'+app.items.length+' 个窗口');
+      slide.append(identity(app.items.find(w=>w.iconPng)||app.items[0]));
+      track.append(slide);
+      return slide;
+    });
+    function focusGroup(index,animate){
+      const app=apps[index];
+      focusedKey=app.key;
+      caption.textContent=app.name;
+      slides.forEach((item,i)=>{
+        item.tabIndex=i===index?0:-1;
+        item.setAttribute('aria-pressed',String(i===index));
+      });
+      showRows(app.items,app.key==='other',animate);
+    }
+    focusGroup(initial,false);
+    if(count<2||(!landing&&tray.hidden)||!wheel.clientWidth)return;
+    const loop=count>=5;
+    // Embla drives translation. Derive scale from actual drag progress so the
+    // icon under the thumb stays in sync even mid-fling or across the loop seam.
+    function scale(api){
+      const position=api.scrollProgress()*(loop?count:count-1);
+      slides.forEach((slide,i)=>{
+        const delta=Math.abs(position-i);
+        const distance=loop?Math.min(delta,Math.abs(count-delta)):delta;
+        const size=1/(1+.68*distance**1.65);
+        slide.firstElementChild.style.transform='scale('+Math.max(.35,size)+')';
+      });
+    }
+    carousel=EmblaCarousel(wheel,{
+      align:'center',containScroll:false,startIndex:initial,loop,watchSlides:false,watchFocus:false,
+      duration:23,breakpoints:{'(prefers-reduced-motion: reduce)':{duration:0}},
+    });
+    carousel.on('scroll',scale).on('reInit',scale).on('select',api=>focusGroup(api.selectedScrollSnap(),true))
+      .on('pointerUp',api=>{if(reducedMotion?.matches)api.scrollTo(api.selectedScrollSnap(),true)});
+    scale(carousel);
+  }
+  // A list can arrive before the first paint while the connection screen
+  // still owns the viewport. Initialise Embla once real dimensions exist.
+  if(window.ResizeObserver)new ResizeObserver(()=>{
+    if(!carousel&&track.childElementCount>1&&wheel.clientWidth&&(landing||!tray.hidden))film();
+  }).observe(wheel);
+  wheel.addEventListener('keydown',e=>{
+    if(!carousel)return;
+    if(e.key==='ArrowLeft')carousel.scrollPrev();
+    else if(e.key==='ArrowRight')carousel.scrollNext();
+    else if(e.key==='Home')carousel.scrollTo(0);
+    else if(e.key==='End')carousel.scrollTo(track.children.length-1);
+    else return;
+    e.preventDefault();
+    track.children[carousel.selectedScrollSnap()].focus({preventScroll:true});
+  });
+  search.oninput=matches;
+  tray.addEventListener('sheetclose',()=>{
+    search.value='';
+    tray.classList.remove('searching');
+    const selected=rows.find(w=>w.id===current);
+    focusedKey=selected&&groupKey(selected);
+  });
+  return {clear,film,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear()}
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
     const changed=selected&&selected!==current;
+    const same=selected===current&&items.length===rows.length&&items.every((w,i)=>
+      ['id','kind','app','label','title','control','primary','iconPng'].every(k=>w[k]===rows[i][k]));
     rows=items;current=selected;
     mount(!current);
-    for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
-    const displays=rows.filter(isScreen);
-    primary=displays.find(w=>w.primary)||displays[0];
-    main.disabled=!primary;
-    main.hidden=!primary;
-    if(primary)main.dataset.target=primary.id;else delete main.dataset.target;
     const target=rows.find(w=>w.id===selected);
-    if(primary&&primary===target)main.setAttribute('aria-current','true');
-    else main.removeAttribute('aria-current');
+    if(target&&(changed||!page.classList.contains('choosing')))focusedKey=groupKey(target);
     const mark=$('#activeIcon');
-    mark.replaceChildren();
-    if(target)mark.append(identity(target));
-    $('#cTargetName').textContent=target?.app||target?.label||fallbackTitle||'选择窗口';
+    if(!same)mark.replaceChildren(...(target?[identity(target)]:[]));
+    $('#cTargetName').textContent=target?title(target):fallbackTitle||'选择窗口';
     if(changed)motion($('#pick .target-face'),[
       {opacity:.55,transform:'translateY(3px) scale(.96)'},{opacity:1,transform:'none'}
     ],'--dur-ui','--ease-spring');
-    film();
+    if(!same||!results.childElementCount)film();
   }};
 }
 

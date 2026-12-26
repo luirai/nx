@@ -6,82 +6,103 @@
 <!-- nx-startup -->
 <style>
 #startup {
-  --paper: #fff; --text: #111214; --sub: #565b61; --signal: #df592d;
-  position: fixed; inset: 0; z-index: 10000; box-sizing: border-box;
-  display: flex; overflow: auto; overscroll-behavior: contain;
-  padding: 24px 20px;
-  padding: calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right))
-           calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
-  background: var(--paper); color: var(--text); text-align: center;
-  font: 550 16px/1.55 system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;
+  --paper: #fff; --text: #171717; --sub: #606060; --handle: #c0c0c0;
+  --settle: cubic-bezier(.18,.86,.28,1.2);
+  position: fixed; inset: 0; z-index: 10000; overflow: auto; overscroll-behavior: contain;
+  background: #111; color: var(--text); text-align: center;
+  font: 500 16px/1.55 system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;
 }
 @media(prefers-color-scheme: dark) {
-  :root:not([data-appearance="light"]) #startup { --paper: #111214; --text: #f7f8fa; --sub: #bbbec5; --signal: #ff8357; }
+  :root:not([data-appearance="light"]) #startup { --paper: #242424; --text: #fafafa; --sub: #bdbdbd; --handle: #676767; }
 }
-:root[data-appearance="dark"] #startup { --paper: #111214; --text: #f7f8fa; --sub: #bbbec5; --signal: #ff8357; }
+:root[data-appearance="dark"] #startup { --paper: #242424; --text: #fafafa; --sub: #bdbdbd; --handle: #676767; }
 #startup[hidden], #startup [hidden], #screen[hidden], #bootHint:empty { display: none !important; }
-#startup section { margin: auto; padding-bottom: 7vh; width: 100%; max-width: 410px; }
-#bootArt { display: block; width: min(74%,242px); height: auto; margin: 0 auto 36px; }
-#bootState { margin: 0; font-size: clamp(25px,7vw,30px); font-weight: 750; line-height: 1.28; letter-spacing: -.03em; }
-#bootHint { margin: 12px auto 0; color: var(--sub); font-size: clamp(15px,4.1vw,17px); text-wrap: balance; }
-#bootPair { display: block; font: 750 clamp(21px,7vw,32px)/1.25 system-ui,sans-serif; font-variant-numeric: tabular-nums; margin: 20px 0; letter-spacing: .05em; overflow-wrap: anywhere; }
+#startup section { height: 100%; display: flex; flex-direction: column; }
+#bootBrand {
+  display: grid; place-items: center; box-sizing: border-box; flex: 0 0 35.5%; min-height: 130px;
+  padding-top: env(safe-area-inset-top); color: #fff;
+}
+#bootArt { width: clamp(86px,25vw,108px); }
+#bootPanel {
+  position: relative; flex: 1 0 auto; box-sizing: border-box;
+  background: var(--paper); border-radius: min(19vw,80px) min(19vw,80px) 0 0;
+  padding: clamp(52px,15vh,122px) 20px 28px;
+  padding-inline: max(20px,env(safe-area-inset-left)) max(20px,env(safe-area-inset-right));
+  padding-bottom: calc(28px + env(safe-area-inset-bottom));
+}
+#bootPanel::before {
+  content: ""; position: absolute; left: 50%; top: 17px; transform: translateX(-50%);
+  width: 52px; height: 6px; background: var(--handle); border-radius: 6px;
+}
+#bootState { margin: 0; font-size: clamp(22px,6.7vw,28px); font-weight: 650; line-height: 1.35; }
+#bootHint { max-width: 23em; margin: 14px auto 0; color: var(--sub); font-size: clamp(15px,4.3vw,18px); text-wrap: balance; }
+#bootPair {
+  display: block; font: 600 clamp(22px,7.3vw,35px)/1.25 system-ui,sans-serif;
+  font-variant-numeric: tabular-nums; margin: 28px 0; letter-spacing: .04em; overflow-wrap: anywhere;
+}
 #startup form { margin: 0; padding: 0; }
 #bootRetry {
-  display: inline-flex; align-items: center; justify-content: center; gap: 10px; margin-top: 34px;
-  background: var(--text); color: var(--paper); font: inherit; font-size: 17px; font-weight: 700;
-  min-height: 54px; width: min(212px,100%); border-radius: 32px; border: none; padding: 10px 18px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 11px; margin-top: clamp(22px,6vh,48px);
+  background: transparent; color: var(--text); font: inherit; font-size: 18px; font-weight: 600;
+  min-height: 48px; border-radius: 24px; border: none; padding: 10px 16px;
   cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
-#bootRetry svg { width: 21px; height: 21px; }
-#bootRetry:enabled:active { transform: scale(.97); opacity: .82; }
-#bootRetry:focus-visible { outline: 3px solid var(--text); outline-offset: 4px; }
-#bootRetry:disabled { opacity: 1; cursor: progress; }
-#bootBreak, #startup[data-alert] #bootDots { display: none; }
-#startup[data-alert] #bootBreak { display: block; }
-#bootDots circle { animation: nxLink 1.12s ease-in-out infinite; }
-#bootDots circle:nth-child(2) { animation-delay: .14s; }
-#bootDots circle:nth-child(3) { animation-delay: .28s; }
-#bootRetry:disabled svg { animation: nxTurn .86s linear infinite; }
-@keyframes nxLink { 0%,68%,100% { opacity: .22; } 31% { opacity: 1; transform: translateY(-5px); } }
+#bootRetry svg { width: 23px; height: 23px; }
+#bootRetry:enabled:active { opacity: .65; }
+#bootRetry:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+#bootRetry:disabled { opacity: .8; cursor: progress; }
+#bootDots circle { opacity: .4; }
+#bootDots circle:first-child { opacity: 1; }
+#startup[data-state="pairing"] #bootDots circle:nth-child(2) { opacity: 1; }
+#startup[data-alert] #bootDots circle { opacity: .4; }
+@keyframes nxLink { 0%,68%,100% { opacity: .36; } 31% { opacity: 1; transform: translateY(-1px); } }
 @keyframes nxTurn { to { transform: rotate(360deg); } }
-@media (max-height: 480px) {
-  #startup section { padding: 0; }
-  #bootArt { width: 154px; margin-bottom: 17px; }
-  #bootState { font-size: 24px; }
-  #bootHint { margin-top: 7px; }
-  #bootPair, #bootRetry { margin-top: 16px; }
+@keyframes nxRise { from { transform: translateY(18px); } to { transform: translateY(0); } }
+@keyframes nxReveal { from { opacity: 0; transform: translateY(9px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: no-preference) {
+  #startup[data-state='boot'] #bootDots circle, #startup[data-state="waiting"] #bootDots circle,
+  #startup[data-state="slow"] #bootDots circle {
+    animation: nxLink 1.28s cubic-bezier(.36,0,.36,1) infinite;
+  }
+  #startup #bootDots circle:nth-child(2) { animation-delay: .14s; }
+  #startup #bootDots circle:nth-child(3) { animation-delay: .28s; }
+  #startup[data-state='boot'] #bootPanel { animation: nxRise .36s var(--settle); }
+  #bootPanel [role="status"] { animation: nxReveal .36s cubic-bezier(.22,.77,.19,1); }
+  #bootRetry { transition: transform .35s var(--settle),opacity .18s ease-out; }
+  #bootRetry:enabled:active { transform: scale(.94); transition-duration: .08s; }
+  #bootRetry:disabled svg { animation: nxTurn .86s linear infinite; }
 }
-@media (max-height: 475px) and (min-width: 540px) {
-  #startup section { display: grid; grid-template-columns: 36% 1fr; align-items: center; column-gap: 6%; max-width: 630px; }
-  #bootArt { width: 100%; margin: 0; }
+@media (max-height: 520px) {
+  #bootBrand { min-height: 96px; }
+  #bootArt { width: 74px; }
+  #bootPanel { padding-top: 44px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+  #bootState { font-size: 22px; }
+  #bootHint { margin-top: 8px; font-size: 15px; }
+  #bootPair { margin: 14px 0; font-size: 24px; }
+  #bootRetry { margin-top: 12px; }
 }
-@media (prefers-reduced-motion: reduce) {
-  #bootDots circle, #bootRetry:disabled svg { animation: none; }
-  #bootDots circle:first-child { opacity: .33; }
-  #bootDots circle:nth-child(2) { opacity: .66; }
+@media (orientation: landscape) and (min-width: 560px) and (max-height: 540px) {
+  #startup section { flex-direction: row; }
+  #bootBrand { flex-basis: 36%; padding-left: env(safe-area-inset-left); }
+  #bootPanel {
+    flex: 1 0 64%; min-height: min-content; display: flex; flex-direction: column; justify-content: center;
+    padding-top: calc(20px + env(safe-area-inset-top)); padding-left: 32px;
+    padding-right: calc(28px + env(safe-area-inset-right)); border-radius: min(19vh,80px) 0 0 min(19vh,80px);
+  }
+  #bootPanel::before { width: 6px; height: 52px; left: 14px; top: 50%; transform: translateY(-50%); }
 }
 </style>
 <div id="startup" data-build="__NXV__" data-state="boot">
   <section>
-    <svg id="bootArt" viewBox="0 0 248 118" aria-hidden="true" fill="currentColor">
-      <rect x="1" y="21" width="50" height="83" rx="12"/>
-      <rect x="7" y="27" width="38" height="71" rx="7" fill="var(--paper)"/>
-      <rect x="19" y="31" width="14" height="5" rx="2.5"/>
-      <g id="bootDots">
-        <circle cx="69" cy="60" r="5"/><circle cx="87" cy="60" r="5"/><circle cx="105" cy="60" r="5"/>
-      </g>
-      <g id="bootBreak">
-        <circle cx="87" cy="60" r="17" fill="var(--signal)"/>
-        <path d="M81 54l12 12m0-12L81 66" fill="none" stroke="#fff" stroke-width="4.8" stroke-linecap="round"/>
-      </g>
-      <rect x="123" y="9" width="124" height="87" rx="12"/>
-      <rect x="130" y="16" width="110" height="73" rx="6" fill="var(--paper)"/>
-      <path d="M174 94h22l3 13h-28z"/><rect x="156" y="104" width="58" height="7" rx="3.5"/>
-      <svg x="150" y="18" width="70" height="70" viewBox="0 0 32 32" fill="none">
-        <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <div id="bootBrand">
+      <svg id="bootArt" viewBox="0 3 32 32" aria-hidden="true" fill="currentColor">
+        <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <g id="bootDots">
+          <circle cx="9.5" cy="31" r="1.48"/><circle cx="16" cy="31" r="1.48"/><circle cx="22.5" cy="31" r="1.48"/>
+        </g>
       </svg>
-    </svg>
-    <div>
+    </div>
+    <div id="bootPanel">
       <div role="status" aria-live="polite" aria-atomic="true">
         <h1 id="bootState">正在连接电脑</h1>
         <strong hidden class="pair-code" id="bootPair"></strong>
@@ -97,20 +118,23 @@
   var states={
     boot:['正在连接电脑',''],
     retrying:['正在重新连接','', '正在重试'],
-    slow:['正在等待电脑响应','连接时间较长，可以重试','重试'],
-    waiting:['等待电脑上线','电脑开启远程连接后会自动重连','重试'],
-    network:['暂时连不上电脑','请检查网络，稍后会自动重试','重试'],
+    slow:['正在等待电脑响应','连接时间较长，可以重试','立即重试'],
+    waiting:['等待电脑上线','电脑开启远程连接后会自动重连','立即重试'],
+    network:['暂时连不上电脑','请检查网络，稍后会自动重试','立即重试'],
     assets:['页面加载失败','请检查网络后重新加载','重新加载'],
     capability:['浏览器不支持远控','请更新浏览器，或换一个浏览器打开。'],
     ended:['请重新扫码','本次授权已失效，请扫描电脑端的新二维码。'],
     missing:['扫码连接电脑','打开电脑端的「远程连接」，用手机扫描二维码。', '重试'],
-    pairing:['核对确认码','确认两端号码一致后，在电脑上点「允许」。']
+    pairing:['核对确认码','号码一致后，在电脑上允许连接']
   };
   var mode=shell.getAttribute('data-state'), timer, loaded=false;
   try{
     var theme=localStorage.getItem('nx-mobile-appearance');
     if(theme==='dark'||theme==='light')document.documentElement.setAttribute('data-appearance',theme);
   }catch(error){}
+  function canMove(){
+    return shell.animate&&window.matchMedia&&matchMedia('(prefers-reduced-motion: no-preference)').matches;
+  }
   function show(state,code,number){
     var value=states[state]||states.network, pair=document.getElementById('bootPair');
     var screen=document.getElementById('screen');
@@ -118,6 +142,7 @@
       screen.setAttribute('inert','');
       if(document.fullscreenElement===screen && document.exitFullscreen)document.exitFullscreen().catch(function(){});
     }
+    var changed=!shell.hidden&&shell.getAttribute('data-state')!==state;
     shell.hidden=false;
     shell.setAttribute('data-state',state);
     if(state==='network'||state==='assets'||state==='ended'||state==='capability')shell.setAttribute('data-alert','');
@@ -127,6 +152,10 @@
     if(state!=='retrying'&&hint.textContent!==value[1])hint.textContent=value[1];
     pair.hidden=!number;
     pair.textContent=number||'';
+    if(changed&&canMove()){
+      heading.parentNode.animate([{opacity:.42,transform:'translateY(8px)'},{opacity:1,transform:'translateY(0)'}],
+        {duration:300,easing:'cubic-bezier(.18,.86,.28,1.2)'});
+    }
     retry.hidden=!value[2]||mode==='missing';
     retry.disabled=state==='retrying';
     if(retry.lastChild.nodeValue!==value[2])retry.lastChild.nodeValue=value[2]||'重试';
@@ -150,10 +179,22 @@
     loaded:function(){loaded=true;clearTimeout(timer)},
     mounted:function(){
       var screen=document.getElementById('screen');
+      var from=canMove()&&screen.classList.contains('landing')&&document.getElementById('bootArt').getBoundingClientRect();
       shell.hidden=true;
       document.getElementById('bootPair').textContent='';
       screen.removeAttribute('inert');
       screen.hidden=false;
+      if(!from||!from.width)return;
+      var logo=document.getElementById('nx-brand'), to=logo.getBoundingClientRect();
+      if(!to.width)return;
+      // The startup viewBox leaves three extra units below the glyph for the dots.
+      var x=from.left+from.width/2-to.left-to.width/2, y=from.top+from.height*13/32-to.top-to.height/2;
+      logo.animate([{transform:'translate('+x+'px,'+y+'px) scale('+from.width/to.width+')'},{transform:'none'}],
+        {duration:480,easing:'cubic-bezier(.19,.84,.25,1.06)'});
+      ['deviceIntro','findWindow','appList'].forEach(function(id){
+        document.getElementById(id).animate([{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'translateY(0)'}],
+          {duration:320,delay:id==='appList'?50:140,fill:'backwards',easing:'cubic-bezier(.2,.77,.24,1)'});
+      });
     }
   };
   if(mode!=='boot'){
@@ -204,11 +245,9 @@
         <strong class="target-face"><span id="cTargetName">选择窗口</span><i data-icon="down"></i></strong>
         <small><span id="computerName">电脑</span><span id="quotaBadge" hidden></span></small>
       </button>
-      <button class="icon-button" id="full" aria-label="全屏"><i data-icon="full"></i></button>
-      <button class="icon-button" id="more" data-open="actionsSheet" aria-label="更多" aria-haspopup="dialog" aria-expanded="false" aria-controls="actionsSheet"><i data-icon="more"></i></button>
     </header>
     <section id="windowHome" aria-labelledby="appsTitle">
-      <div id="displaySlot"></div>
+      <div class="sh-handle" aria-hidden="true"></div>
       <div id="appList">
         <div class="list-head">
           <h2 id="appsTitle">应用窗口</h2>
@@ -234,11 +273,11 @@
         <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"></div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，单指移动指针，双指或右侧边缘单指滚动">
-        <canvas id="nxCloud" aria-hidden="true"></canvas>
         <span id="padRipple" aria-hidden="true"></span>
         <canvas id="edgeWheel" aria-hidden="true"></canvas>
       </div>
-      <div id="inputBar" hidden>
+      <div id="inputBar">
+        <button class="icon-button" id="more" data-open="overlaySheet" aria-label="设置与画面操作" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="adjust"></i></button>
         <button class="icon-button" id="files" data-open="fileSheet" aria-label="发送文件到电脑" aria-controls="fileSheet" aria-expanded="false"><i data-icon="fileAdd"></i></button>
         <button id="openEditor" aria-controls="kbdSheet" aria-expanded="false" disabled><span id="draftPreview">输入文字…</span></button>
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
@@ -250,7 +289,7 @@
         </div>
         <div id="systemBar">
 
-          <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i></button>
+          <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><span>Fn</span></button>
           <button class="icon-button" id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
         <div id="quickBar" hidden>
@@ -266,16 +305,6 @@
     <div class="sh-handle"></div>
     <header class="sh-head window-actions">
       <h2 id="windowTitle">选择窗口</h2>
-      <button id="mainDisplay">
-        <svg class="horizon" viewBox="0 0 360 124" aria-hidden="true" preserveAspectRatio="xMaxYMid slice">
-          <circle cx="276" cy="37" r="17" fill="#eb845d"/>
-          <path fill="var(--ridge-1)" d="M0 124C44 116 97 101 149 84S226 67 256 62S316 29 360 32V125H0Z"/>
-          <path fill="var(--ridge-2)" d="M42 125C108 118 146 82 196 80S260 95 306 79S342 57 360 54V125Z"/>
-          <path fill="var(--ridge-3)" d="M109 125C173 96 201 112 258 93S317 70 360 73V125Z"/>
-          <path fill="var(--ridge-4)" d="M187 125C235 112 255 99 303 98Q336 97 360 86V125Z"/>
-        </svg>
-        <i data-icon="desktop"></i><span>主屏幕</span><i data-icon="launch"></i>
-      </button>
       <button class="icon-button" id="refresh" aria-label="刷新窗口列表"><i data-icon="refresh"></i></button>
       <button class="sheet-dismiss" data-close aria-label="关闭">关闭</button>
     </header>
@@ -292,11 +321,15 @@
   </section>
   <section class="overlay-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="settingsTitle">设置</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
+    <header class="sh-head"><h2 id="settingsTitle">设置</h2>
+      <div id="fullSlot">
+        <button class="icon-button" id="full" aria-label="全屏"><i data-icon="full"></i></button>
+        <button class="icon-button" id="options" data-open="actionsSheet" aria-label="画面操作" aria-expanded="false" aria-controls="actionsSheet"><i data-icon="more"></i></button>
+      </div><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <section class="card settings-list">
         <div class="settings-row settings-choice-row">
-          <i data-icon="theme"></i><span id="themeTitle">外观主题</span>
+          <i data-icon="theme"></i><span id="themeTitle">外观</span>
           <div id="theme" class="choice-seg" role="radiogroup" aria-labelledby="themeTitle">
             <button type="button" role="radio" data-value="light" aria-checked="false" tabindex="-1"><span>浅色</span></button>
             <button type="button" role="radio" data-value="dark" aria-checked="false" tabindex="-1"><span>深色</span></button>
@@ -317,21 +350,14 @@
       <button class="settings-row card" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
     </div>
   </section>
-  <section class="overlay-sheet" id="historySheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle" hidden>
-    <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="historyTitle">指令记录</h2><button id="clearHistory">清空</button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
-    <div class="sh-body sheet-content" id="historyList"></div>
-  </section>
   <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>
+    <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="actionTitle" class="sr-only">更多</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <div class="card settings-list menu-nav">
-        <button class="settings-row" id="historyButton" data-open="historySheet" aria-expanded="false" aria-controls="historySheet"><i data-icon="history"></i>指令记录</button>
         <button class="settings-row" id="devicesButton" data-open="accountSheet" aria-expanded="false" aria-controls="accountSheet"><i data-icon="desktop"></i>电脑与账号接力</button>
-        <button class="settings-row" id="settingsButton" data-open="overlaySheet" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i>设置</button>
       </div>
       <div class="card settings-list live-actions">
-        <button class="settings-row" id="stagePaste"><i data-icon="clipboard"></i>发送剪贴板</button>
         <button class="settings-row" id="zoomPill"><i data-icon="shrink"></i><span>缩放复原</span></button>
         <button class="settings-row btn-diag-act"><i data-icon="refresh"></i>刷新画面</button>
         <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>

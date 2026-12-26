@@ -112,10 +112,10 @@ class MobileAssetTests(unittest.TestCase):
         self.assertEqual(html.count('<textarea'), 1)
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertEqual(html.count('<canvas'), 3)
+        self.assertEqual(html.count('<canvas'), 2)
         self.assertIn('<canvas id="edgeWheel" aria-hidden="true"', html)
         self.assertNotIn('voiceWave', html)
-        self.assertIn('id="nxCloud" aria-hidden="true"', html)
+        self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
         for action in ('fileSheet', 'filmstripTray', 'accountSheet'):
             self.assertNotIn(f'data-open="{action}"', settings)
@@ -142,7 +142,7 @@ class MobileAssetTests(unittest.TestCase):
         official = (ROOT / 'src/assets/nx-mark.svg').read_text(encoding='utf-8').strip()
         mobile = re.search(r'<svg id="nx-brand".*?</svg>', html, re.S).group()
         self.assertEqual(mobile.replace(' id="nx-brand"', ''), official)
-        self.assertIn('id="nxCloud"', html)
+        self.assertNotIn('id="nxCloud"', html)
 
     def test_connected_ui_has_no_manual_control_resume(self):
         source = ROOT / 'src/ui/remote-mobile'
