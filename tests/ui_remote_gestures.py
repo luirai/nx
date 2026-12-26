@@ -31,7 +31,6 @@ def run(browser, width, height, native):
           addEventListener('pointermove',e=>moves.push([e.clientX,e.clientY,e.timeStamp]),true);
           addEventListener('pointerdown',e=>moves.push([e.clientX,e.clientY,e.timeStamp]),true);
         }""")
-        page.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
         page.goto(remote.url)
         page.wait_for_selector('#choices button')
         page.evaluate("history.pushState({prior:true},'','#prior');history.pushState(null,'',location.pathname)")
@@ -162,14 +161,16 @@ def run(browser, width, height, native):
             if change!='rotate':
                 activate()
         page.tap('#keyboard')
-        page.wait_for_timeout(300)
-        page.locator('#keyRows').get_by_text('英',exact=True).tap()
-        for key in 'test':
-            page.locator('#keyRows').get_by_text(key,exact=True).tap()
+        page.wait_for_selector('#systemText:focus')
+        page.fill('#systemText','test')
+        page.press('#systemText','Enter')
+        assert not messages('text') and not messages('key')
+        page.tap('#commitText')
+        page.wait_for_function("()=>document.querySelector('#systemText').value===''")
         page.wait_for_timeout(240)
         check('keyboard',page.is_visible('#kbdSheet') and page.is_visible('#trackpad') and
-              not page.is_visible('input:focus,textarea:focus') and
-              [m['value'] for m in messages('text')]==list('test'))
+              page.is_disabled('#commitText') and not messages('key') and
+              [m['value'] for m in messages('text')]==['test'])
         count=len(messages('acquire'))
         page.click('[aria-controls=overlaySheet]:visible')
         page.click('#ovTabAcct')
@@ -195,16 +196,17 @@ def run(browser, width, height, native):
         page.evaluate("replaceId('fixture')")
         activate()
         page.tap('#keyboard')
-        page.wait_for_selector('#kbdSheet:not([inert])',state='attached')
+        page.wait_for_selector('#systemText:focus')
+        page.fill('#systemText','后台禁止输入')
         page.evaluate("""()=>{
-          const field=document.querySelector('#keyRows button');
+          const commit=document.querySelector('#commitText');
           Object.defineProperty(document,'hidden',{configurable:true,value:true});
           document.dispatchEvent(new Event('visibilitychange'));
-          field.click();
+          commit.click();
         }""")
         page.wait_for_timeout(120)
         check('hidden',page.is_disabled('#keyboard') and not page.is_visible('canvas') and
-              [m['value'] for m in messages('text')]==list('test'))
+              [m['value'] for m in messages('text')]==['test'])
         page.evaluate("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_selector('#choices button')
         activate()

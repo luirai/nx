@@ -95,8 +95,9 @@ class MobileAssetTests(unittest.TestCase):
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
                         'talkHold', 'talkBar', 'talkReview', 'talkDraft', 'talkSend', 'talkDiscard', 'link', 'bar', 'pick', 'scan', 'split',
-                        'shortcuts', 'voice', 'keyboard', 'full', 'choices', 'notice', 'panel',
-                        'windowSearch', 'addShortcut', 'fileSheet', 'candidateBar', 'keyRows'):
+                        'shortcuts', 'keyboard', 'floatKeys', 'full', 'choices', 'notice', 'panel',
+                        'windowSearch', 'addShortcut', 'fileSheet', 'systemText', 'commitText',
+                        'fnKey', 'quickBar'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
@@ -106,9 +107,8 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
             self.assertNotIn(f'id="{removed}"', html)
         self.assertRegex(html, r'<button id="talkHold"[^>]*><i data-icon="voice"></i><span>按住说话</span></button>')
+        self.assertRegex(html, r'<textarea\b[^>]*\bid="talkDraft"')
         self.assertEqual(html.count('<canvas'), 2)
-        self.assertEqual(html.count('<textarea'), 1)
-        self.assertIn('id="fnKey"', html)
         self.assertIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
         for action in ('fileSheet', 'filmstripTray', 'accountSheet'):
@@ -119,6 +119,17 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('draftInput', 'btn-draft-fill', 'btn-draft-send', 'wheelStrip',
                         'pillDrag', 'pillScroll', 'hubShell', 'consoleShell', 'dock-btn', 'stageTarget'):
             self.assertNotIn(removed, html)
+
+    def test_keyboard_uses_only_the_system_input_method(self):
+        source = ROOT / 'src/ui/remote-mobile'
+        html = (source / 'index.html').read_text(encoding='utf-8')
+        self.assertRegex(html, r'<(?:input|textarea)\b[^>]*\bid="systemText"')
+        self.assertRegex(html, r'<button\b[^>]*\bid="commitText"')
+        for removed in ('voice', 'fallbackKeys', 'systemKeys', 'keyRows', 'suggestions', 'candidateBar'):
+            self.assertNotIn(f'id="{removed}"', html)
+        keyboard = (source / 'keyboard.js').read_text(encoding='utf-8')
+        for removed in ('nx-keyboard', 'build_pinyin', 'const readings', '拼音'):
+            self.assertNotIn(removed, keyboard)
 
     def test_mobile_reuses_the_exact_desktop_brand(self):
         html = (ROOT / 'src/ui/remote-mobile/index.html').read_text(encoding='utf-8')

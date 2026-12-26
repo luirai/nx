@@ -322,7 +322,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function enableInput(enabled){
     permitted=enabled=enabled&&!selection&&!privateMode&&!suspended;
     view.control(enabled);badge();capabilities();
-    $('#voice').disabled=$('#keyboard').disabled=$('#floatKeys').disabled=!canType();
+    $('#keyboard').disabled=$('#floatKeys').disabled=!canType();
     syncHistory();
     $('#talkBar').hidden=!canType();
     if(!canType()&&!$('#kbdSheet').inert)keyboardUI.toggle(false);

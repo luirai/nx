@@ -519,10 +519,6 @@ export function tools(cancel,film,keyboard){
   grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=e=>{
     if(dock?.id===e.pointerId)dock=null;
   };
-  $('#voice').onclick=()=>{
-    if(keyboard.listening())return keyboard.stopVoice();
-    keyboard.dictate();
-  };
   $('#zoomPill').addEventListener('click',()=>close(true));
   $('#full').onclick=async()=>{
     close(true);

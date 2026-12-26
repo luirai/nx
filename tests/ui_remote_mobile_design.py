@@ -234,13 +234,16 @@ def run_theme(browser, theme, out):
             assert [m['type'] for m in abort]==['mouse_down','mouse_up'],abort
             assert abort[0]['gestureId']==abort[1]['gestureId']
             page.click('#keyboard')
-            page.click('#fallbackKeys')
-            page.wait_for_timeout(330)
-            for ch in 'qing':
-                page.locator('#keyRows').get_by_text(ch,exact=True).click()
-            page.locator('#suggestions').get_by_text('请',exact=True).first.click()
+            page.wait_for_selector('#systemText:focus')
+            ime=page.context.new_cdp_session(page)
+            ime.send('Input.imeSetComposition',dict(text='qing',selectionStart=4,selectionEnd=4))
+            assert page.is_disabled('#commitText')
+            ime.send('Input.insertText',dict(text='请'))
             if light:
                 snap('10-keyboard-bar-light')
+            page.click('#commitText')
+            page.wait_for_function("()=>document.querySelector('#systemText').value===''")
+            page.click('#keyboard')
             # A deterministic recognizer exercises the API without capturing audio.
             page.evaluate("""()=>{
               window.SpeechRecognition=class {
@@ -251,33 +254,45 @@ def run_theme(browser, theme, out):
               };
 
             }""")
-            page.click('#voice')
+            def hold_to_speak():
+                page.evaluate('window.mic=null')
+                box=rect(page,'#talkHold')
+                page.mouse.move(box['x']+box['width']/2,box['y']+box['height']/2)
+                page.mouse.down()
+                page.wait_for_function('()=>!!window.mic')
+            hold_to_speak()
             assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && !mic.interimResults && mic.continuous")
             def transcripts():
                 return [m['value'] for m in remote.messages if m['type']=='text']
             page.evaluate("mic.result('继续','执')")
             page.wait_for_timeout(180)
-            assert transcripts()[-2:]==['请','继续']
+            assert transcripts()[-1:]==['请']
             page.evaluate("mic.result('继续','执行回归测试')")
-            page.wait_for_timeout(180)
-            assert transcripts()[-3:]==['请','继续','执行回归测试']
-            assert page.is_visible('#voice[aria-pressed=true]') and page.text_content('#voice span')=='聆听中'
+            assert page.is_visible('#talkHold[aria-pressed=true]')
             assert page.is_visible('#trackpad') and not page.locator('#draftInput').count()
-            page.click('#voice')
-            assert page.evaluate('mic.stopped') and page.text_content('#voice span')=='语音'
+            page.mouse.up()
+            assert page.evaluate('mic.stopped') and page.input_value('#talkDraft')=='继续执行回归测试'
             page.evaluate("mic.result('过期结果')")
-            page.click('#voice')
+            assert page.input_value('#talkDraft')=='继续执行回归测试' and transcripts()[-1:]==['请']
+            page.click('#talkSend')
+            page.wait_for_selector('#talkHold')
+            assert transcripts()[-2:]==['请','继续执行回归测试']
+            hold_to_speak()
             page.evaluate("mic.onerror({error:'not-allowed'})")
+            page.mouse.up()
             page.wait_for_selector('#notice:has-text("请允许麦克风")')
-            assert page.text_content('#voice span')=='语音' and transcripts()[-3:]==['请','继续','执行回归测试']
+            assert not page.input_value('#talkDraft') and transcripts()[-2:]==['请','继续执行回归测试']
+            page.click('#talkDiscard')
             page.wait_for_selector('#notice',state='hidden')
-            page.click('#voice')
+            hold_to_speak()
             page.evaluate("dispatchEvent(new Event('blur'))")
+            page.mouse.up()
             assert page.evaluate('mic.aborted')
             page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:false})")
-            page.click('#voice')
-            assert not page.is_visible('input:focus,textarea:focus')
-            page.click('#keyboard')
+            page.locator('#talkHold').click(delay=350)
+            page.wait_for_selector('#talkDraft:focus')
+            assert transcripts()[-2:]==['请','继续执行回归测试']
+            page.click('#talkDiscard')
             if not light:
                 page.set_viewport_size(dict(width=844,height=390))
                 snap('11-landscape-dark')

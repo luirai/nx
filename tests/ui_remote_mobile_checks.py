@@ -272,7 +272,7 @@ def mobile(browser,theme,out):
             pointer.wait_for(state='visible')
             assert page.locator('#mode').text_content()=='触控板'
             assert page.locator('#pointer').count()==1
-            assert page.locator('#keys button').count()==5
+            assert page.locator('#keys button:text-is("Esc")').count()==1
             for w,h in [(320,568),(412,915),(366,810),(366,643),(366,480),(810,390),(844,390)]:
                 page.set_viewport_size(dict(width=w,height=h))
                 page.wait_for_timeout(100)
@@ -287,12 +287,13 @@ def mobile(browser,theme,out):
                 else:
                     assert stage['x']+stage['width']<=track['x']
             page.click('#keyboard')
-            page.click('[aria-controls=overlaySheet]:visible')
+            page.wait_for_selector('#systemText:focus')
             page.click('#full')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             page.screenshot(path=out/f'mobile-immersive-{theme}.png')
-            page.click('[aria-controls=overlaySheet]:visible')
+            page.click('#floatKeys')
+            page.wait_for_selector('#systemText:focus')
             page.click('#full')
             page.wait_for_selector('#bar')
             page.click('#keyboard')
@@ -307,13 +308,16 @@ def mobile(browser,theme,out):
             page.wait_for_timeout(250)
             assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['鼠标指针']
             assert page.is_disabled('#commitText')
-            page.click('#fallbackKeys')
-            page.wait_for_timeout(300)
-            assert page.is_visible('#trackpad') and not page.is_visible('textarea:focus,input:focus')
+            assert page.is_visible('#trackpad')
             for _ in range(2):
-                for ch in 'ha':
-                    page.locator('#keyRows').get_by_text(ch,exact=True).click()
-                page.locator('#suggestions').get_by_text('哈',exact=True).click()
+                page.focus('#systemText')
+                ime.send('Input.imeSetComposition',dict(text='ha',selectionStart=2,selectionEnd=2))
+                assert page.is_disabled('#commitText')
+                ime.send('Input.insertText',dict(text='哈'))
+                page.press('#systemText','Enter')
+                assert page.input_value('#systemText')=='哈'
+                page.click('#commitText')
+                page.wait_for_function("()=>document.querySelector('#systemText').value===''")
             page.wait_for_timeout(200)
             assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['鼠标指针','哈','哈']
             assert not page.locator('#draftInput').count()
@@ -322,19 +326,23 @@ def mobile(browser,theme,out):
                   const {top,height}=document.querySelector(s).getBoundingClientRect();
                   return [top,height];
                 })""")
-            page.wait_for_timeout(350)
-            page.click('#keyboard')
-            page.wait_for_timeout(300)
+            page.click('#fnKey')
+            page.wait_for_selector('#quickBar')
+            assert page.is_enabled('#keys button:text-is("Esc")')
+            page.click('#fnKey')
+            page.wait_for_selector('#quickBar',state='hidden')
+            page.fill('#systemText','继续')
             before=layout()
-            page.click('#keys button:text-is("继续")')
+            page.click('#commitText')
             page.wait_for_selector('#notice:has-text("未提交")')
+            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['鼠标指针','哈','哈','继续']
             assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
-            page.click('[aria-controls=overlaySheet]:visible')
-            page.click('#mode')
+            page.click('#keyboard')
             page.wait_for_timeout(300)
+            before=layout()
             def authority(state,revision,masked=False):
                 page.evaluate("""m=>testControl.onmessage({data:JSON.stringify(m)})""",
                               dict(type='authority',state=state,revision=revision,masked=masked,

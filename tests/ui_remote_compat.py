@@ -30,8 +30,10 @@ def check(browser, case, width=390, height=844):
         p.add_init_script('''window.WebSocket=class extends WebSocket {
             constructor(...a){super(...a);if(a[0].endsWith('/control'))window.ctl=this}
         }''')
-        p.add_init_script("sessionStorage.setItem('nx-keyboard','fallback')")
+        legacy=case.startswith('legacy-')
         p.goto(host.url)
+        if not legacy:
+            p.tap('#pick')
         p.tap('#choices [data-target=fixture]')
         p.wait_for_selector('#pick:visible')
         p.wait_for_timeout(420)
@@ -42,10 +44,17 @@ def check(browser, case, width=390, height=844):
             p.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'{label}-{width}x{height}.png')
         def type_ab():
             p.tap('#keyboard')
-            p.wait_for_timeout(300)
-            for k in ('英','a','b'):
-                p.locator('#keyRows').get_by_text(k,exact=True).tap()
-        legacy=case.startswith('legacy-')
+            p.wait_for_selector('#systemText:focus')
+            p.fill('#systemText','a')
+            p.tap('#commitText')
+            if mode[0] not in ('missing','old'):
+                p.wait_for_function("()=>document.querySelector('#systemText').value===''")
+            p.fill('#systemText','b')
+            if mode[0] in ('missing','old'):
+                assert p.is_disabled('#commitText')
+                p.eval_on_selector('#commitText','button=>button.click()')
+            else:
+                p.tap('#commitText')
         if not legacy and mode[0] in ('old','unknown','unadvertised'):
             if p.is_enabled('#keyboard'):
                 type_ab()
@@ -54,8 +63,9 @@ def check(browser, case, width=390, height=844):
             snap('update')
             print(case,width,'blocked wire',wire(),flush=True)
             assert wire()==[]
-            assert p.is_disabled('#keyboard') and p.is_disabled('#voice')
-            assert '更新' in p.inner_text('#bar') and not p.is_visible('#notice')
+            assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
+            assert p.is_hidden('#talkHold') and p.is_hidden('#systemText')
+            assert '更新' in p.inner_text('#inputUpdate') and not p.is_visible('#notice')
             assert p.eval_on_selector('#inputUpdate','b=>b.scrollWidth<=b.clientWidth')
             p.tap('#trackpad')
             p.wait_for_timeout(240)
@@ -80,9 +90,16 @@ def check(browser, case, width=390, height=844):
                 if not legacy:
                     assert not p.is_visible('#notice')
                     assert p.locator('#trackpad').bounding_box()==pad
-                    assert p.eval_on_selector('#resumeInput',"""b=>b.scrollWidth<=b.clientWidth &&
-                          b.getBoundingClientRect().bottom<=document.querySelector('#trackpad').getBoundingClientRect().top""")
-                    p.locator('#keyRows').get_by_text('c',exact=True).tap()
+                    overlap=p.eval_on_selector('#resumeInput',"""b=>{
+                      const r=b.getBoundingClientRect(), pad=document.querySelector('#trackpad').getBoundingClientRect();
+                      if(b.scrollWidth>b.clientWidth || r.left<0 || r.right>innerWidth ||
+                         r.top<0 || r.bottom>innerHeight || (r.bottom>pad.top && r.right>pad.left))
+                        return {button:r.toJSON(),pad:pad.toJSON()};
+                    }""")
+                    assert not overlap,overlap
+                    p.fill('#systemText','c')
+                    assert p.is_disabled('#commitText')
+                    p.eval_on_selector('#commitText','button=>button.click()')
                     p.tap('#resumeInput')
                     p.wait_for_timeout(200)
                     assert wire()==[('text','a')]
@@ -98,7 +115,9 @@ def check(browser, case, width=390, height=844):
                             if p.evaluate('ctl!==oldCtl&&ctl.readyState===1'):break
                             p.wait_for_timeout(100)
                         else:raise AssertionError('no new control socket')
-                        p.tap('#choices [data-target=fixture]')
+                        if not p.is_visible('#inputUpdate'):
+                            p.tap('#pick')
+                            p.tap('#choices [data-target=fixture]')
                     else:
                         p.tap('#pick')
                         p.tap('.fs-card[data-target=second]')

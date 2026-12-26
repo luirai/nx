@@ -114,9 +114,11 @@ def stage(page):
 def fn_bar(page):
     if page.locator('#keyboard').get_attribute('aria-expanded') != 'true':
         page.locator('#keyboard').tap()
+        expect(page.locator('#systemText')).to_be_focused()
+        expect(page.locator('#quickBar')).to_be_hidden()
     expect(page.locator('#kbdSheet')).to_be_visible()
-    expect(page.locator('#keyRows .key-row')).to_have_count(4)
-    expect(page.locator('#systemText')).to_be_hidden()
+    expect(page.locator('#systemText')).to_be_visible()
+    expect(page.locator('#commitText')).to_be_visible()
     if page.locator('#fnKey').get_attribute('aria-expanded') != 'true':
         page.locator('#fnKey').tap()
     expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'true')
@@ -127,6 +129,9 @@ def close_keyboard(page):
     page.locator('#keyboard').tap()
     expect(page.locator('#keyboard')).to_have_attribute('aria-expanded', 'false')
     expect(page.locator('#kbdSheet')).to_have_attribute('inert', '')
+    expect(page.locator('#systemText')).not_to_be_focused()
+    expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('#quickBar')).to_be_hidden()
 
 
 
@@ -223,9 +228,14 @@ def visual(browser, theme):
     expect(page.locator('#split')).to_be_hidden()
     page.locator('#floatKeys').tap()
     expect(page.locator('#kbdSheet')).to_be_visible()
+    expect(page.locator('#systemText')).to_be_focused()
     expect(page.locator('#floatKeys')).to_have_attribute('aria-expanded', 'true')
+    page.locator('#fnKey').tap()
+    expect(page.locator('#quickBar')).to_be_visible()
     page.locator('#floatKeys').tap()
     expect(page.locator('#floatKeys')).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('#systemText')).not_to_be_focused()
+    expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'false')
     page.locator('#full').tap()
     expect(page.locator('.c-top')).to_be_visible()
 

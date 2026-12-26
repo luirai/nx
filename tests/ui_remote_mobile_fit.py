@@ -84,6 +84,18 @@ def touch_controls(page):
         return [e.id||e.tagName,r.width,r.height]})""")
 
 
+def check_input_bar(page):
+    page.wait_for_selector('#kbdSheet:not([inert]) #systemText:focus')
+    assert page.locator('#kbdSheet').evaluate("""sheet=>{
+      const bounds=sheet.getBoundingClientRect();
+      return sheet.scrollWidth<=sheet.clientWidth+1 && ['systemText','commitText','fnKey'].every(id=>{
+        const r=document.getElementById(id).getBoundingClientRect();
+        return r.width>=44 && r.height>=44 && r.left>=bounds.left && r.right<=bounds.right &&
+          r.top>=bounds.top && r.bottom<=Math.min(bounds.bottom,innerHeight)+.5;
+      });
+    }""")
+
+
 def open_active(browser, remote, viewport=(390, 844), theme='light'):
     page = browser.new_page(viewport=dict(width=viewport[0], height=viewport[1]),
                             has_touch=True, is_mobile=True, color_scheme=theme)
@@ -160,15 +172,15 @@ def wide_formula(browser, out):
             assert page.evaluate('fitWrites') == [], page.evaluate('fitWrites')
 
             page.click('#keyboard')
-            page.wait_for_selector('#kbdSheet:not([inert])', state='attached')
+            check_input_bar(page)
             page.wait_for_timeout(120)
             typing = state(page)
-            assert 0 < typing['trackpad']['h'] < s['trackpad']['h'], typing
+            assert typing['trackpad']['h'] >= 44, typing
             assert typing['stage']['h'] > 0
             near(typing['ratio'], s['ratio'], .001)
-            assert typing['keys']['h'] > 120 and typing['talk']['h'] == 0, typing
-            assert typing['tools']['y'] + typing['tools']['h'] <= typing['keys']['y'] + .5
-            assert typing['keys']['y'] + typing['keys']['h'] <= typing['trackpad']['y'] + .5
+            assert typing['keys']['h'] >= 44 and typing['talk']['h'] == 0, typing
+            assert typing['tools']['y'] + typing['tools']['h'] <= typing['trackpad']['y'] + .5, typing
+            assert typing['trackpad']['y'] + typing['trackpad']['h'] <= typing['keys']['y'] + .5, typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
             page.click('#keyboard')
@@ -185,7 +197,7 @@ def wide_formula(browser, out):
             assert page.is_visible('#dockGrip') and page.is_visible('#floatKeys')
             near(page.locator('#stage').bounding_box()['height'], 844)
             page.click('#floatKeys')
-            page.wait_for_selector('#kbdSheet:not([inert])')
+            check_input_bar(page)
             page.click('#floatKeys')
             page.wait_for_selector('#kbdSheet', state='hidden')
             page.click('#full')
@@ -423,30 +435,34 @@ def portrait_keyboard_guard(browser, out):
             vertical_stack(portrait)
             assert portrait['stage']['y'] + portrait['stage']['h'] <= portrait['trackpad']['y'] + .5
             page.click('#keyboard')
-            page.wait_for_selector('#kbdSheet:not([inert])', state='attached')
+            check_input_bar(page)
+            page.fill('#systemText', '旋转时保留草稿')
             page.wait_for_timeout(100)
             page.set_viewport_size(dict(width=320, height=400))
             page.wait_for_timeout(340)
             short = state(page)
-            assert short['stage']['h'] >= 72 and short['keys']['h'] >= 95, short
-            assert short['tools']['y'] + short['tools']['h'] <= short['keys']['y'] + .5
+            assert short['stage']['h'] >= 72 and short['keys']['h'] >= 44, short
+            assert short['tools']['y'] + short['tools']['h'] <= short['trackpad']['y'] + .5, short
+            assert short['trackpad']['y'] + short['trackpad']['h'] <= short['keys']['y'] + .5, short
             assert short['keys']['y'] + short['keys']['h'] <= 400.5, short
-            assert page.locator('#kbdSheet').evaluate('el=>el.scrollHeight>el.clientHeight')
-            page.locator('#keyRows .space').scroll_into_view_if_needed()
-            assert page.locator('#kbdSheet').evaluate('el=>el.scrollTop>0')
+            check_input_bar(page)
+            assert page.locator('#kbdSheet').evaluate('el=>el.scrollHeight<=el.clientHeight+1')
             page.screenshot(path=str(out / 'portrait-keyboard-320x400.png'))
             page.set_viewport_size(dict(width=568, height=320))
             page.wait_for_timeout(340)
-            assert not page.is_visible('input:focus,textarea:focus')
+            check_input_bar(page)
+            assert page.input_value('#systemText') == '旋转时保留草稿'
+            assert not any(m['type'] in ('key', 'text') for m in remote.messages)
             assert page.is_visible('#trackpad')
             shrunk = state(page)
             side_by_side(shrunk)
             assert shrunk['stage']['h'] >= 200 and shrunk['trackpad']['h'] >= 28, shrunk
             assert shrunk['stage']['x'] + shrunk['stage']['w'] <= shrunk['keys']['x']
-            assert shrunk['keys']['y'] + shrunk['keys']['h'] <= shrunk['trackpad']['y'] + .5
+            assert shrunk['trackpad']['y'] + shrunk['trackpad']['h'] <= shrunk['keys']['y'] + .5, shrunk
             page.screenshot(path=str(out / 'portrait-keyboard-shrunk-568x320.png'))
             page.click('#keyboard')
             page.wait_for_timeout(300)
+            assert not page.is_visible('#systemText:focus')
             relaxed = state(page)
             assert relaxed['trackpad']['h'] > 0, relaxed
             assert relaxed['stage']['x'] + relaxed['stage']['w'] <= relaxed['trackpad']['x'] + .5, relaxed

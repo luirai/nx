@@ -47,7 +47,8 @@ def run(browser,case):
                     p.tap('#pick')
                     p.tap('#choices [data-target=fixture]')
                     p.wait_for_selector('#inputUpdate:visible',timeout=4000)
-                    assert p.is_disabled('#keyboard')
+                    assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
+                    assert p.is_disabled('#stagePaste') and p.is_hidden('#systemText')
                     p.evaluate("document.querySelectorAll('#keys button').forEach(b=>b.click())")
                     p.tap('#trackpad')
                     p.wait_for_timeout(260)
@@ -101,10 +102,9 @@ def run(browser,case):
         }""")
         def wire():
             return [m['value'] for m in host.messages if m['type'] in ('text','key')]
-        def key(k):
-            p.locator('#keyRows').get_by_text(k,exact=True).tap()
         def paste():
-            p.locator('#suggestions').get_by_text('粘贴',exact=True).tap()
+            p.tap('#extras')
+            p.tap('#stagePaste')
         def back_to_windows(claims=1):
             p.wait_for_selector('#filmstripTray.is-shown')
             p.wait_for_selector('#choices [data-target=fixture]:visible')
@@ -157,15 +157,17 @@ def run(browser,case):
                 assert p.is_visible('#pick') and p.is_enabled('#keyboard')
                 return
             p.tap('#keyboard')
-            p.wait_for_selector('#keyRows button')
-            assert p.is_visible('#systemKeys') and p.is_hidden('#systemText')
+            p.wait_for_selector('#systemText:focus')
+            assert p.is_disabled('#commitText') and p.is_hidden('#quickBar')
             if case=='async':
-                p.tap('#systemKeys')
+                p.tap('#keyboard')
+                p.tap('#full')
+                p.tap('#floatKeys')
                 p.wait_for_selector('#systemText:focus')
-                p.tap('#fallbackKeys')
-                p.wait_for_selector('#keyRows button')
+                assert p.get_attribute('#floatKeys','aria-expanded')=='true'
                 p.evaluate('window.waitPaste=true')
                 paste()
+                p.wait_for_function("() => typeof window.deliver === 'function'")
                 p.evaluate("dispatchEvent(new Event('blur'));deliver('迟到')")
                 p.wait_for_timeout(150)
                 assert not wire() and p.evaluate('reads')==1
@@ -178,20 +180,40 @@ def run(browser,case):
                 else old.call(ctl,e)
               }
             }""")
-            key('英');key('a')
-            p.wait_for_timeout(160)
+            p.keyboard.insert_text('a')
+            p.keyboard.press('Enter')
+            assert not wire() and p.is_enabled('#commitText')
+            # Open the rail before the interruption. During recovery even
+            # opening it is blocked, but an already visible key must stay inert.
+            p.tap('#fnKey')
+            p.wait_for_selector('#quickBar')
+            p.tap('#commitText')
+            p.wait_for_function("() => typeof window.late === 'function'")
+            assert wire()==['a'] and p.is_disabled('#commitText')
             if case=='stalled':
-                p.evaluate("inject({type:'rejected',seq:1,error:'denied'})")
+                p.evaluate("inject({type:'rejected',seq:1,leaseId:'demo',error:'denied'})")
             else:
                 p.evaluate("dispatchEvent(new Event('blur'))")
             p.wait_for_selector('#resumeInput')
             assert p.is_disabled('#talkHold')
             p.evaluate("late()")
-            key('b');key('⌫');key('回车')
-            if case!='stalled':key('中');key('n');key('i')
-            if p.locator('.word').count():p.locator('.word').first.tap()
+            assert p.input_value('#systemText')=='a' and p.is_disabled('#commitText')
+            if p.is_editable('#systemText'):
+                p.fill('#systemText','故障期间')
+                p.keyboard.press('Backspace')
+                p.keyboard.press('Enter')
+                assert p.is_disabled('#commitText')
+                p.fill('#systemText','')
+            p.locator('#keys').get_by_text('Enter',exact=True).tap()
             paste()
-            p.tap('#voice')
+            p.wait_for_selector('#talkHold')
+            assert p.is_disabled('#talkHold')
+            # Hold over the real microphone for longer than its start delay.
+            box=p.locator('#talkHold').bounding_box()
+            p.mouse.move(box['x']+box['width']/2,box['y']+box['height']/2)
+            p.mouse.down()
+            p.wait_for_timeout(350)
+            p.mouse.up()
             p.evaluate("window.speech?.result()")
             p.wait_for_timeout(220)
             print(case,wire(),p.evaluate('[reads,starts]'))
@@ -205,7 +227,7 @@ def run(browser,case):
             assert wire()==['a']
             paste()
             p.wait_for_timeout(180)
-            assert wire()==['a','粘贴测试']
+            assert wire()==['a','粘贴测试'] and p.evaluate('reads')==1
         finally:
             p.close()
             if case in ('timeout','protected'):binding.stop()

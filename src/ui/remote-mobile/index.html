@@ -144,17 +144,10 @@
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
         <div id="systemBar">
-          <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字">
+          <button id="fnKey" type="button" aria-expanded="false" aria-controls="quickBar">Fn</button>
+          <input id="systemText" type="text" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="on" spellcheck="true" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入到电脑…">
           <button id="commitText" class="btn-brand" disabled><span>输入</span></button>
-          <button id="fallbackKeys">内置键盘</button>
         </div>
-        <div id="candidateBar">
-          <button id="fnKey" aria-expanded="false" aria-controls="quickBar">Fn</button>
-          <button id="systemKeys">系统</button>
-          <div id="suggestions"></div>
-          <button id="voice" class="icon-button" aria-label="语音" aria-pressed="false"><i data-icon="voice"></i><span class="sr-only">语音</span></button>
-        </div>
-        <div id="keyRows"></div>
         <div id="quickBar" hidden>
           <div id="keys" role="group" aria-label="快捷键"><div class="quick-track"></div></div>
           <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="settings"></i></button>
@@ -195,7 +188,7 @@
             <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
           </div>
         </div>
-        <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>键盘与快捷键</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="connectionSheet"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
       </section>
     </div>
@@ -244,7 +237,7 @@
   </section>
     <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
       <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="shortcutsTitle">快捷键</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
+      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
       <div class="sh-body sheet-content">
         <form id="addShortcut" class="inner-surface">
           <div id="shortcutKind" class="seg shortcut-kinds" role="group" aria-label="快捷项类型">
