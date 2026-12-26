@@ -53,7 +53,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'c79f4b27c24df5b7c0209bba819329aaf8cf9cb92568cfd07fdcf4d994c9dc14' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '31743eca1448ad25b578e51dd4cad8f76f1b2115896541da557a42b2352f0413' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -165,7 +165,7 @@ function verify(req, upgrade = false) {
   }
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
-  if (!upgrade && req.method === 'GET' && req.url.startsWith('/speech/')) return { speech: true };
+  if (!upgrade && req.method === 'GET' && req.url.startsWith('/assets/speech/')) return { speech: true };
   const [url, query, extra] = req.url.split('?');
   if (!upgrade && req.method === 'GET' &&
       (url === '/' || (h['sec-fetch-dest'] === 'document' &&
@@ -255,7 +255,7 @@ function reply(res, status = 503, data = offline, type = 'text/plain', extra = {
 // Optional, immutable sidecar. Never put binary data through the text asset
 // loader or derive a pin from the installation. Change the version with the pins.
 const speechVersion = 'cn-022-v1';
-const speechPrefix = '/speech/' + speechVersion + '/';
+const speechPrefix = '/assets/speech/' + speechVersion + '/';
 const speechDir = join(dirname(resolve(NX_PUBLIC)), 'speech', speechVersion);
 const speechFiles = new Map([
   ['recognizer.js', { size: 4328269, sha256: '1a8dae7671f648806888bf2f247adb50d62ad52a7a339df120552cf56b879ad4', mime: 'text/javascript; charset=utf-8' }],

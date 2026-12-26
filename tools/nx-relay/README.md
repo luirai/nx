@@ -46,4 +46,4 @@
 
 通过 HTTPS 打开的云中继页面在手机浏览器内录音并识别普通话。首次使用时按需加载约 46 MiB 的同源资源，缓存由浏览器管理。录音不发给中继或电脑，用户确认草稿后才向电脑输入文字。
 
-部署时按 `tools/build_mobile_speech.py` 开头的清单准备原始文件，运行 `python -B tools/build_mobile_speech.py SOURCE OUTPUT`。把输出的 `cn-022-v1` 目录放到当前版本的 `speech/` 下，与 `public/` 同级。每次更换版本都要带上该目录中的 `recognizer.js`、`model.tar.gz` 和 `LICENSE.txt`。反向代理需要将 `/speech/` 转给中继。中继校验这些文件的 SHA-256，文件缺失或不匹配时语音不可用，文字输入仍可用。
+部署时按 `tools/build_mobile_speech.py` 开头的清单准备原始文件，运行 `python -B tools/build_mobile_speech.py SOURCE OUTPUT`。把输出的 `cn-022-v1` 目录放到当前版本的 `speech/` 下，与 `public/` 同级。每次更换版本都要带上该目录中的 `recognizer.js`、`model.tar.gz` 和 `LICENSE.txt`。反向代理需要将 `/assets/speech/` 转给中继。中继校验这些文件的 SHA-256，文件缺失或不匹配时语音不可用，文字输入仍可用。

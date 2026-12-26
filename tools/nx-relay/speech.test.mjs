@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 
-const prefix = '/speech/cn-022-v1/';
+const prefix = '/assets/speech/cn-022-v1/';
 const data = new Map([
   ['recognizer.js', Buffer.from('self.onmessage = () => {};\n')],
   ['model.tar.gz', Buffer.concat([Buffer.from('\r\n__NXV__'), Buffer.alloc(768 * 1024, 0xff)])],
@@ -112,7 +112,7 @@ test('optional speech assets use exact URLs, isolated CSP and raw immutable byte
     }
   }
   for (const path of [prefix + '../hosts.json', prefix + '%2e%2e/LICENSE.txt', prefix + 'other',
-    prefix + 'model.tar.gz?v=1', prefix + 'license.txt', '/speech/other/recognizer.js']) {
+    prefix + 'model.tar.gz?v=1', prefix + 'license.txt', '/assets/speech/other/recognizer.js']) {
     assert.equal((await get(path)).code, 404);
   }
   const worker = prefix + 'recognizer.js';

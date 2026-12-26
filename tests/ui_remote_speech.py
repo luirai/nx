@@ -46,7 +46,7 @@ def local_assets(root):
         def log_message(self, *args):
             pass
 
-    names = {f'/speech/{MODEL}/{file}': root / file for file in ('recognizer.js', 'model.tar.gz')}
+    names = {f'/assets/speech/{MODEL}/{file}': root / file for file in ('recognizer.js', 'model.tar.gz')}
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         origin = f'http://127.0.0.1:{server.server_port}'
         thread = Thread(target=server.serve_forever, daemon=True)

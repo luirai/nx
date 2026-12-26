@@ -2,7 +2,7 @@ import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 // The mobile relay serves a pinned Vosk worker and a Chinese model. The worker
 // receives mono PCM via postMessage; neither audio nor partial text leaves the page.
-const speechRoot='/speech/cn-022-v1/';
+const speechRoot='/assets/speech/cn-022-v1/';
 const audioEngine=()=>window.AudioContext||window.webkitAudioContext;
 let decoder,idleTimeout,nextRecognizer=0;
 
