@@ -3,6 +3,9 @@ export function keyboard(send,can,note){
   const $=id=>document.getElementById(id);
   const voice=$('voice'),talk=$('talkBar'),hold=$('talkHold'),review=$('talkReview');
   const draft=$('talkDraft'),discard=$('talkDiscard'),submit=$('talkSend');
+  const holdDelay=260;
+  hold.style.setProperty('--talk-hold-delay',holdDelay+'ms');
+  const speechAPI=()=>window.isSecureContext&&(window.SpeechRecognition||window.webkitSpeechRecognition);
   const history=[];
   let mic,gesture,dictated=false,editing=false,sending=false;
   const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
@@ -10,14 +13,24 @@ export function keyboard(send,can,note){
     history.unshift({text,time:Date.now(),voice});
     if(history.length>20)history.pop();
   }
+  function talkState(){
+    if(gesture?.cancel)return 'cancel';
+    if(mic?.ended)return 'ended';
+    if(mic?.stopping)return 'finishing';
+    if(mic)return mic.starting?'starting':'listening';
+    if(!review.hidden)return 'review';
+    return gesture&&ready()&&speechAPI()?'pressing':'idle';
+  }
   function syncTalk(){
-    const state=gesture?.cancel?'cancel':mic?.stopping?'finishing':mic?'listening':review.hidden?'idle':'review';
-    const active=state==='listening';
+    const state=talkState(),active=state==='listening';
     talk.dataset.state=state;
     hold.disabled=!ready()||sending||state==='finishing';
     hold.hidden=!review.hidden;
-    hold.querySelector('span').textContent=state==='cancel'?'松开取消':state==='finishing'?'正在识别…':
-      active?(mic.ended?'松开查看草稿':gesture?'松开结束 · 上滑取消':'正在聆听'):'按住说话';
+    hold.querySelector('span').textContent={
+      cancel:'松开取消',starting:'正在启动…',finishing:'正在识别…',
+      ended:mic?.text.trim()?'松开查看草稿':'松开输入文字',
+      listening:gesture?'松开结束 · 上滑取消':'正在聆听'
+    }[state]||'按住说话';
     hold.setAttribute('aria-pressed',String(active));
     voice.setAttribute('aria-pressed',String(active));
     voice.querySelector('span').textContent=active?'聆听中':'语音';
@@ -80,8 +93,9 @@ export function keyboard(send,can,note){
   }
   function stopVoice(){
     const current=mic;
-    if(!current||current.stopping)return;
+    if(!current)return;
     if(current.ended)return finishVoice(current,current.error);
+    if(current.stopping)return;
     current.stopping=true;
     syncTalk();
     // Some engines never call onend after stop(). Keep final text only.
@@ -96,13 +110,23 @@ export function keyboard(send,can,note){
   function dictate(){
     if(!(gesture?ready():enabled())||!canDraft()||!review.hidden||mic)return;
     const current=mic={text:'',committed:0};
-    const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-    if(!window.isSecureContext||!SR)return finishVoice(current,'当前浏览器不支持语音，请直接输入文字');
+    const SR=speechAPI();
+    if(!SR)return finishVoice(current,'当前浏览器不支持语音，请直接输入文字');
     try{
       const api=current.api=new SR();
       api.lang='zh-CN';
       api.interimResults=false;
       api.continuous=true;
+      // A permission prompt may keep the recognizer pending after the hold.
+      if('onstart' in api){
+        current.starting=true;
+        api.onstart=()=>{
+          if(mic!==current||current.ended||current.stopping)return;
+          if(!ready())return cancelVoice();
+          current.starting=false;
+          syncTalk();
+        };
+      }
       api.onresult=e=>{
         if(mic!==current||current.ended)return;
         if(!ready())return cancelVoice();
@@ -126,7 +150,12 @@ export function keyboard(send,can,note){
     e.preventDefault();
     hold.setPointerCapture(e.pointerId);
     const token=gesture={id:e.pointerId,y:e.clientY};
-    token.timer=setTimeout(()=>{if(gesture===token&&!token.cancel)dictate()},260);
+    syncTalk();
+    token.timer=setTimeout(()=>{
+      if(gesture!==token||token.cancel)return;
+      dictate();
+      if(!mic&&gesture===token)cancelVoice();
+    },holdDelay);
   };
   function checkSlide(e){
     if(gesture?.id!==e.pointerId||gesture.cancel||gesture.y-e.clientY<48)return;
@@ -144,10 +173,10 @@ export function keyboard(send,can,note){
     gesture=null;
     if(token.cancel||!ready())return cancelVoice();
     if(mic)stopVoice();
-    else editTalk();
+    else if(!editTalk())syncTalk();
   };
   hold.onpointercancel=hold.onlostpointercapture=e=>{if(gesture?.id===e.pointerId)cancelVoice()};
-  hold.onclick=e=>{if(!e.detail&&!mic&&review.hidden)editTalk()};
+  hold.onclick=e=>{if(!e.detail&&!gesture&&!mic&&review.hidden)editTalk()};
   draft.oncompositionstart=()=>{editing=true;syncTalk()};
   draft.oncompositionend=()=>{editing=false;syncTalk()};
   draft.oninput=syncTalk;
@@ -492,7 +521,7 @@ export function keyboard(send,can,note){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {dictate,cancelVoice,stopVoice,listening:()=>voice.getAttribute('aria-pressed')==='true',
+  return {dictate,cancelVoice,stopVoice,listening:()=>!!mic&&!mic.ended&&!mic.stopping,
     toggle,refreshGuard,clear,runShortcut,targetDraft,paste:()=>paste(true),
     editTalk,history:()=>history.map(entry=>({...entry})),clearHistory:()=>{history.length=0}};
 }

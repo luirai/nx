@@ -156,7 +156,7 @@
         </div>
         <div id="keyRows"></div>
         <div id="quickBar" hidden>
-          <div id="keys" aria-label="快捷键"></div>
+          <div id="keys" role="group" aria-label="快捷键"><div class="quick-track"></div></div>
           <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="settings"></i></button>
         </div>
       </div>
@@ -166,12 +166,13 @@
   <div class="sheet-backdrop" hidden></div>
   <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-label="选择窗口" hidden>
     <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
-    <div class="card window-actions">
-      <button id="mainDisplay"><i data-icon="desktop"></i><span>查看主屏幕</span></button>
-      <button id="refresh"><i data-icon="refresh"></i><span>刷新窗口列表</span></button>
+    <div class="window-actions">
+      <h2>选择窗口</h2>
+      <button id="mainDisplay"><i data-icon="desktop"></i><span>主屏幕</span></button>
+      <button class="icon-button" id="refresh" aria-label="刷新窗口列表"><i data-icon="refresh"></i></button>
     </div>
     <div class="sh-body" id="choices"></div>
-    <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="应用或窗口标题"></label>
+    <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="搜索应用或窗口"></label>
   </section>
   <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
@@ -214,11 +215,10 @@
     <div class="sh-body sheet-content" id="historyList"></div>
   </section>
   <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>
-    <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="actionTitle">更多操作</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
       <div class="card settings-list">
-        <button class="settings-row" id="stagePaste"><i data-icon="list"></i>发送剪贴板</button>
+        <button class="settings-row" id="stagePaste"><i data-icon="clipboard"></i>发送剪贴板</button>
         <button class="settings-row" id="zoomPill"><i data-icon="shrink"></i><span>缩放复原</span></button>
         <button class="settings-row btn-diag-act"><i data-icon="refresh"></i>刷新画面</button>
         <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>
@@ -281,10 +281,13 @@
           <div id="selectedFiles"></div>
         </div>
         <div id="fileProgressPanel" class="inner-surface upload-progress" hidden>
-          <div class="file-progress-label"><span id="fileCurrentLabel" class="file-name"></span><small id="fileCurrentSize"></small></div>
+          <div class="file-progress-label"><span id="fileCurrentLabel" class="file-name"></span><strong id="filePercent" aria-hidden="true"></strong></div>
           <progress id="fileCurrent" aria-label="当前文件进度" value="0"></progress>
-          <div class="file-progress-label"><span>总体进度</span><small id="fileTotalSize"></small></div>
-          <progress id="fileTotal" aria-label="总体进度" value="0"></progress>
+          <small id="fileCurrentSize"></small>
+          <div id="fileBatch" hidden>
+            <div class="file-progress-label"><span>总体进度</span><small id="fileTotalSize"></small></div>
+            <progress id="fileTotal" aria-label="总体进度" value="0"></progress>
+          </div>
         </div>
         <div id="savedFiles"></div>
         <small id="fileLocation"></small>

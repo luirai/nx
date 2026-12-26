@@ -312,7 +312,7 @@ export function directory(select){
         const title=el('target-name',w.app||w.label,'span');
         if(w.app&&w.app!==w.label)title.append(el('window-title',w.title||w.label,'small'));
         b.append(identity(w),title);
-        if(active)b.append(el('dot ok'));
+        if(active)b.append(icon('check'));
         const preview=cache.get(key(w.id))?.image;
         if(preview){
           preview.className='window-preview';
@@ -333,11 +333,13 @@ export function directory(select){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName)clear();
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
+    const changed=selected&&selected!==current;
     rows=items;current=selected;
     for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
     const displays=rows.filter(isScreen);
     primary=displays.find(w=>w.primary)||displays[0];
     main.disabled=!primary;
+    main.hidden=!primary;
     if(primary)main.dataset.target=primary.id;else delete main.dataset.target;
     const target=rows.find(w=>w.id===selected);
     const stamp=JSON.stringify([current,target?.app,target?.label,target?.iconPng]);
@@ -346,6 +348,9 @@ export function directory(select){
       $('#targetIcon').replaceChildren(target?identity(target):icon('window'));
     }
     $('#cTargetName').textContent=target?.app||target?.label||fallbackTitle||'选择窗口';
+    if(changed)motion($('#pick .target-face'),[
+      {opacity:.55,transform:'translateY(3px) scale(.96)'},{opacity:1,transform:'none'}
+    ],'--dur-ui','--ease-spring');
     film();
   }};
 }

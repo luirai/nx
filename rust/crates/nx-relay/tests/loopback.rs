@@ -12,7 +12,7 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 16] = [
+const ASSET_FILES: [&str; 17] = [
     "index.html",
     "app.js",
     "relay.js",
@@ -23,6 +23,7 @@ const ASSET_FILES: [&str; 16] = [
     "shortcuts.js",
     "files.js",
     "notifications.js",
+    "vendor.js",
     "media.js",
     "window.js",
     "rtc.js",
@@ -651,21 +652,24 @@ fn healthz_and_asset_digest_verification_fail_closed() {
             Some("public, max-age=31536000, immutable")
         );
     }
-    for name in [
-        "relay.js",
-        "control.js",
-        "keyboard.js",
-        "window.js",
-        "rtc.js",
-        "viewport.js",
-        "surface.js",
-    ] {
+    for name in ASSET_FILES
+        .into_iter()
+        .filter(|name| name.ends_with(".js") && *name != "app.js")
+    {
         let asset = simple_get(
             fixture.addr,
             &format!("{base}{name}?v={version}"),
             Some(ORIGIN_HOST),
         );
         assert_eq!(asset.status, 200, "{name}");
+        let public = simple_get(
+            fixture.addr,
+            &format!("/assets/{version}/{name}?v={version}"),
+            Some(ORIGIN_HOST),
+        );
+        assert_eq!(public.status, 200, "{name}");
+        assert_eq!(public.body, asset.body, "{name}");
+        assert!(!public.body.is_empty(), "{name}");
     }
     assert_eq!(
         simple_get(fixture.addr, &format!("{base}app.js"), Some(ORIGIN_HOST)).status,
@@ -691,7 +695,12 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     );
     host.close_clean();
 
-    for damage in [("tamper", "viewport.js"), ("missing", "index.html")] {
+    for damage in [
+        ("tamper", "viewport.js"),
+        ("missing", "index.html"),
+        ("missing", "vendor.js"),
+        ("tamper", "vendor.js"),
+    ] {
         let broken = Fixture::new("broken", Some(damage));
         let health = simple_get(broken.addr, "/healthz", None);
         assert_eq!(health.status, 503);
@@ -727,7 +736,13 @@ fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
         let folder = config.public_path.parent().unwrap();
         let previous = folder.join("previous-public");
         copy_assets(&previous);
-        let added = ["media.js", "icons.js", "shortcuts.js", "files.js"];
+        let added = [
+            "media.js",
+            "icons.js",
+            "shortcuts.js",
+            "files.js",
+            "vendor.js",
+        ];
         for name in added {
             fs::remove_file(previous.join(name)).unwrap();
         }

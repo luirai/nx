@@ -254,7 +254,10 @@ def visual(browser, theme):
         low = {**CURRENT, 'windows': [CURRENT['windows'][0], {'label': '周', 'remaining': remaining}]}
         page.evaluate('deliver', {**CATALOG, 'status': {**CATALOG['status'], 'current': low, 'accounts': [low, NEXT]}})
         if remaining <= 15:
-            expect(page.locator('#quotaBadge')).to_have_text(f'{remaining}%')
+            # Playwright's text matcher also sees all the digits in the component's shadow root.
+            flow = page.locator('#quotaBadge number-flow')
+            expect(flow).to_have_js_property('value', remaining)
+            assert flow.text_content() == f'{remaining}%'
             expect(page.locator('#quotaBadge')).to_be_visible()
         else:
             expect(page.locator('#quotaBadge')).to_be_hidden()
@@ -629,6 +632,89 @@ def shortcut_phrases(browser):
     context.close()
 
 
+def voice_hold_feedback(browser):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    page.clock.install()
+    stage(page)
+    expect(page.locator('#filmstripTray')).to_be_hidden()
+    # The gesture timer is deterministic. The stub never requests a microphone.
+    page.clock.pause_at(page.evaluate('new Date(Date.now()+100).toISOString()'))
+    page.evaluate("""() => {
+      window.starts=0;
+      window.SpeechRecognition=class {
+        onstart=null;
+        start(){window.starts++;window.recognizer=this}
+        abort(){this.aborted=true}
+        stop(){this.onend()}
+      };
+    }""")
+    hold, bar = page.locator('#talkHold'), page.locator('#talkBar')
+
+    def press():
+        box = hold.bounding_box()
+        x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        return x, y
+
+    def animation():
+        return hold.evaluate("""el => {
+          const s=getComputedStyle(el,'::after');
+          return [s.animationName, s.animationDuration];
+        }""")
+
+    press()
+    assert animation() == ['talk-hold', '0.26s']
+    page.clock.run_for(259)
+    assert bar.get_attribute('data-state') == 'pressing' and page.evaluate('starts') == 0
+    page.mouse.up()
+    assert page.locator('#talkDraft:focus').count() == 1
+    page.evaluate("document.querySelector('#talkDiscard').click()")
+
+    hold.press('Enter')
+    assert page.locator('#talkDraft:focus').count() == 1 and page.evaluate('starts') == 0
+    page.evaluate("document.querySelector('#talkDiscard').click()")
+
+    x, y = press()
+    page.mouse.move(x, y - 60)
+    page.clock.run_for(300)
+    assert bar.get_attribute('data-state') == 'cancel' and page.evaluate('starts') == 0
+    page.mouse.up()
+    assert bar.get_attribute('data-state') == 'idle'
+
+    x, y = press()
+    page.clock.run_for(260)
+    assert bar.get_attribute('data-state') == 'starting' and page.evaluate('starts') == 1
+    assert hold.get_attribute('aria-pressed') == 'false'
+    page.evaluate('recognizer.onstart()')
+    assert bar.get_attribute('data-state') == 'listening'
+    page.mouse.move(x, y - 60)
+    page.mouse.up()
+    page.evaluate('recognizer.onstart()')
+    assert page.evaluate('recognizer.aborted') and bar.get_attribute('data-state') == 'idle'
+
+    page.emulate_media(reduced_motion='reduce')
+    press()
+    assert animation()[0] == 'none'
+    page.clock.run_for(260)
+    page.evaluate("recognizer.onerror({error:'not-allowed'})")
+    assert bar.get_attribute('data-state') == 'ended' and hold.get_attribute('aria-pressed') == 'false'
+    page.mouse.up()
+    assert page.locator('#talkDraft:focus').count() == 1
+    page.evaluate("document.querySelector('#talkDiscard').click()")
+
+    page.emulate_media(reduced_motion='no-preference')
+    page.evaluate("Object.defineProperty(window,'isSecureContext',{value:false})")
+    press()
+    assert animation()[0] == 'none'
+    page.clock.run_for(300)
+    page.mouse.up()
+    assert page.evaluate('starts') == 2 and page.locator('#talkDraft:focus').count() == 1
+    assert page.evaluate("commands.every(m=>!['key','text'].includes(m.type))")
+    assert not errors, errors
+    context.close()
+
+
 def voice_review(browser):
     context, page, errors = setup(browser, 'light')
     stage(page)
@@ -694,6 +780,133 @@ def voice_review(browser):
     assert not errors, errors
     context.close()
 
+
+
+def vendor_components(browser):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    stage(page)
+
+    def quota(value):
+        low = {**CURRENT, 'windows': [{'label': '5h', 'remaining': value}]}
+        return {**CATALOG, 'status': {**CATALOG['status'], 'current': low, 'accounts': [low, NEXT]}}
+
+    def visible_percent(selector, value):
+        flow = page.locator(selector + ' number-flow')
+        expect(flow).to_be_visible()
+        expect(flow).to_have_js_property('value', value)
+        # Read the painted digits rather than NumberFlow's light DOM fallback.
+        painted = flow.evaluate("""el => {
+          const box=el.getBoundingClientRect();
+          return [...el.shadowRoot.querySelectorAll('.digit__num:not([inert]),.symbol__value:not([inert])')]
+            .filter(node=>{
+              const r=node.getBoundingClientRect();
+              return r.width && r.height && r.bottom>box.top && r.top<box.bottom &&
+                node.checkVisibility({opacityProperty:true,visibilityProperty:true});
+            }).map(node=>node.textContent).join('');
+        }""")
+        assert painted == f'{value}%', (selector, painted)
+
+    page.evaluate('deliver', quota(15))
+    visible_percent('#quotaBadge', 15)
+    # Sample the same rolling glyph at two positions without relying on frame timing.
+    travel = page.evaluate("""status=>{
+      const flow=document.querySelector('#quotaBadge number-flow');
+      deliver(status);
+      const digit=flow.shadowRoot.querySelector('.digit.is-spinning');
+      const roll=digit.getAnimations()[0], glyph=digit.querySelector('.digit__num:not([inert])');
+      roll.pause();
+      const y=progress=>{
+        roll.currentTime=roll.effect.getTiming().duration*progress;
+        return glyph.getBoundingClientRect().top;
+      };
+      const distance=Math.abs(y(.1)-y(.6));
+      for(const animation of flow.shadowRoot.getAnimations())animation.finish();
+      return distance;
+    }""", quota(12))
+    assert travel > 2, travel
+    visible_percent('#quotaBadge', 12)
+    page.emulate_media(reduced_motion='reduce')
+    page.wait_for_function("""()=>matchMedia('(prefers-reduced-motion: reduce)').matches &&
+      !document.querySelector('#quotaBadge number-flow').shadowRoot.getAnimations().length""")
+    assert page.evaluate("""status=>{
+      deliver(status);
+      return document.querySelector('#quotaBadge number-flow').shadowRoot.getAnimations().length;
+    }""", quota(9)) == 0
+    visible_percent('#quotaBadge', 9)
+
+    # Hold the second 24 KiB chunk until the first one's acknowledgement is visible.
+    chunk, pending, actions = 24 * 1024, [], []
+
+    def upload(route):
+        data = route.request.post_data_json
+        actions.append(data['action'])
+        if data.get('offset') == chunk:
+            pending.append(route)
+            return
+        route.fulfill(json={'ok': True, 'received': chunk, 'name': 'note.txt', 'location': 'fixture'},
+                      headers={'X-NX': '2'})
+
+    page.route('**/v2/files/upload', upload)
+    page.locator('#files').tap()
+    page.locator('#fileInput').set_input_files(
+        {'name': 'note.txt', 'mimeType': 'text/plain', 'buffer': bytes(2 * chunk)})
+    with page.expect_request(lambda r: r.url.endswith('/v2/files/upload') and r.post_data_json.get('offset') == chunk):
+        page.locator('#sendFiles').tap()
+    visible_percent('#filePercent', 50)
+    expect(page.locator('#fileSheet .file-picker')).to_be_hidden()
+    expect(page.locator('#sendFiles')).to_be_hidden()
+    expect(page.locator('#fileProgressPanel progress:visible')).to_have_count(1)
+    expect(page.locator('#fileBatch')).to_be_hidden()
+    expect(page.locator('#fileCurrent')).to_have_js_property('position', .5)
+    expect(page.locator('#fileCurrentSize')).to_have_text('24.0 KB / 48.0 KB')
+    assert len(pending) == 1 and actions == ['start', 'chunk', 'chunk'], actions
+    pending.pop().fulfill(json={'ok': True, 'received': 2 * chunk}, headers={'X-NX': '2'})
+    expect(page.locator('#savedFiles .saved-file')).to_have_count(1)
+    expect(page.locator('#fileProgressPanel')).to_be_hidden()
+    assert actions == ['start', 'chunk', 'chunk', 'finish'], actions
+    page.keyboard.press('Escape')
+    expect(page.locator('#fileSheet')).to_be_hidden()
+    expect(page.locator('#files')).to_be_focused()
+
+    extras, sheet = page.locator('#extras'), page.locator('#actionsSheet')
+
+    def anchored(above=False):
+        expect(sheet).to_be_visible()
+        page.wait_for_function("""above=>{
+          const trigger=document.querySelector('#extras').getBoundingClientRect();
+          const box=document.querySelector('#actionsSheet').getBoundingClientRect();
+          const gap=above?trigger.top-box.bottom:box.top-trigger.bottom;
+          return box.left>=9 && box.top>=9 && box.right<=innerWidth-9 && box.bottom<=innerHeight-9 &&
+            Math.abs(gap-6)<1 && box.left<trigger.right && box.right>trigger.left;
+        }""", arg=above)
+
+    def dismiss():
+        page.keyboard.press('Escape')
+        expect(sheet).to_be_hidden()
+        expect(extras).to_be_focused()
+        expect(extras).to_have_attribute('aria-expanded', 'false')
+
+    extras.tap()
+    anchored()
+    page.set_viewport_size({'width': 844, 'height': 390})
+    anchored()
+    dismiss()
+    page.locator('#full').tap()
+    expect(page.locator('#dockGrip')).to_be_visible()
+    for x, y in [(843, 1), (1, 389), (843, 389)]:
+        grip = page.locator('#dockGrip').bounding_box()
+        page.mouse.move(grip['x'] + grip['width']/2, grip['y'] + grip['height']/2)
+        page.mouse.down()
+        page.mouse.move(x, y, steps=4)
+        page.mouse.up()
+        bar = page.locator('#bar').bounding_box()
+        assert abs(bar['x'] - (0 if x == 1 else 844 - bar['width'])) < 1, bar
+        assert abs(bar['y'] - (0 if y == 1 else 390 - bar['height'])) < 1, bar
+        extras.tap()
+        anchored(above=y > 1)
+        dismiss()
+    assert not errors, errors
+    context.close()
 
 
 def privacy_recovery(browser):
@@ -786,7 +999,8 @@ def motions(browser):
           const transitions=el=>el.getAnimations().map(a=>[a.transitionProperty,a.effect.getTiming().duration]).sort();
           return [sheet.hidden,sheet.inert,mask.hidden,transitions(sheet),transitions(mask)];
         }""", [trigger, target])
-        assert opening == [False, False, False, [['opacity', 300], ['transform', 300]],
+        duration = 220 if target == 'actionsSheet' else 300
+        assert opening == [False, False, False, [['opacity', duration], ['transform', duration]],
                            [['opacity', 220]]], (target, opening)
         sheet = page.locator('#'+target)
         page.wait_for_function("id => !document.getElementById(id).getAnimations().length", arg=target)
@@ -922,7 +1136,9 @@ def main():
         gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
+        voice_hold_feedback(browser)
         voice_review(browser)
+        vendor_components(browser)
         privacy_recovery(browser)
         browser.close()
     print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, re-selection and motion contracts passed')

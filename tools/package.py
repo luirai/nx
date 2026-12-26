@@ -12,7 +12,9 @@ from desktop_version import DESKTOP_VERSION as APP_VERSION
 RELAY = tuple('tools/nx-relay/'+name for name in (
     'server.mjs','package.json','package-lock.json','README.md','install.sh',
     'nx-relay.service','Caddyfile.example','nginx.example'))
-TOP = RELAY + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
+MOBILE_VENDOR = tuple('tools/mobile-vendor/'+name for name in (
+    'package.json', 'package-lock.json', 'build.mjs', 'embla-carousel.LICENSE', 'README.md'))
+TOP = RELAY + MOBILE_VENDOR + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
        'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
        'tests/remote_wss_player.mjs',
        'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',

@@ -1,4 +1,4 @@
-import {el, button} from './control.js?v=__NXV__';
+import {el, button, showPercent} from './control.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 
 const CHUNK = 24 * 1024;
@@ -52,6 +52,7 @@ export function files(request) {
       list.append(row);
     }
     choose.disabled = !!run;
+    choose.parentElement.hidden = send.hidden = !!run;
     send.disabled = !enabled() || !!run || !selected.length || selected.some(file => file.size > MAX_FILE);
     cancel.hidden = !selected.length && !run;
     cancel.disabled = !!run?.finishing || !!run?.controller.signal.aborted;
@@ -63,9 +64,12 @@ export function files(request) {
     current.value = received;
     total.max = size || 1;
     total.value = completed + received;
-    $('fileCurrentLabel').textContent = (index + 1) + '/' + count + ' · ' + file.name;
+    const batch = count > 1;
+    $('fileBatch').hidden = !batch;
+    $('fileCurrentLabel').textContent = batch ? (index + 1) + '/' + count + ' · ' + file.name : file.name;
+    showPercent($('filePercent'), file.size ? Math.floor(received * 100 / file.size) : 0, !received);
     $('fileCurrentSize').textContent = number(received) + ' / ' + number(file.size);
-    $('fileTotalSize').textContent = number(completed + received) + ' / ' + number(size);
+    if (batch) $('fileTotalSize').textContent = number(completed + received) + ' / ' + number(size);
   }
   async function exchange(active, action, fields = {}) {
     const value = await request({id:active.id, action, ...fields}, active.controller.signal, active.owner);

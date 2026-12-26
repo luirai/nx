@@ -1,3 +1,5 @@
+import './vendor.js?v=__NXV__';
+
 export function el(cls,text='',tag='div'){
   const node=document.createElement(tag);
   node.className=cls;
@@ -12,6 +14,22 @@ export function button(cls,text,click){
 }
 const $=s=>document.querySelector(s);
 const percent=w=>Number.isFinite(w?.remaining)?w.remaining+'%':'—';
+// Keep a stable NumberFlow across status refreshes, but never animate between
+// two independent accounts or transfers. The light DOM is the plain-text fallback.
+export function showPercent(node,value,reset=false){
+  let flow=node.firstElementChild;
+  if(reset||!flow){
+    flow=document.createElement('number-flow');
+    flow.locales='zh-CN';
+    flow.numberSuffix='%';
+    flow.transformTiming={duration:260,easing:'cubic-bezier(.22,.75,.25,1)'};
+    flow.opacityTiming={duration:160,easing:'ease-out'};
+    node.replaceChildren(flow);
+  }
+  if(flow.value===value)return;
+  flow.textContent=value+'%';
+  flow.update?.(value);
+}
 function quota(w,mini){
   const track=el(mini?'m-track':'q-track'),fill=el(mini?'m-fill':'q-fill');
   fill.style.width=Number.isFinite(w.remaining)?percent(w):'0';
@@ -114,13 +132,17 @@ function stamp(seconds){
   return Number.isNaN(time.getTime())?'':time.toLocaleString('zh-CN',
     {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
 }
+let badgeOwner;
 function badge(account){
   const node=$('#quotaBadge');
   if(!node)return;
   const low=(account?.windows||[]).filter(w=>Number.isFinite(w.remaining)&&w.remaining<=15)
     .sort((a,b)=>a.remaining-b.remaining)[0];
   node.hidden=!low;
-  node.textContent=low?percent(low):'';
+  const owner=low&&JSON.stringify([account.id,low.label]);
+  if(low)showPercent(node,low.remaining,owner!==badgeOwner);
+  else node.replaceChildren();
+  badgeOwner=owner;
   node.title=low?low.label+' 剩余 '+percent(low):'';
 }
 function description(title,hint){

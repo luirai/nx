@@ -3,7 +3,7 @@ use crate::crypto::{self, Sha256};
 use std::fs;
 use std::path::Path;
 
-pub const NAMES: [&str; 16] = [
+pub const NAMES: [&str; 17] = [
     "index.html",
     "app.js",
     "relay.js",
@@ -14,6 +14,7 @@ pub const NAMES: [&str; 16] = [
     "shortcuts.js",
     "files.js",
     "notifications.js",
+    "vendor.js",
     "window.js",
     "media.js",
     "rtc.js",
@@ -24,7 +25,7 @@ pub const NAMES: [&str; 16] = [
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "4fdd690b78778b60f0a4c16140b5bc5fdc9839bd0c2c11246ebd7d59f764820e";
+pub const SOURCE_SHA256: &str = "f1aa435693d75598d3b3a9bf41945ef90244dc1bc41dc08b2d69f4da425d4b9b";
 
 fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -104,7 +105,13 @@ impl Assets {
     }
 
     fn load_pinned(public: &Path, pin: &str, previous: bool) -> Self {
-        let optional = ["media.js", "icons.js", "shortcuts.js", "files.js"];
+        let optional = [
+            "media.js",
+            "icons.js",
+            "shortcuts.js",
+            "files.js",
+            "vendor.js",
+        ];
         let mut raw: Vec<(&'static str, Vec<u8>)> = NAMES
             .iter()
             .filter(|name| !previous || !optional.contains(name) || public.join(name).is_file())

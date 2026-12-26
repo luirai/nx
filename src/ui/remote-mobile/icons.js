@@ -8,6 +8,7 @@ const paths = {
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   add: '<path d="M12 5v14M5 12h14"/>',
   list: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 15h10"/>',
+  clipboard: '<rect x="8" y="2.5" width="8" height="5" rx="2"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5"/>',
   window: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/>',
   desktop: '<rect x="3" y="4" width="18" height="13" rx="3"/><path d="M8 21h8m-4-4v4"/>',
   updown: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',

@@ -1,4 +1,5 @@
 import {motion,presence} from './surface.js?v=__NXV__';
+import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 export function viewport(send,discardMove,release,inputLease,changed,horizontalWheel,sustainedMouse=()=>false){
@@ -338,13 +339,44 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }};
 }
 
+// Keep the actions next to the thumb, including when the floating toolbar
+// has been dragged to a different edge in fullscreen.
+function anchorActions(trigger,menu){
+  const page=$('#screen');
+  const side={top:'bottom',bottom:'top',left:'right',right:'left'};
+  let revision=0;
+  function position(){
+    const request=++revision;
+    const style=getComputedStyle(page);
+    const inset=name=>parseFloat(style.getPropertyValue(name))||0;
+    const options={boundary:page,padding:{top:Math.max(10,inset('--safe-top')),
+      bottom:Math.max(10,inset('--safe-bottom')),left:Math.max(10,inset('--safe-start')),
+      right:Math.max(10,inset('--safe-end'))}};
+    computePosition(trigger,menu,{
+      placement:'bottom-start',middleware:[offset(6),
+        flip({...options,fallbackAxisSideDirection:'end'}),shift({...options,crossAxis:true})]
+    }).then(({x,y,placement})=>{
+      if(request!==revision)return;
+      const anchor=trigger.getBoundingClientRect(),box=page.getBoundingClientRect();
+      const edge=side[placement.split('-')[0]];
+      const pivot=edge==='top'||edge==='bottom'
+        ? clamp(anchor.left+anchor.width/2-box.left-x,menu.offsetWidth)+'px '+edge
+        : edge+' '+clamp(anchor.top+anchor.height/2-box.top-y,menu.offsetHeight)+'px';
+      Object.assign(menu.style,{left:Math.round(x)+'px',top:Math.round(y)+'px',transformOrigin:pivot});
+    });
+  }
+  const stop=autoUpdate(trigger,menu,position);
+  return ()=>{revision++;stop()};
+}
+
 export function tools(cancel,film,keyboard){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
-  let dialog,opener,workspaceOpener,drag,suppressClick;
+  let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
   function close(restore=false,replacing=false){
     cancel();keyboard.cancelVoice();
     if(dialog){
       endDrag();
+      unpin?.();unpin=null;
       presence(dialog,false);
       dialog.dispatchEvent(new Event('sheetclose'));
       opener?.setAttribute('aria-expanded','false');
@@ -366,8 +398,10 @@ export function tools(cancel,film,keyboard){
     const root=workspaceOpener||from;
     close(false,true);
     dialog=$('#'+id);opener=from;workspaceOpener=root;
+    if(id==='actionsSheet')$('#actionTitle').textContent=$('#cTargetName').textContent;
     presence(backdrop,true);
     presence(dialog,true);
+    if(id==='actionsSheet')unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
@@ -384,8 +418,9 @@ export function tools(cancel,film,keyboard){
     const dismiss=e.target.closest('[data-close]');
     if(dismiss&&!(e.detail&&dismiss===suppressClick))close(true);
   });
-  page.addEventListener('keydown',e=>{
-    if(!dialog)return;
+  // Completing a transfer can disable the focused button and move focus to body.
+  document.addEventListener('keydown',e=>{
+    if(!dialog||page.hidden||e.defaultPrevented)return;
     if(e.key==='Escape'){e.preventDefault();close(true)}
     if(e.key!=='Tab')return;
     const stops=[...dialog.querySelectorAll('button, input, a[href]')]

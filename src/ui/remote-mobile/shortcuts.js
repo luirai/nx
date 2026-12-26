@@ -1,6 +1,7 @@
 import {el, button} from './control.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {motion} from './surface.js?v=__NXV__';
+import {EmblaCarousel} from './vendor.js?v=__NXV__';
 
 const keyGroups = [
   ['功能键', ['Enter', 'Tab', 'Esc', 'Backspace', 'Delete', 'Space', 'Home', 'End', 'PageUp', 'PageDown']],
@@ -147,6 +148,61 @@ function mainKeyPicker(trigger, list, field, onChange) {
   return {get value() { return value; }, set, close};
 }
 
+function shortcutRail(viewport) {
+  const track = viewport.firstElementChild;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  let carousel, index = 0;
+  // A swipe may produce no click at all. Never let it consume the next
+  // keyboard or accessibility click (detail === 0).
+  let down, dragged = false;
+  viewport.addEventListener('pointerdown', event => {
+    down = carousel && event.isPrimary ? event : null;
+    dragged = false;
+  });
+  viewport.addEventListener('pointermove', event => {
+    if (down?.pointerId === event.pointerId && Math.abs(event.clientX - down.clientX) > 6)
+      dragged = true;
+  });
+  viewport.addEventListener('click', event => {
+    if (event.detail && dragged) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+  function edges(api) {
+    const progress = api.scrollProgress();
+    viewport.toggleAttribute('data-before', progress > .001);
+    viewport.toggleAttribute('data-after', progress < .999);
+  }
+  function destroy() {
+    if (!carousel) return;
+    index = carousel.selectedScrollSnap();
+    carousel.destroy();
+    down = null;
+    carousel = null;
+    viewport.removeAttribute('data-before');
+    viewport.removeAttribute('data-after');
+  }
+  function sync() {
+    destroy();
+    // Both the Fn row and its keyboard collapse to zero width.
+    if (!window.ResizeObserver || !viewport.clientWidth || track.scrollWidth <= viewport.clientWidth + 1) return;
+    viewport.scrollLeft = 0;
+    carousel = EmblaCarousel(viewport, {
+      align: 'start', containScroll: 'trimSnaps', startIndex: index,
+      dragThreshold: Infinity, skipSnaps: true, watchResize: false, watchSlides: false,
+      breakpoints: {'(prefers-reduced-motion: reduce)': {duration: 0}},
+    });
+    carousel.on('scroll', edges).on('reInit', edges).on('pointerUp', api => {
+      // Drag release has its own momentum, independent of the API duration.
+      if (reduce.matches) api.scrollTo(api.selectedScrollSnap(), true);
+    });
+    edges(carousel);
+  }
+  if (window.ResizeObserver) new ResizeObserver(sync).observe(viewport);
+  return {track, destroy, sync};
+}
+
 export function shortcuts(execute) {
   const $ = id => document.getElementById(id);
   const form = $('addShortcut'), name = $('shortcutName'), phrase = $('phrase');
@@ -156,6 +212,7 @@ export function shortcuts(execute) {
   const controls = [...modifierRow.querySelectorAll('button')];
   const kinds = [...$('shortcutKind').querySelectorAll('button')];
   const status = $('shortcutStatus');
+  const rail = shortcutRail($('keys'));
   let items = load(), editing = null, kind = 'keys', caps = {}, enabled = false;
   const title = item => item.name || item.value;
   const supported = item => item.kind === 'text' || caps.customKeys ||
@@ -175,15 +232,15 @@ export function shortcuts(execute) {
       motion(e.currentTarget,[{opacity:.7},{opacity:1}],'--dur-press');
   }
   function render() {
-    const rail = $('keys'), list = $('items');
+    const list = $('items');
     $('shortcutCount').textContent = items.length + ' 项';
-    const scroll = rail.scrollLeft;
-    rail.replaceChildren();
+    rail.destroy();
+    rail.track.replaceChildren();
     list.replaceChildren();
     items.forEach((item, index) => {
       const cap = button('quick-cap', title(item), e => attempt(item, e));
       cap.disabled = !enabled || !supported(item);
-      rail.append(cap);
+      rail.track.append(cap);
       const row = el('shortcut-row');
       const label = el('row-title', title(item), 'span');
       label.title = item.value;
@@ -199,7 +256,7 @@ export function shortcuts(execute) {
         }));
       list.append(row);
     });
-    rail.scrollLeft = scroll;
+    rail.sync();
   }
   function save(next) {
     try { write(next); }
@@ -266,7 +323,7 @@ export function shortcuts(execute) {
   edit(null);
   render();
   return {capabilities(next, active) {
-    if (enabled === active && caps === next) return;
+    if (enabled === active && caps.customKeys === next.customKeys && caps.extendedKeys === next.extendedKeys) return;
     caps = next;
     enabled = active;
     render();

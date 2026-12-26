@@ -755,16 +755,16 @@ fn http_rejection_matrix_and_assets() {
         409
     );
     let version = nx_desktop::mobile_http::asset_version();
-    assert_eq!(
-        request(
-            &mut state,
-            &mut desktop,
-            &get(&format!("/app.js?v={version}"), ""),
-            226
-        )
-        .code,
-        200
-    );
+    for name in ["app.js", "vendor.js"] {
+        let direct = get(&format!("/{name}?v={version}"), "");
+        let published = get(&format!("/assets/{version}/{name}?v={version}"), "");
+        let asset = request(&mut state, &mut desktop, &direct, 226);
+        let module = request(&mut state, &mut desktop, &published, 226);
+        assert_eq!(asset.code, 200, "{name}");
+        assert_eq!(module.code, 200, "{name}");
+        assert!(!asset.body.is_empty(), "{name}");
+        assert_eq!(module.body, asset.body, "{name}");
+    }
 }
 
 #[test]
