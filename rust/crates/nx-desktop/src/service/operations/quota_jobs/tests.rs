@@ -982,6 +982,56 @@ fn pending_quota_retries_are_bounded_and_never_replay_stale_or_replaced_rows() {
 }
 
 #[test]
+fn pending_live_quota_cannot_overwrite_quota_for_a_replaced_same_email_workspace() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let stamp = f.clock.now_unix();
+    let now = f.clock.monotonic_ms();
+    let service = f.bridge.service_mut();
+    let state_lock =
+        nx_vault::exclusive_file_lock(&f.store.state_path().with_extension("mobile-settings.lock"))
+            .unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 70, stamp, 23));
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    drop(state_lock);
+
+    // Another writer has stored a quota result for the replacement account.
+    // The old live credential still exists while its snapshot has changed.
+    f.store
+        .write_snapshot(ACTIVE, &auth(ACTIVE, "new-workspace"))
+        .unwrap();
+    assert_eq!(f.store.read_live_raw().unwrap(), auth(ACTIVE, "active"));
+    let mut writer = Service::with_ports(Ports::headless()).with_store(f.store.clone());
+    writer.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 20, stamp, 24));
+    let saved = super::super::raw_state(&f.store).unwrap();
+    let rows = saved
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .get("quota_attempt")
+            .and_then(|a| a.int_at("quota_round")),
+        Some(24)
+    );
+
+    service.retry_quota_cache(&f.store, now + 250);
+    assert!(service.extra.pending_quota.is_empty());
+    assert!(service.extra.error.is_none());
+    let after = super::super::raw_state(&f.store).unwrap();
+    let rows = after
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .get("quota_attempt")
+            .and_then(|a| a.int_at("quota_round")),
+        Some(24)
+    );
+    assert_eq!(after, saved);
+}
+
+#[test]
 fn pending_quota_retries_when_live_credentials_are_unreadable_under_the_state_lock() {
     use std::os::windows::fs::OpenOptionsExt;
 

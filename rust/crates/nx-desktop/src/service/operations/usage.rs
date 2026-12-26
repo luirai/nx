@@ -201,11 +201,9 @@ fn quota_binding(s: &Store, email: &str, require_live: bool) -> Result<Option<Qu
             let owner = facts.email.ok_or("quota_binding_unreadable")?;
             if !owner.eq_ignore_ascii_case(email) {
                 (snapshot()?, false)
-            } else if require_live {
-                (raw, true)
             } else {
-                // Use the same workspace selection as the quota reader when
-                // admitting a reply from a roster with an older workspace.
+                // Resolve the current workspace the same way for new replies
+                // and pending writes, even when the live file is readable.
                 let saved = snapshot()?;
                 let saved_facts =
                     credential::parse_credential(&saved).ok_or("quota_binding_unreadable")?;
