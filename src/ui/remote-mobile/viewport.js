@@ -103,8 +103,16 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     const [a,b=a]=fingers.values();
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
+  function endSwipe(){
+    if(swipe?.edge){
+      delete track.dataset.edgeScroll;
+      track.style.removeProperty('--edge-lift');
+    }
+    swipe=null;
+  }
   function cancel(finished=false){
     marker.hidden=true;
+    endSwipe();
     two=gestureLease=null;
     track.classList.remove('drag-on');
     const previous=drag;
@@ -167,13 +175,14 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   // Never convert an interrupted pinch or a second contact on a toolbar into a tap.
   document.addEventListener('pointerdown',e=>{
     if(!fingers.size)return;
-    if(!origin.contains(e.target)||fingers.size>1||multi||drag){
+    if(swipe?.edge||!origin.contains(e.target)||fingers.size>1||multi||drag){
       cancel();e.stopPropagation();e.preventDefault();
     }
   },true);
   function down(e){
     syncMode();
-    if(!meta||(!fingers.size&&e.isPrimary===false)||e.clientX<10||e.clientX>innerWidth-10||e.button!==0){
+    const pad=e.currentTarget===track&&!full;
+    if(!meta||(!fingers.size&&e.isPrimary===false)||e.clientX<10||(!pad&&e.clientX>innerWidth-10)||e.button!==0){
       if(fingers.size)cancel();
       return;
     }
@@ -187,9 +196,16 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       return;
     }
     start=e;moved=multi=held=false;
-    padWidth=direct()?0:origin.getBoundingClientRect().width;
-    swipe={line:e.clientY};
+    const rect=direct()?null:origin.getBoundingClientRect();
+    padWidth=rect?.width||0;
+    // The initial contact owns the entire stroke, even outside the visible grip.
+    const inset=pad?parseFloat(getComputedStyle(track).getPropertyValue('--safe-end'))||0:0;
+    swipe={line:e.clientY,edge:pad&&e.clientX>=rect.right-44-inset};
     gestureLease=controlled&&inputLease();
+    if(swipe.edge){
+      track.dataset.edgeScroll='idle';
+      return;
+    }
     if(gestureLease)hold=setTimeout(()=>{
       if(!authorized()||!sustainedMouse())return;
       held=true;
@@ -198,6 +214,16 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function move(e){
     if(!fingers.has(e.pointerId))return;
+    if(swipe.edge){
+      if(!authorized())return cancel();
+      const prev=fingers.get(e.pointerId);
+      fingers.set(e.pointerId,e);
+      if(e.clientY!==prev.clientY){
+        track.dataset.edgeScroll=e.clientY<prev.clientY?'up':'down';
+        track.style.setProperty('--edge-lift',12*Math.tanh((e.clientY-start.clientY)/55)+'px');
+      }
+      return wheel(swipe,e.clientY);
+    }
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
       if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)two.tap=false;
@@ -274,6 +300,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function up(e){
     if(!fingers.delete(e.pointerId))return;
     clearTimeout(hold);
+    if(swipe.edge){
+      endSwipe();
+      gestureLease=origin=start=null;
+      return;
+    }
     const initial=two?two.initial.find(t=>t.pointerId===e.pointerId):start;
     if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)moved=true;
     if(fingers.size)return;
@@ -285,6 +316,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       const duration=e.timeStamp-start.timeStamp;
       tap(duration<450?'left':'right');
     }
+    endSwipe();
     two=gestureLease=origin=start=null;
   }
   for(const target of [area,track]){

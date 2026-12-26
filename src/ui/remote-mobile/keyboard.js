@@ -348,6 +348,10 @@ export function keyboard(send,can,note){
       }
       clearTalk();
     }
+    // Keep the same guarded keyboard control when the layout changes.
+    const key=$('keyboard'),dock=open?$('systemBar'):talk;
+    if(key.parentElement!==dock)dock.append(key);
+    key.setAttribute('aria-label',open?'收起键盘':'键盘');
     sheet.inert=!open;
     syncField();
     if(!open){

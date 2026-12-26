@@ -52,14 +52,50 @@ def run(browser,w,h):
         touch('End')
         assert events()==[('tap','left'),('tap','right')],events()
 
-        # The entire pad, including both edges, moves the pointer.
-        left,right=track['x']+24,track['x']+track['width']-24
-        for edge in (left,right):
+        # Latch the mode on touch-down. Crossing the boundary must never swap modes.
+        right=track['x']+track['width']
+        assert right==p.evaluate('window.innerWidth'),(w,h,track)
+        for source,destination in ((track['x']+24,x),(right-45,right-3)):
             n=len(events())
-            touch('Start',(edge,y))
-            touch('Move',(x,y))
+            touch('Start',(source,y))
+            touch('Move',(destination,y+28))
             touch('End')
             only(n,'move')
+        pad=p.locator('#trackpad')
+        pointer=p.locator('#pointer').get_attribute('style')
+        for dist,sy,dy in ((1,track['y']+2,33),(44,track['y']+track['height']-2,-33)):
+            n=len(events())
+            touch('Start',(right-dist,sy))
+            assert pad.get_attribute('data-edge-scroll')=='idle'
+            touch('Move',(x,sy+dy))
+            assert pad.get_attribute('data-edge-scroll')==('up' if dy<0 else 'down')
+            touch('End')
+            assert only(n,'wheel')==[('wheel',-1 if dy<0 else 1)]
+            assert pad.get_attribute('data-edge-scroll') is None
+            assert p.locator('#pointer').get_attribute('style')==pointer
+        if w>h:
+            # Preserve the full 44px usable width to the left of the safe area.
+            pad.evaluate("e=>e.style.setProperty('--safe-end','21px')")
+            n=len(events())
+            touch('Start',(right-65,y))
+            touch('Move',(right-65,y+33))
+            touch('End')
+            only(n,'wheel')
+            pad.evaluate("e=>e.style.removeProperty('--safe-end')")
+        # Neither an edge tap, a hold, nor a second contact may press a mouse button.
+        n=len(events())
+        touch('Start',(right-16,y))
+        touch('End')
+        touch('Start',(right-16,y))
+        p.wait_for_timeout(480)
+        assert not p.is_visible('#trackpad.drag-on')
+        touch('Move',(x,y))
+        touch('End')
+        touch('Start',(right-16,y),(x,y))
+        touch('End')
+        touch('Start',(right-16,y))
+        touch('Cancel')
+        assert pad.get_attribute('data-edge-scroll') is None and len(events())==n,events()[n:]
         # Long-press followed by movement owns one drag until release.
         n=len(events())
         touch('Start',(x,y))
@@ -108,14 +144,17 @@ def run(browser,w,h):
         assert len(events())==n,events()[n:]
         assert p.is_visible('#systemText') and p.input_value('#systemText')==draft
         assert not [e for e in events() if e[0] in ('key','text')], events()
-        touch('Start',(x-24,y),(x+24,y))
-        touch('Move',(x-24,y-30),(x+24,y-30))
+        # Revoke the control lease during both types of scrolling.
+        xs=(right-15,) if w==390 else (x-24,x+24)
+        touch('Start',*((cx,y) for cx in xs))
+        touch('Move',*((cx,y-30) for cx in xs))
         only(n,'wheel')
         n=len(events())
         p.evaluate("socket.onmessage({data:JSON.stringify({type:'revoked'})})")
         p.wait_for_selector('#keyboard:disabled',state='attached')
-        touch('Move',(x-24,y-60),(x+24,y-60))
+        touch('Move',*((cx,y-60) for cx in xs))
         touch('End')
+        assert pad.get_attribute('data-edge-scroll') is None
         p.eval_on_selector('#commitText','button=>button.click()')
         p.wait_for_timeout(100)
         assert len(events())==n and p.is_hidden('#systemText'),events()[n:]

@@ -151,7 +151,7 @@ def layout(page, theme):
     }""")
     assert result['width'] == result['viewport'] and not result['tooSmall'], result
     assert result['appearance'] == theme, result
-    assert result['canvas'].lower() == {'light': '#f8f7f3', 'dark': '#101214'}[theme], result
+    assert result['canvas'].lower() == {'light': '#e6e8eb', 'dark': '#101214'}[theme], result
 
 
 def files(page):
@@ -177,9 +177,11 @@ def visual(browser, theme):
     brand = page.locator('#nx-brand')
     expect(brand).to_have_attribute('viewBox', '0 0 32 32')
     assert brand.locator('path').get_attribute('d') == official.split('<path d="', 1)[1].split('"', 1)[0]
-    assert brand.locator('rect').evaluate('(rect) => getComputedStyle(rect).fill') == {
-        'light': 'rgb(23, 23, 23)', 'dark': 'rgb(255, 255, 255)',
-    }[theme]
+    expect(brand.locator('rect')).to_have_css('fill', 'rgba(0, 0, 0, 0)')
+    expect(brand.locator('g')).to_have_css('stroke', 'rgb(25, 28, 31)')
+    expect(brand.locator('g')).to_have_css('stroke-width', '2.8px')
+    expect(brand.locator('g')).to_have_css('stroke-linecap', 'round')
+    assert 'linear-gradient' in brand.evaluate('(el) => getComputedStyle(el).backgroundImage')
     expect(page.locator('#nxCloud')).to_be_visible()
     expect(page.locator('#qualityPreset,#qualityStatus,#openQuality,#touchMode,#assistPad')).to_have_count(0)
     expect(page.locator('#trackpad button')).to_have_count(0)

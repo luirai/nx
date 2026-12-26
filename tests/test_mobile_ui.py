@@ -101,7 +101,7 @@ class MobileAssetTests(unittest.TestCase):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        order = ['keyboard', 'pick', 'work', 'stage', 'bar', 'trackpad', 'quickBar', 'filmstripTray']
+        order = ['home', 'pick', 'work', 'stage', 'bar', 'trackpad', 'edgeWheel', 'talkBar', 'keyboard', 'quickBar', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
         for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
@@ -152,7 +152,7 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(token, css)
         for token in ('button:enabled:active', 'prefers-reduced-motion',
                       '#screen:is(:fullscreen,.immersive)', '--tap: 44px',
-                      '--radius-sheet: 28px', 'backdrop-filter: blur(28px)', 'radial-gradient(',
+                      '--radius-sheet: 28px', 'backdrop-filter: blur(28px)', '#edgeWheel', '--key-shadow',
                       '--bg-canvas', '--surface-card', '--border-subtle',
                       '#trackpad.drag-on', '#talkHold', '--split-horizontal', 'data-appearance="dark"'):
             self.assertIn(token, css)
