@@ -20,7 +20,7 @@ def continuity(browser, remote):
     page = browser.new_page(viewport={'width': 390, 'height': 820}, has_touch=True)
     page.set_default_timeout(8000)
     controls, frames, attachments, commands, errors = [], [], [], [], []
-    background = set()
+    background, denied = set(), set()
     page.on('pageerror', lambda error: errors.append(str(error)))
     rows = [dict(id=name, title=name) for name in ('first', 'second', 'third', 'closed')]
 
@@ -44,11 +44,11 @@ def continuity(browser, remote):
             elif message['type'] == 'acquire':
                 scope = ('windowId', 'epoch', 'media_epoch', 'generation', 'protection', 'claim_id')
                 receipt = {key: message[key] for key in scope}
-                if message['windowId'] in background:
-                    if message.get('automatic') is True:
-                        send(route, dict(receipt, type='focus'))
-                        return
-                    background.remove(message['windowId'])
+                name = message['windowId']
+                if name in denied or (name in background and message.get('automatic') is True):
+                    send(route, dict(receipt, type='focus'))
+                    return
+                background.discard(name)
                 send(route, dict(receipt, type='acquired', state='CONTROLLING',
                                  leaseId='fixture', inputAck='lease-v1', masked=False))
 
@@ -76,21 +76,39 @@ def continuity(browser, remote):
                     protection=epoch, generation=epoch, frameBinding='protection-v1')
         frames[-1].send(packet(Image.new('RGB', size, colour), meta, 960))
 
-    def full():
-        return page.evaluate("document.fullscreenElement===document.querySelector('#screen')")
-
     def no_input():
         assert page.locator('#keyboard').is_disabled()
-        assert full()
+
+    def returned_to_list():
+        page.locator('#plane canvas').wait_for(state='hidden')
+        wait_for(lambda: page.evaluate('!document.fullscreenElement && !history.state?.nxLayer'))
+        page.locator('#pick[aria-expanded=true]').wait_for(state='attached')
+        page.locator('#filmstripTray').wait_for()
+        no_input()
+        assert page.locator('#talkBar').is_hidden()
+
+    def claims():
+        return [m for m in commands if m.get('type') == 'acquire']
 
     def pixel():
         return page.locator('#plane canvas').evaluate(
             '(canvas)=>[...canvas.getContext("2d").getImageData(5,5,1,1).data]')
 
     def pick(target):
-        if not page.locator('#filmstripTray').is_visible():
+        if page.locator('#pick').get_attribute('aria-expanded') != 'true':
             page.locator('#pick').click()
         page.locator(f'.fs-card[data-target={target}]').click()
+
+    def attach(target, epoch, colour):
+        count, requests = len(attachments), len(claims())
+        pick(target)
+        wait_for(lambda: len(attachments) == count + 1)
+        assert len(frames) == count + 1 and attachments[-1]['windowId'] == target
+        no_input()
+        frame(attachments[-1]['media_epoch'], epoch, colour)
+        page.locator('#keyboard:enabled').wait_for()
+        assert len(claims()) == requests + 1 and claims()[-1]['automatic'] is False
+        assert claims()[-1]['media_epoch'] == attachments[-1]['media_epoch']
 
     page.route_web_socket('**/v2/control', control)
     page.route_web_socket('**/v2/frames', media)
@@ -104,13 +122,7 @@ def continuity(browser, remote):
       };
     }""")
     page.goto(remote.url)
-    page.locator('#choices [data-target=first]').click(timeout=8000)
-    wait_for(lambda: len(attachments) == 1)
-    frame(attachments[-1]['media_epoch'], 11, 'red')
-    page.locator('#keyboard:enabled').wait_for()
-    page.locator('#more').click()
-    page.locator('#full').click()
-    page.wait_for_function("document.fullscreenElement===document.querySelector('#screen')")
+    attach('first', 11, 'red')
 
     def selections():
         return [m for m in commands if m.get('type') == 'selectTarget']
@@ -145,25 +157,24 @@ def continuity(browser, remote):
     frame(third['media_epoch'], 13, 'blue')
     page.locator('#keyboard:enabled').wait_for()
     send(controls[-1], dict(third, type='targetSelected', epoch=13))
-    assert len(controls) == len(frames) == 1 and full()
+    assert len(controls) == len(frames) == 1
+    assert [m['automatic'] for m in claims()] == [False, False, False]
     assert not any(m.get('type') == 'leave' for m in commands)
     paint, claim = [m for m in commands if m.get('media_epoch') == third['media_epoch']
                     and m['type'] in ('painted', 'acquire')]
     assert paint['type'] == 'painted' and paint['ack'] == claim['frameId']
 
     # Move the desktop foreground without sending a focus event, then resize.
+    page.locator('#full').click()
+    wait_for(lambda: page.evaluate("document.fullscreenElement===document.querySelector('#screen')"))
     background.add('third')
     frame(third['media_epoch'], 14, 'blue', size=(128, 72))
-    page.locator('#more').click()
-    page.locator('#retryFocus:visible').wait_for()
-    no_input()
-    assert page.locator('#plane canvas').is_visible()
+    returned_to_list()
     assert 'third' in background and len(controls) == len(frames) == 1
-    resize_claims = lambda: [m for m in commands if m.get('type') == 'acquire' and m['epoch'] == 14]
-    assert [m.get('automatic') for m in resize_claims()] == [True]
-    page.locator('#retryFocus').click()
-    page.locator('#keyboard:enabled').wait_for()
-    assert [m.get('automatic') for m in resize_claims()] == [True, False]
+    assert len(claims()) == 4 and claims()[-1]['automatic'] is True
+    assert claims()[-1]['media_epoch'] == third['media_epoch']
+    attach('third', 14, 'blue')
+    assert attachments[-1]['media_epoch'] > third['media_epoch']
     assert 'third' not in background
 
     # The desktop has committed B, but the phone still shows A when C fails.
@@ -183,55 +194,68 @@ def continuity(browser, remote):
     send(controls[-1], dict(c, type='targetSelected', error='target_gone',
                             binding=dict(windowId='second', title='second',
                                          media_epoch=b['media_epoch'], epoch=15)))
-    page.locator('#filmstripTray:visible').wait_for()
-    assert page.locator('#plane canvas').is_hidden()
-    assert page.locator('#cTargetName').inner_text() == 'second'
-    no_input()
+    returned_to_list()
+    assert page.locator('#cTargetName').inner_text() == '选择窗口'
     send(controls[-1], late)
-    frame(b['media_epoch'], 15, 'green', number=2)
-    page.locator('#keyboard:enabled').wait_for(state='attached')
-    assert pixel() != original
-    assert any(m.get('type') == 'acquire' and m['media_epoch'] == b['media_epoch']
-               and m['windowId'] == 'second' for m in commands)
-    assert len(controls) == len(frames) == 1
-
-    before = len(selections())
-    pick('third')
-    wait_for(lambda: len(selections()) > before)
-    assert len(selections()) == before + 1 and selections()[-1]['windowId'] == 'third'
-    frame(selections()[-1]['media_epoch'], 16, 'blue')
-    page.locator('#keyboard:enabled').wait_for()
+    page.wait_for_timeout(100)
+    assert not any(m['media_epoch'] == b['media_epoch'] for m in claims())
+    assert len(controls) == 1 and len(frames) == 2
+    attach('third', 16, 'blue')
 
     catalogue(controls[-1], [])
     page.wait_for_timeout(120)
-    assert full() and page.locator('#plane canvas').is_visible()
+    assert page.locator('#plane canvas').is_visible()
 
     page.evaluate('testControl.onroutechange()')
-    wait_for(lambda: len(attachments) == 2)
+    wait_for(lambda: len(attachments) == 4)
     no_input()
     assert len(controls) == 1 and attachments[-1]['windowId'] == 'third'
     frame(attachments[-1]['media_epoch'], 17, 'blue')
     page.locator('#keyboard:enabled').wait_for()
+    assert claims()[-1]['automatic'] is True
 
     send(controls[-1], dict(type='pong', inputPaused='focus_lost', epoch=17,
                             media_epoch=attachments[-1]['media_epoch']))
-    page.locator('#keyboard:disabled').wait_for()
-    assert page.locator('#plane canvas').is_visible() and full()
-    frame(attachments[-1]['media_epoch'], 18, 'blue')
-    page.locator('#keyboard:enabled').wait_for()
+    returned_to_list()
+    attach('third', 18, 'blue')
 
     controls[-1].close()
-    wait_for(lambda: len(attachments) == 3)
+    wait_for(lambda: len(attachments) == 6)
     no_input()
     assert len(controls) == 2 and attachments[-1]['windowId'] == 'third'
     frame(attachments[-1]['media_epoch'], 19, 'blue')
     page.locator('#keyboard:enabled').wait_for()
+    assert claims()[-1]['automatic'] is True
+    frame(attachments[-1]['media_epoch'], 20, 'blue', size=(128, 72))
+    wait_for(lambda: claims()[-1]['epoch'] == 20)
+    page.locator('#keyboard:enabled').wait_for()
+    assert claims()[-1]['automatic'] is True
+
+    background.add('third')
+    page.evaluate('testControl.onroutechange()')
+    wait_for(lambda: len(attachments) == 7)
+    no_input()
+    frame(attachments[-1]['media_epoch'], 21, 'blue')
+    returned_to_list()
+    assert claims()[-1]['automatic'] is True and 'third' in background
+    attach('third', 22, 'blue')
     assert len([m for m in commands if m.get('type') in ('key', 'text', 'click')]) == 0
 
     send(controls[-1], dict(type='pong', targetGone=attachments[-1]['media_epoch']))
     page.locator('#filmstripTray:visible').wait_for()
     no_input()
     assert page.locator('#plane canvas').is_hidden()
+
+    # Refusal of a deliberate selection must not silently retry or retain the frame.
+    denied.add('first')
+    count, requests = len(attachments), len(claims())
+    pick('first')
+    wait_for(lambda: len(attachments) == count + 1)
+    frame(attachments[-1]['media_epoch'], 23, 'red')
+    returned_to_list()
+    assert len(claims()) == requests + 1 and claims()[-1]['automatic'] is False
+    denied.clear()
+    attach('first', 24, 'red')
     assert not errors, errors
     page.close()
 

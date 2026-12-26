@@ -43,6 +43,7 @@ def run():
                                 device_scale_factor=3.2, is_mobile=True, has_touch=True)
         page.set_default_timeout(5000)
         page.goto(host.url)
+        page.tap('#pick')
         page.wait_for_selector('#choices [data-target=fixture]')
         app = spawn([sys.executable, '-B', __file__, 'windows'])
         for _ in range(80):
@@ -67,8 +68,7 @@ def run():
                     return line.strip() == 'activation true'
             raise RuntimeError('activation helper exited')
 
-        # The first browser request is deliberately refused. It must
-        # remain view-only until a new explicit tap arrives.
+        # The first request is refused. A new selection must create a new stream.
         deny_once = [True]
         def guarded(m):
             if deny_once:
@@ -79,37 +79,56 @@ def run():
         first = 'orca' if win32gui.GetForegroundWindow() == handles['fixture'] else 'fixture'
         second = 'fixture' if first == 'orca' else 'orca'
         assert not activate(dict(windowId=first, automatic=True))
+
+        def claims():
+            return [m for m in host.messages if m['type'] == 'acquire']
+
+        def choose(name):
+            count = len(claims())
+            page.tap(f'#choices [data-target={name}]')
+            for _ in range(100):
+                if len(claims()) > count:
+                    break
+                page.wait_for_timeout(40)
+            pending = claims()[count:]
+            assert len(pending) == 1 and pending[0]['windowId'] == name
+            assert not pending[0].get('automatic')
+
+        def returned_to_list():
+            page.wait_for_selector('#pick[aria-expanded=true]', state='attached')
+            page.wait_for_selector('#filmstripTray:visible')
+            page.wait_for_selector('#plane canvas', state='hidden')
+            assert page.is_disabled('#keyboard') and page.is_hidden('#talkBar')
+
+        choose(first)
+        returned_to_list()
+        assert win32gui.GetForegroundWindow() != handles[first]
+        assert len(claims()) == 1
         for index, name in enumerate([first, second]*5):
             if index:
                 page.tap('#pick')
             start = time.monotonic()
-            page.tap(('.fs-card' if index else '#choices ') + f'[data-target={name}]')
-            page.wait_for_selector('#keyboard:enabled,#retryFocus:visible')
-            if index == 0:
-                assert page.is_disabled('#keyboard') and page.is_visible('#plane canvas')
-                assert win32gui.GetForegroundWindow() != handles[name]
-                page.tap('#retryFocus')
-                page.wait_for_selector('#keyboard:enabled')
+            choose(name)
+            page.wait_for_selector('#keyboard:enabled')
             actual = win32gui.GetForegroundWindow() == handles[name]
             print(index, name, round((time.monotonic()-start)*1000), 'ms',
                   'foreground', actual, 'notice', page.inner_text('#notice'), flush=True)
             assert actual and page.is_enabled('#keyboard') and page.is_visible('#plane canvas')
-            assert '未激活' not in page.inner_text('#notice')
+            assert len(claims()) == index + 2
         # Transfer foreground to the other test window, then break video.
         assert activate(dict(windowId=first))
         with host.lock:
             frame_channel = next(iter(host.auth.sessions.values()))['channels']['/v2/frames']
         frame_channel.close()
-        page.wait_for_selector('#retryFocus:visible')
+        returned_to_list()
         assert win32gui.GetForegroundWindow() == handles[first]
-        assert page.is_disabled('#keyboard')
-        claims = [m for m in host.messages if m['type']=='acquire']
-        assert claims[-1].get('automatic') and claims[-1]['windowId']==second
-        page.tap('#retryFocus')
+        assert claims()[-1].get('automatic') and claims()[-1]['windowId'] == second
+        choose(second)
         page.wait_for_selector('#keyboard:enabled')
         assert win32gui.GetForegroundWindow() == handles[second]
-        assert '未激活' not in page.inner_text('#notice')
-        print('reconnected view-only, explicit reacquisition passed')
+        with host.lock:
+            assert next(iter(host.auth.sessions.values()))['channels']['/v2/frames'] is not frame_channel
+        print('Background reconnect refused. Explicit selection opened a fresh stream.')
         page.close()
 
 

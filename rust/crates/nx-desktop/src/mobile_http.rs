@@ -423,6 +423,31 @@ fn upgrade(
     response
 }
 
+// Paint receipts for fragmented frames travel on the separate control socket.
+// Drain up to eight chunks before polling this socket for ping/close traffic.
+fn continue_frame_burst(skipped_reads: &mut u8, pending: bool) -> bool {
+    if pending && *skipped_reads < 7 {
+        *skipped_reads += 1;
+        return true;
+    }
+    *skipped_reads = 0;
+    false
+}
+
+#[test]
+fn direct_frame_bursts_yield_and_reset_at_frame_boundaries() {
+    let mut skipped = 0;
+    for _ in 0..2 {
+        for _ in 0..7 {
+            assert!(continue_frame_burst(&mut skipped, true));
+        }
+        assert!(!continue_frame_burst(&mut skipped, true));
+    }
+    assert!(continue_frame_burst(&mut skipped, true));
+    assert!(!continue_frame_burst(&mut skipped, false));
+    assert_eq!(skipped, 0);
+}
+
 impl Channel {
     fn run(self, stream: &mut std::net::TcpStream) -> io::Result<()> {
         use crate::mobile_ws::{send, Frames};
@@ -444,6 +469,7 @@ impl Channel {
         if !hello.as_ref().is_some_and(|body| self.auth.verify(body)) {
             return send(stream, 8, &1008u16.to_be_bytes(), false);
         }
+        stream.set_nodelay(true)?;
         let control = self.initial.is_some();
         let connection = self.auth.connect(self.media.as_ref(), control)?;
         if let Some(channel) = connection.as_ref().filter(|_| !control) {
@@ -477,6 +503,7 @@ impl Channel {
         let mut ping_at = Instant::now() + Duration::from_secs(2);
         let mut expired = None;
         let mut counter = 0u64;
+        let mut skipped_reads = 0;
         while self.auth.live() && (!self.screen_gate || crate::mobile_ws::interactive_desktop()) {
             let now = Instant::now();
             if expired.is_some_and(|end| end <= now) {
@@ -502,6 +529,11 @@ impl Channel {
                     };
                     let _ = send(stream, 8, &code.to_be_bytes(), false);
                     return Err(error);
+                }
+                if !control
+                    && continue_frame_burst(&mut skipped_reads, channel.has_pending_fragments())
+                {
+                    continue;
                 }
             }
             let deadline = now + Duration::from_millis(if control { 100 } else { 16 });

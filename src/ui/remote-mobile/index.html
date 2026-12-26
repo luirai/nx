@@ -161,7 +161,6 @@
         </div>
       </div>
       <span id="inputUpdate" role="status" hidden>直输停用，请更新电脑端</span>
-      <div id="viewBar" class="quick-bar" hidden><span id="stageStatus" role="status">仅观看</span><button id="retryFocus" hidden><span>激活并接管</span></button></div>
     </div>
   </div>
   <div class="sheet-backdrop" hidden></div>
@@ -182,7 +181,7 @@
       <div id="panel"></div>
     </div>
   </section>
-  <section class="overlay-sheet compact-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-label="设置" hidden>
+  <section class="overlay-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-label="设置" hidden>
     <button class="sh-handle handle-button" data-close aria-label="关闭"></button>
     <div class="sh-body sheet-content">
       <h2 class="settings-title">设置</h2>
@@ -195,15 +194,11 @@
             <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
           </div>
         </div>
-        <button class="settings-row" id="motionToggle" role="switch" aria-checked="true"><i data-icon="spark"></i><span>NX 粒子动效</span><span class="settings-value"></span></button>
         <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>键盘与快捷键</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
-      </section>
-      <section class="card settings-list">
         <button class="settings-row" data-open="connectionSheet"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
-        <button class="settings-row" data-open="pairSheet"><i data-icon="scan"></i><span>设备配对</span><span class="settings-value"><i data-icon="next"></i></span></button>
       </section>
     </div>
-    <div class="card settings-version"><span>ChatGPTnx 手机 Web</span><span>v<span id="mobileVersion">2.4.5</span></span></div>
+    <div class="settings-version">ChatGPTnx 手机 Web · v<span id="mobileVersion">2.4.5</span></div>
   </section>
   <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
     <div class="sh-handle"></div>
@@ -229,7 +224,6 @@
         <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>
       </div>
       <div class="card settings-list">
-        <button class="settings-row" id="releaseControl" hidden><i data-icon="desktop"></i>仅观看</button>
         <button class="settings-row c-stop-btn" id="control"><i data-icon="close"></i>结束远控</button>
       </div>
     </div>

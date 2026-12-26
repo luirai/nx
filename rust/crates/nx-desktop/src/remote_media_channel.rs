@@ -86,6 +86,10 @@ impl DeliveryGeneration {
 }
 
 pub trait CapturePipeline {
+    fn pointer_overlay(&self) -> bool {
+        false
+    }
+
     fn viewport_frame(&mut self, request: ViewportCapture) -> io::Result<Frame> {
         if let Some(mode) = request.annex {
             self.annex(request.proof, request.now, request.idr, request.tier, mode)
@@ -113,6 +117,12 @@ pub trait CapturePipeline {
 pub trait MediaBackend: Send + Sync {
     fn windows(&self) -> io::Result<Vec<WindowEntry>>;
     fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>>;
+    fn open_with_pointer(&self, target: WindowId, _: bool) -> io::Result<Box<dyn CapturePipeline>> {
+        self.open(target)
+    }
+    fn cursor_position(&self, _: WindowId) -> Option<(u16, u16)> {
+        None
+    }
     fn verify_target(&self, _: WindowId) -> io::Result<()> {
         Err(ErrorKind::WouldBlock.into())
     }
@@ -130,6 +140,7 @@ pub struct ViewportCapture {
 
 struct Request {
     window: WindowId,
+    local_pointer: bool,
     proof: Proof,
     now: u64,
     idr: bool,
@@ -174,7 +185,11 @@ impl Worker {
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         };
-                    let target = (request.proof.session_epoch, request.proof.target_rev);
+                    let target = (
+                        request.proof.session_epoch,
+                        request.proof.target_rev,
+                        request.local_pointer,
+                    );
                     if generation != Some(target) {
                         pipeline = None;
                         generation = Some(target);
@@ -183,9 +198,14 @@ impl Worker {
                     let reopen = pipeline.is_none();
                     let result = (|| {
                         if reopen {
-                            pipeline = Some(backend.open(request.window)?);
+                            pipeline = Some(
+                                backend.open_with_pointer(request.window, request.local_pointer)?,
+                            );
                         }
                         let pipeline = pipeline.as_mut().ok_or(ErrorKind::NotConnected)?;
+                        // Advertise a local pointer only when this exact capture session
+                        // confirmed the system cursor is absent from its pixels.
+                        let overlay = request.local_pointer && pipeline.pointer_overlay();
                         if let Some(viewport) = request.viewport {
                             return pipeline
                                 .viewport_frame(ViewportCapture {
@@ -197,7 +217,9 @@ impl Worker {
                                     annex: request.annex,
                                     previous: request.previous,
                                 })
-                                .and_then(|frame| bind_packet(frame, request.media_epoch, true));
+                                .and_then(|frame| {
+                                    bind_packet(frame, request.media_epoch, true, overlay)
+                                });
                         }
                         if let Some(mode) = request.annex {
                             return pipeline
@@ -208,13 +230,17 @@ impl Worker {
                                     request.tier,
                                     mode,
                                 )
-                                .and_then(|frame| bind_packet(frame, request.media_epoch, false));
+                                .and_then(|frame| {
+                                    bind_packet(frame, request.media_epoch, false, overlay)
+                                });
                         }
                         if request.phone {
                             return pipeline
                                 .jpeg(request.proof, request.now, request.tier)
                                 .and_then(phone_packet)
-                                .and_then(|frame| bind_packet(frame, request.media_epoch, false));
+                                .and_then(|frame| {
+                                    bind_packet(frame, request.media_epoch, false, overlay)
+                                });
                         }
                         pipeline.frame(
                             request.proof,
@@ -261,6 +287,7 @@ impl Worker {
 }
 
 struct Active {
+    local_pointer: bool,
     window: WindowId,
     title: String,
     proof: Proof,
@@ -288,6 +315,35 @@ struct Active {
     fragments: Option<Fragments>,
     sending_final: bool,
     deferred_paint: Option<PaintReceipt>,
+}
+
+impl Active {
+    fn sample_pointer(&self, backend: &dyn MediaBackend, receipt: &mut Json) {
+        if !self.local_pointer || self.gesture.is_some() {
+            return;
+        }
+        let Some(lease) = self.lease.as_deref() else {
+            return;
+        };
+        let Some((x, y)) = backend.cursor_position(self.window) else {
+            return;
+        };
+        let epoch = Json::Int(self.proof.session_epoch as i64);
+        receipt.set(
+            "cursor",
+            Json::object([
+                ("protocol", "cursor-v1".into()),
+                ("windowId", Json::from(window_id(self.window).as_str())),
+                ("epoch", epoch.clone()),
+                ("generation", epoch.clone()),
+                ("protection", epoch),
+                ("leaseId", lease.into()),
+                ("seq", Json::Int(self.sequence as i64)),
+                ("x", Json::Float(f64::from(x) / 65535.0)),
+                ("y", Json::Float(f64::from(y) / 65535.0)),
+            ]),
+        );
+    }
 }
 
 struct PaintReceipt {
@@ -369,6 +425,10 @@ impl State {
     ) {
         let WindowEntry { id: window, title } = target;
         let viewport = self.active.as_ref().and_then(|active| active.viewport);
+        let local_pointer = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.local_pointer);
 
         let title: String = title.chars().take(96).collect();
         self.target_gone = None;
@@ -384,6 +444,7 @@ impl State {
         self.health.reset(&());
         self.delivery_generation.invalidate();
         self.active = Some(Active {
+            local_pointer,
             window,
             title,
             proof,
@@ -576,6 +637,7 @@ impl State {
                 receipt.set("state", Json::from("CONTROLLING"));
                 receipt.set("inputAck", Json::from("lease-v1"));
                 receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+                active.sample_pointer(self.backend.as_ref(), &mut receipt);
                 return Ok(receipt);
             }
             let request = number(message, "seq")?;
@@ -660,6 +722,9 @@ impl State {
         receipt.set("type", Json::from("ack"));
         receipt.set("seq", Json::Int(active.sequence as i64));
         receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+        if matches!(kind, "move" | "tap" | "mouse_up") {
+            active.sample_pointer(self.backend.as_ref(), &mut receipt);
+        }
         Ok(receipt)
     }
 
@@ -894,6 +959,7 @@ impl State {
                 .requests
                 .try_send(Request {
                     window: active.window,
+                    local_pointer: active.local_pointer,
                     proof: active.proof,
                     now,
                     idr: self.media.request_idr(now),
@@ -1154,7 +1220,6 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    #[cfg(windows)]
     pub(crate) fn has_pending_fragments(&self) -> bool {
         let state = self.hub.lock();
         state
@@ -1183,6 +1248,9 @@ impl Connection {
             annex,
             ordered,
             media_epoch,
+            media_epoch != 0
+                && hello.str_at("pointer") == Some("overlay-v1")
+                && hello.str_at("cursor") == Some("cursor-v1"),
             hello
                 .get("viewport")
                 .and_then(Viewport::parse)
@@ -1196,7 +1264,7 @@ impl Connection {
         phone: bool,
         annex: Option<AnnexMode>,
     ) -> io::Result<Proof> {
-        self.attach_target(id, phone, annex, false, 0, None)
+        self.attach_target(id, phone, annex, false, 0, false, None)
     }
 
     fn attach_target(
@@ -1206,6 +1274,7 @@ impl Connection {
         annex: Option<AnnexMode>,
         ordered: bool,
         media_epoch: u64,
+        local_pointer: bool,
         viewport: Option<Viewport>,
     ) -> io::Result<Proof> {
         let listed = self
@@ -1251,7 +1320,9 @@ impl Connection {
             state.media.attach(target.id, now)?
         };
         state.rebind(target, proof, now, phone, annex, ordered, media_epoch);
-        state.active.as_mut().unwrap().viewport = viewport;
+        let active = state.active.as_mut().unwrap();
+        active.viewport = viewport;
+        active.local_pointer = local_pointer;
         Ok(proof)
     }
 
@@ -2124,9 +2195,21 @@ impl MediaBackend for Native {
     }
 
     fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+        self.open_with_pointer(target, false)
+    }
+
+    fn cursor_position(&self, window: WindowId) -> Option<(u16, u16)> {
+        nx_win::in_process::input::cursor_position(window)
+    }
+
+    fn open_with_pointer(
+        &self,
+        target: WindowId,
+        overlay: bool,
+    ) -> io::Result<Box<dyn CapturePipeline>> {
         Ok(Box::new(NativePipeline {
             encoder: nx_win::in_process::MftEncoder::default(),
-            source: nx_win::in_process::WgcSource::open(target)?,
+            source: nx_win::in_process::WgcSource::open_with_pointer(target, overlay)?,
             jpeg: None,
             retained: None,
             stillness: Default::default(),
@@ -2138,6 +2221,10 @@ impl MediaBackend for Native {
 
 #[cfg(windows)]
 impl CapturePipeline for NativePipeline {
+    fn pointer_overlay(&self) -> bool {
+        self.source.pointer_overlay()
+    }
+
     fn viewport_frame(&mut self, request: ViewportCapture) -> io::Result<Frame> {
         use nx_win::{in_process::Surface, CaptureSource};
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -2434,6 +2521,10 @@ mod tests {
 
     struct Fixture;
     impl MediaBackend for Fixture {
+        fn cursor_position(&self, _: WindowId) -> Option<(u16, u16)> {
+            Some((13107, 52428))
+        }
+
         fn windows(&self) -> io::Result<Vec<WindowEntry>> {
             Ok([WINDOW, SECOND]
                 .into_iter()
@@ -2573,6 +2664,30 @@ mod tests {
             ErrorKind::Interrupted
         );
         assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn cursor_samples_require_negotiation_and_the_current_lease() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (_control, _frames, _permit) = channels(&hub);
+        let mut state = hub.lock();
+        let active = state.active.as_mut().unwrap();
+        let mut ack = Json::object(std::iter::empty::<(&str, Json)>());
+        active.local_pointer = true;
+        active.sample_pointer(&Fixture, &mut ack);
+        assert!(ack.get("cursor").is_none());
+        active.local_pointer = false;
+        active.lease = Some("lease-test".into());
+        active.sample_pointer(&Fixture, &mut ack);
+        assert!(ack.get("cursor").is_none());
+        active.local_pointer = true;
+        active.sequence = 5;
+        active.sample_pointer(&Fixture, &mut ack);
+        let sample = ack.get("cursor").unwrap();
+        assert_eq!(sample.str_at("leaseId"), Some("lease-test"));
+        assert_eq!(sample.get("seq"), Some(&Json::Int(5)));
+        assert_eq!(sample.get("x"), Some(&Json::Float(0.2)));
+        assert_eq!(sample.get("y"), Some(&Json::Float(0.8)));
     }
 
     #[test]

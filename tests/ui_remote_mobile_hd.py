@@ -29,10 +29,10 @@ window.WebSocket = class {
   close() { this.readyState = 3; }
 };
 window.deliver = msg => ctl.onmessage({data: JSON.stringify(msg)});
-window.records = async ({id, mediaEpoch=hello.media_epoch, epoch=11, kind='jpeg', roi, rev, padded=0, color='#de2020'}) => {
+window.records = async ({id, mediaEpoch=hello.media_epoch, epoch=11, kind='jpeg', roi, rev, padded=0, color='#de2020', overlay}) => {
   const size = [1920, 1080];
   const meta = {version:2, frameId:id, protection:1, epoch, media_epoch:mediaEpoch,
-    frameBinding:'protection-v1', size, client:[20,10,1880,1060], generation:1,
+    frameBinding:'protection-v1', size, client:[20,10,1880,1060], generation:1, overlay,
     image:{kind,roi,revision:rev,fallback:true}};
   const head = new TextEncoder().encode(JSON.stringify(meta));
   const canvas = document.createElement('canvas');
@@ -184,7 +184,17 @@ def main():
             deliver({...request,type:'targetSelected',error:'target_gone',
                 binding:{windowId:'a',epoch:13,media_epoch:hello.media_epoch}});
         }''')
+        # A failed switch may carry the previous binding. Restoring that
+        # window now requires a new choice, even after a carrier disconnect.
+        expect(page.locator('#filmstripTray')).to_be_visible()
+        expect(page.locator('#plane canvas')).to_be_hidden()
+        page.wait_for_timeout(750)
+        assert page.evaluate('opens') == 2
+        page.locator('#filmstripTray [data-target=a]').tap()
         page.wait_for_function("() => opens===3&&hello.windowId==='a'")
+        page.evaluate("async () => feed(await records({id:1,epoch:14}))")
+        page.wait_for_function("""() => commands.some(m=>m.type==='acquire'&&m.windowId==='a'
+            &&m.epoch===14&&m.automatic===false)""")
         assert not errors, errors
         print(f'Chrome DPR 3: canvas {resolution[0]}×{resolution[1]}, {count} chunks, ROI, source tap, still expiry, switch, and carrier replacement passed')
         context.close()

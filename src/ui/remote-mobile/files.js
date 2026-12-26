@@ -168,7 +168,7 @@ export function files(request) {
     session = next;
     $('fileTarget').textContent = next.hostName ? '发送至 ' + next.hostName : '';
     if (!run) message(enabled() ? '' :
-      next.write ? '请更新电脑端以发送文件。' : '当前会话仅可观看。');
+      next.write ? '请更新电脑端以发送文件。' : '此设备没有发送文件的权限。');
     render();
   }};
 }

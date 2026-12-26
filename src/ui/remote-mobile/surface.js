@@ -63,31 +63,27 @@ export function segmentedChoice(group,onChange){
 }
 
 // Draw the two strokes of our mark. Canvas is decorative, all input stays on the pad.
-function particlePad(canvas,toggle){
-  const ctx=canvas.getContext('2d'),pad=canvas.parentElement;
-  if(!ctx||!window.ResizeObserver){canvas.hidden=true;toggle.hidden=true;return}
-  let enabled=true,raf,last=0,width,height,touch;
-  try{enabled=localStorage.getItem('nx-pad-motion')!=='off'}catch{}
-  const nodes=Array.from({length:1250},(_,i)=>{
+function particlePad(canvas){
+  const ctx=canvas.getContext('2d');
+  if(!ctx||!window.ResizeObserver){canvas.hidden=true;return}
+  const pointers=new Set();
+  let timer,width,height;
+  const nodes=Array.from({length:920},(_,i)=>{
     const n=Math.random(),a=n*2.7/.57;
     const u=(n-.57)/.215;
     const x=n<.57?-.61-.43*Math.cos(Math.min(Math.PI,Math.max(0,(a-.67)/.43))):
       .55+(u%1-.5)*.64;
     const y=n<.57?(a<.67?.49-a:a>2.02?a-2.2:-.18-.43*Math.sin((a-.67)/.43)):
       .04+(u%1-.5)*(u<1?.64:-.64);
-    const haze=i>890;
+    const haze=i>655;
     return {x,y,phase:Math.random()*Math.PI*2,speed:.36+Math.random()*.28,
       span:(haze?.45:.13)*Math.sqrt(Math.random()),alpha:(haze?.12:.45)+Math.random()*.25,
       size:.8+Math.random()*.94,shade:Math.floor(n*4)};
   });
-  function frame(time){
-    if(!enabled||document.hidden||!width||height<20)return;
-    const still=reducedMotion?.matches;
-    if(!still)raf=requestAnimationFrame(frame);
-    if(!still&&last&&time-last<(touch?22:48))return;
-    last=time;
-    const t=still?0:time/1000;
-    if(touch&&(still||time-touch.at>790))touch=null;
+  function draw(){
+    clearTimeout(timer);
+    if(document.hidden||!width||height<20)return;
+    const t=reducedMotion?.matches?0:performance.now()/1000;
     const colors=document.documentElement.dataset.appearance==='dark'?
       ['#7bbcff','#93d4ff','#b3baff','#a69cef']:['#405c95','#2667a9','#4254a4','#6555b4'];
     const k=Math.min(width*.21,height*.3);
@@ -95,58 +91,42 @@ function particlePad(canvas,toggle){
     const cx=width*.5+k*(.075+.05*Math.sin(t*.6)),cy=height*.5+k*(.05+.07*Math.cos(t*.72));
     for(const p of nodes){
       const a=t*p.speed+p.phase;
-      let x=cx+k*(p.x+p.span*Math.cos(a)+.036*Math.sin(p.y*4+t));
-      let y=cy+k*(p.y+p.span*Math.sin(a)+.04*Math.cos(p.x*4+t));
-      let glow=0;
-      if(touch){
-        const dx=x-touch.x,dy=y-touch.y,d=Math.max(1,Math.hypot(dx,dy)),age=(time-touch.at)/790;
-        glow=Math.exp(-(((d-age*width*.48)/22)**2))*(1-age);
-        x+=dx/d*glow*19;y+=dy/d*glow*19;
-      }
-      ctx.globalAlpha=Math.min(1,p.alpha+glow*.42+.09*Math.cos(a));
+      const dx=Math.cos(a),dy=Math.sin(a);
+      const x=cx+k*(p.x+p.span*dx);
+      const y=cy+k*(p.y+p.span*dy);
+      ctx.globalAlpha=Math.max(0,p.alpha+.09*dx);
       ctx.fillStyle=colors[p.shade];
-      const r=p.size+glow*.65;
-      ctx.fillRect(x,y,r,r);
+      ctx.fillRect(x,y,p.size,p.size);
     }
+    if(!pointers.size&&!reducedMotion?.matches)timer=setTimeout(draw,80);
   }
-  function start(){
-    cancelAnimationFrame(raf);
-    last=0;touch=null;frame(performance.now());
-  }
-  function sync(){
-    canvas.hidden=!enabled;
-    toggle.setAttribute('aria-checked',String(enabled));
-    toggle.querySelector('span:last-child').textContent=enabled?'已开启':'已关闭';
-    start();
-  }
-  new ResizeObserver(()=>{
+  new ResizeObserver(([entry])=>{
     const ratio=Math.min(devicePixelRatio||1,2);
-    width=canvas.clientWidth;height=canvas.clientHeight;
+    ({width,height}=entry.contentRect);
     canvas.width=Math.round(width*ratio);canvas.height=Math.round(height*ratio);
-    ctx.setTransform(ratio,0,0,ratio,0,0);start();
+    ctx.setTransform(ratio,0,0,ratio,0,0);draw();
   }).observe(canvas);
-  function ripple(e){
-    if(!enabled||!e.buttons||reducedMotion?.matches)return;
-    const r=pad.getBoundingClientRect();
-    touch={x:e.clientX-r.left,y:e.clientY-r.top,at:performance.now()};
+  // Leave gesture frames to input and video. The tap ripple runs independently.
+  canvas.closest('#work').addEventListener('pointerdown',e=>{
+    pointers.add(e.pointerId);clearTimeout(timer);
+  },true);
+  function release(e){
+    if(pointers.delete(e.pointerId)&&!pointers.size&&!reducedMotion?.matches)
+      timer=setTimeout(draw,180);
   }
-  pad.addEventListener('pointerdown',ripple);
-  pad.addEventListener('pointermove',ripple);
-  toggle.onclick=()=>{
-    enabled=!enabled;
-    try{localStorage.setItem('nx-pad-motion',enabled?'on':'off')}catch{}
-    sync();
-  };
-  document.addEventListener('visibilitychange',start);
-  reducedMotion?.addEventListener('change',start);
-  new MutationObserver(start).observe(document.documentElement,{attributeFilter:['data-appearance']});
-  sync();
+  addEventListener('pointerup',release,true);
+  addEventListener('pointercancel',release,true);
+  addEventListener('blur',()=>{pointers.clear();clearTimeout(timer)});
+  addEventListener('focus',draw);
+  document.addEventListener('visibilitychange',()=>{pointers.clear();draw()});
+  reducedMotion?.addEventListener('change',draw);
+  new MutationObserver(draw).observe(document.documentElement,{attributeFilter:['data-appearance']});
 }
 
 export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');
-  particlePad($('nxCloud'),$('motionToggle'));
+  particlePad($('nxCloud'));
   const fullscreen=()=>document.fullscreenElement===page||page.classList.contains('immersive');
   // Mirror only the two in-page layers in history. A normal page has
   // no guard entry. Never traverse history that belongs to another page.
@@ -170,7 +150,8 @@ export function surface(){
     if(next>=depth)return;
     cancelAnimationFrame(cleanup);
     depth=next;
-    if(page.classList.contains('choosing'))$('pick').click();
+    // An automatic fullscreen exit can already have opened a new, non-fullscreen picker.
+    if(fullscreen()&&page.classList.contains('choosing'))$('pick').click();
     if(!depth){
       page.classList.remove('immersive');
       if(document.fullscreenElement===page){

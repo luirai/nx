@@ -266,6 +266,7 @@ fn reduction_keeps_single_pixel_strokes() {
 }
 pub struct WgcSource {
     _session: Closable,
+    pointer_overlay: bool,
     pool: Closable,
     staging: Option<(TextureDesc, Com)>,
     context: Com,
@@ -275,8 +276,56 @@ pub struct WgcSource {
     _apartment: Apartment,
 }
 
+const CAPTURE_SESSION_2: Guid = guid(0x2c39ae407d2e5044804e8b6799d4cf9e);
+
+fn cursor_capture_enabled(session2: &Com) -> io::Result<bool> {
+    let mut value = 1u8;
+    // SAFETY: IGraphicsCaptureSession2::get_IsCursorCaptureEnabled, slot 6.
+    // WinRT boolean is an unsigned byte, not a Win32 BOOL.
+    check(
+        unsafe { com!(session2.raw(), 6, (*mut u8) -> Hr, &mut value) },
+        "get_IsCursorCaptureEnabled",
+    )?;
+    Ok(value != 0)
+}
+
+fn start_capture(pool: &Closable, item: &Com, overlay: bool) -> io::Result<Closable> {
+    let mut session = null_mut();
+    // SAFETY: the pool and item hold the requested WinRT interfaces.
+    check(
+        unsafe { com!(pool.0.raw(), 10, (Raw, *mut Raw) -> Hr, item.raw(), &mut session) },
+        "CreateCaptureSession",
+    )?;
+    let session = Closable(Com::take(session)?);
+    if overlay {
+        let session2 = session.0.query(CAPTURE_SESSION_2)?;
+        // SAFETY: slot 7 is IGraphicsCaptureSession2::put_IsCursorCaptureEnabled.
+        check(
+            unsafe { com!(session2.raw(), 7, (u8) -> Hr, 0) },
+            "put_IsCursorCaptureEnabled",
+        )?;
+        if cursor_capture_enabled(&session2)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    // SAFETY: slot 6 on IGraphicsCaptureSession is StartCapture.
+    check(
+        unsafe { com!(session.0.raw(), 6, () -> Hr) },
+        "StartCapture",
+    )?;
+    Ok(session)
+}
+
 impl WgcSource {
     pub fn open(target: WindowId) -> io::Result<Self> {
+        Self::open_with_pointer(target, false)
+    }
+
+    pub fn pointer_overlay(&self) -> bool {
+        self.pointer_overlay
+    }
+
+    pub fn open_with_pointer(target: WindowId, overlay: bool) -> io::Result<Self> {
         verify_window(target)?;
         let apartment = Apartment::open()?;
         let (device, context) = device()?;
@@ -293,7 +342,6 @@ impl WgcSource {
         let mut item = null_mut();
         let mut size = Size::default();
         let mut pool = null_mut();
-        let mut session = null_mut();
         let factory = pool_factory()?;
         // SAFETY: these slots are CreateForWindow on IGraphicsCaptureItemInterop,
         // get_Size on IGraphicsCaptureItem, and CreateFreeThreaded on
@@ -321,18 +369,16 @@ impl WgcSource {
             )?;
             (item, Closable(Com::take(pool)?))
         };
-        // SAFETY: the pool and item hold the requested WinRT interfaces.
-        let session = unsafe {
-            check(
-                com!(pool.0.raw(), 10, (Raw, *mut Raw) -> Hr, item.raw(), &mut session),
-                "CreateCaptureSession",
-            )?;
-            let session = Closable(Com::take(session)?);
-            check(com!(session.0.raw(), 6, () -> Hr), "StartCapture")?;
-            session
+        // On old hosts or failed readback, discard any partially configured
+        // session. Start a fresh one with the system cursor left untouched.
+        let (session, pointer_overlay) = match start_capture(&pool, &item, overlay) {
+            Ok(session) => (session, overlay),
+            Err(_) if overlay => (start_capture(&pool, &item, false)?, false),
+            Err(error) => return Err(error),
         };
         Ok(Self {
             _session: session,
+            pointer_overlay,
             pool,
             staging: None,
             context,
@@ -557,7 +603,21 @@ mod audit_capture {
         let window = Window(hwnd);
         let target = Desktop::entry(window.0).unwrap().id;
         assert_eq!(target.pid, std::process::id());
-        let mut source = WgcSource::open(target).unwrap();
+        assert_eq!(input::cursor_position(target), None);
+        let default_source = WgcSource::open(target).unwrap();
+        assert!(!default_source.pointer_overlay());
+        drop(default_source);
+        let mut source = WgcSource::open_with_pointer(target, true).unwrap();
+        match source._session.0.query(CAPTURE_SESSION_2) {
+            Ok(session2) => {
+                assert_eq!(
+                    source.pointer_overlay(),
+                    !cursor_capture_enabled(&session2).unwrap()
+                );
+            }
+            Err(_) => assert!(!source.pointer_overlay()),
+        }
+        eprintln!("isolated WGC pointer overlay={}", source.pointer_overlay());
         let deadline = Instant::now() + Duration::from_secs(2);
         let surface = loop {
             // SAFETY: repaint only the fixture.
@@ -612,7 +672,7 @@ mod audit_capture {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                     drop(source);
-                    source = WgcSource::open(target).unwrap();
+                    source = WgcSource::open_with_pointer(target, true).unwrap();
                     reopened = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

@@ -11,36 +11,71 @@ function cut(start,end){
 }
 
 function fixture(){
-  const sent=[],updates=[],opened=[];
-  const element={classList:{contains:()=>false},click(){},animate(){}};
+  const sent=[],updates=[],opened=[],prompts=[];
+  const element={classList:{contains:()=>false},click(){prompts.push('pick')}};
   return runInNewContext(`
     let active='a',activeTitle='A',selected='a',selection,selectionTimer,
-      mediaEpoch=1,nextMediaEpoch=1,captureEpoch=11,frames={},acquireTimeouts=0,
-      recoveryView=false,requested=false,frame={},attempt,control,rendered,fragments,viewportReport,
-      viewOnly=false,draftSession='';
+      mediaEpoch=1,nextMediaEpoch=1,captureEpoch=11,frames={},activation,
+      requested=false,frame={},attempt,control,rendered,fragments,viewportReport,
+      draftSession='',writable=true,privateMode=false,suspended=false,restoring=false,
+      lease,target,claimSerial=0,renderedAt=0,now=100;
+    const bound=true,performance={now:()=>now},player={send:m=>sent.push(m)};
+    const mediaVersion=()=>({media_epoch:mediaEpoch});
     const syncCapsules=()=>{};
     const versioned=true,choices=[{id:'a',label:'A'},{id:'b',label:'B'},{id:'c',label:'C'}];
     function resetBinding(){captureEpoch=0;frame=null}
-    function retireMedia(){frames=null;resetBinding()}
+    function leave(){
+      active=activeTitle=selected='';
+      activation=frames=selection=null;
+      resetBinding();updateCatalog();
+    }
     function open(){opened.push(selected)}
+    ${cut('  function sameAttempt(', '  // Only a rendered frame')}
+    ${cut('  function endControl(', '  function accepts(')}
     ${cut('  function selectVersioned(', '  function present(')}
     ${cut('  function select(id)', '  refresh.onclick')}
     function reply(m){
       ${cut("    if(m.type==='targetSelected')", '    if(versioned&&m.targetGone')}
     }
-    ({select,reply,sent,updates,opened,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
+    ({select,reply,sent,updates,opened,prompts,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
+      expire(){now+=10000},
+      paint(epoch=captureEpoch){
+        renderedAt=now;
+        rendered=frame={media_epoch:mediaEpoch,epoch,frameId:1,generation:epoch,protection:epoch};
+        claimControl();
+      },
       removeFromCatalog(){choices.splice(1,1)}})
   `, {
-    sent,updates,opened,
+    sent,updates,opened,prompts,document:{hidden:false},
     $:()=>element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
-    catalog:{update:(_,id,title)=>updates.push([id,title])},
+    catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
-    setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},clearFocusNotice(){},
-    frameReady:()=>false,note(){},requestList(){},stopRecovery(){},close(){}
+    setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
+    frameReady:()=>true,note(){},requestList(){},stopRecovery(){},close(){}
   });
 }
 
-test('a newer failed selection adopts the committed target despite an older pending receipt',()=>{
+test('the selected window receives one explicit activation on its fresh capture only',()=>{
+  const f=fixture();
+  f.select('b');
+  f.paint();
+  assert.equal(f.sent.length,1);
+  f.reply({...f.sent[0],type:'targetSelected',epoch:12});
+  f.paint();
+  f.paint();
+  f.paint(13);
+  const claims=f.sent.filter(m=>m.type==='acquire');
+  assert.deepEqual(claims.map(m=>[m.windowId,m.media_epoch,m.epoch,m.automatic]),[
+    ['b',2,12,false],['b',2,13,true]
+  ]);
+  f.select('c');
+  f.reply({...f.sent.at(-1),type:'targetSelected',epoch:14});
+  f.expire();
+  f.paint();
+  assert.equal(f.sent.at(-1).automatic,true);
+});
+
+test('a failed selection opens the picker without activating an older committed target',()=>{
   const f=fixture();
   f.select('b');f.select('c');
   const [b,c]=f.sent;
@@ -52,11 +87,12 @@ test('a newer failed selection adopts the committed target despite an older pend
     windowId:'b',title:'Authoritative B',media_epoch:b.media_epoch,epoch:12
   }});
   f.reply(late);
-  assert.deepEqual([...f.state()],['b',2,12,true]);
-  assert.deepEqual([...f.updates.at(-1)],['b','Authoritative B']);
+  assert.deepEqual([...f.state()],['',1,0,true]);
+  assert.deepEqual([...f.updates.at(-1)],['','']);
+  assert.deepEqual(f.prompts,['pick']);
   f.select('a');
-  assert.deepEqual(f.sent.map(m=>m.windowId),['b','c','a']);
-  assert.equal(f.sent.at(-1).media_epoch,4);
+  assert.deepEqual(f.sent.map(m=>m.windowId),['b','c']);
+  assert.deepEqual(f.opened,['a']);
 });
 
 test('an empty authoritative binding clears the stale target so it can be opened again',()=>{
@@ -64,6 +100,7 @@ test('an empty authoritative binding clears the stale target so it can be opened
   f.select('c');
   f.reply({...f.sent[0],type:'targetSelected',error:'capture_unavailable',binding:null});
   assert.equal(f.state()[0],'');
+  assert.deepEqual(f.prompts,['pick']);
   f.select('a');
   assert.deepEqual(f.opened,['a']);
 });

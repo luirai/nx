@@ -83,6 +83,7 @@ pub(super) fn bind_packet(
     mut frame: Frame,
     media_epoch: u64,
     fragmented: bool,
+    overlay: bool,
 ) -> io::Result<Frame> {
     if media_epoch == 0 {
         return Ok(frame);
@@ -101,6 +102,11 @@ pub(super) fn bind_packet(
         .ok_or(ErrorKind::InvalidData)?;
     let mut meta = Json::parse_bytes(header).map_err(io::Error::other)?;
     meta.set("media_epoch", Json::Int(media_epoch as i64));
+    // Encoded phone frames already reserve this flag. Leave legacy frames
+    // at their original byte count when no local cursor was negotiated.
+    if overlay || meta.get("overlay").is_some() {
+        meta.set("overlay", Json::Bool(overlay));
+    }
     let meta = meta.to_bytes().map_err(io::Error::other)?;
     let payload = frame.payload.split_off(4 + len);
     if 4 + meta.len() + payload.len()
@@ -429,6 +435,12 @@ mod tests {
             Json::parse_bytes(&packet.payload[4..4 + len]).unwrap()
         };
         let first = metadata(phone_packet((frame(&jpeg), source)).unwrap());
+        assert_eq!(first.bool_at("overlay"), Some(false));
+        for overlay in [false, true] {
+            let packet = phone_packet((frame(&jpeg), source)).unwrap();
+            let bound = metadata(bind_packet(packet, 1, true, overlay).unwrap());
+            assert_eq!(bound.bool_at("overlay"), Some(overlay));
+        }
         let video =
             metadata(annex_packet(frame(KEY), source, [320, 240], AnnexMode::Baseline).unwrap());
         for field in ["size", "client"] {

@@ -57,12 +57,12 @@ def run(browser,case):
         finally:h.doCleanups()
         return
     with fixture(True) as host:
-        if case=='timeout':
+        if case in ('timeout','protected'):
             from unittest.mock import patch as mock_patch
             import build_mobile_harness as harness
             original=harness.packet
             def packet(image,meta,width):
-                return original(image,dict(meta,frameBinding='protection-v1',generation=1),width)
+                return original(image,dict(meta,frameBinding='protection-v1',generation=1,confirm=case=='protected'),width)
             binding=mock_patch.object(harness,'packet',packet)
             binding.start()
         control=host.control
@@ -105,30 +105,34 @@ def run(browser,case):
             p.locator('#keyRows').get_by_text(k,exact=True).tap()
         def paste():
             p.locator('#suggestions').get_by_text('粘贴',exact=True).tap()
+        def back_to_windows(claims=1):
+            p.wait_for_selector('#filmstripTray.is-shown')
+            p.wait_for_selector('#choices [data-target=fixture]:visible')
+            assert p.is_hidden('#plane canvas') and p.is_disabled('#keyboard') and p.is_disabled('#talkHold')
+            assert not p.locator('#retryFocus,#releaseControl,#viewBar,#stageStatus').count()
+            assert len([m for m in host.messages if m['type']=='acquire'])==claims
+            assert not wire()
         try:
             p.goto(host.url)
             p.tap('#pick')
             p.tap('#choices [data-target=fixture]')
+            if case=='protected':
+                back_to_windows(claims=0)
+                assert '操控已中断' in p.inner_text('#notice')
+                return
             if case=='timeout':
-                p.evaluate('window.oldCtl=ctl')
-                for _ in range(95):
-                    if p.evaluate('ctl!==oldCtl&&oldCtl.readyState===3'):break
-                    p.wait_for_timeout(100)
-                else:raise AssertionError('old control still active')
-                p.wait_for_timeout(3500)
-                assert p.is_disabled('#keyboard')
-                assert len([m for m in host.messages if m['type']=='acquire'])==2
-                assert not wire()
+                back_to_windows()
+                assert '未收到操控确认' in p.inner_text('#notice')
                 return
             if case in ('current','legacy','pending'):
                 p.wait_for_timeout(450)
                 assert any(m['type']=='acquire' for m in host.messages)
                 if case=='pending':
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'retired',generation:1})")
-                    assert p.is_visible('#pick')
+                    assert p.is_visible('#plane canvas') and p.is_hidden('#filmstripTray')
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'demo',generation:1})")
-                assert p.is_visible('#retryFocus') and p.is_disabled('#keyboard') and p.is_disabled('#talkHold')
-                assert '激活' in p.inner_text('#retryFocus') and '仅观看' in p.inner_text('#stageStatus')
+                back_to_windows()
+                assert '未能激活窗口' in p.inner_text('#notice')
                 return
             p.wait_for_selector('#keyboard:enabled')
             if case=='lost':
@@ -137,12 +141,12 @@ def run(browser,case):
                 p.evaluate('m=>inject(m)',dict(lost,leaseId='old'))
                 assert p.is_enabled('#keyboard')
                 p.evaluate('m=>inject(m)',dict(lost,leaseId='demo'))
-                p.wait_for_timeout(450)
-                assert p.is_visible('#plane canvas') and p.is_disabled('#keyboard')
-                assert len([m for m in host.messages if m['type']=='acquire'])==1
-                p.tap('#retryFocus')
+                back_to_windows()
+                assert '失去焦点' in p.inner_text('#notice')
+                p.tap('#choices [data-target=fixture]')
                 p.wait_for_selector('#keyboard:enabled')
-                assert not p.is_visible('#retryFocus') and not p.is_visible('#overlaySheet')
+                p.wait_for_selector('#filmstripTray',state='hidden')
+                assert p.is_visible('#plane canvas') and p.is_hidden('#filmstripTray')
                 return
             if case in ('late','bare'):
                 p.tap('#pick')
@@ -204,13 +208,13 @@ def run(browser,case):
             assert wire()==['a','粘贴测试']
         finally:
             p.close()
-            if case=='timeout':binding.stop()
+            if case in ('timeout','protected'):binding.stop()
 
 
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for case in sys.argv[1:] or ('timeout','lost','uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
+        for case in sys.argv[1:] or ('timeout','protected','lost','uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
             try:
                 run(browser,case)
                 print(case,'PASS')

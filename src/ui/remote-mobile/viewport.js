@@ -6,7 +6,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   const split=$('#split');
   let controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
-  let origin,gestureLease,held,drag,two,swipe;
+  let origin,gestureLease,held,drag,two,swipe,padWidth;
   let full=stage.matches(':fullscreen,.immersive');
   const direct=()=>origin===area&&!full;
   const authorized=()=>controlled&&gestureLease&&gestureLease===inputLease();
@@ -69,15 +69,16 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
     Object.assign(plane.style,{width:b.w+'px',height:b.h+'px',
       transform:'translate(-50%,-50%) translate('+x+'px,'+y+'px) scale('+zoom+')'});
-    if(meta){
-      const [l,t,w,h]=meta.client||[0,0,...meta.size];
-      cursor.style.left=((l+px*w)/meta.size[0]*100)+'%';
-      cursor.style.top=((t+py*h)/meta.size[1]*100)+'%';
-      cursor.style.transform='scale('+(1/zoom)+')';
-      marker.style.left=cursor.style.left;marker.style.top=cursor.style.top;
-      marker.style.transform='translate(-50%,-50%) '+cursor.style.transform;
-    }
+    if(meta)drawPointer();
     if(changed)changed(geometry());
+  }
+  // Pointer feedback never waits for a new frame or recalculates the video viewport.
+  function drawPointer(){
+    const [l,t,w,h]=meta.client||[0,0,...meta.size];
+    const node=meta.overlay?cursor:marker;
+    node.style.left=((l+px*w)/meta.size[0]*100)+'%';
+    node.style.top=((t+py*h)/meta.size[1]*100)+'%';
+    node.style.transform=(meta.overlay?'':'translate(-50%,-50%) ')+'scale('+(1/zoom)+')';
   }
   function point(e){
     if(!meta)return;
@@ -91,7 +92,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(!authorized())return;
     const pos=direct()?point(start):{x:px,y:py};
     if(!pos||!send('tap',button,pos))return;
-    if(direct()){px=pos.x;py=pos.y;draw()}
+    if(direct()){px=pos.x;py=pos.y;drawPointer()}
     if(origin!==track)return;
     const rect=track.getBoundingClientRect(),ripple=$('#padRipple');
     const center='translate3d('+(start.clientX-rect.left)+'px,'+(start.clientY-rect.top)+'px,0)';
@@ -101,14 +102,14 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     const [a,b=a]=fingers.values();
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
-  function cancel(){
+  function cancel(finished=false){
     marker.hidden=true;
     two=gestureLease=null;
     track.classList.remove('drag-on');
     const previous=drag;
     drag=null;
     clearTimeout(previous?.timeout);
-    if(previous?.gestureId)release(previous.gestureId);
+    if(previous?.gestureId)release(previous.gestureId,finished===true);
     fingers.clear();clearTimeout(hold);start=origin=null;
     const before=discardMove();
     if(before){[px,py]=before;draw()}
@@ -149,7 +150,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(!authorized()||!sustainedMouse())return cancel();
       clearTimeout(a.timeout);a.timeout=setTimeout(cancel,8200);
       if(a.next&&send('move',null,{...a.next,gestureId:a.gestureId},[px,py])){
-        px=a.next.x;py=a.next.y;draw();
+        px=a.next.x;py=a.next.y;drawPointer();
       }
     }
     if(a.ready)return commit();
@@ -185,6 +186,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       return;
     }
     start=e;moved=multi=held=false;
+    padWidth=direct()?0:origin.getBoundingClientRect().width;
     swipe={line:e.clientY};
     gestureLease=controlled&&inputLease();
     if(gestureLease)hold=setTimeout(()=>{
@@ -209,8 +211,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       moved=true;clearTimeout(hold);
       a=old.clientX;b=old.clientY;
     }
-    const rect=origin.getBoundingClientRect();
-    if(!rect.width||!rect.height)return cancel();
     if(multi){
       if(!two.kind){
         const horizontal=Math.abs(c-two.cx)>Math.abs(f-two.cy);
@@ -247,21 +247,23 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     }
     if(!multi&&direct()&&zoom===1)return wheel(swipe,f);
     if(multi||direct()){
+      const rect=origin.getBoundingClientRect();
+      if(!rect.width||!rect.height)return cancel();
       const box=bounds(),z=d?Math.max(1,Math.min(6,zoom*r/d)):zoom;
       // Map the independent pad's midpoint and pan to the fitted image.
       const sx=origin===track?box.w/rect.width:1,sy=origin===track?box.h/rect.height:1;
       x+=dx*sx+((a-rect.left-rect.width/2)*sx-x)*(1-z/zoom);
       y+=dy*sy+((b-rect.top-rect.height/2)*sy-y)*(1-z/zoom);
       zoom=z;draw();
-    }else if(authorized()){
+    }else if(authorized()&&padWidth>0){
       const velocity=Math.hypot(dx,dy)/Math.max(4,e.timeStamp-old.timeStamp);
       const gain=(.55+1.55*velocity/(.65+velocity))/zoom;
       const [,,w,h]=meta.client||[0,0,...meta.size];
-      const next={x:clamp((drag?.next?.x??px)+dx*gain/rect.width,1),
-                  y:clamp((drag?.next?.y??py)+dy*gain/(rect.width*h/w),1)};
+      const next={x:clamp((drag?.next?.x??px)+dx*gain/padWidth,1),
+                  y:clamp((drag?.next?.y??py)+dy*gain/(padWidth*h/w),1)};
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
-      px=next.x;py=next.y;draw();
+      px=next.x;py=next.y;drawPointer();
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
         fade=setTimeout(()=>{marker.hidden=true},240);
@@ -275,7 +277,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)moved=true;
     if(fingers.size)return;
     track.classList.remove('drag-on');
-    if(drag)return cancel();
+    if(drag)return cancel(true);
     if(two){
       if(two.tap&&!moved&&e.timeStamp-two.time<350)tap('right');
     }else if(!moved){
@@ -306,7 +308,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   addEventListener('resize',resizeView);
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
-    px=u;py=v;draw();
+    px=u;py=v;drawPointer();
   }
   function control(value){
     // A gesture begun while viewing (including a local pinch) must never

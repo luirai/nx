@@ -88,23 +88,27 @@ def setup(browser, theme, width=390, height=844, migration=False, resume_enabled
     return context, page, errors
 
 
-def stage(page, viewonly=False):
+def select_editor(page, overlay=False):
     page.locator('#pick').tap()
     page.locator('#choices [data-target=editor]').tap()
     page.wait_for_function('() => !!window.hello')
-    page.evaluate('async () => feed(await records({id:1}))')
-    page.wait_for_function("() => commands.some(m=>m.type==='acquire')")
-    if viewonly:
-        page.evaluate("""() => deliver({
-            ...commands.find(m=>m.type==='acquire'), type:'focus', error:'focus_lost'
-        })""")
-        expect(page.locator('#retryFocus')).to_be_visible()
-        return
-    page.evaluate("""() => deliver({
-        ...commands.find(m=>m.type==='acquire'), type:'acquired', state:'CONTROLLING',
+    page.evaluate('async overlay => feed(await records({id:1,overlay}))', overlay)
+    claim = page.wait_for_function("() => commands.find(m=>m.type==='acquire')").json_value()
+    assert claim['windowId'] == 'editor' and claim['automatic'] is False
+    expect(page.locator('#keyboard')).to_be_disabled()
+    return claim
+
+
+def grant(page, claim):
+    page.evaluate("""claim => deliver({
+        ...claim, type:'acquired', state:'CONTROLLING',
         revision:1, leaseId:'fixture',inputAck:'lease-v1'
-    })""")
+    })""", claim)
     expect(page.locator('#keyboard')).to_be_enabled()
+
+
+def stage(page):
+    grant(page, select_editor(page))
 
 
 def fn_bar(page):
@@ -291,7 +295,10 @@ def visual(browser, theme):
     page.locator('#more').tap()
     expect(page.locator('#settingsAccount,#settingsQuota,#settingsAvatar,#overlaySheet #settingsResume')).to_have_count(0)
     expect(page.locator('#overlaySheet [data-open="accountSheet"],#overlaySheet #files')).to_have_count(0)
-    expect(page.locator('#overlaySheet #motionToggle')).to_have_attribute('aria-checked', 'true')
+    expect(page.locator('#overlaySheet .settings-row')).to_have_count(3)
+    assert page.locator('#overlaySheet').evaluate(
+        'sheet => sheet.offsetHeight < innerHeight / 2 && sheet.querySelector(".sh-body").scrollHeight <= sheet.querySelector(".sh-body").clientHeight + 1')
+    expect(page.locator('#overlaySheet [role=switch],#overlaySheet [data-open="pairSheet"]')).to_have_count(0)
     theme_group = page.get_by_role('radiogroup', name='外观主题')
     expect(theme_group.get_by_role('radio', name='跟随系统', checked=True)).to_be_visible()
     expect(page.locator('#shortcutCount')).to_have_text('6 项')
@@ -309,11 +316,13 @@ def visual(browser, theme):
     assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == other
     theme_group.get_by_role('radio', name='跟随系统').tap()
     expect(page.locator('html')).to_have_attribute('data-appearance', theme)
-    page.locator('#motionToggle').tap()
-    expect(page.locator('#motionToggle')).to_have_attribute('aria-checked', 'false')
-    page.locator('#motionToggle').tap()
-    expect(page.locator('#motionToggle')).to_have_attribute('aria-checked', 'true')
     page.locator('#overlaySheet [data-close]').tap()
+    scan = page.get_by_role('button', name='扫码重连或配对')
+    expect(scan).to_have_count(1)
+    scan.tap()
+    expect(page.locator('#pairSheet #pairLink')).to_be_visible()
+    page.locator('#pairSheet [data-close]').tap()
+    expect(scan).to_have_attribute('aria-expanded', 'false')
     page.locator('#home').tap()
     expect(page.locator('#accountSheet')).to_be_visible()
     page.locator('#accountSheet [data-close]').tap()
@@ -336,17 +345,24 @@ def visual(browser, theme):
     context.close()
 
     context, page, errors = setup(browser, theme)
-    stage(page, viewonly=True)
-    expect(page.locator('#stageStatus')).to_have_text('窗口在后台 · 仅观看')
-    expect(page.locator('#quickBar')).to_be_hidden()
-    expect(page.locator('#retryFocus')).to_have_text('激活并接管')
+    claim = select_editor(page)
+    page.evaluate("m=>deliver({...m,type:'focus',error:'focus_lost'})", claim)
+    expect(page.locator('#filmstripTray')).to_be_visible()
+    expect(page.locator('#plane canvas')).to_be_hidden()
     expect(page.locator('#keyboard')).to_be_disabled()
-    expect(page.locator('#talkHold')).to_be_disabled()
-    assert page.locator('#retryFocus').bounding_box()['height'] >= 44
-    expect(page.locator('#notice')).to_be_hidden()
-    screenshot(page, '02-viewonly', theme)
-    page.locator('#retryFocus').tap()
-    page.wait_for_function("() => commands.some(m=>m.type==='acquire'&&m.automatic===false)")
+    expect(page.locator('#talkBar')).to_be_hidden()
+    screenshot(page, '02-reselect', theme)
+    assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
+    page.locator('#choices [data-target=browser]').tap()
+    page.wait_for_function("prev=>hello.media_epoch>prev", arg=claim['media_epoch'])
+    page.evaluate('async () => feed(await records({id:2}))')
+    second = page.wait_for_function("() => commands.filter(m=>m.type==='acquire')[1]").json_value()
+    assert second['windowId'] == 'browser' and second['automatic'] is False
+    # A late reply for the previous window must not restore input.
+    page.evaluate("m=>deliver({...m,type:'acquired',state:'CONTROLLING',leaseId:'stale'})", claim)
+    expect(page.locator('#keyboard')).to_be_disabled()
+    assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 2
+    grant(page, second)
     assert not errors, errors
     context.close()
 
@@ -381,6 +397,48 @@ def narrow(browser):
         options.get_by_role('group', name=group).get_by_role('option', name=option, exact=True).tap()
         expect(picker).to_have_attribute('aria-expanded', 'false')
         expect(page.locator('#shortcutPreview')).to_have_text(value)
+    assert not errors, errors
+    context.close()
+
+
+def local_pointer(browser):
+    """A frozen video stream and missing input acknowledgements cannot delay local feedback."""
+    context, page, errors = setup(browser, 'light')
+    claim = select_editor(page, overlay=True)
+    assert page.evaluate('() => [hello.pointer,hello.cursor]') == ['overlay-v1', 'cursor-v1']
+    page.evaluate("""claim => {
+      const sample=(seq,x)=>({...claim,leaseId:'fixture',seq,x,y:.3,protocol:'cursor-v1'});
+      deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,
+               leaseId:'fixture',inputAck:'lease-v1',cursor:sample(0,.25)});
+      const pad=document.querySelector('#trackpad'),arrow=document.querySelector('#pointer');
+      window.trace=[parseFloat(arrow.style.left)];
+      pad.addEventListener('pointermove',()=>trace.push(parseFloat(arrow.style.left)));
+      window.staleReply=()=>{
+        const last=commands.filter(m=>m.type==='move').at(-1);
+        if(!last||last.seq<=1)throw Error('expected multiple moves');
+        deliver({...last,type:'ack',seq:last.seq-1,cursor:sample(last.seq-1,.95)});
+        return parseFloat(arrow.style.left);
+      };
+    }""", claim)
+    expect(page.locator('#pointer')).to_be_visible()
+    pad = page.locator('#trackpad').bounding_box()
+    x, y = pad['x'] + pad['width'] / 2, pad['y'] + pad['height'] / 2
+    cdp = context.new_cdp_session(page)
+
+    def touch(kind, dx=0):
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touch' + kind, 'touchPoints': [
+            {'x': x + dx, 'y': y, 'id': 1}] if kind != 'End' else []})
+
+    touch('Start')
+    for n in range(8):
+        touch('Move', 10 + 6 * n)
+    touch('End')
+    trace = page.evaluate('() => trace')
+    assert 25 < trace[0] < 26 and len(trace) >= 3, trace
+    assert all(a < b for a, b in zip(trace, trace[1:])), trace
+    assert page.evaluate('staleReply()') == trace[-1]
+    page.evaluate('async () => feed(await records({id:2,overlay:false}))')
+    expect(page.locator('#pointer')).to_be_hidden()
     assert not errors, errors
     context.close()
 
@@ -638,54 +696,30 @@ def voice_review(browser):
 
 
 
-def manual_takeover(browser):
+def privacy_recovery(browser):
     context, page, errors = setup(browser, 'dark')
     stage(page)
     page.locator('#extras').tap()
-    page.locator('#releaseControl').tap()
-    page.evaluate("""async () => {
-      const release=commands.find(m=>m.type==='releaseTargetInput');
-      deliver({...release,type:'released',windowId:'editor',state:'VIEWING',revision:2,generation:2,protection:1});
-      await feed(await records({id:2}));
-    }""")
-    expect(page.locator('#retryFocus')).to_be_visible()
-    expect(page.locator('#keyboard')).to_be_disabled()
-    page.locator('#extras').tap()
     page.locator('.btn-diag-act.primary').tap()
     expect(page.locator('#privacyCurtain')).to_be_visible()
+    expect(page.locator('#keyboard')).to_be_disabled()
     before = page.evaluate("hello.media_epoch")
     page.locator('#privacyCurtain').tap()
     page.wait_for_function("previous=>hello.media_epoch>previous", arg=before)
-    page.evaluate("async()=>feed(await records({id:3}))")
-    expect(page.locator('#retryFocus')).to_be_visible()
     assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
-    page.locator('#retryFocus').tap()
-    page.wait_for_function("()=>commands.filter(m=>m.type==='acquire').length===2")
-    claim = page.evaluate("commands.filter(m=>m.type==='acquire').at(-1)")
-    assert claim['automatic'] is False and claim['media_epoch'] > before
+    page.evaluate("async()=>feed(await records({id:2}))")
+    claim = page.wait_for_function("() => commands.filter(m=>m.type==='acquire')[1]").json_value()
+    assert claim['automatic'] is True and claim['media_epoch'] > before
+    expect(page.locator('#keyboard')).to_be_disabled()
+    grant(page, claim)
     assert not errors, errors
     context.close()
 
 
 def motions(browser):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
-    stage(page, viewonly=True)
-    expect(page.locator('#viewBar')).to_be_visible()
-    page.locator('#retryFocus').tap()
-    acquire = page.wait_for_function("""() =>
-      commands.find(m=>m.type==='acquire'&&m.automatic===false)""").json_value()
-    capsules = page.evaluate("""claim=>{
-      deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,
-        leaseId:'fixture',inputAck:'lease-v1'});
-      return ['#viewBar','#quickBar'].map(s=>{
-        const el=document.querySelector(s);
-        return [el.hidden,el.inert,el.getAnimations().map(a=>a.transitionProperty).sort()];
-      });
-    }""", acquire)
-    assert capsules[0] == [False, True, ['opacity', 'transform']], capsules
-    assert capsules[1][0] is True, capsules
-    expect(page.locator('#viewBar')).to_be_hidden()
-    expect(page.locator('#keyboard')).to_be_enabled()
+    stage(page)
+    expect(page.locator('#quickBar')).to_be_hidden()
     # Keep control fresh while the real transitions settle between gestures.
     page.evaluate("""() => {
       let id=1, busy=false;
@@ -694,7 +728,22 @@ def motions(browser):
         busy=true;
         try{await feed(await records({id:++id}))}finally{busy=false}
       },500);
+      const cloud=document.querySelector('#nxCloud').getContext('2d');
+      const clear=cloud.clearRect.bind(cloud);
+      window.cloudDraws=0;
+      cloud.clearRect=(...args)=>{cloudDraws++;clear(...args)};
     }""")
+    page.wait_for_function('() => cloudDraws > 0')
+    pad = page.locator('#trackpad').bounding_box()
+    x, y = pad['x']+pad['width']/2, pad['y']+pad['height']/2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    paused = page.evaluate('cloudDraws')
+    page.mouse.move(x + 30, y, steps=6)
+    page.wait_for_timeout(160)
+    assert page.evaluate('cloudDraws') == paused
+    page.mouse.up()
+    page.wait_for_function('n => cloudDraws > n', arg=paused)
     tokens = page.evaluate("""() => {
       const css=getComputedStyle(document.documentElement);
       return ['ease-spring','ease-standard','dur-press','dur-ui','dur-sheet','dur-ripple']
@@ -869,13 +918,14 @@ def main():
         for theme in ('light', 'dark'):
             visual(browser, theme)
         narrow(browser)
+        local_pointer(browser)
         gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
         voice_review(browser)
-        manual_takeover(browser)
+        privacy_recovery(browser)
         browser.close()
-    print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, takeover and motion contracts passed')
+    print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, re-selection and motion contracts passed')
 
 
 if __name__ == '__main__':

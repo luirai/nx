@@ -100,7 +100,7 @@ class MobileAssetTests(unittest.TestCase):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        order = ['keyboard', 'pick', 'work', 'stage', 'bar', 'trackpad', 'quickBar', 'viewBar', 'filmstripTray']
+        order = ['keyboard', 'pick', 'work', 'stage', 'bar', 'trackpad', 'quickBar', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
         for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
@@ -114,7 +114,8 @@ class MobileAssetTests(unittest.TestCase):
         for action in ('fileSheet', 'filmstripTray', 'accountSheet'):
             self.assertNotIn(f'data-open="{action}"', settings)
         self.assertEqual(html.count('<video'), 2)
-        self.assertRegex(html, r'<button id="retryFocus"[^>]*><span>激活并接管</span></button>')
+        for removed in ('retryFocus', 'viewBar', 'releaseControl', 'motionToggle', '仅观看', '激活并接管'):
+            self.assertNotIn(removed, html)
         for removed in ('draftInput', 'btn-draft-fill', 'btn-draft-send', 'wheelStrip',
                         'pillDrag', 'pillScroll', 'hubShell', 'consoleShell', 'dock-btn', 'stageTarget'):
             self.assertNotIn(removed, html)
