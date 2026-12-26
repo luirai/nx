@@ -18,7 +18,7 @@ function currentScan(attempt){
   return scan===attempt&&location.hash===attempt.hash;
 }
 function showWorkspace(){
-  boot.mounted();
+  if(!$('#startup').hidden)boot.mounted();
 }
 function connectionState(error){
   const state=error.terminal?'ended':error.unpaired?'missing':error.status===503?'waiting':
@@ -78,7 +78,7 @@ async function api(path,data,signal){
     if(e.terminal&&epoch===generation&&online){
       disconnect(ws,false);
       session=null;sessionWanted=false;
-      note(failure(e),true);
+      connectionState(e);
     }
     throw e;
   }
@@ -232,7 +232,10 @@ function disconnect(s,again,preserve=again){
   $('#permission').hidden=true;
   showRoute();$('#link').classList.remove('live');
   if(last&&session)status(last);
-  if(again&&!document.hidden){note('连接已断开，正在重连…');retryControl()}
+  if(again&&!document.hidden){
+    boot.show('network');
+    retryControl();
+  }
 }
 function connect(){
   if(document.hidden||ws)return;
@@ -270,6 +273,7 @@ function connect(){
       }else note(readOnly?'这台手机没有控制权限，请在电脑上重新允许':'读取窗口失败，等待电脑重新发送…',true);
       return;
     }
+    if(m.status||m.stopped||m.note==='stopped')showWorkspace();
     if(m.stopped||m.note==='stopped'){
       listRequests.reset();
       stoppedSession=session.csrf;
@@ -351,7 +355,8 @@ function connect(){
     if(Date.now()-received>=11000||(!online&&elapsed>=11000))return disconnect(s,true);
     if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
       requested=true;
-      note('正在重新读取电脑窗口…',true);
+      if(!$('#startup').hidden)boot.show('slow');
+      else note('正在重新读取电脑窗口…',true);
       requestWindows();
     }
     if(Date.now()-sent>=2000){sent=Date.now();command({type:'ping'})}
@@ -378,7 +383,7 @@ async function recover(){
     ]).finally(()=>clearTimeout(timeout));
     if(!current())return;
     clearScan(attempt);
-    showWorkspace();
+    // Wait for the desktop response before revealing the window list.
     session=next;connect();
   }catch(e){
     if(!current())return;
@@ -463,31 +468,15 @@ async function startPairing(attempt){
     const proof=await api('pair',{ticket:attempt.ticket,proof:attempt.proof});
     if(!currentScan(attempt))return;
     if(!proof.ok){
-      showWorkspace();
-      const card=$('#stateCard'),text=$('#stateText'),label=$('#link span:last-child');
-      note('核对确认码',true);
-      card.dataset.pairing='';
-      label.textContent='等待确认';
-      const code=document.createElement('strong'),hint=document.createElement('span');
-      code.className='pair-code';
       const id=String(proof.id),split=Math.ceil(id.length/2);
-      code.textContent=id.slice(0,split)+' '+id.slice(split);
-      hint.className='pair-hint';
-      hint.textContent='打开电脑端「远程连接」，确认两端号码一致后，点击「允许」。';
-      text.append(code,hint);
-      try {
-        while(currentScan(attempt)){
-          await new Promise(r=>setTimeout(r,900));
-          if(!currentScan(attempt))return;
-          if((await api('pair',proof)).ok)break;
-        }
+      boot.show('pairing','',id.slice(0,split)+' '+id.slice(split));
+      while(currentScan(attempt)){
+        await new Promise(r=>setTimeout(r,900));
         if(!currentScan(attempt))return;
-        note('配对成功，正在连接电脑…',true);
-        label.textContent='连接中';
-      } finally {
-        delete card.dataset.pairing;
-        code.remove();hint.remove();
+        if((await api('pair',proof)).ok)break;
       }
+      if(!currentScan(attempt))return;
+      boot.show('boot');
     }
     sessionWanted=true;
   }catch(e){
@@ -524,7 +513,13 @@ if(boot.ready && /^[0-9a-f]{12}$/.test(revision) && ['app.js','mobile.css','toke
     addEventListener('hashchange',()=>{
       if(location.hash!==scan.hash)retryConnection();
     });
-    boot.retry(retryConnection);
+    boot.retry(()=>{
+      if($('#startup').dataset.state==='assets'){location.reload();return}
+      if(pairing||document.hidden)return;
+      if(ws&&!online)disconnect(ws,false,true);
+      boot.show('retrying');
+      retryConnection();
+    });
     retryConnection();
   }
 }else if(boot.ready){

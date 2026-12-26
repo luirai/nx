@@ -15,7 +15,7 @@ const paths = {
   updown: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
   scan: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3m2-4h14"/><path d="M8 8h2m4 0h2m-8 8h2m4 0h2"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4 1.8 1.7v2.5l-1.8 1.7 2 3.4 2.2-1.2 2 .9.6 2.5h4l.6-2.5 2-.9 2.2 1.2 2-3.4-1.8-1.7v-2.5l1.8-1.7-2-3.4-2.2 1.2-2-.9L14 3Z"/>',
-  search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>',
+  search: '<circle cx="10.25" cy="10.25" r="6.9"/><path d="m15.5 15.5 5.6 5.6"/>',
   fileAdd: '<path d="m20.5 11.5-8.9 8.9a6 6 0 0 1-8.5-8.5l9.2-9.1a4 4 0 0 1 5.6 5.6L8.6 17.7a2 2 0 0 1-2.8-2.8l8.6-8.6"/>',
   shrink: '<path d="M3 9h4a2 2 0 0 0 2-2V3m6 0v4a2 2 0 0 0 2 2h4M3 15h4a2 2 0 0 1 2 2v4m6 0v-4a2 2 0 0 1 2-2h4"/>',
   theme: '<circle cx="12" cy="12" r="8"/><path fill="currentColor" stroke="none" d="M12 4a8 8 0 0 1 0 16Z"/>',
@@ -24,7 +24,7 @@ const paths = {
   shortcuts: '<path d="M9 9V6a2 2 0 1 0-2 2h10a2 2 0 1 0-2-2v12a2 2 0 1 0 2-2H7a2 2 0 1 0 2 2Z"/>',
   file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Z"/><path d="M13 3v7h7m-12 5h8"/>',
   more: '<g stroke="none" fill="currentColor"><circle cx="5" cy="12" r="2.35"/><circle cx="12" cy="12" r="2.35"/><circle cx="19" cy="12" r="2.35"/></g>',
-  refresh: '<g class="sync-action"><path d="M4 10a8 8 0 0 1 13.7-4.3L20 8m0-5v5h-5M20 14a8 8 0 0 1-13.7 4.3L4 16m0 5v-5h5"/></g><path class="sync-loading" d="M20 12a8 8 0 1 1-8-8"/>',
+  refresh: '<g class="sync-action"><path d="M20.4 9a8.8 8.8 0 1 0 .2 5.2M20.4 3v6h-6"/></g><path class="sync-loading" d="M20 12a8 8 0 1 1-8-8"/>',
   privacy: '<path d="m3 3 18 18M9 5.5A10 10 0 0 1 12 5c4 0 7.5 2.7 9 7a11 11 0 0 1-2.2 3.5M5.3 8A12 12 0 0 0 3 12c1.5 4.3 5 7 9 7 1.5 0 3-.4 4.1-1"/>',
   full: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/>',
   launch: '<path d="M6 18 18 6M7 6h11v11"/>',
@@ -41,7 +41,7 @@ export function icon(name) {
   node.setAttribute('aria-hidden', 'true');
   node.setAttribute('fill', 'none');
   node.setAttribute('stroke', 'currentColor');
-  node.setAttribute('stroke-width', '1.75');
+  node.setAttribute('stroke-width', '2.45');
   node.setAttribute('stroke-linecap', 'round');
   node.setAttribute('stroke-linejoin', 'round');
   node.innerHTML = paths[name];

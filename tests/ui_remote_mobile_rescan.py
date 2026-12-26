@@ -151,7 +151,7 @@ class Rescan(unittest.TestCase):
         page.evaluate('window.sameDocument = true')
         self.signal_rescan()
         replacement = event('rescan')
-        page.get_by_role('heading', name='授权过期或撤销').wait_for()
+        page.get_by_role('heading', name='请重新扫码').wait_for()
 
         attempts = []
         def serve_pair(route):
@@ -191,8 +191,8 @@ class Rescan(unittest.TestCase):
         fragment = '#pair=fixture'
         initial = page.goto(address + fragment)
         self.assertEqual(initial.status, 503)
-        page.get_by_role('heading', name='资源更新中', exact=True).wait_for()
-        retry = page.get_by_role('button', name='重试', exact=True)
+        page.get_by_role('heading', name='页面加载失败', exact=True).wait_for()
+        retry = page.get_by_role('button', name='重新加载', exact=True)
         self.assertTrue(retry.is_enabled())
         self.assertNotIn('?', page.locator('main').inner_text())
         self.assertIn('charset=utf-8', initial.header_value('content-type'))
@@ -200,7 +200,7 @@ class Rescan(unittest.TestCase):
             retry.click()
         self.assertEqual(response.value.status, 503)
         self.assertEqual(urlsplit(page.url).fragment, 'pair=fixture')
-        page.get_by_role('heading', name='资源更新中', exact=True).wait_for()
+        page.get_by_role('heading', name='页面加载失败', exact=True).wait_for()
 
     def relay_rescan(self, reason):
         origin, host, backend, pin = self.relay()

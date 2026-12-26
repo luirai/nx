@@ -1,6 +1,7 @@
 """Isolated startup regression with an installed Chrome (Playwright)."""
 import base64
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -73,11 +74,21 @@ def main():
             channel='chrome' if not os.environ.get('NX_BROWSER') else None,
             executable_path=os.environ.get('NX_BROWSER'),
         )
-        context, page, calls = fixture(browser, init='''
+        context, page, calls = fixture(browser, mock_socket=False, init='''
             Intl.Segmenter=undefined;
             window.IntersectionObserver=window.ResizeObserver=window.VideoDecoder=window.EncodedVideoChunk=undefined;
         ''')
+        controls = []
+        page.route_web_socket(re.compile('/v2/control'), lambda socket: controls.append(socket))
         page.goto(ORIGIN + '/#pair=fixture')
+        expect(page.locator('#bootState')).to_have_text('正在连接电脑')
+        expect(page.locator('#screen')).to_be_hidden()
+        expect(page.locator('#bootRetry')).to_be_hidden()
+        ready = json.dumps({'type': 'list', 'windows': [], 'supported': True,
+                            'status': {'switching': {'active': False}, 'accounts': []}})
+        expect(page.locator('#startup')).to_have_attribute('data-state', 'slow', timeout=5500)
+        assert len(controls) == 1
+        controls[0].send(ready)
         expect(page.locator('#screen')).to_be_visible()
         expect(page.locator('#startup')).to_be_hidden()
         assert page.url == ORIGIN + '/'
@@ -87,13 +98,13 @@ def main():
         for fault in ('conflict', 'missing', 'sri'):
             context, page, calls = fixture(browser, fault=fault)
             page.goto(ORIGIN + '/')
-            expect(page.locator('#bootState')).to_have_text('资源更新中')
+            expect(page.locator('#bootState')).to_have_text('页面加载失败')
             expect(page.locator('#bootRetry')).to_be_enabled()
             expect(page.locator('#screen')).to_be_hidden()
             assert not calls
             with page.expect_navigation():
                 page.locator('#bootRetry').click()
-            expect(page.locator('#bootState')).to_have_text('资源更新中')
+            expect(page.locator('#bootState')).to_have_text('页面加载失败')
             context.close()
 
         for status in (403, 503):
@@ -103,23 +114,45 @@ def main():
                 localStorage.setItem('nx-last-slot','{SAVED}');
             """)
             page.goto(ORIGIN + SCAN + '#pair=fixture&k=' + KEY)
-            expect(page.locator('#bootState')).to_have_text('等待电脑' if status == 503 else '网络中断')
+            expect(page.locator('#bootState')).to_have_text('等待电脑上线' if status == 503 else '暂时连不上电脑')
             assert page.url == ORIGIN + SCAN + '#pair=fixture&k=' + KEY
             assert page.evaluate("(path)=>localStorage.getItem('nx-key:'+location.origin+path)", SAVED) == KEY
             assert calls and all(call == ('session', SAVED + 'v2/session') for call in calls)
             context.close()
 
+        context, page, calls = fixture(browser, replies=[
+            (503, {}), (200, {'route': 'wifi', 'csrf': 'fixture', 'write': False})
+        ], mock_socket=False)
+        controls = []
+        page.route_web_socket(re.compile('/v2/control'), lambda socket: controls.append(socket))
+        page.goto(ORIGIN + '/')
+        expect(page.locator('#bootState')).to_have_text('等待电脑上线')
+        expect(page.locator('#bootCode')).to_be_hidden()
+        page.locator('#bootRetry').tap()
+        expect(page.locator('#bootRetry')).to_be_disabled()
+        expect(page.locator('#screen')).to_be_hidden()
+        for _ in range(40):
+            if controls:
+                break
+            page.wait_for_timeout(25)
+        assert len(controls) == 1
+        controls[0].send(ready)
+        expect(page.locator('#startup')).to_be_hidden()
+        expect(page.locator('#screen')).to_be_visible()
+        assert len(calls) == 2
+        context.close()
+
         context, page, calls = fixture(browser, replies=[(403, {'authorization': 'ended'})])
         page.goto(ORIGIN + '/#pair=fixture')
-        expect(page.locator('#bootState')).to_have_text('授权过期或撤销')
-        expect(page.locator('#bootRetry')).to_be_enabled()
+        expect(page.locator('#bootState')).to_have_text('请重新扫码')
+        expect(page.locator('#bootRetry')).to_be_hidden()
         assert calls == [('session', '/v2/session'), ('pair', '/v2/pair')]
         context.close()
 
         context, page, calls = fixture(browser, init='window.AbortController=undefined')
         page.goto(ORIGIN + '/')
-        expect(page.locator('#bootState')).to_have_text('浏览器能力缺失')
-        expect(page.locator('#bootRetry')).to_be_enabled()
+        expect(page.locator('#bootState')).to_have_text('浏览器不支持远控')
+        expect(page.locator('#bootRetry')).to_be_hidden()
         assert not calls
         context.close()
 
@@ -130,7 +163,7 @@ def main():
         assert not calls
         context.close()
         browser.close()
-    print('Chrome startup regression: 9/9')
+    print('Chrome startup regression: 10/10')
 
 
 if __name__ == '__main__':

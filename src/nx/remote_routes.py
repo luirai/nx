@@ -20,11 +20,32 @@ WIFI_PORT = 8767
 # a cached script from an older build.
 VERSION_TOKEN = b'__NXV__'
 ASSET_ERROR = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChatGPTnx</title><style>body{color-scheme:light dark;background:Canvas;color:CanvasText;
-font:16px system-ui,sans-serif;padding:24px}button{min-height:44px}</style>
-<main id="startup"><strong>ChatGPTnx</strong><h1>资源更新中</h1><p>页面资源未能加载，请重试。</p>
-<form method="get"><button>重试</button></form></main></html>'''.encode()
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>nx · 页面加载失败</title>
+<style>
+body{--bg:#fff;--ink:#111214;--hint:#53565c;margin:0;background:var(--bg);color:var(--ink);
+  font:550 16px/1.5 system-ui,sans-serif;text-align:center}
+@media(prefers-color-scheme:dark){body{--bg:#111214;--ink:#fff;--hint:#c7c9cd}}
+main{box-sizing:border-box;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;padding:20px;
+  padding:calc(20px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right))
+          calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))}
+h1{font-size:25px;font-weight:750;line-height:1.3;margin:16px 0 8px}
+p{margin:0;color:var(--hint)}
+form{margin:32px 0 0;width:100%;max-width:260px}
+button{min-height:52px;width:100%;padding:10px 20px;border:0;border-radius:999px;
+  background:var(--ink);color:var(--bg);font:700 17px/1.4 system-ui,sans-serif;cursor:pointer}
+button:active{opacity:.75}
+@media(max-height:380px){svg{height:56px}h1{margin-top:4px}form{margin-top:18px}}
+</style>
+<main id="startup">
+<svg width="80" height="80" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <path stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"
+    d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
+</svg>
+<h1>页面加载失败</h1><p>请检查网络后重新加载</p>
+<form method="get"><button type="submit">重新加载</button></form>
+</main></html>'''.encode()
 ASSET_QUERY = re.compile(r'v=[\w.-]{1,32}')
 
 

@@ -22,7 +22,7 @@
   --surface-inset: #f3f4f5;
   --border-subtle: rgb(17 18 21 / 10%);
   --ink: #101113;
-  --muted: #656a72;
+  --muted: #555a62;
   --accent: #111215;
   --accent-ink: #fff;
   --accent-soft: #e9e9ed;
@@ -105,7 +105,7 @@ small { font-size: 12px; }
   color: var(--ink); transition: color var(--dur-ui) var(--ease-standard);
 }
 .c-top .icon-button { width: 45px; height: 45px; border-radius: 50%; }
-.c-top .icon-button .ico { width: 21px; height: 21px; stroke-width: 2; }
+.c-top .icon-button .ico { width: 23px; height: 23px; stroke-width: 2.65; }
 #home { display: flex; align-items: center; padding: 0; width: 45px; height: 48px; flex: none; }
 #nx-brand { display: block; width: 39px; height: 39px; margin-left: 1px; }
 #nx-brand rect { fill: transparent; }
@@ -119,7 +119,7 @@ small { font-size: 12px; }
   display: flex; align-items: center; gap: 7px; max-width: 100%;
   font-size: 17px; letter-spacing: -.35px; font-weight: 620;
 }
-#pick .ico { width: 15px; height: 15px; stroke-width: 2.15; }
+#pick .ico { width: 15px; height: 15px; stroke-width: 2.8; }
 #pick small {
   display: flex; gap: 5px; align-items: center; max-width: 100%; margin-top: 3px;
   font-size: 12.5px; letter-spacing: .04px; color: var(--muted);
@@ -154,14 +154,14 @@ small { font-size: 12px; }
 }
 .landing #nx-brand { flex: none; width: 42px; height: 42px; }
 .landing #deviceIntro { display: grid; min-width: 0; gap: 2px; }
-#deviceName { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 18px; font-weight: 620; letter-spacing: -.45px; }
-#deviceIntro small { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
-#deviceIntro .dot { width: 6px; height: 6px; }
+#deviceName { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 19px; font-weight: 720; letter-spacing: -.3px; }
+#deviceIntro small { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--muted); }
+#deviceIntro .dot { width: 8px; height: 8px; }
 .landing #pick { display: grid; place-items: center; width: 45px; flex: none; padding: 0; margin: 0; }
 .landing #findWindow { display: block; }
 .landing:has(#windowHome.searching) #findWindow .ico { display: none; }
 .landing:has(#windowHome.searching) #findWindow::after { content: "取消"; font-size: 15px; }
-.landing #pick .ico { width: 23px; height: 23px; stroke-width: 1.8; }
+.landing #pick .ico { width: 24px; height: 24px; stroke-width: 2.8; }
 #activeIcon { position: absolute; left: 11px; }
 #activeIcon:empty { display: none; }
 #pick:has(#activeIcon:not(:empty)) { padding-left: 46px; }
@@ -187,29 +187,26 @@ small { font-size: 12px; }
 }
 #appList { min-width: 0; }
 .list-head { display: flex; align-items: center; gap: 9px; }
-#appsTitle { font-size: 16px; font-weight: 610; }
+#appsTitle { font-size: 19px; font-weight: 710; }
 #windowHome:not(.with-display) .list-head { margin: 6px 0; }
-#windowHome:not(.with-display) #appsTitle { font-size: 23px; font-weight: 630; }
-#windowHome:has(#stateCard[data-pairing]:not([hidden])) .list-head { display: none; }
-#appCount { color: var(--muted); font-size: 14px; }
-.list-head #refresh { margin: 0 -9px 0 auto; color: var(--muted); }
+#windowHome:not(.with-display) #appsTitle { font-size: 26px; font-weight: 760; letter-spacing: -.6px; }
+#appCount { color: var(--muted); font-size: 17px; font-weight: 700; }
+.list-head #refresh { margin: 0 -7px 0 auto; color: var(--ink); }
 #windowHome .search-field { margin: 6px 0; border-radius: 10px; }
 #windowHome #choices { overflow: visible; }
 #windowHome .win-list { border: 0; border-radius: 0; background: none; }
 #windowHome .win-row {
-  min-height: 70px; min-width: 0; gap: 16px; border: 0; padding: 8px 2px; border-radius: 0;
-  font-size: 16px; font-weight: 540; position: relative;
+  min-height: 78px; min-width: 0; gap: 16px; border: 0; padding: 8px 2px; border-radius: 0;
+  font-size: 17px; font-weight: 680; position: relative;
 }
-#windowHome .win-row + .win-row::before { content: ""; position: absolute; inset: 0 0 auto 50px; height: 1px; background: var(--border-subtle); }
 #windowHome .win-row:enabled:active { background: var(--surface-inset); }
-#windowHome .window-title { font-size: 13px; margin-top: 3px; }
+#windowHome .window-title { font-size: 14px; font-weight: 550; margin-top: 4px; }
 .win-icon.fallback {
   border-radius: 7px; background: var(--surface-inset); color: var(--muted); font-size: 15px; font-weight: 600;
 }
-#windowHome .win-icon { width: 32px; height: 32px; }
-#windowHome .win-icon canvas { width: 28px; height: 28px; }
+#windowHome .win-icon { width: 40px; height: 40px; }
+#windowHome .win-icon canvas { width: 36px; height: 36px; }
 #windowHome #stateCard { position: static; margin-top: 40px; padding: 18px 6px; background: none; border: 0; color: var(--muted); }
-#windowHome #stateCard[data-pairing] { color: var(--ink); }
 #windowHome #stateCard:not([hidden]) ~ #choices .empty-windows { display: none; }
 @container workspace (min-width: 560px) and (orientation: landscape) {
   #screen.landing .c-top { height: clamp(54px,12cqh,78px); }
@@ -223,11 +220,9 @@ small { font-size: 12px; }
   #windowHome:not(.with-display) .win-list, #windowHome.searching .win-list {
     display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 30px;
   }
-  #windowHome:not(.with-display) .win-row:nth-child(2)::before, #windowHome.searching .win-row:nth-child(2)::before { display: none; }
 }
 @container workspace (min-width: 680px) and (orientation: portrait) {
   #windowHome .win-list { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 30px; }
-  #windowHome .win-row:nth-child(2)::before { display: none; }
 }
 @container workspace (max-height: 380px) {
   #screen.landing .c-top { height: 54px; }
@@ -268,8 +263,6 @@ small { font-size: 12px; }
   border: 1px solid var(--border-subtle);
 }
 #stateText > * { display: block; }
-.pair-code { font-size: 28px; letter-spacing: .12em; padding-block: 8px; }
-.pair-hint { color: var(--muted); }
 .privacy-curtain {
   position: absolute; inset: 0; width: 100%; display: grid; align-content: center;
   justify-items: center; gap: 8px; background: var(--stage-bg);
@@ -486,7 +479,8 @@ small { font-size: 12px; }
 .compact-sheet { max-height: calc(100% - max(var(--safe-top) + 8px,clamp(8px,100% - 370px,112px))); }
 #mainDisplay { display: flex; align-items: center; gap: 6px; padding: 0 6px; }
 #mainDisplay:disabled { display: none; }
-#mainDisplay .ico, #refresh .ico { width: 18px; height: 18px; }
+#mainDisplay .ico { width: 20px; height: 20px; }
+#refresh .ico { width: 24px; height: 24px; stroke-width: 3; }
 #refresh[aria-busy="true"] .ico { animation: rotate var(--dur-spin) linear infinite; }
 .win-row { min-height: 60px; }
 .win-icon { width: 28px; height: 28px; display: grid; place-items: center; flex: none; }
@@ -496,7 +490,7 @@ small { font-size: 12px; }
 .win-row > .ico { color: var(--ink); stroke-width: 2; }
 .target-name, .window-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .target-name { flex: 1; min-width: 0; }
-.window-title { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; color: var(--muted); }
+.window-title { display: block; margin-top: 2px; font-size: 12px; font-weight: 550; color: var(--muted); }
 .window-preview { display: none; width: 40px; height: 26px; object-fit: contain; border-radius: 4px; }
 .win-row:focus-visible .window-preview:not([width="0"]) { display: block; }
 .search-field {
@@ -521,9 +515,9 @@ small { font-size: 12px; }
 .settings-row > :is(.choice-seg,.settings-value) { margin-inline-start: auto; }
 .settings-value {
   display: inline-flex; align-items: center; gap: 4px; color: var(--muted);
-  font-size: 13px; font-weight: 400; white-space: nowrap;
+  font-size: 13px; font-weight: 550; white-space: nowrap;
 }
-.settings-value .ico { width: 16px; height: 16px; }
+.settings-value .ico { width: 18px; height: 18px; }
 .settings-choice-row { flex-wrap: wrap; row-gap: 0; }
 .settings-version { text-align: center; color: var(--muted); font-size: 12px; padding-top: 4px; }
 .connection-line { flex-wrap: wrap; gap: 6px 10px; min-height: 52px; }
@@ -634,7 +628,7 @@ small { font-size: 12px; }
   grid-area: 1 / 1; display: flex; align-items: center; gap: 5px; padding-inline: 10px;
   font-size: 14px; font-weight: 600; text-align: start;
 }
-#comboLabel { flex: none; color: var(--muted); font-size: 13px; font-weight: 400; }
+#comboLabel { flex: none; color: var(--muted); font-size: 13px; font-weight: 550; }
 #comboValue { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #combo .ico { width: 16px; height: 16px; margin-inline-start: auto; }
 #combo[aria-expanded="true"] .ico { rotate: 180deg; }

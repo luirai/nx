@@ -5,50 +5,131 @@
 <body>
 <!-- nx-startup -->
 <style>
-#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#fff;color:#191c1f;font:16px/1.55 system-ui,sans-serif}
-#startup[hidden],#screen[hidden]{display:none!important}
-#startup section{max-width:380px;margin:clamp(16px,17vh,170px) auto}
-#startup svg{width:46px;margin-left:-8px}
-#startup p{margin:0 0 28px;opacity:.72}
-#startup small{font-size:12px;opacity:.65}
-#startup h1{margin:12px 0;font-size:24px}
-#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:#141518;color:#fff;font:inherit;cursor:pointer}
-#startup small{display:block;margin-top:12px;overflow-wrap:anywhere}
-@media(prefers-color-scheme:dark){#startup{background:#111214;color:#F5F6F8}#startup button{background:#F5F6F8;color:#111215}}
+#startup {
+  --paper: #fff; --text: #111214; --sub: #565b61; --signal: #df592d;
+  position: fixed; inset: 0; z-index: 10000; box-sizing: border-box;
+  display: flex; overflow: auto; overscroll-behavior: contain;
+  padding: 24px 20px;
+  padding: calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right))
+           calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
+  background: var(--paper); color: var(--text); text-align: center;
+  font: 550 16px/1.55 system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;
+}
+@media(prefers-color-scheme: dark) {
+  :root:not([data-appearance="light"]) #startup { --paper: #111214; --text: #f7f8fa; --sub: #bbbec5; --signal: #ff8357; }
+}
+:root[data-appearance="dark"] #startup { --paper: #111214; --text: #f7f8fa; --sub: #bbbec5; --signal: #ff8357; }
+#startup[hidden], #startup [hidden], #screen[hidden], #bootHint:empty { display: none !important; }
+#startup section { margin: auto; padding-bottom: 7vh; width: 100%; max-width: 410px; }
+#bootArt { display: block; width: min(74%,242px); height: auto; margin: 0 auto 36px; }
+#bootState { margin: 0; font-size: clamp(25px,7vw,30px); font-weight: 750; line-height: 1.28; letter-spacing: -.03em; }
+#bootHint { margin: 12px auto 0; color: var(--sub); font-size: clamp(15px,4.1vw,17px); text-wrap: balance; }
+#bootPair { display: block; font: 750 clamp(21px,7vw,32px)/1.25 system-ui,sans-serif; font-variant-numeric: tabular-nums; margin: 20px 0; letter-spacing: .05em; overflow-wrap: anywhere; }
+#startup form { margin: 0; padding: 0; }
+#bootRetry {
+  display: inline-flex; align-items: center; justify-content: center; gap: 10px; margin-top: 34px;
+  background: var(--text); color: var(--paper); font: inherit; font-size: 17px; font-weight: 700;
+  min-height: 54px; width: min(212px,100%); border-radius: 32px; border: none; padding: 10px 18px;
+  cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+#bootRetry svg { width: 21px; height: 21px; }
+#bootRetry:enabled:active { transform: scale(.97); opacity: .82; }
+#bootRetry:focus-visible { outline: 3px solid var(--text); outline-offset: 4px; }
+#bootRetry:disabled { opacity: 1; cursor: progress; }
+#bootBreak, #startup[data-alert] #bootDots { display: none; }
+#startup[data-alert] #bootBreak { display: block; }
+#bootDots circle { animation: nxLink 1.12s ease-in-out infinite; }
+#bootDots circle:nth-child(2) { animation-delay: .14s; }
+#bootDots circle:nth-child(3) { animation-delay: .28s; }
+#bootRetry:disabled svg { animation: nxTurn .86s linear infinite; }
+@keyframes nxLink { 0%,68%,100% { opacity: .22; } 31% { opacity: 1; transform: translateY(-5px); } }
+@keyframes nxTurn { to { transform: rotate(360deg); } }
+@media (max-height: 480px) {
+  #startup section { padding: 0; }
+  #bootArt { width: 154px; margin-bottom: 17px; }
+  #bootState { font-size: 24px; }
+  #bootHint { margin-top: 7px; }
+  #bootPair, #bootRetry { margin-top: 16px; }
+}
+@media (max-height: 475px) and (min-width: 540px) {
+  #startup section { display: grid; grid-template-columns: 36% 1fr; align-items: center; column-gap: 6%; max-width: 630px; }
+  #bootArt { width: 100%; margin: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #bootDots circle, #bootRetry:disabled svg { animation: none; }
+  #bootDots circle:first-child { opacity: .33; }
+  #bootDots circle:nth-child(2) { opacity: .66; }
+}
 </style>
 <div id="startup" data-build="__NXV__" data-state="boot">
   <section>
-  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-  <rect width="32" height="32" rx="10" fill="none"/>
-  <g stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
-    <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
-  </g>
-</svg>
-  <div role="status" aria-live="polite">
-    <h1 id="bootState">启动中</h1>
-    <p id="bootHint">正在准备远程连接。</p>
-    <small id="bootCode"></small>
-  </div>
-  <form method="get"><button id="bootRetry" type="submit">重试</button></form>
+    <svg id="bootArt" viewBox="0 0 248 118" aria-hidden="true" fill="currentColor">
+      <rect x="1" y="21" width="50" height="83" rx="12"/>
+      <rect x="7" y="27" width="38" height="71" rx="7" fill="var(--paper)"/>
+      <rect x="19" y="31" width="14" height="5" rx="2.5"/>
+      <g id="bootDots">
+        <circle cx="69" cy="60" r="5"/><circle cx="87" cy="60" r="5"/><circle cx="105" cy="60" r="5"/>
+      </g>
+      <g id="bootBreak">
+        <circle cx="87" cy="60" r="17" fill="var(--signal)"/>
+        <path d="M81 54l12 12m0-12L81 66" fill="none" stroke="#fff" stroke-width="4.8" stroke-linecap="round"/>
+      </g>
+      <rect x="123" y="9" width="124" height="87" rx="12"/>
+      <rect x="130" y="16" width="110" height="73" rx="6" fill="var(--paper)"/>
+      <path d="M174 94h22l3 13h-28z"/><rect x="156" y="104" width="58" height="7" rx="3.5"/>
+      <svg x="150" y="18" width="70" height="70" viewBox="0 0 32 32" fill="none">
+        <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </svg>
+    <div>
+      <div role="status" aria-live="polite" aria-atomic="true">
+        <h1 id="bootState">正在连接电脑</h1>
+        <strong hidden class="pair-code" id="bootPair"></strong>
+        <p id="bootHint"></p>
+        <small hidden id="bootCode"></small>
+      </div>
+      <form method="get"><button id="bootRetry" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.4 9a8.8 8.8 0 1 0 .2 5.2M20.4 3v6h-6" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"/></svg>重试</button></form>
+    </div>
   </section>
 </div>
 <script id="nx-bootstrap">(function(){
   var shell=document.getElementById('startup'), retry=document.getElementById('bootRetry');
   var states={
-    boot:['启动中','正在准备远程连接。'],
-    waiting:['等待电脑','电脑上线后会自动连接。'],
-    network:['网络中断','请检查网络，或点击重试。'],
-    assets:['资源更新中','页面资源未能加载，请重试。'],
-    capability:['浏览器能力缺失','请使用支持远程连接的浏览器。'],
-    ended:['授权过期或撤销','如需连接，请在电脑端生成新的二维码。'],
-    missing:['等待配对','使用手机扫描电脑端的连接二维码。']
+    boot:['正在连接电脑',''],
+    retrying:['正在重新连接','', '正在重试'],
+    slow:['正在等待电脑响应','连接时间较长，可以重试','重试'],
+    waiting:['等待电脑上线','电脑开启远程连接后会自动重连','重试'],
+    network:['暂时连不上电脑','请检查网络，稍后会自动重试','重试'],
+    assets:['页面加载失败','请检查网络后重新加载','重新加载'],
+    capability:['浏览器不支持远控','请更新浏览器，或换一个浏览器打开。'],
+    ended:['请重新扫码','本次授权已失效，请扫描电脑端的新二维码。'],
+    missing:['扫码连接电脑','打开电脑端的「远程连接」，用手机扫描二维码。', '重试'],
+    pairing:['核对确认码','确认两端号码一致后，在电脑上点「允许」。']
   };
   var mode=shell.getAttribute('data-state'), timer, loaded=false;
-  function show(state,code){
-    var value=states[state];
+  try{
+    var theme=localStorage.getItem('nx-mobile-appearance');
+    if(theme==='dark'||theme==='light')document.documentElement.setAttribute('data-appearance',theme);
+  }catch(error){}
+  function show(state,code,number){
+    var value=states[state]||states.network, pair=document.getElementById('bootPair');
+    var screen=document.getElementById('screen');
+    if(screen){
+      screen.setAttribute('inert','');
+      if(document.fullscreenElement===screen && document.exitFullscreen)document.exitFullscreen().catch(function(){});
+    }
     shell.hidden=false;
-    document.getElementById('bootState').textContent=value[0];
-    document.getElementById('bootHint').textContent=value[1];
+    shell.setAttribute('data-state',state);
+    if(state==='network'||state==='assets'||state==='ended'||state==='capability')shell.setAttribute('data-alert','');
+    else shell.removeAttribute('data-alert');
+    var heading=document.getElementById('bootState'),hint=document.getElementById('bootHint');
+    if(heading.textContent!==value[0])heading.textContent=value[0];
+    if(state!=='retrying'&&hint.textContent!==value[1])hint.textContent=value[1];
+    pair.hidden=!number;
+    pair.textContent=number||'';
+    retry.hidden=!value[2]||mode==='missing';
+    retry.disabled=state==='retrying';
+    if(retry.lastChild.nodeValue!==value[2])retry.lastChild.nodeValue=value[2]||'重试';
     var build=shell.getAttribute('data-build');
     document.getElementById('bootCode').textContent=code?
       (/^[a-f0-9]{12}$/.test(build)?build:'unavailable')+' / '+state+' / '+code:'';
@@ -67,7 +148,13 @@
     show:show,
     retry:function(action){retry.form.onsubmit=function(event){event.preventDefault();action()}},
     loaded:function(){loaded=true;clearTimeout(timer)},
-    mounted:function(){shell.hidden=true;document.getElementById('screen').hidden=false}
+    mounted:function(){
+      var screen=document.getElementById('screen');
+      shell.hidden=true;
+      document.getElementById('bootPair').textContent='';
+      screen.removeAttribute('inert');
+      screen.hidden=false;
+    }
   };
   if(mode!=='boot'){
     show(mode,mode==='assets'?503:mode==='waiting'?503:'');
@@ -81,6 +168,7 @@
     }
     return;
   }
+  show('boot');
   if(!('noModule' in document.createElement('script'))||!window.fetch||!window.Promise||
     !window.URLSearchParams||!window.WebSocket||!window.AbortController||!window.crypto||
     (/^\/h\//.test(location.pathname)&&(!crypto.subtle||!window.TextEncoder||!window.TextDecoder))){

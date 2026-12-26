@@ -45,7 +45,7 @@ function fixture(){
     listTimeout(){env.finishList('timeout')},refresh(){env.requestList()},bind(){},message(m){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};
-  const env={$,socket,ws:null,online:false,session:{csrf:'view-1',write:true},last:null,
+  const env={$,socket,showWorkspace(){},boot:{show(){}},ws:null,online:false,session:{csrf:'view-1',write:true},last:null,
     document:{hidden:false},win:view,route:()=>'',directLabel:()=>'',status(){},note(){},clearInterval(){},ping:null,retry:null,
     page:$('#screen'),refresh:$('#refresh'),choices:[],Date:{now:()=>now},
     clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){jobs.set(++id,{fn,at:now+ms});return id}};
