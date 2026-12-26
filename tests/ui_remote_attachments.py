@@ -1,4 +1,5 @@
 """Exercise mobile attachments with synthetic file transfers, media and input receipts."""
+from base64 import urlsafe_b64decode
 from contextlib import contextmanager
 import os
 
@@ -24,7 +25,8 @@ def workspace(browser, *results):
                 held.append(route)
                 return
         else:
-            result = dict(ok=True, received=1)
+            size = len(urlsafe_b64decode(data.get('bytes', '') + '==='))
+            result = dict(ok=True, received=data.get('offset', 0) + size)
         route.fulfill(json=result, headers={'X-NX': '2'})
 
     try:
@@ -111,6 +113,34 @@ def send_draft(browser):
         assert len(inputs(page)) == len(values)
 
 
+def image_draft(browser):
+    with workspace(browser, saved('图.png')) as (page, _):
+        png = page.evaluate("""() => {
+            const image=document.createElement('canvas');
+            image.width=48;image.height=32;
+            const brush=image.getContext('2d');
+            brush.fillStyle='#ff8800';brush.fillRect(0,0,48,32);
+            return image.toDataURL().split(',')[1];
+        }""")
+        page.locator('#files').tap()
+        page.locator('#fileInput').set_input_files(dict(
+            name='图.png', mimeType='image/png', buffer=urlsafe_b64decode(png)))
+        page.locator('#sendFiles').tap()
+        finished(page, 1)
+        thumb = page.locator('#attachments canvas')
+        expect(thumb).to_be_visible()
+        assert thumb.evaluate("c => Array.from(c.getContext('2d').getImageData(5,5,1,1).data)") == [255, 136, 0, 255]
+        page.locator('#systemText').fill('带图片的草稿')
+        page.locator('#keyboard').tap()
+        expect(thumb).to_be_hidden()
+        page.locator('#resumeDraft').tap()
+        expect(thumb).to_be_visible()
+        page.get_by_role('button', name='移除附件 图.png').tap()
+        expect(thumb).to_have_count(0)
+        expect(page.locator('#systemText')).to_have_value('带图片的草稿')
+        assert not inputs(page)
+
+
 def interrupted_draft(browser):
     with workspace(browser, saved('已确认.txt'), saved('待确认.txt')) as (page, _):
         choose(page, '已确认.txt', '待确认.txt')
@@ -182,7 +212,7 @@ if __name__ == '__main__':
     with sync_playwright() as playwright:
         executable = os.getenv('NX_BROWSER')
         browser = playwright.chromium.launch(channel=None if executable else 'chrome', executable_path=executable)
-        for check in (inbox_and_failure, send_draft, interrupted_draft, isolate_windows):
+        for check in (image_draft, inbox_and_failure, send_draft, interrupted_draft, isolate_windows):
             check(browser)
             print(check.__name__, 'passed', flush=True)
         browser.close()

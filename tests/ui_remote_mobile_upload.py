@@ -141,6 +141,9 @@ class Upload(network.Rescan):
         expect(page.locator('#fileStatus')).to_contain_text('不支持的字符')
         expect(page.locator('#savedFiles')).to_be_hidden()
         expect(page.locator('#notice')).to_be_hidden()
+        # The error can arrive before the host has acknowledged cleanup.
+        # Wait for the real picker to return before simulating a new selection.
+        expect(page.locator('#chooseFiles')).to_be_visible()
         page.locator('#fileInput').evaluate("""input => {
             const transfer = new DataTransfer();
             transfer.items.add(new File([new Uint8Array(25 * 1024 * 1024 + 1)], '太大.bin'));

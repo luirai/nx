@@ -98,6 +98,8 @@ def run(browser,w,h):
         assert pad.get_attribute('data-edge-scroll') is None and len(events())==n,events()[n:]
         if w==390:
             # Small samples count toward a notch. A reversal starts at the peak.
+            wheel=p.locator('#edgeWheel')
+            resting=wheel.evaluate('canvas=>canvas.toDataURL()')
             touch('Start',(right-15,y))
             for dy in (3,5,7):
                 touch('Move',(right-15,y+dy))
@@ -108,10 +110,11 @@ def run(browser,w,h):
                 touch('Move',(right-15,y+dy))
             assert only(n,'wheel')==[('wheel',1)]*2
             touch('Move',(right-15,y+23),wait=20)
-            assert pad.evaluate("e=>parseFloat(e.style.getPropertyValue('--edge-lift'))<0")
+            assert pad.get_attribute('data-edge-scroll')=='up'
+            assert wheel.evaluate('canvas=>canvas.toDataURL()')!=resting
             p.wait_for_timeout(205)
             assert pad.get_attribute('data-edge-scroll')=='idle'
-            assert not pad.evaluate("e=>e.style.getPropertyValue('--edge-lift')")
+            assert wheel.evaluate('canvas=>canvas.toDataURL()')==resting
             touch('Move',(right-15,y+19))
             touch('Move',(right-15,y+15))
             touch('End')

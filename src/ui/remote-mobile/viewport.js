@@ -2,11 +2,119 @@ import {motion,presence} from './surface.js?v=__NXV__';
 import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
+
+// Presentation only: never delay cursor packets on painting or a layout read.
+function padFeedback(work){
+  const field=$('#nxCloud'),ticks=$('#edgeWheel');
+  const c=field.getContext('2d'),edge=ticks.getContext('2d');
+  if(!c||!edge||!window.ResizeObserver)return;
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  const {min,max,sin,cos,PI,exp}=Math;
+  let w=0,h=0,tw=0,th=0,ink,pressed=false;
+  let x=0,y=0,dx=0,dy=0,weight=0,last=0,frame=0,timer=0;
+
+  function drawTicks(lift=0){
+    if(!tw||!th)return;
+    edge.clearRect(0,0,tw,th);
+    const gap=min(12.2,th/9),center=th*.47;
+    const r=max(-2.85,min(2.85,lift/12));
+    edge.lineCap='round';
+    for(let i=-3;i<=3;i++){
+      const strength=max(0,1-Math.abs(r-i));
+      const p=center+gap*i,width=5.5+strength*(lift?8:5);
+      edge.strokeStyle='rgba(40,45,51,'+(.25+strength*(lift ? .61 : .33))+')';
+      edge.lineWidth=.9+strength*.9;
+      edge.beginPath();
+      edge.moveTo(tw-11-width,p);
+      edge.lineTo(tw-11,p);
+      edge.stroke();
+    }
+  }
+
+  function wake(){
+    clearTimeout(timer);
+    if(!frame&&!document.hidden&&!work.inert&&w&&h)frame=requestAnimationFrame(draw);
+  }
+  function draw(now){
+    frame=0;
+    if(!w||!h||document.hidden||work.inert)return;
+    const still=reduced.matches;
+    const time=still?0:now/1000,mix=still?1:1-exp(-min(70,now-last)/84);
+    last=now;
+    dx+=(x-dx)*mix;
+    dy+=(y-dy)*mix;
+    weight+=(Number(pressed)-weight)*mix;
+    const scale=min(1,w/293,h/100),breath=sin(time*.86);
+    c.clearRect(0,0,w,h);
+    c.save();
+    c.translate(w/2+11*dx,h/2+7*dy);
+    c.scale(scale,scale);
+    c.lineWidth=.39+.12*weight;
+    c.strokeStyle=ink;
+    // Threads meet near the crests and separate as the slope increases.
+    for(let k=-5;k<=5;k++){
+      const lane=k/5;
+      const phase=lane*(.61+.04*breath+.17*weight)+.09*sin(.71*time)+.4*dx;
+      const height=18.4+.85*breath+weight*3+lane*.8;
+      c.beginPath();
+      for(let u=-110;u<=110;u+=2){
+        const v=height*sin(u*PI/(81+lane*4)+phase)
+          +2.4*dy*cos(.06*u+lane)+.7*sin(.045*u+time+lane);
+        c.lineTo(u,v);
+      }
+      c.stroke();
+    }
+    c.restore();
+    if(still)return;
+    if(Math.abs(x-dx)+Math.abs(y-dy)+Math.abs(Number(pressed)-weight)>.005)wake();
+    else timer=setTimeout(wake,56);
+  }
+  function size(canvas,ctx,dpr){
+    const width=canvas.clientWidth,height=canvas.clientHeight;
+    canvas.width=Math.round(width*dpr);
+    canvas.height=Math.round(height*dpr);
+    if(width&&height)ctx.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
+    return [width,height];
+  }
+  function measure(){
+    const dpr=min(3,devicePixelRatio||1);
+    [w,h]=size(field,c,max(2,dpr));
+    [tw,th]=size(ticks,edge,dpr);
+    ink=c.createLinearGradient(-110,0,110,0);
+    for(const [at,alpha] of [[0,0],[.13,.11],[.34,.42],[.55,.4],[.78,.29],[1,0]])
+      ink.addColorStop(at,'rgba(92,108,129,'+alpha+')');
+    drawTicks();
+    wake();
+  }
+  const resize=new ResizeObserver(measure);
+  resize.observe(field);
+  resize.observe(ticks);
+  new MutationObserver(wake).observe(work,{attributeFilter:['inert']});
+  document.addEventListener('visibilitychange',wake);
+  reduced.addEventListener?.('change',wake);
+  return {
+    drawTicks,
+    touch(e,rect){
+      if(reduced.matches)return;
+      pressed=true;
+      x=clamp(2*(e.clientX-rect.left)/rect.width,2)-1;
+      y=clamp(2*(e.clientY-rect.top)/rect.height,2)-1;
+      wake();
+    },
+    release(){
+      if(!pressed)return;
+      pressed=false;x=y=0;
+      wake();
+    }
+  };
+}
+
 export function viewport(send,discardMove,release,inputLease,changed,horizontalWheel,sustainedMouse=()=>false){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
   const split=$('#split');
   let controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
+  const feedback=padFeedback(work);
   let origin,gestureLease,held,drag,two,swipe,padWidth;
   let full=stage.matches(':fullscreen,.immersive');
   const direct=()=>origin===area&&!full;
@@ -104,10 +212,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function endSwipe(){
+    feedback?.release();
     if(swipe?.edge){
       clearTimeout(swipe.idle);
       delete track.dataset.edgeScroll;
-      track.style.removeProperty('--edge-lift');
+      feedback?.drawTicks();
     }
     swipe=null;
   }
@@ -182,11 +291,15 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(!dy)return;
     const speed=Math.abs(dy)/Math.max(4,e.timeStamp-prev.timeStamp);
     track.dataset.edgeScroll=dy<0?'up':'down';
-    track.style.setProperty('--edge-lift',Math.sign(dy)*(3+9*Math.tanh(speed))+'px');
+    // The highlighted notch follows travel and reverses with the finger.
+    const lift=state.lift||0;
+    state.lift=Math.sign(lift)===Math.sign(dy)?lift+dy:dy;
+    feedback?.drawTicks(state.lift);
     clearTimeout(state.idle);
     state.idle=setTimeout(()=>{
       track.dataset.edgeScroll='idle';
-      track.style.removeProperty('--edge-lift');
+      state.lift=0;
+      feedback?.drawTicks();
     },100);
 
     // Measure a reversal from the last peak. Ignore 7px of finger jitter and
@@ -252,6 +365,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
       held=false;multi=true;track.classList.remove('drag-on');
+      feedback?.release();
       const [cx,cy,gap]=pair();
       two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:!moved};
       return;
@@ -261,12 +375,13 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     padWidth=rect?.width||0;
     // The initial contact owns the entire stroke, even outside the visible grip.
     const inset=pad?parseFloat(getComputedStyle(track).getPropertyValue('--safe-end'))||0:0;
-    swipe={line:e.clientY,edge:pad&&e.clientX>=rect.right-44-inset};
+    swipe={rect,line:e.clientY,edge:pad&&e.clientX>=rect.right-44-inset};
     gestureLease=controlled&&inputLease();
     if(swipe.edge){
       track.dataset.edgeScroll='idle';
       return;
     }
+    if(pad)feedback?.touch(e,rect);
     if(gestureLease)hold=setTimeout(()=>{
       if(!authorized()||!sustainedMouse())return;
       held=true;
@@ -281,6 +396,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       fingers.set(e.pointerId,e);
       return edgeMove(swipe,e,prev);
     }
+    if(!multi&&origin===track)feedback?.touch(e,swipe.rect);
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
       if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)two.tap=false;
@@ -377,6 +493,9 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     two=gestureLease=origin=start=null;
   }
   for(const target of [area,track]){
+    // Claim compatibility clicks here too. Otherwise touch hit testing can
+    // snap the last few pixels of a stroke to the adjacent editor.
+    target.onclick=e=>e.preventDefault();
     target.oncontextmenu=e=>e.preventDefault();
     target.onpointerdown=down;
     target.onpointermove=move;
@@ -442,7 +561,7 @@ function anchorActions(trigger,menu){
       bottom:Math.max(10,inset('--safe-bottom')),left:Math.max(10,inset('--safe-start')),
       right:Math.max(10,inset('--safe-end'))}};
     computePosition(trigger,menu,{
-      placement:'bottom-start',middleware:[offset(6),
+      placement:trigger.id==='more'?'bottom-end':'bottom-start',middleware:[offset(8),
         flip({...options,fallbackAxisSideDirection:'end'}),shift({...options,crossAxis:true})]
     }).then(({x,y,placement})=>{
       if(request!==revision)return;
@@ -487,10 +606,9 @@ export function tools(cancel,film,keyboard){
     const root=workspaceOpener||from;
     close(false,true);
     dialog=$('#'+id);opener=from;workspaceOpener=root;
-    if(id==='actionsSheet')$('#actionTitle').textContent=$('#cTargetName').textContent;
     presence(backdrop,true);
     presence(dialog,true);
-    if(id==='actionsSheet')unpin=anchorActions(from,dialog);
+    if(id==='actionsSheet'||id==='filmstripTray')unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}

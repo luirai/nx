@@ -294,7 +294,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!detail.added||!detail.complete||!fileSheet.classList.contains('is-shown')||
         !canType()||$('#attachments').hidden)return;
     close();
-    if($('#talkReview').hidden)keyboardUI.toggle(true,false);
+    keyboardUI.toggle(true,false);
   });
   const fn=$('#fnKey'),rail=$('#quickBar');
   fn.onclick=()=>{
@@ -400,6 +400,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function syncCapsules(){
     $('#extras').disabled=!active;
+    for(const group of document.querySelectorAll('#actionsSheet .live-actions'))group.hidden=!active;
     $('#full').disabled=!active&&!page.classList.contains('immersive')&&!document.fullscreenElement;
   }
   function endControl(reason){

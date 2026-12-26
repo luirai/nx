@@ -112,7 +112,9 @@ def run(browser,name,follow=False):
                   const socket=ctl,original=socket.onmessage;
                   window.waiting=[];
                   socket.onmessage=e=>{
-                    if(JSON.parse(e.data).type==='ack')waiting.push(e);
+                    // The mock also acknowledges viewport changes. Hold only input receipts.
+                    const reply=JSON.parse(e.data);
+                    if(reply.type==='ack'&&reply.leaseId!=null)waiting.push(e);
                     else original.call(socket,e);
                   };
                   window.release=()=>{socket.onmessage=original;for(const e of waiting)original.call(socket,e)};
@@ -170,45 +172,49 @@ def run(browser,name,follow=False):
                 hold()
                 p.evaluate("window.prev=current;prev.result('失焦前');dispatchEvent(new Event('blur'))")
                 p.mouse.up()
-                assert p.evaluate('prev.aborted') and p.is_hidden('#talkReview')
+                assert p.evaluate('prev.aborted') and p.is_hidden('#kbdSheet')
                 hold()
                 p.evaluate("prev.result('迟到');prev.onend();current.result('待核对')")
                 assert not messages()
                 p.mouse.up()
                 assert p.evaluate('current.stopped')
                 p.evaluate('current.onend()')
-                p.wait_for_selector('#talkDraft')
-                assert p.input_value('#talkDraft')=='待核对' and not messages()
-                p.tap('#talkDiscard')
+                p.wait_for_selector('#systemText')
+                assert p.input_value('#systemText')=='待核对' and not messages()
+                p.fill('#systemText','')
+                p.tap('#keyboard')
                 x,y=hold()
                 p.evaluate("current.result('作废')")
                 p.mouse.move(x,y-70)
                 p.mouse.up()
-                assert p.evaluate('current.aborted') and p.is_hidden('#talkReview')
+                assert p.evaluate('current.aborted') and p.is_hidden('#kbdSheet')
                 hold()
                 p.mouse.up()
                 assert p.evaluate('current.stopped')
                 p.evaluate("current.result('草稿');current.onend()")
-                assert p.input_value('#talkDraft')=='草稿'
-                p.fill('#talkDraft','修改后')
+                assert p.input_value('#systemText')=='草稿'
+                p.fill('#systemText','修改后')
                 p.evaluate("current.result('录音结束后');current.onend()")
-                assert p.input_value('#talkDraft')=='修改后' and not messages()
-                p.tap('#talkSend')
-                p.wait_for_selector('#talkReview',state='hidden')
+                assert p.input_value('#systemText')=='修改后' and not messages()
+                p.tap('#commitText')
+                p.wait_for_selector('#kbdSheet',state='hidden')
                 assert messages()==['修改后']
+                p.tap('#more')
                 p.tap('#historyButton')
                 assert '修改后' in p.inner_text('#historyList')
                 p.tap('#historyList button')
-                assert p.input_value('#talkDraft')=='修改后'
-                p.tap('#talkDiscard')
+                assert p.input_value('#systemText')=='修改后'
+                p.fill('#systemText','')
+                p.tap('#keyboard')
                 p.tap('#talkHold')
-                p.wait_for_selector('#talkDraft:focus')
-                p.tap('#talkDiscard')
+                p.wait_for_selector('#systemText:focus')
+                p.fill('#systemText','')
+                p.tap('#keyboard')
                 hold()
                 p.evaluate("current.onerror({error:'not-allowed'})")
                 p.mouse.up()
-                p.wait_for_selector('#talkDraft')
-                assert p.input_value('#talkDraft')=='' and messages()==['修改后']
+                p.wait_for_selector('#systemText')
+                assert p.input_value('#systemText')=='' and messages()==['修改后']
             elif name=='ime':
                 cdp=p.context.new_cdp_session(p)
                 try:

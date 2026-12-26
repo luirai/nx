@@ -41,10 +41,10 @@ def state(page):
 
 def expected_stage(s, image_w, image_h):
     work = s['work']
-    # The outer gutters are 12px on each side. Tall windows leave a minimum
+    # The outer gutters are 7px on each side. Tall windows leave a minimum
     # area for the toolbar, gesture pad and hold-to-talk button.
     reserved = 166 if work['h'] <= 420 else 235
-    return min((work['w']-24)*image_h/image_w, max(40, work['h']-reserved))
+    return min((work['w']-14)*image_h/image_w, max(40, work['h']-reserved))
 
 
 def near(a, b, tolerance=1.0):
@@ -66,7 +66,7 @@ def vertical_stack(s):
     near(bar['y'] + bar['h'], pad['y'])
     near(pad['y'] + pad['h'], talk['y'])
     near(talk['y'] + talk['h'], s['work']['y'] + s['work']['h'])
-    assert bar['h'] >= 44 and talk['h'] >= 44, s
+    assert bar['h'] >= 40 and s['split']['w'] >= 100 and talk['h'] >= 60, s
 
 
 def side_by_side(s):
@@ -79,7 +79,7 @@ def side_by_side(s):
 
 
 def touch_controls(page):
-    return page.evaluate("""()=>[...document.querySelectorAll('#files,#extras,#full,#trackpad,#talkHold')]
+    return page.evaluate("""()=>[...document.querySelectorAll('#home,#pick,#more,#files,#keyboard,#full,#trackpad,#talkHold')]
       .filter(e=>e.offsetWidth).map(e=>{const r=e.getBoundingClientRect();
         return [e.id||e.tagName,r.width,r.height]})""")
 
@@ -145,9 +145,9 @@ def wide_formula(browser, out):
             target = expected_stage(s, 960, 540)
             vertical_stack(s)
             near(s['ratio'], 960/540, .001)
-            near(s['stage']['w'], 366)
+            near(s['stage']['w'], 376)
             near(s['work']['h'], 844 - s['work']['y'])
-            near(target, 205.875, .05)
+            near(target, 211.5, .05)
             near(s['stage']['h'], target, .75)
             near(s['trackpad']['h'], s['work']['h'] - s['tools']['h'] - s['talk']['h'] - target, 1)
             assert s['trackpad']['h'] >= 300
@@ -231,7 +231,7 @@ def wide_formula(browser, out):
             target_small = expected_stage(small, 960, 540)
             vertical_stack(small)
             near(small['stage']['h'], target_small, .75)
-            near(small['stage']['h'], 166.5, 1.0)
+            near(small['stage']['h'], 172.125, 1.0)
             assert small['trackpad']['h'] >= 96
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
             assert all(w >= 44 and h >= 44 for _, w, h in touch_controls(page))

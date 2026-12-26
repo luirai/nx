@@ -94,7 +94,7 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotRegex(html, r'(?i)<select\b')
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
-                        'talkHold', 'talkBar', 'talkReview', 'talkDraft', 'talkSend', 'talkDiscard', 'link', 'bar', 'pick', 'scan', 'split',
+                        'talkHold', 'talkBar', 'voiceSheet', 'voiceWave', 'voiceTranscript', 'editorMic', 'resumeDraft', 'link', 'bar', 'pick', 'scan', 'split',
                         'shortcuts', 'keyboard', 'floatKeys', 'full', 'choices', 'notice', 'panel',
                         'windowSearch', 'addShortcut', 'fileSheet', 'systemText', 'commitText',
                         'fnKey', 'quickBar'):
@@ -107,8 +107,12 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
             self.assertNotIn(f'id="{removed}"', html)
         self.assertRegex(html, r'<button id="talkHold"[^>]*><i data-icon="voice"></i><span>按住说话</span></button>')
-        self.assertRegex(html, r'<textarea\b[^>]*\bid="talkDraft"')
-        self.assertEqual(html.count('<canvas'), 2)
+        self.assertEqual(html.count('<textarea'), 1)
+        for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
+            self.assertNotIn(f'id="{removed}"', html)
+        self.assertEqual(html.count('<canvas'), 4)
+        self.assertIn('<canvas id="edgeWheel" aria-hidden="true"', html)
+        self.assertIn('<canvas id="voiceWave" aria-hidden="true"', html)
         self.assertIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
         for action in ('fileSheet', 'filmstripTray', 'accountSheet'):

@@ -72,6 +72,9 @@ class LocalSpeech {
       await resumed;
       if(this.closed)return;
       this.source=ctx.createMediaStreamSource(stream);
+      this.analyser=ctx.createAnalyser();
+      this.analyser.fftSize=1024;
+      this.source.connect(this.analyser);
       // Use the input device's actual rate. Vosk resamples internally.
       this.rate=ctx.sampleRate;
       this.capture=ctx.createScriptProcessor(4096,1,1);
@@ -86,8 +89,8 @@ class LocalSpeech {
       this.capture.connect(ctx.destination);
       stream.getAudioTracks()[0].onended=()=>this.fail('audio-capture');
       this.engine=acquireDecoder(this);
-      this.onstart?.();
       if(this.engine.ready)this.decode();
+      this.onstart?.();
     }catch(error){
       if(this.closed)return;
       this.fail(error.name==='NotAllowedError'?'mic-blocked':stream?'speech-model':'audio-capture');
@@ -106,8 +109,12 @@ class LocalSpeech {
     if(this.stopped)this.post('remove');
   }
   receive({event,result}){
-    if(this.closed||!['result','finalresult'].includes(event))return;
-    this.words+=(result?.text||'').replace(/\s+(?=[\u3400-\u9fff])/g,'');
+    if(this.closed)return;
+    const text=(result?.partial||result?.text||'').replace(/\s+(?=[\u3400-\u9fff])/g,'');
+    if(event==='partialresult')return this.onpartial?.(this.words+text);
+    if(event!=='result'&&event!=='finalresult')return;
+    this.words+=text;
+    if(event==='result')this.onpartial?.(this.words);
     if(event==='finalresult'){
       const text=this.words.trim();
       this.cleanup();
@@ -119,6 +126,7 @@ class LocalSpeech {
     this.stream?.getTracks().forEach(track=>{track.onended=null;track.stop()});
     if(this.capture)this.capture.onaudioprocess=null;
     this.source?.disconnect();
+    this.analyser=null;
     this.capture?.disconnect();
     this.context?.close().catch(()=>{});
     this.stream=this.context=this.capture=this.source=null;
@@ -161,14 +169,80 @@ function speechAPI(){
   return builtin;
 }
 
+// Draw the voice meter only during a recording. The analyser shares the same
+// stream as the recognizer. The native Speech API exposes sound events only.
+function voiceMeter(canvas){
+  const c=canvas.getContext('2d'),{min,max,sin,cos,exp,PI}=Math;
+  const buffer=new Uint8Array(1024),reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  let source,frame,width,height,ink,cancelling,volume=0,last=0;
+  function draw(now){
+    frame=0;
+    if(!source||document.hidden)return;
+    frame=requestAnimationFrame(draw);
+    if(now-last<(reduced.matches?120:30))return;
+    last=now;
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    if(!w||!h)return;
+    if(w!==width||h!==height){
+      const scale=min(3,max(2,devicePixelRatio||1));
+      canvas.width=(width=w)*scale;
+      canvas.height=(height=h)*scale;
+      c.setTransform(scale,0,0,scale,0,0);
+      ink=c.createLinearGradient(0,0,w,0);
+      for(const [at,color] of [[0,'#faf9f6'],[.315,'#faf9f6'],[.46,'#ff8654'],[.5,'#ff662e'],
+        [.56,'#ff7e47'],[.69,'#faf9f6'],[1,'#faf9f6']])ink.addColorStop(at,color);
+    }
+    let energy=source.sound?1:0;
+    const analyser=source.api?.analyser;
+    if(analyser){
+      analyser.getByteTimeDomainData(buffer);
+      let sum=0;
+      for(const v of buffer)sum+=(v-128)**2;
+      energy=min(1,Math.sqrt(sum/buffer.length)/12);
+    }
+    if(source.ended||source.stopping)energy=0;
+    volume+=(energy-volume)*(energy>volume ? .78 : .22);
+    const t=reduced.matches?0:now/1000;
+    const count=max(21,Math.round(w/8)*2+1),step=(w-3)/(count-1);
+    const amplitude=min(20,h*.4)*Math.sqrt(volume);
+    c.clearRect(0,0,w,h);
+    c.strokeStyle=cancelling?'#ff684f':ink;
+    c.lineWidth=min(1.55,step*.41);
+    c.lineCap='round';
+    c.beginPath();
+    for(let i=0;i<count;i++){
+      const pos=i/(count-1),column=1.5+step*i;
+      const a=pos+.013*sin(t*2.6+pos*13);
+      const envelope=.11+.54*exp(-(((a-.15)/.064)**2))+.39*exp(-(((a-.34)/.047)**2))
+        +.99*exp(-(((a-.498)/.067)**2))+.41*exp(-(((a-.661)/.049)**2))+.49*exp(-(((a-.825)/.055)**2));
+      const variation=.71+.19*sin(2.8*i-t*14)+.1*cos(i*1.48+t*8);
+      const radius=.36+amplitude*min(1,envelope*variation*1.31)*sin(PI*pos)**.37*(cancelling ? .52 : 1);
+      c.moveTo(column,h/2-radius);
+      c.lineTo(column,h/2+radius);
+    }
+    c.stroke();
+  }
+  return (current,cancel)=>{
+    source=current;
+    cancelling=cancel;
+    if(source){
+      if(!frame)frame=requestAnimationFrame(draw);
+    }else if(frame){
+      cancelAnimationFrame(frame);
+      frame=volume=0;
+      c.clearRect(0,0,width,height);
+    }
+  };
+}
+
 export function keyboard(send,can,note){
   const $=id=>document.getElementById(id);
-  const talk=$('talkBar'),hold=$('talkHold'),review=$('talkReview');
-  const draft=$('talkDraft'),discard=$('talkDiscard'),submit=$('talkSend');
-  const holdDelay=260;
+  const talk=$('talkBar'),hold=$('talkHold'),moreMic=$('editorMic'),voice=$('voiceSheet');
+  const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
+  const meter=voiceMeter($('voiceWave')),holdDelay=165;
   hold.style.setProperty('--talk-hold-delay',holdDelay+'ms');
   const history=[];
-  let mic,gesture,dictated=false,editing=false,sending=false;
+  let mic,gesture,dictated=false;
   const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
   function remember(text,voice){
     history.unshift({text,time:Date.now(),voice});
@@ -179,27 +253,34 @@ export function keyboard(send,can,note){
     if(mic?.ended)return 'ended';
     if(mic?.stopping)return 'finishing';
     if(mic)return mic.starting?'starting':'listening';
-    if(!review.hidden)return 'review';
     return gesture&&ready()&&speechAPI()?'pressing':'idle';
   }
   function syncTalk(){
     const state=talkState(),active=state==='listening';
-    talk.dataset.state=state;
-    const loading=state==='finishing'&&mic?.api instanceof LocalSpeech;
-    hold.disabled=!ready()||sending||(state==='finishing'&&!loading);
     const progress=decoder?.progress;
     const preparing=progress==null?'加载语音 · 46 MB':progress===100?'准备识别':'加载语音 '+progress+'%';
-    hold.hidden=!review.hidden;
-    hold.querySelector('span').textContent={
-      cancel:'松开取消',starting:'正在启动…',finishing:loading&&!mic.api.created?preparing+' · 取消':'正在识别…',
+    const loading=mic?.api instanceof LocalSpeech&&!mic.api.created&&!mic.starting&&!mic.ended;
+    const hint={
+      cancel:'松开取消',starting:'正在启动麦克风…',finishing:loading?'轻点 × 取消':'正在识别…',
       ended:mic?.text.trim()?'松开查看草稿':'松开输入文字',
-      listening:gesture?'松开结束 · 上滑取消':'正在聆听'
-    }[state]||'按住说话';
+      listening:gesture?'上滑取消':'轻点麦克风结束'
+    }[state];
+    talk.dataset.state=state;
+    hold.disabled=moreMic.disabled=!ready()||submitting||composing;
+    hold.querySelector('span').textContent=hint||'按住说话';
     hold.setAttribute('aria-pressed',String(active));
-    if(loading)hold.setAttribute('aria-label',hold.querySelector('span').textContent+'，点按取消');
-    else hold.removeAttribute('aria-label');
-    draft.readOnly=discard.disabled=sending;
-    submit.disabled=review.hidden||!ready()||sending||editing||(!draft.value.trim()&&!attachments.length);
+    moreMic.setAttribute('aria-pressed',String(active));
+    document.body.classList.toggle('voice-active',!!mic);
+    voice.inert=!mic;
+    voice.classList.toggle('cancelling',state==='cancel');
+    $('voiceStatus').hidden=!loading;
+    $('voiceStatus').textContent=loading?preparing:'';
+    $('voiceInstruction').textContent=hint||'';
+    $('voiceFinish').disabled=!!mic?.stopping;
+    $('voiceAbort').style.visibility=gesture?'hidden':'';
+    $('resumeDraft').hidden=!sheet.inert||(!field.value&&!attachments.length)||!ready();
+    if(!mic)$('spoken').textContent='';
+    meter(mic,state==='cancel');
   }
   // Attachments are per-window, local draft state. The host resolves the actual
   // filename after collision handling. Never derive a path from a phone filename.
@@ -219,12 +300,20 @@ export function keyboard(send,can,note){
       remove.setAttribute('aria-label','移除附件 '+item.name);
       remove.append(icon('close'));
       remove.onclick=()=>{
-        if(sending||submitting)return;
+        if(submitting)return;
         attachments=attachments.filter(a=>a!==item);
         renderAttachments();
         syncField();
       };
-      row.append(item.preview||icon('file'),name,remove);
+      const thumb=document.createElement('div');
+      thumb.className='thumb';
+      thumb.title=item.name;
+      if(item.preview){
+        thumb.append(item.preview);
+        name.className='sr-only';
+      }else thumb.append(icon('file'));
+      thumb.append(name);
+      row.append(thumb,remove);
       tray.append(row);
     }
   }
@@ -233,17 +322,19 @@ export function keyboard(send,can,note){
     const target=draftTarget,session=draftSession,list=attachments;
     return ({name,reference,file})=>{
       if(!ready()||session!==draftSession||target!==draftTarget||attachments!==list||
-          submitting||sending||list.length>=10||!reference||list.some(a=>a.reference===reference))return false;
+          submitting||list.length>=10||!reference||list.some(a=>a.reference===reference))return false;
       const item={name,reference};
       list.push(item);
       renderAttachments();
       syncField();
       if(file.size<=6*1024*1024&&/^image\/(jpeg|png|webp)$/.test(file.type)&&window.createImageBitmap){
-        createImageBitmap(file,{resizeWidth:88,resizeQuality:'medium'}).then(bitmap=>{
+        createImageBitmap(file,{resizeWidth:164,resizeQuality:'medium'}).then(bitmap=>{
           const canvas=document.createElement('canvas');
-          canvas.width=canvas.height=80;
-          const side=Math.min(bitmap.width,bitmap.height);
-          canvas.getContext('2d')?.drawImage(bitmap,(bitmap.width-side)/2,(bitmap.height-side)/2,side,side,0,0,80,80);
+          canvas.width=164;
+          canvas.height=120;
+          const scale=Math.max(canvas.width/bitmap.width,canvas.height/bitmap.height);
+          const w=canvas.width/scale,h=canvas.height/scale;
+          canvas.getContext('2d')?.drawImage(bitmap,(bitmap.width-w)/2,(bitmap.height-h)/2,w,h,0,0,canvas.width,canvas.height);
           bitmap.close();
           item.preview=canvas;
           if(list===attachments&&list.includes(item))renderAttachments();
@@ -254,26 +345,33 @@ export function keyboard(send,can,note){
   }
   // Each path is one ordinary, checked text input. Await the host receipt
   // before advancing, and retain every unacknowledged item on interruption.
-  function submitDraft(value,voice){
-    if(submitting||sending||!ready()||(!value&&!attachments.length))return;
-    if(flight||pending.length)return note('请等待上一条输入确认');
+  function submitDraft(value){
+    if(submitting||mic||!ready()||(!value&&!attachments.length))return;
+    // A confirmed text draft may follow a shortcut on the same ordered
+    // channel. Keep multi-part file batches separate from queued commands.
+    if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
     const queue=attachments.map(item=>({item,text:'"'+item.reference+'" '}));
     if(value)queue.push({text:value});
     if(queue.some(part=>!validText(part.text)))return note('文字和每个文件路径需为单行，最长 256 字');
     const target=draftTarget,session=draftSession;
-    if(voice)sending=true;else submitting=true;
-    const stop=()=>{sending=submitting=false;syncField()};
+    const fromSpeech=dictated;
+    submitting=true;
+    const stop=()=>{submitting=false;syncField()};
     function next(){
-      if(target!==draftTarget||session!==draftSession||!(voice?sending:submitting))return;
+      if(target!==draftTarget||session!==draftSession||!submitting)return;
       const part=queue.shift();
       if(!part){
-        if(value)remember(value,voice&&dictated);
-        if(voice)clearTalk();
-        else if(!composing&&field.value===value){field.value='';fitField()}
+        if(value)remember(value,fromSpeech);
+        if(!composing&&field.value===value){
+          field.value='';
+          dictated=false;
+          fitField();
+          if(fromSpeech)toggle(false);
+        }
         stop();
         return;
       }
-      if(!input('text',part.text,voice,()=>{
+      if(!input('text',part.text,false,()=>{
         if(target!==draftTarget||session!==draftSession)return;
         if(part.item){
           attachments=attachments.filter(item=>item!==part.item);
@@ -298,31 +396,26 @@ export function keyboard(send,can,note){
     abortMic();
     syncTalk();
   }
-  function clearTalk(){
-    draft.blur();
-    draft.value='';
-    review.hidden=true;
-    sending=editing=dictated=false;
-    syncTalk();
-  }
-  function canDraft(){
-    if(!ready()||sending)return false;
-    if(composing||field.value){note('请先输入或清空文字');return false}
+  function editTalk(text=''){
+    if(!ready()||submitting||composing)return false;
+    if(text&&field.value&&field.value!==text){note('请先处理当前草稿');return false}
+    if(text)field.value=text;
+    toggle(true);
     return true;
   }
-  function editTalk(text='',speech=false){
-    if(!canDraft())return false;
-    if(!review.hidden&&draft.value&&draft.value!==text){
-      note('请先处理当前草稿');
-      return false;
+  function updateTranscript(current,text){
+    if(mic!==current||current.ended||current.partial===text)return;
+    current.partial=text;
+    $('spoken').textContent=text;
+    const box=$('voiceTranscript');
+    box.scrollTop=box.scrollHeight;
+  }
+  function reviewVoice(text,focus=false){
+    if(text){
+      field.value+=(field.value?' ':'')+text;
+      dictated=true;
     }
-    toggle(false);
-    draft.value=text;
-    dictated=speech;
-    review.hidden=false;
-    syncTalk();
-    if(!speech)draft.focus({preventScroll:true});
-    return true;
+    toggle(true,focus);
   }
   // Speech never enters the remote input queue. Wait for both release and
   // recognition completion, then detach the recognizer before editing.
@@ -336,7 +429,7 @@ export function keyboard(send,can,note){
     if(!ready())return syncTalk();
     const text=current.text.trim();
     if(!text||error)note(error||'未听到语音，请重试');
-    if(!editTalk(text,!!text))syncTalk();
+    reviewVoice(text,!text);
   }
   function waitForVoice(current){
     // Allow slow first-use downloads as long as they make progress.
@@ -358,19 +451,26 @@ export function keyboard(send,can,note){
     try{current.api.stop()}catch{cancelVoice();editTalk();note('语音中断，请直接输入文字')}
   }
   function dictate(){
-    if(!gesture||!canDraft()||!review.hidden||mic)return;
+    if(!ready()||submitting||composing||mic)return;
+    field.blur();
     const current=mic={text:'',committed:0};
     const SR=speechAPI();
     if(!SR)return finishVoice(current,window.isSecureContext?'此浏览器暂不支持语音，请用输入法听写':'请在 HTTPS 页面使用麦克风');
     try{
       const api=current.api=new SR();
       api.lang='zh-CN';
-      if(api instanceof LocalSpeech)api.onprogress=()=>{
-        if(mic!==current||!current.stopping)return;
-        waitForVoice(current);
-        syncTalk();
-      };
-      api.interimResults=false;
+      if(api instanceof LocalSpeech){
+        api.onprogress=()=>{
+          if(mic!==current)return;
+          if(current.stopping)waitForVoice(current);
+          syncTalk();
+        };
+        api.onpartial=text=>updateTranscript(current,text);
+      }else{
+        api.onsoundstart=()=>{current.sound=true};
+        api.onsoundend=()=>{current.sound=false};
+      }
+      api.interimResults=true;
       api.continuous=!(api instanceof LocalSpeech);
       // A permission prompt may keep the recognizer pending after the hold.
       if('onstart' in api){
@@ -388,6 +488,9 @@ export function keyboard(send,can,note){
         while(current.committed<e.results.length&&e.results[current.committed].isFinal){
           current.text+=e.results[current.committed++][0].transcript;
         }
+        let live=current.text;
+        for(let i=current.committed;i<e.results.length;i++)live+=e.results[i][0].transcript;
+        updateTranscript(current,live);
       };
       api.onerror=e=>{
         if(mic!==current||current.ended)return;
@@ -399,65 +502,62 @@ export function keyboard(send,can,note){
       api.start();
     }catch{finishVoice(current,'无法启动语音，请直接输入文字')}
   }
-  hold.oncontextmenu=e=>e.preventDefault();
-  hold.onpointerdown=e=>{
-    if(e.isPrimary&&e.button===0&&mic?.stopping&&mic.api instanceof LocalSpeech){
+  function connectMic(el){
+    el.oncontextmenu=e=>e.preventDefault();
+    el.onpointerdown=e=>{
+      if(!e.isPrimary||e.button!==0||gesture||mic||el.disabled)return;
       e.preventDefault();
-      cancelVoice();
-      if(decoder&&!decoder.ready)releaseDecoder();
-      return;
+      el.setPointerCapture(e.pointerId);
+      const token=gesture={id:e.pointerId,y:e.clientY};
+      syncTalk();
+      token.timer=setTimeout(()=>{
+        if(gesture!==token||token.cancel)return;
+        dictate();
+        if(!mic&&gesture===token)cancelVoice();
+      },holdDelay);
+    };
+    function checkSlide(e){
+      if(gesture?.id!==e.pointerId)return;
+      const cancel=gesture.y-e.clientY>(gesture.cancel?36:52);
+      if(gesture.cancel===cancel)return;
+      gesture.cancel=cancel;
+      if(cancel&&!mic)clearTimeout(gesture.timer);
+      syncTalk();
     }
-    if(!e.isPrimary||e.button!==0||gesture||mic||!canDraft())return;
-    e.preventDefault();
-    hold.setPointerCapture(e.pointerId);
-    const token=gesture={id:e.pointerId,y:e.clientY};
-    syncTalk();
-    token.timer=setTimeout(()=>{
-      if(gesture!==token||token.cancel)return;
-      dictate();
-      if(!mic&&gesture===token)cancelVoice();
-    },holdDelay);
-  };
-  function checkSlide(e){
-    if(gesture?.id!==e.pointerId||gesture.cancel||gesture.y-e.clientY<48)return;
-    gesture.cancel=true;
-    clearTimeout(gesture.timer);
-    abortMic();
-    syncTalk();
+    el.onpointermove=checkSlide;
+    el.onpointerup=e=>{
+      if(gesture?.id!==e.pointerId)return;
+      checkSlide(e);
+      const token=gesture;
+      clearTimeout(token.timer);
+      gesture=null;
+      if(token.cancel||!ready())return cancelVoice();
+      if(mic)stopVoice();
+      else if(el===moreMic)dictate();
+      else editTalk();
+    };
+    el.onpointercancel=el.onlostpointercapture=e=>{if(gesture?.id===e.pointerId)cancelVoice()};
+    el.onclick=e=>{
+      if(e.detail||gesture||mic)return;
+      if(el===moreMic)dictate();
+      else editTalk();
+    };
   }
-  hold.onpointermove=checkSlide;
-  hold.onpointerup=e=>{
-    if(gesture?.id!==e.pointerId)return;
-    checkSlide(e);
-    const token=gesture;
-    clearTimeout(token.timer);
-    gesture=null;
-    if(token.cancel||!ready())return cancelVoice();
-    if(mic)stopVoice();
-    else if(!editTalk())syncTalk();
+  connectMic(hold);
+  connectMic(moreMic);
+  $('resumeDraft').onclick=()=>editTalk();
+  $('voiceAbort').onclick=cancelVoice;
+  $('voiceFinish').onclick=stopVoice;
+  $('voiceEdit').onclick=()=>{
+    if(!mic||!ready())return;
+    const text=(mic.partial||mic.text).trim();
+    cancelVoice();
+    reviewVoice(text,true);
   };
-  hold.onpointercancel=hold.onlostpointercapture=e=>{if(gesture?.id===e.pointerId)cancelVoice()};
-  hold.onclick=e=>{
-    if(e.detail||gesture||!review.hidden)return;
-    if(mic?.stopping&&mic.api instanceof LocalSpeech){cancelVoice();return}
-    if(!mic)editTalk();
-  };
-  draft.oncompositionstart=()=>{editing=true;syncTalk()};
-  draft.oncompositionend=()=>{editing=false;syncTalk()};
-  draft.oninput=syncTalk;
-  draft.onkeydown=e=>{
-    if(e.isComposing||editing)return;
-    if(e.key==='Enter')e.preventDefault();
-    if(e.key==='Escape'&&!sending)clearTalk();
-  };
-  discard.onclick=()=>{if(!sending)clearTalk()};
-  submit.onpointerdown=e=>e.preventDefault();
-  submit.onclick=()=>{
-    if(submit.disabled||review.hidden||editing||!canDraft())return;
-    submitDraft(draft.value,true);
-  };
+  document.addEventListener('keydown',e=>{
+    if(mic&&e.key==='Escape'){e.preventDefault();cancelVoice()}
+  });
   // Composition and drafts stay on the phone until explicitly submitted.
-  const sheet=$('kbdSheet');
   let press,holdGuard,blocked=false,revision=0;
   const available=()=>can()&&!document.hidden&&navigator.onLine!==false;
   const enabled=()=>available()&&!uncertain&&!sheet.inert;
@@ -485,7 +585,7 @@ export function keyboard(send,can,note){
   const validText=value=>value&&!/(?![ \u200d])[\p{C}\p{Z}]/u.test(value)&&Array.from(value).length<=256;
   function input(kind,value,shortcut=false,accepted){
     if(uncertain||!(shortcut?available():enabled()))return false;
-    if(shortcut&&(composing||field.value)){note('请先输入或清空文字');return false}
+    if(shortcut&&(submitting||composing||field.value)){note('请先输入或清空文字');return false}
     if(kind==='text'&&!validText(value)){
       note('仅支持单行文字，每次最多 256 字');return false;
     }
@@ -513,17 +613,15 @@ export function keyboard(send,can,note){
     revision++;clearTimeout(holdGuard);press=null;
     cancelVoice();
   }
-  const field=$('systemText'),commit=$('commitText');
   let composing=false,draftTarget='',draftSession='',submitting=false;
   const drafts=new Map();
   function targetDraft(target,session=draftSession){
     if(target===draftTarget&&session===draftSession)return;
     cancelVoice();
-    clearTalk();
     if(session!==draftSession){drafts.clear();history.length=0}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
-      drafts.set(draftTarget,{value:field.value,attachments});
+      drafts.set(draftTarget,{value:field.value,attachments,dictated});
     }
     draftSession=session;
     draftTarget=target;
@@ -532,6 +630,7 @@ export function keyboard(send,can,note){
     submitting=false;
     const saved=drafts.get(target);
     field.value=saved?.value||'';
+    dictated=!!saved?.dictated;
     attachments=saved?.attachments||[];
     renderAttachments();
     fitField();
@@ -539,7 +638,7 @@ export function keyboard(send,can,note){
   }
   function syncField(){
     commit.disabled=submitting||composing||(!field.value&&!attachments.length)||!enabled();
-    for(const remove of tray.querySelectorAll('button'))remove.disabled=submitting||sending;
+    for(const remove of tray.querySelectorAll('button'))remove.disabled=submitting;
     syncTalk();
   }
   field.addEventListener('compositionstart',()=>{composing=true;syncField()});
@@ -549,7 +648,12 @@ export function keyboard(send,can,note){
     field.style.height='auto';
     field.style.height=Math.min(92,field.scrollHeight)+'px';
   }
-  field.oninput=()=>{fitField();syncField()};
+  field.oninput=()=>{if(!field.value)dictated=false;fitField();syncField()};
+  // Some IMEs emit a line break before compositionend. Keep the candidate
+  // untouched while preventing that newline from entering a single-line draft.
+  field.onbeforeinput=e=>{
+    if(e.inputType==='insertLineBreak'||e.inputType==='insertParagraph')e.preventDefault();
+  };
   field.onkeydown=e=>{
     if(composing||e.isComposing||e.keyCode===229)return;
     if(e.key==='Enter'){e.preventDefault();field.blur()}
@@ -560,10 +664,9 @@ export function keyboard(send,can,note){
   commit.onpointerdown=e=>e.preventDefault();
   commit.onclick=()=>{
     if(submitting||composing||!enabled())return;
-    submitDraft(field.value,false);
+    submitDraft(field.value);
   };
   function interrupt(){
-    draft.blur();editing=sending=false;
     field.blur();composing=false;submitting=false;syncField();
     stopLocal();
     const interrupted=flight||pending.length;
@@ -596,27 +699,26 @@ export function keyboard(send,can,note){
   }
   function clear(){
     interrupt();
-    clearTalk();
     clearWarning();
   }
   addEventListener('online',refreshGuard);
   addEventListener('focus',refreshGuard);
   function toggle(open,focus=true){
     stopLocal();
-    if(open&&!review.hidden){
-      if(sending||draft.value){
-        note(sending?'正在等待电脑确认':'请先输入或清除草稿');
-        if(!sending)draft.focus({preventScroll:true});
-        return;
+    // Keep the original controls (including callbacks and ARIA state) when
+    // the dock expands. Opening the keyboard stays inside the user gesture.
+    const key=$('keyboard'),clip=$('files');
+    if(open===sheet.inert){
+      if(open){
+        $('systemBar').prepend(clip);
+        commit.before(key);
+      }else{
+        talk.prepend(clip);
+        talk.append(key);
       }
-      clearTalk();
+      key.replaceChildren(icon(open?'down':'keyboard'));
+      key.setAttribute('aria-label',open?'收起草稿':'键盘');
     }
-    // Keep the same guarded keyboard control when the layout changes.
-    const key=$('keyboard'),dock=open?$('systemBar'):talk;
-    if(key.parentElement!==dock)dock.append(key);
-    key.setAttribute('aria-label',open?'收起键盘':'键盘');
-    const container=open?sheet:talk;
-    if(tray.parentElement!==container)container.prepend(tray);
     sheet.inert=!open;
     syncField();
     if(!open){
@@ -640,7 +742,7 @@ export function keyboard(send,can,note){
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
-    if(talk.contains(e.target))return;
+    if(talk.contains(e.target)||moreMic.contains(e.target)||voice.contains(e.target))return;
     const shortcut=e.target.closest('#keys button,#resumeInput');
     if(e.target.closest('#shortcutSheet,[data-open]'))return;
     if(!sheet.contains(e.target)&&!shortcut){
@@ -669,7 +771,8 @@ export function keyboard(send,can,note){
   }
   sheet.oncontextmenu=e=>{if(e.target!==field)e.preventDefault()};
   sheet.addEventListener('click',e=>{
-    if(e.target===field)return;
+    // Folding the local editor is always safe, even while input is suspended.
+    if(e.target===field||moreMic.contains(e.target)||$('keyboard').contains(e.target))return;
     if(!enabled()||blocked&&e.detail){e.stopImmediatePropagation();return}
     revision++;
     cancelVoice();

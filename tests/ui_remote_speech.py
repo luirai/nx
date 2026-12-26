@@ -136,7 +136,7 @@ def exercise(browser, origin, assets):
 
         microphone('granted')
         bar, hold = page.locator('#talkBar'), page.locator('#talkHold')
-        draft, review = page.locator('#talkDraft'), page.locator('#talkReview')
+        draft, review = page.locator('#systemText'), page.locator('#kbdSheet')
 
         def contact(kind, point=None):
             touch.send('Input.dispatchTouchEvent', {
@@ -162,11 +162,20 @@ def exercise(browser, origin, assets):
             assert set(page.evaluate('outbound')) <= {'viewport', 'ping', 'framePing'}
             assert not errors, errors
 
+        def close_draft():
+            draft.fill('')
+            page.locator('#keyboard').tap()
+            expect(review).to_be_hidden()
+
         def recognize(duration, complete=False):
             started = monotonic()
             press()
             page.wait_for_timeout(duration)
             listening()
+            expect(page.locator('#voiceSheet')).to_be_visible()
+            if complete:
+                # The warmed worker should report partial text before release.
+                assert page.locator('#spoken').text_content().strip()
             contact('End')
             held = monotonic() - started
             assert held < duration / 1000 + 1, held
@@ -178,10 +187,10 @@ def exercise(browser, origin, assets):
             else:
                 assert len(text) >= 5 and phrase.startswith(text)
             assert fetched == assets
-            expect(page.locator('#talkSend')).to_be_enabled()
+            expect(page.locator('#commitText')).to_be_enabled()
             released()
             print(f'Vosk: {len(text)} characters, {held:.2f}s hold, {monotonic() - started:.2f}s total')
-            page.locator('#talkDiscard').tap()
+            close_draft()
 
         recognize(3000)
 
@@ -212,12 +221,32 @@ def exercise(browser, origin, assets):
         contact('End')
         expect(page.locator('#notice')).to_have_text('麦克风不可用')
         expect(draft).to_have_value('')
-        expect(page.locator('#talkSend')).to_be_disabled()
+        expect(page.locator('#commitText')).to_be_disabled()
         released()
-        page.locator('#talkDiscard').tap()
+        close_draft()
 
         # After cancellation the warm decoder must not mix in any previous samples.
         recognize(5000, complete=True)
+
+        # A tap inside the shared composer enters hands-free mode. Cancel keeps
+        # typed text, while finishing appends speech without submitting either.
+        page.locator('#keyboard').tap()
+        draft.fill('之前的文字')
+        page.locator('#editorMic').tap()
+        expect(bar).to_have_attribute('data-state', 'listening')
+        expect(page.locator('#voiceInstruction')).to_have_text('轻点麦克风结束')
+        page.locator('#voiceAbort').tap()
+        released()
+        expect(draft).to_have_value('之前的文字')
+        page.locator('#editorMic').tap()
+        expect(bar).to_have_attribute('data-state', 'listening')
+        expect(page.locator('#spoken')).to_have_text(re.compile('.{4,}'), timeout=10_000)
+        expect(page.locator('#voiceStatus')).to_be_hidden()
+        page.locator('#voiceFinish').tap()
+        expect(bar).to_have_attribute('data-state', 'idle')
+        assert draft.input_value().startswith('之前的文字 你好')
+        released()
+        close_draft()
 
         # Denial is a browser permission change, not a mocked transcript or engine.
         microphone('denied')
@@ -226,8 +255,8 @@ def exercise(browser, origin, assets):
         contact('End')
         expect(page.locator('#notice')).to_have_text('浏览器未能访问麦克风，请检查网站和系统权限')
         expect(draft).to_have_value('')
-        expect(page.locator('#talkSend')).to_be_disabled()
-        assert page.evaluate('tracks.length') == 5
+        expect(page.locator('#commitText')).to_be_disabled()
+        assert page.evaluate('tracks.length') == 7
         released()
         print('Slide cancellation, interruption, device loss and denial: OK. No input commands or audio uploads.')
     finally:

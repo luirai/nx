@@ -183,14 +183,14 @@ def run(browser):
         page.evaluate("""() => {
           Object.defineProperty(navigator,'clipboard',{value:{readText:async()=> 'a👩‍💻b'}});
         }""")
-        page.tap('#extras')
+        page.tap('#more')
         page.tap('#stagePaste')
         expected.append(('text', 'a👩‍💻b'))
         received(expected)
         for sep in ('\r', '\n', '\r\n', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'):
             page.evaluate("""s=>{
               navigator.clipboard.readText=async()=> 'x'.repeat(201)+s+'next';
-              document.querySelector('#extras').click();
+              document.querySelector('#more').click();
               document.querySelector('#stagePaste').click();
             }""", sep)
         received(expected)

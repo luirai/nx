@@ -103,7 +103,7 @@ def run(browser,case):
         def wire():
             return [m['value'] for m in host.messages if m['type'] in ('text','key')]
         def paste():
-            p.tap('#extras')
+            p.tap('#more:visible, #extras:visible')
             p.tap('#stagePaste')
         def back_to_windows(claims=1):
             p.wait_for_selector('#filmstripTray.is-shown')
