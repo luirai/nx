@@ -227,6 +227,36 @@ fn scaled_pixels(surface: &Surface, width: usize, height: usize) -> Vec<u8> {
     if (width, height) == (surface.width, surface.height) {
         return surface.bgra.clone();
     }
+    // Bilinear filtering only sees two adjacent pixels per axis. Beyond 2:1
+    // it can miss whole strokes of a glyph. Prefilter in powers of two until
+    // every remaining pixel contributes. Clamp the last tap on odd sizes.
+    if surface.width > width * 2 && surface.height > height * 2 {
+        let w = surface.width.div_ceil(2);
+        let h = surface.height.div_ceil(2);
+        let stride = surface.width * 4;
+        let mut half = Surface {
+            width: w,
+            height: h,
+            sample_us: surface.sample_us,
+            bgra: vec![255; w * h * 4],
+        };
+        for (y, row) in half.bgra.chunks_exact_mut(w * 4).enumerate() {
+            let top = 2 * y * stride;
+            let bottom = (2 * y + 1).min(surface.height - 1) * stride;
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let left = 2 * x * 4;
+                let right = (2 * x + 1).min(surface.width - 1) * 4;
+                for (ch, out) in pixel[..3].iter_mut().enumerate() {
+                    let pair = |offset: usize| {
+                        u16::from(surface.bgra[offset + left + ch])
+                            + u16::from(surface.bgra[offset + right + ch])
+                    };
+                    *out = ((pair(top) + pair(bottom) + 2) >> 2) as u8;
+                }
+            }
+        }
+        return scaled_pixels(&half, width, height);
+    }
     let axis = |i: usize, source: usize, destination: usize| {
         let pos = ((2 * i + 1) * source * 128 / destination).saturating_sub(128);
         let index = (pos >> 8).min(source - 1);
@@ -264,6 +294,25 @@ fn reduction_keeps_single_pixel_strokes() {
     };
     assert_eq!(scaled_pixels(&surface, 1, 1), [128, 128, 128, 255]);
 }
+
+#[test]
+fn downsampling_4k_to_phone_does_not_skip_thin_strokes() {
+    for line in 0..13 {
+        let mut surface = Surface {
+            width: 13,
+            height: 9,
+            sample_us: 0,
+            bgra: vec![255; 13 * 9 * 4],
+        };
+        for row in surface.bgra.chunks_exact_mut(13 * 4) {
+            row[line * 4..line * 4 + 3].fill(0);
+        }
+        let output = scaled_pixels(&surface, 4, 3);
+        assert!(output.chunks_exact(4).any(|p| p[0] < 255), "{line}");
+        assert!(output.chunks_exact(4).all(|p| p[3] == 255));
+    }
+}
+
 pub struct WgcSource {
     _session: Closable,
     pointer_overlay: bool,
@@ -534,6 +583,9 @@ impl CaptureSource for WgcSource {
 
 pub mod input;
 
+mod scene;
+pub use scene::{WindowCapture, WindowScene};
+
 mod encoder;
 pub use encoder::MftEncoder;
 
@@ -541,7 +593,7 @@ mod icons;
 pub use icons::{window_details, WindowDetails};
 
 mod jpeg;
-pub use jpeg::JpegEncoder;
+pub use jpeg::{JpegEncoder, RasterFormat};
 
 #[cfg(test)]
 mod audit_capture {

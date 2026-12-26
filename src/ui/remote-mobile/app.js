@@ -411,6 +411,12 @@ function retryConnection(){
 }
 $('#retry').onclick=retryConnection;
 function hide(event){
+  // The native Android picker can background this tab. Retire the transport
+  // as usual, but keep the local draft bound to this window and session.
+  if(event?.type!=='pagehide'&&ws&&win.mediaSessions&&win.choosingFile){
+    disconnect(ws,false,true);
+    return;
+  }
   if(event?.type!=='pagehide'&&ws&&directLabel()){
     win.leave(true);
     listRequests?.reset();

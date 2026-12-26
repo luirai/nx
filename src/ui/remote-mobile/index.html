@@ -278,13 +278,20 @@
       </div>
       <div id="inputBar">
         <button class="icon-button" id="more" data-open="overlaySheet" aria-label="设置与画面操作" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="adjust"></i></button>
-        <button class="icon-button" id="files" data-open="fileSheet" aria-label="发送文件到电脑" aria-controls="fileSheet" aria-expanded="false"><i data-icon="fileAdd"></i></button>
+        <button class="icon-button" id="files" aria-label="添加附件" aria-controls="fileInput"><i data-icon="fileAdd"></i></button>
         <button id="openEditor" aria-controls="kbdSheet" aria-expanded="false" disabled><span id="draftPreview">输入文字…</span></button>
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
         <div class="draft-row">
-          <div id="attachments" role="group" aria-label="待输入的文件引用" hidden></div>
+          <div class="draft-files">
+            <div id="attachments" role="group" aria-label="待发送附件" hidden></div>
+            <div class="transfer">
+              <span id="fileStatus" role="status" hidden></span>
+              <progress id="fileTotal" aria-label="附件发送进度" value="0" hidden></progress>
+              <button id="cancelFiles" type="button" hidden>取消</button>
+            </div>
+          </div>
           <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
         </div>
         <div id="systemBar">
@@ -293,6 +300,7 @@
           <button class="icon-button" id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
         <div id="quickBar" hidden>
+          <div id="arrowKeys" role="group" aria-label="方向键"></div>
           <div id="keys" role="group" aria-label="快捷键"><div class="quick-track"></div></div>
           <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="settings"></i></button>
         </div>
@@ -340,7 +348,6 @@
         <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
       </section>
     </div>
-    <div class="settings-version">nx · v<span id="mobileVersion">2.4.5</span></div>
   </section>
   <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
     <div class="sh-handle"></div>
@@ -348,6 +355,7 @@
     <div class="sh-body sheet-content">
       <div class="card connection-line"><i data-icon="desktop"></i><strong id="connectionHost"></strong><span id="connectionRoute"></span></div>
       <button class="settings-row card" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
+      <div class="settings-version">nx · v<span id="mobileVersion">2.4.5</span></div>
     </div>
   </section>
   <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>
@@ -383,13 +391,13 @@
   </section>
     <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
       <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2><button id="restore">恢复默认</button><button class="sheet-dismiss" data-close id="dismiss" aria-label="关闭">关闭</button></header>
+      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2><button class="icon-button" id="newShortcut" aria-label="新增快捷项"><i data-icon="add"></i></button><button class="sheet-dismiss" data-close id="dismiss" aria-label="关闭">关闭</button></header>
       <div class="sh-body sheet-content">
-        <form id="addShortcut" class="inner-surface">
           <div id="shortcutKind" class="seg shortcut-kinds" role="group" aria-label="快捷项类型">
             <button type="button" data-kind="keys" aria-pressed="true">组合键</button>
             <button type="button" data-kind="text" aria-pressed="false">快捷短语</button>
           </div>
+        <form id="addShortcut" class="inner-surface" hidden>
           <div id="shortcutModifiers" class="seg" role="group" aria-label="修饰键">
             <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button><button type="button" aria-pressed="false">Win</button>
           </div>
@@ -403,40 +411,14 @@
             <input hidden id="phrase" maxlength="100" aria-label="短语内容" placeholder="输入短语">
             <input id="shortcutName" maxlength="24" aria-label="名称" placeholder="名称（可选）">
           </div>
-          <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut" hidden>取消编辑</button><button class="btn-brand" id="saveShortcut"><span>添加</span></button></div>
-          <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
+          <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut">取消</button><button class="btn-brand" id="saveShortcut"><span>添加</span></button></div>
         </form>
+        <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
         <div id="items" class="shortcut-list"></div>
+        <button id="restore">恢复默认</button>
       </div>
     </section>
-    <section class="overlay-sheet" id="fileSheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle" hidden>
-      <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="filesTitle">添加文件</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
-      <div class="sh-body sheet-content">
-        <div id="fileTarget" class="file-target"></div>
-        <input id="fileInput" type="file" multiple hidden>
-        <div class="inner-surface file-picker">
-          <button id="chooseFiles"><i data-icon="file"></i><span>选择文件</span><i data-icon="add"></i></button>
-          <div id="selectedFiles"></div>
-        </div>
-        <div id="fileProgressPanel" class="inner-surface upload-progress" hidden>
-          <div class="file-progress-label"><span id="fileCurrentLabel" class="file-name"></span><strong id="filePercent" aria-hidden="true"></strong></div>
-          <progress id="fileCurrent" aria-label="当前文件进度" value="0"></progress>
-          <small id="fileCurrentSize"></small>
-          <div id="fileBatch" hidden>
-            <div class="file-progress-label"><span>总体进度</span><small id="fileTotalSize"></small></div>
-            <progress id="fileTotal" aria-label="总体进度" value="0"></progress>
-          </div>
-        </div>
-        <div id="savedFiles"></div>
-        <small id="fileLocation"></small>
-        <p id="fileStatus" role="status" hidden></p>
-        <div class="form-actions">
-          <button id="cancelFiles" hidden>取消</button>
-          <button class="btn-brand" id="sendFiles" disabled><span>发送到电脑</span></button>
-        </div>
-      </div>
-    </section>
+  <input id="fileInput" type="file" multiple hidden>
   <div class="toast" id="notice" role="status"></div>
   <div id="themeWash" aria-hidden="true"></div>
 </main>

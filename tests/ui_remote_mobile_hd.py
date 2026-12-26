@@ -29,11 +29,11 @@ window.WebSocket = class {
   close() { this.readyState = 3; }
 };
 window.deliver = msg => ctl.onmessage({data: JSON.stringify(msg)});
-window.records = async ({id, mediaEpoch=hello.media_epoch, epoch=11, kind='jpeg', roi, rev, padded=0, color='#de2020', overlay}) => {
-  const size = [1920, 1080];
+window.records = async ({id, mediaEpoch=hello.media_epoch, epoch=11, kind='jpeg', roi, rev, still, sceneDepth, shape, padded=0, color='#de2020', overlay}) => {
+  const size = shape || [1920, 1080];
   const meta = {version:2, frameId:id, protection:1, epoch, media_epoch:mediaEpoch,
-    frameBinding:'protection-v1', size, client:[20,10,1880,1060], generation:1, overlay,
-    image:{kind,roi,revision:rev,fallback:true}};
+    frameBinding:'protection-v1', size, sceneDepth, client:shape?[0,0,...size]:[20,10,1880,1060], generation:1, overlay,
+    image:{kind,still,roi,revision:rev,fallback:true}};
   const head = new TextEncoder().encode(JSON.stringify(meta));
   const canvas = document.createElement('canvas');
   [canvas.width, canvas.height] = roi ? roi.slice(2) : size;
@@ -115,7 +115,7 @@ def main():
             const claim=commands.find(m=>m.type==='acquire');
             deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,leaseId:'fixture',inputAck:'lease-v1'});
         }''')
-        assert hello['viewport']['preset'] == 'auto'
+        assert hello['viewport']['preset'] == 'auto' and hello['viewport']['stillJpeg']
         expect(page.locator('#qualitySheet,#openQuality,#touchMode,#assistPad')).to_have_count(0)
         expect(page.locator('#trackpad')).to_be_visible()
         expect(page.locator('#pad')).to_be_visible()
@@ -134,6 +134,14 @@ def main():
         page.evaluate('async args=>feed(await records(args))',
                       {'id': 2, 'kind': 'png', 'rev': view['revision'], 'roi': roi, 'color': '#00eb00'})
         assert page.evaluate('pixel()[1]') > 200
+        assert view['stillJpeg'] and len(view['physical']) == 2
+        # A negotiated photographic refinement may patch this viewport only.
+        for seq, revision, still, blue in [(3, view['revision'] - 1, True, False),
+                                           (4, view['revision'], False, False),
+                                           (5, view['revision'], True, True)]:
+            page.evaluate('async args=>feed(await records(args))',
+                          {'id': seq, 'rev': revision, 'still': still, 'roi': roi, 'color': '#0000ff'})
+            assert page.evaluate('pixel()[2] > 200') == blue
         point = page.locator('#plane canvas').bounding_box()
         tap_x, tap_y = point['x'] + .62 * point['width'], point['y'] + .45 * point['height']
         plane = page.locator('#plane').bounding_box()
@@ -143,16 +151,32 @@ def main():
         assert abs(tap['y'] - (((tap_y - plane['y']) / plane['height'] * 1080 - 10) / 1060)) < .004, tap
 
         page.evaluate('''async rev => {
-            window.late = await records({id:3,padded:300000,kind:'png',rev});
+            window.late = await records({id:6,padded:300000,kind:'png',rev});
             await feed(late.slice(0,1));
         }''', view['revision'])
         page.wait_for_timeout(1100)
         page.evaluate('feed(late.slice(1))')
-        assert page.evaluate('pixel()[1]') > 200
-        page.evaluate("async () => feed(await records({id:4,color:'#0000ff'}))")
         assert page.evaluate('pixel()[2]') > 200
+        page.evaluate("async () => feed(await records({id:7,color:'#00eb00'}))")
+        assert page.evaluate('pixel()[1]') > 200
 
-        page.evaluate("async () => { window.old = await records({id:5,padded:300000}); await feed(old.slice(0,1)); }")
+        # A zoomed editor must not crop a native picker or its format list.
+        editor = page.locator('#plane').bounding_box()
+        for seq, depth, height in [(8,1,950), (9,2,1312), (10,1,950)]:
+            page.evaluate('async args=>feed(await records(args))',
+                          {'id':seq, 'shape':[1420,height], 'sceneDepth':depth})
+            plane = page.locator('#plane').bounding_box()
+            pad = page.locator('#pad').bounding_box()
+            assert abs(plane['width']/plane['height'] - 1420/height) < .01
+            assert plane['height'] <= pad['height'] + 1 and plane['width'] <= pad['width'] + 1
+            if depth == 2:
+                page.touchscreen.tap(plane['x'] + plane['width']*.86, plane['y'] + plane['height']*.9)
+                event = page.evaluate("commands.filter(m=>m.type==='tap').at(-1)")
+                assert event and abs(event['y']-.9) < .012 and abs(event['x']-.86) < .012, event
+        page.evaluate("async () => feed(await records({id:11}))")
+        assert abs(page.locator('#plane').bounding_box()['width'] - editor['width']) < 1
+
+        page.evaluate("async () => { window.old = await records({id:12,padded:300000}); await feed(old.slice(0,1)); }")
         page.locator('#pick').evaluate('button => button.click()')
         page.locator('#filmstripTray [data-target=b]').tap()
         page.wait_for_function("() => commands.some(m=>m.type==='selectTarget')")
@@ -190,7 +214,8 @@ def main():
         expect(page.locator('#plane canvas')).to_be_hidden()
         page.wait_for_timeout(750)
         assert page.evaluate('opens') == 2
-        page.locator('#filmstripTray [data-target=a]').tap()
+        page.evaluate('deliver', {**listing, 'windows': listing['windows'][:1]})
+        page.locator('#choices [data-target=a]').tap()
         page.wait_for_function("() => opens===3&&hello.windowId==='a'")
         page.evaluate("async () => feed(await records({id:1,epoch:14}))")
         page.wait_for_function("""() => commands.some(m=>m.type==='acquire'&&m.windowId==='a'

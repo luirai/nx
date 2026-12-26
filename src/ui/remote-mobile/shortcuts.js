@@ -14,7 +14,12 @@ const arrows = {
 };
 const modifiers = ['Ctrl', 'Alt', 'Shift', 'Win'];
 const mainKeys = new Set(keyGroups.flatMap(([, keys]) => keys));
-const defaults = ['Ctrl+C', 'Ctrl+V', 'Alt+Tab', 'Esc', 'Ctrl+Z', 'Enter'];
+const defaults = ['Esc', 'Tab', 'Ctrl+C', 'Ctrl+V', 'Alt+Tab', 'Ctrl+Z', 'Enter'];
+const labels = new Map(Object.entries({
+  'Ctrl+C': '复制', 'Ctrl+V': '粘贴', 'Alt+Tab': '切换窗口', 'Ctrl+Z': '撤销', 'Ctrl+A': '全选',
+  'Ctrl+S': '保存', 'Ctrl+X': '剪切', Esc: '退出', Tab: '制表', Enter: '回车', Backspace: '退格',
+  Delete: '删除', Space: '空格', ...Object.fromEntries(Object.entries(arrows).map(([key, [, name]]) => [key, name])),
+}));
 const legacyKeys = new Set([...defaults, 'Tab', 'Backspace', 'Delete', 'Ctrl+Y', 'Ctrl+X', 'Ctrl+A',
   'Ctrl+S', 'PageUp', 'PageDown', 'Home', 'End', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight']);
 const basicKeys = new Set(['Esc', 'Tab', 'Enter', 'Ctrl+C']);
@@ -208,7 +213,12 @@ export function shortcuts(execute) {
   const form = $('addShortcut'), name = $('shortcutName'), phrase = $('phrase');
   const modifierRow = $('shortcutModifiers'), keyField = $('shortcutKeyField');
   const keyPicker = mainKeyPicker($('combo'), $('comboKeys'), keyField, preview);
-  $('shortcutSheet').addEventListener('sheetclose', () => keyPicker.close());
+  const manager = $('shortcutSheet'), list = $('items'), add = $('newShortcut');
+  manager.addEventListener('sheetclose', () => keyPicker.close());
+  manager.addEventListener('sheetopen', () => {
+    done();
+    manager.querySelector('.sh-body').scrollTop = 0;
+  });
   const controls = [...modifierRow.querySelectorAll('button')];
   const kinds = [...$('shortcutKind').querySelectorAll('button')];
   const status = $('shortcutStatus');
@@ -231,32 +241,101 @@ export function shortcuts(execute) {
     if (enabled && supported(item) && execute(item, e) && e.currentTarget.matches('.quick-cap'))
       motion(e.currentTarget,[{opacity:.7},{opacity:1}],'--dur-press');
   }
+  const directions = ['ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight'].map(value => {
+    const item = {kind: 'keys', value};
+    const key = action('arrow', arrows[value][1], e => attempt(item, e));
+    key.dataset.key = value;
+    key.className = 'quick-cap';
+    $('arrowKeys').append(key);
+    return {key, item};
+  });
   function render() {
-    const list = $('items');
     $('shortcutCount').textContent = items.length + ' 项';
+    for (const {key, item} of directions) key.disabled = !enabled || !supported(item);
     rail.destroy();
     rail.track.replaceChildren();
-    list.replaceChildren();
-    items.forEach((item, index) => {
+    for (const item of items) {
       const cap = button('quick-cap', title(item), e => attempt(item, e));
       cap.disabled = !enabled || !supported(item);
+      cap.title = title(item);
       rail.track.append(cap);
-      const row = el('shortcut-row');
-      const label = el('row-title', title(item), 'span');
-      label.title = item.value;
-      const test = action('play', '测试 ' + title(item), e => attempt(item, e));
-      const up = action('up', '上移 ' + title(item), () => move(index, -1));
-      const down = action('down', '下移 ' + title(item), () => move(index, 1));
-      test.disabled = cap.disabled;
-      up.disabled = !index;
-      down.disabled = index === items.length - 1;
-      row.append(label, test, action('edit', '编辑 ' + title(item), () => edit(item)), up, down,
-        action('close', '删除 ' + title(item), () => {
-          if (save(items.filter(entry => entry !== item)) && editing === item.id) edit(null);
-        }));
-      list.append(row);
-    });
+    }
+    $('keys').hidden = !items.length;
     rail.sync();
+    rows();
+  }
+  function rows() {
+    list.replaceChildren();
+    const group = items.filter(item => item.kind === kind);
+    group.forEach((item, index) => {
+      const row = el('shortcut-row');
+      const label = title(item);
+      const handle = action('reorder', '排序 ' + label, null);
+      const more = action('more', '更多 ' + label, toggle);
+      const actions = el('shortcut-actions');
+      const test = action('play', '测试 ' + label, e => attempt(item, e));
+      const up = action('up', '上移 ' + label, () => move(item, group[index - 1]));
+      const down = action('down', '下移 ' + label, () => move(item, group[index + 1]));
+      test.disabled = !enabled || !supported(item);
+      up.disabled = index === 0;
+      down.disabled = index === group.length - 1;
+      actions.hidden = true;
+      actions.append(test, action('edit', '编辑 ' + label, () => edit(item)), up, down,
+        action('remove', '删除 ' + label, () => save(items.filter(entry => entry !== item))));
+      function toggle() {
+        actions.hidden = !actions.hidden;
+        for (const node of [more, handle]) node.setAttribute('aria-expanded', String(!actions.hidden));
+        if (!actions.hidden) {
+          actions.scrollIntoView({block: 'nearest'});
+          reveal(actions);
+        }
+      }
+      handle.classList.add('reorder');
+      handle.onclick = e => { if (!e.detail || !moved) toggle(); };
+      more.setAttribute('aria-expanded', 'false');
+      const detail = button('shortcut-label', '', () => edit(item));
+      const caption = kind === 'keys' ? item.name || labels.get(item.value) : item.name;
+      detail.append(el('chord', item.value, 'span'), el('key-title', caption, 'span'));
+      detail.title = item.value;
+      detail.setAttribute('aria-label', '修改 ' + label);
+      row.append(handle, detail, more, actions);
+      list.append(row);
+
+      // Only the handle owns a drag. Other contacts can scroll long lists.
+      let start, moved;
+      handle.onpointerdown = e => {
+        if (!e.isPrimary || e.button !== 0) return;
+        handle.setPointerCapture(e.pointerId);
+        moved = false;
+        start = e.clientY;
+      };
+      handle.onpointermove = e => {
+        if (!handle.hasPointerCapture(e.pointerId) || Math.abs(e.clientY - start) < 5 && !moved) return;
+        moved = true;
+        row.classList.add('moving');
+        row.style.transform = 'translateY(' + (e.clientY - start) + 'px)';
+      };
+      handle.onlostpointercapture = () => {
+        row.classList.remove('moving');
+        row.style.transform = '';
+      };
+      handle.onpointerup = e => {
+        if (!moved || !handle.hasPointerCapture(e.pointerId)) return;
+        const targets = [...list.children];
+        let to = index;
+        targets.forEach((target, i) => {
+          if (i === index) return;
+          const rect = target.getBoundingClientRect(), middle = rect.y + rect.height / 2;
+          if (i < index && e.clientY < middle) to = Math.min(to, i);
+          if (i > index && e.clientY > middle) to = Math.max(to, i);
+        });
+        if (to !== index) move(item, group[to]);
+      };
+    });
+    if (!group.length) list.append(button('empty-shortcuts', kind === 'text' ? '添加快捷短语' : '添加组合键', () => edit(null)));
+  }
+  function reveal(node) {
+    motion(node, [{opacity: .3, transform: 'translateY(9px)'}, {opacity: 1, transform: 'none'}], '--dur-sheet', '--ease-spring');
   }
   function save(next) {
     try { write(next); }
@@ -266,13 +345,30 @@ export function shortcuts(execute) {
     render();
     return true;
   }
-  function move(index, delta) {
+  function move(item, target) {
+    if (!target) return;
     const next = [...items];
-    const [item] = next.splice(index, 1);
-    next.splice(index + delta, 0, item);
-    save(next);
+    next.splice(items.indexOf(item), 1);
+    next.splice(items.indexOf(target), 0, item);
+    if (save(next)) {
+      const row = list.children[items.filter(entry => entry.kind === kind).indexOf(item)];
+      row.querySelector('.reorder').focus({preventScroll:true});
+      row.scrollIntoView({block:'nearest'});
+      reveal(row);
+    }
+  }
+  function done() {
+    editing = null;
+    form.hidden = true;
+    add.hidden = list.hidden = $('restore').hidden = false;
+    showKind(kind);
+    rows();
   }
   function edit(item) {
+    form.hidden = false;
+    add.hidden = list.hidden = $('restore').hidden = true;
+    manager.querySelector('.sh-body').scrollTop = 0;
+    reveal(form);
     editing = item?.id ?? null;
     const keys = item?.kind === 'keys' ? item.value.split('+') : [];
     keyPicker.set(keys.pop() || 'Enter');
@@ -280,7 +376,6 @@ export function shortcuts(execute) {
     phrase.value = item?.kind === 'text' ? item.value : '';
     for (const b of controls) b.setAttribute('aria-pressed', String(keys.includes(b.textContent)));
     $('saveShortcut').firstElementChild.textContent = item ? '保存' : '添加';
-    $('clearShortcut').hidden = !item;
     showKind(item?.kind ?? kind);
   }
   function showKind(next) {
@@ -298,14 +393,20 @@ export function shortcuts(execute) {
   function preview() {
     $('shortcutPreview').textContent = kind === 'keys' ? selectedKeys().join(' + ') : phrase.value;
   }
-  for (const b of kinds) b.onclick = () => showKind(b.dataset.kind);
+  for (const b of kinds) b.onclick = () => {
+    if (kind === b.dataset.kind) return;
+    showKind(b.dataset.kind);
+    if (form.hidden) { rows(); reveal(list); }
+    else reveal(form);
+  };
   for (const b of controls) b.onclick = () => {
     b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
     preview();
   };
   phrase.oninput = preview;
-  $('clearShortcut').onclick = () => edit(null);
-  $('restore').onclick = () => { if (confirm('恢复默认快捷键？现有自定义项将被替换。') && save(makeDefaults())) edit(null); };
+  add.onclick = () => edit(null);
+  $('clearShortcut').onclick = done;
+  $('restore').onclick = () => { if (confirm('恢复默认快捷键？现有自定义项将被替换。') && save(makeDefaults())) done(); };
   form.onsubmit = e => {
     e.preventDefault();
     const item = {
@@ -318,9 +419,8 @@ export function shortcuts(execute) {
     if (!editing && items.length >= limit) return message('最多保存 40 项');
     if (items.some(entry => entry.id !== editing && entry.kind === item.kind && entry.value === item.value))
       return message('该快捷键已存在');
-    if (save(editing ? items.map(entry => entry.id === editing ? item : entry) : [...items, item])) edit(null);
+    if (save(editing ? items.map(entry => entry.id === editing ? item : entry) : [...items, item])) done();
   };
-  edit(null);
   render();
   return {capabilities(next, active) {
     if (enabled === active && caps.customKeys === next.customKeys && caps.extendedKeys === next.extendedKeys) return;

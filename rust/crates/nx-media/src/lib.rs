@@ -135,6 +135,16 @@ pub struct Quality {
 }
 impl Quality {
     pub fn observe(&mut self, now: u64, rtt_ms: u32, ack_lag_ms: u32) -> Tier {
+        self.observe_for(now, rtt_ms, ack_lag_ms, 5_000_000)
+    }
+
+    /// Mobile paint lag is already smoothed and includes decode and display.
+    /// Restore detail sooner, without changing congestion or cooldown thresholds.
+    pub fn observe_paint(&mut self, now: u64, lag_ms: u32) -> Tier {
+        self.observe_for(now, 0, lag_ms, 2_000_000)
+    }
+
+    fn observe_for(&mut self, now: u64, rtt_ms: u32, ack_lag_ms: u32, recovery_us: u64) -> Tier {
         if now < self.cooldown_until {
             return self.tier;
         }
@@ -146,7 +156,7 @@ impl Quality {
             }
         } else if rtt_ms <= 80 && ack_lag_ms <= 100 {
             let start = *self.good_since.get_or_insert(now);
-            if now.saturating_sub(start) < 5_000_000 {
+            if now.saturating_sub(start) < recovery_us {
                 return self.tier;
             }
             match self.tier {
@@ -164,6 +174,20 @@ impl Quality {
         }
         self.tier
     }
+}
+
+#[test]
+fn mobile_paint_recovery_needs_sustained_good_receipts() {
+    let mut quality = Quality::default();
+    assert_eq!(quality.observe_paint(0, 50), Tier::Medium);
+    assert_eq!(quality.observe_paint(1_999_999, 50), Tier::Medium);
+    assert_eq!(quality.observe_paint(2_000_000, 50), Tier::High);
+    assert_eq!(quality.observe_paint(3_000_000, 300), Tier::Medium);
+    assert_eq!(quality.observe_paint(4_000_000, 300), Tier::Low);
+    assert_eq!(quality.observe_paint(5_000_000, 50), Tier::Low);
+    assert_eq!(quality.observe_paint(6_900_000, 140), Tier::Low);
+    assert_eq!(quality.observe_paint(7_000_000, 50), Tier::Low);
+    assert_eq!(quality.observe_paint(9_000_000, 50), Tier::Medium);
 }
 
 #[derive(Default)]

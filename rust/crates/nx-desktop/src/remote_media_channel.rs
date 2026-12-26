@@ -86,6 +86,10 @@ impl DeliveryGeneration {
 }
 
 pub trait CapturePipeline {
+    fn scene_depth(&self) -> u8 {
+        0
+    }
+
     fn pointer_overlay(&self) -> bool {
         false
     }
@@ -218,7 +222,13 @@ impl Worker {
                                     previous: request.previous,
                                 })
                                 .and_then(|frame| {
-                                    bind_packet(frame, request.media_epoch, true, overlay)
+                                    bind_packet(
+                                        frame,
+                                        request.media_epoch,
+                                        true,
+                                        overlay,
+                                        pipeline.scene_depth(),
+                                    )
                                 });
                         }
                         if let Some(mode) = request.annex {
@@ -231,7 +241,7 @@ impl Worker {
                                     mode,
                                 )
                                 .and_then(|frame| {
-                                    bind_packet(frame, request.media_epoch, false, overlay)
+                                    bind_packet(frame, request.media_epoch, false, overlay, 0)
                                 });
                         }
                         if request.phone {
@@ -239,7 +249,7 @@ impl Worker {
                                 .jpeg(request.proof, request.now, request.tier)
                                 .and_then(phone_packet)
                                 .and_then(|frame| {
-                                    bind_packet(frame, request.media_epoch, false, overlay)
+                                    bind_packet(frame, request.media_epoch, false, overlay, 0)
                                 });
                         }
                         pipeline.frame(
@@ -1045,9 +1055,10 @@ impl MediaChannels {
 
     #[cfg(windows)]
     pub(crate) fn native(pause: Arc<AtomicBool>) -> Self {
+        let native = Native::default();
         Self::with_gate(
-            Native,
-            InputGuard::native(Native),
+            native.clone(),
+            InputGuard::native(native),
             pause,
             crate::mobile_ws::interactive_desktop,
             true,
@@ -2171,15 +2182,33 @@ fn event(value: &Json) -> io::Result<Event> {
 }
 
 #[cfg(windows)]
-struct Native;
+#[derive(Clone, Default)]
+struct Native {
+    scenes: SceneHistory,
+    selected: Option<(WindowId, nx_win::in_process::WindowScene)>,
+}
+
+#[cfg(windows)]
+type SceneHistory =
+    Arc<Mutex<std::collections::VecDeque<(Proof, nx_win::in_process::WindowScene)>>>;
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SharpFrame {
+    digest: u64,
+    revision: i64,
+    seq: u64,
+    sent: u64,
+    requested_edge: usize,
+}
 #[cfg(windows)]
 struct NativePipeline {
     encoder: nx_win::in_process::MftEncoder,
-    source: nx_win::in_process::WgcSource,
+    source: nx_win::in_process::WindowCapture,
+    scenes: SceneHistory,
     jpeg: Option<nx_win::in_process::JpegEncoder>,
     retained: Option<(nx_win::in_process::Surface, u64)>,
     stillness: quality::Stillness,
-    sharp: Option<(u64, i64, u64, u64)>,
+    sharp: Option<SharpFrame>,
     reset_video: bool,
 }
 
@@ -2209,7 +2238,8 @@ impl MediaBackend for Native {
     ) -> io::Result<Box<dyn CapturePipeline>> {
         Ok(Box::new(NativePipeline {
             encoder: nx_win::in_process::MftEncoder::default(),
-            source: nx_win::in_process::WgcSource::open_with_pointer(target, overlay)?,
+            source: nx_win::in_process::WindowCapture::open_with_pointer(target, overlay)?,
+            scenes: self.scenes.clone(),
             jpeg: None,
             retained: None,
             stillness: Default::default(),
@@ -2220,13 +2250,45 @@ impl MediaBackend for Native {
 }
 
 #[cfg(windows)]
+impl NativePipeline {
+    fn capture(&mut self, proof: Proof) -> io::Result<nx_win::in_process::Surface> {
+        use nx_win::CaptureSource;
+        let sample = self.source.capture(proof.target_rev, proof.seq);
+        if let Some(scene) = self.source.scene() {
+            // Cover the bounded in-flight and painted frames, never retaining
+            // the pixels. A failed send cannot be used as a proof of paint.
+            let mut scenes = self
+                .scenes
+                .lock()
+                .map_err(|_| ErrorKind::PermissionDenied)?;
+            if scenes.back().is_some_and(|(p, _)| *p == proof) {
+                scenes.pop_back();
+            }
+            scenes.push_back((proof, scene.clone()));
+            if scenes.len() > 8 {
+                scenes.pop_front();
+            }
+        } else {
+            self.retained = None;
+            self.sharp = None;
+            self.reset_video = true;
+        }
+        sample
+    }
+}
+
+#[cfg(windows)]
 impl CapturePipeline for NativePipeline {
+    fn scene_depth(&self) -> u8 {
+        self.source.scene().map_or(0, |scene| scene.depth())
+    }
+
     fn pointer_overlay(&self) -> bool {
         self.source.pointer_overlay()
     }
 
     fn viewport_frame(&mut self, request: ViewportCapture) -> io::Result<Frame> {
-        use nx_win::{in_process::Surface, CaptureSource};
+        use nx_win::in_process::Surface;
         use std::hash::{DefaultHasher, Hash, Hasher};
 
         let ViewportCapture {
@@ -2238,7 +2300,7 @@ impl CapturePipeline for NativePipeline {
             viewport,
             previous,
         } = request;
-        let fresh = match self.source.capture(proof.target_rev, proof.seq) {
+        let fresh = match self.capture(proof) {
             Ok(surface) => {
                 let mut hash = DefaultHasher::new();
                 [surface.width, surface.height].hash(&mut hash);
@@ -2256,6 +2318,8 @@ impl CapturePipeline for NativePipeline {
         let still = self.stillness.ready(digest, viewport.revision, now) && previous.is_some();
         let (edge, bitrate, _) = viewport.plan(tier, annex.is_some());
         let visible = viewport.crop(dimensions);
+        let still_edge =
+            viewport.still_edge(visible.map_or(dimensions, |[_, _, w, h]| [w, h]), tier);
         let sampled = source.sample_us;
         if !fresh && now.saturating_sub(sampled) >= 650_000 {
             return Err(ErrorKind::WouldBlock.into());
@@ -2278,10 +2342,15 @@ impl CapturePipeline for NativePipeline {
         if !still {
             self.sharp = None;
         }
-        if let Some((_, _, seq, sent)) = self.sharp.filter(|(pixels, rev, seq, _)| {
-            *pixels == digest && *rev == viewport.revision && previous == Some(*seq)
+        // A low-tier static frame must not pin the browser to that resolution
+        // forever once the network has recovered. Never downgrade a good still.
+        if let Some(sharp) = self.sharp.filter(|frame| {
+            frame.digest == digest
+                && frame.revision == viewport.revision
+                && previous == Some(frame.seq)
+                && frame.requested_edge >= still_edge
         }) {
-            if now.saturating_sub(sent) < 350_000 {
+            if now.saturating_sub(sharp.sent) < 350_000 {
                 return Err(ErrorKind::WouldBlock.into());
             }
             let packet = output(
@@ -2289,17 +2358,22 @@ impl CapturePipeline for NativePipeline {
                 Json::object([
                     ("kind", "repeat".into()),
                     ("revision", Json::Int(viewport.revision)),
-                    ("base", Json::Int(seq as i64)),
+                    ("base", Json::Int(sharp.seq as i64)),
                     ("fallback", Json::Bool(annex.is_none())),
                 ]),
             )?;
-            self.sharp = Some((digest, viewport.revision, proof.seq, now));
+            self.sharp = Some(SharpFrame {
+                seq: proof.seq,
+                sent: now,
+                ..sharp
+            });
             return Ok(packet);
         }
         if !fresh && !still {
             return Err(ErrorKind::WouldBlock.into());
         }
         if still || annex.is_none() {
+            use nx_win::in_process::RasterFormat::{self, Jpeg, Png};
             if self.jpeg.is_none() {
                 self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
             }
@@ -2319,21 +2393,42 @@ impl CapturePipeline for NativePipeline {
             });
             let raster = region.as_ref().unwrap_or(source);
             let encoder = self.jpeg.as_ref().unwrap();
-            let mut edge = viewport.fit([raster.width, raster.height], edge);
-            let budget = quality::FRAME_BYTES - 4096;
-            let payload = loop {
-                match encoder.encode_bounded(raster, edge, budget, still) {
+            let (jpeg_quality, motion_budget) = viewport.motion_jpeg(tier);
+            let moving = [Jpeg(jpeg_quality), Jpeg((jpeg_quality - 12).max(72))];
+            let mut formats: &[RasterFormat] = if !still {
+                &moving
+            } else if viewport.still_jpeg {
+                &[Png, Jpeg(94), Jpeg(84)]
+            } else {
+                &[Png]
+            };
+            let (mut edge, budget) = if still {
+                let budget = match tier {
+                    Tier::Low if viewport.still_jpeg => 512 * 1024,
+                    Tier::Medium if viewport.still_jpeg => 1024 * 1024,
+                    _ => quality::FRAME_BYTES - 4096,
+                };
+                (still_edge, budget)
+            } else {
+                (viewport.motion_edge(dimensions, edge), motion_budget)
+            };
+            let (payload, format) = loop {
+                match encoder.encode_raster(raster, edge, budget, formats) {
                     Err(error) if error.kind() == ErrorKind::InvalidData && edge > 480 => {
+                        formats = &formats[formats.len() - 1..];
                         edge = (edge * 4 / 5).max(480);
                     }
                     result => break result?,
                 }
             };
             let mut image = Json::object([
-                ("kind", if still { "png" } else { "jpeg" }.into()),
+                ("kind", if format == Png { "png" } else { "jpeg" }.into()),
                 ("revision", Json::Int(viewport.revision)),
                 ("fallback", Json::Bool(annex.is_none())),
             ]);
+            if still && format != Png {
+                image.set("still", Json::Bool(true));
+            }
             if let Some(crop) = crop {
                 image.set(
                     "roi",
@@ -2342,7 +2437,13 @@ impl CapturePipeline for NativePipeline {
             }
             self.reset_video = true;
             if still {
-                self.sharp = Some((digest, viewport.revision, proof.seq, now));
+                self.sharp = Some(SharpFrame {
+                    digest,
+                    revision: viewport.revision,
+                    seq: proof.seq,
+                    sent: now,
+                    requested_edge: still_edge,
+                });
             }
             return output(payload, image);
         }
@@ -2352,7 +2453,7 @@ impl CapturePipeline for NativePipeline {
             AnnexMode::Hd => (31, 1280, 3600),
             _ => return Err(ErrorKind::Unsupported.into()),
         };
-        let mut edge = viewport.fit(dimensions, edge.min(limit));
+        let mut edge = viewport.motion_edge(dimensions, edge.min(limit));
         while (dimensions[0] * edge / dimensions[0].max(dimensions[1]))
             .max(16)
             .div_ceil(16)
@@ -2383,13 +2484,12 @@ impl CapturePipeline for NativePipeline {
     }
 
     fn jpeg(&mut self, proof: Proof, _now: u64, tier: Tier) -> io::Result<(Frame, [i64; 2])> {
-        use nx_win::CaptureSource;
         let edge = match tier {
             Tier::Low => 720,
             Tier::Medium => 960,
             Tier::High => 1280,
         };
-        let surface = self.source.capture(proof.target_rev, proof.seq)?;
+        let surface = self.capture(proof)?;
         if self.jpeg.is_none() {
             self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
         }
@@ -2427,7 +2527,7 @@ impl CapturePipeline for NativePipeline {
         tier: Tier,
         mode: AnnexMode,
     ) -> io::Result<Frame> {
-        use nx_win::{CaptureSource, VideoEncoder};
+        use nx_win::VideoEncoder;
         let (edge, bitrate) = match tier {
             Tier::Low => (480, 350_000),
             Tier::Medium => (720, 750_000),
@@ -2439,7 +2539,7 @@ impl CapturePipeline for NativePipeline {
             self.encoder.quality(edge, bitrate);
             self.encoder.h264_level(None);
         }
-        let surface = self.source.capture(proof.target_rev, proof.seq)?;
+        let surface = self.capture(proof)?;
         if mode == AnnexMode::Hd {
             let (mut edge, rate) = match tier {
                 Tier::Low => (720, 1_100_000),
@@ -2463,14 +2563,14 @@ impl CapturePipeline for NativePipeline {
     }
 
     fn frame(&mut self, proof: Proof, now: u64, idr: bool, tier: Tier) -> io::Result<Frame> {
-        use nx_win::{CaptureSource, VideoEncoder};
+        use nx_win::VideoEncoder;
         let (edge, bitrate) = match tier {
             Tier::Low => (640, 500_000),
             Tier::Medium => (960, 1_200_000),
             Tier::High => (1280, 2_000_000),
         };
         self.encoder.quality(edge, bitrate);
-        let surface = self.source.capture(proof.target_rev, proof.seq)?;
+        let surface = self.capture(proof)?;
         self.encoder.encode(surface, proof, now, idr)
     }
 }
@@ -2481,17 +2581,39 @@ impl InputController for Native {
         nx_win::in_process::input::acquire(target, automatic)
     }
 
+    fn select_frame(&mut self, target: WindowId, proof: Proof) -> io::Result<()> {
+        self.selected = None;
+        let scene = self
+            .scenes
+            .lock()
+            .map_err(|_| ErrorKind::PermissionDenied)?
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == proof)
+            .map(|(_, scene)| scene.clone())
+            .ok_or(ErrorKind::WouldBlock)?;
+        scene.validate(target)?;
+        self.selected = Some((target, scene));
+        Ok(())
+    }
+
     fn execute(&mut self, target: WindowId, event: &Event) -> io::Result<()> {
         use nx_win::in_process::input;
+        let (_, scene) = self
+            .selected
+            .as_ref()
+            .filter(|(window, _)| target == *window)
+            .ok_or(ErrorKind::PermissionDenied)?;
         match event {
-            Event::Move { x, y } => input::move_pointer(target, *x, *y),
-            Event::Down(Held::Mouse(button)) => input::mouse_button(Some(target), *button, true),
-            Event::Up(Held::Mouse(button)) => input::mouse_button(Some(target), *button, false),
-            Event::Down(Held::Key(key)) => input::keyboard(Some(target), *key, true),
-            Event::Up(Held::Key(key)) => input::keyboard(Some(target), *key, false),
-            Event::Wheel(delta) => input::wheel(target, *delta),
-            Event::HorizontalWheel(delta) => input::horizontal_wheel(target, *delta),
-            Event::Text(text) => input::text(target, text),
+            Event::Move { x, y } => input::move_pointer(scene, *x, *y),
+            Event::Down(Held::Mouse(button)) => input::mouse_button(Some(scene), *button, true),
+            Event::Down(Held::Key(key)) => input::keyboard(Some(scene), *key, true),
+            // A press may open or dismiss a popup before its matching up.
+            // InputGuard only forwards releases of buttons we actually hold.
+            Event::Up(held) => self.release(*held),
+            Event::Wheel(delta) => input::wheel(scene, *delta),
+            Event::HorizontalWheel(delta) => input::horizontal_wheel(scene, *delta),
+            Event::Text(text) => input::text(scene, text),
             Event::Click(_) | Event::Drag { .. } => Err(ErrorKind::InvalidInput.into()),
         }
     }

@@ -1,6 +1,3 @@
-import {el, button, showPercent} from './control.js?v=__NXV__';
-import {icon} from './icons.js?v=__NXV__';
-
 const CHUNK = 24 * 1024;
 const MAX_FILE = 25 * 1024 * 1024;
 const MAX_BATCH = 10;
@@ -12,8 +9,6 @@ const errors = {
   upload_gone: '文件传输已过期，请重新发送。',
   upload_duplicates: '同名文件过多，请重命名后重试。',
 };
-const number = bytes => bytes < 1024 ? bytes + ' B' : bytes < 1024 ** 2
-  ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1024 ** 2).toFixed(1) + ' MB';
 const transferId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
   byte => byte.toString(16).padStart(2, '0')).join('');
 const pack = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
@@ -29,19 +24,17 @@ function localFile({reference,name}) {
     && !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part));
 }
 
+// Picking a file is local. Nothing leaves the phone until the composer submits.
 export function files(request) {
   const $ = id => document.getElementById(id);
-  const input = $('fileInput'), list = $('selectedFiles'), send = $('sendFiles'), status = $('fileStatus');
-  const choose = $('chooseFiles'), cancel = $('cancelFiles'), panel = $('fileProgressPanel');
-  const current = $('fileCurrent'), total = $('fileTotal'), saved = $('savedFiles');
-  const sheet = $('fileSheet');
-  let session, selected = [], run;
+  const status = $('fileStatus'), total = $('fileTotal'), cancel = $('cancelFiles');
+  let session, run;
   const owns = active => active === run && session?.csrf === active.owner;
   function check(active) {
-    if (!owns(active) || active.controller.signal.aborted) throw new DOMException('Aborted','AbortError');
+    if (!owns(active) || active.controller.signal.aborted || !active.current())
+      throw new DOMException('Aborted','AbortError');
   }
-
-  function message(text, error = false) {
+  function message(text = '', error = false) {
     status.textContent = text;
     status.hidden = !text;
     status.classList.toggle('inline-error', error);
@@ -49,42 +42,10 @@ export function files(request) {
   function enabled() {
     return !!(session?.write && session.capabilities?.fileUpload && request);
   }
-  function render() {
-    list.replaceChildren();
-    for (const file of selected) {
-      const row = el('file-row'), info = el('file-info'), name = el('file-name', file.name);
-      name.title = file.name;
-      const remove = button('icon-button', '', () => {
-        selected = selected.filter(candidate => candidate !== file);
-        message('');
-        render();
-      });
-      remove.setAttribute('aria-label', '移除 ' + file.name);
-      remove.disabled = !!run;
-      remove.append(icon('close'));
-      info.append(name, el('', number(file.size), 'small'));
-      row.append(info, remove);
-      list.append(row);
-    }
-    choose.disabled = !!run;
-    choose.parentElement.hidden = send.hidden = !!run;
-    send.disabled = !enabled() || !!run || !selected.length || selected.some(file => file.size > MAX_FILE);
-    cancel.hidden = !selected.length && !run;
-    cancel.disabled = !!run?.finishing || !!run?.controller.signal.aborted;
-    cancel.textContent = run ? '取消上传' : '清空';
-  }
-  function progress(file, index, count, received, completed, size) {
-    panel.hidden = false;
-    current.max = file.size || 1;
-    current.value = received;
-    total.max = size || 1;
-    total.value = completed + received;
-    const batch = count > 1;
-    $('fileBatch').hidden = !batch;
-    $('fileCurrentLabel').textContent = batch ? (index + 1) + '/' + count + ' · ' + file.name : file.name;
-    showPercent($('filePercent'), file.size ? Math.floor(received * 100 / file.size) : 0, !received);
-    $('fileCurrentSize').textContent = number(received) + ' / ' + number(file.size);
-    if (batch) $('fileTotalSize').textContent = number(completed + received) + ' / ' + number(size);
+  function validate(batch, existing = 0) {
+    if (!enabled()) return '当前连接无法发送附件';
+    if (batch.length + existing > MAX_BATCH) return '每次最多选择 10 个文件。';
+    if (batch.some(file => file.size > MAX_FILE)) return errors.upload_size;
   }
   async function exchange(active, action, fields = {}) {
     check(active);
@@ -99,116 +60,85 @@ export function files(request) {
     await new Promise(resolve => setTimeout(resolve, 220));
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
   }
-  async function start() {
-    if (send.disabled || run) return;
-    const active = run = {controller:new AbortController(), owner:session.csrf, relay:session.route === 'relay'};
-    sheet.dispatchEvent(new CustomEvent('uploadstart',{detail:active}));
-    const batch = [...selected], size = batch.reduce((sum, file) => sum + file.size, 0);
-    let completed = 0, count = 0, added = 0, complete = false, references = false;
-    function summary() {
-      if (!count) return '';
-      if (!references) return '已保存 ' + count + ' 个文件。';
-      return count + ' 个文件已存入电脑收件箱。' +
-        (added ? added + ' 个已加入草稿，尚未发送。' : '未加入草稿。');
-    }
-    saved.replaceChildren();
-    $('fileLocation').textContent = '';
-    message('');
-    render();
+  async function send(items, current) {
+    if (run || !current()) return false;
+    const batch = items.filter(item => !item.reference);
+    if (!batch.length) return true;
+    const reason = validate(batch.map(item => item.file));
+    if (reason) { message(reason, true); return false; }
+    const active = run = {controller:new AbortController(), owner:session.csrf, current};
+    const relay = session.route === 'relay';
+    const size = batch.reduce((sum, item) => sum + item.file.size, 0);
+    total.max = size || 1;
+    total.value = 0;
+    cancel.hidden = total.hidden = false;
+    cancel.disabled = false;
+    let completed = 0;
     try {
-      for (const [index,file] of batch.entries()) {
+      for (const [index,item] of batch.entries()) {
         check(active);
+        const {file} = item;
+        const progress = n => {
+          total.value = completed + n;
+          message('发送附件 ' + (index + 1) + '/' + batch.length + ' · ' +
+            Math.floor(total.value / total.max * 100) + '%');
+        };
         active.id = transferId();
-        progress(file,index,batch.length,0,completed,size);
+        progress(0);
         await exchange(active,'start',{name:file.name,size:file.size});
         for (let offset = 0; offset < file.size;) {
-          if (active.relay) await waitForRelayBudget(active.controller.signal);
-          if (active.controller.signal.aborted) throw new DOMException('Aborted','AbortError');
+          if (relay) await waitForRelayBudget(active.controller.signal);
+          check(active);
           const block = await file.slice(offset,offset + CHUNK).arrayBuffer();
           const result = await exchange(active,'chunk',{offset,bytes:pack(block)});
           if (result.received !== offset + block.byteLength) throw Error('电脑返回的接收进度不一致。');
           offset = result.received;
-          progress(file,index,batch.length,offset,completed,size);
+          progress(offset);
         }
-        active.finishing = true;
         cancel.disabled = true;
         const result = await exchange(active,'finish');
-        check(active);
         active.id = null;
-        active.finishing = false;
-        cancel.disabled = false;
+        if (!localFile(result)) throw Error('电脑未返回可用的附件路径，请检查电脑端版本。');
+        // Keep completed references in this draft only. Retrying an interrupted
+        // later file must not duplicate earlier ones on the PC.
+        item.reference = result.reference;
+        item.name = result.name;
+        item.file = null;
         completed += file.size;
-        count++;
-        selected = selected.filter(candidate => candidate !== file);
-        const row = el('saved-file');
-        row.append(icon('check'), el('file-name',result.name,'span'));
-        saved.append(row);
-        $('fileLocation').textContent = result.location;
-        if (result.reference != null) references = true;
-        if (localFile(result) && active.attach?.({reference:result.reference,name:result.name,file}) === true) added++;
+        cancel.disabled = false;
       }
-      complete = true;
-      message(summary());
+      check(active);
+      message();
+      return true;
     } catch (error) {
-      if (owns(active)) {
-        const cancelled = active.controller.signal.aborted;
-        message(summary() + (cancelled ? '上传已取消。' : error?.message || '文件上传失败，请重试。'), !cancelled);
+      if (owns(active) && current()) {
+        const stopped = active.controller.signal.aborted;
+        message(stopped ? '发送已取消，附件仍在草稿中' : error?.message || '文件发送失败，请重试。', !stopped);
       }
+      return false;
     } finally {
       if (active.id && owns(active)) {
         try { await request({action:'cancel',id:active.id},undefined,active.owner); } catch {}
       }
       if (owns(active)) {
         run = undefined;
-        panel.hidden = true;
-        render();
-        sheet.dispatchEvent(new CustomEvent('uploadend',{detail:{added,complete}}));
+        total.hidden = cancel.hidden = true;
       }
     }
   }
   function stop() {
-    run?.controller.abort();
+    if (!run) return;
+    cancel.disabled = true;
+    run.controller.abort();
   }
-  choose.onclick = () => input.click();
-  send.onclick = start;
-  cancel.onclick = () => {
-    if (run) {
-      stop();
-      cancel.disabled = true;
-      message('正在取消…');
-    } else {
-      selected = [];
-      input.value = '';
-      message('');
-      render();
-    }
-  };
-  input.onchange = () => {
-    if (run) return;
-    const picked = Array.from(input.files);
-    input.value = '';
-    if (picked.length > MAX_BATCH) return message('每次最多选择 10 个文件。',true);
-    selected = picked;
-    saved.replaceChildren();
-    $('fileLocation').textContent = '';
-    if (selected.some(file => file.size > MAX_FILE)) message(errors.upload_size,true);
-    else message('');
-    render();
-  };
-  render();
-  return {stop, bind(next) {
+  cancel.onclick = stop;
+  return {stop, send, message, validate, enabled, bind(next) {
     if (session?.csrf !== next.csrf) {
       stop();
       run = undefined;
-      panel.hidden = true;
-      selected = [];
-      saved.replaceChildren();
-      $('fileLocation').textContent = '';
+      total.hidden = cancel.hidden = true;
+      message();
     }
     session = next;
-    $('fileTarget').textContent = next.hostName ? '发送至 ' + next.hostName : '';
-    if (!run) message(enabled() ? '' :
-      next.write ? '请更新电脑端以发送文件。' : '此设备没有发送文件的权限。');
-    render();
   }};
 }

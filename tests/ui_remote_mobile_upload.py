@@ -62,16 +62,95 @@ class Upload(network.Rescan):
         page.wait_for_function('() => !!window.ctl')
         page.evaluate('deliver', CATALOG)
         stage(page)
+        self.refresh_frames(page, 1)
         page.locator('#keyboard').tap()
-        page.locator('#files').tap()
+        self.uploads = []
+        self.acknowledged = 0
+
+        def watch(request):
+            if urlsplit(request.url).path.endswith('/v2/files/upload'):
+                self.uploads.append(request.method)
+
+        page.on('request', watch)
         return page
 
+    def refresh_frames(self, page, first_id):
+        # A real desktop keeps painting during long transfers. Keep each feed
+        # bound to its granted window and socket, even across async JPEG draws.
+        page.evaluate("""id => {
+          const socket = media, {windowId, media_epoch} = hello;
+          const current = () => socket === media && socket.readyState === 1 &&
+            hello.windowId === windowId && hello.media_epoch === media_epoch;
+          let busy = false;
+          const tick = setInterval(async () => {
+            if (!current()) { clearInterval(tick); return; }
+            if (busy) return;
+            busy = true;
+            try {
+              const chunks = await records({id: ++id, mediaEpoch: media_epoch});
+              for (const data of chunks) {
+                if (!current()) break;
+                await socket.onmessage({data});
+              }
+            } finally { busy = false; }
+          }, 450);
+        }""", first_id)
+
     def choose(self, page, name='协作记录.bin', data=PAYLOAD):
-        page.locator('#fileInput').set_input_files([
-            {'name': name, 'mimeType': 'application/octet-stream', 'buffer': data},
-        ])
-        expect(page.locator('.file-row')).to_have_count(1)
-        expect(page.locator('#sendFiles')).to_be_enabled()
+        # The native chooser must open in the paperclip's trusted tap.
+        rows = page.locator('#attachments .attachment')
+        before = rows.count()
+        uploads = len(self.uploads)
+        with page.expect_file_chooser() as dialog:
+            page.locator('#files').tap()
+        picker = dialog.value
+        self.assertEqual(picker.element.get_attribute('id'), 'fileInput')
+        self.assertTrue(picker.is_multiple())
+        picker.set_files([{'name': name, 'mimeType': 'application/octet-stream', 'buffer': data}])
+        expect(page.locator('.sheet-backdrop')).to_be_hidden()
+        expect(rows).to_have_count(before + 1)
+        expect(rows.last).to_contain_text(name)
+        expect(page.locator('#commitText')).to_be_visible()
+        expect(page.locator('#commitText')).to_be_enabled()
+        expect(page.locator('#fileTotal')).to_be_hidden()
+        self.assertEqual(len(self.uploads), uploads)
+        self.no_pending_input(page)
+
+    def no_pending_input(self, page):
+        self.assertEqual(page.evaluate("commands.filter(m=>m.type==='text').length"), self.acknowledged)
+        self.assertFalse(page.evaluate("commands.some(m=>m.type==='key')"))
+
+    def confirm_input(self, page, names, text=''):
+        # Simulate only the control-channel receipts. The upload, desktop
+        # collision handling and choice of local paths come from the real host.
+        for index in range(len(names) + bool(text)):
+            sent = page.wait_for_function(
+                "n=>commands.filter(m=>m.type==='text')[n]", arg=self.acknowledged).json_value()
+            self.assertEqual((sent['windowId'], sent['leaseId']), ('editor', 'fixture'))
+            if index < len(names):
+                name = names[index]
+                self.assertRegex(sent['value'], r'^"[^"]+" $')
+                self.assertEqual(Path(sent['value'][1:-2]), self.root / '手机收件箱' / name)
+                expect(page.locator('#attachments .attachment')).to_have_count(len(names) - index)
+            else:
+                self.assertEqual(sent['value'], text)
+            self.acknowledged += 1
+            self.no_pending_input(page)
+            page.evaluate("m=>deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", sent)
+        expect(page.locator('#attachments .attachment')).to_have_count(0)
+        expect(page.locator('#systemText')).to_have_value('')
+        self.no_pending_input(page)
+
+    def check_cancelled(self, page, name):
+        expect(page.locator('#fileStatus')).to_contain_text('已取消')
+        expect(page.locator('#fileTotal')).to_be_hidden()
+        expect(page.locator('#cancelFiles')).to_be_hidden()
+        expect(page.locator('#attachments .attachment')).to_have_text([name])
+        expect(page.locator('#commitText')).to_be_enabled()
+        self.no_pending_input(page)
+        inbox = self.root / '手机收件箱'
+        self.assertFalse((inbox / name).exists())
+        self.assertFalse(list(inbox.glob('.nx-upload-*.part')))
 
     def verify_bytes(self, name, data):
         path = self.root / '手机收件箱' / name
@@ -81,8 +160,13 @@ class Upload(network.Rescan):
     def direct(self, theme):
         page = self.start_page(theme)
         self.choose(page)
+        text = '请核对记录'
+        page.locator('#systemText').fill(text)
         layout(page, theme)
-        screenshot(page, '04-file-sheet', theme)
+        screenshot(page, '04-file-draft', theme)
+        self.assertFalse(self.uploads)
+        inbox = self.root / '手机收件箱'
+        self.assertFalse((inbox / '协作记录.bin').exists())
         held = []
         hold = True
 
@@ -94,72 +178,98 @@ class Upload(network.Rescan):
                 route.continue_()
 
         page.route('**/v2/files/upload', delay_next_chunk)
-        page.locator('#sendFiles').tap()
-        expect(page.locator('#fileProgressPanel')).to_be_visible()
-        page.wait_for_function('() => document.querySelector("#fileCurrent").value > 0')
-        self.assertLess(page.locator('#fileTotal').evaluate('progress => progress.value'), len(PAYLOAD))
+        send = page.locator('#commitText')
+        send.tap()
+        progress = page.locator('progress#fileTotal')
+        expect(progress).to_be_visible()
+        page.wait_for_function('() => document.querySelector("#fileTotal").value > 0')
+        self.assertLess(progress.evaluate('p => p.value'), len(PAYLOAD))
+        expect(send).to_be_disabled()
+        expect(page.locator('#cancelFiles')).to_be_visible()
+        expect(page.locator('#systemText')).to_have_value(text)
+        self.no_pending_input(page)
         layout(page, theme)
         screenshot(page, '04-file-progress', theme)
         hold = False
         for route in held:
             route.continue_()
-        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
-        expect(page.locator('#fileLocation')).to_contain_text('手机收件箱')
-        expect(page.locator('#savedFiles')).to_contain_text('协作记录.bin')
-        expect(page.locator('#fileSheet')).to_be_hidden()
-        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin'])
-        expect(page.locator('#commitText')).to_be_enabled()
-        layout(page, theme)
-        screenshot(page, '04-file-success', theme)
+        self.confirm_input(page, ['协作记录.bin'], text)
+        expect(progress).to_be_hidden()
         self.verify_bytes('协作记录.bin', PAYLOAD)
 
-        page.locator('#files').tap()
+        # A later file can fail after the desktop has already renamed the
+        # first. Removing the failed file and retrying must reuse that path.
         self.choose(page, data=b'different data')
-        page.locator('#sendFiles').tap()
-        expect(page.locator('#savedFiles')).to_contain_text('协作记录 (1).bin')
-        self.verify_bytes('协作记录.bin', PAYLOAD)
+        self.choose(page, 'NUL.txt', b'invalid')
+        page.locator('#systemText').fill(text)
+        send.tap()
+        expect(page.locator('#fileStatus')).to_contain_text('不支持的字符')
+        expect(send).to_be_enabled()
+        expect(page.locator('#attachments .attachment')).to_have_count(2)
+        expect(page.locator('#systemText')).to_have_value(text)
+        self.no_pending_input(page)
         self.verify_bytes('协作记录 (1).bin', b'different data')
+        page.locator('#attachments .attachment').last.locator('button').tap()
+        self.choose(page, '补充.txt', b'more')
+        send.tap()
+        self.confirm_input(page, ['协作记录 (1).bin', '补充.txt'], text)
+        self.verify_bytes('协作记录.bin', PAYLOAD)
+        self.verify_bytes('补充.txt', b'more')
+        self.assertFalse((inbox / '协作记录 (2).bin').exists())
 
-        expect(page.locator('#fileSheet')).to_be_hidden()
-        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin', '协作记录 (1).bin'])
-        page.locator('#files').tap()
         held.clear()
         hold = True
         self.choose(page, '取消.bin')
-        page.locator('#sendFiles').tap()
-        page.wait_for_function('() => document.querySelector("#fileCurrent").value > 0')
+        send.tap()
+        page.wait_for_function('() => document.querySelector("#fileTotal").value > 0')
         page.locator('#cancelFiles').tap()
-        expect(page.locator('#fileStatus')).to_have_text('上传已取消。')
-        expect(page.locator('#fileProgressPanel')).to_be_hidden()
-        self.assertFalse((self.root / '手机收件箱' / '取消.bin').exists())
-        self.assertFalse(list((self.root / '手机收件箱').glob('.nx-upload-*.part')))
+        self.check_cancelled(page, '取消.bin')
         for route in held:
             route.abort()
         hold = False
+        page.locator('#attachments .attachment button').tap()
+        expect(send).to_be_disabled()
 
-        self.choose(page, 'NUL.txt')
-        page.locator('#sendFiles').tap()
-        expect(page.locator('#fileStatus')).to_contain_text('不支持的字符')
-        expect(page.locator('#savedFiles')).to_be_hidden()
-        expect(page.locator('#notice')).to_be_hidden()
-        # The error can arrive before the host has acknowledged cleanup.
-        # Wait for the real picker to return before simulating a new selection.
-        expect(page.locator('#chooseFiles')).to_be_visible()
-        page.locator('#fileInput').evaluate("""input => {
+        uploads = len(self.uploads)
+        with page.expect_file_chooser() as oversized:
+            page.locator('#files').tap()
+        oversized.value.element.evaluate("""input => {
             const transfer = new DataTransfer();
             transfer.items.add(new File([new Uint8Array(25 * 1024 * 1024 + 1)], '太大.bin'));
             input.files = transfer.files;
             input.dispatchEvent(new Event('change'));
         }""")
         expect(page.locator('#fileStatus')).to_contain_text('25 MiB')
-        expect(page.locator('#sendFiles')).to_be_disabled()
+        expect(page.locator('#attachments .attachment')).to_have_count(0)
+        expect(send).to_be_disabled()
+        self.assertEqual(len(self.uploads), uploads)
+
+    def test_invalid_reference_keeps_draft(self):
+        page = self.start_page('light')
+        self.choose(page, '路径校验.bin', b'check reference')
+        page.locator('#systemText').fill('留在手机上')
+
+        def wrong_reference(route):
+            if route.request.post_data_json['action'] != 'finish':
+                route.continue_()
+                return
+            response = route.fetch()
+            result = response.json()
+            result['reference'] = str(self.root / '手机收件箱' / '另一个文件.bin')
+            route.fulfill(response=response, json=result)
+
+        page.route('**/v2/files/upload', wrong_reference)
+        page.locator('#commitText').tap()
+        expect(page.locator('#fileStatus')).to_contain_text('附件路径')
+        expect(page.locator('#commitText')).to_be_enabled()
+        expect(page.locator('#attachments .attachment')).to_have_text(['路径校验.bin'])
+        expect(page.locator('#systemText')).to_have_value('留在手机上')
+        self.no_pending_input(page)
+        self.verify_bytes('路径校验.bin', b'check reference')
 
     def test_attachment_stays_with_its_window(self):
         page = self.start_page('light')
         self.choose(page)
-        page.locator('#sendFiles').tap()
-        expect(page.locator('#fileSheet')).to_be_hidden()
-        expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin'])
         page.locator('#systemText').fill('仅属于项目笔记')
 
         def switch(app, target, sequence):
@@ -179,6 +289,7 @@ class Upload(network.Rescan):
                 "n=>commands.filter(m=>m.type==='acquire')[n-1]", arg=sequence).json_value()
             self.assertEqual(msg['windowId'], target)
             grant(page, msg)
+            self.refresh_frames(page, sequence)
             page.locator('#keyboard').tap()
 
         switch('浏览器', 'browser', 2)
@@ -187,6 +298,10 @@ class Upload(network.Rescan):
         switch('项目笔记', 'editor', 3)
         expect(page.locator('#attachments .attachment')).to_have_text(['协作记录.bin'])
         expect(page.locator('#systemText')).to_have_value('仅属于项目笔记')
+        self.assertFalse(self.uploads)
+        page.locator('#commitText').tap()
+        self.confirm_input(page, ['协作记录.bin'], '仅属于项目笔记')
+        self.verify_bytes('协作记录.bin', PAYLOAD)
 
     def test_upload_direct_light(self):
         self.direct('light')
@@ -197,12 +312,11 @@ class Upload(network.Rescan):
     def test_upload_through_relay(self):
         page = self.start_page('light', relay=True)
         self.choose(page, '中继校验.bin')
-        page.locator('#sendFiles').tap()
-        expect(page.locator('#fileProgressPanel')).to_be_visible()
-        page.wait_for_function('() => document.querySelector("#fileCurrent").value > 0')
-        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
-        expect(page.locator('#fileSheet')).to_be_hidden()
-        expect(page.locator('#attachments .attachment')).to_have_text(['中继校验.bin'])
+        page.locator('#systemText').fill('请核查')
+        self.assertFalse(self.uploads)
+        page.locator('#commitText').tap()
+        expect(page.locator('#fileTotal')).to_be_visible()
+        self.confirm_input(page, ['中继校验.bin'], '请核查')
         self.verify_bytes('中继校验.bin', PAYLOAD)
 
     def concurrent_relay_upload(self, web_locks):
@@ -226,23 +340,23 @@ class Upload(network.Rescan):
         page.route('**/v2/session', hold_challenge)
         page.on('response', record)
         with page.expect_request('**/v2/session'):
-            page.locator('#sendFiles').tap()
-        page.keyboard.press('Escape')
-        page.locator('#more').tap()
-        page.locator('#options').tap()
-        page.locator('#devicesButton').tap()
-        toggle = page.locator('#panel').get_by_role('switch', name='任务接续')
-        expect(toggle).to_have_id('settingsResume')
+            page.locator('#commitText').tap()
+        # Opening another sheet closes the draft and intentionally cancels
+        # its transfer. Exercise the same two handlers without navigating away,
+        # keeping status and toggle requests on the real encrypted relay.
+        page.locator('#accountSheet').evaluate("sheet=>sheet.dispatchEvent(new Event('sheetopen'))")
+        toggle = page.locator('#panel #settingsResume')
+        expect(toggle).to_have_attribute('role', 'switch')
         expect(page.locator('#panel .relay-options')).to_contain_text('自动接力')
         expect(toggle).to_have_attribute('aria-checked', 'false')
-        toggle.tap()
+        toggle.evaluate('button=>button.click()')
         expect(toggle).to_be_disabled()
 
         with page.expect_response('**/v2/resume/toggle') as resumed:
             held[0].continue_()
         self.assertEqual(resumed.value.status, 200)
         expect(toggle).to_have_attribute('aria-checked', 'true')
-        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
+        self.confirm_input(page, [name])
         self.assertEqual({code for path, code in responses if path == 'files/upload'}, {200})
         self.assertLess(responses.index(('status', 200)), responses.index(('files/upload', 200)))
         self.verify_bytes(name, PAYLOAD)
@@ -270,21 +384,19 @@ class Upload(network.Rescan):
                 route.continue_()
 
         page.route('**/v2/session', hold_after_first_chunk)
-        page.locator('#sendFiles').tap()
+        page.locator('#commitText').tap()
         page.wait_for_function('() => window.testChallengeHeld === true')
         inbox = self.root / '手机收件箱'
         partial, = inbox.glob('.nx-upload-*.part')
         self.assertGreater(partial.stat().st_size, 0)
         page.locator('#cancelFiles').tap()
-        expect(page.locator('#fileStatus')).to_have_text('上传已取消。')
-        expect(page.locator('#fileProgressPanel')).to_be_hidden(timeout=5000)
-        self.assertFalse((inbox / name).exists())
-        self.assertFalse(list(inbox.glob('.nx-upload-*.part')))
+        self.check_cancelled(page, name)
         held[0].abort()
 
+        page.locator('#attachments .attachment button').tap()
         self.choose(page, '中继重试.bin', b'retry after cancellation')
-        page.locator('#sendFiles').tap()
-        expect(page.locator('#fileStatus')).to_contain_text('已加入草稿，尚未发送')
+        page.locator('#commitText').tap()
+        self.confirm_input(page, ['中继重试.bin'])
         self.verify_bytes('中继重试.bin', b'retry after cancellation')
 
 
@@ -292,7 +404,8 @@ if __name__ == '__main__':
     OUTPUT.mkdir(parents=True, exist_ok=True)
     unittest.main(argv=sys.argv if len(sys.argv) > 1 else [
         __file__, '-v', 'Upload.test_upload_direct_light', 'Upload.test_attachment_stays_with_its_window',
-        'Upload.test_upload_direct_dark', 'Upload.test_upload_through_relay',
+        'Upload.test_upload_direct_dark', 'Upload.test_invalid_reference_keeps_draft',
+        'Upload.test_upload_through_relay',
         'Upload.test_relay_upload_serializes_with_resume_toggle',
         'Upload.test_relay_upload_serializes_without_web_locks',
         'Upload.test_relay_upload_abort_releases_challenge',

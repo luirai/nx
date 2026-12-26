@@ -28,6 +28,10 @@ pub trait InputController: Send {
         Ok(())
     }
 
+    fn select_frame(&mut self, _target: WindowId, _proof: nx_proto::Proof) -> io::Result<()> {
+        Ok(())
+    }
+
     fn execute(&mut self, target: WindowId, event: &Event) -> io::Result<()>;
     fn release(&mut self, held: Held) -> io::Result<()>;
 }
@@ -140,6 +144,17 @@ impl InputGuard {
         }
         let _authority = self.authorization(&self.domain)?;
         self.controller.as_mut().unwrap().acquire(target, automatic)
+    }
+
+    pub(crate) fn select_frame(
+        &mut self,
+        target: WindowId,
+        proof: nx_proto::Proof,
+    ) -> io::Result<()> {
+        self.controller
+            .as_mut()
+            .unwrap()
+            .select_frame(target, proof)
     }
 
     pub fn execute(&mut self, target: WindowId, event: Event) -> io::Result<()> {

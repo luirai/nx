@@ -1,6 +1,6 @@
 use super::*;
 use crate::VideoEncoder;
-use nx_proto::{Frame, MAX_FRAME, Proof};
+use nx_proto::{Frame, Proof, MAX_FRAME};
 
 const MAJOR: Guid = guid(0x48eba18ef8c94687bf110a74c9f96a8f);
 const SUBTYPE: Guid = guid(0xf7e34c9a42e84714b74bcb29d72c35e5);
@@ -474,11 +474,39 @@ fn nv12(surface: &Surface, width: usize, height: usize) -> Vec<u8> {
             let r = i32::from(pixels[offset + 2]);
             y_plane[y * width + x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
             if x % 2 == 0 && y % 2 == 0 {
+                // NV12 shares chroma across four pixels. Taking only the
+                // top-left pixel discolours fine text and flickers with a
+                // one-pixel scroll. Average the block before rounding.
+                let sum = |ch: usize| {
+                    let a = offset + ch;
+                    let b = a + width * 4;
+                    i32::from(pixels[a])
+                        + i32::from(pixels[a + 4])
+                        + i32::from(pixels[b])
+                        + i32::from(pixels[b + 4])
+                };
+                let (b, g, r) = (sum(0), sum(1), sum(2));
                 let pos = y / 2 * width + x;
-                uv_plane[pos] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
-                uv_plane[pos + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+                uv_plane[pos] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
+                uv_plane[pos + 1] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
             }
         }
     }
     output
+}
+
+#[test]
+fn nv12_one_pixel_red_stroke_is_independent_of_chroma_alignment() {
+    for red in 0..4 {
+        let mut surface = Surface {
+            width: 2,
+            height: 2,
+            sample_us: 0,
+            bgra: vec![0; 16],
+        };
+        surface.bgra[red * 4 + 2] = 255;
+        let output = nv12(&surface, 2, 2);
+        assert_eq!(output[red], 82);
+        assert_eq!(output[4..], [119, 156]);
+    }
 }

@@ -9,8 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-const EDGE: i32 = 24;
-const BYTES: usize = (EDGE * EDGE * 4) as usize;
+const EDGE: usize = 24;
+const MAX_EDGE: usize = 128;
+const BYTES: usize = EDGE * EDGE * 4;
+
+#[repr(C)]
+#[derive(Default)]
+struct IconInfo {
+    is_icon: i32,
+    x: u32,
+    y: u32,
+    mask: isize,
+    color: isize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfo {
+    kind: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    planes: u16,
+    depth: u16,
+    bits: usize,
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -36,6 +59,17 @@ unsafe extern "system" {
         brush: isize,
         flags: u32,
     ) -> i32;
+    fn GetIconInfo(icon: usize, info: *mut IconInfo) -> i32;
+    fn PrivateExtractIconsW(
+        path: *const u16,
+        index: i32,
+        width: i32,
+        height: i32,
+        icon: *mut usize,
+        id: *mut u32,
+        count: u32,
+        flags: u32,
+    ) -> u32;
     fn DestroyIcon(icon: usize) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> usize;
 }
@@ -53,6 +87,7 @@ unsafe extern "system" {
         offset: u32,
     ) -> isize;
     fn SelectObject(dc: isize, object: isize) -> isize;
+    fn GetObjectW(object: isize, size: i32, out: *mut BitmapInfo) -> i32;
     fn DeleteObject(object: isize) -> i32;
     fn GdiFlush() -> i32;
 }
@@ -63,6 +98,12 @@ unsafe extern "system" {
     fn CloseHandle(handle: Raw) -> i32;
     fn QueryFullProcessImageNameW(process: Raw, flags: u32, path: *mut u16, len: *mut u32) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn LoadLibraryExW(path: *const u16, file: Raw, flags: u32) -> Raw;
+    fn FreeLibrary(module: Raw) -> i32;
+    fn FindResourceW(module: Raw, name: *const u16, kind: *const u16) -> Raw;
+    fn SizeofResource(module: Raw, resource: Raw) -> u32;
+    fn LoadResource(module: Raw, resource: Raw) -> Raw;
+    fn LockResource(data: Raw) -> Raw;
 }
 
 #[link(name = "shell32")]
@@ -76,14 +117,19 @@ unsafe extern "system" {
     ) -> u32;
 }
 
-fn draw(handle: usize) -> Option<[u8; BYTES]> {
-    let mut pixels = [0; BYTES];
+fn draw(handle: usize, edge: usize) -> Option<Vec<u8>> {
+    if !(EDGE..=MAX_EDGE).contains(&edge) {
+        return None;
+    }
+    let len = edge * edge * 4;
+    let edge = edge as i32;
+    let mut pixels = vec![0; len];
     let mut bits = null_mut();
     // BI_RGB, 32bpp, top-down. Render on black and white to recover alpha for
     // both masked legacy icons and true-colour icons without a background tile.
-    let info = [40, EDGE, -2 * EDGE, 32 << 16 | 1, 0, 0, 0, 0, 0, 0];
+    let info = [40, edge, -2 * edge, 32 << 16 | 1, 0, 0, 0, 0, 0, 0];
     // SAFETY: a private DC owns one selected DIB for the two synchronous draws.
-    // Its 2*BYTES buffer is read only after a flush and before deselection.
+    // Its 2*len buffer is read only after a flush and before deselection.
     unsafe {
         let dc = CreateCompatibleDC(0);
         if dc == 0 {
@@ -97,13 +143,13 @@ fn draw(handle: usize) -> Option<[u8; BYTES]> {
         let old = SelectObject(dc, bitmap);
         let mut visible = false;
         if old != 0 && !bits.is_null() {
-            bits.write_bytes(0, BYTES);
-            bits.add(BYTES).write_bytes(255, BYTES);
-            if DrawIconEx(dc, 0, 0, handle, EDGE, EDGE, 0, 0, 3) != 0
-                && DrawIconEx(dc, 0, EDGE, handle, EDGE, EDGE, 0, 0, 3) != 0
+            bits.write_bytes(0, len);
+            bits.add(len).write_bytes(255, len);
+            if DrawIconEx(dc, 0, 0, handle, edge, edge, 0, 0, 3) != 0
+                && DrawIconEx(dc, 0, edge, handle, edge, edge, 0, 0, 3) != 0
                 && GdiFlush() != 0
             {
-                let (black, white) = std::slice::from_raw_parts(bits, 2 * BYTES).split_at(BYTES);
+                let (black, white) = std::slice::from_raw_parts(bits, 2 * len).split_at(len);
                 pixels.copy_from_slice(black);
                 for (pixel, other) in pixels.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
                     pixel[3] = 255 - other[0].saturating_sub(pixel[0]);
@@ -221,32 +267,133 @@ fn local_image(pid: u32) -> Option<Vec<u16>> {
     }
 }
 
-fn executable_icon(path: &[u16]) -> Option<[u8; BYTES]> {
-    // SAFETY: the local path is NUL-terminated. One owned icon is destroyed.
+// GetIconInfo allocates copies of its bitmaps, even for a borrowed HICON.
+// Measure the actual artwork so that a 16px class icon isn't sent at 128px.
+fn native_edge(icon: usize) -> usize {
+    let mut info = IconInfo::default();
+    let mut bitmap = BitmapInfo::default();
+    // SAFETY: the structures match ICONINFO and BITMAP. Only the owned copies
+    // are deleted, never the icon returned by a window or its class.
     unsafe {
-        let mut icon = 0;
-        if ExtractIconExW(path.as_ptr(), 0, &mut icon, null_mut(), 1) != 1 || icon == 0 {
+        if GetIconInfo(icon, &mut info) != 0 {
+            let size = std::mem::size_of::<BitmapInfo>() as i32;
+            if info.color != 0 {
+                GetObjectW(info.color, size, &mut bitmap);
+                DeleteObject(info.color);
+            }
+            if info.mask != 0 {
+                DeleteObject(info.mask);
+            }
+        }
+    }
+    bitmap.width.min(bitmap.height).clamp(0, MAX_EDGE as i32) as usize
+}
+
+struct Artwork {
+    small: Vec<u8>,
+    large: Option<(usize, Vec<u8>)>,
+}
+
+fn artwork(icon: usize) -> Option<Artwork> {
+    let small = draw(icon, EDGE)?;
+    let edge = native_edge(icon);
+    let large = (edge >= 32)
+        .then(|| draw(icon, edge))
+        .flatten()
+        .map(|data| (edge, data));
+    Some(Artwork { small, large })
+}
+
+fn resource_edge(header: &[u8; 24]) -> Option<usize> {
+    let (width, height) = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        (
+            u32::from_be_bytes(header[16..20].try_into().ok()?),
+            u32::from_be_bytes(header[20..24].try_into().ok()?),
+        )
+    } else if u32::from_le_bytes(header[..4].try_into().ok()?) >= 40 {
+        // A DIB icon stores its colour bitmap and AND mask one above the other.
+        (
+            u32::from_le_bytes(header[4..8].try_into().ok()?),
+            u32::from_le_bytes(header[8..12].try_into().ok()?) / 2,
+        )
+    } else {
+        return None;
+    };
+    (width == height && (1..=256).contains(&width)).then_some(width as usize)
+}
+
+// PrivateExtractIconsW may return a 128px handle stretched from a 32px icon.
+// Inspect the actual RT_ICON it chose, without running the application.
+fn source_edge(path: &[u16], id: u32) -> Option<usize> {
+    if !(1..=u16::MAX as u32).contains(&id) {
+        return None;
+    }
+    // SAFETY: map a NUL-terminated local path strictly as data and resources
+    // (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE). The header
+    // is read only inside the mapped resource and never outlives the module.
+    unsafe {
+        let module = LoadLibraryExW(path.as_ptr(), null_mut(), 0x22);
+        if module.is_null() {
             return None;
         }
-        let pixels = draw(icon);
-        DestroyIcon(icon);
-        pixels
+        let resource = FindResourceW(module, id as *const u16, 3 as *const u16);
+        let mut edge = None;
+        if !resource.is_null() && SizeofResource(module, resource) >= 24 {
+            let data = LoadResource(module, resource);
+            if !data.is_null() {
+                if let Some(header) = LockResource(data).cast::<[u8; 24]>().as_ref() {
+                    edge = resource_edge(header);
+                }
+            }
+        }
+        FreeLibrary(module);
+        edge
     }
 }
 
-fn pixels(window: WindowId) -> Option<[u8; BYTES]> {
+fn executable_icon(path: &[u16]) -> Option<Artwork> {
+    // SAFETY: the local path is NUL-terminated. Every owned HICON is destroyed.
+    unsafe {
+        let mut icon = 0;
+        let mut id = 0;
+        let edge = MAX_EDGE as i32;
+        if PrivateExtractIconsW(path.as_ptr(), 0, edge, edge, &mut icon, &mut id, 1, 0) == 1
+            && icon != 0
+        {
+            let source = source_edge(path, id).unwrap_or(0);
+            if source < MAX_EDGE {
+                DestroyIcon(icon);
+                icon = 0;
+                if source >= 32 {
+                    let size = source as i32;
+                    PrivateExtractIconsW(path.as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0);
+                }
+            }
+        }
+        if icon == 0
+            && (ExtractIconExW(path.as_ptr(), 0, &mut icon, null_mut(), 1) != 1 || icon == 0)
+        {
+            return None;
+        }
+        let image = artwork(icon);
+        DestroyIcon(icon);
+        image
+    }
+}
+
+fn pixels(window: WindowId) -> Option<Artwork> {
     // SAFETY: WM_GETICON and class icons are borrowed HICONs. No pointers are
     // sent to the app. Limit hung windows to 4 ms per attempt on this worker.
     unsafe {
         // Prefer the window's icon (e.g. a PWA) before the class defaults.
         let generic = LoadIconW(0, 32512 as *const u16); // IDI_APPLICATION
-        for size in [1, 0, 2] {
+        for (size, dpi) in [(1, 384), (1, 0), (0, 0), (2, 0)] {
             let mut icon = 0;
-            if SendMessageTimeoutW(window.hwnd, 0x7f, size, 0, 0x23, 4, &mut icon) != 0
+            if SendMessageTimeoutW(window.hwnd, 0x7f, size, dpi, 0x23, 4, &mut icon) != 0
                 && icon != 0
                 && icon != generic
             {
-                if let Some(bitmap) = draw(icon) {
+                if let Some(bitmap) = artwork(icon) {
                     return Some(bitmap);
                 }
             }
@@ -254,7 +401,7 @@ fn pixels(window: WindowId) -> Option<[u8; BYTES]> {
         for class in [-14, -34] {
             let icon = GetClassLongPtrW(window.hwnd, class);
             if icon != 0 && icon != generic {
-                if let Some(bitmap) = draw(icon) {
+                if let Some(bitmap) = artwork(icon) {
                     return Some(bitmap);
                 }
             }
@@ -266,6 +413,8 @@ fn pixels(window: WindowId) -> Option<[u8; BYTES]> {
 #[derive(Clone, Default)]
 pub struct WindowDetails {
     pub png: Option<Vec<u8>>,
+    /// Largest first. Send at most one additional PNG per application.
+    pub large: Vec<Vec<u8>>,
     pub app: Option<String>,
 }
 
@@ -274,27 +423,100 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<WindowDetails> {
         return None;
     }
     let path = local_image(window.pid);
-    let png = pixels(window)
-        .or_else(|| path.as_deref().and_then(executable_icon))
-        .and_then(|mut data| encode(encoder, &mut data));
+    let mut image = pixels(window);
+    if image
+        .as_ref()
+        .and_then(|w| w.large.as_ref())
+        .is_none_or(|(edge, _)| *edge < MAX_EDGE)
+    {
+        if let Some(exe) = path.as_deref().and_then(executable_icon) {
+            if let Some(w) = &mut image {
+                // A PWA or document may override the executable's default icon.
+                // Compare the small renders before borrowing a larger resource.
+                let delta: usize = w
+                    .small
+                    .iter()
+                    .zip(&exe.small)
+                    .map(|(a, b)| usize::from(a.abs_diff(*b)))
+                    .sum();
+                if delta <= BYTES * 32
+                    && exe.large.as_ref().map(|p| p.0) > w.large.as_ref().map(|p| p.0)
+                {
+                    w.large = exe.large;
+                }
+            } else {
+                image = Some(exe);
+            }
+        }
+    }
+    let png = image.as_mut().and_then(|w| encode(encoder, &mut w.small));
+    let large = image
+        .and_then(|w| w.large)
+        .map(|(edge, data)| variants(encoder, edge, data))
+        .unwrap_or_default();
     let app = path.as_deref().and_then(application_name);
     if Desktop::identity(window.hwnd).ok()? != window {
         return None;
     }
-    Some(WindowDetails { png, app })
+    Some(WindowDetails { png, large, app })
+}
+
+// Halve premultiplied BGRA together to preserve transparency and soft edges.
+// Keep affordable alternatives for catalogues with many different apps.
+fn variants(encoder: &JpegEncoder, mut edge: usize, mut data: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut result = Vec::new();
+    while edge >= 32 {
+        let original = encoder.large_icon_png(&mut data, edge).ok();
+        let bytes = original.as_ref().map_or(usize::MAX, Vec::len);
+        result.extend(original);
+        // A compact version keeps strokes intact under a tight list budget.
+        // Round the premultiplied channels together, never coarsen geometry.
+        if bytes > edge * 32 {
+            let mut compact = data.clone();
+            for channel in &mut compact {
+                *channel = ((u16::from(*channel) + 8) / 17 * 17) as u8;
+            }
+            if let Ok(png) = encoder.large_icon_png(&mut compact, edge) {
+                if png.len() < bytes {
+                    result.push(png);
+                }
+            }
+        }
+        if edge < 64 {
+            break;
+        }
+        let row = edge * 4;
+        for y in 0..edge / 2 {
+            for x in 0..edge / 2 {
+                let from = 2 * y * row + x * 8;
+                let to = 4 * (y * (edge / 2) + x);
+                for c in 0..4 {
+                    let i = from + c;
+                    let sum = u16::from(data[i])
+                        + u16::from(data[i + 4])
+                        + u16::from(data[i + row])
+                        + u16::from(data[i + row + 4]);
+                    data[to + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        edge /= 2;
+        data.truncate(edge * edge * 4);
+    }
+    result
 }
 
 // Twelve 1,400-byte pictures leave over 10 KiB of the control message for
 // labels and status. Keep full detail for normal icons. Only noisy artwork
 // needs reduced colour precision or small block averages in the 24px image.
-fn encode(encoder: &JpegEncoder, data: &mut [u8; BYTES]) -> Option<Vec<u8>> {
+fn encode(encoder: &JpegEncoder, data: &mut [u8]) -> Option<Vec<u8>> {
     for block in [1, 2, 3] {
         if let Ok(png) = encoder.icon_png(data) {
             if png.len() <= 1400 {
                 return Some(png);
             }
         }
-        let edge = EDGE as usize;
+        let edge = EDGE;
         for y in (0..edge).step_by(block) {
             for x in (0..edge).step_by(block) {
                 let mut mean = [0; 4];
@@ -322,7 +544,7 @@ fn encode(encoder: &JpegEncoder, data: &mut [u8; BYTES]) -> Option<Vec<u8>> {
     encoder.icon_png(data).ok()
 }
 
-type Request = (Vec<WindowId>, mpsc::Sender<(usize, WindowDetails)>);
+type Request = (Vec<(usize, WindowId)>, mpsc::Sender<(usize, WindowDetails)>);
 
 fn worker(requests: mpsc::Receiver<Request>) {
     let Ok(encoder) = JpegEncoder::new() else {
@@ -331,8 +553,8 @@ fn worker(requests: mpsc::Receiver<Request>) {
     let mut cache = HashMap::new();
     for (windows, out) in requests {
         let now = Instant::now();
-        cache.retain(|id, (until, _)| *until > now && windows.contains(id));
-        for (index, window) in windows.into_iter().enumerate() {
+        cache.retain(|id, (until, _)| *until > now && windows.iter().any(|(_, w)| w == id));
+        for (index, window) in windows {
             let (_, details) = cache.entry(window).or_insert_with(|| {
                 let info = render(window, &encoder).unwrap_or_default();
                 let lifetime = if info.png.is_some() { 30 } else { 2 };
@@ -347,29 +569,43 @@ fn worker(requests: mpsc::Receiver<Request>) {
 /// List metadata always takes priority over artwork. Do not queue a backlog
 /// while slow windows or shell resources are being resolved.
 pub fn window_details(windows: Vec<WindowId>) -> Vec<WindowDetails> {
-    static JOBS: OnceLock<Option<mpsc::SyncSender<Request>>> = OnceLock::new();
+    static JOBS: OnceLock<Vec<mpsc::SyncSender<Request>>> = OnceLock::new();
     let mut result = vec![WindowDetails::default(); windows.len()];
     if windows.is_empty() {
         return result;
     }
+    // A slow application must not hold up the whole catalogue. Route each
+    // HWND to the same bounded worker across list reordering, sharing a single
+    // time budget for all windows and keeping cache entries unique.
     let jobs = JOBS.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("nx-window-icons".into())
-            .spawn(move || worker(rx))
-            .ok()?;
-        Some(tx)
+        (0..3)
+            .filter_map(|_| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("nx-window-icons".into())
+                    .spawn(move || worker(rx))
+                    .ok()?;
+                Some(tx)
+            })
+            .collect()
     });
+    if jobs.is_empty() {
+        return result;
+    }
+    let mut batches = vec![Vec::new(); jobs.len()];
+    for (index, window) in windows.into_iter().enumerate() {
+        batches[window.hwnd as usize % jobs.len()].push((index, window));
+    }
     let (send, recv) = mpsc::channel();
-    if let Some(sender) = jobs {
-        if sender.try_send((windows, send)).is_ok() {
-            let end = Instant::now() + Duration::from_millis(48);
-            while let Ok((index, details)) =
-                recv.recv_timeout(end.saturating_duration_since(Instant::now()))
-            {
-                result[index] = details;
-            }
-        }
+    for (sender, batch) in jobs.iter().zip(batches) {
+        let _ = sender.try_send((batch, send.clone()));
+    }
+    drop(send);
+    let end = Instant::now() + Duration::from_millis(48);
+    while let Ok((index, details)) =
+        recv.recv_timeout(end.saturating_duration_since(Instant::now()))
+    {
+        result[index] = details;
     }
     result
 }
@@ -382,7 +618,7 @@ mod tests {
     fn transparent_bounded_png_and_invalid_window() {
         // SAFETY: IDI_INFORMATION is a shared built-in system icon.
         let icon = unsafe { LoadIconW(0, 32516 as *const u16) };
-        let mut data = draw(icon).unwrap();
+        let mut data = draw(icon, EDGE).unwrap();
         assert!(data.chunks_exact(4).any(|px| px[3] == 0));
         assert!(data.chunks_exact(4).any(|px| px[3] > 128));
         let png = JpegEncoder::new().unwrap().icon_png(&mut data).unwrap();
@@ -396,6 +632,38 @@ mod tests {
             created_filetime: 1,
         }]);
         assert!(result[0].png.is_none() && result[0].app.is_none());
+    }
+
+    #[test]
+    fn measured_resources_bound_requested_icon_size() {
+        let mut dib = [0; 24];
+        dib[0] = 40;
+        dib[4] = 32;
+        dib[8] = 64;
+        assert_eq!(resource_edge(&dib), Some(32));
+        let mut png = [0; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[18] = 1;
+        png[22] = 1;
+        assert_eq!(resource_edge(&png), Some(256));
+        png[23] = 1;
+        assert_eq!(resource_edge(&png), None);
+        assert_eq!(resource_edge(&[0; 24]), None);
+    }
+
+    #[test]
+    fn large_icons_preserve_alpha_and_offer_bounded_sizes() {
+        let mut data = vec![0; MAX_EDGE * MAX_EDGE * 4];
+        for pixel in data.chunks_exact_mut(8) {
+            pixel[..4].copy_from_slice(&[120, 80, 50, 255]);
+        }
+        let images = variants(&JpegEncoder::new().unwrap(), MAX_EDGE, data);
+        assert_eq!(images.len(), 3);
+        for (png, edge) in images.iter().zip([128, 64, 32]) {
+            assert_eq!(&png[16..24], &[0, 0, 0, edge, 0, 0, 0, edge]);
+            assert_eq!(png[25], 6);
+            assert!(png.len() <= 12 * 1024);
+        }
     }
 
     #[test]
@@ -478,6 +746,13 @@ mod tests {
                 windows.len(),
                 sizes.iter().sum::<usize>(),
                 now.elapsed()
+            );
+            println!(
+                "large icon (edge, bytes) {:?}",
+                result
+                    .iter()
+                    .map(|r| r.large.iter().map(|p| (p[19], p.len())).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
             );
             assert!(sizes.iter().all(|len| *len <= 2400));
             std::thread::sleep(Duration::from_millis(80));

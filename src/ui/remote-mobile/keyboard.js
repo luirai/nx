@@ -1,7 +1,7 @@
 import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note){
+export function keyboard(send,can,note,transfer){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
@@ -20,11 +20,13 @@ export function keyboard(send,can,note){
       name.textContent=item.name;
       name.title=item.name;
       const remove=document.createElement('button');
+      remove.disabled=!!submitting;
       remove.type='button';
       remove.setAttribute('aria-label','移除附件 '+item.name);
       remove.append(icon('close'));
       remove.onclick=()=>{
         if(submitting)return;
+        transfer.message();
         attachments=attachments.filter(a=>a!==item);
         renderAttachments();
         syncField();
@@ -41,16 +43,37 @@ export function keyboard(send,can,note){
       tray.append(row);
     }
   }
-  function attachmentBatch(){
-    if(!ready())return;
-    const target=draftTarget,session=draftSession,list=attachments;
-    return ({name,reference,file})=>{
-      if(!ready()||session!==draftSession||target!==draftTarget||attachments!==list||
-          submitting||list.length>=10||!reference||list.some(a=>a.reference===reference))return false;
-      const item={name,reference};
+  const picker=$('fileInput'),clipButton=$('files');
+  let picking,reopenDraft=false;
+  clipButton.onclick=()=>{
+    if(!ready()||submitting)return;
+    if(!transfer.enabled())return transfer.message('当前连接无法发送附件',true);
+    // This call must stay synchronous with the trusted tap on mobile browsers.
+    picking={target:draftTarget,session:draftSession,list:attachments};
+    picker.value='';
+    picker.click();
+  };
+  function restoreDraft(){
+    reopenDraft=true;
+    if(sheet.inert&&ready()){toggle(true,false);reopenDraft=false}
+    else if(!sheet.inert)reopenDraft=false;
+  }
+  picker.oncancel=()=>{if(picking)restoreDraft();picking=null};
+  picker.onchange=()=>{
+    const pending=picking;
+    picking=null;
+    const picked=Array.from(picker.files);
+    picker.value='';
+    if(!pending||pending.target!==draftTarget||pending.session!==draftSession||
+       pending.list!==attachments||submitting||!picked.length)return;
+    restoreDraft();
+    const list=attachments;
+    const reason=transfer.validate(picked,list.length);
+    if(reason)return transfer.message(reason,true);
+    transfer.message();
+    for(const file of picked){
+      const item={name:file.name,file};
       list.push(item);
-      renderAttachments();
-      syncField();
       if(file.size<=6*1024*1024&&/^image\/(jpeg|png|webp)$/.test(file.type)&&window.createImageBitmap){
         createImageBitmap(file,{resizeWidth:164,resizeQuality:'medium'}).then(bitmap=>{
           const canvas=document.createElement('canvas');
@@ -64,24 +87,36 @@ export function keyboard(send,can,note){
           if(list===attachments&&list.includes(item))renderAttachments();
         }).catch(()=>{});
       }
-      return true;
-    };
-  }
+    }
+    renderAttachments();
+    syncField();
+    tray.scrollLeft=tray.scrollWidth;
+  };
   // Each path is one ordinary, checked text input. Await the host receipt
   // before advancing, and retain every unacknowledged item on interruption.
-  function submitDraft(value){
+  async function submitDraft(value){
     if(submitting||!ready()||(!value&&!attachments.length))return;
     // A confirmed text draft may follow a shortcut on the same ordered
     // channel. Keep multi-part file batches separate from queued commands.
     if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
+    if(value&&!validText(value))return note('文字需为单行，最长 256 字');
+    const target=draftTarget,session=draftSession,token={};
+    submitting=token;
+    const current=()=>submitting===token&&target===draftTarget&&session===draftSession;
+    const stop=()=>{if(current()){submitting=false;syncField()}};
+    syncField();
+    if(attachments.length){
+      const sent=await transfer.send(attachments,()=>current()&&enabled());
+      if(!sent||!current()||!enabled()){stop();return}
+    }
     const queue=attachments.map(item=>({item,text:'"'+item.reference+'" '}));
     if(value)queue.push({text:value});
-    if(queue.some(part=>!validText(part.text)))return note('文字和每个文件路径需为单行，最长 256 字');
-    const target=draftTarget,session=draftSession;
-    submitting=true;
-    const stop=()=>{submitting=false;syncField()};
+    if(queue.some(part=>!validText(part.text))){
+      stop();
+      return transfer.message('附件路径过长，请缩短文件名后重试。',true);
+    }
     function next(){
-      if(target!==draftTarget||session!==draftSession||!submitting)return;
+      if(!current())return;
       const part=queue.shift();
       if(!part){
         if(!composing&&field.value===value){
@@ -149,7 +184,7 @@ export function keyboard(send,can,note){
     return true;
   }
   function runShortcut(item,e){
-    if(!available()||uncertain||blocked&&e.detail&&e.target.closest('#keys'))return;
+    if(!available()||uncertain||blocked&&e.detail&&e.target.closest('#keys,#arrowKeys'))return;
     return input(item.kind==='keys'?'key':'text',item.value,true);
   }
   function stopLocal(){
@@ -160,6 +195,7 @@ export function keyboard(send,can,note){
   const drafts=new Map();
   function targetDraft(target,session=draftSession){
     if(target===draftTarget&&session===draftSession)return;
+    transfer.stop();transfer.message();picking=null;reopenDraft=false;
     if(session!==draftSession){drafts.clear();}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
@@ -178,8 +214,10 @@ export function keyboard(send,can,note){
     syncField();
   }
   function syncField(){
-    commit.disabled=submitting||composing||(!field.value&&!attachments.length)||!enabled();
-    for(const remove of tray.querySelectorAll('button'))remove.disabled=submitting;
+    field.readOnly=!!submitting;
+    clipButton.disabled=!!submitting||!ready();
+    commit.disabled=!!submitting||composing||(!field.value&&!attachments.length)||!enabled();
+    for(const remove of tray.querySelectorAll('button'))remove.disabled=!!submitting;
     openEditor.disabled=!ready()||submitting;
     const files=attachments.length ? attachments.length+' 个附件' : '';
     const summary=[files,field.value].filter(Boolean).join(' · ');
@@ -213,6 +251,7 @@ export function keyboard(send,can,note){
     submitDraft(field.value);
   };
   function interrupt(){
+    if(submitting){transfer.stop();transfer.message()}
     field.blur();composing=false;submitting=false;syncField();
     stopLocal();
     const interrupted=flight||pending.length;
@@ -224,6 +263,7 @@ export function keyboard(send,can,note){
   }
   const continued='已输入「继续」，未提交。可点 Enter 提交';
   function refreshGuard(){
+    if(reopenDraft&&ready())restoreDraft();
     syncField();
     confirmButton?.remove();
     confirmButton=null;
@@ -268,6 +308,7 @@ export function keyboard(send,can,note){
     sheet.inert=!open;
     syncField();
     if(!open){
+      if(submitting)interrupt();
       field.blur();
       composing=false;
       $('quickBar').hidden=true;
@@ -280,17 +321,20 @@ export function keyboard(send,can,note){
     key.setAttribute('aria-expanded',String(open));
     key.classList.toggle('active',open);
   }
-  $('fnKey').onpointerdown=e=>e.preventDefault();
+  // Keep the IME in place until the tap is committed. Otherwise the visual
+  // viewport can resize between pointerdown and click, moving the gear away.
+  for(const id of ['fnKey','manageShortcuts','files','arrowKeys','keys'])
+    $(id).addEventListener('pointerdown',e=>{if(e.isPrimary)e.preventDefault()});
   document.addEventListener('pointerdown',e=>{
     if(e.target===field)return;
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
     if(bar.contains(e.target))return;
-    const shortcut=e.target.closest('#keys button,#resumeInput');
-    if(e.target.closest('#shortcutSheet,[data-open]'))return;
+    const shortcut=e.target.closest('#keys button,#arrowKeys button,#resumeInput');
+    if(e.target.closest('#shortcutSheet,[data-open],#files,#cancelFiles'))return;
     if(!sheet.contains(e.target)&&!shortcut){
-      if(e.target.closest('#keyboard,#floatKeys,#keys'))return;
+      if(e.target.closest('#keyboard,#floatKeys,#keys,#arrowKeys'))return;
       interrupt();
       return;
     }
@@ -314,7 +358,8 @@ export function keyboard(send,can,note){
   }
   sheet.oncontextmenu=e=>{if(e.target!==field)e.preventDefault()};
   sheet.addEventListener('click',e=>{
-    // Folding the local editor is always safe, even while input is suspended.
+    // A previous swipe can suppress remote input, never local navigation.
+    if(e.target.closest('[data-open],#files,#cancelFiles'))return;
     if(e.target===field||$('keyboard').contains(e.target))return;
     if(!enabled()||blocked&&e.detail){e.stopImmediatePropagation();return}
     revision++;
@@ -323,5 +368,5 @@ export function keyboard(send,can,note){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {toggle,refreshGuard,clear,runShortcut,targetDraft,attachmentBatch};
+  return {toggle,refreshGuard,clear,runShortcut,targetDraft,get choosingFile(){return !!picking}};
 }

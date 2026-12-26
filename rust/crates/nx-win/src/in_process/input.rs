@@ -1,4 +1,4 @@
-use super::{verify_window, WindowId};
+use super::{scene::Rect, verify_window, WindowId, WindowScene};
 use std::io;
 
 #[derive(Clone, Copy)]
@@ -6,15 +6,6 @@ use std::io;
 struct Point {
     x: i32,
     y: i32,
-}
-
-#[derive(Default)]
-#[repr(C)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -61,13 +52,6 @@ unsafe extern "system" {
     fn WindowFromPoint(point: Point) -> isize;
     fn GetSystemMetrics(index: i32) -> i32;
 }
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmGetWindowAttribute(window: isize, attribute: u32, value: Raw, size: u32) -> i32;
-}
-use std::ffi::c_void;
-type Raw = *mut c_void;
 
 fn send(inputs: &[Input]) -> io::Result<()> {
     // SAFETY: the contiguous array contains inputs in Win32 INPUT layout.
@@ -117,15 +101,9 @@ fn key(vk: u16, scan: u16, flags: u32) -> Input {
 }
 
 fn foreground(window: WindowId) -> io::Result<()> {
-    verify_window(window)?;
-    // SAFETY: GetForegroundWindow has no pointer parameters.
-    if unsafe { GetForegroundWindow() } != window.hwnd {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "target is outside the foreground",
-        ));
-    }
-    Ok(())
+    // Membership of the active popup may change while handling a click.
+    // Only a genuine foreground change revokes the lease.
+    super::scene::check_foreground(window)
 }
 
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
@@ -175,39 +153,22 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     foreground(window)
 }
 
-fn hit(window: WindowId, point: Point) -> bool {
+fn hit(scene: &WindowScene, point: Point) -> bool {
     // SAFETY: WindowFromPoint takes a point by value; GetAncestor accepts HWND.
-    unsafe { GetAncestor(WindowFromPoint(point), 2) == window.hwnd }
+    scene.hit(
+        unsafe { GetAncestor(WindowFromPoint(point), 2) },
+        point.x,
+        point.y,
+    )
 }
 
-fn cursor_on(window: WindowId) -> io::Result<Point> {
+fn cursor_on(scene: &WindowScene) -> io::Result<Point> {
     let mut point = Point { x: 0, y: 0 };
     // SAFETY: point is writable Win32 POINT storage.
-    if unsafe { GetCursorPos(&mut point) } == 0 || !hit(window, point) {
+    if unsafe { GetCursorPos(&mut point) } == 0 || !hit(scene, point) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(point)
-}
-
-fn foreground_bounds(window: WindowId) -> io::Result<Rect> {
-    foreground(window)?;
-    let mut rect = Rect::default();
-    // SAFETY: RECT storage has the exact size expected for extended frame bounds.
-    super::check(
-        unsafe {
-            DwmGetWindowAttribute(
-                window.hwnd,
-                9,
-                (&mut rect as *mut Rect).cast(),
-                size_of::<Rect>() as u32,
-            )
-        },
-        "DWM window bounds",
-    )?;
-    if rect.right <= rect.left || rect.bottom <= rect.top {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(rect)
 }
 
 fn coordinate(start: i32, end: i32, value: u16) -> i32 {
@@ -231,23 +192,37 @@ fn relative_position(rect: Rect, point: Point) -> Option<(u16, u16)> {
     ))
 }
 
-/// Report only a verified foreground window's own normalized coordinates.
-pub fn cursor_position(window: WindowId) -> Option<(u16, u16)> {
-    let rect = foreground_bounds(window).ok()?;
-    let point = cursor_on(window).ok()?;
-    foreground(window).ok()?;
-    relative_position(rect, point)
+#[cfg(test)]
+pub(super) fn mapped_hit(scene: &WindowScene, x: i32, y: i32) -> bool {
+    let rect = scene.bounds();
+    let Some((u, v)) = relative_position(rect, Point { x, y }) else {
+        return false;
+    };
+    let point = Point {
+        x: coordinate(rect.left, rect.right, u),
+        y: coordinate(rect.top, rect.bottom, v),
+    };
+    point.x == x && point.y == y && hit(scene, point)
 }
 
-pub fn move_pointer(window: WindowId, x: u16, y: u16) -> io::Result<()> {
-    let rect = foreground_bounds(window)?;
+/// Report only a verified foreground window's own normalized coordinates.
+pub fn cursor_position(window: WindowId) -> Option<(u16, u16)> {
+    let scene = WindowScene::foreground(window).ok()?;
+    let point = cursor_on(&scene).ok()?;
+    scene.validate(window).ok()?;
+    relative_position(scene.bounds(), point)
+}
+
+pub fn move_pointer(scene: &WindowScene, x: u16, y: u16) -> io::Result<()> {
+    scene.validate(scene.root())?;
+    let rect = scene.bounds();
     let point = Point {
         x: coordinate(rect.left, rect.right, x),
         y: coordinate(rect.top, rect.bottom, y),
     };
-    if !hit(window, point) {
+    if !hit(scene, point) {
         // A rounded corner or an overlapping window is not an input target.
-        foreground(window)?;
+        foreground(scene.root())?;
         return Err(io::ErrorKind::WouldBlock.into());
     }
     // SAFETY: the virtual-screen metrics accept numeric indices and return scalars.
@@ -273,10 +248,10 @@ pub fn move_pointer(window: WindowId, x: u16, y: u16) -> io::Result<()> {
     )])
 }
 
-pub fn mouse_button(window: Option<WindowId>, button: u8, down: bool) -> io::Result<()> {
-    if let Some(window) = window {
-        foreground(window)?;
-        cursor_on(window)?;
+pub fn mouse_button(scene: Option<&WindowScene>, button: u8, down: bool) -> io::Result<()> {
+    if let Some(scene) = scene {
+        scene.validate(scene.root())?;
+        cursor_on(scene)?;
     } else if down {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -291,9 +266,9 @@ pub fn mouse_button(window: Option<WindowId>, button: u8, down: bool) -> io::Res
     send(&[mouse(0, 0, if down { flag } else { flag << 1 }, data)])
 }
 
-pub fn keyboard(window: Option<WindowId>, vk: u16, down: bool) -> io::Result<()> {
-    if let Some(window) = window {
-        foreground(window)?;
+pub fn keyboard(scene: Option<&WindowScene>, vk: u16, down: bool) -> io::Result<()> {
+    if let Some(scene) = scene {
+        scene.validate(scene.root())?;
     } else if down {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -304,26 +279,26 @@ pub fn keyboard(window: Option<WindowId>, vk: u16, down: bool) -> io::Result<()>
     send(&[key(vk, 0, extended | if down { 0 } else { 2 })])
 }
 
-pub fn wheel(window: WindowId, delta: i16) -> io::Result<()> {
-    scroll(window, delta, 0x800)
+pub fn wheel(scene: &WindowScene, delta: i16) -> io::Result<()> {
+    scroll(scene, delta, 0x800)
 }
 
-pub fn horizontal_wheel(window: WindowId, delta: i16) -> io::Result<()> {
-    scroll(window, delta, 0x1000)
+pub fn horizontal_wheel(scene: &WindowScene, delta: i16) -> io::Result<()> {
+    scroll(scene, delta, 0x1000)
 }
 
-fn scroll(window: WindowId, delta: i16, flag: u32) -> io::Result<()> {
-    foreground(window)?;
-    cursor_on(window)?;
+fn scroll(scene: &WindowScene, delta: i16, flag: u32) -> io::Result<()> {
+    scene.validate(scene.root())?;
+    cursor_on(scene)?;
     send(&[mouse(0, 0, flag, i32::from(delta) as u32)])
 }
 
-pub fn text(window: WindowId, value: &str) -> io::Result<()> {
+pub fn text(scene: &WindowScene, value: &str) -> io::Result<()> {
     if value.len() > 1024 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     for code in value.encode_utf16() {
-        foreground(window)?;
+        scene.validate(scene.root())?;
         if let Err(error) = send(&[key(0, code, 4), key(0, code, 6)]) {
             let _ = send(&[key(0, code, 6)]);
             return Err(error);

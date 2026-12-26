@@ -55,7 +55,7 @@ export function physicalPicture(canvas) {
     base = patch = layout = undefined;
     canvas.removeAttribute('style');
   }
-  function render() {
+  function render(refined = false) {
     if (!layout || !base) return;
     const { rect: [l, t, r, b], physical } = layout;
     const w = r - l, h = b - t;
@@ -68,6 +68,7 @@ export function physicalPicture(canvas) {
     Object.assign(canvas.style, { left: l * 100 + '%', top: t * 100 + '%',
       width: w * 100 + '%', height: h * 100 + '%' });
     const context = canvas.getContext('2d');
+    context.imageSmoothingQuality = refined ? 'high' : 'low';
     context.clearRect(0, 0, width, height);
     context.drawImage(base, l * base.width, t * base.height, w * base.width, h * base.height,
       0, 0, width, height);
@@ -100,7 +101,7 @@ export function physicalPicture(canvas) {
       base = raster;
       patch = undefined;
     }
-    render();
+    render(meta.image?.kind === 'png' || meta.image?.still === true);
   }
   return { reset, viewport, draw, base: () => base };
 }

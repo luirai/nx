@@ -456,11 +456,12 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   return {cancel,reset,remember,correct,control,geometry,frame(m){
     const [width,height]=m.size;
+    const entering=m.viewId&&m.viewId!==meta?.viewId;
+    if(entering)remember();
     const ratio=String(width/height);
     if(work.style.getPropertyValue('--frame-aspect')!==ratio)
       work.style.setProperty('--frame-aspect',ratio);
-    if(m.viewId&&m.viewId!==meta?.viewId){
-      remember();
+    if(entering){
       const saved=views.get(m.viewId);
       for(const [id,v] of views)if(v.depth>=m.depth&&v.depth>0)views.delete(id);
       cancel();meta=m;

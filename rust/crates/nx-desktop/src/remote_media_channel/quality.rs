@@ -10,6 +10,7 @@ pub struct Viewport {
     physical: [usize; 2],
     preset: Preset,
     region: Option<[usize; 4]>,
+    pub(super) still_jpeg: bool,
     pub(super) revision: i64,
 }
 
@@ -58,10 +59,31 @@ impl Viewport {
         } else {
             None
         };
+        // The canvas is rounded once, after multiplying fractional CSS pixels
+        // by DPR. Rounding CSS first can force a second, nearly 1:1 resample
+        // on the phone, visibly softening small lettering.
+        let mut physical = [w, h].map(|n| ((n * dpr + 50) / 100).clamp(1, 3072));
+        if let Some([Json::Int(pw), Json::Int(ph)]) = value.get("physical").and_then(Json::as_array)
+        {
+            let precise = [*pw, *ph];
+            let valid = precise
+                .iter()
+                .zip(physical)
+                .zip([w, h])
+                .all(|((&n, estimated), css)| {
+                    // At most half a CSS px and half a DPR hundredth of rounding.
+                    let tolerance = (css + dpr).div_ceil(200) + 1;
+                    (1..=3072).contains(&n) && (n as usize).abs_diff(estimated) <= tolerance
+                });
+            if valid {
+                physical = precise.map(|n| n as usize);
+            }
+        }
         Some(Self {
-            physical: [w, h].map(|n| ((n * dpr + 50) / 100).clamp(1, 3072)),
+            physical,
             preset,
             region,
+            still_jpeg: value.bool_at("stillJpeg") == Some(true),
             revision,
         })
     }
@@ -84,8 +106,8 @@ impl Viewport {
             (Preset::Smooth, Tier::Medium) => (1120, 2_000_000, 10),
             (Preset::Smooth, Tier::High) => (1280, 2_500_000, 12),
             (Preset::Auto, Tier::Low) => (1280, 3_000_000, 12),
-            (Preset::Auto, Tier::Medium) => (1440, 4_000_000, 18),
-            (Preset::Auto, Tier::High) => (1600, 5_000_000, 24),
+            (Preset::Auto, Tier::Medium) => (1600, 5_500_000, 18),
+            (Preset::Auto, Tier::High) => (1920, 7_500_000, 24),
             (Preset::Hd, Tier::Low) => (1600, 5_000_000, 12),
             (Preset::Hd, Tier::Medium) => (1760, 6_500_000, 24),
             (Preset::Hd, Tier::High) => (1920, 8_000_000, 30),
@@ -95,11 +117,49 @@ impl Viewport {
 
     pub(super) fn fit(self, [w, h]: [usize; 2], edge: usize) -> usize {
         let largest = w.max(h);
+        let [pw, ph] = self.physical;
+        if (w * ph).abs_diff(h * pw) <= largest {
+            return largest.min(edge).min(if w >= h { pw } else { ph });
+        }
         largest
             .min(edge)
             .min((largest * self.physical[0]).div_ceil(w))
             .min((largest * self.physical[1]).div_ceil(h))
             .max(1)
+    }
+
+    // The phone reports the *visible* physical size. Motion frames cover the
+    // whole window, even while pinched in. Derive their sampling density from
+    // the visible source rectangle. Bucket zoom changes to avoid a new IDR
+    // every time a rounded CSS dimension or pan changes by a pixel.
+    pub(super) fn motion_edge(self, size: [usize; 2], cap: usize) -> usize {
+        let Some([_, _, w, h]) = self.crop(size) else {
+            return self.fit(size, cap);
+        };
+        let largest = size[0].max(size[1]);
+        let wanted = (largest * self.physical[0])
+            .div_ceil(w)
+            .min((largest * self.physical[1]).div_ceil(h));
+        (wanted.div_ceil(64) * 64).min(cap).min(largest)
+    }
+
+    pub(super) fn still_edge(self, size: [usize; 2], tier: Tier) -> usize {
+        let cap = match (self.preset, tier) {
+            (Preset::Smooth, _) | (_, Tier::Low) => self.plan(tier, false).0,
+            (_, Tier::Medium) => 1920,
+            (_, Tier::High) => 2304,
+        };
+        self.fit(size, cap)
+    }
+
+    // Protect the interactive path: a single photographic motion frame
+    // should not occupy the entire fragmented-frame allowance.
+    pub(super) fn motion_jpeg(self, tier: Tier) -> (u32, usize) {
+        match (self.preset, tier) {
+            (Preset::Smooth, _) | (_, Tier::Low) => (78, 192 * 1024),
+            (_, Tier::Medium) => (88, 320 * 1024),
+            (_, Tier::High) => (92, 512 * 1024),
+        }
     }
 }
 
@@ -169,9 +229,45 @@ mod tests {
                 ..view
             }
             .plan(Tier::Medium, true),
-            (1440, 4_000_000, 55_555)
+            (1600, 5_500_000, 55_555)
         );
         assert_eq!(view.plan(Tier::High, true), (1920, 8_000_000, 33_333));
+    }
+    #[test]
+    fn zoom_samples_visible_pixels_without_upscaling_or_exceeding_decoder() {
+        let mut view = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":220,"dpr":300,"zoom":100,"revision":1,"preset":"auto"}"#).unwrap()).unwrap();
+        assert!(!view.still_jpeg);
+        assert_eq!(view.plan(Tier::High, true), (1920, 7_500_000, 41_666));
+        assert_eq!(view.motion_edge([3840, 2160], 1920), 1170);
+        view.region = Some([2500, 2500, 7500, 7500]);
+        assert_eq!(view.motion_edge([3840, 2160], 1920), 1920);
+        assert_eq!(view.motion_edge([3840, 2160], 1280), 1280);
+        assert_eq!(view.motion_edge([1024, 576], 1920), 1024);
+        assert_eq!(view.still_edge([1920, 1080], Tier::High), 1170);
+    }
+
+    #[test]
+    fn actual_phone_canvas_prevents_resampling_a_rounded_css_dimension() {
+        let mut request = Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":219,"dpr":300,"physical":[1170,658],"zoom":100,"revision":1,"preset":"auto"}"#).unwrap();
+        let view = Viewport::parse(&request).unwrap();
+        assert_eq!(view.physical, [1170, 658]);
+        assert_eq!(view.still_edge([1920, 1080], Tier::Medium), 1170);
+        request.set(
+            "physical",
+            Json::Array(vec![Json::Int(-1), Json::Int(4000)]),
+        );
+        assert_eq!(Viewport::parse(&request).unwrap().physical, [1170, 657]);
+    }
+
+    #[test]
+    fn still_detail_respects_network_and_motion_budget() {
+        let view = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":960,"cssHeight":540,"dpr":300,"zoom":100,"stillJpeg":true,"revision":1,"preset":"auto"}"#).unwrap()).unwrap();
+        assert!(view.still_jpeg);
+        assert_eq!(view.still_edge([3840, 2160], Tier::High), 2304);
+        assert_eq!(view.still_edge([3840, 2160], Tier::Medium), 1920);
+        assert_eq!(view.still_edge([3840, 2160], Tier::Low), 1280);
+        assert_eq!(view.motion_jpeg(Tier::Low), (78, 192 * 1024));
+        assert!(view.motion_jpeg(Tier::High).1 < FRAME_BYTES);
     }
     #[test]
     fn new_motion_or_view_restarts_still_timer() {

@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {directory} from './surface.js?v=__NXV__';
+import {directory,motion} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -128,10 +128,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
   const picture=physicalPicture(canvas);
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
+  const isRefinement=image=>image?.kind==='png'||(image?.kind==='jpeg'&&image.still===true);
   function viewportChanged(layout){
     if(!layout)return;
     const {cssWidth,cssHeight,dpr,zoom,orientation,roi}=layout;
-    const report={cssWidth,cssHeight,dpr,zoom,orientation,roi,preset:'auto'};
+    const report={cssWidth,cssHeight,dpr,zoom,orientation,roi,physical:layout.physical,preset:'auto',stillJpeg:true};
     const key=JSON.stringify(report),changed=key!==viewportKey;
     if(changed){
       viewportKey=key;
@@ -281,20 +282,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     shortcutUI.capabilities(caps,canType());
   }
   let screenLease;
-  const keyboardUI=keyboard(send,canType,note);
-  const shortcutUI=shortcuts(keyboardUI.runShortcut),fileUI=files(upload);
+  const fileUI=files(upload);
+  const keyboardUI=keyboard(send,canType,note,fileUI);
+  const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true,()=>caps.sustainedMouse===true),reset=view.reset;
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
-  const fileSheet=$('#fileSheet');
-  fileSheet.addEventListener('uploadstart',event=>{
-    event.detail.attach=keyboardUI.attachmentBatch();
-  });
-  fileSheet.addEventListener('uploadend',({detail})=>{
-    if(!detail.added||!detail.complete||!fileSheet.classList.contains('is-shown')||
-        !canType()||$('#attachments').hidden)return;
-    close();
-    keyboardUI.toggle(true,false);
-  });
   const fn=$('#fnKey'),rail=$('#quickBar');
   fn.onclick=()=>{
     rail.hidden=!rail.hidden;
@@ -638,7 +630,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     viewportChanged(view.geometry());
     // A hidden or just-mounted stage can have a zero layout until the next paint.
     const initialViewport=viewportReport??{cssWidth:Math.max(1,innerWidth),cssHeight:Math.max(1,innerHeight),
-      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:'auto',revision:++viewportRevision};
+      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:'auto',stillJpeg:true,revision:++viewportRevision};
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay||versioned?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
       ...(versioned?{mediaFragments:fragmentsProtocol,viewport:initialViewport}:{})});
@@ -697,7 +689,16 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(failures&&performance.now()-stableSince>5000){failures=0;note('')}
       if(meta.fragmented){
         hdPicture=true;
-        view.frame({...meta,viewId:active,depth:0});
+        // Keep the original window zoom while a chooser or an overflowing
+        // menu gets a fresh, fully fitted view. Restore it on the return frame.
+        const depth=meta.sceneDepth===2?2:meta.sceneDepth===1?1:0;
+        if(depth){
+          meta.depth=depth;
+          meta.viewId=active+'#dialog-'+depth;
+        }
+        if(frame&&(frame.depth||0)!==depth)
+          motion(canvas,[{opacity:.64},{opacity:1}],'--dur-ui');
+        view.frame({...meta,viewId:depth?meta.viewId:active,depth});
         picture.viewport(view.geometry(),false);
         picture.draw(meta,image);
       }else{
@@ -727,7 +728,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           if(!Array.isArray(meta.size)||meta.size.length!==2||!meta.size.every(n=>Number.isInteger(n)&&n>=1&&n<=3840))return;
           const roi=meta.image?.roi;
           if(roi){
-            if(meta.image.kind!=='png'||!Array.isArray(roi)||roi.length!==4||!roi.every(Number.isSafeInteger))return;
+            if(!isRefinement(meta.image)||!Array.isArray(roi)||roi.length!==4||!roi.every(Number.isSafeInteger))return;
             const [x,y,w,h]=roi;
             if(x<0||y<0||w<1||h<1||x+w>meta.size[0]||y+h>meta.size[1])return;
           }
@@ -760,8 +761,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           ackFrame(meta.frameId,shown?undefined:'idr',meta);
           return;
         }
-        const isStill=kind==='png';
-        const image=await createImageBitmap(new Blob([buffer.slice(4+len)],{type:isStill?'image/png':'image/jpeg'}));
+        const isStill=isRefinement(meta.image);
+        const image=await createImageBitmap(new Blob([buffer.slice(4+len)],{type:kind==='png'?'image/png':'image/jpeg'}));
         if(ws!==frames){image.close();return}
         if(!valid(meta)||(meta.fragmented&&latest!==meta)||
            (isStill&&meta.image.revision!==viewportReport?.revision)){
@@ -807,7 +808,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
   }
-  const api={stopFiles:fileUI.stop,get mediaSessions(){return versioned},transport(ready){
+  const api={stopFiles:fileUI.stop,get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
     restoring=!ready;badge();

@@ -129,7 +129,7 @@ impl RemoteMedia {
         let previous = self.phone_lag.unwrap_or(100);
         let smooth = (3 * previous + lag.min(500)) / 4;
         self.phone_lag = Some(smooth);
-        self.quality.observe(now, 0, smooth.saturating_sub(30))
+        self.quality.observe_paint(now, smooth.saturating_sub(30))
     }
 
     pub fn request_idr(&mut self, now: u64) -> bool {
@@ -241,9 +241,14 @@ impl RemoteMedia {
             return Err(denied.into());
         }
         let pointer = matches!(event, Event::Move { .. });
-        let result = self
-            .input_guard()?
-            .execute(self.target.ok_or(denied)?, event);
+        let result = {
+            let target = self.target.ok_or(denied)?;
+            let mut guard = self.input_guard()?;
+            // Refuse an obsolete picker/menu geometry before injecting any
+            // part of the command. The next painted frame can resume input.
+            guard.select_frame(target, input.proof)?;
+            guard.execute(target, event)
+        };
         // A refused pointer position must abort this command (including
         // any following click), without retiring the capture session.
         if result

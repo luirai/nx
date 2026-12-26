@@ -96,7 +96,7 @@ class MobileAssetTests(unittest.TestCase):
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
                         'windowHome', 'activeIcon', 'deviceIntro', 'openEditor', 'draftPreview', 'inputBar', 'link', 'bar', 'pick', 'scan', 'split',
                         'shortcuts', 'keyboard', 'floatKeys', 'full', 'choices', 'notice', 'panel',
-                        'windowSearch', 'addShortcut', 'fileSheet', 'systemText', 'commitText',
+                        'windowSearch', 'addShortcut', 'fileInput', 'arrowKeys', 'attachments', 'systemText', 'commitText',
                         'fnKey', 'quickBar'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
@@ -104,7 +104,7 @@ class MobileAssetTests(unittest.TestCase):
         order = ['home', 'pick', 'work', 'stage', 'bar', 'trackpad', 'edgeWheel', 'inputBar', 'keyboard', 'quickBar', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
-        for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
+        for removed in ('fileSheet', 'chooseFiles', 'sendFiles', 'qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
             self.assertNotIn(f'id="{removed}"', html)
         self.assertNotRegex(html, r'按住说话|talkHold|voiceSheet|editorMic|voiceTranscript')
         for file in (ROOT / 'src/ui/remote-mobile').glob('*.js'):
@@ -117,7 +117,7 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotIn('voiceWave', html)
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
-        for action in ('fileSheet', 'filmstripTray', 'accountSheet'):
+        for action in ('filmstripTray', 'accountSheet'):
             self.assertNotIn(f'data-open="{action}"', settings)
         self.assertEqual(html.count('<video'), 2)
         for removed in ('retryFocus', 'viewBar', 'releaseControl', 'motionToggle', '仅观看', '激活并接管'):

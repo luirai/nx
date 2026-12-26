@@ -371,11 +371,15 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
         #[cfg(windows)]
         {
             let ids = entries.iter().map(|entry| entry.id).collect();
-            let (icons, names) = nx_win::in_process::window_details(ids)
-                .into_iter()
-                .map(|details| (details.png, details.app))
-                .unzip();
-            add_window_details(list, icons, names);
+            let mut icons = Vec::new();
+            let mut names = Vec::new();
+            let mut large = Vec::new();
+            for details in nx_win::in_process::window_details(ids) {
+                icons.push(details.png);
+                names.push(details.app);
+                large.push(details.large);
+            }
+            add_window_details(list, icons, names, large);
         }
     }
 }
@@ -383,7 +387,12 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
 // Keep all titles and IDs even when artwork would exceed the relay record.
 // directControl is appended by the relay client *after* the list is assembled.
 #[cfg(any(windows, test))]
-fn add_window_details(list: &mut Json, icons: Vec<Option<Vec<u8>>>, names: Vec<Option<String>>) {
+fn add_window_details(
+    list: &mut Json,
+    icons: Vec<Option<Vec<u8>>>,
+    names: Vec<Option<String>>,
+    large: Vec<Vec<Vec<u8>>>,
+) {
     const LIST_BYTES: usize = 32_768 - 16 - br#","directControl":false"#.len();
     let Ok(bytes) = list.to_bytes() else { return };
     let mut remaining = LIST_BYTES.saturating_sub(bytes.len());
@@ -415,6 +424,59 @@ fn add_window_details(list: &mut Json, icons: Vec<Option<Vec<u8>>>, names: Vec<O
             }
         }
     }
+    add_large_icons(rows, &large, remaining);
+}
+
+// Each application gets at most one extra PNG. Upgrade across the catalogue
+// in rounds, so one large resource cannot starve all subsequent applications.
+// Previous clients still receive their original 24px image on each row.
+#[cfg(any(windows, test))]
+fn add_large_icons(rows: &mut [Json], large: &[Vec<Vec<u8>>], mut remaining: usize) {
+    let mut groups = std::collections::HashMap::new();
+    let mut candidates = Vec::new();
+    for (index, (row, images)) in rows.iter().zip(large).enumerate() {
+        let Some(key) = row
+            .str_at("app")
+            .map(|s| ("app", s))
+            .or_else(|| row.str_at("iconPng").map(|s| ("icon", s)))
+        else {
+            continue;
+        };
+        let first = *groups.entry(key).or_insert(index);
+        for png in images {
+            // These PNGs come only from the native encoder. Read the width
+            // from IHDR; exact base64 expansion includes final padding.
+            if (24..=12 * 1024).contains(&png.len()) {
+                let size = br#","iconPngHd":"""#.len() + png.len().div_ceil(3) * 4;
+                candidates.push((size, first, png[19], png));
+            }
+        }
+    }
+    candidates.sort_by_key(|&(size, ..)| size);
+    let mut chosen = vec![None; rows.len()];
+    for target in [32, 64, 96, 128] {
+        for &(size, index, edge, png) in &candidates {
+            let (used, current, _) = chosen[index].unwrap_or((0, 0, png));
+            if current < target && edge >= target && size <= remaining + used {
+                remaining = remaining + used - size;
+                chosen[index] = Some((size, edge, png));
+            }
+        }
+    }
+    // Spend any remaining bytes on the full-colour image at the chosen size.
+    for &(size, index, edge, png) in &candidates {
+        if let Some((used, current, _)) = chosen[index] {
+            if edge == current && size > used && size - used <= remaining {
+                remaining -= size - used;
+                chosen[index] = Some((size, edge, png));
+            }
+        }
+    }
+    for (row, image) in rows.iter_mut().zip(chosen) {
+        if let Some((_, _, png)) = image {
+            row.set("iconPngHd", base64::encode(png).into());
+        }
+    }
 }
 
 #[test]
@@ -430,7 +492,12 @@ fn icons_never_displace_window_metadata_or_overflow_relay() {
     let mut list = Json::object([("windows", Json::Array(rows))]);
     let mut packed = list.clone();
     let names = vec![Some("示例 \"App\"".to_owned()); 12];
-    add_window_details(&mut packed, vec![Some(vec![42; 1400]); 12], names.clone());
+    add_window_details(
+        &mut packed,
+        vec![Some(vec![42; 1400]); 12],
+        names.clone(),
+        vec![],
+    );
     assert!(packed
         .get("windows")
         .unwrap()
@@ -440,7 +507,7 @@ fn icons_never_displace_window_metadata_or_overflow_relay() {
         .all(|w| w.contains_key("iconPng") && w.str_at("app") == Some("示例 \"App\"")));
     let mut icons = vec![Some(vec![42; 2400]); 12];
     icons[0] = Some(vec![42; 2401]);
-    add_window_details(&mut list, icons, names);
+    add_window_details(&mut list, icons, names, vec![]);
     list.set("directControl", Json::Bool(false));
     assert!(list.to_bytes().unwrap().len() + 16 <= 32_768);
     let rows = list.get("windows").unwrap().as_array().unwrap();
@@ -450,6 +517,30 @@ fn icons_never_displace_window_metadata_or_overflow_relay() {
     assert!(!rows[11].contains_key("iconPng"));
     assert_eq!(rows[11].int_at("id"), Some(11));
     assert_eq!(rows[11].str_at("title").unwrap().chars().count(), 96);
+}
+
+#[test]
+fn icons_upgrade_each_application_once_within_relay_budget() {
+    let mut rows = vec![Json::object([("id", Json::Int(0))]); 6];
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.set("id", Json::Int(index as i64));
+    }
+    let mut list = Json::object([("windows", Json::Array(rows))]);
+    let names = ["A", "A", "B", "C", "D", "E"]
+        .map(|s| Some(s.to_owned()))
+        .to_vec();
+    let mut large = vec![vec![vec![128; 9001], vec![64; 2101], vec![32; 800]]; 6];
+    large[0].clear();
+    add_window_details(&mut list, vec![Some(vec![42; 1400]); 6], names, large);
+    list.set("directControl", Json::Bool(false));
+    assert!(list.to_bytes().unwrap().len() + 16 <= 32_768);
+    let rows = list.get("windows").unwrap().as_array().unwrap();
+    assert!(rows.iter().all(|row| row.contains_key("iconPng")));
+    assert!(!rows[1].contains_key("iconPngHd"));
+    for index in [0, 2, 3, 4, 5] {
+        let png = base64::decode(rows[index].str_at("iconPngHd").unwrap()).unwrap();
+        assert_eq!(png[19], 64);
+    }
 }
 
 fn upgrade(

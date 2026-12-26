@@ -152,7 +152,6 @@ def layout(page, theme):
 
 def settings(page):
     page.locator('#more').tap()
-    page.locator('#settingsButton').tap()
     expect(page.locator('#overlaySheet')).to_be_visible()
 
 
@@ -162,9 +161,9 @@ def files(page):
         {'name': '协作记录与交付清单.pdf', 'mimeType': 'application/pdf', 'buffer': bytes(38_912)},
         {'name': '原始资料与项目讨论要点及其附录-2026-12-25.txt', 'mimeType': 'text/plain', 'buffer': bytes(136_192)},
     ])
-    expect(page.locator('.file-row')).to_have_count(2)
+    expect(page.locator('#attachments .attachment')).to_have_count(2)
     expect(page.locator('#fileStatus')).to_be_hidden()
-    expect(page.locator('#sendFiles')).to_be_enabled()
+    expect(page.locator('#commitText')).to_be_enabled()
 
 
 def screenshot(page, name, theme):
@@ -338,7 +337,7 @@ def visual(browser, theme):
     expect(page.locator('#overlaySheet [role=switch],#overlaySheet [data-open="pairSheet"]')).to_have_count(0)
     theme_group = page.get_by_role('radiogroup', name='外观主题')
     expect(theme_group.get_by_role('radio', name='跟随系统', checked=True)).to_be_visible()
-    expect(page.locator('#shortcutCount')).to_have_text('6 项')
+    expect(page.locator('#shortcutCount')).to_have_text('7 项')
     expect(page.locator('#overlaySheet .sh-head')).to_have_count(1)
     assert page.locator('#overlaySheet .settings-row').evaluate_all('(rows) => rows.every(r => r.offsetHeight >= 44)')
     assert page.locator('#overlaySheet .sh-handle').evaluate(
@@ -375,6 +374,7 @@ def visual(browser, theme):
     if theme == 'light':
         fn_bar(page)
         page.locator('#manageShortcuts').tap()
+        page.locator('#newShortcut').tap()
         page.get_by_role('button', name='Ctrl', exact=True).tap()
         page.get_by_role('button', name='Shift', exact=True).tap()
         page.locator('#combo').tap()
@@ -384,7 +384,8 @@ def visual(browser, theme):
         page.keyboard.press('Escape')
         files(page)
         screenshot(page, '07-file-sheet', theme)
-        page.locator('#cancelFiles').tap()
+        for _ in range(2):
+            page.locator('#attachments button').first.tap()
         expect(page.locator('.file-row')).to_have_count(0)
     assert not errors, errors
     context.close()
@@ -435,6 +436,7 @@ def narrow(browser):
     page.locator('#shortcuts').tap()
     expect(page.locator('#shortcutSheet')).to_be_visible()
     layout(page, 'light')
+    page.locator('#newShortcut').tap()
     picker = page.locator('#combo')
     for group, option, value in (('功能键', 'Home', 'Home'), ('字母数字', '7', '7'),
                                  ('方向键', '向左', 'ArrowLeft'), ('F1–F12', 'F6', 'F6')):
@@ -551,6 +553,7 @@ def shortcuts_and_quality(browser):
     page.keyboard.press('Escape')
     fn_bar(page)
     page.locator('#manageShortcuts').tap()
+    page.locator('#newShortcut').tap()
     for name in ('Ctrl', 'Shift'):
         page.get_by_role('button', name=name, exact=True).tap()
     picker = page.locator('#combo')
@@ -578,15 +581,19 @@ def shortcuts_and_quality(browser):
     picker.tap()
     options.get_by_role('option', name='P', exact=True).tap()
     page.locator('#saveShortcut').tap()
+    page.get_by_role('button', name='更多 Ctrl+Shift+P', exact=True).tap()
     page.get_by_role('button', name='编辑 Ctrl+Shift+P').tap()
     page.locator('#shortcutName').fill('命令面板')
     page.locator('#saveShortcut').tap()
+    page.get_by_role('button', name='更多 命令面板', exact=True).tap()
     page.get_by_role('button', name='上移 命令面板').tap()
-    expect(page.locator('.row-title').nth(1)).to_have_text('命令面板')
+    expect(page.locator('.key-title').first).to_have_text('命令面板')
+    page.get_by_role('button', name='更多 命令面板', exact=True).tap()
     page.get_by_role('button', name='测试 命令面板').tap()
     page.wait_for_function("() => commands.some(m=>m.type==='key'&&m.value==='Ctrl+Shift+P')")
+    page.get_by_role('button', name='更多 Esc', exact=True).tap()
     page.get_by_role('button', name='删除 Esc', exact=True).tap()
-    expect(page.locator('.row-title')).to_have_count(2)
+    expect(page.locator('.chord')).to_have_count(1)
     page.evaluate("key=>localStorage.setItem(key,'hd')", QUALITY_STORAGE)
     page.reload()
     page.wait_for_function('() => !!window.ctl')
@@ -603,7 +610,7 @@ def shortcuts_and_quality(browser):
     page.locator('#manageShortcuts').tap()
     page.once('dialog', lambda dialog: dialog.accept())
     page.locator('#restore').tap()
-    expect(page.locator('.row-title').first).to_have_text('Ctrl+C')
+    expect(page.locator('.chord').first).to_have_text('Esc')
 
     page.evaluate("key=>localStorage.setItem(key,'corrupted')", QUALITY_STORAGE)
     page.reload()
@@ -629,6 +636,7 @@ def shortcut_phrases(browser):
     expect(keys).to_have_attribute('aria-pressed', 'true')
     expect(content).to_be_hidden()
     phrases.tap()
+    page.locator('#newShortcut').tap()
     expect(phrases).to_have_attribute('aria-pressed', 'true')
     expect(page.locator('#shortcutModifiers')).to_be_hidden()
     expect(page.locator('#combo')).to_be_hidden()
@@ -642,17 +650,18 @@ def shortcut_phrases(browser):
     phrases.tap()
     expect(preview).to_have_text(original)
     page.locator('#saveShortcut').tap()
-    expect(page.locator('.row-title').last).to_have_text(original)
-    page.get_by_role('button', name='上移 ' + original).tap()
-    expect(page.locator('.row-title').nth(-2)).to_have_text(original)
+    expect(page.locator('.chord').last).to_have_text(original)
+    expect(page.get_by_role('button', name='更多 ' + original)).to_be_visible()
 
     page.reload()
     page.wait_for_function('() => !!window.ctl')
     page.evaluate('deliver', CATALOG)
     stage(page)
     fn_bar(page)
-    expect(page.locator('#keys button').nth(-2)).to_have_text(original)
+    expect(page.locator('#keys button').last).to_have_text(original)
     page.locator('#manageShortcuts').tap()
+    phrases.tap()
+    page.get_by_role('button', name='更多 ' + original).tap()
     page.get_by_role('button', name='编辑 ' + original).tap()
     expect(phrases).to_have_attribute('aria-pressed', 'true')
     expect(content).to_have_value(original)
@@ -662,18 +671,49 @@ def shortcut_phrases(browser):
     name.fill(label)
     expect(preview).to_have_text(revised)
     page.locator('#saveShortcut').tap()
-    expect(page.locator('.row-title').nth(-2)).to_have_text(label)
+    expect(page.locator('.key-title').last).to_have_text(label)
     page.keyboard.press('Escape')
     fn_bar(page)
-    page.locator('#keys').get_by_role('button', name=label, exact=True).tap()
+    page.locator('#keys').get_by_role('button', name=label, exact=True).focus()
+    page.keyboard.press('Enter')
     message = page.wait_for_function("() => commands.find(m => m.type === 'text')").json_value()
     assert (message['value'], message['leaseId'], message['windowId']) == (revised, 'fixture', 'editor')
     assert page.evaluate("commands.filter(m => m.type === 'text').length") == 1
     page.evaluate("m => deliver({type:'ack', seq:m.seq, leaseId:m.leaseId})", message)
     page.locator('#manageShortcuts').tap()
+    page.get_by_role('button', name='更多 ' + label).tap()
     page.get_by_role('button', name='删除 ' + label).tap()
-    expect(page.locator('.row-title')).to_have_count(6)
+    expect(page.locator('.chord')).to_have_count(0)
     assert page.evaluate('(key)=>JSON.parse(localStorage.getItem(key)).items.every(x=>x.kind==="keys")', STORAGE)
+    assert not errors, errors
+    context.close()
+
+
+def icon_resolutions(browser):
+    context, page, errors = setup(browser, 'light')
+    # An app may have several windows, but the catalogue carries one large PNG.
+    # Verify full-resolution decoding, catalogue updates and old-client fallback.
+    small, medium, large, oversized = page.evaluate("""() => [24,64,128,256].map(edge => {
+      const canvas=document.createElement('canvas');
+      canvas.width=canvas.height=edge;
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle='#238456';
+      ctx.fillRect(0,0,edge,edge);
+      return canvas.toDataURL().split(',')[1];
+    })""")
+    windows = [dict(row) for row in CATALOG['windows']]
+    windows[0]['iconPng'] = small
+    windows[1].update(app=windows[0]['app'], iconPng=small, iconPngHd=large)
+    catalog = {**CATALOG, 'windows': windows}
+    page.evaluate('deliver', catalog)
+    expect(page.locator('.app-slide[aria-pressed=true] canvas')).to_have_attribute('width', '128')
+    stage(page)
+    active = page.locator('#activeIcon canvas')
+    expect(active).to_have_attribute('width', '128')
+    for value, edge in [(medium, 64), (oversized, 24), (large, 128), (large[:40], 24), (None, 24)]:
+        windows[1]['iconPngHd'] = value
+        page.evaluate('deliver', catalog)
+        expect(active).to_have_attribute('width', str(edge))
     assert not errors, errors
     context.close()
 
@@ -838,7 +878,7 @@ def vendor_components(browser):
         if data.get('offset') == chunk:
             pending.append(route)
             return
-        route.fulfill(json={'ok': True, 'received': chunk, 'name': 'note.txt', 'location': 'fixture'},
+        route.fulfill(json={'ok': True, 'received': chunk, 'name': 'note.txt', 'location': 'fixture', 'reference': r'D:\fixture\note.txt'},
                       headers={'X-NX': '2'})
 
     page.route('**/v2/files/upload', upload)
@@ -846,22 +886,17 @@ def vendor_components(browser):
     page.locator('#fileInput').set_input_files(
         {'name': 'note.txt', 'mimeType': 'text/plain', 'buffer': bytes(2 * chunk)})
     with page.expect_request(lambda r: r.url.endswith('/v2/files/upload') and r.post_data_json.get('offset') == chunk):
-        page.locator('#sendFiles').tap()
-    visible_percent('#filePercent', 50)
-    expect(page.locator('#fileSheet .file-picker')).to_be_hidden()
-    expect(page.locator('#sendFiles')).to_be_hidden()
-    expect(page.locator('#fileProgressPanel progress:visible')).to_have_count(1)
-    expect(page.locator('#fileBatch')).to_be_hidden()
-    expect(page.locator('#fileCurrent')).to_have_js_property('position', .5)
-    expect(page.locator('#fileCurrentSize')).to_have_text('24.0 KB / 48.0 KB')
+        page.locator('#commitText').tap()
+    expect(page.locator('#fileStatus')).to_contain_text('50%')
+    expect(page.locator('#fileTotal')).to_have_js_property('position', .5)
     assert len(pending) == 1 and actions == ['start', 'chunk', 'chunk'], actions
     pending.pop().fulfill(json={'ok': True, 'received': 2 * chunk}, headers={'X-NX': '2'})
-    expect(page.locator('#savedFiles .saved-file')).to_have_count(1)
-    expect(page.locator('#fileProgressPanel')).to_be_hidden()
+    sent = page.wait_for_function("() => commands.find(m=>m.type==='text' && m.value.includes('note.txt'))").json_value()
     assert actions == ['start', 'chunk', 'chunk', 'finish'], actions
-    page.keyboard.press('Escape')
-    expect(page.locator('#fileSheet')).to_be_hidden()
-    expect(page.locator('#files')).to_be_focused()
+    page.evaluate("m => deliver({type:'ack', seq:m.seq, leaseId:m.leaseId})", sent)
+    expect(page.locator('#attachments')).to_be_hidden()
+    expect(page.locator('#fileTotal')).to_be_hidden()
+    page.locator('#keyboard').tap()
 
     extras, sheet = page.locator('#more'), page.locator('#actionsSheet')
 
@@ -997,7 +1032,7 @@ def motions(browser):
     close_keyboard(page)
     for trigger, target in (('pick','filmstripTray'), ('home','accountSheet'),
                             ('settingsButton','overlaySheet'), ('historyButton','historySheet'),
-                            ('more','actionsSheet'), ('files','fileSheet')):
+                            ('more','overlaySheet'),):
         nested = trigger in ('settingsButton', 'historyButton')
         if nested:
             page.locator('#more').tap()
@@ -1156,6 +1191,7 @@ def main():
         gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
+        icon_resolutions(browser)
         landing(browser)
         draft_review(browser)
         vendor_components(browser)

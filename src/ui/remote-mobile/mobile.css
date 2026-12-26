@@ -267,7 +267,7 @@ small { font-size: 12px; }
 #commitText { background: var(--accent); color: var(--accent-ink); margin-left: 4px; }
 #commitText:disabled { background: var(--accent-soft); color: var(--muted); opacity: .8; }
 #commitText .ico { width: 24px; height: 24px; stroke-width: 2; }
-#attachments { display: flex; gap: 9px; flex: none; max-width: 46%; overflow-x: auto; scrollbar-width: none; overscroll-behavior-inline: contain; }
+#attachments { display: flex; gap: 9px; flex: none; max-width: 100%; overflow-x: auto; scrollbar-width: none; overscroll-behavior-inline: contain; }
 .attachment { flex: none; position: relative; padding: 4px 3px 2px 0; }
 .attachment .thumb {
   display: flex; width: clamp(62px,21vw,82px); height: clamp(44px,15.4vw,60px); overflow: hidden;
@@ -285,22 +285,38 @@ small { font-size: 12px; }
   .kbd-sheet { padding: 9px 12px max(10px,var(--safe-bottom)); }
   #systemBar { margin-top: 4px; }
 }
-#quickBar { display: flex; align-items: center; gap: 4px; }
-#keys { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-inline: contain; }
-#keys .quick-track { display: flex; gap: 6px; }
+#quickBar {
+  display: grid; grid-template-columns: minmax(0,1fr) 44px;
+  align-items: center; gap: 5px clamp(12px,6vw,28px); --key-gap: clamp(5px,2vw,10px);
+  padding-inline: min(2vw,8px);
+}
+#arrowKeys { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: var(--key-gap); }
+#arrowKeys button { display: grid; place-items: center; }
+#arrowKeys .ico { width: 22px; height: 22px; stroke-width: 2.35; }
+[data-key="ArrowLeft"] .ico { rotate: 180deg; }
+[data-key="ArrowUp"] .ico { rotate: -90deg; }
+[data-key="ArrowDown"] .ico { rotate: 90deg; }
+#keys { grid-area: 2/1/3/-1; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-inline: contain; }
+#keys .quick-track { display: flex; gap: var(--key-gap); touch-action: pan-y pinch-zoom; }
+#keys .quick-cap { flex: 0 0 calc((100% - 3 * var(--key-gap)) / 4); }
 #keys[data-before], #keys[data-after] {
   overflow: hidden; touch-action: pan-y pinch-zoom;
   mask-image: linear-gradient(to right, transparent, black var(--fade-left, 0px), black calc(100% - var(--fade-right, 0px)), transparent);
 }
 #keys[data-before] { --fade-left: 12px; }
 #keys[data-after] { --fade-right: 12px; }
-.quick-cap { position: relative; isolation: isolate; flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-inline: 8px; font-size: 12px; font-weight: 600; }
-.quick-cap::before, #manageShortcuts::before { content: ""; position: absolute; z-index: -1; inset: 7px 0; border-radius: var(--radius-pill); background: var(--surface-inset); }
-#manageShortcuts { position: relative; isolation: isolate; color: var(--accent-ink); }
-#manageShortcuts::before { inset-inline: 7px; background: var(--accent); }
-#manageShortcuts .ico { width: 15px; height: 15px; stroke-width: 2.4; }
+.quick-cap {
+  position: relative; isolation: isolate; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; padding-inline: 5px; font-size: 14px; font-weight: 570;
+}
+.quick-cap::before, #manageShortcuts::before {
+  content: ""; position: absolute; z-index: -1; inset: 2px 0; border-radius: 12px; background: var(--key);
+}
+#manageShortcuts { grid-area: 1/2; position: relative; isolation: isolate; }
+#manageShortcuts::before { background: transparent; border: 1.5px solid var(--grip); }
+#manageShortcuts .ico { width: 22px; height: 22px; stroke-width: 2.3; }
 .quick-cap:enabled:active, #manageShortcuts:enabled:active { background: transparent; }
-.quick-cap:enabled:active::before { background: var(--accent-soft); }
+.quick-cap:enabled:active::before, #manageShortcuts:enabled:active::before { background: var(--accent-soft); }
 #inputUpdate { color: var(--muted); font-size: 12px; position: absolute; inset: 4px 8px auto auto; }
 #resumeInput {
   position: absolute; z-index: 10; inset: 25% auto auto 50%; transform: translateX(-50%);
@@ -369,11 +385,11 @@ small { font-size: 12px; }
 .app-track:has(> :only-child) { justify-content: center; }
 .app-slide {
   flex: 0 0 25.6%; display: grid; place-items: center; padding: 0; min-width: 0; cursor: grab;
-  height: clamp(52px,min(25cqw,26cqh),118px); touch-action: pan-y pinch-zoom;
+  height: clamp(52px,min(21cqw,24cqh),95px); touch-action: pan-y pinch-zoom;
 }
 .app-slide:enabled:active { cursor: grabbing; opacity: 1; background: none; }
 #choices .app-slide .win-icon {
-  width: clamp(46px,min(22cqw,23cqh),96px); height: auto; aspect-ratio: 1;
+  width: clamp(42px,min(16cqw,20cqh),68px); height: auto; aspect-ratio: 1;
   font-size: clamp(25px,min(10cqw,11cqh),42px); border-radius: 27%; pointer-events: none;
   transition: none;
 }
@@ -473,7 +489,7 @@ small { font-size: 12px; }
   min-height: 52px; padding: 0 14px; border-radius: 0; font-size: 15px; font-weight: 500;
 }
 .win-row + .win-row, .settings-row + .settings-row,
-.shortcut-row + .shortcut-row, .file-row + .file-row, .history-row + .history-row {
+.shortcut-row + .shortcut-row, .history-row + .history-row {
   border-top: 1px solid var(--border-subtle);
 }
 .sec-title, .section-label { margin: 0 4px 6px; color: var(--muted); font-size: 13px; }
@@ -525,7 +541,7 @@ small { font-size: 12px; }
 .settings-choice-row { flex-wrap: wrap; row-gap: 0; }
 .settings-version { text-align: center; color: var(--muted); font-size: 12px; padding-top: 4px; }
 .connection-line { flex-wrap: wrap; gap: 6px 10px; min-height: 52px; }
-.connection-line strong, #connectionRoute, .file-target, #fileLocation, #fileStatus, .inline-error { overflow-wrap: anywhere; }
+.connection-line strong, #connectionRoute, #fileStatus, .inline-error { overflow-wrap: anywhere; }
 .connection-line strong { flex: 1; min-width: 70px; font-weight: 600; }
 #connectionRoute, #link, #permission { color: var(--muted); font-size: 13px; }
 #link { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
@@ -636,19 +652,35 @@ small { font-size: 12px; }
 .key-chip { padding-inline: 10px; font-size: 13px; }
 #shortcutPreview { flex: 1; min-width: 0; padding-inline: 2px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 #clearShortcut, #saveShortcut { flex: none; }
-.shortcut-list:not(:empty) { padding: 0 6px; }
-.shortcut-row, .file-row { display: flex; align-items: center; min-height: 50px; gap: 4px; }
-.shortcut-row { gap: 0; }
-.shortcut-row .ico { width: 18px; height: 18px; }
-.shortcut-row button:last-child { color: var(--danger); }
-.row-title { flex: 1; min-width: 0; padding-inline: 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#screen #shortcutSheet {
+  height: calc(94% - var(--safe-top)); border-radius: min(13vw,56px) min(13vw,56px) 0 0;
+}
+#screen #shortcutSheet .sh-head { padding-inline: 10px 0; }
+#screen :is(#shortcutSheet,#overlaySheet) .sh-head h2 { font-size: 20px; font-weight: 640; }
+#shortcutSheet .sh-body { gap: 8px; }
+#shortcutSheet .shortcut-kinds button { font-size: 16px; }
+#items { border-radius: 0; padding: 0; }
+.shortcut-row {
+  display: grid; position: relative; grid-template-columns: 44px minmax(0,1fr) 44px; align-items: center;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.shortcut-row .ico { width: 19px; height: 19px; }
+.reorder { color: var(--muted); touch-action: none; cursor: grab; }
+.shortcut-row.moving { z-index: 2; position: relative; background: var(--sheet-recess); border-radius: 12px; }
+.shortcut-label {
+  display: flex; gap: 8px; align-items: center; padding: 0 6px;
+  text-align: left; min-height: clamp(52px,7.5vh,64px); min-width: 0;
+}
+.chord, .key-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chord { min-width: min(40%,82px); font-size: 16px; font-weight: 610; }
+.key-title { min-width: 0; color: var(--muted); font-size: 15px; }
+.key-title:empty { display: none; }
+.shortcut-actions { grid-column: 1/-1; display: flex; justify-content: space-around; padding-bottom: 4px; }
+.shortcut-actions button:last-child { color: var(--danger); }
+#restore, .empty-shortcuts { font-size: 14px; color: var(--muted); justify-self: center; }
+#items:has(.empty-shortcuts) { display: grid; }
 @media (min-width: 346px) and (max-width: 380px) {
   #overlaySheet .settings-choice-row { padding-inline: 14px; column-gap: 11px; font-size: 15px; }
-}
-@media (max-width: 380px) {
-  .shortcut-row { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); padding-block: 8px 3px; }
-  .shortcut-row .icon-button { width: 100%; }
-  .row-title { grid-column: 1 / -1; font-weight: 550; overflow-wrap: anywhere; white-space: normal; }
 }
 @media (max-width: 345px) {
   .settings-list .settings-choice-row { display: grid; grid-template-columns: 1fr; row-gap: 1px; padding-block: 9px 4px; }
@@ -660,35 +692,21 @@ small { font-size: 12px; }
   .window-actions { gap: 0; }
 }
 
-/* File names can be much wider than the phone. Give the progress value its own column. */
-.file-target, .file-info small, .file-progress-label small, #fileCurrentSize, #fileLocation { color: var(--muted); }
-.file-target { font-size: 14px; padding-inline: 4px; }
-.file-picker { padding: 5px 8px; }
-#chooseFiles { display: flex; align-items: center; text-align: start; gap: 10px; width: 100%; border-radius: 12px; }
-#chooseFiles span { flex: 1; }
-#selectedFiles:not(:empty) { border-top: 1px solid var(--border-subtle); margin-inline: 6px; }
-.file-info { flex: 1; min-width: 0; }
-.file-name { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.upload-progress, #fileBatch {
-  display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; min-width: 0; max-width: 100%;
-}
-.file-progress-label {
-  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; min-width: 0; align-items: baseline;
-}
 number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
-#filePercent { font-size: 16px; white-space: nowrap; }
-#fileBatch { margin-top: 6px; }
-.upload-progress progress {
-  appearance: none; width: 100%; min-width: 0; height: 6px; border: 0;
+.draft-files { min-width: 0; width: 100%; }
+.draft-files:not(:has(#attachments:not([hidden]),#fileStatus:not([hidden]))) { display: none; }
+.transfer { display: flex; gap: 10px; align-items: center; padding-inline: 6px; }
+#fileStatus { font-size: 13px; font-variant-numeric: tabular-nums; }
+#fileStatus.inline-error { padding-block: 4px; }
+#fileTotal {
+  flex: 1; min-width: 0; appearance: none; height: 5px; border: 0;
   border-radius: var(--radius-pill); background: var(--sheet-recess); overflow: hidden;
 }
-.upload-progress progress::-webkit-progress-bar { background: var(--sheet-recess); }
-.upload-progress progress::-webkit-progress-value { border-radius: var(--radius-pill); background: var(--accent); }
-.upload-progress progress::-moz-progress-bar { border-radius: var(--radius-pill); background: var(--accent); }
-.saved-file { display: flex; align-items: center; gap: 8px; padding-block: 4px; }
-.saved-file .ico { color: var(--ok); }
-#fileTarget:empty, #savedFiles:empty, #fileLocation:empty { display: none; }
-#fileStatus { font-size: 14px; }
+#fileTotal::-webkit-progress-bar { background: var(--sheet-recess); }
+#fileTotal::-webkit-progress-value { border-radius: var(--radius-pill); background: var(--accent); }
+#fileTotal::-moz-progress-bar { border-radius: var(--radius-pill); background: var(--accent); }
+#cancelFiles { font-size: 14px; min-width: 44px; }
+#screen:is(:fullscreen,.immersive) .draft-row:has(#attachments:not([hidden])) { flex-direction: column; align-items: stretch; gap: 2px; }
 
 .overlay-sheet { background: var(--surface-card); border-radius: 20px 20px 0 0; }
 :root[data-appearance="dark"] .overlay-sheet { --compact-card: #1e2023; --sheet-recess: #2c2e32; }
@@ -726,12 +744,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 /* Leave room for the editor even when the on-screen keyboard shrinks the viewport. */
 #work:has(#kbdSheet:not([inert])) .stage { --controls-min: 184px; }
 #work:has(#kbdSheet:not([inert]) #attachments:not([hidden])) .stage { --controls-min: 202px; }
-#work:has(#quickBar:not([hidden])) .stage { --controls-min: 232px; }
-#work:has(#quickBar:not([hidden])):has(#attachments:not([hidden])) .stage { --controls-min: 250px; }
-#quickBar { padding-block: 3px; }
-#quickBar .quick-cap, #quickBar #manageShortcuts { min-height: 40px; }
-#quickBar button::before { inset-block: 4px; border-radius: 9px; }
-#quickBar .quick-cap::before { background: var(--key); }
+#work:has(#quickBar:not([hidden])) .stage { --controls-min: 216px; }
+#work:has(#quickBar:not([hidden])):has(#attachments:not([hidden])) .stage { --controls-min: 270px; }
 #notice {
   position: absolute; z-index: 24; left: 50%; top: max(12px,env(safe-area-inset-top)); transform: translateX(-50%);
   width: max-content; max-width: calc(100% - 24px); padding: 8px 12px; border-radius: var(--radius-pill);
@@ -743,7 +757,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 .spin .sync-loading { display: block; transform-origin: center; animation: rotate var(--dur-spin) linear infinite; }
 @keyframes rotate { to { transform: rotate(360deg); } }
 @media(max-width: 380px) {
-  #keys .quick-track { gap: 4px; }
+  #quickBar .quick-cap { font-size: 13px; }
   .settings-list .settings-choice-row { padding-inline: 10px; gap: 6px; font-size: 14px; }
 }
 @media(max-width: 345px) {
@@ -790,6 +804,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @container workspace (max-height: 360px) and (max-width: 559px) {
   #screen:has(#kbdSheet:not([inert])) .c-top { display: none; }
   #screen .kbd-sheet { max-height: 100%; }
+  #screen:not(:fullscreen,.immersive) #work:has(#quickBar:not([hidden])) #bar { height: 22px; }
+  #work:has(#quickBar:not([hidden])) .stage { --controls-min: 200px; }
   #systemText { max-height: 44px; }
 }
 @container workspace (max-height: 285px) {
@@ -801,7 +817,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:not([inert])) #bar { height: 8px; }
   #work:has(#kbdSheet:not([inert])) .stage { --controls-min: 135px; }
   #work:has(#kbdSheet:not([inert]) #attachments:not([hidden])) .stage { --controls-min: 155px; }
-  #work:has(#quickBar:not([hidden])) .stage { display: none; }
+  #work:has(#quickBar:not([hidden])) .stage { --controls-min: 172px; }
 }
 /* A shared pivot, stable across the live viewport, picker and settings. */
 #fullSlot { display: flex; }
@@ -827,7 +843,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen .overlay-sheet .sh-head { padding-inline: 8px; }
 #screen .overlay-sheet .sh-head h2 { font-weight: 570; font-size: 17px; }
 #screen .settings-list .settings-row { border: none; padding-inline: 8px; font-size: 15px; font-weight: 510; }
-#overlaySheet .settings-list .settings-row { min-height: clamp(50px,8vh,70px); }
+#screen #overlaySheet .settings-row { min-height: clamp(52px,8vh,68px); border-bottom: 1px solid var(--border-subtle); }
 #screen .settings-row .ico { stroke-width: 2; }
 #screen :is(.choice-seg,.shortcut-kinds)::before { background: none; }
 #screen :is(.choice-seg,.shortcut-kinds) button:is([aria-checked="true"],[aria-pressed="true"])::before {
@@ -848,18 +864,23 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   background: var(--paper); border: none; border-radius: 0;
 }
 #screen:not(:fullscreen,.immersive) .draft-row { display: contents; }
-#screen:not(:fullscreen,.immersive) #attachments { grid-column: 1/-1; max-width: 100%; }
+#screen:not(:fullscreen,.immersive) .draft-files { grid-area: 1/1/2/-1; }
 #screen:not(:fullscreen,.immersive) #systemBar { display: contents; }
 #screen:not(:fullscreen,.immersive) #files { grid-area: 2/1; }
 #screen:not(:fullscreen,.immersive) #systemText { grid-area: 2/2; }
 #screen:not(:fullscreen,.immersive) #fnKey { grid-area: 2/3; }
 #screen:not(:fullscreen,.immersive) #kbdSheet #keyboard { grid-area: 2/4; }
 #screen:not(:fullscreen,.immersive) #commitText { grid-area: 2/5; margin: 0; }
-#screen:not(:fullscreen,.immersive) #attachments { grid-row: 1; }
 #screen:not(:fullscreen,.immersive) #quickBar { grid-row: 3; }
-#screen:not(:fullscreen,.immersive) #systemText { padding: 10px; background: var(--surface-inset); border-radius: 18px; font-size: 16px; }
-#screen:not(:fullscreen,.immersive) #quickBar { grid-column: 1/-1; padding-top: 6px; }
+#screen:not(:fullscreen,.immersive) #systemText { width: calc(100% - 8px); padding: 10px 12px; background: var(--surface-inset); border-radius: 18px; font-size: 16px; }
+#screen:not(:fullscreen,.immersive) #quickBar { grid-column: 1/-1; padding-top: 10px; }
 #fnKey { font-size: 15px; font-weight: 600; }
+#quickBar:not([hidden]) #keys { animation: reveal .36s var(--ease-spring) .045s backwards; }
+@media(max-height: 440px) {
+  #screen:not(:fullscreen,.immersive) #quickBar { padding-top: 3px; row-gap: 0; }
+  #screen #shortcutSheet .sh-handle { height: 18px; }
+  #quickBar .quick-cap { font-size: 13px; }
+}
 #screen #commitText:not(:disabled) { background: var(--accent); color: var(--accent-ink); }
 #screen .sh-handle { height: 34px; }
 #screen .sheet-content { overscroll-behavior: contain; }

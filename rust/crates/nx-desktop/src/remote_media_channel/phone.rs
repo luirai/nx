@@ -9,7 +9,7 @@ const ANNEX_PROTOCOL: &str = "annexb-v1";
 const ANNEX_CODEC: &str = "avc1.42401F";
 pub(super) const MAX_PHONE_PAYLOAD: usize = 262_144 - 16;
 // Leave room for the logical media version added by the capture worker.
-const PHONE_VERSION_HEADER: usize = 32;
+const PHONE_VERSION_HEADER: usize = 64;
 
 #[cfg(windows)]
 mod baseline;
@@ -84,6 +84,7 @@ pub(super) fn bind_packet(
     media_epoch: u64,
     fragmented: bool,
     overlay: bool,
+    scene_depth: u8,
 ) -> io::Result<Frame> {
     if media_epoch == 0 {
         return Ok(frame);
@@ -102,6 +103,10 @@ pub(super) fn bind_packet(
         .ok_or(ErrorKind::InvalidData)?;
     let mut meta = Json::parse_bytes(header).map_err(io::Error::other)?;
     meta.set("media_epoch", Json::Int(media_epoch as i64));
+    // Only the nesting level crosses the wire. Keep HWNDs on the host.
+    if scene_depth != 0 {
+        meta.set("sceneDepth", Json::Int(scene_depth.into()));
+    }
     // Encoded phone frames already reserve this flag. Leave legacy frames
     // at their original byte count when no local cursor was negotiated.
     if overlay || meta.get("overlay").is_some() {
@@ -438,7 +443,8 @@ mod tests {
         assert_eq!(first.bool_at("overlay"), Some(false));
         for overlay in [false, true] {
             let packet = phone_packet((frame(&jpeg), source)).unwrap();
-            let bound = metadata(bind_packet(packet, 1, true, overlay).unwrap());
+            let bound = metadata(bind_packet(packet, 1, true, overlay, 2).unwrap());
+            assert_eq!(bound.get("sceneDepth"), Some(&Json::Int(2)));
             assert_eq!(bound.bool_at("overlay"), Some(overlay));
         }
         let video =

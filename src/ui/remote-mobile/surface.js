@@ -250,7 +250,9 @@ export function directory(select){
   async function decode(encoded){
     const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
     const header=new DataView(bytes.buffer);
-    if(header.getUint32(16)!==24||header.getUint32(20)!==24)return;
+    if(bytes.length<33||header.getUint32(8)!==13||header.getUint32(12)!==0x49484452)return;
+    const edge=header.getUint32(16);
+    if(edge!==header.getUint32(20)||edge>128||(edge!==24&&edge<32))return;
     const data=new Blob([bytes],{type:'image/png'});
     let image,uri;
     try{
@@ -262,8 +264,9 @@ export function directory(select){
         image.src=uri=URL.createObjectURL(data);
         await image.decode();
       }
+      if(image.width!==edge||image.height!==edge)return;
       const canvas=document.createElement('canvas');
-      canvas.width=canvas.height=24;
+      canvas.width=canvas.height=edge;
       const ctx=canvas.getContext('2d');
       ctx.drawImage(image,0,0);
       return canvas;
@@ -272,26 +275,36 @@ export function directory(select){
       if(uri)URL.revokeObjectURL(uri);
     }
   }
+  function artwork(data,limit){
+    if(typeof data!=='string'||data.length>limit||!data.startsWith('iVBORw0KGgo'))return;
+    if(!symbols.has(data)){
+      // Up to 48 decoded 128px PNGs (3 MiB of RGBA). Release bitmap handles
+      // and object URLs in decode, retaining just the rendered source canvas.
+      if(symbols.size>=48)symbols.delete(symbols.keys().next().value);
+      symbols.set(data,decode(data).catch(()=>null));
+    }
+    return symbols.get(data);
+  }
   function identity(w){
     const badge=el('win-icon');
     badge.setAttribute('aria-hidden','true');
     if(isScreen(w)){badge.append(icon('desktop'));return badge}
     badge.classList.add('fallback');
     badge.textContent=Array.from((w.app||w.label||w.title||'').trim())[0]?.toUpperCase()||'·';
-    const data=w.iconPng;
-    if(typeof data==='string'&&data.length<=3200&&data.startsWith('iVBORw0KGgo')){
-      if(!symbols.has(data)){
-        if(symbols.size>=48)symbols.delete(symbols.keys().next().value);
-        symbols.set(data,decode(data).catch(()=>null));
-      }
-      symbols.get(data).then(image=>{
-        if(!image||!badge.isConnected)return;
-        const canvas=image.cloneNode();
-        canvas.getContext('2d').drawImage(image,0,0);
-        badge.classList.remove('fallback');
-        badge.replaceChildren(canvas);
-      });
-    }
+    // The desktop sends a single larger image per app. Keep the original
+    // per-window PNG as fallback for old computers and damaged artwork.
+    const key=groupKey(w);
+    const shared=key!=='other'&&rows.find(row=>row.iconPngHd&&groupKey(row)===key);
+    const large=artwork(shared?.iconPngHd,16384);
+    const small=()=>artwork(w.iconPng,3200);
+    const picture=large?large.then(image=>image||small()):small();
+    picture?.then(image=>{
+      if(!image||!badge.isConnected)return;
+      const canvas=image.cloneNode();
+      canvas.getContext('2d').drawImage(image,0,0);
+      badge.classList.remove('fallback');
+      badge.replaceChildren(canvas);
+    });
     return badge;
   }
   function showRows(items,withIcons,animate=false){
@@ -411,7 +424,7 @@ export function directory(select){
   },update(items,selected,fallbackTitle=''){
     const changed=selected&&selected!==current;
     const same=selected===current&&items.length===rows.length&&items.every((w,i)=>
-      ['id','kind','app','label','title','control','primary','iconPng'].every(k=>w[k]===rows[i][k]));
+      ['id','kind','app','label','title','control','primary','iconPng','iconPngHd'].every(k=>w[k]===rows[i][k]));
     rows=items;current=selected;
     mount(!current);
     const target=rows.find(w=>w.id===selected);
