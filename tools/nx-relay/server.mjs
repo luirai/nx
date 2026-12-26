@@ -56,7 +56,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'f422c3affc1338849edb8a0426c31582a9d60f91985fa95fc5cd8f7fb59ba2c2' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'daaac312bb4a6e4dc06cc582e80a491bbbf09a94aae3aa024701ee03d201c761' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -170,6 +170,8 @@ function verify(req, upgrade = false) {
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
   const [url, query, extra] = req.url.split('?');
+  if (!upgrade && req.method === 'GET' && req.url === '/manifest.webmanifest')
+    return { manifestEntry: '/' };
   if (!upgrade && req.method === 'GET' &&
       (url === '/' || (h['sec-fetch-dest'] === 'document' &&
         /^\/(?!(?:_relay|assets)(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
@@ -189,6 +191,10 @@ function verify(req, upgrade = false) {
   const [, id, p, path] = m;
   bytes(id, 16);
   bytes(p, 16);
+  if (!upgrade && req.method === 'GET' && path === 'manifest.webmanifest') {
+    check(query === undefined);
+    return { manifestEntry: `/h/${id}/${p}/` };
+  }
   const hst = hosts.get(id);
   check(!/[?#%]/.test(path) && !path.includes('..') && !path.includes('//'));
   const revoked = revokedSlots.get(id + p) > Date.now();
@@ -225,7 +231,7 @@ function scriptPolicy(body) {
 }
 function startup(state) {
   const shell = complete && index.split('<!-- nx-startup -->')[1]?.split('<!-- /nx-startup -->')[0];
-  if (shell) return index.split('<body>')[0] + '<body>' +
+  if (shell) return index.split('<body>')[0].replace('./manifest.webmanifest', '/manifest.webmanifest') + '<body>' +
     shell.replace('data-state="boot"', 'data-state="' + state + '"') + '</body></html>';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -330,10 +336,17 @@ async function request(req, res) {
       const files = generationFor(generation);
       if (!files) return reply(res, complete ? 409 : 503, '');
       if (query && query !== generation) return reply(res, 409, '');
+      if (file === 'manifest.webmanifest' && generation === version) return reply(res, 404, '');
       if (!files.has(file)) return reply(res, 404, '');
       return reply(res, 200, files.get(file), assetType(file), immutable);
     }
     const info = verify(req);
+    if (info?.manifestEntry) {
+      const type = assetType('manifest.webmanifest');
+      if (!complete) return reply(res, 503, '', type);
+      return reply(res, 200, assets.get('manifest.webmanifest').toString('utf8')
+        .replaceAll('__NX_ENTRY__', info.manifestEntry), type);
+    }
     if (info?.landing) return reply(res, 200, startup(complete ? 'missing' : 'assets'), 'text/html');
     if (!info) return req.method === 'GET' && slotEntry.test(req.url.replace(/\?$/, ''))
       ? reply(res, 503, complete ? assets.get('index.html') : startup('assets'), 'text/html') : reply(res);

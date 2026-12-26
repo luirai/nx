@@ -85,11 +85,18 @@ test('mobile entry and versioned scripts work without microphone or worker acces
     assert.doesNotMatch(asset.body.toString(), /new Worker\(|SpeechRecognition|\/assets\/speech\//);
   }
   const base = '/assets/' + version + '/';
-  assert.ok(page.body.toString().includes('href="' + base + 'manifest.webmanifest"'));
-  const manifest = await get(base + 'manifest.webmanifest');
-  assert.equal(manifest.code, 200);
-  assert.match(manifest.headers['content-type'], /^application\/manifest\+json/);
-  assert.equal(JSON.parse(manifest.body).name, 'ChatGPTnx');
+  const slot = '/h/' + 'A'.repeat(22) + '/' + 'A'.repeat(22) + '/';
+  assert.ok(page.body.toString().includes('href="/manifest.webmanifest"'));
+  assert.ok(offline.body.toString().includes('href="./manifest.webmanifest"'));
+  for (const entry of ['/', slot]) {
+    const manifest = await get(entry + 'manifest.webmanifest');
+    assert.equal(manifest.code, 200);
+    assert.match(manifest.headers['content-type'], /^application\/manifest\+json/);
+    const data = JSON.parse(manifest.body);
+    assert.equal(data.name, 'ChatGPTnx');
+    assert.equal(data.start_url, entry);
+    assert.equal(data.scope, entry);
+  }
   for (const size of [32, 180, 192, 512]) {
     const icon = await get(base + 'nx-icon-' + size + '.png');
     assert.equal(icon.code, 200);

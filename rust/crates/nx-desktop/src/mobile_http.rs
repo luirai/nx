@@ -2009,7 +2009,9 @@ pub fn asset_version() -> String {
 fn asset(name: &str, query: Option<&str>) -> Option<Response> {
     let file = crate::assets::mobile_asset(name)?;
     let version = asset_version();
-    if (query.is_some() || name != "index.html") && query != Some(&format!("v={version}")) {
+    if (query.is_some() || !matches!(name, "index.html" | "manifest.webmanifest"))
+        && query != Some(&format!("v={version}"))
+    {
         return Some(Response::error(409));
     }
     let mut data = String::new();
@@ -2018,6 +2020,9 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
             return Some(Response::error(503));
         };
         data = text.replace("__NXV__", &version);
+    }
+    if name == "manifest.webmanifest" {
+        data = data.replace("__NX_ENTRY__", "/");
     }
     if name == "index.html" {
         for name in ["app.js", "tokens.css", "mobile.css"] {

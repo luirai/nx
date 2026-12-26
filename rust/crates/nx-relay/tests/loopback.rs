@@ -603,12 +603,10 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert!(!text.contains("__SRI_"));
     assert!(text.contains(&format!("app.js?v={version}")));
     let public_base = format!("/assets/{version}/");
-    assert!(text.contains(&format!(
-        "rel=\"manifest\" href=\"{public_base}manifest.webmanifest\""
-    )));
+    assert!(text.contains("rel=\"manifest\" href=\"./manifest.webmanifest\""));
     let manifest = simple_get(
         fixture.addr,
-        &format!("{public_base}manifest.webmanifest"),
+        &format!("{base}manifest.webmanifest"),
         Some(ORIGIN_HOST),
     );
     assert_eq!(manifest.status, 200);
@@ -620,6 +618,24 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert_eq!(
         manifest.get("short_name").and_then(Json::as_str),
         Some("nx")
+    );
+    for field in ["start_url", "scope"] {
+        assert_eq!(
+            manifest.get(field).and_then(Json::as_str),
+            Some(base.as_str())
+        );
+    }
+    let offline_base = format!("/h/{}/{}/", fixture.host_id, slot_id(2));
+    let offline_manifest = simple_get(
+        fixture.addr,
+        &format!("{offline_base}manifest.webmanifest"),
+        Some(ORIGIN_HOST),
+    );
+    assert_eq!(offline_manifest.status, 200);
+    let offline_manifest = Json::parse_bytes(&offline_manifest.body).unwrap();
+    assert_eq!(
+        offline_manifest.get("start_url").and_then(Json::as_str),
+        Some(offline_base.as_str())
     );
     for size in [32u32, 180, 192, 512] {
         let name = format!("nx-icon-{size}.png");

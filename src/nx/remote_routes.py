@@ -312,6 +312,7 @@ class Route:
             revision = hashlib.sha256(b''.join(files[name] for name in sorted(files))).hexdigest()[:12]
             assets = {name: data if name.endswith('.png') else data.replace(VERSION_TOKEN, revision.encode())
                       for name, data in files.items()}
+            assets['manifest.webmanifest'] = assets['manifest.webmanifest'].replace(b'__NX_ENTRY__', b'/')
             # Pin the entry module and styles even if a cache or older server ignores ?v.
             for name in ('app.js','tokens.css','mobile.css'):
                 digest = base64.b64encode(hashlib.sha256(assets[name]).digest())
@@ -381,7 +382,7 @@ class Route:
                     if version != 'v=' + generation or query and query != version:
                         return self.reply(409, b'', mime)
                     return self.reply(200, assets[name], mime)
-                if (query or name != 'index.html') and query != version:
+                if (query or name not in ('index.html', 'manifest.webmanifest')) and query != version:
                     return self.reply(409,b'',mime)
                 return self.reply(200,assets[name],mime)
             if not path.startswith('/v2/'):

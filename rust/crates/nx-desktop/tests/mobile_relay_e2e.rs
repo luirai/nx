@@ -766,14 +766,12 @@ fn http_rejection_matrix_and_assets() {
         assert_eq!(module.body, asset.body, "{name}");
     }
     let base = format!("/assets/{version}/");
-    assert!(html.contains(&format!(
-        "rel=\"manifest\" href=\"{base}manifest.webmanifest\""
-    )));
+    assert!(html.contains("rel=\"manifest\" href=\"./manifest.webmanifest\""));
     assert!(html.contains("rel=\"apple-touch-icon\" sizes=\"180x180\""));
     let manifest = request(
         &mut state,
         &mut desktop,
-        &get(&format!("{base}manifest.webmanifest"), ""),
+        &get("/manifest.webmanifest", ""),
         226,
     );
     assert_eq!(manifest.code, 200);
@@ -784,6 +782,8 @@ fn http_rejection_matrix_and_assets() {
     assert_eq!(manifest.str_at("name"), Some("ChatGPTnx"));
     assert_eq!(manifest.str_at("short_name"), Some("nx"));
     assert_eq!(manifest.str_at("display"), Some("standalone"));
+    assert_eq!(manifest.str_at("start_url"), Some("/"));
+    assert_eq!(manifest.str_at("scope"), Some("/"));
     for size in [32u32, 180, 192, 512] {
         let name = format!("nx-icon-{size}.png");
         let icon = request(
@@ -805,7 +805,7 @@ fn http_rejection_matrix_and_assets() {
                 .and_then(Json::as_array)
                 .unwrap()
                 .iter()
-                .any(|entry| entry.str_at("src") == Some(name.as_str())));
+                .any(|entry| entry.str_at("src") == Some(format!("{base}{name}").as_str())));
         }
     }
 }

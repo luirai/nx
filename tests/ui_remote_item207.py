@@ -1,5 +1,6 @@
 """Headless coverage for viewport fitting, settings and public install icons."""
 import io
+import math
 from pathlib import Path
 import sys
 
@@ -11,6 +12,23 @@ from browser_session import browser_session, demo_html
 from build_mobile_harness import fixture
 
 
+def assert_launcher_icon(image, size):
+    assert image.size == (size, size)
+    image = image.convert('RGBA')
+    if size == 32:
+        assert image.getpixel((0, 0))[3] == 0
+        return
+    assert image.getchannel('A').getextrema() == (255, 255)
+    for x in (0, size - 1):
+        for y in (0, size - 1):
+            assert image.getpixel((x, y)) == (23, 23, 23, 255)
+    centre = (size - 1) / 2
+    glyph = [(x, y) for y in range(size) for x in range(size)
+             if image.getpixel((x, y)) != (23, 23, 23, 255)]
+    assert len(glyph) > size * size * .03
+    assert max(math.hypot(x - centre, y - centre) for x, y in glyph) <= size * .4
+
+
 def install_assets(page):
     for selector, size in [('link[rel="apple-touch-icon"]', 180),
                            ('link[rel="icon"][sizes="192x192"]', 192),
@@ -19,16 +37,18 @@ def install_assets(page):
         png = page.request.get(icon)
         assert png.status == 200 and png.headers['content-type'] == 'image/png'
         with Image.open(io.BytesIO(png.body())) as image:
-            assert image.size == (size, size)
-            assert image.getpixel((0, 0))[3] == 0
-            image.load()
+            assert_launcher_icon(image, size)
     url = page.locator('link[rel="manifest"]').evaluate('link=>link.href')
     response = page.request.get(url)
     assert response.status == 200
     assert response.headers['content-type'].startswith('application/manifest+json')
     manifest = response.json()
     assert (manifest['name'], manifest['short_name'], manifest['display']) == ('ChatGPTnx', 'nx', 'standalone')
-    assert {icon['sizes'] for icon in manifest['icons']} == {'192x192', '512x512'}
+    assert manifest['start_url'] == manifest['scope'] == '/'
+    assert len(manifest['icons']) == 4
+    assert {(icon['sizes'], icon['purpose']) for icon in manifest['icons']} == {
+        (size, purpose) for size in ('192x192', '512x512') for purpose in ('any', 'maskable')
+    }
 
 
 def check_workspace(browser, theme):
@@ -96,14 +116,32 @@ def check_workspace(browser, theme):
         page.locator('#more').click()
         page.locator('#full').click()
         page.locator('#extras').click()
-        page.locator('#devicesButton').click()
-        account = page.locator('#accountSheet')
-        expect(account).to_be_visible()
-        image = picture.bounding_box()
-        assert image['height'] > 0 and image['y'] + image['height'] <= account.bounding_box()['y'] + 1
-        account.locator('[data-back]').click()
+        settings_button = page.locator('#fullscreenSettings')
+        settings_button.click()
+        full_picture = picture.bounding_box()
+        assert full_picture['height'] > 0
+
+        def full_settings_sheet(sheet_id):
+            sheet = page.locator('#' + sheet_id)
+            expect(sheet).to_be_visible()
+            assert full_picture['y'] + full_picture['height'] <= sheet.bounding_box()['y'] + 1
+            assert picture.bounding_box() == full_picture
+            return sheet
+
+        settings = full_settings_sheet('overlaySheet')
+        expect(settings.locator('#theme')).to_be_visible()
+        for child in ('shortcutSheet', 'accountSheet', 'connectionSheet', 'aboutSheet'):
+            entry = settings.locator(f'[data-open="{child}"]')
+            entry.click()
+            subpage = full_settings_sheet(child)
+            subpage.locator('[data-back]').click()
+            full_settings_sheet('overlaySheet')
+            expect(entry).to_be_focused()
+        settings.locator('[data-back]').click()
         expect(page.locator('#actionsSheet')).to_be_visible()
+        expect(settings_button).to_be_focused()
         page.locator('#actionsSheet [data-back]').click()
+        expect(page.locator('#extras')).to_be_focused()
         page.locator('#full').click()
         assert not errors, errors
         page.close()
@@ -144,6 +182,11 @@ def check_quota_order(browser):
 
 
 if __name__ == '__main__':
+    icon_dir = Path(__file__).resolve().parents[1] / 'src/ui/remote-mobile'
+    for pixels in (32, 180, 192, 512):
+        with Image.open(icon_dir / f'nx-icon-{pixels}.png') as png:
+            assert_launcher_icon(png, pixels)
+    print('PNG dimensions, solid launcher background and glyph maskable safe zone passed')
     with browser_session(sys.argv[1]) as chrome:
         for color in ('light', 'dark'):
             check_workspace(chrome, color)

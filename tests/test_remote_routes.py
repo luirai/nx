@@ -115,9 +115,23 @@ class AssetTests(unittest.TestCase):
         relay = (root/'tools/nx-relay/server.mjs').read_text(encoding='utf-8')
         self.assertIn("source.digest('hex') === '"+SOURCE_SHA256+"'",relay)
         mobile = self.route.owner.paths.resources/'remote-mobile'
-        files = {n:(mobile/n).read_bytes().replace(b'\r\n',b'\n') for n in FILES}
+        files = {n:(mobile/n).read_bytes() for n in FILES}
         self.assertEqual(source_digest(files),SOURCE_SHA256)
-        self.assertEqual(source_digest({n:b.replace(b'\n',b'\r\n') for n,b in files.items()}),SOURCE_SHA256)
+        windows = {n: b if n.endswith('.png') else b.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+                   for n, b in files.items()}
+        self.assertEqual(source_digest(windows),SOURCE_SHA256)
+
+    def test_manifest_is_public_and_icon_urls_are_versioned(self):
+        code, headers, body = self.get('/manifest.webmanifest')
+        self.assertEqual(code, 200)
+        self.assertEqual(headers['Content-Type'].split(';')[0], 'application/manifest+json')
+        manifest = json.loads(body)
+        self.assertEqual((manifest['start_url'], manifest['scope']), ('/', '/'))
+        for icon in manifest['icons']:
+            code, headers, body = self.get(icon['src'])
+            self.assertEqual(code, 200)
+            self.assertEqual(headers['Content-Type'], 'image/png')
+            self.assertTrue(body.startswith(b'\x89PNG\r\n\x1a\n'))
 
     def test_build_rejects_stale_delivery_or_relay(self):
         from build import check_mobile_assets

@@ -772,6 +772,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 /* Keep the click shield while leaving the live picture at full brightness. */
 #screen:not(.landing) .sheet-backdrop { background: transparent; }
 #extras[aria-expanded="true"] { background: var(--surface-inset); }
+#screen:not(:fullscreen,.immersive) #fullscreenSettings,
+#screen:is(:fullscreen,.immersive) #options { display: none; }
 #screen:is(:fullscreen,.immersive) #actionsSheet {
   inset: var(--menu-y,0) auto auto var(--menu-x,0); width: min(270px,100% - var(--left) - var(--right));
   transform-origin: var(--menu-pivot,center);

@@ -2,10 +2,14 @@
   "name": "ChatGPTnx",
   "short_name": "nx",
   "display": "standalone",
+  "start_url": "__NX_ENTRY__",
+  "scope": "__NX_ENTRY__",
   "background_color": "#171717",
   "theme_color": "#171717",
   "icons": [
-    {"src": "nx-icon-192.png", "sizes": "192x192", "type": "image/png"},
-    {"src": "nx-icon-512.png", "sizes": "512x512", "type": "image/png"}
+    {"src": "/assets/__NXV__/nx-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/assets/__NXV__/nx-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/assets/__NXV__/nx-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+    {"src": "/assets/__NXV__/nx-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
   ]
 }

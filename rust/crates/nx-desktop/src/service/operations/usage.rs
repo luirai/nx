@@ -175,27 +175,90 @@ pub(in crate::service) fn cached_quota(
 
 // A quota response and its cache commit have separate lifetimes. Never
 // replay the observation, or write a pending row under changed credentials.
-#[derive(PartialEq)]
 struct QuotaBinding {
     identity: String,
     fingerprint: String,
+    live: bool,
 }
 
-fn quota_binding(s: &Store, email: &str) -> Option<QuotaBinding> {
-    let current = s.current_account();
-    let path = if current.as_deref() == Some(email) {
-        s.auth_path().to_owned()
-    } else {
-        s.snapshot_path(email).ok()?
+fn quota_binding(s: &Store, email: &str, require_live: bool) -> Result<Option<QuotaBinding>> {
+    use nx_vault::{accounts, credential, Error};
+    let roster = std::fs::read(s.order_path()).map_err(|_| "quota_binding_unreadable")?;
+    let roster = accounts::parse_accounts(&roster).map_err(|_| "quota_binding_unreadable")?;
+    if !roster.iter().any(|name| name.eq_ignore_ascii_case(email)) {
+        return Ok(None);
+    }
+    let snapshot = || {
+        let path = s
+            .snapshot_path(email)
+            .map_err(|_| "quota_binding_unreadable")?;
+        s.read_credential_file(&path)
+            .map_err(|_| "quota_binding_unreadable")
     };
-    let raw = s.read_credential_file(&path).ok()?;
-    let identity = crate::vault_store::credential_identity_key(&raw, email).ok()?;
-    Some(QuotaBinding {
+    let (raw, live) = match credential::read_credential_bytes(s.auth_path()) {
+        Ok(raw) => {
+            let facts = credential::parse_credential(&raw).ok_or("quota_binding_unreadable")?;
+            let owner = facts.email.ok_or("quota_binding_unreadable")?;
+            if !owner.eq_ignore_ascii_case(email) {
+                (snapshot()?, false)
+            } else if require_live {
+                (raw, true)
+            } else {
+                // Use the same workspace selection as the quota reader when
+                // admitting a reply from a roster with an older workspace.
+                let saved = snapshot()?;
+                let saved_facts =
+                    credential::parse_credential(&saved).ok_or("quota_binding_unreadable")?;
+                let another_workspace = facts
+                    .workspace
+                    .as_ref()
+                    .zip(saved_facts.workspace.as_ref())
+                    .is_some_and(|(live, saved)| live != saved);
+                if saved_facts
+                    .email
+                    .is_some_and(|owner| !owner.eq_ignore_ascii_case(email))
+                {
+                    return Ok(None);
+                }
+                if another_workspace {
+                    (saved, false)
+                } else {
+                    (raw, true)
+                }
+            }
+        }
+        // A missing live file cannot prove that a live observation now
+        // belongs to the snapshot. Wait until its owner can be read again.
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound && !require_live => {
+            (snapshot()?, false)
+        }
+        Err(_) => return Err("quota_binding_unreadable"),
+    };
+    let identity = crate::vault_store::credential_identity_key(&raw, email)
+        .map_err(|_| "quota_binding_unreadable")?;
+    Ok(Some(QuotaBinding {
         identity,
         // The switch saves the same credential into an encrypted snapshot.
         // A reply remains bound to its credential, regardless of storage form.
         fingerprint: nx_vault::sha256::digest_hex(&raw),
-    })
+        live,
+    }))
+}
+
+fn quota_binding_matches(s: &Store, email: &str, expected: &QuotaBinding) -> Result<bool> {
+    Ok(
+        quota_binding(s, email, expected.live)?.is_some_and(|current| {
+            current.identity == expected.identity && current.fingerprint == expected.fingerprint
+        }),
+    )
+}
+
+#[cfg(windows)]
+fn retryable_quota_write(error: &str) -> bool {
+    matches!(
+        error,
+        "busy" | "state_read_failed" | "state_write_failed" | "quota_binding_unreadable"
+    )
 }
 
 #[cfg(windows)]
@@ -213,9 +276,9 @@ fn persist_quota(
     value: &Json,
 ) -> Result<Option<Json>> {
     let mut saved = None;
-    update_state(s, |state| {
-        if quota_binding(s, email).as_ref() != Some(binding) {
-            return Ok(());
+    let result = update_state(s, |state| {
+        if !quota_binding_matches(s, email, binding)? {
+            return Err("quota_binding_changed");
         }
         let mut cache = state
             .get("cache")
@@ -241,7 +304,7 @@ fn persist_quota(
                     .is_some_and(|id| id != binding.identity)
         });
         let Some(row) = merge_quota(previous, email, &binding.identity, value) else {
-            return Ok(());
+            return Err("quota_observation_obsolete");
         };
         rows.retain(|row| {
             !same_email(row)
@@ -257,8 +320,11 @@ fn persist_quota(
         state.set("cache", cache);
         saved = Some(row);
         Ok(())
-    })?;
-    Ok(saved)
+    });
+    match result {
+        Ok(()) | Err("quota_binding_changed" | "quota_observation_obsolete") => Ok(saved),
+        Err(reason) => Err(reason),
+    }
 }
 
 fn merge_quota(previous: Option<&Json>, email: &str, identity: &str, value: &Json) -> Option<Json> {
@@ -944,22 +1010,9 @@ impl Service {
         let Some(mut p) = self.extra.pending_quota.remove(&email) else {
             return;
         };
-        let binding = quota_binding(s, &email);
-        let accounts = s.read_accounts();
-        if binding
-            .as_ref()
-            .is_some_and(|binding| binding != &p.binding)
-            || accounts.as_ref().is_ok_and(|names| !names.contains(&email))
-        {
-            return;
-        }
-        let result = if binding.is_none() || accounts.is_err() {
-            Err("busy")
-        } else {
-            persist_quota(s, &email, &p.binding, &p.value)
-        };
+        let result = persist_quota(s, &email, &p.binding, &p.value);
         if let Err(reason) = result {
-            if now < p.deadline && matches!(reason, "busy" | "state_write_failed") {
+            if now < p.deadline && retryable_quota_write(reason) {
                 p.retry_at = now.saturating_add(500);
                 self.extra.pending_quota.insert(email, p);
             } else {
@@ -976,7 +1029,7 @@ impl Service {
     }
 
     pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, value: Json) -> bool {
-        let Some(binding) = quota_binding(s, email) else {
+        let Ok(Some(binding)) = quota_binding(s, email, false) else {
             return false;
         };
         if value.str_at("email") != Some(email)
@@ -1005,7 +1058,7 @@ impl Service {
             }
             Ok(None) => return false,
             Err(reason) => {
-                if quota_binding(s, email).as_ref() != Some(&binding) {
+                if quota_binding_matches(s, email, &binding) == Ok(false) {
                     return false;
                 }
                 if value.bool_at("ok") != Some(true)
@@ -1032,7 +1085,7 @@ impl Service {
                     }
                 }
                 #[cfg(windows)]
-                if matches!(reason, "busy" | "state_write_failed") {
+                if retryable_quota_write(reason) {
                     let now = self.ports.clock.monotonic_ms();
                     self.extra.pending_quota.insert(
                         email.to_owned(),

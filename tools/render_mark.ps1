@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Output,
     [ValidateRange(16, 2048)][int]$Size = 1024,
-    [ValidateSet('dark', 'light')][string]$Theme = 'dark'
+    [ValidateSet('dark', 'light')][string]$Theme = 'dark',
+    [switch]$Square
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationCore, WindowsBase
@@ -25,8 +26,9 @@ $visual = [Windows.Media.DrawingVisual]::new()
 $drawing = $visual.RenderOpen()
 $drawing.PushTransform([Windows.Media.ScaleTransform]::new($Size / 32.0, $Size / 32.0))
 $edge = if ($Theme -eq 'light') { [Windows.Media.Pen]::new($brush.ConvertFromString('#d9d9d9'), .7) } else { $null }
+$radius = if ($Square) { 0 } else { [double]$tile.GetAttribute('rx') }
 $drawing.DrawRoundedRectangle($brush.ConvertFromString($background), $edge,
-    [Windows.Rect]::new(0, 0, 32, 32), [double]$tile.GetAttribute('rx'), [double]$tile.GetAttribute('rx'))
+    [Windows.Rect]::new(0, 0, 32, 32), $radius, $radius)
 foreach ($path in $letters.SelectNodes('*[local-name()="path"]')) {
     $drawing.DrawGeometry($null, $pen, [Windows.Media.Geometry]::Parse($path.GetAttribute('d')))
 }

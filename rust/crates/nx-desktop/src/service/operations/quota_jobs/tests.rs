@@ -982,6 +982,83 @@ fn pending_quota_retries_are_bounded_and_never_replay_stale_or_replaced_rows() {
 }
 
 #[test]
+fn pending_quota_retries_when_live_credentials_are_unreadable_under_the_state_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let stamp = f.clock.now_unix();
+    let now = f.clock.monotonic_ms();
+    let service = f.bridge.service_mut();
+    let path = f.store.state_path().with_extension("mobile-settings.lock");
+    let state_lock = nx_vault::exclusive_file_lock(&path).unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 30, stamp, 21));
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    drop(state_lock);
+
+    // Allow path metadata reads, but deny all other opens of the live file.
+    let live_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(f.store.auth_path())
+        .unwrap();
+    assert!(f.store.current_account().is_none());
+    service.retry_quota_cache(&f.store, now + 250);
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    assert!(service.extra.error.is_none());
+    drop(live_lock);
+
+    service.retry_quota_cache(&f.store, now + 750);
+    assert!(service.extra.pending_quota.is_empty());
+    let state = super::super::raw_state(&f.store).unwrap();
+    assert_eq!(
+        state
+            .get_path(&["cache", "accounts"])
+            .and_then(Json::as_array)
+            .unwrap()[0]
+            .get("quota_attempt")
+            .and_then(|attempt| attempt.int_at("quota_round")),
+        Some(21)
+    );
+}
+
+#[test]
+fn pending_live_quota_does_not_fall_back_to_an_older_snapshot_on_a_read_miss() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let mut live = auth(ACTIVE, "active");
+    live.push(b' ');
+    f.store.write_live_raw(&live).unwrap();
+    let stamp = f.clock.now_unix();
+    let now = f.clock.monotonic_ms();
+    let service = f.bridge.service_mut();
+    let state_lock =
+        nx_vault::exclusive_file_lock(&f.store.state_path().with_extension("mobile-settings.lock"))
+            .unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 70, stamp, 22));
+    drop(state_lock);
+    let saved_auth = f.store.auth_path().with_extension("fixture-staged");
+    std::fs::rename(f.store.auth_path(), &saved_auth).unwrap();
+    assert_eq!(
+        f.store.read_snapshot(ACTIVE).unwrap(),
+        auth(ACTIVE, "active")
+    );
+    service.retry_quota_cache(&f.store, now + 250);
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    std::fs::rename(&saved_auth, f.store.auth_path()).unwrap();
+    service.retry_quota_cache(&f.store, now + 750);
+    assert!(service.extra.pending_quota.is_empty());
+    let state = super::super::raw_state(&f.store).unwrap();
+    assert_eq!(
+        state
+            .get_path(&["cache", "accounts"])
+            .and_then(Json::as_array)
+            .unwrap()[0]
+            .get("quota_attempt")
+            .and_then(|attempt| attempt.int_at("quota_round")),
+        Some(22)
+    );
+}
+
+#[test]
 fn full_refresh_does_not_delay_fresh_zero_switch_past_its_deadline() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

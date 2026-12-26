@@ -183,6 +183,7 @@ struct Verified {
     asset: Option<String>,
     authorization: Option<&'static str>,
     landing: bool,
+    manifest_entry: Option<String>,
 }
 
 struct Bucket {
@@ -769,6 +770,12 @@ fn verify(
     let url = target_parts.next().unwrap_or("");
     let asset = target_parts.next().map(str::to_owned);
     let extra = target_parts.next();
+    if !upgrade && request.method == "GET" && asset.is_none() && url == "/manifest.webmanifest" {
+        return Ok(Some(Verified {
+            manifest_entry: Some("/".to_owned()),
+            ..Default::default()
+        }));
+    }
     if !upgrade
         && request.method == "GET"
         && (url == "/"
@@ -791,6 +798,15 @@ fn verify(
     };
     decode_wire(id, Some(16))?;
     decode_wire(p, Some(16))?;
+    if !upgrade && request.method == "GET" && path == "manifest.webmanifest" {
+        if asset.is_some() {
+            return Err(CheckError::Invalid);
+        }
+        return Ok(Some(Verified {
+            manifest_entry: Some(format!("/h/{id}/{p}/")),
+            ..Default::default()
+        }));
+    }
     if path.chars().any(|c| matches!(c, '?' | '#' | '%'))
         || path.contains("..")
         || path.contains("//")
@@ -867,6 +883,7 @@ fn verify(
         asset,
         authorization,
         landing: false,
+        manifest_entry: None,
     }))
 }
 
@@ -1099,6 +1116,9 @@ fn handle_http(
             if query.is_some_and(|q| q != format!("v={version}")) {
                 return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
             }
+            if name == "manifest.webmanifest" && version == context.assets.version() {
+                return HttpOutcome::Reply(Reply::text(404, "", "text/plain"));
+            }
             let Some(body) = assets.get(name) else {
                 return HttpOutcome::Reply(Reply::text(404, "", "text/plain"));
             };
@@ -1138,6 +1158,21 @@ fn handle_http(
             &pages::startup("missing", context.assets.version()),
             "text/html",
         ));
+    }
+    if let Some(entry) = info.manifest_entry {
+        let body = context
+            .assets
+            .get("manifest.webmanifest")
+            .filter(|_| context.assets.is_complete())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+        return HttpOutcome::Reply(match body {
+            Some(template) => Reply::bytes(
+                200,
+                template.replace("__NX_ENTRY__", &entry).into_bytes(),
+                "application/manifest+json",
+            ),
+            None => Reply::text(503, "", "application/manifest+json"),
+        });
     }
     let file = if info.path.is_empty() {
         "index.html"
