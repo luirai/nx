@@ -171,7 +171,7 @@ fn cursor_on(scene: &WindowScene) -> io::Result<Point> {
     Ok(point)
 }
 
-fn coordinate(start: i32, end: i32, value: u16) -> i32 {
+pub(super) fn coordinate(start: i32, end: i32, value: u16) -> i32 {
     let span = i64::from(end) - i64::from(start) - 1;
     (i64::from(start) + span * i64::from(value) / 65535) as i32
 }

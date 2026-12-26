@@ -124,8 +124,19 @@ def fn_bar(page):
     expect(page.locator('#quickBar')).to_be_visible()
 
 
+def fresh_editor_frame(page):
+    # Long editing flows can outlive the first frame's input lease. Simulate
+    # the next displayed frame, without changing the production age check.
+    page.evaluate("async () => feed(await records({id: 2}))")
+
+
 def close_keyboard(page):
-    page.locator('#keyboard').tap()
+    # The contact which dismisses the draft belongs to the phone, not the PC.
+    inputs = "() => commands.filter(m=>['tap','key','text','mouse_down','mouse_up','wheel'].includes(m.type)).length"
+    before = page.evaluate(inputs)
+    page.locator('#trackpad').tap()
+    expect(page.locator('#kbdSheet')).to_be_hidden()
+    assert page.evaluate(inputs) == before
     expect(page.locator('#keyboard')).to_have_attribute('aria-expanded', 'false')
     expect(page.locator('#kbdSheet')).to_have_attribute('inert', '')
     expect(page.locator('#systemText')).not_to_be_focused()
@@ -146,7 +157,7 @@ def layout(page, theme):
         tooSmall, appearance: root.colorScheme, canvas: root.getPropertyValue('--bg-canvas').trim()};
     }""")
     assert result['width'] == result['viewport'] and not result['tooSmall'], result
-    assert result['appearance'] == theme, result
+    assert theme in result['appearance'].split(), result
     assert result['canvas'].lower() == {'light': '#ffffff', 'dark': '#111214'}[theme], result
 
 
@@ -156,8 +167,9 @@ def settings(page):
 
 
 def files(page):
-    page.locator('#files').tap()
-    page.locator('#fileInput').set_input_files([
+    with page.expect_file_chooser() as chooser:
+        page.locator('#files').tap()
+    chooser.value.set_files([
         {'name': '协作记录与交付清单.pdf', 'mimeType': 'application/pdf', 'buffer': bytes(38_912)},
         {'name': '原始资料与项目讨论要点及其附录-2026-12-25.txt', 'mimeType': 'text/plain', 'buffer': bytes(136_192)},
     ])
@@ -219,7 +231,7 @@ def visual(browser, theme):
 
     fn_bar(page)
     assert page.locator('#quickBar').bounding_box()['height'] >= 40
-    expect(page.locator('#keys button')).to_have_count(6)
+    expect(page.locator('#keys button')).to_have_count(7)
     expect(page.locator('#keys button', has_text='Esc')).to_be_visible()
     page.locator('#fnKey').tap()
     expect(page.locator('#quickBar')).to_be_hidden()
@@ -589,6 +601,7 @@ def shortcuts_and_quality(browser):
     page.get_by_role('button', name='上移 命令面板').tap()
     expect(page.locator('.key-title').first).to_have_text('命令面板')
     page.get_by_role('button', name='更多 命令面板', exact=True).tap()
+    fresh_editor_frame(page)
     page.get_by_role('button', name='测试 命令面板').tap()
     page.wait_for_function("() => commands.some(m=>m.type==='key'&&m.value==='Ctrl+Shift+P')")
     page.get_by_role('button', name='更多 Esc', exact=True).tap()
@@ -674,6 +687,7 @@ def shortcut_phrases(browser):
     expect(page.locator('.key-title').last).to_have_text(label)
     page.keyboard.press('Escape')
     fn_bar(page)
+    fresh_editor_frame(page)
     page.locator('#keys').get_by_role('button', name=label, exact=True).focus()
     page.keyboard.press('Enter')
     message = page.wait_for_function("() => commands.find(m => m.type === 'text')").json_value()
@@ -778,43 +792,69 @@ def landing(browser):
 
 def draft_review(browser):
     context, page, errors = setup(browser, 'light')
-    stage(page)
-    editor, draft = page.locator('#openEditor'), page.locator('#systemText')
-    expect(editor).to_have_text('输入文字…')
-    editor.tap()
-    expect(draft).to_be_focused()
-    draft.fill('检查文档')
-    close_keyboard(page)
-    expect(editor).to_have_text('检查文档')
-    editor.tap()
-    expect(draft).to_be_focused()
-    expect(draft).to_have_value('检查文档')
-    draft.fill('检查文档和附件')
-    draft.press('Enter')
-    assert page.evaluate("commands.every(m=>!['key','text'].includes(m.type))")
-    page.locator('#commitText').tap()
-    sent = page.wait_for_function("() => commands.find(m=>m.type==='text')").json_value()
-    assert (sent['windowId'], sent['leaseId'], sent['value']) == ('editor', 'fixture', '检查文档和附件')
-    expect(page.locator('#commitText')).to_be_disabled()
-    page.evaluate("m => deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", sent)
-    expect(draft).to_have_value('')
-    close_keyboard(page)
-    expect(editor).to_have_text('输入文字…')
-    page.locator('#more').tap()
-    page.locator('#historyButton').tap()
-    expect(page.locator('#historyList .history-row')).to_have_count(1)
-    page.locator('#historyList .history-row').tap()
-    expect(draft).to_have_value(sent['value'])
-    draft.fill('')
-    close_keyboard(page)
-    expect(editor).to_have_text('输入文字…')
-    page.locator('#more').tap()
-    page.locator('#historyButton').tap()
-    page.locator('#clearHistory').tap()
-    expect(page.locator('#historyList')).to_have_text('暂无指令记录')
-    assert page.evaluate("commands.filter(m=>['key','text'].includes(m.type)).length") == 1
-    assert not errors, errors
-    context.close()
+    try:
+        stage(page)
+        editor, draft = page.locator('#keyboard'), page.locator('#systemText')
+        editor.tap()
+        expect(draft).to_be_focused()
+        expect(page.locator('#kbdSheet #keyboard, [aria-label="收起草稿"]')).to_have_count(0)
+        fn = page.locator('#fnKey')
+        expect(fn.locator('svg')).to_be_visible()
+        expect(fn).to_have_accessible_name(re.compile('快捷'))
+        expect(fn).not_to_have_text(re.compile('Fn', re.I))
+
+        # Exercise an actual overflow, not just an empty, single-line field.
+        text = '待核对的会议资料' * 25
+        draft.fill(text)
+        assert draft.evaluate("""field => {
+          const style = getComputedStyle(field);
+          const webkit = getComputedStyle(field, '::-webkit-scrollbar');
+          return field.scrollHeight > field.clientHeight &&
+            (style.scrollbarWidth === 'none' || webkit.display === 'none' ||
+             webkit.width === '0px' || ['clip','hidden'].includes(style.overflowY));
+        }""")
+        fresh_editor_frame(page)
+        close_keyboard(page)
+        editor.tap()
+        expect(draft).to_be_focused()
+        expect(draft).to_have_value(text)
+        draft.fill('检查文档')
+        fn.tap()
+        expect(page.locator('#quickBar')).to_be_visible()
+        expect(draft).to_be_focused()
+        fn.tap()
+        expect(draft).to_be_focused()
+        page.locator('#trackpad').click()
+        expect(page.locator('#kbdSheet')).to_be_hidden()
+        editor.tap()
+        expect(draft).to_have_value('检查文档')
+        draft.fill('')
+        close_keyboard(page)
+        editor.tap()
+        expect(draft).to_have_value('')
+        expect(page.locator('#commitText')).to_be_disabled()
+        draft.fill('检查文档和附件')
+        draft.press('Enter')
+        assert page.evaluate("commands.every(m=>!['key','text','tap','mouse_down'].includes(m.type))")
+        if page.locator('#kbdSheet').is_hidden():
+            editor.tap()
+        expect(draft).to_have_value('检查文档和附件')
+        page.evaluate("async () => feed(await records({id: 3}))")
+        page.locator('#commitText').tap()
+        sent = page.wait_for_function("() => commands.find(m=>m.type==='text')").json_value()
+        assert (sent['windowId'], sent['leaseId'], sent['value']) == ('editor', 'fixture', '检查文档和附件')
+        expect(page.locator('#kbdSheet')).to_be_visible()
+        expect(page.locator('#commitText')).to_be_disabled()
+        page.evaluate("m => deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", sent)
+        expect(draft).to_have_value('')
+        close_keyboard(page)
+        editor.tap()
+        expect(draft).to_have_value('')
+        assert page.evaluate("commands.filter(m=>['key','text','tap'].includes(m.type)).length") == 1
+        assert not errors, errors
+        print('OK input icon, hidden scrollbars, outside dismissal, draft retention and send', flush=True)
+    finally:
+        context.close()
 
 
 def vendor_components(browser):
@@ -882,8 +922,9 @@ def vendor_components(browser):
                       headers={'X-NX': '2'})
 
     page.route('**/v2/files/upload', upload)
-    page.locator('#files').tap()
-    page.locator('#fileInput').set_input_files(
+    with page.expect_file_chooser() as chooser:
+        page.locator('#files').tap()
+    chooser.value.set_files(
         {'name': 'note.txt', 'mimeType': 'text/plain', 'buffer': bytes(2 * chunk)})
     with page.expect_request(lambda r: r.url.endswith('/v2/files/upload') and r.post_data_json.get('offset') == chunk):
         page.locator('#commitText').tap()
@@ -896,7 +937,7 @@ def vendor_components(browser):
     page.evaluate("m => deliver({type:'ack', seq:m.seq, leaseId:m.leaseId})", sent)
     expect(page.locator('#attachments')).to_be_hidden()
     expect(page.locator('#fileTotal')).to_be_hidden()
-    page.locator('#keyboard').tap()
+    close_keyboard(page)
 
     extras, sheet = page.locator('#more'), page.locator('#actionsSheet')
 
@@ -1125,7 +1166,7 @@ def motions(browser):
       const key=commands.filter(m=>m.type==='key').at(-1);
       deliver({type:'ack',seq:key.seq,leaseId:key.leaseId});
     }""")
-    page.locator('#keyboard').click()
+    page.locator('#trackpad').click()
     expect(page.locator('#keyboard')).to_have_attribute('aria-expanded', 'false')
     expect(page.locator('#kbdSheet')).to_be_hidden()
     pad = page.locator('#trackpad').bounding_box()

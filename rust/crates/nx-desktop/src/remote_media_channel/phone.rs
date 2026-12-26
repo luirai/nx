@@ -9,7 +9,7 @@ const ANNEX_PROTOCOL: &str = "annexb-v1";
 const ANNEX_CODEC: &str = "avc1.42401F";
 pub(super) const MAX_PHONE_PAYLOAD: usize = 262_144 - 16;
 // Leave room for the logical media version added by the capture worker.
-const PHONE_VERSION_HEADER: usize = 64;
+const PHONE_VERSION_HEADER: usize = 136;
 
 #[cfg(windows)]
 mod baseline;
@@ -85,6 +85,7 @@ pub(super) fn bind_packet(
     fragmented: bool,
     overlay: bool,
     scene_depth: u8,
+    focus: Option<(u64, Option<[i64; 2]>)>,
 ) -> io::Result<Frame> {
     if media_epoch == 0 {
         return Ok(frame);
@@ -106,6 +107,17 @@ pub(super) fn bind_packet(
     // Only the nesting level crosses the wire. Keep HWNDs on the host.
     if scene_depth != 0 {
         meta.set("sceneDepth", Json::Int(scene_depth.into()));
+    }
+    if fragmented {
+        if let Some((seq, point)) = focus {
+            meta.set("editFocusSeq", Json::Int(seq as i64));
+            meta.set(
+                "editFocus",
+                point.map_or(Json::Null, |[x, y]| {
+                    Json::Array(vec![Json::Int(x), Json::Int(y)])
+                }),
+            );
+        }
     }
     // Encoded phone frames already reserve this flag. Leave legacy frames
     // at their original byte count when no local cursor was negotiated.
@@ -443,9 +455,23 @@ mod tests {
         assert_eq!(first.bool_at("overlay"), Some(false));
         for overlay in [false, true] {
             let packet = phone_packet((frame(&jpeg), source)).unwrap();
-            let bound = metadata(bind_packet(packet, 1, true, overlay, 2).unwrap());
+            let bound = metadata(bind_packet(packet, 1, true, overlay, 2, None).unwrap());
             assert_eq!(bound.get("sceneDepth"), Some(&Json::Int(2)));
             assert_eq!(bound.bool_at("overlay"), Some(overlay));
+        }
+        for (fragmented, focus) in [(true, Some([393, 782])), (true, None), (false, None)] {
+            let packet = phone_packet((frame(&jpeg), source)).unwrap();
+            let bound =
+                metadata(bind_packet(packet, 1, fragmented, false, 0, Some((37, focus))).unwrap());
+            assert_eq!(bound.int_at("editFocusSeq"), fragmented.then_some(37));
+            match (fragmented, focus) {
+                (true, Some([x, y])) => assert_eq!(
+                    bound.get("editFocus"),
+                    Some(&Json::Array(vec![Json::Int(x), Json::Int(y)]))
+                ),
+                (true, None) => assert_eq!(bound.get("editFocus"), Some(&Json::Null)),
+                _ => assert!(bound.get("editFocus").is_none()),
+            }
         }
         let video =
             metadata(annex_packet(frame(KEY), source, [320, 240], AnnexMode::Baseline).unwrap());

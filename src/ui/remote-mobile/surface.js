@@ -368,6 +368,8 @@ export function directory(select){
       const app=apps[index];
       focusedKey=app.key;
       caption.textContent=app.name;
+      if(animate)motion(caption,[{opacity:.4,transform:'translateY(4px)'},{opacity:1,transform:'none'}],
+        '--dur-ui','--ease-standard');
       slides.forEach((item,i)=>{
         item.tabIndex=i===index?0:-1;
         item.setAttribute('aria-pressed',String(i===index));
@@ -385,7 +387,7 @@ export function directory(select){
         const delta=Math.abs(position-i);
         const distance=loop?Math.min(delta,Math.abs(count-delta)):delta;
         const size=1/(1+.68*distance**1.65);
-        slide.firstElementChild.style.transform='scale('+Math.max(.35,size)+')';
+        slide.firstElementChild.style.transform=distance<.001?'none':'scale('+Math.max(.35,size)+')';
       });
     }
     carousel=EmblaCarousel(wheel,{

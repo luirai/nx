@@ -243,19 +243,19 @@ def run_theme(browser, theme, out):
                 snap('10-keyboard-bar-light')
             page.click('#commitText')
             page.wait_for_function("()=>document.querySelector('#systemText').value===''")
+            page.click('#trackpad')
             page.click('#keyboard')
-            page.click('#openEditor')
             page.wait_for_selector('#systemText:focus')
             page.fill('#systemText','继续执行回归测试')
-            page.click('#keyboard')
+            page.click('#trackpad')
             assert page.inner_text('#draftPreview')=='继续执行回归测试'
             assert [m['value'] for m in remote.messages if m['type']=='text'][-1:]==['请']
-            page.click('#openEditor')
+            page.click('#keyboard')
             page.wait_for_selector('#systemText:focus')
             page.click('#commitText')
             page.wait_for_function("()=>document.querySelector('#systemText').value===''")
             assert [m['value'] for m in remote.messages if m['type']=='text'][-2:]==['请','继续执行回归测试']
-            page.click('#keyboard')
+            page.click('#trackpad')
             if not light:
                 page.set_viewport_size(dict(width=844,height=390))
                 snap('11-landscape-dark')

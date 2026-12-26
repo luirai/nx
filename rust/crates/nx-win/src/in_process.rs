@@ -584,7 +584,7 @@ impl CaptureSource for WgcSource {
 pub mod input;
 
 mod scene;
-pub use scene::{WindowCapture, WindowScene};
+pub use scene::{EditFocus, WindowCapture, WindowScene};
 
 mod encoder;
 pub use encoder::MftEncoder;

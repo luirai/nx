@@ -264,7 +264,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const timer=setTimeout(()=>settle(nextSeq,false),3000);
       receipts.set(nextSeq,{receipt,timer,token:args.gestureId,input:type==='key'||type==='text'});
     }
-    return true;
+    return type==='tap'?nextSeq:true;
   }
   function settle(n,ok){
     const pending=receipts.get(n);
@@ -283,7 +283,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   let screenLease;
   const fileUI=files(upload);
-  const keyboardUI=keyboard(send,canType,note,fileUI);
+  const keyboardUI=keyboard(send,canType,note,fileUI,open=>view.typing(open));
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true,()=>caps.sustainedMouse===true),reset=view.reset;
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);

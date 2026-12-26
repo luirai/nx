@@ -88,7 +88,7 @@ def check_input_bar(page):
     page.wait_for_selector('#kbdSheet:not([inert]) #systemText:focus')
     assert page.locator('#kbdSheet').evaluate("""sheet=>{
       const bounds=sheet.getBoundingClientRect();
-      return sheet.scrollWidth<=sheet.clientWidth+1 && ['systemText','files','keyboard','commitText','fnKey'].every(id=>{
+      return sheet.scrollWidth<=sheet.clientWidth+1 && ['systemText','files','commitText','fnKey'].every(id=>{
         const r=document.getElementById(id).getBoundingClientRect();
         return r.width>=44 && r.height>=44 && r.left>=bounds.left && r.right<=bounds.right &&
           r.top>=bounds.top && r.bottom<=Math.min(bounds.bottom,innerHeight)+.5;
@@ -182,7 +182,7 @@ def wide_formula(browser, out):
             assert typing['trackpad']['y'] + typing['trackpad']['h'] <= typing['keys']['y'] + .5, typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
             page.evaluate('document.activeElement.blur()')
-            page.click('#keyboard')
+            page.wait_for_selector('#kbdSheet[inert]',state='attached')
             page.wait_for_timeout(300)
             restored = state(page)
             near(restored['stage']['h'], s['stage']['h'], .75)
@@ -457,7 +457,7 @@ def portrait_keyboard_guard(browser, out):
             assert shrunk['stage']['x'] + shrunk['stage']['w'] <= shrunk['keys']['x']
             assert shrunk['trackpad']['y'] + shrunk['trackpad']['h'] <= shrunk['keys']['y'] + .5, shrunk
             page.screenshot(path=str(out / 'portrait-keyboard-shrunk-568x320.png'))
-            page.click('#keyboard')
+            page.click('#trackpad')
             page.wait_for_timeout(300)
             assert not page.is_visible('#systemText:focus')
             relaxed = state(page)

@@ -340,7 +340,7 @@ def mobile(browser,theme,out):
             assert layout()==before
             page.wait_for_selector('#notice',state='hidden')
             assert layout()==before
-            page.click('#keyboard')
+            page.click('#trackpad')
             page.wait_for_timeout(300)
             before=layout()
             def authority(state,revision,masked=False):

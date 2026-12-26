@@ -454,7 +454,7 @@ fn add_large_icons(rows: &mut [Json], large: &[Vec<Vec<u8>>], mut remaining: usi
     }
     candidates.sort_by_key(|&(size, ..)| size);
     let mut chosen = vec![None; rows.len()];
-    for target in [32, 64, 96, 128] {
+    for target in [32, 48, 64, 96, 128] {
         for &(size, index, edge, png) in &candidates {
             let (used, current, _) = chosen[index].unwrap_or((0, 0, png));
             if current < target && edge >= target && size <= remaining + used {
@@ -517,6 +517,23 @@ fn icons_never_displace_window_metadata_or_overflow_relay() {
     assert!(!rows[11].contains_key("iconPng"));
     assert_eq!(rows[11].int_at("id"), Some(11));
     assert_eq!(rows[11].str_at("title").unwrap().chars().count(), 96);
+}
+
+#[test]
+fn icons_keep_intermediate_detail_under_a_tight_budget() {
+    let large = vec![vec![
+        vec![128; 6000],
+        vec![96; 3000],
+        vec![64; 1500],
+        vec![48; 900],
+        vec![32; 600],
+    ]];
+    for (budget, expected) in [(1220, 48), (4020, 96)] {
+        let mut rows = [Json::object([("app", Json::from("A"))])];
+        add_large_icons(&mut rows, &large, budget);
+        let png = base64::decode(rows[0].str_at("iconPngHd").unwrap()).unwrap();
+        assert_eq!(png[19], expected);
+    }
 }
 
 #[test]

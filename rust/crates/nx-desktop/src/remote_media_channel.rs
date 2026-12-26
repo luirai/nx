@@ -86,6 +86,10 @@ impl DeliveryGeneration {
 }
 
 pub trait CapturePipeline {
+    fn edit_focus(&self, _proof: Proof) -> Option<(u64, Option<[i64; 2]>)> {
+        None
+    }
+
     fn scene_depth(&self) -> u8 {
         0
     }
@@ -119,6 +123,9 @@ pub trait CapturePipeline {
 }
 
 pub trait MediaBackend: Send + Sync {
+    fn clear_focus(&self) {}
+    fn probe_edit(&self, _proof: Proof, _seq: u64, _point: [u16; 2]) {}
+
     fn windows(&self) -> io::Result<Vec<WindowEntry>>;
     fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>>;
     fn open_with_pointer(&self, target: WindowId, _: bool) -> io::Result<Box<dyn CapturePipeline>> {
@@ -228,6 +235,7 @@ impl Worker {
                                         true,
                                         overlay,
                                         pipeline.scene_depth(),
+                                        pipeline.edit_focus(request.proof),
                                     )
                                 });
                         }
@@ -241,7 +249,7 @@ impl Worker {
                                     mode,
                                 )
                                 .and_then(|frame| {
-                                    bind_packet(frame, request.media_epoch, false, overlay, 0)
+                                    bind_packet(frame, request.media_epoch, false, overlay, 0, None)
                                 });
                         }
                         if request.phone {
@@ -249,7 +257,7 @@ impl Worker {
                                 .jpeg(request.proof, request.now, request.tier)
                                 .and_then(phone_packet)
                                 .and_then(|frame| {
-                                    bind_packet(frame, request.media_epoch, false, overlay, 0)
+                                    bind_packet(frame, request.media_epoch, false, overlay, 0, None)
                                 });
                         }
                         pipeline.frame(
@@ -415,6 +423,7 @@ impl State {
 
     fn stop(&mut self) {
         self.delivery_generation.invalidate();
+        self.backend.clear_focus();
         self.active = None;
         if self.closing.load(Ordering::Acquire) {
             self.media.retire();
@@ -453,6 +462,7 @@ impl State {
         });
         self.health.reset(&());
         self.delivery_generation.invalidate();
+        self.backend.clear_focus();
         self.active = Some(Active {
             local_pointer,
             window,
@@ -574,6 +584,7 @@ impl State {
             && active.media_epoch != 0
             && number(message, "epoch")? == epoch
         {
+            self.backend.clear_focus();
             active.lease = None;
             active.gesture = None;
             self.media.release_input()?;
@@ -584,6 +595,7 @@ impl State {
         }
         if kind == "release" && owns_lease {
             let released = self.media.release_input();
+            self.backend.clear_focus();
             active.lease = None;
             active.gesture = None;
             released?;
@@ -639,6 +651,7 @@ impl State {
                     receipt.set("type", Json::from("focus"));
                     return Ok(receipt);
                 }
+                self.backend.clear_focus();
                 active.next_lease += 1;
                 active.input_paused = None;
                 active.lease = Some(format!("{epoch}-{}", active.next_lease));
@@ -662,6 +675,7 @@ impl State {
                 .acquire_input(true)
                 .is_err_and(|e| e.kind() == denied)
             {
+                self.backend.clear_focus();
                 active.gesture = None;
                 receipt.set("leaseId", Json::from(active.lease.take().unwrap().as_str()));
                 if let Err(error) = self.media.release_input() {
@@ -695,7 +709,20 @@ impl State {
                     return Err(denied.into());
                 }
             }
+            if kind != "move" {
+                self.backend.clear_focus();
+            }
             let result = phone_events(message).and_then(|events| {
+                let point = match events.as_slice() {
+                    [Event::Move { x, y }, Event::Click(0)]
+                        if active.media_epoch != 0
+                            && active.viewport.is_some()
+                            && kind == "tap" =>
+                    {
+                        Some([*x, *y])
+                    }
+                    _ => None,
+                };
                 for event in events {
                     active.request += 1;
                     self.media.input(
@@ -708,6 +735,9 @@ impl State {
                         now,
                         false,
                     )?;
+                }
+                if let Some(point) = point {
+                    self.backend.probe_edit(proof, request, point);
                 }
                 Ok(())
             });
@@ -1413,6 +1443,7 @@ impl Connection {
         let (annex, ordered) = (active.annex, active.ordered);
         active.lease = None;
         active.gesture = None;
+        state.backend.clear_focus();
         let now = state.now();
         match (state.media.release_input(), listed) {
             (Ok(()), Some(target)) => match state.media.attach(target.id, now) {
@@ -2184,6 +2215,7 @@ fn event(value: &Json) -> io::Result<Event> {
 #[cfg(windows)]
 #[derive(Clone, Default)]
 struct Native {
+    focus: EditProbe,
     scenes: SceneHistory,
     selected: Option<(WindowId, nx_win::in_process::WindowScene)>,
 }
@@ -2201,7 +2233,11 @@ struct SharpFrame {
     requested_edge: usize,
 }
 #[cfg(windows)]
+type EditProbe = Arc<Mutex<Option<(Proof, u64, nx_win::in_process::EditFocus)>>>;
+
+#[cfg(windows)]
 struct NativePipeline {
+    focus: EditProbe,
     encoder: nx_win::in_process::MftEncoder,
     source: nx_win::in_process::WindowCapture,
     scenes: SceneHistory,
@@ -2214,6 +2250,28 @@ struct NativePipeline {
 
 #[cfg(windows)]
 impl MediaBackend for Native {
+    fn clear_focus(&self) {
+        if let Ok(mut last) = self.focus.lock() {
+            *last = None;
+        }
+    }
+
+    fn probe_edit(&self, proof: Proof, seq: u64, point: [u16; 2]) {
+        let scene = self.scenes.lock().ok().and_then(|history| {
+            history
+                .iter()
+                .rev()
+                .find(|(p, _)| *p == proof)
+                .map(|(_, scene)| scene.clone())
+        });
+        if let Some(scene) = scene {
+            let pending = nx_win::in_process::EditFocus::request(scene, point);
+            if let Ok(mut last) = self.focus.lock() {
+                *last = Some((proof, seq, pending));
+            }
+        }
+    }
+
     fn windows(&self) -> io::Result<Vec<WindowEntry>> {
         use nx_win::WindowCatalog;
         nx_win::Desktop.enumerate()
@@ -2237,6 +2295,7 @@ impl MediaBackend for Native {
         overlay: bool,
     ) -> io::Result<Box<dyn CapturePipeline>> {
         Ok(Box::new(NativePipeline {
+            focus: self.focus.clone(),
             encoder: nx_win::in_process::MftEncoder::default(),
             source: nx_win::in_process::WindowCapture::open_with_pointer(target, overlay)?,
             scenes: self.scenes.clone(),
@@ -2279,6 +2338,20 @@ impl NativePipeline {
 
 #[cfg(windows)]
 impl CapturePipeline for NativePipeline {
+    fn edit_focus(&self, proof: Proof) -> Option<(u64, Option<[i64; 2]>)> {
+        let last = self.focus.try_lock().ok()?;
+        let (prior, seq, probe) = last.as_ref()?;
+        if prior.session_epoch != proof.session_epoch
+            || prior.target_rev != proof.target_rev
+            || proof.seq <= prior.seq
+        {
+            return None;
+        }
+        let scene = self.source.scene()?;
+        let (image, _) = self.retained.as_ref()?;
+        Some((*seq, probe.result(scene, [image.width, image.height])?))
+    }
+
     fn scene_depth(&self) -> u8 {
         self.source.scene().map_or(0, |scene| scene.depth())
     }

@@ -273,7 +273,7 @@ class Upload(network.Rescan):
         page.locator('#systemText').fill('仅属于项目笔记')
 
         def switch(app, target, sequence):
-            page.locator('#keyboard').tap()
+            page.locator('#trackpad').tap()
             page.locator('#pick').tap()
             page.locator(f'.app-slide[aria-label^="{app}"]').tap()
             page.locator(f'.win-row[data-target="{target}"]').tap()

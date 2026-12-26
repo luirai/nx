@@ -2,6 +2,7 @@ use super::{Desktop, Layer, Rect, WindowId};
 use std::io::{self, ErrorKind};
 
 pub(super) mod draw;
+pub mod focus;
 
 const GA_ROOT: u32 = 2;
 const GW_OWNER: u32 = 4;

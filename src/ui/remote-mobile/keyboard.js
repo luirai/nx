@@ -1,7 +1,7 @@
 import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note,transfer){
+export function keyboard(send,can,note,transfer,typing){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
@@ -240,8 +240,8 @@ export function keyboard(send,can,note,transfer){
   };
   field.onkeydown=e=>{
     if(composing||e.isComposing||e.keyCode===229)return;
-    if(e.key==='Enter'){e.preventDefault();field.blur()}
-    if(e.key==='Escape'){e.preventDefault();toggle(false)}
+    if(e.key==='Enter'){e.preventDefault();dismiss()}
+    if(e.key==='Escape'){e.preventDefault();dismiss()}
   };
   // Only explicit confirmation sends a complete phrase. IME Enter
   // selects a candidate locally and never presses Enter on the PC.
@@ -291,20 +291,7 @@ export function keyboard(send,can,note,transfer){
   addEventListener('focus',refreshGuard);
   function toggle(open,focus=true){
     stopLocal();
-    // Keep the original controls (including callbacks and ARIA state) when
-    // the dock expands. Opening the keyboard stays inside the user gesture.
-    const key=$('keyboard'),clip=$('files');
-    if(open===sheet.inert){
-      if(open){
-        $('systemBar').prepend(clip);
-        commit.before(key);
-      }else{
-        bar.prepend(clip);
-        bar.append(key);
-      }
-      key.replaceChildren(icon(open?'down':'keyboard'));
-      key.setAttribute('aria-label',open?'收起草稿':'键盘');
-    }
+    const changed=open===sheet.inert,key=$('keyboard');
     sheet.inert=!open;
     syncField();
     if(!open){
@@ -319,11 +306,40 @@ export function keyboard(send,can,note,transfer){
     }
     openEditor.setAttribute('aria-expanded',String(open));
     key.setAttribute('aria-expanded',String(open));
-    key.classList.toggle('active',open);
+    if(changed)typing(open);
   }
+  // Leaving a draft is a local action. The tap that closes the IME must
+  // not click the PC or land on a newly exposed button after reflow.
+  function dismiss(){
+    if(sheet.inert||picking)return;
+    if(submitting){field.blur();return}
+    toggle(false);
+  }
+  sheet.addEventListener('focusout',e=>{
+    if(sheet.contains(e.relatedTarget))return;
+    queueMicrotask(()=>{
+      if(!sheet.contains(document.activeElement)&&document.hasFocus()&&!submitting)dismiss();
+    });
+  });
+  let consumed;
+  document.addEventListener('pointerdown',e=>{
+    if(e.isPrimary)consumed=undefined;
+    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput'))return;
+    if(e.target.closest('#work')&&!e.target.closest('button,[data-open]')){
+      consumed=e.pointerId;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    dismiss();
+  },true);
+  document.addEventListener('click',e=>{
+    if(consumed===undefined||!e.detail||e.pointerId!==undefined&&e.pointerId!==consumed)return;
+    consumed=undefined;
+    e.preventDefault();e.stopImmediatePropagation();
+  },true);
   // Keep the IME in place until the tap is committed. Otherwise the visual
   // viewport can resize between pointerdown and click, moving the gear away.
-  for(const id of ['fnKey','manageShortcuts','files','arrowKeys','keys'])
+  for(const id of ['fnKey','manageShortcuts','files','arrowKeys','keys','attachments','cancelFiles'])
     $(id).addEventListener('pointerdown',e=>{if(e.isPrimary)e.preventDefault()});
   document.addEventListener('pointerdown',e=>{
     if(e.target===field)return;
@@ -360,7 +376,7 @@ export function keyboard(send,can,note,transfer){
   sheet.addEventListener('click',e=>{
     // A previous swipe can suppress remote input, never local navigation.
     if(e.target.closest('[data-open],#files,#cancelFiles'))return;
-    if(e.target===field||$('keyboard').contains(e.target))return;
+    if(e.target===field)return;
     if(!enabled()||blocked&&e.detail){e.stopImmediatePropagation();return}
     revision++;
   },true);

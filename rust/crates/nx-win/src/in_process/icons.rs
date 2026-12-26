@@ -11,6 +11,9 @@ use std::{
 
 const EDGE: usize = 24;
 const MAX_EDGE: usize = 128;
+// Render the actual artwork before resizing. The phone still receives at
+// most 128px; asking USER32 for 128 directly may discard 256px icon detail.
+const SOURCE_EDGE: usize = 256;
 const BYTES: usize = EDGE * EDGE * 4;
 
 #[repr(C)]
@@ -118,7 +121,7 @@ unsafe extern "system" {
 }
 
 fn draw(handle: usize, edge: usize) -> Option<Vec<u8>> {
-    if !(EDGE..=MAX_EDGE).contains(&edge) {
+    if !(EDGE..=SOURCE_EDGE).contains(&edge) {
         return None;
     }
     let len = edge * edge * 4;
@@ -286,7 +289,7 @@ fn native_edge(icon: usize) -> usize {
             }
         }
     }
-    bitmap.width.min(bitmap.height).clamp(0, MAX_EDGE as i32) as usize
+    bitmap.width.min(bitmap.height).clamp(0, SOURCE_EDGE as i32) as usize
 }
 
 struct Artwork {
@@ -295,13 +298,54 @@ struct Artwork {
 }
 
 fn artwork(icon: usize) -> Option<Artwork> {
-    let small = draw(icon, EDGE)?;
     let edge = native_edge(icon);
-    let large = (edge >= 32)
-        .then(|| draw(icon, edge))
-        .flatten()
-        .map(|data| (edge, data));
-    Some(Artwork { small, large })
+    if edge >= 32 {
+        if let Some(mut pixels) = draw(icon, edge) {
+            if edge > MAX_EDGE {
+                pixels = downsample(&pixels, edge, MAX_EDGE);
+            }
+            let size = edge.min(MAX_EDGE);
+            return Some(Artwork {
+                small: downsample(&pixels, size, EDGE),
+                large: Some((size, pixels)),
+            });
+        }
+    }
+    Some(Artwork {
+        small: draw(icon, EDGE)?,
+        large: None,
+    })
+}
+
+// Integrate the exact overlap of source pixels with each output pixel. Keep
+// premultiplied colour and alpha together, including at fractional scales
+// such as 32 -> 24. Integer weights sum to edge² (at most 256²).
+fn downsample(data: &[u8], edge: usize, target: usize) -> Vec<u8> {
+    debug_assert!(target > 0 && target <= edge && edge <= SOURCE_EDGE);
+    debug_assert_eq!(data.len(), edge * edge * 4);
+    let weights = |i: usize| {
+        let start = i * edge;
+        let end = start + edge;
+        (start / target..end.div_ceil(target)).map(move |src| {
+            let width = end.min((src + 1) * target) - start.max(src * target);
+            (src, width as u32)
+        })
+    };
+    let area = (edge * edge) as u32;
+    let mut output = vec![0; target * target * 4];
+    for (index, pixel) in output.chunks_exact_mut(4).enumerate() {
+        let mut sum = [0u32; 4];
+        for (y, h) in weights(index / target) {
+            for (x, w) in weights(index % target) {
+                let offset = 4 * (y * edge + x);
+                for c in 0..4 {
+                    sum[c] += u32::from(data[offset + c]) * w * h;
+                }
+            }
+        }
+        pixel.copy_from_slice(&sum.map(|n| ((n + area / 2) / area) as u8));
+    }
+    output
 }
 
 fn resource_edge(header: &[u8; 24]) -> Option<usize> {
@@ -319,10 +363,10 @@ fn resource_edge(header: &[u8; 24]) -> Option<usize> {
     } else {
         return None;
     };
-    (width == height && (1..=256).contains(&width)).then_some(width as usize)
+    (width == height && (1..=SOURCE_EDGE as u32).contains(&width)).then_some(width as usize)
 }
 
-// PrivateExtractIconsW may return a 128px handle stretched from a 32px icon.
+// PrivateExtractIconsW may return a 256px handle stretched from a 32px icon.
 // Inspect the actual RT_ICON it chose, without running the application.
 fn source_edge(path: &[u16], id: u32) -> Option<usize> {
     if !(1..=u16::MAX as u32).contains(&id) {
@@ -356,12 +400,12 @@ fn executable_icon(path: &[u16]) -> Option<Artwork> {
     unsafe {
         let mut icon = 0;
         let mut id = 0;
-        let edge = MAX_EDGE as i32;
+        let edge = SOURCE_EDGE as i32;
         if PrivateExtractIconsW(path.as_ptr(), 0, edge, edge, &mut icon, &mut id, 1, 0) == 1
             && icon != 0
         {
             let source = source_edge(path, id).unwrap_or(0);
-            if source < MAX_EDGE {
+            if source < SOURCE_EDGE {
                 DestroyIcon(icon);
                 icon = 0;
                 if source >= 32 {
@@ -461,47 +505,41 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<WindowDetails> {
     Some(WindowDetails { png, large, app })
 }
 
-// Halve premultiplied BGRA together to preserve transparency and soft edges.
-// Keep affordable alternatives for catalogues with many different apps.
+// Keep intermediate sizes for detailed icons. On a busy relay catalogue the
+// budget often accommodates 96px but not 128px, or 48px but not 64px.
 fn variants(encoder: &JpegEncoder, mut edge: usize, mut data: Vec<u8>) -> Vec<Vec<u8>> {
     let mut result = Vec::new();
-    while edge >= 32 {
-        let original = encoder.large_icon_png(&mut data, edge).ok();
-        let bytes = original.as_ref().map_or(usize::MAX, Vec::len);
+    let mut add = |data: &mut [u8], edge: usize| {
+        let original = encoder.large_icon_png(data, edge).ok();
+        let mut bytes = original.as_ref().map_or(usize::MAX, Vec::len);
         result.extend(original);
         // A compact version keeps strokes intact under a tight list budget.
         // Round the premultiplied channels together, never coarsen geometry.
         if bytes > edge * 32 {
-            let mut compact = data.clone();
+            let mut compact = data.to_vec();
             for channel in &mut compact {
                 *channel = ((u16::from(*channel) + 8) / 17 * 17) as u8;
             }
             if let Ok(png) = encoder.large_icon_png(&mut compact, edge) {
                 if png.len() < bytes {
+                    bytes = png.len();
                     result.push(png);
                 }
             }
         }
+        bytes
+    };
+    while edge >= 32 {
+        let bytes = add(&mut data, edge);
+        if matches!(edge, 128 | 64) && bytes > edge * 16 {
+            let middle = edge * 3 / 4;
+            add(&mut downsample(&data, edge, middle), middle);
+        }
         if edge < 64 {
             break;
         }
-        let row = edge * 4;
-        for y in 0..edge / 2 {
-            for x in 0..edge / 2 {
-                let from = 2 * y * row + x * 8;
-                let to = 4 * (y * (edge / 2) + x);
-                for c in 0..4 {
-                    let i = from + c;
-                    let sum = u16::from(data[i])
-                        + u16::from(data[i + 4])
-                        + u16::from(data[i + row])
-                        + u16::from(data[i + row + 4]);
-                    data[to + c] = ((sum + 2) / 4) as u8;
-                }
-            }
-        }
+        data = downsample(&data, edge, edge / 2);
         edge /= 2;
-        data.truncate(edge * edge * 4);
     }
     result
 }
@@ -649,6 +687,25 @@ mod tests {
         png[23] = 1;
         assert_eq!(resource_edge(&png), None);
         assert_eq!(resource_edge(&[0; 24]), None);
+    }
+
+    #[test]
+    fn icon_resizing_keeps_translucent_edges_and_fractional_coverage() {
+        let mut source = vec![0; SOURCE_EDGE * SOURCE_EDGE * 4];
+        for px in source.chunks_exact_mut(8) {
+            px[..4].copy_from_slice(&[255, 120, 48, 255]);
+        }
+        let reduced = downsample(&source, SOURCE_EDGE, MAX_EDGE);
+        assert_eq!(reduced.len(), MAX_EDGE * MAX_EDGE * 4);
+        assert!(reduced.chunks_exact(4).all(|px| px == [128, 60, 24, 128]));
+
+        // The last source pixel covers four ninths of the bottom-right
+        // destination pixel. It must not be dropped by integer division.
+        let mut odd = [0; 3 * 3 * 4];
+        odd[32..].copy_from_slice(&[0, 0, 255, 255]);
+        let reduced = downsample(&odd, 3, 2);
+        assert_eq!(&reduced[..12], &[0; 12]);
+        assert_eq!(&reduced[12..], &[0, 0, 113, 113]);
     }
 
     #[test]

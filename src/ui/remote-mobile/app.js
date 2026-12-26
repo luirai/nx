@@ -47,27 +47,32 @@ function note(message,persistent=false){
   toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
   if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
 }
+const themeKey='nx-mobile-appearance';
 const theme=matchMedia('(prefers-color-scheme: dark)');
 const themeChoice=segmentedChoice($('#theme'),choice=>{
-  try{localStorage.setItem('nx-mobile-appearance',choice==='system'?'':choice)}catch{}
+  try{localStorage.setItem(themeKey,choice==='system'?'':choice)}catch{}
   syncTheme();
 });
-try{
-  const appearance=localStorage.getItem('nx-mobile-appearance');
-  if(appearance==='light'||appearance==='dark')themeChoice.set(appearance);
-}catch{}
 function syncTheme(){
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
-  if(root.dataset.appearance&&root.dataset.appearance!==next){
-    const wash=$('#themeWash');
-    wash.style.background=getComputedStyle(root).getPropertyValue('--bg-canvas');
-    motion(wash,[{opacity:.22},{opacity:0}],'--dur-ui');
-  }
+  if(root.dataset.appearance===next)return;
   root.dataset.appearance=next;
+  // Keep the live picture at its original brightness during a theme change.
+  const settings=$('#overlaySheet.is-shown .sh-body');
+  if(settings)motion(settings,[{opacity:.74},{opacity:1}],'--dur-ui');
 }
-theme.onchange=syncTheme;
-syncTheme();
+function restoreTheme(){
+  try{
+    const saved=localStorage.getItem(themeKey);
+    themeChoice.set(saved==='light'||saved==='dark'?saved:'system');
+  }catch{}
+  syncTheme();
+}
+if(theme.addEventListener)theme.addEventListener('change',syncTheme);
+else theme.addListener?.(syncTheme);
+addEventListener('storage',event=>{if(event.key===themeKey||event.key===null)restoreTheme()});
+restoreTheme();
 let session,ws,online=false,writing=false,switching=false,retry,ping,last,billingTimer;
 async function api(path,data,signal){
   const epoch=generation;
@@ -434,8 +439,8 @@ function resume(){
   }
 }
 addEventListener('pagehide',hide);
-addEventListener('pageshow',e=>{if(e.persisted)resume()});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else resume()});
+addEventListener('pageshow',e=>{if(e.persisted){syncTheme();resume()}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else{syncTheme();resume()}});
 // A read/write transaction serializes the first scan across tabs. A browser
 // with disabled storage can still finish a single open pairing.
 function createPairingProof(){

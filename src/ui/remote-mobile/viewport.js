@@ -91,7 +91,68 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       orientation:innerWidth>innerHeight?'landscape':'portrait',
       roi:zoom>1.05?rect.map(n=>Math.round(n*10000)):undefined};
   }
-  function zoomHome(){zoom=1;x=y=0;draw()}
+  // Auto framing is temporary. A pinch or a pan takes ownership of the
+  // displayed transform, and a saved view never inherits auto magnification.
+  const reduceMotion=matchMedia('(prefers-reduced-motion: reduce)');
+  let awaitingEdit,followed,transition,focusTimer;
+  function cancelFollow(){
+    clearTimeout(focusTimer);
+    if(transition)cancelAnimationFrame(transition.id);
+    awaitingEdit=followed=transition=null;
+  }
+  function animateFocus(target){
+    if(transition)cancelAnimationFrame(transition.id);
+    const b=bounds();
+    if(!b.w||!b.h)return;
+    const goal=target?Math.min(2.15,Math.max(1,.58*meta.size[0]/b.w)):1;
+    const margin=(goal-1)/2;
+    const center=v=>clamp((.5-v)*goal+margin,2*margin)-margin;
+    const stopX=target?center(target.u):0,stopY=target?center(target.v):0;
+    const fromX=x/b.w,fromY=y/b.h,fromZoom=zoom;
+    const anim=transition={start:performance.now()};
+    function tick(now){
+      if(transition!==anim)return;
+      const t=reduceMotion.matches?1:clamp((now-anim.start)/(target?245:190),1);
+      const k=1-(1-t)**3,box=bounds();
+      zoom=t===1?goal:fromZoom+(goal-fromZoom)*k;
+      x=(fromX+(stopX-fromX)*k)*box.w;
+      y=(fromY+(stopY-fromY)*k)*box.h;
+      if(t===1)transition=null;
+      else anim.id=requestAnimationFrame(tick);
+      draw();
+    }
+    tick(anim.start);
+  }
+  function unfollow(animate=true){
+    const automatic=followed||transition;
+    cancelFollow();
+    if(!automatic)return;
+    if(animate)animateFocus(null);
+    else {zoom=1;x=y=0}
+  }
+  function expectEdit(seq){
+    if(!meta?.fragmented||meta.depth===2||(!followed&&zoom>1.05))return;
+    clearTimeout(focusTimer);
+    awaitingEdit={seq,after:meta.frameId,lease:inputLease()};
+    focusTimer=setTimeout(()=>unfollow(),followed?600:1500);
+  }
+  function editFrame(m){
+    if(!awaitingEdit||!controlled||fingers.size||m.frameId<=awaitingEdit.after)return;
+    if(!awaitingEdit.lease||awaitingEdit.lease!==inputLease()||m.editFocusSeq!==awaitingEdit.seq)return;
+    const p=m.editFocus;
+    if(p===null){unfollow();return}
+    if(!Array.isArray(p)||p.length!==2||!p.every((v,i)=>Number.isInteger(v)&&v>=0&&v<m.size[i]))return;
+    clearTimeout(focusTimer);
+    awaitingEdit=null;
+    const point={u:p[0]/m.size[0],v:p[1]/m.size[1]};
+    if(followed&&Math.abs(followed.u-point.u)*zoom<.21&&Math.abs(followed.v-point.v)*zoom<.22)return;
+    followed=point;
+    animateFocus(point);
+  }
+  function typing(open){
+    if(!open)unfollow();
+  }
+  function zoomHome(){cancelFollow();zoom=1;x=y=0;draw()}
   $('#zoomPill').onclick=zoomHome;
   const marker=document.createElement('span');
   marker.style.cssText='position:absolute;pointer-events:none;width:16px;height:16px;border-radius:50%;border:2px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
@@ -121,6 +182,33 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     node.style.top=((t+py*h)/meta.size[1]*100)+'%';
     node.style.transform=(meta.overlay?'':'translate(-50%,-50%) ')+'scale('+(1/zoom)+')';
   }
+  // Only the part of a relative pointer move beyond the inset travels
+  // through the document. No momentum: reversing immediately moves the
+  // cursor away from the edge. Use the client inset, including title bars.
+  function trackPointer(next,travel=next){
+    px=next.x;py=next.y;
+    if(zoom<=1||direct())return drawPointer();
+    const box=padRect(),b=bounds(box);
+    const [sw,sh]=meta.size,[l,t,w,h]=meta.client||[0,0,sw,sh];
+    // Non-client margins can be wider than the pointer inset. Continue
+    // through them using the residual movement after clamping the cursor.
+    // Only the clamped position is sent to the PC.
+    function overflow(offset,size,limit,ratio,residual){
+      const edge=Math.max(0,limit/2-Math.min(16,limit*.08));
+      const position=offset+(ratio-.5)*size*zoom;
+      const excess=position-Math.max(-edge,Math.min(edge,position));
+      return excess+residual*size*zoom;
+    }
+    const dx=overflow(x,b.w,box.width,(l+px*w)/sw,(travel.x-px)*w/sw);
+    const dy=overflow(y,b.h,box.height,(t+py*h)/sh,(travel.y-py)*h/sh);
+    if(!dx&&!dy)return drawPointer();
+    if(followed){
+      // A deliberate motion past the temporary focus region takes over panning.
+      cancelFollow();
+    }
+    x-=dx;y-=dy;
+    draw();
+  }
   function point(e){
     if(!meta)return;
     const b=bounds(),[w,h]=meta.size,[l,t,cw,ch]=meta.client||[0,0,w,h];
@@ -132,7 +220,10 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function tap(button){
     if(!authorized())return;
     const pos=direct()?point(start):{x:px,y:py};
-    if(!pos||!send('tap',button,pos))return;
+    const seq=pos&&send('tap',button,pos);
+    if(!seq)return;
+    if(button==='left')expectEdit(seq);
+    else unfollow();
     if(direct()){px=pos.x;py=pos.y;drawPointer()}
     if(origin!==track)return;
     const rect=track.getBoundingClientRect(),ripple=$('#padRipple');
@@ -168,6 +259,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   const views=new Map();
   function remember(){
     if(!meta?.viewId)return;
+    unfollow(false);
     cancel();
     const b=bounds();
     if(views.size>=32)views.delete(views.keys().next().value);
@@ -176,6 +268,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function reset(clear=true){
     if(clear)views.clear();
+    cancelFollow();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;
     work.style.removeProperty('--frame-aspect');
     visibility();draw();
@@ -263,7 +356,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(!authorized()||!sustainedMouse())return cancel();
       clearTimeout(a.timeout);a.timeout=setTimeout(cancel,8200);
       if(a.next&&send('move',null,{...a.next,gestureId:a.gestureId},[px,py])){
-        px=a.next.x;py=a.next.y;drawPointer();
+        trackPointer(a.next);
       }
     }
     if(a.ready)return commit();
@@ -291,6 +384,12 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(fingers.size)cancel();
       return;
     }
+    if(transition){
+      cancelAnimationFrame(transition.id);
+      transition=null;
+      if(!followed){zoom=1;x=y=0;draw()}
+    }
+    clearTimeout(focusTimer);awaitingEdit=null;
     origin=e.currentTarget;
     origin.setPointerCapture(e.pointerId);
     fingers.set(e.pointerId,e);clearTimeout(hold);
@@ -375,6 +474,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     }
     if(!multi&&direct()&&zoom===1)return wheel(swipe,f);
     if(multi||direct()){
+      cancelFollow();
       const rect=origin.getBoundingClientRect();
       if(!rect.width||!rect.height)return cancel();
       const box=bounds(),z=d?Math.max(1,Math.min(6,zoom*r/d)):zoom;
@@ -387,11 +487,12 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       const velocity=Math.hypot(dx,dy)/Math.max(4,e.timeStamp-old.timeStamp);
       const gain=(.55+1.55*velocity/(.65+velocity))/zoom;
       const [,,w,h]=meta.client||[0,0,...meta.size];
-      const next={x:clamp((drag?.next?.x??px)+dx*gain/padWidth,1),
-                  y:clamp((drag?.next?.y??py)+dy*gain/(padWidth*h/w),1)};
+      const travel={x:(drag?.next?.x??px)+dx*gain/padWidth,
+                    y:(drag?.next?.y??py)+dy*gain/(padWidth*h/w)};
+      const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
-      px=next.x;py=next.y;drawPointer();
+      trackPointer(next,travel);
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
         fade=setTimeout(()=>{marker.hidden=true},240);
@@ -435,6 +536,10 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
     if(fingers.size||drag||edgeFrame)cancel();
+    if(followed&&!transition){
+      const b=bounds();
+      x=(.5-followed.u)*b.w*zoom;y=(.5-followed.v)*b.h*zoom;
+    }
     draw();
   }
   if(typeof ResizeObserver==='function'){
@@ -451,10 +556,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     // A gesture begun while viewing (including a local pinch) must never
     // become input when the lease or a fresh safe frame enables control.
     if(value!==controlled)cancel();
+    if(!value&&(followed||transition||awaitingEdit)){unfollow(false);draw()}
     controlled=value;
     visibility();
   }
-  return {cancel,reset,remember,correct,control,geometry,frame(m){
+  return {cancel,reset,remember,correct,control,geometry,typing,frame(m){
     const [width,height]=m.size;
     const entering=m.viewId&&m.viewId!==meta?.viewId;
     if(entering)remember();
@@ -471,6 +577,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
 
     }
     meta=m;
+    editFrame(m);
     visibility();
     draw();
   }};
@@ -552,11 +659,14 @@ export function tools(cancel,film,keyboard){
     keyboard.toggle(false);
     for(const b of document.querySelectorAll('.confirm-bar'))b.hidden=true;
   }
-  function open(id,from){
+  function open(id,from,back=false){
     if(dialog?.id===id){close(true);return}
-    const root=workspaceOpener||from;
+    const root=workspaceOpener||from,nested=!!dialog;
     close(false,true);
     dialog=$('#'+id);opener=from;workspaceOpener=root;
+    dialog.style.removeProperty('--exit-travel');
+    if(nested)dialog.dataset.step=back?'back':'forward';
+    else delete dialog.dataset.step;
     presence(backdrop,true);
     presence(dialog,true);
     // Physical contact can interrupt an opening transition at any point.
@@ -587,7 +697,7 @@ export function tools(cancel,film,keyboard){
     const source=e.target.closest('[data-open]');
     if(source)open(source.dataset.open,source);
     const back=e.target.closest('[data-back]');
-    if(back)open(back.dataset.back,workspaceOpener);
+    if(back)open(back.dataset.back,workspaceOpener,true);
     const dismiss=e.target.closest('[data-close]');
     if(dismiss&&!(e.detail&&dismiss===suppressClick))close(true);
   });
@@ -628,7 +738,13 @@ export function tools(cancel,film,keyboard){
     };
     handle.onpointerup=e=>{
       if(drag?.id!==e.pointerId)return;
-      if(e.clientY-drag.y>42){suppressClick=handle;close(true)}
+      if(e.clientY-drag.y>42){
+        // Carry the swipe on from the release point; never spring backwards
+        // to the short tap-to-dismiss distance.
+        drag.sheet.style.setProperty('--exit-travel',(e.clientY-drag.y+drag.offset+90)+'px');
+        suppressClick=handle;
+        close(true);
+      }
       else endDrag();
     };
     handle.onpointercancel=handle.onlostpointercapture=e=>{if(drag?.id===e.pointerId)endDrag()};

@@ -29,10 +29,10 @@ window.WebSocket = class {
   close() { this.readyState = 3; }
 };
 window.deliver = msg => ctl.onmessage({data: JSON.stringify(msg)});
-window.records = async ({id, mediaEpoch=hello.media_epoch, epoch=11, kind='jpeg', roi, rev, still, sceneDepth, shape, padded=0, color='#de2020', overlay}) => {
+window.records = async ({id, mediaEpoch=hello.media_epoch, epoch=11, kind='jpeg', roi, rev, still, sceneDepth, shape, editFocusSeq, editFocus, padded=0, color='#de2020', overlay}) => {
   const size = shape || [1920, 1080];
   const meta = {version:2, frameId:id, protection:1, epoch, media_epoch:mediaEpoch,
-    frameBinding:'protection-v1', size, sceneDepth, client:shape?[0,0,...size]:[20,10,1880,1060], generation:1, overlay,
+    frameBinding:'protection-v1', size, sceneDepth, editFocusSeq, editFocus, client:shape?[0,0,...size]:[20,10,1880,1060], generation:1, overlay,
     image:{kind,still,roi,revision:rev,fallback:true}};
   const head = new TextEncoder().encode(JSON.stringify(meta));
   const canvas = document.createElement('canvas');
@@ -157,7 +157,10 @@ def main():
         page.wait_for_timeout(1100)
         page.evaluate('feed(late.slice(1))')
         assert page.evaluate('pixel()[2]') > 200
-        page.evaluate("async () => feed(await records({id:7,color:'#00eb00'}))")
+        page.evaluate("async seq => feed(await records({id:7,color:'#00eb00',editFocusSeq:seq,editFocus:[920,570]}))", tap['seq'])
+        # Existing two-finger magnification always takes priority.
+        page.wait_for_timeout(270)
+        assert abs(page.locator('#plane').bounding_box()['width'] - plane['width']) < 1
         assert page.evaluate('pixel()[1]') > 200
 
         # A zoomed editor must not crop a native picker or its format list.

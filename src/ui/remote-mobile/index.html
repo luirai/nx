@@ -1,21 +1,36 @@
 <!doctype html>
 <html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0a0a0a">
 <title>nx · 远控</title>
 <body>
 <!-- nx-startup -->
 <style>
+/* Also applies while the connection page runs without the external styles. */
+* { scrollbar-width: none; }
+*::-webkit-scrollbar { display: none; width: 0; height: 0; }
+:root {
+  --back: #0a0a0a; --paper: #fff; --grip: #bcbcbc; --label: #141414; --secondary: #585858;
+  --night-paper: #1b1b1b; --night-grip: #787878; --night-label: #f5f5f5; --night-secondary: #bcbcbc;
+  color-scheme: light dark; background: var(--back);
+}
+:root[data-appearance="light"] { color-scheme: only light; }
+:root[data-appearance="dark"] {
+  color-scheme: dark;
+  --paper: var(--night-paper); --grip: var(--night-grip); --label: var(--night-label); --secondary: var(--night-secondary);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-appearance]) {
+    --paper: var(--night-paper); --grip: var(--night-grip); --label: var(--night-label); --secondary: var(--night-secondary);
+  }
+}
 #startup {
-  --paper: #fff; --text: #171717; --sub: #606060; --handle: #c0c0c0;
   --settle: cubic-bezier(.18,.86,.28,1.2);
   position: fixed; inset: 0; z-index: 10000; overflow: auto; overscroll-behavior: contain;
-  background: #111; color: var(--text); text-align: center;
+  background: var(--back); color: var(--label); text-align: center;
   font: 500 16px/1.55 system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;
 }
-@media(prefers-color-scheme: dark) {
-  :root:not([data-appearance="light"]) #startup { --paper: #242424; --text: #fafafa; --sub: #bdbdbd; --handle: #676767; }
-}
-:root[data-appearance="dark"] #startup { --paper: #242424; --text: #fafafa; --sub: #bdbdbd; --handle: #676767; }
 #startup[hidden], #startup [hidden], #screen[hidden], #bootHint:empty { display: none !important; }
 #startup section { height: 100%; display: flex; flex-direction: column; }
 #bootBrand {
@@ -32,10 +47,10 @@
 }
 #bootPanel::before {
   content: ""; position: absolute; left: 50%; top: 17px; transform: translateX(-50%);
-  width: 52px; height: 6px; background: var(--handle); border-radius: 6px;
+  width: 52px; height: 6px; background: var(--grip); border-radius: 6px;
 }
 #bootState { margin: 0; font-size: clamp(22px,6.7vw,28px); font-weight: 650; line-height: 1.35; }
-#bootHint { max-width: 23em; margin: 14px auto 0; color: var(--sub); font-size: clamp(15px,4.3vw,18px); text-wrap: balance; }
+#bootHint { max-width: 23em; margin: 14px auto 0; color: var(--secondary); font-size: clamp(15px,4.3vw,18px); text-wrap: balance; }
 #bootPair {
   display: block; font: 600 clamp(22px,7.3vw,35px)/1.25 system-ui,sans-serif;
   font-variant-numeric: tabular-nums; margin: 28px 0; letter-spacing: .04em; overflow-wrap: anywhere;
@@ -43,13 +58,13 @@
 #startup form { margin: 0; padding: 0; }
 #bootRetry {
   display: inline-flex; align-items: center; justify-content: center; gap: 11px; margin-top: clamp(22px,6vh,48px);
-  background: transparent; color: var(--text); font: inherit; font-size: 18px; font-weight: 600;
+  background: transparent; color: var(--label); font: inherit; font-size: 18px; font-weight: 600;
   min-height: 48px; border-radius: 24px; border: none; padding: 10px 16px;
   cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
 #bootRetry svg { width: 23px; height: 23px; }
 #bootRetry:enabled:active { opacity: .65; }
-#bootRetry:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+#bootRetry:focus-visible { outline: 2px solid var(--label); outline-offset: 2px; }
 #bootRetry:disabled { opacity: .8; cursor: progress; }
 #bootDots circle { opacity: .4; }
 #bootDots circle:first-child { opacity: 1; }
@@ -278,7 +293,6 @@
       </div>
       <div id="inputBar">
         <button class="icon-button" id="more" data-open="overlaySheet" aria-label="设置与画面操作" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="adjust"></i></button>
-        <button class="icon-button" id="files" aria-label="添加附件" aria-controls="fileInput"><i data-icon="fileAdd"></i></button>
         <button id="openEditor" aria-controls="kbdSheet" aria-expanded="false" disabled><span id="draftPreview">输入文字…</span></button>
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
       </div>
@@ -295,8 +309,8 @@
           <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
         </div>
         <div id="systemBar">
-
-          <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><span>Fn</span></button>
+          <button class="icon-button" id="files" aria-label="添加附件" aria-controls="fileInput"><i data-icon="fileAdd"></i></button>
+          <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i></button>
           <button class="icon-button" id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
         <div id="quickBar" hidden>
@@ -420,7 +434,6 @@
     </section>
   <input id="fileInput" type="file" multiple hidden>
   <div class="toast" id="notice" role="status"></div>
-  <div id="themeWash" aria-hidden="true"></div>
 </main>
 <script type="module" src="./app.js?v=__NXV__" integrity="sha256-__SRI_app.js__"></script>
 </body></html>

@@ -321,6 +321,7 @@ fn paste(output: &mut Surface, canvas: Rect, frame: &Surface, rect: Rect) -> io:
 }
 
 mod native;
+pub use native::focus::EditFocus;
 
 #[cfg(test)]
 mod tests {

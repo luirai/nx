@@ -3,7 +3,10 @@ import os
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
-from ui_remote_mobile_phase4 import CATALOG, grant, setup, stage, fn_bar, shortcuts_and_quality, shortcut_phrases
+from ui_remote_mobile_phase4 import (
+    CATALOG, close_keyboard, draft_review, fn_bar, grant, setup, shortcut_phrases,
+    shortcuts_and_quality, stage,
+)
 
 
 def picker_background(browser):
@@ -33,9 +36,100 @@ def picker_background(browser):
         grant(p, claim)
         expect(p.locator('#attachments .attachment')).to_be_visible()
         expect(p.locator('#systemText')).to_have_value('文件草稿')
+        close_keyboard(p)
+        p.locator('#keyboard').tap()
+        expect(p.locator('#attachments .attachment')).to_have_text('文稿.pdf')
+        expect(p.locator('#systemText')).to_have_value('文件草稿')
+        assert p.evaluate("commands.every(m=>!['key','text','tap'].includes(m.type))")
 
         assert not errors, errors
         print('OK draft survives picker background and same-session reconnect', flush=True)
+    finally:
+        ctx.close()
+
+
+def pan_at_edge(browser):
+    """Dragging towards an edge carries the cropped viewport, never the zoom level."""
+    ctx, p, errors = setup(browser, 'light', 390, 844)
+    try:
+        stage(p)
+        screen = p.locator('#pad').bounding_box()
+        pad = p.locator('#trackpad').bounding_box()
+        plane = p.locator('#plane')
+        cdp = ctx.new_cdp_session(p)
+        for kind, gap in [('Start', 34), ('Move', 102), ('End', 0)]:
+            points = [{'id': i, 'x': screen['x'] + screen['width']/2 + sign*gap,
+                       'y': screen['y'] + screen['height']/2} for i, sign in enumerate([-1, 1], 1)] if gap else []
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touch' + kind, 'touchPoints': points})
+        initial = plane.bounding_box()
+        assert initial['width'] > 2.9*screen['width']
+        x, y = pad['x']+40, pad['y']+36
+        def move(x, y):
+            p.mouse.move(x, y)
+        move(x, y)
+        p.mouse.down()
+        move(x+12, y+10)
+        still = plane.bounding_box()
+        assert abs(still['x']-initial['x']) < 1 and abs(still['y']-initial['y']) < 1
+        move(x+168, y+132)
+        first = plane.bounding_box()
+        move(x+235, y+186)
+        second = plane.bounding_box()
+        assert second['x'] < first['x'] < initial['x'] and second['y'] < first['y'] < initial['y'], (initial, first, second)
+        move(x+204, y+162)
+        p.mouse.up()
+        assert plane.bounding_box() == second
+        p.wait_for_function("()=>commands.some(m=>m.type==='viewport'&&m.viewport.zoom>=295&&m.viewport.roi[0]>3500)")
+        for n, direction in enumerate((1, -1), 2):
+            p.evaluate('async id=>feed(await records({id}))', n)
+            ax, ay = (x, y) if direction==1 else (x+265, y+215)
+            for _ in range(4):
+                move(ax, ay)
+                p.mouse.down()
+                p.mouse.move(ax+direction*262, ay+direction*210, steps=6)
+                p.mouse.up()
+            last = plane.bounding_box()
+            for pos, size in [('x','width'), ('y','height')]:
+                assert abs(last[size]-initial[size]) < 1
+                delta = last[pos]-screen[pos]+(last[size]-screen[size] if direction==1 else 0)
+                assert abs(delta)<1, (last, screen)
+        assert not errors and p.evaluate("commands.every(m=>!['tap','wheel'].includes(m.type))"), errors
+        print('OK edge pan, stop, reverse and clamp at original zoom', flush=True)
+    finally:
+        ctx.close()
+
+
+def edit_focus(browser):
+    ctx, p, errors = setup(browser, 'dark', 390, 685, reduced_motion='no-preference')
+    try:
+        stage(p)
+        pad = p.locator('#pad').bounding_box()
+        base = p.locator('#plane').bounding_box()['width']
+        def tap():
+            p.touchscreen.tap(pad['x'] + pad['width'] * .62, pad['y'] + pad['height'] * .64)
+            return p.evaluate("commands.filter(m=>m.type==='tap').at(-1).seq")
+        def frame(n, seq, pos):
+            p.evaluate("async args=>feed(await records(args))",
+                       dict(id=n, editFocusSeq=seq, editFocus=pos))
+        point = [1140, 690]
+        seq = tap()
+        frame(2, seq - 1, point)
+        frame(3, seq, [1920, 690])
+        assert abs(p.locator('#plane').bounding_box()['width'] - base) < 1
+        frame(4, seq, point)
+        p.wait_for_function("()=>commands.some(m=>m.type==='viewport'&&m.viewport.zoom===215&&m.viewport.roi)")
+        plane = p.locator('#plane').bounding_box()
+        for key, axis, u in [('x','width',point[0]/1920),('y','height',point[1]/1200)]:
+            assert abs(plane[key]+u*plane[axis]-pad[key]-pad[axis]/2)<2, plane
+        frame(5, tap(), None)
+        p.wait_for_function("w=>Math.abs(document.querySelector('#plane').getBoundingClientRect().width-w)<1", arg=base)
+        frame(6, tap(), point)
+        p.wait_for_function("w=>document.querySelector('#plane').getBoundingClientRect().width>2.1*w", arg=base)
+        p.locator('#keyboard').tap()
+        close_keyboard(p)
+        p.wait_for_function("w=>Math.abs(document.querySelector('#plane').getBoundingClientRect().width-w)<1", arg=base)
+        assert not errors, errors
+        print('OK focus zoom, invalid/stale hints, blur, keyboard and ROI', flush=True)
     finally:
         ctx.close()
 
@@ -64,6 +158,7 @@ def quick_input(browser):
         expect(page.locator('#addShortcut')).to_be_hidden()
         assert page.evaluate("commands.filter(m=>m.type==='key').length") == 4
         page.set_viewport_size({'width':390,'height':685})
+        page.wait_for_function("() => document.getElementById('shortcutSheet').getAnimations({subtree:true}).every(a=>a.playState!=='running')")
         first, second = [page.locator('.reorder').nth(i).bounding_box() for i in range(2)]
         page.mouse.move(first['x']+14, first['y']+18)
         page.mouse.down()
@@ -89,6 +184,10 @@ def check(browser, width, height, theme, reduced):
     def capture(label):
         page.wait_for_timeout(510 if reduced == 'no-preference' else 90)
         assert not errors, errors
+        assert page.evaluate("""()=>[...document.querySelectorAll('*')].every(el=>{
+          const style=getComputedStyle(el);
+          return !/auto|scroll/.test(style.overflow)||style.scrollbarWidth==='none';
+        })""")
         page.screenshot(path=output / f'{label}-{width}-{height}.png', scale='css')
     try:
         capture('home')
@@ -118,7 +217,8 @@ def check(browser, width, height, theme, reduced):
         page.locator('#systemText').fill('检查草稿')
         page.locator('#fnKey').tap()
         capture('input')
-        page.locator('#keyboard').tap()
+        expect(page.locator('#systemText')).to_be_focused()
+        close_keyboard(page)
         page.locator('#more').tap()
         capture('settings')
         page.locator('#options').tap()
@@ -151,6 +251,9 @@ if __name__ == '__main__':
         for size in [(390,685,'light','no-preference'), (320,568,'dark','reduce'),
                      (844,390,'light','no-preference'), (390,844,'dark','reduce')]:
             check(browser, *size)
+        pan_at_edge(browser)
+        edit_focus(browser)
+        draft_review(browser)
         quick_input(browser)
         picker_background(browser)
         shortcuts_and_quality(browser)
