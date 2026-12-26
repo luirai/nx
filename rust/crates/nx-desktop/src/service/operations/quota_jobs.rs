@@ -1071,6 +1071,9 @@ impl Service {
             }
         }
         jobs.blocked = blocked;
+        if !blocked && !self.extra.pending_quota.is_empty() {
+            self.retry_quota_cache(&store, now);
+        }
         if !blocked && now >= jobs.next_roster {
             self.quota_roster(&mut jobs, now, unix);
             jobs.next_roster = now + 250;

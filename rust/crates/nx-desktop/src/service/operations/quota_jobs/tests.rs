@@ -881,6 +881,105 @@ fn quota_schedule_manual_refresh_tracks_every_account_with_exhausted_pool_budget
     );
 }
 
+fn verified_reply(email: &str, used: u8, now: i64, round: i64) -> Json {
+    let reset = now + 1_800;
+    Json::parse(&format!(
+        r#"{{"email":"{email}","ok":true,"identity_verified":true,"plan":"plus","quota_round":{round},
+        "fetched_at":{now},"windows":[{{"duration_mins":300,"used":{used},"resets_at":{reset}}},
+        {{"duration_mins":10080,"used":20,"resets_at":{reset}}}]}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn settings_contention_does_not_lose_the_verified_zero_switch() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let now = f.clock.now_unix();
+    super::super::update_state(&f.store, |state| {
+        state.set(
+            "settings",
+            Json::object([
+                ("auto_relay", true.into()),
+                ("task_continuation", false.into()),
+            ]),
+        );
+        state.set("relay_pick", NEXT.into());
+        Ok(())
+    })
+    .unwrap();
+    let service = f.bridge.service_mut();
+    service.settings.set("auto_relay", true.into());
+    service.settings.set("task_continuation", false.into());
+    service.settings.set("relay_pick", NEXT.into());
+    service.ports.process = Box::new(crate::ports::FakeProcess::new(false));
+    service.isolate_test_relay_watcher();
+    service.record_quota(&f.store, NEXT, verified_reply(NEXT, 20, now, 7));
+    let lock =
+        nx_vault::exclusive_file_lock(&f.store.state_path().with_extension("mobile-settings.lock"))
+            .unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 100, now, 8));
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    assert!(service.extra.error.is_none());
+    service.prepare_test_relay_from_hot_candidate(NEXT);
+    drop(lock);
+    assert!(service.poll_limit());
+    assert_eq!(f.store.current_account().as_deref(), Some(NEXT));
+    assert_eq!(f.clock.now_unix(), now);
+    service.retry_quota_cache(&f.store, f.clock.monotonic_ms() + 500);
+    assert!(service.extra.pending_quota.is_empty());
+    let state = super::super::raw_state(&f.store).unwrap();
+    assert!(!state
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .any(|q| q.str_at("email") == Some(ACTIVE)));
+}
+
+#[test]
+fn pending_quota_retries_are_bounded_and_never_replay_stale_or_replaced_rows() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let now = f.clock.now_unix();
+    let at = f.clock.monotonic_ms();
+    let path = f.store.state_path().with_extension("mobile-settings.lock");
+    let service = f.bridge.service_mut();
+    let lock = nx_vault::exclusive_file_lock(&path).unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 100, now, 11));
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 10, now - 1, 10));
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 10, now, 10));
+    service.retry_quota_cache(&f.store, at + 250);
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    drop(lock);
+    service.retry_quota_cache(&f.store, at + 750);
+    assert!(service.extra.pending_quota.is_empty());
+    let state = super::super::raw_state(&f.store).unwrap();
+    let rows = state
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(
+        rows[0].get("quota_attempt").unwrap().int_at("quota_round"),
+        Some(11)
+    );
+    let lock = nx_vault::exclusive_file_lock(&path).unwrap();
+    service.record_quota(&f.store, NEXT, verified_reply(NEXT, 10, now, 12));
+    drop(lock);
+    f.store
+        .write_snapshot(NEXT, &auth(NEXT, "replaced"))
+        .unwrap();
+    service.retry_quota_cache(&f.store, at + 1_000);
+    assert!(service.extra.pending_quota.is_empty());
+    assert_eq!(super::super::raw_state(&f.store).unwrap(), state);
+    let _lock = nx_vault::exclusive_file_lock(&path).unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 20, now, 13));
+    service.retry_quota_cache(&f.store, at + 10_001);
+    assert!(service.extra.pending_quota.is_empty());
+    assert_eq!(
+        service.extra.error.as_ref().unwrap().str_at("id"),
+        Some("quota-cache")
+    );
+}
+
 #[test]
 fn full_refresh_does_not_delay_fresh_zero_switch_past_its_deadline() {
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -20,7 +20,7 @@ def continuity(browser, remote):
     page = browser.new_page(viewport={'width': 390, 'height': 820}, has_touch=True)
     page.set_default_timeout(8000)
     controls, frames, attachments, commands, errors = [], [], [], [], []
-    background, denied = set(), set()
+    background, denied, stale = set(), set(), set()
     page.on('pageerror', lambda error: errors.append(str(error)))
     rows = [dict(id=name, title=name) for name in ('first', 'second', 'third', 'closed')]
 
@@ -45,6 +45,9 @@ def continuity(browser, remote):
                 scope = ('windowId', 'epoch', 'media_epoch', 'generation', 'protection', 'claim_id')
                 receipt = {key: message[key] for key in scope}
                 name = message['windowId']
+                if name in stale:
+                    send(route, dict(receipt, type='focus', error='stale_frame'))
+                    return
                 if name in denied or (name in background and message.get('automatic') is True):
                     send(route, dict(receipt, type='focus'))
                     return
@@ -165,6 +168,7 @@ def continuity(browser, remote):
     assert paint['type'] == 'painted' and paint['ack'] == claim['frameId']
 
     # Move the desktop foreground without sending a focus event, then resize.
+    page.locator('#more').click()
     page.locator('#full').click()
     wait_for(lambda: page.evaluate("document.fullscreenElement===document.querySelector('#screen')"))
     background.add('third')
@@ -256,6 +260,77 @@ def continuity(browser, remote):
     assert len(claims()) == requests + 1 and claims()[-1]['automatic'] is False
     denied.clear()
     attach('first', 24, 'red')
+    # A committed window with no first paint remains selectable. Retry the
+    # same target and ignore the original frame if it eventually arrives.
+    n = len(selections())
+    pick('second')
+    wait_for(lambda: len(selections()) == n + 1)
+    missing = selections()[-1]
+    send(controls[-1], dict(missing, type='targetSelected', epoch=25))
+    page.locator('#plane canvas').wait_for(state='hidden')
+    no_input()
+    pick('second')
+    wait_for(lambda: len(selections()) == n + 2)
+    retry = selections()[-1]
+    assert retry['media_epoch'] > missing['media_epoch']
+    send(controls[-1], dict(retry, type='targetSelected', epoch=26))
+    frame(missing['media_epoch'], 25, 'red')
+    page.wait_for_timeout(100)
+    no_input()
+    assert not any(m['media_epoch'] == missing['media_epoch'] for m in claims())
+
+    # A stale proof can be replaced once without reactivating a background app.
+    stale.add('second')
+    requests = len(claims())
+    frame(retry['media_epoch'], 26, 'green')
+    wait_for(lambda: len(claims()) == requests + 1)
+    page.wait_for_timeout(100)
+    no_input()
+    assert claims()[-1]['automatic'] is False
+    stale.clear()
+    frame(retry['media_epoch'], 26, 'green', number=2)
+    page.locator('#keyboard:enabled').wait_for()
+    assert len(claims()) == requests + 2 and claims()[-1]['automatic'] is True
+    assert claims()[-1]['frameId'] == 2
+
+    # Acknowledging a switch must not cancel the new window's paint deadline.
+    pick('first')
+    wait_for(lambda: len(selections()) == n + 3)
+    stalled = selections()[-1]
+    send(controls[-1], dict(stalled, type='targetSelected', epoch=27))
+    page.locator('#plane canvas').wait_for(state='hidden')
+    no_input()
+    page.locator('#screen.landing #choices').wait_for(timeout=11000)
+    returned_to_list()
+    assert '未收到窗口画面' in page.inner_text('#notice')
+    assert not any(m['media_epoch'] == stalled['media_epoch'] for m in claims())
+    assert page.evaluate('testControl.readyState === WebSocket.OPEN')
+    attach('first', 28, 'red')
+
+    # A late paint can pause input without losing foreground. Reattach once,
+    # never reuse an old proof or request activation on behalf of the user.
+    count, requests, start = len(attachments), len(claims()), len(commands)
+    old = dict(type='pong', inputPaused='stale_frame', epoch=28,
+               media_epoch=attachments[-1]['media_epoch'])
+    send(controls[-1], old)
+    wait_for(lambda: len(attachments) == count + 1)
+    no_input()
+    assert len(claims()) == requests and attachments[-1]['windowId'] == 'first'
+    fresh = attachments[-1]['media_epoch']
+    assert fresh > old['media_epoch']
+    frame(fresh, 29, 'red')
+    page.locator('#keyboard:enabled').wait_for()
+    assert len(claims()) == requests + 1 and claims()[-1]['automatic'] is True
+    assert claims()[-1]['media_epoch'] == fresh
+    send(controls[-1], old)
+    page.wait_for_timeout(100)
+    assert page.locator('#keyboard').is_enabled()
+    send(controls[-1], dict(old, media_epoch=fresh, epoch=29))
+    returned_to_list()
+    page.wait_for_timeout(700)
+    assert len(attachments) == count + 1 and len(claims()) == requests + 1
+    assert not any(m['type'] in ('key', 'text', 'move', 'tap', 'click', 'selectTarget')
+                   for m in commands[start:])
     assert not errors, errors
     page.close()
 

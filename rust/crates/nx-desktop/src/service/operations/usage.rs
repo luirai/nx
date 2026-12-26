@@ -173,19 +173,111 @@ pub(in crate::service) fn cached_quota(
     current
 }
 
+// A quota response and its cache commit have separate lifetimes. Never
+// replay the observation, or write a pending row under changed credentials.
+#[derive(PartialEq)]
+struct QuotaBinding {
+    current: Option<String>,
+    identity: String,
+    fingerprint: String,
+}
+
+fn quota_binding(s: &Store, email: &str) -> Option<QuotaBinding> {
+    let current = s.current_account();
+    let path = if current.as_deref() == Some(email) {
+        s.auth_path().to_owned()
+    } else {
+        s.snapshot_path(email).ok()?
+    };
+    let (raw, fingerprint) = s.read_credential_file_with_fingerprint(&path).ok()?;
+    let identity = crate::vault_store::credential_identity_key(&raw, email).ok()?;
+    Some(QuotaBinding {
+        current,
+        identity,
+        fingerprint,
+    })
+}
+
+#[cfg(windows)]
+pub(super) struct PendingQuota {
+    binding: QuotaBinding,
+    value: Json,
+    retry_at: u64,
+    deadline: u64,
+}
+
+fn persist_quota(
+    s: &Store,
+    email: &str,
+    binding: &QuotaBinding,
+    value: &Json,
+) -> Result<Option<Json>> {
+    let mut saved = None;
+    update_state(s, |state| {
+        if quota_binding(s, email).as_ref() != Some(binding) {
+            return Ok(());
+        }
+        let mut cache = state
+            .get("cache")
+            .filter(|x| x.as_object().is_some())
+            .cloned()
+            .unwrap_or(Json::Object(vec![]));
+        let mut rows = cache
+            .get("accounts")
+            .and_then(Json::as_array)
+            .unwrap_or_default()
+            .to_vec();
+        let same_email = |row: &Json| {
+            row.str_at("email")
+                .is_some_and(|name| name.eq_ignore_ascii_case(email))
+        };
+        let previous = rows
+            .iter()
+            .find(|row| same_email(row) && row.str_at("identity_key") == Some(&binding.identity));
+        let replaced_identity = rows.iter().any(|row| {
+            same_email(row)
+                && row
+                    .str_at("identity_key")
+                    .is_some_and(|id| id != binding.identity)
+        });
+        let Some(row) = merge_quota(previous, email, &binding.identity, value) else {
+            return Ok(());
+        };
+        rows.retain(|row| {
+            !same_email(row)
+                || !replaced_identity
+                    && value.bool_at("ok") != Some(true)
+                    && row.get("identity_key").is_none_or(Json::is_null)
+        });
+        rows.insert(0, row.clone());
+        cache.set("accounts", Json::Array(rows));
+        if let Some(ts) = value.get("fetched_at") {
+            cache.set("updated", ts.clone());
+        }
+        state.set("cache", cache);
+        saved = Some(row);
+        Ok(())
+    })?;
+    Ok(saved)
+}
+
 fn merge_quota(previous: Option<&Json>, email: &str, identity: &str, value: &Json) -> Option<Json> {
     let last = previous.map(|row| row.get("quota_attempt").unwrap_or(row));
     let stamp = value
         .int_at("attempted_at")
         .or_else(|| value.int_at("fetched_at"));
     if last.is_some_and(|last| {
-        last.int_at("attempted_at")
-            .or_else(|| last.int_at("fetched_at"))
-            > stamp
-    }) || value
-        .int_at("quota_round")
-        .is_some_and(|round| last.and_then(|last| last.int_at("quota_round")) == Some(round))
-    {
+        let previous_stamp = last
+            .int_at("attempted_at")
+            .or_else(|| last.int_at("fetched_at"));
+        previous_stamp > stamp
+            || value
+                .int_at("quota_round")
+                .zip(last.int_at("quota_round"))
+                .is_some_and(|(round, previous)| {
+                    round == previous || stamp == previous_stamp && round < previous
+                })
+    }) {
         return None;
     }
     let success = value.bool_at("ok") == Some(true);
@@ -286,8 +378,8 @@ pub(in crate::service) fn project_quota(mut row: Json) -> Json {
 }
 use crate::quota_net::{resume_policy_at, QueryMode};
 use crate::service::project_usage_report;
-use std::collections::{BTreeMap, HashSet};
 pub(crate) use nx_vault::account_date::day;
+use std::collections::{BTreeMap, HashSet};
 fn count(v: &Json) -> Option<u64> {
     v.as_str()
         .and_then(|s| s.parse().ok())
@@ -836,8 +928,50 @@ impl Service {
         out.set("failed", failed.into());
         Ok(out)
     }
+    #[cfg(windows)]
+    pub(super) fn retry_quota_cache(&mut self, s: &Store, now: u64) {
+        // Bound work on the UI thread even during a full pool refresh.
+        let Some(email) = self
+            .extra
+            .pending_quota
+            .iter()
+            .filter(|(_, p)| p.retry_at <= now)
+            .min_by_key(|(_, p)| p.retry_at)
+            .map(|(email, _)| email.clone())
+        else {
+            return;
+        };
+        let Some(mut p) = self.extra.pending_quota.remove(&email) else {
+            return;
+        };
+        if quota_binding(s, &email).as_ref() != Some(&p.binding)
+            || !s.read_accounts().is_ok_and(|names| names.contains(&email))
+        {
+            return;
+        }
+        if now >= p.deadline {
+            self.quota_cache_warning();
+            return;
+        }
+        if let Err(reason) = persist_quota(s, &email, &p.binding, &p.value) {
+            if matches!(reason, "busy" | "state_write_failed") {
+                p.retry_at = now.saturating_add(500);
+                self.extra.pending_quota.insert(email, p);
+            } else {
+                self.quota_cache_warning();
+            }
+        }
+    }
+
+    fn quota_cache_warning(&mut self) {
+        self.extra.error = Some(Json::object([
+            ("id", "quota-cache".into()),
+            ("message", "本次额度未能保存，重启后请重新刷新".into()),
+        ]));
+    }
+
     pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, value: Json) -> bool {
-        let Some(identity) = key(s, email) else {
+        let Some(binding) = quota_binding(s, email) else {
             return false;
         };
         if value.str_at("email") != Some(email)
@@ -850,58 +984,71 @@ impl Service {
         {
             return false;
         }
-        let mut saved = None;
-        if update_state(s, |state| {
-            if key(s, email).as_deref() != Some(&identity) {
-                return Ok(());
-            }
-            let mut cache = state
-                .get("cache")
-                .filter(|x| x.as_object().is_some())
-                .cloned()
-                .unwrap_or(Json::Object(vec![]));
-            let mut rows = cache
-                .get("accounts")
-                .and_then(Json::as_array)
-                .unwrap_or_default()
-                .to_vec();
-            let same_email = |row: &Json| {
-                row.str_at("email")
-                    .is_some_and(|name| name.eq_ignore_ascii_case(email))
-            };
-            let previous = rows
-                .iter()
-                .find(|row| same_email(row) && row.str_at("identity_key") == Some(&identity));
-            let replaced_identity = rows.iter().any(|row| {
-                same_email(row) && row.str_at("identity_key").is_some_and(|id| id != identity)
-            });
-            let Some(row) = merge_quota(previous, email, &identity, &value) else {
-                return Ok(());
-            };
-            rows.retain(|row| {
-                !same_email(row)
-                    || !replaced_identity
-                        && value.bool_at("ok") != Some(true)
-                        && row.get("identity_key").is_none_or(Json::is_null)
-            });
-            rows.insert(0, row.clone());
-            cache.set("accounts", Json::Array(rows));
-            if let Some(ts) = value.get("fetched_at") {
-                cache.set("updated", ts.clone());
-            }
-            state.set("cache", cache);
-            saved = Some(row);
-            Ok(())
-        })
-        .is_err()
-        {
-            self.extra.error = Some(Json::object([
-                ("id", "quota-cache".into()),
-                ("message", "本次额度未能保存，重启后请重新刷新".into()),
-            ]));
+        let live = self
+            .quota_results
+            .get(email)
+            .filter(|row| row.str_at("identity_key") == Some(&binding.identity));
+        // A later in-memory result may not have reached disk yet.
+        let Some(row) = merge_quota(live, email, &binding.identity, &value) else {
             return false;
-        }
-        let Some(row) = saved else { return false };
+        };
+        let row = match persist_quota(s, email, &binding, &value) {
+            Ok(Some(saved)) => {
+                #[cfg(windows)]
+                self.extra.pending_quota.remove(email);
+                saved
+            }
+            Ok(None) => return false,
+            Err(reason) => {
+                if quota_binding(s, email).as_ref() != Some(&binding) {
+                    return false;
+                }
+                if value.bool_at("ok") != Some(true)
+                    || value.bool_at("identity_verified") != Some(true)
+                {
+                    self.quota_cache_warning();
+                    return false;
+                }
+                // When a continuation holds the settings lock, read the last
+                // atomic snapshot without modifying it. Reject stale replies.
+                if let Ok(state) = raw_state(s) {
+                    let previous = state
+                        .get_path(&["cache", "accounts"])
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|r| {
+                            r.str_at("email")
+                                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+                                && r.str_at("identity_key") == Some(&binding.identity)
+                        });
+                    if merge_quota(previous, email, &binding.identity, &value).is_none() {
+                        return false;
+                    }
+                }
+                #[cfg(windows)]
+                if matches!(reason, "busy" | "state_write_failed") {
+                    let now = self.ports.clock.monotonic_ms();
+                    self.extra.pending_quota.insert(
+                        email.to_owned(),
+                        PendingQuota {
+                            binding,
+                            value: value.clone(),
+                            retry_at: now.saturating_add(250),
+                            deadline: now.saturating_add(10_000),
+                        },
+                    );
+                } else {
+                    self.quota_cache_warning()
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = reason;
+                    self.quota_cache_warning();
+                }
+                row
+            }
+        };
         #[cfg(windows)]
         self.observe_fresh_quota(s, email, &value);
         self.notices.record(

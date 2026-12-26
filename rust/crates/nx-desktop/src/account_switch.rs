@@ -85,12 +85,22 @@ pub struct SwitchRequest {
     pub task_continuation: bool,
     pub desktop_wait_ms: u64,
     pub continuation_dir: Option<PathBuf>,
+    pub(crate) zero_turns: Vec<Json>,
     pub(crate) preflight_expiry: Option<std::time::Instant>,
     pub(crate) timing: Option<crate::switch_timing::SwitchTiming>,
     pub(crate) cli_processes: Option<std::sync::Arc<crate::codex_cli_resume::CliProcesses>>,
 }
 
 impl SwitchRequest {
+    fn live_handoff(&self) -> bool {
+        cfg!(windows)
+            && self.kind == SwitchKind::Auto
+            && self.task_continuation
+            && !self.balance
+            && self.automatic.is_some()
+            && !self.zero_turns.is_empty()
+    }
+
     fn mark_timing(&self, stage: &'static str) {
         if let Some(timing) = &self.timing {
             timing.mark(stage);
@@ -111,6 +121,7 @@ impl SwitchRequest {
             continuation_dir: None,
             timing: None,
             cli_processes: None,
+            zero_turns: Vec::new(),
             preflight_expiry: None,
         }
     }
@@ -147,6 +158,7 @@ impl SwitchRequest {
             continuation_dir: None,
             timing: None,
             cli_processes: None,
+            zero_turns: Vec::new(),
             preflight_expiry: None,
         }
     }
@@ -199,6 +211,7 @@ impl SwitchRequest {
             continuation_dir: None,
             timing: None,
             cli_processes: None,
+            zero_turns: Vec::new(),
             preflight_expiry: None,
         }
     }
@@ -2022,6 +2035,7 @@ impl<'a> AccountSwitch<'a> {
         };
         if desktop_was_running
             && !request.kind.user_requested()
+            && !request.live_handoff()
             && !self
                 .process
                 .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
@@ -2376,7 +2390,7 @@ impl<'a> AccountSwitch<'a> {
                 && request.kind != SwitchKind::Park
             {
                 crate::desktop_resume::capture_for_switch(
-                    request.kind.user_requested(),
+                    request.kind.user_requested() || request.live_handoff(),
                     self.store,
                     self.process,
                     self.clock.now_unix(),
@@ -2443,7 +2457,32 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
             if desktop_was_running {
+                let now = self.clock.now_unix();
+                crate::desktop_resume::before_stop(
+                    self.store.codex_home(),
+                    &mut desktop_turns,
+                    now,
+                );
+                #[cfg(windows)]
+                let handoff = request.live_handoff()
+                    && crate::desktop_resume::same_handoff(&desktop_turns, &request.zero_turns)
+                    && nx_vault::settings::read_state(&self.store.state_path())
+                        .ok()
+                        .map(|doc| nx_vault::settings::settings_from_state(&doc))
+                        .is_some_and(|settings| {
+                            settings.bool_at("task_continuation") != Some(false)
+                                && settings.bool_at("auto_relay") == Some(true)
+                                && crate::desktop_resume::resumable_zero(
+                                    self.store,
+                                    now,
+                                    &desktop_turns,
+                                    &settings,
+                                )
+                        });
+                #[cfg(not(windows))]
+                let handoff = false;
                 if !request.kind.user_requested()
+                    && !handoff
                     && !self
                         .process
                         .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
@@ -2453,12 +2492,14 @@ impl<'a> AccountSwitch<'a> {
                         "桌面端出现新任务，已取消切换",
                     ));
                 }
+                if handoff {
+                    for row in &mut desktop_turns {
+                        if row.str_at("failure_kind") == Some("manual_restart") {
+                            row.set("zero_handoff", true.into());
+                        }
+                    }
+                }
                 self.report(SwitchStage::StoppingDesktop);
-                crate::desktop_resume::before_stop(
-                    self.store.codex_home(),
-                    &mut desktop_turns,
-                    self.clock.now_unix(),
-                );
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
                     failure_code = "stop_failed";

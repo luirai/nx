@@ -53,13 +53,28 @@ pub struct WindowScene {
     popups: Vec<Layer>,
 }
 
+// Windows may momentarily have no foreground HWND during a hand-off.
+// Keep this a denial for every input operation, even during that gap.
+#[derive(Debug)]
+pub(super) struct NoForeground;
+
+impl std::fmt::Display for NoForeground {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no foreground window")
+    }
+}
+
+impl std::error::Error for NoForeground {}
+
 pub(super) fn check_foreground(root: WindowId) -> io::Result<()> {
     verify_window(root)?;
     if root.is_display() {
         return Ok(());
     }
     let hwnd = native::foreground();
-    if hwnd == root.hwnd || native::picker(root, hwnd).is_some() {
+    if hwnd == 0 {
+        Err(io::Error::new(ErrorKind::PermissionDenied, NoForeground))
+    } else if hwnd == root.hwnd || native::picker(root, hwnd).is_some() {
         Ok(())
     } else {
         Err(ErrorKind::PermissionDenied.into())

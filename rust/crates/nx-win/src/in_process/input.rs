@@ -129,6 +129,27 @@ fn foreground(window: WindowId) -> io::Result<()> {
     super::scene::check_foreground(window)
 }
 
+/// Only for a heartbeat. The probe must neither activate a window nor send input.
+/// Recheck the full authorization on each pass. A real change of owner, loss
+/// of permission or any other failure must stop the check immediately.
+pub fn heartbeat_focus(mut probe: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut result = probe();
+    let deadline = Instant::now() + Duration::from_millis(40);
+    while result.as_ref().is_err_and(|err| {
+        err.get_ref()
+            .is_some_and(|cause| cause.is::<super::scene::NoForeground>())
+    }) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        result = probe();
+    }
+    result
+}
+
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     // A display handle is not an HWND. Selecting a monitor must not activate
     // an arbitrary app, click anything or disturb the user's current focus.
@@ -524,6 +545,33 @@ pub fn text(scene: &WindowScene, value: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_rechecks_only_a_null_foreground() {
+        let gap = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                super::super::scene::NoForeground,
+            )
+        };
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(gap().kind(), denied);
+        let mut sequence = [Err(gap()), Ok(())].into_iter();
+        heartbeat_focus(|| sequence.next().unwrap()).unwrap();
+
+        // Never wait for a different owner to switch back to the shared window.
+        for owner in [
+            vec![Err(denied.into())],
+            vec![Err(gap()), Err(denied.into())],
+        ] {
+            let mut sequence = owner.into_iter();
+            let result = heartbeat_focus(|| sequence.next().unwrap());
+            assert_eq!(result.unwrap_err().kind(), denied);
+            assert!(sequence.next().is_none());
+        }
+        let result = heartbeat_focus(|| Err(gap()));
+        assert_eq!(result.unwrap_err().kind(), denied);
+    }
 
     #[test]
     fn draft_whitespace_never_generates_virtual_key_commands() {

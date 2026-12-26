@@ -27,6 +27,9 @@ use db_watch::{Database, Schedule, Signal, Wake};
 
 const HOT: Duration = Duration::from_secs(30);
 const FRESH_ZERO_MAX_AGE: i64 = 30;
+// Candidate cache lifetime is independent of the short anti-bounce
+// interval for a newly verified zero on the *new* credential.
+const ZERO_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub(super) struct Watcher {
     home: std::path::PathBuf,
@@ -123,6 +126,11 @@ impl Watcher {
             .is_none_or(|at| now.saturating_duration_since(at) >= HOT)
     }
 
+    fn zero_cooled(&self, now: Instant) -> bool {
+        self.last_switch
+            .is_none_or(|at| now.saturating_duration_since(at) >= ZERO_COOLDOWN)
+    }
+
     fn admit_fresh_zero(&mut self, store: &Store, now: i64, instant: Instant) {
         if self.cancelled.is_cancelled()
             || self.candidate_job.is_some()
@@ -130,7 +138,7 @@ impl Watcher {
                 .plan
                 .as_ref()
                 .is_some_and(|plan| plan.fresh_zero_round.is_some())
-            || !self.cooled(instant)
+            || !self.zero_cooled(instant)
         {
             return;
         }
@@ -262,6 +270,8 @@ struct CandidateWork {
 }
 
 struct Plan {
+    recheck_at: Option<Instant>,
+    rechecks: u8,
     from: String,
     to: String,
     before: String,
@@ -847,6 +857,8 @@ fn prepare_candidates<H: HttpPort + Sync>(
     );
     timing.mark("candidate_selected");
     Some(Plan {
+        recheck_at: None,
+        rechecks: 0,
         from: from.clone(),
         to,
         before: work.before.digest,
@@ -971,7 +983,14 @@ impl Service {
                 .as_ref()
                 .is_some_and(|plan| plan.fresh_zero_round.is_some())
         {
-            if let Some(p) = w.plan.take() {
+            if w.plan
+                .as_ref()
+                .and_then(|plan| plan.recheck_at)
+                .is_some_and(|at| Instant::now() < at)
+            {
+                return true;
+            }
+            if let Some(mut p) = w.plan.take() {
                 let now = SystemClock.now_unix();
                 let failure_key = p
                     .trigger
@@ -982,7 +1001,11 @@ impl Service {
                         .as_ref()
                         .is_some_and(|proof| proof.round == round)
                 });
-                let cooled = w.cooled(Instant::now());
+                let cooled = if p.fresh_zero_round.is_some() {
+                    w.zero_cooled(Instant::now())
+                } else {
+                    w.cooled(Instant::now())
+                };
                 let no_desktop = p.fresh_zero_round.is_some()
                     && self
                         .ports
@@ -996,6 +1019,27 @@ impl Service {
                         &*self.ports.process,
                         p.trigger.as_ref().unwrap_or(&Json::Null),
                     );
+                let mut zero_turns = vec![];
+                if !idle
+                    && fresh
+                    && cooled
+                    && now < p.until
+                    && p.trigger.is_none()
+                    && p.fresh_zero_round.is_some()
+                    && p.settings.bool_at("task_continuation") == Some(true)
+                    && Instant::now() < p.candidate_expiry
+                {
+                    let rows = desktop_resume::capture_for_switch(
+                        true,
+                        &store,
+                        &*self.ports.process,
+                        now,
+                        &p.before,
+                    );
+                    if desktop_resume::resumable_zero(&store, now, &rows, &p.settings) {
+                        zero_turns = rows;
+                    }
+                }
                 if now < p.until
                     && fresh
                     && cooled
@@ -1007,7 +1051,7 @@ impl Service {
                     && store
                         .read_accounts()
                         .is_ok_and(|a| a.contains(&p.to) && a.contains(&p.from))
-                    && idle
+                    && (idle || !zero_turns.is_empty())
                     && store.snapshot_path(&p.to).is_ok_and(|path| {
                         let qs = QuotaState::new(store.clone());
                         QuotaNet::new(&WinHttpPort, &SystemClock, &qs)
@@ -1025,6 +1069,7 @@ impl Service {
                         "auto"
                     };
                     let mut request = make_request(&p.from, &p.to, &p.before, &p.target, p.until);
+                    request.zero_turns = zero_turns;
                     request.events = p.trigger.map(|event| vec![event]);
                     request.timing = Some(p.timing);
                     request.preflight_expiry = Some(p.candidate_expiry);
@@ -1042,6 +1087,20 @@ impl Service {
                     return true;
                 }
                 p.timing.mark("plan_recheck_deferred");
+                // The desktop bridge can briefly disagree with history as
+                // a turn fails. Recheck this same proof, never issue a new
+                // switch or spend another full quota polling interval.
+                if !idle
+                    && fresh
+                    && p.fresh_zero_round.is_some()
+                    && p.rechecks < 3
+                    && now < p.until
+                    && Instant::now() < p.candidate_expiry
+                {
+                    p.recheck_at = Some(Instant::now() + Duration::from_millis(250 << p.rechecks));
+                    p.rechecks += 1;
+                    w.plan = Some(p);
+                }
             }
         }
         if w.source_job.is_none() && w.candidate_job.is_none() && w.cancelled.is_cancelled() {
@@ -1361,7 +1420,7 @@ mod tests {
         watcher.fresh_zero = Some(proof);
         watcher.admit_fresh_zero(&store, 1001, instant + Duration::from_secs(1));
         assert!(watcher.queued.is_none());
-        watcher.admit_fresh_zero(&store, 1001, instant + HOT);
+        watcher.admit_fresh_zero(&store, 1002, instant + ZERO_COOLDOWN);
         assert_eq!(watcher.queued.take().unwrap().fresh_zero_round, Some(7));
         watcher.admit_fresh_zero(&store, 1001, instant + HOT);
         assert!(watcher.queued.is_none());

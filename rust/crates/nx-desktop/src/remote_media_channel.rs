@@ -1754,9 +1754,16 @@ impl Connection {
                     .active
                     .as_ref()
                     .is_some_and(|active| active.media_epoch != 0 && active.lease.is_some())
-                    && state.media.acquire_input(true).is_err()
                 {
-                    state.pause_input("focus_lost");
+                    #[cfg(windows)]
+                    let focus = nx_win::in_process::input::heartbeat_focus(|| {
+                        state.media.acquire_input(true)
+                    });
+                    #[cfg(not(windows))]
+                    let focus = state.media.acquire_input(true);
+                    if focus.is_err() {
+                        state.pause_input("focus_lost");
+                    }
                 }
                 if let Some(active) = &state.active {
                     if let Some(reason) = active.input_paused {
@@ -2471,6 +2478,25 @@ impl MediaBackend for Native {
 
 #[cfg(windows)]
 impl NativePipeline {
+    // The first paint gates input and the first Annex IDR. Bound the entire
+    // preview to two fragments, including room for binding and scene metadata.
+    // Keep these fallbacks local: the next capture uses the negotiated tier.
+    fn opening_jpeg(
+        encoder: &nx_win::in_process::JpegEncoder,
+        source: &nx_win::in_process::Surface,
+        edge: usize,
+    ) -> io::Result<Vec<u8>> {
+        use nx_win::in_process::RasterFormat::Jpeg;
+        let budget = 2 * quality::CHUNK_BYTES - 4096;
+        for (cap, quality) in [(960, 82), (640, 72), (320, 66)] {
+            match encoder.encode_raster(source, edge.min(cap), budget, &[Jpeg(quality)]) {
+                Err(error) if error.kind() == ErrorKind::InvalidData => continue,
+                result => return result.map(|(payload, _)| payload),
+            }
+        }
+        Err(ErrorKind::InvalidData.into())
+    }
+
     fn capture(&mut self, proof: Proof) -> io::Result<nx_win::in_process::Surface> {
         use nx_win::CaptureSource;
         let sample = self.source.capture(proof.target_rev, proof.seq);
@@ -2626,6 +2652,22 @@ impl CapturePipeline for NativePipeline {
             use nx_win::in_process::RasterFormat::{self, Jpeg, Png};
             if self.jpeg.is_none() {
                 self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
+            }
+            if previous.is_none() {
+                let payload = Self::opening_jpeg(
+                    self.jpeg.as_ref().unwrap(),
+                    source,
+                    viewport.motion_edge(dimensions, edge),
+                )?;
+                self.reset_video = true;
+                return output(
+                    payload,
+                    Json::object([
+                        ("kind", "jpeg".into()),
+                        ("revision", Json::Int(viewport.revision)),
+                        ("fallback", Json::Bool(true)),
+                    ]),
+                );
             }
             let crop = visible.filter(|_| still);
             let region = crop.map(|[left, top, width, height]| {
@@ -2970,6 +3012,28 @@ mod tests {
             Arc::default(),
         );
         (control, frames, permit)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_jpeg_fits_two_fragments_even_for_dense_pixels() {
+        use nx_win::in_process::{JpegEncoder, Surface};
+        let encoder = JpegEncoder::new().unwrap();
+        let mut seed = 1_u32;
+        let source = Surface {
+            width: 960,
+            height: 960,
+            sample_us: 0,
+            bgra: (0..960 * 960 * 4)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect(),
+        };
+        let preview = NativePipeline::opening_jpeg(&encoder, &source, 1920).unwrap();
+        assert!(preview.starts_with(&[0xff, 0xd8]) && preview.ends_with(&[0xff, 0xd9]));
+        assert!(preview.len() + 4096 <= 2 * quality::CHUNK_BYTES);
     }
 
     #[test]

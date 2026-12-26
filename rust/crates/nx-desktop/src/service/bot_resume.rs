@@ -20,21 +20,59 @@ pub(super) struct BotPoll {
     cli: PathBuf,
     due: Instant,
     cancelled: Arc<AtomicBool>,
-    running: Option<JoinHandle<(bool, i64)>>,
+    running: Option<JoinHandle<ReviewResult>>,
+    desktop_retry: DesktopRetry,
     watch_until: i64,
     pending: bool,
     until: Instant,
 }
-#[derive(Debug, PartialEq, Eq)]
+struct ReviewResult {
+    pending: bool,
+    deadline: i64,
+    desktop_pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewMode {
     Full,
+    DesktopOnly,
     ExpiryOnly,
+}
+
+/// When the newly launched desktop is still opening its bridge, recheck only
+/// desktop work. Never advance the Orca/CLI clock or reset the retry budget
+/// from a periodic full review.
+#[derive(Default)]
+struct DesktopRetry {
+    round: u8,
+    due: Option<Instant>,
+}
+
+impl DesktopRetry {
+    fn schedule(&mut self, now: Instant, desktop_pending: bool) {
+        self.due = None;
+        if !desktop_pending {
+            return;
+        }
+        let millis = match self.round {
+            0..=5 => 500,
+            6..=10 => 1500,
+            11..=14 => 3000,
+            _ => return,
+        };
+        self.round += 1;
+        self.due = Some(now + Duration::from_millis(millis));
+    }
 }
 
 impl BotPoll {
     fn review_mode(&self, now: Instant, wall_now: i64) -> Option<ReviewMode> {
-        if !self.pending || now < self.due {
+        if !self.pending {
             return None;
+        }
+        if now < self.due {
+            return (now < self.until && self.desktop_retry.due.is_some_and(|at| now >= at))
+                .then_some(ReviewMode::DesktopOnly);
         }
         // The deadline ends host polling. The local expiry sweep still has
         // to run even if the next tick arrives long after that deadline.
@@ -131,12 +169,15 @@ fn review(
     cli: PathBuf,
     cancelled: Arc<AtomicBool>,
     deadline: &mut i64,
+    desktop_pending: &mut bool,
     mode: ReviewMode,
 ) -> bool {
     if cancelled.load(Ordering::Acquire) {
         return false;
     }
-    if expire_orca_awaiting_starts(store.data_dir(), SystemClock.now_unix()).is_err() {
+    if mode != ReviewMode::DesktopOnly
+        && expire_orca_awaiting_starts(store.data_dir(), SystemClock.now_unix()).is_err()
+    {
         return true;
     }
     if mode == ReviewMode::ExpiryOnly {
@@ -158,9 +199,15 @@ fn review(
         return false;
     };
     let reader = OrcaRead::system().with_store_dir(store.data_dir());
-    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled).max(
-        crate::codex_cli_resume::poll(&store, &reader, &settings, &cancelled),
-    );
+    let desktop = crate::desktop_resume::poll(&store, &reader, &settings, &cancelled);
+    *desktop_pending = desktop > 0;
+    if mode == ReviewMode::DesktopOnly {
+        // A full review owns the other hosts' watch deadline and expiry sweep.
+        return *desktop_pending;
+    }
+    let desktop = desktop.max(crate::codex_cli_resume::poll(
+        &store, &reader, &settings, &cancelled,
+    ));
     if !cli.is_absolute() || !cli.is_file() {
         *deadline = desktop;
         return desktop > 0;
@@ -228,6 +275,7 @@ impl Service {
             due: Instant::now(),
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
+            desktop_retry: DesktopRetry::default(),
             watch_until: 0,
             pending: true,
             until: Instant::now() + Duration::from_secs(180),
@@ -241,6 +289,7 @@ impl Service {
         if let Some(task) = &mut self.bot_resume {
             task.cancelled.store(true, Ordering::Release);
             task.due = Instant::now();
+            task.desktop_retry = DesktopRetry::default();
             task.pending = true;
             task.watch_until = 0;
             task.until = Instant::now() + Duration::from_secs(180);
@@ -300,10 +349,14 @@ impl Service {
         }
         if let Some(done) = task.running.take() {
             let was_cancelled = task.cancelled.load(Ordering::Acquire);
-            let (pending, deadline) = done.join().unwrap_or((true, task.watch_until));
+            let result = done.join();
             if !was_cancelled {
-                task.pending = pending;
-                task.watch_until = deadline;
+                if let Ok(result) = result {
+                    task.pending = result.pending;
+                    task.watch_until = result.deadline;
+                    task.desktop_retry
+                        .schedule(Instant::now(), result.desktop_pending);
+                }
                 self.update_switch_resume_notice();
             }
         }
@@ -312,14 +365,34 @@ impl Service {
         let Some(mode) = task.review_mode(now, SystemClock.now_unix()) else {
             return watching || task.pending;
         };
-        task.due = now + Duration::from_secs(15);
+        task.desktop_retry.due = None;
+        if mode != ReviewMode::DesktopOnly {
+            task.due = now + Duration::from_secs(15);
+        }
         task.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = task.cancelled.clone();
         let cli = task.cli.clone();
         let mut deadline = task.watch_until;
         task.running = std::thread::Builder::new()
             .name("nx-bot-review".into())
-            .spawn(move || (review(store, cli, cancelled, &mut deadline, mode), deadline))
+            .spawn(move || {
+                let mut desktop_pending = false;
+                let pending = review(
+                    store,
+                    cli,
+                    cancelled,
+                    &mut deadline,
+                    &mut desktop_pending,
+                    mode,
+                );
+                ReviewResult {
+                    // Even if desktop work ended, keep the next full review
+                    // that was already due for the other hosts.
+                    pending: mode == ReviewMode::DesktopOnly || pending,
+                    deadline,
+                    desktop_pending,
+                }
+            })
             .ok();
         true
     }
@@ -331,6 +404,41 @@ mod tests {
     use crate::continuation_exec::{self as exec, tests::Fixture};
     use crate::ports::FakeClock;
     use nx_continuation::machine::{Attempt, Host, State, TurnCondition};
+
+    #[test]
+    fn desktop_boot_retries_are_bounded_and_never_postpone_full_review() {
+        let start = Instant::now();
+        let mut task = BotPoll {
+            cli: PathBuf::new(),
+            due: start + Duration::from_secs(15),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            running: None,
+            desktop_retry: DesktopRetry::default(),
+            watch_until: 500,
+            pending: true,
+            until: start + Duration::from_secs(180),
+        };
+        let mode = |task: &BotPoll, ms| task.review_mode(start + Duration::from_millis(ms), 200);
+        assert_eq!(mode(&task, 1000), None);
+        task.desktop_retry.schedule(start, true);
+        assert_eq!(mode(&task, 499), None);
+        assert_eq!(mode(&task, 500), Some(ReviewMode::DesktopOnly));
+        assert_eq!(mode(&task, 15_000), Some(ReviewMode::Full));
+        task.pending = false;
+        assert_eq!(mode(&task, 500), None);
+        task.pending = true;
+        task.desktop_retry.schedule(start, false);
+        assert_eq!(mode(&task, 1000), None);
+        for _ in 1..15 {
+            task.desktop_retry.schedule(start, true);
+            assert!(task.desktop_retry.due.is_some());
+        }
+        assert_eq!(mode(&task, 2999), None);
+        assert_eq!(mode(&task, 3000), Some(ReviewMode::DesktopOnly));
+        task.desktop_retry.schedule(start, true);
+        assert_eq!(mode(&task, 14_999), None);
+        assert_eq!(mode(&task, 15_000), Some(ReviewMode::Full));
+    }
 
     #[test]
     fn resume_dispatch_reconciles_after_polling_sleeps_past_the_deadline() {
@@ -365,6 +473,7 @@ mod tests {
                 due: start + Duration::from_secs(15),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 running: None,
+                desktop_retry: DesktopRetry::default(),
                 watch_until: deadline,
                 pending: true,
                 until: start + Duration::from_secs(180),
@@ -478,6 +587,7 @@ mod tests {
             due: now,
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
+            desktop_retry: DesktopRetry::default(),
             watch_until,
             pending: watch_until > 0,
             until: now,

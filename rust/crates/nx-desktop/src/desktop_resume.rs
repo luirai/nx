@@ -94,6 +94,20 @@ pub(crate) fn switch_idle(
 
 #[cfg(windows)]
 pub(crate) fn idle(home: &Path, now: i64) -> bool {
+    idle_except(home, now, &[])
+}
+
+fn captured(row: &Json, id: &str, turn: &str, start: i64) -> bool {
+    row.str_at("failure_kind") == Some(INTERRUPTED)
+        && row.str_at("desktop_proof") == Some("submission_process_v1")
+        && row.str_at("thread_id") == Some(id)
+        && row.str_at("turn_id") == Some(turn)
+        && row.int_at("started_at") == Some(start)
+        && row.int_at("completed_at") == Some(0)
+}
+
+#[cfg(windows)]
+fn idle_except(home: &Path, now: i64, saved: &[Json]) -> bool {
     let Some(path) = database(home, "thread_history_") else {
         return false;
     };
@@ -108,7 +122,9 @@ pub(crate) fn idle(home: &Path, now: i64) -> bool {
     };
     active.iter().all(|r|{
         let (Some(id),Some(turn),Some(start))=(r.str("thread_id"),r.str("turn_id"),r.int("started_at")) else{return false};
-        if !valid_thread_id(id)||!valid_thread_id(turn)||start>=now-2{return false}
+        if !valid_thread_id(id)||!valid_thread_id(turn){return false}
+        if saved.iter().any(|r| captured(r,id,turn,start)) {return true}
+        if start>=now-2{return false}
         let Ok(rows)=db.query(&logs,"SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1 AND ts>=?2 AND target='codex_core::session::turn'
         AND instr(feedback_log_body,?3)>0 LIMIT 2",&[text(id),SqlValue::Integer(start),text(&format!("submission.id=\"{turn}\""))])else{return false};
         let values=rows.iter().map(|r|r.string_or("process_uuid","")).collect::<Vec<_>>();
@@ -197,11 +213,69 @@ fn attached_parent(home: &Path, id: &str) -> Option<String> {
     (parent != id && user_thread(home, parent)).then(|| parent.to_owned())
 }
 
+// A goal may be owned by an app-created desktop root. Never use that
+// exception for a caller, subagent, or attached conversation. Only the
+// goal identifier crosses the restart, never its objective.
+fn goal_root(home: &Path, id: &str) -> bool {
+    let Some(state) = database(home, "state_") else {
+        return false;
+    };
+    valid_thread_id(id)
+        && Winsqlite3::system()
+            .query(
+                &state,
+                "SELECT id FROM threads WHERE id=?1 AND archived=0 AND source='vscode'
+         AND thread_source='agent_created_thread' AND attached_thread_parent_id IS NULL
+         AND agent_role IS NULL AND agent_nickname IS NULL
+         AND (agent_path IS NULL OR agent_path='/root')",
+                &[text(id)],
+            )
+            .is_ok_and(|rows| rows.len() == 1)
+}
+
+// Outer None means unavailable, deferred, or inactive. Some(None) means
+// an ordinary conversation on a client with or without goal support.
+fn goal_binding(home: &Path, id: &str) -> Option<Option<String>> {
+    let Some(path) = database(home, "goals_") else {
+        return Some(None);
+    };
+    let rows = Winsqlite3::system()
+        .query(
+            &path,
+            "SELECT goal_id, status, EXISTS(SELECT 1 FROM thread_goal_continuation_deferrals
+         WHERE thread_id=?1) AS deferred FROM thread_goals WHERE thread_id=?1 LIMIT 2",
+            &[text(id)],
+        )
+        .ok()?;
+    match rows.as_slice() {
+        [] => Some(None),
+        [r] if r.str("status") == Some("active") && r.int("deferred") == Some(0) => {
+            let key = r.str("goal_id")?;
+            valid_thread_id(key).then(|| Some(key.to_owned()))
+        }
+        _ => None,
+    }
+}
+
 fn same_target(home: &Path, id: &str, row: &Json) -> bool {
+    let Some(goal) = goal_binding(home, id) else {
+        return false;
+    };
+    if row.str_at("desktop_goal") != goal.as_deref() {
+        return false;
+    }
     match row.get("desktop_parent") {
-        None => user_thread(home, id),
+        None => user_thread(home, id) || (goal.is_some() && goal_root(home, id)),
         Some(Json::Str(parent)) => attached_parent(home, id).as_ref() == Some(parent),
         _ => false,
+    }
+}
+
+fn resume_text<'a>(row: &Json, configured: &'a str) -> &'a str {
+    if row.str_at("desktop_goal").is_some() && configured.trim() == "继续" {
+        "继续当前会话中未完成的目标，沿用已有进度和约束。"
+    } else {
+        configured
     }
 }
 
@@ -341,7 +415,8 @@ pub(crate) fn capture_for_switch(
             {
                 return None;
             }
-            let parent = if user_thread(home, id) {
+            let goal = goal_binding(home, id)?;
+            let parent = if user_thread(home, id) || (goal.is_some() && goal_root(home, id)) {
                 None
             } else {
                 Some(attached_parent(home, id)?)
@@ -385,6 +460,9 @@ pub(crate) fn capture_for_switch(
                 ("desktop_proof", Json::from("submission_process_v1")),
                 ("origin_auth_sha", Json::from(origin)),
             ]);
+            if let Some(goal) = goal {
+                row.set("desktop_goal", goal.into());
+            }
             if let Some(parent) = parent {
                 row.set("desktop_parent", Json::from(parent));
             }
@@ -401,19 +479,27 @@ pub(crate) fn before_stop(home: &Path, rows: &mut Vec<Json>, stop_at: i64) {
     // A credential refresh is not a task boundary. Recheck the live turn
     // immediately before stopping its owner, then bind the shutdown time.
     rows.retain_mut(|row| {
-        if row.str_at("failure_kind") == Some(INTERRUPTED) {
-            row.set("stop_at", Json::Int(stop_at));
+        if row.str_at("failure_kind") != Some(INTERRUPTED) {
+            return true;
         }
-        row.str_at("failure_kind") != Some(INTERRUPTED)
-            || row
-                .str_at("thread_id")
-                .and_then(|id| latest(home, id))
-                .is_some_and(|(turn, status, start, end, _)| {
-                    row.str_at("turn_id") == Some(&turn)
-                        && row.int_at("started_at") == Some(start)
-                        && status == "inProgress"
-                        && end == 0
-                })
+        let Some(id) = row.str_at("thread_id") else {
+            return false;
+        };
+        let Some((turn, status, start, end, quota)) = latest(home, id) else {
+            return false;
+        };
+        if row.str_at("turn_id") != Some(&turn) || row.int_at("started_at") != Some(start) {
+            return false;
+        }
+        if status == "failed" && quota && end >= start && end <= stop_at {
+            // The original live submission exhausted its quota during
+            // preflight. Bind the failure instead of losing the turn.
+            row.set("failure_kind", "usage_limit".into());
+            row.set("completed_at", Json::Int(end));
+            return true;
+        }
+        row.set("stop_at", Json::Int(stop_at));
+        status == "inProgress" && end == 0
     });
 }
 
@@ -452,6 +538,69 @@ fn replaceable(old: &Json, row: &Json) -> bool {
     } else {
         matches!(old.str_at("state"), Some("done" | "retired"))
     }
+}
+
+// A live zero can interrupt only work that can be resumed by this
+// desktop. Repeat the full check at the stop boundary as ownership and
+// the latest turn can change while a candidate is being verified.
+#[cfg(windows)]
+pub(crate) fn resumable_zero(store: &Store, now: i64, rows: &[Json], settings: &Json) -> bool {
+    let home = store.codex_home();
+    let Ok(ledger) = ContinuationStore::open(store.data_dir(), now as f64) else {
+        return false;
+    };
+    if ledger.blocked {
+        return false;
+    }
+    let reader = OrcaRead::system().with_store_dir(store.data_dir());
+    let mut any = false;
+    for row in rows
+        .iter()
+        .filter(|row| row.str_at("failure_kind") == Some(INTERRUPTED))
+    {
+        let (Some(id), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) else {
+            return false;
+        };
+        if !same_target(home, id, row)
+            || row.str_at("desktop_rollout").is_none()
+            || !no_orca(&reader, id, turn)
+            || ledger.consumed(row)
+            || ledger
+                .data
+                .get_path(&["work", id])
+                .is_some_and(|old| !replaceable(old, row))
+            || ledger.attempts().any(|a| {
+                a.action().cut.target.provider_thread == id && a.action().cut.old_turn == turn
+            })
+            || caller(home, settings, id, &ledger).is_none()
+        {
+            return false;
+        }
+        any = true;
+    }
+    any && idle_except(home, now, rows)
+}
+
+pub(crate) fn same_handoff(rows: &[Json], allowed: &[Json]) -> bool {
+    rows.iter()
+        .filter(|row| row.str_at("failure_kind") == Some(INTERRUPTED))
+        .all(|row| {
+            allowed.iter().any(|old| {
+                [
+                    "thread_id",
+                    "turn_id",
+                    "started_at",
+                    "desktop_parent",
+                    "desktop_goal",
+                    "desktop_cwd",
+                    "desktop_rollout",
+                    "origin_auth_sha",
+                ]
+                .iter()
+                .all(|key| old.get(key) == row.get(key))
+                    && old.str_at("failure_kind") == Some(INTERRUPTED)
+            })
+        })
 }
 
 pub(crate) fn bind(
@@ -837,7 +986,8 @@ fn matches_switch(row: &Json, f: &SwitchFact) -> bool {
         && row.str_at("desktop_proof") == Some("submission_process_v1")
         && (row.str_at("failure_kind") == Some("usage_limit")
             || (row.str_at("failure_kind") == Some(INTERRUPTED)
-                && matches!(f.source.as_str(), "manual" | "relay")
+                && (matches!(f.source.as_str(), "manual" | "relay")
+                    || (f.source == "auto" && row.bool_at("zero_handoff") == Some(true)))
                 && row.int_at("stop_at").is_some_and(|t| {
                     t <= f.commit_fence / 1000 && t >= row.int_at("detected_at").unwrap_or(i64::MAX)
                 })))
@@ -915,7 +1065,7 @@ impl Review<'_> {
         let turn = row.str_at("turn_id")?;
         let home = store.codex_home();
         let source = caller(home, settings, id, ledger)?;
-        let message = settings.str_at("resume_message")?;
+        let message = resume_text(row, settings.str_at("resume_message")?);
         let interrupted = row.str_at("failure_kind") == Some(INTERRUPTED);
         let check = || {
             if interrupted {
@@ -970,6 +1120,14 @@ impl Review<'_> {
             old_turn: turn.into(),
             host_item: None,
         };
+        // A transient bridge miss is retryable until reservation. Never
+        // spend the one-shot dispatch record on an unavailable runtime.
+        if !verify_state(pipe, &source, id, turn, check())
+            || !same_target(home, id, row)
+            || exec::single_successor(home, &cut, ordinal) != Some(exec::Successor::Pending)
+        {
+            return None;
+        }
         let reserved = exec::reserve(
             ledger,
             row,
@@ -990,7 +1148,6 @@ impl Review<'_> {
         let now = crate::ports::Clock::now_unix(&crate::ports::SystemClock).max(now);
         if !guard(store, fact, settings, cancelled)
             || !same_target(home, id, row)
-            || !verify_state(pipe, &source, id, turn, check())
             || exec::single_successor(home, &reserved.action().cut, ordinal)
                 != Some(exec::Successor::Pending)
         {
@@ -1267,7 +1424,8 @@ fn review_attempt(
             } else {
                 None
             };
-            if let Some(current) = confirm_desktop_start(ledger, attempt, now, turn, &start, input) {
+            if let Some(current) = confirm_desktop_start(ledger, attempt, now, turn, &start, input)
+            {
                 return if current.state() == State::Started {
                     now.saturating_add(60)
                 } else {
@@ -1348,6 +1506,122 @@ mod tests {
             }
             println!("attached identity verified");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn goal_handoff_requires_the_same_active_root_and_honors_deferral() {
+        use std::{
+            ffi::{c_char, c_void, CString},
+            os::windows::ffi::OsStrExt,
+            ptr::{null, null_mut},
+        };
+        #[link(name = "winsqlite3")]
+        extern "C" {
+            fn sqlite3_open16(path: *const u16, db: *mut *mut c_void) -> i32;
+            fn sqlite3_exec(
+                db: *mut c_void,
+                sql: *const c_char,
+                callback: *const c_void,
+                data: *mut c_void,
+                error: *mut *mut c_char,
+            ) -> i32;
+            fn sqlite3_close(db: *mut c_void) -> i32;
+        }
+
+        fn sql(home: &Path, name: &str, sql: &str) {
+            let path: Vec<_> = home
+                .join(name)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let sql = CString::new(sql).unwrap();
+            let mut db = null_mut();
+            // SAFETY: both strings are terminated and SQLite takes ownership only of its database handle.
+            unsafe {
+                assert_eq!(sqlite3_open16(path.as_ptr(), &mut db), 0);
+                let result = sqlite3_exec(db, sql.as_ptr(), null(), null_mut(), null_mut());
+                assert_eq!(sqlite3_close(db), 0);
+                assert_eq!(result, 0);
+            }
+        }
+
+        let home = std::env::temp_dir().join(format!("nx-goal-{}", nx_vault::random_hex(8)));
+        std::fs::create_dir_all(&home).unwrap();
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        let key = "bbbbbbbb-1111-2222-3333-444444444444";
+        let state = |q: &str| sql(&home, "state_5.sqlite", q);
+        let goal = |q: &str| sql(&home, "goals_1.sqlite", q);
+        state(&format!("CREATE TABLE threads(id, source, thread_source, archived, agent_role, agent_nickname, agent_path, attached_thread_parent_id);
+             INSERT INTO threads VALUES('{id}','vscode','agent_created_thread',0,NULL,NULL,'/root',NULL)"));
+        let mut row = Json::object([("thread_id", Json::from(id))]);
+        assert!(!same_target(&home, id, &row));
+        goal(&format!(
+            "CREATE TABLE thread_goals(thread_id,goal_id,status);
+            CREATE TABLE thread_goal_continuation_deferrals(thread_id);
+            INSERT INTO thread_goals VALUES('{id}','{key}','active')"
+        ));
+        assert!(!user_thread(&home, id));
+        assert!(!same_target(&home, id, &row));
+        row.set("desktop_goal", Json::from(key));
+        assert!(same_target(&home, id, &row));
+        assert!(resume_text(&row, "继续").contains("目标"));
+        assert_eq!(resume_text(&row, "继续校验"), "继续校验");
+        state("UPDATE threads SET agent_path='/root/worker'");
+        assert!(!same_target(&home, id, &row));
+        state("UPDATE threads SET agent_path=NULL");
+        goal(&format!(
+            "INSERT INTO thread_goal_continuation_deferrals VALUES('{id}')"
+        ));
+        assert!(!same_target(&home, id, &row));
+        goal("DELETE FROM thread_goal_continuation_deferrals;UPDATE thread_goals SET status='paused'");
+        assert!(!same_target(&home, id, &row));
+        goal("UPDATE thread_goals SET status='active',goal_id='cccccccc-1111-2222-3333-444444444444'");
+        assert!(!same_target(&home, id, &row));
+        goal("DELETE FROM thread_goals");
+        assert!(!same_target(&home, id, &row));
+        state("UPDATE threads SET thread_source='user'");
+        assert!(same_target(&home, id, &Json::Null));
+        let turn = "dddddddd-1111-2222-3333-444444444444";
+        sql(
+            &home,
+            "thread_history_1.sqlite",
+            &format!(
+                r#"
+           CREATE TABLE thread_turns(thread_id,turn_id,status,started_at,completed_at,error_json,root_turn_id,rollout_ordinal);
+           INSERT INTO thread_turns VALUES('{id}','{turn}','failed',10,12,'{{"codexErrorInfo":"usageLimitExceeded"}}',NULL,1)"#
+            ),
+        );
+        let mut rows = vec![Json::object([
+            ("thread_id", id.into()),
+            ("turn_id", turn.into()),
+            ("started_at", Json::Int(10)),
+            ("completed_at", Json::Int(0)),
+            ("failure_kind", INTERRUPTED.into()),
+        ])];
+        before_stop(&home, &mut rows, 13);
+        assert_eq!(rows[0].str_at("failure_kind"), Some("usage_limit"));
+        assert!(eligible(&rows[0], &latest(&home, id).unwrap()));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn active_zero_never_covers_a_different_desktop_turn() {
+        let old = Json::object([
+            ("thread_id", Json::from("one")),
+            ("turn_id", Json::from("old")),
+            ("started_at", Json::Int(2)),
+            ("completed_at", Json::Int(0)),
+            ("failure_kind", Json::from(INTERRUPTED)),
+            ("desktop_proof", Json::from("submission_process_v1")),
+        ]);
+        let mut current = old.clone();
+        assert!(captured(&current, "one", "old", 2));
+        assert!(!captured(&current, "one", "new", 2));
+        assert!(same_handoff(&[current.clone()], std::slice::from_ref(&old)));
+        current.set("turn_id", Json::from("new"));
+        assert!(!same_handoff(&[current], &[old]));
     }
 
     struct Reply(Option<Json>);

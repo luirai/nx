@@ -27,6 +27,8 @@ pub(super) struct Pending {
     pub(super) jobs: jobs::Worker,
     #[cfg(windows)]
     pub(super) quota_jobs: Option<quota_jobs::QuotaJobs>,
+    #[cfg(windows)]
+    pending_quota: HashMap<String, usage::PendingQuota>,
     pub(super) operation: Option<Json>,
     pub(super) result: Option<Json>,
     logs: logs::Cache,
@@ -385,6 +387,8 @@ impl Service {
             self.extra.otp = None;
             self.usage_results.remove(&name);
             self.quota_results.remove(&name);
+            #[cfg(windows)]
+            self.extra.pending_quota.remove(&name);
             self.extra.subscriptions.remove(&name);
             out.set("email", name.into());
             return Ok(out);
