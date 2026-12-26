@@ -16,7 +16,7 @@ export function keyboard(send,can,note){
     talk.dataset.state=state;
     hold.disabled=!ready()||sending||state==='finishing';
     hold.hidden=!review.hidden;
-    hold.textContent=state==='cancel'?'松开取消':state==='finishing'?'正在识别…':
+    hold.querySelector('span').textContent=state==='cancel'?'松开取消':state==='finishing'?'正在识别…':
       active?(mic.ended?'松开查看草稿':gesture?'松开结束 · 上滑取消':'正在聆听'):'按住说话';
     hold.setAttribute('aria-pressed',String(active));
     voice.setAttribute('aria-pressed',String(active));

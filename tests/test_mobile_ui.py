@@ -105,7 +105,7 @@ class MobileAssetTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertRegex(html, r'<button id="talkHold"[^>]*>按住说话</button>')
+        self.assertRegex(html, r'<button id="talkHold"[^>]*><i data-icon="voice"></i><span>按住说话</span></button>')
         self.assertEqual(html.count('<canvas'), 2)
         self.assertEqual(html.count('<textarea'), 1)
         self.assertIn('id="fnKey"', html)

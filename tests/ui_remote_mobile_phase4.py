@@ -585,7 +585,11 @@ def voice_review(browser):
     }""")
     hold = page.locator('#talkHold')
     expect(hold).to_be_enabled()
-    box = hold.bounding_box()
+    mic = hold.locator('svg.ico')
+    expect(mic).to_be_visible()
+    expect(hold).to_have_accessible_name('按住说话')
+    box = mic.bounding_box()
+    assert box['x'] + box['width'] < hold.locator('span').bounding_box()['x']
     x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
     page.mouse.move(x, y)
     page.mouse.down()
@@ -596,6 +600,8 @@ def voice_review(browser):
     page.mouse.up()
     assert page.evaluate('window.cancelled')
     expect(page.locator('#talkReview')).to_be_hidden()
+    expect(mic).to_be_visible()
+    expect(hold).to_have_accessible_name('按住说话')
     page.evaluate("sayText('忽略过期结果')")
     page.mouse.move(x, y)
     page.mouse.down()
