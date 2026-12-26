@@ -16,14 +16,9 @@
   color-scheme: light dark; background: var(--back);
 }
 :root[data-appearance="light"] { color-scheme: only light; }
-:root[data-appearance="dark"] {
+:root[data-appearance="dark"], :root:not([data-appearance]) {
   color-scheme: dark;
   --paper: var(--night-paper); --grip: var(--night-grip); --label: var(--night-label); --secondary: var(--night-secondary);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-appearance]) {
-    --paper: var(--night-paper); --grip: var(--night-grip); --label: var(--night-label); --secondary: var(--night-secondary);
-  }
 }
 #startup {
   --settle: cubic-bezier(.18,.86,.28,1.2);
@@ -143,10 +138,15 @@
     pairing:['核对确认码','号码一致后，在电脑上允许连接']
   };
   var mode=shell.getAttribute('data-state'), timer, loaded=false;
+  // A browser's own dark chrome need not imply a dark site preference.
+  // Until a choice is made, start dark even on engines reporting light.
+  var theme='dark';
   try{
-    var theme=localStorage.getItem('nx-mobile-appearance');
-    if(theme==='dark'||theme==='light')document.documentElement.setAttribute('data-appearance',theme);
+    var preference=localStorage.getItem('nx-mobile-appearance');
+    if(preference==='light'||preference==='dark')theme=preference;
+    if(preference==='system'&&window.matchMedia&&!matchMedia('(prefers-color-scheme: dark)').matches)theme='light';
   }catch(error){}
+  document.documentElement.setAttribute('data-appearance',theme);
   function canMove(){
     return shell.animate&&window.matchMedia&&matchMedia('(prefers-reduced-motion: no-preference)').matches;
   }
@@ -254,6 +254,7 @@
 </svg>
         <span id="deviceIntro"><strong id="deviceName">电脑</strong><small><span class="dot"></span><span id="deviceRoute">连接中</span></small></span>
       </button>
+      <button id="homeTheme" class="icon-button" type="button" aria-label="切换为浅色"><i data-icon="theme"></i></button>
       <button id="pick" aria-label="选择窗口" aria-controls="filmstripTray" aria-haspopup="dialog" aria-expanded="false">
         <span id="findWindow"><i data-icon="search"></i></span>
         <span id="activeIcon" aria-hidden="true"></span>
@@ -287,7 +288,8 @@
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
         <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"></div>
       </nav>
-      <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，单指移动指针，双指或右侧边缘单指滚动">
+      <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点或长按松开右键，按住后移动拖拽，双指或右侧边缘滚动">
+        <span id="secondaryHint" aria-hidden="true">右键</span>
         <span id="padRipple" aria-hidden="true"></span>
         <canvas id="edgeWheel" aria-hidden="true"></canvas>
       </div>
@@ -306,7 +308,7 @@
               <button id="cancelFiles" type="button" hidden>取消</button>
             </div>
           </div>
-          <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
+          <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
         </div>
         <div id="systemBar">
           <button class="icon-button" id="files" aria-label="添加附件" aria-controls="fileInput"><i data-icon="fileAdd"></i></button>

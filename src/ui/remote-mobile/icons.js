@@ -1,4 +1,5 @@
 const paths = {
+  windows: '<path fill="#0984ed" stroke="none" d="M1 1h10.45v10.45H1zm11.55 0H23v10.45H12.55zM1 12.55h10.45V23H1zm11.55 0H23V23H12.55z"/>',
   adjust: '<path d="M3 5h3m4 0h11M3 12h11m4 0h3M3 19h5m4 0h9"/><circle cx="8" cy="5" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="19" r="2"/>',
   insertText: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
   history: '<path d="M3 5v5h5M3.4 10a9 9 0 1 1 2 8M12 7v5l3.5 2"/>',

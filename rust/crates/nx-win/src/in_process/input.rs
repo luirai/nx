@@ -8,6 +8,20 @@ struct Point {
     y: i32,
 }
 
+#[derive(Default)]
+#[repr(C)]
+struct GuiThreadInfo {
+    size: u32,
+    flags: u32,
+    active: isize,
+    focus: isize,
+    capture: isize,
+    menu: isize,
+    move_size: isize,
+    caret: isize,
+    caret_rect: Rect,
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Mouse {
@@ -51,6 +65,11 @@ unsafe extern "system" {
     fn GetCursorPos(point: *mut Point) -> i32;
     fn WindowFromPoint(point: Point) -> isize;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn MonitorFromPoint(point: Point, flags: u32) -> isize;
+    fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn GetWindowDisplayAffinity(hwnd: isize, mode: *mut u32) -> i32;
+    fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
 }
 
 fn send(inputs: &[Input]) -> io::Result<()> {
@@ -107,7 +126,9 @@ fn foreground(window: WindowId) -> io::Result<()> {
 }
 
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
-    if automatic {
+    // A display handle is not an HWND. Selecting a monitor must not activate
+    // an arbitrary app, click anything or disturb the user's current focus.
+    if automatic || window.is_display() {
         return foreground(window);
     }
     if foreground(window).is_ok() {
@@ -153,19 +174,115 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     foreground(window)
 }
 
+fn gui_thread() -> Option<GuiThreadInfo> {
+    let mut gui = GuiThreadInfo {
+        size: size_of::<GuiThreadInfo>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: use the foreground queue and a fully sized GUITHREADINFO.
+    (unsafe { GetGUIThreadInfo(0, &mut gui) } != 0).then_some(gui)
+}
+
+// A display share may cross ordinary windows. Never inject into the local
+// approval UI (including its child webview) or a capture-protected surface.
+fn display_target(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: User32 validates each HWND; PID and affinity use DWORD storage.
+    unsafe {
+        let root = GetAncestor(hwnd, 2);
+        let owner = GetAncestor(hwnd, 3);
+        for window in [root, owner] {
+            let mut pid = 0;
+            let mut mode = 0;
+            if window == 0
+                || GetWindowThreadProcessId(window, &mut pid) == 0
+                || pid == 0
+                || pid == std::process::id()
+                || (GetWindowDisplayAffinity(window, &mut mode) != 0 && mode != 0)
+            {
+                return false;
+            }
+            if root == owner {
+                break;
+            }
+        }
+    }
+    true
+}
+
+fn on_display(hwnd: isize, monitor: isize) -> bool {
+    // SAFETY: use MONITOR_DEFAULTTONULL, never fall back to a different screen.
+    display_target(hwnd) && unsafe { MonitorFromWindow(hwnd, 0) == monitor }
+}
+
 fn hit(scene: &WindowScene, point: Point) -> bool {
     // SAFETY: WindowFromPoint takes a point by value; GetAncestor accepts HWND.
-    scene.hit(
-        unsafe { GetAncestor(WindowFromPoint(point), 2) },
-        point.x,
-        point.y,
-    )
+    let leaf = unsafe { WindowFromPoint(point) };
+    if !scene.root().is_display() {
+        return scene.hit(unsafe { GetAncestor(leaf, 2) }, point.x, point.y);
+    }
+    let monitor = scene.root().hwnd;
+    // SAFETY: the monitor query accepts a POINT by value, without fallback.
+    relative_position(scene.bounds(), point).is_some()
+        && unsafe { MonitorFromPoint(point, 0) == monitor }
+        && display_target(leaf)
+        && gui_thread().is_some_and(|gui| {
+            // Captured mouse input can otherwise go to an entirely different
+            // window even when WindowFromPoint reports the expected target.
+            [gui.capture, gui.move_size, gui.menu]
+                .into_iter()
+                .all(|window| window == 0 || on_display(window, monitor))
+        })
+}
+
+fn display_recipient(
+    snapshot: isize,
+    now: isize,
+    gui: &GuiThreadInfo,
+    accepts: impl Fn(isize) -> bool,
+) -> Option<isize> {
+    if snapshot == 0 || snapshot != now || now != gui.active || gui.move_size != 0 {
+        return None;
+    }
+    let focus = if gui.focus == 0 {
+        gui.active
+    } else {
+        gui.focus
+    };
+    (accepts(gui.active)
+        && (focus == gui.active || accepts(focus))
+        && (gui.menu == 0 || accepts(gui.menu)))
+    .then_some(focus)
+}
+
+fn keyboard_recipient(scene: &WindowScene) -> io::Result<isize> {
+    scene.validate(scene.root())?;
+    if !scene.root().is_display() {
+        return Ok(0);
+    }
+    let retry = io::ErrorKind::WouldBlock;
+    let gui = gui_thread().ok_or(retry)?;
+    let monitor = scene.root().hwnd;
+    // Keyboard input goes to the foreground thread, not the mouse position.
+    // Require a fresh frame after a focus change and check the focused child
+    // as well, for windows spanning more than one monitor.
+    // SAFETY: GetForegroundWindow has no pointer arguments.
+    let now = unsafe { GetForegroundWindow() };
+    display_recipient(scene.display_focus(), now, &gui, |hwnd| {
+        on_display(hwnd, monitor)
+    })
+    .ok_or_else(|| retry.into())
 }
 
 fn cursor_on(scene: &WindowScene) -> io::Result<Point> {
     let mut point = Point { x: 0, y: 0 };
     // SAFETY: point is writable Win32 POINT storage.
     if unsafe { GetCursorPos(&mut point) } == 0 || !hit(scene, point) {
+        if scene.root().is_display() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(point)
@@ -205,12 +322,24 @@ pub(super) fn mapped_hit(scene: &WindowScene, x: i32, y: i32) -> bool {
     point.x == x && point.y == y && hit(scene, point)
 }
 
-/// Report only a verified foreground window's own normalized coordinates.
+/// Only report the cursor inside the validated target's visible bounds.
 pub fn cursor_position(window: WindowId) -> Option<(u16, u16)> {
     let scene = WindowScene::foreground(window).ok()?;
     let point = cursor_on(&scene).ok()?;
     scene.validate(window).ok()?;
     relative_position(scene.bounds(), point)
+}
+
+fn absolute_axis(pixel: i32, origin: i32, size: i32) -> io::Result<i32> {
+    // Target the middle of a physical pixel in the 16-bit absolute range.
+    // Clamping an out-of-bounds point could turn it into a click on a
+    // neighbouring monitor after a display has been unplugged.
+    let offset = i64::from(pixel) - i64::from(origin);
+    let size = i64::from(size);
+    if !(1..=65536).contains(&size) || !(0..size).contains(&offset) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(((offset * 65536 + 32768) / size) as i32)
 }
 
 pub fn move_pointer(scene: &WindowScene, x: u16, y: u16) -> io::Result<()> {
@@ -234,15 +363,9 @@ pub fn move_pointer(scene: &WindowScene, x: u16, y: u16) -> io::Result<()> {
             GetSystemMetrics(79),
         )
     };
-    if width <= 1 || height <= 1 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let scale = |point, origin, size| {
-        ((i64::from(point - origin) * 65535) / i64::from(size - 1)).clamp(0, 65535) as i32
-    };
     send(&[mouse(
-        scale(point.x, left, width),
-        scale(point.y, top, height),
+        absolute_axis(point.x, left, width)?,
+        absolute_axis(point.y, top, height)?,
         0xc001,
         0,
     )])
@@ -268,7 +391,7 @@ pub fn mouse_button(scene: Option<&WindowScene>, button: u8, down: bool) -> io::
 
 pub fn keyboard(scene: Option<&WindowScene>, vk: u16, down: bool) -> io::Result<()> {
     if let Some(scene) = scene {
-        scene.validate(scene.root())?;
+        keyboard_recipient(scene)?;
     } else if down {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -288,19 +411,37 @@ pub fn horizontal_wheel(scene: &WindowScene, delta: i16) -> io::Result<()> {
 }
 
 fn scroll(scene: &WindowScene, delta: i16, flag: u32) -> io::Result<()> {
-    scene.validate(scene.root())?;
+    // Depending on the system wheel routing preference, Windows may deliver
+    // a wheel event to the foreground receiver instead of the hovered one.
+    keyboard_recipient(scene)?;
     cursor_on(scene)?;
     send(&[mouse(0, 0, flag, i32::from(delta) as u32)])
+}
+
+fn unicode_packet(code: u16) -> [Input; 2] {
+    // KEYEVENTF_UNICODE produces VK_PACKET. Include line feeds and tabs
+    // verbatim, never synthesize a virtual Return or Tab key.
+    const UNICODE: u32 = 0x04;
+    const UP: u32 = 0x02;
+    [key(0, code, UNICODE), key(0, code, UNICODE | UP)]
 }
 
 pub fn text(scene: &WindowScene, value: &str) -> io::Result<()> {
     if value.len() > 1024 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let mut recipient = None;
     for code in value.encode_utf16() {
-        scene.validate(scene.root())?;
-        if let Err(error) = send(&[key(0, code, 4), key(0, code, 6)]) {
-            let _ = send(&[key(0, code, 6)]);
+        let current = keyboard_recipient(scene)?;
+        if recipient
+            .replace(current)
+            .is_some_and(|prior| prior != current)
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let packet = unicode_packet(code);
+        if let Err(error) = send(&packet) {
+            let _ = send(&packet[1..]);
             return Err(error);
         }
     }
@@ -310,6 +451,59 @@ pub fn text(scene: &WindowScene, value: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_whitespace_never_generates_virtual_key_commands() {
+        for code in "a\n\t文🙂".encode_utf16() {
+            for (input, flags) in unicode_packet(code).into_iter().zip([4, 6]) {
+                assert_eq!(input.kind, 1);
+                // SAFETY: kind 1 initializes the keyboard arm of INPUT.
+                let event = unsafe { input.payload.key };
+                assert_eq!((event.vk, event.scan, event.flags), (0, code, flags));
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_pixels_stay_on_the_selected_side_of_monitor_seams() {
+        // A 2560×1440 secondary above the 2880×1920 primary and a separate
+        // left-hand layout exercise negative origins and both sides of zero.
+        for (origin, size) in [(-1440, 3360), (-2560, 5440), (0, 2880), (-1, 65536)] {
+            for pixel in origin..origin + size {
+                let pos = absolute_axis(pixel, origin, size).unwrap();
+                let replay = i64::from(origin) + i64::from(pos) * i64::from(size) / 65536;
+                assert_eq!(i64::from(pixel), replay);
+            }
+            assert!(absolute_axis(origin - 1, origin, size).is_err());
+            assert!(absolute_axis(origin + size, origin, size).is_err());
+        }
+        assert!(absolute_axis(0, 0, 0).is_err());
+        assert!(absolute_axis(0, 0, 65537).is_err());
+    }
+
+    #[test]
+    fn screen_input_waits_for_a_matching_foreground_and_visible_focus() {
+        let mut gui = GuiThreadInfo {
+            active: 12,
+            focus: 14,
+            ..Default::default()
+        };
+        let selected = |hwnd| matches!(hwnd, 12 | 14);
+        assert_eq!(display_recipient(12, 12, &gui, selected), Some(14));
+        for (frame, now) in [(0, 12), (13, 12), (12, 13), (13, 13)] {
+            assert_eq!(display_recipient(frame, now, &gui, selected), None);
+        }
+        assert_eq!(display_recipient(12, 12, &gui, |h| h == 14), None);
+        gui.focus = 23;
+        assert_eq!(display_recipient(12, 12, &gui, selected), None);
+        gui.focus = 0;
+        gui.menu = 25;
+        assert_eq!(display_recipient(12, 12, &gui, selected), None);
+        gui.menu = 0;
+        assert_eq!(display_recipient(12, 12, &gui, selected), Some(12));
+        gui.move_size = 12;
+        assert_eq!(display_recipient(12, 12, &gui, selected), None);
+    }
 
     #[test]
     fn cursor_sample_round_trips_window_pixels() {

@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind};
 use nx_proto::Frame;
 use nx_vault::json::Json;
 
-use crate::remote_input::{Event, Held};
+use crate::remote_input::{valid_text_segment, Event, Held};
 
 const ANNEX_PROTOCOL: &str = "annexb-v1";
 const ANNEX_CODEC: &str = "avc1.42401F";
@@ -402,17 +402,46 @@ pub(super) fn phone_events(value: &Json) -> io::Result<Vec<Event>> {
         "text" => events.push(Event::Text(
             value
                 .str_at("value")
-                .filter(|text| {
-                    !text.is_empty()
-                        && text.chars().count() <= 256
-                        && !text.chars().any(char::is_control)
-                })
+                .filter(|text| valid_text_segment(text))
                 .ok_or(invalid)?
                 .into(),
         )),
         _ => return Err(invalid.into()),
     }
     Ok(events)
+}
+
+#[test]
+fn multiline_draft_segments_are_text_only() {
+    let parse = |body: &str| {
+        let message = Json::object([("type", Json::from("text")), ("value", Json::from(body))]);
+        let wire = message.to_bytes().unwrap();
+        phone_events(&Json::parse_bytes(&wire).unwrap())
+    };
+    for text in [
+        "第一行\n第二行\t🙂\n",
+        "\n\n",
+        "\t",
+        "👩‍💻",
+        &"🙂".repeat(256),
+    ] {
+        assert_eq!(parse(text).unwrap(), vec![Event::Text(text.into())]);
+    }
+    let draft = "🙂".repeat(257);
+    assert!(parse(&draft).is_err());
+    assert!(parse(&"A".repeat(257)).is_err());
+    let (first, rest) = draft.split_at(1024);
+    for text in [first, rest] {
+        assert_eq!(parse(text).unwrap(), vec![Event::Text(text.into())]);
+    }
+    for text in ["", "x\r\ny", "\u{2028}", "\u{2029}"] {
+        assert!(parse(text).is_err());
+    }
+    for ch in ('\0'..='\x1f').chain('\x7f'..='\u{9f}') {
+        if !matches!(ch, '\n' | '\t') {
+            assert!(parse(&format!("before{ch}after")).is_err());
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

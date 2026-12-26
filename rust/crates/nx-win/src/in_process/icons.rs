@@ -1,7 +1,7 @@
 //! Application names and transparent icons for the authenticated mobile window list.
 //! Lookup runs off the desktop/UI thread; no window capture or title inspection.
 
-use super::{Desktop, JpegEncoder, Raw, WindowId};
+use super::{guid, Apartment, Com, Desktop, Guid, Hr, JpegEncoder, Raw, Size, WindowId};
 use std::{
     collections::HashMap,
     ptr::null_mut,
@@ -93,6 +93,15 @@ unsafe extern "system" {
     fn GetObjectW(object: isize, size: i32, out: *mut BitmapInfo) -> i32;
     fn DeleteObject(object: isize) -> i32;
     fn GdiFlush() -> i32;
+    fn GetDIBits(
+        dc: isize,
+        bitmap: isize,
+        start: u32,
+        lines: u32,
+        data: Raw,
+        info: *mut i32,
+        usage: u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -101,6 +110,7 @@ unsafe extern "system" {
     fn CloseHandle(handle: Raw) -> i32;
     fn QueryFullProcessImageNameW(process: Raw, flags: u32, path: *mut u16, len: *mut u32) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetApplicationUserModelId(process: Raw, len: *mut u32, app_id: *mut u16) -> i32;
     fn LoadLibraryExW(path: *const u16, file: Raw, flags: u32) -> Raw;
     fn FreeLibrary(module: Raw) -> i32;
     fn FindResourceW(module: Raw, name: *const u16, kind: *const u16) -> Raw;
@@ -111,6 +121,13 @@ unsafe extern "system" {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
+    fn SHCreateItemFromParsingName(
+        name: *const u16,
+        context: Raw,
+        iid: *const Guid,
+        out: *mut Raw,
+    ) -> Hr;
+    fn SHGetPropertyStoreForWindow(hwnd: isize, iid: *const Guid, out: *mut Raw) -> Hr;
     fn ExtractIconExW(
         path: *const u16,
         index: i32,
@@ -118,6 +135,26 @@ unsafe extern "system" {
         small: *mut usize,
         count: u32,
     ) -> u32;
+}
+
+#[link(name = "propsys")]
+unsafe extern "system" {
+    fn PropVariantToString(value: *const Variant, dest: *mut u16, length: u32) -> Hr;
+}
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn PropVariantClear(value: *mut Variant) -> Hr;
+}
+#[repr(C)]
+struct PropertyKey(Guid, u32);
+
+// PROPVARIANT header and its largest payload, the two-pointer record.
+#[repr(C, align(8))]
+#[derive(Default)]
+struct Variant {
+    kind: u16,
+    reserved: [u16; 3],
+    data: [usize; 2],
 }
 
 fn draw(handle: usize, edge: usize) -> Option<Vec<u8>> {
@@ -297,18 +334,39 @@ struct Artwork {
     large: Option<(usize, Vec<u8>)>,
 }
 
+impl Artwork {
+    fn raster(edge: usize, mut pixels: Vec<u8>) -> Self {
+        if edge > MAX_EDGE {
+            pixels = downsample(&pixels, edge, MAX_EDGE);
+        }
+        let size = edge.min(MAX_EDGE);
+        Self {
+            small: downsample(&pixels, size, EDGE),
+            large: Some((size, pixels)),
+        }
+    }
+    fn edge(&self) -> usize {
+        self.large.as_ref().map_or(EDGE, |x| x.0)
+    }
+}
+
+// Compare small renders before borrowing a higher resolution source. A
+// document or installed web app can override its executable's default icon.
+fn same_icon(a: &[u8], b: &[u8]) -> bool {
+    a.len() == BYTES
+        && b.len() == BYTES
+        && a.iter()
+            .zip(b)
+            .map(|(x, y)| usize::from(x.abs_diff(*y)))
+            .sum::<usize>()
+            <= BYTES * 32
+}
+
 fn artwork(icon: usize) -> Option<Artwork> {
     let edge = native_edge(icon);
     if edge >= 32 {
-        if let Some(mut pixels) = draw(icon, edge) {
-            if edge > MAX_EDGE {
-                pixels = downsample(&pixels, edge, MAX_EDGE);
-            }
-            let size = edge.min(MAX_EDGE);
-            return Some(Artwork {
-                small: downsample(&pixels, size, EDGE),
-                large: Some((size, pixels)),
-            });
+        if let Some(pixels) = draw(icon, edge) {
+            return Some(Artwork::raster(edge, pixels));
         }
     }
     Some(Artwork {
@@ -425,6 +483,168 @@ fn executable_icon(path: &[u16]) -> Option<Artwork> {
     }
 }
 
+// Resolve only a packaged app ID, never a file name, URI or network path
+// supplied by a window. The AppUserModelID stays on this machine.
+fn app_item(id: &[u16]) -> Option<Vec<u16>> {
+    let n = id.iter().position(|v| *v == 0)?;
+    let id = String::from_utf16(&id[..n]).ok()?;
+    let (family, app) = id.split_once('!')?;
+    let (name, publisher) = family.rsplit_once('_')?;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    };
+    if !valid(name)
+        || !name.bytes().any(|c| c.is_ascii_alphanumeric())
+        || !app.bytes().any(|c| c.is_ascii_alphanumeric())
+        || publisher.len() != 13
+        || !publisher.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !valid(app)
+    {
+        return None;
+    }
+    Some(
+        format!(r"shell:AppsFolder\{id}")
+            .encode_utf16()
+            .chain([0])
+            .collect(),
+    )
+}
+
+fn package_item(window: WindowId) -> Option<Vec<u16>> {
+    let mut id = [0u16; 160];
+    let mut n = id.len() as u32;
+    // SAFETY: the process is queried with limited information access only.
+    unsafe {
+        let p = OpenProcess(0x1000, 0, window.pid);
+        if !p.is_null() {
+            let status = GetApplicationUserModelId(p, &mut n, id.as_mut_ptr());
+            CloseHandle(p);
+            if status == 0 {
+                return app_item(&id);
+            }
+        }
+    }
+    // A shared host can publish a different app ID on each HWND.
+    let mut raw = null_mut();
+    let key = PropertyKey(guid(0x9f4c28559f794b39a8d0e1d42de1d5f3), 5);
+    let iid = guid(0x886d8eeb8cf244468d02cdba1dbdcf99);
+    let mut value = Variant::default();
+    // SAFETY: IPropertyStore slot 5 is GetValue. Release the returned
+    // PROPVARIANT even for an empty or unsupported property.
+    unsafe {
+        if SHGetPropertyStoreForWindow(window.hwnd, &iid, &mut raw) < 0 {
+            return None;
+        }
+        let store = Com::take(raw).ok()?;
+        let ok = com!(store.raw(), 5, (*const PropertyKey, *mut Variant) -> Hr, &key, &mut value)
+            >= 0
+            && value.kind == 31
+            && PropVariantToString(&value, id.as_mut_ptr(), id.len() as u32) >= 0;
+        PropVariantClear(&mut value);
+        ok.then(|| app_item(&id)).flatten()
+    }
+}
+
+// Shell DIBs may have straight alpha. The PNG encoder and downsampler
+// require premultiplied BGRA. Ignore fully transparent colour padding.
+fn normalize_icon(px: &mut [u8]) -> bool {
+    let straight = px
+        .chunks_exact(4)
+        .any(|p| p[3] > 0 && p[..3].iter().any(|c| *c > p[3]));
+    let mut visible = false;
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3];
+        visible |= a >= 32;
+        if a == 0 {
+            p.fill(0)
+        } else if straight && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((u16::from(*c) * u16::from(a) + 127) / 255) as u8
+            }
+        }
+    }
+    visible
+}
+
+fn shell_bitmap(bitmap: isize) -> Option<Artwork> {
+    let mut info = BitmapInfo::default();
+    // SAFETY: the Shell owns no selection of this returned HBITMAP. We
+    // copy a bounded top-down 32-bit BI_RGB image and delete our private DC.
+    unsafe {
+        if GetObjectW(bitmap, std::mem::size_of::<BitmapInfo>() as i32, &mut info) == 0
+            || info.width != info.height
+            || !(32..=SOURCE_EDGE as i32).contains(&info.width)
+        {
+            return None;
+        }
+        let edge = info.width as usize;
+        let mut pixels = vec![0u8; edge * edge * 4];
+        let mut header = [
+            40,
+            info.width,
+            -info.height,
+            32 << 16 | 1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let dc = CreateCompatibleDC(0);
+        if dc == 0 {
+            return None;
+        }
+        let rows = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            edge as u32,
+            pixels.as_mut_ptr().cast(),
+            header.as_mut_ptr(),
+            0,
+        );
+        DeleteDC(dc);
+        if rows != info.height || !normalize_icon(&mut pixels) {
+            return None;
+        }
+        Some(Artwork::raster(edge, pixels))
+    }
+}
+
+fn package_icon(window: WindowId) -> Option<Artwork> {
+    if Desktop::identity(window.hwnd).ok()? != window {
+        return None;
+    }
+    let name = package_item(window)?;
+    let iid = guid(0xbcc18b79ba16442f80c48a59c30c463b);
+    let mut out = null_mut();
+    let size = Size {
+        width: MAX_EDGE as i32,
+        height: MAX_EDGE as i32,
+    };
+    // SAFETY: IShellItemImageFactory::GetImage is slot 3. Request only the
+    // installed app icon (SIIGBF_ICONONLY), never a content thumbnail.
+    unsafe {
+        if SHCreateItemFromParsingName(name.as_ptr(), null_mut(), &iid, &mut out) < 0 {
+            return None;
+        }
+        let factory = Com::take(out).ok()?;
+        let mut bitmap = 0;
+        if com!(factory.raw(), 3, (Size, i32, *mut isize) -> Hr, size, 4, &mut bitmap) < 0
+            || bitmap == 0
+        {
+            return None;
+        }
+        let image = shell_bitmap(bitmap);
+        DeleteObject(bitmap);
+        image
+    }
+}
+
 fn pixels(window: WindowId) -> Option<Artwork> {
     // SAFETY: WM_GETICON and class icons are borrowed HICONs. No pointers are
     // sent to the app. Limit hung windows to 4 ms per attempt on this worker.
@@ -462,30 +682,112 @@ pub struct WindowDetails {
     pub app: Option<String>,
 }
 
-fn render(window: WindowId, encoder: &JpegEncoder) -> Option<WindowDetails> {
+struct Cached {
+    details: WindowDetails,
+    until: Instant,
+    upgrade: Option<mpsc::Receiver<WindowDetails>>,
+}
+
+impl Cached {
+    fn poll(&mut self) -> WindowDetails {
+        if let Some(rx) = &self.upgrade {
+            match rx.try_recv() {
+                Ok(next) => {
+                    self.details = next;
+                    self.upgrade = None;
+                    self.until = Instant::now() + Duration::from_secs(30);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.upgrade = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.details.clone()
+    }
+}
+
+struct Upgrade {
+    window: WindowId,
+    reference: Option<(usize, Vec<u8>)>,
+    app: Option<String>,
+    result: mpsc::Sender<WindowDetails>,
+}
+
+// Shell extensions may stall. Never let an AppsFolder lookup block the
+// initial list, the ordinary icon workers, or an unbounded queue of retries.
+fn upgrade(
+    window: WindowId,
+    image: Option<&Artwork>,
+    app: Option<String>,
+) -> Option<mpsc::Receiver<WindowDetails>> {
+    static WORKER: OnceLock<Option<mpsc::SyncSender<Upgrade>>> = OnceLock::new();
+    if image.is_some_and(|w| w.edge() >= MAX_EDGE) {
+        return None;
+    }
+    let tx = WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Upgrade>(16);
+            std::thread::Builder::new()
+                .name("nx-app-icons".into())
+                .spawn(move || {
+                    let Ok(_apartment) = Apartment::open() else {
+                        return;
+                    };
+                    let Ok(encoder) = JpegEncoder::new() else {
+                        return;
+                    };
+                    for job in rx {
+                        let Some(next) = package_icon(job.window) else {
+                            continue;
+                        };
+                        if let Some((edge, small)) = job.reference {
+                            if next.edge() <= edge || !same_icon(&small, &next.small) {
+                                continue;
+                            }
+                        }
+                        if Desktop::identity(job.window.hwnd).ok() != Some(job.window) {
+                            continue;
+                        }
+                        let _ = job.result.send(encoded(Some(next), job.app, &encoder));
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()?;
+    let (result, rx) = mpsc::channel();
+    tx.try_send(Upgrade {
+        window,
+        reference: image.map(|w| (w.edge(), w.small.clone())),
+        app,
+        result,
+    })
+    .ok()?;
+    Some(rx)
+}
+
+fn encoded(
+    mut image: Option<Artwork>,
+    app: Option<String>,
+    encoder: &JpegEncoder,
+) -> WindowDetails {
+    let png = image.as_mut().and_then(|w| encode(encoder, &mut w.small));
+    let large = image
+        .and_then(|w| w.large)
+        .map(|(edge, data)| variants(encoder, edge, data))
+        .unwrap_or_default();
+    WindowDetails { png, large, app }
+}
+
+fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
     if Desktop::identity(window.hwnd).ok()? != window {
         return None;
     }
     let path = local_image(window.pid);
     let mut image = pixels(window);
-    if image
-        .as_ref()
-        .and_then(|w| w.large.as_ref())
-        .is_none_or(|(edge, _)| *edge < MAX_EDGE)
-    {
+    if image.as_ref().is_none_or(|art| art.edge() < MAX_EDGE) {
         if let Some(exe) = path.as_deref().and_then(executable_icon) {
             if let Some(w) = &mut image {
-                // A PWA or document may override the executable's default icon.
-                // Compare the small renders before borrowing a larger resource.
-                let delta: usize = w
-                    .small
-                    .iter()
-                    .zip(&exe.small)
-                    .map(|(a, b)| usize::from(a.abs_diff(*b)))
-                    .sum();
-                if delta <= BYTES * 32
-                    && exe.large.as_ref().map(|p| p.0) > w.large.as_ref().map(|p| p.0)
-                {
+                if exe.edge() > w.edge() && same_icon(&w.small, &exe.small) {
                     w.large = exe.large;
                 }
             } else {
@@ -493,16 +795,18 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<WindowDetails> {
             }
         }
     }
-    let png = image.as_mut().and_then(|w| encode(encoder, &mut w.small));
-    let large = image
-        .and_then(|w| w.large)
-        .map(|(edge, data)| variants(encoder, edge, data))
-        .unwrap_or_default();
     let app = path.as_deref().and_then(application_name);
     if Desktop::identity(window.hwnd).ok()? != window {
         return None;
     }
-    Some(WindowDetails { png, large, app })
+    let upgrade = upgrade(window, image.as_ref(), app.clone());
+    let details = encoded(image, app, encoder);
+    let lifetime = if details.png.is_some() { 30 } else { 2 };
+    Some(Cached {
+        details,
+        until: Instant::now() + Duration::from_secs(lifetime),
+        upgrade,
+    })
 }
 
 // Keep intermediate sizes for detailed icons. On a busy relay catalogue the
@@ -588,18 +892,20 @@ fn worker(requests: mpsc::Receiver<Request>) {
     let Ok(encoder) = JpegEncoder::new() else {
         return;
     };
-    let mut cache = HashMap::new();
+    let mut cache: HashMap<WindowId, Cached> = HashMap::new();
     for (windows, out) in requests {
         let now = Instant::now();
-        cache.retain(|id, (until, _)| *until > now && windows.iter().any(|(_, w)| w == id));
+        cache.retain(|id, entry| entry.until > now && windows.iter().any(|(_, w)| w == id));
         for (index, window) in windows {
-            let (_, details) = cache.entry(window).or_insert_with(|| {
-                let info = render(window, &encoder).unwrap_or_default();
-                let lifetime = if info.png.is_some() { 30 } else { 2 };
-                (now + Duration::from_secs(lifetime), info)
+            let entry = cache.entry(window).or_insert_with(|| {
+                render(window, &encoder).unwrap_or_else(|| Cached {
+                    details: WindowDetails::default(),
+                    until: now + Duration::from_secs(2),
+                    upgrade: None,
+                })
             });
             // If this list has already timed out, finish warming the cache.
-            let _ = out.send((index, details.clone()));
+            let _ = out.send((index, entry.poll()));
         }
     }
 }
@@ -670,6 +976,67 @@ mod tests {
             created_filetime: 1,
         }]);
         assert!(result[0].png.is_none() && result[0].app.is_none());
+    }
+
+    #[test]
+    fn packaged_icon_lookup_accepts_only_local_app_identifiers() {
+        let item = |s: &str| app_item(&s.encode_utf16().chain([0]).collect::<Vec<u16>>());
+        for invalid in [
+            "",
+            "demo.exe",
+            r"\\host\app",
+            r"App_123456789abcd!c:\path",
+            "App_123456789abcd!../Foo",
+            "App_123456789abcd!https:example",
+            "App_123456789abcd!",
+            "App_123456789abcd!bad!id",
+        ] {
+            assert!(item(invalid).is_none());
+        }
+        let id = "Local.App_123456789abcd!Main";
+        let utf16 = item(id).unwrap();
+        assert_eq!(
+            String::from_utf16(&utf16[..utf16.len() - 1]).unwrap(),
+            format!(r"shell:AppsFolder\{id}")
+        );
+    }
+
+    #[test]
+    fn shell_icon_converts_visible_alpha_and_rejects_empty_images() {
+        assert!(!normalize_icon(&mut [255, 255, 255, 0]));
+        let mut px = [255, 130, 20, 128, 255, 255, 255, 0];
+        assert!(normalize_icon(&mut px));
+        assert_eq!(px, [128, 65, 10, 128, 0, 0, 0, 0]);
+        assert!(normalize_icon(&mut px));
+        assert_eq!(px, [128, 65, 10, 128, 0, 0, 0, 0]);
+        assert!(!same_icon(&[255; BYTES], &[0; BYTES]));
+    }
+
+    #[test]
+    fn later_shell_icon_is_nonblocking_and_preserves_initial_result_on_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut entry = Cached {
+            details: WindowDetails {
+                png: Some(vec![1]),
+                ..Default::default()
+            },
+            until: Instant::now(),
+            upgrade: Some(rx),
+        };
+        assert_eq!(entry.poll().png, Some(vec![1]));
+        drop(tx);
+        assert_eq!(entry.poll().png, Some(vec![1]));
+        assert!(entry.upgrade.is_none());
+        let (tx, rx) = mpsc::channel();
+        entry.upgrade = Some(rx);
+        tx.send(WindowDetails {
+            png: Some(vec![2]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(entry.poll().png, Some(vec![2]));
+        assert!(entry.upgrade.is_none());
+        assert!(entry.until > Instant::now());
     }
 
     #[test]
@@ -789,7 +1156,10 @@ mod tests {
         // SAFETY: EnumWindows invokes visit synchronously and does not retain the vector.
         unsafe { EnumWindows(visit, &mut windows as *mut _ as isize) };
         windows.truncate(12);
-        for _ in 0..2 {
+        for pass in 0..2 {
+            if pass == 1 {
+                std::thread::sleep(Duration::from_millis(520));
+            }
             let now = Instant::now();
             let result = window_details(windows.clone());
             let sizes = result
@@ -812,7 +1182,6 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             assert!(sizes.iter().all(|len| *len <= 2400));
-            std::thread::sleep(Duration::from_millis(80));
         }
     }
 }

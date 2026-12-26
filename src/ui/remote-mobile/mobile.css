@@ -122,7 +122,16 @@ small { font-size: 12px; }
 #deviceIntro small { display: flex; order: -1; }
 #deviceIntro .dot { width: 9px; height: 9px; border-radius: 50%; background: #aaa; }
 #home.live #deviceIntro .dot { background: #fff; }
-.c-top #pick { margin-left: auto; display: grid; place-items: center; }
+#homeTheme { margin-left: auto; }
+#homeTheme .ico { width: 24px; height: 24px; stroke-width: 2.15; transition: rotate var(--dur-sheet) var(--ease-spring); }
+:root[data-appearance="dark"] #homeTheme .ico { rotate: 180deg; }
+.c-top #pick { display: grid; place-items: center; flex: none; }
+@media(max-width: 380px) {
+  #home { gap: 5px; }
+  #deviceIntro { gap: 7px; }
+  #deviceName { font-size: 16px; }
+  #nx-brand { width: 52px; height: 52px; }
+}
 .c-top button:enabled:active { background: #ffffff12; color: #fff; }
 .landing #findWindow { display: grid; place-items: center; }
 #findWindow .ico { width: 25px; height: 25px; stroke-width: 2.4; }
@@ -132,6 +141,7 @@ small { font-size: 12px; }
   display: flex; flex-direction: column; flex: 1; min-height: 0;
   background: var(--paper); border-radius: var(--arch) var(--arch) 0 0;
   padding: 0 0 max(14px,var(--safe-bottom)); overflow: hidden; overscroll-behavior: contain;
+  transition: background-color var(--dur-ui) var(--ease-standard), color var(--dur-ui) var(--ease-standard);
 }
 #windowHome .sh-handle { cursor: default; margin-bottom: 0; }
 @container workspace (max-height: 530px) {
@@ -142,7 +152,8 @@ small { font-size: 12px; }
   #screen.landing .workspace { flex-direction: row; max-width: none; }
   #screen.landing .c-top { height: 100%; width: 36%; flex-direction: column; justify-content: center; gap: 24px; }
   #home { flex-direction: column; max-width: 100%; }
-  .c-top #pick { margin: 0; }
+  .c-top #pick, #homeTheme { margin: 0; }
+  #homeTheme { position: absolute; top: max(var(--safe-top),6px); left: max(6px,var(--safe-start)); }
   #screen.landing #windowHome { border-radius: var(--arch) 0 0 var(--arch); min-width: 0; padding-block: 10px; }
   #windowHome .sh-handle { display: none; }
 }
@@ -188,7 +199,7 @@ small { font-size: 12px; }
 }
 #split { z-index: 1; }
 #screen:not(:fullscreen,.immersive) #bar::before {
-  content: ""; position: absolute; inset: 0 0 calc(-1 * var(--tray-radius)); background: var(--paper); pointer-events: none;
+  content: ""; position: absolute; inset: 0 0 auto; height: 100cqh; background: var(--paper); pointer-events: none;
   border-radius: var(--tray-radius) var(--tray-radius) 0 0;
 }
 #dockGrip, #floatKeys, #extras { display: none; }
@@ -198,18 +209,25 @@ small { font-size: 12px; }
   transition: transform var(--dur-press) var(--ease-spring), background var(--dur-press) var(--ease-standard);
 }
 .split-dragging #split::before, #split:active::before { transform: scaleX(1.34); background: var(--muted); }
-.split-dragging :is(.stage,#trackpad) { transform-origin: center top; pointer-events: none; }
-.split-dragging .stage { transform: scale(var(--split-preview-scale,1)); }
-.split-dragging #split { transform: translateY(var(--split-preview-offset,0px)); }
-.split-dragging #trackpad {
-  margin-inline: calc(0px - var(--left)) calc(0px - var(--right)); transform: translateY(var(--split-preview-offset,0px)) scaleY(var(--split-preview-pad-scale,1)); }
+.split-dragging :is(.stage,#trackpad) { pointer-events: none; }
+.split-dragging .stage { transform-origin: center top; transform: scale(var(--split-preview-scale,1)); }
+/* The grip and the entire curved sheet share one surface in every frame.
+   Keep the input row anchored and the video viewport unchanged until release. */
+.split-dragging #bar { transform: translateY(var(--split-preview-offset,0px)); }
+.split-dragging #trackpad { margin-top: var(--split-preview-offset,0px); }
 #trackpad {
   margin-inline: calc(0px - var(--left)) calc(0px - var(--right));
   flex: 1; min-height: 0; position: relative; overflow: hidden;
-  background: linear-gradient(transparent max(0px,var(--tray-radius) - 34px), var(--paper) 0);
   user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: default;
 }
 #trackpad.drag-on { cursor: grabbing; }
+#secondaryHint {
+  position: absolute; pointer-events: none; transform: translate(-50%,-50%);
+  left: var(--tap-x); top: var(--tap-y); background: var(--ink); color: var(--paper);
+  padding: 5px 12px; border-radius: 18px; font-size: 13px; font-weight: 550; white-space: nowrap;
+  opacity: 0; transition: opacity var(--dur-ripple) var(--ease-standard);
+}
+#secondaryHint.show { opacity: 1; transition-duration: 70ms; }
 #trackpad[data-edge-scroll] #edgeWheel { opacity: .8; transition-duration: 80ms; }
 #edgeWheel { opacity: 0; transition: opacity var(--dur-ui) var(--ease-standard); display: block; position: absolute; pointer-events: none; top: 0; right: var(--safe-end); height: 100%; width: 44px; }
 :root[data-appearance="dark"] #edgeWheel { filter: invert(1); }
@@ -380,6 +398,14 @@ small { font-size: 12px; }
 }
 #windowHome #stateCard:not([hidden]) ~ #choices .empty-windows { display: none; }
 #screen #choices { container: catalogue / size; }
+/* Only transparent, nearly monochrome artwork can disappear into the paper. */
+:root[data-appearance="light"] .win-icon.pale,
+:root[data-appearance="dark"] .win-icon.ink {
+  background: var(--ink); border-radius: 25%; overflow: hidden;
+}
+:root[data-appearance="light"] .win-icon.pale canvas,
+:root[data-appearance="dark"] .win-icon.ink canvas { transform: scale(.8); }
+.win-icon.windows .ico { width: 88%; height: 88%; }
 .win-icon.fallback {
   border-radius: 8px; background: var(--surface-inset); color: var(--ink); font-size: 15px; font-weight: 580;
 }
@@ -423,6 +449,7 @@ small { font-size: 12px; }
 }
 #choices .win-row .win-icon { width: 30px; height: 30px; }
 #choices .win-row .win-icon canvas { width: 28px; height: 28px; }
+#choices .resolution { color: var(--muted); font-size: 13px; font-weight: 450; white-space: nowrap; }
 #choices .window-title { font-size: 13px; font-weight: 450; }
 #filmstripTray .app-caption { position: absolute; clip-path: inset(50%); }
 #filmstripTray .app-wheel { margin-block: clamp(12px,13cqh,58px) clamp(12px,7cqh,36px); }
@@ -803,11 +830,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }
   #inputBar { grid-area: 4/2; padding-block: 0 max(6px,var(--safe-bottom)); }
   .split-dragging .stage { transform-origin: left center; }
-  .split-dragging #split { transform: translateX(var(--split-preview-offset,0px)); }
-  .split-dragging #trackpad {
-    transform-origin: left center;
-    transform: translateX(var(--split-preview-offset,0px)) scaleX(var(--split-preview-pad-scale,1));
-  }
+  .split-dragging #bar { transform: translateX(var(--split-preview-offset,0px)); }
+  .split-dragging #trackpad { margin: 0 calc(0px - var(--right)) 0 var(--split-preview-offset,0px); }
 }
 /* The OS keyboard can shrink the visible viewport without changing orientation. */
 @container workspace (max-height: 360px) and (max-width: 559px) {
@@ -901,7 +925,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(:fullscreen,.immersive) #bar::before, .stage::after { display: none; }
   #screen:not(:fullscreen,.immersive) #work::before {
     content: ""; grid-area: 1/2/5/3; background: var(--paper);
-    margin: 0 calc(-1 * var(--right)) 0 -12px; border-radius: min(17vh,62px) 0 0 min(17vh,62px);
+    margin: 0 calc(-1 * var(--right)) 0 calc(var(--split-preview-offset,0px) - 12px); border-radius: min(17vh,62px) 0 0 min(17vh,62px);
   }
   #screen:not(:fullscreen,.immersive) #trackpad { background: none; }
   #screen:not(:fullscreen,.immersive) #split { left: -10px; }

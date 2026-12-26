@@ -349,36 +349,87 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
     ])
 }
 
+// Keep all twelve ordinary window slots. Monitor rows carry no PNG and
+// follow the windows, so their opaque handles never reach icon extraction.
+fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<Json>) {
+    let (displays, windows): (Vec<_>, Vec<_>) =
+        items.into_iter().partition(|item| item.id.is_display());
+    let mut ids = Vec::new();
+    let mut rows = Vec::new();
+    for entry in windows.into_iter().take(12) {
+        ids.push(entry.id);
+        let title: String = entry.title.chars().take(96).collect();
+        rows.push(Json::object([
+            ("id", Json::from(window_id(entry.id))),
+            ("label", Json::from(title.as_str())),
+            ("kind", Json::from("window")),
+            ("title", Json::from(title)),
+        ]));
+    }
+    for entry in displays.into_iter().take(8) {
+        let title: String = entry.title.chars().take(64).collect();
+        rows.push(Json::object([
+            ("id", Json::from(window_id(entry.id))),
+            ("kind", Json::from("display")),
+            ("primary", Json::Bool(title.starts_with("主屏"))),
+            ("label", Json::from(format!("整个桌面 · {title}"))),
+            ("title", Json::from(title)),
+        ]));
+    }
+    (ids, rows)
+}
+
+#[test]
+fn display_catalog_keeps_monitors_out_of_window_icons_and_preserves_window_slots() {
+    let mut entries = Vec::new();
+    for i in 1..=15 {
+        entries.push(nx_win::WindowEntry {
+            id: nx_win::WindowId {
+                hwnd: i,
+                pid: if i > 13 { 0 } else { 9 },
+                created_filetime: 17,
+            },
+            title: if i == 14 {
+                "主屏 · 2880 × 1920".into()
+            } else {
+                format!("test {i}")
+            },
+        });
+    }
+    let (icons, rows) = catalog_rows(entries);
+    assert_eq!(icons.len(), 12);
+    assert!(!icons.iter().any(|id| id.is_display()));
+    assert_eq!(rows.len(), 14);
+    assert_eq!(rows[12].str_at("kind"), Some("display"));
+    assert_eq!(rows[12].get("primary"), Some(&Json::Bool(true)));
+    assert_eq!(rows[13].get("primary"), Some(&Json::Bool(false)));
+    assert_ne!(rows[12].str_at("id"), rows[13].str_at("id"));
+}
+
 pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
     list.set("mediaSessions", Json::Bool(media.is_some()));
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
-        let entries: Vec<_> = windows.into_iter().take(12).collect();
-        let windows = entries
-            .iter()
-            .map(|entry| {
-                let title: String = entry.title.chars().take(96).collect();
-                Json::object([
-                    ("id", Json::from(window_id(entry.id))),
-                    ("label", Json::from(title.as_str())),
-                    ("kind", Json::from("window")),
-                    ("title", Json::from(title)),
-                ])
-            })
-            .collect();
+        let (_ids, windows) = catalog_rows(windows);
         list.set("windows", Json::Array(windows));
         list.set("supported", Json::Bool(true));
         list.set("note", Json::from(""));
         #[cfg(windows)]
         {
-            let ids = entries.iter().map(|entry| entry.id).collect();
             let mut icons = Vec::new();
             let mut names = Vec::new();
             let mut large = Vec::new();
-            for details in nx_win::in_process::window_details(ids) {
+            for details in nx_win::in_process::window_details(_ids) {
                 icons.push(details.png);
                 names.push(details.app);
                 large.push(details.large);
             }
+            let pending = icons.iter().any(Option::is_none)
+                || large.iter().any(|pictures| {
+                    !pictures
+                        .iter()
+                        .any(|png| png.get(19).is_some_and(|edge| *edge >= 64))
+                });
+            list.set("iconsPending", Json::Bool(pending));
             add_window_details(list, icons, names, large);
         }
     }
@@ -1775,6 +1826,11 @@ fn dispatch_authenticated(
             200,
             Json::object([
                 ("csrf", Json::from(session.csrf.as_str())),
+                // Namespace tab-local drafts without exposing a credential to storage.
+                (
+                    "draftScope",
+                    Json::from(hex(&sha256(session.id.as_bytes())[..16])),
+                ),
                 ("write", Json::Bool(session.write)),
                 ("autoEnter", Json::Bool(false)),
                 ("route", Json::from(input.mode.name())),

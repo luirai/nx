@@ -717,6 +717,7 @@ impl State {
                     [Event::Move { x, y }, Event::Click(0)]
                         if active.media_epoch != 0
                             && active.viewport.is_some()
+                            && !active.window.is_display()
                             && kind == "tap" =>
                     {
                         Some([*x, *y])
@@ -743,6 +744,17 @@ impl State {
             });
             if result.is_err() {
                 let released = self.media.release_input();
+                if active.window.is_display()
+                    && kind != "move"
+                    && result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+                    && released.is_ok()
+                    && self.media.active()
+                {
+                    receipt.set("error", Json::from("display_target_blocked"));
+                    receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+                }
                 if kind == "move"
                     && active.gesture.is_none()
                     && released.is_ok()
@@ -1331,12 +1343,16 @@ impl Connection {
         let target = listed
             .or_else(|| {
                 let (_, previous) = state.selected_window.as_ref()?;
-                (media_epoch != 0 && window_id(previous.id) == id).then(|| WindowEntry {
-                    id: previous.id,
-                    title: previous.title.clone(),
-                })
+                (media_epoch != 0 && !previous.id.is_display() && window_id(previous.id) == id)
+                    .then(|| WindowEntry {
+                        id: previous.id,
+                        title: previous.title.clone(),
+                    })
             })
             .ok_or(ErrorKind::NotFound)?;
+        if target.id.is_display() && (!phone || media_epoch == 0 || viewport.is_none()) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if media_epoch != 0
             && state
                 .selection
@@ -1439,6 +1455,11 @@ impl Connection {
         };
         if active.media_epoch == 0 || epoch <= active.media_epoch {
             return Ok(None);
+        }
+        if target.is_some_and(|id| id.is_display()) && (!active.phone || active.viewport.is_none())
+        {
+            reply.set("error", "target_invalid".into());
+            return Ok(Some(state.selection_reply(reply)));
         }
         let (annex, ordered) = (active.annex, active.ordered);
         active.lease = None;
@@ -2125,6 +2146,9 @@ impl Drop for Connection {
 }
 
 pub(crate) fn window_id(window: WindowId) -> String {
+    if window.is_display() {
+        return format!("display-{:x}-{:x}", window.hwnd, window.created_filetime);
+    }
     format!(
         "{:x}-{:x}-{:x}",
         window.hwnd, window.pid, window.created_filetime
@@ -2132,8 +2156,13 @@ pub(crate) fn window_id(window: WindowId) -> String {
 }
 
 fn parse_window_id(id: &str) -> Option<WindowId> {
-    let (hwnd, rest) = id.split_once('-')?;
-    let (pid, created) = rest.split_once('-')?;
+    let (first, rest) = id.split_once('-')?;
+    let (second, created) = rest.split_once('-')?;
+    let (hwnd, pid) = if first == "display" {
+        (second, "0")
+    } else {
+        (first, second)
+    };
     let target = WindowId {
         hwnd: usize::from_str_radix(hwnd, 16).ok()? as isize,
         pid: u32::from_str_radix(pid, 16).ok()?,
@@ -2274,7 +2303,11 @@ impl MediaBackend for Native {
 
     fn windows(&self) -> io::Result<Vec<WindowEntry>> {
         use nx_win::WindowCatalog;
-        nx_win::Desktop.enumerate()
+        let mut windows = nx_win::Desktop.enumerate()?;
+        // Display sharing is always an explicit target, never a fallback
+        // when capture of an application is unavailable.
+        windows.extend(nx_win::in_process::displays().unwrap_or_default());
+        Ok(windows)
     }
 
     fn verify_target(&self, target: WindowId) -> io::Result<()> {
@@ -2713,6 +2746,8 @@ mod tests {
         created_filetime: 3,
     };
     const SECOND: WindowId = WindowId { hwnd: 5, ..WINDOW };
+    const PRIMARY_DISPLAY: WindowId = WindowId { pid: 0, ..SECOND };
+    const SECONDARY_DISPLAY: WindowId = WindowId { pid: 0, ..WINDOW };
 
     struct Fixture;
     impl MediaBackend for Fixture {
@@ -2721,7 +2756,7 @@ mod tests {
         }
 
         fn windows(&self) -> io::Result<Vec<WindowEntry>> {
-            Ok([WINDOW, SECOND]
+            Ok([WINDOW, SECOND, PRIMARY_DISPLAY, SECONDARY_DISPLAY]
                 .into_iter()
                 .map(|id| WindowEntry {
                     id,
@@ -3405,6 +3440,132 @@ mod tests {
             ("windowId", window_id(target).into()),
             ("media_epoch", Json::Int(epoch)),
         ])
+    }
+
+    #[test]
+    fn displays_are_distinct_and_legacy_channels_cannot_open_them() {
+        let display = WindowId { pid: 0, ..SECOND };
+        let id = window_id(display);
+        assert_eq!(parse_window_id(&id), Some(display));
+        assert_eq!(parse_window_id("5-0-3"), None);
+        assert_eq!(parse_window_id("display-0-3"), None);
+        assert_eq!(parse_window_id("display-5-0"), None);
+        assert_eq!(parse_window_id(&window_id(SECOND)), Some(SECOND));
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (_control, frames, _) = channels(&hub);
+        assert!(frames.attach(&id, true, None).is_err());
+        assert!(frames.attach(&id, false, None).is_err());
+        assert_eq!(hub.lock().active.as_ref().unwrap().window, WINDOW);
+    }
+
+    #[test]
+    fn versioned_display_round_trip_retires_pending_frames_and_input_leases() {
+        use nx_win::{SyntheticEncoder, VideoEncoder};
+
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let control = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), true)
+            .unwrap();
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        let mut hello = select(1, WINDOW, "start");
+        hello.set("mediaFragments", "frame-v1".into());
+        hello.set(
+            "viewport",
+            Json::object([
+                ("cssWidth", Json::Int(390)),
+                ("cssHeight", Json::Int(240)),
+                ("dpr", Json::Int(300)),
+                ("zoom", Json::Int(100)),
+                ("preset", "auto".into()),
+                ("revision", Json::Int(1)),
+            ]),
+        );
+        frames.attach_phone(&hello, None, true).unwrap();
+        let deliver = |seq| {
+            let mut state = hub.lock();
+            let now = state.now();
+            let active = state.active.as_mut().unwrap();
+            active.next_at = u64::MAX;
+            let proof = Proof {
+                seq,
+                ..active.proof
+            };
+            let frame = SyntheticEncoder.encode([0; 16], proof, now, true).unwrap();
+            assert!(state.media.submit(frame, now));
+            drop(state);
+            let mut pending = None;
+            frames
+                .deliver(|_, permit| {
+                    pending = Some(permit);
+                    Ok(())
+                })
+                .unwrap();
+            pending.unwrap()
+        };
+        for (version, next) in [(2, PRIMARY_DISPLAY), (3, SECONDARY_DISPLAY), (4, WINDOW)] {
+            let first = deliver(1);
+            let epoch = first.proof.session_epoch as i64;
+            let current = hub.lock().active.as_ref().unwrap().window;
+            let mut message = Json::object([
+                ("type", "acquire".into()),
+                ("windowId", window_id(current).into()),
+                ("media_epoch", Json::Int(version - 1)),
+                ("epoch", Json::Int(epoch)),
+                ("generation", Json::Int(epoch)),
+                ("protection", Json::Int(epoch)),
+                ("frameId", Json::Int(1)),
+                ("claim_id", Json::Int(version)),
+            ]);
+            first.write(|| Ok(())).unwrap();
+            let denied = control.reply(&message).unwrap().unwrap();
+            assert_eq!(denied.str_at("error"), Some("stale_frame"));
+            let mut painted = message.clone();
+            painted.set("type", "painted".into());
+            painted.set("ack", Json::Int(1));
+            control.reply(&painted).unwrap();
+            let lease = control.reply(&message).unwrap().unwrap();
+            assert_eq!(lease.str_at("type"), Some("acquired"));
+            message.set("type", "mouse_down".into());
+            message.set("leaseId", lease.get("leaseId").unwrap().clone());
+            message.set("gestureId", "drag".into());
+            message.set("button", "left".into());
+            message.set("seq", Json::Int(1));
+            message.set("x", Json::Int(0));
+            message.set("y", Json::Int(1));
+            let down = control.reply(&message).unwrap().unwrap();
+            assert_eq!(down.str_at("type"), Some("ack"));
+            let pending = deliver(2);
+            let change = select(version, next, &format!("switch-{version}"));
+            let reply = control.reply(&change).unwrap().unwrap();
+            assert!(reply.get("error").is_none());
+            assert_eq!(reply.int_at("media_epoch"), Some(version));
+            assert_eq!(
+                pending
+                    .write(|| panic!("retired frame written"))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Interrupted
+            );
+            painted.set("ack", Json::Int(2));
+            assert!(control.reply(&painted).unwrap().is_none());
+            message.set("type", "move".into());
+            message.set("seq", Json::Int(2));
+            assert_eq!(
+                control.reply(&message).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            let state = hub.lock();
+            let active = state.active.as_ref().unwrap();
+            assert_eq!(active.window, next);
+            assert!(active.proof.session_epoch > epoch as u64);
+            assert!(active.delivered.is_none() && active.presented.is_none());
+            assert!(active.fragments.is_none() && active.sent_at.is_none());
+            assert!(active.lease.is_none() && active.gesture.is_none());
+            assert_eq!(active.sequence, 0);
+            assert!(control.lease.live() && frames.lease.live());
+        }
     }
 
     #[test]

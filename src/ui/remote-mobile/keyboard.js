@@ -99,7 +99,7 @@ export function keyboard(send,can,note,transfer,typing){
     // A confirmed text draft may follow a shortcut on the same ordered
     // channel. Keep multi-part file batches separate from queued commands.
     if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
-    if(value&&!validText(value))return note('文字需为单行，最长 256 字');
+    if(invalid.test(value))return note('文字中包含无法输入的控制字符');
     const target=draftTarget,session=draftSession,token={};
     submitting=token;
     const current=()=>submitting===token&&target===draftTarget&&session===draftSession;
@@ -110,28 +110,39 @@ export function keyboard(send,can,note,transfer,typing){
       if(!sent||!current()||!enabled()){stop();return}
     }
     const queue=attachments.map(item=>({item,text:'"'+item.reference+'" '}));
-    if(value)queue.push({text:value});
     if(queue.some(part=>!validText(part.text))){
       stop();
       return transfer.message('附件路径过长，请缩短文件名后重试。',true);
     }
+    // Keep transport limits out of the editor. One acknowledged packet at
+    // a time preserves order, including a line break at a packet boundary.
+    let remaining=value;
     function next(){
       if(!current())return;
       const part=queue.shift();
+      if(!part&&!remaining)return stop();
+      let segment=part?.text;
       if(!part){
-        if(!composing&&field.value===value){
-          field.value='';
-          fitField();
+        let end=0,count=0;
+        for(const ch of remaining){
+          end+=ch.length;
+          if(++count===256)break;
         }
-        stop();
-        return;
+        segment=remaining.slice(0,end);
       }
-      if(!input('text',part.text,false,()=>{
-        if(target!==draftTarget||session!==draftSession)return;
-        if(part.item){
+      if(!input('text',segment,false,()=>{
+        if(!current())return;
+        if(part){
           attachments=attachments.filter(item=>item!==part.item);
           renderAttachments();
+        }else{
+          if(field.value!==remaining)return stop();
+          remaining=remaining.slice(segment.length);
+          field.value=remaining;
+          remember();
+          fitField();
         }
+        syncField();
         next();
       }))stop();
     }
@@ -141,7 +152,7 @@ export function keyboard(send,can,note,transfer,typing){
   function editDraft(text=''){
     if(!ready()||submitting||composing)return false;
     if(text&&field.value&&field.value!==text){note('请先处理当前草稿');return false}
-    if(text)field.value=text;
+    if(text){field.value=text;remember()}
     toggle(true);
     return true;
   }
@@ -171,12 +182,13 @@ export function keyboard(send,can,note,transfer,typing){
     // Dropping the overflowing key alone would let the tail start another command.
     interrupt();
   }
-  const validText=value=>value&&!/(?![ \u200d])[\p{C}\p{Z}]/u.test(value)&&Array.from(value).length<=256;
+  const invalid=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u;
+  const validText=value=>value&&!invalid.test(value)&&Array.from(value).length<=256;
   function input(kind,value,shortcut=false,accepted){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(shortcut&&(submitting||composing||field.value)){note('请先输入或清空文字');return false}
     if(kind==='text'&&!validText(value)){
-      note('仅支持单行文字，每次最多 256 字');return false;
+      note('这段文字无法输入');return false;
     }
     if(pending.length>=32){failed();return false}
     pending.push({kind,value,accepted,at:performance.now()});
@@ -193,10 +205,43 @@ export function keyboard(send,can,note,transfer,typing){
   }
   let composing=false,draftTarget='',draftSession='',submitting=false;
   const drafts=new Map();
-  function targetDraft(target,session=draftSession){
-    if(target===draftTarget&&session===draftSession)return;
+  const storageKey='nx.mobile.text.v1';
+  let scope='',texts=new Map();
+  // Persist only text for this tab and approval. No CSRF, files or paths.
+  function remember(){
+    if(!scope||!draftTarget||composing)return;
+    texts.delete(draftTarget);
+    if(field.value)texts.set(draftTarget,field.value);
+    if(texts.size>16)texts.delete(texts.keys().next().value);
+    try{
+      if(texts.size)sessionStorage.setItem(storageKey,JSON.stringify([scope,[...texts]]));
+      else sessionStorage.removeItem(storageKey);
+    }catch{
+      // A full/disabled storage area must not resurrect an older sent draft.
+      try{sessionStorage.removeItem(storageKey)}catch{}
+    }
+  }
+  function restore(next){
+    texts=new Map();
+    scope=next;
+    if(!scope)return;
+    try{
+      const [id,values]=JSON.parse(sessionStorage.getItem(storageKey)||'[]');
+      if(id===scope&&Array.isArray(values))texts=new Map(values.filter(pair=>Array.isArray(pair)&&pair.length===2&&pair.every(v=>typeof v==='string')));
+      else sessionStorage.removeItem(storageKey);
+    }catch{}
+  }
+  function forgetDrafts(){
+    scope='';
+    texts.clear();
+    drafts.clear();
+    try{sessionStorage.removeItem(storageKey)}catch{}
+    targetDraft('','','');
+  }
+  function targetDraft(target,session=draftSession,next=session?scope:''){
+    if(target===draftTarget&&session===draftSession&&scope===next)return;
     transfer.stop();transfer.message();picking=null;reopenDraft=false;
-    if(session!==draftSession){drafts.clear();}
+    if(session!==draftSession||scope!==next){drafts.clear();restore(next)}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
       drafts.set(draftTarget,{value:field.value,attachments});
@@ -207,7 +252,7 @@ export function keyboard(send,can,note,transfer,typing){
     composing=false;
     submitting=false;
     const saved=drafts.get(target);
-    field.value=saved?.value||'';
+    field.value=saved?.value??texts.get(target)??'';
     attachments=saved?.attachments||[];
     renderAttachments();
     fitField();
@@ -226,21 +271,15 @@ export function keyboard(send,can,note,transfer,typing){
     if(preview.textContent!==label)preview.textContent=label;
   }
   field.addEventListener('compositionstart',()=>{composing=true;syncField()});
-  field.addEventListener('compositionend',()=>{composing=false;syncField()});
+  field.addEventListener('compositionend',()=>{composing=false;remember();syncField()});
   function fitField(){
     if(sheet.inert)return;
     field.style.height='auto';
     field.style.height=Math.min(92,field.scrollHeight)+'px';
   }
-  field.oninput=()=>{fitField();syncField()};
-  // Some IMEs emit a line break before compositionend. Keep the candidate
-  // untouched while preventing that newline from entering a single-line draft.
-  field.onbeforeinput=e=>{
-    if(e.inputType==='insertLineBreak'||e.inputType==='insertParagraph')e.preventDefault();
-  };
+  field.oninput=()=>{remember();fitField();syncField()};
   field.onkeydown=e=>{
     if(composing||e.isComposing||e.keyCode===229)return;
-    if(e.key==='Enter'){e.preventDefault();dismiss()}
     if(e.key==='Escape'){e.preventDefault();dismiss()}
   };
   // Only explicit confirmation sends a complete phrase. IME Enter
@@ -384,5 +423,5 @@ export function keyboard(send,can,note,transfer,typing){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {toggle,refreshGuard,clear,runShortcut,targetDraft,get choosingFile(){return !!picking}};
+  return {toggle,refreshGuard,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
 }

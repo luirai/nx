@@ -249,11 +249,12 @@ impl RemoteMedia {
             guard.select_frame(target, input.proof)?;
             guard.execute(target, event)
         };
-        // A refused pointer position must abort this command (including
-        // any following click), without retiring the capture session.
+        // A refused pointer sample (or focus on another monitor) aborts
+        // this command. The phone can still select a valid point next.
+        let recoverable = pointer || self.target.is_some_and(|id| id.is_display());
         if result
             .as_ref()
-            .is_err_and(|err| !pointer || err.kind() != io::ErrorKind::WouldBlock)
+            .is_err_and(|err| !recoverable || err.kind() != io::ErrorKind::WouldBlock)
         {
             self.revoke();
         }

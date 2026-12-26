@@ -34,6 +34,7 @@ class Upload(network.Rescan):
         page = initial.context.browser.new_page(viewport={'width': 390, 'height': 844},
                                                 device_scale_factor=2, is_mobile=True, has_touch=True)
         initial.close()
+        page.add_init_script("localStorage.setItem('nx-mobile-appearance','system')")
         page.emulate_media(color_scheme=theme, reduced_motion='reduce')
         page.set_default_timeout(10000)
         if not web_locks:

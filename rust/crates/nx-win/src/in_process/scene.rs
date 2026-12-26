@@ -1,6 +1,6 @@
-//! A share is always rooted in the selected WindowId. Follow only the
-//! foreground native file picker owned by that root and its verified popups.
-//! No screen DC, desktop capture, title matching or PID-only fallback.
+//! A window share only follows its own foreground native file picker and
+//! verified popups. A separately selected monitor has its own bounded WGC
+//! stream. A window capture failure never changes the type of share.
 use super::{verify_window, CaptureSource, Desktop, Surface, WgcSource, WindowId};
 use std::io::{self, ErrorKind};
 
@@ -46,6 +46,8 @@ struct Layer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowScene {
     root: WindowId,
+    // The keyboard owner for a display frame. It is not a pointer constraint.
+    display_focus: isize,
     base: Layer,
     // Topmost first, in hit-test order.
     popups: Vec<Layer>,
@@ -53,6 +55,9 @@ pub struct WindowScene {
 
 pub(super) fn check_foreground(root: WindowId) -> io::Result<()> {
     verify_window(root)?;
+    if root.is_display() {
+        return Ok(());
+    }
     let hwnd = native::foreground();
     if hwnd == root.hwnd || native::picker(root, hwnd).is_some() {
         Ok(())
@@ -73,6 +78,15 @@ impl WindowScene {
     }
 
     fn snapshot(root: WindowId) -> io::Result<Self> {
+        if root.is_display() {
+            let rect = super::display::bounds(root)?;
+            return Ok(Self {
+                root,
+                display_focus: native::foreground(),
+                base: Layer { id: root, rect },
+                popups: Vec::new(),
+            });
+        }
         verify_window(root)?;
         let foreground = native::foreground();
         let id = native::picker(root, foreground).unwrap_or(root);
@@ -85,7 +99,12 @@ impl WindowScene {
         } else {
             Vec::new()
         };
-        let scene = Self { root, base, popups };
+        let scene = Self {
+            root,
+            base,
+            display_focus: 0,
+            popups,
+        };
         scene.bounds().size()?;
         // Protection changes must also invalidate any retained frame and
         // its input mapping while a secondary surface is being shown.
@@ -103,17 +122,27 @@ impl WindowScene {
 
     pub(super) fn foreground(root: WindowId) -> io::Result<Self> {
         let scene = Self::snapshot(root)?;
-        if native::foreground() != scene.base.id.hwnd {
+        if !root.is_display() && native::foreground() != scene.base.id.hwnd {
             return Err(ErrorKind::PermissionDenied.into());
         }
         Ok(scene)
     }
 
     pub fn validate(&self, root: WindowId) -> io::Result<()> {
-        if self.root != root || *self != Self::foreground(root)? {
+        if self.root != root {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        if root.is_display() {
+            return verify_window(root);
+        }
+        if *self != Self::foreground(root)? {
             return Err(ErrorKind::WouldBlock.into());
         }
         Ok(())
+    }
+
+    pub(super) fn display_focus(&self) -> isize {
+        self.display_focus
     }
 
     pub(super) fn root(&self) -> WindowId {
@@ -149,7 +178,7 @@ impl Stream {
     fn open(layout: &WindowScene, id: WindowId, overlay: bool) -> io::Result<Self> {
         let source = match WgcSource::open_with_pointer(id, overlay) {
             Ok(source) => Some(source),
-            Err(_) if native::draw::allowed(layout, id) => None,
+            Err(_) if !id.is_display() && native::draw::allowed(layout, id) => None,
             Err(error) => return Err(error),
         };
         Ok(Self {
@@ -288,6 +317,25 @@ impl CaptureSource for WindowCapture {
             }
             self.streams.clear();
         }
+        if self.root.is_display() {
+            // Check again after copying, including no-change frames. A foreground
+            // transition should not discard mouse input. Never attribute pixels
+            // already on screen to a newly focused keyboard recipient.
+            let current = WindowScene::snapshot(self.root)?;
+            if sample.is_ok() {
+                let mut next = layout;
+                if current.display_focus != next.display_focus {
+                    next.display_focus = 0;
+                }
+                self.scene = Some(next);
+            } else if sample
+                .as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+            {
+                self.scene = before;
+            }
+            return sample;
+        }
         if layout != WindowScene::snapshot(self.root).map_err(|e| transient(self.root, e))? {
             self.streams.clear();
             return Err(ErrorKind::WouldBlock.into());
@@ -359,6 +407,7 @@ mod tests {
         let list = layer(3, -9, -2, -6, 1);
         let scene = WindowScene {
             root,
+            display_focus: 0,
             base,
             popups: vec![list],
         };

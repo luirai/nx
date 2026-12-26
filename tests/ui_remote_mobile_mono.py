@@ -5,8 +5,78 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 from ui_remote_mobile_phase4 import (
     CATALOG, close_keyboard, draft_review, fn_bar, grant, setup, shortcut_phrases,
-    shortcuts_and_quality, stage,
+    shortcuts_and_quality, stage, gestures,
 )
+
+
+def refresh_draft(browser):
+    ctx, page, errors = setup(browser, 'light', 390, 685)
+    try:
+        def reload():
+            page.reload()
+            page.wait_for_function('() => !!window.ctl')
+            page.evaluate('deliver', CATALOG)
+            stage(page)
+            page.locator('#keyboard').tap()
+        stage(page)
+        page.locator('#keyboard').tap()
+        draft = page.locator('#systemText')
+        value = '测'*255+'🌳\n第二行\t'+('长文本\n'*95)
+        draft.fill(value)
+        with page.expect_file_chooser() as files:
+            page.locator('#files').tap()
+        files.value.set_files({'name':'本地附件.pdf','mimeType':'application/pdf','buffer':b'abc'})
+        expect(page.locator('#attachments .attachment')).to_have_count(1)
+        reload()
+        expect(draft).to_have_value(value)
+        expect(page.locator('#attachments .attachment')).to_have_count(0)
+        assert page.evaluate("commands.every(c=>!['key','text'].includes(c.type))")
+        page.locator('#commitText').tap()
+        for i in range(3):
+            msg = page.wait_for_function("i=>commands.filter(c=>c.type==='text')[i]", arg=i).json_value()
+            assert msg['value'] == value[256*i:256*(i+1)]
+            page.evaluate("c=>deliver({type:'ack',leaseId:c.leaseId,seq:c.seq})", msg)
+            expect(draft).to_have_value(value[256*(i+1):])
+        assert page.evaluate("commands.every(c=>c.type!=='key')")
+        reload()
+        expect(draft).to_have_value('')
+        draft.fill('未发送')
+        page.evaluate("deliver", {**CATALOG, "stopped": True, "windows": []})
+        assert not page.evaluate("sessionStorage.getItem('nx.mobile.text.v1')")
+        assert not errors, errors
+        print('OK refresh with text only, packet boundaries, multiline, revoke', flush=True)
+    finally:
+        ctx.close()
+
+
+def display_theme(browser):
+    ctx, page, errors = setup(browser, 'light', 390, 685, appearance=None)
+    try:
+        expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+        rows = [dict(w) for w in CATALOG['windows']]
+        rows[-1].update(title='主屏 · 2880 × 1920',primary=True)
+        rows.append(dict(id='display-b',kind='display',title='副屏 · 2560 × 1440',label='整个桌面 · 副屏'))
+        rows[0]['iconPngHd'] = page.evaluate("""()=>{const c=document.createElement('canvas');
+            c.width=c.height=128;const p=c.getContext('2d');p.fillStyle='#f7f7f7';
+            p.fillRect(10,40,108,48);return c.toDataURL().split(',')[1]}""")
+        page.evaluate('deliver',{**CATALOG,'windows':rows})
+        expect(page.locator('.app-slide .win-icon.pale canvas')).to_be_visible()
+        page.locator('#homeTheme').tap()
+        expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
+        windows = page.locator('.app-slide[aria-label="整个桌面，2 个屏幕"]')
+        expect(windows.locator('.windows svg')).to_be_visible()
+        windows.tap()
+        expect(page.locator('[data-target=desktop]')).to_contain_text('2880 × 1920')
+        expect(page.locator('[data-target=display-b]')).to_contain_text('副屏')
+        page.locator('.app-slide[aria-label^="项目笔记"]').tap()
+        stage(page)
+        badge = page.locator('#activeIcon .pale')
+        expect(badge).to_be_visible()
+        assert badge.evaluate("el=>getComputedStyle(el).backgroundColor!=='rgba(0, 0, 0, 0)'")
+        assert not errors, errors
+        print('OK default dark, light icon contrast and two physical displays', flush=True)
+    finally:
+        ctx.close()
 
 
 def picker_background(browser):
@@ -206,6 +276,22 @@ def check(browser, width, height, theme, reduced):
             assert picture['x'] + picture['width'] <= pad['x'] + 1
         else:
             assert picture['y'] + picture['height'] <= pad['y'] + 1
+        grip = page.locator('#split').bounding_box()
+        x, y = grip['x']+grip['width']/2, grip['y']+grip['height']/2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        axis = 'x' if width>height else 'y'
+        for delta in (-50, -24, -60):
+            page.mouse.move(x+(delta if width>height else 0), y+(delta if width<=height else 0))
+            moving = page.locator('#plane').bounding_box()
+            edge = page.locator('#split').bounding_box()
+            assert abs(edge[axis]-grip[axis]-delta) < 1
+            if width>height:
+                assert moving['x']+moving['width']<=edge['x']+1, (moving, edge)
+            else:
+                assert moving['y']+moving['height']<=edge['y']+1, (moving, edge)
+        page.mouse.move(x, y)
+        page.mouse.up()
         page.locator('#pick').tap()
         capture('tray')
         expect(page.locator('[aria-current=true][data-target=editor]')).to_be_visible()
@@ -248,6 +334,9 @@ def check(browser, width, height, theme, reduced):
 if __name__ == '__main__':
     with sync_playwright() as driver:
         browser = driver.chromium.launch(executable_path=os.environ['NX_BROWSER'])
+        display_theme(browser)
+        refresh_draft(browser)
+        gestures(browser)
         for size in [(390,685,'light','no-preference'), (320,568,'dark','reduce'),
                      (844,390,'light','no-preference'), (390,844,'dark','reduce')]:
             check(browser, *size)

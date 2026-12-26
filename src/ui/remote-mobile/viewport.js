@@ -217,13 +217,26 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(!Number.isFinite(u)||!Number.isFinite(v)||u<l||v<t||u>=l+cw||v>=t+ch)return;
     return {x:(u-l)/cw,y:(v-t)/ch};
   }
+  const hint=$('#secondaryHint');
+  let hideHint;
+  function secondaryFeedback(holding){
+    if(origin!==track)return;
+    const rect=track.getBoundingClientRect();
+    const top=start.clientY-rect.top;
+    hint.style.setProperty('--tap-x',clamp(start.clientX-rect.left-48,rect.width-96)+48+'px');
+    hint.style.setProperty('--tap-y',Math.min(rect.height-18,top>76?top-56:top+56)+'px');
+    hint.textContent=holding?'松开右键':'右键';
+    hint.classList.add('show');
+    clearTimeout(hideHint);
+    if(!holding)hideHint=setTimeout(()=>hint.classList.remove('show'),480);
+  }
   function tap(button){
     if(!authorized())return;
     const pos=direct()?point(start):{x:px,y:py};
     const seq=pos&&send('tap',button,pos);
     if(!seq)return;
     if(button==='left')expectEdit(seq);
-    else unfollow();
+    else {unfollow();secondaryFeedback(false)}
     if(direct()){px=pos.x;py=pos.y;drawPointer()}
     if(origin!==track)return;
     const rect=track.getBoundingClientRect(),ripple=$('#padRipple');
@@ -244,6 +257,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function cancel(finished=false){
     marker.hidden=true;
+    hint.classList.remove('show');
     cancelAnimationFrame(edgeFrame);edgeFrame=0;
     endSwipe();
     two=gestureLease=null;
@@ -379,8 +393,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   },true);
   function down(e){
     syncMode();
+    hint.classList.remove('show');
     const pad=e.currentTarget===track&&!full;
-    if(!meta||(!fingers.size&&e.isPrimary===false)||e.clientX<10||(!pad&&e.clientX>innerWidth-10)||e.button!==0){
+    if(fingers.size&&(swipe?.edge||fingers.size>=2))return cancel();
+    const secondary=e.button===2&&e.pointerType==='mouse';
+    if(!meta||(!fingers.size&&e.isPrimary===false)||e.clientX<10||(!pad&&e.clientX>innerWidth-10)||(!secondary&&e.button!==0)){
       if(fingers.size)cancel();
       return;
     }
@@ -410,8 +427,10 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       track.dataset.edgeScroll='idle';
       return;
     }
-    if(gestureLease)hold=setTimeout(()=>{
-      if(!authorized()||!sustainedMouse())return;
+    if(gestureLease&&!secondary)hold=setTimeout(()=>{
+      if(!authorized()||moved||multi)return;
+      secondaryFeedback(true);
+      if(!sustainedMouse())return;
       held=true;
       if(origin===track)track.classList.add('drag-on');
     },450);
@@ -426,7 +445,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     }
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
-      if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)two.tap=false;
+      if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=9)two.tap=false;
     }
     if(multi&&fingers.size<2)return;
     const old=moved||multi?fingers.get(e.pointerId):start;
@@ -434,7 +453,9 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     fingers.set(e.pointerId,e);
     const [c,f,r]=pair();
     if(!multi){
-      if(!moved&&Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)<5)return;
+      const slop=held||e.timeStamp-start.timeStamp>260?9:5;
+      if(!moved&&Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)<slop)return;
+      hint.classList.remove('show');
       moved=true;clearTimeout(hold);
       a=old.clientX;b=old.clientY;
     }
@@ -447,7 +468,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
           const now=fingers.get(t.pointerId);
           return [now.clientX-t.clientX,now.clientY-t.clientY];
         });
-        if(Math.max(Math.abs(c-two.cx),Math.abs(f-two.cy),Math.abs(r-two.gap))<5)return;
+        if(Math.max(Math.abs(c-two.cx),Math.abs(f-two.cy),Math.abs(r-two.gap))<9)return;
         two.tap=false;
         // Contacts arrive one at a time. Only classify a wheel after both fingers moved.
         if(direct())two.kind='pinch';
@@ -508,15 +529,17 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       return;
     }
     const initial=two?two.initial.find(t=>t.pointerId===e.pointerId):start;
-    if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=5)moved=true;
+    const slop=two||held||e.timeStamp-start.timeStamp>260?9:5;
+    if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=slop)moved=true;
+    hint.classList.remove('show');
     if(fingers.size)return;
     track.classList.remove('drag-on');
     if(drag)return cancel(true);
     if(two){
-      if(two.tap&&!moved&&e.timeStamp-two.time<350)tap('right');
+      if(two.tap&&!moved&&e.timeStamp-two.time<420)tap('right');
     }else if(!moved){
       const duration=e.timeStamp-start.timeStamp;
-      tap(duration<450?'left':'right');
+      tap(start.button===2||held||duration>=450?'right':'left');
     }
     endSwipe();
     two=gestureLease=origin=start=null;

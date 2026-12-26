@@ -21,7 +21,7 @@ LEGACY = {
         {'id': 'old-text', 'kind': 'text', 'label': '继续检查', 'text': '继续检查'},
     ],
 }
-SESSION = {'route': 'wifi', 'csrf': 'fixture', 'write': True, 'hostName': '工作电脑',
+SESSION = {'route': 'wifi', 'csrf': 'fixture', 'draftScope': 'approval-test', 'write': True, 'hostName': '工作电脑',
            'capabilities': {'customKeys': True, 'extendedKeys': True, 'sustainedMouse': True, 'fileUpload': True, 'horizontalWheel': True}}
 CURRENT = {'id': 'current', 'name': '工作账号', 'plan': 'Plus',
            'windows': [{'label': '5h', 'remaining': 78}, {'label': '周', 'remaining': 62}]}
@@ -64,8 +64,10 @@ WINDOW_ART = """
 
 
 def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False,
-          reduced_motion='reduce'):
+          reduced_motion='reduce', appearance='system'):
     init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", WINDOW_ART + "  const image = await")
+    if appearance is not None:
+        init += f"if(!localStorage.getItem('nx-mobile-appearance'))localStorage.setItem('nx-mobile-appearance',{json.dumps(appearance)});"
     if migration:
         init += f"localStorage.setItem('chatgptnx.remote.shortcuts.v1',{json.dumps(json.dumps(LEGACY))});"
     context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False)
@@ -525,6 +527,12 @@ def gestures(browser):
     touch('Start', *points)
     touch('End')
     page.wait_for_function("() => commands.some(m=>m.type==='tap'&&m.value==='right')")
+    touch('Start', (x, y))
+    expect(page.locator('#secondaryHint')).to_have_class('show')
+    touch('Move', (x+6, y+1))
+    touch('End')
+    page.wait_for_function("() => commands.filter(m=>m.type==='tap'&&m.value==='right').length===2")
+    assert page.evaluate("commands.filter(m=>m.type==='tap'&&m.value==='left').length") == 1
     for dx, dy, axis in ((0, 52, 'vertical'), (52, 0, 'horizontal')):
         touch('Start', *points)
         touch('Move', *((u + dx, v + dy) for u, v in points))
@@ -538,7 +546,13 @@ def gestures(browser):
     dx, dy = split['x'] + split['width'] / 2, split['y'] + split['height'] / 2
     page.mouse.move(dx, dy)
     page.mouse.down()
-    page.mouse.move(dx, dy - 55)
+    bar = page.locator('#bar')
+    start_y = bar.bounding_box()['y']
+    for offset in (-55, -31, -64, -55):
+        page.mouse.move(dx, dy+offset)
+        assert abs(bar.bounding_box()['y']-start_y-offset) < 1
+        assert abs(page.locator('#trackpad').bounding_box()['y']-pad['y']-offset) < 1
+        assert bar.evaluate("e => parseFloat(getComputedStyle(e,'::before').height)>e.nextElementSibling.offsetHeight")
     page.mouse.up()
     assert page.locator('#stage').bounding_box()['height'] < stage_box['height'] - 25
     assert page.locator('#trackpad').bounding_box()['height'] > pad['height'] + 25
@@ -838,11 +852,11 @@ def draft_review(browser):
         assert page.evaluate("commands.every(m=>!['key','text','tap','mouse_down'].includes(m.type))")
         if page.locator('#kbdSheet').is_hidden():
             editor.tap()
-        expect(draft).to_have_value('检查文档和附件')
+        expect(draft).to_have_value('检查文档和附件\n')
         page.evaluate("async () => feed(await records({id: 3}))")
         page.locator('#commitText').tap()
         sent = page.wait_for_function("() => commands.find(m=>m.type==='text')").json_value()
-        assert (sent['windowId'], sent['leaseId'], sent['value']) == ('editor', 'fixture', '检查文档和附件')
+        assert (sent['windowId'], sent['leaseId'], sent['value']) == ('editor', 'fixture', '检查文档和附件\n')
         expect(page.locator('#kbdSheet')).to_be_visible()
         expect(page.locator('#commitText')).to_be_disabled()
         page.evaluate("m => deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", sent)

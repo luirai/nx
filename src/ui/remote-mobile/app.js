@@ -49,13 +49,16 @@ function note(message,persistent=false){
 }
 const themeKey='nx-mobile-appearance';
 const theme=matchMedia('(prefers-color-scheme: dark)');
-const themeChoice=segmentedChoice($('#theme'),choice=>{
-  try{localStorage.setItem(themeKey,choice==='system'?'':choice)}catch{}
+const homeTheme=$('#homeTheme');
+const themeChoice=segmentedChoice($('#theme'),applyTheme);
+function applyTheme(choice){
+  try{localStorage.setItem(themeKey,choice)}catch{}
   syncTheme();
-});
+}
 function syncTheme(){
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
+  homeTheme.setAttribute('aria-label',next==='dark'?'切换为浅色':'切换为深色');
   if(root.dataset.appearance===next)return;
   root.dataset.appearance=next;
   // Keep the live picture at its original brightness during a theme change.
@@ -63,12 +66,16 @@ function syncTheme(){
   if(settings)motion(settings,[{opacity:.74},{opacity:1}],'--dur-ui');
 }
 function restoreTheme(){
-  try{
-    const saved=localStorage.getItem(themeKey);
-    themeChoice.set(saved==='light'||saved==='dark'?saved:'system');
-  }catch{}
+  let saved;
+  try{saved=localStorage.getItem(themeKey)}catch{}
+  themeChoice.set(saved==='light'||saved==='system'?saved:'dark');
   syncTheme();
 }
+homeTheme.onclick=()=>{
+  const next=document.documentElement.dataset.appearance==='dark'?'light':'dark';
+  themeChoice.set(next);
+  applyTheme(next);
+};
 if(theme.addEventListener)theme.addEventListener('change',syncTheme);
 else theme.addListener?.(syncTheme);
 addEventListener('storage',event=>{if(event.key===themeKey||event.key===null)restoreTheme()});
@@ -281,11 +288,13 @@ function connect(){
     if(m.status||m.stopped||m.note==='stopped')showWorkspace();
     if(m.stopped||m.note==='stopped'){
       listRequests.reset();
+      win.forgetDrafts();
       stoppedSession=session.csrf;
       checking=false;
       win.leave(true);
       note('');
     }else if((m.type==='revoked'||m.type==='busy')&&stoppedSession!==session.csrf){
+      if(m.type==='revoked')win.forgetDrafts();
       // Retire this socket before rechecking /session so queued lists cannot rearm it.
       checking=true;
       disconnect(s,false);
@@ -297,6 +306,7 @@ function connect(){
     // Only /session can grant write access. A negative list can narrow it
     // immediately, including the account controls rendered below.
     if(m.type==='list'&&m.note==='readonly'){
+      win.forgetDrafts();
       session.write=false;
       win.leave(true);
       if(!m.status&&last)status(last);

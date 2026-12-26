@@ -179,6 +179,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     else {leave(false,true);open()}
   };
 
+  let iconTimer,iconPass=0,iconSet='';
+  function refreshArtwork(pending){
+    const key=pending?choices.filter(w=>w.kind!=='display').map(w=>w.id).sort().join('|'):'';
+    if(key!==iconSet){
+      clearTimeout(iconTimer);iconTimer=undefined;iconPass=0;iconSet=key;
+    }
+    if(!key||iconPass>=2||iconTimer)return;
+    iconTimer=setTimeout(()=>{
+      iconTimer=undefined;
+      if(!document.hidden&&!page.hidden&&!privateMode&&!suspended&&writable&&requestWindows())iconPass++;
+    },iconPass?2100:650);
+  }
   let moving=0,rtcLive=false,annex,offer;
   const videoCapability=capability().then(value=>offer=value);
   const player=playback(video,command,(m,image)=>present(m,true,image),m=>api.message(m),()=>{
@@ -480,7 +492,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     protectedMedia=restoring=false;
     close();view.remember();
     if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
-    if(disconnected){catalog.clear();choices=[];keyboardUI.targetDraft('','')}
+    if(disconnected){
+      refreshArtwork(false);
+      catalog.clear();choices=[];keyboardUI.targetDraft('','');
+    }
     annex?.reset();annex=null;
     player.close();rtcLive=false;page.classList.remove('immersive','choosing');
     if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
@@ -808,7 +823,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
   }
-  const api={stopFiles:fileUI.stop,get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
+  const api={stopFiles:fileUI.stop,forgetDrafts:keyboardUI.forgetDrafts,get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
     restoring=!ready;badge();
@@ -819,7 +834,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!writable||session.csrf!==draftSession)activation=null;
     catalog.bind(session);fileUI.bind(session);
     draftSession=session.csrf;
-    keyboardUI.targetDraft(selected,draftSession);
+    keyboardUI.targetDraft(selected,draftSession,writable?session.draftScope||'':'');
     caps=session.capabilities||{};capabilities();badge();
   },suspend(value){
     const wasSuspended=suspended;
@@ -845,7 +860,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const pending=selection?.windowId;
       retireMedia();selected=active=activeTitle='';
       if(pending){selected=pending;scheduleMedia();return}
-      note('原窗口已关闭，请选择窗口');
+      note('共享目标已关闭或屏幕布局已更改，请重新选择');
       close();updateCatalog();
       requestList();
       return;
@@ -903,6 +918,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(m.type==='rejected'){
       if(m.error==='move_skipped'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)return;
+      if(m.error==='display_target_blocked'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)
+        note('请先点选当前屏幕中的可操作窗口');
       if(m.error==='cleanup_pending')note('电脑正在释放按键，请稍候');
       view.cancel();
     }
@@ -931,6 +948,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(m.mediaSessions===true)versioned=true;
       if(!versioned&&active&&!m.windows.some(w=>w.id===active)){catalog.clear();leave()}
       choices=m.windows;
+      refreshArtwork(m.iconsPending&&m.supported);
       if(active&&(!writable||m.note==='readonly'||m.supported===false))
         return endControl(reasons.readonly);
       if(m.stopped||!m.supported||['readonly','stopped','locked','busy','error'].includes(m.note))stopRecovery();

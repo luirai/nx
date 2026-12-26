@@ -132,7 +132,7 @@ export function surface(){
   resize();
   syncFullscreen();
 
-  const split=$('split'),work=$('work'),picture=$('stage'),track=$('trackpad');
+  const split=$('split'),work=$('work'),picture=$('stage');
   let drag,scale=1;
   const horizontal=()=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');
@@ -146,11 +146,11 @@ export function surface(){
   }
   split.setAttribute('aria-valuemin','55');
   split.onpointerdown=event=>{
-    if(!event.isPrimary||event.button!==0)return;
+    if(drag||!event.isPrimary||event.button!==0)return;
     split.setPointerCapture(event.pointerId);
     const wide=horizontal();
-    drag={id:event.pointerId,wide,start:wide?event.clientX:event.clientY,length:wide?picture.offsetWidth:picture.offsetHeight,
-      padLength:wide?track.offsetWidth:track.offsetHeight,value:scale};
+    const rect=picture.getBoundingClientRect();
+    drag={id:event.pointerId,wide,start:wide?event.clientX:event.clientY,length:wide?rect.width:rect.height,value:scale};
     work.classList.add('split-dragging');
   };
   split.onpointermove=event=>{
@@ -161,16 +161,17 @@ export function surface(){
     // Keep video geometry and relay viewport stable until pointer release.
     work.style.setProperty('--split-preview-scale',preview);
     work.style.setProperty('--split-preview-offset',offset+'px');
-    work.style.setProperty('--split-preview-pad-scale',Math.max(.01,1-offset/Math.max(1,drag.padLength)));
   };
   split.onpointerup=split.onpointercancel=split.onlostpointercapture=event=>{
     if(drag?.id!==event.pointerId)return;
-    if(event.type==='pointerup')setScale(drag.value);
+    if(event.type==='pointerup'&&drag.wide===horizontal()){
+      split.onpointermove(event);
+      setScale(drag.value);
+    }
     drag=null;
     work.classList.remove('split-dragging');
     work.style.removeProperty('--split-preview-scale');
     work.style.removeProperty('--split-preview-offset');
-    work.style.removeProperty('--split-preview-pad-scale');
   };
   split.onkeydown=event=>{
     const value={ArrowUp:scale-.05,ArrowDown:scale+.05,ArrowLeft:scale-.05,ArrowRight:scale+.05,Home:.55,End:1}[event.key];
@@ -186,7 +187,7 @@ export function directory(select){
   let rows=[],current='',session,landing,carousel,focusedKey;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
   const groupKey=w=>isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
-  const title=w=>isScreen(w)&&w.primary?'主屏幕':w.title||w.label||w.app||'未命名窗口';
+  const title=w=>isScreen(w)?(w.title||w.label||'整个桌面').replace(/^整个桌面 · /,'').split(' · ')[0]:w.title||w.label||w.app||'未命名窗口';
   function clear(){focusedKey=undefined}
   function enter(w){
     if(rows.some(row=>row.id===w.id&&row.control!==false)&&!document.hidden)select(w.id);
@@ -269,11 +270,29 @@ export function directory(select){
       canvas.width=canvas.height=edge;
       const ctx=canvas.getContext('2d');
       ctx.drawImage(image,0,0);
-      return canvas;
+      // Detect low-contrast silhouettes once, at the source resolution.
+      // Leave the application's RGB and alpha untouched on either theme.
+      const pixels=ctx.getImageData(0,0,edge,edge).data;
+      let covered=0,pale=0,ink=0;
+      for(let i=0;i<pixels.length;i+=4){
+        const a=pixels[i+3];
+        covered+=a;
+        if(Math.min(pixels[i],pixels[i+1],pixels[i+2])>190)pale+=a;
+        if(Math.max(pixels[i],pixels[i+1],pixels[i+2])<88)ink+=a;
+      }
+      if(!covered)return;
+      const contrast=covered>=edge*edge*244?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
+      return {canvas,contrast};
     }finally{
       image?.close?.();
       if(uri)URL.revokeObjectURL(uri);
     }
+  }
+  // A larger status packet can leave less space for PNGs on the next list.
+  // Keep a better image only for the same approved target and unchanged icon.
+  function iconEdge(data){
+    try{return data?.startsWith('iVBORw0KGgo')?atob(data.slice(0,32)).charCodeAt(19):0}
+    catch{return 0}
   }
   function artwork(data,limit){
     if(typeof data!=='string'||data.length>limit||!data.startsWith('iVBORw0KGgo'))return;
@@ -288,7 +307,12 @@ export function directory(select){
   function identity(w){
     const badge=el('win-icon');
     badge.setAttribute('aria-hidden','true');
-    if(isScreen(w)){badge.append(icon('desktop'));return badge}
+    if(isScreen(w)){
+      badge.classList.add('windows');
+      badge.append(icon('windows'));
+      return badge;
+    }
+    badge.dataset.source=w.id;
     badge.classList.add('fallback');
     badge.textContent=Array.from((w.app||w.label||w.title||'').trim())[0]?.toUpperCase()||'·';
     // The desktop sends a single larger image per app. Keep the original
@@ -296,12 +320,13 @@ export function directory(select){
     const key=groupKey(w);
     const shared=key!=='other'&&rows.find(row=>row.iconPngHd&&groupKey(row)===key);
     const large=artwork(shared?.iconPngHd,16384);
-    const small=()=>artwork(w.iconPng,3200);
+    const small=()=>artwork(w.iconPng||(key!=='other'&&rows.find(r=>r.iconPng&&groupKey(r)===key)?.iconPng),3200);
     const picture=large?large.then(image=>image||small()):small();
     picture?.then(image=>{
       if(!image||!badge.isConnected)return;
-      const canvas=image.cloneNode();
-      canvas.getContext('2d').drawImage(image,0,0);
+      const canvas=image.canvas.cloneNode();
+      canvas.getContext('2d').drawImage(image.canvas,0,0);
+      if(image.contrast)badge.classList.add(image.contrast);
       badge.classList.remove('fallback');
       badge.replaceChildren(canvas);
     });
@@ -317,7 +342,12 @@ export function directory(select){
       if(withIcons)b.append(identity(w));
       const name=el('target-name',title(w),'span');
       if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
-      b.append(name,icon(active?'check':'launch'));
+      b.append(name);
+      if(isScreen(w)){
+        const size=w.title?.match(/\d+ × \d+$/)?.[0];
+        if(size)b.append(el('resolution',size,'small'));
+      }
+      b.append(icon(active?'check':'launch'));
       content.append(b);
     }
     if(!items.length)content.append(el('empty-windows',search.value.trim()?'没有匹配的窗口':'暂无可选窗口'));
@@ -347,7 +377,7 @@ export function directory(select){
     const groups=new Map();
     for(const w of rows){
       const key=groupKey(w);
-      if(!groups.has(key))groups.set(key,{key,items:[],name:isScreen(w)?'屏幕':w.app||'应用窗口'});
+      if(!groups.has(key))groups.set(key,{key,items:[],name:isScreen(w)?'整个桌面':w.app||'应用窗口'});
       groups.get(key).items.push(w);
     }
     const apps=[...groups.values()].sort((a,b)=>Number(a.key==='display')-Number(b.key==='display'));
@@ -359,7 +389,7 @@ export function directory(select){
     const initial=apps.findIndex(app=>app.key===activeKey);
     const slides=apps.map((app,i)=>{
       const slide=button('app-slide','',()=>carousel?.scrollTo(i));
-      slide.setAttribute('aria-label',app.name+'，'+app.items.length+' 个窗口');
+      slide.setAttribute('aria-label',app.name+'，'+app.items.length+(app.key==='display'?' 个屏幕':' 个窗口'));
       slide.append(identity(app.items.find(w=>w.iconPng)||app.items[0]));
       track.append(slide);
       return slide;
@@ -421,12 +451,18 @@ export function directory(select){
     focusedKey=selected&&groupKey(selected);
   });
   return {clear,film,bind(next){
-    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear()}
+    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear();rows=[]}
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
     const changed=selected&&selected!==current;
-    const same=selected===current&&items.length===rows.length&&items.every((w,i)=>
-      ['id','kind','app','label','title','control','primary','iconPng','iconPngHd'].every(k=>w[k]===rows[i][k]));
+    items=items.map(w=>{
+      if(!w.iconPng||isScreen(w))return w;
+      const old=rows.find(r=>r.id===w.id&&r.app===w.app&&r.iconPng===w.iconPng);
+      return old?.iconPngHd&&iconEdge(old.iconPngHd)>iconEdge(w.iconPngHd)?{...w,iconPngHd:old.iconPngHd}:w;
+    });
+    const sameRows=selected===current&&items.length===rows.length&&items.every((w,i)=>
+      ['id','kind','app','label','title','control','primary'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
+    const same=sameRows&&items.every((w,i)=>w.iconPng===rows[i].iconPng&&w.iconPngHd===rows[i].iconPngHd);
     rows=items;current=selected;
     mount(!current);
     const target=rows.find(w=>w.id===selected);
@@ -437,7 +473,18 @@ export function directory(select){
     if(changed)motion($('#pick .target-face'),[
       {opacity:.55,transform:'translateY(3px) scale(.96)'},{opacity:1,transform:'none'}
     ],'--dur-ui','--ease-spring');
-    if(!same||!results.childElementCount)film();
+    if(!sameRows||!results.childElementCount)film();
+    else if(!same){
+      // Shell artwork may arrive after the first list. Preserve the live
+      // Embla instance, scale and scroll position underneath a moving finger.
+      for(const badge of list.querySelectorAll('.win-icon[data-source]')){
+        const row=rows.find(w=>w.id===badge.dataset.source);
+        if(!row)continue;
+        const replacement=identity(row);
+        replacement.style.transform=badge.style.transform;
+        badge.replaceWith(replacement);
+      }
+    }
   }};
 }
 

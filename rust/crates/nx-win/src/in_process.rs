@@ -392,20 +392,31 @@ impl WgcSource {
         let mut size = Size::default();
         let mut pool = null_mut();
         let factory = pool_factory()?;
-        // SAFETY: these slots are CreateForWindow on IGraphicsCaptureItemInterop,
+        // SAFETY: IGraphicsCaptureItemInterop slots 3 and 4 have the same
+        // ABI for CreateForWindow and CreateForMonitor. Use only the selected
+        // target's verified handle type. The remaining calls are
         // get_Size on IGraphicsCaptureItem, and CreateFreeThreaded on
         // IDirect3D11CaptureFramePoolStatics2. Output storage matches the SDK ABI.
         let (item, pool) = unsafe {
+            let (slot, operation) = if target.is_display() {
+                (4, "CreateForMonitor")
+            } else {
+                (3, "CreateForWindow")
+            };
             check(
-                com!(interop.raw(), 3, (isize, *const Guid, *mut Raw) -> Hr, target.hwnd, &iid, &mut item),
-                "CreateForWindow",
+                com!(interop.raw(), slot, (isize, *const Guid, *mut Raw) -> Hr, target.hwnd, &iid, &mut item),
+                operation,
             )?;
             let item = Com::take(item)?;
             check(
                 com!(item.raw(), 7, (*mut Size) -> Hr, &mut size),
                 "GraphicsCaptureItem.Size",
             )?;
-            if !(16..=3840).contains(&size.width) || !(16..=2160).contains(&size.height) {
+            if target.is_display() {
+                if display::size(display::bounds(target)?)? != size {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            } else if !(16..=3840).contains(&size.width) || !(16..=2160).contains(&size.height) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "unsupported capture bounds",
@@ -440,6 +451,9 @@ impl WgcSource {
 }
 
 pub fn verify_window(target: WindowId) -> io::Result<()> {
+    if target.is_display() {
+        return display::bounds(target).map(|_| ());
+    }
     if Desktop::identity(target.hwnd)? == target {
         Ok(())
     } else {
@@ -580,6 +594,9 @@ impl CaptureSource for WgcSource {
         })
     }
 }
+
+mod display;
+pub use display::displays;
 
 pub mod input;
 

@@ -12,6 +12,14 @@ pub struct WindowId {
     pub pid: u32,
     pub created_filetime: u64,
 }
+impl WindowId {
+    /// A display is an explicit catalogue target. Process-owned HWNDs always
+    /// have a nonzero PID. The monitor handle alone is never an identity.
+    pub fn is_display(self) -> bool {
+        self.pid == 0 && self.hwnd != 0 && self.created_filetime != 0
+    }
+}
+
 #[derive(Debug)]
 pub struct WindowEntry {
     pub id: WindowId,
