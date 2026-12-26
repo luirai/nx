@@ -26,7 +26,7 @@ function fixture({offer=v1Offer,supports=()=>true,accept=()=>true,displaySize}={
     decode(chunk){
       chunks.push(chunk);
       if(!accept(chunk,this.config))throw new DOMException('rejected coded sample','DataError');
-      const id=Math.round(chunk.timestamp/55556);
+      const id=Math.round(chunk.timestamp/chunk.duration);
       const [displayWidth,displayHeight]=displaySize??[this.config.codedWidth,this.config.codedHeight];
       this.callbacks.output({timestamp:chunk.timestamp,displayWidth,displayHeight,close:()=>closed.push(id)});
     }

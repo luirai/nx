@@ -1868,8 +1868,8 @@ fn mobile_message(
         .rate(
             current_ms(),
             &format!("control{stream_id}:{p}"),
-            60.0,
-            120.0,
+            if frames { 60.0 } else { 96.0 },
+            if frames { 120.0 } else { 144.0 },
         )
         .is_err()
     {

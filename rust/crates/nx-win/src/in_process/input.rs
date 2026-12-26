@@ -1,7 +1,7 @@
 use super::{scene::Rect, verify_window, WindowId, WindowScene};
 use std::io;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct Point {
     x: i32,
@@ -69,6 +69,10 @@ unsafe extern "system" {
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn GetWindowDisplayAffinity(hwnd: isize, mode: *mut u32) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsWindowEnabled(hwnd: isize) -> i32;
+    fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
 }
 
@@ -217,6 +221,72 @@ fn on_display(hwnd: isize, monitor: isize) -> bool {
     display_target(hwnd) && unsafe { MonitorFromWindow(hwnd, 0) == monitor }
 }
 
+/// A refused movement over our own foreground UI. This is never a permit
+/// for SendInput. The UI thread must match its registered HWND and may only
+/// perform a separately allowlisted navigation in the embedded document.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelHit {
+    root: isize,
+    point: Point,
+    display: WindowId,
+    pub position: [u16; 2],
+}
+
+impl std::fmt::Display for PanelHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local panel")
+    }
+}
+impl std::error::Error for PanelHit {}
+
+impl PanelHit {
+    fn at(display: WindowId, root: isize, point: Point) -> Option<Self> {
+        if !display.is_display() || root == 0 {
+            return None;
+        }
+        let gui = gui_thread()?;
+        if gui.active != root || gui.menu != 0 || gui.capture != 0 || gui.move_size != 0 {
+            return None;
+        }
+        let mut pid = 0;
+        let mut mode = 0;
+        let mut client = point;
+        let mut rect = Rect::default();
+        // SAFETY: all outputs are stack-allocated Win32 POINT, RECT or DWORD.
+        unsafe {
+            if root != GetForegroundWindow()
+                || GetWindowThreadProcessId(root, &mut pid) == 0
+                || pid != std::process::id()
+                || IsWindowVisible(root) == 0
+                || IsWindowEnabled(root) == 0
+                || GetAncestor(root, 3) != root
+                || GetAncestor(WindowFromPoint(point), 2) != root
+                || MonitorFromPoint(point, 0) != display.hwnd
+                || MonitorFromWindow(root, 0) != display.hwnd
+                || (GetWindowDisplayAffinity(root, &mut mode) != 0 && mode != 0)
+                || GetClientRect(root, &mut rect) == 0
+                || ScreenToClient(root, &mut client) == 0
+            {
+                return None;
+            }
+        }
+        let (x, y) = relative_position(rect, client)?;
+        Some(Self {
+            root,
+            point,
+            display,
+            position: [x, y],
+        })
+    }
+
+    pub fn matches(&self, hwnd: isize, display: WindowId) -> bool {
+        self.root == hwnd
+            && self.display == display
+            && verify_window(display).is_ok()
+            && Self::at(display, hwnd, self.point).is_some_and(|hit| hit.position == self.position)
+    }
+}
+
 fn hit(scene: &WindowScene, point: Point) -> bool {
     // SAFETY: WindowFromPoint takes a point by value; GetAncestor accepts HWND.
     let leaf = unsafe { WindowFromPoint(point) };
@@ -352,6 +422,9 @@ pub fn move_pointer(scene: &WindowScene, x: u16, y: u16) -> io::Result<()> {
     if !hit(scene, point) {
         // A rounded corner or an overlapping window is not an input target.
         foreground(scene.root())?;
+        if let Some(hit) = PanelHit::at(scene.root(), scene.display_focus(), point) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, hit));
+        }
         return Err(io::ErrorKind::WouldBlock.into());
     }
     // SAFETY: the virtual-screen metrics accept numeric indices and return scalars.

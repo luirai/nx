@@ -776,7 +776,14 @@ impl Channel {
                     continue;
                 }
             }
-            let deadline = now + Duration::from_millis(if control { 100 } else { 16 });
+            let poll_ms = if control {
+                100
+            } else if connection.as_ref().is_some_and(|c| c.scrolling()) {
+                4
+            } else {
+                16
+            };
+            let deadline = now + Duration::from_millis(poll_ms);
             match frames.recv(stream, deadline) {
                 Ok(packet) => match packet.opcode {
                     8 => {
@@ -1026,6 +1033,12 @@ impl Mobile {
     }
     pub fn revoke_control(&mut self) {
         self.uploads.clear();
+        self.interrupt_channels();
+    }
+
+    // A carrier failure revokes every live input and media lease immediately.
+    // Retain only session-bound upload state until its normal short expiry.
+    pub(crate) fn interrupt_channels(&mut self) {
         if let Some(media) = &self.media {
             media.revoke();
         }
@@ -1854,10 +1867,13 @@ fn dispatch_authenticated(
                         ]
                         .into_iter()
                         .map(|name| (name, Json::Bool(session.write && mobile.media.is_some())))
-                        .chain([(
-                            "fileUpload",
-                            Json::Bool(session.write && desktop.file_inbox().is_some()),
-                        )]),
+                        .chain({
+                            let upload = session.write && desktop.file_inbox().is_some();
+                            [
+                                ("fileUpload", Json::Bool(upload)),
+                                ("uploadResume", Json::Bool(upload)),
+                            ]
+                        }),
                     ),
                 ),
             ]),

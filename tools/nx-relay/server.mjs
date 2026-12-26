@@ -51,7 +51,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'fbe170b500c056a7f80abfb5e08c6d1597fe209c6f120212787bdba65c71f4e9' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '269e7a583ab8f82502015381d008ccfe4d5d83aa127b066f5565361ab14669d5' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -372,6 +372,9 @@ async function request(req, res) {
     }
     check(bytes(box).length >= 40);
     if (hst.http >= 8 || requests >= 128) return reply(res);
+    // Return a retryable response for a busy upload route before a large record
+    // can exhaust the shared host socket and disconnect every control session.
+    if (path === 'v2/files/upload' && hst.ws.bufferedAmount > 192 * 1024) return reply(res);
     const s = stream(info, { res }, 12000);
     hst.http++;
     requests++;
@@ -551,7 +554,8 @@ function mobile(ws, info) {
   ws.on('message', (b, bin) => {
     try {
       check(bin && s.ready && hst.streams.has(s.id));
-      rate('control' + s.id + ':' + p, 60, 120);
+      // Painted receipts, wheel input and viewport events share one stream.
+      rate('control' + s.id + ':' + p, frames ? 60 : 96, frames ? 120 : 144);
       if (frames) send(s.frame, b);
       else record(hst.ws, 'data', s.id, b.toString('base64url'));
     } catch {

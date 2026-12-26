@@ -1125,7 +1125,8 @@ impl<C: Counters> Client<C> {
 
     pub fn disconnect(&mut self, mobile: &mut Mobile) {
         self.ready = false;
-        self.revoke(mobile);
+        self.reset_carrier();
+        mobile.interrupt_channels();
         self.slots.clear();
         self.channels.clear();
     }
@@ -1142,12 +1143,16 @@ impl<C: Counters> Client<C> {
     }
 
     fn revoke(&mut self, mobile: &mut Mobile) {
+        self.reset_carrier();
+        mobile.revoke_control();
+    }
+
+    fn reset_carrier(&mut self) {
         self.direct = None;
         self.generation = self.generation.wrapping_add(1);
         for slot in self.slots.values_mut() {
             slot.challenge = None;
         }
-        mobile.revoke_control();
     }
 
     pub fn http(

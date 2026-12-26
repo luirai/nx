@@ -41,8 +41,9 @@ export function frameFragments(accept) {
     pending = undefined;
     return result;
   }
-  function current(mediaEpoch, epoch, frameId) {
-    return latest?.[0] === mediaEpoch && latest[1] === epoch && latest[2] === frameId;
+  function current(mediaEpoch, epoch, frameId, ordered = false) {
+    return latest?.[0] === mediaEpoch && latest[1] === epoch &&
+      (ordered ? frameId <= latest[2] : latest[2] === frameId);
   }
   return { push, clear, current };
 }
@@ -87,7 +88,7 @@ export function physicalPicture(canvas) {
   }
   function draw(meta, image) {
     if (meta.image?.kind === 'repeat') return;
-    const [l, t, w, h] = meta.contentRect || [0, 0, image.width, image.height];
+    const [l, t, w, h] = meta.contentRect || [0, 0, image.displayWidth ?? image.width, image.displayHeight ?? image.height];
     const roi = meta.image?.roi;
     if (roi && !base) return;
     const [sw, sh] = meta.size;

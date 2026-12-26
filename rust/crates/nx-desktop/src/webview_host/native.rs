@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     panel_focus::BlurLeases,
+    remote_media_channel::{panel::Map, MediaChannels},
     service::{Service, SwitchNotice},
     shell::PanelView,
 };
@@ -131,6 +132,7 @@ pub(super) struct Panel {
     backdrop: Option<super::backdrop::Backdrop>,
     window: Window,
     inbox: Inbox,
+    browse: Rc<RefCell<Option<std::sync::Arc<Map>>>>,
     loaded: bool,
     pub ready: bool,
     delivered: bool,
@@ -168,6 +170,7 @@ impl Panel {
             backdrop: None,
             window,
             inbox: Rc::default(),
+            browse: Rc::default(),
             loaded: false,
             ready: false,
             delivered: false,
@@ -238,12 +241,18 @@ impl Panel {
             .listen(75, 0xefedc989_c396_41ca_83f7_07f845a55724, |a| set(a, 5, 1))?;
         let inbox = self.inbox.clone();
         let confirmed = self.confirmed.clone();
+        let browse = self.browse.clone();
+        let hwnd = self.window.hwnd as isize;
         // CoreWebView2.WebMessageReceived is top-level only. No frame handlers.
         view.listen(34, 0x57213f19_00e6_49fa_8e07_898ea01ecbd2, move |args| {
             if string(args, 3)? != SYNTHETIC_URL {
                 return Ok(());
             }
             let payload = string(args, 5)?.into_bytes();
+            if let Some(data) = payload.strip_prefix(b"nx-panel-map:") {
+                *browse.borrow_mut() = Map::parse(hwnd, data);
+                return Ok(());
+            }
             if payload == b"nx-panel-ready" {
                 confirmed.set(true);
                 return Ok(());
@@ -347,6 +356,7 @@ impl Panel {
     }
     pub(super) fn notify_visibility(&mut self, visible: bool) -> Result<()> {
         if self.visible != visible {
+            self.browse.borrow_mut().take();
             self.script(if visible {
                 "window.nxShown()"
             } else {
@@ -358,6 +368,14 @@ impl Panel {
     }
     pub fn visible(&self) -> bool {
         self.visible
+    }
+    pub(super) fn poll_input(&self, media: &MediaChannels, allowed: bool) {
+        let map = if allowed && self.ready && self.visible && self.window.visible {
+            self.browse.borrow().clone()
+        } else {
+            None
+        };
+        media.poll_panel(map, |script| { let _ = self.script(script); });
     }
     pub fn notify(&mut self, message: &str) -> bool {
         self.window.notify(message)

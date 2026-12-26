@@ -4,6 +4,7 @@ use nx_vault::json::Json;
 pub(super) const FRAME_BYTES: usize = 1536 * 1024;
 pub(super) const CHUNK_BYTES: usize = 48 * 1024;
 const REGION_UNITS: usize = 10_000;
+pub(super) const SCROLL_INTERVAL_US: u64 = 1_000_000 / 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
@@ -115,6 +116,16 @@ impl Viewport {
         (edge, rate, 1_000_000 / if video { fps } else { 10 })
     }
 
+    // Keep the MFT configuration stable during interaction. Changing its
+    // dimensions or bitrate on each wheel burst would force a new keyframe.
+    pub(super) fn interval(self, tier: Tier, video: bool, scrolling: bool) -> u64 {
+        if scrolling && tier != Tier::Low {
+            SCROLL_INTERVAL_US
+        } else {
+            self.plan(tier, video).2
+        }
+    }
+
     pub(super) fn fit(self, [w, h]: [usize; 2], edge: usize) -> usize {
         let largest = w.max(h);
         let [pw, ph] = self.physical;
@@ -160,6 +171,18 @@ impl Viewport {
             (_, Tier::Medium) => (88, 320 * 1024),
             (_, Tier::High) => (92, 512 * 1024),
         }
+    }
+
+    // JPEG fallback sends independently decodable images. Limit each moving
+    // image to two chunks including headers. The still path retains its ROI
+    // and larger budget once the last wheel event has settled.
+    pub(super) fn scrolling_jpeg(self, tier: Tier) -> (usize, u32, usize) {
+        let (edge, quality, chunks) = match (self.preset, tier) {
+            (_, Tier::Low) | (Preset::Smooth, _) => (768, 72, 1),
+            (_, Tier::Medium) => (960, 78, 2),
+            (_, Tier::High) => (1152, 82, 2),
+        };
+        (edge, quality, chunks * CHUNK_BYTES - 4096)
     }
 }
 
@@ -269,6 +292,24 @@ mod tests {
         assert_eq!(view.motion_jpeg(Tier::Low), (78, 192 * 1024));
         assert!(view.motion_jpeg(Tier::High).1 < FRAME_BYTES);
     }
+    #[test]
+    fn scrolling_has_a_thirty_hz_target_without_raising_static_or_congested_rates() {
+        let view = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":220,"dpr":300,"zoom":100,"revision":1,"preset":"auto"}"#).unwrap()).unwrap();
+        for video in [true, false] {
+            for tier in [Tier::High, Tier::Medium] {
+                assert_eq!(view.interval(tier, video, true), 33_333);
+                assert_eq!(view.interval(tier, video, false), view.plan(tier, video).2);
+            }
+            assert_eq!(
+                view.interval(Tier::Low, video, true),
+                view.plan(Tier::Low, video).2
+            );
+        }
+        assert!(view.scrolling_jpeg(Tier::High).2 < CHUNK_BYTES * 2);
+        assert!(view.scrolling_jpeg(Tier::Low).2 < CHUNK_BYTES);
+        assert_eq!(view.still_edge([3840, 2160], Tier::High), 1170);
+    }
+
     #[test]
     fn new_motion_or_view_restarts_still_timer() {
         let mut state = Stillness::default();

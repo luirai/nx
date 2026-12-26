@@ -1,6 +1,6 @@
 use super::{fields, token, Desktop, Dispatch, Mode, Response};
 use nx_vault::{atomic::assert_safe_path, json::Json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,10 +10,26 @@ pub(crate) const BODY_LIMIT: usize = 34 * 1024;
 const CHUNK: usize = 24 * 1024;
 const MAX_FILE: u64 = 25 * 1024 * 1024;
 const MAX_ACTIVE: usize = 4;
-const IDLE: u64 = 30;
+const IDLE: u64 = 120;
+const RECEIPT_TTL: u64 = 120;
+const MAX_RECEIPTS: usize = 64;
 
 #[derive(Default)]
-pub(super) struct Uploads(BTreeMap<[u8; 32], Upload>);
+pub(super) struct Uploads {
+    active: BTreeMap<[u8; 32], Upload>,
+    completed: VecDeque<Receipt>,
+}
+
+// Keep the actual collision-resolved name, never the file or its contents.
+// Reading a receipt must not republish the file or extend its lifetime.
+struct Receipt {
+    owner: [u8; 32],
+    id: String,
+    mode: Mode,
+    scope: String,
+    committed: u64,
+    result: Json,
+}
 
 struct Upload {
     id: String,
@@ -140,6 +156,13 @@ fn publish(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 impl Upload {
+    fn progress(&self) -> Json {
+        Json::object([
+            ("ok", true.into()),
+            ("received", (self.received as i64).into()),
+        ])
+    }
+
     fn commit(mut self) -> Result<Json, &'static str> {
         if self.received != self.size {
             return Err("upload_incomplete");
@@ -183,16 +206,21 @@ impl Upload {
 
 impl Uploads {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.active.clear();
+        self.completed.clear();
     }
 
     pub(super) fn revoke_route(&mut self, mode: Mode) {
-        self.0.retain(|_, upload| upload.mode != mode);
+        self.active.retain(|_, upload| upload.mode != mode);
+        self.completed.retain(|receipt| receipt.mode != mode);
     }
 
     pub(super) fn expire(&mut self, now: u64, live: impl Fn(&[u8; 32]) -> bool) {
-        self.0
+        self.active
             .retain(|key, upload| live(key) && now.saturating_sub(upload.touched) < IDLE);
+        self.completed.retain(|receipt| {
+            live(&receipt.owner) && now.saturating_sub(receipt.committed) < RECEIPT_TTL
+        });
     }
 
     pub(super) fn dispatch(
@@ -224,8 +252,28 @@ impl Uploads {
         let matches_upload = |upload: &Upload| {
             upload.id == id && upload.mode == input.mode && upload.scope == input.scope()
         };
+        let matches_receipt = |receipt: &Receipt| {
+            receipt.owner == owner
+                && receipt.id == id
+                && receipt.mode == input.mode
+                && receipt.scope == input.scope()
+        };
         let action = data.str_at("action").ok_or("upload_request")?;
-        if action == "start" && fields(data, 4) {
+        if action == "progress" && fields(data, 2) {
+            if let Some(upload) = self
+                .active
+                .get(&owner)
+                .filter(|upload| matches_upload(upload))
+            {
+                return Ok(upload.progress());
+            }
+            return self
+                .completed
+                .iter()
+                .find(|receipt| matches_receipt(receipt))
+                .map(|receipt| receipt.result.clone())
+                .ok_or("upload_gone");
+        } else if action == "start" && fields(data, 4) {
             let name = data
                 .str_at("name")
                 .filter(|name| safe_filename(name))
@@ -235,7 +283,10 @@ impl Uploads {
                 .and_then(|n| u64::try_from(n).ok())
                 .filter(|size| *size <= MAX_FILE)
                 .ok_or("upload_size")?;
-            if self.0.contains_key(&owner) || self.0.len() >= MAX_ACTIVE {
+            if self.active.contains_key(&owner)
+                || self.active.len() >= MAX_ACTIVE
+                || self.completed.iter().any(matches_receipt)
+            {
                 return Err("upload_busy");
             }
             let root = assert_safe_path(&root).map_err(|_| "upload_storage")?;
@@ -248,7 +299,7 @@ impl Uploads {
                 .create_new(true)
                 .open(&path)
                 .map_err(|_| "upload_storage")?;
-            self.0.insert(
+            self.active.insert(
                 owner,
                 Upload {
                     id: id.into(),
@@ -264,18 +315,32 @@ impl Uploads {
                 },
             );
         } else if action == "cancel" && fields(data, 2) {
-            if self.0.get(&owner).is_some_and(matches_upload) {
-                self.0.remove(&owner);
+            if self.active.get(&owner).is_some_and(matches_upload) {
+                self.active.remove(&owner);
             }
         } else if action == "finish" && fields(data, 2) {
-            self.0
+            self.active
                 .get(&owner)
                 .filter(|upload| matches_upload(upload))
                 .ok_or("upload_gone")?;
-            return self.0.remove(&owner).unwrap().commit();
+            let result = self.active.remove(&owner).unwrap().commit()?;
+            let mut receipt = result.clone();
+            receipt.set("done", true.into());
+            if self.completed.len() == MAX_RECEIPTS {
+                self.completed.pop_front();
+            }
+            self.completed.push_back(Receipt {
+                owner,
+                id: id.into(),
+                mode: input.mode,
+                scope: input.scope().into(),
+                committed: now,
+                result: receipt,
+            });
+            return Ok(result);
         } else if action == "chunk" && fields(data, 4) {
             let upload = self
-                .0
+                .active
                 .get_mut(&owner)
                 .filter(|upload| matches_upload(upload))
                 .ok_or("upload_gone")?;
@@ -297,15 +362,12 @@ impl Uploads {
                 .write_all(&bytes)
                 .is_err()
             {
-                self.0.remove(&owner);
+                self.active.remove(&owner);
                 return Err("upload_storage");
             }
             upload.received += bytes.len() as u64;
             upload.touched = now;
-            return Ok(Json::object([
-                ("ok", true.into()),
-                ("received", (upload.received as i64).into()),
-            ]));
+            return Ok(upload.progress());
         } else {
             return Err("upload_request");
         }
@@ -325,6 +387,7 @@ mod tests {
     struct Fixture {
         root: PathBuf,
         mobile: Mobile,
+        now: u64,
     }
 
     struct Computer(PathBuf);
@@ -371,7 +434,11 @@ mod tests {
                     },
                 );
             }
-            Self { root, mobile }
+            Self {
+                root,
+                mobile,
+                now: 100,
+            }
         }
 
         fn call(&mut self, secret: Option<&str>, csrf: &str, body: Json) -> Response {
@@ -389,7 +456,7 @@ mod tests {
                     peer: "",
                     ua: "",
                 },
-                100,
+                self.now,
             )
         }
 
@@ -540,6 +607,130 @@ mod tests {
         let replay = fixture.send(action("finish"));
         assert_eq!(replay.str_at("error"), Some("upload_gone"));
         assert!(replay.get("reference").is_none());
+    }
+
+    #[test]
+    fn progress_recovers_lost_chunk_and_finish_replies_without_rewriting() {
+        let mut fixture = Fixture::new();
+        fs::write(fixture.root.join("data.txt"), b"original").unwrap();
+        assert_eq!(
+            fixture.send(action("progress")).str_at("error"),
+            Some("upload_gone")
+        );
+        assert_eq!(fixture.send(start("data.txt", 6)).bool_at("ok"), Some(true));
+        assert_eq!(fixture.send(action("progress")).int_at("received"), Some(0));
+        fixture.send(chunk(b"abc", 0));
+        assert_eq!(
+            fixture.send(chunk(b"abc", 0)).str_at("error"),
+            Some("upload_offset")
+        );
+        fixture.now += IDLE - 1;
+        let epoch = fixture.mobile.epoch();
+        fixture.mobile.interrupt_channels();
+        assert_ne!(fixture.mobile.epoch(), epoch);
+        let pending = fixture.send(action("progress"));
+        assert_eq!(pending.int_at("received"), Some(3));
+        assert!(pending.get("reference").is_none());
+        fixture.send(chunk(b"def", pending.int_at("received").unwrap()));
+        fixture.send(action("finish"));
+
+        assert_eq!(
+            fixture.send(start("data.txt", 6)).str_at("error"),
+            Some("upload_busy")
+        );
+        let mut next = start("data.txt", 0);
+        let next_id = "aaabcd89000000000000000000000002";
+        next.set("id", next_id.into());
+        assert_eq!(fixture.send(next).bool_at("ok"), Some(true));
+        let mut finish = action("finish");
+        finish.set("id", next_id.into());
+        assert_eq!(fixture.send(finish).str_at("name"), Some("data (2).txt"));
+        for _ in 0..2 {
+            let receipt = fixture.send(action("progress"));
+            assert_eq!(receipt.bool_at("ok"), Some(true));
+            assert_eq!(receipt.bool_at("done"), Some(true));
+            assert_eq!(receipt.str_at("name"), Some("data (1).txt"));
+            let reference = receipt.str_at("reference").unwrap();
+            assert_eq!(Path::new(reference), fixture.root.join("data (1).txt"));
+            assert_eq!(fs::read(reference).unwrap(), b"abcdef");
+        }
+        assert_eq!(
+            fs::read(fixture.root.join("data.txt")).unwrap(),
+            b"original"
+        );
+        assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn progress_is_private_to_the_original_writable_session_route_and_id() {
+        let mut fixture = Fixture::new();
+        fixture.send(start("private.txt", 0));
+        for done in [false, true] {
+            if done {
+                assert_eq!(fixture.send(action("finish")).bool_at("ok"), Some(true));
+            }
+            for (user, csrf) in [
+                (None, "csrf"),
+                (Some("readonly"), "csrf"),
+                (Some("owner"), "wrong"),
+            ] {
+                assert_eq!(fixture.call(user, csrf, action("progress")).code, 403);
+            }
+            let other = fixture.call(Some("other"), "csrf", action("progress"));
+            let denied = Json::parse_bytes(&other.body).unwrap();
+            assert_eq!(denied.str_at("error"), Some("upload_gone"));
+            assert!(denied.get("reference").is_none());
+            let mut wrong = action("progress");
+            wrong.set("id", "00000000000000000000000000000000".into());
+            assert_eq!(fixture.send(wrong).str_at("error"), Some("upload_gone"));
+            let mut extra = action("progress");
+            extra.set("offset", 0i64.into());
+            assert_eq!(fixture.send(extra).str_at("error"), Some("upload_request"));
+            for (mode, origin) in [(Mode::Private, ORIGIN), (Mode::Wifi, "http://other")] {
+                let result = fixture.mobile.uploads.handle(
+                    &mut Computer(fixture.root.clone()),
+                    Dispatch {
+                        mode,
+                        origin,
+                        path: PATH,
+                        post: true,
+                        data: &action("progress"),
+                        secret: Some("owner"),
+                        csrf: Some("csrf"),
+                        peer: "",
+                        ua: "",
+                    },
+                    sha256(b"owner"),
+                    100,
+                );
+                assert_eq!(result.unwrap_err(), "upload_gone");
+            }
+            assert_eq!(fixture.send(action("progress")).bool_at("ok"), Some(true));
+        }
+    }
+
+    #[test]
+    fn completed_receipts_expire_and_are_revoked_without_deleting_files() {
+        for reason in ["ttl", "route", "session", "control"] {
+            let mut fixture = Fixture::new();
+            fixture.send(start("kept.txt", 0));
+            fixture.send(action("finish"));
+            fixture.mobile.revoke_route(Mode::Relay);
+            fixture.now += RECEIPT_TTL - 1;
+            assert_eq!(fixture.send(action("progress")).bool_at("done"), Some(true));
+            match reason {
+                "ttl" => fixture.now += 1,
+                "route" => fixture.mobile.revoke_route(Mode::Wifi),
+                "session" => fixture.mobile.uploads.expire(fixture.now, |_| false),
+                "control" => fixture.mobile.revoke_control(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                fixture.send(action("progress")).str_at("error"),
+                Some("upload_gone")
+            );
+            assert!(fixture.root.join("kept.txt").is_file());
+        }
     }
 
     #[test]

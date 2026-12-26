@@ -155,9 +155,51 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function zoomHome(){cancelFollow();zoom=1;x=y=0;draw()}
   $('#zoomPill').onclick=zoomHome;
   const marker=document.createElement('span');
-  marker.style.cssText='position:absolute;pointer-events:none;width:16px;height:16px;border-radius:50%;border:2px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
+  marker.style.cssText='position:absolute;pointer-events:none;width:10px;height:10px;border-radius:50%;border:1.5px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
   marker.hidden=true;cursor.after(marker);
-  let fade;
+  // Sample only the current displayed raster. No second stream or screen
+  // history is needed. The magnifier lives in the touchpad, outside the PC.
+  const aim=$('#aim'),lens=aim.querySelector('canvas'),source=$('#plane canvas'),mark=$('#tapMark');
+  let fade,aimFrame=0,aimTimer,tapTimer,tapAnimation;
+  function clearAim(){
+    cancelAnimationFrame(aimFrame);aimFrame=0;clearTimeout(aimTimer);
+    if(!aim.hidden){aim.hidden=true;lens.getContext('2d').clearRect(0,0,lens.width,lens.height)}
+  }
+  function ratios(pos){
+    const [l,t,w,h]=meta.client||[0,0,...meta.size];
+    return [(l+pos.x*w)/meta.size[0],(t+pos.y*h)/meta.size[1]];
+  }
+  function showAim(){
+    if(aimFrame)return;
+    aimFrame=requestAnimationFrame(()=>{
+      aimFrame=0;
+      if(!controlled||!meta||source.hidden||track.clientHeight<84||zoom>=2.5)return clearAim();
+      const rect=source.getBoundingClientRect(),p=plane.getBoundingClientRect();
+      const [u,v]=ratios({x:px,y:py});
+      const cx=p.left+u*p.width-rect.left,cy=p.top+v*p.height-rect.top;
+      if(!rect.width||!rect.height||cx<0||cy<0||cx>rect.width||cy>rect.height)return clearAim();
+      const sx=source.width/rect.width,sy=source.height/rect.height;
+      const ctx=lens.getContext('2d');
+      ctx.clearRect(0,0,lens.width,lens.height);
+      ctx.drawImage(source,(cx-13)*sx,(cy-7.5)*sy,26*sx,15*sy,0,0,lens.width,lens.height);
+      if(aim.hidden){
+        aim.hidden=false;
+        motion(aim,[{opacity:0,transform:'scale(.91)'},{opacity:1,transform:'none'}],'--dur-press');
+      }
+      clearTimeout(aimTimer);aimTimer=setTimeout(clearAim,640);
+    });
+  }
+  function acceptedTap(position,binding){
+    if(!meta||binding!==inputLease()||!controlled||source.hidden)return;
+    const [u,v]=ratios(position),p=plane.getBoundingClientRect(),rect=area.getBoundingClientRect();
+    mark.style.left=p.left+u*p.width-rect.left+'px';
+    mark.style.top=p.top+v*p.height-rect.top+'px';
+    mark.hidden=false;
+    clearTimeout(tapTimer);tapAnimation?.cancel();
+    if(!reduceMotion.matches)tapAnimation=mark.animate([{transform:'scale(.65)',opacity:1},
+      {transform:'scale(1.9)',opacity:0}],{duration:275,easing:'ease-out'});
+    tapTimer=setTimeout(()=>{mark.hidden=true},reduceMotion.matches?145:265);
+  }
   function visibility(){
     if(!controlled||meta?.overlay)marker.hidden=true;
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
@@ -176,11 +218,14 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   // Pointer feedback never waits for a new frame or recalculates the video viewport.
   function drawPointer(){
-    const [l,t,w,h]=meta.client||[0,0,...meta.size];
-    const node=meta.overlay?cursor:marker;
-    node.style.left=((l+px*w)/meta.size[0]*100)+'%';
-    node.style.top=((t+py*h)/meta.size[1]*100)+'%';
-    node.style.transform=(meta.overlay?'':'translate(-50%,-50%) ')+'scale('+(1/zoom)+')';
+    const [u,v]=ratios({x:px,y:py}),node=meta.overlay?cursor:marker;
+    node.style.left=(u*100)+'%';
+    node.style.top=(v*100)+'%';
+    // The SVG tip is (2,2) in a 21×26 viewBox. Mirror about the tip
+    // near an edge so the cursor remains visible on title-bar buttons.
+    node.style.transform=meta.overlay
+      ? 'scale('+(u>.94?-1:1)/zoom+','+(v>.9?-1:1)/zoom+') translate(-9.524%,-7.692%)'
+      : 'translate(-50%,-50%) scale('+(1/zoom)+')';
   }
   // Only the part of a relative pointer move beyond the inset travels
   // through the document. No momentum: reversing immediately moves the
@@ -233,7 +278,8 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function tap(button){
     if(!authorized())return;
     const pos=direct()?point(start):{x:px,y:py};
-    const seq=pos&&send('tap',button,pos);
+    const binding=gestureLease;
+    const seq=pos&&send('tap',button,{...pos,receipt:ok=>{if(ok)acceptedTap(pos,binding)}});
     if(!seq)return;
     if(button==='left')expectEdit(seq);
     else {unfollow();secondaryFeedback(false)}
@@ -256,6 +302,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     swipe=null;
   }
   function cancel(finished=false){
+    clearAim();mark.hidden=true;
     marker.hidden=true;
     hint.classList.remove('show');
     cancelAnimationFrame(edgeFrame);edgeFrame=0;
@@ -411,6 +458,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     origin.setPointerCapture(e.pointerId);
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
+      clearAim();
       held=false;multi=true;track.classList.remove('drag-on');
       const [cx,cy,gap]=pair();
       two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:!moved};
@@ -424,6 +472,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     swipe={rect,line:e.clientY,edge:pad&&e.clientX>=rect.right-44-inset};
     gestureLease=controlled&&inputLease();
     if(swipe.edge){
+      clearAim();
       track.dataset.edgeScroll='idle';
       return;
     }
@@ -506,7 +555,8 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       zoom=z;draw();
     }else if(authorized()&&padWidth>0){
       const velocity=Math.hypot(dx,dy)/Math.max(4,e.timeStamp-old.timeStamp);
-      const gain=(.55+1.55*velocity/(.65+velocity))/zoom;
+      const precise=Math.hypot(dx,dy)<=10&&zoom<2.5;
+      const gain=(precise ? .24+1.86*velocity/(.55+velocity) : .55+1.55*velocity/(.65+velocity))/zoom;
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const travel={x:(drag?.next?.x??px)+dx*gain/padWidth,
                     y:(drag?.next?.y??py)+dy*gain/(padWidth*h/w)};
@@ -514,6 +564,8 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel);
+      if(origin===track&&(velocity<.28||py<.09||py>.91||px>.94||px<.06))showAim();
+      else clearAim();
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
         fade=setTimeout(()=>{marker.hidden=true},240);
@@ -574,6 +626,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
     px=u;py=v;drawPointer();
+    if(!aim.hidden)showAim();
   }
   function control(value){
     // A gesture begun while viewing (including a local pinch) must never
@@ -629,7 +682,11 @@ function anchorActions(trigger,menu){
       const pivot=edge==='top'||edge==='bottom'
         ? clamp(anchor.left+anchor.width/2-box.left-x,menu.offsetWidth)+'px '+edge
         : edge+' '+clamp(anchor.top+anchor.height/2-box.top-y,menu.offsetHeight)+'px';
-      Object.assign(menu.style,{left:Math.round(x)+'px',top:Math.round(y)+'px',transformOrigin:pivot});
+      // Floating coordinates only apply in fullscreen. Leaving fullscreen
+      // must never carry this menu's position into the control area.
+      menu.style.setProperty('--menu-x',Math.round(x)+'px');
+      menu.style.setProperty('--menu-y',Math.round(y)+'px');
+      menu.style.setProperty('--menu-pivot',pivot);
     });
   }
   const stop=autoUpdate(trigger,menu,position);
@@ -647,18 +704,28 @@ export function tools(cancel,film,keyboard){
   }
   placeControls();
   new MutationObserver(placeControls).observe(page,{attributeFilter:['class']});
-  // Anchor the picker to the divider without animating the live video or its hit map.
+  // All sheets share the same divider. Measure after the keyboard closes,
+  // even if the editor or a nested dialog was the original entry point.
   function measureDeck(){
     const row=$('#bar').getBoundingClientRect(),bounds=page.getBoundingClientRect();
     if(!row.width||page.classList.contains('landing')||fullscreen())return;
     const wide=getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()==='1';
-    if(dockRow.offsetHeight)page.style.setProperty('--dock-height',dockRow.offsetHeight+'px');
-    page.style.setProperty('--pad-top',wide?'0px':Math.round(row.top-bounds.top)+'px');
-    page.style.setProperty('--pad-left',wide?Math.round(row.left-bounds.left-12)+'px':'0px');
+    const top=wide?deck.getBoundingClientRect().top:row.top;
+    // If the app rail and a window row cannot both fit above the dock,
+    // let the picker use the full control area instead of clipping the row.
+    const dockHeight=dockRow.offsetHeight;
+    if(dockHeight)page.style.setProperty('--dock-height',bounds.bottom-top-dockHeight>=158?dockHeight+'px':'0px');
+    page.style.setProperty('--pad-top',(top-bounds.top)+'px');
+    page.style.setProperty('--pad-left',wide?(row.left-bounds.left-12)+'px':'0px');
+    // A phone IME can resize the sheet *after* the initial focus scroll.
+    const field=document.activeElement;
+    if(dialog?.contains(field)&&field.matches('input,textarea')){
+      field.scrollIntoView({block:'nearest',inline:'nearest'});
+    }
   }
   if(window.ResizeObserver){
     const sizes=new ResizeObserver(measureDeck);
-    for(const region of [deck,$('#stage'),$('#bar')])sizes.observe(region);
+    for(const region of [deck,$('#stage'),$('#bar'),dockRow])sizes.observe(region);
   }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
   function close(restore=false,replacing=false){
@@ -690,10 +757,9 @@ export function tools(cancel,film,keyboard){
     dialog.style.removeProperty('--exit-travel');
     if(nested)dialog.dataset.step=back?'back':'forward';
     else delete dialog.dataset.step;
+    measureDeck();
     presence(backdrop,true);
     presence(dialog,true);
-    // Physical contact can interrupt an opening transition at any point.
-    if(id==='filmstripTray'||id==='overlaySheet')measureDeck();
     if(id==='actionsSheet'&&fullscreen())unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=$('#windowHome').inert=true;
@@ -806,6 +872,10 @@ export function tools(cancel,film,keyboard){
     if(next===wasFull)return;
     wasFull=next;
     resetDock();
+    if(!wasFull){
+      unpin?.();unpin=null;
+      measureDeck();
+    }
     if(!wasFull&&!$('#kbdSheet').inert)keyboard.toggle(false);
   }
   document.addEventListener('fullscreenchange',syncDock);

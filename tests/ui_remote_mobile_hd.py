@@ -96,6 +96,7 @@ def main():
         page.wait_for_function('() => !!window.hello')
         hello = page.evaluate('hello')
         assert hello['mediaFragments'] == 'frame-v1' and hello['viewport']['dpr'] == 300
+        assert hello['paintWindow'] == 'ordered-v1'
         count = page.evaluate('''async () => {
             const frame = await records({id:1,padded:310000});
             await feed(frame);

@@ -275,8 +275,9 @@
       <div class="stage" id="stage">
         <div id="plane">
           <div id="videoStage"><canvas hidden></canvas><video playsinline muted autoplay hidden></video></div>
-          <svg id="pointer" hidden width="21" height="26" viewBox="0 0 21 26"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#17212d" stroke-width="1.6"/></svg>
+          <svg id="pointer" hidden width="13" height="16" viewBox="0 0 21 26" aria-hidden="true"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#101114" stroke-width="2" stroke-linejoin="round"/></svg>
         </div>
+        <span id="tapMark" aria-hidden="true" hidden></span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
         <small id="hint" role="status">请选择窗口</small>
         <button class="privacy-curtain hidden" id="privacyCurtain"><i data-icon="privacy"></i>恢复画面</button>
@@ -289,6 +290,7 @@
         <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"></div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点或长按松开右键，按住后移动拖拽，双指或右侧边缘滚动">
+        <div id="aim" aria-hidden="true" hidden><canvas width="312" height="180"></canvas></div>
         <span id="secondaryHint" aria-hidden="true">右键</span>
         <span id="padRipple" aria-hidden="true"></span>
         <canvas id="edgeWheel" aria-hidden="true"></canvas>
@@ -370,6 +372,7 @@
     <header class="sh-head"><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><h2 id="connectionTitle">连接</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <div class="card connection-line"><i data-icon="desktop"></i><strong id="connectionHost"></strong><span id="connectionRoute"></span></div>
+      <div id="recentScroll" class="card connection-line" hidden><span>最近滚动</span><span id="scrollRate"></span></div>
       <button class="settings-row card" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
       <div class="settings-version">nx · v<span id="mobileVersion">2.4.5</span></div>
     </div>

@@ -12,6 +12,8 @@ use nx_win::WindowEntry;
 use crate::remote_input::{Event, Held, InputController, InputGuard};
 use crate::remote_media::{RemoteMedia, WindowId};
 
+#[cfg(windows)]
+pub(crate) mod panel;
 mod phone;
 mod quality;
 pub(crate) use phone::annex_offered;
@@ -147,6 +149,7 @@ pub struct ViewportCapture {
     pub annex: Option<AnnexMode>,
     pub viewport: Viewport,
     pub previous: Option<u64>,
+    pub scrolling: bool,
 }
 
 struct Request {
@@ -161,6 +164,7 @@ struct Request {
     media_epoch: u64,
     viewport: Option<Viewport>,
     previous: Option<u64>,
+    scrolling: bool,
 }
 struct Captured {
     proof: Proof,
@@ -227,6 +231,7 @@ impl Worker {
                                     tier: request.tier,
                                     annex: request.annex,
                                     previous: request.previous,
+                                    scrolling: request.scrolling,
                                 })
                                 .and_then(|frame| {
                                     bind_packet(
@@ -305,11 +310,16 @@ impl Worker {
 }
 
 struct Active {
+    #[cfg(windows)]
+    panel_action: Option<panel::Pending>,
     local_pointer: bool,
     window: WindowId,
     title: String,
     proof: Proof,
     ordered: bool,
+    paint_window: bool,
+    scroll_until: u64,
+    scroll_from: u64,
     // Fully written predecessors awaiting ordered paint receipts.
     prior: std::collections::VecDeque<(Proof, u64, u64)>,
     draining: bool,
@@ -336,6 +346,63 @@ struct Active {
 }
 
 impl Active {
+    fn scrolling(&self, now: u64) -> bool {
+        self.lease.is_some() && now < self.scroll_until
+    }
+
+    fn note_scroll(&mut self, now: u64, capturing: bool) {
+        if self.viewport.is_none() || self.media_epoch == 0 {
+            return;
+        }
+        if !self.scrolling(now) {
+            // A pre-scroll PNG may still be encoding or awaiting paint.
+            // Wait for that receipt before switching back to video.
+            self.scroll_from = self.proof.seq.saturating_add(u64::from(capturing));
+            if self.tier != Tier::Low {
+                self.next_at = self.next_at.min(now);
+            }
+        }
+        // Cover inertial scrolling without leaving a busy capture loop
+        // running while a user reads the final, high-detail still.
+        self.scroll_until = now.saturating_add(400_000);
+    }
+
+    fn delivery_depth(&self, now: u64) -> usize {
+        if !self.ordered || self.presented.is_none() {
+            return 1;
+        }
+        if self.viewport.is_none() {
+            return if self.annex.is_some() { 3 } else { 1 };
+        }
+        // Older fragmented clients discard an earlier frame in decode as
+        // soon as a new one arrives. Only pipeline explicit FIFO clients.
+        let oldest = self.prior.front().map(|entry| entry.2).or(self.sent_at);
+        if !self.paint_window
+            || !self.scrolling(now)
+            || self.tier == Tier::Low
+            || (self.sent_at.is_some()
+                && self
+                    .delivered
+                    .is_some_and(|(p, _)| p.seq < self.scroll_from))
+            || oldest.is_some_and(|at| now.saturating_sub(at) >= 100_000)
+        {
+            return 1;
+        }
+        if self.annex.is_some() {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn capture_blocked(&self, now: u64, submitted: bool) -> bool {
+        self.viewport.is_some()
+            && (submitted
+                || self.fragments.is_some()
+                || (self.sent_at.is_some()
+                    && (!self.written || self.prior.len() + 1 >= self.delivery_depth(now))))
+    }
+
     fn sample_pointer(&self, backend: &dyn MediaBackend, receipt: &mut Json) {
         if !self.local_pointer || self.gesture.is_some() {
             return;
@@ -388,6 +455,8 @@ pub struct MediaChannels {
 type DesktopAvailability = dyn Fn() -> bool + Send + Sync;
 
 struct State {
+    #[cfg(windows)]
+    panel: Option<Arc<panel::Map>>,
     media: RemoteMedia,
     backend: Arc<dyn MediaBackend>,
     worker: Option<Worker>,
@@ -399,6 +468,8 @@ struct State {
     target_gone: Option<u64>,
     selected_window: Option<(String, WindowEntry)>,
     clock: Instant,
+    #[cfg(test)]
+    test_now: Option<u64>,
     health: EncoderHealth<()>,
     pause: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
@@ -444,6 +515,10 @@ impl State {
     ) {
         let WindowEntry { id: window, title } = target;
         let viewport = self.active.as_ref().and_then(|active| active.viewport);
+        let paint_window = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.paint_window);
         let local_pointer = self
             .active
             .as_ref()
@@ -464,11 +539,16 @@ impl State {
         self.delivery_generation.invalidate();
         self.backend.clear_focus();
         self.active = Some(Active {
+            #[cfg(windows)]
+            panel_action: None,
             local_pointer,
             window,
             title,
             proof,
             ordered,
+            paint_window,
+            scroll_until: 0,
+            scroll_from: 0,
             phone,
             annex,
             media_epoch,
@@ -515,6 +595,10 @@ impl State {
     }
 
     fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
         if self.native_clock {
             #[cfg(windows)]
             return nx_win::monotonic_qpc_us();
@@ -724,9 +808,10 @@ impl State {
                     }
                     _ => None,
                 };
-                for event in events {
+                let mut events = events.into_iter();
+                while let Some(event) = events.next() {
                     active.request += 1;
-                    self.media.input(
+                    if let Err(error) = self.media.input(
                         Input {
                             request_id: active.request,
                             lease_id: epoch,
@@ -735,7 +820,22 @@ impl State {
                         event,
                         now,
                         false,
-                    )?;
+                    ) {
+                        #[cfg(windows)]
+                        if let Some(hit) = error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<nx_win::in_process::input::PanelHit>())
+                        {
+                            // Only a refused Move reaches this branch. Never
+                            // execute the trailing Windows click or wheel.
+                            if active.queue_panel(self.panel.as_ref(), *hit, events.as_slice(), now)
+                            {
+                                receipt.set("type", "panel_pending".into());
+                                return Ok(());
+                            }
+                        }
+                        return Err(error);
+                    }
                 }
                 if let Some(point) = point {
                     self.backend.probe_edit(proof, request, point);
@@ -753,6 +853,13 @@ impl State {
                     && self.media.active()
                 {
                     receipt.set("error", Json::from("display_target_blocked"));
+                    #[cfg(windows)]
+                    if result.as_ref().is_err_and(|e| {
+                        e.get_ref()
+                            .is_some_and(|inner| inner.is::<nx_win::in_process::input::PanelHit>())
+                    }) {
+                        receipt.set("error", "display_panel_blocked".into());
+                    }
                     receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
                 }
                 if kind == "move"
@@ -770,10 +877,16 @@ impl State {
                 receipt.set("seq", Json::Int(request as i64));
                 return Ok(receipt);
             }
+            if kind == "wheel" || (kind == "move" && active.gesture.is_some()) {
+                active.note_scroll(now, self.waiting);
+            }
         }
-        receipt.set("type", Json::from("ack"));
         receipt.set("seq", Json::Int(active.sequence as i64));
         receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+        if receipt.str_at("type") == Some("panel_pending") {
+            return Ok(receipt);
+        }
+        receipt.set("type", Json::from("ack"));
         if matches!(kind, "move" | "tap" | "mouse_up") {
             active.sample_pointer(self.backend.as_ref(), &mut receipt);
         }
@@ -819,6 +932,7 @@ impl State {
         active.written = false;
         active.draining = false;
         active.tier = Tier::Low;
+        active.scroll_until = 0;
         active.next_at = now + 125_000;
         self.media.discard_pending();
     }
@@ -982,9 +1096,9 @@ impl State {
         // Bootstrap JPEG must finish before a second capture. Otherwise
         // a queued JPEG can race the first hardware-decoded H.264 frame.
         let bootstrap = active.phone && active.annex.is_some() && active.presented.is_none();
-        let fragmented_busy = active.viewport.is_some() && (submitted || active.sent_at.is_some());
+        let scrolling = active.scrolling(now);
         if !self.waiting
-            && !fragmented_busy
+            && !active.capture_blocked(now, submitted)
             && !(bootstrap && (submitted || active.sent_at.is_some()))
             && !buffered
             && !active.draining
@@ -992,7 +1106,7 @@ impl State {
             && self.health.available(&(), now)
         {
             let delay = if let Some(view) = active.viewport {
-                view.plan(active.tier, active.annex.is_some()).2
+                view.interval(active.tier, active.annex.is_some(), scrolling)
             } else {
                 match active.tier {
                     Tier::Medium | Tier::High if active.ordered && active.annex.is_some() => 33_333,
@@ -1021,6 +1135,7 @@ impl State {
                     media_epoch: active.media_epoch,
                     viewport: active.viewport,
                     previous: active.presented.map(|(proof, _)| proof.seq),
+                    scrolling,
                 })
                 .map_err(io::Error::other)?;
             self.waiting = true;
@@ -1071,6 +1186,8 @@ impl MediaChannels {
         let input = Arc::new(Mutex::new(input));
         Self {
             state: Arc::new(Mutex::new(State {
+                #[cfg(windows)]
+                panel: None,
                 media: RemoteMedia::with_input(input.clone()),
                 backend: Arc::new(backend),
                 worker: None,
@@ -1082,6 +1199,8 @@ impl MediaChannels {
                 target_gone: None,
                 selected_window: None,
                 clock: Instant::now(),
+                #[cfg(test)]
+                test_now: None,
                 health: EncoderHealth::default(),
                 pause,
                 closing: closing.clone(),
@@ -1113,6 +1232,14 @@ impl MediaChannels {
             state.stop();
             state
         })
+    }
+
+    pub(crate) fn scrolling(&self) -> bool {
+        let state = self.lock();
+        state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.scrolling(state.now()))
     }
 
     pub(crate) fn revoke(&self) {
@@ -1273,6 +1400,10 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn scrolling(&self) -> bool {
+        self.hub.scrolling()
+    }
+
     pub(crate) fn has_pending_fragments(&self) -> bool {
         let state = self.hub.lock();
         state
@@ -1308,6 +1439,7 @@ impl Connection {
                 .get("viewport")
                 .and_then(Viewport::parse)
                 .filter(|_| hello.str_at("mediaFragments") == Some("frame-v1") && media_epoch != 0),
+            hello.str_at("paintWindow") == Some("ordered-v1"),
         )
     }
 
@@ -1317,7 +1449,7 @@ impl Connection {
         phone: bool,
         annex: Option<AnnexMode>,
     ) -> io::Result<Proof> {
-        self.attach_target(id, phone, annex, false, 0, false, None)
+        self.attach_target(id, phone, annex, false, 0, false, None, false)
     }
 
     fn attach_target(
@@ -1329,6 +1461,7 @@ impl Connection {
         media_epoch: u64,
         local_pointer: bool,
         viewport: Option<Viewport>,
+        paint_window: bool,
     ) -> io::Result<Proof> {
         let listed = self
             .hub
@@ -1379,6 +1512,7 @@ impl Connection {
         state.rebind(target, proof, now, phone, annex, ordered, media_epoch);
         let active = state.active.as_mut().unwrap();
         active.viewport = viewport;
+        active.paint_window = paint_window && ordered && viewport.is_some();
         active.local_pointer = local_pointer;
         Ok(proof)
     }
@@ -1781,15 +1915,7 @@ impl Connection {
             if active.draining || (active.sent_at.is_some() && !active.written) {
                 return Ok(None);
             }
-            let depth = if active.viewport.is_none()
-                && active.ordered
-                && active.presented.is_some()
-                && active.annex.is_some()
-            {
-                3
-            } else {
-                1
-            };
+            let depth = active.delivery_depth(now);
             if let Some(frame) = state.media.next_windowed(now, depth) {
                 let active = state.active.as_mut().ok_or(ErrorKind::NotConnected)?;
                 let proof = frame.proof;
@@ -2271,9 +2397,10 @@ struct NativePipeline {
     source: nx_win::in_process::WindowCapture,
     scenes: SceneHistory,
     jpeg: Option<nx_win::in_process::JpegEncoder>,
-    retained: Option<(nx_win::in_process::Surface, u64)>,
+    retained: Option<(nx_win::in_process::Surface, std::cell::OnceCell<u64>)>,
     stillness: quality::Stillness,
     sharp: Option<SharpFrame>,
+    scroll_jpeg_edge: Option<usize>,
     reset_video: bool,
 }
 
@@ -2336,6 +2463,7 @@ impl MediaBackend for Native {
             retained: None,
             stillness: Default::default(),
             sharp: None,
+            scroll_jpeg_edge: None,
             reset_video: false,
         }))
     }
@@ -2362,6 +2490,7 @@ impl NativePipeline {
             }
         } else {
             self.retained = None;
+            self.scroll_jpeg_edge = None;
             self.sharp = None;
             self.reset_video = true;
         }
@@ -2405,23 +2534,38 @@ impl CapturePipeline for NativePipeline {
             annex,
             viewport,
             previous,
+            scrolling,
         } = request;
         let fresh = match self.capture(proof) {
             Ok(surface) => {
-                let mut hash = DefaultHasher::new();
-                [surface.width, surface.height].hash(&mut hash);
-                surface.bgra.hash(&mut hash);
-                self.retained = Some((surface, hash.finish()));
+                self.retained = Some((surface, Default::default()));
                 true
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock && self.retained.is_some() => false,
             Err(error) => return Err(error),
         };
-        let (source, digest) = self.retained.as_ref().ok_or(ErrorKind::WouldBlock)?;
-        let digest = *digest;
+        let (source, cached_digest) = self.retained.as_ref().ok_or(ErrorKind::WouldBlock)?;
         let dimensions = [source.width, source.height];
         let size = dimensions.map(|n| n as i64);
-        let still = self.stillness.ready(digest, viewport.revision, now) && previous.is_some();
+        // A 4K BGRA image is over 30 MiB. During a scroll no still can be
+        // selected, so defer this full memory pass until motion has stopped.
+        // Compute it even for a retained sample once it becomes eligible.
+        if !scrolling {
+            self.scroll_jpeg_edge = None;
+        }
+        let digest = if scrolling {
+            0
+        } else {
+            *cached_digest.get_or_init(|| {
+                let mut hash = DefaultHasher::new();
+                dimensions.hash(&mut hash);
+                source.bgra.hash(&mut hash);
+                hash.finish()
+            })
+        };
+        let still = !scrolling
+            && self.stillness.ready(digest, viewport.revision, now)
+            && previous.is_some();
         let (edge, bitrate, _) = viewport.plan(tier, annex.is_some());
         let visible = viewport.crop(dimensions);
         let still_edge =
@@ -2499,7 +2643,12 @@ impl CapturePipeline for NativePipeline {
             });
             let raster = region.as_ref().unwrap_or(source);
             let encoder = self.jpeg.as_ref().unwrap();
-            let (jpeg_quality, motion_budget) = viewport.motion_jpeg(tier);
+            let (edge, jpeg_quality, motion_budget) = if scrolling {
+                viewport.scrolling_jpeg(tier)
+            } else {
+                let (quality, budget) = viewport.motion_jpeg(tier);
+                (edge, quality, budget)
+            };
             let moving = [Jpeg(jpeg_quality), Jpeg((jpeg_quality - 12).max(72))];
             let mut formats: &[RasterFormat] = if !still {
                 &moving
@@ -2518,6 +2667,17 @@ impl CapturePipeline for NativePipeline {
             } else {
                 (viewport.motion_edge(dimensions, edge), motion_budget)
             };
+            // Retain the fit during a wheel burst. Dense text can exceed the
+            // budget at the largest edge even after reducing JPEG quality.
+            // Repeating all failed resizes for every frame misses the deadline.
+            if scrolling {
+                if let Some(fit) = self.scroll_jpeg_edge {
+                    if fit < edge {
+                        edge = fit;
+                        formats = &moving[1..];
+                    }
+                }
+            }
             let (payload, format) = loop {
                 match encoder.encode_raster(raster, edge, budget, formats) {
                     Err(error) if error.kind() == ErrorKind::InvalidData && edge > 480 => {
@@ -2527,6 +2687,13 @@ impl CapturePipeline for NativePipeline {
                     result => break result?,
                 }
             };
+            if scrolling {
+                self.scroll_jpeg_edge = Some(if payload.len() < budget / 2 {
+                    edge * 5 / 4
+                } else {
+                    edge
+                });
+            }
             let mut image = Json::object([
                 ("kind", if format == Png { "png" } else { "jpeg" }.into()),
                 ("revision", Json::Int(viewport.revision)),
@@ -3459,6 +3626,168 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_requires_negotiated_order_and_stops_at_backpressure() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (_control, _frames, seed) = channels(&hub);
+        let mut state = hub.lock();
+        let active = state.active.as_mut().unwrap();
+        active.media_epoch = 1;
+        active.ordered = true;
+        active.viewport = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":220,"dpr":300,"zoom":100,"revision":1,"preset":"auto"}"#).unwrap());
+        active.lease = Some("scroll".into());
+        active.annex = Some(AnnexMode::Hd);
+        active.note_scroll(0, true);
+        active.sent_at = Some(0);
+        active.written = true;
+        assert_eq!(active.delivery_depth(0), 1);
+        active.paint_window = true;
+        assert_eq!(active.delivery_depth(0), 1, "bootstrap is serialized");
+        active.presented = Some((seed.proof, 0));
+        assert_eq!(active.delivery_depth(0), 1, "wait for the previous bitmap");
+        active.delivered = Some((
+            Proof {
+                seq: seed.proof.seq + 1,
+                ..seed.proof
+            },
+            0,
+        ));
+        assert_eq!(active.delivery_depth(0), 3);
+        assert!(!active.capture_blocked(0, false));
+        assert!(active.capture_blocked(0, true));
+        active.written = false;
+        assert!(active.capture_blocked(0, false));
+        active.written = true;
+        active.prior.push_back((seed.proof, 0, 0));
+        active.sent_at = Some(50_000);
+        assert!(!active.capture_blocked(99_999, false));
+        assert!(active.capture_blocked(100_000, false));
+        active.prior.clear();
+        active.tier = Tier::Low;
+        assert_eq!(active.delivery_depth(110_000), 1);
+        active.tier = Tier::Medium;
+        active.sent_at = None;
+        assert!(active.scrolling(399_999));
+        assert!(!active.scrolling(400_000));
+        assert_eq!(active.delivery_depth(400_000), 1);
+        active.note_scroll(500_000, false);
+        active.lease = None;
+        assert_eq!(active.delivery_depth(500_000), 1);
+    }
+
+    #[test]
+    fn scrolling_sustains_thirty_hz_with_bounded_ordered_frames() {
+        // Exercise the real pump, fragment writer, paint queue and input
+        // proof checks. Only the clock, capture worker and wire are synthetic.
+        fn run(annex: Option<AnnexMode>, negotiated: bool, ack_us: u64) -> (usize, usize) {
+            let hub = MediaChannels::new(Fixture, Fixture);
+            hub.lock().test_now = Some(0);
+            let (control, frames, seed) = hub.test_hold(&[]);
+            let proof = seed.proof;
+            drop(seed);
+            let (requests, capture) = mpsc::sync_channel(1);
+            let (output, captured) = mpsc::sync_channel(1);
+            {
+                let mut state = hub.lock();
+                state.worker = Some(Worker {
+                    requests,
+                    frames: captured,
+                });
+                let active = state.active.as_mut().unwrap();
+                active.media_epoch = 1;
+                active.ordered = true;
+                active.paint_window = negotiated;
+                active.viewport = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":220,"dpr":300,"zoom":100,"revision":1,"preset":"auto"}"#).unwrap());
+                assert!(active.viewport.is_some());
+                active.annex = annex;
+                active.presented = Some((proof, 0));
+                active.sent_at = None;
+                active.written = true;
+                active.proof.seq += 1;
+                active.lease = Some("scroll".into());
+            }
+            let epoch = Json::Int(proof.session_epoch as i64);
+            let mut wheel = Json::object([
+                ("type", "wheel".into()),
+                ("windowId", window_id(WINDOW).into()),
+                ("media_epoch", Json::Int(1)),
+                ("epoch", epoch.clone()),
+                ("generation", epoch.clone()),
+                ("protection", epoch),
+                ("leaseId", "scroll".into()),
+                ("value", Json::Int(1)),
+                ("x", Json::Int(0)),
+                ("y", Json::Int(1)),
+            ]);
+            let mut encoding: Option<Request> = None;
+            let mut pending = std::collections::VecDeque::<(u64, u64)>::new();
+            let (mut painted, mut peak) = (0, 0);
+            // 4 ms service ticks, 12 ms encode, 200 ms warm-up and 3 seconds
+            // measured from paint receipts, not capture requests.
+            for now in (0..3_200_000u64).step_by(4_000) {
+                hub.lock().test_now = Some(now);
+                while pending.front().is_some_and(|&(at, _)| now >= at) {
+                    let (_, ack) = pending.pop_front().unwrap();
+                    hub.lock()
+                        .phone_painted(PaintReceipt {
+                            ack,
+                            action: None,
+                            received: now,
+                        })
+                        .unwrap();
+                    painted += (now >= 200_000) as usize;
+                }
+                if now % 100_000 == 0 {
+                    let shown = hub.lock().active.as_ref().unwrap().presented.unwrap().0;
+                    wheel.set("frameId", Json::Int(shown.seq as i64));
+                    wheel.set("seq", Json::Int((1 + now / 100_000) as i64));
+                    let receipt = control.reply(&wheel).unwrap().unwrap();
+                    assert_eq!(receipt.str_at("type"), Some("ack"));
+                }
+                if encoding.as_ref().is_some_and(|req| now >= req.now + 12_000) {
+                    let request = encoding.take().unwrap();
+                    assert!(request.scrolling);
+                    let size = if annex.is_some() { 16_384 } else { 65_536 };
+                    output
+                        .send(Captured {
+                            proof: request.proof,
+                            annex,
+                            result: Ok(Frame {
+                                proof: request.proof,
+                                sample_qpc_us: request.now,
+                                config_rev: 1,
+                                is_keyframe: request.idr || annex.is_none(),
+                                payload: vec![0; size],
+                            }),
+                        })
+                        .unwrap();
+                }
+                frames
+                    .deliver(|_, permit| {
+                        if permit.final_chunk {
+                            pending.push_back((now + ack_us, permit.proof.seq));
+                        }
+                        permit.write(|| Ok(()))
+                    })
+                    .unwrap();
+                if let Ok(request) = capture.try_recv() {
+                    assert!(encoding.replace(request).is_none());
+                }
+                peak = peak.max(pending.len());
+            }
+            (painted, peak)
+        }
+        let video = run(Some(AnnexMode::Hd), true, 72_000);
+        let jpeg = run(None, true, 40_000);
+        let legacy = run(Some(AnnexMode::Hd), false, 72_000);
+        eprintln!(
+            "scrolling (3s painted, peak in-flight): H264 {video:?}, JPEG {jpeg:?}, old {legacy:?}"
+        );
+        assert_eq!(video, (90, 3));
+        assert_eq!(jpeg, (90, 2));
+        assert!(legacy.0 < 40 && legacy.1 == 1);
+    }
+
+    #[test]
     fn versioned_display_round_trip_retires_pending_frames_and_input_leases() {
         use nx_win::{SyntheticEncoder, VideoEncoder};
 
@@ -3471,6 +3800,7 @@ mod tests {
             .unwrap();
         let mut hello = select(1, WINDOW, "start");
         hello.set("mediaFragments", "frame-v1".into());
+        hello.set("paintWindow", "ordered-v1".into());
         hello.set(
             "viewport",
             Json::object([
@@ -3564,6 +3894,7 @@ mod tests {
             assert!(active.fragments.is_none() && active.sent_at.is_none());
             assert!(active.lease.is_none() && active.gesture.is_none());
             assert_eq!(active.sequence, 0);
+            assert!(active.paint_window && active.scroll_until == 0);
             assert!(control.lease.live() && frames.lease.live());
         }
     }

@@ -155,6 +155,8 @@ pub struct HostedDocument {
 /// Native WebView host boundary. Real Win32/WebView2 COM work lives behind
 /// this trait; tests and policy checks use a recording host.
 pub trait WebViewHost {
+    #[cfg(windows)]
+    fn poll_panel(&self, _service: &Service) {}
     fn set_blur_leases(&mut self, _leases: BlurLeases) {}
 
     fn panel_visible(&self) -> Option<bool> {
@@ -553,6 +555,8 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             self.bridge.service_mut().poll_agents();
             self.bridge.service_mut().poll_bot_resume();
             self.bridge.service_mut().poll_mobile();
+            #[cfg(windows)]
+            self.host.poll_panel(self.bridge.service());
             self.bridge
                 .service_mut()
                 .deliver_notice(|message| self.host.notify(message));
@@ -858,6 +862,12 @@ impl DynamicWebView2Host {
 }
 
 impl WebViewHost for DynamicWebView2Host {
+    #[cfg(windows)]
+    fn poll_panel(&self, service: &Service) {
+        if let (Some(panel), Some(media)) = (self.panel.as_ref(), service.panel_media()) {
+            panel.poll_input(&media, !self.blur_leases.suppressed());
+        }
+    }
     fn set_blur_leases(&mut self, leases: BlurLeases) {
         self.blur_leases = leases;
     }

@@ -245,6 +245,95 @@ class Upload(network.Rescan):
         expect(send).to_be_disabled()
         self.assertEqual(len(self.uploads), uploads)
 
+    def test_upload_recovers_lost_chunk_and_finish_responses(self):
+        page = self.start_page('dark')
+        name = '断线恢复.bin'
+        inbox = self.root / '手机收件箱'
+        inbox.mkdir(exist_ok=True)
+        (inbox / name).write_bytes(b'original')
+        self.choose(page, name)
+        page.locator('#systemText').fill('只输入一次')
+        calls = []
+        dropped = []
+        chunk = 24 * 1024
+
+        def lose_ack(route):
+            data = route.request.post_data_json
+            calls.append((data['id'], data['action'], data.get('offset')))
+            if data['action'] == 'finish' or data['action'] == 'chunk' and data['offset'] == chunk:
+                # Commit to the real desktop first. Only the HTTP reply is lost.
+                response = route.fetch()
+                self.assertTrue(response.json()['ok'])
+                dropped.append(data['action'])
+                route.abort('failed')
+            else:
+                route.continue_()
+
+        page.route('**/v2/files/upload', lose_ack)
+        page.locator('#commitText').tap()
+        self.confirm_input(page, ['断线恢复 (1).bin'], '只输入一次')
+        self.assertEqual(dropped, ['chunk', 'finish'])
+        self.assertEqual(len({request_id for request_id, _, _ in calls}), 1)
+        self.assertEqual([(action, offset) for _, action, offset in calls], [
+            ('start', None), ('chunk', 0), ('chunk', chunk), ('progress', None),
+            ('chunk', 2 * chunk), ('chunk', 3 * chunk), ('finish', None), ('progress', None),
+        ])
+        self.verify_bytes(name, b'original')
+        self.verify_bytes('断线恢复 (1).bin', PAYLOAD)
+        self.assertFalse((inbox / '断线恢复 (2).bin').exists())
+
+    def test_paused_upload_waits_for_explicit_submit_or_remove(self):
+        page = self.start_page('light')
+        calls = []
+        held = []
+
+        def pause_mid_file(route):
+            data = route.request.post_data_json
+            calls.append(data)
+            if data['action'] == 'chunk' and data['offset'] == 24 * 1024:
+                self.assertTrue(route.fetch().json()['ok'])
+                held.append(route)
+                page.evaluate("window.dispatchEvent(new Event('blur'))")
+            else:
+                route.continue_()
+
+        page.route('**/v2/files/upload', pause_mid_file)
+        for remove in (False, True):
+            calls.clear()
+            name = '移除.bin' if remove else '继续.bin'
+            self.choose(page, name)
+            page.locator('#systemText').fill('草稿')
+            page.locator('#commitText').tap()
+            expect(page.locator('#fileStatus')).to_contain_text('已暂停')
+            held.pop().abort()
+            page.evaluate("""async () => {
+              window.dispatchEvent(new Event('focus'));
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }""")
+            # A genuine focus loss can also dismiss the system keyboard.
+            if page.locator('#kbdSheet').evaluate('sheet => sheet.inert'):
+                page.locator('#keyboard').tap()
+            expect(page.locator('#commitText')).to_be_enabled()
+            expect(page.locator('#systemText')).to_have_value('草稿')
+            expect(page.locator('#attachments .attachment')).to_have_text([name])
+            self.no_pending_input(page)
+            self.assertEqual([c['action'] for c in calls], ['start', 'chunk', 'chunk'])
+            if remove:
+                with page.expect_response('**/v2/files/upload'):
+                    page.locator('#attachments .attachment button').tap()
+                self.assertEqual(calls[-1]['action'], 'cancel')
+                inbox = self.root / '手机收件箱'
+                self.assertFalse((inbox / name).exists())
+                self.assertFalse(list(inbox.glob('.nx-upload-*.part')))
+                self.no_pending_input(page)
+            else:
+                page.locator('#commitText').tap()
+                self.confirm_input(page, [name], '草稿')
+                self.assertEqual(calls[3]['action'], 'progress')
+                self.assertEqual(calls[4]['offset'], 48 * 1024)
+                self.verify_bytes(name, PAYLOAD)
+            self.assertEqual(len({call['id'] for call in calls}), 1)
+
     def test_invalid_reference_keeps_draft(self):
         page = self.start_page('light')
         self.choose(page, '路径校验.bin', b'check reference')
@@ -320,6 +409,34 @@ class Upload(network.Rescan):
         self.confirm_input(page, ['中继校验.bin'], '请核查')
         self.verify_bytes('中继校验.bin', PAYLOAD)
 
+    def test_lost_encrypted_responses(self):
+        page = self.start_page('dark', relay=True)
+        name = 'relay-resume.bin'
+        self.choose(page, name)
+        # Encrypted HTTPS to the isolated relay. The two dropped responses
+        # follow the second accepted chunk and the actual final rename.
+        pieces = (len(PAYLOAD) + 24575) // 24576
+        page.evaluate("""pieces=>{
+          const original=window.fetch;
+          window.uploadReplies=[];
+          window.fetch=async(...args)=>{
+            const response=await original(...args);
+            if(response.url.endsWith('/v2/files/upload')){
+              const n=uploadReplies.push(response.status);
+              if(n===3||n===pieces+3){
+                await response.arrayBuffer();
+                throw new TypeError('lost response');
+              }
+            }
+            return response;
+          };
+        }""", pieces)
+        page.locator('#commitText').tap()
+        self.confirm_input(page, [name])
+        self.assertEqual(page.evaluate("uploadReplies"), [200] * (pieces + 4))
+        self.verify_bytes(name, PAYLOAD)
+        self.assertEqual(len(list((self.root / '手机收件箱').glob('relay-resume*'))), 1)
+
     def concurrent_relay_upload(self, web_locks):
         page = self.start_page('light', relay=True, web_locks=web_locks)
         name = '中继并发.bin'
@@ -342,7 +459,7 @@ class Upload(network.Rescan):
         page.on('response', record)
         with page.expect_request('**/v2/session'):
             page.locator('#commitText').tap()
-        # Opening another sheet closes the draft and intentionally cancels
+        # Opening another sheet closes the draft and intentionally pauses
         # its transfer. Exercise the same two handlers without navigating away,
         # keeping status and toggle requests on the real encrypted relay.
         page.locator('#accountSheet').evaluate("sheet=>sheet.dispatchEvent(new Event('sheetopen'))")
@@ -406,7 +523,10 @@ if __name__ == '__main__':
     unittest.main(argv=sys.argv if len(sys.argv) > 1 else [
         __file__, '-v', 'Upload.test_upload_direct_light', 'Upload.test_attachment_stays_with_its_window',
         'Upload.test_upload_direct_dark', 'Upload.test_invalid_reference_keeps_draft',
+        'Upload.test_upload_recovers_lost_chunk_and_finish_responses',
+        'Upload.test_paused_upload_waits_for_explicit_submit_or_remove',
         'Upload.test_upload_through_relay',
+        'Upload.test_lost_encrypted_responses',
         'Upload.test_relay_upload_serializes_with_resume_toggle',
         'Upload.test_relay_upload_serializes_without_web_locks',
         'Upload.test_relay_upload_abort_releases_challenge',

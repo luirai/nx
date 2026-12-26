@@ -26,6 +26,7 @@ export function keyboard(send,can,note,transfer,typing){
       remove.append(icon('close'));
       remove.onclick=()=>{
         if(submitting)return;
+        transfer.remove(item);
         transfer.message();
         attachments=attachments.filter(a=>a!==item);
         renderAttachments();
@@ -186,7 +187,6 @@ export function keyboard(send,can,note,transfer,typing){
   const validText=value=>value&&!invalid.test(value)&&Array.from(value).length<=256;
   function input(kind,value,shortcut=false,accepted){
     if(uncertain||!(shortcut?available():enabled()))return false;
-    if(shortcut&&(submitting||composing||field.value)){note('请先输入或清空文字');return false}
     if(kind==='text'&&!validText(value)){
       note('这段文字无法输入');return false;
     }
@@ -196,7 +196,11 @@ export function keyboard(send,can,note,transfer,typing){
     return true;
   }
   function runShortcut(item,e){
-    if(!available()||uncertain||blocked&&e.detail&&e.target.closest('#keys,#arrowKeys'))return;
+    if(!available()||uncertain||blocked&&e.detail&&e.target.closest('#keys,#arrowKeys,#selectAll'))return;
+    // Only these fixed desktop keys can operate beside an unsent phone draft.
+    // Keep the composition, submission and ordered receipt guards intact.
+    const editKey=item.kind==='keys'&&e.currentTarget.matches('#arrowKeys button,#selectAll');
+    if(submitting||composing||field.value&&!editKey){note('请先输入或清空文字');return false}
     return input(item.kind==='keys'?'key':'text',item.value,true);
   }
   function stopLocal(){
@@ -290,7 +294,7 @@ export function keyboard(send,can,note,transfer,typing){
     submitDraft(field.value);
   };
   function interrupt(){
-    if(submitting){transfer.stop();transfer.message()}
+    if(submitting)transfer.stop();
     field.blur();composing=false;submitting=false;syncField();
     stopLocal();
     const interrupted=flight||pending.length;
@@ -356,9 +360,14 @@ export function keyboard(send,can,note,transfer,typing){
   }
   sheet.addEventListener('focusout',e=>{
     if(sheet.contains(e.relatedTarget))return;
-    queueMicrotask(()=>{
+    // Opening the system IME can temporarily move focus to the browser.
+    // An explicit tap outside is handled synchronously below. For an
+    // unassigned focus change, let the next paint restore the input first.
+    const check=()=>{
       if(!sheet.contains(document.activeElement)&&document.hasFocus()&&!submitting)dismiss();
-    });
+    };
+    if(e.relatedTarget)queueMicrotask(check);
+    else requestAnimationFrame(()=>requestAnimationFrame(check));
   });
   let consumed;
   document.addEventListener('pointerdown',e=>{
@@ -378,7 +387,7 @@ export function keyboard(send,can,note,transfer,typing){
   },true);
   // Keep the IME in place until the tap is committed. Otherwise the visual
   // viewport can resize between pointerdown and click, moving the gear away.
-  for(const id of ['fnKey','manageShortcuts','files','arrowKeys','keys','attachments','cancelFiles'])
+  for(const id of ['fnKey','manageShortcuts','files','quickBar','attachments','cancelFiles'])
     $(id).addEventListener('pointerdown',e=>{if(e.isPrimary)e.preventDefault()});
   document.addEventListener('pointerdown',e=>{
     if(e.target===field)return;
@@ -386,7 +395,7 @@ export function keyboard(send,can,note,transfer,typing){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
     if(bar.contains(e.target))return;
-    const shortcut=e.target.closest('#keys button,#arrowKeys button,#resumeInput');
+    const shortcut=e.target.closest('#keys button,#arrowKeys button,#selectAll,#resumeInput');
     if(e.target.closest('#shortcutSheet,[data-open],#files,#cancelFiles'))return;
     if(!sheet.contains(e.target)&&!shortcut){
       if(e.target.closest('#keyboard,#floatKeys,#keys,#arrowKeys'))return;

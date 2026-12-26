@@ -34,7 +34,7 @@ const store = {
   },
   set(k, v) {
     try {
-      localStorage.setItem(k, v);
+      if (localStorage.getItem(k) !== v) localStorage.setItem(k, v);
     } catch {
       /* private mode keeps working for this page only */
     }
@@ -198,7 +198,9 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
       credentials,
     ),
   );
-  const body = new Uint8Array([...head, ...box]);
+  const body = new Uint8Array(head.length + box.length);
+  body.set(head);
+  body.set(box, head.length);
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, {once:true});

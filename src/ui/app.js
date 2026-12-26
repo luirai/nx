@@ -2087,6 +2087,80 @@
   }
   window.addEventListener('focus',refreshVerifierCountdown);
   window.nxRequestSwitch=target=>requestSwitch(target);
+
+  // The desktop host never injects Windows input into its own panel. Publish
+  // only the visible navigation hit boxes, without labels or account data.
+  let resetBrowse=()=>{};
+  if(window.chrome?.webview?.postMessage){
+    const safePages=new Set([null,'quota-overview','usage']);
+    let revision=0,snapshot='',scheduled=false;
+    function canBrowse(){
+      return panelVisible&&!document.hidden&&!busy()&&!data.adding&&!data.login&&!data.reauth&&
+        !panelConfirm.open&&!browserDialogs.size&&!focusFlags.some(Boolean)&&
+        safePages.has(ui.page)&&!ui.history.length&&(ui.page!=='usage'||ui.scope==='all');
+    }
+    function destination(button){
+      if(!button||button.disabled||button.closest('[hidden],[inert]'))return;
+      const action=button.dataset.action;
+      if(!ui.page&&home.contains(button)){
+        if(action==='quota-overview')return ()=>show('quota-overview');
+        if(action==='usage-all')return ()=>openUsage('all');
+      }else if(ui.page&&sheet.contains(button)&&action==='back')return ()=>closeSheet();
+    }
+    function publish(){
+      scheduled=false;
+      const boxes=[];
+      if(canBrowse()){
+        for(const button of (ui.page?sheet:home).querySelectorAll('button[data-action]')){
+          if(!destination(button))continue;
+          const {left,top,right,bottom}=button.getBoundingClientRect();
+          if(!button.contains(document.elementFromPoint((left+right)/2,(top+bottom)/2)))continue;
+          boxes.push([left,top,right,bottom].map((n,i)=>Math.round(65535*Math.min(1,Math.max(0,n/(i%2?innerHeight:innerWidth))))));
+        }
+      }
+      const signature=canBrowse()?JSON.stringify([ui.page,innerWidth,innerHeight,boxes]):'';
+      if(signature===snapshot)return;
+      snapshot=signature;
+      revision++;
+      window.chrome.webview.postMessage('nx-panel-map:'+JSON.stringify(snapshot?[revision,...boxes]:[]));
+    }
+    function schedule(){
+      if(!scheduled){scheduled=true;requestAnimationFrame(publish);}
+    }
+    resetBrowse=()=>{
+      snapshot='';revision++;
+      window.chrome.webview.postMessage('nx-panel-map:[]');
+      schedule();
+    };
+    new MutationObserver(schedule).observe(app,{subtree:true,childList:true,attributes:true,
+      attributeFilter:['disabled','hidden','inert','open']});
+    window.addEventListener('resize',schedule);
+    document.addEventListener('visibilitychange',schedule);
+    app.addEventListener('scroll',schedule,true);
+    app.addEventListener('transitionend',schedule);
+    app.addEventListener('animationend',schedule);
+    window.nxBrowsePanel=(stamp,x,y,wheel,deadline)=>{
+      if(stamp!==revision||!snapshot||!canBrowse()||!document.hasFocus()||
+         Date.now()>deadline||deadline-Date.now()>200)return;
+      const node=document.elementFromPoint(x*(innerWidth-1)/65535,y*(innerHeight-1)/65535);
+      if(!node||!(ui.page?sheet:home).contains(node))return;
+      if(wheel){
+        for(let el=node;el&&el!==app;el=el.parentElement){
+          if(el.scrollHeight>el.clientHeight&&['auto','scroll'].includes(getComputedStyle(el).overflowY)){
+            el.scrollTop-=wheel*0.6;
+            return;
+          }
+        }
+        return;
+      }
+      const navigate=destination(node.closest('button[data-action]'));
+      if(navigate){
+        resetBrowse();
+        navigate();
+      }
+    };
+    schedule();
+  }
   const systemAppearance=window.matchMedia('(prefers-color-scheme: dark)');
   let publishedNativeAppearance='';
   function applyAppearance(value){
@@ -2106,8 +2180,8 @@
   systemAppearance.addEventListener('change',()=>applyAppearance(data.settings.appearance));
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
-  window.nxShown=()=>{panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxShown=()=>{resetBrowse();panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
+  window.nxHidden=()=>{resetBrowse();clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{

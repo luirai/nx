@@ -2146,9 +2146,10 @@ impl Service {
             }
             self.poll_mobile();
             #[cfg(windows)]
-            if self.has_pending_mobile_fragments() {
-                // Each turn drains remote control before issuing a fragment. A
-                // slow writer remains on its own thread while we poll its receipt.
+            if self.mobile_media_busy() {
+                // A scrolling stream needs timely capture and paint receipts
+                // even between fragments. The idle loop sleeps longer again
+                // once the interaction and its last fragment have settled.
                 std::thread::sleep(Duration::from_millis(4));
                 continue;
             }
@@ -2158,11 +2159,17 @@ impl Service {
     }
 
     #[cfg(windows)]
-    fn has_pending_mobile_fragments(&self) -> bool {
+    pub(crate) fn panel_media(&self) -> Option<crate::remote_media_channel::MediaChannels> {
+        self.mobile.as_ref().and_then(|mobile| mobile.media())
+    }
+
+    #[cfg(windows)]
+    fn mobile_media_busy(&self) -> bool {
         self.relay_task
             .as_ref()
             .is_some_and(|link| link.client.has_pending_fragments())
             || self.direct_session.as_ref().is_some_and(|session| session.has_pending_fragments())
+            || self.panel_media().is_some_and(|media| media.scrolling())
     }
 
     /// Drain the bounded listener queue and relay link on the service's

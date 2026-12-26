@@ -1,11 +1,13 @@
 """Phone launch, hand-off to a real window, keyboard and layout smoke tests."""
 import os
+from io import BytesIO
+from PIL import Image
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 from ui_remote_mobile_phase4 import (
     CATALOG, close_keyboard, draft_review, fn_bar, grant, setup, shortcut_phrases,
-    shortcuts_and_quality, stage, gestures,
+    shortcuts_and_quality, stage, gestures, select_editor, local_pointer,
 )
 
 
@@ -118,6 +120,49 @@ def picker_background(browser):
         ctx.close()
 
 
+def keyboard_paint(browser):
+    """An invisible editor can retain both its focus and its click target."""
+    for theme, motion in [('light', 'no-preference'), ('dark', 'no-preference'), ('dark', 'reduce')]:
+        ctx, p, errors = setup(browser, theme, 390, 844, reduced_motion=motion)
+        try:
+            stage(p)
+            p.locator('#keyboard').tap()
+            field, send = p.locator('#systemText'), p.locator('#commitText')
+            field.fill('检查输入')
+            # Simulate a keyboard that changes only the visual viewport.
+            p.evaluate("""() => {
+              Object.defineProperty(visualViewport,'height',{value:415,configurable:true});
+              visualViewport.dispatchEvent(new Event('resize'));
+            }""")
+            for shortcuts in [False, True]:
+                if shortcuts:
+                    p.locator('#fnKey').tap()
+                p.wait_for_function("""() => document.querySelector('#kbdSheet').getAnimations({subtree:true})
+                    .every(a=>a.playState!=='running')""")
+                expect(field).to_be_focused()
+                expect(send).to_be_enabled()
+                # Check the final composited pixels. A pointer-events:none
+                # overlay is invisible to DOM hit tests and accessibility APIs.
+                with Image.open(BytesIO(p.screenshot(scale='css'))) as shot:
+                    for item in (field, send):
+                        box=item.bounding_box()
+                        assert box['y']>=0 and box['y']+box['height']<=415.5, box
+                        left,top=round(box['x'])+6,round(box['y'])+6
+                        samples=[shot.getpixel((x,y))[0] for x in range(left,left+32)
+                                 for y in range(top,top+28)]
+                        assert max(samples)-min(samples)>90, (theme,shortcuts,item,box)
+            field.evaluate("""el=>{el.blur(); requestAnimationFrame(()=>el.focus({preventScroll:true}))}""")
+            p.wait_for_function("()=>document.activeElement.id==='systemText'")
+            expect(field).to_have_value('检查输入')
+            p.locator('#pad').tap()
+            expect(p.locator('#kbdSheet')).to_be_hidden()
+            assert p.evaluate("commands.every(m=>!['tap','text','key'].includes(m.type))")
+            assert not errors,errors
+        finally:
+            ctx.close()
+    print('OK system keyboard compositing after motion, light/dark, shortcuts, transient blur',flush=True)
+
+
 def pan_at_edge(browser):
     """Dragging towards an edge carries the cropped viewport, never the zoom level."""
     ctx, p, errors = setup(browser, 'light', 390, 844)
@@ -209,24 +254,54 @@ def quick_input(browser):
     try:
         stage(page)
         fn_bar(page)
-        page.set_viewport_size({'width': 390, 'height': 344})
-        for key in ['ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight']:
-            node = page.locator(f'#arrowKeys [data-key={key}]')
+        field = page.locator('#systemText')
+        field.fill('手机草稿')
+        for width in [320, 390]:
+            page.set_viewport_size({'width': width, 'height': 344})
+            page.wait_for_function("""() => {
+              const keys=[...document.querySelectorAll('#arrowKeys button,#selectAll,#manageShortcuts')];
+              const text=document.querySelector('#systemText').getBoundingClientRect();
+              return keys.length===8 && keys.every(key => {
+                const rect=key.getBoundingClientRect();
+                return rect.width>=44 && rect.height>=44 && rect.left>=0 && rect.right<=innerWidth
+                  && rect.top>=text.bottom && rect.bottom<=innerHeight
+                  && key.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+              });
+            }""")
+        buttons = {
+            'ArrowLeft': '向左', 'ArrowUp': '向上', 'ArrowDown': '向下', 'ArrowRight': '向右',
+            'Backspace': '电脑退格，删除光标前的字符', 'Delete': '电脑向后删除，删除光标后的字符',
+            'Ctrl+A': '全选电脑输入框内容',
+        }
+        for index, (key, label) in enumerate(buttons.items()):
+            node = page.locator(f'#quickBar [data-key="{key}"]')
+            expect(node).to_have_accessible_name(label)
             node.tap()
-            message = page.wait_for_function("k=>commands.find(m=>m.type==='key' && m.value===k)", arg=key).json_value()
+            message = page.wait_for_function("i=>commands.filter(m=>m.type==='key')[i]", arg=index).json_value()
+            assert (message['value'],message['windowId'],message['leaseId']) == (key,'editor','fixture')
             page.evaluate("m=>deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", message)
-            expect(page.locator('#systemText')).to_be_focused()
+            expect(field).to_be_focused()
+            expect(field).to_have_value('手机草稿')
+        # Custom shortcuts keep their draft guard. A hold never repeats deletion.
+        page.locator('#keys button').first.tap()
+        field.dispatch_event('compositionstart')
+        page.locator('#arrowKeys [data-key=Delete]').tap()
+        field.dispatch_event('compositionend')
+        page.locator('#arrowKeys [data-key=Backspace]').click(delay=605)
+        assert page.evaluate("commands.filter(m=>['text','key'].includes(m.type)).map(m=>m.value)") == list(buttons)
+        expect(field).to_have_value('手机草稿')
+        field.fill('')
         # A canceled horizontal swipe and a long hold must not eat the next local action.
         rail = page.locator('#keys').bounding_box()
         y = rail['y'] + rail['height']/2
-        page.mouse.move(rail['x'] + 270, y)
+        page.mouse.move(rail['x'] + rail['width'] - 20, y)
         page.mouse.down()
         page.mouse.move(rail['x'] + 30, y, steps=8)
         page.mouse.up()
         page.locator('#manageShortcuts').tap()
         expect(page.locator('#shortcutSheet')).to_be_visible()
         expect(page.locator('#addShortcut')).to_be_hidden()
-        assert page.evaluate("commands.filter(m=>m.type==='key').length") == 4
+        assert page.evaluate("commands.filter(m=>m.type==='key').length") == len(buttons)
         page.set_viewport_size({'width':390,'height':685})
         page.wait_for_function("() => document.getElementById('shortcutSheet').getAnimations({subtree:true}).every(a=>a.playState!=='running')")
         first, second = [page.locator('.reorder').nth(i).bounding_box() for i in range(2)]
@@ -240,9 +315,9 @@ def quick_input(browser):
         page.locator('#arrowKeys button').first.click(delay=605)
         page.locator('#manageShortcuts').tap()
         expect(page.locator('#shortcutSheet')).to_be_visible()
-        assert page.evaluate("commands.filter(m=>m.type==='key').length") == 4
+        assert page.evaluate("commands.filter(m=>m.type==='key').length") == len(buttons)
         assert not errors, errors
-        print('OK arrows, swipe, long press, settings, sorting', flush=True)
+        print('OK desktop arrows, delete, select all, draft, swipe, long press, settings, sorting', flush=True)
     finally:
         context.close()
 
@@ -331,9 +406,139 @@ def check(browser, width, height, theme, reduced):
         context.close()
 
 
+def control_sheets(browser):
+    """Changing control pages must leave every pixel of the live window visible."""
+    for width, height in [(360, 640), (844, 390), (640, 320)]:
+        ctx, p, errors = setup(browser, 'dark', width, height)
+        try:
+            status = dict(CATALOG['status'])
+            status['accounts'] = status['accounts'] + [
+                dict(status['accounts'][1], id=f'id-{i}', name=f'账号 {i}') for i in range(11)]
+            p.route('**/v2/status', lambda route: route.fulfill(json=status, headers={'X-NX': '2'}))
+            # The device page is also accessible before a remote target exists.
+            p.locator('#home').tap()
+            expect(p.locator('#accountSheet')).to_be_visible()
+            p.keyboard.press('Escape')
+            stage(p)
+            frame = p.locator('#stage')
+            original = frame.screenshot(scale='css')
+            bounds = frame.bounding_box()
+
+            def opened(trigger, name):
+                p.locator(trigger).tap()
+                sheet = p.locator('#' + name)
+                expect(sheet).to_be_visible()
+                box = sheet.bounding_box()
+                assert frame.bounding_box() == bounds
+                assert frame.screenshot(scale='css') == original, name
+                axis, extent = ('x', 'width') if width > height else ('y', 'height')
+                assert box[axis] >= bounds[axis] + bounds[extent], (name, box, bounds)
+                assert box['x'] + box['width'] <= width + .5 and box['y'] + box['height'] <= height + .5
+                if name != 'filmstripTray':
+                    assert sheet.locator('.sh-body').evaluate(
+                        'el=>el.clientHeight>=44 && el.scrollWidth<=el.clientWidth+1'), name
+
+            def scroll_end(name):
+                assert p.locator('#' + name + ' .sh-body').evaluate("""el=>{
+                  el.scrollTop=el.scrollHeight;
+                  const row=el.lastElementChild.getBoundingClientRect();
+                  const box=el.getBoundingClientRect();
+                  return el.scrollTop>0 && row.bottom<=box.bottom+1 && row.bottom>box.top;
+                }"""), name
+
+            opened('#pick', 'filmstripTray')
+            p.keyboard.press('Escape')
+            opened('#more', 'overlaySheet')
+            opened('[data-open=connectionSheet]', 'connectionSheet')
+            opened('#connectionSheet [data-back]', 'overlaySheet')
+            opened('#shortcuts', 'shortcutSheet')
+            scroll_end('shortcutSheet')
+            if width < height:
+                p.locator('#newShortcut').tap()
+                p.locator('#shortcutName').fill('快捷项')
+                # Opening the IME moves the viewport after the field has focus.
+                p.evaluate("""()=>{
+                  Object.defineProperties(visualViewport,{
+                    height:{value:346,configurable:true},offsetTop:{value:107,configurable:true}
+                  });
+                  visualViewport.dispatchEvent(new Event('resize'));
+                }""")
+                p.wait_for_function("""()=>{
+                  const sheet=document.querySelector('#shortcutSheet');
+                  const area=sheet.querySelector('.sh-body').getBoundingClientRect();
+                  const input=document.querySelector('#shortcutName').getBoundingClientRect();
+                  return area.bottom<=453 && input.top>=area.top-1 && input.bottom<=area.bottom+1 &&
+                    sheet.getBoundingClientRect().top>=document.querySelector('#stage').getBoundingClientRect().bottom;
+                }""")
+                p.evaluate("""()=>{
+                  delete visualViewport.height; delete visualViewport.offsetTop;
+                  visualViewport.dispatchEvent(new Event('resize'));
+                }""")
+            p.keyboard.press('Escape')
+            opened('#more', 'overlaySheet')
+            opened('#options', 'actionsSheet')
+            opened('#devicesButton', 'accountSheet')
+            p.locator('#panel [data-section=accounts] summary').tap()
+            expect(p.locator('.pool-list .pool-item')).to_have_count(11)
+            scroll_end('accountSheet')
+            opened('#scan', 'pairSheet')
+            # Tapping outside consumes this contact instead of clicking the PC.
+            p.touchscreen.tap(round(bounds['x'] + 12), round(bounds['y'] + 12))
+            expect(p.locator('#pairSheet')).to_be_hidden()
+            assert p.evaluate("commands.every(m=>!['tap','mouse_down','mouse_up'].includes(m.type))")
+            assert not errors, errors
+        finally:
+            ctx.close()
+    print('OK live picture undimmed, nested control sheets and scroll limits', flush=True)
+
+
+def pointer_hit_test(browser):
+    """The hot spot, magnifier and acknowledgement must agree on the point."""
+    ctx, p, errors = setup(browser, 'dark', 390, 844)
+    try:
+        grant(p, select_editor(p, overlay=True))
+        pad = p.locator('#trackpad').bounding_box()
+        x, y = pad['x'] + 65, pad['y'] + 132
+        p.mouse.move(x, y)
+        p.mouse.down()
+        p.mouse.move(x+265, y-120)
+        p.mouse.up()
+        expect(p.locator('#aim')).to_be_visible()
+        pointer = p.locator('#pointer').bounding_box()
+        assert pointer['width'] <= 14 and pointer['height'] <= 17
+        p.touchscreen.tap(x, y)
+        tap = p.evaluate("commands.filter(m=>m.type==='tap').at(-1)")
+        assert tap['x'] > .94 and tap['y'] < .09, tap
+        assert p.locator('#tapMark').is_hidden()
+        hit = p.evaluate("""tap=>{
+          deliver({...tap,type:'ack'});
+          const tip=document.querySelector('#pointer path'), pad=document.querySelector('#tapMark');
+          const point=new DOMPoint(2,2).matrixTransform(tip.getScreenCTM());
+          const rect=pad.getBoundingClientRect();
+          return [!pad.hidden, Math.hypot(point.x-rect.x-rect.width/2,point.y-rect.y-rect.height/2)];
+        }""", tap)
+        assert hit[0] and hit[1] < 1, hit
+        expect(p.locator('#tapMark')).to_be_hidden()
+        p.touchscreen.tap(x,y)
+        p.evaluate("""()=>deliver({...commands.filter(c=>c.type==='tap').at(-1),
+                      type:'rejected',error:'display_panel_blocked'})""")
+        expect(p.locator('#notice')).to_have_text('此操作需在电脑上完成')
+        screen = p.locator('#pad').bounding_box()
+        assert p.locator('#notice').bounding_box()['y'] > screen['y'] + screen['height']
+        assert p.locator('#tapMark').is_hidden() and p.locator('#aim').is_hidden()
+        assert not errors, errors
+        print('OK cursor hotspot, loupe, accepted tap and protected panel', flush=True)
+    finally:
+        ctx.close()
+
+
 if __name__ == '__main__':
     with sync_playwright() as driver:
         browser = driver.chromium.launch(executable_path=os.environ['NX_BROWSER'])
+        local_pointer(browser)
+        pointer_hit_test(browser)
+        control_sheets(browser)
+        keyboard_paint(browser)
         display_theme(browser)
         refresh_draft(browser)
         gestures(browser)

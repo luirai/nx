@@ -241,17 +241,31 @@ export function shortcuts(execute) {
     if (enabled && supported(item) && execute(item, e) && e.currentTarget.matches('.quick-cap'))
       motion(e.currentTarget,[{opacity:.7},{opacity:1}],'--dur-press');
   }
-  const directions = ['ArrowLeft', 'ArrowUp', 'ArrowDown', 'ArrowRight'].map(value => {
+  // Fixed desktop editing controls stay outside the user-sorted shortcut rail.
+  $('arrowKeys').setAttribute('aria-label', '电脑方向与删除键');
+  const editingKeys = [
+    ['ArrowLeft', '向左'], ['ArrowUp', '向上'], ['ArrowDown', '向下'], ['ArrowRight', '向右'],
+    ['Backspace', '电脑退格，删除光标前的字符'], ['Delete', '电脑向后删除，删除光标后的字符'],
+    ['Ctrl+A', '全选电脑输入框内容'],
+  ].map(([value, label]) => {
     const item = {kind: 'keys', value};
-    const key = action('arrow', arrows[value][1], e => attempt(item, e));
+    const key = button('quick-cap', '', e => attempt(item, e));
     key.dataset.key = value;
-    key.className = 'quick-cap';
-    $('arrowKeys').append(key);
+    key.setAttribute('aria-label', label);
+    key.title = label;
+    if (value === 'Ctrl+A') {
+      key.id = 'selectAll';
+      key.textContent = '全选';
+      $('keys').before(key);
+    } else {
+      key.append(icon(arrows[value] ? 'arrow' : 'backspace'));
+      $('arrowKeys').append(key);
+    }
     return {key, item};
   });
   function render() {
     $('shortcutCount').textContent = items.length + ' 项';
-    for (const {key, item} of directions) key.disabled = !enabled || !supported(item);
+    for (const {key, item} of editingKeys) key.disabled = !enabled || !supported(item);
     rail.destroy();
     rail.track.replaceChildren();
     for (const item of items) {

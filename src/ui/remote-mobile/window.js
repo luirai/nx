@@ -9,6 +9,7 @@ import {playback} from './rtc.js?v=__NXV__';
 import {relay,directLabel} from './relay.js?v=__NXV__';
 import {frameFragments,fragmentsProtocol,physicalPicture} from './media.js?v=__NXV__';
 
+const frameDuration=Math.round(1e6/30);
 const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
@@ -74,7 +75,7 @@ export function annexPlayer(ack,valid,draw,offer){
         if(format===baselineProtocol&&(image.displayWidth!==width||image.displayHeight!==height)){
           image.close();reset('jpeg');return;
         }
-        const id=Math.round(image.timestamp/55556),row=pending.get(id);
+        const id=Math.round(image.timestamp/frameDuration),row=pending.get(id);
         if(!row||row.image){image.close();reset('jpeg');return}
         row.image=image;
         row.raf=requestAnimationFrame(()=>{
@@ -116,7 +117,7 @@ export function annexPlayer(ack,valid,draw,offer){
       if(!decoder)init(meta,videoConfig);
       if(pending.size===1)watchdog();
       decoder.decode(new EncodedVideoChunk({type:meta.key?'key':'delta',
-        timestamp:id*55556,duration:55556,data:bytes}));
+        timestamp:id*frameDuration,duration:frameDuration,data:bytes}));
     }catch{reset('jpeg')}
   }
   return {push,reset,prepare};
@@ -244,6 +245,29 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function inputLease(){
     return !selection&&!privateMode&&!suspended&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
   }
+  // Count unique browser paint opportunities, not received packets, decoder
+  // outputs or animation callbacks for multiple pictures in one refresh.
+  let scrollRun;
+  function scrolling(now){
+    if(!scrollRun||now-scrollRun.last>400)scrollRun={start:now,frames:0};
+    scrollRun.last=now;
+  }
+  function scrollPaint(meta){
+    const run=scrollRun;
+    if(!run||meta.image?.kind==='repeat'||run.queued||performance.now()-run.last>400)return;
+    run.queued=true;
+    requestAnimationFrame(time=>{
+      run.queued=false;
+      if(run!==scrollRun||document.hidden||time<run.start)return;
+      run.frames++;
+      const elapsed=time-run.start;
+      if(elapsed>=1000){
+        $('#scrollRate').textContent=(1000*run.frames/elapsed).toFixed(1)+' 帧/秒';
+        $('#recentScroll').hidden=false;
+        run.start=time;run.frames=0;
+      }
+    });
+  }
   function send(type,value,extras={},before){
     if(!inputLease())return;
     if(type==='move'){
@@ -270,6 +294,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const nextSeq=rtcLive&&type==='move'?undefined:seq+1;
     const moveId=moving+Number(type==='move');
     if(player.send({type,value,...args,leaseId:lease,moveId,seq:nextSeq,generation:control?.generation,protection:frame.protection,windowId:active,epoch:frame.epoch,frameId:frame.frameId,...binding(frame),...mediaVersion()})===false)return;
+    if(type==='wheel')scrolling(performance.now());
     moving=moveId;
     if(nextSeq!==undefined)seq=nextSeq;
     if(receipt&&nextSeq!==undefined){
@@ -352,6 +377,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let control,masked=false,protectedMedia=false;
   const mediaVersion=()=>versioned?{media_epoch:mediaEpoch}:{};
   function clearCanvas(){
+    scrollRun=null;$('#recentScroll').hidden=true;
     fragments?.clear();
     picture.reset();hdPicture=false;
     canvas.hidden=true;
@@ -612,9 +638,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
     frame=meta;drawnAt=performance.now();
+    scrollPaint(meta);
     if(meta.frameBinding===frameBinding)bound=true;
     syncScreenLease();
-    view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
+    if(!meta.fragmented||rtc)view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
     view.control(permitted);
     if(first)badge();
     if(meta.targetId||versioned){
@@ -648,7 +675,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:'auto',stillJpeg:true,revision:++viewportRevision};
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay||versioned?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
-      ...(versioned?{mediaFragments:fragmentsProtocol,viewport:initialViewport}:{})});
+      ...(versioned?{mediaFragments:fragmentsProtocol,paintWindow:'ordered-v1',viewport:initialViewport}:{})});
     ws.binaryType='arraybuffer';
     const lost=()=>{
       if(ws!==frames)return;
@@ -681,7 +708,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     watch=setTimeout(lost,18000);
     ws.onerror=ws.onclose=lost;
     const valid=meta=>ws===frames&&accepts(meta)&&!masked&&!rtcLive&&control?.state!=='TERMINATED'&&
-      !(meta.protection<control?.protection)&&(!meta.fragmented||assembler.current(meta.media_epoch,meta.epoch,meta.frameId));
+      !(meta.protection<control?.protection)&&(!meta.fragmented||assembler.current(meta.media_epoch,meta.epoch,meta.frameId,true));
     let orderedEpoch,lastPing=-Infinity;
     const ackFrame=(ack,video,meta)=>{
       if(ws!==frames)return;
@@ -728,7 +755,32 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const decoder=annex=annexPlayer(ackFrame,valid,paint,selectedOffer);
     const assembler=fragments=frameFragments((media,epoch)=>ws===frames&&versioned&&!masked&&
       (selection?media===selection.media_epoch:media===mediaEpoch&&epoch>=captureEpoch));
-    let latest;
+    // ImageBitmap decoding may resolve out of order. Serialize bitmap paints
+    // and acknowledgements, never carrying the queue across a capture fence.
+    let bitmapQueue=Promise.resolve(),bitmapEpoch,queuedImages=0;
+    function resetImages(){
+      bitmapEpoch=undefined;bitmapQueue=Promise.resolve();queuedImages=0;
+    }
+    async function paintBitmap(meta,buffer,len,queue){
+      const kind=meta.image?.kind;
+      if(kind==='repeat'){
+        const shown=frame?.fragmented&&frame.frameId===meta.image.base&&frame.epoch===meta.epoch&&
+          frame.media_epoch===meta.media_epoch&&meta.image.revision===viewportReport?.revision;
+        if(shown)paint(meta,null);
+        ackFrame(meta.frameId,shown?undefined:'idr',meta);
+        return;
+      }
+      const bytes=new Uint8Array(buffer,4+len);
+      const image=await createImageBitmap(new Blob([bytes],{type:kind==='png'?'image/png':'image/jpeg'}));
+      try{
+        if(ws!==frames||queue!==bitmapEpoch)return;
+        if(!valid(meta)||(isRefinement(meta.image)&&meta.image.revision!==viewportReport?.revision)){
+          ackFrame(meta.frameId,versioned||orderedEpoch!==undefined?'idr':undefined,meta);return;
+        }
+        paint(meta,image);
+        ackFrame(meta.frameId,undefined,meta);
+      }finally{image.close()}
+    }
     ws.onmessage=async e=>{
       if(ws!==frames)return;
       try{
@@ -765,26 +817,23 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         if(valid(meta))boundary(meta);
         if(meta.video){
           if(!selectedOffer){ackFrame(meta.frameId,'jpeg',meta);return}
-          latest=meta;decoder.push(meta,new Uint8Array(buffer,4+len));return;
+          if(bitmapEpoch)resetImages();
+          decoder.push(meta,new Uint8Array(buffer,4+len));return;
         }
-        decoder.reset('idr');latest=meta;
-        const kind=meta.image?.kind;
-        if(kind==='repeat'){
-          const shown=frame?.fragmented&&frame.frameId===meta.image.base&&frame.epoch===meta.epoch&&
-            frame.media_epoch===meta.media_epoch&&meta.image.revision===viewportReport?.revision;
-          if(shown)paint(meta,null);
-          ackFrame(meta.frameId,shown?undefined:'idr',meta);
-          return;
+        decoder.reset('idr');
+        if(!bitmapEpoch||bitmapEpoch.media!==meta.media_epoch||bitmapEpoch.epoch!==meta.epoch||
+            bitmapEpoch.protection!==meta.protection||bitmapEpoch.target!==meta.targetId){
+          resetImages();
+          bitmapEpoch={media:meta.media_epoch,epoch:meta.epoch,protection:meta.protection,target:meta.targetId};
         }
-        const isStill=isRefinement(meta.image);
-        const image=await createImageBitmap(new Blob([buffer.slice(4+len)],{type:kind==='png'?'image/png':'image/jpeg'}));
-        if(ws!==frames){image.close();return}
-        if(!valid(meta)||(meta.fragmented&&latest!==meta)||
-           (isStill&&meta.image.revision!==viewportReport?.revision)){
-          image.close();ackFrame(meta.frameId,versioned||orderedEpoch!==undefined?'idr':undefined,meta);return;
-        }
-        try{paint(meta,image)}finally{image.close()}
-        ackFrame(meta.frameId,undefined,meta);
+        const queue=bitmapEpoch;
+        if(++queuedImages>3)throw Error('bitmap backlog');
+        bitmapQueue=bitmapQueue.then(async()=>{
+          if(queue!==bitmapEpoch||ws!==frames)return;
+          try{await paintBitmap(meta,buffer,len,queue)}
+          finally{if(queue===bitmapEpoch)queuedImages--}
+        });
+        await bitmapQueue;
       }catch{lost()}
     };
   }
@@ -823,7 +872,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
   }
-  const api={stopFiles:fileUI.stop,forgetDrafts:keyboardUI.forgetDrafts,get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
+  const api={stopFiles:fileUI.stop,forgetDrafts:keyboardUI.forgetDrafts,get transferring(){return fileUI.transferring},get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
     restoring=!ready;badge();
@@ -919,7 +968,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(m.type==='rejected'){
       if(m.error==='move_skipped'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)return;
       if(m.error==='display_target_blocked'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)
-        note('请先点选当前屏幕中的可操作窗口');
+        note('此位置暂时无法操作');
+      if(m.error==='display_panel_blocked'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)
+        note('此操作需在电脑上完成');
       if(m.error==='cleanup_pending')note('电脑正在释放按键，请稍候');
       view.cancel();
     }

@@ -5,6 +5,7 @@ const paths = {
   history: '<path d="M3 5v5h5M3.4 10a9 9 0 1 1 2 8M12 7v5l3.5 2"/>',
   grip: '<path stroke-width="3" d="M9 6h.1M15 6h.1M9 12h.1M15 12h.1M9 18h.1M15 18h.1"/>',
   arrow: '<path d="M3.5 12h17M13 4.5l7.5 7.5-7.5 7.5"/>',
+  backspace: '<path d="M9 4.5h10.5a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5H9a2 2 0 0 1-1.6-.8L2 12l5.4-6.7A2 2 0 0 1 9 4.5Z"/><path d="m11 9 6 6m0-6-6 6"/>',
   reorder: '<path d="M5 7.5h14M5 12h14M5 16.5h14"/>',
   remove: '<path d="M4 6h16m-14 0 1 15h10l1-15M9 6V3h6v3m-5 4v7m4-7v7"/>',
   back: '<path d="m14 6-6 6 6 6"/>',
