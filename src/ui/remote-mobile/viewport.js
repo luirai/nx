@@ -581,7 +581,7 @@ export function tools(cancel,film,keyboard){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
   let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
   function close(restore=false,replacing=false){
-    cancel();keyboard.cancelVoice();
+    cancel();
     if(dialog){
       endDrag();
       unpin?.();unpin=null;
@@ -591,7 +591,7 @@ export function tools(cancel,film,keyboard){
       dialog=null;
       if(!replacing){
         presence(backdrop,false);
-        header.inert=deck.inert=false;
+        header.inert=deck.inert=$('#windowHome').inert=false;
       }
       if(restore===true)workspaceOpener?.focus({preventScroll:true});
       opener=null;
@@ -610,12 +610,16 @@ export function tools(cancel,film,keyboard){
     presence(dialog,true);
     if(id==='actionsSheet'||id==='filmstripTray')unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
-    header.inert=deck.inert=true;
+    header.inert=deck.inert=$('#windowHome').inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
     dialog.dispatchEvent(new Event('sheetopen'));
-    dialog.querySelector('[data-close]').focus({preventScroll:true});
+    dialog.tabIndex=-1;
+    dialog.focus({preventScroll:true});
   }
-  $('#pick').onclick=()=>open('filmstripTray',$('#pick'));
+  $('#pick').onclick=()=>{
+    if(page.classList.contains('landing'))$('#pick').dispatchEvent(new Event('searchwindows'));
+    else open('filmstripTray',$('#pick'));
+  };
   backdrop.onclick=()=>close(true);
   page.addEventListener('click',e=>{
     const source=e.target.closest('[data-open]');

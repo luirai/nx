@@ -537,6 +537,9 @@ pub mod input;
 mod encoder;
 pub use encoder::MftEncoder;
 
+mod icons;
+pub use icons::{window_details, WindowDetails};
+
 mod jpeg;
 pub use jpeg::JpegEncoder;
 

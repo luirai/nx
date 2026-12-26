@@ -352,9 +352,9 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
 pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
     list.set("mediaSessions", Json::Bool(media.is_some()));
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
-        let windows = windows
-            .into_iter()
-            .take(12)
+        let entries: Vec<_> = windows.into_iter().take(12).collect();
+        let windows = entries
+            .iter()
             .map(|entry| {
                 let title: String = entry.title.chars().take(96).collect();
                 Json::object([
@@ -368,7 +368,88 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
         list.set("windows", Json::Array(windows));
         list.set("supported", Json::Bool(true));
         list.set("note", Json::from(""));
+        #[cfg(windows)]
+        {
+            let ids = entries.iter().map(|entry| entry.id).collect();
+            let (icons, names) = nx_win::in_process::window_details(ids)
+                .into_iter()
+                .map(|details| (details.png, details.app))
+                .unzip();
+            add_window_details(list, icons, names);
+        }
     }
+}
+
+// Keep all titles and IDs even when artwork would exceed the relay record.
+// directControl is appended by the relay client *after* the list is assembled.
+#[cfg(any(windows, test))]
+fn add_window_details(list: &mut Json, icons: Vec<Option<Vec<u8>>>, names: Vec<Option<String>>) {
+    const LIST_BYTES: usize = 32_768 - 16 - br#","directControl":false"#.len();
+    let Ok(bytes) = list.to_bytes() else { return };
+    let mut remaining = LIST_BYTES.saturating_sub(bytes.len());
+    let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else {
+        return;
+    };
+    for (row, icon) in rows.iter_mut().zip(icons) {
+        if let Some(raw) = icon.filter(|image| !image.is_empty() && image.len() <= 2400) {
+            let data = base64::encode(&raw);
+            let size = br#","iconPng":"""#.len() + data.len();
+            if size <= remaining {
+                row.set("iconPng", data.into());
+                remaining -= size;
+            }
+        }
+    }
+    // Only use space left after all available icons. Count UTF-8 and escaping
+    // on the wire, not the number of characters in the localized name.
+    for (row, app) in rows.iter_mut().zip(names) {
+        if let Some(app) = app {
+            let value = Json::from(app);
+            let Ok(encoded) = value.to_bytes() else {
+                continue;
+            };
+            let size = br#","app":"#.len() + encoded.len();
+            if size <= remaining {
+                row.set("app", value);
+                remaining -= size;
+            }
+        }
+    }
+}
+
+#[test]
+fn icons_never_displace_window_metadata_or_overflow_relay() {
+    let rows = (0..12)
+        .map(|n| {
+            Json::object([
+                ("id", Json::Int(n)),
+                ("title", Json::from("测试窗口".repeat(24))),
+            ])
+        })
+        .collect();
+    let mut list = Json::object([("windows", Json::Array(rows))]);
+    let mut packed = list.clone();
+    let names = vec![Some("示例 \"App\"".to_owned()); 12];
+    add_window_details(&mut packed, vec![Some(vec![42; 1400]); 12], names.clone());
+    assert!(packed
+        .get("windows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|w| w.contains_key("iconPng") && w.str_at("app") == Some("示例 \"App\"")));
+    let mut icons = vec![Some(vec![42; 2400]); 12];
+    icons[0] = Some(vec![42; 2401]);
+    add_window_details(&mut list, icons, names);
+    list.set("directControl", Json::Bool(false));
+    assert!(list.to_bytes().unwrap().len() + 16 <= 32_768);
+    let rows = list.get("windows").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    assert!(!rows[0].contains_key("iconPng"));
+    assert_eq!(rows[1].str_at("iconPng").unwrap().len(), 3200);
+    assert!(!rows[11].contains_key("iconPng"));
+    assert_eq!(rows[11].int_at("id"), Some(11));
+    assert_eq!(rows[11].str_at("title").unwrap().chars().count(), 96);
 }
 
 fn upgrade(

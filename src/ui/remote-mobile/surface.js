@@ -213,22 +213,95 @@ export function directory(select){
   function enter(w){
     if(rows.includes(w)&&!document.hidden)select(w.id);
   }
+  // Keep the very same controls on the landing page and in the switcher.
+  // This way selection, refresh, permissions and search always share a catalogue.
+  const page=$('#screen'),home=$('#windowHome'),tray=$('#filmstripTray'),pick=$('#pick');
+  const searchRow=search.closest('label'),refresh=$('#refresh'),state=$('#stateCard');
+  const listHead=home.querySelector('.list-head'),switchHead=tray.querySelector('.sh-head');
+  let landing;
+  function searchHome(open){
+    searchRow.hidden=!open;
+    home.classList.toggle('searching',open);
+    pick.setAttribute('aria-label',open?'取消搜索':'搜索窗口');
+    pick.setAttribute('aria-expanded',String(open));
+    if(open)search.focus({preventScroll:true});
+    else {search.value='';search.blur();film()}
+  }
+  pick.addEventListener('searchwindows',()=>searchHome(searchRow.hidden));
+  search.addEventListener('keydown',e=>{
+    if(landing&&e.key==='Escape'){e.preventDefault();searchHome(false);pick.focus({preventScroll:true})}
+  });
+  function mount(atHome){
+    if(landing===atHome)return;
+    landing=atHome;
+    search.value='';
+    page.classList.toggle('landing',landing);
+    home.classList.remove('searching');
+    pick.setAttribute('aria-label',landing?'搜索窗口':'选择窗口');
+    pick.setAttribute('aria-controls',landing?'windowSearch':'filmstripTray');
+    pick.setAttribute('aria-expanded','false');
+    searchRow.hidden=landing;
+    if(landing){
+      pick.removeAttribute('aria-haspopup');
+      $('#displaySlot').append(main);
+      listHead.append(refresh);
+      $('#appList').append(searchRow,state,list);
+    }else{
+      pick.setAttribute('aria-haspopup','dialog');
+      switchHead.querySelector('[data-close]').before(main,refresh);
+      tray.append(list,searchRow);
+      $('#bar').before(state);
+    }
+  }
+  mount(true);
+
+  // Decode only bounded icons supplied with this computer's authenticated list.
+  // Reuse decoded pixels on search and when a window moves into the header.
+  const symbols=new Map();
+  async function decode(encoded){
+    const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+    const header=new DataView(bytes.buffer);
+    if(header.getUint32(16)!==24||header.getUint32(20)!==24)return;
+    const data=new Blob([bytes],{type:'image/png'});
+    let image,uri;
+    try{
+      if(typeof createImageBitmap==='function'){
+        try{image=await createImageBitmap(data)}catch{}
+      }
+      if(!image){
+        image=new Image();
+        image.src=uri=URL.createObjectURL(data);
+        await image.decode();
+      }
+      const canvas=document.createElement('canvas');
+      canvas.width=canvas.height=24;
+      const ctx=canvas.getContext('2d');
+      ctx.drawImage(image,0,0);
+      return canvas;
+    }finally{
+      image?.close?.();
+      if(uri)URL.revokeObjectURL(uri);
+    }
+  }
   function identity(w){
     const badge=el('win-icon');
-    badge.append(icon(isScreen(w)?'desktop':'window'));
-    if(!isScreen(w)&&typeof w.iconPng==='string'&&w.iconPng.length<=3200&&w.iconPng.startsWith('iVBORw0KGgo')){
-      try{
-        const bytes=Uint8Array.from(atob(w.iconPng),c=>c.charCodeAt(0));
-        const header=new DataView(bytes.buffer);
-        if(header.getUint32(16)===24&&header.getUint32(20)===24){
-          createImageBitmap(new Blob([bytes],{type:'image/png'})).then(image=>{
-            const canvas=document.createElement('canvas');
-            canvas.width=canvas.height=24;
-            canvas.getContext('2d').drawImage(image,0,0);
-            image.close();badge.replaceChildren(canvas);
-          }).catch(()=>{});
-        }
-      }catch{}
+    badge.setAttribute('aria-hidden','true');
+    if(isScreen(w)){badge.append(icon('desktop'));return badge}
+    badge.classList.add('fallback');
+    badge.textContent=Array.from((w.app||w.label||w.title||'').trim())[0]?.toUpperCase()||'·';
+    const data=w.iconPng;
+    if(typeof data==='string'&&data.length<=3200&&data.startsWith('iVBORw0KGgo')){
+      if(!symbols.has(data)){
+        if(symbols.size>=48)symbols.delete(symbols.keys().next().value);
+        symbols.set(data,decode(data).catch(()=>null));
+      }
+      symbols.get(data).then(image=>{
+        if(!image||!badge.isConnected)return;
+        const canvas=image.cloneNode();
+        canvas.getContext('2d').drawImage(image,0,0);
+        badge.classList.remove('fallback');
+        badge.replaceChildren(canvas);
+      });
     }
     return badge;
   }
@@ -239,11 +312,13 @@ export function directory(select){
     const groups=new Map();
     for(const row of rows){
       const screen=isScreen(row),name=screen?'其他屏幕':'应用窗口';
-      if((row===primary&&!query)||!([row.label,row.title,row.app].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)))continue;
+      if((row===primary&&(landing||!query))||!([row.label,row.title,row.app].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)))continue;
       if(!groups.has(name))groups.set(name,[]);
       groups.get(name).push(row);
     }
     list.replaceChildren();
+    $('#appCount').textContent=String(groups.get('应用窗口')?.length||'');
+    home.classList.toggle('with-display',!!primary);
     for(const [label,items] of groups){
       const group=el('win-section'),card=el('card win-list');
       for(const w of items){
@@ -261,7 +336,7 @@ export function directory(select){
         }
         card.append(b);
       }
-      if(groups.size>1)group.append(el('section-label',label,'h3'));
+      if((!landing&&groups.size>1)||(landing&&label==='其他屏幕'))group.append(el('section-label',label,'h3'));
       group.append(card);list.append(group);
     }
     if(!groups.size)list.append(el('empty-windows',query?'没有匹配的窗口':'暂无可选窗口'));
@@ -271,11 +346,12 @@ export function directory(select){
   $('#filmstripTray').addEventListener('sheetclose',()=>{search.value=''});
   main.disabled=true;
   return {clear,snapshot,film,bind(next){
-    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName)clear();
+    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear()}
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
     const changed=selected&&selected!==current;
     rows=items;current=selected;
+    mount(!current);
     for(const id of cache.keys())if(!rows.some(w=>key(w.id)===id))expire(id);
     const displays=rows.filter(isScreen);
     primary=displays.find(w=>w.primary)||displays[0];
@@ -285,6 +361,9 @@ export function directory(select){
     const target=rows.find(w=>w.id===selected);
     if(primary&&primary===target)main.setAttribute('aria-current','true');
     else main.removeAttribute('aria-current');
+    const mark=$('#activeIcon');
+    mark.replaceChildren();
+    if(target)mark.append(identity(target));
     $('#cTargetName').textContent=target?.app||target?.label||fallbackTitle||'选择窗口';
     if(changed)motion($('#pick .target-face'),[
       {opacity:.55,transform:'translateY(3px) scale(.96)'},{opacity:1,transform:'none'}

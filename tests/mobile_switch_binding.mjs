@@ -75,7 +75,7 @@ test('the selected window receives one explicit activation on its fresh capture 
   assert.equal(f.sent.at(-1).automatic,true);
 });
 
-test('a failed selection opens the picker without activating an older committed target',()=>{
+test('a failed selection returns to the window list without activating an older committed target',()=>{
   const f=fixture();
   f.select('b');f.select('c');
   const [b,c]=f.sent;
@@ -89,7 +89,7 @@ test('a failed selection opens the picker without activating an older committed 
   f.reply(late);
   assert.deepEqual([...f.state()],['',1,0,true]);
   assert.deepEqual([...f.updates.at(-1)],['','']);
-  assert.deepEqual(f.prompts,['pick']);
+  assert.deepEqual(f.prompts,[]);
   f.select('a');
   assert.deepEqual(f.sent.map(m=>m.windowId),['b','c']);
   assert.deepEqual(f.opened,['a']);
@@ -100,7 +100,7 @@ test('an empty authoritative binding clears the stale target so it can be opened
   f.select('c');
   f.reply({...f.sent[0],type:'targetSelected',error:'capture_unavailable',binding:null});
   assert.equal(f.state()[0],'');
-  assert.deepEqual(f.prompts,['pick']);
+  assert.deepEqual(f.prompts,[]);
   f.select('a');
   assert.deepEqual(f.opened,['a']);
 });

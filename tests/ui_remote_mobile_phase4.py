@@ -89,8 +89,7 @@ def setup(browser, theme, width=390, height=844, migration=False, resume_enabled
 
 
 def select_editor(page, overlay=False):
-    page.locator('#pick').tap()
-    page.locator('#choices [data-target=editor]').tap()
+    page.locator('#screen.landing #choices [data-target=editor]').tap()
     page.wait_for_function('() => !!window.hello')
     page.evaluate('async overlay => feed(await records({id:1,overlay}))', overlay)
     claim = page.wait_for_function("() => commands.find(m=>m.type==='acquire')").json_value()
@@ -134,12 +133,11 @@ def close_keyboard(page):
     expect(page.locator('#quickBar')).to_be_hidden()
 
 
-
 def layout(page, theme):
     result = page.evaluate("""() => {
       const root = getComputedStyle(document.documentElement);
       const visible = [...document.querySelectorAll('button')].filter(el =>
-        el.getClientRects().length && !el.closest('[inert]'));
+        el.getClientRects().length && !el.closest('[inert]') && !el.matches('.sheet-dismiss:not(:focus-visible)'));
       const tooSmall = visible.filter(el => {
         const {width,height} = el.getBoundingClientRect();
         return width < 44 || height < 44;
@@ -149,7 +147,7 @@ def layout(page, theme):
     }""")
     assert result['width'] == result['viewport'] and not result['tooSmall'], result
     assert result['appearance'] == theme, result
-    assert result['canvas'].lower() == {'light': '#f1f3f6', 'dark': '#101214'}[theme], result
+    assert result['canvas'].lower() == {'light': '#ffffff', 'dark': '#111214'}[theme], result
 
 
 def settings(page):
@@ -175,6 +173,9 @@ def screenshot(page, name, theme):
 
 def visual(browser, theme):
     context, page, errors = setup(browser, theme, resume_enabled=True)
+    expect(page.locator('#screen.landing #choices')).to_be_visible()
+    layout(page, theme)
+    screenshot(page, '00-home', theme)
     stage(page)
     layout(page, theme)
     official = (ROOT / 'src/assets/nx-mark.svg').read_text(encoding='utf-8')
@@ -199,12 +200,13 @@ def visual(browser, theme):
         return p.offsetHeight>=44 && app.bottom<=host.top && Math.abs(app.left-host.left)<1;
     }''')
     expect(page.locator('#bar button:visible')).to_have_count(0)
-    for selector in ('#bar #split', '.c-top #full', '.c-top #more', '#talkBar #files', '#talkBar #keyboard'):
+    for selector in ('#bar #split', '.c-top #full', '.c-top #more', '#inputBar #files', '#inputBar #keyboard'):
         expect(page.locator(selector)).to_be_visible()
-    expect(page.locator('#talkBar button:visible')).to_have_count(3)
+    expect(page.locator('#inputBar button:visible')).to_have_count(3)
+    assert page.locator('#inputBar').bounding_box()['height'] >= 60
     expect(page.locator('#edgeWheel')).to_be_visible()
     expect(page.locator('#split')).to_have_attribute('aria-orientation', 'horizontal')
-    expect(page.locator('#talkHold')).to_be_enabled()
+    expect(page.locator('#openEditor')).to_be_enabled()
     expect(page.locator('#kbdSheet')).to_be_hidden()
     expect(page.locator('#quickBar')).to_be_hidden()
     expect(page.locator('#quotaBadge')).to_be_hidden()
@@ -229,7 +231,9 @@ def visual(browser, theme):
     for selector in ('#stagePaste', '#control', '#historyButton', '#devicesButton', '#settingsButton'):
         expect(page.locator('#actionsSheet ' + selector)).to_be_visible()
     expect(page.locator('#zoomPill')).to_be_hidden()
-    page.locator('#actionsSheet [data-close]').tap()
+    page.locator('.sheet-backdrop').tap(position={'x': 5, 'y': 5})
+    expect(page.locator('#actionsSheet')).to_be_hidden()
+    expect(page.locator('#more')).to_be_focused()
 
     split = page.get_by_role('separator')
     split.focus()
@@ -263,7 +267,7 @@ def visual(browser, theme):
     assert abs(tray['y']-picker['y']-picker['height']-8)<1 and tray['x']+tray['width']<=381, (tray,picker)
     expect(page.locator('#choices [aria-current=true]')).to_have_attribute('data-target', 'editor')
     panel = page.locator('#filmstripTray')
-    expect(panel).to_have_css('background-color', 'rgb(249, 250, 251)' if theme=='light' else 'rgb(29, 31, 34)')
+    expect(panel).to_have_css('background-color', 'rgb(255, 255, 255)' if theme == 'light' else 'rgb(24, 26, 31)')
     expect(panel).to_have_css('backdrop-filter', 'none')
     expect(panel).to_have_css('border-radius', '20px')
     assert page.locator('#mainDisplay').bounding_box()['height'] >= 44
@@ -322,7 +326,7 @@ def visual(browser, theme):
     with page.expect_response('**/v2/accounts/switch'):
         page.locator('.btn-cfm-ok').tap()
     assert len(sent) == 1 and sent[0]['id'] == 'next' and sent[0]['revision'] == 1
-    page.locator('#accountSheet [data-close]').tap()
+    page.keyboard.press('Escape')
     expect(page.locator('#notice')).to_be_hidden()
 
     settings(page)
@@ -349,13 +353,13 @@ def visual(browser, theme):
     assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == other
     theme_group.get_by_role('radio', name='跟随系统').tap()
     expect(page.locator('html')).to_have_attribute('data-appearance', theme)
-    page.locator('#overlaySheet [data-close]').tap()
+    page.keyboard.press('Escape')
     page.locator('#home').tap()
     scan = page.get_by_role('button', name='扫码重连或配对')
     expect(scan).to_have_count(1)
     scan.tap()
     expect(page.locator('#pairSheet #pairLink')).to_be_visible()
-    page.locator('#pairSheet [data-close]').tap()
+    page.keyboard.press('Escape')
     expect(page.locator('#scan')).to_have_attribute('aria-expanded', 'false')
     expect(page.locator('#home')).to_be_focused()
     page.locator('#home').tap()
@@ -377,7 +381,7 @@ def visual(browser, theme):
         page.locator('#comboKeys').get_by_role('option', name='P', exact=True).tap()
         expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + P')
         screenshot(page, '06-shortcuts-sheet', theme)
-        page.locator('#dismiss').tap()
+        page.keyboard.press('Escape')
         files(page)
         screenshot(page, '07-file-sheet', theme)
         page.locator('#cancelFiles').tap()
@@ -388,10 +392,11 @@ def visual(browser, theme):
     context, page, errors = setup(browser, theme)
     claim = select_editor(page)
     page.evaluate("m=>deliver({...m,type:'focus',error:'focus_lost'})", claim)
-    expect(page.locator('#filmstripTray')).to_be_visible()
+    expect(page.locator('#screen.landing #choices')).to_be_visible()
+    expect(page.locator('.sheet-backdrop')).to_be_hidden()
     expect(page.locator('#plane canvas')).to_be_hidden()
     expect(page.locator('#keyboard')).to_be_disabled()
-    expect(page.locator('#talkBar')).to_be_hidden()
+    expect(page.locator('#inputBar')).to_be_hidden()
     screenshot(page, '02-reselect', theme)
     assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
     page.locator('#choices [data-target=browser]').tap()
@@ -410,6 +415,7 @@ def visual(browser, theme):
 
 def narrow(browser):
     context, page, errors = setup(browser, 'light', width=320, height=568)
+    layout(page, 'light')
     stage(page)
     layout(page, 'light')
     screenshot(page, '08-narrow-320', 'light')
@@ -418,7 +424,7 @@ def narrow(browser):
         for selector in path:
             page.locator(selector).tap()
         layout(page, 'light')
-        page.locator('[role=dialog]:visible [data-close]').tap()
+        page.keyboard.press('Escape')
     settings(page)
     assert page.locator('#theme').evaluate('''el => {
       const track = el.getBoundingClientRect(), row = el.parentElement;
@@ -542,7 +548,7 @@ def shortcuts_and_quality(browser):
     page.keyboard.press('ArrowLeft')
     expect(page.get_by_role('radio', name='深色', checked=True)).to_be_focused()
     expect(system).to_have_attribute('tabindex', '-1')
-    page.locator('#overlaySheet [data-close]').tap()
+    page.keyboard.press('Escape')
     fn_bar(page)
     page.locator('#manageShortcuts').tap()
     for name in ('Ctrl', 'Shift'):
@@ -657,7 +663,7 @@ def shortcut_phrases(browser):
     expect(preview).to_have_text(revised)
     page.locator('#saveShortcut').tap()
     expect(page.locator('.row-title').nth(-2)).to_have_text(label)
-    page.locator('#dismiss').tap()
+    page.keyboard.press('Escape')
     fn_bar(page)
     page.locator('#keys').get_by_role('button', name=label, exact=True).tap()
     message = page.wait_for_function("() => commands.find(m => m.type === 'text')").json_value()
@@ -672,150 +678,75 @@ def shortcut_phrases(browser):
     context.close()
 
 
-def voice_hold_feedback(browser):
-    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
-    page.clock.install()
-    stage(page)
-    expect(page.locator('#filmstripTray')).to_be_hidden()
-    # The gesture timer is deterministic. The stub never requests a microphone.
-    page.clock.pause_at(page.evaluate('new Date(Date.now()+100).toISOString()'))
-    page.evaluate("""() => {
-      window.starts=0;
-      window.SpeechRecognition=class {
-        onstart=null;
-        start(){window.starts++;window.recognizer=this}
-        abort(){this.aborted=true}
-        stop(){this.onend()}
-      };
+def landing(browser):
+    context, page, errors = setup(browser, 'light')
+    # Real PNG decoded on the client. Missing and damaged icons must not
+    # prevent the other windows from being selected.
+    icon = page.evaluate("""() => {
+      const image=document.createElement('canvas');
+      image.width=image.height=24;
+      const brush=image.getContext('2d');
+      brush.fillStyle='#238456';
+      brush.fillRect(0,0,24,24);
+      return image.toDataURL().split(',')[1];
     }""")
-    hold, bar = page.locator('#talkHold'), page.locator('#talkBar')
+    windows = [dict(row) for row in CATALOG['windows']]
+    windows[0]['iconPng'] = icon
+    windows[1]['iconPng'] = icon[:40]
+    page.evaluate('deliver', {**CATALOG, 'windows': windows})
 
-    def press():
-        box = hold.bounding_box()
-        x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
-        page.mouse.move(x, y)
-        page.mouse.down()
-        return x, y
+    def check_icon(selector):
+        picture = page.locator(selector)
+        expect(picture).to_be_visible()
+        assert picture.evaluate("""c => Array.from(c.getContext('2d')
+          .getImageData(c.width/2,c.height/2,1,1).data)""") == [35,132,86,255]
 
-    def animation():
-        return hold.evaluate("""el => {
-          const s=getComputedStyle(el,'::after');
-          return [s.animationName, s.animationDuration];
-        }""")
-
-    def discard():
-        page.locator('#systemText').fill('')
-        page.evaluate("document.querySelector('#keyboard').click()")
-        assert page.locator('#kbdSheet').evaluate('el => el.inert')
-        assert page.locator('#resumeDraft').is_hidden()
-
-    press()
-    assert animation() == ['talk-hold', '0.165s']
-    page.clock.run_for(164)
-    assert bar.get_attribute('data-state') == 'pressing' and page.evaluate('starts') == 0
-    page.mouse.up()
-    assert page.locator('#systemText:focus').count() == 1
-    discard()
-
-    hold.press('Enter')
-    assert page.locator('#systemText:focus').count() == 1 and page.evaluate('starts') == 0
-    discard()
-
-    x, y = press()
-    page.mouse.move(x, y - 60)
-    page.clock.run_for(300)
-    assert bar.get_attribute('data-state') == 'cancel' and page.evaluate('starts') == 0
-    page.mouse.up()
-    assert bar.get_attribute('data-state') == 'idle'
-
-    x, y = press()
-    page.clock.run_for(165)
-    assert bar.get_attribute('data-state') == 'starting' and page.evaluate('starts') == 1
-    assert hold.get_attribute('aria-pressed') == 'false'
-    page.evaluate('recognizer.onstart()')
-    assert bar.get_attribute('data-state') == 'listening'
-    page.mouse.move(x, y - 60)
-    page.mouse.up()
-    page.evaluate('recognizer.onstart()')
-    assert page.evaluate('recognizer.aborted') and bar.get_attribute('data-state') == 'idle'
-
-    page.emulate_media(reduced_motion='reduce')
-    press()
-    assert animation()[0] == 'none'
-    page.clock.run_for(165)
-    page.evaluate("recognizer.onerror({error:'not-allowed'})")
-    assert bar.get_attribute('data-state') == 'ended' and hold.get_attribute('aria-pressed') == 'false'
-    page.mouse.up()
-    assert page.locator('#systemText:focus').count() == 1
-    discard()
-
-    page.emulate_media(reduced_motion='no-preference')
-    page.evaluate("Object.defineProperty(window,'isSecureContext',{value:false})")
-    press()
-    assert animation()[0] == 'none'
-    page.clock.run_for(300)
-    page.mouse.up()
-    assert page.evaluate('starts') == 2 and page.locator('#systemText:focus').count() == 1
-    assert page.evaluate("commands.every(m=>!['key','text'].includes(m.type))")
+    choices = page.locator('#screen.landing #choices')
+    expect(choices).to_be_visible()
+    expect(page.locator('.sheet-backdrop')).to_be_hidden()
+    expect(page.locator('#trackpad')).to_be_hidden()
+    expect(page.locator('#mainDisplay')).to_be_visible()
+    assert page.locator('#mainDisplay span').evaluate('e => e.clientWidth >= e.scrollWidth && e.clientWidth > e.clientHeight')
+    expect(page.locator('#refresh')).to_be_visible()
+    expect(choices.locator('[data-target]')).to_have_count(3)
+    check_icon('#choices [data-target=editor] .win-icon canvas')
+    for target in ('browser','terminal'):
+        expect(choices.locator(f'[data-target={target}] .win-icon.fallback')).to_be_visible()
+    page.locator('#pick').tap()
+    search = page.locator('#windowSearch')
+    expect(search).to_be_focused()
+    search.fill('浏览器')
+    expect(choices.locator('[data-target]')).to_have_count(1)
+    expect(choices.locator('[data-target]')).to_have_attribute('data-target', 'browser')
+    page.keyboard.press('Escape')
+    expect(search).to_have_value('')
+    expect(choices.locator('[data-target]')).to_have_count(3)
+    expect(page.locator('.sheet-backdrop')).to_be_hidden()
+    assert page.evaluate("commands.every(m=>m.type!=='acquire')")
+    stage(page)
+    check_icon('#activeIcon canvas')
+    page.locator('#more').tap()
+    page.locator('#control').tap()
+    expect(choices).to_be_visible()
+    expect(page.locator('.sheet-backdrop')).to_be_hidden()
+    expect(page.locator('#inputBar')).to_be_hidden()
+    expect(page.locator('#keyboard')).to_be_disabled()
+    assert page.evaluate("commands.filter(m=>m.type==='acquire').length===1")
     assert not errors, errors
     context.close()
 
 
-def voice_review(browser):
+def draft_review(browser):
     context, page, errors = setup(browser, 'light')
     stage(page)
-    # This stub is the only source of speech. It never touches a microphone.
-    page.evaluate("""() => {
-      window.SpeechRecognition=class {
-        start(){window.recognizer=this}
-        stop(){this.onend()}
-        abort(){window.cancelled=true}
-      };
-      window.sayText=text=>recognizer.onresult({results:[{isFinal:true,0:{transcript:text}}]});
-    }""")
-    hold = page.locator('#talkHold')
-    expect(hold).to_be_enabled()
-    mic = hold.locator('svg.ico')
-    expect(mic).to_be_visible()
-    expect(hold).to_have_accessible_name('按住说话')
-    box = mic.bounding_box()
-    assert box['x'] + box['width'] < hold.locator('span').bounding_box()['x']
-    x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
-    page.mouse.move(x, y)
-    page.mouse.down()
-    page.wait_for_function('() => !!window.recognizer')
-    expect(page.locator('#voiceWave')).to_be_visible()
-    expect(page.locator('#trackpad')).to_be_hidden()
-    expect(page.locator('#split')).to_be_hidden()
-    expect(page.locator('#nx-brand g')).to_have_css('stroke', 'rgb(250, 250, 250)')
-    page.evaluate("sayText('不要发送')")
-    expect(page.locator('#spoken')).to_have_text('不要发送')
-    page.mouse.move(x, y - 65)
-    expect(hold).to_have_text('松开取消')
-    expect(page.locator('#voiceInstruction')).to_have_text('松开取消')
-    page.mouse.up()
-    assert page.evaluate('window.cancelled')
-    expect(page.locator('#voiceSheet')).to_be_hidden()
-    expect(page.locator('#trackpad')).to_be_visible()
-    expect(page.locator('#spoken')).to_have_text('')
-    expect(page.locator('#kbdSheet')).to_be_hidden()
-    expect(mic).to_be_visible()
-    expect(hold).to_have_accessible_name('按住说话')
-    page.evaluate("sayText('忽略过期结果')")
-    page.mouse.move(x, y)
-    page.mouse.down()
-    expect(hold).to_have_attribute('aria-pressed', 'true')
-    page.evaluate("sayText('检查文档')")
-    expect(page.locator('#spoken')).to_have_text('检查文档')
-    expect(page.locator('#kbdSheet')).to_be_hidden()
-    page.mouse.up()
-    draft = page.locator('#systemText')
-    expect(draft).to_have_value('检查文档')
-    expect(page.locator('#kbdSheet')).to_be_visible()
-    expect(draft).not_to_be_focused()
+    editor, draft = page.locator('#openEditor'), page.locator('#systemText')
+    expect(editor).to_have_text('输入文字…')
+    editor.tap()
+    expect(draft).to_be_focused()
+    draft.fill('检查文档')
     close_keyboard(page)
-    expect(page.locator('#kbdSheet')).to_be_hidden()
-    page.locator('#resumeDraft').tap()
+    expect(editor).to_have_text('检查文档')
+    editor.tap()
     expect(draft).to_be_focused()
     expect(draft).to_have_value('检查文档')
     draft.fill('检查文档和附件')
@@ -826,7 +757,9 @@ def voice_review(browser):
     assert (sent['windowId'], sent['leaseId'], sent['value']) == ('editor', 'fixture', '检查文档和附件')
     expect(page.locator('#commitText')).to_be_disabled()
     page.evaluate("m => deliver({type:'ack',seq:m.seq,leaseId:m.leaseId})", sent)
-    expect(page.locator('#kbdSheet')).to_be_hidden()
+    expect(draft).to_have_value('')
+    close_keyboard(page)
+    expect(editor).to_have_text('输入文字…')
     page.locator('#more').tap()
     page.locator('#historyButton').tap()
     expect(page.locator('#historyList .history-row')).to_have_count(1)
@@ -834,7 +767,7 @@ def voice_review(browser):
     expect(draft).to_have_value(sent['value'])
     draft.fill('')
     close_keyboard(page)
-    expect(page.locator('#resumeDraft')).to_be_hidden()
+    expect(editor).to_have_text('输入文字…')
     page.locator('#more').tap()
     page.locator('#historyButton').tap()
     page.locator('#clearHistory').tap()
@@ -842,7 +775,6 @@ def voice_review(browser):
     assert page.evaluate("commands.filter(m=>['key','text'].includes(m.type)).length") == 1
     assert not errors, errors
     context.close()
-
 
 
 def vendor_components(browser):
@@ -962,8 +894,9 @@ def vendor_components(browser):
     page.locator('#full').tap()
     expect(page.locator('#dockGrip')).to_be_visible()
     extras = page.locator('#extras')
-    # Avoid racing the fullscreen resize which restores the dock to its origin.
+    # Wait for fullscreen animations and the layout observer that resets the dock.
     page.wait_for_function("() => !document.querySelector('#bar').getAnimations().length")
+    page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
     for x, y in [(843, 1), (1, 389), (843, 389)]:
         grip = page.locator('#dockGrip').bounding_box()
         page.mouse.move(grip['x'] + grip['width']/2, grip['y'] + grip['height']/2)
@@ -1083,8 +1016,14 @@ def motions(browser):
                            mask], (target, opening)
         sheet = page.locator('#'+target)
         page.wait_for_function("id => !document.getElementById(id).getAnimations().length", arg=target)
-        dismiss = sheet.locator('[data-close]')
-        dismiss.tap()
+        assert sheet.evaluate('e => e.contains(document.activeElement)')
+        expect(sheet.locator('[data-close] svg')).to_have_count(0)
+        if target == 'actionsSheet':
+            page.keyboard.press('Tab')
+            closer = sheet.locator('[data-close]')
+            expect(closer).to_be_focused()
+            assert closer.evaluate('button => button.offsetWidth >= 44 && button.offsetHeight >= 44')
+        page.keyboard.press('Escape')
         assert sheet.evaluate('e => e.inert || e.hidden')
         expect(sheet).to_be_hidden()
         expect(page.locator('.sheet-backdrop')).to_be_hidden()
@@ -1096,7 +1035,7 @@ def motions(browser):
     page.wait_for_function("() => !document.querySelector('#overlaySheet').getAnimations().length")
     pending = page.evaluate("""() => {
       const sheet=document.querySelector('#overlaySheet');
-      sheet.querySelector('[data-close]').click();
+      document.querySelector('.sheet-backdrop').click();
       const closing=[sheet.hidden,sheet.inert,sheet.getAnimations().length];
       document.querySelector('#more').click();
       document.querySelector('#settingsButton').click();
@@ -1195,7 +1134,7 @@ def motions(browser):
       const sheet=document.querySelector('#overlaySheet'), mask=document.querySelector('.sheet-backdrop');
       const opening=[sheet.hidden,sheet.getAnimations().length,mask.getAnimations().length];
       document.querySelector('#theme [data-value="dark"]').click();
-      sheet.querySelector('[data-close]').click();
+      document.querySelector('.sheet-backdrop').click();
       return [opening,sheet.hidden,mask.hidden,feedback.length,
         getComputedStyle(document.querySelector('#more')).transitionProperty];
     }""")
@@ -1217,12 +1156,12 @@ def main():
         gestures(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
-        voice_hold_feedback(browser)
-        voice_review(browser)
+        landing(browser)
+        draft_review(browser)
         vendor_components(browser)
         privacy_recovery(browser)
         browser.close()
-    print('Chrome mobile workspace: layouts, sheets, control states, gestures, shortcuts, files, re-selection and motion contracts passed')
+    print('Chrome mobile workspace: home, icons, inline search, drafts, layouts, sheets, control states, gestures, shortcuts, files, re-selection and motion contracts passed')
 
 
 if __name__ == '__main__':

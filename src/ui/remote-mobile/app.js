@@ -121,6 +121,8 @@ function showRoute(){
   badge.hidden=false;
   $('#connectionHost').textContent=$('#computerName').textContent;
   $('#connectionRoute').textContent=label;
+  $('#deviceName').textContent=$('#computerName').textContent;
+  $('#deviceRoute').textContent=label;
   $('#home').classList.toggle('live',online);
   $('#home').setAttribute('aria-label',['电脑与账号接力',$('#computerName').textContent,label].join(' '));
 }

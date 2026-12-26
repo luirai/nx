@@ -84,8 +84,7 @@ def run(browser,name,follow=False):
               };
             }""")
             p.goto(remote.url)
-            p.tap('#pick')
-            p.click('#choices [data-target=fixture]')
+            p.click('#screen.landing #choices [data-target=fixture]')
             p.wait_for_selector('#keyboard:enabled')
             def open_input():
                 p.tap('#keyboard')
@@ -101,7 +100,7 @@ def run(browser,name,follow=False):
             def commit(text):
                 p.fill('#systemText',text)
                 p.tap('#commitText')
-            if name!='voice':
+            if name!='draft':
                 open_input()
             def messages():
                 return [m['value'] for m in remote.messages if m['type'] in ('text','key')]
@@ -151,70 +150,28 @@ def run(browser,name,follow=False):
                 p.wait_for_timeout(180)
                 print('held after blur',messages(),flush=True)
                 assert not messages()
-            elif name=='voice':
-                # Only the main hold-to-talk button starts the synthetic recognizer.
-                p.evaluate("""()=>{window.SpeechRecognition=class {
-                  start(){window.current=this}
-                  abort(){this.aborted=true}
-                  stop(){this.stopped=true}
-                  result(transcript){this.onresult({results:[Object.assign([{transcript}],{isFinal:true})]})}
-                }}""")
-                def hold():
-                    bar=p.locator('#talkHold')
-                    bar.wait_for()
-                    rect=bar.bounding_box()
-                    x,y=rect['x']+rect['width']/2,rect['y']+rect['height']/2
-                    p.mouse.move(x,y)
-                    p.mouse.down()
-                    p.wait_for_selector('#talkBar[data-state=listening]')
-                    return x,y
-
-                hold()
-                p.evaluate("window.prev=current;prev.result('失焦前');dispatchEvent(new Event('blur'))")
-                p.mouse.up()
-                assert p.evaluate('prev.aborted') and p.is_hidden('#kbdSheet')
-                hold()
-                p.evaluate("prev.result('迟到');prev.onend();current.result('待核对')")
-                assert not messages()
-                p.mouse.up()
-                assert p.evaluate('current.stopped')
-                p.evaluate('current.onend()')
-                p.wait_for_selector('#systemText')
-                assert p.input_value('#systemText')=='待核对' and not messages()
-                p.fill('#systemText','')
+            elif name=='draft':
+                assert p.inner_text('#draftPreview')=='输入文字…'
+                p.tap('#openEditor')
+                p.wait_for_selector('#systemText:focus')
+                p.fill('#systemText','我的草稿')
                 p.tap('#keyboard')
-                x,y=hold()
-                p.evaluate("current.result('作废')")
-                p.mouse.move(x,y-70)
-                p.mouse.up()
-                assert p.evaluate('current.aborted') and p.is_hidden('#kbdSheet')
-                hold()
-                p.mouse.up()
-                assert p.evaluate('current.stopped')
-                p.evaluate("current.result('草稿');current.onend()")
-                assert p.input_value('#systemText')=='草稿'
+                p.wait_for_selector('#openEditor.has-draft')
+                assert p.inner_text('#draftPreview')=='我的草稿' and not messages()
+                p.tap('#openEditor')
+                p.wait_for_selector('#systemText:focus')
+                assert p.input_value('#systemText')=='我的草稿'
                 p.fill('#systemText','修改后')
-                p.evaluate("current.result('录音结束后');current.onend()")
-                assert p.input_value('#systemText')=='修改后' and not messages()
                 p.tap('#commitText')
-                p.wait_for_selector('#kbdSheet',state='hidden')
-                assert messages()==['修改后']
+                p.wait_for_function("() => systemText.value===''")
+                p.tap('#keyboard')
+                assert messages()==['修改后'] and p.inner_text('#draftPreview')=='输入文字…'
                 p.tap('#more')
                 p.tap('#historyButton')
                 assert '修改后' in p.inner_text('#historyList')
                 p.tap('#historyList button')
-                assert p.input_value('#systemText')=='修改后'
-                p.fill('#systemText','')
-                p.tap('#keyboard')
-                p.tap('#talkHold')
                 p.wait_for_selector('#systemText:focus')
-                p.fill('#systemText','')
-                p.tap('#keyboard')
-                hold()
-                p.evaluate("current.onerror({error:'not-allowed'})")
-                p.mouse.up()
-                p.wait_for_selector('#systemText')
-                assert p.input_value('#systemText')=='' and messages()==['修改后']
+                assert p.input_value('#systemText')=='修改后' and messages()==['修改后']
             elif name=='ime':
                 cdp=p.context.new_cdp_session(p)
                 try:
@@ -290,8 +247,7 @@ def run(browser,name,follow=False):
                             if p.evaluate("ctl!==oldCtl&&ctl.readyState===1"):break
                             p.wait_for_timeout(100)
                         else:raise AssertionError('no new socket')
-                        p.tap('#pick',timeout=6500)
-                        p.wait_for_selector('#choices [data-target=fixture]',timeout=6500)
+                        p.wait_for_selector('#screen.landing #choices [data-target=fixture]',timeout=6500)
                         p.evaluate("oldConfirm.click();release()")
                         assert p.is_disabled('#keyboard')
                         p.click('#choices [data-target=fixture]')
@@ -353,11 +309,11 @@ def run(browser,name,follow=False):
                 if name=='foldedLandscape':
                     p.tap('#keyboard')
                     p.wait_for_selector('#kbdSheet[inert]',state='attached')
-                    assert p.is_hidden('#systemText') and p.is_hidden('#quickBar') and p.is_visible('#talkHold')
+                    assert p.is_hidden('#systemText') and p.is_hidden('#quickBar') and p.is_visible('#openEditor')
                     assert p.is_visible('#notice')
                     overlap=p.evaluate("""()=>{
                       const a=document.querySelector('#notice').getBoundingClientRect();
-                      return ['#trackpad','#bar','#talkHold'].filter(s=>{
+                      return ['#trackpad','#bar','#openEditor'].filter(s=>{
                         const b=document.querySelector(s).getBoundingClientRect();
                         return Math.min(a.right,b.right)>Math.max(a.left,b.left)&&
                                Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
@@ -412,7 +368,7 @@ def run(browser,name,follow=False):
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for name in sys.argv[1:] or ['Enter','继续','Ctrl+S','短语','fold','foldedLandscape','ime','voice','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
+        for name in sys.argv[1:] or ['Enter','继续','Ctrl+S','短语','fold','foldedLandscape','ime','draft','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
             try:
                 run(browser,name,name in ('Enter','继续','Ctrl+S','短语','fold','foldedLandscape','reject','timeout','rapid','duplicate'))
             except Exception:

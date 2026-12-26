@@ -33,7 +33,7 @@ def check(browser, case, width=390, height=844):
         legacy=case.startswith('legacy-')
         p.goto(host.url)
         if not legacy:
-            p.tap('#pick')
+            p.wait_for_selector('#windowHome #choices')
         p.tap('#choices [data-target=fixture]')
         p.wait_for_selector('#pick:visible')
         p.wait_for_timeout(420)
@@ -64,7 +64,7 @@ def check(browser, case, width=390, height=844):
             print(case,width,'blocked wire',wire(),flush=True)
             assert wire()==[]
             assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
-            assert p.is_hidden('#talkHold') and p.is_hidden('#systemText')
+            assert p.is_hidden('#inputBar') and p.is_hidden('#systemText')
             assert '更新' in p.inner_text('#inputUpdate') and not p.is_visible('#notice')
             assert p.eval_on_selector('#inputUpdate','b=>b.scrollWidth<=b.clientWidth')
             p.tap('#trackpad')
@@ -116,7 +116,8 @@ def check(browser, case, width=390, height=844):
                             p.wait_for_timeout(100)
                         else:raise AssertionError('no new control socket')
                         if not p.is_visible('#inputUpdate'):
-                            p.tap('#pick')
+                            if not p.is_visible('#choices'):
+                                p.tap('#pick')
                             p.tap('#choices [data-target=fixture]')
                     else:
                         p.tap('#pick')

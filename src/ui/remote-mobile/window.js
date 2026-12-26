@@ -314,12 +314,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const row=document.createElement('button'),time=document.createElement('small');
       row.className='card history-row';
       row.disabled=!canType();
-      time.textContent=(entry.voice?'语音':'输入')+' · '+new Date(entry.time).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+      time.textContent=new Date(entry.time).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
       row.append(time,entry.text);
       row.onclick=()=>{
         if(!canType())return;
         close(true);
-        keyboardUI.editTalk(entry.text);
+        keyboardUI.editDraft(entry.text);
       };
       historyList.append(row);
     }
@@ -334,7 +334,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     view.control(enabled);badge();capabilities();
     $('#keyboard').disabled=$('#floatKeys').disabled=!canType();
     syncHistory();
-    $('#talkBar').hidden=!canType();
+    $('#inputBar').hidden=!canType();
     if(!canType()&&!$('#kbdSheet').inert)keyboardUI.toggle(false);
     $('#inputUpdate').hidden=!enabled||inputAck;
     if(!enabled)for(const n of receipts.keys())settle(n,false);
@@ -407,7 +407,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     catalog.clear();
     leave();
     if(!document.hidden&&!page.hidden){
-      $('#pick').click();
       requestList();
       note(reason);
     }
@@ -823,7 +822,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     open();
   }
   refresh.onclick=requestList;
-  stop.onclick=()=>{selected='';leave();listHint('请选择窗口')};
+  stop.onclick=()=>{selected='';leave();listHint('请选择窗口');requestList()};
   setLease(null);
   function correct(m){
     const c=m.cursor;
@@ -879,7 +878,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       retireMedia();selected=active=activeTitle='';
       if(pending){selected=pending;scheduleMedia();return}
       note('原窗口已关闭，请选择窗口');
-      if(!page.classList.contains('choosing'))$('#pick').click();
+      close();updateCatalog();
       requestList();
       return;
     }

@@ -88,7 +88,6 @@ impl JpegEncoder {
         budget: usize,
         lossless: bool,
     ) -> io::Result<Vec<u8>> {
-        let _startup = &self.0;
         let largest = surface.width.max(surface.height);
         if surface.width == 0
             || surface.height == 0
@@ -101,6 +100,26 @@ impl JpegEncoder {
         let width = (surface.width * edge.min(largest) / largest).max(1);
         let height = (surface.height * edge.min(largest) / largest).max(1);
         let mut pixels = super::scaled_pixels(surface, width, height);
+        self.encode_pixels(&mut pixels, width, height, budget, lossless, false)
+    }
+
+    pub(super) fn icon_png(&self, pixels: &mut [u8]) -> io::Result<Vec<u8>> {
+        self.encode_pixels(pixels, 24, 24, 2400, true, true)
+    }
+
+    fn encode_pixels(
+        &self,
+        pixels: &mut [u8],
+        width: usize,
+        height: usize,
+        budget: usize,
+        lossless: bool,
+        alpha: bool,
+    ) -> io::Result<Vec<u8>> {
+        let _startup = &self.0;
+        if pixels.len() != width * height * 4 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut bitmap = null_mut();
         // SAFETY: the bitmap borrows the aligned-by-stride BGRA buffer until it is disposed.
         check(unsafe {
@@ -108,7 +127,8 @@ impl JpegEncoder {
                 width as i32,
                 height as i32,
                 (width * 4) as i32,
-                0x22009,
+                // Transparent icons use premultiplied ARGB, frames use RGB.
+                if alpha { 0xe200b } else { 0x22009 },
                 pixels.as_mut_ptr(),
                 &mut bitmap,
             )
@@ -127,7 +147,7 @@ impl JpegEncoder {
         // SAFETY: IStream::Seek is slot five, with a 64-bit offset and optional new position.
         super::check(
             unsafe { com!(stream.raw(), 5, (i64, u32, *mut u64) -> Hr, 0, 2, &mut len) },
-            "JPEG size",
+            "Image size",
         )?;
         if len > budget as u64 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -135,7 +155,7 @@ impl JpegEncoder {
         // SAFETY: rewind the same IStream before reading its contents.
         super::check(
             unsafe { com!(stream.raw(), 5, (i64, u32, *mut u64) -> Hr, 0, 0, null_mut()) },
-            "JPEG rewind",
+            "Image rewind",
         )?;
         let mut data = vec![0; len as usize];
         let mut read = 0;
@@ -144,7 +164,7 @@ impl JpegEncoder {
             unsafe {
                 com!(stream.raw(), 3, (*mut c_void, u32, *mut u32) -> Hr, data.as_mut_ptr().cast(), len as u32, &mut read)
             },
-            "JPEG read",
+            "Image read",
         )?;
         if u64::from(read) != len {
             return Err(io::ErrorKind::UnexpectedEof.into());

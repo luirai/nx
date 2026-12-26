@@ -29,12 +29,11 @@ def open_editor(browser, remote, theme='dark'):
       };
     }""")
     page.goto(remote.url)
-    page.tap('#pick')
-    page.tap('#choices [data-target=fixture]')
+    page.tap('#screen.landing #choices [data-target=fixture]')
     page.wait_for_selector('#keyboard:enabled')
     expect(page.locator('#systemText')).to_be_hidden()
-    expect(page.locator('#talkHold')).to_be_visible()
-    expect(page.locator('#fallbackKeys,#systemKeys,#keyRows,#suggestions,#candidateBar,#voice')).to_have_count(0)
+    expect(page.locator('#openEditor')).to_be_visible()
+    expect(page.locator('#fallbackKeys,#systemKeys,#keyRows,#suggestions,#candidateBar,#voiceSheet,#editorMic,#talkHold')).to_have_count(0)
     return page, errors
 
 
@@ -261,8 +260,8 @@ def sizes(browser):
                 page.tap('#keyboard')
                 expect(field).to_be_hidden()
                 expect(page.locator('#quickBar')).to_be_hidden()
-                expect(page.locator('#talkHold')).to_be_visible()
-                visible_controls('#keyboard', '#trackpad', '#talkHold')
+                expect(page.locator('#openEditor')).to_be_visible()
+                visible_controls('#keyboard', '#trackpad', '#openEditor')
 
                 page.tap('#full')
                 expect(page.locator('#floatKeys')).to_be_visible()

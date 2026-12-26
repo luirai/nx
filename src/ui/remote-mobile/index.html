@@ -5,16 +5,25 @@
 <body>
 <!-- nx-startup -->
 <style>
-#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:linear-gradient(145deg,#f8f9fa,#dadde1 45%,#eef0f2);color:#191c1f;font:16px/1.55 system-ui,sans-serif}
+#startup{box-sizing:border-box;position:fixed;z-index:10000;inset:0;overflow:auto;padding:24px;padding:calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));background:#fff;color:#191c1f;font:16px/1.55 system-ui,sans-serif}
 #startup[hidden],#screen[hidden]{display:none!important}
-#startup section{max-width:360px;margin:8vh auto;padding:24px;background:#ffffffbf;border:1px solid #edeff1;border-radius:22px;box-shadow:inset 0 1px #fff,0 8px 22px #222b3614}
+#startup section{max-width:380px;margin:clamp(16px,17vh,170px) auto}
+#startup svg{width:46px;margin-left:-8px}
+#startup p{margin:0 0 28px;opacity:.72}
+#startup small{font-size:12px;opacity:.65}
 #startup h1{margin:12px 0;font-size:24px}
-#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:linear-gradient(166deg,#464b50,#191b1e);color:#fff;font:inherit;cursor:pointer}
+#startup button{min-height:44px;padding:8px 20px;border:0;border-radius:10px;background:#141518;color:#fff;font:inherit;cursor:pointer}
 #startup small{display:block;margin-top:12px;overflow-wrap:anywhere}
-@media(prefers-color-scheme:dark){#startup{background:#0E0F12;color:#F5F6F8}#startup section{background:#22262a;border-color:#34363b;box-shadow:inset 0 1px #fff2}#startup button{background:#F5F6F8;color:#111215}}
+@media(prefers-color-scheme:dark){#startup{background:#111214;color:#F5F6F8}#startup button{background:#F5F6F8;color:#111215}}
 </style>
 <div id="startup" data-build="__NXV__" data-state="boot">
   <section>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+  <rect width="32" height="32" rx="10" fill="none"/>
+  <g stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
+  </g>
+</svg>
   <div role="status" aria-live="polite">
     <h1 id="bootState">启动中</h1>
     <p id="bootHint">正在准备远程连接。</p>
@@ -90,7 +99,7 @@
 })();</script>
 <!-- /nx-startup -->
 <link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
-<main id="screen" hidden>
+<main id="screen" class="landing" hidden>
   <div class="workspace">
     <header class="c-top">
       <button id="home" data-open="accountSheet" aria-label="电脑与账号接力" aria-expanded="false" aria-controls="accountSheet"><svg id="nx-brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
@@ -98,14 +107,27 @@
   <g stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
     <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
   </g>
-</svg></button>
+</svg>
+        <span id="deviceIntro"><strong id="deviceName">电脑</strong><small><span class="dot"></span><span id="deviceRoute">连接中</span></small></span>
+      </button>
       <button id="pick" aria-label="选择窗口" aria-controls="filmstripTray" aria-haspopup="dialog" aria-expanded="false">
+        <span id="findWindow"><i data-icon="search"></i></span>
+        <span id="activeIcon" aria-hidden="true"></span>
         <strong class="target-face"><span id="cTargetName">选择窗口</span><i data-icon="down"></i></strong>
         <small><span id="computerName">电脑</span><span id="quotaBadge" hidden></span></small>
       </button>
       <button class="icon-button" id="full" aria-label="全屏"><i data-icon="full"></i></button>
       <button class="icon-button" id="more" data-open="actionsSheet" aria-label="更多" aria-haspopup="dialog" aria-expanded="false" aria-controls="actionsSheet"><i data-icon="more"></i></button>
     </header>
+    <section id="windowHome" aria-labelledby="appsTitle">
+      <div id="displaySlot"></div>
+      <div id="appList">
+        <div class="list-head">
+          <h2 id="appsTitle">应用窗口</h2>
+          <span id="appCount"></span>
+        </div>
+      </div>
+    </section>
     <div id="work" class="c-main">
       <div class="stage" id="stage">
         <div id="plane">
@@ -128,9 +150,9 @@
         <span id="padRipple" aria-hidden="true"></span>
         <canvas id="edgeWheel" aria-hidden="true"></canvas>
       </div>
-      <div id="talkBar">
+      <div id="inputBar" hidden>
         <button class="icon-button" id="files" data-open="fileSheet" aria-label="发送文件到电脑" aria-controls="fileSheet" aria-expanded="false"><i data-icon="fileAdd"></i></button>
-        <button id="talkHold" type="button" disabled><i data-icon="voice"></i><span>按住说话</span></button>
+        <button id="openEditor" aria-controls="kbdSheet" aria-expanded="false" disabled><span id="draftPreview">输入文字…</span></button>
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
@@ -139,8 +161,8 @@
           <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
         </div>
         <div id="systemBar">
-          <button class="icon-button" id="editorMic" type="button" aria-label="语音输入"><i data-icon="voice"></i></button>
-          <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><i data-icon="keyboard"></i></button>
+
+          <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i></button>
           <button class="icon-button" id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
         <div id="quickBar" hidden>
@@ -148,18 +170,6 @@
           <button class="icon-button" id="manageShortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false" aria-label="管理快捷键"><i data-icon="settings"></i></button>
         </div>
       </div>
-      <button id="resumeDraft" class="icon-button" aria-label="打开已有草稿" hidden><i data-icon="edit"></i></button>
-      <section id="voiceSheet" aria-label="语音输入" inert>
-        <div id="voiceStatus" hidden></div>
-        <div id="voiceTranscript" role="status"><span id="spoken"></span><span class="voice-caret"></span></div>
-        <canvas id="voiceWave" aria-hidden="true"></canvas>
-        <div id="voiceInstruction"></div>
-        <div class="voice-actions">
-          <button class="icon-button" id="voiceAbort" aria-label="取消语音"><i data-icon="close"></i></button>
-          <button class="icon-button" id="voiceFinish" aria-label="结束语音"><i data-icon="voice"></i></button>
-          <button class="icon-button" id="voiceEdit" aria-label="转为文字编辑"><i data-icon="keyboard"></i></button>
-        </div>
-      </section>
       <span id="inputUpdate" role="status" hidden>直输停用，请更新电脑端</span>
     </div>
   </div>
@@ -168,16 +178,25 @@
     <div class="sh-handle"></div>
     <header class="sh-head window-actions">
       <h2 id="windowTitle">选择窗口</h2>
-      <button id="mainDisplay"><i data-icon="desktop"></i><span>主屏幕</span></button>
+      <button id="mainDisplay">
+        <svg class="horizon" viewBox="0 0 360 124" aria-hidden="true" preserveAspectRatio="xMaxYMid slice">
+          <circle cx="276" cy="37" r="17" fill="#eb845d"/>
+          <path fill="var(--ridge-1)" d="M0 124C44 116 97 101 149 84S226 67 256 62S316 29 360 32V125H0Z"/>
+          <path fill="var(--ridge-2)" d="M42 125C108 118 146 82 196 80S260 95 306 79S342 57 360 54V125Z"/>
+          <path fill="var(--ridge-3)" d="M109 125C173 96 201 112 258 93S317 70 360 73V125Z"/>
+          <path fill="var(--ridge-4)" d="M187 125C235 112 255 99 303 98Q336 97 360 86V125Z"/>
+        </svg>
+        <i data-icon="desktop"></i><span>主屏幕</span><i data-icon="launch"></i>
+      </button>
       <button class="icon-button" id="refresh" aria-label="刷新窗口列表"><i data-icon="refresh"></i></button>
-      <button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button>
+      <button class="sheet-dismiss" data-close aria-label="关闭">关闭</button>
     </header>
     <div class="sh-body" id="choices"></div>
     <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="搜索应用或窗口"></label>
   </section>
   <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="accountTitle">电脑与账号接力</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="accountTitle">电脑与账号接力</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <div class="card connection-line"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><span id="link"><span class="dot"></span><span>连接中</span></span><small id="permission" hidden></small></div>
       <div id="panel"></div>
@@ -185,7 +204,7 @@
   </section>
   <section class="overlay-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="settingsTitle">设置</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="settingsTitle">设置</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <section class="card settings-list">
         <div class="settings-row settings-choice-row">
@@ -204,7 +223,7 @@
   </section>
   <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><h2 id="connectionTitle">连接</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><button class="icon-button" data-back="overlaySheet" aria-label="返回设置"><i data-icon="back"></i></button><h2 id="connectionTitle">连接</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <div class="card connection-line"><i data-icon="desktop"></i><strong id="connectionHost"></strong><span id="connectionRoute"></span></div>
       <button class="settings-row card" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
@@ -212,11 +231,11 @@
   </section>
   <section class="overlay-sheet" id="historySheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="historyTitle">指令记录</h2><button id="clearHistory">清空</button><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="historyTitle">指令记录</h2><button id="clearHistory">清空</button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content" id="historyList"></div>
   </section>
   <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>
-    <header class="sh-head"><h2 id="actionTitle">更多</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="actionTitle" class="sr-only">更多</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <div class="card settings-list menu-nav">
         <button class="settings-row" id="historyButton" data-open="historySheet" aria-expanded="false" aria-controls="historySheet"><i data-icon="history"></i>指令记录</button>
@@ -230,13 +249,13 @@
         <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>
       </div>
       <div class="card settings-list live-actions">
-        <button class="settings-row c-stop-btn" id="control"><i data-icon="close"></i>结束远控</button>
+        <button class="settings-row c-stop-btn" id="control"><i data-icon="leave"></i>结束远控</button>
       </div>
     </div>
   </section>
   <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="pairTitle">扫码重连或配对</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="pairTitle">扫码重连或配对</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <p>扫描电脑端「远程连接」中的二维码。也可以用系统相机扫码后打开链接。</p>
       <video id="scanPreview" playsinline muted hidden></video>
@@ -250,7 +269,7 @@
   </section>
     <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
       <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2><button id="restore">恢复默认</button><button class="icon-button" data-close id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></header>
+      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2><button id="restore">恢复默认</button><button class="sheet-dismiss" data-close id="dismiss" aria-label="关闭">关闭</button></header>
       <div class="sh-body sheet-content">
         <form id="addShortcut" class="inner-surface">
           <div id="shortcutKind" class="seg shortcut-kinds" role="group" aria-label="快捷项类型">
@@ -278,7 +297,7 @@
     </section>
     <section class="overlay-sheet" id="fileSheet" role="dialog" aria-modal="true" aria-labelledby="filesTitle" hidden>
       <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="filesTitle">添加文件</h2><button class="icon-button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+      <header class="sh-head"><h2 id="filesTitle">添加文件</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
       <div class="sh-body sheet-content">
         <div id="fileTarget" class="file-target"></div>
         <input id="fileInput" type="file" multiple hidden>

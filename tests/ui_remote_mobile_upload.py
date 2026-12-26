@@ -192,7 +192,7 @@ class Upload(network.Rescan):
         page.on('response', record)
         with page.expect_request('**/v2/session'):
             page.locator('#sendFiles').tap()
-        page.locator('#fileSheet [data-close]').tap()
+        page.keyboard.press('Escape')
         page.locator('#home').tap()
         toggle = page.locator('#panel').get_by_role('switch', name='任务接续')
         expect(toggle).to_have_id('settingsResume')

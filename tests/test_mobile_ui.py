@@ -94,25 +94,27 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotRegex(html, r'(?i)<select\b')
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
-                        'talkHold', 'talkBar', 'voiceSheet', 'voiceWave', 'voiceTranscript', 'editorMic', 'resumeDraft', 'link', 'bar', 'pick', 'scan', 'split',
+                        'windowHome', 'activeIcon', 'deviceIntro', 'openEditor', 'draftPreview', 'inputBar', 'link', 'bar', 'pick', 'scan', 'split',
                         'shortcuts', 'keyboard', 'floatKeys', 'full', 'choices', 'notice', 'panel',
                         'windowSearch', 'addShortcut', 'fileSheet', 'systemText', 'commitText',
                         'fnKey', 'quickBar'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
-        order = ['home', 'pick', 'work', 'stage', 'bar', 'trackpad', 'edgeWheel', 'talkBar', 'keyboard', 'quickBar', 'filmstripTray']
+        order = ['home', 'pick', 'work', 'stage', 'bar', 'trackpad', 'edgeWheel', 'inputBar', 'keyboard', 'quickBar', 'filmstripTray']
         positions = [html.index(f'id="{name}"') for name in order]
         self.assertEqual(positions, sorted(positions))
         for removed in ('qualityPreset', 'qualitySheet', 'touchMode', 'assistPad', 'anchorDrag', 'anchorScroll'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertRegex(html, r'<button id="talkHold"[^>]*><i data-icon="voice"></i><span>按住说话</span></button>')
+        self.assertNotRegex(html, r'按住说话|talkHold|voiceSheet|editorMic|voiceTranscript')
+        for file in (ROOT / 'src/ui/remote-mobile').glob('*.js'):
+            self.assertNotRegex(file.read_text(encoding='utf-8'), r'audio\s*:\s*true|SpeechRecognition|MediaRecorder|/assets/speech/', file.name)
         self.assertEqual(html.count('<textarea'), 1)
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertEqual(html.count('<canvas'), 4)
+        self.assertEqual(html.count('<canvas'), 3)
         self.assertIn('<canvas id="edgeWheel" aria-hidden="true"', html)
-        self.assertIn('<canvas id="voiceWave" aria-hidden="true"', html)
+        self.assertNotIn('voiceWave', html)
         self.assertIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
         for action in ('fileSheet', 'filmstripTray', 'accountSheet'):
@@ -156,9 +158,9 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(token, css)
         for token in ('button:enabled:active', 'prefers-reduced-motion',
                       '#screen:is(:fullscreen,.immersive)', '--tap: 44px',
-                      '--radius-sheet: 28px', 'backdrop-filter: blur(28px)', '#edgeWheel', '--key-shadow',
+                      '--radius-sheet: 28px', '#windowHome', '#edgeWheel', '.sheet-dismiss:not(:focus-visible)',
                       '--bg-canvas', '--surface-card', '--border-subtle',
-                      '#trackpad.drag-on', '#talkHold', '--split-horizontal', 'data-appearance="dark"'):
+                      '#trackpad.drag-on', '#openEditor', '--split-horizontal', 'data-appearance="dark"'):
             self.assertIn(token, css)
         self.assertNotIn('url(data:', css)  # CSP default-src 'self'
 

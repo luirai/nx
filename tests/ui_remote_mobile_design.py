@@ -244,54 +244,17 @@ def run_theme(browser, theme, out):
             page.click('#commitText')
             page.wait_for_function("()=>document.querySelector('#systemText').value===''")
             page.click('#keyboard')
-            # A deterministic recognizer exercises the API without capturing audio.
-            page.evaluate("""()=>{
-              window.SpeechRecognition=class {
-                start(){window.mic=this}
-                result(...parts){this.onresult({results:parts.map(transcript=>Object.assign([{transcript}],{isFinal:transcript!=='执'}))})}
-                stop(){this.stopped=true;this.onend()}
-                abort(){this.aborted=true}
-              };
-
-            }""")
-            def hold_to_speak():
-                page.evaluate('window.mic=null')
-                box=rect(page,'#talkHold')
-                page.mouse.move(box['x']+box['width']/2,box['y']+box['height']/2)
-                page.mouse.down()
-                page.wait_for_function('()=>!!window.mic')
-            hold_to_speak()
-            assert page.evaluate("isSecureContext && mic.lang==='zh-CN' && !mic.interimResults && mic.continuous")
-            def transcripts():
-                return [m['value'] for m in remote.messages if m['type']=='text']
-            page.evaluate("mic.result('继续','执')")
-            page.wait_for_timeout(180)
-            assert transcripts()[-1:]==['请']
-            page.evaluate("mic.result('继续','执行回归测试')")
-            assert page.is_visible('#talkHold[aria-pressed=true]')
-            assert page.is_visible('#voiceSheet') and page.is_hidden('#trackpad')
-            page.mouse.up()
-            assert page.evaluate('mic.stopped') and page.input_value('#systemText')=='继续执行回归测试'
-            page.evaluate("mic.result('过期结果')")
-            assert page.input_value('#systemText')=='继续执行回归测试' and transcripts()[-1:]==['请']
-            page.click('#commitText')
-            page.wait_for_selector('#talkHold')
-            assert transcripts()[-2:]==['请','继续执行回归测试']
-            hold_to_speak()
-            page.evaluate("mic.onerror({error:'not-allowed'})")
-            page.mouse.up()
-            page.wait_for_selector('#notice:has-text("浏览器未能启动语音识别")')
-            assert not page.input_value('#systemText') and transcripts()[-2:]==['请','继续执行回归测试']
-            page.click('#keyboard')
-            page.wait_for_selector('#notice',state='hidden')
-            hold_to_speak()
-            page.evaluate("dispatchEvent(new Event('blur'))")
-            page.mouse.up()
-            assert page.evaluate('mic.aborted')
-            page.evaluate("Object.defineProperty(window,'isSecureContext',{configurable:true,value:false})")
-            page.locator('#talkHold').click(delay=350)
+            page.click('#openEditor')
             page.wait_for_selector('#systemText:focus')
-            assert transcripts()[-2:]==['请','继续执行回归测试']
+            page.fill('#systemText','继续执行回归测试')
+            page.click('#keyboard')
+            assert page.inner_text('#draftPreview')=='继续执行回归测试'
+            assert [m['value'] for m in remote.messages if m['type']=='text'][-1:]==['请']
+            page.click('#openEditor')
+            page.wait_for_selector('#systemText:focus')
+            page.click('#commitText')
+            page.wait_for_function("()=>document.querySelector('#systemText').value===''")
+            assert [m['value'] for m in remote.messages if m['type']=='text'][-2:]==['请','继续执行回归测试']
             page.click('#keyboard')
             if not light:
                 page.set_viewport_size(dict(width=844,height=390))

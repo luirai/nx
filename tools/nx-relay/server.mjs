@@ -1,11 +1,9 @@
 // Single-process relay. Only the operator's allowlist and fixed mobile assets are read.
 import { createServer } from 'node:http';
-import { constants, existsSync, readFileSync } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
-import { pipeline } from 'node:stream/promises';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 
 const {
@@ -53,7 +51,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'ac65cb527febfec36e0d117ca4774662230d647eb1140e65da60304d1cbf481b' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'd99a63e82f8427971ecec045bb2bf8b8396b641054f4595cb2c1f9d25ef35d10' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -165,11 +163,10 @@ function verify(req, upgrade = false) {
   }
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
-  if (!upgrade && req.method === 'GET' && req.url.startsWith('/assets/speech/')) return { speech: true };
   const [url, query, extra] = req.url.split('?');
   if (!upgrade && req.method === 'GET' &&
       (url === '/' || (h['sec-fetch-dest'] === 'document' &&
-        /^\/(?!_relay(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
+        /^\/(?!(?:_relay|assets)(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
     return { landing: true };
   // A version query belongs to static page assets only: never to the API, and
   // never with a second '?' that would make the two sides read different paths.
@@ -240,91 +237,16 @@ function reply(res, status = 503, data = offline, type = 'text/plain', extra = {
       'Cache-Control': 'no-store, no-cache, must-revalidate', Pragma: 'no-cache', Expires: '0',
     }),
     'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'microphone=()',
     'X-Content-Type-Options': 'nosniff',
     'X-NX': '2',
     'Content-Security-Policy':
       "default-src 'self'; " + (type === 'text/html' ? scriptPolicy(data) : '') + "style-src 'self' 'unsafe-inline'; connect-src 'self' " +
       origin.replace('https:', 'wss:') +
-      "; object-src 'none'; worker-src " + (type === 'text/html' ? "'self'" : "'none'") +
-      "; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+      "; object-src 'none'; worker-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
     ...extra,
   });
   res.end(data);
-}
-
-// Optional, immutable sidecar. Never put binary data through the text asset
-// loader or derive a pin from the installation. Change the version with the pins.
-const speechVersion = 'cn-022-v1';
-const speechPrefix = '/assets/speech/' + speechVersion + '/';
-const speechDir = join(dirname(resolve(NX_PUBLIC)), 'speech', speechVersion);
-const speechFiles = new Map([
-  ['recognizer-v2.js', { size: 4329652, sha256: 'd036180d5283267a38204f0789c5fda53f770a2065435e40ca03ba5b3bb3933e', mime: 'text/javascript; charset=utf-8' }],
-  ['recognizer.js', { size: 4328269, sha256: '1a8dae7671f648806888bf2f247adb50d62ad52a7a339df120552cf56b879ad4', mime: 'text/javascript; charset=utf-8' }],
-  ['model.tar.gz', { size: 43890302, sha256: '2ffd16ef490bbe1c8d2bc91c9df05caeb730b7c4dc878c9b3f755b85fc7dfbe3', mime: 'application/octet-stream' }],
-  ['LICENSE.txt', { size: 11763, sha256: '49ab5f541bfb82f34bad76c056bd81bc3892c0ba7a1342952d4338f6cad4c7dc', mime: 'text/plain; charset=utf-8' }],
-]);
-const workerPolicy = "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-let speechTransfers = 0;
-
-function identity(stat, spec) {
-  check(stat.isFile() && stat.nlink === 1n && stat.size === BigInt(spec.size));
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
-}
-
-async function verifySpeech(file, spec) {
-  const hash = createHash('sha256');
-  const source = file.createReadStream({ start: 0, end: spec.size - 1, autoClose: false });
-  for await (const chunk of source) hash.update(chunk);
-  return hash.digest('hex') === spec.sha256;
-}
-
-async function serveSpeech(url, res) {
-  const request = url.startsWith(speechPrefix) && url.slice(speechPrefix.length);
-  const part = /^model-part-(0|[1-9][0-9]?)$/.exec(request);
-  const name = part ? 'model.tar.gz' : request;
-  const spec = speechFiles.get(name);
-  if (!spec) return reply(res, 404, '');
-  const chunk = 1024 * 1024;
-  const start = part ? Number(part[1]) * chunk : 0;
-  if (start >= spec.size) return reply(res, 404, '');
-  const end = (part ? Math.min(start + chunk, spec.size) : spec.size) - 1;
-  if (speechTransfers >= 6 || spec.size <= 0 || !/^[a-f0-9]{64}$/.test(spec.sha256))
-    return reply(res, 503, '');
-  speechTransfers++;
-  let file;
-  try {
-    // Exact names only. Reject symlinked directories and non-regular files
-    // before opening, then verify and serve the same descriptor.
-    check((await lstat(dirname(speechDir))).isDirectory() && (await lstat(speechDir)).isDirectory());
-    check(await realpath(speechDir) === speechDir);
-    const path = join(speechDir, name);
-    const id = identity(await lstat(path, { bigint: true }), spec);
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    check(identity(await file.stat({ bigint: true }), spec) === id);
-    // Concurrent first requests share one streaming digest. A replacement
-    // always requires a fresh check, including equal-size replacements.
-    if (spec.checked?.id !== id) spec.checked = { id, valid: verifySpeech(file, spec) };
-    check(await spec.checked.valid);
-    check(identity(await file.stat({ bigint: true }), spec) === id);
-    if (res.destroyed || res.writableEnded) return;
-    res.writeHead(200, {
-      ...immutable,
-      'Content-Type': spec.mime,
-      'Content-Length': end - start + 1,
-      'X-NX': '2',
-      'X-Content-Type-Options': 'nosniff',
-      'Cross-Origin-Resource-Policy': 'same-origin',
-      'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': name.endsWith('.js') ? workerPolicy : "default-src 'none'; frame-ancestors 'none'",
-    });
-    await pipeline(file.createReadStream({ start, end, autoClose: false }), res);
-  } catch {
-    if (res.headersSent) res.destroy();
-    else reply(res, 503, '');
-  } finally {
-    await file?.close().catch(() => {});
-    speechTransfers--;
-  }
 }
 
 // One full media unit plus framing. The separate control socket keeps its own budget.
@@ -384,7 +306,6 @@ async function request(req, res) {
       return reply(res, 200, files.get(file), file.endsWith('.js') ? 'text/javascript' : 'text/css', immutable);
     }
     const info = verify(req);
-    if (info?.speech) return await serveSpeech(req.url, res);
     if (info?.landing) return reply(res, 200, startup(complete ? 'missing' : 'assets'), 'text/html');
     if (!info) return req.method === 'GET' && slotEntry.test(req.url.replace(/\?$/, ''))
       ? reply(res, 503, complete ? assets.get('index.html') : startup('assets'), 'text/html') : reply(res);

@@ -43,8 +43,7 @@ def run():
                                 device_scale_factor=3.2, is_mobile=True, has_touch=True)
         page.set_default_timeout(5000)
         page.goto(host.url)
-        page.tap('#pick')
-        page.wait_for_selector('#choices [data-target=fixture]')
+        page.wait_for_selector('#windowHome #choices [data-target=fixture]')
         app = spawn([sys.executable, '-B', __file__, 'windows'])
         for _ in range(80):
             handles = {n: win32gui.FindWindow(None, 'NX activation test '+n)
@@ -95,10 +94,10 @@ def run():
             assert not pending[0].get('automatic')
 
         def returned_to_list():
-            page.wait_for_selector('#pick[aria-expanded=true]', state='attached')
-            page.wait_for_selector('#filmstripTray:visible')
+            page.wait_for_selector('#screen.landing #choices')
+            page.wait_for_selector('#filmstripTray', state='hidden')
             page.wait_for_selector('#plane canvas', state='hidden')
-            assert page.is_disabled('#keyboard') and page.is_hidden('#talkBar')
+            assert page.is_disabled('#keyboard') and page.is_hidden('#inputBar')
 
         choose(first)
         returned_to_list()

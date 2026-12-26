@@ -1,4 +1,4 @@
-"""Only synthetic text, speech, clipboard, windows and localhost transport."""
+"""Only synthetic text, clipboard, windows and localhost transport."""
 import json
 import os
 import sys
@@ -44,8 +44,7 @@ def run(browser,case):
                 p=browser.new_page(viewport=dict(width=390,height=844),has_touch=True,is_mobile=True)
                 try:
                     p.goto(remote.url)
-                    p.tap('#pick')
-                    p.tap('#choices [data-target=fixture]')
+                    p.tap('#screen.landing #choices [data-target=fixture]')
                     p.wait_for_selector('#inputUpdate:visible',timeout=4000)
                     assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
                     assert p.is_disabled('#stagePaste') and p.is_hidden('#systemText')
@@ -85,16 +84,10 @@ def run(browser,case):
         p=browser.new_page(viewport=dict(width=390,height=844),has_touch=True,is_mobile=True)
         p.set_default_timeout(4000)
         p.add_init_script("""{
-          window.reads=window.starts=0;
+          window.reads=0;
           Object.defineProperty(navigator,'clipboard',{value:{readText:async()=>{
             reads++;return window.waitPaste?new Promise(resolve=>window.deliver=resolve):'粘贴测试'
           }}});
-          window.SpeechRecognition=class {
-            start(){starts++; window.speech=this}
-            abort(){}
-            stop(){}
-            result(){this.onresult({results:[Object.assign([{transcript:'语音测试'}],{isFinal:true})]})}
-          };
           window.WebSocket=class extends WebSocket {
             constructor(...a){super(...a);if(a[0].endsWith('/control'))window.ctl=this}
           };
@@ -106,16 +99,15 @@ def run(browser,case):
             p.tap('#more:visible, #extras:visible')
             p.tap('#stagePaste')
         def back_to_windows(claims=1):
-            p.wait_for_selector('#filmstripTray.is-shown')
+            p.wait_for_selector('#screen.landing #choices:visible')
             p.wait_for_selector('#choices [data-target=fixture]:visible')
-            assert p.is_hidden('#plane canvas') and p.is_disabled('#keyboard') and p.is_disabled('#talkHold')
+            assert p.is_hidden('#plane canvas') and p.is_disabled('#keyboard') and p.is_disabled('#openEditor')
             assert not p.locator('#retryFocus,#releaseControl,#viewBar,#stageStatus').count()
             assert len([m for m in host.messages if m['type']=='acquire'])==claims
             assert not wire()
         try:
             p.goto(host.url)
-            p.tap('#pick')
-            p.tap('#choices [data-target=fixture]')
+            p.tap('#screen.landing #choices [data-target=fixture]')
             if case=='protected':
                 back_to_windows(claims=0)
                 assert '操控已中断' in p.inner_text('#notice')
@@ -129,7 +121,7 @@ def run(browser,case):
                 assert any(m['type']=='acquire' for m in host.messages)
                 if case=='pending':
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'retired',generation:1})")
-                    assert p.is_visible('#plane canvas') and p.is_hidden('#filmstripTray')
+                    assert p.is_visible('#plane canvas') and p.is_hidden('#choices')
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'demo',generation:1})")
                 back_to_windows()
                 assert '未能激活窗口' in p.inner_text('#notice')
@@ -145,8 +137,8 @@ def run(browser,case):
                 assert '失去焦点' in p.inner_text('#notice')
                 p.tap('#choices [data-target=fixture]')
                 p.wait_for_selector('#keyboard:enabled')
-                p.wait_for_selector('#filmstripTray',state='hidden')
-                assert p.is_visible('#plane canvas') and p.is_hidden('#filmstripTray')
+                p.wait_for_selector('#choices',state='hidden')
+                assert p.is_visible('#plane canvas') and p.is_hidden('#choices')
                 return
             if case in ('late','bare'):
                 p.tap('#pick')
@@ -195,7 +187,7 @@ def run(browser,case):
             else:
                 p.evaluate("dispatchEvent(new Event('blur'))")
             p.wait_for_selector('#resumeInput')
-            assert p.is_disabled('#talkHold')
+            assert p.is_disabled('#openEditor')
             p.evaluate("late()")
             assert p.input_value('#systemText')=='a' and p.is_disabled('#commitText')
             if p.is_editable('#systemText'):
@@ -206,18 +198,12 @@ def run(browser,case):
                 p.fill('#systemText','')
             p.locator('#keys').get_by_text('Enter',exact=True).tap()
             paste()
-            p.wait_for_selector('#talkHold')
-            assert p.is_disabled('#talkHold')
-            # Hold over the real microphone for longer than its start delay.
-            box=p.locator('#talkHold').bounding_box()
-            p.mouse.move(box['x']+box['width']/2,box['y']+box['height']/2)
-            p.mouse.down()
-            p.wait_for_timeout(350)
-            p.mouse.up()
-            p.evaluate("window.speech?.result()")
-            p.wait_for_timeout(220)
-            print(case,wire(),p.evaluate('[reads,starts]'))
-            assert wire()==['a'] and p.evaluate('[reads,starts]')==[0,0]
+            p.wait_for_selector('#openEditor')
+            assert p.is_disabled('#openEditor')
+            # The collapsed draft cannot submit or bypass the interruption guard.
+            p.locator('#openEditor').evaluate('e=>e.click()')
+            assert p.is_hidden('#systemText') and p.is_visible('#resumeInput')
+            assert wire()==['a'] and p.evaluate('reads')==0
             p.tap('#trackpad')
             p.wait_for_timeout(230)
             assert any(m['type']=='tap' for m in host.messages)

@@ -32,7 +32,7 @@ def state(page):
         return {x:e.x,y:e.y,w:e.width,h:e.height}};
       const work=document.querySelector('#work');
       return {stage:box('stage'),plane:box('plane'),trackpad:box('trackpad'),work:box('work'),
-        tools:box('bar'),talk:box('talkBar'),keys:box('kbdSheet'),split:box('split'),
+        tools:box('bar'),dock:box('inputBar'),keys:box('kbdSheet'),split:box('split'),
         orientation:document.querySelector('#split').getAttribute('aria-orientation'),
         ratio:Number(work.style.getPropertyValue('--frame-aspect')),
         transform:document.getElementById('plane').style.transform};
@@ -42,7 +42,7 @@ def state(page):
 def expected_stage(s, image_w, image_h):
     work = s['work']
     # The outer gutters are 7px on each side. Tall windows leave a minimum
-    # area for the toolbar, gesture pad and hold-to-talk button.
+    # area for the toolbar, gesture pad and input bar.
     reserved = 166 if work['h'] <= 420 else 235
     return min((work['w']-14)*image_h/image_w, max(40, work['h']-reserved))
 
@@ -60,13 +60,13 @@ def complete_image(s):
 
 
 def vertical_stack(s):
-    stage, bar, pad, talk = (s[k] for k in ('stage', 'tools', 'trackpad', 'talk'))
+    stage, bar, pad, dock = (s[k] for k in ('stage', 'tools', 'trackpad', 'dock'))
     assert s['orientation'] == 'horizontal', s
     near(stage['y'] + stage['h'], bar['y'])
     near(bar['y'] + bar['h'], pad['y'])
-    near(pad['y'] + pad['h'], talk['y'])
-    near(talk['y'] + talk['h'], s['work']['y'] + s['work']['h'])
-    assert bar['h'] >= 40 and s['split']['w'] >= 100 and talk['h'] >= 60, s
+    near(pad['y'] + pad['h'], dock['y'])
+    near(dock['y'] + dock['h'], s['work']['y'] + s['work']['h'])
+    assert bar['h'] >= 40 and s['split']['w'] >= 100 and dock['h'] >= 60, s
 
 
 def side_by_side(s):
@@ -79,7 +79,7 @@ def side_by_side(s):
 
 
 def touch_controls(page):
-    return page.evaluate("""()=>[...document.querySelectorAll('#home,#pick,#more,#files,#keyboard,#full,#trackpad,#talkHold')]
+    return page.evaluate("""()=>[...document.querySelectorAll('#home,#pick,#more,#files,#keyboard,#full,#trackpad,#openEditor')]
       .filter(e=>e.offsetWidth).map(e=>{const r=e.getBoundingClientRect();
         return [e.id||e.tagName,r.width,r.height]})""")
 
@@ -88,7 +88,7 @@ def check_input_bar(page):
     page.wait_for_selector('#kbdSheet:not([inert]) #systemText:focus')
     assert page.locator('#kbdSheet').evaluate("""sheet=>{
       const bounds=sheet.getBoundingClientRect();
-      return sheet.scrollWidth<=sheet.clientWidth+1 && ['systemText','commitText','fnKey'].every(id=>{
+      return sheet.scrollWidth<=sheet.clientWidth+1 && ['systemText','files','keyboard','commitText','fnKey'].every(id=>{
         const r=document.getElementById(id).getBoundingClientRect();
         return r.width>=44 && r.height>=44 && r.left>=bounds.left && r.right<=bounds.right &&
           r.top>=bounds.top && r.bottom<=Math.min(bounds.bottom,innerHeight)+.5;
@@ -103,8 +103,7 @@ def open_active(browser, remote, viewport=(390, 844), theme='light'):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(remote.url)
-    page.click('#pick')
-    page.click('#choices [data-target=fixture]')
+    page.click('#screen.landing #choices [data-target=fixture]')
     page.wait_for_selector('#keyboard:enabled')
     page.wait_for_selector('#videoStage canvas:visible')
     page.wait_for_timeout(340)
@@ -149,7 +148,7 @@ def wide_formula(browser, out):
             near(s['work']['h'], 844 - s['work']['y'])
             near(target, 211.5, .05)
             near(s['stage']['h'], target, .75)
-            near(s['trackpad']['h'], s['work']['h'] - s['tools']['h'] - s['talk']['h'] - target, 1)
+            near(s['trackpad']['h'], s['work']['h'] - s['tools']['h'] - s['dock']['h'] - target, 1)
             assert s['trackpad']['h'] >= 300
             near(s['plane']['w'], s['stage']['w'], 1)
             near(s['plane']['h'], target, 1)
@@ -178,7 +177,7 @@ def wide_formula(browser, out):
             assert typing['trackpad']['h'] >= 44, typing
             assert typing['stage']['h'] > 0
             near(typing['ratio'], s['ratio'], .001)
-            assert typing['keys']['h'] >= 44 and typing['talk']['h'] == 0, typing
+            assert typing['keys']['h'] >= 44 and typing['dock']['h'] == 0, typing
             assert typing['tools']['y'] + typing['tools']['h'] <= typing['trackpad']['y'] + .5, typing
             assert typing['trackpad']['y'] + typing['trackpad']['h'] <= typing['keys']['y'] + .5, typing
             assert page.evaluate("document.querySelector('#pad').offsetHeight") > 0
@@ -385,8 +384,7 @@ def small_landscape(browser, out):
             page.on('pageerror', lambda error: errors.append(str(error)))
             try:
                 page.goto(remote.url)
-                page.click('#pick')
-                page.click('#choices [data-target=fixture]')
+                page.click('#screen.landing #choices [data-target=fixture]')
                 page.wait_for_selector('#keyboard:enabled')
                 page.wait_for_timeout(340)
                 s = state(page)
@@ -427,8 +425,7 @@ def portrait_keyboard_guard(browser, out):
         page.on('pageerror', lambda error: errors.append(str(error)))
         try:
             page.goto(remote.url)
-            page.click('#pick')
-            page.click('#choices [data-target=fixture]')
+            page.click('#screen.landing #choices [data-target=fixture]')
             page.wait_for_selector('#keyboard:enabled')
             page.wait_for_timeout(340)
             portrait = state(page)

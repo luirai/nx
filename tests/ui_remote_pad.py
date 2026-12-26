@@ -26,8 +26,7 @@ def run(browser,w,h):
             assert result and {k for k,v in result}=={kind},(w,h,result,kind)
             return result
         p.goto(remote.url)
-        p.tap('#pick')
-        p.tap('#choices [data-target=fixture]')
+        p.tap('#screen.landing #choices [data-target=fixture]')
         p.wait_for_selector('#keyboard:enabled')
         p.tap('#keyboard')
         p.wait_for_selector('#systemText:focus')

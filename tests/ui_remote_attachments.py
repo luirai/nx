@@ -133,11 +133,15 @@ def image_draft(browser):
         page.locator('#systemText').fill('带图片的草稿')
         page.locator('#keyboard').tap()
         expect(thumb).to_be_hidden()
-        page.locator('#resumeDraft').tap()
+        expect(page.locator('#draftPreview')).to_have_text('1 个附件 · 带图片的草稿')
+        page.locator('#openEditor').tap()
+        expect(page.locator('#systemText')).to_be_focused()
         expect(thumb).to_be_visible()
         page.get_by_role('button', name='移除附件 图.png').tap()
         expect(thumb).to_have_count(0)
         expect(page.locator('#systemText')).to_have_value('带图片的草稿')
+        page.locator('#keyboard').tap()
+        expect(page.locator('#draftPreview')).to_have_text('带图片的草稿')
         assert not inputs(page)
 
 
@@ -199,7 +203,8 @@ def isolate_windows(browser):
         with page.expect_request(lambda r: r.url.endswith('/v2/files/upload') and
                                  r.post_data_json.get('action') == 'finish'):
             choose(page, '晚到.txt')
-        page.locator('#fileSheet [data-close]').tap()
+        page.keyboard.press('Escape')
+        expect(page.locator('#fileSheet')).to_be_hidden()
         switch(page, 'browser', 12)
         page.locator('#systemText').fill('保留这个草稿')
         held.pop().fulfill(json=saved('晚到.txt'), headers={'X-NX':'2'})

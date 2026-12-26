@@ -25,7 +25,7 @@ pub const NAMES: [&str; 17] = [
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "ac65cb527febfec36e0d117ca4774662230d647eb1140e65da60304d1cbf481b";
+pub const SOURCE_SHA256: &str = "d99a63e82f8427971ecec045bb2bf8b8396b641054f4595cb2c1f9d25ef35d10";
 
 fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {

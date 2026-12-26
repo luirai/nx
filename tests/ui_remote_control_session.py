@@ -82,10 +82,10 @@ def continuity(browser, remote):
     def returned_to_list():
         page.locator('#plane canvas').wait_for(state='hidden')
         wait_for(lambda: page.evaluate('!document.fullscreenElement && !history.state?.nxLayer'))
-        page.locator('#pick[aria-expanded=true]').wait_for(state='attached')
-        page.locator('#filmstripTray').wait_for()
+        page.locator('#screen.landing #choices').wait_for()
+        page.locator('#filmstripTray').wait_for(state='hidden')
         no_input()
-        assert page.locator('#talkBar').is_hidden()
+        assert page.locator('#inputBar').is_hidden()
 
     def claims():
         return [m for m in commands if m.get('type') == 'acquire']
@@ -95,7 +95,7 @@ def continuity(browser, remote):
             '(canvas)=>[...canvas.getContext("2d").getImageData(5,5,1,1).data]')
 
     def pick(target):
-        if page.locator('#pick').get_attribute('aria-expanded') != 'true':
+        if not page.locator('#windowHome').is_visible() and page.locator('#pick').get_attribute('aria-expanded') != 'true':
             page.locator('#pick').click()
         page.locator(f'.fs-card[data-target={target}]').click()
 
@@ -242,7 +242,7 @@ def continuity(browser, remote):
     assert len([m for m in commands if m.get('type') in ('key', 'text', 'click')]) == 0
 
     send(controls[-1], dict(type='pong', targetGone=attachments[-1]['media_epoch']))
-    page.locator('#filmstripTray:visible').wait_for()
+    page.locator('#screen.landing #choices').wait_for()
     no_input()
     assert page.locator('#plane canvas').is_hidden()
 
