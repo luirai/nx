@@ -90,6 +90,19 @@ pub(super) fn clear_invalid_relay_pick(store: &Store, pick: &str, reason: &'stat
     })
     .is_ok()
 }
+
+pub(super) fn relay_snapshot_digest(
+    store: &Store,
+    email: &str,
+    origin_key: Option<&str>,
+) -> Option<String> {
+    let path = store.snapshot_path(email).ok()?;
+    let (raw, digest) = store.read_credential_file_with_fingerprint(&path).ok()?;
+    let (owner, _) = strict_login_identity(&raw).ok()?;
+    let key = crate::vault_store::credential_identity_key(&raw, email).ok()?;
+    (owner == email && Some(key.as_str()) != origin_key).then_some(digest)
+}
+
 fn archives(store: &Store) -> Result<Vec<Json>> {
     let dir = store.removed_dir();
     nx_vault::atomic::assert_safe_path(&dir).map_err(|_| "unsafe_archive")?;

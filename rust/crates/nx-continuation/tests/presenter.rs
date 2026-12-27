@@ -279,7 +279,9 @@ fn groups_legacy_native_summary_and_waiting_account() {
     assert_eq!(item.str_at("reason"), Some("owned_by_orca_native"));
     assert_eq!(item.str_at("note"), Some("Orca 子任务交由 Orca 调度接力"));
     assert_eq!(item.str_at("status_label"), Some("已交 Orca"));
-    assert!(build_summary(&groups, None, 600.0).is_none());
+    let summary = build_summary(&groups, None, 600.0).unwrap();
+    assert_eq!(summary.int_at("total"), Some(1));
+    assert_eq!(summary.int_at("delegated"), Some(1));
 
     let waiting = Json::object([
         ("thread_id", Json::from("thread-1")),
@@ -307,7 +309,7 @@ fn groups_legacy_native_summary_and_waiting_account() {
     let groups = build_groups(&[waiting], &[], 600.0, &PresenterOptions::default());
     assert!(build_summary(&groups, Some("other@example.com"), 600.0).is_none());
 
-    // Recently completed non-delegated groups stay visible for 300 seconds.
+    // Recently completed groups stay visible for 300 seconds.
     let done = Json::object([
         ("thread_id", Json::from("thread-2")),
         ("revision", Json::from("rev-2")),

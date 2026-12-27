@@ -506,18 +506,6 @@ pub fn relay_rank_summary(account: &AccountQuota) -> Json {
             ["critical", "tight", "healthy"][usize::from(rank.tier - 1)].into(),
         ),
         ("effective_capacity", Json::Float(rank.capacity)),
-        (
-            "limiting_reset",
-            if rank.reset_rank.is_finite() {
-                Json::Float(-rank.reset_rank)
-            } else {
-                Json::Null
-            },
-        ),
-        (
-            "fetched_at",
-            account.fetched_at.map_or(Json::Null, Json::Float),
-        ),
     ])
 }
 

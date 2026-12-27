@@ -1044,14 +1044,6 @@ impl Service {
             .as_str()
             .filter(|email| eligible(email))
             .or_else(|| recommended.as_str().filter(|email| eligible(email)))
-            .or_else(|| {
-                order
-                    .as_array()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .find(|email| eligible(email))
-            })
             .map(str::to_owned);
         if let Some(previous) = jobs.next.as_deref().filter(|email| eligible(email)) {
             if jobs.current == current

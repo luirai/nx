@@ -4703,10 +4703,16 @@ impl Service {
             automatic_targets, invalid_relay_pick, relay_candidates, AccountQuota,
         };
         let rows = accounts.as_array().unwrap_or_default();
+        let origin_key = self.store.as_ref().and_then(|store| {
+            nx_vault::credential::credential_facts(store.auth_path())?.account_key
+        });
         let quotas: Vec<_> = rows
             .iter()
             .filter(|row| row.bool_at("identity_verified") == Some(true))
             .filter_map(AccountQuota::from_json)
+            .filter(|quota| {
+                origin_key.is_none() || quota.identity_key.as_deref() != origin_key.as_deref()
+            })
             .collect();
         let excluded: Vec<_> = self
             .settings
@@ -4734,6 +4740,9 @@ impl Service {
                     _ if Some(*pick) == current => Some("current_account"),
                     None => Some("account_removed"),
                     Some(_) if excluded.iter().any(|email| email == pick) => Some("excluded"),
+                    Some(_) if self.store.as_ref().is_none_or(|store| {
+                        operations::relay_snapshot_digest(store, pick, origin_key.as_deref()).is_none()
+                    }) => Some("credential_unavailable"),
                     Some(row) if row.get("fetched_at").is_none()
                         && row.get("error_code").is_none()
                         && row.bool_at("identity_verified") != Some(true) =>

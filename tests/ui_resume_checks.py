@@ -4,6 +4,26 @@ from pathlib import Path
 from ui_final_checks import CASES, add, main
 
 CASES.clear()
+add('resume/terminal-status-notices', '', """
+const call=NXDemo.call;
+for(const [id,counts,expected] of [
+  ['skipped',{skipped:1},'任务已跳过'],
+  ['superseded',{superseded:1},'任务已被新输入取代'],
+  ['delegated',{delegated:1},'已交由 Orca 调度接力'],
+  ['mixed',{delegated:1,skipped:1,superseded:1,done:1,total:4},
+    '已接续 1 · 已交 Orca 1 · 已被新输入取代 1 · 已跳过 1'],
+]){
+  const resume={id,phase:'done',done:0,failed:0,blocked:0,waiting:0,total:1,...counts};
+  NXDemo.call=async(m,...args)=>{
+    const value=await call(m,...args);
+    return m==='get_data'?{...value,resume}:value;
+  };
+  await NXPreview.refresh();
+  const notice=$('.resume-notice .status-text');
+  if(notice?.textContent!==expected)return false;
+}
+return true;
+""")
 add('resume/event-order-and-exclusive-history-disclosure', 'open=resume&scenario=resume-progress', """
 const call=NXDemo.call, base=await call('get_resume_details');
 const fixture=(id,phase,updated_at)=>({...base[0],id,phase,updated_at,

@@ -27,12 +27,7 @@ impl SwitchTiming {
     }
 
     #[cfg(windows)]
-    pub(crate) fn candidate_selected(
-        &self,
-        candidates: Vec<nx_vault::json::Json>,
-        invalid_pick: Option<&'static str>,
-        selection: &'static str,
-    ) {
+    pub(crate) fn candidate_selected(&self, candidates: Vec<nx_vault::json::Json>) {
         use nx_vault::json::Json;
         self.append(
             Json::object([
@@ -44,11 +39,6 @@ impl SwitchTiming {
                     Json::Int(self.started.elapsed().as_millis() as i64),
                 ),
                 ("rule", nx_vault::quota::RELAY_RANK_RULE.into()),
-                (
-                    "manual_pick_invalid",
-                    invalid_pick.map_or(Json::Null, Json::from),
-                ),
-                ("selection", selection.into()),
                 ("candidates", Json::Array(candidates)),
             ])
             .to_compact()

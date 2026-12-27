@@ -410,18 +410,9 @@ pub fn build_groups(
     output
 }
 
-/// Pick the active or recently completed non-delegated continuation summary.
+/// Pick the active or most recent settled continuation group.
 pub fn build_summary(groups: &[Json], unavailable_origin: Option<&str>, now: f64) -> Option<Json> {
-    let mut visible: Vec<Json> = groups
-        .iter()
-        .filter(|group| group.int_at("total").unwrap_or(0) > group.int_at("delegated").unwrap_or(0))
-        .cloned()
-        .collect();
-    for group in &mut visible {
-        let total = group.int_at("total").unwrap_or(0) - group.int_at("delegated").unwrap_or(0);
-        group.set("total", Json::Int(total));
-    }
-    for group in &mut visible {
+    for group in groups {
         if group.int_at("waiting").unwrap_or(0) > 0 {
             if group.str_at("phase") == Some("queued") {
                 let hide = match unavailable_origin {
@@ -434,12 +425,14 @@ pub fn build_summary(groups: &[Json], unavailable_origin: Option<&str>, now: f64
                 if hide {
                     continue;
                 }
+                let mut group = group.clone();
                 group.set("phase", Json::from("waiting_account"));
+                return Some(group);
             }
             return Some(group.clone());
         }
     }
-    if let Some(first) = visible.first() {
+    if let Some(first) = groups.first() {
         if first.int_at("waiting").unwrap_or(0) == 0
             && !first.get("seen").is_some_and(Json::truthy)
             && now - first.number_at("updated_at").unwrap_or(0.0) < 300.0
