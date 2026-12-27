@@ -663,7 +663,11 @@ def check_feel(browser, output, settings_shots=()):
         assert expected_height-start_height > 30
         frames = page.evaluate('switchFrames')
         assert_eye_clearance([frame for frame in frames if frame['phase'] is not None])
-        before_throw = [frame for frame in frames if frame['phase'] is not None and 0 <= frame['phase'] < .775]
+        # The release cue and the sweep are sampled on separate compositor clocks.
+        handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
+        assert handoff['phase'] >= .775 - 20 / 1360, handoff
+        before_throw = [frame for frame in frames if frame['phase'] is not None and
+                        0 <= frame['phase'] < .775 and not frame['closing']]
         assert len(before_throw) >= 20
         assert len({tuple(frame['pixel']) for frame in before_throw}) == 1
         assert all(frame['pixel'][3] == 255 and frame['concealed'] for frame in before_throw)
@@ -1142,13 +1146,15 @@ def exercise(browser, output=None):
     expect(arrow).to_be_enabled()
     rect = arrow.bounding_box()
     touch('touchStart', rect['x'] + rect['width']/2, rect['y'] + rect['height']/2)
+    command('key', 2)
+    page.evaluate('async () => feed(await records({id:5,epoch:12,shape:[2400,1440],overlay:true}))')
     command('key', 4)
     touch('touchEnd')
     count = page.evaluate("commands.filter(m=>m.type==='key').length")
     page.wait_for_timeout(240)
     assert page.evaluate("commands.filter(m=>m.type==='key').length") == count
 
-    page.evaluate('async () => feed(await records({id:5,epoch:12,shape:[2400,1440],overlay:true}))')
+    page.evaluate('async () => feed(await records({id:6,epoch:12,shape:[2400,1440],overlay:true}))')
     page.locator('#commitText').tap()
     text = command('text')
     query = command('operationStatus')
@@ -1174,10 +1180,11 @@ def exercise(browser, output=None):
     page.route('**/v2/files/upload', save)
     with page.expect_file_chooser() as chooser:
         page.locator('#files').tap()
+    command('mediaPause')
     chooser.value.set_files({'name': '计划.txt', 'mimeType': 'text/plain', 'buffer': b'plan'})
     picker_resume = command('mediaResume')
     status('ready', kind='mediaResume', epoch=13, visibilitySeq=picker_resume['visibilitySeq'], mediaPaused=False)
-    page.evaluate('async () => feed(await records({id:1,epoch:13}))')
+    page.evaluate('async () => feed(await records({id:6,epoch:13}))')
     grant(page, command('acquire', 3))
     page.locator('#commitText').tap()
     path_input = command('text', 2)
@@ -1569,11 +1576,223 @@ def check_tray_wake_receipt(browser):
         context.close()
 
 
+def check_same_epoch_lifecycle(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        listing = {**CATALOG, 'continuity': 'v1'}
+        page.evaluate('deliver', listing)
+        first = select_editor(page)
+        epoch, media_epoch = first['epoch'], first['media_epoch']
+        keyboard = page.locator('#keyboard')
+        canvas = page.locator('#plane canvas')
+        pill = page.locator('#dynamicPill')
+        status_seq = 0
+
+        def count(kind):
+            return page.evaluate('kind=>commands.filter(m=>m.type===kind).length', kind)
+
+        def command(kind, n=1):
+            return page.wait_for_function(
+                "([kind,n])=>commands.filter(m=>m.type===kind)[n-1]", arg=[kind, n]).json_value()
+
+        def status(state, **extra):
+            nonlocal status_seq
+            status_seq += 1
+            page.evaluate('deliver', {'type': 'targetStatus', 'windowId': 'editor', 'targetState': state,
+                'hostInstanceId': 'desktop', 'statusSeq': status_seq, 'epoch': epoch, 'generation': epoch,
+                'protection': 1, 'media_epoch': media_epoch, **extra})
+
+        def grant_claim(claim, serial):
+            page.evaluate("""([claim,serial])=>deliver({...claim,type:'acquired',state:'CONTROLLING',
+                inputAck:'lease-v1',leaseId:'fixture-'+serial,revision:serial})""", [claim, serial])
+            expect(keyboard).to_be_enabled()
+
+        def packet(id):
+            page.evaluate('async id=>feed(await records({id}))', id)
+
+        def visibility(hidden):
+            page.evaluate("""hidden=>{
+              Object.defineProperty(document,'hidden',{configurable:true,value:hidden});
+              document.dispatchEvent(new Event('visibilitychange'));
+            }""", hidden)
+
+        grant_claim(first, 1)
+        page.evaluate("()=>{dispatchEvent(new Event('blur'));dispatchEvent(new Event('focus'))}")
+        expect(keyboard).to_be_enabled()
+
+        # Visibility, BFCache and picker events can overlap and arrive in either order.
+        page.evaluate("""()=>{
+          document.dispatchEvent(new Event('nx-picker-pause'));
+          dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+          Object.defineProperty(document,'hidden',{configurable:true,value:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+          Object.defineProperty(document,'hidden',{configurable:true,value:false});
+          document.dispatchEvent(new Event('visibilitychange'));
+          document.dispatchEvent(new Event('nx-picker-resume'));
+          dispatchEvent(new Event('focus'));
+        }""")
+        expect(keyboard).to_be_disabled()
+        page.wait_for_timeout(330)
+        assert count('mediaPause') == count('mediaResume') == 0
+        assert count('releaseTargetInput') == 1
+        expect(canvas).to_be_visible()
+        packet(1)  # The pre-hide frame can neither re-grant input nor replace the proof.
+        page.wait_for_timeout(100)
+        assert count('acquire') == 1
+        packet(2)
+        second = command('acquire', 2)
+        assert second['automatic'] and second['media_epoch'] == media_epoch and second['epoch'] == epoch
+        page.evaluate('m=>deliver({...m,type:"released",state:"VIEWING"})', command('releaseTargetInput'))
+        page.evaluate('m=>deliver({...m,type:"acquired",state:"CONTROLLING",leaseId:"old"})', first)
+        expect(keyboard).to_be_disabled()
+        grant_claim(second, 2)
+
+        visibility(True)
+        paused = command('mediaPause')
+        status('capture_wait', type='mediaPause', visibilitySeq=paused['visibilitySeq'], mediaPaused=True)
+        visibility(False)
+        resumed = command('mediaResume')
+        packet(3)
+        page.wait_for_timeout(100)
+        assert count('acquire') == 2 and page.evaluate('opens') == 1
+        status('ready', type='mediaResume', visibilitySeq=paused['visibilitySeq'], mediaPaused=False)
+        expect(keyboard).to_be_disabled()
+        status('ready', type='mediaResume', visibilitySeq=resumed['visibilitySeq'], mediaPaused=False)
+        third = command('acquire', 3)
+        assert third['automatic'] and third['epoch'] == epoch
+        grant_claim(third, 3)
+        keyboard.tap()
+        page.locator('#systemText').fill('恢复前保留的草稿')
+        page.locator('#commitText').tap()
+        pending = command('text')
+        page.evaluate("m=>deliver({...m,type:'rejected',error:'input_unavailable',leaseId:undefined})", pending)
+        expect(keyboard).to_be_disabled()
+        expect(pill).to_have_text('正在恢复窗口操控')
+        expect(page.locator('#systemText')).to_have_value('恢复前保留的草稿')
+
+        status('local_input')
+        expect(pill).to_have_text('电脑正在操作')
+        expect(keyboard).to_be_disabled()
+        expect(canvas).to_be_visible()
+        packet(4)
+        assert count('acquire') == 3
+        status('ready')
+        packet(5)
+        fourth = command('acquire', 4)
+        assert fourth['automatic']
+        grant_claim(fourth, 4)
+
+        status('focus_lost')
+        expect(pill).to_contain_text('等待窗口回到电脑前台')
+        expect(keyboard).to_be_disabled()
+        expect(canvas).to_be_visible()
+        status('ready')
+        packet(6)
+        grant_claim(command('acquire', 5), 5)
+
+        status('minimized')
+        expect(pill).to_contain_text('窗口已最小化')
+        visibility(True)
+        paused = command('mediaPause', 2)
+        status('minimized', type='mediaPause', visibilitySeq=paused['visibilitySeq'], mediaPaused=True)
+        visibility(False)
+        page.wait_for_timeout(150)
+        assert count('mediaResume') == 1
+        status('ready', mediaPaused=True)
+        resumed = command('mediaResume', 2)
+        status('ready', type='mediaResume', visibilitySeq=resumed['visibilitySeq'], mediaPaused=False)
+        packet(7)
+        fifth = command('acquire', 6)
+        assert fifth['automatic'] and fifth['epoch'] == epoch
+        grant_claim(fifth, 6)
+        assert page.evaluate('opens') == 1 and count('acquire') == 6
+
+        # A resume timer from a retired route cannot tear down its replacement.
+        visibility(True)
+        command('mediaPause', 3)
+        visibility(False)
+        retired = command('mediaResume', 3)
+        page.evaluate("""() => {
+          ctl.routeGeneration=1;
+          ctl.onroutechange({routeGeneration:1});
+        }""")
+        page.wait_for_function('epoch=>opens===2&&hello.media_epoch>epoch', arg=media_epoch)
+        page.evaluate("""resume=>ctl.onmessage({routeGeneration:0,data:JSON.stringify({
+          ...resume,type:'mediaResume',targetState:'ready',mediaPaused:false,statusSeq:999
+        })})""", retired)
+        page.evaluate("()=>ctl.onclose({code:4009,side:'control',routeGeneration:0})")
+        expect(page.locator('#controlBusy')).to_be_hidden()
+        packet(1)
+        seventh = command('acquire', 7)
+        assert seventh['automatic'] and seventh['media_epoch'] != media_epoch
+        grant_claim(seventh, 7)
+        page.wait_for_timeout(1550)
+        assert page.evaluate('opens') == 2
+
+        await_recovery = """async () => {
+          const [record]=await records({id:2});
+          const data=new DataView(record,34), headerSize=data.getUint32(0);
+          const broken=new Uint8Array(4+headerSize+3);
+          broken.set(new Uint8Array(record,34,4+headerSize));
+          await media.onmessage({data:broken.buffer});
+        }"""
+        page.evaluate(await_recovery)
+        page.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===2&&m.video==='idr')")
+        assert page.evaluate('opens') == 2
+        expect(canvas).to_be_visible()
+        packet(3)
+
+        # A stale visible focus gets one probe and its ACK is route-scoped.
+        page.evaluate("""()=>{
+          const now=performance.now.bind(performance);
+          Object.defineProperty(performance,'now',{configurable:true,value:()=>now()+4000});
+          dispatchEvent(new Event('blur'));
+          for(let i=0;i<4;i++)dispatchEvent(new Event('focus'));
+        }""")
+        probe = page.wait_for_function("()=>commands.find(m=>m.type==='ping'&&m.nonce)").json_value()
+        assert probe['routeGeneration'] == 1 and isinstance(probe['transportGeneration'], int)
+        page.evaluate("""nonce=>ctl.onmessage({routeGeneration:0,data:JSON.stringify({
+          type:'pong',nonce,statusSeq:1000,targetState:'protected',mediaProtected:true
+        })})""", probe['nonce'])
+        page.evaluate("""nonce=>{
+          delete performance.now;
+          ctl.onmessage({routeGeneration:1,data:JSON.stringify({type:'pong',nonce})});
+          dispatchEvent(new Event('focus'));
+        }""", probe['nonce'])
+        page.wait_for_timeout(1150)
+        expect(canvas).to_be_visible()
+        expect(keyboard).to_be_enabled()
+        assert page.evaluate("commands.filter(m=>m.type==='ping'&&m.nonce).length") == 1
+        assert page.evaluate('opens') == 2
+
+        carriers = page.evaluate("""async build=>{
+          const {channel}=await import(`/assets/${build}/relay.js?v=${build}`);
+          const control=channel('control'),rawControl=window.ctl;
+          const frames=channel('frames'),rawFrames=window.media;
+          const events=[];
+          control.onroutechange=e=>events.push(['route',e.routeGeneration]);
+          control.onclose=e=>events.push([e.side,e.code,e.routeGeneration]);
+          frames.onclose=e=>events.push([e.side,e.code,e.routeGeneration]);
+          control.routeChanged();
+          rawFrames.onclose({code:4009,reason:'busy'});
+          rawControl.onclose({code:1013,reason:'retry'});
+          return events;
+        }""", BUILD)
+        assert carriers == [['route', 1], ['frames', 4009, 0], ['control', 1013, 1]], carriers
+        assert not errors, errors
+        print('Same capture epoch recovers automatic input after lifecycle, local input, focus and minimize')
+        print('Late resume and probe receipts cannot affect the new route, close code retains its channel')
+    finally:
+        context.close()
+
+
 if __name__ == '__main__':
     destination = Path(sys.argv[2]) if len(sys.argv) > 2 else None
     if destination:
         destination.mkdir(parents=True, exist_ok=True)
     with browser_session(sys.argv[1]) as chrome:
+        check_same_epoch_lifecycle(chrome)
         check_theme_and_tray(chrome, destination)
         check_notification_island(chrome, destination)
         check_tray_wake_receipt(chrome)
