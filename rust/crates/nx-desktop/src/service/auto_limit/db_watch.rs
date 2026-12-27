@@ -13,6 +13,9 @@ use std::{
 
 type Handle = *mut c_void;
 
+#[path = "db_watch/changes.rs"]
+pub(crate) mod changes;
+
 #[repr(C)]
 #[derive(Default)]
 struct Overlapped {
@@ -107,7 +110,7 @@ pub(super) fn start_with_health(
         })
 }
 
-fn relevant(db: Database, mut data: &[u8]) -> bool {
+fn relevant(mut data: &[u8], matches: impl Fn(&str, u32) -> bool) -> bool {
     // An overflow means the directory must be scanned again.
     if data.is_empty() {
         return true;
@@ -122,7 +125,8 @@ fn relevant(db: Database, mut data: &[u8]) -> bool {
             .chunks_exact(2)
             .map(|p| u16::from_le_bytes([p[0], p[1]]))
             .collect();
-        if db.matches(&String::from_utf16_lossy(&name)) {
+        let action = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        if matches(&String::from_utf16_lossy(&name), action) {
             return true;
         }
         if next < 12 || next >= data.len() {
@@ -188,7 +192,7 @@ fn watch(path: &[u16], db: Database, signal: &Signal, stop: &AtomicBool, health:
             return;
         }
         let data = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes as usize) };
-        if relevant(db, data) {
+        if relevant(data, |name, _| db.matches(name)) {
             if let Ok(mut pending) = signal.lock() {
                 pending.get_or_insert_with(Instant::now);
             }

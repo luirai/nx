@@ -505,6 +505,8 @@ impl Service {
                 .cloned()
                 .unwrap_or(Json::Null),
         );
+        #[cfg(windows)]
+        self.invalidate_quota_roster();
         Ok(out)
     }
 }

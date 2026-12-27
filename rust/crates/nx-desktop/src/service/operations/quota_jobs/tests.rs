@@ -365,6 +365,121 @@ impl Drop for Fixture {
     }
 }
 
+fn paused_roster(names: &[&str]) -> Fixture {
+    let mut f = Fixture::new(names);
+    // Only suppress network dispatch. The real poll loop still observes
+    // directory events, local revisions, ranking and wall-clock boundaries.
+    f.bridge
+        .service_mut()
+        .extra
+        .quota_jobs
+        .as_mut()
+        .unwrap()
+        .suspended = true;
+    f
+}
+
+fn scheduler(f: &Fixture) -> &QuotaJobs {
+    f.bridge.service().extra.quota_jobs.as_ref().unwrap()
+}
+
+#[test]
+fn idle_roster_ignores_unrelated_traffic_and_reconciles_every_thirty_seconds() {
+    let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
+    let unix = f.clock.now_unix();
+    f.pump();
+    for tick in 1..240 {
+        if tick % 10 == 0 {
+            std::fs::write(
+                f.store.codex_home().join("state_5.sqlite-wal"),
+                tick.to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                f.store.data_dir().join("quota-refresh.jsonl"),
+                tick.to_string(),
+            )
+            .unwrap();
+        }
+        f.clock.set_monotonic(tick * 250);
+        f.clock.set(unix + (tick / 4) as i64);
+        f.pump();
+        assert_eq!(
+            scheduler(&f).roster.builds,
+            1 + (tick / 120) as usize,
+            "tick {tick}"
+        );
+    }
+    assert_eq!(scheduler(&f).current.as_deref(), Some(ACTIVE));
+    f.bridge.service_mut().bump_revision();
+    f.pump();
+    assert_eq!(scheduler(&f).roster.builds, 3);
+    f.clock.advance(-1);
+    f.pump();
+    assert_eq!(scheduler(&f).current.as_deref(), Some(ACTIVE));
+    assert_eq!(scheduler(&f).roster.builds, 1);
+}
+
+#[test]
+fn external_roster_events_coalesce_without_a_database_watcher() {
+    let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
+    f.pump();
+    let previous = scheduler(&f).queue[Tier::Pool.index()][POOL]
+        .identity
+        .clone();
+    f.store
+        .write_snapshot(POOL, &auth(POOL, "replacement"))
+        .unwrap();
+    f.until(|f| scheduler(f).queue[Tier::Pool.index()][POOL].identity != previous);
+    assert_eq!(f.clock.monotonic_ms(), 0);
+    f.store.write_live_raw(&auth(NEXT, "next")).unwrap();
+    f.pick_fixture(ACTIVE);
+    f.pump();
+    assert_eq!(scheduler(&f).roster.builds, 2);
+    f.clock.set_monotonic(250);
+    f.until(|f| {
+        scheduler(f).current.as_deref() == Some(NEXT)
+            && scheduler(f).next.as_deref() == Some(ACTIVE)
+    });
+    nx_vault::accounts::write_accounts(f.store.order_path(), &[NEXT.to_owned()]).unwrap();
+    f.clock.set_monotonic(500);
+    f.until(|f| scheduler(f).queue.iter().map(|q| q.len()).sum::<usize>() == 1);
+    assert!(scheduler(&f).next.is_none());
+    assert_eq!(f.clock.monotonic_ms(), 500);
+}
+
+#[test]
+fn relay_preferences_bypass_the_file_burst_delay() {
+    let mut f = paused_roster(&[ACTIVE, NEXT]);
+    f.pump();
+    f.pick_fixture(NEXT);
+    f.until(|f| scheduler(f).next.as_deref() == Some(NEXT));
+    f.bridge
+        .service_mut()
+        .save_preferences("set_auto_relay_account", &[NEXT.into(), false.into()])
+        .unwrap();
+    f.pump();
+    assert!(scheduler(&f).next.is_none());
+    assert_eq!(f.clock.monotonic_ms(), 0);
+}
+
+#[test]
+fn roster_expiry_releases_a_candidate_without_file_writes() {
+    let mut f = paused_roster(&[ACTIVE, NEXT]);
+    let now = f.clock.now_unix();
+    f.bridge
+        .service_mut()
+        .record_quota(&f.store, NEXT, verified_reply(NEXT, 10, now - 599, 1));
+    f.pump();
+    assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
+    f.advance(1);
+    assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
+    assert_eq!(scheduler(&f).roster.builds, 1);
+    f.advance(1);
+    assert!(scheduler(&f).next.is_none());
+    assert_eq!(scheduler(&f).roster.builds, 2);
+}
+
 #[test]
 fn eighty_percent_uses_the_active_lane_and_a_shorter_cadence() {
     for (used, second_at) in [(79, 120), (80, 16)] {

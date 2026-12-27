@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-mod db_watch;
+pub(super) mod db_watch;
 use db_watch::{Database, Schedule, Signal, Wake};
 
 const HOT: Duration = Duration::from_secs(30);

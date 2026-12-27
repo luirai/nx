@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::sync::{mpsc, Arc};
 use usage::{RefreshFailure, RefreshFailures};
 
+mod roster;
 #[cfg(test)]
 mod tests;
 
@@ -124,6 +125,7 @@ pub(in crate::service) struct QuotaJobs {
     suspended: bool,
     wake: Option<Wake>,
     next_roster: u64,
+    roster: roster::Roster,
     next_floor: u64,
     last_tick: Option<(u64, i64)>,
     current: Option<String>,
@@ -147,6 +149,7 @@ impl Default for QuotaJobs {
             suspended: false,
             wake: None,
             next_roster: 0,
+            roster: roster::Roster::default(),
             next_floor: 0,
             last_tick: None,
             current: None,
@@ -191,6 +194,7 @@ impl QuotaJobs {
     }
 
     fn restore(&mut self, now: u64, unix: i64) {
+        self.next_roster = 0;
         self.cancel();
         self.suspended = false;
         self.wake = Some(Wake {
@@ -774,6 +778,8 @@ impl QuotaJobs {
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         let job = self.running[slot].take().unwrap();
+        // Also reconcile when current credentials invalidated a delivery.
+        self.next_roster = 0;
         let explicit = job.context.trigger == "manual_all";
         let tier = if explicit || job.context.tier != Tier::Active {
             Tier::ALL
@@ -893,7 +899,6 @@ impl QuotaJobs {
                 );
             }
         }
-        self.next_roster = 0;
         service.bump_revision();
     }
 
@@ -988,9 +993,17 @@ impl Service {
         }
     }
 
+    pub(in crate::service) fn invalidate_quota_roster(&mut self) {
+        if let Some(jobs) = &mut self.extra.quota_jobs {
+            jobs.next_roster = 0;
+        }
+    }
+
     pub(in crate::service) fn stop_quota_schedule(&mut self) {
         if let Some(jobs) = &mut self.extra.quota_jobs {
             jobs.cancel();
+            jobs.roster = roster::Roster::default();
+            jobs.next_roster = 0;
         }
     }
 
@@ -1028,6 +1041,7 @@ impl Service {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        let reconcile_at = jobs.roster.arm(store, now);
         let mut accounts = self.public_accounts();
         let current = store.current_account();
         let (recommended, _, order, _, picked) = self.relay_view(&accounts, current.as_deref());
@@ -1102,6 +1116,13 @@ impl Service {
         });
         let next = jobs.ranked_candidate(next.as_deref(), identity, keep_previous, now);
         jobs.reconcile(&accounts, current.as_deref(), next.as_deref(), now, unix);
+        jobs.roster.built(&accounts, self.revision, unix);
+        jobs.next_roster = jobs
+            .challenger
+            .as_ref()
+            .map_or(reconcile_at, |(_, _, since)| {
+                reconcile_at.min(since.saturating_add(CANDIDATE_RANK_HOLD_MS))
+            });
     }
 
     pub(in crate::service) fn enqueue_quota(
@@ -1157,6 +1178,13 @@ impl Service {
         {
             jobs.restore(now, unix);
         }
+        if jobs
+            .last_tick
+            .is_some_and(|(previous, stamp)| now < previous || unix < stamp)
+        {
+            jobs.next_roster = 0;
+            jobs.roster = roster::Roster::default();
+        }
         jobs.last_tick = Some((now, unix));
         jobs.observe_network(now, online);
         let blocked = self.quitting || self.switching() || self.login_flow.borrow().is_some();
@@ -1173,9 +1201,10 @@ impl Service {
         if !blocked && !self.extra.pending_quota.is_empty() {
             self.retry_quota_cache(&store, now);
         }
-        if !blocked && now >= jobs.next_roster {
+        if !blocked
+            && (jobs.roster.changed(&store, self.revision, now, unix) || now >= jobs.next_roster)
+        {
             self.quota_roster(&mut jobs, now, unix);
-            jobs.next_roster = now + 250;
         }
         for slot in 0..jobs.running.len() {
             jobs.complete(self, &store, slot, now, unix);

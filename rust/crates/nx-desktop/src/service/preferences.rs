@@ -253,6 +253,8 @@ impl Service {
         }
         self.cancel_bot_poll();
         self.settings = settings_from_state(&state);
+        #[cfg(windows)]
+        self.invalidate_quota_roster();
         self.settings.set(
             "relay_pick",
             state.get("relay_pick").cloned().unwrap_or(Json::Null),
