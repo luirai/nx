@@ -34,7 +34,6 @@ unsafe extern "system" {
 
 enum Request {
     List(mpsc::Sender<Vec<String>>),
-    Icons(Vec<String>, mpsc::Sender<BTreeMap<String, Vec<u8>>>),
     Invoke {
         name: String,
         allowed: Box<dyn Fn() -> bool + Send>,
@@ -51,16 +50,12 @@ fn queue(request: Request) -> io::Result<()> {
             std::thread::Builder::new()
                 .name("nx-tray-uia".into())
                 .spawn(move || {
-                    let mut paths = super::icons::RunningArtwork::default();
                     for request in receiver {
                         match request {
                             Request::List(reply) => {
                                 let _ = reply.send(buttons().map_or_else(Vec::new, |scan| {
                                     scan.entries.into_iter().map(|(name, _)| name).collect()
                                 }));
-                            }
-                            Request::Icons(names, reply) => {
-                                let _ = reply.send(paths.icons(&names));
                             }
                             Request::Invoke {
                                 name,
@@ -109,13 +104,33 @@ pub fn names() -> io::Result<Vec<String>> {
         .map_err(|_| ErrorKind::TimedOut.into())
 }
 
-pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<u8>>> {
+pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<Vec<u8>>>> {
     if names.is_empty() {
         return Ok(BTreeMap::new());
     }
+    type Job = (Vec<String>, mpsc::Sender<BTreeMap<String, Vec<Vec<u8>>>>);
+    static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    let worker = WORKER
+        .get_or_init(|| {
+            let (send, receive) = mpsc::sync_channel::<Job>(1);
+            std::thread::Builder::new()
+                .name("nx-tray-icons".into())
+                .spawn(move || {
+                    let mut artwork = super::icons::RunningArtwork::default();
+                    for (names, reply) in receive {
+                        let _ = reply.send(artwork.icons(&names));
+                    }
+                })
+                .ok()?;
+            Some(send)
+        })
+        .as_ref()
+        .ok_or(ErrorKind::Unsupported)?;
     let (reply, rx) = mpsc::channel();
-    queue(Request::Icons(names, reply))?;
-    rx.recv_timeout(Duration::from_millis(150))
+    worker
+        .try_send((names, reply))
+        .map_err(|_| ErrorKind::WouldBlock)?;
+    rx.recv_timeout(Duration::from_millis(400))
         .map_err(|_| ErrorKind::TimedOut.into())
 }
 

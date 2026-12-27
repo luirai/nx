@@ -617,7 +617,7 @@ mod icons;
 pub mod tray;
 pub mod notifications;
 pub use icons::{
-    WindowDetails, application_identity, notification_app_icon, notification_app_name, window_details,
+    RunningArtwork, WindowDetails, application_identity, notification_app_name, window_details,
 };
 
 mod jpeg;

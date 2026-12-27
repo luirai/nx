@@ -154,7 +154,7 @@ pub trait MediaBackend: Send + Sync {
     fn invoke_tray(&self, _: String, _: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
         Err(ErrorKind::Unsupported.into())
     }
-    fn tray_icons(&self, _: Vec<String>) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn tray_icons(&self, _: Vec<String>) -> std::collections::BTreeMap<String, Vec<Vec<u8>>> {
         Default::default()
     }
     fn app_details(&self, windows: &[WindowEntry]) -> Vec<(WindowId, String, Option<Vec<u8>>)> {
@@ -979,7 +979,7 @@ impl State {
             reply.set("epoch", Json::Int(status.generation as i64));
             if elevation_required {
                 reply.set("protection", "elevated_window".into());
-                reply.set("elevationAvailable", Json::Bool(helper_state != "noConsentPrompt"));
+                reply.set("elevationAvailable", Json::Bool(helper_state != "unavailable"));
                 reply.set("elevationPending", Json::Bool(helper_state == "pending"));
             } else {
                 reply.set("protection", Json::Int(status.generation as i64));
@@ -3366,7 +3366,7 @@ impl MediaBackend for Native {
         nx_win::in_process::tray::invoke(name, allowed)
     }
 
-    fn tray_icons(&self, names: Vec<String>) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn tray_icons(&self, names: Vec<String>) -> std::collections::BTreeMap<String, Vec<Vec<u8>>> {
         nx_win::in_process::tray::icons(names).unwrap_or_default()
     }
 

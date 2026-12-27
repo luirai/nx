@@ -453,21 +453,6 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
     if media.is_some() {
         list.set("continuity", Json::from("v1"));
     }
-    if let Some(media) = media {
-        let mut tray = media.tray_catalogue();
-        let base_size = list.to_bytes().map_or(32_768, |bytes| bytes.len());
-        let mut icon_budget = 4096usize.saturating_sub(base_size);
-        for entry in &mut tray {
-            if let Some(icon) = entry.str_at("iconDataUrl") {
-                if icon.len() > icon_budget {
-                    entry.set("iconDataUrl", Json::Null);
-                } else {
-                    icon_budget -= icon.len();
-                }
-            }
-        }
-        list.set("trayApps", Json::Array(tray));
-    }
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
         let (_ids, mut windows) = catalog_rows(windows);
         #[cfg(windows)]
@@ -498,9 +483,56 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
                         .any(|png| png.get(19).is_some_and(|edge| *edge >= 64))
                 });
             list.set("iconsPending", Json::Bool(pending));
+            if let Some(media) = media {
+                add_tray_details(list, media.tray_catalogue());
+            }
             add_window_details(list, icons, names, large);
         }
+    } else if let Some(media) = media {
+        add_tray_details(list, media.tray_catalogue());
     }
+}
+
+fn add_tray_details(list: &mut Json, mut tray: Vec<Json>) {
+    let icons: Vec<_> = tray.iter_mut().map(|entry| {
+        let icon = entry.get("iconDataUrl").cloned();
+        entry.set("iconDataUrl", Json::Null);
+        icon
+    }).collect();
+    list.set("trayApps", Json::Array(tray));
+    // Leave space for the encrypted record overhead and transport fields.
+    let mut budget = (32_768usize - 128).saturating_sub(list.to_bytes().map_or(32_768, |bytes| bytes.len()));
+    if let Some(entries) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
+        for (entry, icon) in entries.iter_mut().zip(icons) {
+            if let Some(icon) = icon {
+                if let Some(url) = icon.as_str() {
+                    let cost = url.len() + 2;
+                    if cost <= budget {
+                        budget -= cost;
+                        entry.set("iconDataUrl", icon);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tray_images_never_displace_window_rows_or_overflow_the_relay_record() {
+    let mut list = Json::object([
+        ("windows", Json::Array(vec![Json::object([("id", "original-window".into())])])),
+        ("reserved", "x".repeat(30_000).into()),
+    ]);
+    let tray = ["small", "too-large"].into_iter().zip([1_000, 4_000]).map(|(id, size)| {
+        Json::object([("id", id.into()), ("iconDataUrl", "a".repeat(size).into())])
+    }).collect();
+    add_tray_details(&mut list, tray);
+    let rows = list.get("trayApps").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].str_at("iconDataUrl").is_some());
+    assert!(rows[1].get("iconDataUrl").unwrap().is_null());
+    assert_eq!(list.get("windows").unwrap().as_array().unwrap()[0].str_at("id"), Some("original-window"));
+    assert!(list.to_bytes().unwrap().len() <= 32_768 - 128);
 }
 
 // Keep all titles and IDs even when artwork would exceed the relay record.

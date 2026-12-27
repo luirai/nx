@@ -32,6 +32,7 @@ window.NXRemote = (() => {
   let error = '', mode = '', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
   let trayDiscovered = null;
+  let confirmingElevation = false;
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -180,8 +181,8 @@ window.NXRemote = (() => {
     </div>`;
     const selected = new Set(settings.trayApps);
     const tray = [...new Set([...settings.trayApps, ...(trayDiscovered || [])])];
-    const helperStates = {pending:'正在等待 Windows 确认', ready:'助手正在运行',
-      denied:'未能启动，可关闭后重新开启', noConsentPrompt:'当前 Windows 策略未启用提权确认'};
+    const helperStates = {pending:'正在启动助手，请留意本机 Windows 提示', ready:'助手正在运行',
+      denied:'未能启动，可关闭后重新开启', unavailable:'当前 Windows 策略或运行状态不支持启动助手'};
     const noticeApps = settings.notificationApps.map(name => command(
       esc(name)+' ×','notice-remove',`data-name="${esc(name)}" aria-label="移除 ${esc(name)}" ${locked}`
     )).join('');
@@ -205,7 +206,12 @@ window.NXRemote = (() => {
           </div>
         </div>
         <div class="remote-feature">
-          ${toggle('管理员窗口控制','elevated','首次操作管理员窗口时需在电脑上确认 Windows UAC，空闲时助手自动退出。')}
+          ${toggle('管理员窗口控制','elevated','已配对手机可按需操控管理员窗口，助手空闲后自动退出。')}
+          ${confirmingElevation ? `<div class="remote-feature-apps">
+            <small>确认后，助手将按本机 Windows UAC 策略启动，可能无需再次确认。</small>
+            ${command('取消','elevation-cancel',locked)}
+            ${command('确认开启','elevation-confirm',locked)}
+          </div>` : ''}
           ${settings.elevated && helperStates[state.elevationState] ? `<small role="status">${helperStates[state.elevationState]}</small>` : ''}
         </div>
       </div>
@@ -423,6 +429,7 @@ window.NXRemote = (() => {
 
     clearTimeout(pollTimer);
     ++generation;
+    confirmingElevation=false;
     const close = state.pair || state.pending?.length || state.issuing || running;
     state={...state,pair:null};
     waitingForRoute=false;
@@ -463,10 +470,27 @@ window.NXRemote = (() => {
     if (running) return;
     error = '';
     if (action==='tray-scan') return discoverTray(ctx);
+    if (action==='elevation-cancel' || action==='elevation-confirm') {
+      if (!confirmingElevation) return;
+      confirmingElevation = false;
+      if (action==='elevation-confirm') return perform(ctx,'configure-continuity',
+        {...state.continuitySettings,elevated:true,elevationConfirmed:true});
+      ctx.render();
+      return;
+    }
     if (['feature-toggle','notice-add','notice-remove','tray-select'].includes(action)) {
       const settings = {...state.continuitySettings};
       const {name,feature} = button.dataset;
-      if (action==='feature-toggle') settings[feature] = !settings[feature];
+      if (action==='feature-toggle') {
+        if (feature==='elevated' && !settings.elevated) {
+          confirmingElevation = true;
+          ctx.render();
+          root.querySelector('[data-action="remote-elevation-confirm"]')?.focus();
+          return;
+        }
+        settings[feature] = !settings[feature];
+        if (feature==='elevated') settings.elevationConfirmed = false;
+      }
       if (action==='notice-add') {
         const app = root.querySelector('#remote-notice-app')?.value.trim();
         if (!app) {root.querySelector('#remote-notice-app')?.focus();return;}

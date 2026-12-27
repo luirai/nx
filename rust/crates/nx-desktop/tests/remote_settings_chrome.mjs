@@ -48,7 +48,6 @@ function page(theme) {
       await NXRemote.enter(ctx);
       check(root.querySelectorAll('[role="switch"]').length === 3, 'three remote switches');
       check(find('[data-feature=elevated]').getAttribute('aria-checked') === 'false', 'UAC defaults off');
-      check(find('.remote-features').textContent.includes('Windows UAC'), 'UAC text');
       check(getComputedStyle(find('.remote-feature + .remote-feature')).borderTopWidth === '1px', 'row border');
       const border = getComputedStyle(find('#remote-notice-app')).borderBottomColor;
       check(getComputedStyle(find('#remote-notice-app')).borderLeftColor === border, 'symmetric input border');
@@ -67,6 +66,13 @@ function page(theme) {
       await act('[data-name=FlClash]');
       check(find('[data-name=FlClash]').getAttribute('aria-pressed') === 'true', 'tray selection');
       await act('[data-feature=elevated]');
+      check(!state.continuitySettings.elevated, 'switch alone grants no elevation');
+      check(find('.remote-features').textContent.includes('Windows UAC'), 'UAC confirmation text');
+      await act('[data-action=remote-elevation-cancel]');
+      check(!state.continuitySettings.elevated, 'cancel grants no elevation');
+      await act('[data-feature=elevated]');
+      await act('[data-action=remote-elevation-confirm]');
+      check(state.continuitySettings.elevated && state.continuitySettings.elevationConfirmed, 'local consent grants elevation');
       state.elevationState = 'pending';
       await NXRemote.tick(ctx, root);
       check(find('.remote-features [role=status]').textContent.includes('Windows'), 'status');

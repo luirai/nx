@@ -283,7 +283,7 @@ fn token_valid(token: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn uac_requires_confirmation() -> bool {
+fn uac_available() -> bool {
     let policies = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
     let read = |name: &str| {
         let name = wide(name);
@@ -302,7 +302,11 @@ fn uac_requires_confirmation() -> bool {
         };
         (result == 0 && size == size_of::<u32>() as u32).then_some(value)
     };
-    read("EnableLUA") == Some(1) && matches!(read("ConsentPromptBehaviorAdmin"), Some(1..=5))
+    uac_policy_allows_runas(read("EnableLUA"), read("ConsentPromptBehaviorAdmin"))
+}
+
+fn uac_policy_allows_runas(enabled: Option<u32>, admin_prompt: Option<u32>) -> bool {
+    enabled == Some(1) && matches!(admin_prompt, Some(0..=5))
 }
 
 fn pipe_name(token: &str) -> Vec<u16> {
@@ -451,7 +455,7 @@ enum State {
     Pending,
     Ready(Ready),
     Denied,
-    NoConsentPrompt,
+    Unavailable,
 }
 
 #[derive(Default)]
@@ -472,7 +476,7 @@ impl Client {
             State::Ready(ready) if ready.last.elapsed() < IDLE => "ready",
             State::Pending => "pending",
             State::Denied => "denied",
-            State::NoConsentPrompt => "noConsentPrompt",
+            State::Unavailable => "unavailable",
             _ => "idle",
         })
     }
@@ -481,13 +485,13 @@ impl Client {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if !matches!(&state.1, State::Idle | State::NoConsentPrompt)
+        if !matches!(&state.1, State::Idle | State::Unavailable)
             && !matches!(&state.1, State::Ready(ready) if ready.last.elapsed() >= IDLE)
         {
             return;
         }
-        if elevated(unsafe { GetCurrentProcess() }) || !uac_requires_confirmation() {
-            state.1 = State::NoConsentPrompt;
+        if elevated(unsafe { GetCurrentProcess() }) || !uac_available() {
+            state.1 = State::Unavailable;
             return;
         }
         state.0 = state.0.wrapping_add(1);
@@ -537,7 +541,7 @@ fn connect(live: impl Fn() -> bool) -> io::Result<Ready> {
     }
     let nonce = token()?;
     let pipe = server(&nonce)?;
-    if !live() || !uac_requires_confirmation() {
+    if !live() || !uac_available() {
         return Err(permission());
     }
     let launched = launch(&nonce)?;
@@ -837,6 +841,15 @@ pub fn run_helper(args: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uac_policy_accepts_silent_and_prompted_admin_modes() {
+        for mode in 0..=5 {
+            assert!(uac_policy_allows_runas(Some(1), Some(mode)));
+        }
+        assert!(!uac_policy_allows_runas(Some(0), Some(0)));
+        assert!(!uac_policy_allows_runas(Some(1), None));
+    }
 
     #[test]
     fn private_pipe_rejects_wrong_peer_and_token_without_starting_runas() {

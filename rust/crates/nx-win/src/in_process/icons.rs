@@ -38,6 +38,15 @@ struct BitmapInfo {
     bits: usize,
 }
 
+#[repr(C)]
+struct StockIcon {
+    size: u32,
+    icon: usize,
+    image_index: i32,
+    icon_index: i32,
+    path: [u16; 260],
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SendMessageTimeoutW(
@@ -135,6 +144,7 @@ unsafe extern "system" {
         small: *mut usize,
         count: u32,
     ) -> u32;
+    fn SHGetStockIconInfo(index: u32, flags: u32, info: *mut StockIcon) -> Hr;
 }
 
 #[link(name = "propsys")]
@@ -247,6 +257,10 @@ fn short_name(value: &str) -> Option<String> {
 }
 
 fn application_name(path: &[u16]) -> Option<String> {
+    application_names(path)?.into_iter().next()
+}
+
+fn application_names(path: &[u16]) -> Option<Vec<String>> {
     // SAFETY: only called with a terminated image path on a local fixed drive.
     // Version.dll reads resource data without launching the application.
     let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), null_mut()) };
@@ -267,6 +281,7 @@ fn application_name(path: &[u16]) -> Option<String> {
         }
     }
     translations.extend([(0x0409, 1200), (0x0409, 1252), (0x0804, 1200)]);
+    let mut names = Vec::new();
     for field in ["FileDescription", "ProductName"] {
         for (language, page) in &translations {
             let key = format!(r"\StringFileInfo\{language:04x}{page:04x}\{field}");
@@ -277,13 +292,15 @@ fn application_name(path: &[u16]) -> Option<String> {
                     .collect();
                 if let Ok(text) = String::from_utf16(&units) {
                     if let Some(name) = short_name(text.trim_end_matches('\0')) {
-                        return Some(name);
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
                     }
                 }
             }
         }
     }
-    None
+    Some(names)
 }
 
 fn local_image(pid: u32) -> Option<Vec<u16>> {
@@ -517,16 +534,20 @@ fn app_item(id: &[u16]) -> Option<Vec<u16>> {
 }
 
 fn process_item(window: WindowId) -> Option<Vec<u16>> {
+    app_item(&process_app_id(window.pid)?)
+}
+
+fn process_app_id(pid: u32) -> Option<Vec<u16>> {
     let mut id = [0u16; 160];
     let mut n = id.len() as u32;
     // SAFETY: the process is queried with limited information access only.
     unsafe {
-        let p = OpenProcess(0x1000, 0, window.pid);
+        let p = OpenProcess(0x1000, 0, pid);
         if !p.is_null() {
             let status = GetApplicationUserModelId(p, &mut n, id.as_mut_ptr());
             CloseHandle(p);
             if status == 0 {
-                return app_item(&id);
+                return id.get(..n as usize).map(<[u16]>::to_vec);
             }
         }
     }
@@ -632,8 +653,14 @@ fn shell_name(name: &[u16]) -> Option<String> {
         if SHCreateItemFromParsingName(name.as_ptr(), null_mut(), &iid, &mut out) < 0 {
             return None;
         }
-        let item = Com::take(out).ok()?;
-        let mut text = null_mut::<u16>();
+        shell_display_name(&Com::take(out).ok()?)
+    }
+}
+
+fn shell_display_name(item: &Com) -> Option<String> {
+    let mut text = null_mut::<u16>();
+    // IShellItem::GetDisplayName with SIGDN_NORMALDISPLAY.
+    unsafe {
         let hr = com!(item.raw(), 5, (u32, *mut *mut u16) -> Hr, 0, &mut text);
         if text.is_null() {
             return None;
@@ -652,17 +679,22 @@ fn shell_name(name: &[u16]) -> Option<String> {
 fn package_icon(name: &[u16]) -> Option<Artwork> {
     let iid = guid(0xbcc18b79ba16442f80c48a59c30c463b);
     let mut out = null_mut();
-    let size = Size {
-        width: MAX_EDGE as i32,
-        height: MAX_EDGE as i32,
-    };
     // SAFETY: IShellItemImageFactory::GetImage is slot 3. Request only the
     // installed app icon (SIIGBF_ICONONLY), never a content thumbnail.
     unsafe {
         if SHCreateItemFromParsingName(name.as_ptr(), null_mut(), &iid, &mut out) < 0 {
             return None;
         }
-        let factory = Com::take(out).ok()?;
+        shell_item_icon(&Com::take(out).ok()?)
+    }
+}
+
+fn shell_item_icon(factory: &Com) -> Option<Artwork> {
+    let size = Size {
+        width: MAX_EDGE as i32,
+        height: MAX_EDGE as i32,
+    };
+    unsafe {
         let mut bitmap = 0;
         if com!(factory.raw(), 3, (Size, i32, *mut isize) -> Hr, size, 4, &mut bitmap) < 0
             || bitmap == 0
@@ -682,11 +714,9 @@ pub fn notification_app_name(handler: &str) -> Option<String> {
     shell_name(&installed)
 }
 
-pub fn notification_app_icon(handler: &str) -> Option<Vec<u8>> {
-    let installed = notification_item(handler)?;
-    let _apartment = Apartment::open().ok()?;
-    let mut artwork = package_icon(&installed)?;
-    encode(&JpegEncoder::new().ok()?, &mut artwork.small)
+fn is_nx_identity(value: &str) -> bool {
+    let value = value.to_lowercase();
+    value.contains("chatgptnx")
 }
 
 fn notification_item(handler: &str) -> Option<Vec<u16>> {
@@ -697,11 +727,130 @@ fn notification_item(handler: &str) -> Option<Vec<u16>> {
         return app_item(&handler.encode_utf16().chain([0]).collect::<Vec<_>>());
     }
     if !handler.bytes().any(|b| b.is_ascii_alphanumeric())
-        || !handler.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !handler
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return None;
     }
-    Some(format!(r"shell:AppsFolder\{handler}").encode_utf16().chain([0]).collect())
+    Some(
+        format!(r"shell:AppsFolder\{handler}")
+            .encode_utf16()
+            .chain([0])
+            .collect(),
+    )
+}
+
+// Trim only transparent padding. Preserve opaque colours in the original art,
+// including white or black brand marks, and leave room for rounded cards.
+fn badge_canvas(data: &[u8], edge: usize) -> Option<(usize, Vec<u8>)> {
+    let (mut left, mut top, mut right, mut bottom) = (edge, edge, 0, 0);
+    for (i, _) in data
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(_, pixel)| pixel[3] >= 24)
+    {
+        let (x, y) = (i % edge, i / edge);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    if right <= left || bottom <= top {
+        return None;
+    }
+    // Keep the one-pixel antialiasing fringe around the visible bounds.
+    left = left.saturating_sub(1);
+    top = top.saturating_sub(1);
+    right = (right + 1).min(edge);
+    bottom = (bottom + 1).min(edge);
+    let (width, height) = (right - left, bottom - top);
+    let span = width.max(height);
+    let side = (span + 2 * span.div_ceil(8)).max(24);
+    let mut square = vec![0; side * side * 4];
+    let x = (side - width) / 2;
+    let y = (side - height) / 2;
+    for row in 0..height {
+        let from = 4 * ((top + row) * edge + left);
+        let to = 4 * ((y + row) * side + x);
+        square[to..to + width * 4].copy_from_slice(&data[from..from + width * 4]);
+    }
+    for pixel in square.chunks_exact_mut(4) {
+        if pixel[3] == 0 {
+            pixel.fill(0);
+        }
+    }
+    Some((side, square))
+}
+
+fn badge_pngs(encoder: &JpegEncoder, artwork: Artwork) -> Vec<Vec<u8>> {
+    if generic_badge(&artwork.small) {
+        return vec![];
+    }
+    let (source, data) = artwork.large.unwrap_or((EDGE, artwork.small));
+    let Some((side, canvas)) = badge_canvas(&data, source) else {
+        return vec![];
+    };
+    let native = side.min(MAX_EDGE);
+    [native, 96, 64, 48, 32, 24]
+        .into_iter()
+        .enumerate()
+        .filter(|&(index, size)| index == 0 || size < native)
+        .flat_map(|(_, size)| {
+            let mut frame = downsample(&canvas, side, size);
+            let original = encoder.large_icon_png(&mut frame, size).ok();
+            let bytes = original.as_ref().map_or(usize::MAX, Vec::len);
+            let compact = (bytes > 3072)
+                .then(|| {
+                    for pixel in frame.chunks_exact_mut(4) {
+                        let alpha = u16::from(pixel[3]);
+                        for channel in &mut pixel[..3] {
+                            *channel = ((u16::from(*channel) + 4) / 8 * 8).min(alpha) as u8;
+                        }
+                    }
+                    encoder
+                        .large_icon_png(&mut frame, size)
+                        .ok()
+                        .filter(|png| png.len() < bytes)
+                })
+                .flatten();
+            original.into_iter().chain(compact)
+        })
+        .collect()
+}
+
+fn generic_badge(candidate: &[u8]) -> bool {
+    static DEFAULTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    DEFAULTS
+        .get_or_init(|| {
+            // Compare against both the Shell's stock app glyph and the standard
+            // USER32 app icon. Neither represents a particular third-party app.
+            let mut stock = StockIcon {
+                size: size_of::<StockIcon>() as u32,
+                icon: 0,
+                image_index: 0,
+                icon_index: 0,
+                path: [0; 260],
+            };
+            let mut defaults: Vec<_> = draw(unsafe { LoadIconW(0, 32512 as *const u16) }, EDGE)
+                .into_iter()
+                .collect();
+            if unsafe { SHGetStockIconInfo(2, 0x101, &mut stock) } >= 0 && stock.icon != 0 {
+                defaults.extend(draw(stock.icon, EDGE));
+                unsafe { DestroyIcon(stock.icon) };
+            }
+            defaults
+        })
+        .iter()
+        .any(|icon| {
+            icon.len() == candidate.len()
+                && icon
+                    .iter()
+                    .zip(candidate)
+                    .map(|(a, b)| usize::from(a.abs_diff(*b)))
+                    .sum::<usize>()
+                    < candidate.len() * 3
+        })
 }
 
 fn pixels(window: WindowId) -> Option<Artwork> {
@@ -1044,44 +1193,384 @@ fn encode(encoder: &JpegEncoder, data: &mut [u8]) -> Option<Vec<u8>> {
 }
 
 #[derive(Default)]
-pub(super) struct RunningArtwork {
+pub struct RunningArtwork {
     expires: Option<Instant>,
     paths: HashMap<String, Option<Vec<u16>>>,
-    images: HashMap<String, Option<Vec<u8>>>,
+    images: HashMap<Vec<u16>, Vec<Vec<u8>>>,
+    installed: HashMap<String, Vec<Vec<u8>>>,
 }
 
 impl RunningArtwork {
-    pub(super) fn icons(
-        &mut self,
-        names: &[String],
-    ) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn refresh(&mut self) {
         let now = Instant::now();
         if self.expires.is_none_or(|until| until <= now) {
             self.paths = running_images();
             self.images.clear();
-            self.expires = Some(now + Duration::from_secs(20));
+            self.installed.clear();
+            self.expires = Some(now + Duration::from_secs(30));
         }
-        let Ok(encoder) = JpegEncoder::new() else {
-            return Default::default();
-        };
-        names
-            .iter()
-            .take(16)
-            .filter_map(|name| {
-                let key = name.trim().to_lowercase();
-                let path = self.paths.get(&key)?.as_ref()?;
-                let image = self
-                    .images
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let mut artwork = executable_icon(path)?;
-                        encode(&encoder, &mut artwork.small)
-                    })
-                    .as_ref()?;
-                Some((name.clone(), image.clone()))
-            })
-            .collect()
     }
+
+    fn extract(&mut self, path: Vec<u16>) -> Vec<Vec<u8>> {
+        self.images
+            .entry(path.clone())
+            .or_insert_with(|| {
+                JpegEncoder::new()
+                    .ok()
+                    .zip(executable_icon(&path))
+                    .map_or_else(Vec::new, |(encoder, artwork)| badge_pngs(&encoder, artwork))
+            })
+            .clone()
+    }
+
+    fn tray_path(&self, name: &str) -> Option<Vec<u16>> {
+        let name = tray_label(name);
+        self.paths
+            .get(&format!("tray-exe:{name}"))
+            .or_else(|| self.paths.get(&format!("tray-product:{name}")))?
+            .clone()
+    }
+
+    /// Use the sender's actual registered ID or executable. A matching
+    /// window title or display label does not identify a notification sender.
+    pub fn notification(&mut self, handler: &str) -> Vec<Vec<u8>> {
+        if is_nx_identity(handler) {
+            return Vec::new();
+        }
+        let normalized = handler.trim().to_lowercase();
+        let mut source = None;
+        if !handler.contains('!') {
+            self.refresh();
+            source = self
+                .paths
+                .get(&format!("sender:{normalized}"))
+                .and_then(Option::as_ref)
+                .cloned();
+            if source.is_none() && normalized == "com.stablyai.orca" {
+                source = self.tray_path("Orca");
+            }
+            if let Some(path) = source.as_ref() {
+                let image = self.extract(path.clone());
+                if !image.is_empty() {
+                    return image;
+                }
+            }
+        }
+        let shell = notification_item(handler)
+            .and_then(|item| {
+                let _apartment = Apartment::open().ok()?;
+                let label = shell_name(&item)?;
+                if is_nx_identity(&label) || label.eq_ignore_ascii_case(handler) {
+                    return None;
+                }
+                JpegEncoder::new()
+                    .ok()
+                    .zip(package_icon(&item))
+                    .map(|(encoder, artwork)| badge_pngs(&encoder, artwork))
+            })
+            .unwrap_or_default();
+        if !shell.is_empty() {
+            return shell;
+        }
+        if handler.contains('!') {
+            self.refresh();
+            source = self
+                .paths
+                .get(&format!("sender:{normalized}"))
+                .and_then(Option::as_ref)
+                .cloned();
+        }
+        source.map_or_else(Vec::new, |path| self.extract(path))
+    }
+
+    pub(super) fn icons(
+        &mut self,
+        names: &[String],
+    ) -> std::collections::BTreeMap<String, Vec<Vec<u8>>> {
+        self.refresh();
+        let mut result = std::collections::BTreeMap::new();
+        let mut missing = Vec::new();
+        for name in names.iter().take(16) {
+            if is_nx_identity(name) {
+                continue;
+            }
+            let key = tray_label(name);
+            let images = self
+                .tray_path(name)
+                .map_or_else(Vec::new, |path| self.extract(path));
+            if !images.is_empty() {
+                result.insert(name.clone(), images);
+            } else if let Some(images) = self.installed.get(&key) {
+                if !images.is_empty() {
+                    result.insert(name.clone(), images.clone());
+                }
+            } else {
+                let images =
+                    registered_startup_exe(name).map_or_else(Vec::new, |path| self.extract(path));
+                if images.is_empty() {
+                    missing.push((name, key));
+                } else {
+                    self.installed.insert(key, images.clone());
+                    result.insert(name.clone(), images);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut installed = installed_badges(missing.iter().map(|(_, key)| key.as_str()));
+            for (name, key) in missing {
+                let images = installed.remove(&key).unwrap_or_default();
+                if !images.is_empty() {
+                    result.insert(name.clone(), images.clone());
+                }
+                self.installed.insert(key, images);
+            }
+        }
+        result
+    }
+}
+
+fn installed_badges<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<String, Vec<Vec<u8>>> {
+    let wanted: std::collections::HashSet<_> = names.collect();
+    let Some(installed) = installed_apps() else {
+        return HashMap::new();
+    };
+    let Ok(encoder) = JpegEncoder::new() else {
+        return HashMap::new();
+    };
+    let mut matched = HashMap::new();
+    for (label, identity) in installed {
+        let key = tray_label(&label);
+        if wanted.contains(key.as_str()) && !is_nx_identity(&label) && !is_nx_identity(&identity) {
+            matched
+                .entry(key)
+                .and_modify(|item| *item = None)
+                .or_insert(Some(identity));
+        }
+    }
+    matched
+        .into_iter()
+        .filter_map(|(name, identity)| {
+            let identity = identity?;
+            let artwork = registered_exe(&identity)
+                .as_deref()
+                .and_then(executable_icon)
+                .or_else(|| package_icon(&notification_item(&identity)?))?;
+            Some((name, badge_pngs(&encoder, artwork)))
+        })
+        .collect()
+}
+
+fn registered_exe(value: &str) -> Option<Vec<u16>> {
+    let path = value.to_lowercase();
+    let units: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    (units.get(1..3) == Some(&[58, 92])
+        && path.ends_with(".exe")
+        && !is_nx_identity(&path)
+        && unsafe { GetDriveTypeW([units[0], 58, 92, 0].as_ptr()) } == 3)
+        .then_some(units)
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        key: isize,
+        subkey: *const u16,
+        name: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        output: Raw,
+        length: *mut u32,
+    ) -> i32;
+}
+
+fn startup_image(command: &str) -> Option<Vec<u16>> {
+    let command = command.trim_start();
+    let image = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split_once('"')?.0
+    } else {
+        let end = command.to_ascii_lowercase().find(".exe")? + 4;
+        if !command[end..].is_empty() && !command[end..].starts_with(char::is_whitespace) {
+            return None;
+        }
+        &command[..end]
+    };
+    registered_exe(image)
+}
+
+fn registered_startup_exe(label: &str) -> Option<Vec<u16>> {
+    let key = tray_label(label);
+    let names: &[&str] = match key.as_str() {
+        "向日葵" => &["AweSun", "SunloginClient", "向日葵"],
+        "华为云盘" => &["HUAWEI Cloud", "HUAWEI Drive", "华为云盘"],
+        _ => &[label],
+    };
+    let run: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut unique = None;
+    for hive in [0x80000001u32, 0x80000002u32] {
+        for name in names {
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let mut data = [0u16; 1024];
+            let mut length = size_of_val(&data) as u32;
+            // REG_SZ or REG_EXPAND_SZ, read registration only.
+            if unsafe {
+                RegGetValueW(
+                    hive as i32 as isize,
+                    run.as_ptr(),
+                    name.as_ptr(),
+                    6,
+                    null_mut(),
+                    data.as_mut_ptr().cast(),
+                    &mut length,
+                )
+            } != 0
+            {
+                continue;
+            }
+            let end = data
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(data.len());
+            let Some(path) = String::from_utf16(&data[..end])
+                .ok()
+                .as_deref()
+                .and_then(startup_image)
+            else {
+                continue;
+            };
+            let image = String::from_utf16_lossy(&path[..path.len() - 1]);
+            let stem = std::path::Path::new(&image)
+                .file_stem()
+                .and_then(|stem| stem.to_str());
+            if stem.is_none_or(|stem| tray_label(stem) != key)
+                && !application_names(&path)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|name| tray_label(name) == key)
+            {
+                continue;
+            }
+            if unique.as_ref().is_some_and(|previous| previous != &path) {
+                return None;
+            }
+            unique = Some(path);
+        }
+    }
+    unique
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoCreateInstance(
+        class: *const Guid,
+        outer: Raw,
+        context: u32,
+        iid: *const Guid,
+        result: *mut Raw,
+    ) -> Hr;
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    fn SysAllocString(value: *const u16) -> *mut u16;
+    fn SysStringLen(value: *const u16) -> u32;
+    fn SysFreeString(value: *mut u16);
+}
+
+fn shell_bstr(call: impl FnOnce(*mut *mut u16) -> Hr) -> Option<String> {
+    let mut value = null_mut();
+    let hr = call(&mut value);
+    if value.is_null() {
+        return None;
+    }
+    let len = unsafe { SysStringLen(value) } as usize;
+    let result = (hr >= 0 && (1..=1024).contains(&len))
+        .then(|| String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, len) }));
+    unsafe { SysFreeString(value) };
+    result
+}
+
+fn shell_object(call: impl FnOnce(*mut Raw) -> Hr) -> Option<Com> {
+    let mut value = null_mut();
+    (call(&mut value) >= 0).then_some(())?;
+    Com::take(value).ok()
+}
+
+/// Shell.Application's AppsFolder entries include registered classic
+/// executables whose elevated processes reject ordinary process queries.
+fn installed_apps() -> Option<Vec<(String, String)>> {
+    let _apartment = Apartment::open().ok()?;
+    let clsid = guid(0x13709620c27911cea49e444553540000);
+    let iid = guid(0xd8f015c0c27811cea49e444553540000);
+    let shell = shell_object(|out| unsafe { CoCreateInstance(&clsid, null_mut(), 1, &iid, out) })?;
+    let namespace: Vec<u16> = "shell:AppsFolder".encode_utf16().chain([0]).collect();
+    let bstr = unsafe { SysAllocString(namespace.as_ptr()) };
+    if bstr.is_null() {
+        return None;
+    }
+    let variant = Variant {
+        kind: 8,
+        data: [bstr as usize, 0],
+        ..Variant::default()
+    };
+    // IShellDispatch::NameSpace and Folder::Items.
+    let folder =
+        shell_object(|out| unsafe { com!(shell.raw(),9,(Variant,*mut Raw)->Hr,variant,out) });
+    unsafe { SysFreeString(bstr) };
+    let folder = folder?;
+    let items = shell_object(|out| unsafe { com!(folder.raw(),11,(*mut Raw)->Hr,out) })?;
+    let mut count = 0;
+    if unsafe { com!(items.raw(),7,(*mut i32)->Hr,&mut count) } < 0 {
+        return None;
+    }
+    Some(
+        (0..count.min(4096))
+            .filter_map(|index| {
+                // FolderItems::Item takes a VT_I4 index. FolderItem::Name/Path are BSTRs.
+                let variant = Variant {
+                    kind: 3,
+                    data: [index as usize, 0],
+                    ..Variant::default()
+                };
+                let item = shell_object(|out| unsafe {
+                    com!(items.raw(),10,(Variant,*mut Raw)->Hr,variant,out)
+                })?;
+                let label =
+                    shell_bstr(|out| unsafe { com!(item.raw(),9,(*mut *mut u16)->Hr,out) })?;
+                let identity =
+                    shell_bstr(|out| unsafe { com!(item.raw(),11,(*mut *mut u16)->Hr,out) })?;
+                Some((label, identity))
+            })
+            .collect(),
+    )
+}
+
+fn tray_label(name: &str) -> String {
+    let name = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    match name.as_str() {
+        "awesun" | "sunloginclient" | "向日葵远程控制" => "向日葵".into(),
+        "huawei drive" | "huawei cloud drive" | "huawei cloud" | "华为云空间" => {
+            "华为云盘".into()
+        }
+        _ => name,
+    }
+}
+
+fn associate(paths: &mut HashMap<String, Option<Vec<u16>>>, identity: String, path: &[u16]) {
+    paths
+        .entry(identity)
+        .and_modify(|prior| {
+            if prior.as_ref().is_some_and(|prior| prior != path) {
+                *prior = None;
+            }
+        })
+        .or_insert_with(|| Some(path.to_vec()));
 }
 
 fn running_images() -> HashMap<String, Option<Vec<u16>>> {
@@ -1104,6 +1593,7 @@ fn running_images() -> HashMap<String, Option<Vec<u16>>> {
     } {
         return paths;
     }
+    let mut scanned = std::collections::HashSet::new();
     for &pid in processes.iter().take(written as usize / size_of::<u32>()) {
         let mut other = 0;
         if unsafe { ProcessIdToSessionId(pid, &mut other) } == 0 || other != session {
@@ -1119,17 +1609,31 @@ fn running_images() -> HashMap<String, Option<Vec<u16>>> {
         else {
             continue;
         };
-        if generic_host(stem) {
+        if generic_host(stem) || is_nx_identity(&file) {
             continue;
         }
-        paths
-            .entry(stem.to_owned())
-            .and_modify(|prior: &mut Option<Vec<u16>>| {
-                if prior.as_ref().is_some_and(|prior| prior != &path) {
-                    *prior = None;
+        if let Some(id) = process_app_id(pid) {
+            let id = String::from_utf16_lossy(&id)
+                .trim_end_matches('\0')
+                .to_lowercase();
+            if !id.is_empty() && !is_nx_identity(&id) {
+                associate(&mut paths, format!("sender:{id}"), &path);
+            }
+        }
+        if scanned.insert(file.clone()) {
+            associate(&mut paths, format!("sender:{file}"), &path);
+            associate(&mut paths, format!("sender:{stem}.exe"), &path);
+            associate(&mut paths, format!("tray-exe:{}", tray_label(stem)), &path);
+            for label in application_names(&path).unwrap_or_default() {
+                if !is_nx_identity(&label) {
+                    associate(
+                        &mut paths,
+                        format!("tray-product:{}", tray_label(&label)),
+                        &path,
+                    );
                 }
-            })
-            .or_insert(Some(path));
+            }
+        }
     }
     paths
 }
@@ -1206,6 +1710,87 @@ pub fn window_details(windows: Vec<WindowId>) -> Vec<WindowDetails> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_crops_asymmetric_padding_and_preserves_alpha_and_dark_art() {
+        let mut pixels = vec![0; 128 * 128 * 4];
+        for y in 17..105 {
+            for x in 2..70 {
+                let end = (y * 128 + x) * 4 + 4;
+                pixels[end - 4..end].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        pixels[..4].copy_from_slice(&[12, 8, 4, 0]);
+        let (side, canvas) = badge_canvas(&pixels, 128).unwrap();
+        assert!(side >= 96 && side < 128);
+        assert!(canvas[..side * 4].iter().all(|value| *value == 0));
+        let center = (side / 2 * side + side / 2) * 4;
+        assert_eq!(&canvas[center..center + 4], &[0, 0, 0, 255]);
+        let versions = badge_pngs(&JpegEncoder::new().unwrap(), Artwork::raster(128, pixels));
+        assert!(versions[0][19] >= 96);
+        assert_eq!(versions[0][25], 6); // PNG truecolour with alpha
+        assert!(versions.iter().any(|png| png[19] == 64));
+    }
+
+    #[test]
+    fn ambiguous_tray_product_is_omitted_and_main_program_identity_is_excluded() {
+        let mut paths = HashMap::new();
+        associate(&mut paths, "tray-product:华为云盘".into(), &[1]);
+        associate(&mut paths, "tray-product:华为云盘".into(), &[2]);
+        let mut artwork = RunningArtwork {
+            paths,
+            ..RunningArtwork::default()
+        };
+        assert!(artwork.tray_path("HUAWEI Drive").is_none());
+        assert!(
+            artwork
+                .notification(r"D:\Tools\ChatGPTnx\ChatGPTnx.exe")
+                .is_empty()
+        );
+        assert!(
+            artwork
+                .notification("OpenAI.ChatGPTnx_123456789abcd!App")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "read-only Shell/EXE icon smoke on a host with installed apps"]
+    fn installed_continuity_badges() {
+        let mut artwork = RunningArtwork::default();
+        let cases = std::env::var("NX_BADGE_APP_IDS").expect("app labels and IDs separated by |");
+        let dir = std::path::PathBuf::from(std::env::var_os("NX_BADGE_SAMPLE_DIR").unwrap());
+        for line in cases.split(';') {
+            let (label, id) = line.split_once('|').unwrap();
+            let images = if id == "tray" {
+                artwork
+                    .icons(&[label.to_owned()])
+                    .remove(label)
+                    .unwrap_or_default()
+            } else {
+                artwork.notification(id)
+            };
+            let png = images
+                .first()
+                .unwrap_or_else(|| panic!("no installed badge for {label}"));
+            assert!(png[19] >= 24 && png[25] == 6, "{label}");
+            let payload_budget = if id == "tray" { 5 * 1024 } else { 16 * 1024 };
+            let transmitted = images
+                .iter()
+                .find(|bytes| 22 + bytes.len().div_ceil(3) * 4 <= payload_budget)
+                .unwrap_or_else(|| panic!("{label} has no PNG under its protocol budget"));
+            assert!(transmitted[19] >= 64, "{label} lost its high-DPI icon");
+            let filename = label.replace(' ', "");
+            assert!(filename.bytes().all(|b| b.is_ascii_alphanumeric()));
+            std::fs::write(dir.join(format!("{filename}.png")), transmitted).unwrap();
+            println!(
+                "{label}: {}px RGBA sent ({}px source variant), {} bytes",
+                transmitted[19],
+                png[19],
+                transmitted.len()
+            );
+        }
+    }
 
     #[test]
     fn shell_label_updates_pe_name_without_needing_new_artwork() {

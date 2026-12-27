@@ -61,7 +61,8 @@ impl Settings {
             notification_apps: names(value, "notificationApps")?,
             tray: value.bool_at("tray")?,
             tray_apps: names(value, "trayApps")?,
-            elevated: value.bool_at("elevated")?,
+            elevated: value.bool_at("elevated")?
+                && value.bool_at("elevationConfirmed") == Some(true),
         })
     }
 
@@ -83,6 +84,7 @@ impl Settings {
                 Json::Array(self.tray_apps.iter().map(|s| s.as_str().into()).collect()),
             ),
             ("elevated", self.elevated.into()),
+            ("elevationConfirmed", self.elevated.into()),
         ])
     }
 }
@@ -170,14 +172,19 @@ impl Continuity {
             .into_iter()
             .filter(|name| {
                 key(name).is_some_and(|normalized| allowed.contains(&normalized))
-                    && !details.iter().any(|(_, label, _)| key(label) == key(name))
+                    && !details.iter().any(|(_, label)| key(label) == key(name))
             })
             .collect();
         let icons = backend.tray_icons(names.clone());
+        // Share the relay budget before encoding text so one complex icon
+        // cannot exclude the other approved apps from the list.
+        let per_app = 15 * 1024 / icons.len().max(1);
         names
             .into_iter()
             .filter_map(|name| {
-                let icon = icons.get(&name).and_then(|bytes| png_url(bytes));
+                let icon = icons
+                    .get(&name)
+                    .and_then(|images| best_png_url(images, per_app));
                 Some(Json::object([
                     ("id", tray_id(&name)?.into()),
                     ("name", name.as_str().into()),
@@ -211,7 +218,7 @@ impl Continuity {
                 .find(|name| tray_id(name).as_deref() == Some(id))
                 .ok_or("tray_unavailable")?;
             let before = backend.windows().map_err(|_| "tray_unavailable")?;
-            let (existing, _) = locate(&name, &details(backend, &before));
+            let existing = locate(&name, &details(backend, &before));
             if let Some(window) = existing {
                 return Ok(window);
             }
@@ -241,7 +248,7 @@ impl Continuity {
                     .into_iter()
                     .filter(|row| !before.iter().any(|old| old.id == row.id))
                     .collect();
-                if let (Some(window), _) = locate(&name, &details(backend, &fresh)) {
+                if let Some(window) = locate(&name, &details(backend, &fresh)) {
                     return Ok(window);
                 }
                 std::thread::sleep(Duration::from_millis(90));
@@ -261,30 +268,29 @@ impl Continuity {
     }
 }
 
-type Details = Vec<(WindowId, String, Option<String>)>;
+type Details = Vec<(WindowId, String)>;
 
 fn details(backend: &dyn MediaBackend, windows: &[WindowEntry]) -> Details {
     backend
         .app_details(windows)
         .into_iter()
-        .map(|(id, name, png)| (id, name, png.as_deref().and_then(png_url)))
+        .map(|(id, name, _)| (id, name))
         .collect()
 }
 
-fn png_url(bytes: &[u8]) -> Option<String> {
-    (bytes.len() <= 1800).then(|| format!("data:image/png;base64,{}", base64::encode(bytes)))
+fn best_png_url(images: &[Vec<u8>], data_url_budget: usize) -> Option<String> {
+    const PREFIX: &str = "data:image/png;base64,";
+    let fit = images.iter().find(|bytes| {
+        !bytes.is_empty() && PREFIX.len() + bytes.len().div_ceil(3) * 4 <= data_url_budget
+    })?;
+    Some(format!("{PREFIX}{}", base64::encode(fit)))
 }
 
-fn locate(name: &str, details: &Details) -> (Option<WindowId>, Option<String>) {
+fn locate(name: &str, details: &Details) -> Option<WindowId> {
     let normalized = key(name);
-    let mut matches = details
-        .iter()
-        .filter(|(_, label, _)| key(label) == normalized);
-    let Some((id, _, icon)) = matches.next() else {
-        return (None, None);
-    };
-    let window = matches.next().is_none().then_some(*id);
-    (window, icon.clone())
+    let mut matches = details.iter().filter(|(_, label)| key(label) == normalized);
+    let (id, _) = matches.next()?;
+    matches.next().is_none().then_some(*id)
 }
 
 const FILETIME_EPOCH: i64 = 116_444_736_000_000_000;
@@ -358,6 +364,8 @@ fn schedule_notices(job: NoticeJob) -> bool {
                     #[cfg(windows)]
                     let mut icons = BTreeMap::new();
                     #[cfg(windows)]
+                    let mut artwork = nx_win::in_process::RunningArtwork::default();
+                    #[cfg(windows)]
                     let mut refreshed = Instant::now();
                     for job in rx {
                         let mut rows = match read_notices(job.after) {
@@ -397,9 +405,8 @@ fn schedule_notices(job: NoticeJob) -> bool {
                                     row.icon = icons
                                         .entry(row.handler.clone())
                                         .or_insert_with(|| {
-                                            nx_win::in_process::notification_app_icon(&row.handler)
-                                                .as_deref()
-                                                .and_then(png_url)
+                                            let images = artwork.notification(&row.handler);
+                                            best_png_url(&images, 16 * 1024)
                                         })
                                         .clone();
                                 }
@@ -480,7 +487,7 @@ fn notification(
     tray: &[Json],
 ) -> Option<Json> {
     let app = row.app(&settings.notification_apps)?;
-    let (window, icon) = locate(app, details);
+    let window = locate(app, details);
     let tray_item = window
         .is_none()
         .then(|| {
@@ -494,14 +501,7 @@ fn notification(
         ("app", app.into()),
         ("title", app.into()),
         ("body", "有一条新通知".into()),
-        (
-            "iconDataUrl",
-            icon.map(Json::from)
-                .or_else(|| tray_item?.get("iconDataUrl").cloned())
-                .filter(|value| !value.is_null())
-                .or_else(|| row.icon.map(Json::from))
-                .unwrap_or(Json::Null),
-        ),
+        ("iconDataUrl", row.icon.map_or(Json::Null, Json::from)),
         (
             "windowId",
             window.map_or(Json::Null, |id| window_id(id).into()),
@@ -589,7 +589,7 @@ impl NoticePoll {
         while let Some(row) = self.ready.pop_front() {
             if let Some(app) = row.app(&settings.notification_apps) {
                 let details = details(backend, &backend.windows().unwrap_or_default());
-                let tray = if settings.tray && locate(app, &details).0.is_none() {
+                let tray = if settings.tray && locate(app, &details).is_none() {
                     runtime.tray_catalogue(backend)
                 } else {
                     vec![]
@@ -671,8 +671,8 @@ mod tests {
             names
         }
 
-        fn tray_icons(&self, _: Vec<String>) -> BTreeMap<String, Vec<u8>> {
-            BTreeMap::from([("FlClash".into(), vec![1, 2, 3])])
+        fn tray_icons(&self, _: Vec<String>) -> BTreeMap<String, Vec<Vec<u8>>> {
+            BTreeMap::from([("FlClash".into(), vec![vec![1, 2, 3]])])
         }
 
         fn invoke_tray(&self, _: String, allowed: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
@@ -690,6 +690,14 @@ mod tests {
         let loaded = Settings::parse(&settings).unwrap();
         assert!(!loaded.notifications && !loaded.tray && !loaded.elevated);
         assert_eq!(loaded.notification_apps, ["ChatGPT", "Orca"]);
+        settings.set("elevated", true.into());
+        assert!(!Settings::parse(&settings).unwrap().elevated);
+        settings.set("elevationConfirmed", true.into());
+        let confirmed = Settings::parse(&settings).unwrap();
+        assert!(confirmed.elevated);
+        assert!(Settings::parse(&confirmed.json()).unwrap().elevated);
+        settings.set("elevated", false.into());
+        assert!(!Settings::parse(&settings).unwrap().elevated);
         settings.set(
             "trayApps",
             Json::Array(vec![" FlClash ".into(), "flclash".into()]),
@@ -762,11 +770,7 @@ mod tests {
             row(2, 130, "ImpersonatorOrca.exe"),
         ]);
         let options = Settings::default();
-        let details = vec![(
-            WINDOW,
-            "Orca".into(),
-            Some("data:image/png;base64,AQID".into()),
-        )];
+        let details = vec![(WINDOW, "Orca".into())];
         let messages: Vec<_> = state
             .ready
             .drain(..)
@@ -802,5 +806,28 @@ mod tests {
             ..settings
         };
         assert!(notification(new(), &blocked, &vec![], &[]).is_none());
+    }
+
+    #[test]
+    fn sender_icon_takes_precedence_and_an_unresolved_sender_gets_no_tray_icon() {
+        let new = |icon| Notice {
+            id: 8,
+            arrival: FILETIME_EPOCH + 888_000,
+            handler: "com.stablyai.orca".into(),
+            display_name: None,
+            icon,
+        };
+        let tray = [Json::object([
+            ("name", "Orca".into()),
+            ("id", "tray:orca".into()),
+            ("iconDataUrl", "data:image/png;base64,dHJheQ==".into()),
+        ])];
+        let settings = Settings::default();
+        let icon = "data:image/png;base64,c2VuZGVy";
+        let actual = notification(new(Some(icon.into())), &settings, &vec![], &tray).unwrap();
+        assert_eq!(actual.str_at("iconDataUrl"), Some(icon));
+        let unresolved = notification(new(None), &settings, &vec![], &tray).unwrap();
+        assert!(unresolved.get("iconDataUrl").unwrap().is_null());
+        assert_eq!(unresolved.str_at("trayAppId"), Some("tray:orca"));
     }
 }
