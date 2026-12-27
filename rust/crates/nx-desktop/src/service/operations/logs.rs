@@ -1,21 +1,26 @@
 use super::*;
 use crate::ports::empty_agent_usage_report;
 use nx_vault::account_date::local_day;
+#[cfg(windows)]
+use nx_vault::{file_identity, FileIdentity};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     sync::mpsc,
 };
 #[derive(Default)]
 pub(super) struct Cache {
-    work: Option<mpsc::Receiver<(i64, Json)>>,
+    work: Option<mpsc::Receiver<(i64, Json, ScanCache)>>,
+    files: ScanCache,
     ready: HashMap<i64, (i64, Json)>,
 }
 impl Cache {
     fn drain(&mut self, now: i64) {
         if let Some(rx) = &self.work {
             match rx.try_recv() {
-                Ok((period, data)) => {
+                Ok((period, data, files)) => {
+                    self.files = files;
                     self.work = None;
                     self.ready.insert(period, (now, data));
                 }
@@ -80,10 +85,11 @@ impl Cache {
             let path = s.data_dir().join("agent-usage.json");
             let (tx, rx) = mpsc::channel();
             self.work = Some(rx);
+            let mut files = std::mem::take(&mut self.files);
             std::thread::spawn(move || {
                 let start = local_day(now - (days - 1) * 86400);
                 let end = local_day(now);
-                let mut report = scan(roots, &start, &end);
+                let mut report = scan_cached(roots, &start, &end, &mut files);
                 if let Some(data) = path.parent() {
                     adapters::remember(data, &mut report, &start, &end);
                 }
@@ -102,7 +108,7 @@ impl Cache {
                         }
                     }
                 }
-                let _ = tx.send((days, report));
+                let _ = tx.send((days, report, files));
             });
         }
         // Serve the last matching period immediately, even during a forced refresh.
@@ -150,13 +156,404 @@ impl Read for Frames {
 }
 #[path = "agent_adapters.rs"]
 pub(super) mod adapters;
-fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    change_time: (i64, i64),
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            change_time: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    size: u64,
+    digest: [u8; 32],
+    #[cfg(any(windows, unix))]
+    identity: FileIdentity,
+}
+
+impl FileStamp {
+    fn read(file: &mut fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let modified = metadata.modified()?;
+        let size = metadata.len();
+        #[cfg(windows)]
+        let identity = file_identity(file)?;
+        #[cfg(unix)]
+        let identity = FileIdentity::from_metadata(&metadata);
+        let digest = Self::sample_digest(file, size)?;
+        let metadata = file.metadata()?;
+        let changed = metadata.len() != size || metadata.modified()? != modified;
+        #[cfg(unix)]
+        let changed = changed || FileIdentity::from_metadata(&metadata) != identity;
+        if changed {
+            return Err(io::Error::other("usage source changed while reading"));
+        }
+        Ok(Self {
+            modified,
+            size,
+            digest,
+            #[cfg(any(windows, unix))]
+            identity,
+        })
+    }
+
+    fn sample_digest(file: &mut (impl Read + Seek), size: u64) -> io::Result<[u8; 32]> {
+        let mut sample = [0; 8 * 1024];
+        let length = if size <= sample.len() as u64 {
+            file.rewind()?;
+            let length = size as usize;
+            file.read_exact(&mut sample[..length])?;
+            length
+        } else {
+            // Cover the middle as well as both ends with a fixed read budget.
+            let (head, rest) = sample.split_at_mut(2 * 1024);
+            let (middle, tail) = rest.split_at_mut(4 * 1024);
+            for (offset, bytes) in [
+                (0, head),
+                (size / 2 - middle.len() as u64 / 2, middle),
+                (size - tail.len() as u64, tail),
+            ] {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(bytes)?;
+            }
+            sample.len()
+        };
+        Ok(Sha256::digest(&sample[..length]).into())
+    }
+}
+
+#[derive(Default)]
+struct ScanCache {
+    logs: HashMap<(&'static str, PathBuf), (FileStamp, LogFile)>,
+    adapters: adapters::Cache,
+}
+
+struct LogFile {
+    events: Vec<LogUsage>,
+    session: Option<String>,
+    labels: BTreeMap<String, (String, String)>,
+}
+
+struct LogUsage {
+    date: String,
+    label: String,
+    key: Option<String>,
+    owner: Option<String>,
+    input: u128,
+    cached: u128,
+    output: u128,
+    write: u128,
+    hour: u128,
+}
+
+fn read_log(agent: &str, path: &Path, file: fs::File) -> Option<LogFile> {
+    let input: Box<dyn Read> =
+        if agent == "dsh" && path.extension().is_some_and(|e| e == "zstd" || e == "zst") {
+            Box::new(Frames(
+                BufReader::new(file),
+                std::io::Cursor::new(Vec::new()),
+            ))
+        } else {
+            Box::new(file)
+        };
+    let mut reader = BufReader::new(input.take(512 * 1024 * 1024));
+    let mut line = vec![];
+    let mut owner = None;
+    let mut labels = BTreeMap::new();
+    let mut previous = 0;
+    let mut model = String::new();
+    let max_line = if agent == "dsh" {
+        4 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    let mut skip = false;
+    let mut session = None;
+    let mut events = Vec::new();
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(max_line as u64)
+            .read_until(b'\n', &mut line)
+            .ok()?
+            == 0
+        {
+            break;
+        }
+        let more = line.len() == max_line && line.last() != Some(&b'\n');
+        if skip || more {
+            skip = more;
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if !text.contains("turn_context")
+            && !(agent == "dsh" && text.contains("session"))
+            && !text.contains("request/context")
+            && !text.contains("model/selection")
+            && !text.contains("session_meta")
+            && !text.contains("token_count")
+            && !text.contains("assistant/message")
+            && !text.contains("input_tokens")
+        {
+            continue;
+        }
+        let Ok(event) = Json::parse_bytes(&line) else {
+            continue;
+        };
+        if agent == "dsh" && event.str_at("type") == Some("session") {
+            session = event.str_at("id").map(str::to_owned);
+            continue;
+        }
+        if agent == "codex" && event.str_at("type") == Some("session_meta") {
+            owner = event.get("payload").and_then(|p| {
+                let user = p.str_at("user_id")?;
+                let workspace = p.str_at("account_id")?;
+                if [user, workspace]
+                    .iter()
+                    .any(|s| s.is_empty() || s.contains('|'))
+                {
+                    return None;
+                }
+                Some(nx_vault::sha256::digest_hex(
+                    format!("{user}|{workspace}").as_bytes(),
+                ))
+            });
+            continue;
+        }
+        if matches!(
+            event.str_at("type"),
+            Some("turn_context" | "request/context" | "model/selection")
+        ) {
+            model = event
+                .get("payload")
+                .or_else(|| event.get("data"))
+                .and_then(|p| p.str_at("model"))
+                .unwrap_or_default()
+                .to_owned();
+            continue;
+        }
+        let stamp = event
+            .str_at("timestamp")
+            .or_else(|| event.str_at("created_at"))
+            .or_else(|| event.str_at("time"));
+        let date = match stamp.and_then(|s| s.get(..10)) {
+            Some(d) => stamp
+                .and_then(timestamp)
+                .map(local_day)
+                .unwrap_or_else(|| d.to_owned()),
+            None => match event.int_at("time") {
+                Some(ms) => local_day(ms / 1000),
+                None => continue,
+            },
+        };
+        let (raw, subtract) = match agent {
+            "codex"
+                if event.get_path(&["payload", "type"]).and_then(Json::as_str)
+                    == Some("token_count") =>
+            {
+                let Some(info) = event.get_path(&["payload", "info"]) else {
+                    continue;
+                };
+                let Some(total) = info
+                    .get("total_token_usage")
+                    .and_then(|v| v.int_at("total_tokens"))
+                else {
+                    continue;
+                };
+                let Some(last) = info.get("last_token_usage") else {
+                    continue;
+                };
+                let delta = total.saturating_sub(previous);
+                previous = total;
+                if delta == 0 || delta > 0 && Some(delta) != last.int_at("total_tokens") {
+                    continue;
+                }
+                (last, true)
+            }
+            "dsh" if event.str_at("type") == Some("assistant/message") => (
+                event.get_path(&["data", "usage"]).unwrap_or(&Json::Null),
+                false,
+            ),
+            "claude" if event.str_at("type") == Some("assistant") => (
+                event.get_path(&["message", "usage"]).unwrap_or(&Json::Null),
+                false,
+            ),
+            "antigravity"
+                if event.str_at("type") == Some("PLANNER_RESPONSE")
+                    && event.str_at("status") == Some("DONE")
+                    && event.str_at("source") == Some("MODEL") =>
+            {
+                (
+                    &event,
+                    event.int_at("total_tokens")
+                        == event
+                            .int_at("input_tokens")
+                            .zip(event.int_at("output_tokens"))
+                            .and_then(|(i, o)| i.checked_add(o)),
+                )
+            }
+            _ => continue,
+        };
+        if !date.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            continue;
+        }
+        let num = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| raw.int_at(k))
+                .unwrap_or_default()
+                .max(0) as u128
+        };
+        let cached = num(&[
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "cacheReadTokens",
+            "cache_read_tokens",
+        ]);
+        let input = num(&["input_tokens", "inputTokens"]) + num(&["cache_creation_input_tokens"]);
+        let output = num(&["output_tokens", "outputTokens"]);
+        let Some(input) = input.checked_sub(if subtract { cached } else { 0 }) else {
+            continue;
+        };
+        let total = input + cached + output;
+        if total == 0
+            || (agent == "dsh"
+                && raw
+                    .int_at("totalTokens")
+                    .is_some_and(|n| n as u128 != total))
+            || (agent == "antigravity"
+                && raw
+                    .int_at("total_tokens")
+                    .is_some_and(|n| n as u128 != total))
+        {
+            continue;
+        }
+        let key = match agent {
+            "antigravity" => event.int_at("step_index").map(|i| {
+                format!(
+                    "ag:{stamp:?}:{i}:{:?}:{input}:{cached}:{output}",
+                    event.str_at("model")
+                )
+            }),
+            "claude" => event
+                .get("message")
+                .and_then(|m| m.str_at("id"))
+                .map(|id| format!("claude:{id}")),
+            _ => None,
+        };
+        let key = if agent == "dsh" {
+            event
+                .get_path(&["data", "turn"])
+                .zip(event.get_path(&["data", "step"]))
+                .filter(|(turn, step)| {
+                    [*turn, *step]
+                        .iter()
+                        .all(|v| matches!(v, Json::Int(_) | Json::Str(_)))
+                })
+                .map(|(turn, step)| format!("{turn:?}:{step:?}"))
+        } else {
+            Some(nx_vault::sha256::digest_hex(
+                key.as_ref().map_or(&line[..], |v| v.as_bytes()),
+            ))
+        };
+        let raw_model = event
+            .str_at("model")
+            .or_else(|| {
+                event
+                    .get("data")
+                    .or_else(|| event.get("message"))
+                    .and_then(|p| p.str_at("model"))
+            })
+            .unwrap_or(&model)
+            .to_ascii_lowercase();
+        let label = if raw_model.len() <= 64
+            && !raw_model.contains("sk-")
+            && [
+                "gpt", "deepseek", "claude", "gemini", "qwen", "kimi", "glm", "o1", "o3", "o4",
+            ]
+            .iter()
+            .any(|x| raw_model.starts_with(x))
+            && raw_model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            raw_model
+        } else {
+            "未知模型".into()
+        };
+        if agent != "codex" {
+            owner = adapters::owner(agent, &event, &mut labels);
+        }
+        let write = num(&["cache_creation_input_tokens"]);
+        let hour = raw
+            .get("cache_creation")
+            .and_then(|c| c.int_at("ephemeral_1h_input_tokens"))
+            .unwrap_or(0)
+            .max(0) as u128;
+        events.push(LogUsage {
+            date,
+            label,
+            key,
+            owner: owner.clone(),
+            input,
+            cached,
+            output,
+            write,
+            hour,
+        });
+    }
+    Some(LogFile {
+        events,
+        session,
+        labels,
+    })
+}
+
+#[cfg(test)]
+fn scan(roots: Vec<(&'static str, PathBuf)>, start: &str, end: &str) -> Json {
+    scan_cached(roots, start, end, &mut ScanCache::default())
+}
+
+fn scan_cached(
+    roots: Vec<(&'static str, PathBuf)>,
+    start: &str,
+    end: &str,
+    cache: &mut ScanCache,
+) -> Json {
     let mut totals = BTreeMap::<&str, Totals>::new();
     let mut labels = BTreeMap::new();
     let mut owners = BTreeMap::<String, Totals>::new();
     let mut seen = HashSet::new();
+    let mut previous = std::mem::take(&mut cache.logs);
+    let mut previous_adapters = std::mem::take(&mut cache.adapters);
     for (agent, root) in roots {
         if matches!(agent, "zcode" | "opencode" | "gemini" | "copilot") {
+            let files = cache
+                .adapters
+                .entry((agent, root.clone()))
+                .or_insert_with(|| {
+                    previous_adapters
+                        .remove(&(agent, root.clone()))
+                        .unwrap_or_default()
+                });
             adapters::collect(
                 agent,
                 &root,
@@ -165,6 +562,7 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
                 &mut totals,
                 &mut owners,
                 &mut labels,
+                files,
             );
             continue;
         }
@@ -196,311 +594,93 @@ fn scan(roots: Vec<(&str, PathBuf)>, start: &str, end: &str) -> Json {
                 continue;
             }
 
-            let Ok(file) = fs::File::open(&path) else {
+            let Ok(mut source) = fs::File::open(&path) else {
                 continue;
             };
-            let input: Box<dyn Read> =
-                if agent == "dsh" && path.extension().is_some_and(|e| e == "zstd" || e == "zst") {
-                    Box::new(Frames(
-                        BufReader::new(file),
-                        std::io::Cursor::new(Vec::new()),
-                    ))
-                } else {
-                    Box::new(file)
-                };
-            let mut reader = BufReader::new(input.take(512 * 1024 * 1024));
-            let mut line = vec![];
-            let mut owner = None;
-            let mut previous = 0;
-            let mut model = String::new();
-            let max_line = if agent == "dsh" {
-                4 * 1024 * 1024
-            } else {
-                1024 * 1024
+            let Ok(stamp) = FileStamp::read(&mut source) else {
+                continue;
             };
-            let mut skip = false;
-            let mut session = None;
-            let mut committed = HashMap::new();
-            loop {
-                line.clear();
-                if reader
-                    .by_ref()
-                    .take(max_line as u64)
-                    .read_until(b'\n', &mut line)
-                    .unwrap_or_default()
-                    == 0
-                {
-                    break;
-                }
-                let more = line.len() == max_line && line.last() != Some(&b'\n');
-                if skip || more {
-                    skip = more;
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&line) else {
-                    continue;
-                };
-                if !text.contains("turn_context")
-                    && !(agent == "dsh" && text.contains("session"))
-                    && !text.contains("request/context")
-                    && !text.contains("model/selection")
-                    && !text.contains("session_meta")
-                    && !text.contains("token_count")
-                    && !text.contains("assistant/message")
-                    && !text.contains("input_tokens")
-                {
-                    continue;
-                }
-                let Ok(event) = Json::parse_bytes(&line) else {
-                    continue;
-                };
-                if agent == "dsh" && event.str_at("type") == Some("session") {
-                    session = event.str_at("id").map(str::to_owned);
-                    continue;
-                }
-                if agent == "codex" && event.str_at("type") == Some("session_meta") {
-                    owner = event.get("payload").and_then(|p| {
-                        let user = p.str_at("user_id")?;
-                        let workspace = p.str_at("account_id")?;
-                        if [user, workspace]
-                            .iter()
-                            .any(|s| s.is_empty() || s.contains('|'))
-                        {
-                            return None;
-                        }
-                        Some(nx_vault::sha256::digest_hex(
-                            format!("{user}|{workspace}").as_bytes(),
-                        ))
-                    });
-                    continue;
-                }
-                if matches!(
-                    event.str_at("type"),
-                    Some("turn_context" | "request/context" | "model/selection")
-                ) {
-                    model = event
-                        .get("payload")
-                        .or_else(|| event.get("data"))
-                        .and_then(|p| p.str_at("model"))
-                        .unwrap_or_default()
-                        .to_owned();
-                    continue;
-                }
-                let stamp = event
-                    .str_at("timestamp")
-                    .or_else(|| event.str_at("created_at"))
-                    .or_else(|| event.str_at("time"));
-                let date = match stamp.and_then(|s| s.get(..10)) {
-                    Some(d) => stamp
-                        .and_then(timestamp)
-                        .map(local_day)
-                        .unwrap_or_else(|| d.to_owned()),
-                    None => match event.int_at("time") {
-                        Some(ms) => local_day(ms / 1000),
-                        None => continue,
-                    },
-                };
-                let (raw, subtract) = match agent {
-                    "codex"
-                        if event.get_path(&["payload", "type"]).and_then(Json::as_str)
-                            == Some("token_count") =>
-                    {
-                        let Some(info) = event.get_path(&["payload", "info"]) else {
-                            continue;
-                        };
-                        let Some(total) = info
-                            .get("total_token_usage")
-                            .and_then(|v| v.int_at("total_tokens"))
-                        else {
-                            continue;
-                        };
-                        let Some(last) = info.get("last_token_usage") else {
-                            continue;
-                        };
-                        let delta = total.saturating_sub(previous);
-                        previous = total;
-                        if delta == 0 || delta > 0 && Some(delta) != last.int_at("total_tokens") {
-                            continue;
-                        }
-                        (last, true)
-                    }
-                    "dsh" if event.str_at("type") == Some("assistant/message") => (
-                        event.get_path(&["data", "usage"]).unwrap_or(&Json::Null),
-                        false,
-                    ),
-                    "claude" if event.str_at("type") == Some("assistant") => (
-                        event.get_path(&["message", "usage"]).unwrap_or(&Json::Null),
-                        false,
-                    ),
-                    "antigravity"
-                        if event.str_at("type") == Some("PLANNER_RESPONSE")
-                            && event.str_at("status") == Some("DONE")
-                            && event.str_at("source") == Some("MODEL") =>
-                    {
-                        (
-                            &event,
-                            event.int_at("total_tokens")
-                                == event
-                                    .int_at("input_tokens")
-                                    .zip(event.int_at("output_tokens"))
-                                    .and_then(|(i, o)| i.checked_add(o)),
-                        )
-                    }
-                    _ => continue,
-                };
-                if date.as_str() < start
-                    || date.as_str() > end
-                    || !date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-                {
-                    continue;
-                }
-                let num = |keys: &[&str]| {
-                    keys.iter()
-                        .find_map(|k| raw.int_at(k))
-                        .unwrap_or_default()
-                        .max(0) as u128
-                };
-                let cached = num(&[
-                    "cached_input_tokens",
-                    "cache_read_input_tokens",
-                    "cacheReadTokens",
-                    "cache_read_tokens",
-                ]);
-                let input =
-                    num(&["input_tokens", "inputTokens"]) + num(&["cache_creation_input_tokens"]);
-                let output = num(&["output_tokens", "outputTokens"]);
-                let Some(input) = input.checked_sub(if subtract { cached } else { 0 }) else {
-                    continue;
-                };
-                let total = input + cached + output;
-                if total == 0
-                    || (agent == "dsh"
-                        && raw
-                            .int_at("totalTokens")
-                            .is_some_and(|n| n as u128 != total))
-                    || (agent == "antigravity"
-                        && raw
-                            .int_at("total_tokens")
-                            .is_some_and(|n| n as u128 != total))
-                {
-                    continue;
-                }
-                let key = match agent {
-                    "antigravity" => event.int_at("step_index").map(|i| {
-                        format!(
-                            "ag:{stamp:?}:{i}:{:?}:{input}:{cached}:{output}",
-                            event.str_at("model")
-                        )
-                    }),
-                    "claude" => event
-                        .get("message")
-                        .and_then(|m| m.str_at("id"))
-                        .map(|id| format!("claude:{id}")),
-                    _ => None,
-                };
-                if agent != "dsh"
-                    && !seen.insert(nx_vault::sha256::digest_hex(
-                        key.as_ref().map_or(&line[..], |v| v.as_bytes()),
-                    ))
-                {
-                    continue;
-                }
-                let raw_model = event
-                    .str_at("model")
-                    .or_else(|| {
-                        event
-                            .get("data")
-                            .or_else(|| event.get("message"))
-                            .and_then(|p| p.str_at("model"))
-                    })
-                    .unwrap_or(&model)
-                    .to_ascii_lowercase();
-                let label = if raw_model.len() <= 64
-                    && !raw_model.contains("sk-")
-                    && [
-                        "gpt", "deepseek", "claude", "gemini", "qwen", "kimi", "glm", "o1", "o3",
-                        "o4",
-                    ]
+            let key = (agent, path);
+            let file = previous
+                .remove(&key)
+                .filter(|(old, _)| *old == stamp)
+                .or_else(|| {
+                    source.rewind().ok()?;
+                    read_log(agent, &key.1, source).map(|file| (stamp, file))
+                });
+            let Some(file) = file else { continue };
+            let file = &cache.logs.entry(key).or_insert(file).1;
+            labels.extend(
+                file.labels
                     .iter()
-                    .any(|x| raw_model.starts_with(x))
-                    && raw_model
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-                {
-                    raw_model
-                } else {
-                    "未知模型".into()
-                };
-                if agent != "codex" {
-                    owner = adapters::owner(agent, &event, &mut labels);
-                }
-                if agent == "dsh" {
-                    if let (Some(turn), Some(step)) = (
-                        event.get_path(&["data", "turn"]),
-                        event.get_path(&["data", "step"]),
-                    ) {
-                        if [turn, step]
-                            .iter()
-                            .all(|v| matches!(v, Json::Int(_) | Json::Str(_)))
-                        {
-                            committed.insert(
-                                format!("{turn:?}:{step:?}"),
-                                (label, date, input, cached, output, owner.clone()),
-                            );
-                            continue;
-                        }
-                    }
-                }
-                if let Some(id) = &owner {
-                    let t = owners.entry(id.clone()).or_default();
-                    t.cost.record(&label, input, cached, output, 0, 0);
-                    *t.models.entry(label.clone()).or_default() += total;
-                    t.input += input;
-                    t.cached += cached;
-                    t.output += output;
-                    *t.daily.entry(date.clone()).or_default() += total;
-                }
-                let t = totals.entry(agent).or_default();
-                let write = num(&["cache_creation_input_tokens"]);
-                let hour = raw
-                    .get("cache_creation")
-                    .and_then(|c| c.int_at("ephemeral_1h_input_tokens"))
-                    .unwrap_or(0)
-                    .max(0) as u128;
-                t.cost
-                    .record(&label, input, cached, output, write, hour.min(write));
-                *t.models.entry(label).or_default() += total;
-                t.input += input;
-                t.cached += cached;
-                t.output += output;
-                *t.daily.entry(date).or_default() += total;
-            }
-            for (step, (label, date, input, cached, output, owner)) in committed {
-                if session.as_ref().is_some_and(|s| {
-                    !seen.insert(nx_vault::sha256::digest_hex(
-                        format!("dsh:{s}:{step}").as_bytes(),
-                    ))
-                }) {
-                    continue;
-                }
+                    .map(|(id, label)| (id.clone(), label.clone())),
+            );
+            let mut committed = HashMap::new();
+            let mut add = |event: &LogUsage, committed: bool| {
+                let LogUsage {
+                    date,
+                    label,
+                    owner,
+                    input,
+                    cached,
+                    output,
+                    write,
+                    hour,
+                    ..
+                } = event;
                 if let Some(id) = owner {
                     adapters::add(
-                        owners.entry(id).or_default(),
-                        &date,
-                        &label,
-                        input,
-                        cached,
-                        output,
+                        owners.entry(id.clone()).or_default(),
+                        date,
+                        label,
+                        *input,
+                        *cached,
+                        *output,
                     );
                 }
                 let t = totals.entry(agent).or_default();
                 let total = input + cached + output;
-                t.cost.record(&label, input, cached, output, 0, 0);
-                *t.models.entry(label).or_default() += total;
+                t.cost.record(
+                    label,
+                    *input,
+                    *cached,
+                    *output,
+                    if committed { 0 } else { *write },
+                    if committed { 0 } else { (*hour).min(*write) },
+                );
+                *t.models.entry(label.clone()).or_default() += total;
                 t.input += input;
                 t.cached += cached;
                 t.output += output;
-                *t.daily.entry(date).or_default() += total;
+                *t.daily.entry(date.clone()).or_default() += total;
+            };
+            for event in &file.events {
+                if event.date.as_str() < start || event.date.as_str() > end {
+                    continue;
+                }
+                if agent == "dsh" {
+                    if let Some(key) = &event.key {
+                        committed.insert(key, event);
+                        continue;
+                    }
+                } else if event
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| !seen.insert(key.clone()))
+                {
+                    continue;
+                }
+                add(event, false);
+            }
+            for (step, event) in committed {
+                if file
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !seen.insert(format!("dsh:{session}:{step}")))
+                {
+                    continue;
+                }
+                add(event, true);
             }
         }
     }
@@ -1067,4 +1247,161 @@ fn inspect_cached_usage() {
             .iter()
             .any(|r| r.str_at("platform") == Some("dsh") && r.get("wallets").is_some()));
     }
+}
+
+#[test]
+fn item210_file_stamp_reads_at_most_eight_kib() {
+    struct CountedFile {
+        data: io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl Read for CountedFile {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.data.read(output)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for CountedFile {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.data.seek(position)
+        }
+    }
+
+    for size in [0, 4096, 8192, 8193, 2 << 20, 4 << 20] {
+        let mut source = CountedFile {
+            data: io::Cursor::new(vec![0; size]),
+            bytes_read: 0,
+        };
+        FileStamp::sample_digest(&mut source, size as u64).unwrap();
+        assert_eq!(source.bytes_read, size.min(8192), "source size: {size}");
+    }
+}
+
+#[test]
+#[cfg(any(windows, unix))]
+fn item210_cache_reloads_replaced_logs_with_unchanged_samples_and_mtime() {
+    let root = std::env::temp_dir().join(format!("nx-replaced-{}", nx_vault::random_hex(8)));
+    let mut cache = ScanCache::default();
+    for (agent, name, entry) in [
+        (
+            "codex",
+            "rollout-replaced.jsonl",
+            r#"{"timestamp":"2026-12-20T12:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":TOKENS},"last_token_usage":{"total_tokens":TOKENS,"input_tokens":TOKENS}}}}"#,
+        ),
+        (
+            "gemini",
+            "chats/session-replaced.json",
+            r#"{"type":"gemini","timestamp":"2026-12-20T12:00:00Z","tokens":{"input":TOKENS,"output":0}}"#,
+        ),
+    ] {
+        let dir = root.join(agent);
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = |path: &Path, tokens: &str| {
+            let offset = 64 * 1024;
+            let entry = entry.replace("TOKENS", tokens);
+            let mut bytes = vec![b' '; 512 * 1024];
+            bytes[offset..offset + entry.len()].copy_from_slice(entry.as_bytes());
+            fs::write(path, bytes).unwrap();
+        };
+        let mut total = || {
+            scan_cached(
+                vec![(agent, dir.clone())],
+                "2026-12-01",
+                "2026-12-31",
+                &mut cache,
+            )
+            .get_path(&["stats", agent, "tokens"])
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned()
+        };
+
+        write(&path, "5");
+        let before = FileStamp::read(&mut fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(total(), "5", "{agent}");
+        let replacement = dir.join("replacement.tmp");
+        write(&replacement, "9");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(before.modified)
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let after = FileStamp::read(&mut fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(before.size, after.size);
+        assert_eq!(before.modified, after.modified);
+        assert_eq!(before.digest, after.digest);
+        assert_eq!(total(), "9", "{agent}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn item210_log_cache_reuses_unchanged_files_and_replaces_changed_contributions() {
+    let dir = std::env::temp_dir().join(format!("nx-item210-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("rollout-first.jsonl");
+    let second = dir.join("rollout-second.jsonl");
+    let write = |path: &Path, day: u8, tokens: u32| {
+        fs::write(path, format!(
+            r#"{{"timestamp":"2026-12-{day}T12:00:00Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{tokens}}},"last_token_usage":{{"total_tokens":{tokens},"input_tokens":{tokens}}}}}}}}}"#
+        )).unwrap();
+    };
+    write(&first, 20, 5);
+    write(&second, 21, 8);
+    let roots = vec![("codex", dir.clone())];
+    let total = |report: Json| {
+        report
+            .get_path(&["stats", "codex", "tokens"])
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    let mut cache = ScanCache::default();
+    assert_eq!(
+        total(scan_cached(
+            roots.clone(),
+            "2026-12-01",
+            "2026-12-31",
+            &mut cache
+        )),
+        "13"
+    );
+    let key = ("codex", first);
+    let unchanged = cache.logs[&key].1.events.as_ptr();
+    assert_eq!(
+        total(scan_cached(
+            roots.clone(),
+            "2026-12-21",
+            "2026-12-31",
+            &mut cache
+        )),
+        "8"
+    );
+    assert_eq!(cache.logs[&key].1.events.as_ptr(), unchanged);
+    let metadata = fs::metadata(&second).unwrap();
+    write(&second, 21, 9);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&second)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(fs::metadata(&second).unwrap().len(), metadata.len());
+    assert_eq!(
+        fs::metadata(&second).unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
+    assert_eq!(
+        total(scan_cached(roots, "2026-12-01", "2026-12-31", &mut cache)),
+        "14"
+    );
+    assert_eq!(cache.logs[&key].1.events.as_ptr(), unchanged);
+    fs::remove_dir_all(dir).unwrap();
 }

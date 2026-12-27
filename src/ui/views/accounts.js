@@ -114,24 +114,27 @@ function localQuotaSources(rows,now=Date.now()) {
 }
 
 const quotaWindows=[['5h','5h'],['weekly','周']];
+const quotaPlanWeights=new Map(Object.entries({pro:10,prolite:5,team:2,business:2,enterprise:2,plus:1}));
+const quotaPlanWeight=plan=>quotaPlanWeights.get(window.NXComponents.planKey(plan))??0.2;
 
 function quotaPool(accounts,local,duration,now) {
-  const groups=new Map(),participants=new Set();
-  function add(account,platform,name,window,fraction) {
+  const groups=new Map(),participants=new Set(),planWeights=new Set();
+  function add(account,platform,name,window,fraction,weight=1) {
     if(!quotaWindows.some(([id])=>id===window)||!Number.isFinite(fraction))return;
     const key=`${platform}:${name}`;
     if(!groups.has(key))groups.set(key,{platform,name,windows:new Map()});
     const {windows}=groups.get(key);
     if(!windows.has(window))windows.set(window,new Map());
     const fractions=windows.get(window);
-    if(!fractions.has(account))fractions.set(account,Math.min(1,Math.max(0,fraction)));
+    if(!fractions.has(account))fractions.set(account,{fraction:Math.min(1,Math.max(0,fraction)),weight});
     participants.add(account);
+    if(platform==='codex')planWeights.add(weight);
   }
   for(const a of accounts){
     if(a.ok!==true||a.archived||a.quota_legacy||a.quota_retained)continue;
-    const {displayWindows,historicalWindow}=window.NXComponents;
+    const {displayWindows}=window.NXComponents;
     for(const w of displayWindows(a)){
-      if(!historicalWindow(w))add(a,'codex','',({300:'5h',10080:'weekly'})[duration(w)],(100-w.used)/100);
+      if(w.resets_at>now/1000)add(a,'codex','',({300:'5h',10080:'weekly'})[duration(w)],(100-w.used)/100,quotaPlanWeight(a.plan));
     }
   }
   for(const row of local){
@@ -143,12 +146,17 @@ function quotaPool(accounts,local,duration,now) {
       }
     }
   }
-  return {groups:[...groups.values()],participants};
+  return {groups:[...groups.values()],participants,mixedWeights:planWeights.size>1};
 }
 
 function quotaPercentage(fractions) {
   if(!fractions)return null;
-  return Number(([...fractions.values()].reduce((sum,value)=>sum+value,0)*100/fractions.size).toFixed(1));
+  let remaining=0,total=0;
+  for(const {fraction,weight} of fractions.values()){
+    remaining+=fraction*weight;
+    total+=weight;
+  }
+  return Number((100*remaining/total).toFixed(1));
 }
 
 function parseWalletMoney(value) {
@@ -198,7 +206,7 @@ function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now
   const {esc,duration}=context;
   const all=platform==='all';
   const title=all?'综合额度换算':quotaPlatformTitle(platform);
-  const {groups,participants}=quotaPool(accounts,local,duration,now);
+  const {groups,participants,mixedWeights}=quotaPool(accounts,local,duration,now);
   const amounts=[];
   function addWallets(row,values) {
     const valid=values.map(parseWalletMoney).filter(Boolean);
@@ -231,6 +239,7 @@ function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now
   const accountCount=participants.size;
   return `<section class="quota-summary surface-card" aria-label="${esc(title)}">
     <div class="quota-summary-head"><strong>${esc(title)}</strong>${accountCount?`<small>共 ${accountCount} 个账号</small>`:''}${all||platform==='codex'?quotaSort(context):''}</div>
+    ${mixedWeights?'<small class="quota-summary-estimate">按套餐估算加权</small>':''}
     <div class="quota-summary-metrics">
       ${windows?`<div class="quota-summary-metric quota-summary-periods"><span></span>${quotaWindows.map(([,label])=>`<small>${label} 剩余</small>`).join('')}</div>${windows}`:''}
       ${balances.length?`<div class="quota-summary-metric quota-summary-money"><small>可用余额</small><strong class="mono">${esc(balances.join(' · '))}</strong></div>`:''}

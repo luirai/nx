@@ -8,6 +8,7 @@ a relay public directory and verifies the delivery copy matches the source.
 """
 from pathlib import Path
 import argparse
+import json
 import os
 import re
 import stat
@@ -38,6 +39,27 @@ def source_files():
 
 def source_paths():
     return {name: (UI if name == 'tokens.css' else REMOTE).joinpath(name) for name in FILES}
+
+
+def verify_manifest(files):
+    manifest = json.loads(files['manifest.webmanifest'])
+    for field in ('start_url', 'scope'):
+        if manifest.get(field) != '__NX_ENTRY__':
+            raise RuntimeError(f'manifest {field} must use the entry route')
+    expected = {(size, purpose) for size in (192, 512) for purpose in ('any', 'maskable')}
+    icons = manifest.get('icons', [])
+    actual = set()
+    for icon in icons:
+        name = icon.get('src', '').removeprefix('/assets/__NXV__/')
+        match = re.fullmatch(r'nx-icon-(192|512)\.png', name)
+        if not match or name not in files or icon['src'] != '/assets/__NXV__/' + name:
+            raise RuntimeError('manifest icon must reference a versioned PNG')
+        size = int(match[1])
+        if icon.get('sizes') != f'{size}x{size}' or icon.get('type') != 'image/png':
+            raise RuntimeError(f'invalid manifest icon dimensions or type: {name}')
+        actual.add((size, icon.get('purpose')))
+    if actual != expected or len(icons) != len(expected):
+        raise RuntimeError('manifest requires separate any and maskable entries at 192 and 512 pixels')
 
 
 def stage_pin(path, data, mode, temporary):
@@ -120,6 +142,7 @@ def main():
     parser.add_argument('--public', type=Path, help='relay public directory to sync or verify')
     args = parser.parse_args()
     files = source_files()
+    verify_manifest(files)
     digest = source_digest(files).encode('ascii')
     print('mobile source digest:', digest.decode('ascii'))
     if args.check:

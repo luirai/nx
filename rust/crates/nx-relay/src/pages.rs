@@ -6,6 +6,9 @@ const INDEX: &str = include_str!("../../../../src/ui/remote-mobile/index.html");
 
 pub fn startup(state: &str, build: &str) -> String {
     let (head, rest) = INDEX.split_once("<body>").unwrap();
+    let head = head
+        .replace("./manifest.webmanifest", "/manifest.webmanifest")
+        .replace("__NXV__", build);
     let shell = rest
         .split_once("<!-- nx-startup -->")
         .unwrap()

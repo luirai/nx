@@ -73,10 +73,15 @@ button {
 }
 button:disabled { opacity: .45; cursor: default; }
 button:enabled:active { background: var(--accent-soft); color: var(--ink); opacity: .84; }
+button, #pad, #trackpad, #split, #dockGrip, .sh-handle, .reorder, .app-wheel {
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
 button > :is(.ico,span), .quick-cap::before { transition: transform var(--dur-press) var(--ease-spring); }
 button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before { transform: scale(.96); }
 .icon-button:enabled:active > .ico { transform: scale(.92); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+#kbdSheet[data-touch] button:focus-visible { outline: none; }
 input { border: 0; border-radius: 12px; background: var(--surface-card); padding: 0 12px; font-size: 16px; }
 input, textarea, select { color: var(--ink); accent-color: var(--accent); caret-color: var(--ink); }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
@@ -223,7 +228,7 @@ small { font-size: 12px; }
 #trackpad {
   margin-inline: calc(0px - var(--left)) calc(0px - var(--right));
   flex: 1; min-height: 0; position: relative; overflow: hidden;
-  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: default;
+  cursor: default;
 }
 #trackpad.drag-on { cursor: grabbing; }
 #aim {
@@ -283,7 +288,8 @@ small { font-size: 12px; }
 #work:has(#kbdSheet:not([inert])) #inputBar { display: none; }
 .kbd-sheet {
   flex: none; min-width: 0; margin-inline: calc(0px - var(--left)) calc(0px - var(--right));
-  overflow: auto; padding: 14px max(16px,var(--safe-end)) max(11px,min(2.25vh,19px),var(--safe-bottom)) max(16px,var(--safe-start));
+  overflow: auto; overscroll-behavior: contain;
+  padding: 14px max(16px,var(--safe-end)) max(11px,min(2.25vh,19px),var(--safe-bottom)) max(16px,var(--safe-start));
   border-radius: 22px 22px 0 0; background: var(--surface-card); color: var(--ink);
   border-top: 1px solid var(--border-subtle);
 }
@@ -388,7 +394,7 @@ small { font-size: 12px; }
 #screen:is(:fullscreen,.immersive) #bar #extras { order: 2; }
 #screen:is(:fullscreen,.immersive) #kbdSheet {
   border-radius: 20px;
-  position: absolute; inset: auto auto max(8px,var(--safe-bottom)) var(--left);
+  position: absolute; inset: auto auto 8px var(--left);
   width: min(420px,100% - var(--left) - var(--right)); max-height: calc(100% - 70px); z-index: 6; margin: 0;
 }
 
@@ -522,13 +528,12 @@ small { font-size: 12px; }
 }
 .sh-head h2 { flex: 1; min-width: 0; font-size: 16px; font-weight: 650; letter-spacing: -.25px; }
 .sh-head > button:not(.icon-button) { font-size: 14px; font-weight: 550; white-space: nowrap; }
-.sh-head [data-back] { margin-inline: -12px -6px; }
+.sh-head [data-back] { flex: none; }
 .sheet-dismiss:not(:focus-visible) {
   position: absolute; width: 1px; height: 1px; min-width: 0; min-height: 0;
   padding: 0; overflow: hidden; white-space: nowrap; clip-path: inset(50%);
 }
 .sheet-dismiss:focus-visible { color: var(--ink); font-size: 14px; }
-#actionsSheet .sh-head:not(:focus-within) { position: absolute; inset: 0 auto auto 0; }
 .overlay-sheet:focus { outline: none; }
 .sh-body {
   overflow: auto; overscroll-behavior: contain; min-height: 0; min-width: 0;
@@ -601,7 +606,6 @@ small { font-size: 12px; }
 }
 .settings-value .ico { width: 18px; height: 18px; }
 .settings-choice-row { flex-wrap: wrap; row-gap: 0; }
-.settings-version { text-align: center; color: var(--muted); font-size: 12px; padding-top: 4px; }
 .connection-line { flex-wrap: wrap; gap: 6px 10px; min-height: 52px; }
 .connection-line strong, #connectionRoute, #fileStatus, .inline-error { overflow-wrap: anywhere; }
 .connection-line strong { flex: 1; min-width: 70px; font-weight: 600; }
@@ -773,8 +777,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 .overlay-sheet { background: var(--paper); border-radius: 20px 20px 0 0; }
 /* Keep the click shield while leaving the live picture at full brightness. */
 #screen:not(.landing) .sheet-backdrop { background: transparent; }
-#screen:is(:fullscreen,.immersive) .menu-nav { display: none; }
 #extras[aria-expanded="true"] { background: var(--surface-inset); }
+#screen:not(:fullscreen,.immersive) #fullscreenSettings,
+#screen:is(:fullscreen,.immersive) #options { display: none; }
 #screen:is(:fullscreen,.immersive) #actionsSheet {
   inset: var(--menu-y,0) auto auto var(--menu-x,0); width: min(270px,100% - var(--left) - var(--right));
   transform-origin: var(--menu-pivot,center);
@@ -799,16 +804,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
   .sh-handle { height: 20px; margin-bottom: -8px; }
   .settings-row { min-height: 46px; }
-  .settings-version { display: none; }
   #filmstripTray .win-row { min-height: 48px; }
   .key-options { max-height: 36dvh; }
 }
 
-/* Leave room for the editor even when the on-screen keyboard shrinks the viewport. */
-#work:has(#kbdSheet:not([inert])) .stage { --controls-min: 184px; }
-#work:has(#kbdSheet:not([inert]) #attachments:not([hidden])) .stage { --controls-min: 202px; }
-#work:has(#quickBar:not([hidden])) .stage { --controls-min: 216px; }
-#work:has(#quickBar:not([hidden])):has(#attachments:not([hidden])) .stage { --controls-min: 270px; }
+/* The pad can shrink to zero. Reserve the editor's measured height before
+   reducing the picture, including when attachment and shortcut rows change. */
 #notice {
   position: absolute; z-index: 24; left: 50%; top: max(12px,env(safe-area-inset-top)); transform: translateX(-50%);
   width: max-content; max-width: calc(100% - 24px); padding: 8px 12px; border-radius: var(--radius-pill);
@@ -863,19 +864,14 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @container workspace (max-height: 360px) and (max-width: 559px) {
   #screen:has(#kbdSheet:not([inert])) .c-top { display: none; }
   #screen:not(:fullscreen,.immersive) #work:has(#quickBar:not([hidden])) { --grip-height: 22px; }
-  #work:has(#quickBar:not([hidden])) .stage { --controls-min: 200px; }
   #systemText { max-height: 44px; }
 }
 @container workspace (max-height: 285px) {
-  #screen:is(:fullscreen,.immersive) #kbdSheet { padding-block: 1px; max-height: calc(100% - 66px); }
+  #screen:is(:fullscreen,.immersive) #kbdSheet { padding-block: 1px max(1px,var(--safe-bottom)); max-height: calc(100% - 66px); }
   #screen #systemText { min-height: 32px; max-height: 32px; }
   #screen #systemBar { margin-top: 0; }
-  #screen #systemBar button { min-height: 38px; height: 38px; }
   #screen #quickBar { padding-block: 0; }
   #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:not([inert])) { --grip-height: 8px; }
-  #work:has(#kbdSheet:not([inert])) .stage { --controls-min: 135px; }
-  #work:has(#kbdSheet:not([inert]) #attachments:not([hidden])) .stage { --controls-min: 155px; }
-  #work:has(#quickBar:not([hidden])) .stage { --controls-min: 172px; }
 }
 @container workspace (max-height: 260px) {
   #screen .attachment .thumb { height: 32px; flex-direction: row; gap: 4px; }
@@ -893,12 +889,24 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   overflow: clip; container: controls / size;
 }
 #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet .sh-body { flex: 1; }
+#screen:is(:fullscreen,.immersive) {
+  --fullscreen-settings-height: min(55%, 380px);
+}
+#screen:is(:fullscreen,.immersive):has(.overlay-sheet.is-shown:not(#filmstripTray,#actionsSheet)) .stage {
+  height: calc(100% - var(--fullscreen-settings-height));
+}
+#screen:is(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray,#actionsSheet) {
+  inset: auto 0 0;
+  height: var(--fullscreen-settings-height);
+  max-height: none;
+}
+#screen:is(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray,#actionsSheet) .sh-body { flex: 1; }
 #screen:not(:fullscreen,.immersive) .overlay-sheet:where(#filmstripTray) {
   bottom: var(--dock-height,70px); padding: 0; gap: 0;
 }
 #screen:not(:fullscreen,.immersive) #filmstripTray.searching { bottom: 0; }
 #screen:has(#filmstripTray.is-shown) #edgeWheel { visibility: hidden; }
-#screen:not(:fullscreen,.immersive) :where(#overlaySheet) { padding-inline: max(6%,var(--safe-start)); }
+#screen:not(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray) { padding-inline: max(6%,var(--safe-start)); }
 #screen .overlay-sheet .sh-handle { margin-bottom: 0; }
 #screen :is(#filmstripTray,#overlaySheet) .sh-handle::before { width: 52px; height: 6px; }
 #screen .overlay-sheet .sh-head { padding-inline: 8px; }
@@ -930,8 +938,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #plane :is(canvas,video):not([hidden]) { animation: fade-picture .16s var(--ease-standard); }
 #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:not([inert])) .stage {
-  /* Leave space for attachments and multiline drafts at short IME heights.
-     The video plane still uses contain-fit inside this box. */
+  --controls-min: calc(var(--editor-height, 68px) + var(--grip-gap) + var(--grip-height) - var(--safe-bottom));
   flex-shrink: 1; min-height: var(--min-frame);
 }
 #screen:not(:fullscreen,.immersive) .kbd-sheet {
@@ -951,6 +958,14 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:not(:fullscreen,.immersive) #quickBar { grid-row: 3; }
 #screen:not(:fullscreen,.immersive) #systemText { width: calc(100% - 8px); padding: 10px 12px; background: var(--surface-inset); border-radius: 18px; font-size: 16px; }
 #screen:not(:fullscreen,.immersive) #quickBar { grid-column: 1/-1; padding-top: 10px; }
+@container workspace (max-height: 285px) {
+  #screen:not(:fullscreen,.immersive) #systemText {
+    grid-row: 1;
+    padding-block: 4px;
+  }
+  #screen:not(:fullscreen,.immersive) :is(#files,#fnKey,#commitText) { grid-row: 1; }
+  #screen:not(:fullscreen,.immersive) .draft-files { grid-row: 2; }
+}
 #fnKey .ico { width: 24px; height: 24px; stroke-width: 2; }
 #quickBar:not([hidden]) :is(#selectAll,#keys,#manageShortcuts) { animation: reveal var(--dur-sheet) var(--ease-spring) 35ms backwards; }
 #commitText { transition: background-color var(--dur-ui) var(--ease-standard), color var(--dur-press); }

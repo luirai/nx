@@ -522,7 +522,11 @@ fn eligible(row: &Json, current: &(String, String, i64, i64, bool)) -> bool {
         }
 }
 
-fn replaceable(old: &Json, row: &Json) -> bool {
+fn replaceable<'a>(
+    old: &Json,
+    row: &Json,
+    mut attempts: impl Iterator<Item = &'a Attempt>,
+) -> bool {
     if ["hidden", "paused", "unresolved"]
         .iter()
         .any(|k| old.get(k).is_some_and(Json::truthy))
@@ -537,6 +541,15 @@ fn replaceable(old: &Json, row: &Json) -> bool {
                 .any(|k| old.get(k).is_some_and(Json::truthy))
     } else {
         matches!(old.str_at("state"), Some("done" | "retired"))
+            || attempts.any(|attempt| {
+                let cut = &attempt.action().cut;
+                cut.target.host == Host::ChatGptDesktop
+                    && old.str_at("thread_id") == Some(cut.target.provider_thread.as_str())
+                    && row.str_at("thread_id") == old.str_at("thread_id")
+                    && old.str_at("turn_id") == Some(cut.old_turn.as_str())
+                    && attempt.successor().is_some()
+                    && attempt.successor() == row.str_at("turn_id")
+            })
     }
 }
 
@@ -568,7 +581,7 @@ pub(crate) fn resumable_zero(store: &Store, now: i64, rows: &[Json], settings: &
             || ledger
                 .data
                 .get_path(&["work", id])
-                .is_some_and(|old| !replaceable(old, row))
+                .is_some_and(|old| !replaceable(old, row, ledger.attempts()))
             || ledger.attempts().any(|a| {
                 a.action().cut.target.provider_thread == id && a.action().cut.old_turn == turn
             })
@@ -622,7 +635,9 @@ pub(crate) fn bind(
         };
         if row.str_at("origin_auth_sha") != Some(&fact.origin_auth_sha)
             || ledger.consumed(row)
-            || work.get(id).is_some_and(|old| !replaceable(old, row))
+            || work
+                .get(id)
+                .is_some_and(|old| !replaceable(old, row, ledger.attempts()))
         {
             continue;
         }
@@ -1146,15 +1161,20 @@ impl Review<'_> {
         .ok()
         .flatten()?;
         let now = crate::ports::Clock::now_unix(&crate::ports::SystemClock).max(now);
+        let history = exec::single_successor(home, &reserved.action().cut, ordinal);
         if !guard(store, fact, settings, cancelled)
             || !same_target(home, id, row)
-            || exec::single_successor(home, &reserved.action().cut, ordinal)
-                != Some(exec::Successor::Pending)
+            || history != Some(exec::Successor::Pending)
         {
-            exec::change(ledger, &reserved, now, |a| {
-                a.stop_before_dispatch(State::Superseded)
-            })
-            .ok()?;
+            let state = if matches!(
+                history,
+                Some(exec::Successor::Only(_) | exec::Successor::Conflict)
+            ) {
+                State::Superseded
+            } else {
+                State::Cancelled
+            };
+            exec::change(ledger, &reserved, now, |a| a.stop_before_dispatch(state)).ok()?;
             return None;
         }
         dispatch_reserved(ledger, &reserved, pipe, &source, message, now)?;
@@ -1280,7 +1300,15 @@ pub(crate) fn poll(
         };
         let until = (bound.commit_fence / 1000).saturating_add(WINDOW);
         let current = latest(store.codex_home(), id);
-        if state == Some("sent") && ledger.consumed(&row) {
+        if state == Some("sent")
+            && ledger.consumed(&row)
+            && !ledger.attempts().any(|attempt| {
+                let cut = &attempt.action().cut;
+                cut.target.host == Host::ChatGptDesktop
+                    && cut.target.provider_thread == id
+                    && cut.old_turn == turn
+            })
+        {
             if let Some(next) = row.get("receipt").and_then(|r| r.str_at("turn")) {
                 if valid_thread_id(next)&&next!=turn&&database(store.codex_home(),"thread_history_").is_some_and(|path|
                   Winsqlite3::system().query(&path,"SELECT 1 FROM thread_turns WHERE thread_id=?1 AND turn_id=?2 AND started_at>=?3 LIMIT 2",
@@ -1426,6 +1454,16 @@ fn review_attempt(
             };
             if let Some(current) = confirm_desktop_start(ledger, attempt, now, turn, &start, input)
             {
+                if input == Some(true)
+                    && attempt.successor().is_none()
+                    && current.successor() == Some(turn)
+                {
+                    crate::switch_timing::SwitchTiming::target_started(
+                        store.data_dir(),
+                        &fact.operation_id,
+                        start.started_at,
+                    );
+                }
                 return if current.state() == State::Started {
                     now.saturating_add(60)
                 } else {
@@ -1813,6 +1851,13 @@ mod tests {
             )
             .is_none());
             let saved = restarted.attempt(&fixture.cut).unwrap().clone();
+            let old_row = Json::object([
+                ("thread_id", target.into()),
+                ("turn_id", fixture.cut.old_turn.as_str().into()),
+                ("state", "queued".into()),
+            ]);
+            let next_row = Json::object([("thread_id", target.into()), ("turn_id", next.into())]);
+            assert!(!replaceable(&old_row, &next_row, restarted.attempts()));
             let start = exec::StartedTurn {
                 started_at: 13,
                 ordinal: 2,
@@ -1828,6 +1873,10 @@ mod tests {
             assert_eq!(
                 observed.map(|a| a.state()),
                 (!lost).then_some(State::Started)
+            );
+            assert_eq!(
+                replaceable(&old_row, &next_row, restarted.attempts()),
+                !lost
             );
         }
     }
@@ -1916,7 +1965,7 @@ mod tests {
             ("turn_id", Json::from("t")),
         ]);
         let row = old.clone();
-        assert!(replaceable(&old, &row));
+        assert!(replaceable(&old, &row, std::iter::empty()));
         for key in [
             "hidden",
             "paused",
@@ -1926,10 +1975,10 @@ mod tests {
             "request_id",
         ] {
             old.set(key, Json::Bool(true));
-            assert!(!replaceable(&old, &row));
+            assert!(!replaceable(&old, &row, std::iter::empty()));
             old.remove(key);
         }
         old.set("reason", Json::from("orca_dispatch_unknown"));
-        assert!(!replaceable(&old, &row));
+        assert!(!replaceable(&old, &row, std::iter::empty()));
     }
 }

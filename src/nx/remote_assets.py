@@ -1,16 +1,19 @@
 import hashlib
 
-FILES = ('index.html','tokens.css','mobile.css','app.js','relay.js','control.js','window.js','media.js','rtc.js','viewport.js','surface.js','keyboard.js','icons.js','shortcuts.js','files.js','notifications.js','vendor.js')
+FILES = ('index.html','tokens.css','mobile.css','app.js','relay.js','control.js','window.js','media.js','rtc.js','viewport.js','surface.js','keyboard.js','icons.js','shortcuts.js','files.js','notifications.js','vendor.js','manifest.webmanifest','nx-icon-32.png','nx-icon-180.png','nx-icon-192.png','nx-icon-512.png')
 
 # Reviewed source pin shared with tools/nx-relay/server.mjs. The delivery
 # version and SRI are derived later and cannot detect truncated source files.
-SOURCE_SHA256 = 'af9119aa53dd555c5c5069dad9083366897caca3f509963766cfbd0edcfb5d28'
+SOURCE_SHA256 = '7a5e1c12eba6b0f54ea8eb90b599785cf146d8a3f6dac6c6592050d008d9ae80'
 
 
 def source_digest(files):
     digest = hashlib.sha256()
     for name in sorted(FILES):
-        digest.update(name.encode()+b'\0'+files[name].replace(b'\r\n',b'\n')+b'\0')
+        data = files[name]
+        if not name.endswith('.png'):
+            data = data.replace(b'\r\n', b'\n')
+        digest.update(name.encode()+b'\0'+data+b'\0')
     return digest.hexdigest()
 
 

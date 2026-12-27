@@ -84,6 +84,27 @@ test('mobile entry and versioned scripts work without microphone or worker acces
     assert.ok(asset.body.length > 0);
     assert.doesNotMatch(asset.body.toString(), /new Worker\(|SpeechRecognition|\/assets\/speech\//);
   }
+  const base = '/assets/' + version + '/';
+  const slot = '/h/' + 'A'.repeat(22) + '/' + 'A'.repeat(22) + '/';
+  assert.ok(page.body.toString().includes('href="/manifest.webmanifest"'));
+  assert.ok(offline.body.toString().includes('href="./manifest.webmanifest"'));
+  for (const entry of ['/', slot]) {
+    const manifest = await get(entry + 'manifest.webmanifest');
+    assert.equal(manifest.code, 200);
+    assert.match(manifest.headers['content-type'], /^application\/manifest\+json/);
+    const data = JSON.parse(manifest.body);
+    assert.equal(data.name, 'ChatGPTnx');
+    assert.equal(data.start_url, entry);
+    assert.equal(data.scope, entry);
+  }
+  for (const size of [32, 180, 192, 512]) {
+    const icon = await get(base + 'nx-icon-' + size + '.png');
+    assert.equal(icon.code, 200);
+    assert.equal(icon.headers['content-type'], 'image/png');
+    assert.equal(icon.body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(icon.body.readUInt32BE(16), size);
+    assert.equal(icon.body.readUInt32BE(20), size);
+  }
 });
 
 test('legacy speech URLs stay unavailable including document navigations', async t => {

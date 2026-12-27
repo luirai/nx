@@ -1735,7 +1735,10 @@ fn nx_desktop_mobile_source_digest(files: &[(&str, &[u8])]) -> String {
         let mut normalized = Vec::with_capacity(bytes.len());
         let mut index = 0;
         while index < bytes.len() {
-            if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            if !name.ends_with(".png")
+                && bytes[index] == b'\r'
+                && bytes.get(index + 1) == Some(&b'\n')
+            {
                 normalized.push(b'\n');
                 index += 2;
             } else {

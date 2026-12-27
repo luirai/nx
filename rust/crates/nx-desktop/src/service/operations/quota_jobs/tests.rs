@@ -928,12 +928,13 @@ fn settings_contention_does_not_lose_the_verified_zero_switch() {
     service.retry_quota_cache(&f.store, f.clock.monotonic_ms() + 500);
     assert!(service.extra.pending_quota.is_empty());
     let state = super::super::raw_state(&f.store).unwrap();
-    assert!(!state
+    assert!(state
         .get_path(&["cache", "accounts"])
         .and_then(Json::as_array)
         .unwrap_or_default()
         .iter()
-        .any(|q| q.str_at("email") == Some(ACTIVE)));
+        .any(|q| q.str_at("email") == Some(ACTIVE)
+            && q.get("quota_attempt").and_then(|a| a.int_at("quota_round")) == Some(8)));
 }
 
 #[test]
@@ -977,6 +978,133 @@ fn pending_quota_retries_are_bounded_and_never_replay_stale_or_replaced_rows() {
     assert_eq!(
         service.extra.error.as_ref().unwrap().str_at("id"),
         Some("quota-cache")
+    );
+}
+
+#[test]
+fn pending_live_quota_cannot_overwrite_quota_for_a_replaced_same_email_workspace() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let stamp = f.clock.now_unix();
+    let now = f.clock.monotonic_ms();
+    let service = f.bridge.service_mut();
+    let state_lock =
+        nx_vault::exclusive_file_lock(&f.store.state_path().with_extension("mobile-settings.lock"))
+            .unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 70, stamp, 23));
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    drop(state_lock);
+
+    // Another writer has stored a quota result for the replacement account.
+    // The old live credential still exists while its snapshot has changed.
+    f.store
+        .write_snapshot(ACTIVE, &auth(ACTIVE, "new-workspace"))
+        .unwrap();
+    assert_eq!(f.store.read_live_raw().unwrap(), auth(ACTIVE, "active"));
+    let mut writer = Service::with_ports(Ports::headless()).with_store(f.store.clone());
+    writer.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 20, stamp, 24));
+    let saved = super::super::raw_state(&f.store).unwrap();
+    let rows = saved
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .get("quota_attempt")
+            .and_then(|a| a.int_at("quota_round")),
+        Some(24)
+    );
+
+    service.retry_quota_cache(&f.store, now + 250);
+    assert!(service.extra.pending_quota.is_empty());
+    assert!(service.extra.error.is_none());
+    let after = super::super::raw_state(&f.store).unwrap();
+    let rows = after
+        .get_path(&["cache", "accounts"])
+        .and_then(Json::as_array)
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .get("quota_attempt")
+            .and_then(|a| a.int_at("quota_round")),
+        Some(24)
+    );
+    assert_eq!(after, saved);
+}
+
+#[test]
+fn pending_quota_retries_when_live_credentials_are_unreadable_under_the_state_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let stamp = f.clock.now_unix();
+    let now = f.clock.monotonic_ms();
+    let service = f.bridge.service_mut();
+    let path = f.store.state_path().with_extension("mobile-settings.lock");
+    let state_lock = nx_vault::exclusive_file_lock(&path).unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 30, stamp, 21));
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    drop(state_lock);
+
+    // Allow path metadata reads, but deny all other opens of the live file.
+    let live_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(f.store.auth_path())
+        .unwrap();
+    assert!(f.store.current_account().is_none());
+    service.retry_quota_cache(&f.store, now + 250);
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    assert!(service.extra.error.is_none());
+    drop(live_lock);
+
+    service.retry_quota_cache(&f.store, now + 750);
+    assert!(service.extra.pending_quota.is_empty());
+    let state = super::super::raw_state(&f.store).unwrap();
+    assert_eq!(
+        state
+            .get_path(&["cache", "accounts"])
+            .and_then(Json::as_array)
+            .unwrap()[0]
+            .get("quota_attempt")
+            .and_then(|attempt| attempt.int_at("quota_round")),
+        Some(21)
+    );
+}
+
+#[test]
+fn pending_live_quota_does_not_fall_back_to_an_older_snapshot_on_a_read_miss() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let mut live = auth(ACTIVE, "active");
+    live.push(b' ');
+    f.store.write_live_raw(&live).unwrap();
+    let stamp = f.clock.now_unix();
+    let now = f.clock.monotonic_ms();
+    let service = f.bridge.service_mut();
+    let state_lock =
+        nx_vault::exclusive_file_lock(&f.store.state_path().with_extension("mobile-settings.lock"))
+            .unwrap();
+    service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 70, stamp, 22));
+    drop(state_lock);
+    let saved_auth = f.store.auth_path().with_extension("fixture-staged");
+    std::fs::rename(f.store.auth_path(), &saved_auth).unwrap();
+    assert_eq!(
+        f.store.read_snapshot(ACTIVE).unwrap(),
+        auth(ACTIVE, "active")
+    );
+    service.retry_quota_cache(&f.store, now + 250);
+    assert!(service.extra.pending_quota.contains_key(ACTIVE));
+    std::fs::rename(&saved_auth, f.store.auth_path()).unwrap();
+    service.retry_quota_cache(&f.store, now + 750);
+    assert!(service.extra.pending_quota.is_empty());
+    let state = super::super::raw_state(&f.store).unwrap();
+    assert_eq!(
+        state
+            .get_path(&["cache", "accounts"])
+            .and_then(Json::as_array)
+            .unwrap()[0]
+            .get("quota_attempt")
+            .and_then(|attempt| attempt.int_at("quota_round")),
+        Some(22)
     );
 }
 
@@ -1500,4 +1628,306 @@ fn quota_schedule_switch_debounce_precise_window_and_wake_generation() {
     );
     assert_eq!(jobs.selected(Tier::NextUp, now + 87_000), None);
     assert_eq!(jobs.generation, 1);
+}
+
+#[test]
+fn item210_candidate_promotions_reuse_identity_cooldown_and_allow_urgent_probes() {
+    let unix = 1_800_000_000;
+    let quota = |name: &str, id: &str, fetched: Option<i64>| {
+        Json::object([
+            ("email", name.into()),
+            ("identity_key", id.into()),
+            ("fetched_at", fetched.map_or(Json::Null, Json::from)),
+        ])
+    };
+    let rows = Json::Array(vec![
+        quota(NEXT, "one", Some(unix)),
+        quota(POOL, "two", Some(unix)),
+        quota(OTHER, "one", None),
+    ]);
+    let mut jobs = QuotaJobs::default();
+    for tick in 0..1200 {
+        let now = tick * 250;
+        let next = [NEXT, POOL, OTHER][tick as usize % 3];
+        jobs.reconcile(&rows, None, Some(next), now, unix + (now / 1000) as i64);
+        assert_eq!(jobs.selected(Tier::NextUp, now), None, "{next} at {now}");
+    }
+    jobs.reconcile(&rows, None, Some(NEXT), 300_000, unix + 300);
+    assert_eq!(jobs.selected(Tier::NextUp, 300_000).as_deref(), Some(NEXT));
+
+    jobs.reconcile(&rows, None, Some(POOL), 301_000, unix + 301);
+    jobs.raise(POOL, 301_000, "switch", false);
+    assert_eq!(jobs.selected(Tier::NextUp, 301_000).as_deref(), Some(POOL));
+
+    let mut reset = quota(NEXT, "one", Some(unix));
+    reset.set(
+        "windows",
+        Json::Array(vec![Json::object([("resets_at", (unix + 1).into())])]),
+    );
+    let mut jobs = QuotaJobs::default();
+    jobs.reconcile(&Json::Array(vec![reset]), None, Some(NEXT), 0, unix);
+    assert_eq!(jobs.selected(Tier::NextUp, 0), None);
+    let due = jobs.queue[Tier::NextUp.index()][NEXT].resets.due().unwrap();
+    assert!(due < 300_000);
+    assert_eq!(jobs.selected(Tier::NextUp, due).as_deref(), Some(NEXT));
+
+    jobs.raise(NEXT, 0, "switch_pool", false);
+    assert_eq!(jobs.selected(Tier::NextUp, 0).as_deref(), Some(NEXT));
+}
+
+#[test]
+fn item210_candidate_rank_holds_until_the_same_challenger_stabilizes() {
+    let mut jobs = QuotaJobs {
+        next: Some(NEXT.into()),
+        ..Default::default()
+    };
+    for tick in 0..40 {
+        let candidate = if tick % 2 == 0 { POOL } else { OTHER };
+        assert_eq!(
+            jobs.ranked_candidate(Some(candidate), Some(candidate), true, tick * 250)
+                .as_deref(),
+            Some(NEXT)
+        );
+    }
+    assert_eq!(
+        jobs.ranked_candidate(Some(POOL), Some(POOL), true, 10_000)
+            .as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(
+        jobs.ranked_candidate(Some(POOL), Some(POOL), true, 15_000)
+            .as_deref(),
+        Some(POOL)
+    );
+    assert_eq!(
+        jobs.ranked_candidate(Some(OTHER), Some(OTHER), false, 15_000)
+            .as_deref(),
+        Some(OTHER)
+    );
+}
+
+#[test]
+fn item210_usage_refresh_fetches_accounts_in_parallel_and_respects_429_cooldown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct UsageHttp {
+        primary: AtomicUsize,
+        profiles: AtomicUsize,
+        running: AtomicUsize,
+        peak: AtomicUsize,
+        throttled: AtomicUsize,
+    }
+
+    impl HttpPort for UsageHttp {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+            let key = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("ChatGPT-Account-Id"))
+                .map(|(_, key)| key.as_str())
+                .unwrap();
+            let (status, headers, body) = if request.url.ends_with(PRIMARY_ENDPOINT) {
+                self.primary.fetch_add(1, Ordering::SeqCst);
+                let count = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(count, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(140));
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                (
+                    200,
+                    vec![],
+                    response(
+                        &format!("{key}@example.invalid"),
+                        key,
+                        SystemClock.now_unix() + 600,
+                    ),
+                )
+            } else {
+                assert!(request.url.ends_with(crate::quota_net::PROFILE_ENDPOINT));
+                self.profiles.fetch_add(1, Ordering::SeqCst);
+                if key == "pool" {
+                    // Keep this fixture's other profiles in flight before setting the cooldown.
+                    let expected = 5 + 4 * self.throttled.load(Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while self.profiles.load(Ordering::SeqCst) < expected {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.throttled.fetch_add(1, Ordering::SeqCst);
+                    (
+                        429,
+                        vec![("Retry-After".into(), "120".into())],
+                        "{}".to_owned(),
+                    )
+                } else {
+                    (
+                        200,
+                        vec![],
+                        format!(
+                            r#"{{"account_id":"{key}","email":"{key}@example.invalid","stats":{{"lifetime_tokens":10}}}}"#
+                        ),
+                    )
+                }
+            };
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    let mut f = Fixture::new(&[ACTIVE, NEXT, POOL, OTHER]);
+    let http = Arc::new(UsageHttp::default());
+    let jobs = f.bridge.service_mut().extra.quota_jobs.as_mut().unwrap();
+    jobs.http = http.clone();
+    jobs.next_roster = NEVER; // Isolate usage flights from periodic quota probes.
+    let flush = |f: &mut Fixture| {
+        let until = Instant::now() + Duration::from_secs(6);
+        while f.bridge.service_mut().active_operations() > 0 {
+            assert!(Instant::now() < until);
+            f.bridge.service_mut().poll_queries();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let empty = f.call("read_usage_all", vec![7.into()]);
+    assert_eq!(
+        empty
+            .get("result")
+            .and_then(|result| result.number_at("included_accounts")),
+        Some(0.0),
+        "{empty:?}"
+    );
+    assert_eq!(http.primary.load(Ordering::SeqCst), 0);
+    for period in [7, 30, 180] {
+        f.call("read_usage_all", vec![period.into(), true.into()]);
+    }
+    assert_eq!(f.bridge.service_mut().active_operations(), 0);
+    let until = Instant::now() + Duration::from_secs(5);
+    while f
+        .call("read_usage_all", vec![30.into()])
+        .get_path(&["result", "total_tokens"])
+        .and_then(Json::as_str)
+        != Some("10")
+    {
+        assert!(Instant::now() < until);
+        f.bridge.service_mut().poll_queries();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.call("read_usage_all", vec![30.into(), true.into()]);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 1);
+    let accepted = f.call("refresh_usage_scope", vec![]);
+    assert_eq!(
+        accepted
+            .get_path(&["result", "accepted"])
+            .and_then(Json::as_bool),
+        Some(true),
+        "{accepted:?}"
+    );
+    flush(&mut f);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 5);
+    assert_eq!(http.profiles.load(Ordering::SeqCst), 5);
+    assert_eq!(http.peak.load(Ordering::SeqCst), 2);
+    let cached = f.call("read_usage_all", vec![7.into()]);
+    assert_eq!(
+        cached
+            .get_path(&["result", "total_tokens"])
+            .and_then(Json::as_str),
+        Some("30"),
+        "{cached:?}"
+    );
+    assert_eq!(f.row(ACTIVE).str_at("plan"), Some("plus"));
+    assert_eq!(
+        f.call("refresh_usage_scope", vec![])
+            .get_path(&["result", "accepted"])
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    flush(&mut f);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 5);
+    assert_eq!(http.throttled.load(Ordering::SeqCst), 1);
+    f.clock.advance(121);
+    f.clock.set_monotonic(121_000);
+    let accepted = f.call("refresh_usage_scope", vec![]);
+    assert_eq!(
+        accepted
+            .get_path(&["result", "accepted"])
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    flush(&mut f);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 9);
+    assert_eq!(http.throttled.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn item210_usage_profile_stops_when_concurrent_429_starts_cooldown() {
+    use crate::quota_net::{QuotaState, PROFILE_ENDPOINT};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct InterleavedHttp {
+        started: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        next_profiles: AtomicUsize,
+        now: i64,
+    }
+
+    impl HttpPort for InterleavedHttp {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+            let (_, key) = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("ChatGPT-Account-Id"))
+                .unwrap();
+            if request.url.ends_with(PRIMARY_ENDPOINT) {
+                if key == "next" {
+                    self.started.send(()).unwrap();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: response(&format!("{key}@example.invalid"), key, self.now + 600)
+                        .into_bytes(),
+                });
+            }
+            assert!(request.url.ends_with(PROFILE_ENDPOINT));
+            if key == "next" {
+                self.next_profiles.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(HttpResponse {
+                status: 429,
+                headers: vec![("Retry-After".into(), "120".into())],
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+
+    let fixture = Fixture::new(&[ACTIVE, NEXT]);
+    let clock = &fixture.clock;
+    let state = QuotaState::new(fixture.store.clone());
+    let (started, wait_started) = mpsc::sync_channel(1);
+    let (release, wait_release) = mpsc::sync_channel(1);
+    let http = InterleavedHttp {
+        started,
+        release: Mutex::new(wait_release),
+        next_profiles: AtomicUsize::new(0),
+        now: clock.now_unix(),
+    };
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| QuotaNet::new(&http, clock, &state).query_usage(NEXT, false, None));
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let active = QuotaNet::new(&http, clock, &state).query_usage(ACTIVE, true, None);
+        release.send(()).unwrap();
+        let next = next.join().unwrap();
+        assert_eq!(active.int_at("http_status"), Some(429));
+        assert_eq!(next.int_at("error_code"), Some(429));
+        assert_eq!(next.bool_at("policy_shortcut"), Some(true));
+        assert_eq!(next.get("retry_at"), active.get("retry_at"));
+        assert_eq!(http.next_profiles.load(Ordering::SeqCst), 0);
+    });
 }

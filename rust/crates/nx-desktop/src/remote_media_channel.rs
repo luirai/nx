@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
 use nx_media::{EncoderHealth, Tier};
@@ -26,6 +27,9 @@ pub use quality::Viewport;
 
 pub(crate) struct ChannelLease {
     live: Mutex<bool>,
+    revoking: AtomicBool,
+    taken_over: AtomicBool,
+    protected: OnceLock<Json>,
     media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
 
@@ -33,21 +37,33 @@ impl ChannelLease {
     pub(crate) fn new() -> Self {
         Self {
             live: Mutex::new(true),
+            revoking: AtomicBool::new(false),
+            taken_over: AtomicBool::new(false),
+            protected: OnceLock::new(),
             media_slot: Mutex::default(),
         }
     }
 
     pub(crate) fn live(&self) -> bool {
-        self.live.lock().is_ok_and(|live| *live)
+        !self.revoking.load(Ordering::Acquire) && self.live.lock().is_ok_and(|live| *live)
     }
 
     pub(crate) fn revoke(&self) {
+        self.revoking.store(true, Ordering::Release);
         *self.live.lock().unwrap_or_else(|error| error.into_inner()) = false;
+    }
+
+    pub(crate) fn taken_over(&self) -> bool {
+        self.taken_over.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn protected(&self) -> Option<&Json> {
+        self.protected.get()
     }
 
     pub(crate) fn while_live<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let live = self.live.lock().map_err(|_| ErrorKind::PermissionDenied)?;
-        if !*live {
+        if !*live || self.revoking.load(Ordering::Acquire) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         operation()
@@ -67,6 +83,7 @@ impl ChannelLease {
 #[derive(Default)]
 struct DeliveryGeneration {
     number: AtomicU64,
+    cancellation: AtomicU64,
     submit: Mutex<()>,
 }
 
@@ -78,6 +95,12 @@ impl DeliveryGeneration {
     }
 
     fn invalidate(&self) {
+        let _submit = self.lock();
+        self.cancellation.fetch_add(1, Ordering::Release);
+        self.number.fetch_add(1, Ordering::Release);
+    }
+
+    fn discard_unsubmitted(&self) {
         let _submit = self.lock();
         self.number.fetch_add(1, Ordering::Release);
     }
@@ -126,6 +149,18 @@ pub trait CapturePipeline {
 
 pub trait MediaBackend: Send + Sync {
     fn clear_focus(&self) {}
+    fn physical_input(&self) -> bool {
+        false
+    }
+    fn target_visibility(&self, _: WindowId) -> &'static str {
+        "ready"
+    }
+    fn target_focus(&self, _: WindowId) -> Option<bool> {
+        None
+    }
+    fn restore_window(&self, _: WindowId) -> io::Result<&'static str> {
+        Err(ErrorKind::PermissionDenied.into())
+    }
     fn probe_edit(&self, _proof: Proof, _seq: u64, _point: [u16; 2]) {}
 
     fn windows(&self) -> io::Result<Vec<WindowEntry>>;
@@ -154,6 +189,7 @@ pub struct ViewportCapture {
 
 struct Request {
     window: WindowId,
+    capture_reset: u64,
     local_pointer: bool,
     proof: Proof,
     now: u64,
@@ -204,6 +240,7 @@ impl Worker {
                         request.proof.session_epoch,
                         request.proof.target_rev,
                         request.local_pointer,
+                        request.capture_reset,
                     );
                     if generation != Some(target) {
                         pipeline = None;
@@ -343,6 +380,18 @@ struct Active {
     fragments: Option<Fragments>,
     sending_final: bool,
     deferred_paint: Option<PaintReceipt>,
+    target_visibility: &'static str,
+    next_status_probe: u64,
+    captured_at: Option<u64>,
+    capture_reset: u64,
+    operations: VecDeque<Operation>,
+    resume: Option<ResumeMedia>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeMedia {
+    Frame,
+    Route,
 }
 
 impl Active {
@@ -454,6 +503,38 @@ pub struct MediaChannels {
 
 type DesktopAvailability = dyn Fn() -> bool + Send + Sync;
 
+const VISIBILITY_LEASE_US: u64 = 5_000_000;
+const OPERATION_TTL_US: u64 = 60_000_000;
+const OPERATION_LIMIT: usize = 128;
+
+#[derive(Default)]
+struct Viewer {
+    view_only: bool,
+    visibility_seq: Option<u64>,
+    deadline: Option<u64>,
+    paused: bool,
+    status_enabled: bool,
+    status_sent: Option<u64>,
+}
+
+struct Operation {
+    id: String,
+    segment: Option<u64>,
+    kind: &'static str,
+    expires: u64,
+    reply: Json,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TargetStatus {
+    window: Option<WindowId>,
+    media_epoch: u64,
+    generation: u64,
+    reason: &'static str,
+    paused: bool,
+    view_only: bool,
+}
+
 struct State {
     #[cfg(windows)]
     panel: Option<Arc<panel::Map>>,
@@ -475,6 +556,12 @@ struct State {
     closing: Arc<AtomicBool>,
     desktop_available: Arc<DesktopAvailability>,
     native_clock: bool,
+    #[cfg(windows)]
+    physical: Option<nx_win::in_process::input::physical::Observer>,
+    viewer: Viewer,
+    host_instance: String,
+    status: Option<TargetStatus>,
+    status_seq: u64,
     delivery_generation: Arc<DeliveryGeneration>,
 }
 
@@ -571,6 +658,12 @@ impl State {
             fragments: None,
             sending_final: false,
             deferred_paint: None,
+            target_visibility: "ready",
+            next_status_probe: now,
+            captured_at: None,
+            capture_reset: 0,
+            operations: VecDeque::new(),
+            resume: None,
         });
     }
 
@@ -634,11 +727,348 @@ impl State {
                 execute(self, self.now())
             })
         });
-        if !control.live() || !frames.live() || !self.media.active() {
+        if !control.live() || !self.media.active() {
             self.stop();
             frames.revoke();
+        } else if !frames.live() {
+            self.end_frames(self.now());
         }
         result
+    }
+
+    fn suspend_media(&mut self, reason: &'static str, now: u64) {
+        self.pause_input(reason);
+        self.backend.clear_focus();
+        let visibility = reason == "media_paused";
+        self.drop_pending_media(now, visibility);
+        if self.viewer.paused {
+            // Disconnect the worker so its capture pool and encoder can close
+            // as soon as the current request unwinds.
+            self.worker = None;
+            self.waiting = false;
+        }
+        self.media.recover();
+        self.health.reset(&());
+        if let Some(active) = &mut self.active {
+            if visibility {
+                active.resume = Some(if self.frames.is_some() {
+                    ResumeMedia::Frame
+                } else {
+                    ResumeMedia::Route
+                });
+            }
+            active.presented = None;
+            active.captured_at = None;
+            // Fence an in-flight result even before the capture worker wakes.
+            active.proof.seq += 1;
+            active.discarded_through = active.proof.seq - 1;
+            active.capture_reset += 1;
+            active.next_at = now;
+        }
+    }
+
+    fn end_frames(&mut self, now: u64) {
+        if let Some(lease) = self.frames.take() {
+            lease.revoke();
+        }
+        if !self.paused()
+            && (self.desktop_available)()
+            && self.control.as_ref().is_some_and(|(_, lease)| lease.live())
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.resume.is_some())
+        {
+            self.suspend_media("media_paused", now);
+            self.worker = None;
+            self.waiting = false;
+        } else {
+            self.stop();
+        }
+    }
+
+    fn refresh_target(&mut self, now: u64) {
+        if (self.viewer.deadline.is_some_and(|at| now >= at)) && !self.viewer.paused {
+            self.viewer.paused = true;
+            self.suspend_media("media_paused", now);
+        }
+        if self.backend.physical_input() {
+            self.pause_input("local_input");
+        }
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if now < active.next_status_probe {
+            return;
+        }
+        active.next_status_probe = now.saturating_add(150_000);
+        let visibility = self.backend.target_visibility(active.window);
+        if matches!(visibility, "destroyed" | "display_changed")
+            && active.media_epoch == 0
+            && !self.viewer.status_enabled
+        {
+            // Legacy carriers use capture failure to close a dead stream.
+            return;
+        }
+        let changed = visibility != active.target_visibility;
+        active.target_visibility = visibility;
+        if matches!(visibility, "destroyed" | "display_changed") {
+            self.target_gone = Some(active.media_epoch);
+            self.status = Some(TargetStatus {
+                window: Some(active.window),
+                media_epoch: active.media_epoch,
+                generation: active.proof.session_epoch,
+                reason: visibility,
+                paused: self.viewer.paused,
+                view_only: self.viewer.view_only,
+            });
+            self.status_seq += 1;
+            self.stop();
+        } else if changed {
+            self.suspend_media(visibility, now);
+        } else if active.lease.is_some() && self.backend.target_focus(active.window) == Some(false)
+        {
+            self.pause_input("focus_lost");
+        }
+    }
+
+    fn target_status(&mut self, reply: &mut Json, protected: bool, now: u64) {
+        let mut status = match &self.active {
+            Some(active) => TargetStatus {
+                window: Some(active.window),
+                media_epoch: active.media_epoch,
+                generation: active.proof.session_epoch,
+                paused: self.viewer.paused,
+                view_only: self.viewer.view_only,
+                reason: if active.target_visibility != "ready" {
+                    active.target_visibility
+                } else if self.viewer.paused
+                    || active
+                        .captured_at
+                        .is_none_or(|at| now.saturating_sub(at) > 1_200_000)
+                {
+                    "capture_wait"
+                } else if self.viewer.view_only
+                    || self.backend.physical_input()
+                    || active.input_paused == Some("input_unavailable")
+                {
+                    "input_unavailable"
+                } else if self.backend.target_focus(active.window) == Some(false) {
+                    "focus_lost"
+                } else {
+                    "ready"
+                },
+            },
+            None if self.target_gone.is_some() => {
+                let previous = self.status.as_ref();
+                let window = previous
+                    .and_then(|status| status.window)
+                    .or_else(|| self.selected_window.as_ref().map(|(_, entry)| entry.id));
+                TargetStatus {
+                    window,
+                    media_epoch: self.target_gone.unwrap_or_default(),
+                    generation: previous.map_or(0, |status| status.generation),
+                    paused: self.viewer.paused,
+                    view_only: self.viewer.view_only,
+                    reason: if window.is_some_and(WindowId::is_display) {
+                        "display_changed"
+                    } else {
+                        "destroyed"
+                    },
+                }
+            }
+            None if protected
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.reason == "protected") =>
+            {
+                self.status.clone().unwrap()
+            }
+            None => TargetStatus {
+                window: None,
+                media_epoch: 0,
+                generation: 0,
+                reason: "capture_wait",
+                paused: self.viewer.paused,
+                view_only: self.viewer.view_only,
+            },
+        };
+        if protected {
+            status.reason = "protected";
+        }
+        if self.status.as_ref() != Some(&status) {
+            self.status_seq += 1;
+            self.status = Some(status.clone());
+        }
+        reply.set("hostInstanceId", self.host_instance.as_str().into());
+        reply.set("statusSeq", Json::Int(self.status_seq as i64));
+        reply.set("targetState", status.reason.into());
+        reply.set(
+            "retryable",
+            Json::Bool(!matches!(status.reason, "destroyed" | "display_changed")),
+        );
+        reply.set("mediaPaused", Json::Bool(self.viewer.paused));
+        reply.set("viewOnly", Json::Bool(self.viewer.view_only));
+        if let Some(window) = status.window {
+            reply.set("windowId", window_id(window).into());
+            reply.set("media_epoch", Json::Int(status.media_epoch as i64));
+            reply.set("generation", Json::Int(status.generation as i64));
+            reply.set("epoch", Json::Int(status.generation as i64));
+            reply.set("protection", Json::Int(status.generation as i64));
+        }
+    }
+
+    fn continuity_control(&mut self, message: &Json, now: u64) -> io::Result<Json> {
+        let kind = message.str_at("type").ok_or(ErrorKind::InvalidData)?;
+        let active = self.active.as_ref().ok_or(ErrorKind::PermissionDenied)?;
+        if message.str_at("windowId") != Some(&window_id(active.window))
+            || number(message, "media_epoch")? != active.media_epoch
+            || (message.get("generation").is_some()
+                && number(message, "generation")? != active.proof.session_epoch)
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let mut reply = response(kind);
+        match kind {
+            "viewOnly" => {
+                let enabled = message.bool_at("viewOnly").ok_or(ErrorKind::InvalidData)?;
+                if enabled {
+                    self.pause_input("view_only");
+                } else if self.viewer.view_only {
+                    self.suspend_media("view_only", now);
+                }
+                self.viewer.view_only = enabled;
+            }
+            "restoreWindow" => {
+                if self.viewer.view_only
+                    || self.viewer.paused
+                    || self.backend.physical_input()
+                    || active.window.is_display()
+                    || number(message, "generation")? != active.proof.session_epoch
+                {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                let window = active.window;
+                self.pause_input("restoring_window");
+                reply.set("restoreState", self.backend.restore_window(window)?.into());
+                self.active.as_mut().unwrap().next_status_probe = now;
+                self.refresh_target(now);
+            }
+            "mediaPause" | "mediaResume" => {
+                let seq = number(message, "visibilitySeq")?;
+                if self.viewer.visibility_seq.is_none_or(|last| seq > last) {
+                    self.viewer.visibility_seq = Some(seq);
+                    self.viewer.paused = kind == "mediaPause";
+                    self.viewer.deadline =
+                        (!self.viewer.paused).then_some(now + VISIBILITY_LEASE_US);
+                    self.suspend_media("media_paused", now);
+                }
+                reply.set(
+                    "visibilitySeq",
+                    Json::Int(self.viewer.visibility_seq.unwrap_or(seq) as i64),
+                );
+            }
+            _ => return Err(ErrorKind::InvalidData.into()),
+        }
+        self.target_status(&mut reply, false, now);
+        Ok(reply)
+    }
+
+    fn with_operation(&mut self, message: &Json, now: u64) -> io::Result<Json> {
+        let kind = message.str_at("type").unwrap_or("");
+        let status_query = kind == "operationStatus";
+        if !status_query
+            && (!matches!(kind, "text" | "key") || message.get("operationId").is_none())
+        {
+            return self.phone_control(message, now);
+        }
+        let id = message
+            .str_at("operationId")
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .ok_or(ErrorKind::InvalidData)?;
+        let segment = message
+            .get("segmentIndex")
+            .map(|_| number(message, "segmentIndex"))
+            .transpose()?;
+        // Rebinding or ending the control session drops Active and its receipts.
+        let active = self.active.as_mut().ok_or(ErrorKind::PermissionDenied)?;
+        let window = active.window;
+        if message.str_at("windowId") != Some(&window_id(window))
+            || ((status_query || active.media_epoch != 0 || message.contains_key("media_epoch"))
+                && number(message, "media_epoch")? != active.media_epoch)
+            || number(message, "generation")? != active.proof.session_epoch
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        for field in ["epoch", "protection"] {
+            if (!status_query || message.contains_key(field))
+                && number(message, field)? != active.proof.session_epoch
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
+        active.operations.retain(|entry| now < entry.expires);
+        let found = active
+            .operations
+            .iter()
+            .find(|op| op.id == id && op.segment == segment);
+        if status_query || found.is_some() {
+            let mut reply = response("operationReceipt");
+            reply.set("operationId", id.into());
+            reply.set("windowId", window_id(window).into());
+            if let Some(segment) = segment {
+                reply.set("segmentIndex", Json::Int(segment as i64));
+            }
+            if let Some(previous) = found.filter(|_| !status_query) {
+                if previous.kind != kind {
+                    reply.set("operationStatus", "conflict".into());
+                    return Ok(reply);
+                }
+            }
+            reply.set(
+                "operationStatus",
+                if found.is_none() {
+                    "unknown"
+                } else {
+                    "recorded"
+                }
+                .into(),
+            );
+            if let Some(op) = found {
+                reply.set("receipt", op.reply.clone());
+            }
+            return Ok(reply);
+        }
+        if active.operations.len() >= OPERATION_LIMIT {
+            let mut reply = response("rejected");
+            reply.set("operationId", id.into());
+            reply.set("error", "operation_busy".into());
+            return Ok(reply);
+        }
+        let mut reply = self.phone_control(message, now)?;
+        reply.set("operationId", id.into());
+        if let Some(segment) = segment {
+            reply.set("segmentIndex", Json::Int(segment as i64));
+        }
+        self.active
+            .as_mut()
+            .unwrap()
+            .operations
+            .push_back(Operation {
+                id: id.into(),
+                segment,
+                kind: if kind == "key" { "key" } else { "text" },
+                expires: now + OPERATION_TTL_US,
+                reply: reply.clone(),
+            });
+        Ok(reply)
     }
 
     fn phone_control(&mut self, message: &Json, now: u64) -> io::Result<Json> {
@@ -686,6 +1116,23 @@ impl State {
             receipt.set("type", Json::from("released"));
             receipt.set("left", Json::Bool(false));
             receipt.set("state", Json::from("VIEWING"));
+            return Ok(receipt);
+        }
+        if self.viewer.view_only
+            || self.viewer.paused
+            || active.target_visibility != "ready"
+            || self.backend.physical_input()
+        {
+            receipt.set("type", "rejected".into());
+            receipt.set(
+                "error",
+                if self.viewer.view_only {
+                    "view_only"
+                } else {
+                    "input_unavailable"
+                }
+                .into(),
+            );
             return Ok(receipt);
         }
         if kind == "mouse_up" && owns_lease {
@@ -810,6 +1257,21 @@ impl State {
                 };
                 let mut events = events.into_iter();
                 while let Some(event) = events.next() {
+                    if self
+                        .control
+                        .as_ref()
+                        .is_none_or(|(_, lease)| lease.revoking.load(Ordering::Acquire))
+                        || self
+                            .frames
+                            .as_ref()
+                            .is_none_or(|lease| lease.revoking.load(Ordering::Acquire))
+                        || self.closing.load(Ordering::Acquire)
+                        || self.pause.load(Ordering::Acquire)
+                        || !(self.desktop_available)()
+                        || self.backend.physical_input()
+                    {
+                        return Err(denied.into());
+                    }
                     active.request += 1;
                     if let Err(error) = self.media.input(
                         Input {
@@ -844,6 +1306,28 @@ impl State {
             });
             if result.is_err() {
                 let released = self.media.release_input();
+                #[cfg(windows)]
+                if let Some(interruption) = result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .and_then(|cause| {
+                        cause.downcast_ref::<nx_win::in_process::input::TextInterrupted>()
+                    })
+                {
+                    active.lease = None;
+                    active.gesture = None;
+                    active.input_paused = Some("local_input");
+                    receipt.set("type", "rejected".into());
+                    receipt.set("error", "local_input".into());
+                    receipt.set("state", "VIEWING".into());
+                    receipt.set("seq", Json::Int(request as i64));
+                    receipt.set(
+                        "utf16UnitsSent",
+                        Json::Int(interruption.utf16_units_sent as i64),
+                    );
+                    return Ok(receipt);
+                }
                 if active.window.is_display()
                     && kind != "move"
                     && result
@@ -871,6 +1355,17 @@ impl State {
                     // the next absolute coordinate can still be verified.
                     receipt.set("error", Json::from("move_skipped"));
                     receipt.set("leaseId", Json::from(active.lease.as_deref().unwrap()));
+                }
+                if receipt.get("error").is_none() {
+                    let error = result.as_ref().unwrap_err();
+                    let reason = if error.kind() == ErrorKind::WouldBlock {
+                        "occluded"
+                    } else {
+                        "input_unavailable"
+                    };
+                    receipt.set("error", reason.into());
+                    active.lease = None;
+                    active.input_paused = Some("input_unavailable");
                 }
                 active.gesture = None;
                 receipt.set("type", Json::from("rejected"));
@@ -911,17 +1406,21 @@ impl State {
                 }
                 return Err(ErrorKind::TimedOut.into());
             }
-            self.drop_pending_media(now);
+            self.drop_pending_media(now, false);
             self.pause_input("stale_frame");
         }
         Ok(())
     }
 
-    fn drop_pending_media(&mut self, now: u64) {
+    fn drop_pending_media(&mut self, now: u64, finish_submitted: bool) {
         let Some(active) = &mut self.active else {
             return;
         };
-        self.delivery_generation.invalidate();
+        if finish_submitted {
+            self.delivery_generation.discard_unsubmitted();
+        } else {
+            self.delivery_generation.invalidate();
+        }
         active.discarded_through = active.proof.seq.saturating_sub(1);
         active.prior.clear();
         active.fragments = None;
@@ -999,7 +1498,7 @@ impl State {
         let Some(active) = &mut self.active else {
             return;
         };
-        if active.lease.take().is_some() {
+        if active.lease.take().is_some() || !active.phone {
             active.input_paused = Some(reason);
             active.gesture = None;
             let _ = self.media.release_input();
@@ -1009,13 +1508,22 @@ impl State {
     fn pump(&mut self, now: u64) -> io::Result<()> {
         self.check_deadline(now)?;
         if !self.permitted() {
-            self.stop();
+            if self.paused() || !(self.desktop_available)() {
+                self.target_status(&mut response("targetStatus"), true, now);
+            }
             return Err(ErrorKind::PermissionDenied.into());
         }
+        self.refresh_target(now);
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        let worker = self.worker.as_ref().ok_or(ErrorKind::NotConnected)?;
+        if self.viewer.paused {
+            return Ok(());
+        }
+        if self.worker.is_none() {
+            self.worker = Some(Worker::start(self.backend.clone())?);
+        }
+        let worker = self.worker.as_ref().unwrap();
         let mut submitted = false;
         match worker.frames.try_recv() {
             Ok(Captured {
@@ -1029,6 +1537,7 @@ impl State {
                         Ok(frame) => {
                             if self.media.submit(frame, now) {
                                 submitted = true;
+                                active.captured_at = Some(now);
                                 active.proof.seq = active
                                     .proof
                                     .seq
@@ -1052,6 +1561,19 @@ impl State {
                             if active.media_epoch != 0 && error.kind() == ErrorKind::NotFound =>
                         {
                             self.target_gone = Some(active.media_epoch);
+                            self.status = Some(TargetStatus {
+                                window: Some(active.window),
+                                media_epoch: active.media_epoch,
+                                generation: active.proof.session_epoch,
+                                paused: self.viewer.paused,
+                                view_only: self.viewer.view_only,
+                                reason: if active.window.is_display() {
+                                    "display_changed"
+                                } else {
+                                    "destroyed"
+                                },
+                            });
+                            self.status_seq += 1;
                             self.stop();
                             return Ok(());
                         }
@@ -1072,7 +1594,7 @@ impl State {
                         }
                         Err(_) if active.media_epoch != 0 => {
                             self.health.failed((), now);
-                            self.drop_pending_media(now);
+                            self.drop_pending_media(now, false);
                             return Ok(());
                         }
                         Err(error) => {
@@ -1098,6 +1620,8 @@ impl State {
         let bootstrap = active.phone && active.annex.is_some() && active.presented.is_none();
         let scrolling = active.scrolling(now);
         if !self.waiting
+            && !self.viewer.paused
+            && active.target_visibility == "ready"
             && !active.capture_blocked(now, submitted)
             && !(bootstrap && (submitted || active.sent_at.is_some()))
             && !buffered
@@ -1125,6 +1649,7 @@ impl State {
                 .requests
                 .try_send(Request {
                     window: active.window,
+                    capture_reset: active.capture_reset,
                     local_pointer: active.local_pointer,
                     proof: active.proof,
                     now,
@@ -1206,6 +1731,14 @@ impl MediaChannels {
                 closing: closing.clone(),
                 desktop_available: Arc::new(desktop_available),
                 native_clock,
+                #[cfg(windows)]
+                physical: None,
+                viewer: Viewer::default(),
+                host_instance: crate::relay_client::entropy::<16>()
+                    .map(|bytes| nx_vault::base64::encode(&bytes))
+                    .unwrap_or_else(|_| format!("{}-{:?}", std::process::id(), Instant::now())),
+                status: None,
+                status_seq: 0,
                 delivery_generation: delivery_generation.clone(),
             })),
             input,
@@ -1246,9 +1779,29 @@ impl MediaChannels {
         let mut state = self.lock();
         state.revoke_channels();
         state.stop();
+        #[cfg(windows)]
+        if state.media.retry_cleanup().is_ok() {
+            state.physical = None;
+        }
+
         state.selected_window = None;
         state.selection = None;
         state.target_gone = None;
+    }
+
+    pub(crate) fn protect(&self) {
+        let mut state = self.lock();
+        let now = state.now();
+        let mut status = response("pong");
+        state.target_status(&mut status, true, now);
+        status.set("mediaProtected", Json::Bool(true));
+        if let Some((_, control)) = &state.control {
+            let _ = control.protected.set(status);
+        }
+        state.revoke_channels();
+        state.stop();
+        state.worker = None;
+        state.waiting = false;
     }
 
     #[cfg(test)]
@@ -1327,26 +1880,59 @@ impl MediaChannels {
         if state.closing.load(Ordering::Acquire) {
             return;
         }
-        let _ = state.media.retry_cleanup();
+        if state.paused() || !(state.desktop_available)() {
+            if state.active.is_some() {
+                let now = state.now();
+                state.target_status(&mut response("pong"), true, now);
+                state.stop();
+            }
+        } else {
+            let now = state.now();
+            state.refresh_target(now);
+        }
         if state
             .control
             .as_ref()
             .is_some_and(|(_, lease)| !lease.live())
-            || state.frames.as_ref().is_some_and(|lease| !lease.live())
         {
             state.stop();
+        } else if state.frames.as_ref().is_some_and(|lease| !lease.live()) {
+            let now = state.now();
+            state.end_frames(now);
         }
+        let cleaned = state.media.retry_cleanup().is_ok();
+        #[cfg(windows)]
+        if cleaned
+            && state
+                .control
+                .as_ref()
+                .is_none_or(|(_, lease)| !lease.live())
+        {
+            state.physical = None;
+        }
+        let _ = cleaned;
     }
     pub(crate) fn windows(&self) -> io::Result<Vec<WindowEntry>> {
         let backend = self.lock().backend.clone();
         backend.windows()
     }
 
+    #[cfg(test)]
     pub(crate) fn connect(
         &self,
         id: &str,
         lease: Arc<ChannelLease>,
         control: bool,
+    ) -> io::Result<Connection> {
+        self.connect_with_takeover(id, lease, control, false)
+    }
+
+    pub(crate) fn connect_with_takeover(
+        &self,
+        id: &str,
+        lease: Arc<ChannelLease>,
+        control: bool,
+        takeover: bool,
     ) -> io::Result<Connection> {
         let mut state = self.lock();
         if !lease.live() || state.paused() {
@@ -1358,7 +1944,17 @@ impl MediaChannels {
                 .as_ref()
                 .is_some_and(|(_, lease)| lease.live())
             {
-                return Err(ErrorKind::AlreadyExists.into());
+                if !takeover {
+                    return Err(io::Error::new(ErrorKind::AlreadyExists, "busy"));
+                }
+                // Fence both carriers while holding the same state lock as
+                // input dispatch. A failed release blocks the handoff.
+                if let Some((_, previous)) = &state.control {
+                    previous.taken_over.store(true, Ordering::Release);
+                }
+                state.revoke_channels();
+                state.stop();
+                state.media.retry_cleanup()?;
             }
             if let Some(frames) = state.frames.take() {
                 frames.revoke();
@@ -1372,6 +1968,11 @@ impl MediaChannels {
                 .is_some_and(|(owner, _)| owner != id)
             {
                 state.selected_window = None;
+            }
+            state.viewer = Viewer::default();
+            #[cfg(windows)]
+            if state.native_clock && state.physical.is_none() {
+                state.physical = Some(nx_win::in_process::input::physical::Observer::start());
             }
             state.control = Some((id.into(), lease.clone()));
         } else {
@@ -1400,6 +2001,64 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn viewer_hello(&self, hello: &Json) {
+        if !self.control {
+            return;
+        }
+        let mut state = self.hub.lock();
+        if state
+            .control
+            .as_ref()
+            .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
+        {
+            state.viewer.status_enabled = hello.str_at("continuity") == Some("v1");
+            state.viewer.view_only = hello.bool_at("viewOnly") == Some(true);
+            if let Some(seq) = hello
+                .int_at("visibilitySeq")
+                .and_then(|seq| u64::try_from(seq).ok())
+            {
+                state.viewer.visibility_seq = Some(seq);
+                state.viewer.paused = hello.bool_at("visible") == Some(false);
+                state.viewer.deadline =
+                    (!state.viewer.paused).then(|| state.now() + VISIBILITY_LEASE_US);
+            }
+        }
+    }
+
+    pub(crate) fn pending_status(&self) -> Option<Json> {
+        if !self.control {
+            return None;
+        }
+        let mut state = self.hub.lock();
+        if !state.viewer.status_enabled
+            || !self.lease.live()
+            || !state
+                .control
+                .as_ref()
+                .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
+        {
+            return None;
+        }
+        let now = state.now();
+        let protected = state.paused() || !(state.desktop_available)();
+        if !protected {
+            state.refresh_target(now);
+        }
+        let mut reply = response("targetStatus");
+        state.target_status(&mut reply, protected, now);
+        if protected {
+            state.stop();
+            reply.set("mediaProtected", Json::Bool(true));
+        } else if let Some(epoch) = state.target_gone {
+            reply.set("targetGone", Json::Int(epoch as i64));
+        }
+        if state.viewer.status_sent == Some(state.status_seq) {
+            return None;
+        }
+        state.viewer.status_sent = Some(state.status_seq);
+        Some(reply)
+    }
+
     pub(crate) fn scrolling(&self) -> bool {
         self.hub.scrolling()
     }
@@ -1485,6 +2144,19 @@ impl Connection {
             .ok_or(ErrorKind::NotFound)?;
         if target.id.is_display() && (!phone || media_epoch == 0 || viewport.is_none()) {
             return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(active) = state.active.as_ref().filter(|active| {
+            active.resume == Some(ResumeMedia::Route)
+                && active.window == target.id
+                && active.media_epoch == media_epoch
+                && active.phone == phone
+        }) {
+            state.backend.verify_target(target.id)?;
+            let proof = active.proof;
+            let active = state.active.as_mut().unwrap();
+            active.resume = Some(ResumeMedia::Frame);
+            active.next_at = 0;
+            return Ok(proof);
         }
         if media_epoch != 0
             && state
@@ -1657,6 +2329,17 @@ impl Connection {
                 proof: proof(message)?,
             };
             state.input_authorized(&self.lease, |state, now| {
+                state.refresh_target(now);
+                if state.viewer.view_only
+                    || state.viewer.paused
+                    || state.backend.physical_input()
+                    || state
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| active.target_visibility != "ready")
+                {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
                 state.media.input(input, event(message)?, now, false)
             })?;
             return Ok(true);
@@ -1743,35 +2426,62 @@ impl Connection {
             if !self.lease.live() {
                 return Err(ErrorKind::PermissionDenied.into());
             }
-            if state.paused() || !(state.desktop_available)() {
+            let now = state.now();
+            let protected = state.paused() || !(state.desktop_available)();
+            if protected {
+                state.target_status(&mut reply, true, now);
                 state.stop();
-                state.selected_window = None;
                 reply.set("mediaProtected", Json::Bool(true));
-            } else if let Some(epoch) = state.target_gone {
-                reply.set("targetGone", Json::Int(epoch as i64));
             } else {
-                if state
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.media_epoch != 0 && active.lease.is_some())
+                if message
+                    .int_at("visibilitySeq")
+                    .and_then(|seq| u64::try_from(seq).ok())
+                    .is_some_and(|seq| state.viewer.visibility_seq == Some(seq))
+                    && message.bool_at("visible") == Some(true)
+                    && !state.viewer.paused
+                    && state.viewer.deadline.is_some_and(|at| now < at)
                 {
-                    #[cfg(windows)]
-                    let focus = nx_win::in_process::input::heartbeat_focus(|| {
-                        state.media.acquire_input(true)
-                    });
-                    #[cfg(not(windows))]
-                    let focus = state.media.acquire_input(true);
-                    if focus.is_err() {
-                        state.pause_input("focus_lost");
+                    state.viewer.deadline = Some(now + VISIBILITY_LEASE_US);
+                }
+                state.refresh_target(now);
+                if let Some(epoch) = state.target_gone {
+                    reply.set("targetGone", Json::Int(epoch as i64));
+                } else {
+                    if state
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.media_epoch != 0 && active.lease.is_some())
+                    {
+                        #[cfg(windows)]
+                        let focus = nx_win::in_process::input::heartbeat_focus(|| {
+                            state.media.acquire_input(true)
+                        });
+                        #[cfg(not(windows))]
+                        let focus = state.media.acquire_input(true);
+                        if focus.is_err() {
+                            state.pause_input("focus_lost");
+                        }
+                    }
+                    if let Some(active) = &state.active {
+                        let reason = match active.input_paused {
+                            reason if state.viewer.status_enabled => reason,
+                            reason @ Some("focus_lost" | "stale_frame") => reason,
+                            Some("local_input") if !state.backend.physical_input() => {
+                                Some("focus_lost")
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = reason {
+                            reply.set("inputPaused", reason.into());
+                            reply.set("media_epoch", Json::Int(active.media_epoch as i64));
+                            reply.set("epoch", Json::Int(active.proof.session_epoch as i64));
+                        }
                     }
                 }
-                if let Some(active) = &state.active {
-                    if let Some(reason) = active.input_paused {
-                        reply.set("inputPaused", reason.into());
-                        reply.set("media_epoch", Json::Int(active.media_epoch as i64));
-                        reply.set("epoch", Json::Int(active.proof.session_epoch as i64));
-                    }
-                }
+                state.target_status(&mut reply, false, now);
+            }
+            if let Some(nonce) = message.get("nonce") {
+                reply.set("nonce", nonce.clone());
             }
             return Ok(Some(reply));
         }
@@ -1866,9 +2576,42 @@ impl Connection {
                     ("left", Json::Bool(true)),
                 ])));
             }
+            if matches!(
+                kind,
+                "mediaPause" | "mediaResume" | "viewOnly" | "restoreWindow" | "operationStatus"
+            ) {
+                let now = state.now();
+                if !self.lease.live()
+                    || !state
+                        .control
+                        .as_ref()
+                        .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
+                {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                if kind == "operationStatus" {
+                    return state.with_operation(message, now).map(Some);
+                }
+                if kind == "restoreWindow" {
+                    return state
+                        .input_authorized(&self.lease, |state, now| {
+                            state.refresh_target(now);
+                            state.continuity_control(message, now)
+                        })
+                        .map(Some);
+                }
+                if state.paused() || !(state.desktop_available)() {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                state.refresh_target(now);
+                return state.continuity_control(message, now).map(Some);
+            }
             if state.active.as_ref().is_some_and(|active| active.phone) {
                 return state
-                    .input_authorized(&self.lease, |state, now| state.phone_control(message, now))
+                    .input_authorized(&self.lease, |state, now| {
+                        state.refresh_target(now);
+                        state.with_operation(message, now)
+                    })
                     .map(Some);
             }
         }
@@ -1885,7 +2628,12 @@ impl Connection {
         }
         let mut state = self.hub.lock();
         let now = state.now();
-        if !self.lease.live() {
+        if !self.lease.live()
+            || !state
+                .frames
+                .as_ref()
+                .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease))
+        {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let generation = state.delivery_generation.clone();
@@ -1955,7 +2703,7 @@ impl Connection {
             Ok(None)
         })();
         if result.is_err() {
-            state.stop();
+            state.end_frames(now);
         }
         drop(state);
         if let Some((packet, permit)) = result? {
@@ -1989,6 +2737,7 @@ pub(crate) struct DeliveryPermit {
     proof: Proof,
     generation: Arc<DeliveryGeneration>,
     issued: u64,
+    cancellation: u64,
     chunk_index: Option<usize>,
     reservation: Arc<AtomicBool>,
     submitted: Arc<AtomicBool>,
@@ -2000,6 +2749,7 @@ pub(crate) struct FrameWrite {
     result: Arc<AtomicU8>,
     generation: Arc<DeliveryGeneration>,
     issued: u64,
+    cancellation: u64,
     submitted: Arc<AtomicBool>,
 }
 
@@ -2018,8 +2768,13 @@ impl FrameWrite {
         }
     }
 
-    pub(crate) fn retiring_in_flight(&self) -> bool {
-        self.generation.current() != self.issued && self.submitted.load(Ordering::Acquire)
+    pub(crate) fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancelled_after_submit(&self) -> bool {
+        self.generation.cancellation.load(Ordering::Acquire) != self.cancellation
+            && self.submitted()
     }
 }
 
@@ -2037,13 +2792,27 @@ impl MediaCommit<'_> {
             .is_none_or(|(carrier, route)| carrier.live() && route.live())
     }
 
+    fn live(&self) -> bool {
+        self.route_live()
+            && self.control.live()
+            && self.permit.frames.live()
+            && !self.pause.load(Ordering::Acquire)
+            && !self.permit.hub.closing.load(Ordering::Acquire)
+            && (self.desktop_available)()
+    }
+
+    fn finishing_record(&self) -> bool {
+        self.permit.submitted.load(Ordering::Acquire)
+            && self.permit.generation.cancellation.load(Ordering::Acquire)
+                == self.permit.cancellation
+    }
+
+    pub(crate) fn may_finish(&self) -> bool {
+        self.live() && self.finishing_record()
+    }
+
     pub(crate) fn check(&self) -> io::Result<()> {
-        if !self.route_live()
-            || !self.control.live()
-            || !self.permit.frames.live()
-            || self.pause.load(Ordering::Acquire)
-            || self.permit.hub.closing.load(Ordering::Acquire)
-        {
+        if !self.live() {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if !self.permit.current() {
@@ -2064,7 +2833,9 @@ impl MediaCommit<'_> {
                     {
                         return Err(ErrorKind::PermissionDenied.into());
                     }
-                    if !self.permit.current() {
+                    // A visibility pause discards new writes. Bytes already
+                    // admitted to the same carrier may finish one record.
+                    if !self.permit.current() && !self.finishing_record() {
                         return Err(ErrorKind::Interrupted.into());
                     }
                     if !(self.desktop_available)() {
@@ -2107,6 +2878,7 @@ impl DeliveryPermit {
             proof,
             generation: generation.clone(),
             issued: generation.current(),
+            cancellation: generation.cancellation.load(Ordering::Acquire),
             chunk_index,
             reservation,
             submitted: Arc::default(),
@@ -2122,6 +2894,7 @@ impl DeliveryPermit {
             result,
             generation: self.generation.clone(),
             issued: self.issued,
+            cancellation: self.cancellation,
             submitted: self.submitted.clone(),
         }
     }
@@ -2187,7 +2960,7 @@ impl DeliveryPermit {
                 .is_none_or(|age| age > crate::remote_media::MAX_AGE_US)
             {
                 if active.media_epoch != 0 {
-                    state.drop_pending_media(now);
+                    state.drop_pending_media(now, false);
                     state.pause_input("stale_frame");
                     return Err(ErrorKind::Interrupted.into());
                 }
@@ -2231,6 +3004,7 @@ impl DeliveryPermit {
                 if self.final_chunk {
                     active.fragments = None;
                     active.written = true;
+                    active.resume = None;
                     if active.viewport.is_none() {
                         active.sent_at = Some(now);
                     }
@@ -2254,6 +3028,7 @@ impl DeliveryPermit {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.lease.revoking.store(true, Ordering::Release);
         let mut state = self.hub.lock();
         if self.control
             && state
@@ -2266,13 +3041,17 @@ impl Drop for Connection {
                 lease.revoke();
             }
             state.stop();
+            #[cfg(windows)]
+            if state.media.retry_cleanup().is_ok() {
+                state.physical = None;
+            }
         } else if state
             .frames
             .as_ref()
             .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease))
         {
-            state.frames = None;
-            state.stop();
+            let now = state.now();
+            state.end_frames(now);
         }
         self.lease.revoke();
     }
@@ -2402,6 +3181,10 @@ struct NativePipeline {
     focus: EditProbe,
     encoder: nx_win::in_process::MftEncoder,
     source: nx_win::in_process::WindowCapture,
+    target: WindowId,
+    overlay: bool,
+    dark: DarkRecovery,
+    probe: Option<(u64, nx_win::in_process::WindowCapture)>,
     scenes: SceneHistory,
     jpeg: Option<nx_win::in_process::JpegEncoder>,
     retained: Option<(nx_win::in_process::Surface, std::cell::OnceCell<u64>)>,
@@ -2413,6 +3196,35 @@ struct NativePipeline {
 
 #[cfg(windows)]
 impl MediaBackend for Native {
+    fn physical_input(&self) -> bool {
+        nx_win::in_process::input::physical::blocked()
+    }
+
+    fn target_visibility(&self, target: WindowId) -> &'static str {
+        if target.is_display() {
+            return if self.verify_target(target).is_ok() {
+                "ready"
+            } else {
+                "display_changed"
+            };
+        }
+        nx_win::Desktop::window_visibility(target).unwrap_or_else(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                "destroyed"
+            } else {
+                "hidden"
+            }
+        })
+    }
+
+    fn target_focus(&self, target: WindowId) -> Option<bool> {
+        Some(nx_win::in_process::input::focused(target))
+    }
+
+    fn restore_window(&self, target: WindowId) -> io::Result<&'static str> {
+        nx_win::Desktop::restore_window(target)
+    }
+
     fn clear_focus(&self) {
         if let Ok(mut last) = self.focus.lock() {
             *last = None;
@@ -2465,6 +3277,10 @@ impl MediaBackend for Native {
             focus: self.focus.clone(),
             encoder: nx_win::in_process::MftEncoder::default(),
             source: nx_win::in_process::WindowCapture::open_with_pointer(target, overlay)?,
+            target,
+            overlay,
+            dark: DarkRecovery::default(),
+            probe: None,
             scenes: self.scenes.clone(),
             jpeg: None,
             retained: None,
@@ -2473,6 +3289,48 @@ impl MediaBackend for Native {
             scroll_jpeg_edge: None,
             reset_video: false,
         }))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct DarkRecovery {
+    size: (usize, usize),
+    since: Option<u64>,
+    retry_at: u64,
+}
+
+#[cfg(windows)]
+impl DarkRecovery {
+    fn observe(&mut self, now: u64, size: (usize, usize), dark: bool) -> bool {
+        if self.size != size || !dark {
+            self.size = size;
+            self.since = None;
+        }
+        if !dark
+            || now.saturating_sub(*self.since.get_or_insert(now)) < 1_200_000
+            || now < self.retry_at
+        {
+            return false;
+        }
+        self.retry_at = now.saturating_add(10_000_000);
+        true
+    }
+
+    fn is_dark(frame: &nx_win::in_process::Surface) -> bool {
+        if frame.width == 0 || frame.height == 0 {
+            return false;
+        }
+        // Sample a small, two-dimensional grid across the surface.
+        (0..16).all(|y| {
+            (0..16).all(|x| {
+                let px = (y * frame.height / 16 * frame.width + x * frame.width / 16) * 4;
+                frame
+                    .bgra
+                    .get(px..px + 3)
+                    .is_some_and(|rgb| rgb.iter().all(|&channel| channel <= 3))
+            })
+        })
     }
 }
 
@@ -2499,7 +3357,44 @@ impl NativePipeline {
 
     fn capture(&mut self, proof: Proof) -> io::Result<nx_win::in_process::Surface> {
         use nx_win::CaptureSource;
-        let sample = self.source.capture(proof.target_rev, proof.seq);
+        let mut sample = self.source.capture(proof.target_rev, proof.seq);
+        if let Ok(current) = &sample {
+            let now = nx_win::monotonic_qpc_us();
+            let size = (current.width, current.height);
+            if !self.target.is_display() && DarkRecovery::is_dark(current) {
+                if self.dark.observe(now, size, true)
+                    && nx_win::Desktop::window_visibility(self.target).ok() == Some("ready")
+                {
+                    self.probe = nx_win::in_process::WindowCapture::open_with_pointer(
+                        self.target,
+                        self.overlay,
+                    )
+                    .ok()
+                    .map(|source| (now + 350_000, source));
+                }
+                if let Some((deadline, probe)) = &mut self.probe {
+                    if now >= *deadline {
+                        self.probe = None;
+                    } else if let Ok(frame) = probe.capture(proof.target_rev, proof.seq) {
+                        if !DarkRecovery::is_dark(&frame)
+                            && self.source.scene().is_some()
+                            && self.source.scene() == probe.scene()
+                            && size == (frame.width, frame.height)
+                        {
+                            let (_, source) = self.probe.take().unwrap();
+                            self.source = source;
+                            self.retained = None;
+                            self.sharp = None;
+                            self.reset_video = true;
+                            sample = Ok(frame);
+                        }
+                    }
+                }
+            } else {
+                self.dark.observe(now, size, false);
+                self.probe = None;
+            }
+        }
         if let Some(scene) = self.source.scene() {
             // Cover the bounded in-flight and painted frames, never retaining
             // the pixels. A failed send cannot be used as a proof of paint.
@@ -2872,7 +3767,8 @@ impl CapturePipeline for NativePipeline {
             self.encoder.quality(edge, rate);
         }
         let size = [surface.width as i64, surface.height as i64];
-        let frame = self.encoder.encode(surface, proof, now, idr)?;
+        let force_idr = std::mem::take(&mut self.reset_video);
+        let frame = self.encoder.encode(surface, proof, now, idr || force_idr)?;
         let (width, height) = self.encoder.encoded_size();
         annex_packet(frame, size, [width as i64, height as i64], mode)
     }
@@ -2886,12 +3782,17 @@ impl CapturePipeline for NativePipeline {
         };
         self.encoder.quality(edge, bitrate);
         let surface = self.capture(proof)?;
-        self.encoder.encode(surface, proof, now, idr)
+        let force_idr = std::mem::take(&mut self.reset_video);
+        self.encoder.encode(surface, proof, now, idr || force_idr)
     }
 }
 
 #[cfg(windows)]
 impl InputController for Native {
+    fn atomic_press(&self) -> bool {
+        true
+    }
+
     fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
         nx_win::in_process::input::acquire(target, automatic)
     }
@@ -2919,6 +3820,9 @@ impl InputController for Native {
             .as_ref()
             .filter(|(window, _)| target == *window)
             .ok_or(ErrorKind::PermissionDenied)?;
+        if input::physical::blocked() && !matches!(event, Event::Up(_)) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         match event {
             Event::Move { x, y } => input::move_pointer(scene, *x, *y),
             Event::Down(Held::Mouse(button)) => input::mouse_button(Some(scene), *button, true),
@@ -2977,6 +3881,14 @@ mod tests {
         fn open(&self, _: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
             Err(ErrorKind::Unsupported.into())
         }
+
+        fn verify_target(&self, target: WindowId) -> io::Result<()> {
+            self.windows()?
+                .iter()
+                .any(|entry| entry.id == target)
+                .then_some(())
+                .ok_or_else(|| ErrorKind::NotFound.into())
+        }
     }
 
     impl InputController for Fixture {
@@ -3012,6 +3924,592 @@ mod tests {
             Arc::default(),
         );
         (control, frames, permit)
+    }
+
+    fn continuity(kind: &str, seq: i64) -> Json {
+        Json::object([
+            ("type", kind.into()),
+            ("windowId", window_id(WINDOW).into()),
+            ("media_epoch", Json::Int(1)),
+            ("visibilitySeq", Json::Int(seq)),
+        ])
+    }
+
+    #[test]
+    fn visibility_sequences_fence_old_frames_and_expire_without_renewal() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = hub.test_hold(&[]);
+        let (requests, captures) = mpsc::sync_channel(1);
+        let (_output, frames_rx) = mpsc::channel();
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.media_epoch = 1;
+            active.annex = Some(AnnexMode::V1);
+            state.worker = Some(Worker {
+                requests,
+                frames: frames_rx,
+            });
+        }
+        hub.lock().test_now = Some(0);
+        let first = control
+            .reply(&continuity("mediaPause", 1))
+            .unwrap()
+            .unwrap();
+        let repeat = control
+            .reply(&continuity("mediaPause", 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.int_at("statusSeq"), repeat.int_at("statusSeq"));
+        assert_eq!(first.bool_at("mediaPaused"), Some(true));
+        assert!(permit
+            .write(|| panic!("paused pixels reached carrier"))
+            .is_err());
+        frames
+            .deliver(|_, _| panic!("paused viewer received pixels"))
+            .unwrap();
+        assert!(matches!(
+            captures.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        let resume = control
+            .reply(&continuity("mediaResume", 2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resume.bool_at("mediaPaused"), Some(false));
+        assert_eq!(
+            resume.str_at("hostInstanceId"),
+            first.str_at("hostInstanceId")
+        );
+        let stale = control
+            .reply(&continuity("mediaPause", 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.bool_at("mediaPaused"), Some(false));
+        let (requests, captures) = mpsc::sync_channel(1);
+        let (_output, frames_rx) = mpsc::channel();
+        hub.lock().worker = Some(Worker {
+            requests,
+            frames: frames_rx,
+        });
+        frames
+            .deliver(|_, _| panic!("resume reused prior pixels"))
+            .unwrap();
+        let first_capture = captures.try_recv().unwrap();
+        assert_eq!(first_capture.window, WINDOW);
+        assert!(first_capture.annex.is_none() && first_capture.previous.is_none());
+        hub.lock().test_now = Some(4_000_000);
+        let mut ping = continuity("ping", 2);
+        ping.set("visible", Json::Bool(true));
+        assert_eq!(
+            control
+                .reply(&ping)
+                .unwrap()
+                .unwrap()
+                .bool_at("mediaPaused"),
+            Some(false)
+        );
+        hub.lock().test_now = Some(9_000_000);
+        assert_eq!(
+            control
+                .reply(&ping)
+                .unwrap()
+                .unwrap()
+                .bool_at("mediaPaused"),
+            Some(true)
+        );
+        let state = hub.lock();
+        assert!(state.active.as_ref().unwrap().presented.is_none());
+        assert_eq!(state.active.as_ref().unwrap().window, WINDOW);
+        assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn protection_revokes_both_channels_and_retains_the_verified_selection() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = hub.test_hold(&[]);
+        paint_for_input(&hub);
+        hub.protect();
+        let status = control.lease.protected().unwrap();
+        assert_eq!(status.str_at("targetState"), Some("protected"));
+        assert_eq!(status.bool_at("mediaProtected"), Some(true));
+        assert_eq!(status.str_at("windowId"), Some(window_id(WINDOW).as_str()));
+        assert!(!control.lease.live() && !frames.lease.live());
+        assert!(permit
+            .write(|| panic!("protected pixels reached carrier"))
+            .is_err());
+        let state = hub.lock();
+        assert_eq!(state.selected_window.as_ref().unwrap().1.id, WINDOW);
+        assert!(state.active.is_none());
+    }
+
+    #[derive(Clone)]
+    struct WindowHealth(Arc<AtomicU8>);
+
+    impl MediaBackend for WindowHealth {
+        fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+            Fixture.windows()
+        }
+        fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+            Fixture.open(target)
+        }
+        fn target_visibility(&self, _: WindowId) -> &'static str {
+            match self.0.load(Ordering::Acquire) {
+                1 => "minimized",
+                2 => "destroyed",
+                _ => "ready",
+            }
+        }
+        fn restore_window(&self, _: WindowId) -> io::Result<&'static str> {
+            self.0.store(0, Ordering::Release);
+            Ok("ready")
+        }
+        fn physical_input(&self) -> bool {
+            self.0.load(Ordering::Acquire) == 3
+        }
+    }
+
+    #[test]
+    fn target_status_and_restore_follow_only_the_selected_generation() {
+        let backend = WindowHealth(Arc::default());
+        let hub = MediaChannels::new(backend.clone(), Fixture);
+        let (control, _frames, permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        backend.0.store(1, Ordering::Release);
+        hub.lock().test_now = Some(1_000_000);
+        let ping = response("ping");
+        let minimized = control.reply(&ping).unwrap().unwrap();
+        assert_eq!(minimized.str_at("targetState"), Some("minimized"));
+        assert!(permit
+            .write(|| panic!("minimized window released a stale frame"))
+            .is_err());
+        let mut restore = continuity("restoreWindow", 0);
+        restore.set("generation", Json::Int(generation + 1));
+        assert!(control.reply(&restore).is_err());
+        restore.set("generation", Json::Int(generation));
+        let restored = control.reply(&restore).unwrap().unwrap();
+        assert_eq!(restored.str_at("restoreState"), Some("ready"));
+        assert!(restored.int_at("statusSeq") > minimized.int_at("statusSeq"));
+        backend.0.store(2, Ordering::Release);
+        hub.lock().test_now = Some(2_000_000);
+        let destroyed = control.reply(&ping).unwrap().unwrap();
+        assert_eq!(destroyed.int_at("targetGone"), Some(1));
+        assert_eq!(destroyed.str_at("targetState"), Some("destroyed"));
+        assert_eq!(
+            destroyed.str_at("windowId"),
+            Some(window_id(WINDOW).as_str())
+        );
+    }
+
+    #[test]
+    fn physical_activity_releases_remote_keys_while_media_stays_live() {
+        let backend = WindowHealth(Arc::default());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hub = MediaChannels::new(
+            backend.clone(),
+            CountedInput {
+                log: log.clone(),
+                gate: Arc::default(),
+                interrupt_on_enter: false,
+            },
+        );
+        hub.lock().test_now = Some(0);
+        let (control, _frames, permit) = hub.test_hold(&[Held::Key(0x10)]);
+        let generation = paint_for_input(&hub);
+        hub.lock().active.as_mut().unwrap().lease = Some("fixture-lease".into());
+        backend.0.store(3, Ordering::Release);
+        control.reply(&response("ping")).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [Event::Down(Held::Key(0x10)), Event::Up(Held::Key(0x10))]
+        );
+        permit.write(|| Ok(())).unwrap();
+        assert_eq!(
+            control
+                .reply(&submit("acquire", generation, ""))
+                .unwrap()
+                .unwrap()
+                .str_at("error"),
+            Some("input_unavailable")
+        );
+        assert!(hub.lock().active.is_some());
+    }
+
+    #[test]
+    fn takeover_fences_the_old_control_and_its_frame_route() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = hub.test_hold(&[Held::Key(0x10)]);
+        let candidate = Arc::new(ChannelLease::new());
+        let rejected = hub.connect_with_takeover("other", candidate.clone(), true, false);
+        assert!(matches!(rejected, Err(e) if e.kind() == ErrorKind::AlreadyExists));
+        assert!(control.lease.live() && frames.lease.live());
+        let successor = hub
+            .connect_with_takeover("other", candidate, true, true)
+            .unwrap();
+        assert!(!control.lease.live() && !frames.lease.live());
+        assert!(control.lease.taken_over());
+        assert!(permit
+            .write(|| panic!("old route wrote after takeover"))
+            .is_err());
+        assert!(successor.lease.live());
+        assert!(hub.lock().active.is_none());
+    }
+
+    struct CountedInput {
+        log: Arc<Mutex<Vec<Event>>>,
+        gate: Arc<AtomicBool>,
+        interrupt_on_enter: bool,
+    }
+
+    impl InputController for CountedInput {
+        fn execute(&mut self, _: WindowId, event: &Event) -> io::Result<()> {
+            self.log.lock().unwrap().push(event.clone());
+            if self.interrupt_on_enter && *event == Event::Down(Held::Key(0x0d)) {
+                self.gate.store(false, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn release(&mut self, key: Held) -> io::Result<()> {
+            self.log.lock().unwrap().push(Event::Up(key));
+            Ok(())
+        }
+    }
+
+    fn submit(kind: &str, generation: i64, lease: &str) -> Json {
+        Json::object([
+            ("type", kind.into()),
+            ("windowId", window_id(WINDOW).into()),
+            ("media_epoch", Json::Int(1)),
+            ("generation", Json::Int(generation)),
+            ("epoch", Json::Int(generation)),
+            ("protection", Json::Int(generation)),
+            ("frameId", Json::Int(1)),
+            ("claim_id", Json::Int(1)),
+            ("seq", Json::Int(1)),
+            ("leaseId", lease.into()),
+        ])
+    }
+
+    fn paint_for_input(hub: &MediaChannels) -> i64 {
+        let mut state = hub.lock();
+        state.test_now = Some(0);
+        let active = state.active.as_mut().unwrap();
+        active.media_epoch = 1;
+        active.presented = active.delivered;
+        active.proof.session_epoch as i64
+    }
+
+    #[test]
+    fn explicit_text_receipt_survives_ack_loss_and_duplicate_submission() {
+        let gate = Arc::new(AtomicBool::new(true));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hub = MediaChannels::new(
+            Fixture,
+            CountedInput {
+                log: log.clone(),
+                gate,
+                interrupt_on_enter: false,
+            },
+        );
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let acquired = control
+            .reply(&submit("acquire", generation, ""))
+            .unwrap()
+            .unwrap();
+        let mut text = submit("text", generation, acquired.str_at("leaseId").unwrap());
+        text.set("value", "\u{4e2d}\u{6587}\n\u{1f642}".into());
+        text.set("operationId", "draft-1".into());
+        text.set("segmentIndex", Json::Int(0));
+        assert_eq!(
+            control.reply(&text).unwrap().unwrap().str_at("type"),
+            Some("ack")
+        );
+        assert_eq!(
+            control.reply(&text).unwrap().unwrap().str_at("type"),
+            Some("operationReceipt")
+        );
+        let mut query = operation_query(generation);
+        query.set("segmentIndex", Json::Int(0));
+        let result = control.reply(&query).unwrap().unwrap();
+        assert_eq!(result.str_at("operationStatus"), Some("recorded"));
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let mut key = submit("key", generation, acquired.str_at("leaseId").unwrap());
+        key.set("value", "Shift+Enter".into());
+        key.set("operationId", "draft-1".into());
+        key.set("segmentIndex", Json::Int(0));
+        key.set("seq", Json::Int(2));
+        assert_eq!(
+            control
+                .reply(&key)
+                .unwrap()
+                .unwrap()
+                .str_at("operationStatus"),
+            Some("conflict")
+        );
+        key.set("segmentIndex", Json::Int(1));
+        assert_eq!(
+            control.reply(&key).unwrap().unwrap().str_at("type"),
+            Some("ack")
+        );
+        assert_eq!(
+            control.reply(&key).unwrap().unwrap().str_at("type"),
+            Some("operationReceipt")
+        );
+        assert_eq!(log.lock().unwrap().len(), 5);
+        hub.lock().test_now = Some(OPERATION_TTL_US);
+        assert_eq!(
+            control
+                .reply(&query)
+                .unwrap()
+                .unwrap()
+                .str_at("operationStatus"),
+            Some("unknown")
+        );
+    }
+
+    fn operation_query(generation: i64) -> Json {
+        Json::object([
+            ("type", "operationStatus".into()),
+            ("operationId", "draft-1".into()),
+            ("windowId", window_id(WINDOW).into()),
+            ("media_epoch", Json::Int(1)),
+            ("generation", Json::Int(generation)),
+        ])
+    }
+
+    fn record_operation_text(control: &Connection, generation: i64) -> Json {
+        let acquired = control
+            .reply(&submit("acquire", generation, ""))
+            .unwrap()
+            .unwrap();
+        let mut text = submit("text", generation, acquired.str_at("leaseId").unwrap());
+        text.set("value", "draft".into());
+        text.set("operationId", "draft-1".into());
+        let receipt = control.reply(&text).unwrap().unwrap();
+        assert_eq!(receipt.str_at("type"), Some("ack"));
+        receipt
+    }
+
+    #[test]
+    fn operation_status_requires_current_binding_when_id_is_reused() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _permit) = hub.test_hold(&[]);
+        let old_generation = paint_for_input(&hub);
+        let old_query = operation_query(old_generation);
+        let old_receipt = record_operation_text(&control, old_generation);
+        assert_eq!(
+            control.reply(&old_query).unwrap().unwrap().get("receipt"),
+            Some(&old_receipt)
+        );
+
+        // The phone can reattach the same window with the same media epoch.
+        let proof = frames
+            .attach_phone(&continuity("hello", 0), None, false)
+            .unwrap();
+        let generation = proof.session_epoch as i64;
+        assert_ne!(generation, old_generation);
+        {
+            let mut state = hub.lock();
+            assert!(state.media.submit(
+                Frame {
+                    proof,
+                    sample_qpc_us: 0,
+                    config_rev: 1,
+                    is_keyframe: true,
+                    payload: vec![1],
+                },
+                0,
+            ));
+            state.media.next_frame(0).unwrap();
+            assert!(state.media.presented(proof));
+            state.active.as_mut().unwrap().presented = Some((proof, 0));
+        }
+        let receipt = record_operation_text(&control, generation);
+        let query = operation_query(generation);
+        assert_eq!(
+            control.reply(&query).unwrap().unwrap().get("receipt"),
+            Some(&receipt)
+        );
+        assert!(control.reply(&old_query).is_err());
+        for field in ["generation", "media_epoch"] {
+            let mut incomplete = query.clone();
+            incomplete.remove(field);
+            assert!(control.reply(&incomplete).is_err(), "missing {field}");
+        }
+        let mut stale_media = query;
+        stale_media.set("media_epoch", Json::Int(2));
+        assert!(control.reply(&stale_media).is_err());
+    }
+
+    #[test]
+    fn operation_status_does_not_cross_control_sessions_when_id_is_reused() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _permit) = hub.test_hold(&[]);
+        let old_generation = paint_for_input(&hub);
+        let old_query = operation_query(old_generation);
+        let old_receipt = record_operation_text(&control, old_generation);
+        assert_eq!(
+            control.reply(&old_query).unwrap().unwrap().get("receipt"),
+            Some(&old_receipt)
+        );
+
+        drop(control);
+        drop(frames);
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        assert_ne!(generation, old_generation);
+        let query = operation_query(generation);
+        let empty = control.reply(&query).unwrap().unwrap();
+        assert_eq!(empty.str_at("operationStatus"), Some("unknown"));
+        assert!(empty.get("receipt").is_none());
+
+        let receipt = record_operation_text(&control, generation);
+        assert_ne!(old_receipt, receipt);
+        assert_eq!(
+            control.reply(&query).unwrap().unwrap().get("receipt"),
+            Some(&receipt)
+        );
+        assert!(control.reply(&old_query).is_err());
+    }
+
+    #[test]
+    fn visibility_pause_preserves_binding_after_unacknowledged_frame_route_closes() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        hub.lock().test_now = Some(0);
+        let (control, frames, mut permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.annex = Some(AnnexMode::V1);
+            active.presented = None;
+        }
+        let write = permit.track();
+        std::thread::scope(|scope| {
+            let (submitted, pending) = mpsc::sync_channel(0);
+            let (finish, completion) = mpsc::channel();
+            let writer = scope.spawn(move || {
+                permit.write_fenced(|commit| {
+                    commit.submit(|| Ok(()))?;
+                    submitted.send(()).unwrap();
+                    completion.recv().unwrap();
+                    assert!(commit.may_finish());
+                    Ok(())
+                })
+            });
+            pending.recv().unwrap();
+            let pause = control.reply(&continuity("mediaPause", 1));
+            let pending = (write.result(), write.cancelled_after_submit());
+            finish.send(()).unwrap();
+            assert_eq!(
+                writer.join().unwrap().unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(pause.unwrap().unwrap().bool_at("mediaPaused"), Some(true));
+            assert_eq!(pending, (None, false));
+        });
+        assert_eq!(write.result(), Some(true));
+        drop(frames);
+        hub.lock().test_now = Some(1_600_000);
+        hub.revoke_expired();
+        let resume = control
+            .reply(&continuity("mediaResume", 2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resume.bool_at("mediaPaused"), Some(false));
+        assert_eq!(resume.int_at("generation"), Some(generation));
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        let proof = frames
+            .attach_phone(&continuity("hello", 0), Some(AnnexMode::V1), false)
+            .unwrap();
+        assert_eq!(proof.session_epoch, generation as u64);
+        let (requests, captures) = mpsc::sync_channel(1);
+        let (_output, frames_rx) = mpsc::channel();
+        hub.lock().worker = Some(Worker {
+            requests,
+            frames: frames_rx,
+        });
+        frames
+            .deliver(|_, _| panic!("previous frame reached replacement route"))
+            .unwrap();
+        let first = captures.try_recv().unwrap();
+        assert_eq!(first.window, WINDOW);
+        assert!(first.annex.is_none() && first.previous.is_none());
+    }
+
+    #[test]
+    fn interrupted_shift_enter_releases_pressed_keys_in_reverse_order() {
+        let gate = Arc::new(AtomicBool::new(true));
+        let desktop = gate.clone();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hub = MediaChannels::with_gates(
+            Fixture,
+            CountedInput {
+                log: log.clone(),
+                gate,
+                interrupt_on_enter: true,
+            },
+            Arc::default(),
+            move || desktop.load(Ordering::Acquire),
+        );
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let acquired = control
+            .reply(&submit("acquire", generation, ""))
+            .unwrap()
+            .unwrap();
+        let mut chord = submit("key", generation, acquired.str_at("leaseId").unwrap());
+        chord.set("value", "Shift+Enter".into());
+        assert_eq!(
+            control.reply(&chord).unwrap().unwrap().str_at("type"),
+            Some("rejected")
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                Event::Down(Held::Key(0x10)),
+                Event::Down(Held::Key(0x0d)),
+                Event::Up(Held::Key(0x0d)),
+                Event::Up(Held::Key(0x10)),
+            ]
+        );
+    }
+
+    #[test]
+    fn view_only_denies_acquire_with_a_fresh_painted_frame() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let mut mode = continuity("viewOnly", 0);
+        mode.set("viewOnly", Json::Bool(true));
+        assert_eq!(
+            control.reply(&mode).unwrap().unwrap().bool_at("viewOnly"),
+            Some(true)
+        );
+        let rejected = control
+            .reply(&submit("acquire", generation, ""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.str_at("error"), Some("view_only"));
+        assert!(hub.lock().active.as_ref().unwrap().presented.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn black_recovery_waits_and_limits_probe_frequency() {
+        let mut probe = DarkRecovery::default();
+        let size = (640, 480);
+        assert!(!probe.observe(0, size, true));
+        assert!(!probe.observe(1_199_999, size, true));
+        assert!(probe.observe(1_200_000, size, true));
+        assert!(!probe.observe(11_199_999, size, true));
+        assert!(probe.observe(11_200_000, size, true));
+        assert!(!probe.observe(12_000_000, size, false));
+        assert!(!probe.observe(22_000_000, size, true));
     }
 
     #[cfg(windows)]

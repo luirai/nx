@@ -233,12 +233,28 @@ impl Response {
         } else {
             "no-store"
         };
-        write!(output, "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-NX: 2\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; {scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'\r\n", self.code, reason, self.mime, self.body.len())?;
+        let charset = if self.mime == "image/png" {
+            ""
+        } else {
+            "; charset=utf-8"
+        };
+        write!(
+            output,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}{charset}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\nReferrer-Policy: no-referrer\r\nX-NX: 2\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; {scripts}style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'\r\n",
+            self.code,
+            reason,
+            self.mime,
+            self.body.len()
+        )?;
         if self.secret.is_some() || self.clear_cookie {
             let secret = self.secret.as_deref().unwrap_or("");
             let max_age = if self.clear_cookie { 0 } else { MAX_AGE };
             let secure = if mode == Mode::Proxy { "; Secure" } else { "" };
-            write!(output, "Set-Cookie: {}={secret}; Path=/v2; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}\r\n", mode.cookie())?;
+            write!(
+                output,
+                "Set-Cookie: {}={secret}; Path=/v2; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}\r\n",
+                mode.cookie()
+            )?;
         }
         output.write_all(b"\r\n")?;
         output.write_all(&self.body)
@@ -278,12 +294,23 @@ struct Session {
     seen: u64,
     results: VecDeque<(String, Json)>,
     channels: BTreeMap<&'static str, Weak<ChannelLease>>,
+    competing_control: Weak<ChannelLease>,
     receipt: Option<PairReceipt>,
 }
 impl Session {
+    fn owns_control(&self, lease: &Arc<ChannelLease>) -> bool {
+        self.channels
+            .get("control")
+            .into_iter()
+            .chain([&self.competing_control])
+            .filter_map(Weak::upgrade)
+            .any(|control| Arc::ptr_eq(&control, lease) && control.live())
+    }
+
     fn revoke_channels(&mut self) {
         for lease in std::mem::take(&mut self.channels)
             .into_values()
+            .chain([std::mem::take(&mut self.competing_control)])
             .filter_map(|lease| lease.upgrade())
         {
             lease.revoke();
@@ -316,14 +343,29 @@ impl ChannelAuth {
         self.lease.live()
     }
 
+    pub(crate) fn revoke(&self) {
+        self.lease.revoke();
+    }
+
+    pub(crate) fn taken_over(&self) -> bool {
+        self.lease.taken_over()
+    }
+
+    pub(crate) fn protected(&self) -> Option<&Json> {
+        self.lease.protected()
+    }
+
     pub(crate) fn connect(
         &self,
         media: Option<&MediaChannels>,
         control: bool,
+        takeover: bool,
     ) -> io::Result<Option<crate::remote_media_channel::Connection>> {
         media
             .filter(|_| self.write)
-            .map(|media| media.connect(&self.owner, self.lease.clone(), control))
+            .map(|media| {
+                media.connect_with_takeover(&self.owner, self.lease.clone(), control, takeover)
+            })
             .transpose()
     }
 
@@ -408,8 +450,16 @@ fn display_catalog_keeps_monitors_out_of_window_icons_and_preserves_window_slots
 
 pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
     list.set("mediaSessions", Json::Bool(media.is_some()));
+    if media.is_some() {
+        list.set("continuity", Json::from("v1"));
+    }
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
-        let (_ids, windows) = catalog_rows(windows);
+        let (_ids, mut windows) = catalog_rows(windows);
+        #[cfg(windows)]
+        for (row, id) in windows.iter_mut().zip(&_ids) {
+            let identity = nx_win::in_process::application_identity(*id);
+            row.set("appKey", hex(&sha256(identity.as_bytes())[..16]).into());
+        }
         list.set("windows", Json::Array(windows));
         list.set("supported", Json::Bool(true));
         list.set("note", Json::from(""));
@@ -418,12 +468,15 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
             let mut icons = Vec::new();
             let mut names = Vec::new();
             let mut large = Vec::new();
+            let mut names_pending = false;
             for details in nx_win::in_process::window_details(_ids) {
                 icons.push(details.png);
                 names.push(details.app);
+                names_pending |= details.label_pending;
                 large.push(details.large);
             }
-            let pending = icons.iter().any(Option::is_none)
+            let pending = names_pending
+                || icons.iter().any(Option::is_none)
                 || large.iter().any(|pictures| {
                     !pictures
                         .iter()
@@ -450,27 +503,30 @@ fn add_window_details(
     let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else {
         return;
     };
+    for (row, app) in rows.iter_mut().take(names.len()).zip(names) {
+        let value = Json::from(app.as_deref().unwrap_or("应用窗口"));
+        let Ok(encoded) = value.to_bytes() else {
+            continue;
+        };
+        let size = br#","appLabel":"#.len()
+            + encoded.len()
+            + app
+                .as_ref()
+                .map_or(0, |_| br#","app":"#.len() + encoded.len());
+        if size <= remaining {
+            if app.is_some() {
+                row.set("app", value.clone());
+            }
+            row.set("appLabel", value);
+            remaining -= size;
+        }
+    }
     for (row, icon) in rows.iter_mut().zip(icons) {
         if let Some(raw) = icon.filter(|image| !image.is_empty() && image.len() <= 2400) {
             let data = base64::encode(&raw);
             let size = br#","iconPng":"""#.len() + data.len();
             if size <= remaining {
                 row.set("iconPng", data.into());
-                remaining -= size;
-            }
-        }
-    }
-    // Only use space left after all available icons. Count UTF-8 and escaping
-    // on the wire, not the number of characters in the localized name.
-    for (row, app) in rows.iter_mut().zip(names) {
-        if let Some(app) = app {
-            let value = Json::from(app);
-            let Ok(encoded) = value.to_bytes() else {
-                continue;
-            };
-            let size = br#","app":"#.len() + encoded.len();
-            if size <= remaining {
-                row.set("app", value);
                 remaining -= size;
             }
         }
@@ -487,8 +543,9 @@ fn add_large_icons(rows: &mut [Json], large: &[Vec<Vec<u8>>], mut remaining: usi
     let mut candidates = Vec::new();
     for (index, (row, images)) in rows.iter().zip(large).enumerate() {
         let Some(key) = row
-            .str_at("app")
-            .map(|s| ("app", s))
+            .str_at("appKey")
+            .map(|s| ("key", s))
+            .or_else(|| row.str_at("app").map(|s| ("app", s)))
             .or_else(|| row.str_at("iconPng").map(|s| ("icon", s)))
         else {
             continue;
@@ -568,6 +625,41 @@ fn icons_never_displace_window_metadata_or_overflow_relay() {
     assert!(!rows[11].contains_key("iconPng"));
     assert_eq!(rows[11].int_at("id"), Some(11));
     assert_eq!(rows[11].str_at("title").unwrap().chars().count(), 96);
+}
+
+#[test]
+fn asynchronously_revised_app_labels_and_icons_keep_catalog_keys_and_order() {
+    let windows = ["first", "second", "third"]
+        .into_iter()
+        .map(|key| Json::object([("id", key.into()), ("appKey", key.into())]))
+        .collect();
+    let mut listing = Json::object([("windows", Json::Array(windows))]);
+    add_window_details(
+        &mut listing,
+        vec![None; 3],
+        vec![Some("Codex".into()), None, None],
+        Vec::new(),
+    );
+    add_window_details(
+        &mut listing,
+        vec![Some(vec![1]); 3],
+        vec![Some("ChatGPT".into()), None, Some("ChatGPT".into())],
+        Vec::new(),
+    );
+    let rows = listing.get("windows").unwrap().as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.str_at("appKey").unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "second", "third"]
+    );
+    assert_eq!(rows[0].str_at("appLabel"), Some("ChatGPT"));
+    assert_eq!(rows[0].str_at("app"), Some("ChatGPT"));
+    assert_eq!(
+        rows[1].str_at("appLabel"),
+        Some("\u{5e94}\u{7528}\u{7a97}\u{53e3}")
+    );
+    assert!(!rows[1].contains_key("app"));
 }
 
 #[test]
@@ -694,7 +786,11 @@ impl Channel {
         if !self.auth.live() {
             return Ok(());
         }
-        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nCache-Control: no-store\r\n\r\n", self.accept)?;
+        write!(
+            stream,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nCache-Control: no-store\r\n\r\n",
+            self.accept
+        )?;
         let mut frames = Frames::new(true, LIMIT);
         let deadline = Instant::now() + Duration::from_secs(4);
         let hello = loop {
@@ -711,7 +807,21 @@ impl Channel {
         }
         stream.set_nodelay(true)?;
         let control = self.initial.is_some();
-        let connection = self.auth.connect(self.media.as_ref(), control)?;
+        let takeover = control
+            && hello
+                .as_ref()
+                .and_then(|message| message.bool_at("takeover"))
+                == Some(true);
+        let connection = match self.auth.connect(self.media.as_ref(), control, takeover) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                send(stream, 1, br#"{"type":"busy","reason":"busy"}"#, false)?;
+                return send(stream, 8, b"\x0f\xa9busy", false);
+            }
+            result => result?,
+        };
+        if let (Some(channel), Some(hello)) = (&connection, &hello) {
+            channel.viewer_hello(hello);
+        }
         if let Some(channel) = connection.as_ref().filter(|_| !control) {
             let hello = hello.as_ref().ok_or(io::ErrorKind::InvalidData)?;
             if hello.str_at("video") == Some("nx-proto") {
@@ -744,7 +854,13 @@ impl Channel {
         let mut expired = None;
         let mut counter = 0u64;
         let mut skipped_reads = 0;
-        while self.auth.live() && (!self.screen_gate || crate::mobile_ws::interactive_desktop()) {
+        while self.auth.live() {
+            if self.screen_gate && !crate::mobile_ws::interactive_desktop() {
+                if let Some(media) = &self.media {
+                    media.protect();
+                }
+                break;
+            }
             let now = Instant::now();
             if expired.is_some_and(|end| end <= now) {
                 break;
@@ -755,6 +871,14 @@ impl Channel {
                 expired = Some(now + Duration::from_secs(10));
             }
             if let Some(channel) = &connection {
+                if let Some(status) = channel.pending_status() {
+                    send(
+                        stream,
+                        1,
+                        &status.to_bytes().map_err(io::Error::other)?,
+                        false,
+                    )?;
+                }
                 if !control && !self.auth.live() {
                     break;
                 }
@@ -833,6 +957,17 @@ impl Channel {
             }
         }
         drop(connection);
+        if let Some(status) = self.auth.protected() {
+            send(
+                stream,
+                1,
+                &status.to_bytes().map_err(io::Error::other)?,
+                false,
+            )?;
+        }
+        if self.auth.taken_over() {
+            return send(stream, 8, b"\x0f\xa9taken_over", false);
+        }
         send(stream, 8, &1008u16.to_be_bytes(), false)
     }
 }
@@ -952,18 +1087,32 @@ impl Mobile {
         }
         self.expire(now);
         let session = self.sessions.get_mut(&sha256(secret.as_bytes()))?;
-        if session.mode != mode
-            || session.scope != scope
-            || session
-                .channels
-                .get(name)
-                .and_then(Weak::upgrade)
-                .is_some_and(|lease| lease.live())
-        {
+        if session.mode != mode || session.scope != scope {
             return None;
         }
         let lease = Arc::new(ChannelLease::new());
-        session.channels.insert(name, Arc::downgrade(&lease));
+        if session
+            .channels
+            .get(name)
+            .and_then(Weak::upgrade)
+            .is_some_and(|lease| lease.live())
+        {
+            if name != "control"
+                || !session.write
+                || self.media.is_none()
+                || session
+                    .competing_control
+                    .upgrade()
+                    .is_some_and(|lease| lease.live())
+            {
+                return None;
+            }
+            // A bounded second handshake can prove CSRF and ask for takeover.
+            // The active channel is still the authority until the media hub commits.
+            session.competing_control = Arc::downgrade(&lease);
+        } else {
+            session.channels.insert(name, Arc::downgrade(&lease));
+        }
         session.seen = now;
         Some(ChannelAuth {
             lease,
@@ -989,10 +1138,7 @@ impl Mobile {
                 && s.scope == slot
                 && s.write
                 && s.id == control.owner
-                && s.channels
-                    .get("control")
-                    .and_then(Weak::upgrade)
-                    .is_some_and(|c| Arc::ptr_eq(&c, &control.lease) && c.live())
+                && s.owns_control(&control.lease)
         })?;
         if session
             .channels
@@ -1036,12 +1182,24 @@ impl Mobile {
         self.interrupt_channels();
     }
 
+    pub(crate) fn protect_control(&mut self) {
+        self.uploads.clear();
+        if let Some(media) = &self.media {
+            media.protect();
+        }
+        self.invalidate_channels();
+    }
+
     // A carrier failure revokes every live input and media lease immediately.
     // Retain only session-bound upload state until its normal short expiry.
     pub(crate) fn interrupt_channels(&mut self) {
         if let Some(media) = &self.media {
             media.revoke();
         }
+        self.invalidate_channels();
+    }
+
+    fn invalidate_channels(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         for session in self.sessions.values_mut() {
             session.revoke_channels();
@@ -1390,6 +1548,7 @@ impl Mobile {
                 seen: now,
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
+                competing_control: Weak::new(),
                 receipt: Some(PairReceipt {
                     id: transaction.to_owned(),
                     ticket: hex(&ticket.digest),
@@ -1772,10 +1931,7 @@ pub(crate) fn direct_request(
             && s.write
             && s.scope == slot
             && s.id == auth.owner
-            && s.channels
-                .get("control")
-                .and_then(Weak::upgrade)
-                .is_some_and(|lease| Arc::ptr_eq(&lease, &auth.lease) && lease.live()))
+            && s.owns_control(&auth.lease))
         .then_some(*key)
     }) else {
         return Response::error(403);
@@ -2004,13 +2160,21 @@ pub fn asset_version() -> String {
 fn asset(name: &str, query: Option<&str>) -> Option<Response> {
     let file = crate::assets::mobile_asset(name)?;
     let version = asset_version();
-    if (query.is_some() || name != "index.html") && query != Some(&format!("v={version}")) {
+    if (query.is_some() || !matches!(name, "index.html" | "manifest.webmanifest"))
+        && query != Some(&format!("v={version}"))
+    {
         return Some(Response::error(409));
     }
-    let Ok(text) = std::str::from_utf8(file.bytes) else {
-        return Some(Response::error(503));
-    };
-    let mut data = text.replace("__NXV__", &version);
+    let mut data = String::new();
+    if !name.ends_with(".png") {
+        let Ok(text) = std::str::from_utf8(file.bytes) else {
+            return Some(Response::error(503));
+        };
+        data = text.replace("__NXV__", &version);
+    }
+    if name == "manifest.webmanifest" {
+        data = data.replace("__NX_ENTRY__", "/");
+    }
     if name == "index.html" {
         for name in ["app.js", "tokens.css", "mobile.css"] {
             let Some(asset) = crate::assets::mobile_asset(name) else {
@@ -2031,12 +2195,20 @@ fn asset(name: &str, query: Option<&str>) -> Option<Response> {
         "text/html"
     } else if name.ends_with(".css") {
         "text/css"
+    } else if name.ends_with(".webmanifest") {
+        "application/manifest+json"
+    } else if name.ends_with(".png") {
+        "image/png"
     } else {
         "text/javascript"
     };
     Some(Response {
         code: 200,
-        body: data.into_bytes(),
+        body: if mime == "image/png" {
+            file.bytes.to_vec()
+        } else {
+            data.into_bytes()
+        },
         secret: None,
         clear_cookie: false,
         upgrade: None,
@@ -2198,6 +2370,7 @@ fn direct_calls_require_the_original_live_write_lease() {
             seen: 100,
             results: VecDeque::new(),
             channels: BTreeMap::new(),
+            competing_control: Weak::new(),
             receipt: None,
         },
     );

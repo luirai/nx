@@ -377,7 +377,7 @@ mod platform {
         Ok(())
     }
 
-    pub fn hard_link_count(file: &File) -> std::io::Result<u32> {
+    fn file_information(file: &File) -> std::io::Result<ByHandleFileInformation> {
         // SAFETY: fully zeroed POD structure matching BY_HANDLE_FILE_INFORMATION.
         let mut information: ByHandleFileInformation = unsafe { std::mem::zeroed() };
         // SAFETY: handle is live and information points to writable storage.
@@ -385,7 +385,29 @@ mod platform {
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(information.links)
+        Ok(information)
+    }
+
+    pub fn hard_link_count(file: &File) -> std::io::Result<u32> {
+        Ok(file_information(file)?.links)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct FileIdentity {
+        volume_serial: u32,
+        file_index: u64,
+        creation_time: u64,
+    }
+
+    /// Read the identity of an open file without reading any of its contents.
+    pub fn file_identity(file: &File) -> std::io::Result<FileIdentity> {
+        let information = file_information(file)?;
+        Ok(FileIdentity {
+            volume_serial: information.volume,
+            file_index: (u64::from(information.index_high) << 32) | u64::from(information.index_low),
+            creation_time: (u64::from(information.creation.high) << 32)
+                | u64::from(information.creation.low),
+        })
     }
 
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);

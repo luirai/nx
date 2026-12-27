@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub(super) struct Rect {
+pub(crate) struct Rect {
     pub left: i32,
     pub top: i32,
     pub right: i32,
@@ -74,7 +74,7 @@ pub(super) fn check_foreground(root: WindowId) -> io::Result<()> {
     let hwnd = native::foreground();
     if hwnd == 0 {
         Err(io::Error::new(ErrorKind::PermissionDenied, NoForeground))
-    } else if hwnd == root.hwnd || native::picker(root, hwnd).is_some() {
+    } else if hwnd == root.hwnd || native::owned_dialog(root, hwnd).is_some() {
         Ok(())
     } else {
         Err(ErrorKind::PermissionDenied.into())
@@ -104,7 +104,7 @@ impl WindowScene {
         }
         verify_window(root)?;
         let foreground = native::foreground();
-        let id = native::picker(root, foreground).unwrap_or(root);
+        let id = native::owned_dialog(root, foreground).unwrap_or(root);
         let base = Layer {
             id,
             rect: native::bounds(id.hwnd)?,

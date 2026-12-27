@@ -343,13 +343,28 @@ pub(super) fn add(
     t.cached += cached;
     *t.daily.entry(date.into()).or_default() += total;
 }
-fn read_db(agent: &str, root: &Path, start: &str, end: &str, mut emit: impl FnMut(Json)) -> bool {
-    use crate::sqlite_ro::ReadOnlyConnection;
-    let path = root.join(if agent == "zcode" {
+fn db_path(agent: &str, root: &Path) -> PathBuf {
+    root.join(if agent == "zcode" {
         "db/db.sqlite"
     } else {
         "opencode.db"
-    });
+    })
+}
+
+fn db_stamp(path: &Path, wal: &Path) -> io::Result<(FileStamp, Option<FileStamp>)> {
+    nx_vault::atomic::assert_safe_path(path).map_err(io::Error::other)?;
+    let db = FileStamp::read(&mut fs::File::open(path)?)?;
+    nx_vault::atomic::assert_safe_path(wal).map_err(io::Error::other)?;
+    let wal = match fs::File::open(wal) {
+        Ok(mut file) => Some(FileStamp::read(&mut file)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok((db, wal))
+}
+
+fn read_db(agent: &str, path: &Path, mut emit: impl FnMut(Json)) -> bool {
+    use crate::sqlite_ro::ReadOnlyConnection;
     if !path.is_file() || nx_vault::atomic::assert_safe_path(&path).is_err() {
         return false;
     }
@@ -377,25 +392,10 @@ fn read_db(agent: &str, root: &Path, start: &str, end: &str, mut emit: impl FnMu
         format!("SELECT json_object('id',id,'timestamp',coalesce(json_extract(data,'$.time.completed'),time_created),'accountEmail',coalesce(json_extract(data,'$.accountEmail'),json_extract(data,'$.account.email')),'model',coalesce(json_extract(data,'$.modelID'),json_extract(data,'$.model.id')),'input',json_extract(u,'$.input'),'cached',json_extract(u,'$.cache.read'),'write',json_extract(u,'$.cache.write'),'output',json_extract(u,'$.output'),'thoughts',json_extract(u,'$.reasoning'),'total',json_extract(u,'$.total')) AS counters FROM (SELECT id,time_created,data,coalesce(json_extract(data,'$.tokens'),json_extract(data,'$.usage.tokens'),json_extract(data,'$.usage')) u FROM {table} WHERE json_valid(data) AND {role}='assistant')")
     };
     use crate::sqlite_ro::SqlValue;
-    // WinSQLite builds may return NULL for the localtime modifier. Use a
-    // padded UTC range for pruning, then apply exact local dates in Rust.
-    let lo = timestamp(&format!("{start}T00:00:00Z")).unwrap_or(0) - 172800;
-    let hi = timestamp(&format!("{end}T00:00:00Z")).unwrap_or(4102444800) + 259200;
-    let sql=format!("SELECT counters FROM (SELECT counters,json_extract(counters,'$.timestamp') AS stamp FROM ({sql})) WHERE (typeof(stamp)='text' AND substr(stamp,1,10) BETWEEN ? AND ?) OR (stamp BETWEEN ? AND ?) OR (stamp BETWEEN ? AND ?) LIMIT 2048 OFFSET ?");
+    let sql = format!("{sql} LIMIT 2048 OFFSET ?");
     let mut offset = 0;
     loop {
-        let Ok(rows) = db.query(
-            &sql,
-            &[
-                SqlValue::Text(usage::day(lo)),
-                SqlValue::Text(usage::day(hi)),
-                SqlValue::Integer(lo),
-                SqlValue::Integer(hi),
-                SqlValue::Integer(lo * 1000),
-                SqlValue::Integer(hi * 1000),
-                SqlValue::Integer(offset),
-            ],
-        ) else {
+        let Ok(rows) = db.query(&sql, &[SqlValue::Integer(offset)]) else {
             return false;
         };
         let more = rows.len() == 2048;
@@ -411,17 +411,33 @@ fn read_db(agent: &str, root: &Path, start: &str, end: &str, mut emit: impl FnMu
     }
     true
 }
-pub(super) fn collect<'a>(
-    agent: &'a str,
-    root: &Path,
-    start: &str,
-    end: &str,
-    totals: &mut BTreeMap<&'a str, Totals>,
-    owners: &mut BTreeMap<String, Totals>,
-    labels: &mut Labels,
-) {
-    let mut records = HashMap::new();
-    let mut sequence = 0usize;
+pub(super) type Cache = HashMap<(&'static str, PathBuf), SourceCache>;
+
+#[derive(Default)]
+pub(super) struct SourceCache {
+    files: HashMap<PathBuf, (FileStamp, Records)>,
+    db: Option<((FileStamp, Option<FileStamp>), Records)>,
+}
+
+#[derive(Default)]
+struct Records {
+    labels: Labels,
+    usage: Vec<Record>,
+}
+
+struct Record {
+    key: Option<String>,
+    attempt: i64,
+    date: String,
+    model: String,
+    input: u128,
+    cached: u128,
+    output: u128,
+    owner: Option<String>,
+}
+
+fn parse(agent: &str, mut read: impl FnMut(&mut dyn FnMut(Json)) -> bool) -> Option<Records> {
+    let mut records = Records::default();
     let mut emit = |v: Json| {
         let stamp = v.get("timestamp").or_else(|| v.get("completedAt"));
         let Some(seconds) = stamp
@@ -436,9 +452,6 @@ pub(super) fn collect<'a>(
             return;
         };
         let date = local_day(seconds);
-        if date.as_str() < start || date.as_str() > end {
-            return;
-        }
         let mut record = |model: &str, u: &Json| {
             let num = |a: &str, b: &str| {
                 u.int_at(a)
@@ -487,33 +500,21 @@ pub(super) fn collect<'a>(
             } else {
                 "未知模型"
             };
-            sequence += 1;
-            let id = v
+            let key = v
                 .str_at("id")
                 .or_else(|| v.str_at("requestId"))
                 .map(|id| format!("id:{id}:{}", if agent == "copilot" { model } else { "" }))
-                .unwrap_or_else(|| format!("seq:{sequence}"));
-            let attempt = v.int_at("attempt").unwrap_or(0);
-            let key = nx_vault::sha256::digest_hex(id.as_bytes());
-            if records.get(&key).is_some_and(
-                |(prev, ..): &(i64, String, String, u128, u128, u128, Option<String>)| {
-                    *prev > attempt
-                },
-            ) {
-                return;
-            }
-            records.insert(
+                .map(|id| nx_vault::sha256::digest_hex(id.as_bytes()));
+            records.usage.push(Record {
                 key,
-                (
-                    attempt,
-                    date.clone(),
-                    safe.to_owned(),
-                    i,
-                    c,
-                    o,
-                    owner(agent, &v, labels),
-                ),
-            );
+                attempt: v.int_at("attempt").unwrap_or(0),
+                date: date.clone(),
+                model: safe.to_owned(),
+                input: i,
+                cached: c,
+                output: o,
+                owner: owner(agent, &v, &mut records.labels),
+            });
         };
         if agent == "copilot" && v.str_at("type") == Some("session.shutdown") {
             for (m, u) in v
@@ -544,7 +545,38 @@ pub(super) fn collect<'a>(
             record(v.str_at("model").unwrap_or(""), &v);
         }
     };
-    if !matches!(agent, "opencode" | "zcode") || !read_db(agent, root, start, end, &mut emit) {
+    read(&mut emit).then_some(records)
+}
+
+pub(super) fn collect<'a>(
+    agent: &'a str,
+    root: &Path,
+    start: &str,
+    end: &str,
+    totals: &mut BTreeMap<&'a str, Totals>,
+    owners: &mut BTreeMap<String, Totals>,
+    labels: &mut Labels,
+    cache: &mut SourceCache,
+) {
+    let mut previous = std::mem::take(&mut cache.files);
+    let mut paths_in_order = Vec::new();
+    if matches!(agent, "opencode" | "zcode") {
+        let path = db_path(agent, root);
+        let wal = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        cache.db = db_stamp(&path, &wal).ok().and_then(|stamp| {
+            cache
+                .db
+                .take()
+                .filter(|(old, _)| *old == stamp)
+                .or_else(|| {
+                    parse(agent, |emit| read_db(agent, &path, emit)).map(|records| (stamp, records))
+                })
+        });
+    }
+    if cache.db.is_none() {
         let mut paths = vec![if agent == "zcode" {
             root.join("rollout")
         } else {
@@ -575,42 +607,164 @@ pub(super) fn collect<'a>(
             } {
                 continue;
             }
-            let Ok(file) = fs::File::open(&p) else {
+            let Ok(mut source) = fs::File::open(&p) else {
                 continue;
             };
-            let mut reader = BufReader::new(file.take(512 << 20));
-            let mut buf = vec![];
-            loop {
-                buf.clear();
-                let mut limit = reader.by_ref().take(16 << 20);
-                let read = if name.ends_with(".json") {
-                    limit.read_to_end(&mut buf)
-                } else {
-                    limit.read_until(b'\n', &mut buf)
-                };
-                if !matches!(read,Ok(n) if n>0&&n<16<<20) {
-                    break;
-                }
-                if let Ok(mut v) = Json::parse_bytes(&buf) {
-                    if agent == "gemini" {
-                        if let Some(Json::Array(events)) = v.remove("messages") {
-                            for event in events {
-                                emit(event);
-                            }
-                            continue;
-                        }
-                    }
-                    emit(v);
-                }
+            let Ok(stamp) = FileStamp::read(&mut source) else {
+                continue;
+            };
+            let entry = previous
+                .remove(&p)
+                .filter(|(old, _)| *old == stamp)
+                .or_else(|| {
+                    source.rewind().ok()?;
+                    let json = p.extension().is_some_and(|extension| extension == "json");
+                    parse(agent, |emit| read_file(agent, &source, json, emit))
+                        .map(|records| (stamp, records))
+                });
+            if let Some(entry) = entry {
+                paths_in_order.push(p.clone());
+                cache.files.insert(p, entry);
             }
         }
     }
-    for (_, (_, date, model, i, c, o, owner)) in records {
-        add(totals.entry(agent).or_default(), &date, &model, i, c, o);
+    let mut dedup: HashMap<&str, &Record> = HashMap::new();
+    let mut add_record = |record: &Record| {
+        let Record {
+            date,
+            model,
+            input,
+            cached,
+            output,
+            owner,
+            ..
+        } = record;
+        add(
+            totals.entry(agent).or_default(),
+            date,
+            model,
+            *input,
+            *cached,
+            *output,
+        );
         if let Some(id) = owner {
-            add(owners.entry(id).or_default(), &date, &model, i, c, o);
+            add(
+                owners.entry(id.clone()).or_default(),
+                date,
+                model,
+                *input,
+                *cached,
+                *output,
+            );
+        }
+    };
+    for records in cache.db.iter().map(|(_, records)| records).chain(
+        paths_in_order
+            .iter()
+            .filter_map(|p| cache.files.get(p))
+            .map(|(_, records)| records),
+    ) {
+        labels.extend(
+            records
+                .labels
+                .iter()
+                .map(|(id, label)| (id.clone(), label.clone())),
+        );
+        for record in &records.usage {
+            if record.date.as_str() < start || record.date.as_str() > end {
+                continue;
+            }
+            if let Some(key) = &record.key {
+                if dedup
+                    .get(key.as_str())
+                    .is_none_or(|old| old.attempt <= record.attempt)
+                {
+                    dedup.insert(key, record);
+                }
+            } else {
+                add_record(record);
+            }
         }
     }
+    for record in dedup.into_values() {
+        add_record(record);
+    }
+}
+
+fn read_file(agent: &str, file: &fs::File, json: bool, emit: &mut dyn FnMut(Json)) -> bool {
+    let mut reader = BufReader::new(file.take(512 << 20));
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut limit = reader.by_ref().take(16 << 20);
+        let read = if json {
+            limit.read_to_end(&mut buf)
+        } else {
+            limit.read_until(b'\n', &mut buf)
+        };
+        let Ok(size) = read else { return false };
+        if size == 0 || size >= 16 << 20 {
+            return true;
+        }
+        if let Ok(mut event) = Json::parse_bytes(&buf) {
+            if agent == "gemini" {
+                if let Some(Json::Array(events)) = event.remove("messages") {
+                    for event in events {
+                        emit(event);
+                    }
+                    continue;
+                }
+            }
+            emit(event);
+        }
+    }
+}
+
+#[test]
+fn item210_adapter_cache_reloads_same_size_and_mtime() {
+    let root = std::env::temp_dir().join(format!("nx-adapter-{}", nx_vault::random_hex(8)));
+    let chats = root.join("chats");
+    fs::create_dir_all(&chats).unwrap();
+    let path = chats.join("session-fixture.json");
+    let write = |tokens: u32| {
+        // Vary only the middle of the source so matching endpoints cannot pass.
+        let padding = " ".repeat(72 * 1024);
+        fs::write(
+            &path,
+            format!(
+                r#"{padding}{{"type":"gemini","timestamp":"2026-12-20T10:00:00Z","tokens":{{"input":{tokens},"output":0}}}}{padding}"#
+            ),
+        )
+        .unwrap();
+    };
+    let mut cache = ScanCache::default();
+    let mut total = || {
+        scan_cached(
+            vec![("gemini", root.clone())],
+            "2026-12-01",
+            "2026-12-31",
+            &mut cache,
+        )
+        .get_path(&["stats", "gemini", "tokens"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned()
+    };
+    write(5);
+    assert_eq!(total(), "5");
+    let original = fs::metadata(&path).unwrap();
+    write(9);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(original.modified().unwrap())
+        .unwrap();
+    let replaced = fs::metadata(&path).unwrap();
+    assert_eq!(replaced.len(), original.len());
+    assert_eq!(replaced.modified().unwrap(), original.modified().unwrap());
+    assert_eq!(total(), "9");
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

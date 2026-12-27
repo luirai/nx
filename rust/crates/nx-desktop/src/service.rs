@@ -2211,9 +2211,8 @@ impl Service {
             return;
         };
         let now = self.mobile_now();
-        let unlocked = self.remote_input_gate().is_ok()
-            && !self.quitting
-            && crate::mobile_ws::interactive_desktop();
+        let can_control = self.remote_input_gate().is_ok() && !self.quitting;
+        let unlocked = can_control && crate::mobile_ws::interactive_desktop();
         let identity = self
             .store
             .as_ref()
@@ -2226,7 +2225,11 @@ impl Service {
         self.mobile_identity = Some(identity.clone().unwrap_or_default());
         mobile.observe(identity.as_deref().unwrap_or_default(), now);
         if !unlocked {
-            mobile.revoke_control();
+            if can_control && !identity_changed {
+                mobile.protect_control();
+            } else {
+                mobile.revoke_control();
+            }
         }
         #[cfg(windows)]
         self.poll_relay(&mut mobile, now, unlocked, identity_changed);
@@ -2343,7 +2346,7 @@ impl Service {
             self.relay_retry_at = retry_at;
             return;
         }
-        link.client.unlocked(unlocked, mobile);
+        link.client.unlocked(unlocked);
         if identity_changed {
             link.client.identity_changed(mobile);
         }

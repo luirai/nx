@@ -71,7 +71,7 @@ class Rescan(unittest.TestCase):
         args = ['--no-proxy-server']
         if pin:
             args.append('--ignore-certificate-errors-spki-list=' + pin)
-        browser = engine.chromium.launch(executable_path=os.environ['NX_BROWSER'], args=args)
+        browser = engine.chromium.launch(executable_path=os.environ['NX_BROWSER'], headless=True, args=args)
         self.addCleanup(browser.close)
         page = browser.new_page(viewport={'width': 390, 'height': 750})
         page.set_default_timeout(10000)
@@ -85,7 +85,7 @@ class Rescan(unittest.TestCase):
             if name == missing_asset:
                 continue
             source = ROOT / 'src/ui' / ('' if name == 'tokens.css' else 'remote-mobile') / name
-            (public / name).write_bytes(source.read_bytes().replace(b'\r\n', b'\n'))
+            (public / name).write_bytes(source.read_bytes())
         host = encode(bytes([11]) * 16)
         hosts = self.root / 'hosts.json'
         hosts.write_text(json.dumps({host: encode(hashlib.sha256(bytes([22]) * 32).digest())}))

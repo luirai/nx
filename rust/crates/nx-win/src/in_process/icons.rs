@@ -143,6 +143,7 @@ unsafe extern "system" {
 }
 #[link(name = "ole32")]
 unsafe extern "system" {
+    fn CoTaskMemFree(value: Raw);
     fn PropVariantClear(value: *mut Variant) -> Hr;
 }
 #[repr(C)]
@@ -233,6 +234,9 @@ fn short_name(value: &str) -> Option<String> {
         || value.chars().count() > 40
         || value.contains(['\\', '/', ':'])
         || value.to_ascii_lowercase().ends_with(".exe")
+        || value
+            .replace(['®', '™'], "")
+            .eq_ignore_ascii_case("Microsoft Windows Operating System")
         || value.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
@@ -512,7 +516,7 @@ fn app_item(id: &[u16]) -> Option<Vec<u16>> {
     )
 }
 
-fn package_item(window: WindowId) -> Option<Vec<u16>> {
+fn process_item(window: WindowId) -> Option<Vec<u16>> {
     let mut id = [0u16; 160];
     let mut n = id.len() as u32;
     // SAFETY: the process is queried with limited information access only.
@@ -526,6 +530,11 @@ fn package_item(window: WindowId) -> Option<Vec<u16>> {
             }
         }
     }
+    None
+}
+
+fn window_item(window: WindowId) -> Option<Vec<u16>> {
+    let mut id = [0u16; 160];
     // A shared host can publish a different app ID on each HWND.
     let mut raw = null_mut();
     let key = PropertyKey(guid(0x9f4c28559f794b39a8d0e1d42de1d5f3), 5);
@@ -615,11 +624,32 @@ fn shell_bitmap(bitmap: isize) -> Option<Artwork> {
     }
 }
 
-fn package_icon(window: WindowId) -> Option<Artwork> {
-    if Desktop::identity(window.hwnd).ok()? != window {
-        return None;
+fn shell_name(name: &[u16]) -> Option<String> {
+    let iid = guid(0x43826d1ee71842ee_bc5553e1c1e261fe);
+    let mut out = null_mut();
+    // IShellItem::GetDisplayName with SIGDN_NORMALDISPLAY.
+    unsafe {
+        if SHCreateItemFromParsingName(name.as_ptr(), null_mut(), &iid, &mut out) < 0 {
+            return None;
+        }
+        let item = Com::take(out).ok()?;
+        let mut text = null_mut::<u16>();
+        let hr = com!(item.raw(), 5, (u32, *mut *mut u16) -> Hr, 0, &mut text);
+        if text.is_null() {
+            return None;
+        }
+        let name = (hr >= 0)
+            .then(|| (0..=160).find(|&i| *text.add(i) == 0))
+            .flatten()
+            .and_then(|n| String::from_utf16(std::slice::from_raw_parts(text, n)).ok())
+            .and_then(|value| short_name(&value))
+            .filter(|value| !value.contains('!'));
+        CoTaskMemFree(text.cast());
+        name
     }
-    let name = package_item(window)?;
+}
+
+fn package_icon(name: &[u16]) -> Option<Artwork> {
     let iid = guid(0xbcc18b79ba16442f80c48a59c30c463b);
     let mut out = null_mut();
     let size = Size {
@@ -680,6 +710,7 @@ pub struct WindowDetails {
     /// Largest first. Send at most one additional PNG per application.
     pub large: Vec<Vec<u8>>,
     pub app: Option<String>,
+    pub label_pending: bool,
 }
 
 struct Cached {
@@ -693,11 +724,21 @@ impl Cached {
         if let Some(rx) = &self.upgrade {
             match rx.try_recv() {
                 Ok(next) => {
-                    self.details = next;
+                    if next.png.is_some() {
+                        self.details.png = next.png;
+                        self.details.large = next.large;
+                    }
+                    if next.app.is_some() {
+                        self.details.app = next.app;
+                    }
+                    self.details.label_pending = false;
                     self.upgrade = None;
                     self.until = Instant::now() + Duration::from_secs(30);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.upgrade = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.details.label_pending = false;
+                    self.upgrade = None;
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -707,8 +748,9 @@ impl Cached {
 
 struct Upgrade {
     window: WindowId,
+    items: [Option<Vec<u16>>; 2],
     reference: Option<(usize, Vec<u8>)>,
-    app: Option<String>,
+    fallback: Option<String>,
     result: mpsc::Sender<WindowDetails>,
 }
 
@@ -716,11 +758,12 @@ struct Upgrade {
 // initial list, the ordinary icon workers, or an unbounded queue of retries.
 fn upgrade(
     window: WindowId,
+    items: [Option<Vec<u16>>; 2],
     image: Option<&Artwork>,
-    app: Option<String>,
+    fallback: Option<String>,
 ) -> Option<mpsc::Receiver<WindowDetails>> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<Upgrade>>> = OnceLock::new();
-    if image.is_some_and(|w| w.edge() >= MAX_EDGE) {
+    if items.iter().all(Option::is_none) {
         return None;
     }
     let tx = WORKER
@@ -736,18 +779,31 @@ fn upgrade(
                         return;
                     };
                     for job in rx {
-                        let Some(next) = package_icon(job.window) else {
-                            continue;
-                        };
-                        if let Some((edge, small)) = job.reference {
-                            if next.edge() <= edge || !same_icon(&small, &next.small) {
-                                continue;
-                            }
-                        }
                         if Desktop::identity(job.window.hwnd).ok() != Some(job.window) {
                             continue;
                         }
-                        let _ = job.result.send(encoded(Some(next), job.app, &encoder));
+                        let items = job.items.each_ref().map(Option::as_deref);
+                        let app = app_label(items, job.fallback, shell_name);
+                        let image = if job
+                            .reference
+                            .as_ref()
+                            .is_some_and(|(edge, _)| *edge >= MAX_EDGE)
+                        {
+                            None
+                        } else {
+                            items
+                                .into_iter()
+                                .flatten()
+                                .find_map(package_icon)
+                                .filter(|next| {
+                                    job.reference.as_ref().is_none_or(|(edge, small)| {
+                                        next.edge() > *edge && same_icon(small, &next.small)
+                                    })
+                                })
+                        };
+                        if Desktop::identity(job.window.hwnd).ok() == Some(job.window) {
+                            let _ = job.result.send(encoded(image, app, &encoder));
+                        }
                     }
                 })
                 .ok()?;
@@ -757,8 +813,9 @@ fn upgrade(
     let (result, rx) = mpsc::channel();
     tx.try_send(Upgrade {
         window,
+        items,
         reference: image.map(|w| (w.edge(), w.small.clone())),
-        app,
+        fallback,
         result,
     })
     .ok()?;
@@ -775,7 +832,57 @@ fn encoded(
         .and_then(|w| w.large)
         .map(|(edge, data)| variants(encoder, edge, data))
         .unwrap_or_default();
-    WindowDetails { png, large, app }
+    WindowDetails {
+        png,
+        large,
+        app,
+        label_pending: false,
+    }
+}
+
+fn generic_host(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "applicationframehost" | "runtimebroker" | "dllhost" | "rundll32" | "svchost" | "wwahost"
+    )
+}
+
+fn fallback_name(stem: &str, pe: Option<String>) -> Option<String> {
+    if generic_host(stem) {
+        return None;
+    }
+    pe.or_else(|| short_name(stem))
+}
+
+fn app_label(
+    items: [Option<&[u16]>; 2],
+    fallback: Option<String>,
+    lookup: impl FnMut(&[u16]) -> Option<String>,
+) -> Option<String> {
+    items.into_iter().flatten().find_map(lookup).or(fallback)
+}
+
+/// Identity material for the caller to hash before including it in the catalogue.
+pub fn application_identity(window: WindowId) -> String {
+    if Desktop::identity(window.hwnd).ok() == Some(window) {
+        let hwnd_item = Apartment::open()
+            .ok()
+            .and_then(|_apartment| window_item(window));
+        if let Some(id) = hwnd_item.or_else(|| process_item(window)) {
+            return String::from_utf16_lossy(&id[..id.len() - 1]).to_lowercase();
+        }
+        if let Some(path) = local_image(window.pid) {
+            let path = String::from_utf16_lossy(&path[..path.len() - 1]);
+            if std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| !generic_host(stem))
+            {
+                return path.to_lowercase();
+            }
+        }
+    }
+    format!("{}-{}-{}", window.hwnd, window.pid, window.created_filetime)
 }
 
 fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
@@ -795,13 +902,34 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
             }
         }
     }
-    let app = path.as_deref().and_then(application_name);
+    let stem = path.as_ref().and_then(|path| {
+        let exe = String::from_utf16_lossy(&path[..path.len() - 1]);
+        std::path::Path::new(&exe)
+            .file_stem()?
+            .to_str()
+            .map(str::to_owned)
+    });
+    let app = stem
+        .as_ref()
+        .and_then(|stem| fallback_name(stem, path.as_deref().and_then(application_name)));
     if Desktop::identity(window.hwnd).ok()? != window {
         return None;
     }
-    let upgrade = upgrade(window, image.as_ref(), app.clone());
-    let details = encoded(image, app, encoder);
-    let lifetime = if details.png.is_some() { 30 } else { 2 };
+    let items = [window_item(window), process_item(window)];
+    let has_shell_item = items.iter().any(Option::is_some);
+    let upgrade = upgrade(window, items, image.as_ref(), app.clone());
+    let initial = if has_shell_item {
+        stem.as_deref().and_then(|stem| fallback_name(stem, None))
+    } else {
+        app
+    };
+    let mut details = encoded(image, initial, encoder);
+    details.label_pending = has_shell_item;
+    let lifetime = if details.png.is_some() && (!has_shell_item || upgrade.is_some()) {
+        30
+    } else {
+        2
+    };
     Some(Cached {
         details,
         until: Instant::now() + Duration::from_secs(lifetime),
@@ -889,6 +1017,7 @@ fn encode(encoder: &JpegEncoder, data: &mut [u8]) -> Option<Vec<u8>> {
 type Request = (Vec<(usize, WindowId)>, mpsc::Sender<(usize, WindowDetails)>);
 
 fn worker(requests: mpsc::Receiver<Request>) {
+    let _apartment = Apartment::open().ok();
     let Ok(encoder) = JpegEncoder::new() else {
         return;
     };
@@ -957,6 +1086,48 @@ pub fn window_details(windows: Vec<WindowId>) -> Vec<WindowDetails> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_label_updates_pe_name_without_needing_new_artwork() {
+        let (tx, rx) = mpsc::channel();
+        let mut cached = Cached {
+            details: WindowDetails {
+                app: Some("Codex".into()),
+                png: Some(vec![1]),
+                large: vec![],
+                label_pending: true,
+            },
+            until: Instant::now(),
+            upgrade: Some(rx),
+        };
+        let label = app_label([Some(&[1]), Some(&[2])], Some("Codex".into()), |item| {
+            Some(
+                if item == [1] {
+                    "ChatGPT"
+                } else {
+                    "Package label"
+                }
+                .into(),
+            )
+        });
+        tx.send(WindowDetails {
+            app: label,
+            ..Default::default()
+        })
+        .unwrap();
+        let next = cached.poll();
+        assert_eq!(next.app.as_deref(), Some("ChatGPT"));
+        assert_eq!(next.png, Some(vec![1]));
+        assert_eq!(
+            fallback_name("ApplicationFrameHost", Some("Windows Host".into())),
+            None
+        );
+        assert_eq!(fallback_name("ChatGPT", None).as_deref(), Some("ChatGPT"));
+        assert_eq!(
+            app_label([Some(&[1]), Some(&[2])], Some("Codex".into()), |_| None).as_deref(),
+            Some("Codex")
+        );
+    }
 
     #[test]
     fn transparent_bounded_png_and_invalid_window() {
@@ -1098,6 +1269,8 @@ mod tests {
             r"\\server\folder",
             "bin/demo",
             "Demo.EXE",
+            "Microsoft® Windows® Operating System",
+            "Microsoft Windows Operating System",
             "bad\nvalue",
             "a\u{202e}b",
             &"x".repeat(41),

@@ -68,7 +68,7 @@ function syncTheme(){
 function restoreTheme(){
   let saved;
   try{saved=localStorage.getItem(themeKey)}catch{}
-  themeChoice.set(saved==='light'||saved==='system'?saved:'dark');
+  themeChoice.set(saved==='light'||saved==='dark'?saved:'system');
   syncTheme();
 }
 homeTheme.onclick=()=>{

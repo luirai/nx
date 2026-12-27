@@ -26,9 +26,39 @@ impl SwitchTiming {
         self.at(stage, Instant::now(), utc_ms(SystemTime::now()));
     }
 
+    pub(crate) fn link_operation(&self, operation_id: &str) {
+        self.append(
+            nx_vault::json::Json::object([
+                ("id", self.id.as_str().into()),
+                ("stage", "operation_link".into()),
+                ("operation_id", operation_id.into()),
+                ("utc_ms", (utc_ms(SystemTime::now()) as i64).into()),
+                (
+                    "elapsed_ms",
+                    (self.started.elapsed().as_millis() as i64).into(),
+                ),
+            ])
+            .to_compact()
+            .ok(),
+        );
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn target_started(dir: &std::path::Path, operation_id: &str, started_at: i64) {
+        let log = Self {
+            id: operation_id.to_owned(),
+            path: dir.join("switch-timing.jsonl"),
+            started: Instant::now(),
+        };
+        log.external(
+            "desktop_target_started",
+            u128::try_from(started_at).unwrap_or(0) * 1000,
+        );
+    }
+
     #[cfg(windows)]
     pub(crate) fn external(&self, stage: &'static str, utc_ms: u128) {
-        self.write(stage, utc_ms, "null");
+        self.write(stage, utc_ms, None);
     }
 
     pub(crate) fn at(&self, stage: &'static str, at: Instant, utc_ms: u128) {
@@ -37,17 +67,29 @@ impl SwitchTiming {
         } else {
             at.duration_since(self.started).as_millis() as i64
         };
-        self.write(stage, utc_ms, &elapsed_ms.to_string());
+        self.write(stage, utc_ms, Some(elapsed_ms));
     }
 
-    fn write(&self, stage: &'static str, utc_ms: u128, elapsed_ms: &str) {
+    fn write(&self, stage: &'static str, utc_ms: u128, elapsed_ms: Option<i64>) {
+        use nx_vault::json::Json;
+        self.append(
+            Json::object([
+                ("id", self.id.as_str().into()),
+                ("stage", stage.into()),
+                ("utc_ms", Json::Int(utc_ms as i64)),
+                ("elapsed_ms", elapsed_ms.map_or(Json::Null, Json::Int)),
+            ])
+            .to_compact()
+            .ok(),
+        );
+    }
+
+    fn append(&self, line: Option<String>) {
+        let Some(mut line) = line else { return };
         if self.id.is_empty() || nx_vault::atomic::assert_safe_path(&self.path).is_err() {
             return;
         }
-        let line = format!(
-            "{{\"id\":\"{}\",\"stage\":\"{stage}\",\"utc_ms\":{utc_ms},\"elapsed_ms\":{elapsed_ms}}}\n",
-            self.id,
-        );
+        line.push('\n');
         if let Ok(mut file) = OpenOptions::new()
             .append(true)
             .create(true)

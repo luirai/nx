@@ -368,7 +368,26 @@ impl<C: Counters> Client<C> {
     ) -> io::Result<()> {
         let mut closed = Vec::new();
         for (&id, channel) in &mut self.channels {
-            if channel.control || channel.rx == 0 {
+            if channel.rx == 0 {
+                continue;
+            }
+            if channel.control {
+                if let Some(status) = channel
+                    .connection
+                    .as_ref()
+                    .and_then(|channel| channel.pending_status())
+                {
+                    let slot = self
+                        .slots
+                        .get(&channel.slot)
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    let bytes = status.to_bytes().map_err(io::Error::other)?;
+                    let boxed = channel
+                        .encrypt(slot, &bytes)
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
+                    send(data_record(id, boxed), None)?;
+                    channel.tx += 1;
+                }
                 continue;
             }
             let Some(connection) = &channel.connection else {
@@ -376,7 +395,11 @@ impl<C: Counters> Client<C> {
             };
             if let Some(pending) = &channel.frame_write {
                 match pending.result() {
-                    None | Some(false) if pending.retiring_in_flight() => {
+                    None if pending.cancelled_after_submit() => {
+                        closed.push(id);
+                        continue;
+                    }
+                    Some(false) if pending.submitted() => {
                         closed.push(id);
                         continue;
                     }
@@ -434,9 +457,25 @@ impl<C: Counters> Client<C> {
 
     pub(crate) fn stale_channels(&mut self) -> Vec<Json> {
         let mut removed = Vec::new();
+        let slots = &self.slots;
         self.channels.retain(|id, channel| {
             let live = channel.auth.live() && channel.deadline > Instant::now();
             if !live {
+                if channel.control {
+                    let status = if channel.auth.taken_over() {
+                        Some(br#"{"type":"busy","reason":"taken_over"}"#.to_vec())
+                    } else {
+                        channel
+                            .auth
+                            .protected()
+                            .and_then(|status| status.to_bytes().ok())
+                    };
+                    if let Some(boxed) = status
+                        .and_then(|status| channel.encrypt(slots.get(&channel.slot)?, &status).ok())
+                    {
+                        removed.push(data_record(*id, boxed));
+                    }
+                }
                 removed.push(close(*id));
             }
             live
@@ -581,11 +620,24 @@ impl<C: Counters> Client<C> {
                 return Err(Rejected);
             }
             let media = mobile.media();
-            channel.connection = channel
+            let takeover = channel.control && message.bool_at("takeover") == Some(true);
+            match channel
                 .auth
-                .connect(media.as_ref(), channel.control)
-                .map_err(|_| Rejected)?;
+                .connect(media.as_ref(), channel.control, takeover)
+            {
+                Ok(connection) => channel.connection = connection,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let reply = br#"{"type":"busy","reason":"busy"}"#;
+                    let boxed = channel.encrypt(slot, reply)?;
+                    channel.auth.revoke();
+                    return Ok(Some(data_record(id, boxed)));
+                }
+                Err(_) => return Err(Rejected),
+            }
             if channel.control {
+                if let Some(connection) = &channel.connection {
+                    connection.viewer_hello(&message);
+                }
                 let mut list = control_list(mobile, desktop, now);
                 if channel.connection.is_some() {
                     crate::mobile_http::add_windows(&mut list, media.as_ref());
@@ -722,7 +774,10 @@ impl LoopbackWire {
         stream.set_write_timeout(Some(Duration::from_secs(4)))?;
         let key = base64::encode(&entropy::<16>().map_err(|_| std::io::ErrorKind::Other)?);
         let host = origin.strip_prefix("https://").unwrap();
-        write!(stream, "GET /_relay/host HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Protocol: nx.relay.v1\r\n\r\n")?;
+        write!(
+            stream,
+            "GET /_relay/host HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Protocol: nx.relay.v1\r\n\r\n"
+        )?;
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
             if header.len() >= 8192 {
@@ -765,7 +820,7 @@ impl Wire for LoopbackWire {
                 2 => {
                     return Json::parse_bytes(&packet.body)
                         .map(Some)
-                        .map_err(std::io::Error::other)
+                        .map_err(std::io::Error::other);
                 }
                 _ => return Err(std::io::ErrorKind::InvalidData.into()),
             }
@@ -1131,10 +1186,10 @@ impl<C: Counters> Client<C> {
         self.channels.clear();
     }
 
-    pub fn unlocked(&mut self, unlocked: bool, mobile: &mut Mobile) {
+    pub fn unlocked(&mut self, unlocked: bool) {
         self.unlocked = unlocked;
         if !unlocked {
-            self.revoke(mobile);
+            self.reset_carrier();
         }
     }
 

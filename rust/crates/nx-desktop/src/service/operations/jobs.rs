@@ -2,17 +2,56 @@ use super::*;
 use crate::{
     login::CancelFlag,
     ports::SystemClock,
-    quota_net::{QueryMode, QuotaNet, QuotaState, RefreshContext, Tier, WinHttpPort},
+    quota_net::{
+        QueryMode, QuotaNet, QuotaState, RefreshContext, Tier, WinHttpPort, USAGE_FLIGHT_SLOTS,
+    },
 };
 use nx_vault::{credential::credential_facts, quota::AccountQuota};
 use std::{
-    sync::{atomic::AtomicUsize, mpsc, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
+const USAGE_TTL_SECS: i64 = 600;
+const USAGE_WORKERS: usize = USAGE_FLIGHT_SLOTS - 1;
+
+fn recent_usage(value: &Json, key: &str, now: i64) -> bool {
+    value.bool_at("ok") == Some(true)
+        && value.str_at("identity_key") == Some(key)
+        && value
+            .int_at("fetched_at")
+            .is_some_and(|t| (0..USAGE_TTL_SECS).contains(&now.saturating_sub(t)))
+}
+
+fn usage_workers<T: Sync>(accounts: &[T], cancel: &CancelFlag, query: impl Fn(usize, &T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for slot in 0..USAGE_WORKERS.min(accounts.len()) {
+            let (next, query) = (&next, &query);
+            scope.spawn(move || {
+                while !cancel.is_cancelled() {
+                    let Some(account) = accounts.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    query(slot, account);
+                }
+            });
+        }
+    });
+}
+
+struct ActiveUsage {
+    key: String,
+    rx: mpsc::Receiver<Reply>,
+}
+
 struct Reply {
     name: String,
     key: String,
     data: Json,
+    fingerprint: Option<String>,
 }
 struct Recovery {
     request: Json,
@@ -24,6 +63,38 @@ struct Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item210_usage_cache_matches_identity_and_expires_at_ten_minutes() {
+        let cached = Json::object([
+            ("ok", true.into()),
+            ("identity_key", "workspace".into()),
+            ("fetched_at", 100.into()),
+        ]);
+        assert!(recent_usage(&cached, "workspace", 699));
+        assert!(!recent_usage(&cached, "workspace", 700));
+        assert!(!recent_usage(&cached, "new-workspace", 101));
+        assert!(!recent_usage(&cached, "workspace", 99));
+    }
+
+    #[test]
+    fn item210_usage_workers_are_bounded_and_process_every_account() {
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(USAGE_WORKERS);
+        usage_workers(&[0, 1, 2, 3, 4, 5], &CancelFlag::new(), |_, account| {
+            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(count, Ordering::SeqCst);
+            if *account < USAGE_WORKERS {
+                barrier.wait();
+            }
+            finished.fetch_add(1, Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(finished.load(Ordering::SeqCst), 6);
+    }
 
     #[test]
     fn refresh_contention_distinguishes_query_from_other_operations() {
@@ -43,6 +114,9 @@ mod tests {
 pub(in crate::service) struct Worker {
     rx: Option<mpsc::Receiver<Reply>>,
     cancel: CancelFlag,
+    active_usage: Option<ActiveUsage>,
+    adopt_active_usage: bool,
+    usage_attempts: HashMap<String, i64>,
     pub(in crate::service) source_priority: Arc<AtomicUsize>,
     failed: usize,
     completed: usize,
@@ -94,6 +168,7 @@ impl Service {
     pub(in crate::service) fn stop_queries(&mut self) {
         self.extra.jobs.cancel.cancel();
         self.extra.jobs.rx = None;
+        self.extra.jobs.active_usage = None;
         self.stop_quota_schedule();
         self.extra.operation = None;
     }
@@ -109,25 +184,117 @@ impl Service {
         }
     }
 
+    fn usage_query(
+        &self,
+        store: &Store,
+    ) -> Option<impl Fn(usize, &str, &str, &CancelFlag) -> Reply + Send + Sync + use<>> {
+        let state = self.quota_state.clone()?;
+        let store = store.clone();
+        let (http, clock) = self.extra.quota_jobs.as_ref()?.query_ports();
+        Some(
+            move |slot: usize, name: &str, key: &str, cancel: &CancelFlag| {
+                let current = store.current_account().as_deref() == Some(name);
+                let mut fingerprint = None;
+                let data = QuotaNet::new(&*http, &*clock, &state)
+                    .usage_slot(slot)
+                    .query_with_delivery(
+                        name,
+                        current,
+                        QueryMode::UsageWithQuota,
+                        Some(cancel),
+                        &mut fingerprint,
+                    );
+                Reply {
+                    name: name.to_owned(),
+                    key: key.to_owned(),
+                    data,
+                    fingerprint,
+                }
+            },
+        )
+    }
+
+    pub(super) fn warm_active_usage(&mut self, store: &Store) {
+        if self.extra.jobs.active_usage.is_some()
+            || self.query_conflict().is_some()
+            || self.quitting
+            || self.switching()
+            || self.quota_recovering()
+        {
+            return;
+        }
+        let Some(name) = store.current_account().filter(|name| {
+            store
+                .read_accounts()
+                .is_ok_and(|accounts| accounts.contains(name))
+        }) else {
+            return;
+        };
+        let Some(key) = usage::key(store, &name) else {
+            return;
+        };
+        let now = self.ports.clock.now_unix();
+        self.extra
+            .jobs
+            .usage_attempts
+            .retain(|_, until| *until > now);
+        if self.extra.jobs.usage_attempts.contains_key(&key) {
+            return;
+        }
+        let fresh = |value: &Json| recent_usage(value, &key, now);
+        if self.usage_results.values().any(fresh)
+            || raw_state(store)
+                .ok()
+                .and_then(|state| state.get("usage").cloned())
+                .and_then(|usage| {
+                    usage
+                        .as_object()
+                        .map(|rows| rows.iter().any(|(_, result)| fresh(result)))
+                })
+                == Some(true)
+        {
+            return;
+        }
+        let Some(query) = self.usage_query(store) else {
+            return;
+        };
+        let cancel = self.extra.jobs.cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker_key = key.clone();
+        if std::thread::Builder::new()
+            .name("nx-usage-active".into())
+            .spawn(move || {
+                let _ = tx.send(query(USAGE_WORKERS, &name, &worker_key, &cancel));
+            })
+            .is_ok()
+        {
+            self.extra
+                .jobs
+                .usage_attempts
+                .insert(key.clone(), now + USAGE_TTL_SECS);
+            self.extra.jobs.active_usage = Some(ActiveUsage { key, rx });
+        }
+    }
+
     pub(super) fn start_usage_queries(
         &mut self,
         s: &Store,
         mut accounts: Vec<String>,
-        force: bool,
     ) -> Result<Json> {
         if let Some(code) = self.query_conflict() {
             return Err(code);
         }
-        let now = self.ports.clock.now_unix();
-        if !force {
-            accounts.retain(|email| {
-                !self.usage_results.get(email).is_some_and(|v| {
-                    v.int_at("fetched_at")
-                        .is_some_and(|t| (0..600).contains(&now.saturating_sub(t)))
-                        && v.str_at("identity_key") == usage::key(s, email).as_deref()
-                })
+        let current = s.current_account();
+        accounts.sort_by_key(|name| current.as_ref() != Some(name));
+        let mut seen = std::collections::HashSet::new();
+        let accounts: Vec<_> = accounts
+            .into_iter()
+            .map(|name| {
+                let key = usage::key(s, &name).unwrap_or_default();
+                (name, key)
             })
-        }
+            .filter(|(_, key)| key.is_empty() || seen.insert(key.clone()))
+            .collect();
         let mut out = ok();
         out.set("accepted", (!accounts.is_empty()).into());
         if accounts.is_empty() {
@@ -135,37 +302,85 @@ impl Service {
         }
         let id = token()?;
         out.set("operation_id", Json::from(&id));
-        let store = s.clone();
+        let query = self.usage_query(s).ok_or("network_unavailable")?;
         let cancel = self.extra.jobs.cancel.clone();
+        let total = accounts.len();
+        let active = self
+            .extra
+            .jobs
+            .active_usage
+            .as_ref()
+            .filter(|active| seen.contains(&active.key))
+            .map(|active| active.key.clone());
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name("nx-query".into())
+            .name("nx-usage".into())
             .spawn(move || {
-                let state = QuotaState::new(store.clone());
-                let net = QuotaNet::new(&WinHttpPort, &SystemClock, &state);
-                for name in accounts {
-                    if cancel.is_cancelled() {
-                        return;
+                usage_workers(&accounts, &cancel, |slot, (name, key)| {
+                    if active.as_ref() != Some(key) {
+                        let _ = tx.send(query(slot, name, key, &cancel));
                     }
-                    let key = usage::key(&store, &name).unwrap_or_default();
-                    let current = store.current_account().as_deref() == Some(&name);
-                    let data = net.query_usage(&name, current, Some(&cancel));
-                    if tx.send(Reply { name, key, data }).is_err() {
-                        return;
-                    }
-                }
+                });
             })
             .map_err(|_| "worker_failed")?;
+        self.extra.jobs.adopt_active_usage = self
+            .extra
+            .jobs
+            .active_usage
+            .as_ref()
+            .is_some_and(|active| seen.contains(&active.key));
         self.extra.operation = Some(Json::object([
             ("id", id.into()),
             ("kind", "usage".into()),
-            ("phase", "正在刷新用量…".into()),
+            ("completed", 0.into()),
+            ("total", total.into()),
         ]));
         self.extra.jobs.rx = Some(rx);
         self.extra.jobs.failed = 0;
         self.extra.jobs.completed = 0;
         Ok(out)
     }
+
+    fn apply_usage_reply(&mut self, store: &Store, mut reply: Reply) -> bool {
+        let now = self.ports.clock.now_unix();
+        if let Some(until) = reply.data.int_at("retry_at").filter(|t| *t > now) {
+            self.extra
+                .jobs
+                .usage_attempts
+                .insert(reply.key.clone(), until);
+        }
+        let path = if store.current_account().as_deref() == Some(&reply.name) {
+            Some(store.auth_path().to_path_buf())
+        } else {
+            store.snapshot_path(&reply.name).ok()
+        };
+        if reply.data.bool_at("ok") != Some(true)
+            || reply.fingerprint.is_none()
+            || reply.fingerprint != path.as_deref().and_then(|path| store.raw_fingerprint(path))
+            || usage::key(store, &reply.name).as_ref() != Some(&reply.key)
+            || !store
+                .read_accounts()
+                .is_ok_and(|accounts| accounts.contains(&reply.name))
+        {
+            return false;
+        }
+        if let Some(quota) = reply.data.remove("rateLimits") {
+            self.record_quota(store, &reply.name, quota);
+        }
+        self.record_usage(store, &reply.name, reply.data);
+        self.bump_revision();
+        true
+    }
+
+    fn usage_progress(&mut self, succeeded: bool) {
+        self.extra.jobs.completed += 1;
+        self.extra.jobs.failed += usize::from(!succeeded);
+        if let Some(op) = &mut self.extra.operation {
+            op.set("completed", self.extra.jobs.completed.into());
+        }
+        self.bump_revision();
+    }
+
     pub(in crate::service) fn poll_queries(&mut self) -> bool {
         self.poll_quota_schedule(crate::service::quota_network_online);
         if self.quitting {
@@ -174,25 +389,36 @@ impl Service {
         let Some(s) = self.store.clone() else {
             return false;
         };
-        if let Some(rx) = self.extra.jobs.rx.as_ref() {
-            match rx.try_recv() {
-                Ok(v) => {
-                    self.extra.jobs.completed += 1;
-                    if !v.key.is_empty()
-                        && usage::key(&s, &v.name).as_ref() == Some(&v.key)
-                        && s.read_accounts().is_ok_and(|a| a.contains(&v.name))
-                    {
-                        if v.data.bool_at("ok") != Some(true) {
-                            self.extra.jobs.failed += 1
-                        }
-                        self.record_usage(&s, &v.name, v.data);
-                    } else {
-                        self.extra.jobs.failed += 1
+        if let Some(active) = &self.extra.jobs.active_usage {
+            match active.rx.try_recv() {
+                Ok(reply) => {
+                    let succeeded = self.apply_usage_reply(&s, reply);
+                    self.extra.jobs.active_usage = None;
+                    if self.extra.jobs.adopt_active_usage {
+                        self.usage_progress(succeeded);
                     }
-                    self.bump_revision()
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.extra.jobs.active_usage = None;
+                    if self.extra.jobs.adopt_active_usage {
+                        self.usage_progress(false);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = self.extra.jobs.rx.as_ref() {
+            match rx.try_recv() {
+                Ok(reply) => {
+                    let succeeded = self.apply_usage_reply(&s, reply);
+                    self.usage_progress(succeeded);
+                }
+                Err(mpsc::TryRecvError::Disconnected)
+                    if !self.extra.jobs.adopt_active_usage
+                        || self.extra.jobs.active_usage.is_none() =>
+                {
                     self.extra.jobs.rx = None;
+                    self.extra.jobs.adopt_active_usage = false;
                     let id = self
                         .extra
                         .operation
@@ -201,16 +427,10 @@ impl Service {
                         .unwrap_or(Json::Null);
                     let failed = self.extra.jobs.failed;
                     self.extra.result = Some(Json::object([
-                        ("id", id.clone()),
+                        ("id", id),
                         ("ok", (failed < self.extra.jobs.completed).into()),
                         ("failed", failed.into()),
                     ]));
-                    if failed > 0 || self.extra.jobs.completed == 0 {
-                        self.extra.error = Some(Json::object([
-                            ("id", id),
-                            ("message", "部分账号未能完成查询".into()),
-                        ]))
-                    }
                     self.bump_revision()
                 }
                 _ => {}

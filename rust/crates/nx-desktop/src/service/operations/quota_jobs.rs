@@ -16,6 +16,7 @@ mod tests;
 
 const NETWORK_PROBE: [u64; 5] = [5_000, 10_000, 20_000, 40_000, 60_000];
 const NEAR_LIMIT_CADENCE_MS: u64 = 20_000;
+const CANDIDATE_RANK_HOLD_MS: u64 = 5_000;
 
 #[derive(Clone)]
 struct PendingQuota {
@@ -127,6 +128,7 @@ pub(in crate::service) struct QuotaJobs {
     last_tick: Option<(u64, i64)>,
     current: Option<String>,
     next: Option<String>,
+    challenger: Option<(String, String, u64)>,
     fallback_due: Option<u64>,
     blocked: bool,
 }
@@ -149,6 +151,7 @@ impl Default for QuotaJobs {
             last_tick: None,
             current: None,
             next: None,
+            challenger: None,
             fallback_due: None,
             blocked: false,
         }
@@ -156,6 +159,15 @@ impl Default for QuotaJobs {
 }
 
 impl QuotaJobs {
+    pub(super) fn query_ports(
+        &self,
+    ) -> (
+        Arc<dyn HttpPort + Send + Sync>,
+        Arc<dyn Clock + Send + Sync>,
+    ) {
+        (self.http.clone(), self.clock.clone())
+    }
+
     fn active(&self) -> bool {
         self.running
             .iter()
@@ -229,6 +241,36 @@ impl QuotaJobs {
         }
     }
 
+    fn ranked_candidate(
+        &mut self,
+        proposed: Option<&str>,
+        identity: Option<&str>,
+        keep_previous: bool,
+        now: u64,
+    ) -> Option<String> {
+        let Some(name) = proposed else {
+            self.challenger = None;
+            return None;
+        };
+        if !keep_previous || self.next.as_deref() == Some(name) {
+            self.challenger = None;
+            return Some(name.to_owned());
+        }
+        let key = identity.unwrap_or(name);
+        let pending = self
+            .challenger
+            .get_or_insert_with(|| (name.into(), key.into(), now));
+        if pending.0 != name || pending.1 != key {
+            *pending = (name.into(), key.into(), now);
+        }
+        if now.saturating_sub(pending.2) >= CANDIDATE_RANK_HOLD_MS {
+            self.challenger = None;
+            Some(name.to_owned())
+        } else {
+            self.next.clone()
+        }
+    }
+
     fn reconcile(
         &mut self,
         accounts: &Json,
@@ -237,6 +279,30 @@ impl QuotaJobs {
         now: u64,
         unix: i64,
     ) {
+        let cadence = Tier::NextUp.cadence().unwrap();
+        let mut recent = std::collections::HashMap::new();
+        for item in self.queue.iter().flat_map(|lane| lane.values()) {
+            if let Some(sampled) = item.sampled {
+                let last = recent.entry(item.identity.clone()).or_insert(0);
+                *last = (*last).max(sampled.saturating_add(cadence));
+            }
+        }
+        for row in accounts.as_array().unwrap_or_default() {
+            if let Some((identity, stamp)) = row
+                .str_at("identity_key")
+                .or_else(|| row.str_at("email"))
+                .zip(row.int_at("fetched_at"))
+            {
+                let age = unix.saturating_sub(stamp);
+                if (0..(cadence / 1_000) as i64).contains(&age) {
+                    let last = recent.entry(identity.to_owned()).or_insert(0);
+                    *last = (*last).max(
+                        now.saturating_sub(now % 1_000)
+                            .saturating_add(cadence - age as u64 * 1_000),
+                    );
+                }
+            }
+        }
         let mut previous = std::mem::take(&mut self.queue);
         for row in accounts.as_array().unwrap_or_default() {
             let Some(email) = row.str_at("email") else {
@@ -253,12 +319,15 @@ impl QuotaJobs {
                 old.filter(|(_, item)| item.identity == identity)
             {
                 if former != tier {
-                    item.due = if tier == Tier::Pool { NEVER } else { now };
-                    item.trigger = if tier == Tier::Active {
-                        "switch"
-                    } else {
-                        "candidate"
-                    };
+                    if tier == Tier::Active {
+                        item.due = now;
+                        item.trigger = "switch";
+                    } else if matches!(item.trigger, "initial" | "candidate" | "periodic")
+                        || (tier == Tier::Pool && item.trigger == "switch")
+                    {
+                        item.due = if tier == Tier::Pool { NEVER } else { now };
+                        item.trigger = "candidate";
+                    }
                 }
                 item
             } else {
@@ -287,6 +356,12 @@ impl QuotaJobs {
                     success_at: None,
                 }
             };
+            if tier == Tier::NextUp && matches!(item.trigger, "initial" | "candidate" | "periodic")
+            {
+                if reassigned || row.int_at("fetched_at") > item.success_at {
+                    item.due = item.due.max(recent.get(identity).copied().unwrap_or(now));
+                }
+            }
             item.success_at = row.int_at("fetched_at");
             let resets = row
                 .get("windows")
@@ -318,7 +393,7 @@ impl QuotaJobs {
         }
         for job in self.running.iter().flatten() {
             let same_identity = |item: &PendingQuota| item.identity == job.identity;
-            let valid = if job.context.trigger == "manual_all" {
+            let valid = if job.context.tier != Tier::Active || job.context.trigger == "manual_all" {
                 self.queue
                     .iter()
                     .any(|queue| queue.get(&job.email).is_some_and(same_identity))
@@ -700,7 +775,7 @@ impl QuotaJobs {
         };
         let job = self.running[slot].take().unwrap();
         let explicit = job.context.trigger == "manual_all";
-        let tier = if explicit {
+        let tier = if explicit || job.context.tier != Tier::Active {
             Tier::ALL
                 .into_iter()
                 .find(|tier| self.queue[tier.index()].contains_key(&job.email))
@@ -736,6 +811,9 @@ impl QuotaJobs {
         if let Some(item) = item {
             if success {
                 item.success_at = data.int_at("fetched_at");
+                if let Some(cadence) = (tier == Tier::NextUp).then(|| tier.cadence()).flatten() {
+                    item.due = item.due.max(now + cadence);
+                }
             }
             if data.str_at("error_code") == Some("deferred") && !explicit {
                 item.due = now + 1_000;
@@ -1002,6 +1080,37 @@ impl Service {
                 }
             }
         }
+        let ranked = |email: &str| {
+            order
+                .as_array()
+                .unwrap_or_default()
+                .iter()
+                .any(|row| row.as_str() == Some(email))
+        };
+        let keep_previous = jobs.current == current
+            && self.settings.str_at("relay_pick").is_none()
+            && jobs.next.as_deref().is_some_and(|email| {
+                eligible(email)
+                    && ranked(email)
+                    && accounts.as_array().unwrap_or_default().iter().any(|row| {
+                        row.str_at("email") == Some(email)
+                            && jobs.queue[Tier::NextUp.index()]
+                                .get(email)
+                                .is_some_and(|item| {
+                                    Some(item.identity.as_str())
+                                        == row.str_at("identity_key").or(Some(email))
+                                })
+                    })
+            });
+        let identity = next.as_deref().and_then(|email| {
+            accounts
+                .as_array()
+                .unwrap_or_default()
+                .iter()
+                .find(|row| row.str_at("email") == Some(email))
+                .and_then(|row| row.str_at("identity_key"))
+        });
+        let next = jobs.ranked_candidate(next.as_deref(), identity, keep_previous, now);
         jobs.reconcile(&accounts, current.as_deref(), next.as_deref(), now, unix);
     }
 

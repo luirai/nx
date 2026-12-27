@@ -1839,6 +1839,9 @@ impl<'a> AccountSwitch<'a> {
             .operation_id
             .clone()
             .unwrap_or_else(|| nx_vault::random_hex(16));
+        if let Some(timing) = &request.timing {
+            timing.link_operation(&operation_id);
+        }
         let source = request.kind.source().to_owned();
         let journal_path = self.store.data_dir().join(SWITCH_JOURNAL_FILE);
         let mut failure = SwitchFailure::new("switch_failed", "账号切换失败");
@@ -2500,6 +2503,7 @@ impl<'a> AccountSwitch<'a> {
                     }
                 }
                 self.report(SwitchStage::StoppingDesktop);
+                request.mark_timing("desktop_stop_started");
                 if let Err(error) = self.process.stop_desktop() {
                     recovery_needed = true;
                     failure_code = "stop_failed";
@@ -2509,6 +2513,7 @@ impl<'a> AccountSwitch<'a> {
                     ));
                 }
                 app_stopped = true;
+                request.mark_timing("desktop_stopped");
                 update_journal(self.io, self.store, &mut journal, "writers_stopped", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
             }

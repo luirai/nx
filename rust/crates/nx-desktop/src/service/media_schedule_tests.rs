@@ -162,7 +162,7 @@ fn open_route(
             120,
         )
         .unwrap();
-    link.client.unlocked(true, mobile);
+    link.client.unlocked(true);
     let mut open = |id, path: &str, attach: Json, token_at, hello: Json| {
         let result = link
             .client

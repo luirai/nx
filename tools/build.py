@@ -32,7 +32,7 @@ def ui_source_digest():
         ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
         ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'src/assets/support-alipay.png', ROOT/'tools/build.py']
-    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg'}
+    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest'}
     digest = hashlib.sha256()
     for path in sources:
         if not path.is_file():

@@ -14,6 +14,9 @@ const {
   NX_BIND = '127.0.0.1',
 } = process.env;
 if (new URL(origin).origin !== origin || !origin.startsWith('https://')) throw Error('Invalid origin');
+const installAssets = ['manifest.webmanifest', 'nx-icon-32.png', 'nx-icon-180.png', 'nx-icon-192.png', 'nx-icon-512.png'];
+const assetTypes = {js: 'text/javascript', css: 'text/css', png: 'image/png', webmanifest: 'application/manifest+json'};
+const assetType = name => assetTypes[name.split('.').at(-1)] ?? 'text/html';
 function loadAssets(folder, reviewed, pin) {
   const assets = new Map(
     [
@@ -34,13 +37,14 @@ function loadAssets(folder, reviewed, pin) {
       'viewport.js',
       'surface.js',
       'mobile.css',
+      ...installAssets,
     ].map((n) => {
       try { return [n, readFileSync(join(folder,n))]; }
       catch { return [n, Buffer.alloc(0)]; }
     }),
   );
   if (!reviewed) {
-    for (const name of ['media.js', 'icons.js', 'shortcuts.js', 'files.js', 'vendor.js']) {
+    for (const name of ['media.js', 'icons.js', 'shortcuts.js', 'files.js', 'vendor.js', ...installAssets]) {
       if (!existsSync(join(folder, name))) assets.delete(name);
     }
   }
@@ -48,10 +52,11 @@ function loadAssets(folder, reviewed, pin) {
   // generating versioned URLs or SRI from the local copy.
   const source = createHash('sha256');
   for (const name of [...assets.keys()].sort()) {
-    const bytes = assets.get(name).toString('latin1').replaceAll('\r\n', '\n');
+    const data = assets.get(name);
+    const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'af9119aa53dd555c5c5069dad9083366897caca3f509963766cfbd0edcfb5d28' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '7a5e1c12eba6b0f54ea8eb90b599785cf146d8a3f6dac6c6592050d008d9ae80' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -59,6 +64,7 @@ function loadAssets(folder, reviewed, pin) {
     .digest('hex')
     .slice(0, 12);
   for (const [name, body] of assets) {
+    if (name.endsWith('.png')) continue;
     const text = body.toString('latin1').replaceAll('__NXV__', version);
     assets.set(name, Buffer.from(text, 'latin1'));
   }
@@ -164,6 +170,8 @@ function verify(req, upgrade = false) {
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
   const [url, query, extra] = req.url.split('?');
+  if (!upgrade && req.method === 'GET' && req.url === '/manifest.webmanifest')
+    return { manifestEntry: '/' };
   if (!upgrade && req.method === 'GET' &&
       (url === '/' || (h['sec-fetch-dest'] === 'document' &&
         /^\/(?!(?:_relay|assets)(?:\/|$))[\w/-]+$/.test(url) && !/^\/h\/[\w-]{22}\/[\w-]{22}\//.test(url))))
@@ -183,6 +191,10 @@ function verify(req, upgrade = false) {
   const [, id, p, path] = m;
   bytes(id, 16);
   bytes(p, 16);
+  if (!upgrade && req.method === 'GET' && path === 'manifest.webmanifest') {
+    check(query === undefined);
+    return { manifestEntry: `/h/${id}/${p}/` };
+  }
   const hst = hosts.get(id);
   check(!/[?#%]/.test(path) && !path.includes('..') && !path.includes('//'));
   const revoked = revokedSlots.get(id + p) > Date.now();
@@ -190,9 +202,13 @@ function verify(req, upgrade = false) {
   const replacement = h['x-nx-replacement-slot'];
   let authorization = revoked ? 'revoked' : null;
   if (!revoked && !(hst?.slots.get(p) > Date.now())) {
-    if (upgrade || req.method !== 'GET' || path !== 'v2/session' ||
-        !(hst?.slots.get(replacement) > Date.now())) return null;
-    authorization = 'expired';
+    if (upgrade && ['v2/control', 'v2/frames'].includes(path)) {
+      authorization = hst ? 'host_reconnecting' : 'host_offline';
+    } else {
+      if (req.method !== 'GET' || path !== 'v2/session' ||
+          !(hst?.slots.get(replacement) > Date.now())) return null;
+      authorization = 'expired';
+    }
   }
   const name = '__Host-nx_' + id;
   const cookies = (h.cookie || '')
@@ -204,6 +220,7 @@ function verify(req, upgrade = false) {
   const dot = value.indexOf('.');
   const cookie = dot === -1 ? value : value.slice(0, dot) === p ? value.slice(dot + 1) : '';
   if (cookie) bytes(cookie, 71);
+  if (upgrade && authorization && !cookie) return null;
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
   if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
   return { hst, p, path, cookie, name, asset, authorization };
@@ -219,7 +236,7 @@ function scriptPolicy(body) {
 }
 function startup(state) {
   const shell = complete && index.split('<!-- nx-startup -->')[1]?.split('<!-- /nx-startup -->')[0];
-  if (shell) return index.split('<body>')[0] + '<body>' +
+  if (shell) return index.split('<body>')[0].replace('./manifest.webmanifest', '/manifest.webmanifest') + '<body>' +
     shell.replace('data-state="boot"', 'data-state="' + state + '"') + '</body></html>';
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -253,7 +270,7 @@ const immutable = { 'Cache-Control':'public, max-age=31536000, immutable' };
 function reply(res, status = 503, data = offline, type = 'text/plain', extra = {}) {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
-    'Content-Type': type + '; charset=utf-8',
+    'Content-Type': type === 'image/png' ? type : type + '; charset=utf-8',
     ...(extra['Cache-Control'] ? {} : {
       'Cache-Control': 'no-store, no-cache, must-revalidate', Pragma: 'no-cache', Expires: '0',
     }),
@@ -288,7 +305,7 @@ function send(ws, body, media = false) {
   });
 }
 const record = (ws, ...a) => send(ws, Buffer.from(JSON.stringify(a)));
-function finish(s, notify = true) {
+function finish(s, notify = true, reason) {
   if (!s.hst.streams.delete(s.id)) return;
   clearTimeout(s.timer);
   if (s.res) {
@@ -302,7 +319,7 @@ function finish(s, notify = true) {
       s.hst.video = false;
       s.frame?.terminate();
     } else controls--;
-    s.phone.close(1013);
+    s.phone.close(1013, reason);
   }
   if (notify && s.hst.ws.readyState === 1) record(s.hst.ws, 'close', s.id);
 }
@@ -324,9 +341,17 @@ async function request(req, res) {
       const files = generationFor(generation);
       if (!files) return reply(res, complete ? 409 : 503, '');
       if (query && query !== generation) return reply(res, 409, '');
-      return reply(res, 200, files.get(file), file.endsWith('.js') ? 'text/javascript' : 'text/css', immutable);
+      if (file === 'manifest.webmanifest' && generation === version) return reply(res, 404, '');
+      if (!files.has(file)) return reply(res, 404, '');
+      return reply(res, 200, files.get(file), assetType(file), immutable);
     }
     const info = verify(req);
+    if (info?.manifestEntry) {
+      const type = assetType('manifest.webmanifest');
+      if (!complete) return reply(res, 503, '', type);
+      return reply(res, 200, assets.get('manifest.webmanifest').toString('utf8')
+        .replaceAll('__NX_ENTRY__', info.manifestEntry), type);
+    }
     if (info?.landing) return reply(res, 200, startup(complete ? 'missing' : 'assets'), 'text/html');
     if (!info) return req.method === 'GET' && slotEntry.test(req.url.replace(/\?$/, ''))
       ? reply(res, 503, complete ? assets.get('index.html') : startup('assets'), 'text/html') : reply(res);
@@ -340,7 +365,7 @@ async function request(req, res) {
         res,
         200,
         files.get(file),
-        file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html',
+        assetType(file),
       );
     }
     if (info.authorization) {
@@ -525,7 +550,7 @@ function authenticate(ws, req, key) {
       });
       ws.once('close', () => {
         if (hosts.get(id) === h) hosts.delete(id);
-        for (const s of h.streams.values()) finish(s, false);
+        for (const s of h.streams.values()) finish(s, false, 'host_reconnecting');
       });
       record(ws, 'ready', random(16));
     } catch {
@@ -534,15 +559,19 @@ function authenticate(ws, req, key) {
   });
 }
 function mobile(ws, info) {
-  const { hst, p, path, cookie } = info;
+  const { hst, p, path, cookie, authorization } = info;
+  if (authorization || hst.ws.readyState !== 1)
+    return ws.close(1013, authorization || 'host_reconnecting');
   const frames = path === 'v2/frames';
   const same = [...hst.streams.values()].filter((s) => s.p === p && s.phone);
-  check(cookie && !same.some((s) => s.path === path));
-  check(
-    frames
-      ? !hst.video && videos < 4 && same.some((s) => !s.token && s.ready)
-      : controls < 32 && [...hst.streams.values()].filter((s) => s.phone && !s.token).length < 4,
-  );
+  check(cookie);
+  if (frames) {
+    if (hst.video || videos >= 4) return ws.close(4009, 'busy');
+    if (!same.some((s) => !s.token && s.ready)) return ws.close(1013, 'control_unavailable');
+  } else if (same.filter((s) => s.path === path).length >= 2 || controls >= 32 ||
+      [...hst.streams.values()].filter((s) => s.phone && !s.token).length >= 4) {
+    return ws.close(4009, 'busy');
+  }
   const token = frames ? random(32) : null;
   const s = stream(info, { phone: ws, token }, frames ? 15000 : 5000);
   if (frames) {

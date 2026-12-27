@@ -1061,6 +1061,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   min-height:21px; border-block-start:1px solid color-mix(in srgb,var(--ink) 8%,transparent);
 }
 .quota-summary-periods { min-height:16px; border:0; text-align:end; }
+.quota-summary-estimate { display:block; color:var(--muted); font-size:10px; margin:-2px 0 4px; }
 .quota-summary-label { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .quota-summary-value { display:grid; grid-template-columns:minmax(0,1fr) 34px; gap:4px; align-items:center; text-align:end; }
 .quota-summary-value b { grid-column:2; font-size:var(--font-body); font-weight:600; }

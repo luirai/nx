@@ -12,25 +12,7 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 17] = [
-    "index.html",
-    "app.js",
-    "relay.js",
-    "tokens.css",
-    "control.js",
-    "keyboard.js",
-    "icons.js",
-    "shortcuts.js",
-    "files.js",
-    "notifications.js",
-    "vendor.js",
-    "media.js",
-    "window.js",
-    "rtc.js",
-    "viewport.js",
-    "surface.js",
-    "mobile.css",
-];
+const ASSET_FILES: [&str; 22] = nx_relay::assets::NAMES;
 
 struct TempDir(PathBuf);
 
@@ -286,6 +268,7 @@ enum WsEvent {
 }
 
 struct WsClient {
+    close_reason: Vec<u8>,
     stream: TcpStream,
     buffer: Vec<u8>,
     position: usize,
@@ -367,6 +350,7 @@ impl WsClient {
         }
         let leftover = buffer[header_end + 4..].to_vec();
         Ok(Self {
+            close_reason: Vec::new(),
             stream,
             buffer: leftover,
             position: 0,
@@ -471,6 +455,7 @@ impl WsClient {
             1 => Ok(WsEvent::Text(payload)),
             2 => Ok(WsEvent::Binary(payload)),
             8 => Ok(WsEvent::Close(if payload.len() >= 2 {
+                self.close_reason = payload[2..].to_vec();
                 Some(u16::from_be_bytes([payload[0], payload[1]]))
             } else {
                 None
@@ -591,12 +576,10 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert_eq!(health.header("referrer-policy"), Some("no-referrer"));
     assert_eq!(health.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(health.header("x-nx"), Some("2"));
-    assert!(
-        health
-            .header("content-security-policy")
-            .unwrap()
-            .contains("connect-src 'self' wss://relay.example.com")
-    );
+    assert!(health
+        .header("content-security-policy")
+        .unwrap()
+        .contains("connect-src 'self' wss://relay.example.com"));
     assert_eq!(health.header("transfer-encoding"), Some("chunked"));
 
     let mut host = connect_host(&fixture);
@@ -622,6 +605,55 @@ fn healthz_and_asset_digest_verification_fail_closed() {
     assert!(!text.contains("__NXV__"));
     assert!(!text.contains("__SRI_"));
     assert!(text.contains(&format!("app.js?v={version}")));
+    let public_base = format!("/assets/{version}/");
+    assert!(text.contains("rel=\"manifest\" href=\"./manifest.webmanifest\""));
+    let manifest = simple_get(
+        fixture.addr,
+        &format!("{base}manifest.webmanifest"),
+        Some(ORIGIN_HOST),
+    );
+    assert_eq!(manifest.status, 200);
+    assert_eq!(
+        manifest.header("content-type"),
+        Some("application/manifest+json; charset=utf-8")
+    );
+    let manifest = Json::parse_bytes(&manifest.body).unwrap();
+    assert_eq!(
+        manifest.get("short_name").and_then(Json::as_str),
+        Some("nx")
+    );
+    for field in ["start_url", "scope"] {
+        assert_eq!(
+            manifest.get(field).and_then(Json::as_str),
+            Some(base.as_str())
+        );
+    }
+    let offline_base = format!("/h/{}/{}/", fixture.host_id, slot_id(2));
+    let offline_manifest = simple_get(
+        fixture.addr,
+        &format!("{offline_base}manifest.webmanifest"),
+        Some(ORIGIN_HOST),
+    );
+    assert_eq!(offline_manifest.status, 200);
+    let offline_manifest = Json::parse_bytes(&offline_manifest.body).unwrap();
+    assert_eq!(
+        offline_manifest.get("start_url").and_then(Json::as_str),
+        Some(offline_base.as_str())
+    );
+    for size in [32u32, 180, 192, 512] {
+        let name = format!("nx-icon-{size}.png");
+        let icon = simple_get(
+            fixture.addr,
+            &format!("{public_base}{name}"),
+            Some(ORIGIN_HOST),
+        );
+        assert_eq!(icon.status, 200, "{name}");
+        assert_eq!(icon.header("content-type"), Some("image/png"));
+        assert_eq!(icon.body, fs::read(fixture.public.join(name)).unwrap());
+        assert_eq!(&icon.body[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&icon.body[16..20], &size.to_be_bytes());
+        assert_eq!(&icon.body[20..24], &size.to_be_bytes());
+    }
     for name in ["app.js", "tokens.css", "mobile.css"] {
         let asset = simple_get(
             fixture.addr,
@@ -700,6 +732,7 @@ fn healthz_and_asset_digest_verification_fail_closed() {
         ("missing", "index.html"),
         ("missing", "vendor.js"),
         ("tamper", "vendor.js"),
+        ("tamper", "nx-icon-192.png"),
     ] {
         let broken = Fixture::new("broken", Some(damage));
         let health = simple_get(broken.addr, "/healthz", None);
@@ -742,6 +775,11 @@ fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
             "shortcuts.js",
             "files.js",
             "vendor.js",
+            "manifest.webmanifest",
+            "nx-icon-32.png",
+            "nx-icon-180.png",
+            "nx-icon-192.png",
+            "nx-icon-512.png",
         ];
         for name in added {
             fs::remove_file(previous.join(name)).unwrap();
@@ -1318,6 +1356,36 @@ fn websocket_auth_close_and_host_teardown() {
     .expect("control handshake");
     let open = host.recv_json(Duration::from_secs(2)).expect("open");
     let control_id = open.as_array().unwrap()[1].as_integer().unwrap();
+    let connect_control = || {
+        WsClient::connect(
+            fixture.addr,
+            &format!("{base}v2/control"),
+            Some(ORIGIN_HOST),
+            Some(ORIGIN),
+            Some(&cookie_header),
+            None,
+        )
+        .unwrap()
+    };
+    let mut challenger = connect_control();
+    let open = host
+        .recv_json(Duration::from_secs(2))
+        .expect("challenger open");
+    let challenger_id = open.as_array().unwrap()[1].as_integer().unwrap();
+    let mut third = connect_control();
+    assert!(matches!(
+        third.recv_event_auto_pong(Duration::from_secs(2)),
+        Ok(WsEvent::Close(Some(4009)))
+    ));
+    assert_eq!(third.close_reason, b"busy");
+    challenger.close_clean();
+    let closed = host
+        .recv_json(Duration::from_secs(2))
+        .expect("challenger close");
+    assert_eq!(
+        closed.as_array().unwrap()[1].as_integer(),
+        Some(challenger_id)
+    );
     control.send_frame(9, b"hello");
     loop {
         match control.recv_event(Duration::from_secs(2)).unwrap() {
@@ -1353,6 +1421,13 @@ fn websocket_auth_close_and_host_teardown() {
     host.close_clean();
     let event = control.recv_event(Duration::from_secs(2));
     assert!(matches!(event, Ok(WsEvent::Close(Some(1013))) | Err(_)));
+    assert_eq!(control.close_reason, b"host_reconnecting");
+    let mut offline_control = connect_control();
+    assert!(matches!(
+        offline_control.recv_event_auto_pong(Duration::from_secs(2)),
+        Ok(WsEvent::Close(Some(1013)))
+    ));
+    assert_eq!(offline_control.close_reason, b"host_offline");
     let box_value = crypto::base64url_encode(&[1u8; 64]);
     let offline = http_request(
         fixture.addr,

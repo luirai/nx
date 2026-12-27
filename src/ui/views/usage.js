@@ -86,8 +86,11 @@ window.NXViews.usage = c => {
     withCodex?`${plan(account?.plan)} · Codex${account?.archived?' · 已归档':''}`:device?`Antigravity${detail?.active?' · 当前':''}`:platforms[platform][1]===title?platforms[platform][0]:platforms[platform][1];
   const refreshLabel=platform==='antigravity'&&detail?.active===false?'刷新用量与已保存额度':
     !all&&!withCodex&&!detail?.grant_only&&!(platform==='antigravity'&&detail?.active)?'刷新本机用量':'刷新用量与实时额度';
-  const refresh=account?.archived||!all&&withCodex&&!account?'':tool('refresh','usage-refresh',refreshLabel,disabled()||ui.agentRefreshing?'disabled':'',
-    data.operation?.kind==='usage'||ui.agentRefreshing?'spinner':'');
+  const usageOp=data.operation?.kind==='usage'?data.operation:null;
+  const refreshing=!!usageOp||ui.agentRefreshing;
+  const buttonLabel=refreshing?(usageOp?.total?`正在刷新用量 ${usageOp.completed}/${usageOp.total}`:'正在刷新用量'):
+    ui.usageRefreshResult||refreshLabel;
+  const refresh=account?.archived||!all&&withCodex&&!account?'':tool('refresh','usage-refresh',buttonLabel,disabled()||refreshing?'disabled aria-busy="true"':'',refreshing?'spinner':'');
   const tab=p=>{
     const label=p==='all'?'Nx（所有账号）':platforms[p][0];
     return `<button class="control control--icon" aria-label="${label}" title="${label}" aria-pressed="${p===platform}" data-action="usage-platform" data-value="${p}">${badge(p)}</button>`;
@@ -186,7 +189,7 @@ window.NXViews.usage = c => {
   const profile=all?`<div class="usage-platform-line usage-platforms" role="group" aria-label="用量平台">${tabs}${refresh}</div><div class="usage-scope-line"><strong>${esc(title)}</strong><small>${esc(sub)}</small></div>`:
     `<div class="current-identity detail-profile usage-top"><div class="identity usage-source">${badge(platform,'usage-platform-mark')}${identityText}</div>${refresh}</div>${quotaCard}${walletDetails}`;
   const header=personalCard?accountCard(account,true,account.email===data.current?'正在使用':'')
-    .replace('data-action="refresh-one"','data-action="usage-refresh"').replace('aria-label="刷新此账号额度"','aria-label="刷新个人用量"'):
+    .replace(/<button\b[^>]*data-action="refresh-one"[^>]*>[\s\S]*?<\/button>/,()=>refresh):
     `<section class="card current-card detail-overview usage-context ${all?'usage-hero':''}" data-motion-surface="account-context" data-motion-identity="${esc(ui.scope)}">${profile}</section>`;
 
   const totals=new Map();

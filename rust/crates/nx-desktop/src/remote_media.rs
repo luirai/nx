@@ -249,6 +249,15 @@ impl RemoteMedia {
             guard.select_frame(target, input.proof)?;
             guard.execute(target, event)
         };
+        #[cfg(windows)]
+        if result.as_ref().is_err_and(|error| {
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<nx_win::in_process::input::TextInterrupted>())
+        }) {
+            let _ = self.release_input();
+            return result;
+        }
         // A refused pointer sample (or focus on another monitor) aborts
         // this command. The phone can still select a valid point next.
         let recoverable = pointer || self.target.is_some_and(|id| id.is_display());

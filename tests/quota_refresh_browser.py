@@ -99,9 +99,9 @@ def check_focus_reasons(browser):
         page.evaluate("update={...update,status:'downloading',progress:null};nxOpenUpdate()")
         progress = page.locator('.update-progress')
         expect(progress).to_be_visible()
-        assert progress.get_attribute('value') is None
+        assert progress.get_attribute('aria-valuenow') is None
         page.evaluate("update={...update,progress:37};nxOpenUpdate()")
-        expect(progress).to_have_attribute('value','37')
+        expect(progress).to_have_attribute('aria-valuenow','37')
         page.evaluate("update={...update,status:'error',failure_stage:'download'};nxOpenUpdate()")
         expect(primary).to_have_attribute('data-action','download-update')
         assert not errors, errors
@@ -174,14 +174,8 @@ def check(browser, theme, output):
         state(failures=4)
         expect(dock).to_be_hidden()
         state(failures=0, expired=False, pending=True)
-        expect(dock.locator('.status-text')).to_contain_text('正在刷新')
-        expect(dock.locator('.status-bar .spinner')).to_be_visible()
-        expect(page.locator('#home .refresh-status .spinner')).to_be_visible()
-        assert dock.evaluate('node=>node.getBoundingClientRect().bottom<=document.querySelector("#home footer").getBoundingClientRect().top')
-        page.emulate_media(reduced_motion='no-preference')
-        page.wait_for_function('document.documentElement.dataset.motion === "on"')
-        for spinner in (dock.locator('.spinner'), page.locator('#home .refresh-status .spinner')):
-            assert spinner.evaluate('node=>getComputedStyle(node).animationName') == 'spin'
+        expect(dock).to_be_hidden()
+        expect(page.locator('#home .refresh-status .spinner')).to_have_count(0)
         page.locator('#app').screenshot(path=output / f'quota-refresh-{theme}.png')
         page.emulate_media(reduced_motion='reduce')
         page.wait_for_function('document.documentElement.dataset.motion === "off"')
@@ -194,7 +188,7 @@ def check(browser, theme, output):
         detail_columns = detail.evaluate(columns)
         state(pending=True)
         assert detail.evaluate(geometry) == detail_normal
-        expect(dock.locator('.status-text')).to_contain_text('正在刷新')
+        expect(dock).to_be_hidden()
         state(failures=3, expired=True, pending=False)
         assert detail.evaluate(geometry) == detail_normal
         assert detail.evaluate(columns) == detail_columns
@@ -211,12 +205,15 @@ def check(browser, theme, output):
         expect(dock.locator('.status-text')).to_contain_text('额度更新连续失败')
         height = lambda: overview.evaluate('node=>node.getBoundingClientRect().height')
         overview_failed = height()
-        overview_columns = overview.evaluate(columns)
+        overview_columns = overview.locator('.quota-overview-window em, .quota-overview-window strong')
+        label_boxes = lambda: overview_columns.evaluate_all('nodes=>nodes.map(n=>[n.getBoundingClientRect().left,n.getBoundingClientRect().width])')
+        overview_geometry = label_boxes()
         state(failures=0, expired=False)
         overview_normal = height()
         state(pending=True)
         assert height() == overview_normal == overview_failed
-        assert overview.evaluate(columns) == overview_columns
+        assert label_boxes() == overview_geometry
+        expect(dock).to_be_hidden()
         state(pending=False)
         page.evaluate('''async()=>{
           quotaCase.reauth=true;
@@ -234,7 +231,7 @@ def check(browser, theme, output):
         expect(page.get_by_role('button', name='恢复查询', exact=True)).to_be_visible()
         expect(page.locator('.detail-overview .quota-bars')).to_have_count(0)
         page.evaluate('NXPreview.open(new URLSearchParams("open=quota-overview"))')
-        expect(page.locator('.quota-overview-row').filter(has=page.locator('.current-chip')).locator('.quota-overview-windows')).to_have_text('查询已暂停')
+        expect(page.locator('.quota-overview-row').filter(has=page.locator('.current-chip')).locator('.quota-source-values')).to_have_text('查询已暂停')
 
         page.evaluate('''async()=>{
           Object.assign(quotaCase,{reauth:false,empty:true,failures:1});

@@ -27,9 +27,6 @@ use db_watch::{Database, Schedule, Signal, Wake};
 
 const HOT: Duration = Duration::from_secs(30);
 const FRESH_ZERO_MAX_AGE: i64 = 30;
-// Candidate cache lifetime is independent of the short anti-bounce
-// interval for a newly verified zero on the *new* credential.
-const ZERO_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub(super) struct Watcher {
     home: std::path::PathBuf,
@@ -126,19 +123,13 @@ impl Watcher {
             .is_none_or(|at| now.saturating_duration_since(at) >= HOT)
     }
 
-    fn zero_cooled(&self, now: Instant) -> bool {
-        self.last_switch
-            .is_none_or(|at| now.saturating_duration_since(at) >= ZERO_COOLDOWN)
-    }
-
-    fn admit_fresh_zero(&mut self, store: &Store, now: i64, instant: Instant) {
+    fn admit_fresh_zero(&mut self, store: &Store, now: i64) {
         if self.cancelled.is_cancelled()
             || self.candidate_job.is_some()
             || self
                 .plan
                 .as_ref()
                 .is_some_and(|plan| plan.fresh_zero_round.is_some())
-            || !self.zero_cooled(instant)
         {
             return;
         }
@@ -147,8 +138,8 @@ impl Watcher {
             .as_ref()
             .filter(|proof| self.last_admitted_round != Some(proof.round))
         {
-            self.last_admitted_round = Some(proof.round);
             if let Some(work) = zero_candidate_work(store, proof, now) {
+                self.last_admitted_round = Some(proof.round);
                 self.plan = None;
                 self.queued = Some(work);
             }
@@ -289,6 +280,8 @@ struct FreshZero {
     stamp: i64,
     source: AccountQuota,
     credential: String,
+    observed: Instant,
+    observed_utc_ms: u128,
 }
 
 fn zero_windows(quota: &AccountQuota) -> impl Iterator<Item = &nx_vault::quota::QuotaWindow> {
@@ -313,6 +306,8 @@ fn fresh_zero(value: &Json, email: &str, now: i64, credential: String) -> Option
         stamp,
         source,
         credential,
+        observed: Instant::now(),
+        observed_utc_ms: crate::switch_timing::utc_ms(std::time::SystemTime::now()),
     })
 }
 
@@ -339,6 +334,8 @@ fn zero_candidate_work(store: &Store, proof: &FreshZero, now: i64) -> Option<Can
     {
         return None;
     }
+    let timing = SwitchTiming::new(store.data_dir());
+    timing.at("quota_zero_observed", proof.observed, proof.observed_utc_ms);
     Some(CandidateWork {
         before,
         list,
@@ -347,7 +344,7 @@ fn zero_candidate_work(store: &Store, proof: &FreshZero, now: i64) -> Option<Can
         trigger: None,
         source: Some(proof.source.clone()),
         fresh_zero_round: Some(proof.round),
-        timing: SwitchTiming::new(store.data_dir()),
+        timing,
         started: proof.stamp,
     })
 }
@@ -978,6 +975,7 @@ impl Service {
                 }
             }
         }
+        w.admit_fresh_zero(&store, SystemClock.now_unix());
         if !busy
             || w.plan
                 .as_ref()
@@ -997,15 +995,15 @@ impl Service {
                     .as_ref()
                     .and_then(|event| FailureKey::new(event, &p.before));
                 let fresh = p.fresh_zero_round.is_none_or(|round| {
-                    w.fresh_zero
-                        .as_ref()
-                        .is_some_and(|proof| proof.round == round)
+                    w.fresh_zero.as_ref().is_some_and(|proof| {
+                        proof.round >= round
+                            && proof.credential == p.before
+                            && proof.source.email == p.from
+                            && (0..FRESH_ZERO_MAX_AGE).contains(&now.saturating_sub(proof.stamp))
+                            && proof.source.fresh_windows(now as f64, true)
+                    })
                 });
-                let cooled = if p.fresh_zero_round.is_some() {
-                    w.zero_cooled(Instant::now())
-                } else {
-                    w.cooled(Instant::now())
-                };
+                let cooled = p.fresh_zero_round.is_some() || w.cooled(Instant::now());
                 let no_desktop = p.fresh_zero_round.is_some()
                     && self
                         .ports
@@ -1106,7 +1104,6 @@ impl Service {
         if w.source_job.is_none() && w.candidate_job.is_none() && w.cancelled.is_cancelled() {
             w.cancelled = CancelFlag::default();
         }
-        w.admit_fresh_zero(&store, SystemClock.now_unix(), Instant::now());
         if let Some(wake) = (!recovering)
             .then(|| w.next_source(Instant::now()))
             .flatten()
@@ -1181,7 +1178,7 @@ mod tests {
             let store = self.store.as_ref().unwrap();
             let watcher = self.auto_limit.as_mut().unwrap();
             let now = self.ports.clock.now_unix();
-            watcher.admit_fresh_zero(store, now, Instant::now());
+            watcher.admit_fresh_zero(store, now);
             let work = watcher.queued.take().expect("active account's zero proof");
             let quota = AccountQuota::from_json(&self.quota_results[email]).unwrap();
             let digest = credential_facts(&store.snapshot_path(email).unwrap())
@@ -1341,7 +1338,7 @@ mod tests {
             service.auto_limit = Some(Watcher::with_roots(store.codex_home().to_owned(), None));
             service.record_quota(&store, active, value);
             let watcher = service.auto_limit.as_mut().unwrap();
-            watcher.admit_fresh_zero(&store, now, Instant::now());
+            watcher.admit_fresh_zero(&store, now);
             let work = watcher.queued.take().expect("fresh zero admission");
             watcher.plan = prepare_candidates(
                 &store,
@@ -1386,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_zero_candidate_admission_honors_roster_cooldown_and_deduplication() {
+    fn fresh_zero_candidate_admission_honors_roster_and_skips_switch_cooldown() {
         let root = std::env::temp_dir().join(format!("nx-zero-quota-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
@@ -1418,11 +1415,9 @@ mod tests {
         let instant = Instant::now();
         watcher.last_switch = Some(instant);
         watcher.fresh_zero = Some(proof);
-        watcher.admit_fresh_zero(&store, 1001, instant + Duration::from_secs(1));
-        assert!(watcher.queued.is_none());
-        watcher.admit_fresh_zero(&store, 1002, instant + ZERO_COOLDOWN);
+        watcher.admit_fresh_zero(&store, 1001);
         assert_eq!(watcher.queued.take().unwrap().fresh_zero_round, Some(7));
-        watcher.admit_fresh_zero(&store, 1001, instant + HOT);
+        watcher.admit_fresh_zero(&store, 1001);
         assert!(watcher.queued.is_none());
         drop(watcher);
         let _ = std::fs::remove_dir_all(root);

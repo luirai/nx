@@ -183,6 +183,7 @@ struct Verified {
     asset: Option<String>,
     authorization: Option<&'static str>,
     landing: bool,
+    manifest_entry: Option<String>,
 }
 
 struct Bucket {
@@ -769,6 +770,12 @@ fn verify(
     let url = target_parts.next().unwrap_or("");
     let asset = target_parts.next().map(str::to_owned);
     let extra = target_parts.next();
+    if !upgrade && request.method == "GET" && asset.is_none() && url == "/manifest.webmanifest" {
+        return Ok(Some(Verified {
+            manifest_entry: Some("/".to_owned()),
+            ..Default::default()
+        }));
+    }
     if !upgrade
         && request.method == "GET"
         && (url == "/"
@@ -791,6 +798,15 @@ fn verify(
     };
     decode_wire(id, Some(16))?;
     decode_wire(p, Some(16))?;
+    if !upgrade && request.method == "GET" && path == "manifest.webmanifest" {
+        if asset.is_some() {
+            return Err(CheckError::Invalid);
+        }
+        return Ok(Some(Verified {
+            manifest_entry: Some(format!("/h/{id}/{p}/")),
+            ..Default::default()
+        }));
+    }
     if path.chars().any(|c| matches!(c, '?' | '#' | '%'))
         || path.contains("..")
         || path.contains("//")
@@ -823,6 +839,12 @@ fn verify(
         // A newly registered slot proves this host is online. Without it an
         // absent registration can simply mean the host is still reconnecting.
         Some("expired")
+    } else if upgrade && matches!(path, "v2/control" | "v2/frames") {
+        Some(if host_id.is_some() {
+            "host_reconnecting"
+        } else {
+            "host_offline"
+        })
     } else {
         return Ok(None);
     };
@@ -850,6 +872,9 @@ fn verify(
     if !cookie.is_empty() {
         decode_wire(cookie, Some(71))?;
     }
+    if upgrade && authorization.is_some() && cookie.is_empty() {
+        return Ok(None);
+    }
     if path == "v2/pair" {
         state.rate(now_ms, &format!("pair{key}"), 4.0, 8.0)?;
     }
@@ -867,6 +892,7 @@ fn verify(
         asset,
         authorization,
         landing: false,
+        manifest_entry: None,
     }))
 }
 
@@ -1019,7 +1045,7 @@ fn cleanup_host(state: &mut State, host: Host) {
             }
             StreamKind::Control { phone } => {
                 *controls = controls.saturating_sub(1);
-                phone.close(1013);
+                phone.close_reason(1013, "host_reconnecting");
             }
             StreamKind::Frames {
                 phone,
@@ -1031,7 +1057,7 @@ fn cleanup_host(state: &mut State, host: Host) {
                 if let Some(frame) = frame {
                     frame.terminate();
                 }
-                phone.close(1013);
+                phone.close_reason(1013, "host_reconnecting");
             }
         }
     }
@@ -1099,12 +1125,13 @@ fn handle_http(
             if query.is_some_and(|q| q != format!("v={version}")) {
                 return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
             }
-            let mime = if name.ends_with(".js") {
-                "text/javascript"
-            } else {
-                "text/css"
+            if name == "manifest.webmanifest" && version == context.assets.version() {
+                return HttpOutcome::Reply(Reply::text(404, "", "text/plain"));
+            }
+            let Some(body) = assets.get(name) else {
+                return HttpOutcome::Reply(Reply::text(404, "", "text/plain"));
             };
-            let mut reply = Reply::bytes(200, assets.get(name).unwrap_or_default().to_vec(), mime);
+            let mut reply = Reply::bytes(200, body.to_vec(), crate::assets::content_type(name));
             reply.immutable = true;
             return HttpOutcome::Reply(reply);
         }
@@ -1141,6 +1168,21 @@ fn handle_http(
             "text/html",
         ));
     }
+    if let Some(entry) = info.manifest_entry {
+        let body = context
+            .assets
+            .get("manifest.webmanifest")
+            .filter(|_| context.assets.is_complete())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+        return HttpOutcome::Reply(match body {
+            Some(template) => Reply::bytes(
+                200,
+                template.replace("__NX_ENTRY__", &entry).into_bytes(),
+                "application/manifest+json",
+            ),
+            None => Reply::text(503, "", "application/manifest+json"),
+        });
+    }
     let file = if info.path.is_empty() {
         "index.html"
     } else {
@@ -1163,13 +1205,7 @@ fn handle_http(
         let Some(assets) = assets else {
             return HttpOutcome::Reply(Reply::text(409, "", "text/plain"));
         };
-        let content_type = if file.ends_with(".js") {
-            "text/javascript"
-        } else if file.ends_with(".css") {
-            "text/css"
-        } else {
-            "text/html"
-        };
+        let content_type = crate::assets::content_type(file);
         let body = assets.get(file).unwrap_or(&[]).to_vec();
         return HttpOutcome::Reply(Reply::bytes(200, body, content_type));
     }
@@ -1724,7 +1760,7 @@ fn mobile_attach(
     state: &mut State,
     info: &Verified,
     ws: &Arc<WsConn>,
-) -> Result<(String, u64, bool), ()> {
+) -> Result<(String, u64, bool), (u16, &'static str)> {
     let State {
         hosts,
         attachments,
@@ -1734,13 +1770,16 @@ fn mobile_attach(
         ..
     } = state;
     let frames = info.path == "v2/frames";
-    let host_id = info.host_id.clone().ok_or(())?;
-    if info.cookie.is_empty() {
-        return Err(());
+    if let Some(reason) = info.authorization {
+        return Err((1013, reason));
     }
-    let host = hosts.get_mut(&host_id).ok_or(())?;
+    let host_id = info.host_id.clone().ok_or((1013, "host_offline"))?;
+    if info.cookie.is_empty() {
+        return Err((1008, "authorization_required"));
+    }
+    let host = hosts.get_mut(&host_id).ok_or((1013, "host_reconnecting"))?;
     if !host.ws.is_open() {
-        return Err(());
+        return Err((1013, "host_reconnecting"));
     }
     let same: Vec<(String, bool, bool)> = host
         .streams
@@ -1748,15 +1787,15 @@ fn mobile_attach(
         .filter(|stream| stream.p == info.p && stream.has_phone())
         .map(|stream| (stream.path.clone(), stream.has_token(), stream.ready))
         .collect();
-    if same.iter().any(|(path, _, _)| *path == info.path) {
-        return Err(());
-    }
     if frames {
         let control_ready = same
             .iter()
             .any(|(_, has_token, ready)| !has_token && *ready);
-        if host.video || *videos >= 4 || !control_ready {
-            return Err(());
+        if host.video || *videos >= 4 {
+            return Err((4009, "busy"));
+        }
+        if !control_ready {
+            return Err((1013, "control_unavailable"));
         }
     } else {
         let host_controls = host
@@ -1764,12 +1803,19 @@ fn mobile_attach(
             .values()
             .filter(|stream| stream.has_phone() && !stream.has_token())
             .count();
-        if *controls >= 32 || host_controls >= 4 {
-            return Err(());
+        if *controls >= 32
+            || host_controls >= 4
+            || same
+                .iter()
+                .filter(|(path, _, _)| *path == info.path)
+                .count()
+                >= 2
+        {
+            return Err((4009, "busy"));
         }
     }
     let Some(id) = alloc_stream_id(next_stream_id) else {
-        return Err(());
+        return Err((1013, "control_unavailable"));
     };
     let token = if frames {
         Some(crypto::random_base64url(32))
@@ -1911,16 +1957,17 @@ fn run_mobile(
             .unwrap_or_else(|error| error.into_inner());
         mobile_attach(&mut state, &info, &ws)
     };
-    let Ok((host_id, stream_id, frames)) = attached else {
-        {
+    let (host_id, stream_id, frames) = match attached {
+        Ok(attached) => attached,
+        Err((code, reason)) => {
             let mut state = context
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.peers.remove(&ws_id);
+            ws.close_reason(code, reason);
+            return;
         }
-        ws.terminate();
-        return;
     };
     let mut fragments = FragState::default();
     loop {

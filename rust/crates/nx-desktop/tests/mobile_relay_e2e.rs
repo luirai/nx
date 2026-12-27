@@ -394,7 +394,7 @@ mod service_regressions {
         ]));
         let mut client = Client::new(ORIGIN.into(), host.clone(), MemoryCounters);
         client.authenticate(&mut wire, &encode(&[22; 32])).unwrap();
-        client.unlocked(true, &mut state);
+        client.unlocked(true);
         let slots = || Slot::new(ORIGIN, &host, &name, [42; 32], [53; 32]).unwrap();
         client.bind(slots(), 120).unwrap();
         let phone = slots();
@@ -608,7 +608,7 @@ fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let session = request(state, desktop, &get("/v2/session", &cookie), 105);
     assert_eq!(session.code, 200);
     let session = data(&session);
-    assert_eq!(session.as_object().unwrap().len(), 6);
+    assert_eq!(session.as_object().unwrap().len(), 7);
     assert_eq!(session.str_at("route"), Some("wifi"));
     assert_eq!(session.bool_at("write"), Some(true));
     (cookie, session.str_at("csrf").unwrap().to_owned())
@@ -764,6 +764,49 @@ fn http_rejection_matrix_and_assets() {
         assert_eq!(module.code, 200, "{name}");
         assert!(!asset.body.is_empty(), "{name}");
         assert_eq!(module.body, asset.body, "{name}");
+    }
+    let base = format!("/assets/{version}/");
+    assert!(html.contains("rel=\"manifest\" href=\"./manifest.webmanifest\""));
+    assert!(html.contains("rel=\"apple-touch-icon\" sizes=\"180x180\""));
+    let manifest = request(
+        &mut state,
+        &mut desktop,
+        &get("/manifest.webmanifest", ""),
+        226,
+    );
+    assert_eq!(manifest.code, 200);
+    let mut wire = Vec::new();
+    manifest.write(&mut wire, Mode::Private).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json"));
+    let manifest = Json::parse_bytes(&manifest.body).unwrap();
+    assert_eq!(manifest.str_at("name"), Some("ChatGPTnx"));
+    assert_eq!(manifest.str_at("short_name"), Some("nx"));
+    assert_eq!(manifest.str_at("display"), Some("standalone"));
+    assert_eq!(manifest.str_at("start_url"), Some("/"));
+    assert_eq!(manifest.str_at("scope"), Some("/"));
+    for size in [32u32, 180, 192, 512] {
+        let name = format!("nx-icon-{size}.png");
+        let icon = request(
+            &mut state,
+            &mut desktop,
+            &get(&format!("{base}{name}"), ""),
+            226,
+        );
+        assert_eq!(icon.code, 200, "{name}");
+        wire.clear();
+        icon.write(&mut wire, Mode::Private).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
+        assert_eq!(&icon.body[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&icon.body[16..20], &size.to_be_bytes());
+        assert_eq!(&icon.body[20..24], &size.to_be_bytes());
+        if size >= 192 {
+            assert!(manifest
+                .get("icons")
+                .and_then(Json::as_array)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.str_at("src") == Some(format!("{base}{name}").as_str())));
+        }
     }
 }
 
@@ -1112,7 +1155,7 @@ mod relay {
             if client.authenticate(&mut wire, &encode(&[22; 32])).is_err() {
                 continue;
             }
-            client.unlocked(true, &mut state);
+            client.unlocked(true);
             if fresh {
                 let name = encode(&[31; 16]);
                 let slot = Slot::new(&origin, &host, &name, [42; 32], [53; 32]).unwrap();
@@ -1290,7 +1333,7 @@ mod relay {
         let ticket = state
             .issue(Mode::Relay, ORIGIN, Some(names[0].clone()), 100)
             .unwrap();
-        client.unlocked(true, &mut state);
+        client.unlocked(true);
         let inbox = dir.0.join("inbox");
         let mut carrier = Host {
             client,
@@ -1437,7 +1480,7 @@ mod relay {
                 .client
                 .authenticate(&mut carrier.wire, &encode(&secret))
                 .unwrap();
-            carrier.client.unlocked(true, &mut carrier.state);
+            carrier.client.unlocked(true);
             let bindings = carrier
                 .client
                 .restored_bindings(&carrier.state, 103)

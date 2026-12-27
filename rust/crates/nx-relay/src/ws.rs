@@ -307,6 +307,12 @@ impl WsConn {
         self.send_close_payload(&payload);
     }
 
+    pub fn close_reason(&self, code: u16, reason: &str) {
+        let mut payload = code.to_be_bytes().to_vec();
+        payload.extend_from_slice(reason.as_bytes());
+        self.send_close_payload(&payload);
+    }
+
     pub fn echo_close(&self, payload: &[u8]) {
         let payload = if payload.len() >= 2 {
             payload.to_vec()

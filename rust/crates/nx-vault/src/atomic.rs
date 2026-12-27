@@ -105,6 +105,7 @@ where
         private,
         preserve_times_ns,
         verify,
+        true,
         win32::secure_path,
     )
 }
@@ -127,6 +128,7 @@ fn atomic_replace_with_parent_hardener<F, H>(
     private: bool,
     preserve_times_ns: Option<(u64, u64)>,
     verify: F,
+    secure_parent: bool,
     harden_parent: H,
 ) -> Result<()>
 where
@@ -140,7 +142,7 @@ where
         // Harden a newly created directory immediately. An existing directory
         // is only hardened after a successful replacement so a failed write
         // never leaves modified ACLs behind.
-        if private && !parent_existed {
+        if private && secure_parent && !parent_existed {
             win32::secure_path(parent)?;
         }
     }
@@ -187,7 +189,7 @@ where
         match fs::rename(&temp, &path) {
             Ok(()) => {
                 guard.armed = false;
-                if private && parent_existed {
+                if private && secure_parent && parent_existed {
                     if let Some(parent) = path.parent() {
                         if let Err(error) = harden_parent(parent) {
                             return Err(committed_acl_error(error));
@@ -215,6 +217,19 @@ where
 
 pub fn atomic_replace(path: &Path, data: &[u8], private: bool) -> Result<()> {
     atomic_replace_with(path, data, private, None, |_| Ok(()))
+}
+
+/// Write a private file into a directory the user selected for export.
+pub fn atomic_export(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_replace_with_parent_hardener(
+        path,
+        data,
+        true,
+        None,
+        |_| Ok(()),
+        false,
+        win32::secure_path,
+    )
 }
 
 /// Exclusive cross-process lock for a metadata/ledger lock file.
@@ -304,6 +319,7 @@ mod tests {
             true,
             None,
             |_| Ok(()),
+            true,
             |parent| {
                 assert_eq!(parent, assert_safe_path(&folder).unwrap().as_path());
                 Err(Error::credential("synthetic parent ACL denial"))
