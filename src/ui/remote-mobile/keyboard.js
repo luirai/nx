@@ -198,7 +198,7 @@ export function keyboard(send,can,note,transfer,typing){
   const enabled=()=>available()&&!uncertain&&!sheet.inert;
   // This local guard never grants control or sends a pointer command.
   let uncertain=false,confirmButton;
-  const pending=[];
+  let pending=[];
   let flight;
   function pump(){
     if(flight||!pending.length)return;
@@ -221,13 +221,13 @@ export function keyboard(send,can,note,transfer,typing){
   }
   const invalid=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u;
   const validText=value=>value&&!invalid.test(value)&&Array.from(value).length<=256;
-  function input(kind,value,shortcut=false,accepted,operation){
+  function input(kind,value,shortcut=false,accepted,operation,repeatPress){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(kind==='text'&&!validText(value)){
       note('这段文字无法输入');return false;
     }
     if(pending.length>=32){failed();return false}
-    pending.push({kind,value,accepted,operation,at:performance.now()});
+    pending.push({kind,value,accepted,operation,repeatPress,at:performance.now()});
     pump();
     return true;
   }
@@ -244,26 +244,30 @@ export function keyboard(send,can,note,transfer,typing){
     revision++;clearTimeout(holdGuard);press=null;
     stopArrow();
   }
-  let arrow,arrowClick=0;
+  let arrow,arrowClick;
   function stopArrow(){
-    if(!arrow)return;
-    clearTimeout(arrow.timer);
-    if(arrow.repeating)arrowClick=performance.now()+350;
+    const hold=arrow;
+    if(!hold)return;
     arrow=null;
+    clearTimeout(hold.timer);
+    pending=pending.filter(item=>item.repeatPress!==hold);
+    if(hold.repeating)arrowClick={key:hold.key,until:performance.now()+350};
   }
   const arrows=$('arrowKeys');
   arrows.addEventListener('pointerdown',e=>{
     const key=e.target.closest('button[data-key^="Arrow"]');
     if(!key||key.disabled||!e.isPrimary||e.button!==0||!available()||uncertain||submitting||composing)return;
     stopArrow();
+    if(arrowClick?.key===key)arrowClick=null;
     key.setPointerCapture(e.pointerId);
     const hold=arrow={key,id:e.pointerId};
     function repeat(){
-      if(arrow!==hold||!available()||submitting||composing||key.disabled){stopArrow();return}
+      if(arrow!==hold)return;
+      if(!available()||submitting||composing||key.disabled){stopArrow();return}
       hold.repeating=true;
       if(!input('key',key.dataset.key,true,()=>{
         if(arrow===hold)hold.timer=setTimeout(repeat,45);
-      },false))stopArrow();
+      },false,hold))stopArrow();
     }
     hold.timer=setTimeout(repeat,400);
   });
@@ -271,7 +275,10 @@ export function keyboard(send,can,note,transfer,typing){
     if(arrow?.id===e.pointerId)stopArrow();
   });
   arrows.addEventListener('click',e=>{
-    if(e.detail&&performance.now()<arrowClick){e.preventDefault();e.stopImmediatePropagation()}
+    if(!e.detail||!arrowClick?.key.contains(e.target)||performance.now()>=arrowClick.until)return;
+    arrowClick=null;
+    e.preventDefault();
+    e.stopImmediatePropagation();
   },true);
   let composing=false,draftTarget='',draftSession='',submitting=false;
   const drafts=new Map();

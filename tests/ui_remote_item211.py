@@ -1,5 +1,6 @@
 """Drive the production mobile UI in Chrome with a controlled desktop peer."""
 import base64
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ from PIL import Image
 from playwright.sync_api import Error, expect
 
 from ui_remote_mobile_hd import SOCKETS
-from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, grant, select_editor
+from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, fn_bar, grant, select_editor, setup, stage
 from ui_remote_mobile_startup import ORIGIN, fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -31,6 +32,63 @@ def assert_sheet_arch(image, top):
     assert max(image.getpixel((5, y))) < 45, 'Paper escaped the left corner of the sheet'
     assert max(image.getpixel((image.width-6, y))) < 45, 'Paper escaped the right corner of the sheet'
     assert min(image.getpixel((image.width//2, y))) > 220, 'The middle of the arch should remain filled'
+
+
+@contextmanager
+def arrow_controls(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        stage(page)
+        fn_bar(page)
+        cdp = context.new_cdp_session(page)
+        def touch(direction=None):
+            points = []
+            if direction:
+                box = page.locator(f'#arrowKeys [data-key=Arrow{direction}]').bounding_box()
+                points = [{'x': box['x'] + box['width']/2, 'y': box['y'] + box['height']/2}]
+            cdp.send('Input.dispatchTouchEvent',
+                     {'type': 'touchStart' if points else 'touchEnd', 'touchPoints': points})
+        yield page, touch
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_arrow_release_with_late_ack(browser):
+    with arrow_controls(browser) as (page, touch):
+        touch('Up')
+        touch()
+        first = page.wait_for_function("() => commands.find(m=>m.type==='key'&&m.value==='ArrowUp')").json_value()
+        touch('Right')
+        # The repeat becomes eligible while the Up tap still owns the receipt slot.
+        page.wait_for_timeout(480)
+        touch()
+        keys = "() => commands.filter(m=>m.type==='key').map(m=>m.value)"
+        assert page.evaluate(keys) == ['ArrowUp']
+        page.evaluate("m=>deliver({...m,type:'ack'})", first)
+        page.wait_for_timeout(120)
+        assert page.evaluate(keys) == ['ArrowUp'], 'A late ACK sent a repeat from the released press'
+
+
+def check_arrow_tap_after_other_hold(browser):
+    with arrow_controls(browser) as (page, touch):
+        page.evaluate("""() => {
+          window.addEventListener('pointerup', e => {
+            if(e.target.closest('#arrowKeys [data-key="ArrowRight"]')) window.arrowReleasedAt = e.timeStamp;
+          }, true);
+          window.addEventListener('click', e => {
+            if(e.target.closest('#arrowKeys [data-key="ArrowLeft"]')) window.arrowTapDelay = e.timeStamp - arrowReleasedAt;
+          }, true);
+        }""")
+        touch('Right')
+        first = page.wait_for_function("() => commands.find(m=>m.type==='key'&&m.value==='ArrowRight')").json_value()
+        touch()
+        touch('Left')
+        touch()
+        assert 0 <= page.evaluate('arrowTapDelay') < 350, 'The other key must be tapped within the suppression window'
+        page.evaluate("m=>deliver({...m,type:'ack'})", first)
+        keys = page.evaluate("commands.filter(m=>m.type==='key').map(m=>m.value)")
+        assert keys == ['ArrowRight', 'ArrowLeft'], 'The second direction must send once after the held key receipt'
 
 
 def exercise(browser, output=None):
@@ -359,4 +417,7 @@ if __name__ == '__main__':
     if destination:
         destination.mkdir(parents=True, exist_ok=True)
     with browser_session(sys.argv[1]) as chrome:
+        check_arrow_release_with_late_ack(chrome)
+        check_arrow_tap_after_other_hold(chrome)
+        print('Arrow repeats stop on release and the next direction tap sends once')
         exercise(chrome, destination)
