@@ -383,6 +383,14 @@ fn run(args: &[String]) -> i32 {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--elevated-input-helper")
+    {
+        let result = nx_win::in_process::input::elevation::run_helper(&args[1..]);
+        return std::process::ExitCode::from(u8::from(result.is_err()));
+    }
     std::process::ExitCode::from(run(&args) as u8)
 }
 

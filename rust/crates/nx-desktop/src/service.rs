@@ -434,6 +434,7 @@ pub struct Service {
     preferred_route: String,
     auto_path: bool,
     mobile_enabled: bool,
+    remote_continuity: Arc<crate::remote_continuity::Continuity>,
     mobile_started: bool,
     mobile_retry_at: Option<std::time::Instant>,
     mobile_load_retry: Option<std::time::Instant>,
@@ -772,6 +773,7 @@ impl Service {
             preferred_route: String::new(),
             auto_path: true,
             mobile_enabled: false,
+            remote_continuity: Arc::default(),
             mobile_started: false,
             mobile_retry_at: None,
             mobile_load_retry: None,
@@ -1923,6 +1925,7 @@ impl Service {
             #[cfg(windows)]
             mobile.set_media(crate::remote_media_channel::MediaChannels::native(
                 self.pauses.remote_input.clone(),
+                self.remote_continuity.clone(),
             ));
             #[cfg(windows)]
             if let Some(store) = self.store.as_ref() {
@@ -1947,6 +1950,17 @@ impl Service {
             return;
         };
         let path = store.data_dir().join("mobile.json");
+        if let Ok(settings) = std::fs::read(store.data_dir().join("remote-continuity.json")) {
+            if settings.len() <= 8192 {
+                if let Some(settings) = Json::parse_bytes(&settings)
+                    .ok()
+                    .as_ref()
+                    .and_then(crate::remote_continuity::Settings::parse)
+                {
+                    self.remote_continuity.replace(settings);
+                }
+            }
+        }
         (self.default_relay, self.preferred_route) =
             crate::relay_client::legacy_relay(store.data_dir()).unwrap_or_default();
         let raw = match std::fs::read(path) {
@@ -2477,6 +2491,17 @@ impl Service {
         let action = args.first().and_then(Json::as_str).unwrap_or("status");
         let data = args.get(1);
         let text = |name| data.and_then(|row| row.str_at(name)).unwrap_or_default();
+        if action == "discover-tray" {
+            return Json::object([(
+                "apps",
+                Json::Array(
+                    crate::remote_continuity::tray_names()
+                        .into_iter()
+                        .map(Json::from)
+                        .collect(),
+                ),
+            )]);
+        }
         if action == "interfaces" {
             return Json::object([(
                 "interfaces",
@@ -2571,6 +2596,28 @@ impl Service {
             }
             match action {
                 "status" => (),
+                "configure-continuity" => {
+                    if let Some(settings) = data.and_then(crate::remote_continuity::Settings::parse)
+                    {
+                        let saved = self.store.as_ref().is_some_and(|store| {
+                            settings.json().to_bytes().is_ok_and(|bytes| {
+                                store
+                                    .write_raw_private(
+                                        &store.data_dir().join("remote-continuity.json"),
+                                        &bytes,
+                                    )
+                                    .is_ok()
+                            })
+                        });
+                        if saved {
+                            self.remote_continuity.replace(settings);
+                        } else {
+                            error = "无法保存远控设置";
+                        }
+                    } else {
+                        error = "请检查应用白名单（每项最多 16 个应用）";
+                    }
+                }
                 "auto-path" => {
                     if let Some(value) = data.and_then(|v| v.bool_at("enabled")) {
                         self.auto_path = value;
@@ -2903,6 +2950,23 @@ impl Service {
                 Json::Bool(enabled && (!self.mobile_listeners.is_empty() || relay_ready)),
             ),
             ("deviceManagementReady", Json::Bool(true)),
+            (
+                "continuitySettings",
+                self.remote_continuity.settings().json(),
+            ),
+            (
+                "elevationState",
+                Json::from({
+                    #[cfg(windows)]
+                    {
+                        self.remote_continuity.elevation.status()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        "idle"
+                    }
+                }),
+            ),
         ])
     }
 

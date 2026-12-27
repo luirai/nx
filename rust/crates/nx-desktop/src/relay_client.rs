@@ -375,7 +375,12 @@ impl<C: Counters> Client<C> {
                 if let Some(status) = channel
                     .connection
                     .as_ref()
-                    .and_then(|channel| channel.pending_status())
+                    .filter(|_| channel.auth.live())
+                    .and_then(|channel| {
+                        channel
+                            .pending_status()
+                            .or_else(|| channel.pending_notification())
+                    })
                 {
                     let slot = self
                         .slots

@@ -148,6 +148,22 @@ pub trait CapturePipeline {
 }
 
 pub trait MediaBackend: Send + Sync {
+    fn tray_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn invoke_tray(&self, _: String, _: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    fn tray_icons(&self, _: Vec<String>) -> std::collections::BTreeMap<String, Vec<u8>> {
+        Default::default()
+    }
+    fn app_details(&self, windows: &[WindowEntry]) -> Vec<(WindowId, String, Option<Vec<u8>>)> {
+        let _ = windows;
+        Vec::new()
+    }
+    fn elevated_target(&self, _: WindowId) -> bool {
+        false
+    }
     fn clear_focus(&self) {}
     fn physical_input(&self) -> bool {
         false
@@ -499,6 +515,7 @@ pub struct MediaChannels {
     closing: Arc<AtomicBool>,
     delivery_generation: Arc<DeliveryGeneration>,
     input: Arc<Mutex<InputGuard>>,
+    continuity: Arc<crate::remote_continuity::Continuity>,
 }
 
 type DesktopAvailability = dyn Fn() -> bool + Send + Sync;
@@ -536,6 +553,9 @@ struct TargetStatus {
 }
 
 struct State {
+    continuity: Arc<crate::remote_continuity::Continuity>,
+    #[cfg(windows)]
+    elevation_owner: Option<String>,
     #[cfg(windows)]
     panel: Option<Arc<panel::Map>>,
     media: RemoteMedia,
@@ -566,13 +586,29 @@ struct State {
 }
 
 impl State {
-    fn revoke_channels(&mut self) {
+    fn revoke_channels(&mut self, desktop_protection: bool) {
+        #[cfg(windows)]
+        self.revoke_helper(desktop_protection);
+        #[cfg(not(windows))]
+        let _ = desktop_protection;
         if let Some((_, lease)) = self.control.take() {
             lease.revoke();
         }
         if let Some(lease) = self.frames.take() {
             lease.revoke();
         }
+    }
+
+    #[cfg(windows)]
+    fn revoke_helper(&mut self, desktop_protection: bool) {
+        // An approved runas request crosses the secure-desktop transition.
+        // The newly constructed helper accepts no input until Default returns
+        // and the same paired owner establishes a new media and input lease.
+        if desktop_protection && !self.paused() && self.continuity.elevation.status() == "pending" {
+            return;
+        }
+        self.continuity.elevation.disable();
+        self.elevation_owner = None;
     }
 
     fn paused(&self) -> bool {
@@ -704,6 +740,16 @@ impl State {
             && (self.desktop_available)()
             && self.control.as_ref().is_some_and(|(_, lease)| lease.live())
             && self.frames.as_ref().is_some_and(|lease| lease.live())
+    }
+
+    fn control_live(&self, lease: &Arc<ChannelLease>) -> bool {
+        lease.live()
+            && !self.paused()
+            && (self.desktop_available)()
+            && self
+                .control
+                .as_ref()
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, lease))
     }
 
     fn input_authorized<T>(
@@ -896,6 +942,22 @@ impl State {
         };
         if protected {
             status.reason = "protected";
+            #[cfg(windows)]
+            self.revoke_helper(true);
+        }
+        let elevated = !protected
+            && status
+                .window
+                .is_some_and(|window| self.backend.elevated_target(window));
+        #[cfg(windows)]
+        let helper_state = self.continuity.elevation.status();
+        #[cfg(not(windows))]
+        let helper_state = "idle";
+        let elevation_required = elevated && helper_state != "ready";
+        if elevation_required
+            && matches!(status.reason, "ready" | "focus_lost" | "input_unavailable")
+        {
+            status.reason = "elevated_window";
         }
         if self.status.as_ref() != Some(&status) {
             self.status_seq += 1;
@@ -915,7 +977,13 @@ impl State {
             reply.set("media_epoch", Json::Int(status.media_epoch as i64));
             reply.set("generation", Json::Int(status.generation as i64));
             reply.set("epoch", Json::Int(status.generation as i64));
-            reply.set("protection", Json::Int(status.generation as i64));
+            if elevation_required {
+                reply.set("protection", "elevated_window".into());
+                reply.set("elevationAvailable", Json::Bool(helper_state != "noConsentPrompt"));
+                reply.set("elevationPending", Json::Bool(helper_state == "pending"));
+            } else {
+                reply.set("protection", Json::Int(status.generation as i64));
+            }
         }
     }
 
@@ -1178,6 +1246,16 @@ impl State {
                 } else {
                     message.bool_at("automatic") == Some(true)
                 };
+                #[cfg(windows)]
+                if self.backend.elevated_target(active.window) {
+                    let (owner, _) = self.control.as_ref().ok_or(denied)?;
+                    self.elevation_owner = Some(owner.clone());
+                    if !self.continuity.request_elevation() {
+                        receipt.set("type", "focus".into());
+                        receipt.set("error", "elevated_window".into());
+                        return Ok(receipt);
+                    }
+                }
                 if self.media.acquire_input(automatic).is_err() {
                     receipt.set("type", Json::from("focus"));
                     return Ok(receipt);
@@ -1712,8 +1790,12 @@ impl MediaChannels {
         let closing = Arc::new(AtomicBool::new(false));
         let delivery_generation = Arc::new(DeliveryGeneration::default());
         let input = Arc::new(Mutex::new(input));
+        let continuity = Arc::new(crate::remote_continuity::Continuity::default());
         Self {
             state: Arc::new(Mutex::new(State {
+                continuity: continuity.clone(),
+                #[cfg(windows)]
+                elevation_owner: None,
                 #[cfg(windows)]
                 panel: None,
                 media: RemoteMedia::with_input(input.clone()),
@@ -1747,19 +1829,34 @@ impl MediaChannels {
             input,
             closing,
             delivery_generation,
+            continuity,
         }
     }
 
     #[cfg(windows)]
-    pub(crate) fn native(pause: Arc<AtomicBool>) -> Self {
-        let native = Native::default();
-        Self::with_gate(
+    pub(crate) fn native(
+        pause: Arc<AtomicBool>,
+        continuity: Arc<crate::remote_continuity::Continuity>,
+    ) -> Self {
+        let native = Native {
+            continuity: continuity.clone(),
+            ..Native::default()
+        };
+        let mut channels = Self::with_gate(
             native.clone(),
             InputGuard::native(native),
             pause,
             crate::mobile_ws::interactive_desktop,
             true,
-        )
+        );
+        channels.lock().continuity = continuity.clone();
+        channels.continuity = continuity;
+        channels
+    }
+
+    pub(crate) fn tray_catalogue(&self) -> Vec<Json> {
+        let backend = self.lock().backend.clone();
+        self.continuity.tray_catalogue(backend.as_ref())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1780,7 +1877,7 @@ impl MediaChannels {
 
     pub(crate) fn revoke(&self) {
         let mut state = self.lock();
-        state.revoke_channels();
+        state.revoke_channels(false);
         state.stop();
         #[cfg(windows)]
         if state.media.retry_cleanup().is_ok() {
@@ -1801,7 +1898,7 @@ impl MediaChannels {
         if let Some((_, control)) = &state.control {
             let _ = control.protected.set(status);
         }
-        state.revoke_channels();
+        state.revoke_channels(true);
         state.stop();
         state.worker = None;
         state.waiting = false;
@@ -1867,6 +1964,8 @@ impl MediaChannels {
     pub(crate) fn stop_admission(&self) {
         let _submit = self.delivery_generation.lock();
         self.closing.store(true, Ordering::Release);
+        #[cfg(windows)]
+        self.continuity.elevation.disable();
     }
 
     pub(crate) fn shutdown_input(&self, deadline: Instant) -> io::Result<()> {
@@ -1955,9 +2054,17 @@ impl MediaChannels {
                 if let Some((_, previous)) = &state.control {
                     previous.taken_over.store(true, Ordering::Release);
                 }
-                state.revoke_channels();
+                state.revoke_channels(false);
                 state.stop();
                 state.media.retry_cleanup()?;
+            }
+            #[cfg(windows)]
+            if state
+                .elevation_owner
+                .as_deref()
+                .is_some_and(|owner| owner != id)
+            {
+                state.revoke_helper(false);
             }
             if let Some(frames) = state.frames.take() {
                 frames.revoke();
@@ -1993,6 +2100,7 @@ impl MediaChannels {
             hub: self.clone(),
             lease,
             control,
+            notices: Mutex::default(),
         })
     }
 }
@@ -2001,9 +2109,33 @@ pub(crate) struct Connection {
     hub: MediaChannels,
     lease: Arc<ChannelLease>,
     control: bool,
+    notices: Mutex<crate::remote_continuity::NoticePoll>,
 }
 
 impl Connection {
+    pub(crate) fn pending_notification(&self) -> Option<Json> {
+        if !self.control {
+            return None;
+        }
+        let backend = {
+            let state = self.hub.lock();
+            if !state.control_live(&self.lease)
+                || state.viewer.paused
+                || state.viewer.deadline.is_some_and(|at| state.now() >= at)
+            {
+                *self.notices.lock().ok()? = Default::default();
+                return None;
+            }
+            state.backend.clone()
+        };
+        let notice = self
+            .notices
+            .lock()
+            .ok()?
+            .take(&self.hub.continuity, backend.as_ref())?;
+        self.hub.lock().control_live(&self.lease).then_some(notice)
+    }
+
     pub(crate) fn viewer_hello(&self, hello: &Json) {
         if !self.control {
             return;
@@ -2391,6 +2523,26 @@ impl Connection {
 
     pub(crate) fn reply(&self, message: &Json) -> io::Result<Option<Json>> {
         let kind = message.str_at("type").unwrap_or("");
+        if self.control && kind == "wakeTrayApp" {
+            let id = message
+                .str_at("id")
+                .filter(|id| id.len() <= 64)
+                .ok_or(ErrorKind::InvalidData)?;
+            let backend = self.hub.lock().backend.clone();
+            let hub = self.hub.clone();
+            let lease = self.lease.clone();
+            let active = move || {
+                let state = hub.lock();
+                state.control_live(&lease)
+                    && !state.viewer.paused
+                    && !state.viewer.view_only
+                    && state
+                        .viewer
+                        .deadline
+                        .is_none_or(|deadline| state.now() < deadline)
+            };
+            return Ok(Some(self.hub.continuity.wake(backend.as_ref(), id, active)));
+        }
         if self.control && kind == "selectTarget" {
             return self.select_target(message);
         }
@@ -3040,6 +3192,11 @@ impl Drop for Connection {
                 .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
         {
             state.control = None;
+            #[cfg(windows)]
+            {
+                let desktop_protection = !(state.desktop_available)();
+                state.revoke_helper(desktop_protection);
+            }
             if let Some(lease) = state.frames.take() {
                 lease.revoke();
             }
@@ -3159,9 +3316,11 @@ fn event(value: &Json) -> io::Result<Event> {
 #[cfg(windows)]
 #[derive(Clone, Default)]
 struct Native {
+    continuity: Arc<crate::remote_continuity::Continuity>,
     focus: EditProbe,
     scenes: SceneHistory,
     selected: Option<(WindowId, nx_win::in_process::WindowScene)>,
+    elevated_input: Option<WindowId>,
 }
 
 #[cfg(windows)]
@@ -3199,6 +3358,36 @@ struct NativePipeline {
 
 #[cfg(windows)]
 impl MediaBackend for Native {
+    fn tray_names(&self) -> Vec<String> {
+        nx_win::in_process::tray::names().unwrap_or_default()
+    }
+
+    fn invoke_tray(&self, name: String, allowed: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
+        nx_win::in_process::tray::invoke(name, allowed)
+    }
+
+    fn tray_icons(&self, names: Vec<String>) -> std::collections::BTreeMap<String, Vec<u8>> {
+        nx_win::in_process::tray::icons(names).unwrap_or_default()
+    }
+
+    fn app_details(&self, windows: &[WindowEntry]) -> Vec<(WindowId, String, Option<Vec<u8>>)> {
+        let ids: Vec<_> = windows
+            .iter()
+            .filter(|row| !row.id.is_display())
+            .take(64)
+            .map(|row| row.id)
+            .collect();
+        let metadata = nx_win::in_process::window_details(ids.clone());
+        ids.into_iter()
+            .zip(metadata)
+            .filter_map(|(id, row)| Some((id, row.app?, row.png)))
+            .collect()
+    }
+
+    fn elevated_target(&self, target: WindowId) -> bool {
+        nx_win::in_process::input::elevation::is_elevated_window(target)
+    }
+
     fn physical_input(&self) -> bool {
         nx_win::in_process::input::physical::blocked()
     }
@@ -3806,6 +3995,9 @@ impl InputController for Native {
     }
 
     fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
+        if self.elevated_target(target) && self.continuity.elevation.status() != "ready" {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         nx_win::in_process::input::acquire(target, automatic)
     }
 
@@ -3835,17 +4027,30 @@ impl InputController for Native {
         if input::physical::blocked() && !matches!(event, Event::Up(_)) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        match event {
+        let inject = || match event {
             Event::Move { x, y } => input::move_pointer(scene, *x, *y),
             Event::Down(Held::Mouse(button)) => input::mouse_button(Some(scene), *button, true),
             Event::Down(Held::Key(key)) => input::keyboard(Some(scene), *key, true),
             // A press may open or dismiss a popup before its matching up.
             // InputGuard only forwards releases of buttons we actually hold.
-            Event::Up(held) => self.release(*held),
+            Event::Up(_) => unreachable!("releases use the held-input ledger"),
             Event::Wheel(delta) => input::wheel(scene, *delta),
             Event::HorizontalWheel(delta) => input::horizontal_wheel(scene, *delta),
             Event::Text(text) => input::text(scene, text),
             Event::Click(_) | Event::Drag { .. } => Err(ErrorKind::InvalidInput.into()),
+        };
+        if let Event::Up(held) = event {
+            return self.release(*held);
+        }
+        if self.elevated_target(target) {
+            if self.continuity.elevation.status() != "ready" {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            self.elevated_input = Some(target);
+            input::elevation::for_target(self.continuity.elevation.clone(), target, inject)
+        } else {
+            self.elevated_input = None;
+            inject()
         }
     }
 
@@ -3854,9 +4059,19 @@ impl InputController for Native {
         if !crate::mobile_ws::interactive_desktop() {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        match held {
+        let release = || match held {
             Held::Mouse(button) => input::mouse_button(None, button, false),
             Held::Key(key) => input::keyboard(None, key, false),
+        };
+        if let Some(target) = self.elevated_input {
+            if self.continuity.elevation.status() == "ready" {
+                input::elevation::for_target(self.continuity.elevation.clone(), target, release)
+            } else {
+                // A disconnected helper releases its own ledger before exiting.
+                Ok(())
+            }
+        } else {
+            release()
         }
     }
 }
@@ -3936,6 +4151,38 @@ mod tests {
             Arc::default(),
         );
         (control, frames, permit)
+    }
+
+    #[test]
+    fn elevated_target_reports_protection_on_both_control_status_messages() {
+        struct Elevated;
+        impl MediaBackend for Elevated {
+            fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+                Fixture.windows()
+            }
+
+            fn open(&self, window: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+                Fixture.open(window)
+            }
+
+            fn elevated_target(&self, window: WindowId) -> bool {
+                window == WINDOW
+            }
+        }
+        let hub = MediaChannels::new(Elevated, Fixture);
+        let (control, _frames, _permit) = channels(&hub);
+        control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+        let status = control.pending_status().unwrap();
+        let ping = control.reply(&response("ping")).unwrap().unwrap();
+        for (reply, kind) in [(status, "targetStatus"), (ping, "pong")] {
+            let message = Json::parse_bytes(&reply.to_bytes().unwrap()).unwrap();
+            assert_eq!(message.str_at("type"), Some(kind));
+            assert_eq!(message.str_at("protection"), Some("elevated_window"));
+            assert_eq!(message.bool_at("elevationAvailable"), Some(true));
+            assert_eq!(message.bool_at("elevationPending"), Some(false));
+            assert!(message.int_at("generation").is_some());
+            assert_eq!(message.str_at("windowId"), Some(window_id(WINDOW).as_str()));
+        }
     }
 
     fn continuity(kind: &str, seq: i64) -> Json {

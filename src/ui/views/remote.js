@@ -31,6 +31,7 @@ window.NXRemote = (() => {
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', mode = '', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
+  let trayDiscovered = null;
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -59,10 +60,11 @@ window.NXRemote = (() => {
     // the affordance, so the card must not disappear on its own.
     return expiredPair?.mode===mode ? expiredPair : null;
   }
-  function enter(ctx) {
+  async function enter(ctx) {
     entering = true;
     waitingForRoute = true;
-    return perform(ctx,'recheck');
+    await perform(ctx,'recheck');
+    if (ctx.active() && state.continuitySettings?.tray) await discoverTray(ctx);
   }
   function remainingSeconds() {
     const pair = currentPair();
@@ -165,7 +167,49 @@ window.NXRemote = (() => {
       ${state.stopSave==='pending'?'<p class="section-note remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list surface-card">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
-    return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};
+    return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list+continuitySettings(locked)};
+  }
+
+  function continuitySettings(locked) {
+    const settings = state.continuitySettings;
+    if (!settings) return '';
+    const toggle = (label, key, note='') => `<div class="remote-feature-row">
+      <div><strong>${label}</strong>${note ? `<small>${note}</small>` : ''}</div>
+      ${command(settings[key] ? '开启' : '关闭', 'feature-toggle',
+        `role="switch" aria-checked="${settings[key]}" aria-label="${label}" data-feature="${key}" ${locked}`)}
+    </div>`;
+    const selected = new Set(settings.trayApps);
+    const tray = [...new Set([...settings.trayApps, ...(trayDiscovered || [])])];
+    const helperStates = {pending:'正在等待 Windows 确认', ready:'助手正在运行',
+      denied:'未能启动，可关闭后重新开启', noConsentPrompt:'当前 Windows 策略未启用提权确认'};
+    const noticeApps = settings.notificationApps.map(name => command(
+      esc(name)+' ×','notice-remove',`data-name="${esc(name)}" aria-label="移除 ${esc(name)}" ${locked}`
+    )).join('');
+    return `<section class="remote-devices" aria-labelledby="remote-features-title">
+      <h3 id="remote-features-title" class="section-heading">远控设置</h3>
+      <div class="remote-features surface-card">
+        <div class="remote-feature">
+          ${toggle('电脑通知同步到手机','notifications','只同步应用名和新通知提示')}
+          <div class="remote-feature-apps">${noticeApps}
+            <input id="remote-notice-app" maxlength="96" aria-label="关注应用名称" placeholder="应用名称" ${locked}>
+            ${command('添加','notice-add',locked)}
+          </div>
+        </div>
+        <div class="remote-feature">
+          ${toggle('托盘常驻应用唤醒','tray')}
+          <div class="remote-feature-apps">
+            ${tray.map(name => command(esc(name),'tray-select',
+              `data-name="${esc(name)}" aria-pressed="${selected.has(name)}" ${locked}`)).join('')}
+            ${command('扫描托盘','tray-scan',locked)}
+            ${trayDiscovered?.length === 0 ? '<small role="status">未发现可唤醒的托盘应用</small>' : ''}
+          </div>
+        </div>
+        <div class="remote-feature">
+          ${toggle('管理员窗口控制','elevated','首次操作管理员窗口时需在电脑上确认 Windows UAC，空闲时助手自动退出。')}
+          ${settings.elevated && helperStates[state.elevationState] ? `<small role="status">${helperStates[state.elevationState]}</small>` : ''}
+        </div>
+      </div>
+    </section>`;
   }
 
   function panel(symbol,title,content,actions='') {
@@ -397,10 +441,46 @@ window.NXRemote = (() => {
     }
   }
 
+  async function discoverTray(ctx) {
+    if (running) return;
+    const epoch = generation, request = ctx.api('remote_connection','discover-tray');
+    running = request;
+    ctx.render();
+    try {
+      const result = await request;
+      if (!Array.isArray(result.apps)) throw Error();
+      if (epoch===generation && ctx.active()) trayDiscovered = result.apps;
+    } catch {
+      if (epoch===generation && ctx.active()) ctx.notify('无法读取托盘应用',{tone:'error'});
+    } finally {
+      if (running===request) running=null;
+      if (epoch===generation && ctx.active()) ctx.render();
+    }
+  }
+
   async function handle(button, ctx, root) {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
+    if (action==='tray-scan') return discoverTray(ctx);
+    if (['feature-toggle','notice-add','notice-remove','tray-select'].includes(action)) {
+      const settings = {...state.continuitySettings};
+      const {name,feature} = button.dataset;
+      if (action==='feature-toggle') settings[feature] = !settings[feature];
+      if (action==='notice-add') {
+        const app = root.querySelector('#remote-notice-app')?.value.trim();
+        if (!app) {root.querySelector('#remote-notice-app')?.focus();return;}
+        if (settings.notificationApps.some(name=>name.toLowerCase()===app.toLowerCase())) return;
+        settings.notificationApps = [...settings.notificationApps,app];
+      }
+      if (action==='notice-remove') settings.notificationApps = settings.notificationApps.filter(app=>app!==name);
+      if (action==='tray-select') settings.trayApps = settings.trayApps.includes(name)
+        ? settings.trayApps.filter(app=>app!==name) : [...settings.trayApps,name];
+      await perform(ctx,'configure-continuity',settings);
+      if (feature==='tray' && settings.tray && state.continuitySettings?.tray && ctx.active())
+        await discoverTray(ctx);
+      return;
+    }
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
     if(action==='registration')return ctx.copy(button,state.registration);
     if (action==='toggle') {

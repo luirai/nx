@@ -1,6 +1,8 @@
+#[cfg(target_pointer_width = "64")]
+pub mod elevation;
 pub mod physical;
 
-use super::{scene::Rect, verify_window, WindowId, WindowScene};
+use super::{WindowId, WindowScene, scene::Rect, verify_window};
 use std::io;
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +81,14 @@ unsafe extern "system" {
 }
 
 fn send(inputs: &[Input]) -> io::Result<()> {
+    #[cfg(target_pointer_width = "64")]
+    if let Some(result) = elevation::route(inputs) {
+        return result;
+    }
+    send_local(inputs)
+}
+
+fn send_local(inputs: &[Input]) -> io::Result<()> {
     // SAFETY: the contiguous array contains inputs in Win32 INPUT layout.
     let sent = unsafe {
         SendInput(

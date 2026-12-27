@@ -453,6 +453,21 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
     if media.is_some() {
         list.set("continuity", Json::from("v1"));
     }
+    if let Some(media) = media {
+        let mut tray = media.tray_catalogue();
+        let base_size = list.to_bytes().map_or(32_768, |bytes| bytes.len());
+        let mut icon_budget = 4096usize.saturating_sub(base_size);
+        for entry in &mut tray {
+            if let Some(icon) = entry.str_at("iconDataUrl") {
+                if icon.len() > icon_budget {
+                    entry.set("iconDataUrl", Json::Null);
+                } else {
+                    icon_budget -= icon.len();
+                }
+            }
+        }
+        list.set("trayApps", Json::Array(tray));
+    }
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
         let (_ids, mut windows) = catalog_rows(windows);
         #[cfg(windows)]
@@ -871,7 +886,10 @@ impl Channel {
                 expired = Some(now + Duration::from_secs(10));
             }
             if let Some(channel) = &connection {
-                if let Some(status) = channel.pending_status() {
+                if let Some(status) = channel
+                    .pending_status()
+                    .or_else(|| channel.pending_notification())
+                {
                     send(
                         stream,
                         1,

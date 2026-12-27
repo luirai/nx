@@ -60,6 +60,7 @@ mod mobile_adapters;
 #[cfg(windows)]
 pub mod relay_winhttp;
 
+mod remote_continuity;
 pub mod remote_input;
 pub mod remote_media;
 

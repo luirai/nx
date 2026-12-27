@@ -1,0 +1,806 @@
+use crate::remote_media_channel::{MediaBackend, window_id};
+use nx_vault::{base64, json::Json};
+use nx_win::{WindowEntry, WindowId};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex, OnceLock, mpsc},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Settings {
+    notifications: bool,
+    notification_apps: Vec<String>,
+    tray: bool,
+    tray_apps: Vec<String>,
+    pub(crate) elevated: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            notifications: false,
+            notification_apps: vec!["ChatGPT".into(), "Orca".into()],
+            tray: false,
+            tray_apps: vec![],
+            elevated: false,
+        }
+    }
+}
+
+fn key(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty()
+        && name.chars().count() <= 96
+        && name.len() <= 192
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }))
+    .then(|| name.to_lowercase())
+}
+
+impl Settings {
+    pub(crate) fn parse(value: &Json) -> Option<Self> {
+        fn names(value: &Json, field: &str) -> Option<Vec<String>> {
+            let rows = value.get(field)?.as_array()?;
+            if rows.len() > 16 {
+                return None;
+            }
+            let mut seen = BTreeSet::new();
+            let mut names = Vec::new();
+            for row in rows {
+                let name = row.as_str()?.trim();
+                if seen.insert(key(name)?) {
+                    names.push(name.to_owned());
+                }
+            }
+            Some(names)
+        }
+        Some(Self {
+            notifications: value.bool_at("notifications")?,
+            notification_apps: names(value, "notificationApps")?,
+            tray: value.bool_at("tray")?,
+            tray_apps: names(value, "trayApps")?,
+            elevated: value.bool_at("elevated")?,
+        })
+    }
+
+    pub(crate) fn json(&self) -> Json {
+        Json::object([
+            ("notifications", self.notifications.into()),
+            (
+                "notificationApps",
+                Json::Array(
+                    self.notification_apps
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
+            ("tray", self.tray.into()),
+            (
+                "trayApps",
+                Json::Array(self.tray_apps.iter().map(|s| s.as_str().into()).collect()),
+            ),
+            ("elevated", self.elevated.into()),
+        ])
+    }
+}
+
+fn tray_id(name: &str) -> Option<String> {
+    let name = key(name)?;
+    let digest = nx_vault::sha256::sha256(name.as_bytes());
+    Some(format!("tray:{}", nx_vault::sha256::hex(&digest[..16])))
+}
+
+fn unique_names(names: Vec<String>) -> Vec<String> {
+    let mut entries = BTreeMap::new();
+    for name in names {
+        if let Some(key) = key(&name) {
+            entries
+                .entry(key)
+                .and_modify(|value| *value = None)
+                .or_insert(Some(name));
+        }
+    }
+    entries.into_values().flatten().collect()
+}
+
+pub(crate) fn tray_names() -> Vec<String> {
+    #[cfg(windows)]
+    let names = nx_win::in_process::tray::names().unwrap_or_default();
+    #[cfg(not(windows))]
+    let names = Vec::new();
+    unique_names(names)
+}
+
+#[derive(Default)]
+pub(crate) struct Continuity {
+    settings: Mutex<Settings>,
+    #[cfg(windows)]
+    pub(crate) elevation: Arc<nx_win::in_process::input::elevation::Client>,
+}
+
+impl Continuity {
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn replace(&self, next: Settings) {
+        let mut settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(windows)]
+        if !next.elevated {
+            self.elevation.disable();
+        }
+        *settings = next;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn request_elevation(&self) -> bool {
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !settings.elevated {
+            return false;
+        }
+        self.elevation.request();
+        self.elevation.status() == "ready"
+    }
+
+    pub(crate) fn tray_catalogue(&self, backend: &dyn MediaBackend) -> Vec<Json> {
+        let settings = self.settings();
+        if !settings.tray {
+            return vec![];
+        }
+        let allowed: BTreeSet<_> = settings
+            .tray_apps
+            .iter()
+            .filter_map(|name| key(name))
+            .collect();
+        let windows = backend.windows().unwrap_or_default();
+        let details = details(backend, &windows);
+        let names: Vec<_> = unique_names(backend.tray_names())
+            .into_iter()
+            .filter(|name| {
+                key(name).is_some_and(|normalized| allowed.contains(&normalized))
+                    && !details.iter().any(|(_, label, _)| key(label) == key(name))
+            })
+            .collect();
+        let icons = backend.tray_icons(names.clone());
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let icon = icons.get(&name).and_then(|bytes| png_url(bytes));
+                Some(Json::object([
+                    ("id", tray_id(&name)?.into()),
+                    ("name", name.as_str().into()),
+                    ("label", name.as_str().into()),
+                    ("kind", "tray".into()),
+                    ("iconDataUrl", icon.map_or(Json::Null, Json::from)),
+                ]))
+            })
+            .collect()
+    }
+
+    pub(crate) fn wake(
+        self: &Arc<Self>,
+        backend: &dyn MediaBackend,
+        id: &str,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Json {
+        let permitted = |settings: &Settings| {
+            settings.tray
+                && settings
+                    .tray_apps
+                    .iter()
+                    .any(|name| tray_id(name).as_deref() == Some(id))
+        };
+        let result = (|| {
+            if !active() || !permitted(&self.settings()) {
+                return Err("not_allowed");
+            }
+            let name = unique_names(backend.tray_names())
+                .into_iter()
+                .find(|name| tray_id(name).as_deref() == Some(id))
+                .ok_or("tray_unavailable")?;
+            let before = backend.windows().map_err(|_| "tray_unavailable")?;
+            let (existing, _) = locate(&name, &details(backend, &before));
+            if let Some(window) = existing {
+                return Ok(window);
+            }
+            let continuity = self.clone();
+            let wake_id = id.to_owned();
+            let active = Arc::new(active);
+            let live = active.clone();
+            backend
+                .invoke_tray(
+                    name.clone(),
+                    Box::new(move || {
+                        live() && {
+                            let settings = continuity.settings();
+                            settings.tray
+                                && settings
+                                    .tray_apps
+                                    .iter()
+                                    .any(|name| tray_id(name).as_deref() == Some(wake_id.as_str()))
+                        }
+                    }),
+                )
+                .map_err(|_| "tray_unavailable")?;
+            let deadline = Instant::now() + Duration::from_millis(1400);
+            while active() && permitted(&self.settings()) && Instant::now() < deadline {
+                let after = backend.windows().unwrap_or_default();
+                let fresh: Vec<_> = after
+                    .into_iter()
+                    .filter(|row| !before.iter().any(|old| old.id == row.id))
+                    .collect();
+                if let (Some(window), _) = locate(&name, &details(backend, &fresh)) {
+                    return Ok(window);
+                }
+                std::thread::sleep(Duration::from_millis(90));
+            }
+            Err("window_not_found")
+        })();
+        Json::object([
+            ("type", "trayWakeResult".into()),
+            ("id", id.into()),
+            ("ok", result.is_ok().into()),
+            (
+                "windowId",
+                result.map_or(Json::Null, |window| window_id(window).into()),
+            ),
+            ("reason", result.err().unwrap_or("").into()),
+        ])
+    }
+}
+
+type Details = Vec<(WindowId, String, Option<String>)>;
+
+fn details(backend: &dyn MediaBackend, windows: &[WindowEntry]) -> Details {
+    backend
+        .app_details(windows)
+        .into_iter()
+        .map(|(id, name, png)| (id, name, png.as_deref().and_then(png_url)))
+        .collect()
+}
+
+fn png_url(bytes: &[u8]) -> Option<String> {
+    (bytes.len() <= 1800).then(|| format!("data:image/png;base64,{}", base64::encode(bytes)))
+}
+
+fn locate(name: &str, details: &Details) -> (Option<WindowId>, Option<String>) {
+    let normalized = key(name);
+    let mut matches = details
+        .iter()
+        .filter(|(_, label, _)| key(label) == normalized);
+    let Some((id, _, icon)) = matches.next() else {
+        return (None, None);
+    };
+    let window = matches.next().is_none().then_some(*id);
+    (window, icon.clone())
+}
+
+const FILETIME_EPOCH: i64 = 116_444_736_000_000_000;
+
+fn filetime() -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    FILETIME_EPOCH + (now.as_nanos() / 100) as i64
+}
+
+fn notification_app<'a>(handler: &str, allowed: &'a [String]) -> Option<&'a str> {
+    let identity = handler.to_lowercase();
+    let basename = identity.rsplit(['\\', '/']).next().unwrap_or_default();
+    let basename = basename.strip_suffix(".exe").unwrap_or(basename);
+    allowed
+        .iter()
+        .find(|name| {
+            key(name).is_some_and(|name| {
+                name == identity
+                    || name == basename
+                    || match name.as_str() {
+                        "chatgpt" => {
+                            identity.starts_with("openai.chatgpt-desktop_")
+                                && identity.contains('!')
+                        }
+                        "orca" => identity == "com.stablyai.orca",
+                        _ => false,
+                    }
+            })
+        })
+        .map(String::as_str)
+}
+
+struct Notice {
+    id: i64,
+    arrival: i64,
+    handler: String,
+    display_name: Option<String>,
+    icon: Option<String>,
+}
+
+impl Notice {
+    fn app<'a>(&self, allowed: &'a [String]) -> Option<&'a str> {
+        notification_app(&self.handler, allowed).or_else(|| {
+            let name = key(self.display_name.as_deref()?)?;
+            allowed
+                .iter()
+                .find(|app| key(app).as_deref() == Some(name.as_str()))
+                .map(String::as_str)
+        })
+    }
+}
+
+struct NoticeJob {
+    after: (i64, i64),
+    allowed: Vec<String>,
+    reply: mpsc::Sender<Vec<Notice>>,
+}
+
+fn schedule_notices(job: NoticeJob) -> bool {
+    static WORKER: OnceLock<Option<mpsc::SyncSender<NoticeJob>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<NoticeJob>(1);
+            std::thread::Builder::new()
+                .name("nx-notices".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let mut names = BTreeMap::new();
+                    #[cfg(windows)]
+                    let mut icons = BTreeMap::new();
+                    #[cfg(windows)]
+                    let mut refreshed = Instant::now();
+                    for job in rx {
+                        let mut rows = match read_notices(job.after) {
+                            Ok(rows) => rows,
+                            Err(error)
+                                if error.is_unknown()
+                                    && !matches!(
+                                        error,
+                                        crate::sqlite_ro::SqliteError::WalUnavailable(_)
+                                    ) =>
+                            {
+                                vec![]
+                            }
+                            Err(_) => compatibility_notices(job.after),
+                        };
+                        #[cfg(windows)]
+                        if refreshed.elapsed() >= Duration::from_secs(120)
+                            || names.len() >= 128
+                            || icons.len() >= 128
+                        {
+                            names.clear();
+                            icons.clear();
+                            refreshed = Instant::now();
+                        }
+                        for row in &mut rows {
+                            #[cfg(windows)]
+                            {
+                                if row.display_name.is_none() && row.app(&job.allowed).is_none() {
+                                    row.display_name = names
+                                        .entry(row.handler.clone())
+                                        .or_insert_with(|| {
+                                            nx_win::in_process::notification_app_name(&row.handler)
+                                        })
+                                        .clone();
+                                }
+                                if row.app(&job.allowed).is_some() {
+                                    row.icon = icons
+                                        .entry(row.handler.clone())
+                                        .or_insert_with(|| {
+                                            nx_win::in_process::notification_app_icon(&row.handler)
+                                                .as_deref()
+                                                .and_then(png_url)
+                                        })
+                                        .clone();
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = (&row, &job.allowed);
+                        }
+                        let _ = job.reply.send(rows);
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+        .is_some_and(|worker| worker.try_send(job).is_ok())
+}
+
+fn compatibility_notices(after: (i64, i64)) -> Vec<Notice> {
+    #[cfg(windows)]
+    return nx_win::in_process::notifications::recent(after)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| Notice {
+            id: row.id,
+            arrival: row.filetime,
+            handler: row.app_id,
+            display_name: row.display_name,
+            icon: None,
+        })
+        .collect();
+    #[cfg(not(windows))]
+    {
+        let _ = after;
+        Vec::new()
+    }
+}
+
+fn read_notices(after: (i64, i64)) -> Result<Vec<Notice>, crate::sqlite_ro::SqliteError> {
+    use crate::sqlite_ro::{ReadOnlyConnection, SqlValue, SqliteError};
+    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+        SqliteError::Unavailable("Windows notification directory unavailable".into())
+    })?;
+    let path =
+        std::path::PathBuf::from(local).join("Microsoft/Windows/Notifications/wpndatabase.db");
+    // A missing sidecar means the live database is unavailable for this poll.
+    let connection = ReadOnlyConnection::open_live_wal(&path)?;
+    let rows = connection.query(
+        "SELECT n.Id, n.ArrivalTime, h.PrimaryId
+           FROM Notification AS n JOIN NotificationHandler AS h ON h.RecordId = n.HandlerId
+          WHERE (n.ArrivalTime, n.Id) > (?1, ?2)
+            AND n.Type IN ('toast', 'toastCondensed')
+            AND h.HandlerType IN ('app:desktop', 'app:immersive')
+          ORDER BY n.ArrivalTime, n.Id LIMIT 64",
+        &[SqlValue::Integer(after.0), SqlValue::Integer(after.1)],
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(Notice {
+                id: row.int("Id")?,
+                arrival: row.int("ArrivalTime")?,
+                handler: row
+                    .str("PrimaryId")
+                    .filter(|name| name.len() <= 512)
+                    .unwrap_or_default()
+                    .to_owned(),
+                display_name: None,
+                icon: None,
+            })
+        })
+        .collect())
+}
+
+fn notification(
+    row: Notice,
+    settings: &Settings,
+    details: &Details,
+    tray: &[Json],
+) -> Option<Json> {
+    let app = row.app(&settings.notification_apps)?;
+    let (window, icon) = locate(app, details);
+    let tray_item = window
+        .is_none()
+        .then(|| {
+            tray.iter()
+                .find(|row| row.str_at("name").and_then(key) == key(app))
+        })
+        .flatten();
+    Some(Json::object([
+        ("type", "hostNotification".into()),
+        ("id", format!("notif-{}-{}", row.arrival, row.id).into()),
+        ("app", app.into()),
+        ("title", app.into()),
+        ("body", "有一条新通知".into()),
+        (
+            "iconDataUrl",
+            icon.map(Json::from)
+                .or_else(|| tray_item?.get("iconDataUrl").cloned())
+                .filter(|value| !value.is_null())
+                .or_else(|| row.icon.map(Json::from))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "windowId",
+            window.map_or(Json::Null, |id| window_id(id).into()),
+        ),
+        (
+            "trayAppId",
+            tray_item
+                .and_then(|item| item.get("id"))
+                .cloned()
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "ts",
+            Json::Int(row.arrival.saturating_sub(FILETIME_EPOCH) / 10_000),
+        ),
+    ]))
+}
+
+pub(crate) struct NoticePoll {
+    settings: Option<Settings>,
+    after: (i64, i64),
+    worker: Option<mpsc::Receiver<Vec<Notice>>>,
+    ready: VecDeque<Notice>,
+    seen: VecDeque<i64>,
+    next: Instant,
+}
+
+impl Default for NoticePoll {
+    fn default() -> Self {
+        Self {
+            settings: None,
+            after: (filetime(), i64::MAX),
+            worker: None,
+            ready: VecDeque::new(),
+            seen: VecDeque::new(),
+            next: Instant::now(),
+        }
+    }
+}
+
+impl NoticePoll {
+    fn ingest(&mut self, rows: Vec<Notice>) {
+        for row in rows {
+            let cursor = (row.arrival, row.id);
+            if cursor <= self.after {
+                continue;
+            }
+            self.after = cursor;
+            if !self.seen.contains(&row.id) {
+                self.seen.push_back(row.id);
+                if self.seen.len() > 256 {
+                    self.seen.pop_front();
+                }
+                self.ready.push_back(row);
+            }
+        }
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        runtime: &Continuity,
+        backend: &dyn MediaBackend,
+    ) -> Option<Json> {
+        let settings = runtime.settings();
+        if !settings.notifications {
+            if self.settings.is_some() {
+                *self = Self::default();
+            }
+            return None;
+        }
+        if self.settings.as_ref() != Some(&settings) {
+            *self = Self::default();
+            self.settings = Some(settings.clone());
+        }
+        if let Some(worker) = &self.worker {
+            match worker.try_recv() {
+                Ok(rows) => {
+                    self.worker = None;
+                    self.ingest(rows);
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => self.worker = None,
+            }
+        }
+        while let Some(row) = self.ready.pop_front() {
+            if let Some(app) = row.app(&settings.notification_apps) {
+                let details = details(backend, &backend.windows().unwrap_or_default());
+                let tray = if settings.tray && locate(app, &details).0.is_none() {
+                    runtime.tray_catalogue(backend)
+                } else {
+                    vec![]
+                };
+                if runtime.settings() != settings {
+                    return None;
+                }
+                return notification(row, &settings, &details, &tray);
+            }
+        }
+        let now = Instant::now();
+        if now >= self.next {
+            self.next = now + Duration::from_secs(2);
+            let after = self.after;
+            let (send, recv) = mpsc::channel();
+            if schedule_notices(NoticeJob {
+                after,
+                allowed: settings.notification_apps,
+                reply: send,
+            }) {
+                self.worker = Some(recv);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    const WINDOW: WindowId = WindowId {
+        hwnd: 17,
+        pid: 6,
+        created_filetime: 10,
+    };
+
+    #[derive(Default)]
+    struct Tray {
+        invoked: AtomicBool,
+        ambiguous: bool,
+    }
+
+    impl MediaBackend for Tray {
+        fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+            Ok(if self.invoked.load(Ordering::Acquire) {
+                vec![WindowEntry {
+                    id: WINDOW,
+                    title: "A private window title".into(),
+                }]
+            } else {
+                vec![]
+            })
+        }
+
+        fn open(
+            &self,
+            _: WindowId,
+        ) -> io::Result<Box<dyn crate::remote_media_channel::CapturePipeline>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn app_details(&self, windows: &[WindowEntry]) -> Vec<(WindowId, String, Option<Vec<u8>>)> {
+            windows
+                .iter()
+                .map(|row| (row.id, "FlClash".into(), Some(vec![1, 2, 3])))
+                .collect()
+        }
+
+        fn tray_names(&self) -> Vec<String> {
+            let mut names = vec!["FlClash".into(), "华为云盘".into()];
+            if self.ambiguous {
+                names.push("flclash".into());
+            }
+            names
+        }
+
+        fn tray_icons(&self, _: Vec<String>) -> BTreeMap<String, Vec<u8>> {
+            BTreeMap::from([("FlClash".into(), vec![1, 2, 3])])
+        }
+
+        fn invoke_tray(&self, _: String, allowed: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
+            if !allowed() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.invoked.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn whitelist_round_trips_and_rejects_bad_names() {
+        let mut settings = Settings::default().json();
+        let loaded = Settings::parse(&settings).unwrap();
+        assert!(!loaded.notifications && !loaded.tray && !loaded.elevated);
+        assert_eq!(loaded.notification_apps, ["ChatGPT", "Orca"]);
+        settings.set(
+            "trayApps",
+            Json::Array(vec![" FlClash ".into(), "flclash".into()]),
+        );
+        assert_eq!(Settings::parse(&settings).unwrap().tray_apps, ["FlClash"]);
+        settings.set("trayApps", Json::Array(vec!["bad\nname".into()]));
+        assert!(Settings::parse(&settings).is_none());
+    }
+
+    #[test]
+    fn tray_requires_unique_whitelisted_identity_and_reads_back_the_window() {
+        let runtime = Arc::new(Continuity::default());
+        let tray = Tray::default();
+        let id = tray_id("FlClash").unwrap();
+        let denied = runtime.wake(&tray, &id, || true);
+        assert_eq!(denied.str_at("type"), Some("trayWakeResult"));
+        assert_eq!(denied.str_at("reason"), Some("not_allowed"));
+        runtime.replace(Settings {
+            tray: true,
+            tray_apps: vec!["flclash".into()],
+            ..Settings::default()
+        });
+        let list = runtime.tray_catalogue(&tray);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].str_at("id"), Some(id.as_str()));
+        assert_eq!(list[0].str_at("kind"), Some("tray"));
+        assert_eq!(
+            list[0].str_at("iconDataUrl"),
+            Some("data:image/png;base64,AQID")
+        );
+        assert_eq!(
+            runtime.wake(&tray, &id, || false).bool_at("ok"),
+            Some(false)
+        );
+        let ambiguous = Tray {
+            ambiguous: true,
+            ..Tray::default()
+        };
+        assert_eq!(
+            runtime.wake(&ambiguous, &id, || true).str_at("reason"),
+            Some("tray_unavailable")
+        );
+        assert!(!ambiguous.invoked.load(Ordering::Acquire));
+        let shown = runtime.wake(&tray, &id, || true);
+        assert_eq!(shown.bool_at("ok"), Some(true));
+        assert_eq!(shown.str_at("windowId"), Some(window_id(WINDOW).as_str()));
+        assert!(runtime.tray_catalogue(&tray).is_empty());
+    }
+
+    #[test]
+    fn notices_are_incremental_deduplicated_and_serialized_without_raw_content() {
+        let mut state = NoticePoll {
+            after: (FILETIME_EPOCH, 0),
+            ..NoticePoll::default()
+        };
+        let row = |id, timestamp: i64, handler: &str| Notice {
+            id,
+            arrival: FILETIME_EPOCH + timestamp * 10_000,
+            handler: handler.into(),
+            display_name: None,
+            icon: None,
+        };
+        state.ingest(vec![
+            row(1, 123, "C:\\Private\\Orca.exe"),
+            row(1, 125, "Orca"),
+            row(2, 130, "ImpersonatorOrca.exe"),
+        ]);
+        state.ingest(vec![
+            row(1, 125, "Orca"),
+            row(2, 130, "ImpersonatorOrca.exe"),
+        ]);
+        let options = Settings::default();
+        let details = vec![(
+            WINDOW,
+            "Orca".into(),
+            Some("data:image/png;base64,AQID".into()),
+        )];
+        let messages: Vec<_> = state
+            .ready
+            .drain(..)
+            .filter_map(|notice| notification(notice, &options, &details, &[]))
+            .collect();
+        assert_eq!(messages.len(), 1);
+        let bytes = messages[0].to_bytes().unwrap();
+        let parsed = Json::parse_bytes(&bytes).unwrap();
+        assert_eq!(parsed.str_at("type"), Some("hostNotification"));
+        assert_eq!(parsed.int_at("ts"), Some(123));
+        assert_eq!(parsed.str_at("app"), Some("Orca"));
+        assert_eq!(parsed.str_at("body"), Some("有一条新通知"));
+        assert_eq!(parsed.str_at("windowId"), Some(window_id(WINDOW).as_str()));
+        assert!(parsed.get("trayAppId").unwrap().is_null());
+        assert!(!String::from_utf8(bytes).unwrap().contains("Private"));
+    }
+
+    #[test]
+    fn compatibility_metadata_uses_the_same_allowlist_and_redacted_message() {
+        let new = || Notice {
+            id: 8,
+            arrival: FILETIME_EPOCH + 888_000,
+            handler: "OpenAI.Codex_2p2nqsd0c76g0!App".into(),
+            display_name: Some("ChatGPT".into()),
+            icon: None,
+        };
+        let settings = Settings::default();
+        let fallback = notification(new(), &settings, &vec![], &[]).unwrap();
+        assert_eq!(fallback.str_at("app"), Some("ChatGPT"));
+        assert_eq!(fallback.str_at("body"), Some("有一条新通知"));
+        let blocked = Settings {
+            notification_apps: vec!["Orca".into()],
+            ..settings
+        };
+        assert!(notification(new(), &blocked, &vec![], &[]).is_none());
+    }
+}

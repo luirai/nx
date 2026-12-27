@@ -675,6 +675,35 @@ fn package_icon(name: &[u16]) -> Option<Artwork> {
     }
 }
 
+/// Resolve installed app metadata without interpreting a handler as a file or URL.
+pub fn notification_app_name(handler: &str) -> Option<String> {
+    let installed = notification_item(handler)?;
+    let _apartment = Apartment::open().ok()?;
+    shell_name(&installed)
+}
+
+pub fn notification_app_icon(handler: &str) -> Option<Vec<u8>> {
+    let installed = notification_item(handler)?;
+    let _apartment = Apartment::open().ok()?;
+    let mut artwork = package_icon(&installed)?;
+    encode(&JpegEncoder::new().ok()?, &mut artwork.small)
+}
+
+fn notification_item(handler: &str) -> Option<Vec<u16>> {
+    if handler.len() > 160 || handler.is_empty() {
+        return None;
+    }
+    if handler.contains('!') {
+        return app_item(&handler.encode_utf16().chain([0]).collect::<Vec<_>>());
+    }
+    if !handler.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !handler.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!(r"shell:AppsFolder\{handler}").encode_utf16().chain([0]).collect())
+}
+
 fn pixels(window: WindowId) -> Option<Artwork> {
     // SAFETY: WM_GETICON and class icons are borrowed HICONs. No pointers are
     // sent to the app. Limit hung windows to 4 ms per attempt on this worker.
@@ -1012,6 +1041,97 @@ fn encode(encoder: &JpegEncoder, data: &mut [u8]) -> Option<Vec<u8>> {
         }
     }
     encoder.icon_png(data).ok()
+}
+
+#[derive(Default)]
+pub(super) struct RunningArtwork {
+    expires: Option<Instant>,
+    paths: HashMap<String, Option<Vec<u16>>>,
+    images: HashMap<String, Option<Vec<u8>>>,
+}
+
+impl RunningArtwork {
+    pub(super) fn icons(
+        &mut self,
+        names: &[String],
+    ) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let now = Instant::now();
+        if self.expires.is_none_or(|until| until <= now) {
+            self.paths = running_images();
+            self.images.clear();
+            self.expires = Some(now + Duration::from_secs(20));
+        }
+        let Ok(encoder) = JpegEncoder::new() else {
+            return Default::default();
+        };
+        names
+            .iter()
+            .take(16)
+            .filter_map(|name| {
+                let key = name.trim().to_lowercase();
+                let path = self.paths.get(&key)?.as_ref()?;
+                let image = self
+                    .images
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let mut artwork = executable_icon(path)?;
+                        encode(&encoder, &mut artwork.small)
+                    })
+                    .as_ref()?;
+                Some((name.clone(), image.clone()))
+            })
+            .collect()
+    }
+}
+
+fn running_images() -> HashMap<String, Option<Vec<u16>>> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32EnumProcesses(pids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    }
+    let mut paths = HashMap::new();
+    let mut session = 0;
+    let mut processes = [0u32; 2048];
+    let mut written = 0;
+    if unsafe {
+        ProcessIdToSessionId(std::process::id(), &mut session) == 0
+            || K32EnumProcesses(
+                processes.as_mut_ptr(),
+                size_of_val(&processes) as u32,
+                &mut written,
+            ) == 0
+    } {
+        return paths;
+    }
+    for &pid in processes.iter().take(written as usize / size_of::<u32>()) {
+        let mut other = 0;
+        if unsafe { ProcessIdToSessionId(pid, &mut other) } == 0 || other != session {
+            continue;
+        }
+        let Some(path) = local_image(pid) else {
+            continue;
+        };
+        let file = String::from_utf16_lossy(&path[..path.len() - 1]).to_lowercase();
+        let Some(stem) = std::path::Path::new(&file)
+            .file_stem()
+            .and_then(|part| part.to_str())
+        else {
+            continue;
+        };
+        if generic_host(stem) {
+            continue;
+        }
+        paths
+            .entry(stem.to_owned())
+            .and_modify(|prior: &mut Option<Vec<u16>>| {
+                if prior.as_ref().is_some_and(|prior| prior != &path) {
+                    *prior = None;
+                }
+            })
+            .or_insert(Some(path));
+    }
+    paths
 }
 
 type Request = (Vec<(usize, WindowId)>, mpsc::Sender<(usize, WindowDetails)>);

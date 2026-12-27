@@ -252,6 +252,17 @@ button.remote-refresh-btn {
 .remote-device-list:has(> .remote-empty) { --device-inset:0px; --surface-radius:var(--remote-control-radius); }
 .remote-device.remote-empty { padding:0 var(--space-5); justify-content:flex-start; color:var(--muted); font-size:var(--font-body); }
 
+.remote-features { padding: 0 var(--space-4); }
+.remote-feature { display:grid; gap:var(--space-2); padding:var(--space-3) 0; }
+.remote-feature + .remote-feature { border-top:var(--surface-stroke); }
+.remote-feature-row { display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); }
+.remote-feature-row strong { font-size:var(--font-body); }
+.remote-feature small { display:block; color:var(--muted); font-size:var(--font-small); }
+.remote-feature-apps { display:flex; align-items:center; flex-wrap:wrap; gap:var(--space-2); }
+.remote-feature-apps input { max-width:100%; width:8rem; color:var(--ink); background:var(--surface-2);
+  border:var(--surface-stroke); border-radius:var(--radius-compact); padding:4px 8px; }
+.remote-feature [aria-pressed="true"], .remote-feature [aria-checked="true"] { border-color:currentColor; }
+
 
 .sheet:is([data-page="connection"],[data-page^="connection-"]) .sheet-head { padding:0 var(--panel-edge); }
 .sheet:is([data-page="connection"],[data-page^="connection-"]) .sheet-body { padding:var(--space-3) var(--panel-edge) var(--panel-edge); }

@@ -614,7 +614,11 @@ mod encoder;
 pub use encoder::MftEncoder;
 
 mod icons;
-pub use icons::{application_identity, window_details, WindowDetails};
+pub mod tray;
+pub mod notifications;
+pub use icons::{
+    WindowDetails, application_identity, notification_app_icon, notification_app_name, window_details,
+};
 
 mod jpeg;
 pub use jpeg::{JpegEncoder, RasterFormat};

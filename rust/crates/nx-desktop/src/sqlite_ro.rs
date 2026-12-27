@@ -427,17 +427,29 @@ impl ReadOnlyConnection {
     }
 
     pub fn open_with_dll(dll_path: Option<&Path>, path: &Path) -> Result<Self, SqliteError> {
+        Self::open_mode(dll_path, path, false)
+    }
+
+    pub(crate) fn open_live_wal(path: &Path) -> Result<Self, SqliteError> {
+        Self::open_mode(None, path, true)
+    }
+
+    fn open_mode(
+        dll_path: Option<&Path>,
+        path: &Path,
+        live_wal: bool,
+    ) -> Result<Self, SqliteError> {
         let uri = sqlite_file_uri(path)?;
         #[cfg(windows)]
         {
             let mut uri = uri;
             let library = platform::Library::load(dll_path)?;
-            let inner = platform::Connection::open(library, path, &mut uri)?;
+            let inner = platform::Connection::open(library, path, &mut uri, live_wal)?;
             Ok(Self { uri, inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = (dll_path, path, uri);
+            let _ = (dll_path, path, uri, live_wal);
             Err(SqliteError::Unavailable(
                 "winsqlite3.dll is only available on Windows".to_owned(),
             ))
@@ -1121,7 +1133,12 @@ mod platform {
     }
 
     impl Connection {
-        pub fn open(library: Library, path: &Path, uri: &mut String) -> Result<Self, SqliteError> {
+        pub fn open(
+            library: Library,
+            path: &Path,
+            uri: &mut String,
+            live_wal: bool,
+        ) -> Result<Self, SqliteError> {
             let metadata = fs::metadata(path).map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => {
                     SqliteError::NotFound(format!("database does not exist: {}", path.display()))
@@ -1135,11 +1152,15 @@ mod platform {
                 )));
             }
             use std::os::windows::fs::OpenOptionsExt;
-            let immutable_guard = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1)
-                .open(path)
-                .ok();
+            let immutable_guard = (!live_wal)
+                .then(|| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(1)
+                        .open(path)
+                        .ok()
+                })
+                .flatten();
             let immutable_guard = immutable_guard.filter(|_| {
                 ["-wal", "-shm", "-journal"].into_iter().all(|suffix| {
                     let mut sidecar = path.as_os_str().to_os_string();
@@ -1165,6 +1186,15 @@ mod platform {
             } else {
                 None
             };
+            if live_wal {
+                let mut wal = path.as_os_str().to_os_string();
+                wal.push("-wal");
+                if shm_guard.is_none() || !Path::new(&wal).is_file() {
+                    return Err(SqliteError::WalUnavailable(
+                        "live SQLite WAL sidecars are unavailable".to_owned(),
+                    ));
+                }
+            }
             let c_uri = CString::new(uri.as_bytes()).map_err(|_| {
                 SqliteError::InvalidPath("SQLite URI contains a NUL byte".to_owned())
             })?;
