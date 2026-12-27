@@ -13,7 +13,7 @@ use std::{
 #[derive(Default)]
 pub(in crate::service) struct Cache {
     usage: Option<Arc<Usage>>,
-    work: Option<mpsc::Receiver<(i64, Json, ScanCache)>>,
+    work: Option<mpsc::Receiver<(i64, Option<Json>, ScanCache)>>,
     files: ScanCache,
     ready: HashMap<i64, (i64, Json)>,
 }
@@ -21,12 +21,16 @@ impl Cache {
     fn drain(&mut self, now: i64) {
         if let Some(rx) = &self.work {
             match rx.try_recv() {
-                Ok((period, data, files)) => {
-                    let mut files = files;
-                    self.usage = Some(Arc::new(std::mem::take(&mut files.usage)));
+                Ok((period, data, mut files)) => {
+                    // File stamps are reusable even if another file failed. Only
+                    // publish a complete scan, including its capture timestamp.
+                    let usage = std::mem::take(&mut files.usage);
+                    if let Some(report) = data {
+                        self.usage = Some(Arc::new(usage));
+                        self.ready.insert(period, (now, report));
+                    }
                     self.files = files;
                     self.work = None;
-                    self.ready.insert(period, (now, data));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.work = None,
                 _ => {}
@@ -120,7 +124,10 @@ impl Cache {
             std::thread::spawn(move || {
                 let start = local_day(now - (days - 1) * 86400);
                 let end = local_day(now);
-                let mut report = scan_cached(roots, &start, &end, &mut files);
+                let Some(mut report) = try_scan_cached(roots, &start, &end, &mut files) else {
+                    let _ = tx.send((days, None, files));
+                    return;
+                };
                 if let Some(data) = path.parent() {
                     adapters::remember(data, &mut report, &start, &end);
                 }
@@ -140,7 +147,7 @@ impl Cache {
                     }
                 }
                 files.usage.captured = now;
-                let _ = tx.send((days, report, files));
+                let _ = tx.send((days, Some(report), files));
             });
         }
     }
@@ -562,12 +569,47 @@ fn scan(roots: Vec<(&'static str, PathBuf)>, start: &str, end: &str) -> Json {
     scan_cached(roots, start, end, &mut ScanCache::default())
 }
 
+#[cfg(test)]
 fn scan_cached(
     roots: Vec<(&'static str, PathBuf)>,
     start: &str,
     end: &str,
     cache: &mut ScanCache,
 ) -> Json {
+    try_scan_cached(roots, start, end, cache).expect("complete fixture scan")
+}
+
+// Missing optional roots are normal. After enumeration, losing access to
+// any entry makes absence ambiguous and must not produce ledger deletions.
+fn next_file(root: &Path, paths: &mut Vec<PathBuf>) -> io::Result<Option<PathBuf>> {
+    while let Some(path) = paths.pop() {
+        match nx_vault::atomic::assert_safe_path(&path) {
+            Ok(_) => {}
+            Err(nx_vault::Error::Io(error)) => return Err(error),
+            Err(_) => continue, // Exclude links and reparse points as before.
+        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if path == root && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                paths.push(entry?.path());
+            }
+        } else if metadata.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn try_scan_cached(
+    roots: Vec<(&'static str, PathBuf)>,
+    start: &str,
+    end: &str,
+    cache: &mut ScanCache,
+) -> Option<Json> {
     cache.usage = Usage::default();
     let mut totals = BTreeMap::<&str, Totals>::new();
     let mut labels = BTreeMap::new();
@@ -595,20 +637,11 @@ fn scan_cached(
                 &mut labels,
                 files,
                 &mut cache.usage,
-            );
+            )?;
             continue;
         }
-        let mut paths = vec![root];
-        while let Some(path) = paths.pop() {
-            if nx_vault::atomic::assert_safe_path(&path).is_err() {
-                continue;
-            }
-            if path.is_dir() {
-                if let Ok(entries) = fs::read_dir(path) {
-                    paths.extend(entries.flatten().map(|e| e.path()))
-                }
-                continue;
-            }
+        let mut paths = vec![root.clone()];
+        while let Some(path) = next_file(&root, &mut paths).ok()? {
             if path.extension().is_none_or(|e| {
                 e != "jsonl"
                     && !(agent == "dsh" && (e == "zstd" || e == "zst"))
@@ -626,12 +659,8 @@ fn scan_cached(
                 continue;
             }
 
-            let Ok(mut source) = fs::File::open(&path) else {
-                continue;
-            };
-            let Ok(stamp) = FileStamp::read(&mut source) else {
-                continue;
-            };
+            let mut source = fs::File::open(&path).ok()?;
+            let stamp = FileStamp::read(&mut source).ok()?;
             let key = (agent, path);
             let file = previous
                 .remove(&key)
@@ -639,8 +668,7 @@ fn scan_cached(
                 .or_else(|| {
                     source.rewind().ok()?;
                     read_log(agent, &key.1, source).map(|file| (stamp, file))
-                });
-            let Some(file) = file else { continue };
+                })?;
             let file = &cache.logs.entry(key).or_insert(file).1;
             labels.extend(
                 file.labels
@@ -809,7 +837,7 @@ fn scan_cached(
     stats.set("codex_accounts", per_account);
     report.set("stats", stats);
     report.set("rows", Json::Array(rows));
-    report
+    Some(report)
 }
 
 fn period_key(days: i64) -> Option<&'static str> {
@@ -1491,4 +1519,111 @@ fn mobile_ledger_uses_deduplicated_logs_before_period_filtering() {
     assert_eq!(rows[0].str_at("equivalent"), Some("0.000957"));
     assert_eq!(rows[0].str_at("funding"), Some("api"));
     assert_eq!(rows[0].str_at("market"), Some("cn"));
+}
+
+#[cfg(windows)]
+#[test]
+fn mobile_ledger_locked_file_keeps_last_complete_scan_until_retry() {
+    use crate::service::mobile_ledger::History;
+    use std::{
+        os::windows::fs::OpenOptionsExt,
+        time::{Duration, Instant},
+    };
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp =
+        Temp(std::env::temp_dir().join(format!("nx-ledger-lock-{}", nx_vault::random_hex(8))));
+    let store = Store::new(&temp.0, temp.0.join("home")).unwrap();
+    let dir = store.codex_home().join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(store.data_dir()).unwrap();
+    let file = dir.join("rollout-first.jsonl");
+    let write = |tokens: i64| {
+        fs::write(&file,format!(r#"{{"timestamp":"2026-12-24T01:00:00Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{tokens}}},"last_token_usage":{{"total_tokens":{tokens},"input_tokens":{tokens}}}}}}}}}"#)).unwrap()
+    };
+    let scan = |cache: &mut Cache, now: i64| {
+        cache.start_scan(&store, 30, now, Some(temp.0.clone()));
+        let end = Instant::now() + Duration::from_secs(10);
+        while cache.work.is_some() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+            cache.drain(now);
+        }
+    };
+    let mut history = History::default();
+    let mut q=Json::parse(r#"{"schema":1,"start":"2026-12-24","endExcl":"2026-12-25","zone":"Asia/Shanghai","cursor":null,"page":null,"limit":100}"#).unwrap();
+    let mut pull = |cache: &Cache, q: &Json, now: i64| {
+        history.query(&[1; 32], "device", q, now as u64, || cache.usage.clone())
+    };
+    let mut cache = Cache::default();
+    let now = 1798074000;
+    write(10);
+    scan(&mut cache, now);
+    let first = Json::parse_bytes(&pull(&cache, &q, now).body).unwrap();
+    assert_eq!(first.get("rows").unwrap().as_array().unwrap().len(), 1);
+    q.set("cursor", first.get("cursor").unwrap().clone());
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    scan(&mut cache, now + 31);
+    let held = Json::parse_bytes(&pull(&cache, &q, now + 31).body).unwrap();
+    assert!(held
+        .get("removedKeys")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(held.int_at("asOfMs"), first.int_at("asOfMs"));
+    let mut cold = Cache::default();
+    scan(&mut cold, now + 31);
+    q.set("cursor", Json::Null);
+    assert_eq!(pull(&cold, &q, now + 31).code, 503);
+    drop(lock);
+    write(23);
+    scan(&mut cache, now + 62);
+    q.set("cursor", held.get("cursor").unwrap().clone());
+    let recovered = Json::parse_bytes(&pull(&cache, &q, now + 62).body).unwrap();
+    assert_eq!(
+        recovered.get("rows").unwrap().as_array().unwrap()[0].str_at("observed"),
+        Some("23")
+    );
+    assert!(recovered.int_at("asOfMs") > held.int_at("asOfMs"));
+    assert!(recovered
+        .get("removedKeys")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // A failure in a different adapter must block the whole batch too.
+    let chats = temp.0.join(".gemini/tmp/project/chats");
+    fs::create_dir_all(&chats).unwrap();
+    let other = chats.join("session-test.json");
+    fs::write(&other, r#"{"messages":[]}"#).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&other)
+        .unwrap();
+    scan(&mut cache, now + 90);
+    assert_eq!(cache.usage.as_ref().unwrap().captured, now + 62);
+    drop(lock);
+
+    // An unambiguous deletion in a later successful enumeration still syncs.
+    fs::remove_file(&file).unwrap();
+    scan(&mut cache, now + 93);
+    q.set("cursor", recovered.get("cursor").unwrap().clone());
+    let deleted = Json::parse_bytes(&pull(&cache, &q, now + 93).body).unwrap();
+    let removed = deleted.get("removedKeys").unwrap().as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(
+        removed[0].as_str(),
+        first.get("rows").unwrap().as_array().unwrap()[0].str_at("rowKey")
+    );
 }

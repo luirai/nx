@@ -11,6 +11,7 @@ const HOST: &str = "127.0.0.1:8767";
 
 #[derive(Default)]
 struct FixtureDesktop {
+    pool: usize,
     writes: usize,
     resume: bool,
     mismatch: bool,
@@ -28,6 +29,36 @@ impl Desktop for FixtureDesktop {
         self.inbox.clone()
     }
     fn snapshot(&mut self) -> Json {
+        if self.pool > 0 {
+            let accounts = (0..self.pool)
+                .map(|i| {
+                    Json::object([
+                        ("email", format!("person{i}@example.invalid").into()),
+                        ("alias", format!("Sensitive customer {i}").into()),
+                        ("plan", "business".into()),
+                        ("fetched_at", 1_798_042_200.into()),
+                        (
+                            "windows",
+                            Json::Array(
+                                [300, 10080]
+                                    .map(|minutes| {
+                                        Json::object([
+                                            ("duration_mins", minutes.into()),
+                                            ("used", Json::Float(12.3)),
+                                            ("resets_at", (1_798_042_200 + minutes * 60).into()),
+                                        ])
+                                    })
+                                    .into(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            return Json::object([
+                ("current", "person0@example.invalid".into()),
+                ("accounts", Json::Array(accounts)),
+            ]);
+        }
         Json::parse(&format!(
             r#"{{"current":"alpha@example.invalid","accounts":[{{"email":"alpha@example.invalid","alias":"private@example.invalid","plan":"plus","windows":[{{"duration_mins":300,"used":20,"resets_at":1000}}]}},{{"email":"beta@example.invalid"}}],"settings":{{"task_continuation":{}}}}}"#,
             self.resume
@@ -670,6 +701,33 @@ fn ledger_readonly_grant_requires_csrf_and_never_grants_writes() {
     );
     assert_eq!(desktop.writes, 0);
     assert!(!desktop.resume);
+}
+
+#[test]
+fn readonly_status_never_includes_free_form_account_names() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop {
+        pool: 2,
+        ..Default::default()
+    };
+    let (cookie, _) = pair_with_permission(&mut state, &mut desktop, false);
+    let raw = get("/v2/status", &cookie);
+    let first = request(&mut state, &mut desktop, &raw, 106);
+    assert_eq!(first.code, 200);
+    let text = std::str::from_utf8(&first.body).unwrap();
+    assert!(!text.contains("Sensitive customer") && !text.contains("example.invalid"));
+    let status = data(&first);
+    let rows = status.get("accounts").unwrap().as_array().unwrap();
+    assert_ne!(rows[0].str_at("name"), rows[1].str_at("name"));
+    assert_eq!(
+        rows[0].str_at("name"),
+        status.get("current").unwrap().str_at("name")
+    );
+    let again = data(&request(&mut state, &mut desktop, &raw, 107));
+    assert_eq!(
+        rows[0].str_at("name"),
+        again.get("current").unwrap().str_at("name")
+    );
 }
 
 #[test]
@@ -1340,6 +1398,17 @@ mod relay {
 
     #[test]
     fn encrypted_roundtrip_against_nx_relay() {
+        encrypted_roundtrip(0);
+    }
+
+    #[test]
+    fn encrypted_status_fits_65_dual_window_accounts() {
+        for count in [65, 80, 100] {
+            encrypted_roundtrip(count);
+        }
+    }
+
+    fn encrypted_roundtrip(pool: usize) {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
             nx_relay::crypto::random_base64url(10)
@@ -1402,6 +1471,7 @@ mod relay {
             wire,
             state,
             desktop: FixtureDesktop {
+                pool,
                 inbox: Some(inbox.clone()),
                 ..FixtureDesktop::default()
             },
@@ -1421,7 +1491,7 @@ mod relay {
         assert_eq!(code, 202);
         assert!(carrier
             .state
-            .decide(proof.str_at("id").unwrap(), true, true, 101));
+            .decide(proof.str_at("id").unwrap(), true, pool == 0, 101));
         assert_eq!(
             carrier
                 .call(&mut phone, "/v2/pair", 2, payload(proof, None, None))
@@ -1444,6 +1514,44 @@ mod relay {
         );
         assert_eq!(code, 200);
         assert_eq!(status.bool_at("ok"), Some(true));
+        if pool > 0 {
+            assert_eq!(session.bool_at("write"), Some(false));
+            let size = status.to_bytes().unwrap().len();
+            eprintln!("encrypted status: {pool} accounts, {size} bytes");
+            assert!(size < 32720);
+            let rows = status.get("accounts").unwrap().as_array().unwrap();
+            assert_eq!(rows.len(), pool);
+            assert_eq!(rows[0].bool_at("current"), Some(true));
+            assert_eq!(rows[0].str_at("id"), status.str_at("currentId"));
+            for row in rows {
+                assert_eq!(row.int_at("updatedAt"), Some(1_798_042_200));
+                assert_ne!(row.bool_at("available"), Some(false));
+                let windows = row.get("windows").unwrap().as_array().unwrap();
+                for (w, duration) in windows.iter().zip([300, 10080]) {
+                    assert_eq!(w.int_at("durationMins"), Some(duration));
+                    assert_eq!(w.number_at("remaining"), Some(87.7));
+                    assert_eq!(w.int_at("resetsAt"), Some(1_798_042_200 + duration * 60));
+                }
+            }
+            assert!(rows.iter().all(|a| a.str_at("accountRef").is_some()
+                && a.get("windows").unwrap().as_array().unwrap().len() == 2));
+            assert_eq!(
+                carrier
+                    .call(
+                        &mut phone,
+                        LEDGER,
+                        5,
+                        payload(
+                            Json::parse(QUERY).unwrap(),
+                            session.str_at("csrf"),
+                            session.str_at("challenge")
+                        )
+                    )
+                    .0,
+                200
+            );
+            return;
+        }
         let args = || {
             payload(
                 Json::parse(r#"{"enabled":true}"#).unwrap(),

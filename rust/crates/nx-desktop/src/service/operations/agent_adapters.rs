@@ -384,7 +384,10 @@ fn read_db(agent: &str, path: &Path, mut emit: impl FnMut(Json)) -> bool {
         };
         format!("SELECT json_object('id',{},'attempt',{},'timestamp',completed_at,'accountEmail',{},'model',model_id,'input',input_tokens,'cached',{},'output',output_tokens,'write',{},'thoughts',{},'total',coalesce({},{})) AS counters FROM model_usage WHERE status='completed' ORDER BY completed_at",opt("logical_request_id"),opt("attempt_index"),opt("account_email"),opt("cache_read_input_tokens"),opt("cache_creation_input_tokens"),opt("reasoning_tokens"),opt("computed_total_tokens"),opt("provider_total_tokens"))
     } else {
-        let (table, role) = if db.table_exists("session_message").unwrap_or(false) {
+        let Ok(session_message) = db.table_exists("session_message") else {
+            return false;
+        };
+        let (table, role) = if session_message {
             ("session_message", "type")
         } else {
             ("message", "json_extract(data,'$.role')")
@@ -562,7 +565,7 @@ pub(super) fn collect<'a>(
     labels: &mut Labels,
     cache: &mut SourceCache,
     usage: &mut Usage,
-) {
+) -> Option<()> {
     let mut previous = std::mem::take(&mut cache.files);
     let mut paths_in_order = Vec::new();
     if matches!(agent, "opencode" | "zcode") {
@@ -571,32 +574,27 @@ pub(super) fn collect<'a>(
             "{}-wal",
             path.file_name().unwrap_or_default().to_string_lossy()
         ));
-        cache.db = db_stamp(&path, &wal).ok().and_then(|stamp| {
-            cache
-                .db
-                .take()
-                .filter(|(old, _)| *old == stamp)
-                .or_else(|| {
-                    parse(agent, |emit| read_db(agent, &path, emit)).map(|records| (stamp, records))
-                })
-        });
+        // A busy database is not evidence that the fallback files are authoritative.
+        cache.db =
+            match db_stamp(&path, &wal) {
+                Ok(stamp) => Some(cache.db.take().filter(|(old, _)| *old == stamp).or_else(
+                    || {
+                        parse(agent, |emit| read_db(agent, &path, emit))
+                            .map(|records| (stamp, records))
+                    },
+                )?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            };
     }
     if cache.db.is_none() {
-        let mut paths = vec![if agent == "zcode" {
+        let directory = if agent == "zcode" {
             root.join("rollout")
         } else {
-            root.into()
-        }];
-        while let Some(p) = paths.pop() {
-            if nx_vault::atomic::assert_safe_path(&p).is_err() {
-                continue;
-            }
-            if p.is_dir() {
-                if let Ok(dir) = fs::read_dir(&p) {
-                    paths.extend(dir.flatten().map(|e| e.path()));
-                }
-                continue;
-            }
+            root.to_owned()
+        };
+        let mut paths = vec![directory.clone()];
+        while let Some(p) = next_file(&directory, &mut paths).ok()? {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !match agent {
                 "gemini" => {
@@ -612,12 +610,8 @@ pub(super) fn collect<'a>(
             } {
                 continue;
             }
-            let Ok(mut source) = fs::File::open(&p) else {
-                continue;
-            };
-            let Ok(stamp) = FileStamp::read(&mut source) else {
-                continue;
-            };
+            let mut source = fs::File::open(&p).ok()?;
+            let stamp = FileStamp::read(&mut source).ok()?;
             let entry = previous
                 .remove(&p)
                 .filter(|(old, _)| *old == stamp)
@@ -626,11 +620,9 @@ pub(super) fn collect<'a>(
                     let json = p.extension().is_some_and(|extension| extension == "json");
                     parse(agent, |emit| read_file(agent, &source, json, emit))
                         .map(|records| (stamp, records))
-                });
-            if let Some(entry) = entry {
-                paths_in_order.push(p.clone());
-                cache.files.insert(p, entry);
-            }
+                })?;
+            paths_in_order.push(p.clone());
+            cache.files.insert(p, entry);
         }
     }
     let mut dedup: HashMap<&str, &Record> = HashMap::new();
@@ -704,6 +696,7 @@ pub(super) fn collect<'a>(
     for record in dedup.into_values() {
         add_record(record);
     }
+    Some(())
 }
 
 fn read_file(agent: &str, file: &fs::File, json: bool, emit: &mut dyn FnMut(Json)) -> bool {

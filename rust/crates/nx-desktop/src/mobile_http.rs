@@ -1642,27 +1642,48 @@ fn compact_revision(value: &mut Json) {
         }
     }
 }
-fn display_name(alias: &str, email: &str) -> String {
-    let alias = alias.trim();
-    if !alias.is_empty()
-        && alias.chars().count() <= 48
-        && !alias.contains(['@', '\\', '/', '='])
-        && !alias.to_ascii_lowercase().contains("cookie")
-        && !alias.contains("://")
-        && !alias.to_ascii_lowercase().contains("bearer ")
-        && !alias.to_ascii_lowercase().contains("sk-")
-        && !alias.chars().any(char::is_control)
+// Use the same anonymous label in the account list, current account and
+// switch confirmation. The full keyed ID remains the action target.
+fn display_name(id: &str) -> String {
+    format!("账号 {:.8}", id)
+}
+
+// M2 derives the key and kind from durationMins and inherits capturedAt
+// from account.updatedAt. Both clients use remaining and resetsAt directly.
+// Keep the expanded fields for small pools and reserve room for capabilities.
+fn compact_large_status(status: &mut Json) {
+    if status
+        .to_bytes()
+        .is_ok_and(|bytes| bytes.len() <= 30 * 1024)
     {
-        return alias.into();
+        return;
     }
-    let initial = email
-        .split('@')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .find(|ch| ch.is_alphanumeric())
-        .unwrap_or('*');
-    format!("{initial}***")
+    fn compact(account: &mut Json) {
+        if account.bool_at("current") == Some(false) {
+            account.remove("current");
+        }
+        if account.bool_at("available") == Some(true) {
+            account.remove("available");
+        }
+        if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
+            for window in windows {
+                if let Some(fields) = window.as_object_mut() {
+                    fields.retain(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            "windowKind" | "windowKey" | "capturedAt" | "used" | "resetIn"
+                        )
+                    });
+                }
+            }
+        }
+    }
+    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        accounts.iter_mut().for_each(compact);
+    }
+    if let Some(current) = status.get_mut("current") {
+        compact(current);
+    }
 }
 
 fn plan_label(plan: &str) -> &'static str {
@@ -1735,19 +1756,14 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
                     ]))
                 })
                 .collect();
+            let id = mobile.id(email);
             Some(Json::object([
-                ("id", Json::from(mobile.id(email))),
+                ("id", Json::from(&id)),
                 (
                     "accountRef",
                     ledger::account_ref(&mobile.key, account, email).into(),
                 ),
-                (
-                    "name",
-                    Json::from(display_name(
-                        account.str_at("alias").unwrap_or_default(),
-                        email,
-                    )),
-                ),
+                ("name", Json::from(display_name(&id))),
                 (
                     "plan",
                     Json::from(plan_label(account.str_at("plan").unwrap_or_default())),
@@ -1825,6 +1841,7 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
     // Billing updates do not invalidate a pending account-switch confirmation.
     result.set("provider_accounts", ledger::providers(&mobile.key, source));
     result.set("provider_savings", ledger::savings(source));
+    compact_large_status(&mut result);
     result
 }
 // Session metadata only. Do not put the machine name in the public relay URL.
@@ -2144,7 +2161,7 @@ fn dispatch_authenticated(
                         "alreadyCurrent",
                         Json::Bool(outcome.bool_at("already_current") == Some(true)),
                     ),
-                    ("target", Json::from(display_name("", email))),
+                    ("target", Json::from(display_name(id))),
                     (
                         "switching",
                         Json::object([
@@ -2153,7 +2170,7 @@ fn dispatch_authenticated(
                             (
                                 "target",
                                 if accepted {
-                                    Json::from(display_name("", email))
+                                    Json::from(display_name(id))
                                 } else {
                                     Json::Null
                                 },
