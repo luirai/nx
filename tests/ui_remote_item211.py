@@ -63,10 +63,26 @@ def assert_eye_clearance(frames):
                (frame['slitX'] >= frame['eyeBox']['right']) for frame in live), live
 
 
+def assert_inward_thumb(frames, side):
+    reaching = [frame for frame in frames if .14 <= frame['phase'] <= .68 and frame['opacity'] > .9]
+    assert reaching
+    for frame in reaching:
+        center = frame['eyeBox']['left'] + frame['eyeBox']['width'] / 2
+        assert (frame['slitX'] - center) * side > 0, frame
+        offsets = frame['thumbOffsets']
+        assert len(offsets) == 2 and all(offset * side < -3 for offset in offsets), frame
+
+
 def sample_held_hand(page):
     return page.evaluate("""async() => {
       const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
       const slit=document.querySelector('.switch-seam');
+      const shapes=[...document.querySelectorAll('.switch-hand-shape')];
+      const thumbOffset=shape=>{
+        const m=shape.getScreenCTM();
+        // Compare the thumb tip and the palm center at the same SVG height.
+        return new DOMPoint(14,92).matrixTransform(m).x-new DOMPoint(76,92).matrixTransform(m).x;
+      };
       const [sweep]=hand.getAnimations(), {duration}=sweep.effect.getTiming();
       const cue=document.querySelector('#switchMotion').getAnimations()[0];
       const {animations}=heldSwitch, times=animations.map(a=>a.currentTime), frames=[];
@@ -80,6 +96,7 @@ def sample_held_hand(page):
         const m=new DOMMatrix(getComputedStyle(hand).transform),slitBox=slit.getBoundingClientRect();
         frames.push({phase,hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
           tilt:Math.atan2(m.b,m.a)*180/Math.PI,
+          thumbOffsets:shapes.map(thumbOffset),
           eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
           gaze:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m41});
       }
@@ -1600,12 +1617,14 @@ def check_notification_island(browser, output=None):
         expect(page.locator('#switchMotion')).to_be_visible()
         page.wait_for_function('()=>heldSwitch')
         assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
-        assert_eye_clearance(sample_held_hand(page))
+        left = sample_held_hand(page)
+        assert_eye_clearance(left)
+        assert_inward_thumb(left, -1)
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         def finish_switch(window_id, epoch):
             selected = page.wait_for_function(
-                "id=>commands.find(m=>m.type==='selectTarget'&&m.windowId===id)", arg=window_id).json_value()
+                "id=>commands.findLast(m=>m.type==='selectTarget'&&m.windowId===id)", arg=window_id).json_value()
             page.evaluate('deliver', dict(selected, type='targetSelected', epoch=epoch))
             page.evaluate("async ([mediaEpoch,epoch])=>feed(await records({id:1,mediaEpoch,epoch}))",
                           [selected['media_epoch'], epoch])
@@ -1613,8 +1632,19 @@ def check_notification_island(browser, output=None):
             expect(page.locator('#switchMotion')).to_be_hidden()
             expect(page.locator('#seamEyes')).to_have_class('is-visible')
 
-        if output:
-            finish_switch('browser', 12)
+        finish_switch('browser', 12)
+        pill.evaluate("el=>el.dir='rtl'")
+        hold_next_switch(page)
+        page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果', 'windowId': 'editor'})
+        assert_app_icon(pill.locator('.pill-icon'), '10px')
+        pill.tap()
+        page.wait_for_function('()=>heldSwitch')
+        right = sample_held_hand(page)
+        assert_eye_clearance(right)
+        assert_inward_thumb(right, 1)
+        page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
+        finish_switch('editor', 13)
+        pill.evaluate("el=>el.removeAttribute('dir')")
         cdp = context.new_cdp_session(page)
         recording = []
         if output:
@@ -1649,7 +1679,7 @@ def check_notification_island(browser, output=None):
             page.wait_for_timeout(220)
             pill.tap()
             assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
-            finish_switch('terminal', 13)
+            finish_switch('terminal', 14)
         page.evaluate("()=>{window.oldControl=ctl;ctl.onclose({code:1006})}")
         expect(pill).to_have_text('正在重连电脑…')
         assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().iterations===Infinity)")

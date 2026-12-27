@@ -840,6 +840,7 @@ export function windowSwitch(close,restoreTarget){
     const delay=eyes.depart(ox+shoulder,oy+seam+18);
     Object.assign(hand.style,{width:size+'px',left:(shoulder-size/2)+'px',top:(seam-height)+'px'});
     layer.style.setProperty('--wrist-seam',seam+'px');
+    layer.style.setProperty('--hand-facing',side);
     const paper=getComputedStyle(tray);
     shadow.style.clipPath=`inset(${seam}px ${Math.max(0,box.right-sheet.right)}px ${Math.max(0,box.bottom-sheet.bottom)}px ${Math.max(0,sheet.left-ox)}px round ${paper.borderTopLeftRadius} ${paper.borderTopRightRadius} 0 0)`;
     Object.assign(shadowHand.style,{width:size+'px',left:(shoulder-size/2+2.1)+'px',top:(seam-height+4.1)+'px'});
