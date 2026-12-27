@@ -164,13 +164,24 @@ def check_protected_switch(browser):
         try:
             _, switch = pending_switch(page)
             if status['type']=='targetSelected':
-                page.evaluate("async epoch=>feed(await records({id:1,mediaEpoch:epoch,epoch:12}))", switch['media_epoch'])
-                expect(page.locator('#filmstripTray.is-shown')).to_have_count(0)
+                # Deliver the receipt at the handoff, before the short reveal removes the old frame.
+                page.evaluate("""async message=>{
+                  const tray=document.querySelector('#filmstripTray');
+                  const observer=new MutationObserver(()=>{
+                    if(tray.classList.contains('is-shown'))return;
+                    observer.disconnect();
+                    window.protectedHandoff=!document.querySelector('#switchStill').hidden;
+                    deliver(message);
+                  });
+                  observer.observe(tray,{attributeFilter:['class']});
+                  await feed(await records({id:1,mediaEpoch:message.media_epoch,epoch:message.epoch}));
+                }""", {**switch, 'epoch': 12, **status})
+                page.wait_for_function('()=>window.protectedHandoff!==undefined')
+                assert page.evaluate('window.protectedHandoff'), 'No frozen frame at handoff'
             else:
                 expect(page.locator('#filmstripTray')).to_be_hidden()
-            expect(page.locator('#switchStill')).to_be_visible()
-            scoped = {**switch, 'epoch': 12} if status['type']=='targetSelected' else {}
-            page.evaluate('deliver', {**scoped, **status})
+                expect(page.locator('#switchStill')).to_be_visible()
+                page.evaluate('deliver', status)
             expect(page.locator('#switchStill')).to_be_hidden(timeout=800)
             assert page.locator('#switchStill').evaluate('c=>c.width===0&&c.height===0')
             expect(page.locator('#plane canvas')).to_be_hidden()
@@ -243,6 +254,59 @@ def check_host_protection_during_rollback(browser):
             assert not errors, errors
         finally:
             context.close()
+
+
+def check_view_only_while_host_locked(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        stage(page)
+        page.locator('#more').tap()
+        view_only = page.locator('#viewOnly')
+        expect(view_only).to_be_enabled()
+        page.evaluate('deliver', {'type': 'targetStatus', 'targetState': 'protected', 'statusSeq': 10,
+                                  'hostInstanceId': 'desktop', 'viewOnly': True, 'mediaProtected': True})
+        expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+        view_only.evaluate('button=>button.click()')
+        assert page.evaluate("()=>!commands.some(m=>m.type==='viewOnly')")
+        expect(view_only).to_be_disabled()
+        expect(view_only).to_have_attribute('aria-checked', 'true')
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_stale_host_protection_after_recovery(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        stage(page)
+        canvas = page.locator('#plane canvas')
+        status = {'type': 'targetStatus', 'hostInstanceId': 'desktop'}
+        protected = {**status, 'targetState': 'protected', 'mediaProtected': True}
+        page.evaluate('deliver', {**protected, 'statusSeq': 9})
+        expect(canvas).to_be_hidden()
+        page.evaluate('deliver', {**status, 'targetState': 'ready', 'statusSeq': 11})
+        page.wait_for_function('()=>hello.media_epoch>1')
+        page.evaluate("async()=>feed(await records({id:1,epoch:12,color:'#325a81'}))")
+        claim = page.wait_for_function("()=>commands.find(m=>m.type==='acquire'&&m.epoch===12)").json_value()
+        grant(page, claim)
+        pixel = 'c=>Array.from(c.getContext("2d").getImageData(5,5,1,1).data)'
+        restored = canvas.evaluate(pixel)
+        assert restored[3] == 255
+        for kind in ('pong', 'targetStatus'):
+            page.evaluate('deliver', {**protected, 'type': kind, 'statusSeq': 10,
+                                      'windowId': 'editor', 'media_epoch': claim['media_epoch']})
+            assert canvas.evaluate(pixel) == restored
+            expect(canvas).to_be_visible()
+            expect(page.locator('#targetNotice')).to_be_hidden()
+            expect(page.locator('#keyboard')).to_be_enabled()
+        page.locator('#trackpad').tap()
+        page.wait_for_function("epoch=>commands.some(m=>m.type==='tap'&&m.media_epoch===epoch)",
+                               arg=claim['media_epoch'])
+        assert not errors, errors
+    finally:
+        context.close()
 
 
 def check_feel(browser, output, settings_shots=()):
@@ -839,5 +903,7 @@ if __name__ == '__main__':
         check_protected_switch(chrome)
         check_cancelled_switch(chrome)
         check_host_protection_during_rollback(chrome)
+        check_view_only_while_host_locked(chrome)
+        check_stale_host_protection_after_recovery(chrome)
         photos = exercise(chrome, capture_settings=bool(destination))
         check_feel(chrome, destination, photos)

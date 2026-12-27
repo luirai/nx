@@ -665,6 +665,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       switcher.cancel();cancelFirstPaint();player.mask(true);retireMedia();
     }
     targetNotice('protected');$('#hint').hidden=true;
+    viewMode();
   }
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
@@ -1092,20 +1093,19 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!background&&!unavailable()){retireMedia();open()}
     },1500);
   }
-  function consumeStatus(m){
-    if(!continuity||!m.targetState||!Number.isSafeInteger(m.statusSeq))return false;
-    const protection=m.targetState==='protected'||m.mediaProtected;
+  function consumeStatus(m,protection){
+    if(!Number.isSafeInteger(m.statusSeq)||(!protection&&(!continuity||!m.targetState)))return false;
     if(!protection&&m.windowId&&(m.windowId!==active||m.media_epoch!==mediaEpoch))return false;
     if(hostInstance!==m.hostInstanceId){hostInstance=m.hostInstanceId;statusSeq=-1}
     if(m.statusSeq<statusSeq)return false;
     statusSeq=m.statusSeq;
-    if(protection){protectMedia();return true}
-    if(!background&&m.type==='pong'&&!m.mediaProtected)checkInterrupted(m);
-    if(Number.isSafeInteger(m.generation))targetGeneration=Math.max(m.generation,targetGeneration??0);
     if(typeof m.viewOnly==='boolean'&&(!modePending||m.type==='viewOnly')){
       viewOnly=m.viewOnly;modePending=false;
       if(viewOnly)setLease(null);
     }
+    if(protection){protectMedia();return true}
+    if(!background&&m.type==='pong')checkInterrupted(m);
+    if(Number.isSafeInteger(m.generation))targetGeneration=Math.max(m.generation,targetGeneration??0);
     if(m.type==='mediaResume'&&m.visibilitySeq===visibilitySeq&&!m.mediaPaused){
       resumePending=false;clearTimeout(resumeTimer);
       if(!unavailable())expectFirstPaint();
@@ -1177,9 +1177,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const request=selection||(protection&&lastSelection);
       if(!request||m.request_id!==request.request_id||m.media_epoch!==request.media_epoch||m.windowId!==request.windowId)return;
     }
-    const status=consumeStatus(m);
+    const status=consumeStatus(m,protection);
     if(versioned&&protection){
-      if(!status)protectMedia();
+      if(!status&&!Object.hasOwn(m,'statusSeq'))protectMedia();
       return;
     }
     if(m.type==='targetSelected'){
