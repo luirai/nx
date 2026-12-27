@@ -37,8 +37,18 @@ export function motion(node,frames,duration,ease='--ease-standard'){
 
 const islandPriorities={status:0,host:1,connection:2};
 const mouthRest='M2 7 Q14 7 26 7';
-const mouthOpen='M12 7 Q14 8 16 7';
-const mouthPath=(d,offset)=>({d:`path("${d}")`,offset});
+const mouthSmall='M6.5 7 Q14 7 21.5 7';
+const mouthSmile='M6.5 6 Q14 11 21.5 6';
+const mouthEase='cubic-bezier(.35,0,.35,1)';
+const mouthPath=(d,offset)=>({d:`path("${d}")`,offset,easing:mouthEase});
+function expressionFrames(feel,start=0){
+  const peak={smile:mouthSmile,lock:'M6.5 8 Q14 4 21.5 8',
+    search:'M7 7 Q14 9 21 7',open:'M7 7 Q14 10 21 7'}[feel];
+  const at=t=>start+(1-start)*t;
+  return [mouthPath(mouthRest,0),...(start?[mouthPath(mouthRest,start)]:[]),
+    mouthPath(mouthSmall,at(.24)),mouthPath(peak,at(.49)),
+    mouthPath(mouthSmall,at(.75)),mouthPath(mouthRest,1)];
+}
 
 export function announcePill(entry){
   if(!entry.text?.trim()||document.hidden||$('#screen').hidden)return false;
@@ -135,12 +145,9 @@ function dynamicPill(){
   function animateMouth(feel){
     expression?.cancel();
     if(reducedMotion.matches||!feel)return;
-    const frames=[mouthPath(mouthRest,0)],end=mouthPath(mouthRest,1);
-    const peak={smile:'M2 6 Q14 13 26 6',lock:'M2 8 Q14 3 26 8',search:mouthOpen,open:mouthOpen}[feel];
-    frames.push(mouthPath(peak,feel==='smile'?.35:.22),end);
-    expression=mouth.animate(frames,{
+    expression=mouth.animate(expressionFrames(feel),{
       duration:feel==='smile'?380:feel==='search'?1500:360,
-      iterations:feel==='search'?Infinity:1,easing:'cubic-bezier(.2,.65,.3,1)'
+      iterations:feel==='search'?Infinity:1
     });
   }
   const rest={width:'28px',height:'4px',borderRadius:'999px'};
@@ -893,35 +900,42 @@ export function windowSwitch(close,restoreTarget){
     const reachY=notice?iconY-seam-2:size;
     const radius=Math.hypot(reachX,reachY);
     const angle=-Math.atan2(reachX,reachY)*180/Math.PI;
-    // Independent channels of a single WAAPI effect. Each interval uses
-    // smoothstep, so both endpoint velocities match (zero) at every knot.
-    // The wrist starts withdrawing at compression, well before the fingers
-    // let go. Its angle follows through while the reach keeps decreasing.
-    const turn=[[0,angle*.78],[180,angle],[438,side*10],[duration,side*4]];
-    const reach=[[0,0],[180,radius],[216,radius+2],[548,0],[duration,0]];
-    const grip=[[0,1],[180,1],[216,.95],[240,1.02],[300,1],[duration,1]];
+    // Each knot is [time, value, velocity per ms]. Matching the outgoing
+    // and incoming tangents lets the wrist lead the quicker final tuck.
+    const detach=372,flight=132,tucked=detach+126;
+    const full=radius+2,flick=side*18,rate=(flick-angle)/174;
+    const turn=[[0,angle*.78],[180,angle],[222,angle+21*rate,rate],
+      [354,flick-21*rate,rate],[396,flick],[tucked,side*9],[duration,side*9]];
+    const reach=[[0,0],[180,radius],[216,full],[390,full*.49,-full*.00175],[tucked,0],[duration,0]];
+    const grip=[[0,1],[180,1],[216,.95],[240,1.02],[300,1],[detach,1],[444,.94],[duration,.94]];
     const blend='cubic-bezier(.333333,0,.666667,1)';
-    const handFrames=new Map();
+    const motion=[];
     function channel(name,values,unit=''){
-      for(const [ms,value] of values){
-        if(!handFrames.has(ms))handFrames.set(ms,{offset:ms/duration,easing:blend});
-        handFrames.get(ms)[name]=value+unit;
+      for(const [i,[ms,value,v=0]] of values.entries()){
+        const [end,next,w=0]=values[i+1]||[];
+        const factor=(v||w)?(end-ms)/(3*(next-value)):0;
+        // Linear time controls turn the Hermite velocities into Bézier slopes.
+        const easing=factor?`cubic-bezier(.333333,${v*factor},.666667,${1-w*factor})`:blend;
+        motion.push({offset:ms/duration,easing,[name]:value+unit});
       }
     }
     channel('--swing-angle',turn,'deg');
     channel('--swing-reach',reach,'px');
     channel('--swing-scale',grip);
-    channel('opacity',[[0,0],[26,0],[80,1],[474,1],[548,0],[duration,0]]);
-    const motion=[...handFrames.values()].sort((a,b)=>a.offset-b.offset);
+    channel('opacity',[[0,0],[26,0],[80,1],[414,1],[tucked,0],[duration,0]]);
+    motion.sort((a,b)=>a.offset-b.offset);
     const sweep=animate(hand,motion);
     animate(shadowHand,motion);
+    animate(wrist,[{offset:.67,'--wrist-fade':'0px',easing:blend},
+      {offset:.78,'--wrist-fade':'10px'},{'--wrist-fade':'10px'}]);
     animate(shadowInk,[{opacity:0},{offset:.08,opacity:0},{offset:.28,opacity:.85},
-      {offset:.38,opacity:1},{offset:.62,opacity:.35},{offset:.91,opacity:0},{opacity:0}]);
+      {offset:.38,opacity:1},{offset:.62,opacity:.35},{offset:.81,opacity:0},{opacity:0}]);
     const fingers=hand.querySelector('path');
     const shape=d=>`path("${d.replace(/\s+/g,' ')}")`;
-    const open=shape(fingers.getAttribute('d')),pinch=shape(fingers.dataset.grip);
+    const open=shape(fingers.getAttribute('d')),pinch=shape(fingers.dataset.grip),spread=shape(fingers.dataset.release);
     animate(fingers,[{d:open},{offset:.245,d:open,easing:smooth},{offset:.36,d:pinch},
-      {offset:.52,d:pinch,easing:blend},{offset:.68,d:open},{d:open}]);
+      {offset:.53,d:pinch,easing:blend},{offset:detach/duration,d:spread,easing:blend},
+      {offset:.78,d:open},{d:open}]);
     animate(slit,[key(0,'scaleX(0)',0),key(30,'scaleX(0)',0),
       key(96,'scaleX(1)',.96),key(220,'scaleX(.92)',.84),
       key(310,'scaleX(1.12)'),key(480,'scaleX(.98)',.85),key(duration,'scaleX(0)',0)]);
@@ -932,14 +946,13 @@ export function windowSwitch(close,restoreTarget){
     function sample(track,ms){
       const i=track.findIndex(([end])=>ms<=end);
       if(i===0)return track[0][1];
-      const [start,a]=track[i-1],[end,b]=track[i],t=(ms-start)/(end-start);
-      return a+(b-a)*t*t*(3-2*t);
+      const [start,a,v=0]=track[i-1],[end,b,w=0]=track[i],t=(ms-start)/(end-start);
+      return a+(b-a)*t*t*(3-2*t)+(end-start)*t*(1-t)*(v*(1-t)-w*t);
     }
     const tip=ms=>{
       const a=sample(turn,ms)*Math.PI/180,r=sample(reach,ms);
       return [shoulder-r*Math.sin(a),seam+r*Math.cos(a)];
     };
-    const detach=372,flight=132;
     const [catchX,catchY]=tip(180),[startX,startY]=tip(detach);
     const tilt=[[180,side*2],[216,side*7],[detach,-side*4]];
     const pose=(ms,x,y,angle,scale=1,opacity=1)=>key(ms,
@@ -962,8 +975,7 @@ export function windowSwitch(close,restoreTarget){
     toss.push(pose(duration,landX,landY,0,.56,0));
     animate(symbol,toss);
     eyes.depart(animate,key,iconX-center,catchX-center,startX-center);
-    animate($('#seamMouth path'),[mouthPath(mouthRest,0),mouthPath(mouthRest,.44),
-      {...mouthPath('M2 6 Q14 12 26 6',.71),easing:smooth},mouthPath(mouthRest,1)]);
+    animate($('#seamMouth path'),expressionFrames('smile',.44));
     s.cue=layer.animate([{opacity:1},{opacity:1}],{duration:420});
     s.cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
     sweep.finished.then(()=>{

@@ -366,7 +366,7 @@ def check_switch(browser):
             assert abs(pose['handX']-pose['iconX']) < 1 and abs(pose['handY']-pose['iconY']) < 1, pose
             assert pose['opacity'] > .9 and pose['handOpacity'] > .9 and pose['originalOpacity'] < .1, pose
         assert .94 < charge['scaleY'] < .96 and 1.01 < rise['handScaleY'] < 1.03
-        assert charge['tilt']*side < -30 and abs(release['tilt']) < 13 and peak['tilt']*side > 7
+        assert charge['tilt']*side < -30 and 14 <= release['tilt']*side <= 18 and peak['tilt']*side > 15
         assert land['opacity'] < .01 and land['iconY'] < land['frameBottom']
         start, opening, end = (motion[t] for t in ('0','0.08','1'))
         assert start['slitWidth'] == start['slitOpacity'] == start['shadowOpacity'] == 0

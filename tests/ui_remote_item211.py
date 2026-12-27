@@ -91,7 +91,15 @@ def assert_swing(frames, notice=False):
     assert grip['lookY']>1 and peak['lookY']<-1 and abs(frames[-1]['lookY'])<.1
     landing = frames[42]
     assert math.dist(landing['icon'],landing['target']) < 2, landing
-    assert peak['smile'] != start['smile']
+    release, flick = frames[31], frames[33]
+    assert 14 <= release['tilt']*side <= 18 and 17.9 <= flick['tilt']*side <= 18.1
+    assert release['span'] > frames[0]['span']+8 and release['span'] > pinch['span']+20
+    assert release['span'] > flick['span'] > peak['span']
+    assert frames[39]['feather'] >= 9
+    # A flat, narrow lip precedes the smile and returns to a full-size grip.
+    assert 18 <= frames[29]['lip'] <= 20 and frames[29]['bend'] < .1
+    assert 18 <= peak['lip'] <= 20 and peak['bend'] > 2 and peak['smile'] != start['smile']
+    assert frames[-1]['lip'] == 28 and frames[-1]['bend'] == 0
 
 
 def assert_arm_continuity(page):
@@ -123,7 +131,7 @@ def assert_arm_continuity(page):
     assert 16 <= samples[1]['ms'] <= 20
     assert samples[0]['reach'] == samples[-1]['reach'] == 0
     assert samples[0]['opacity'] == samples[-1]['opacity'] == 0
-    assert all(.94 < s['scale'] < 1.03 for s in samples)
+    assert all(.939 < s['scale'] < 1.03 for s in samples)
     assert all(abs(a['angle']-b['angle']) <= 9 for a,b in zip(samples,samples[1:]))
     delta = max(abs(a['angle']-b['angle']) for a,b in zip(samples,samples[2:]))
     assert delta <= 16, (delta,samples)
@@ -131,12 +139,14 @@ def assert_arm_continuity(page):
     assert 180 <= samples[peak]['ms'] <= 230
     tail = samples[peak:]
     rebound = max(b['reach']-a['reach'] for i,a in enumerate(tail) for b in tail[i:])
-    assert rebound <= 2, (rebound,tail)
+    assert rebound == 0, (rebound,tail)
     assert all(a['reach']-b['reach'] > .1 for a,b in zip(tail,tail[1:]) if a['reach'] > .2)
     assert .28 < samples[25]['reach']/tail[0]['reach'] < .43
     released = [s for s in tail if s['ms'] >= 372]
     hidden = next(s for s in released if s['reach'] < .1 and s['opacity'] < .01)
-    assert 140 <= hidden['ms']-372 <= 220, hidden
+    assert 115 <= hidden['ms']-372 <= 135, hidden
+    assert .939 <= min(s['scale'] for s in released) <= .941
+    assert all(s['opacity'] < .35 for s in released if s['ms'] >= 466)
     assert all(s['angle']*tail[0]['angle'] < 0 for s in released), released
     for i in range(len(samples)-2):
         triple = samples[i:i+3]
@@ -153,6 +163,7 @@ def sample_held_hand(page):
       const art=document.querySelector('#switchHandArt path'),icon=document.querySelector('.switch-symbol');
       const seam=parseFloat(getComputedStyle(document.querySelector('.switch-wrist')).clipPath.match(/[0-9.]+/)[0]);
       const stage=document.querySelector('#stage').getBoundingClientRect();
+      const mouth=document.querySelector('#seamMouth path');
       const [sweep]=hand.getAnimations(), {duration}=sweep.effect.getTiming();
       const cue=document.querySelector('#switchMotion').getAnimations()[0];
       const {animations}=heldSwitch, times=animations.map(a=>a.currentTime), frames=[];
@@ -177,7 +188,8 @@ def sample_held_hand(page):
           angle:Math.atan2(new DOMMatrix(getComputedStyle(icon).transform).b,
             new DOMMatrix(getComputedStyle(icon).transform).a)*180/Math.PI,
           lookY:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m42,
-          smile:getComputedStyle(document.querySelector('#seamMouth path')).d,
+          smile:getComputedStyle(mouth).d,lip:mouth.getBBox().width+4,bend:mouth.getBBox().height,
+          feather:parseFloat(getComputedStyle(hand.parentElement).getPropertyValue('--wrist-fade')),
           eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
           gaze:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m41});
       }

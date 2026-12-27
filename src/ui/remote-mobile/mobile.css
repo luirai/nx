@@ -221,7 +221,11 @@ small { font-size: 12px; }
 #plane.switch-concealed { opacity: 0; }
 #switchStill { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
 #switchMotion { position: absolute; inset: 0; z-index: 26; pointer-events: none; }
-.switch-wrist { position: absolute; inset: 0; z-index: 1; clip-path: inset(var(--wrist-seam) 0 0); }
+@property --wrist-fade { syntax: '<length>'; inherits: false; initial-value: 0px; }
+.switch-wrist {
+  position: absolute; inset: 0; z-index: 1; clip-path: inset(var(--wrist-seam) 0 0);
+  mask-image: linear-gradient(transparent var(--wrist-seam), #000 calc(var(--wrist-seam) + var(--wrist-fade)));
+}
 .switch-hand, .switch-shadow-hand, .switch-symbol { position: absolute; top: 0; left: 0; }
 @property --swing-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 @property --swing-reach { syntax: '<length>'; inherits: false; initial-value: 0px; }
