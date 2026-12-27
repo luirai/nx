@@ -262,7 +262,39 @@ def check_switch(browser):
         print('reduced motion uses only the matching window picture fade', flush=True)
 
 
+def check_reduced_motion_mid_switch(browser):
+    for during_reveal in (True, False):
+        with workspace(browser) as (page, host):
+            host.frame_delay = .18
+            choose(page, 'Browser', 'chrome', open_picker=True)
+            page.wait_for_function("""duringReveal=>{
+              const plane=document.querySelector('#plane');
+              const [hand]=document.querySelector('.switch-hand').getAnimations();
+              const [reveal]=plane.getAnimations();
+              if(!hand)return false;
+              if(duringReveal ? !reveal||getComputedStyle(plane).clipPath==='none'
+                              : !plane.classList.contains('switch-concealed'))return false;
+
+              // Hold the current frame so elapsed time cannot end either animation.
+              hand.pause();
+              reveal?.pause();
+              window.interruptedSwitch={hand,reveal};
+              return true;
+            }""", arg=during_reveal)
+            page.emulate_media(reduced_motion='reduce')
+            expect(page.locator('#switchMotion')).to_be_hidden()
+            assert page.evaluate("""()=>{
+              const {hand,reveal}=interruptedSwitch,plane=document.querySelector('#plane');
+              const style=getComputedStyle(plane);
+              return hand.playState==='idle'&&(!reveal||reveal.playState==='idle')&&
+                !plane.getAnimations().length&&style.clipPath==='none'&&style.opacity==='1';
+            }""")
+            expect(page.locator('#keyboard')).to_be_enabled()
+    print('enabling reduced motion mid-switch cancels the hand and reveals the full picture immediately', flush=True)
+
+
 if __name__ == '__main__':
     with browser_session(sys.argv[1]) as chrome:
         check_focus(chrome)
         check_switch(chrome)
+        check_reduced_motion_mid_switch(chrome)

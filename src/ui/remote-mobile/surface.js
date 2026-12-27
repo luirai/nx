@@ -228,6 +228,7 @@ export function windowSwitch(close){
     session.hand=false;
     removeArtwork();
     release(session);
+    reveal?.cancel();reveal=null;
   });
   function play(id,badge){
     const previous=layer.hidden?null:{
