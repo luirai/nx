@@ -277,6 +277,7 @@ impl Session {
                         // Never replay gestures or queued input across a route change.
                         backup.inbox.clear();
                         if backup.write(br#"{"op":"switched"}"#).is_ok() {
+                            crate::remote_media_channel::trace_event(format_args!("route_replaced route=direct reason=standby_take"));
                             self.frames = None;
                             self.peer = backup;
                             self.retiring = None;
@@ -384,7 +385,6 @@ impl Session {
                 }
                 Some("open") if id > self.last => {
                     self.last = id;
-                    self.frames = None;
                     let data = body.ok_or(())?;
                     let Some(auth) =
                         mobile.direct_frames(&self.control.auth, &self.control.slot, now)
@@ -454,6 +454,7 @@ impl Session {
         Ok(())
     }
     fn closed(&mut self, id: u32) -> Result<(), ()> {
+        self.control.auth.trace_close(1005, "direct_frames");
         self.frames = None;
         self.peer.reply(Json::object([
             ("op", Json::from("closed")),

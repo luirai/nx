@@ -30,6 +30,7 @@ pub(crate) struct ChannelLease {
     revoking: AtomicBool,
     taken_over: AtomicBool,
     protected: OnceLock<Json>,
+    route: OnceLock<&'static str>,
     media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
 
@@ -40,6 +41,7 @@ impl ChannelLease {
             revoking: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
             protected: OnceLock::new(),
+            route: OnceLock::new(),
             media_slot: Mutex::default(),
         }
     }
@@ -59,6 +61,14 @@ impl ChannelLease {
 
     pub(crate) fn protected(&self) -> Option<&Json> {
         self.protected.get()
+    }
+
+    pub(crate) fn set_route(&self, route: &'static str) {
+        let _ = self.route.set(route);
+    }
+
+    pub(crate) fn route(&self) -> &'static str {
+        self.route.get().copied().unwrap_or("fixture")
     }
 
     pub(crate) fn while_live<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -111,6 +121,12 @@ impl DeliveryGeneration {
 }
 
 pub trait CapturePipeline {
+    fn display_only(&self) -> bool {
+        false
+    }
+    fn capture_failed(&self, error: &io::Error) -> bool {
+        error.kind() != ErrorKind::WouldBlock
+    }
     fn edit_focus(&self, _proof: Proof) -> Option<(u64, Option<[i64; 2]>)> {
         None
     }
@@ -217,41 +233,82 @@ struct Request {
     viewport: Option<Viewport>,
     previous: Option<u64>,
     scrolling: bool,
+    route: &'static str,
+    visibility_seq: u64,
 }
 struct Captured {
     proof: Proof,
     annex: Option<AnnexMode>,
     result: io::Result<Frame>,
+    display_only: bool,
+    capture_fault: bool,
+}
+
+fn anonymous_window(window: WindowId) -> u64 {
+    use std::hash::BuildHasher;
+    static KEY: OnceLock<std::hash::RandomState> = OnceLock::new();
+    KEY.get_or_init(Default::default).hash_one(window)
+}
+
+pub(crate) fn trace_event(event: std::fmt::Arguments<'_>) {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OutputDebugStringW(message: *const u16);
+        }
+        let line: Vec<u16> = format!("ChatGPTnx remote {event}\n").encode_utf16().chain([0]).collect();
+        unsafe { OutputDebugStringW(line.as_ptr()) };
+    }
+    #[cfg(not(windows))]
+    let _ = event;
+}
+
+fn trace_capture(request: &Request, event: &str, reason: &str) {
+    trace_event(format_args!(
+        "capture_{event} reason={reason} route={} window={:016x} visSeq={} media_epoch={} captureReset={}",
+        request.route, anonymous_window(request.window), request.visibility_seq, request.media_epoch, request.capture_reset
+    ));
+}
+
+fn trace_binding(active: &Active, event: &str, reason: &str) {
+    trace_event(format_args!(
+        "{event} reason={reason} window={:016x} media_epoch={} captureReset={}",
+        anonymous_window(active.window), active.media_epoch, active.capture_reset
+    ));
 }
 
 struct Worker {
     requests: mpsc::SyncSender<Request>,
     frames: mpsc::Receiver<Captured>,
+    cancel: Arc<OnceLock<&'static str>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.cancel.set("worker_retired");
+    }
 }
 
 impl Worker {
-    fn start(backend: Arc<dyn MediaBackend>) -> io::Result<Self> {
+    fn start(backend: Arc<dyn MediaBackend>, gate: Arc<Mutex<()>>) -> io::Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Request>(1);
         let (output, frames) = mpsc::sync_channel(1);
+        let cancel = Arc::new(OnceLock::new());
+        let retired = cancel.clone();
         std::thread::Builder::new()
             .name("nx-window-capture".into())
             .spawn(move || {
+                let Ok(_serial) = gate.lock() else { return };
                 let mut pipeline = None;
                 let mut generation = None;
-                let mut starved_since = None;
-                loop {
-                    let request =
-                        match incoming.recv_timeout(std::time::Duration::from_millis(1500)) {
-                            Ok(request) => request,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                pipeline = None;
-                                match incoming.recv() {
-                                    Ok(request) => request,
-                                    Err(_) => break,
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        };
+                let mut retry_at = 0;
+                let mut failures = 0u32;
+                let mut previous_request = None;
+                while let Ok(request) = incoming.recv() {
+                    if retired.get().is_some() {
+                        break;
+                    }
                     let target = (
                         request.proof.session_epoch,
                         request.proof.target_rev,
@@ -259,16 +316,26 @@ impl Worker {
                         request.capture_reset,
                     );
                     if generation != Some(target) {
-                        pipeline = None;
+                        if pipeline.take().is_some() {
+                            trace_capture(previous_request.as_ref().unwrap_or(&request), "close", "binding_changed");
+                        }
+                        if previous_request.as_ref().is_none_or(|prior: &Request| prior.window != request.window) {
+                            retry_at = 0;
+                            failures = 0;
+                        }
                         generation = Some(target);
-                        starved_since = None;
                     }
                     let reopen = pipeline.is_none();
-                    let result = (|| {
+                    let cooling = reopen && request.now < retry_at;
+                    let mut result = (|| {
+                        if cooling {
+                            return Err(ErrorKind::WouldBlock.into());
+                        }
                         if reopen {
                             pipeline = Some(
                                 backend.open_with_pointer(request.window, request.local_pointer)?,
                             );
+                            trace_capture(&request, "open", if failures == 0 { "binding" } else { "capture_retry" });
                         }
                         let pipeline = pipeline.as_mut().ok_or(ErrorKind::NotConnected)?;
                         // Advertise a local pointer only when this exact capture session
@@ -325,40 +392,47 @@ impl Worker {
                             request.tier,
                         )
                     })();
-                    // Static windows can stop delivering WGC updates. Reopen the
-                    // same verified target before the relay's idle deadline.
-                    if result
-                        .as_ref()
-                        .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
-                    {
-                        if request.phone
-                            && request
-                                .now
-                                .saturating_sub(*starved_since.get_or_insert(request.now))
-                                >= 650_000
+                    let display_only = result.is_ok() && pipeline.as_ref().is_some_and(|p| p.display_only());
+                    let mut capture_fault = false;
+                    if let Some(error) = result.as_ref().err() {
+                        if !cooling && (pipeline.as_ref().is_none_or(|p| p.capture_failed(error))
+                            || matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::NotFound))
                         {
-                            pipeline = None;
-                            starved_since = None;
+                            capture_fault = true;
+                            let cause = match error.kind() {
+                                ErrorKind::Interrupted => "geometry_changed",
+                                ErrorKind::NotFound => "target_gone",
+                                _ => "capture_failed",
+                            };
+                            if pipeline.take().is_some() {
+                                trace_capture(&request, "close", cause);
+                            }
+                            failures = failures.saturating_add(1);
+                            retry_at = request.now.saturating_add(125_000 << failures.min(4));
                         }
-                    } else {
-                        starved_since = None;
-                        if result.is_err() {
-                            pipeline = None;
-                        }
+                    } else if !display_only {
+                        failures = 0;
                     }
-                    if output
-                        .send(Captured {
-                            proof: request.proof,
-                            annex: request.annex,
-                            result,
-                        })
-                        .is_err()
-                    {
+                    if display_only {
+                        // Transport deadlines concern the new transmission, not
+                        // the date of the retained pixels in its phone metadata.
+                        result.as_mut().unwrap().sample_qpc_us = request.now;
+                    }
+                    let captured = Captured {
+                        proof: request.proof, annex: request.annex, result, display_only, capture_fault,
+                    };
+                    previous_request = Some(request);
+                    if output.send(captured).is_err() {
                         break;
                     }
                 }
+                if pipeline.take().is_some() {
+                    if let Some(request) = previous_request.as_ref() {
+                        trace_capture(request, "close", retired.get().copied().unwrap_or("receiver_closed"));
+                    }
+                }
             })?;
-        Ok(Self { requests, frames })
+        Ok(Self { requests, frames, cancel })
     }
 }
 
@@ -384,6 +458,8 @@ struct Active {
     annex: Option<AnnexMode>,
     delivered: Option<(Proof, u64)>,
     presented: Option<(Proof, u64)>,
+    visual_only: VecDeque<Proof>,
+    presented_visual_only: bool,
     lease: Option<String>,
     next_lease: u64,
     sequence: u64,
@@ -521,11 +597,13 @@ pub struct MediaChannels {
 type DesktopAvailability = dyn Fn() -> bool + Send + Sync;
 
 const VISIBILITY_LEASE_US: u64 = 5_000_000;
+const VISIBILITY_GRACE_US: u64 = 1_750_000;
 const OPERATION_TTL_US: u64 = 60_000_000;
 const OPERATION_LIMIT: usize = 128;
 
 #[derive(Default)]
 struct Viewer {
+    park_until: Option<u64>,
     view_only: bool,
     visibility_seq: Option<u64>,
     deadline: Option<u64>,
@@ -561,6 +639,7 @@ struct State {
     media: RemoteMedia,
     backend: Arc<dyn MediaBackend>,
     worker: Option<Worker>,
+    worker_gate: Arc<Mutex<()>>,
     waiting: bool,
     control: Option<(String, Arc<ChannelLease>)>,
     frames: Option<Arc<ChannelLease>>,
@@ -581,11 +660,25 @@ struct State {
     viewer: Viewer,
     host_instance: String,
     status: Option<TargetStatus>,
+    status_authority: (Option<String>, Option<&'static str>),
     status_seq: u64,
     delivery_generation: Arc<DeliveryGeneration>,
 }
 
 impl State {
+    fn trace(&self, event: &str, reason: &str) {
+        let route = self.frames.as_ref().or_else(|| self.control.as_ref().map(|(_, lease)| lease))
+            .map_or("none", |lease| lease.route());
+        let active = self.active.as_ref();
+        trace_event(format_args!(
+            "{event} reason={reason} route={route} window={:016x} visSeq={} media_epoch={} captureReset={}",
+            active.map_or(0, |active| anonymous_window(active.window)),
+            self.viewer.visibility_seq.unwrap_or_default(),
+            active.map_or(0, |active| active.media_epoch),
+            active.map_or(0, |active| active.capture_reset),
+        ));
+    }
+
     fn revoke_channels(&mut self, desktop_protection: bool) {
         #[cfg(windows)]
         self.revoke_helper(desktop_protection);
@@ -618,12 +711,21 @@ impl State {
     fn stop(&mut self) {
         self.delivery_generation.invalidate();
         self.backend.clear_focus();
+        self.release_capture("binding_retired");
         self.active = None;
         if self.closing.load(Ordering::Acquire) {
             self.media.retire();
         } else {
             self.media.revoke();
         }
+    }
+
+    fn release_capture(&mut self, reason: &'static str) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.cancel.set(reason);
+            self.trace("capture_retire", reason);
+        }
+        self.waiting = false;
     }
 
     fn rebind(
@@ -683,6 +785,8 @@ impl State {
             tier: Tier::Medium,
             delivered: None,
             presented: None,
+            visual_only: VecDeque::new(),
+            presented_visual_only: false,
             lease: None,
             next_lease: 0,
             sequence: 0,
@@ -786,13 +890,9 @@ impl State {
         self.pause_input(reason);
         self.backend.clear_focus();
         let visibility = reason == "media_paused";
+        // A partially submitted record must complete on its original carrier
+        // to preserve WebSocket framing. No unsubmitted record can start.
         self.drop_pending_media(now, visibility);
-        if self.viewer.paused {
-            // Disconnect the worker so its capture pool and encoder can close
-            // as soon as the current request unwinds.
-            self.worker = None;
-            self.waiting = false;
-        }
         self.media.recover();
         self.health.reset(&());
         if let Some(active) = &mut self.active {
@@ -808,9 +908,27 @@ impl State {
             // Fence an in-flight result even before the capture worker wakes.
             active.proof.seq += 1;
             active.discarded_through = active.proof.seq - 1;
-            active.capture_reset += 1;
             active.next_at = now;
         }
+    }
+
+    fn viewer_visibility(&mut self, seq: u64, paused: bool, now: u64) {
+        if self.viewer.visibility_seq.is_some_and(|last| seq <= last) {
+            return;
+        }
+        self.viewer.visibility_seq = Some(seq);
+        self.viewer.deadline = (!paused).then_some(now + VISIBILITY_LEASE_US);
+        self.set_viewer_paused(paused, now);
+    }
+
+    fn set_viewer_paused(&mut self, paused: bool, now: u64) {
+        if self.viewer.paused == paused {
+            return;
+        }
+        self.viewer.paused = paused;
+        self.viewer.park_until = paused.then_some(now + VISIBILITY_GRACE_US);
+        self.trace("visibility", if paused { "paused" } else { "visible" });
+        self.suspend_media("media_paused", now);
     }
 
     fn end_frames(&mut self, now: u64) {
@@ -823,11 +941,12 @@ impl State {
             && self
                 .active
                 .as_ref()
-                .is_some_and(|active| active.resume.is_some())
+                .is_some_and(|active| active.resume.is_some() || active.media_epoch != 0)
         {
             self.suspend_media("media_paused", now);
-            self.worker = None;
-            self.waiting = false;
+            if self.viewer.park_until.is_none() && self.worker.is_some() {
+                self.viewer.park_until = Some(now + VISIBILITY_GRACE_US);
+            }
         } else {
             self.stop();
         }
@@ -835,8 +954,11 @@ impl State {
 
     fn refresh_target(&mut self, now: u64) {
         if (self.viewer.deadline.is_some_and(|at| now >= at)) && !self.viewer.paused {
-            self.viewer.paused = true;
-            self.suspend_media("media_paused", now);
+            self.set_viewer_paused(true, now);
+        }
+        if self.viewer.park_until.is_some_and(|at| now >= at) {
+            self.viewer.park_until = None;
+            self.release_capture("viewer_pause_expired");
         }
         if self.backend.physical_input() {
             self.pause_input("local_input");
@@ -869,16 +991,30 @@ impl State {
                 view_only: self.viewer.view_only,
             });
             self.status_seq += 1;
+            self.release_capture("target_gone");
             self.stop();
         } else if changed {
             self.suspend_media(visibility, now);
-        } else if active.lease.is_some() && self.backend.target_focus(active.window) == Some(false)
-        {
-            self.pause_input("focus_lost");
+            if visibility == "protected" {
+                self.release_capture("target_protected");
+            }
+        } else {
+            let foreground = self.backend.target_focus(active.window);
+            if foreground == Some(false) {
+                if active.lease.is_some() {
+                    self.pause_input("focus_lost");
+                }
+            } else if !self.viewer.paused && !self.viewer.view_only && !self.backend.physical_input()
+                && (matches!(active.input_paused, Some("local_input" | "focus_lost" | "occluded" |
+                    "input_retry" | "media_paused" | "restoring_window" | "view_only" | "stale_frame"))
+                    || (active.input_paused == Some("capture_wait") && active.captured_at.is_some()))
+            {
+                active.input_paused = None;
+            }
         }
     }
 
-    fn target_status(&mut self, reply: &mut Json, protected: bool, now: u64) {
+    fn target_status(&mut self, reply: &mut Json, protected: bool, _now: u64) {
         let mut status = match &self.active {
             Some(active) => TargetStatus {
                 window: Some(active.window),
@@ -888,19 +1024,16 @@ impl State {
                 view_only: self.viewer.view_only,
                 reason: if active.target_visibility != "ready" {
                     active.target_visibility
-                } else if self.viewer.paused
-                    || active
-                        .captured_at
-                        .is_none_or(|at| now.saturating_sub(at) > 1_200_000)
-                {
-                    "capture_wait"
-                } else if self.viewer.view_only
-                    || self.backend.physical_input()
-                    || active.input_paused == Some("input_unavailable")
-                {
+                } else if self.viewer.paused {
+                    "media_paused"
+                } else if self.viewer.view_only {
                     "input_unavailable"
+                } else if self.backend.physical_input() {
+                    "local_input"
                 } else if self.backend.target_focus(active.window) == Some(false) {
                     "focus_lost"
+                } else if active.captured_at.is_none() {
+                    "capture_wait"
                 } else {
                     "ready"
                 },
@@ -953,15 +1086,24 @@ impl State {
         let helper_state = self.continuity.elevation.status();
         #[cfg(not(windows))]
         let helper_state = "idle";
-        let elevation_required = elevated && helper_state != "ready";
+        // A local grant allows an authenticated claim to start the helper.
+        // Keep the current media proof numeric until the user actually needs
+        // to clear a protected/elevation boundary.
+        let elevation_required = elevated && helper_state != "ready"
+            && (!self.continuity.settings().elevated || matches!(helper_state, "denied" | "unavailable"));
         if elevation_required
             && matches!(status.reason, "ready" | "focus_lost" | "input_unavailable")
         {
             status.reason = "elevated_window";
         }
-        if self.status.as_ref() != Some(&status) {
+        let authority = self.active.as_ref().and_then(|active| active.lease.clone());
+        let pause_reason = self.active.as_ref().and_then(|active| active.input_paused);
+        let input_ready = !protected && !self.viewer.paused && !self.viewer.view_only
+            && matches!(status.reason, "ready" | "elevated_window") && pause_reason.is_none();
+        if self.status.as_ref() != Some(&status) || self.status_authority != (authority.clone(), pause_reason) {
             self.status_seq += 1;
             self.status = Some(status.clone());
+            self.status_authority = (authority.clone(), pause_reason);
         }
         reply.set("hostInstanceId", self.host_instance.as_str().into());
         reply.set("statusSeq", Json::Int(self.status_seq as i64));
@@ -972,6 +1114,12 @@ impl State {
         );
         reply.set("mediaPaused", Json::Bool(self.viewer.paused));
         reply.set("viewOnly", Json::Bool(self.viewer.view_only));
+        reply.set("revision", Json::Int(self.status_seq as i64));
+        reply.set("state", if authority.is_some() && !protected { "CONTROLLING" } else { "VIEWING" }.into());
+        reply.set("inputReady", Json::Bool(input_ready));
+        if let Some(reason) = pause_reason {
+            reply.set("inputPaused", reason.into());
+        }
         if let Some(window) = status.window {
             reply.set("windowId", window_id(window).into());
             reply.set("media_epoch", Json::Int(status.media_epoch as i64));
@@ -989,6 +1137,14 @@ impl State {
 
     fn continuity_control(&mut self, message: &Json, now: u64) -> io::Result<Json> {
         let kind = message.str_at("type").ok_or(ErrorKind::InvalidData)?;
+        if self.active.is_none() && matches!(kind, "mediaPause" | "mediaResume") {
+            let seq = number(message, "visibilitySeq")?;
+            self.viewer_visibility(seq, kind == "mediaPause", now);
+            let mut reply = response(kind);
+            reply.set("visibilitySeq", Json::Int(self.viewer.visibility_seq.unwrap_or(seq) as i64));
+            self.target_status(&mut reply, false, now);
+            return Ok(reply);
+        }
         let active = self.active.as_ref().ok_or(ErrorKind::PermissionDenied)?;
         if message.str_at("windowId") != Some(&window_id(active.window))
             || number(message, "media_epoch")? != active.media_epoch
@@ -1025,13 +1181,7 @@ impl State {
             }
             "mediaPause" | "mediaResume" => {
                 let seq = number(message, "visibilitySeq")?;
-                if self.viewer.visibility_seq.is_none_or(|last| seq > last) {
-                    self.viewer.visibility_seq = Some(seq);
-                    self.viewer.paused = kind == "mediaPause";
-                    self.viewer.deadline =
-                        (!self.viewer.paused).then_some(now + VISIBILITY_LEASE_US);
-                    self.suspend_media("media_paused", now);
-                }
+                self.viewer_visibility(seq, kind == "mediaPause", now);
                 reply.set(
                     "visibilitySeq",
                     Json::Int(self.viewer.visibility_seq.unwrap_or(seq) as i64),
@@ -1192,15 +1342,13 @@ impl State {
             || self.backend.physical_input()
         {
             receipt.set("type", "rejected".into());
-            receipt.set(
-                "error",
-                if self.viewer.view_only {
-                    "view_only"
-                } else {
-                    "input_unavailable"
-                }
-                .into(),
-            );
+            let reason = if self.viewer.view_only { "view_only" }
+                else if self.viewer.paused { "media_paused" }
+                else if self.backend.physical_input() { "local_input" }
+                else { active.target_visibility };
+            self.pause_input(reason);
+            receipt.set("state", "VIEWING".into());
+            receipt.set("error", reason.into());
             return Ok(receipt);
         }
         if kind == "mouse_up" && owns_lease {
@@ -1224,7 +1372,7 @@ impl State {
                 if active.media_epoch != 0 {
                     receipt.set("claim_id", Json::Int(number(message, "claim_id")? as i64));
                 }
-                if ![
+                if active.presented_visual_only || active.visual_only.iter().any(|proof| proof.seq == seq) || ![
                     active
                         .delivered
                         .filter(|_| active.written && active.media_epoch == 0),
@@ -1258,6 +1406,8 @@ impl State {
                 }
                 if self.media.acquire_input(automatic).is_err() {
                     receipt.set("type", Json::from("focus"));
+                    receipt.set("state", "VIEWING".into());
+                    receipt.set("error", "focus_lost".into());
                     return Ok(receipt);
                 }
                 self.backend.clear_focus();
@@ -1277,6 +1427,14 @@ impl State {
                 return Err(denied.into());
             }
             active.sequence = request;
+            if active.presented_visual_only {
+                self.pause_input("stale_frame");
+                receipt.set("type", "rejected".into());
+                receipt.set("state", "VIEWING".into());
+                receipt.set("error", "stale_frame".into());
+                receipt.set("seq", Json::Int(request as i64));
+                return Ok(receipt);
+            }
             // A local foreground change withdraws input, not permission
             // to keep watching this same window. Never reactivate on input.
             if self
@@ -1294,7 +1452,7 @@ impl State {
                 receipt.set("type", Json::from("rejected"));
                 receipt.set("seq", Json::Int(request as i64));
                 receipt.set("state", Json::from("VIEWING"));
-                receipt.set("confirm", Json::Bool(true));
+                active.input_paused = Some("focus_lost");
                 receipt.set("error", Json::from("focus_lost"));
                 return Ok(receipt);
             }
@@ -1426,6 +1584,8 @@ impl State {
                 }
                 if kind == "move"
                     && active.gesture.is_none()
+                    && !self.backend.physical_input()
+                    && self.backend.target_focus(active.window) != Some(false)
                     && released.is_ok()
                     && self.media.active()
                 {
@@ -1436,14 +1596,19 @@ impl State {
                 }
                 if receipt.get("error").is_none() {
                     let error = result.as_ref().unwrap_err();
-                    let reason = if error.kind() == ErrorKind::WouldBlock {
+                    let reason = if self.backend.physical_input() {
+                        "local_input"
+                    } else if self.backend.target_focus(active.window) == Some(false) {
+                        "focus_lost"
+                    } else if error.kind() == ErrorKind::WouldBlock {
                         "occluded"
                     } else {
-                        "input_unavailable"
+                        "input_retry"
                     };
                     receipt.set("error", reason.into());
                     active.lease = None;
-                    active.input_paused = Some("input_unavailable");
+                    active.input_paused = Some(reason);
+                    receipt.set("state", "VIEWING".into());
                 }
                 active.gesture = None;
                 receipt.set("type", Json::from("rejected"));
@@ -1506,6 +1671,7 @@ impl State {
         active.deferred_paint = None;
         active.sent_at = None;
         active.delivered = None;
+        active.visual_only.clear();
         active.written = false;
         active.draining = false;
         active.tier = Tier::Low;
@@ -1562,8 +1728,11 @@ impl State {
             }
             self.media.discard_pending();
         } else {
+            let visual_only = active.visual_only.contains(&proof);
+            active.visual_only.retain(|candidate| candidate.seq > proof.seq);
             active.presented = Some((proof, sampled));
-            if !self.media.presented(proof) {
+            active.presented_visual_only = visual_only;
+            if !self.media.presented_sample(proof, !visual_only) {
                 return Err(ErrorKind::InvalidData.into());
             }
         }
@@ -1580,6 +1749,7 @@ impl State {
             active.input_paused = Some(reason);
             active.gesture = None;
             let _ = self.media.release_input();
+            self.trace("authority_revoke", reason);
         }
     }
 
@@ -1595,11 +1765,11 @@ impl State {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        if self.viewer.paused {
+        if self.viewer.paused || active.target_visibility != "ready" {
             return Ok(());
         }
         if self.worker.is_none() {
-            self.worker = Some(Worker::start(self.backend.clone())?);
+            self.worker = Some(Worker::start(self.backend.clone(), self.worker_gate.clone())?);
         }
         let worker = self.worker.as_ref().unwrap();
         let mut submitted = false;
@@ -1608,14 +1778,31 @@ impl State {
                 proof,
                 annex,
                 result,
+                display_only,
+                capture_fault,
             }) => {
                 self.waiting = false;
                 if active.proof == proof && (annex.is_none() || annex == active.annex) {
+                    if capture_fault {
+                        active.capture_reset = active.capture_reset.saturating_add(1);
+                    }
                     match result {
                         Ok(frame) => {
+                            if display_only && active.visual_only.len() >= 16 {
+                                // Never evict an outstanding non-authorizing proof.
+                                active.next_at = now.saturating_add(125_000);
+                                return Ok(());
+                            }
                             if self.media.submit(frame, now) {
                                 submitted = true;
+                                if display_only {
+                                    active.visual_only.push_back(proof);
+                                }
+                                let first = active.captured_at.is_none();
                                 active.captured_at = Some(now);
+                                if first {
+                                    trace_binding(active, "first_frame", if display_only { "retained" } else { "captured" });
+                                }
                                 active.proof.seq = active
                                     .proof
                                     .seq
@@ -1672,7 +1859,9 @@ impl State {
                         }
                         Err(_) if active.media_epoch != 0 => {
                             self.health.failed((), now);
+                            active.captured_at = None;
                             self.drop_pending_media(now, false);
+                            self.pause_input("capture_wait");
                             return Ok(());
                         }
                         Err(error) => {
@@ -1742,6 +1931,8 @@ impl State {
                     viewport: active.viewport,
                     previous: active.presented.map(|(proof, _)| proof.seq),
                     scrolling,
+                    route: self.frames.as_ref().map_or("none", |lease| lease.route()),
+                    visibility_seq: self.viewer.visibility_seq.unwrap_or_default(),
                 })
                 .map_err(io::Error::other)?;
             self.waiting = true;
@@ -1801,6 +1992,7 @@ impl MediaChannels {
                 media: RemoteMedia::with_input(input.clone()),
                 backend: Arc::new(backend),
                 worker: None,
+                worker_gate: Arc::default(),
                 waiting: false,
                 control: None,
                 frames: None,
@@ -1823,6 +2015,7 @@ impl MediaChannels {
                     .map(|bytes| nx_vault::base64::encode(&bytes))
                     .unwrap_or_else(|_| format!("{}-{:?}", std::process::id(), Instant::now())),
                 status: None,
+                status_authority: (None, None),
                 status_seq: 0,
                 delivery_generation: delivery_generation.clone(),
             })),
@@ -1899,6 +2092,7 @@ impl MediaChannels {
             let _ = control.protected.set(status);
         }
         state.revoke_channels(true);
+        state.release_capture("desktop_protected");
         state.stop();
         state.worker = None;
         state.waiting = false;
@@ -2041,18 +2235,17 @@ impl MediaChannels {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if control {
-            if state
-                .control
-                .as_ref()
-                .is_some_and(|(_, lease)| lease.live())
-            {
-                if !takeover {
+            if let Some((owner, previous)) = &state.control {
+                if previous.live() && owner != id && !takeover {
                     return Err(io::Error::new(ErrorKind::AlreadyExists, "busy"));
                 }
                 // Fence both carriers while holding the same state lock as
                 // input dispatch. A failed release blocks the handoff.
-                if let Some((_, previous)) = &state.control {
+                if previous.live() && owner != id {
                     previous.taken_over.store(true, Ordering::Release);
+                    state.release_capture("other_owner_takeover");
+                } else {
+                    state.trace("route_replaced", "same_owner_control");
                 }
                 state.revoke_channels(false);
                 state.stop();
@@ -2090,9 +2283,14 @@ impl MediaChannels {
                 .control
                 .as_ref()
                 .is_some_and(|(owner, lease)| owner == id && lease.live())
-                || state.frames.is_some()
             {
                 return Err(ErrorKind::PermissionDenied.into());
+            }
+            if state.frames.is_some() {
+                state.trace("route_replaced", "same_owner_frames");
+                let now = state.now();
+                state.end_frames(now);
+                state.media.retry_cleanup()?;
             }
             state.frames = Some(lease.clone());
         }
@@ -2152,10 +2350,8 @@ impl Connection {
                 .int_at("visibilitySeq")
                 .and_then(|seq| u64::try_from(seq).ok())
             {
-                state.viewer.visibility_seq = Some(seq);
-                state.viewer.paused = hello.bool_at("visible") == Some(false);
-                state.viewer.deadline =
-                    (!state.viewer.paused).then(|| state.now() + VISIBILITY_LEASE_US);
+                let now = state.now();
+                state.viewer_visibility(seq, hello.bool_at("visible") == Some(false), now);
             }
         }
     }
@@ -2283,14 +2479,23 @@ impl Connection {
         if let Some(active) = state.active.as_ref().filter(|active| {
             active.resume == Some(ResumeMedia::Route)
                 && active.window == target.id
-                && active.media_epoch == media_epoch
+                && media_epoch >= active.media_epoch
                 && active.phone == phone
+                && active.local_pointer == local_pointer
         }) {
             state.backend.verify_target(target.id)?;
             let proof = active.proof;
             let active = state.active.as_mut().unwrap();
             active.resume = Some(ResumeMedia::Frame);
+            active.media_epoch = media_epoch;
+            active.annex = annex;
+            active.ordered = ordered;
+            active.viewport = viewport;
+            active.paint_window = paint_window && ordered && viewport.is_some();
             active.next_at = 0;
+            if !state.viewer.paused {
+                state.viewer.park_until = None;
+            }
             return Ok(proof);
         }
         if media_epoch != 0
@@ -2302,7 +2507,7 @@ impl Connection {
             return Err(ErrorKind::InvalidData.into());
         }
         if state.worker.is_none() {
-            state.worker = Some(Worker::start(state.backend.clone())?);
+            state.worker = Some(Worker::start(state.backend.clone(), state.worker_gate.clone())?);
         }
         let now = state.now();
         let proof = if state.active.as_ref().is_some_and(|active| !active.phone) && !phone {
@@ -2356,7 +2561,7 @@ impl Connection {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let protected = state.paused() || !(state.desktop_available)();
-        if !state.permitted() && state.active.is_some() {
+        if protected && state.active.is_some() {
             state.stop();
         }
         if let Some(previous) = &state.selection {
@@ -2378,6 +2583,10 @@ impl Connection {
             ("request_id", Json::from(request_id)),
             ("windowId", Json::from(id)),
         ]);
+        if !protected && state.frames.as_ref().is_none_or(|frames| !frames.live()) {
+            reply.set("error", "target_pending".into());
+            return Ok(Some(state.selection_reply(reply)));
+        }
         let Some(active) = &mut state.active else {
             let error = if protected {
                 "capture_unavailable"
@@ -2720,6 +2929,7 @@ impl Connection {
                         return Ok(None);
                     }
                 }
+                state.release_capture("user_left");
                 state.stop();
                 state.selected_window = None;
                 state.target_gone = None;
@@ -3343,10 +3553,7 @@ struct NativePipeline {
     focus: EditProbe,
     encoder: nx_win::in_process::MftEncoder,
     source: nx_win::in_process::WindowCapture,
-    target: WindowId,
-    overlay: bool,
-    dark: DarkRecovery,
-    probe: Option<(u64, nx_win::in_process::WindowCapture)>,
+    display_only: bool,
     scenes: SceneHistory,
     jpeg: Option<nx_win::in_process::JpegEncoder>,
     retained: Option<(nx_win::in_process::Surface, std::cell::OnceCell<u64>)>,
@@ -3400,13 +3607,12 @@ impl MediaBackend for Native {
                 "display_changed"
             };
         }
-        nx_win::Desktop::window_visibility(target).unwrap_or_else(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                "destroyed"
-            } else {
-                "hidden"
-            }
-        })
+        match nx_win::Desktop::window_visibility(target) {
+            Ok("ready") if nx_win::in_process::window_capture_protected(target) => "protected",
+            Ok(visibility) => visibility,
+            Err(error) if error.kind() == ErrorKind::NotFound => "destroyed",
+            Err(_) => "hidden",
+        }
     }
 
     fn target_focus(&self, target: WindowId) -> Option<bool> {
@@ -3469,10 +3675,7 @@ impl MediaBackend for Native {
             focus: self.focus.clone(),
             encoder: nx_win::in_process::MftEncoder::default(),
             source: nx_win::in_process::WindowCapture::open_with_pointer(target, overlay)?,
-            target,
-            overlay,
-            dark: DarkRecovery::default(),
-            probe: None,
+            display_only: false,
             scenes: self.scenes.clone(),
             jpeg: None,
             retained: None,
@@ -3485,46 +3688,18 @@ impl MediaBackend for Native {
 }
 
 #[cfg(windows)]
-#[derive(Default)]
-struct DarkRecovery {
-    size: (usize, usize),
-    since: Option<u64>,
-    retry_at: u64,
+#[derive(Debug)]
+struct CaptureFailure(io::Error);
+
+#[cfg(windows)]
+impl std::fmt::Display for CaptureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 #[cfg(windows)]
-impl DarkRecovery {
-    fn observe(&mut self, now: u64, size: (usize, usize), dark: bool) -> bool {
-        if self.size != size || !dark {
-            self.size = size;
-            self.since = None;
-        }
-        if !dark
-            || now.saturating_sub(*self.since.get_or_insert(now)) < 1_200_000
-            || now < self.retry_at
-        {
-            return false;
-        }
-        self.retry_at = now.saturating_add(10_000_000);
-        true
-    }
-
-    fn is_dark(frame: &nx_win::in_process::Surface) -> bool {
-        if frame.width == 0 || frame.height == 0 {
-            return false;
-        }
-        // Sample a small, two-dimensional grid across the surface.
-        (0..16).all(|y| {
-            (0..16).all(|x| {
-                let px = (y * frame.height / 16 * frame.width + x * frame.width / 16) * 4;
-                frame
-                    .bgra
-                    .get(px..px + 3)
-                    .is_some_and(|rgb| rgb.iter().all(|&channel| channel <= 3))
-            })
-        })
-    }
-}
+impl std::error::Error for CaptureFailure {}
 
 #[cfg(windows)]
 impl NativePipeline {
@@ -3549,44 +3724,14 @@ impl NativePipeline {
 
     fn capture(&mut self, proof: Proof) -> io::Result<nx_win::in_process::Surface> {
         use nx_win::CaptureSource;
-        let mut sample = self.source.capture(proof.target_rev, proof.seq);
-        if let Ok(current) = &sample {
-            let now = nx_win::monotonic_qpc_us();
-            let size = (current.width, current.height);
-            if !self.target.is_display() && DarkRecovery::is_dark(current) {
-                if self.dark.observe(now, size, true)
-                    && nx_win::Desktop::window_visibility(self.target).ok() == Some("ready")
-                {
-                    self.probe = nx_win::in_process::WindowCapture::open_with_pointer(
-                        self.target,
-                        self.overlay,
-                    )
-                    .ok()
-                    .map(|source| (now + 350_000, source));
-                }
-                if let Some((deadline, probe)) = &mut self.probe {
-                    if now >= *deadline {
-                        self.probe = None;
-                    } else if let Ok(frame) = probe.capture(proof.target_rev, proof.seq) {
-                        if !DarkRecovery::is_dark(&frame)
-                            && self.source.scene().is_some()
-                            && self.source.scene() == probe.scene()
-                            && size == (frame.width, frame.height)
-                        {
-                            let (_, source) = self.probe.take().unwrap();
-                            self.source = source;
-                            self.retained = None;
-                            self.sharp = None;
-                            self.reset_video = true;
-                            sample = Ok(frame);
-                        }
-                    }
-                }
+        self.display_only = false;
+        let sample = self.source.capture(proof.target_rev, proof.seq).map_err(|error| {
+            if error.kind() == ErrorKind::WouldBlock {
+                error
             } else {
-                self.dark.observe(now, size, false);
-                self.probe = None;
+                io::Error::new(error.kind(), CaptureFailure(error))
             }
-        }
+        });
         if let Some(scene) = self.source.scene() {
             // Cover the bounded in-flight and painted frames, never retaining
             // the pixels. A failed send cannot be used as a proof of paint.
@@ -3613,6 +3758,14 @@ impl NativePipeline {
 
 #[cfg(windows)]
 impl CapturePipeline for NativePipeline {
+    fn display_only(&self) -> bool {
+        self.display_only
+    }
+
+    fn capture_failed(&self, error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<CaptureFailure>())
+    }
+
     fn edit_focus(&self, proof: Proof) -> Option<(u64, Option<[i64; 2]>)> {
         let last = self.focus.try_lock().ok()?;
         let (prior, seq, probe) = last.as_ref()?;
@@ -3678,6 +3831,7 @@ impl CapturePipeline for NativePipeline {
             })
         };
         let sampled = source.sample_us;
+        self.display_only = !fresh || now.saturating_sub(sampled) >= crate::remote_media::MAX_AGE_US;
         let still = !scrolling
             && self.stillness.ready(
                 digest,
@@ -3690,7 +3844,9 @@ impl CapturePipeline for NativePipeline {
         let visible = viewport.crop(dimensions);
         let still_edge =
             viewport.still_edge(visible.map_or(dimensions, |[_, _, w, h]| [w, h]), tier);
-        if !fresh && now.saturating_sub(sampled) >= 650_000 {
+        // A retained image can repaint a resumed viewer, but cannot authorize input.
+        // Suppress speculative encoding until there is an actual paint or a new sample.
+        if !fresh && previous.is_some() && !still && !idr {
             return Err(ErrorKind::WouldBlock.into());
         }
         let output = |payload, image| {
@@ -3714,7 +3870,7 @@ impl CapturePipeline for NativePipeline {
         // A low-tier static frame must not pin the browser to that resolution
         // forever once the network has recovered. Never downgrade a good still.
         if let Some(sharp) = self.sharp.filter(|frame| {
-            frame.digest == digest
+            !idr && frame.digest == digest
                 && frame.revision == viewport.revision
                 && previous == Some(frame.seq)
                 && frame.requested_edge >= still_edge
@@ -3722,6 +3878,9 @@ impl CapturePipeline for NativePipeline {
             if now.saturating_sub(sharp.sent) < 350_000 {
                 return Err(ErrorKind::WouldBlock.into());
             }
+            // A delta-free output may use a real, freshly captured buffer.
+            // Only that observed sample can refresh the input proof.
+            self.display_only |= !fresh;
             let packet = output(
                 Vec::new(),
                 Json::object([
@@ -3738,15 +3897,12 @@ impl CapturePipeline for NativePipeline {
             });
             return Ok(packet);
         }
-        if !fresh && !still {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        if still || annex.is_none() {
+        if still || annex.is_none() || previous.is_none() || (!fresh && idr) {
             use nx_win::in_process::RasterFormat::{self, Jpeg, Png};
             if self.jpeg.is_none() {
                 self.jpeg = Some(nx_win::in_process::JpegEncoder::new()?);
             }
-            if previous.is_none() {
+            if previous.is_none() || (!fresh && idr) {
                 let payload = Self::opening_jpeg(
                     self.jpeg.as_ref().unwrap(),
                     source,
@@ -4206,6 +4362,7 @@ mod tests {
             active.media_epoch = 1;
             active.annex = Some(AnnexMode::V1);
             state.worker = Some(Worker {
+                cancel: Arc::default(),
                 requests,
                 frames: frames_rx,
             });
@@ -4229,8 +4386,9 @@ mod tests {
             .unwrap();
         assert!(matches!(
             captures.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
+            Err(mpsc::TryRecvError::Empty)
         ));
+        let parked = hub.lock().worker.as_ref().unwrap().cancel.clone();
         let resume = control
             .reply(&continuity("mediaResume", 2))
             .unwrap()
@@ -4245,12 +4403,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stale.bool_at("mediaPaused"), Some(false));
-        let (requests, captures) = mpsc::sync_channel(1);
-        let (_output, frames_rx) = mpsc::channel();
-        hub.lock().worker = Some(Worker {
-            requests,
-            frames: frames_rx,
-        });
+        let capture_reset = hub.lock().active.as_ref().unwrap().capture_reset;
+        let proof = hub.lock().active.as_ref().unwrap().proof;
+        for seq in 3..8 {
+            control.reply(&continuity("mediaResume", seq)).unwrap();
+            let state = hub.lock();
+            assert!(Arc::ptr_eq(&state.worker.as_ref().unwrap().cancel, &parked));
+            assert_eq!(state.active.as_ref().unwrap().capture_reset, capture_reset);
+            assert_eq!(state.active.as_ref().unwrap().proof, proof);
+        }
         frames
             .deliver(|_, _| panic!("resume reused prior pixels"))
             .unwrap();
@@ -4258,7 +4419,7 @@ mod tests {
         assert_eq!(first_capture.window, WINDOW);
         assert!(first_capture.annex.is_none() && first_capture.previous.is_none());
         hub.lock().test_now = Some(4_000_000);
-        let mut ping = continuity("ping", 2);
+        let mut ping = continuity("ping", 7);
         ping.set("visible", Json::Bool(true));
         assert_eq!(
             control
@@ -4277,10 +4438,79 @@ mod tests {
                 .bool_at("mediaPaused"),
             Some(true)
         );
+        hub.lock().test_now = Some(9_000_000 + VISIBILITY_GRACE_US);
+        control.reply(&ping).unwrap();
         let state = hub.lock();
+        assert!(state.worker.is_none() && parked.get() == Some(&"viewer_pause_expired"));
         assert!(state.active.as_ref().unwrap().presented.is_none());
         assert_eq!(state.active.as_ref().unwrap().window, WINDOW);
         assert!(control.lease.live() && frames.lease.live());
+    }
+
+    #[test]
+    fn static_capture_and_encoder_backpressure_keep_one_worker_for_sixty_seconds() {
+        let opens = Arc::new(AtomicU64::default());
+        let failures = Arc::new(AtomicU64::default());
+        struct CaptureBackend(Arc<AtomicU64>, Arc<AtomicU64>);
+        struct Capture(Arc<AtomicU64>);
+        impl MediaBackend for CaptureBackend {
+            fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+                Fixture.windows()
+            }
+            fn open(&self, _: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(Box::new(Capture(self.1.clone())))
+            }
+        }
+        impl CapturePipeline for Capture {
+            fn frame(&mut self, _: Proof, _: u64, _: bool, _: Tier) -> io::Result<Frame> {
+                if self.0.swap(0, Ordering::AcqRel) != 0 {
+                    return Err(ErrorKind::Other.into());
+                }
+                Err(ErrorKind::WouldBlock.into())
+            }
+            fn jpeg(&mut self, proof: Proof, now: u64, tier: Tier) -> io::Result<(Frame, [i64; 2])> {
+                self.frame(proof, now, true, tier).map(|frame| (frame, [1, 1]))
+            }
+        }
+        let worker = Worker::start(
+            Arc::new(CaptureBackend(opens.clone(), failures.clone())), Arc::default(),
+        ).unwrap();
+        let poll = |now| {
+            worker.requests.send(Request {
+                window: WINDOW, capture_reset: 0, local_pointer: false,
+                proof: Proof { session_epoch: 1, target_rev: 1, seq: 1 },
+                now, idr: true, phone: true, annex: None, tier: Tier::Low,
+                media_epoch: 1, viewport: None, previous: None, scrolling: false, route: "fixture", visibility_seq: 0,
+            }).unwrap();
+            worker.frames.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
+                .result.unwrap_err().kind()
+        };
+        for seconds in 0..=60 {
+            assert_eq!(poll(seconds * 1_000_000), ErrorKind::WouldBlock);
+        }
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        failures.store(1, Ordering::Release);
+        assert_eq!(poll(60_001_000), ErrorKind::Other);
+        for offset in [10_000, 50_000, 100_000, 200_000] {
+            assert_eq!(poll(60_001_000 + offset), ErrorKind::WouldBlock);
+        }
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        assert_eq!(poll(60_251_000), ErrorKind::WouldBlock);
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn viewer_visibility_can_pause_before_frames_attach() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let control = hub.connect("fixture", Arc::new(ChannelLease::new()), true).unwrap();
+        let pause = Json::object([("type", "mediaPause".into()), ("visibilitySeq", Json::Int(5))]);
+        let ack = control.reply(&pause).unwrap().unwrap();
+        assert_eq!(ack.int_at("visibilitySeq"), Some(5));
+        assert_eq!(ack.bool_at("mediaPaused"), Some(true));
+        assert!(hub.lock().worker.is_none());
+        let stale = Json::object([("type", "mediaResume".into()), ("visibilitySeq", Json::Int(4))]);
+        assert_eq!(control.reply(&stale).unwrap().unwrap().bool_at("mediaPaused"), Some(true));
     }
 
     #[test]
@@ -4325,6 +4555,9 @@ mod tests {
         }
         fn physical_input(&self) -> bool {
             self.0.load(Ordering::Acquire) == 3
+        }
+        fn target_focus(&self, _: WindowId) -> Option<bool> {
+            Some(self.0.load(Ordering::Acquire) != 4)
         }
     }
 
@@ -4377,7 +4610,9 @@ mod tests {
         let generation = paint_for_input(&hub);
         hub.lock().active.as_mut().unwrap().lease = Some("fixture-lease".into());
         backend.0.store(3, Ordering::Release);
-        control.reply(&response("ping")).unwrap();
+        let state = control.reply(&response("ping")).unwrap().unwrap();
+        assert_eq!(state.str_at("state"), Some("VIEWING"));
+        assert_eq!(state.str_at("inputPaused"), Some("local_input"));
         assert_eq!(
             *log.lock().unwrap(),
             [Event::Down(Held::Key(0x10)), Event::Up(Held::Key(0x10))]
@@ -4389,9 +4624,68 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .str_at("error"),
-            Some("input_unavailable")
+            Some("local_input")
+        );
+        backend.0.store(0, Ordering::Release);
+        let fresh_paint = |at| {
+            let mut state = hub.lock();
+            state.test_now = Some(at);
+            let active = state.active.as_mut().unwrap();
+            active.presented = active.delivered.map(|(proof, _)| (proof, at));
+            active.sent_at = None;
+        };
+        fresh_paint(2_000_000);
+        let state = control.reply(&response("ping")).unwrap().unwrap();
+        assert_eq!(state.str_at("state"), Some("VIEWING"));
+        assert!(state.get("inputPaused").is_none());
+        assert_eq!(
+            control.reply(&submit("acquire", generation, "")).unwrap().unwrap().str_at("type"),
+            Some("acquired")
+        );
+        backend.0.store(4, Ordering::Release);
+        hub.lock().test_now = Some(2_200_000);
+        let lost = control.reply(&response("ping")).unwrap().unwrap();
+        assert_eq!(lost.str_at("state"), Some("VIEWING"));
+        assert_eq!(lost.str_at("targetState"), Some("focus_lost"));
+        backend.0.store(0, Ordering::Release);
+        fresh_paint(2_400_000);
+        let restored = control.reply(&response("ping")).unwrap().unwrap();
+        assert!(restored.get("inputPaused").is_none());
+        assert_eq!(
+            control.reply(&submit("acquire", generation, "")).unwrap().unwrap().str_at("type"),
+            Some("acquired")
         );
         assert!(hub.lock().active.is_some());
+    }
+
+    #[test]
+    fn recently_transmitted_cached_picture_cannot_authorize_input() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        hub.lock().active.as_mut().unwrap().presented_visual_only = true;
+        let claim = submit("acquire", generation, "");
+        let denied = control.reply(&claim).unwrap().unwrap();
+        assert_eq!(denied.str_at("error"), Some("stale_frame"));
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        hub.lock().active.as_mut().unwrap().presented_visual_only = false;
+        assert_eq!(control.reply(&claim).unwrap().unwrap().str_at("type"), Some("acquired"));
+    }
+
+    #[test]
+    fn same_owner_replaces_frames_and_control_without_claiming_takeover() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (old_control, old_frames, permit) = hub.test_hold(&[]);
+        let new_frames = hub.connect("fixture", Arc::new(ChannelLease::new()), false).unwrap();
+        assert!(!old_frames.lease.live() && old_control.lease.live());
+        drop(old_frames);
+        assert!(new_frames.lease.live());
+        assert!(permit.write(|| panic!("retired frame route reached the carrier")).is_err());
+        let new_control = hub.connect("fixture", Arc::new(ChannelLease::new()), true).unwrap();
+        assert!(!old_control.lease.live() && !new_frames.lease.live());
+        assert!(!old_control.lease.taken_over());
+        drop(old_control);
+        assert!(new_control.lease.live());
     }
 
     #[test]
@@ -4689,6 +4983,7 @@ mod tests {
         let (requests, captures) = mpsc::sync_channel(1);
         let (_output, frames_rx) = mpsc::channel();
         hub.lock().worker = Some(Worker {
+            cancel: Arc::default(),
             requests,
             frames: frames_rx,
         });
@@ -4755,20 +5050,6 @@ mod tests {
             .unwrap();
         assert_eq!(rejected.str_at("error"), Some("view_only"));
         assert!(hub.lock().active.as_ref().unwrap().presented.is_some());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn black_recovery_waits_and_limits_probe_frequency() {
-        let mut probe = DarkRecovery::default();
-        let size = (640, 480);
-        assert!(!probe.observe(0, size, true));
-        assert!(!probe.observe(1_199_999, size, true));
-        assert!(probe.observe(1_200_000, size, true));
-        assert!(!probe.observe(11_199_999, size, true));
-        assert!(probe.observe(11_200_000, size, true));
-        assert!(!probe.observe(12_000_000, size, false));
-        assert!(!probe.observe(22_000_000, size, true));
     }
 
     #[cfg(windows)]
@@ -5510,6 +5791,7 @@ mod tests {
             {
                 let mut state = hub.lock();
                 state.worker = Some(Worker {
+                    cancel: Arc::default(),
                     requests,
                     frames: captured,
                 });
@@ -5570,6 +5852,8 @@ mod tests {
                     let size = if annex.is_some() { 16_384 } else { 65_536 };
                     output
                         .send(Captured {
+                            capture_fault: false,
+                            display_only: false,
                             proof: request.proof,
                             annex,
                             result: Ok(Frame {
@@ -5873,7 +6157,8 @@ mod tests {
         let proof = frames
             .attach_phone(&select(3, SECOND, "restore"), None, true)
             .unwrap();
-        assert!(proof.session_epoch > stale.session_epoch);
+        assert_eq!(proof.session_epoch, stale.session_epoch);
+        assert!(proof.seq > stale.seq, "route replacement fences the prior proof");
         let ack = Json::object([
             ("type", "painted".into()),
             ("windowId", window_id(SECOND).into()),
@@ -6012,11 +6297,14 @@ mod tests {
             let (requests, _receive) = mpsc::sync_channel(1);
             let (output, captured) = mpsc::sync_channel(1);
             state.worker = Some(Worker {
+                cancel: Arc::default(),
                 requests,
                 frames: captured,
             });
             output
                 .send(Captured {
+                    capture_fault: false,
+                    display_only: false,
                     proof: old,
                     annex: None,
                     result: Err(ErrorKind::Interrupted.into()),
@@ -6080,6 +6368,8 @@ mod tests {
             let mut state = hub.lock();
             output
                 .send(Captured {
+                    capture_fault: false,
+                    display_only: false,
                     proof: resized,
                     annex: None,
                     result: Err(ErrorKind::NotFound.into()),

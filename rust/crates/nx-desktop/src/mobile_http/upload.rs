@@ -431,6 +431,7 @@ mod tests {
                         results: Default::default(),
                         channels: Default::default(),
                         competing_control: Default::default(),
+                        competing_frames: Default::default(),
                         receipt: None,
                     },
                 );

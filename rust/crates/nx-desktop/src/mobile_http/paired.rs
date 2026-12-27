@@ -128,6 +128,7 @@ impl Session {
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
                 competing_control: Default::default(),
+                competing_frames: Default::default(),
                 receipt,
             },
         ))
@@ -400,6 +401,7 @@ mod tests {
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
                 competing_control: Default::default(),
+                competing_frames: Default::default(),
                 receipt: None,
             },
         );

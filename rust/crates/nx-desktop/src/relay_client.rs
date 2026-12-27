@@ -466,6 +466,10 @@ impl<C: Counters> Client<C> {
         self.channels.retain(|id, channel| {
             let live = channel.auth.live() && channel.deadline > Instant::now();
             if !live {
+                channel.auth.trace_close(
+                    if channel.auth.taken_over() { 4009 } else { 1008 },
+                    "relay_host",
+                );
                 if channel.control {
                     let status = if channel.auth.taken_over() {
                         Some(br#"{"type":"busy","reason":"taken_over"}"#.to_vec())
@@ -505,7 +509,10 @@ impl<C: Counters> Client<C> {
             .ok_or(std::io::ErrorKind::InvalidData)?;
         let reply = match values.first().and_then(Json::as_str) {
             Some("close") => {
-                self.channels.remove(&id);
+                if let Some(channel) = self.channels.remove(&id) {
+                    // This relay control record carries no WebSocket close code.
+                    channel.auth.trace_close(1005, "relay_peer");
+                }
                 return Ok(Vec::new());
             }
             Some("http") => self.http(record, mobile, desktop, now).map(Some),

@@ -124,13 +124,11 @@ impl WindowScene {
         // Protection changes must also invalidate any retained frame and
         // its input mapping while a secondary surface is being shown.
         // Unknown affinity can use WGC only. Drawing requires explicit WDA_NONE.
-        let protected = |id| native::draw::affinity(id).is_some_and(|mode| mode != 0);
-        if scene.depth() != 0
-            && (protected(root)
-                || protected(base.id)
-                || scene.popups.iter().any(|p| protected(p.id)))
+        if window_capture_protected(root)
+            || window_capture_protected(base.id)
+            || scene.popups.iter().any(|p| window_capture_protected(p.id))
         {
-            return Err(ErrorKind::WouldBlock.into());
+            return Err(ErrorKind::PermissionDenied.into());
         }
         Ok(scene)
     }
@@ -183,6 +181,10 @@ impl WindowScene {
     }
 }
 
+pub fn window_capture_protected(id: WindowId) -> bool {
+    !id.is_display() && native::draw::affinity(id).is_some_and(|mode| mode != 0)
+}
+
 struct Stream {
     id: WindowId,
     source: Option<WgcSource>,
@@ -216,6 +218,7 @@ pub struct WindowCapture {
     overlay: bool,
     scene: Option<WindowScene>,
     streams: Vec<Stream>,
+    parked_root: Option<Stream>,
 }
 
 impl WindowCapture {
@@ -231,6 +234,7 @@ impl WindowCapture {
                 .map_or(overlay, WgcSource::pointer_overlay),
             scene: None,
             streams: vec![stream],
+            parked_root: None,
         })
     }
 
@@ -244,18 +248,39 @@ impl WindowCapture {
     }
 
     fn sample(&mut self, layout: &WindowScene, rev: u64, seq: u64) -> io::Result<Surface> {
-        // A new group of HWNDs needs fresh pools. In particular the base
-        // underneath a disappearing menu must not contain its old pixels.
         let ids = std::iter::once(layout.base.id).chain(layout.popups.iter().rev().map(|p| p.id));
         if self.streams.iter().map(|s| s.id).ne(ids.clone()) {
-            self.streams.clear();
+            // Keep the verified root session when transient owned windows
+            // enter or leave the scene. Discard the pixels of the old layout.
+            let mut old = std::mem::take(&mut self.streams);
+            if let Some(root) = self.parked_root.take() {
+                old.push(root);
+            }
+            let mut streams = Vec::new();
             for id in ids {
-                let stream = Stream::open(layout, id, self.overlay)?;
+                let existing = old.iter().position(|stream| stream.id == id);
+                let mut stream = if let Some(index) = existing {
+                    old.swap_remove(index)
+                } else {
+                    match Stream::open(layout, id, self.overlay) {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            old.extend(streams);
+                            self.parked_root = old.into_iter().find(|stream| stream.id == self.root);
+                            return Err(error);
+                        }
+                    }
+                };
                 if self.overlay && stream.source.as_ref().is_some_and(|s| !s.pointer_overlay()) {
+                    old.extend(streams);
+                    self.parked_root = old.into_iter().find(|stream| stream.id == self.root);
                     return Err(ErrorKind::Unsupported.into());
                 }
-                self.streams.push(stream);
+                stream.surface = None;
+                streams.push(stream);
             }
+            self.parked_root = old.into_iter().find(|stream| stream.id == self.root);
+            self.streams = streams;
         }
         if layout.popups.is_empty() {
             return self.streams[0].capture(layout, rev, seq);
@@ -269,19 +294,14 @@ impl WindowCapture {
                     updated = true;
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock && stream.source.is_some() => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted && stream.id != self.root => {
+                    self.streams.retain(|stream| stream.id == self.root);
+                    return Err(ErrorKind::WouldBlock.into());
+                }
                 Err(err) => return Err(err),
             }
         }
         if !updated {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        let now = crate::monotonic_qpc_us();
-        if self.streams.iter().any(|s| {
-            s.surface
-                .as_ref()
-                .is_some_and(|f| now.saturating_sub(f.sample_us) > 650_000)
-        }) {
-            self.streams.clear();
             return Err(ErrorKind::WouldBlock.into());
         }
         let bounds = layout.bounds();
@@ -293,7 +313,8 @@ impl WindowCapture {
             sample_us: u64::MAX,
         };
         // The gaps between windows remain black. Only copy bytes obtained
-        // from each individual, explicitly bound window.
+        // from each individual, explicitly bound window. Preserve the oldest
+        // layer timestamp so a retained base cannot authorize current input.
         for (stream, layer) in self
             .streams
             .iter()
@@ -327,10 +348,10 @@ impl CaptureSource for WindowCapture {
             .as_ref()
             .is_err_and(|e| e.kind() == ErrorKind::Interrupted)
         {
-            if layout.base.id == self.root && layout.popups.is_empty() {
+            if layout.base.id == self.root {
                 return sample;
             }
-            self.streams.clear();
+            self.streams.retain(|stream| stream.id == self.root);
         }
         if self.root.is_display() {
             // Check again after copying, including no-change frames. A foreground
@@ -352,7 +373,6 @@ impl CaptureSource for WindowCapture {
             return sample;
         }
         if layout != WindowScene::snapshot(self.root).map_err(|e| transient(self.root, e))? {
-            self.streams.clear();
             return Err(ErrorKind::WouldBlock.into());
         }
         let unchanged_wgc = before.as_ref() == Some(&layout)

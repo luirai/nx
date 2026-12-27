@@ -482,6 +482,8 @@ impl CaptureSource for WgcSource {
                 "TryGetNextFrame",
             )?;
             if frame.is_null() {
+                // An unchanged WGC source does not produce another buffer.
+                // This is a healthy poll and must not recreate the session.
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             let mut frame = Closable(Com::take(frame)?);
@@ -608,7 +610,7 @@ pub mod input;
 
 mod scene;
 pub(crate) use scene::Rect;
-pub use scene::{EditFocus, WindowCapture, WindowScene};
+pub use scene::{EditFocus, WindowCapture, WindowScene, window_capture_protected};
 
 mod encoder;
 pub use encoder::MftEncoder;

@@ -295,6 +295,7 @@ struct Session {
     results: VecDeque<(String, Json)>,
     channels: BTreeMap<&'static str, Weak<ChannelLease>>,
     competing_control: Weak<ChannelLease>,
+    competing_frames: Weak<ChannelLease>,
     receipt: Option<PairReceipt>,
 }
 impl Session {
@@ -310,7 +311,10 @@ impl Session {
     fn revoke_channels(&mut self) {
         for lease in std::mem::take(&mut self.channels)
             .into_values()
-            .chain([std::mem::take(&mut self.competing_control)])
+            .chain([
+                std::mem::take(&mut self.competing_control),
+                std::mem::take(&mut self.competing_frames),
+            ])
             .filter_map(|lease| lease.upgrade())
         {
             lease.revoke();
@@ -339,6 +343,12 @@ pub(crate) struct ChannelAuth {
 }
 
 impl ChannelAuth {
+    pub(crate) fn trace_close(&self, code: u16, side: &'static str) {
+        crate::remote_media_channel::trace_event(format_args!(
+            "ws_close route={} side={side} code={code}", self.lease.route()
+        ));
+    }
+
     pub fn live(&self) -> bool {
         self.lease.live()
     }
@@ -941,6 +951,7 @@ impl Channel {
                     } else {
                         1011
                     };
+                    self.auth.trace_close(code, "desktop");
                     let _ = send(stream, 8, &code.to_be_bytes(), false);
                     return Err(error);
                 }
@@ -961,6 +972,9 @@ impl Channel {
             match frames.recv(stream, deadline) {
                 Ok(packet) => match packet.opcode {
                     8 => {
+                        let code = packet.body.get(..2).and_then(|bytes| bytes.try_into().ok())
+                            .map(u16::from_be_bytes).unwrap_or(1005);
+                        self.auth.trace_close(code, "phone");
                         drop(connection);
                         return send(stream, 8, &packet.body, false);
                     }
@@ -1003,7 +1017,10 @@ impl Channel {
                     _ => (),
                 },
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => (),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.auth.trace_close(1006, "transport");
+                    return Err(error);
+                }
             }
         }
         drop(connection);
@@ -1016,8 +1033,10 @@ impl Channel {
             )?;
         }
         if self.auth.taken_over() {
+            self.auth.trace_close(4009, "desktop");
             return send(stream, 8, b"\x0f\xa9taken_over", false);
         }
+        self.auth.trace_close(1008, "desktop");
         send(stream, 8, &1008u16.to_be_bytes(), false)
     }
 }
@@ -1141,25 +1160,27 @@ impl Mobile {
             return None;
         }
         let lease = Arc::new(ChannelLease::new());
+        lease.set_route(mode.name());
         if session
             .channels
             .get(name)
             .and_then(Weak::upgrade)
             .is_some_and(|lease| lease.live())
         {
-            if name != "control"
-                || !session.write
+            let sibling = match name {
+                "control" => &mut session.competing_control,
+                "frames" => &mut session.competing_frames,
+                _ => return None,
+            };
+            if !session.write
                 || self.media.is_none()
-                || session
-                    .competing_control
-                    .upgrade()
-                    .is_some_and(|lease| lease.live())
+                || sibling.upgrade().is_some_and(|lease| lease.live())
             {
                 return None;
             }
-            // A bounded second handshake can prove CSRF and ask for takeover.
+            // A bounded second handshake must prove CSRF before replacement.
             // The active channel is still the authority until the media hub commits.
-            session.competing_control = Arc::downgrade(&lease);
+            *sibling = Arc::downgrade(&lease);
         } else {
             session.channels.insert(name, Arc::downgrade(&lease));
         }
@@ -1190,16 +1211,23 @@ impl Mobile {
                 && s.id == control.owner
                 && s.owns_control(&control.lease)
         })?;
-        if session
+        let primary_live = session
             .channels
             .get("frames")
             .and_then(Weak::upgrade)
-            .is_some_and(|f| f.live())
+            .is_some_and(|f| f.live());
+        if primary_live && (self.media.is_none()
+            || session.competing_frames.upgrade().is_some_and(|lease| lease.live()))
         {
             return None;
         }
         let lease = Arc::new(ChannelLease::new());
-        session.channels.insert("frames", Arc::downgrade(&lease));
+        lease.set_route("direct");
+        if primary_live {
+            session.competing_frames = Arc::downgrade(&lease);
+        } else {
+            session.channels.insert("frames", Arc::downgrade(&lease));
+        }
         session.seen = now;
         Some(ChannelAuth {
             lease,
@@ -1599,6 +1627,7 @@ impl Mobile {
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
                 competing_control: Weak::new(),
+                competing_frames: Weak::new(),
                 receipt: Some(PairReceipt {
                     id: transaction.to_owned(),
                     ticket: hex(&ticket.digest),
@@ -2422,6 +2451,7 @@ fn direct_calls_require_the_original_live_write_lease() {
             results: VecDeque::new(),
             channels: BTreeMap::new(),
             competing_control: Weak::new(),
+            competing_frames: Weak::new(),
             receipt: None,
         },
     );

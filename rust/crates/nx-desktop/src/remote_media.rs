@@ -174,10 +174,14 @@ impl RemoteMedia {
     }
 
     pub fn presented(&mut self, proof: Proof) -> bool {
+        self.presented_sample(proof, true)
+    }
+
+    pub(crate) fn presented_sample(&mut self, proof: Proof, authorizing: bool) -> bool {
         if !self.frames.presented(proof) {
             return false;
         }
-        self.presented = Some(proof);
+        self.presented = authorizing.then_some(proof);
         true
     }
 
