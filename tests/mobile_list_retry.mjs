@@ -41,21 +41,26 @@ function fixture(){
       }};
     return channel;
   }
-  const view={hello:()=>({}),pauseMedia(){},stopFiles(){},forgetDrafts(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
+  const view={hello:()=>({}),pauseMedia(){},stopFiles(){},resetNotifications(){},forgetDrafts(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
     listTimeout(){env.finishList('timeout')},refresh(){env.requestList()},bind(){},message(m){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};
   const env={$,socket,showWorkspace(){},boot:{show(){}},ws:null,online:false,session:{csrf:'view-1',write:true},last:null,
-    document:{hidden:false},win:view,route:()=>'',directLabel:()=>'',status(){},note(){},clearInterval(){},ping:null,retry:null,
-    page:$('#screen'),refresh:$('#refresh'),choices:[],Date:{now:()=>now},
-    clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){jobs.set(++id,{fn,at:now+ms});return id}};
+    document:{hidden:false},navigator:{onLine:true},performance:{now:()=>now},win:view,route:()=>'',directLabel:()=>'',
+    status(){},note(){},clearPill(){},resumeLifecycle(){},clearInterval(){},ping:null,retry:null,
+    page:$('#screen'),refresh:$('#refresh'),choices:[],trayApps:[],Date:{now:()=>now},
+    clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){
+      if(fn===env.resumeLifecycle)return; // Visible media resumes are outside the list scheduler.
+      jobs.set(++id,{fn,at:now+ms});return id;
+    }};
   // Only list handling, manual refresh and teardown run. Transport, view and time are in memory.
   runInNewContext([
     cut(app,'function showRoute(){','async function refreshStatus'),
     cut(app,'function command(data)','const win=windows'),
     cut(ui,'  const reasons=','  // Keep pointer'),
     cut(app,'let generation=','  const opened=')+'}',
-    cut(app,'function hide(){','addEventListener(\'pagehide\''),
+    cut(app,'let pageAway=', 'function currentProbe('),
+    cut(app,'function scheduleLifecycle(){',"addEventListener('pagehide'"),
     'connect()'
   ].join('\n'),env,{timeout:500});
   function advance(ms){
@@ -70,7 +75,7 @@ function fixture(){
   function emit(m,s=active){s.onmessage({data:JSON.stringify(m)})}
   return {state,sent,advance,emit,jobs,manual:()=>env.requestList(),busy:()=>$('#refresh').hasAttribute('aria-busy'),active:()=>active,
     reply(m){state.onRequest=s=>env.setTimeout(()=>emit(m,s),1)},
-    disconnect:()=>env.disconnect(active,false),hide(){env.document.hidden=true;env.hide()},
+    disconnect:()=>env.disconnect(active,false),hide(){env.document.hidden=true;env.scheduleLifecycle();advance(260)},
     reconnect(){env.disconnect(active,false);env.session={csrf:'view-2',write:true};env.connect()}};
 }
 

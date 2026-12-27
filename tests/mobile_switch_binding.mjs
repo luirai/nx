@@ -19,7 +19,11 @@ function fixture(){
       requested=false,frame={},attempt,control,rendered,fragments,viewportReport,
       draftSession='',writable=true,privateMode=false,suspended=false,restoring=false,
       lease,target,claimSerial=0,renderedAt=0,now=100,targetGeneration,background=false,
-      continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection;
+      continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection,
+      pendingVisibility,hostInputReady=true,inputReason='',retryInputAt=0,protectedMedia=false,
+      staleRebindUsed=false,focusRebindUsed=false;
+    const trayApps=[],switcher={playing:false},updateHostInput=()=>{};
+    ${cut('  const focusPause=', '  let lastIntent,')}
     const unavailable=()=>false,targetNotice=()=>{},rememberTarget=()=>{};
     const bound=true,performance={now:()=>now},player={send:m=>sent.push(m)};
     const mediaVersion=()=>({media_epoch:mediaEpoch});
@@ -33,11 +37,13 @@ function fixture(){
     }
     function open(){opened.push(selected)}
     ${cut('  function sameAttempt(', '  // Only a rendered frame')}
-    ${cut('  function endControl(', '  function accepts(')}
+    ${cut('  function endControl(', '  function requestForeground(')}
+    ${cut('  function claimControl(', '  function accepts(')}
+    ${cut('  function maySelect(', '  function cancelTrayWake(')}
     ${cut('  function selectVersioned(', '  function present(')}
     ${cut('  function select(id,', '  let recent=')}
     function reply(m){
-      ${cut("    const protection=m.mediaProtected||m.targetState==='protected';", '    if(!status&&versioned&&m.targetGone')}
+      ${cut("    const protection=m.mediaProtected||", '    if(!status&&versioned&&m.targetGone')}
     }
     ({select,reply,sent,updates,opened,prompts,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
       expire(){now+=10000},
