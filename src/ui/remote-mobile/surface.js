@@ -195,7 +195,8 @@ export function windowSwitch(close){
   function removeArtwork(){
     layer.hidden=true;
     symbol.replaceChildren();
-    delete tray.dataset.switchArtwork;
+    delete tray.dataset.switchSource;
+    $('#choices .switch-source')?.classList.remove('switch-source');
   }
   function cancel(){
     for(const animation of session?.animations||[])animation.cancel();
@@ -264,7 +265,9 @@ export function windowSwitch(close){
     if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
     symbol.replaceChildren(clone);
     Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:'-8px'});
-    tray.dataset.switchArtwork=badge.closest('.app-slide')?'app':'row';
+    const sourceButton=badge.parentElement;
+    tray.dataset.switchSource=sourceButton.dataset.artworkKey;
+    sourceButton.classList.add('switch-source');
     layer.hidden=false;
 
     const cx=box.width/2,attach=ax+app.width/2,grip=ay+8;
@@ -338,7 +341,8 @@ export function directory(select){
   function clear(){focusedKey=undefined}
   function enter(w,button){
     if(!rows.some(row=>row.id===w.id&&row.control!==false)||document.hidden)return;
-    const badge=button.querySelector('.win-icon')||track.querySelector('[aria-pressed="true"] .win-icon');
+    const badge=button.querySelector('.win-icon')||
+      track.querySelector(`[data-artwork-key="${CSS.escape(groupKey(w))}"] > .win-icon`);
     select(w.id,badge);
   }
   // Keep the very same controls on the landing page and in the switcher.
@@ -481,6 +485,10 @@ export function directory(select){
     });
     return badge;
   }
+  function markArtwork(button,key){
+    button.dataset.artworkKey=key;
+    button.classList.toggle('switch-source',tray.dataset.switchSource===key);
+  }
   function showRows(items,withIcons,animate=false){
     const content=document.createDocumentFragment();
     for(const w of items){
@@ -488,7 +496,10 @@ export function directory(select){
       b.dataset.target=w.id;
       b.disabled=w.control===false;
       if(active)b.setAttribute('aria-current','true');
-      if(withIcons)b.append(identity(w));
+      if(withIcons){
+        markArtwork(b,'window:'+w.id);
+        b.append(identity(w));
+      }
       const name=el('target-name',title(w),'span');
       if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
       b.append(name);
@@ -538,6 +549,7 @@ export function directory(select){
     const initial=apps.findIndex(app=>app.key===activeKey);
     const slides=apps.map((app,i)=>{
       const slide=button('app-slide','',()=>carousel?.scrollTo(i));
+      markArtwork(slide,app.key);
       slide.setAttribute('aria-label',app.name+'，'+app.items.length+(app.key==='display'?' 个屏幕':' 个窗口'));
       slide.append(identity(app.items.find(w=>w.iconPng)||app.items[0]));
       track.append(slide);

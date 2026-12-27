@@ -238,7 +238,31 @@ def check_switch(browser):
         assert charge['iconY']-fast['iconY'] > 56, motion  # More than 56 CSS px in the first 40 ms of the throw.
         assert crossing['iconTop'] < crossing['seam'] and crossing['handY'] < crossing['frameBottom'], motion
         assert motion['0.9']['handOpacity'] < .1 and motion['0.9']['iconY'] < crossing['iconY'], motion
+
+        page.evaluate("""()=>{
+          const layer=document.querySelector('#switchMotion'),tray=document.querySelector('#filmstripTray');
+          const hand=layer.querySelector('.switch-hand').getAnimations()[0];
+          const source=tray.getAnimations().find(a=>a.effect.getKeyframes()[0]['--switch-source-opacity']!==undefined);
+          window.heldThrow=[...layer.getAnimations({subtree:true}),source];
+          for(const animation of heldThrow){
+            animation.pause();
+            animation.currentTime=hand.effect.getTiming().duration*.67;
+          }
+        }""")
+        browser_tile = page.locator('#choices .app-slide[aria-label^="Browser"]')
+        notes_tile = page.locator('#choices .app-slide[aria-label^="Notes"]')
+        original = browser_tile.locator('.win-icon')
+        expect(original).to_have_css('opacity', '0')
+        notes_tile.tap()
+        expect(notes_tile).to_have_attribute('aria-pressed', 'true')
+        expect(browser_tile).to_have_attribute('aria-pressed', 'false')
+        expect(notes_tile.locator('.win-icon')).to_have_css('opacity', '1', timeout=800)
+        expect(original).to_have_css('opacity', '0')
+        expect(page.locator('.switch-symbol')).to_have_text('B')
+        page.evaluate('()=>heldThrow.forEach(animation=>animation.play())')
+
         expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(original).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Browser')
         assert host.targets[-1] == 'chrome'
@@ -295,6 +319,7 @@ def check_reduced_motion_mid_switch(browser):
             }""", arg=during_reveal)
             page.emulate_media(reduced_motion='reduce')
             expect(page.locator('#switchMotion')).to_be_hidden()
+            expect(page.locator('#choices .switch-source')).to_have_count(0)
             assert page.evaluate("""()=>{
               const {hand,reveal}=interruptedSwitch,plane=document.querySelector('#plane');
               const style=getComputedStyle(plane);
