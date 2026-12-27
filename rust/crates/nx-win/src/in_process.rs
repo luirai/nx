@@ -74,7 +74,9 @@ fn check(status: Hr, operation: &str) -> io::Result<()> {
 struct Closable(Com);
 impl Drop for Closable {
     fn drop(&mut self) {
-        if let Ok(interface) = self.0.query(guid(0x30d5a8297fa440269383dcd78f629d4a)) {
+        // Windows.Foundation.IClosable (windows.foundation.h).
+        const I_CLOSABLE: Guid = guid(0x30d5a829_7fa4_4026_83bb_d75bae4ea99e);
+        if let Ok(interface) = self.0.query(I_CLOSABLE) {
             // SAFETY: slot six is IClosable::Close on the queried interface.
             unsafe { com!(interface.raw(), 6, () -> Hr) };
         }
@@ -659,6 +661,48 @@ mod audit_capture {
             // SAFETY: only the test-owned HWND is destroyed on its creator thread.
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows graphics capture host with a hardware D3D11 device"]
+    fn dropping_the_owner_closes_a_live_frame_pool() -> io::Result<()> {
+        // No capture item or session: never capture an actual window.
+        let _apartment = Apartment::open()?;
+        let (device, _context) = device()?;
+        let dxgi = device.query(guid(0x54ec77fa137744e68c3288fd5f44c84c))?;
+        let mut winrt = null_mut();
+        // SAFETY: dxgi is an IDXGIDevice and winrt is writable.
+        check(
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi.raw(), &mut winrt) },
+            "CreateDirect3D11DeviceFromDXGIDevice",
+        )?;
+        let winrt = Com::take(winrt)?;
+        let factory = pool_factory()?;
+        let mut raw = null_mut();
+        let size = Size {
+            width: 64,
+            height: 64,
+        };
+        // SAFETY: IDirect3D11CaptureFramePoolStatics2::CreateFreeThreaded.
+        check(
+            unsafe {
+                com!(factory.raw(), 6, (Raw, i32, i32, Size, *mut Raw) -> Hr,
+                winrt.raw(), 87, 2, size, &mut raw)
+            },
+            "CreateFreeThreaded",
+        )?;
+        let owner = Closable(Com::take(raw)?);
+        // Keep a second reference so Release alone cannot pass as Close.
+        let witness = owner.0.query(guid(0x24eb6d221975422e82e7780dbd8ddf24))?;
+        let recreate = || {
+            // SAFETY: slot 6 is IDirect3D11CaptureFramePool::Recreate.
+            unsafe { com!(witness.raw(), 6, (Raw, i32, i32, Size) -> Hr, winrt.raw(), 87, 2, size) }
+        };
+        check(recreate(), "Recreate before drop")?;
+        drop(owner);
+        const RO_E_CLOSED: Hr = 0x80000013u32 as Hr;
+        assert_eq!(recreate(), RO_E_CLOSED);
+        Ok(())
     }
 
     #[test]
