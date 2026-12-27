@@ -1567,7 +1567,13 @@
             renderSheet(true);
           }else if(result.path)notify('体检报告已导出到 '+result.path,{tone:'success'});
           feedback.finish(token,{text:'体检报告已导出'});
-        } catch {feedback.finish(token,{text:'体检报告导出失败',tone:'error'});}
+        } catch {
+          if(navigation.current(ticket)){
+            ui.diagnosticsPath=null;
+            renderSheet(true);
+          }
+          feedback.finish(token,{text:'体检报告导出失败',tone:'error'});
+        }
         break;
       }
       case 'reauth':show('reauth',target);break;

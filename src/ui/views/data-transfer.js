@@ -249,7 +249,14 @@ window.NXDataTransfer = (() => {
       if(result.cancelled){cancelled=!flow.accounts;return;}
       flow.accounts=result.accounts;flow.issues=result.issues;
       c.ui.collectionPages['credential-accounts']=c.ui.collectionPages['credential-issues']=1;
-    }catch(error){if(flow===state.credential)flow.error=failure(error,'凭据读取失败');}
+    }catch(error){
+      if(flow===state.credential){
+        flow.accounts=null;flow.issues=[];
+        const formatError=error?.error;
+        flow.error=['JSON 格式无效','登录凭据 JSON 格式无效'].includes(formatError)
+          ?formatError:failure(error,'凭据读取失败');
+      }
+    }
     finally{
       if(flow===state.credential){
         flow.working='';

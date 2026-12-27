@@ -468,12 +468,16 @@ struct Active {
     media_epoch: u64,
     discarded_through: u64,
     input_paused: Option<&'static str>,
+    input_resume_after: Option<u64>,
     viewport: Option<Viewport>,
     fragments: Option<Fragments>,
     sending_final: bool,
     deferred_paint: Option<PaintReceipt>,
     target_visibility: &'static str,
     next_status_probe: u64,
+    // Control heartbeats renew viewing, not capture for a hidden target or lost frame route.
+    target_park_until: Option<u64>,
+    route_park_until: Option<u64>,
     captured_at: Option<u64>,
     capture_reset: u64,
     operations: VecDeque<Operation>,
@@ -487,6 +491,30 @@ enum ResumeMedia {
 }
 
 impl Active {
+    fn claimable_frame(&self, seq: Option<u64>, now: u64) -> bool {
+        !self.presented_visual_only
+            && [
+                self.presented,
+                self.delivered
+                    .filter(|_| self.written && self.media_epoch == 0),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|(proof, sampled)| {
+                seq.is_none_or(|seq| seq == proof.seq)
+                    && !self.visual_only.contains(&proof)
+                    && self
+                        .input_resume_after
+                        .is_none_or(|after| sampled >= after)
+                    && now.saturating_sub(sampled) <= crate::remote_media::MAX_AGE_US
+            })
+    }
+
+    fn mark_input_paused(&mut self, reason: &'static str) {
+        self.input_paused = Some(reason);
+        self.input_resume_after = None;
+    }
+
     fn scrolling(&self, now: u64) -> bool {
         self.lease.is_some() && now < self.scroll_until
     }
@@ -628,6 +656,7 @@ struct TargetStatus {
     reason: &'static str,
     paused: bool,
     view_only: bool,
+    input_ready: bool,
 }
 
 struct State {
@@ -794,12 +823,15 @@ impl State {
             gesture: None,
             discarded_through: 0,
             input_paused: None,
+            input_resume_after: None,
             viewport,
             fragments: None,
             sending_final: false,
             deferred_paint: None,
             target_visibility: "ready",
             next_status_probe: now,
+            target_park_until: None,
+            route_park_until: None,
             captured_at: None,
             capture_reset: 0,
             operations: VecDeque::new(),
@@ -897,11 +929,8 @@ impl State {
         self.health.reset(&());
         if let Some(active) = &mut self.active {
             if visibility {
-                active.resume = Some(if self.frames.is_some() {
-                    ResumeMedia::Frame
-                } else {
-                    ResumeMedia::Route
-                });
+                let needs_route = self.frames.is_none() || active.resume == Some(ResumeMedia::Route);
+                active.resume = Some(if needs_route { ResumeMedia::Route } else { ResumeMedia::Frame });
             }
             active.presented = None;
             active.captured_at = None;
@@ -916,6 +945,7 @@ impl State {
         if self.viewer.visibility_seq.is_some_and(|last| seq <= last) {
             return;
         }
+        self.retire_parked_capture(now);
         self.viewer.visibility_seq = Some(seq);
         self.viewer.deadline = (!paused).then_some(now + VISIBILITY_LEASE_US);
         self.set_viewer_paused(paused, now);
@@ -944,32 +974,48 @@ impl State {
                 .is_some_and(|active| active.resume.is_some() || active.media_epoch != 0)
         {
             self.suspend_media("media_paused", now);
-            if self.viewer.park_until.is_none() && self.worker.is_some() {
-                self.viewer.park_until = Some(now + VISIBILITY_GRACE_US);
-            }
+            let active = self.active.as_mut().unwrap();
+            active.route_park_until.get_or_insert(now + VISIBILITY_GRACE_US);
         } else {
             self.stop();
         }
     }
 
-    fn refresh_target(&mut self, now: u64) {
-        if (self.viewer.deadline.is_some_and(|at| now >= at)) && !self.viewer.paused {
-            self.set_viewer_paused(true, now);
-        }
+    fn retire_parked_capture(&mut self, now: u64) {
         if self.viewer.park_until.is_some_and(|at| now >= at) {
             self.viewer.park_until = None;
             self.release_capture("viewer_pause_expired");
         }
-        if self.backend.physical_input() {
-            self.pause_input("local_input");
-        }
         let Some(active) = &mut self.active else {
             return;
         };
-        if now < active.next_status_probe {
-            return;
+        if active.route_park_until.is_some_and(|at| now >= at) {
+            active.route_park_until = None;
+            self.release_capture("frame_route_expired");
+        } else if active.target_park_until.is_some_and(|at| now >= at) {
+            active.target_park_until = None;
+            self.release_capture("target_hidden_expired");
         }
-        active.next_status_probe = now.saturating_add(150_000);
+    }
+
+    fn refresh_target(&mut self, now: u64) {
+        if self.viewer.deadline.is_some_and(|at| now >= at) && !self.viewer.paused {
+            self.set_viewer_paused(true, now);
+        }
+        self.retire_parked_capture(now);
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let probe_due = now >= active.next_status_probe;
+        if probe_due {
+            active.next_status_probe = now.saturating_add(150_000);
+            self.probe_visibility(now);
+        }
+        self.refresh_input(now, probe_due);
+    }
+
+    fn probe_visibility(&mut self, now: u64) {
+        let active = self.active.as_mut().unwrap();
         let visibility = self.backend.target_visibility(active.window);
         if matches!(visibility, "destroyed" | "display_changed")
             && active.media_epoch == 0
@@ -989,32 +1035,66 @@ impl State {
                 reason: visibility,
                 paused: self.viewer.paused,
                 view_only: self.viewer.view_only,
+                input_ready: false,
             });
             self.status_seq += 1;
             self.release_capture("target_gone");
             self.stop();
         } else if changed {
-            self.suspend_media(visibility, now);
-            if visibility == "protected" {
-                self.release_capture("target_protected");
-            }
-        } else {
-            let foreground = self.backend.target_focus(active.window);
-            if foreground == Some(false) {
-                if active.lease.is_some() {
-                    self.pause_input("focus_lost");
+            match visibility {
+                "ready" => active.target_park_until = None,
+                "protected" => {
+                    active.target_park_until = None;
+                    self.release_capture("target_protected");
                 }
-            } else if !self.viewer.paused && !self.viewer.view_only && !self.backend.physical_input()
-                && (matches!(active.input_paused, Some("local_input" | "focus_lost" | "occluded" |
-                    "input_retry" | "media_paused" | "restoring_window" | "view_only" | "stale_frame"))
-                    || (active.input_paused == Some("capture_wait") && active.captured_at.is_some()))
-            {
-                active.input_paused = None;
+                _ => {
+                    active.target_park_until.get_or_insert(now + VISIBILITY_GRACE_US);
+                }
             }
+            let reason = if visibility == "ready" { "capture_wait" } else { visibility };
+            self.suspend_media(reason, now);
         }
     }
 
-    fn target_status(&mut self, reply: &mut Json, protected: bool, _now: u64) {
+    fn refresh_input(&mut self, now: u64, probe_due: bool) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if self.viewer.paused || self.viewer.view_only || active.target_visibility != "ready" {
+            return;
+        }
+        if self.backend.physical_input() {
+            self.pause_input("local_input");
+            return;
+        }
+        let focus_pause = matches!(active.input_paused, Some("local_input" | "focus_lost"));
+        if probe_due && self.backend.target_focus(active.window) == Some(false) {
+            if focus_pause || active.lease.is_some() || active.next_lease > 0 {
+                self.pause_input("focus_lost");
+            }
+            return;
+        }
+        if focus_pause && active.input_resume_after.is_none() {
+            if !probe_due {
+                return;
+            }
+            // Frames sampled while physical input or lost focus blocked claims
+            // may still paint later. Require a sample from the recovered state.
+            active.input_resume_after.get_or_insert(now);
+        }
+        if matches!(
+            active.input_paused,
+            Some(
+                "local_input" | "focus_lost" | "occluded" | "input_retry" | "media_paused"
+                | "restoring_window" | "view_only" | "stale_frame" | "capture_wait"
+            )
+        ) && active.claimable_frame(None, now)
+        {
+            active.input_paused = None;
+        }
+    }
+
+    fn target_status(&mut self, reply: &mut Json, protected: bool, now: u64) {
         let mut status = match &self.active {
             Some(active) => TargetStatus {
                 window: Some(active.window),
@@ -1022,6 +1102,7 @@ impl State {
                 generation: active.proof.session_epoch,
                 paused: self.viewer.paused,
                 view_only: self.viewer.view_only,
+                input_ready: false,
                 reason: if active.target_visibility != "ready" {
                     active.target_visibility
                 } else if self.viewer.paused {
@@ -1032,6 +1113,8 @@ impl State {
                     "local_input"
                 } else if self.backend.target_focus(active.window) == Some(false) {
                     "focus_lost"
+                } else if let Some(reason @ ("local_input" | "focus_lost")) = active.input_paused {
+                    reason
                 } else if active.captured_at.is_none() {
                     "capture_wait"
                 } else {
@@ -1049,6 +1132,7 @@ impl State {
                     generation: previous.map_or(0, |status| status.generation),
                     paused: self.viewer.paused,
                     view_only: self.viewer.view_only,
+                    input_ready: false,
                     reason: if window.is_some_and(WindowId::is_display) {
                         "display_changed"
                     } else {
@@ -1071,6 +1155,7 @@ impl State {
                 reason: "capture_wait",
                 paused: self.viewer.paused,
                 view_only: self.viewer.view_only,
+                input_ready: false,
             },
         };
         if protected {
@@ -1091,15 +1176,27 @@ impl State {
         // to clear a protected/elevation boundary.
         let elevation_required = elevated && helper_state != "ready"
             && (!self.continuity.settings().elevated || matches!(helper_state, "denied" | "unavailable"));
+        let focus_pause = match status.reason {
+            reason @ ("local_input" | "focus_lost") => Some(reason),
+            _ => None,
+        };
         if elevation_required
             && matches!(status.reason, "ready" | "focus_lost" | "input_unavailable")
         {
             status.reason = "elevated_window";
         }
         let authority = self.active.as_ref().and_then(|active| active.lease.clone());
-        let pause_reason = self.active.as_ref().and_then(|active| active.input_paused);
-        let input_ready = !protected && !self.viewer.paused && !self.viewer.view_only
-            && matches!(status.reason, "ready" | "elevated_window") && pause_reason.is_none();
+        let pause_reason =
+            focus_pause.or_else(|| self.active.as_ref().and_then(|active| active.input_paused));
+        status.input_ready = !protected
+            && !self.viewer.paused
+            && !self.viewer.view_only
+            && matches!(status.reason, "ready" | "elevated_window")
+            && pause_reason.is_none()
+            && self.frames.as_ref().is_some_and(|lease| lease.live())
+            && self.active.as_ref().is_some_and(|active| {
+                active.resume != Some(ResumeMedia::Route) && active.claimable_frame(None, now)
+            });
         if self.status.as_ref() != Some(&status) || self.status_authority != (authority.clone(), pause_reason) {
             self.status_seq += 1;
             self.status = Some(status.clone());
@@ -1116,7 +1213,7 @@ impl State {
         reply.set("viewOnly", Json::Bool(self.viewer.view_only));
         reply.set("revision", Json::Int(self.status_seq as i64));
         reply.set("state", if authority.is_some() && !protected { "CONTROLLING" } else { "VIEWING" }.into());
-        reply.set("inputReady", Json::Bool(input_ready));
+        reply.set("inputReady", Json::Bool(status.input_ready));
         if let Some(reason) = pause_reason {
             reply.set("inputPaused", reason.into());
         }
@@ -1372,16 +1469,13 @@ impl State {
                 if active.media_epoch != 0 {
                     receipt.set("claim_id", Json::Int(number(message, "claim_id")? as i64));
                 }
-                if active.presented_visual_only || active.visual_only.iter().any(|proof| proof.seq == seq) || ![
-                    active
-                        .delivered
-                        .filter(|_| active.written && active.media_epoch == 0),
-                    active.presented,
-                ]
-                .into_iter()
-                .flatten()
-                .any(|(proof, at)| proof.seq == seq && now.saturating_sub(at) <= 1_000_000)
-                {
+                if let Some(reason @ ("local_input" | "focus_lost")) = active.input_paused {
+                    receipt.set("type", "focus".into());
+                    receipt.set("state", "VIEWING".into());
+                    receipt.set("error", reason.into());
+                    return Ok(receipt);
+                }
+                if !active.claimable_frame(Some(seq), now) {
                     // A slow first paint is not a transport error. Keep the
                     // scoped viewer alive, without granting any input.
                     receipt.set("type", Json::from("focus"));
@@ -1452,7 +1546,7 @@ impl State {
                 receipt.set("type", Json::from("rejected"));
                 receipt.set("seq", Json::Int(request as i64));
                 receipt.set("state", Json::from("VIEWING"));
-                active.input_paused = Some("focus_lost");
+                active.mark_input_paused("focus_lost");
                 receipt.set("error", Json::from("focus_lost"));
                 return Ok(receipt);
             }
@@ -1553,7 +1647,7 @@ impl State {
                 {
                     active.lease = None;
                     active.gesture = None;
-                    active.input_paused = Some("local_input");
+                    active.mark_input_paused("local_input");
                     receipt.set("type", "rejected".into());
                     receipt.set("error", "local_input".into());
                     receipt.set("state", "VIEWING".into());
@@ -1607,7 +1701,7 @@ impl State {
                     };
                     receipt.set("error", reason.into());
                     active.lease = None;
-                    active.input_paused = Some(reason);
+                    active.mark_input_paused(reason);
                     receipt.set("state", "VIEWING".into());
                 }
                 active.gesture = None;
@@ -1745,8 +1839,8 @@ impl State {
         let Some(active) = &mut self.active else {
             return;
         };
+        active.mark_input_paused(reason);
         if active.lease.take().is_some() || !active.phone {
-            active.input_paused = Some(reason);
             active.gesture = None;
             let _ = self.media.release_input();
             self.trace("authority_revoke", reason);
@@ -1765,7 +1859,10 @@ impl State {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
-        if self.viewer.paused || active.target_visibility != "ready" {
+        if self.viewer.paused
+            || active.target_visibility != "ready"
+            || active.resume == Some(ResumeMedia::Route)
+        {
             return Ok(());
         }
         if self.worker.is_none() {
@@ -1832,6 +1929,7 @@ impl State {
                                 generation: active.proof.session_epoch,
                                 paused: self.viewer.paused,
                                 view_only: self.viewer.view_only,
+                                input_ready: false,
                                 reason: if active.window.is_display() {
                                     "display_changed"
                                 } else {
@@ -1860,6 +1958,7 @@ impl State {
                         Err(_) if active.media_epoch != 0 => {
                             self.health.failed((), now);
                             active.captured_at = None;
+                            active.presented = None;
                             self.drop_pending_media(now, false);
                             self.pause_input("capture_wait");
                             return Ok(());
@@ -2476,6 +2575,8 @@ impl Connection {
         if target.id.is_display() && (!phone || media_epoch == 0 || viewport.is_none()) {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        let now = state.now();
+        state.retire_parked_capture(now);
         if let Some(active) = state.active.as_ref().filter(|active| {
             active.resume == Some(ResumeMedia::Route)
                 && active.window == target.id
@@ -2493,9 +2594,7 @@ impl Connection {
             active.viewport = viewport;
             active.paint_window = paint_window && ordered && viewport.is_some();
             active.next_at = 0;
-            if !state.viewer.paused {
-                state.viewer.park_until = None;
-            }
+            active.route_park_until = None;
             return Ok(proof);
         }
         if media_epoch != 0
@@ -2509,7 +2608,6 @@ impl Connection {
         if state.worker.is_none() {
             state.worker = Some(Worker::start(state.backend.clone(), state.worker_gate.clone())?);
         }
-        let now = state.now();
         let proof = if state.active.as_ref().is_some_and(|active| !active.phone) && !phone {
             match state.media.switch_target(target.id, now) {
                 Ok(proof) => proof,
@@ -4532,42 +4630,64 @@ mod tests {
         assert!(state.active.is_none());
     }
 
-    #[derive(Clone)]
-    struct WindowHealth(Arc<AtomicU8>);
+    #[derive(Clone, Default)]
+    struct WindowHealth {
+        state: Arc<AtomicU8>,
+        pipeline_live: Arc<AtomicBool>,
+    }
+
+    struct HealthCapture(Arc<AtomicBool>);
+
+    impl CapturePipeline for HealthCapture {
+        fn frame(&mut self, _: Proof, _: u64, _: bool, _: Tier) -> io::Result<Frame> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+
+        fn jpeg(&mut self, _: Proof, _: u64, _: Tier) -> io::Result<(Frame, [i64; 2])> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Drop for HealthCapture {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
 
     impl MediaBackend for WindowHealth {
         fn windows(&self) -> io::Result<Vec<WindowEntry>> {
             Fixture.windows()
         }
-        fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
-            Fixture.open(target)
+        fn open(&self, _: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+            assert!(!self.pipeline_live.swap(true, Ordering::AcqRel));
+            Ok(Box::new(HealthCapture(self.pipeline_live.clone())))
         }
         fn target_visibility(&self, _: WindowId) -> &'static str {
-            match self.0.load(Ordering::Acquire) {
+            match self.state.load(Ordering::Acquire) {
                 1 => "minimized",
                 2 => "destroyed",
                 _ => "ready",
             }
         }
         fn restore_window(&self, _: WindowId) -> io::Result<&'static str> {
-            self.0.store(0, Ordering::Release);
+            self.state.store(0, Ordering::Release);
             Ok("ready")
         }
         fn physical_input(&self) -> bool {
-            self.0.load(Ordering::Acquire) == 3
+            self.state.load(Ordering::Acquire) == 3
         }
         fn target_focus(&self, _: WindowId) -> Option<bool> {
-            Some(self.0.load(Ordering::Acquire) != 4)
+            Some(self.state.load(Ordering::Acquire) != 4)
         }
     }
 
     #[test]
     fn target_status_and_restore_follow_only_the_selected_generation() {
-        let backend = WindowHealth(Arc::default());
+        let backend = WindowHealth::default();
         let hub = MediaChannels::new(backend.clone(), Fixture);
         let (control, _frames, permit) = hub.test_hold(&[]);
         let generation = paint_for_input(&hub);
-        backend.0.store(1, Ordering::Release);
+        backend.state.store(1, Ordering::Release);
         hub.lock().test_now = Some(1_000_000);
         let ping = response("ping");
         let minimized = control.reply(&ping).unwrap().unwrap();
@@ -4582,7 +4702,7 @@ mod tests {
         let restored = control.reply(&restore).unwrap().unwrap();
         assert_eq!(restored.str_at("restoreState"), Some("ready"));
         assert!(restored.int_at("statusSeq") > minimized.int_at("statusSeq"));
-        backend.0.store(2, Ordering::Release);
+        backend.state.store(2, Ordering::Release);
         hub.lock().test_now = Some(2_000_000);
         let destroyed = control.reply(&ping).unwrap().unwrap();
         assert_eq!(destroyed.int_at("targetGone"), Some(1));
@@ -4594,8 +4714,82 @@ mod tests {
     }
 
     #[test]
+    fn minimized_capture_retires_despite_visible_heartbeats_and_restores_input() {
+        let backend = WindowHealth::default();
+        let hub = MediaChannels::new(backend.clone(), Fixture);
+        hub.lock().test_now = Some(0);
+        let (control, frames, permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let cancel = hub.lock().worker.as_ref().unwrap().cancel.clone();
+        control.reply(&continuity("mediaResume", 1)).unwrap();
+        assert_eq!(
+            control.reply(&submit("acquire", generation, "")).unwrap().unwrap().str_at("type"),
+            Some("acquired")
+        );
+        permit.write(|| Ok(())).unwrap();
+        hub.lock().active.as_mut().unwrap().sent_at = None;
+        frames.deliver(|_, _| panic!("fixture unexpectedly emitted a frame")).unwrap();
+        {
+            let state = hub.lock();
+            state.worker.as_ref().unwrap().frames.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        }
+        assert!(backend.pipeline_live.load(Ordering::Acquire));
+        backend.state.store(1, Ordering::Release);
+        let mut ping = continuity("ping", 1);
+        ping.set("visible", true.into());
+        hub.lock().test_now = Some(200_000);
+        let minimized = control.reply(&ping).unwrap().unwrap();
+        assert_eq!(minimized.str_at("inputPaused"), Some("minimized"));
+        assert!(cancel.get().is_none());
+        assert!(backend.pipeline_live.load(Ordering::Acquire));
+
+        hub.lock().test_now = Some(200_000 + VISIBILITY_GRACE_US);
+        assert_eq!(control.reply(&ping).unwrap().unwrap().bool_at("mediaPaused"), Some(false));
+        assert!(hub.lock().worker.is_none());
+        assert_eq!(cancel.get(), Some(&"target_hidden_expired"));
+        let gate = hub.lock().worker_gate.clone();
+        drop(gate.lock().unwrap());
+        assert!(!backend.pipeline_live.load(Ordering::Acquire));
+
+        let recovered_at = 400_000 + VISIBILITY_GRACE_US;
+        backend.state.store(0, Ordering::Release);
+        hub.lock().test_now = Some(recovered_at);
+        assert_eq!(control.reply(&ping).unwrap().unwrap().bool_at("inputReady"), Some(false));
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.presented = Some((active.proof, recovered_at));
+            active.captured_at = Some(recovered_at);
+        }
+        let restored = control.reply(&ping).unwrap().unwrap();
+        assert_eq!(restored.str_at("targetState"), Some("ready"));
+        assert_eq!(restored.bool_at("inputReady"), Some(true));
+        assert!(restored.get("inputPaused").is_none());
+    }
+
+    #[test]
+    fn visible_again_without_a_frame_route_does_not_extend_capture_parking() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        hub.lock().test_now = Some(0);
+        let (control, frames, _) = hub.test_hold(&[]);
+        paint_for_input(&hub);
+        let cancel = hub.lock().worker.as_ref().unwrap().cancel.clone();
+        control.reply(&continuity("mediaPause", 1)).unwrap();
+        drop(frames);
+        hub.lock().test_now = Some(100_000);
+        control.reply(&continuity("mediaResume", 2)).unwrap();
+        assert!(cancel.get().is_none());
+        hub.lock().test_now = Some(100_000 + VISIBILITY_GRACE_US);
+        let mut ping = continuity("ping", 2);
+        ping.set("visible", true.into());
+        assert_eq!(control.reply(&ping).unwrap().unwrap().bool_at("mediaPaused"), Some(false));
+        assert!(hub.lock().worker.is_none());
+        assert_eq!(cancel.get(), Some(&"frame_route_expired"));
+    }
+
+    #[test]
     fn physical_activity_releases_remote_keys_while_media_stays_live() {
-        let backend = WindowHealth(Arc::default());
+        let backend = WindowHealth::default();
         let log = Arc::new(Mutex::new(Vec::new()));
         let hub = MediaChannels::new(
             backend.clone(),
@@ -4608,11 +4802,13 @@ mod tests {
         hub.lock().test_now = Some(0);
         let (control, _frames, permit) = hub.test_hold(&[Held::Key(0x10)]);
         let generation = paint_for_input(&hub);
+        let worker = hub.lock().worker.as_ref().unwrap().cancel.clone();
         hub.lock().active.as_mut().unwrap().lease = Some("fixture-lease".into());
-        backend.0.store(3, Ordering::Release);
+        backend.state.store(3, Ordering::Release);
         let state = control.reply(&response("ping")).unwrap().unwrap();
         assert_eq!(state.str_at("state"), Some("VIEWING"));
         assert_eq!(state.str_at("inputPaused"), Some("local_input"));
+        assert_eq!(state.bool_at("inputReady"), Some(false));
         assert_eq!(
             *log.lock().unwrap(),
             [Event::Down(Held::Key(0x10)), Event::Up(Held::Key(0x10))]
@@ -4626,49 +4822,100 @@ mod tests {
                 .str_at("error"),
             Some("local_input")
         );
-        backend.0.store(0, Ordering::Release);
-        let fresh_paint = |at| {
+        backend.state.store(0, Ordering::Release);
+        let paint_sample = |sampled, at| {
             let mut state = hub.lock();
             state.test_now = Some(at);
             let active = state.active.as_mut().unwrap();
-            active.presented = active.delivered.map(|(proof, _)| (proof, at));
+            active.presented = active.delivered.map(|(proof, _)| (proof, sampled));
+            active.captured_at = Some(sampled);
             active.sent_at = None;
         };
-        fresh_paint(2_000_000);
+        hub.lock().test_now = Some(1_000_000);
+        let cooling = control.reply(&response("ping")).unwrap().unwrap();
+        assert_eq!(cooling.bool_at("inputReady"), Some(false));
+        assert_eq!(cooling.str_at("inputPaused"), Some("local_input"));
+        paint_sample(900_000, 1_100_000);
+        let delayed = control.reply(&response("ping")).unwrap().unwrap();
+        assert_eq!(delayed.str_at("inputPaused"), Some("local_input"));
+        assert_eq!(delayed.bool_at("inputReady"), Some(false));
+        assert_eq!(
+            control.reply(&submit("acquire", generation, "")).unwrap().unwrap().str_at("error"),
+            Some("local_input")
+        );
+        paint_sample(2_000_000, 2_000_000);
         let state = control.reply(&response("ping")).unwrap().unwrap();
         assert_eq!(state.str_at("state"), Some("VIEWING"));
         assert!(state.get("inputPaused").is_none());
+        assert_eq!(state.bool_at("inputReady"), Some(true));
         assert_eq!(
             control.reply(&submit("acquire", generation, "")).unwrap().unwrap().str_at("type"),
             Some("acquired")
         );
-        backend.0.store(4, Ordering::Release);
+        backend.state.store(4, Ordering::Release);
         hub.lock().test_now = Some(2_200_000);
         let lost = control.reply(&response("ping")).unwrap().unwrap();
         assert_eq!(lost.str_at("state"), Some("VIEWING"));
         assert_eq!(lost.str_at("targetState"), Some("focus_lost"));
-        backend.0.store(0, Ordering::Release);
-        fresh_paint(2_400_000);
+        assert_eq!(lost.str_at("inputPaused"), Some("focus_lost"));
+        assert_eq!(lost.bool_at("inputReady"), Some(false));
+        backend.state.store(0, Ordering::Release);
+        hub.lock().test_now = Some(2_350_000);
+        let refocused = control.reply(&response("ping")).unwrap().unwrap();
+        assert_eq!(refocused.str_at("inputPaused"), Some("focus_lost"));
+        assert_eq!(refocused.bool_at("inputReady"), Some(false));
+        paint_sample(2_400_000, 2_400_000);
         let restored = control.reply(&response("ping")).unwrap().unwrap();
         assert!(restored.get("inputPaused").is_none());
+        assert_eq!(restored.bool_at("inputReady"), Some(true));
         assert_eq!(
             control.reply(&submit("acquire", generation, "")).unwrap().unwrap().str_at("type"),
             Some("acquired")
         );
-        assert!(hub.lock().active.is_some());
+        let state = hub.lock();
+        assert!(Arc::ptr_eq(&state.worker.as_ref().unwrap().cancel, &worker));
+        assert_eq!(state.active.as_ref().unwrap().capture_reset, 0);
     }
 
     #[test]
     fn recently_transmitted_cached_picture_cannot_authorize_input() {
         let hub = MediaChannels::new(Fixture, Fixture);
+        hub.lock().test_now = Some(0);
         let (control, _frames, _permit) = hub.test_hold(&[]);
         let generation = paint_for_input(&hub);
-        hub.lock().active.as_mut().unwrap().presented_visual_only = true;
+        control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.captured_at = Some(0);
+            active.presented = None;
+        }
         let claim = submit("acquire", generation, "");
+        let ping = response("ping");
+        let unpainted = control.reply(&ping).unwrap().unwrap();
+        assert_eq!(unpainted.bool_at("inputReady"), Some(false));
+        assert_eq!(control.pending_status().unwrap().int_at("statusSeq"), unpainted.int_at("statusSeq"));
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.presented = active.delivered;
+            active.presented_visual_only = true;
+        }
+        let retained = control.reply(&ping).unwrap().unwrap();
+        assert_eq!(retained.bool_at("inputReady"), Some(false));
+        assert!(control.pending_status().is_none());
         let denied = control.reply(&claim).unwrap().unwrap();
         assert_eq!(denied.str_at("error"), Some("stale_frame"));
         assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
         hub.lock().active.as_mut().unwrap().presented_visual_only = false;
+        let fresh = control.pending_status().unwrap();
+        assert_eq!(fresh.bool_at("inputReady"), Some(true));
+        assert!(fresh.int_at("statusSeq") > retained.int_at("statusSeq"));
+        hub.lock().test_now = Some(1_000_001);
+        let expired = control.pending_status().unwrap();
+        assert_eq!(expired.bool_at("inputReady"), Some(false));
+        assert!(expired.int_at("statusSeq") > fresh.int_at("statusSeq"));
+        hub.lock().test_now = Some(0);
         assert_eq!(control.reply(&claim).unwrap().unwrap().str_at("type"), Some("acquired"));
     }
 

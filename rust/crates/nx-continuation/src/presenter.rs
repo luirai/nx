@@ -146,7 +146,7 @@ fn status_label(state: &str, retry: bool) -> &'static str {
     match state {
         "done" => "已接续",
         "failed" => "需查看",
-        "superseded" => "已被新输入取代",
+        "superseded" => "已取代",
         "delegated" => "已交 Orca",
         "skipped" => "已跳过",
         "blocked" if retry => "待处理",

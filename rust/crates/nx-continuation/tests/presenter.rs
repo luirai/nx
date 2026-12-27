@@ -173,6 +173,22 @@ fn history_orders_events_and_keeps_expired_orphans_below_new_work() {
 }
 
 #[test]
+fn superseded_history_has_a_short_badge_and_keeps_the_explanation() {
+    let mut row = done_row();
+    row.set("state", "superseded".into());
+    row.set("note", "已被新输入取代".into());
+    let groups = build_groups(
+        &[row],
+        &[],
+        2300.0,
+        &PresenterOptions { details: true, ..PresenterOptions::default() },
+    );
+    let item = &groups[0].get("items").unwrap().as_array().unwrap()[0];
+    assert_eq!(item.str_at("status_label"), Some("已取代"));
+    assert_eq!(item.str_at("note"), Some("已被新输入取代"));
+}
+
+#[test]
 fn display_item_retry_ack_and_subagent_projection() {
     let row = Json::object([
         ("thread_id", Json::from("thread-1")),

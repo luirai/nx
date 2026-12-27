@@ -105,12 +105,14 @@ fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
                 .map_err(|_| "无法读取受保护的登录凭据")?;
             doc = Json::parse_bytes(&decoded).map_err(|_| "JSON 格式无效")?;
         }
-        if doc.get("accounts").and_then(Json::as_array).is_some() {
-            doc = doc.get("accounts").cloned().unwrap_or(Json::Null);
-        }
         match doc {
             Json::Array(items) => rows.extend(items),
-            other => rows.push(other),
+            Json::Object(_) => match doc.get("accounts") {
+                Some(Json::Array(items)) => rows.extend_from_slice(items),
+                Some(_) => return Err("登录凭据 JSON 格式无效"),
+                None => rows.push(doc),
+            },
+            _ => return Err("登录凭据 JSON 格式无效"),
         }
         if rows.len() > 500 {
             return Err("一次最多导入 500 个账号");

@@ -5459,6 +5459,58 @@ fn native_import_review_and_commit() {
     );
     assert_eq!(f.store.read_accounts().unwrap().len(), 3);
 }
+
+#[test]
+fn native_import_cancel_keeps_review_but_invalid_reselection_discards_it() {
+    struct Choices(std::sync::Mutex<std::collections::VecDeque<Vec<PathBuf>>>);
+    impl ProcessPort for Choices {
+        fn chatgpt_running(&self) -> Result<bool, PortError> {
+            Ok(false)
+        }
+        fn running_names(&self) -> Result<Vec<String>, PortError> {
+            Ok(vec![])
+        }
+        fn choose_paths(&self, _: &str, _: &str) -> Result<Vec<PathBuf>, PortError> {
+            Ok(self.0.lock().unwrap().pop_front().unwrap())
+        }
+    }
+    let fixture = build_fixture("native-reselect-import", true, false);
+    let valid = fixture.store.root().join("valid.json");
+    let truncated = fixture.store.root().join("truncated.json");
+    let invalid_shape = fixture.store.root().join("invalid-shape.json");
+    fs::write(&valid, make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample")).unwrap();
+    fs::write(&truncated, b"{").unwrap();
+    fs::write(&invalid_shape, br#"{"accounts":null}"#).unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(Choices(std::sync::Mutex::new([
+        vec![valid.clone()],
+        vec![],
+        vec![truncated],
+        vec![valid.clone()],
+        vec![invalid_shape],
+        vec![valid],
+        vec![],
+    ].into())));
+    let mut service = Service::with_ports(ports).with_store(fixture.store.clone());
+
+    for expected in ["JSON 格式无效", "登录凭据 JSON 格式无效"] {
+        assert_eq!(
+            rpc(&mut service, "credential_import_choose", &[]).get("accounts").and_then(Json::as_array).map(<[Json]>::len),
+            Some(1)
+        );
+        if expected == "JSON 格式无效" {
+            assert_eq!(rpc(&mut service, "credential_import_choose", &[]).bool_at("cancelled"), Some(true));
+        }
+        let invalid = rpc(&mut service, "credential_import_choose", &[]);
+        assert_eq!(invalid.bool_at("ok"), Some(false));
+        assert_eq!(invalid.str_at("error"), Some(expected));
+        assert_eq!(rpc(&mut service, "credential_import_save", &[]).bool_at("ok"), Some(false));
+    }
+    assert_eq!(rpc(&mut service, "credential_import_choose", &[]).bool_at("ok"), Some(true));
+    assert_eq!(rpc(&mut service, "credential_import_choose", &[]).bool_at("cancelled"), Some(true));
+    assert_eq!(rpc(&mut service, "credential_import_save", &[]).int_at("added"), Some(1));
+}
+
 #[test]
 fn native_import_accepts_same_user_protected_snapshot() {
     let f = build_fixture("native-import-protected", true, false);
