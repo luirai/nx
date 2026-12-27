@@ -22,7 +22,7 @@ function view(write=true){
     return elements.get(name);
   };
   const s={};
-  const env={s,ws:s,$,showWorkspace(){},current:()=>true,listRequests:{failed(){},reset(){}},Date:{now:()=>now},received:0,online:false,last:null,checking:false,
+  const env={s,ws:s,$,showWorkspace(){},current:()=>true,listRequests:{failed(){},reset(){}},document:{hidden:false},ownership:null,Date:{now:()=>now},received:0,online:false,last:null,checking:false,
     stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(){},
     note(text){if(text){state.hint=text;state.renders++}},
     win:{forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},

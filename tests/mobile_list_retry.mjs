@@ -25,7 +25,7 @@ function fixture(){
   const $=name=>{
     if(!elements.has(name)){
       const attrs=new Set();
-      elements.set(name,{hidden:false,classList:{add(){},remove(){},toggle(){}},
+      elements.set(name,{hidden:false,blur(){},classList:{add(){},remove(){},toggle(){}},
         setAttribute:k=>attrs.add(k),hasAttribute:k=>attrs.has(k),removeAttribute:k=>attrs.delete(k)});
     }
     return elements.get(name);
@@ -41,7 +41,7 @@ function fixture(){
       }};
     return channel;
   }
-  const view={stopFiles(){},forgetDrafts(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
+  const view={hello:()=>({}),pauseMedia(){},stopFiles(){},forgetDrafts(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
     listTimeout(){env.finishList('timeout')},refresh(){env.requestList()},bind(){},message(m){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};
@@ -55,7 +55,7 @@ function fixture(){
     cut(app,'function command(data)','const win=windows'),
     cut(ui,'  const reasons=','  // Keep pointer'),
     cut(app,'let generation=','  const opened=')+'}',
-    cut(app,'function hide(event){','addEventListener(\'pagehide\''),
+    cut(app,'function hide(){','addEventListener(\'pagehide\''),
     'connect()'
   ].join('\n'),env,{timeout:500});
   function advance(ms){

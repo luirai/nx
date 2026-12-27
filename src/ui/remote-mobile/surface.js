@@ -27,7 +27,7 @@ export function motion(node,frames,duration,ease='--ease-standard'){
   if(reducedMotion?.matches)return;
   const tokens=getComputedStyle(document.documentElement);
   const animation=node.animate(frames,{
-    duration:parseFloat(tokens.getPropertyValue(duration)),
+    duration:parseFloat(getComputedStyle(node).getPropertyValue(duration)||tokens.getPropertyValue(duration)),
     easing:tokens.getPropertyValue(ease).trim(),
   });
   feedback.set(node,animation);
@@ -67,43 +67,8 @@ export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');
   const fullscreen=()=>document.fullscreenElement===page||page.classList.contains('immersive');
-  // Mirror only the two in-page layers in history. A normal page has
-  // no guard entry. Never traverse history that belongs to another page.
-  let depth=0,cleanup,exiting=false;
-  function layers(){
-    cancelAnimationFrame(cleanup);
-    if(!fullscreen())exiting=false;
-    if(exiting)return;
-    const next=fullscreen()?(page.classList.contains('choosing')?2:1):0;
-    // A concurrent browser Back may already be traversing the history.
-    // Retire only one owned entry, then reconcile at the next popstate.
-    if(next<depth){
-      cleanup=requestAnimationFrame(()=>{
-        if(history.state?.nxLayer===depth)history.back();
-      });
-    }
-    while(depth<next)history.pushState({nxLayer:++depth},'');
-  }
-  addEventListener('popstate',()=>{
-    const next=history.state?.nxLayer||0;
-    if(next>=depth)return;
-    cancelAnimationFrame(cleanup);
-    depth=next;
-    // An automatic fullscreen exit can already have opened a new, non-fullscreen picker.
-    if(fullscreen()&&page.classList.contains('choosing'))$('pick').click();
-    if(!depth){
-      page.classList.remove('immersive');
-      if(document.fullscreenElement===page){
-        // Until fullscreenchange the browser still reports :fullscreen.
-        exiting=true;
-        document.exitFullscreen().catch(()=>{exiting=false;layers()});
-      }
-    }
-    layers();
-  });
   let fullMode;
   function syncFullscreen(){
-    layers();
     const next=fullscreen();
     if(fullMode===next)return;
     if(fullMode!==undefined)
@@ -118,12 +83,17 @@ export function surface(){
   }
   document.addEventListener('fullscreenchange',syncFullscreen);
   new MutationObserver(syncFullscreen).observe(page,{attributeFilter:['class']});
+  let measure;
   function resize(){
+    if(measure)return;
+    measure=requestAnimationFrame(()=>{
+    measure=0;
     const v=window.visualViewport;
     document.body.style.height=(v?.height||innerHeight)+'px';
     document.body.style.top=(v?.offsetTop||0)+'px';
     page.style.setProperty('--visible-height',document.body.style.height);
     page.style.setProperty('--offset',document.body.style.top);
+    });
   }
   window.visualViewport?.addEventListener('resize',resize);
   window.visualViewport?.addEventListener('scroll',resize);
@@ -544,7 +514,8 @@ export function windowSwitch(close){
     };
     cancel(!!previous);
     const s=session={id,animations:[],released:false,ready:false};
-    if(!badge||!tray.classList.contains('is-shown')){
+    const fromDock=badge?.closest('#pick');
+    if(!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
       if(previous)eyes.arrive(true);
       release(s);
       return;
@@ -555,7 +526,8 @@ export function windowSwitch(close){
       return;
     }
     const box=$('#screen').getBoundingClientRect(),frame=$('#stage').getBoundingClientRect();
-    const sheet=tray.getBoundingClientRect(),app=badge.getBoundingClientRect();
+    const app=badge.getBoundingClientRect();
+    const sheet=fromDock?{top:Math.min(app.top-23,frame.bottom+12),left:box.left,right:box.right,bottom:box.bottom}:tray.getBoundingClientRect();
     const ox=box.left,oy=box.top,ax=app.left-ox,ay=app.top-oy;
     const seam=sheet.top-oy;
     if(!app.width||!frame.width||ay-seam<20||box.width<200){
@@ -606,7 +578,7 @@ export function windowSwitch(close){
     const charge=pose(.663,attach,grip+14,-10);
     const throwStart={...charge,offset:.68,easing:whip};
     const crossing=pose(detach,swingX,swingY,8,1,whip);
-    const flight=1000,options={duration:flight,delay,fill:'both'};
+    const flight=fromDock?440:1000,options={duration:flight,delay:fromDock?0:delay,fill:'both'};
     const handFrames=[
       first,pose(.14,cx,seam+38,0),
       pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
@@ -643,7 +615,7 @@ export function windowSwitch(close){
       {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
       {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
     ],options);
-    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay});
+    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay:options.delay});
     s.animations.push(sweep,seamTrack,shade,shadeContact,toss,edge,source,cue);
     animateSeamGlow(s,sweep,box.top+seam,delay);
     cue.finished.then(()=>release(s),()=>{});
@@ -682,50 +654,58 @@ export function directory(select){
   const page=$('#screen'),home=$('#windowHome'),tray=$('#filmstripTray'),pick=$('#pick');
   const searchRow=search.closest('label'),refresh=$('#refresh'),state=$('#stateCard');
   const controls=el('window-filters'),wheel=el('app-wheel'),track=el('app-track');
+  const searchDock=el('window-search-dock'),searchPanel=el('window-search-panel');
   const caption=el('app-caption'),results=el('win-index');
   const find=button('icon-button window-find','',()=>showSearch(true));
   find.append(icon('search'));
   find.setAttribute('aria-label','搜索窗口');
   const cancel=button('window-cancel','取消',()=>showSearch(false));
-  controls.append(searchRow,cancel,refresh);
-  tray.append(find);
+  const wipe=button('window-clear','×',()=>{search.value='';matches();search.focus({preventScroll:true})});
+  wipe.setAttribute('aria-label','清空搜索');
+  searchPanel.append(searchRow,wipe,cancel);
+  searchDock.append(searchPanel,find);
+  controls.append(refresh);
   wheel.append(track);
   wheel.setAttribute('role','group');
   wheel.setAttribute('aria-label','切换应用');
   caption.setAttribute('aria-live','polite');
   list.append(wheel,caption,results);
-  function showSearch(open){
-    (landing?home:tray).classList.toggle('searching',open);
-    if(landing){
-      pick.setAttribute('aria-expanded',String(open));
-      pick.setAttribute('aria-label',open?'取消搜索':'搜索窗口');
-    }
-    search.value='';
+  function showSearch(open,focus=true){
+    const panel=landing?home:tray;
+    if(panel.classList.contains('searching')===open)return;
+    if(!open){search.blur();search.value=''}
+    panel.classList.toggle('searching',open);
+    searchPanel.inert=!open;find.inert=open;
+    find.setAttribute('aria-expanded',String(open));
     film();
-    if(open)search.focus({preventScroll:true});
-    else (landing?pick:find).focus({preventScroll:true});
+    if(focus)(open?search:find).focus({preventScroll:true});
   }
-  pick.addEventListener('searchwindows',()=>showSearch(!home.classList.contains('searching')));
   search.addEventListener('keydown',e=>{
     if(e.key==='Escape'){e.preventDefault();showSearch(false)}
   });
   function mount(atHome){
     if(landing===atHome)return;
+    const changing=landing!==undefined;
+    if(landing!==undefined)showSearch(false,false);
     landing=atHome;
     search.value='';
     page.classList.toggle('landing',landing);
     home.classList.remove('searching');
     tray.classList.remove('searching');
-    pick.setAttribute('aria-label',landing?'搜索窗口':'选择窗口');
-    pick.setAttribute('aria-controls',landing?'windowSearch':'filmstripTray');
-    pick.setAttribute('aria-expanded','false');
+    searchPanel.inert=true;find.inert=false;
+    (landing?home:tray).append(searchDock);
     if(landing){
-      pick.removeAttribute('aria-haspopup');
       $('#appList').append(controls,state,list);
     }else{
-      pick.setAttribute('aria-haspopup','dialog');
       tray.append(controls,list);
       $('#bar').before(state);
+    }
+    if(changing){
+      const panel=landing?home:$('#videoStage');
+      motion(panel,[
+        {clipPath:'inset(7% 1% 0 round var(--arch))',opacity:.86},
+        {clipPath:'inset(0 round 0px)',opacity:1}
+      ],'--dur-sheet');
     }
   }
   mount(true);
@@ -857,10 +837,8 @@ export function directory(select){
     carousel=null;
     track.replaceChildren();
     const searching=(landing?home:tray).classList.contains('searching');
-    searchRow.hidden=!searching;
-    cancel.hidden=landing||!searching;
-    controls.hidden=!searching&&!!rows.length;
-    find.hidden=searching||!rows.length;
+    controls.hidden=!!rows.length;
+    find.disabled=!rows.length;
     wheel.hidden=caption.hidden=searching||!rows.length||!window.ResizeObserver||!window.IntersectionObserver;
     $('#appCount').textContent=String(rows.length);
     if(wheel.hidden){matches();return}
@@ -938,12 +916,11 @@ export function directory(select){
   });
   search.oninput=matches;
   tray.addEventListener('sheetclose',()=>{
-    search.value='';
-    tray.classList.remove('searching');
+    if(!landing)showSearch(false,false);
     const selected=rows.find(w=>w.id===current);
     focusedKey=selected&&groupKey(selected);
   });
-  return {clear,film,bind(next){
+  return {clear,film,showSearch,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear();rows=[]}
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){

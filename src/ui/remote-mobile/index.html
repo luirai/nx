@@ -209,7 +209,7 @@
       var x=from.left+from.width/2-to.left-to.width/2, y=from.top+from.height*13/32-to.top-to.height/2;
       logo.animate([{transform:'translate('+x+'px,'+y+'px) scale('+from.width/to.width+')'},{transform:'none'}],
         {duration:480,easing:'cubic-bezier(.19,.84,.25,1.06)'});
-      ['deviceIntro','findWindow','appList'].forEach(function(id){
+      ['deviceIntro','homeSettings','appList'].forEach(function(id){
         document.getElementById(id).animate([{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'translateY(0)'}],
           {duration:320,delay:id==='appList'?50:140,fill:'backwards',easing:'cubic-bezier(.2,.77,.24,1)'});
       });
@@ -257,9 +257,8 @@
 </svg>
         <span id="deviceIntro"><strong id="deviceName">电脑</strong><small><span class="dot"></span><span id="deviceRoute">连接中</span></small></span>
       </button>
-      <button id="homeTheme" class="icon-button" type="button" aria-label="切换为浅色"><i data-icon="theme"></i></button>
+      <button id="homeSettings" class="icon-button" type="button" data-open="overlaySheet" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button>
       <button id="pick" aria-label="选择窗口" aria-controls="filmstripTray" aria-haspopup="dialog" aria-expanded="false">
-        <span id="findWindow"><i data-icon="search"></i></span>
         <span id="activeIcon" aria-hidden="true"></span>
         <strong class="target-face"><span id="cTargetName">选择窗口</span><i data-icon="down"></i></strong>
         <small><span id="computerName">电脑</span><span id="quotaBadge" hidden></span></small>
@@ -281,9 +280,15 @@
           <svg id="pointer" hidden width="13" height="16" viewBox="0 0 21 26" aria-hidden="true"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#101114" stroke-width="2" stroke-linejoin="round"/></svg>
         </div>
         <span id="tapMark" aria-hidden="true" hidden></span>
+        <span id="cursorCue" aria-hidden="true" hidden></span>
         <span id="focusZoom" aria-hidden="true" hidden>1.8×</span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
         <small id="hint" role="status">请选择窗口</small>
+        <div id="targetNotice" hidden><span id="targetNoticeText" role="status"></span><div>
+          <button id="restoreWindow" class="btn-soft" hidden>恢复窗口</button>
+          <button id="otherWindow" class="btn-soft" data-open="filmstripTray" hidden>选择其他窗口</button>
+          <button id="wholeDesktop" class="btn-soft" hidden>整个桌面</button>
+        </div></div>
         <button class="privacy-curtain hidden" id="privacyCurtain"><i data-icon="privacy"></i>恢复画面</button>
       </div>
       <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
@@ -352,6 +357,7 @@
     </div>
   </div>
   <div class="sheet-backdrop" hidden></div>
+  <div id="controlBusy" role="status" hidden><button id="takeover" class="btn-soft">已在另一页面控制 · 点击接管</button></div>
   <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head window-actions">
@@ -379,6 +385,7 @@
       </div><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <section class="card settings-list">
+        <button class="settings-row" id="viewOnly" type="button" role="switch" aria-checked="false" hidden><i data-icon="privacy"></i><span>只看模式</span><span class="settings-value" id="viewOnlyValue">关闭</span></button>
         <div class="settings-row settings-choice-row">
           <i data-icon="theme"></i><span id="themeTitle">外观</span>
           <div id="theme" class="choice-seg" role="radiogroup" aria-labelledby="themeTitle">
