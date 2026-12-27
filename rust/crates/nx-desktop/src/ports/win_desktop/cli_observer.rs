@@ -8,6 +8,7 @@ use std::mem::{size_of, size_of_val};
 
 type Query = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
 type FarProc = Option<unsafe extern "system" fn() -> isize>;
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -63,35 +64,33 @@ impl CliObserver {
         const BASIC: u32 = 252;
         const LENGTH_MISMATCH: i32 = 0xc0000004u32 as i32;
         const INVALID_CLASS: i32 = 0xc0000003u32 as i32;
-        const MAX_BYTES: usize = 4 * 1024 * 1024;
         let query = self.query?;
         if self.storage.is_empty() {
-            self.storage.resize(65536 / 8, 0);
+            self.grow_storage(65_536)?;
         }
         loop {
-            let capacity = size_of_val(self.storage.as_slice());
+            let buffer_size = size_of_val(self.storage.as_slice());
             let mut used = 0u32;
-            // SAFETY: initialized, aligned, exclusively owned buffer, bounded by MAX_BYTES.
+            // SAFETY: initialized, aligned, exclusively owned buffer, bounded by MAX_SNAPSHOT_BYTES.
             let status = unsafe {
                 query(
                     BASIC,
                     self.storage.as_mut_ptr().cast(),
-                    capacity as u32,
+                    buffer_size as u32,
                     &mut used,
                 )
             };
             let used = used as usize;
             match status {
-                0 if used <= capacity => {
+                0 if used <= buffer_size => {
                     // SAFETY: only inspect initialized bytes within this allocation.
                     let bytes = unsafe {
                         std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), used)
                     };
                     return parse(bytes, names);
                 }
-                LENGTH_MISMATCH if capacity < MAX_BYTES && used <= MAX_BYTES => {
-                    let next_capacity = (2 * capacity).max(used).min(MAX_BYTES);
-                    self.storage.resize(next_capacity.div_ceil(8), 0);
+                LENGTH_MISMATCH if buffer_size < MAX_SNAPSHOT_BYTES && used <= MAX_SNAPSHOT_BYTES => {
+                    self.grow_storage((2 * buffer_size).max(used).min(MAX_SNAPSHOT_BYTES))?;
                 }
                 INVALID_CLASS => {
                     self.query = None;
@@ -100,6 +99,20 @@ impl CliObserver {
                 _ => return None,
             }
         }
+    }
+
+    fn grow_storage(&mut self, bytes: usize) -> Option<()> {
+        let word_bytes = size_of::<u64>();
+        let len = bytes.div_ceil(word_bytes);
+        self.storage
+            .try_reserve_exact(len - self.storage.len())
+            .ok()?;
+        if self.storage.capacity() > MAX_SNAPSHOT_BYTES / word_bytes {
+            self.storage = Vec::new();
+            return None;
+        }
+        self.storage.resize(len, 0);
+        Some(())
     }
 }
 
@@ -257,22 +270,38 @@ mod tests {
 
     #[test]
     fn snapshot_buffer_cannot_grow_past_its_limit() {
+        const THREE_MIB: usize = 3 * 1024 * 1024;
+        const FOUR_MIB: usize = 4 * 1024 * 1024;
         unsafe extern "system" fn needs_more(
             _: u32,
-            _: *mut c_void,
-            _: u32,
+            ptr: *mut c_void,
+            size: u32,
             used: *mut u32,
         ) -> i32 {
-            // SAFETY: candidates passes a writable length slot.
-            unsafe { *used = 4 * 1024 * 1024 };
+            // SAFETY: candidates passes a writable size slot and buffer of size bytes.
+            unsafe {
+                match size as usize {
+                    65_536 => *used = THREE_MIB as u32,
+                    THREE_MIB => *used = FOUR_MIB as u32,
+                    FOUR_MIB => {
+                        let data = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 128);
+                        entry(data, 17, "codex.exe", 0);
+                        *used = 128;
+                        return 0;
+                    }
+                    _ => return 0xc0000001u32 as i32,
+                }
+            }
             0xc0000004u32 as i32
         }
         let mut observer = CliObserver {
             query: Some(needs_more),
-            storage: vec![0; 3 * 1024 * 1024 / 8],
+            storage: Vec::new(),
         };
-        assert!(observer.candidates(CLI_NAMES).is_none());
-        assert_eq!(size_of_val(observer.storage.as_slice()), 4 * 1024 * 1024);
+        assert_eq!(observer.candidates(CLI_NAMES), Some(vec![17]));
+        assert_eq!(size_of_val(observer.storage.as_slice()), FOUR_MIB);
+        let capacity = observer.storage.capacity() * size_of::<u64>();
+        assert!(capacity <= FOUR_MIB, "retained {capacity} bytes above the limit");
     }
 
     #[test]
