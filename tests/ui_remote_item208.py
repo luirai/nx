@@ -43,6 +43,7 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1):
 
         def frames(ws, hello):
             target = hello['windowId']
+            host.frame_socket = ws
             host.targets.append(target)
             time.sleep(host.frame_delay)
             dark = target == 'fixture'
@@ -411,6 +412,12 @@ def check_reduced_motion_mid_switch(browser):
     print('enabling reduced motion mid-switch cancels the hand and reveals the full picture immediately', flush=True)
 
 
+def expect_stars_hidden(page):
+    scene = page.locator('#seamScenery')
+    expect(scene).to_be_hidden()
+    assert scene.evaluate('scene=>scene.getAnimations({subtree:true}).length===0')
+
+
 def check_seam_eyes(browser):
     with workspace(browser) as (page, host):
         eyes=page.locator('#seamEyes')
@@ -501,14 +508,17 @@ def check_seam_eyes(browser):
 
         page.locator('#screen').evaluate('screen=>screen.requestFullscreen()')
         expect(eyes).to_be_hidden()
+        expect_stars_hidden(page)
         page.evaluate('()=>document.exitFullscreen()')
         expect(eyes).to_have_css('opacity', '1')
         page.set_viewport_size({'width':390,'height':480})
         expect(eyes).to_have_css('opacity', '0')
         assert page.evaluate("""()=>document.querySelector('#bar').getBoundingClientRect().top-
           document.querySelector('.stage').getBoundingClientRect().bottom<12""")
+        expect_stars_hidden(page)
         page.set_viewport_size({'width':390,'height':844})
         expect(eyes).to_have_css('opacity', '1')
+        expect(page.locator('#seamScenery')).to_be_visible()
 
         expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=27500)
         expect(eyes.locator('.seam-eyes-expression')).to_have_css('animation-name','seam-breathe')
@@ -561,11 +571,33 @@ def check_disconnection_landing(browser):
         host.control_socket.close()
         expect(page.locator('#screen.landing')).to_have_count(1)
         expect(page.locator('#seamEyes')).to_be_hidden()
-        expect(page.locator('#seamScenery')).to_be_hidden()
+        expect_stars_hidden(page)
         expect(page.locator('#home.live')).to_have_count(1)
         expect(page.locator('#screen.landing')).to_have_count(1)
         expect(page.locator('#seamEyes')).to_be_hidden()
         print('actual control reconnect respects the landing visibility guard',flush=True)
+
+
+def check_media_reconnect(browser):
+    with workspace(browser) as (page, host):
+        eyes = page.locator('#seamEyes')
+        expect(eyes).to_have_attribute('data-expression', 'rest')
+        host.frame_delay = 1.4
+        with page.expect_websocket(lambda ws: '/v2/frames' in ws.url):
+            host.frame_socket.close()
+        page.wait_for_function("""()=>!document.querySelector('#screen').classList.contains('landing')&&
+          document.querySelector('#plane canvas').hidden""", timeout=1200)
+        expect(eyes).to_have_attribute('data-expression', 'reconnecting', timeout=1000)
+        expect(eyes).to_have_css('opacity', '1', timeout=1000)
+        expect(eyes.locator('.seam-eyes-gaze')).to_have_css('animation-name', 'seam-search', timeout=1000)
+        expect(page.locator('#plane canvas')).to_be_hidden(timeout=500)
+        expect(page.locator('#plane canvas')).to_be_visible()
+        expect(eyes).to_have_attribute('data-expression', 'rest')
+        page.wait_for_function("""()=>document.querySelector('.seam-eyes-lids').getAnimations()
+          .some(a=>a.effect.getTiming().duration===336)""",timeout=1500)
+        expect(page.locator('#keyboard')).to_be_enabled()
+        assert host.targets == ['fixture', 'fixture']
+        print('actual media reconnect searches until the fresh frame and then blinks twice',flush=True)
 
 
 if __name__ == '__main__':
@@ -574,4 +606,5 @@ if __name__ == '__main__':
         check_switch(chrome)
         check_reduced_motion_mid_switch(chrome)
         check_seam_eyes(chrome)
+        check_media_reconnect(chrome)
         check_disconnection_landing(chrome)

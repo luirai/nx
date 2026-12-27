@@ -196,6 +196,7 @@ function seamEyes(){
   const constellation=[[.031,.64],[.071,.53],[.292,.34],[.667,.67],[.927,.45],[.971,.80]];
   const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
   const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
+  const searching=value=>value==='waiting'||value==='reconnecting';
   let available=false,visible=false,away=false,closedUntil=0,dragging,gap,centerX,centerY,halfWidth;
   let expression,tap,pointerX,pointerY,lastActivity=performance.now(),asleep=false;
   let blinkTimer,blink,gazeTimer,gazeFrame,sleepTimer,layoutFrame,glanceTimer,returnTimer,shyTimer;
@@ -217,7 +218,7 @@ function seamEyes(){
   }
   function blinkLater(delay=4500+Math.random()*2000,twice=false){
     clearTimeout(blinkTimer);blinkTimer=0;
-    if(!visible||reducedMotion.matches||['waiting','sleep'].includes(expression))return;
+    if(!visible||reducedMotion.matches||searching(expression)||expression==='sleep')return;
     blinkTimer=setTimeout(()=>{blinkNow(twice);blinkLater()},delay);
   }
   function reflectExpression(){
@@ -225,6 +226,7 @@ function seamEyes(){
     const waiting=!card.hidden||!home.classList.contains('live');
     const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
     if(!visible||reducedMotion.matches)expression='rest';
+    else if(screen.classList.contains('media-reconnecting'))expression='reconnecting';
     else if(waiting)expression='waiting';
     else if(dragging)expression='squeeze';
     else if(squint)expression='squint';
@@ -232,9 +234,10 @@ function seamEyes(){
     else expression=asleep?'sleep':'rest';
     if(prior===expression)return;
     eyes.dataset.expression=expression;
-    if(expression==='waiting'||expression==='sleep'){
+    if(searching(expression)||expression==='sleep'){
+      if(searching(expression))asleep=false;
       stopBlink();resetGaze();
-    }else if(prior==='waiting'&&visible){
+    }else if(searching(prior)&&visible){
       lastActivity=performance.now();asleep=false;blinkLater(50,true);
     }else if(prior==='sleep'&&visible)blinkLater();
   }
@@ -296,14 +299,14 @@ function seamEyes(){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--seam-scene-height',(gap+radius)+'px');
-    const decorated=eligible&&gap>0&&radius>0;
+    available=eligible&&gap>=12;
+    const decorated=available&&radius>0;
     scene.classList.toggle('is-visible',decorated);
     if(decorated)drawScenery(paper.width,radius);
     const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
     const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
     eyes.style.setProperty('--eyes-squeeze',1-compression);
     eyes.style.setProperty('--eyes-spread',1+compression*.22);
-    available=eligible&&gap>=12;
     show();
   }
   function queueLayout(){
@@ -333,7 +336,7 @@ function seamEyes(){
     gazeFrame=requestAnimationFrame(()=>{
       gazeFrame=0;
       activity();
-      if(expression==='waiting')return;
+      if(searching(expression))return;
       aim(pointerX,pointerY);
       clearTimeout(gazeTimer);gazeTimer=setTimeout(resetGaze,1800);
     });

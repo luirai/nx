@@ -246,8 +246,8 @@ small { font-size: 12px; }
 .seam-silver-edge { fill: none; stroke: url(#seamSilverEdge); stroke-width: 1.5px; opacity: .46; }
 :root[data-appearance="dark"] .seam-silver-edge { opacity: .37; }
 .seam-stars { fill: #f2f2f2; }
-.is-visible .seam-stars circle:nth-child(2) { animation: seam-starlight 11s ease-in-out infinite alternate; }
-.is-visible .seam-stars circle:nth-child(5) { animation: seam-starlight 17s -7s ease-in-out infinite alternate; }
+#seamScenery.is-visible .seam-stars circle:nth-child(2) { animation: seam-starlight 11s ease-in-out infinite alternate; }
+#seamScenery.is-visible .seam-stars circle:nth-child(5) { animation: seam-starlight 17s -7s ease-in-out infinite alternate; }
 @keyframes seam-starlight { from { opacity: .15; } to { opacity: .48; } }
 #seamEyes {
   position: absolute; bottom: 100%; left: var(--eyes-center,50%); transform: translateX(-50%);
@@ -263,7 +263,7 @@ small { font-size: 12px; }
   transition: transform 170ms var(--ease-standard);
 }
 #seamEyes.is-glancing .seam-eyes-gaze { transition-duration: 66ms; }
-#seamEyes[data-expression="waiting"] .seam-eyes-gaze { animation: seam-search 3.2s ease-in-out infinite; }
+#seamEyes:is([data-expression="waiting"],[data-expression="reconnecting"]) .seam-eyes-gaze { animation: seam-search 3.2s ease-in-out infinite; }
 @keyframes seam-search {
   0%,100% { transform: translateX(-3px); }
   50% { transform: translateX(3px); }

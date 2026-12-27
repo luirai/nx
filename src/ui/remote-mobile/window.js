@@ -152,6 +152,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
   function stopRecovery(){
     clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
+    page.classList.remove('media-reconnecting');
   }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
   const video=$('video'),catalog=directory(select),receipts=new Map();
@@ -577,6 +578,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function retireMedia(){
     clearTimeout(watch);clearTimeout(selectionTimer);clearInterval(framePing);
+    page.classList.remove('media-reconnecting');
     activation=null;
     selection=null;
     const previous=frames;frames=null;
@@ -587,6 +589,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
     if(!selected||restoring||protectedMedia||suspended||privateMode||document.hidden||page.hidden)return;
+    page.classList.add('media-reconnecting');
     const delay=Math.min(8000,500*2**Math.min(failures++,4));
     reconnectTimer=setTimeout(open,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
   }
@@ -672,6 +675,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const continuing=screenLease&&screenLease.ws===frames&&screenLease.epoch===meta.epoch;
     const first=!continuing&&(!frame||frame.epoch!==meta.epoch);
     if(first){
+      if(!selection)page.classList.remove('media-reconnecting');
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
       setLease(null);
       if(failures)note('画面已恢复');
@@ -736,6 +740,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       selected='';catalog.clear();leave();
       if(!retry){note(hadFrame?'画面连接已断开，请重新选择窗口':'未收到画面，请检查电脑端窗口和捕获权限');return}
       failures=count;
+      page.classList.add('media-reconnecting');
       note('画面中断，正在重新连接…');
       reconnectTimer=setTimeout(()=>{
         if(selected||active||document.hidden||page.hidden||suspended)return;
