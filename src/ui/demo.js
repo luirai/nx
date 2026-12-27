@@ -268,7 +268,7 @@ window.NXDemo = (() => {
       case 'cancel_update_download':state.update={...state.update,status:'error',failure_stage:'download',progress:null,message:'下载已取消，可重新下载'};return {ok:true};
       case 'install_update':if(state.adding||state.reauth||state.operation)return {ok:false,error:'请完成当前操作后再更新'};state.update={...state.update,status:'installing',message:'正在重启并更新…'};return {ok:true};
       case 'get_diagnostics':return {ok:true,text:JSON.stringify({version:window.NX_CONFIG.version,monitor:{state:'ok'},accounts:[{account:1,ok:true,paused:false}]},null,2)};
-      case 'export_diagnostics':return {ok:true,opened:true};
+      case 'export_diagnostics':return {ok:true,path:'D:/导出/ChatGPTnx-脱敏体检报告.json'};
       case 'retry_query':return operation('refresh',email,()=>{const a=state.accounts.find(a=>a.email===email);if(a){a.ok=true;a.error_code=null;a.paused=false;a.retry_at=null;delete a.query_warning;a.fetched_at=sec();}});
       case 'codex_capability':return state.codex_missing?{state:'missing',source:null}:{state:'available',source:'system'};
       case 'get_data':{
@@ -839,10 +839,10 @@ window.NXDemo = (() => {
     if(specialResume[which]){
       const [reason,status]=specialResume[which],phase=which==='resume-switching'?'switching':status==='failed'?'failed':'done';
       resumeDetails=[{id:'single-resume',target:state.accounts[1].email,phase,updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续处理项目中的任务',state:status,note:reason,can_ack:which==='resume-unknown'}]}];
-      state.resume={id:'single-resume',phase,done:status==='done'?1:0,failed:status==='failed'?1:0,attention:0,total:1};
+      state.resume={id:'single-resume',phase,done:status==='done'?1:0,failed:status==='failed'?1:0,skipped:status==='skipped'?1:0,attention:0,total:1};
     }
     if(which==='resume-delegated'){
-      state.resume={id:'mixed',phase:'done',done:1,delegated:1,failed:0,blocked:0,waiting:0,total:1};
+      state.resume={id:'mixed',phase:'done',done:1,delegated:1,failed:0,blocked:0,waiting:0,total:2};
       resumeDetails=[{...state.resume,total:2,target:state.current,updated_at:sec(),items:[
         {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'后台资料核对',state:'delegated',note:'已换号，等待 Orca 原生自动继续'},
         {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa22',title:'整理研究资料',state:'done',note:'已在原任务启动新回合'}

@@ -80,21 +80,31 @@ pub(crate) fn switch_idle(
     process: &dyn ProcessPort,
     trigger: &Json,
 ) -> bool {
+    switch_idle_status(home, now, process, trigger).is_ok_and(|idle| idle)
+}
+
+#[cfg(windows)]
+pub(crate) fn switch_idle_status(
+    home: &Path,
+    now: i64,
+    process: &dyn ProcessPort,
+    trigger: &Json,
+) -> Result<bool, ()> {
     if trigger.str_at("orca_proof") == Some("live_system_v1")
         || crate::codex_cli_resume::is_limit_proof(trigger)
     {
         match process.desktop_processes() {
-            Ok(list) if list.is_empty() => return true,
-            Err(_) => return false,
+            Ok(list) if list.is_empty() => return Ok(true),
+            Err(_) => return Err(()),
             _ => {}
         }
     }
-    idle(home, now)
+    idle_except(home, now, &[])
 }
 
 #[cfg(windows)]
 pub(crate) fn idle(home: &Path, now: i64) -> bool {
-    idle_except(home, now, &[])
+    idle_except(home, now, &[]).is_ok_and(|idle| idle)
 }
 
 fn captured(row: &Json, id: &str, turn: &str, start: i64) -> bool {
@@ -107,29 +117,39 @@ fn captured(row: &Json, id: &str, turn: &str, start: i64) -> bool {
 }
 
 #[cfg(windows)]
-fn idle_except(home: &Path, now: i64, saved: &[Json]) -> bool {
-    let Some(path) = database(home, "thread_history_") else {
-        return false;
-    };
+fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
+    let path = database(home, "thread_history_").ok_or(())?;
     let db = Winsqlite3::system();
-    let Some(since) = windows::desktop_since() else {
-        return false;
-    };
-    let Ok(active)=db.query(&path,"SELECT thread_id,turn_id,started_at FROM thread_turns t WHERE (started_at>=?1 OR started_at IS NULL) AND completed_at IS NULL AND NOT EXISTS
- (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id AND n.rollout_ordinal>t.rollout_ordinal)",&[SqlValue::Integer(since)]) else{return false};
-    let Some(logs) = database(home, "logs_") else {
-        return false;
-    };
-    active.iter().all(|r|{
-        let (Some(id),Some(turn),Some(start))=(r.str("thread_id"),r.str("turn_id"),r.int("started_at")) else{return false};
-        if !valid_thread_id(id)||!valid_thread_id(turn){return false}
-        if saved.iter().any(|r| captured(r,id,turn,start)) {return true}
-        if start>=now-2{return false}
-        let Ok(rows)=db.query(&logs,"SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1 AND ts>=?2 AND target='codex_core::session::turn'
-        AND instr(feedback_log_body,?3)>0 LIMIT 2",&[text(id),SqlValue::Integer(start),text(&format!("submission.id=\"{turn}\""))])else{return false};
-        let values=rows.iter().map(|r|r.string_or("process_uuid","")).collect::<Vec<_>>();
-        owner(&values,start,windows::independent_cli)
-    })
+    let since = windows::desktop_since().ok_or(())?;
+    let active = db.query(&path, "SELECT thread_id,turn_id,started_at FROM thread_turns t WHERE (started_at>=?1 OR started_at IS NULL) AND completed_at IS NULL AND NOT EXISTS
+ (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id AND n.rollout_ordinal>t.rollout_ordinal)", &[SqlValue::Integer(since)]).map_err(|_| ())?;
+    let logs = database(home, "logs_").ok_or(())?;
+    for row in active {
+        let (id, turn, start) = (
+            row.str("thread_id").ok_or(())?,
+            row.str("turn_id").ok_or(())?,
+            row.int("started_at").ok_or(())?,
+        );
+        if !valid_thread_id(id) || !valid_thread_id(turn) {
+            return Err(());
+        }
+        if saved.iter().any(|row| captured(row, id, turn, start)) {
+            continue;
+        }
+        if start >= now - 2 {
+            return Ok(false);
+        }
+        let rows = db.query(&logs, "SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1 AND ts>=?2 AND target='codex_core::session::turn'
+        AND instr(feedback_log_body,?3)>0 LIMIT 2", &[text(id), SqlValue::Integer(start), text(&format!("submission.id=\"{turn}\""))]).map_err(|_| ())?;
+        let values = rows
+            .iter()
+            .map(|row| row.string_or("process_uuid", ""))
+            .collect::<Vec<_>>();
+        if !owner(&values, start, windows::independent_cli) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 // Only resolve display names for the details page. A desktop "title"
 // can contain the entire first prompt, so never use it as a name.
@@ -591,7 +611,7 @@ pub(crate) fn resumable_zero(store: &Store, now: i64, rows: &[Json], settings: &
         }
         any = true;
     }
-    any && idle_except(home, now, rows)
+    any && idle_except(home, now, rows).is_ok_and(|idle| idle)
 }
 
 pub(crate) fn same_handoff(rows: &[Json], allowed: &[Json]) -> bool {

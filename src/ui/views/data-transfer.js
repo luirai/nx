@@ -520,6 +520,8 @@ window.NXDataTransfer = (() => {
     return {title:'导入与导出',cls:'transfer-body',body:`<div class="settings-content">
       ${c.settingsGroup('备份',c.link('导出备份','transfer-export')+c.link('导入备份','transfer-import'))}
       ${c.settingsGroup('账号资料',window.NXVault.imports(c)+authenticatorView(c))}
+      ${c.settingsGroup('诊断',c.link('导出脱敏体检报告','diagnostics-export',{symbol:'exportTray'}))}
+      ${c.ui.diagnosticsPath?`<p class="transfer-file-note surface-card" role="status">${c.icon('check')}<span>已导出到 ${c.esc(c.ui.diagnosticsPath)}</span></p>`:''}
     </div>`};
   }
   function busy(page){return pages.has(page)&&!!(state?.pending||page==='credential-import'&&state?.credential?.working||page==='credential-fill'&&state?.fill?.working||page==='data-export'&&state?.exportStage==='working'||page==='data-import'&&state?.importStage==='working'||page==='uninstall'&&state?.uninstallStage==='working'||accountPages.has(page)&&state?.account?.working);}
@@ -650,7 +652,7 @@ window.NXDataTransfer = (() => {
       case 'credential-fill-save':
         if(state.fill&&!state.fill.working&&(state.fill.totals?.filling||0)>0)applyFill(c);
         break;
-      case 'transfer-open':reset(c);c.show('data-transfer');break;
+      case 'transfer-open':reset(c);c.ui.diagnosticsPath=null;c.show('data-transfer');break;
       case 'account-transfer-open':{
         state.account=blankAccount();
         c.show('account-transfer',c.ui.email);break;

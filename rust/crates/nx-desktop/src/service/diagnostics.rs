@@ -475,6 +475,7 @@ fn account_health(
 
 fn export(
     store: &Store,
+    destination: PathBuf,
     now: i64,
     quota: Option<&crate::quota_net::QuotaState>,
     live: &HashMap<String, Json>,
@@ -540,16 +541,9 @@ fn export(
         ("components", components),
         ("quota_refresh", Json::Array(recent)),
     ]);
-    let report_path = Path::new("diagnostics").join("chatgptnx-diagnostics.json");
-    let path = store.data_dir().join(&report_path);
     let report = value.to_pretty().ok()?;
-    if atomic::atomic_replace(&path, report.as_bytes(), true).is_ok() {
-        return Some(path);
-    }
-    // Private writes harden the immediate parent, so keep it below the program root.
-    let fallback = store.root().join(report_path);
-    atomic::atomic_replace(&fallback, report.as_bytes(), true).ok()?;
-    Some(fallback)
+    super::operations::write_user_export(store, &destination, report.as_bytes()).ok()?;
+    Some(destination)
 }
 
 impl Service {
@@ -568,6 +562,21 @@ impl Service {
                 return error_result("无法找到程序数据目录");
             };
             let now = self.ports.clock.now_unix();
+            let day = nx_vault::account_date::day(now);
+            let seconds = now.rem_euclid(86_400);
+            let filename = format!(
+                "ChatGPTnx-脱敏体检报告-{day}-{:02}{:02}{:02}Z.json",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60,
+            );
+            let destination = match self.choose_native_paths("diagnostics", &filename) {
+                Ok(paths) => match paths.into_iter().next() {
+                    Some(path) => path,
+                    None => return super::backup_picker_cancelled(),
+                },
+                Err(error) => return error_result(error),
+            };
             let quota = self.quota_state.clone();
             let live = self.quota_results.clone();
             let components = self.diagnostic_components();
@@ -577,6 +586,7 @@ impl Service {
                 .spawn(move || {
                     let _ = sender.send(export(
                         &store,
+                        destination,
                         now,
                         quota.as_deref(),
                         &live,
@@ -601,23 +611,10 @@ impl Service {
         let Ok(Some(path)) = result else {
             return error_result("体检报告保存失败");
         };
-        if self
-            .ports
-            .process
-            .copy_text(&path.to_string_lossy())
-            .is_ok()
-        {
-            return Json::object([("ok", true.into()), ("copied", true.into())]);
-        }
-        #[cfg(windows)]
-        if std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
-            .spawn()
-            .is_ok()
-        {
-            return Json::object([("ok", true.into()), ("opened", true.into())]);
-        }
-        Json::object([("ok", true.into())])
+        Json::object([
+            ("ok", true.into()),
+            ("path", path.to_string_lossy().as_ref().into()),
+        ])
     }
 
     fn diagnostic_components(&self) -> Json {
@@ -708,18 +705,17 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn export_fallback_preserves_program_root_dacl() {
+    fn export_writes_only_the_selected_file_without_changing_its_folder_dacl() {
         let root =
-            std::env::temp_dir().join(format!("nx-diag-fallback-{}", nx_vault::random_hex(12)));
+            std::env::temp_dir().join(format!("nx-diag-destination-{}", nx_vault::random_hex(12)));
         fs::create_dir(&root).unwrap();
-        let store = Store::new(&root, root.join("codex")).unwrap();
+        let store = Store::new(root.join("program"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
-        // A regular file at the primary directory forces the backup path.
-        let blocked = store.data_dir().join("diagnostics");
-        fs::write(&blocked, b"fixture").unwrap();
+        let destination = root.join("脱敏体检报告.json");
         let before = dacl_snapshot(&root);
         let exported = export(
             &store,
+            destination.clone(),
             42,
             None,
             &HashMap::new(),
@@ -728,20 +724,49 @@ mod tests {
         );
         let after = dacl_snapshot(&root);
         let report = exported.as_ref().map(fs::read_to_string);
-        let primary = fs::read(&blocked).unwrap();
+        assert!(!store.data_dir().join("diagnostics").exists());
+        assert!(!store.root().join("diagnostics").exists());
         fs::remove_dir_all(&root).unwrap();
 
-        assert!(
-            before == after,
-            "fallback export changed the program root DACL"
-        );
-        assert_eq!(
-            exported,
-            Some(root.join("diagnostics").join("chatgptnx-diagnostics.json"))
-        );
-        assert_eq!(primary, b"fixture");
+        assert_eq!(before, after, "export changed the selected folder DACL");
+        assert_eq!(exported, Some(destination));
         let report = Json::parse(&report.unwrap().unwrap()).unwrap();
         assert_eq!(report.int_at("generated_at"), Some(42));
+    }
+
+    #[test]
+    fn cancelled_picker_does_not_start_a_report_or_write_a_file() {
+        use crate::ports::{FakeClock, PortError, Ports, ProcessPort};
+        struct CancelledPicker;
+        impl ProcessPort for CancelledPicker {
+            fn chatgpt_running(&self) -> Result<bool, PortError> {
+                Ok(false)
+            }
+            fn running_names(&self) -> Result<Vec<String>, PortError> {
+                Ok(vec![])
+            }
+            fn choose_paths(&self, kind: &str, name: &str) -> Result<Vec<PathBuf>, PortError> {
+                assert_eq!(kind, "diagnostics");
+                assert_eq!(name, "ChatGPTnx-脱敏体检报告-1970-01-01-000042Z.json");
+                Ok(vec![])
+            }
+        }
+        let root = std::env::temp_dir().join(format!("nx-diag-cancel-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("program"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let mut service = Service::with_ports(Ports {
+            process: Box::new(CancelledPicker),
+            clock: Box::new(FakeClock::new(42)),
+            ..Ports::headless()
+        })
+        .with_store(store.clone());
+        let before = fs::read_dir(store.data_dir()).unwrap().count();
+        let result = service.export_diagnostics(false);
+        assert_eq!(result.bool_at("cancelled"), Some(true));
+        assert!(service.diagnostics_job.is_none());
+        assert_eq!(fs::read_dir(store.data_dir()).unwrap().count(), before);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
@@ -755,7 +780,7 @@ mod tests {
                 .unwrap()
                 .as_nanos(),
         ));
-        let store = Store::new(&root, root.join("codex")).unwrap();
+        let store = Store::new(root.join("program"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
         let vars = [
             ("USERNAME".into(), "alice".into()),
@@ -771,6 +796,7 @@ mod tests {
         ];
         let path = export(
             &store,
+            root.join("report.json"),
             42,
             None,
             &HashMap::new(),
@@ -825,7 +851,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let store = Store::new(&root, root.join("codex")).unwrap();
+        let store = Store::new(root.join("program"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
         let email = "private@example.com";
         nx_vault::accounts::write_accounts(store.order_path(), &[email.into()]).unwrap();
@@ -876,6 +902,7 @@ mod tests {
         )).unwrap();
         let path = export(
             &store,
+            root.join("report.json"),
             42,
             None,
             &HashMap::new(),

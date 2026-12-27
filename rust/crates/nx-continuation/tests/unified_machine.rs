@@ -239,6 +239,35 @@ fn journal_replays_after_fsync_and_blocks_a_new_epoch_until_reconciled() {
 }
 
 #[test]
+fn accepted_input_replaced_by_a_new_turn_has_a_distinct_history_status() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let observation = snapshot();
+    let mut attempt = store
+        .reserve_attempt(
+            &observation,
+            action(&observation, Strategy::SendMessage),
+            "runtime",
+            100.0,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(attempt.begin());
+    assert!(attempt.record_admission(Admission::Accepted {
+        request: attempt.request().request.clone(),
+        operation: "host-operation".into(),
+        queued: true,
+    }));
+    assert!(attempt.close_admitted("host-operation", State::Superseded));
+    let row = attempt_row(&attempt);
+    let item = nx_continuation::presenter::display_item(&row, &Json::Null, &|_| true, false);
+    assert_eq!(item.str_at("status_label"), Some("已被新输入取代"));
+    assert_eq!(item.str_at("note"), Some("原接续已受理，随后被新输入取代"));
+    assert!(item.get("retry_action").unwrap().is_null());
+    assert_eq!(row.str_at("operation_id"), Some("switch-a"));
+}
+
+#[test]
 fn fallback_requires_authoritative_rejection_and_confirmation_requires_causation() {
     let fixture = Fixture::new();
     let mut store = fixture.open();

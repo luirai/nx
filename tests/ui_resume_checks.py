@@ -4,7 +4,27 @@ from pathlib import Path
 from ui_final_checks import CASES, add, main
 
 CASES.clear()
-add('resume/active-first-and-exclusive-history-disclosure', 'open=resume&scenario=resume-progress', """
+add('resume/terminal-status-notices', '', """
+const call=NXDemo.call;
+for(const [id,counts,expected] of [
+  ['skipped',{skipped:1},'任务已跳过'],
+  ['superseded',{superseded:1},'任务已被新输入取代'],
+  ['delegated',{delegated:1},'已交由 Orca 调度接力'],
+  ['mixed',{delegated:1,skipped:1,superseded:1,done:1,total:4},
+    '已接续 1 · 已交 Orca 1 · 已被新输入取代 1 · 已跳过 1'],
+]){
+  const resume={id,phase:'done',done:0,failed:0,blocked:0,waiting:0,total:1,...counts};
+  NXDemo.call=async(m,...args)=>{
+    const value=await call(m,...args);
+    return m==='get_data'?{...value,resume}:value;
+  };
+  await NXPreview.refresh();
+  const notice=$('.resume-notice .status-text');
+  if(notice?.textContent!==expected)return false;
+}
+return true;
+""")
+add('resume/event-order-and-exclusive-history-disclosure', 'open=resume&scenario=resume-progress', """
 const call=NXDemo.call, base=await call('get_resume_details');
 const fixture=(id,phase,updated_at)=>({...base[0],id,phase,updated_at,
   items:[{...base[0].items[0],title:id}]});
@@ -17,7 +37,7 @@ for(const key of ['notifications','resume-history','archives','resume-history'])
   summary(key).click();
   await NXPreview.refresh();
   if($$('.settings-disclosure[open]').map(n=>n.dataset.disclosure).join()!==key)return false;
-  if(key==='resume-history'&&titles()!=='active,today,old')return false;
+  if(key==='resume-history'&&titles()!=='today,active,old')return false;
 }
 summary('resume-history').click();
 return !summary('resume-history').parentElement.open;
@@ -26,10 +46,10 @@ add('error/no-separate-page', 'open=error', "return NXPreview.info().page==='hom
 add('error/inline-message', '', """
 const call=NXDemo.call;
 NXDemo.call=async(m,...args)=>{const result=await call(m,...args);
-  if(m==='get_data')result.last_error={id:'synthetic-error',message:'无法确定接续目标窗口'};
+  if(m==='get_data')result.last_error={id:'synthetic-error',error_code:'credential_unreadable'};
   return result;};
 await NXPreview.refresh();
-return NXPreview.info().page==='home'&&document.body.textContent.includes('无法确定接续目标窗口')&&!$('[data-action=error]');
+return NXPreview.info().page==='home'&&document.body.textContent.includes('凭据读取失败')&&!$('[data-action=error]');
 """)
 
 if __name__=='__main__':

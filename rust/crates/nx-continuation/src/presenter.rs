@@ -2,7 +2,7 @@
 //!
 //! Intended switch `target` and verified executed account stay separate so the
 //! UI never misrepresents an unverified turn's account.
-use crate::model::{legacy_native, reason_code, SwitchFact, ACTIVE, DELEGATED_NOTE};
+use crate::model::{legacy_native, note, reason_code, SwitchFact, ACTIVE, DELEGATED_NOTE};
 use nx_vault::json::Json;
 use std::collections::{HashMap, HashSet};
 
@@ -88,7 +88,7 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
     let (legacy_state, note) = match state {
         State::Detected | State::Waiting => ("queued", "等待可用宿主"),
         State::Ready | State::Reserved => ("queued", "等待接续"),
-        State::Delegated => ("delegated", "由宿主接续"),
+        State::Delegated => ("delegated", DELEGATED_NOTE),
         State::AwaitingStart
             if matches!(
                 attempt.admission(),
@@ -103,8 +103,16 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         State::Finished => ("done", "新回合已完成"),
         State::TurnFailed => ("failed", "新回合启动后失败"),
         State::SameTurnResumed => ("done", "原回合已恢复"),
-        State::Superseded => ("blocked", "原回合已有新输入"),
-        State::Cancelled => ("blocked", "已取消"),
+        State::Superseded
+            if matches!(
+                attempt.admission(),
+                Some(crate::machine::Admission::Accepted { .. })
+            ) =>
+        {
+            ("superseded", "原接续已受理，随后被新输入取代")
+        }
+        State::Superseded => ("superseded", "发送前发现原回合已有新输入"),
+        State::Cancelled => ("skipped", "已取消接续"),
         State::Blocked => ("blocked", "接续条件未满足"),
     };
     let cut = &attempt.action().cut;
@@ -113,7 +121,7 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         Host::CodexCli => "cli",
         Host::Orca => "orca",
     };
-    Json::object([
+    let mut row = Json::object([
         ("thread_id", Json::from(&cut.target.provider_thread)),
         ("turn_id", Json::from(&cut.old_turn)),
         ("route", Json::from(route)),
@@ -127,7 +135,28 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         ("linked", attempt.successor().map_or(Json::Null, Json::from)),
         ("note", Json::from(note)),
         ("updated_at", Json::Int(attempt.updated_at())),
-    ])
+    ]);
+    if let Some(operation) = &attempt.action().expected.switch_operation {
+        row.set("operation_id", Json::from(operation));
+    }
+    row
+}
+
+fn status_label(state: &str, retry: bool) -> &'static str {
+    match state {
+        "done" => "已接续",
+        "failed" => "需查看",
+        "superseded" => "已被新输入取代",
+        "delegated" => "已交 Orca",
+        "skipped" => "已跳过",
+        "blocked" if retry => "待处理",
+        "blocked" => "未发送",
+        "queued" | "waiting" => "等待中",
+        "sent" => "已受理",
+        "sending" => "发送中",
+        "acting" => "接续中",
+        _ => "处理中",
+    }
 }
 
 pub fn display_item(
@@ -165,13 +194,37 @@ pub fn display_item(
     } else {
         Json::Null
     };
+    let reason = reason_code(row.get("reason"));
+    let detail = if state == "delegated" {
+        DELEGATED_NOTE
+    } else if state == "skipped" && reason != "unknown" {
+        note(&reason).or_else(|| row.str_at("note")).unwrap_or("")
+    } else {
+        row.str_at("note")
+            .filter(|note| !note.is_empty())
+            .or_else(|| (reason != "unknown").then(|| note(&reason)).flatten())
+            .unwrap_or("")
+    };
     let mut item = Json::object([
         ("thread_id", Json::from(thread)),
+        ("turn_id", row.get("turn_id").cloned().unwrap_or(Json::Null)),
         ("route", route.map(Json::from).unwrap_or(Json::Null)),
         ("revision", Json::from(row.str_at("revision").unwrap_or(""))),
         ("state", Json::from(state)),
-        ("reason", Json::from(reason_code(row.get("reason")))),
-        ("note", Json::from(row.string_or("note", ""))),
+        (
+            "status_label",
+            Json::from(status_label(state, retry.truthy())),
+        ),
+        ("reason", Json::from(reason)),
+        ("note", Json::from(detail)),
+        (
+            "updated_at",
+            row.get("updated_at").cloned().unwrap_or(Json::Null),
+        ),
+        (
+            "history_expired",
+            row.bool_at("history_expired").unwrap_or(false).into(),
+        ),
         ("title", info.get("title").cloned().unwrap_or(Json::Null)),
         ("is_subagent", Json::Bool(sub)),
         (
@@ -231,10 +284,15 @@ pub fn build_groups(
     };
     let mut sorted: Vec<&Json> = rows.iter().collect();
     sorted.sort_by(|left, right| {
-        right
-            .number_at("updated_at")
-            .unwrap_or(0.0)
-            .total_cmp(&left.number_at("updated_at").unwrap_or(0.0))
+        left.bool_at("history_expired")
+            .unwrap_or(false)
+            .cmp(&right.bool_at("history_expired").unwrap_or(false))
+            .then_with(|| {
+                right
+                    .number_at("updated_at")
+                    .unwrap_or(0.0)
+                    .total_cmp(&left.number_at("updated_at").unwrap_or(0.0))
+            })
     });
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Json> = HashMap::new();
@@ -282,6 +340,8 @@ pub fn build_groups(
                     ("failed", Json::Int(0)),
                     ("blocked", Json::Int(0)),
                     ("delegated", Json::Int(0)),
+                    ("skipped", Json::Int(0)),
+                    ("superseded", Json::Int(0)),
                     ("waiting", Json::Int(0)),
                     ("items", Json::Array(Vec::new())),
                     ("seen", row.get("seen").cloned().unwrap_or(Json::Null)),
@@ -294,8 +354,6 @@ pub fn build_groups(
         let state = row.str_at("state").unwrap_or("");
         let counter = if ACTIVE.contains(&state) {
             "waiting"
-        } else if state == "skipped" {
-            "blocked"
         } else {
             state
         };
@@ -352,18 +410,9 @@ pub fn build_groups(
     output
 }
 
-/// Pick the active or recently completed non-delegated continuation summary.
+/// Pick the active or most recent settled continuation group.
 pub fn build_summary(groups: &[Json], unavailable_origin: Option<&str>, now: f64) -> Option<Json> {
-    let mut visible: Vec<Json> = groups
-        .iter()
-        .filter(|group| group.int_at("total").unwrap_or(0) > group.int_at("delegated").unwrap_or(0))
-        .cloned()
-        .collect();
-    for group in &mut visible {
-        let total = group.int_at("total").unwrap_or(0) - group.int_at("delegated").unwrap_or(0);
-        group.set("total", Json::Int(total));
-    }
-    for group in &mut visible {
+    for group in groups {
         if group.int_at("waiting").unwrap_or(0) > 0 {
             if group.str_at("phase") == Some("queued") {
                 let hide = match unavailable_origin {
@@ -376,12 +425,14 @@ pub fn build_summary(groups: &[Json], unavailable_origin: Option<&str>, now: f64
                 if hide {
                     continue;
                 }
+                let mut group = group.clone();
                 group.set("phase", Json::from("waiting_account"));
+                return Some(group);
             }
             return Some(group.clone());
         }
     }
-    if let Some(first) = visible.first() {
+    if let Some(first) = groups.first() {
         if first.int_at("waiting").unwrap_or(0) == 0
             && !first.get("seen").is_some_and(Json::truthy)
             && now - first.number_at("updated_at").unwrap_or(0.0) < 300.0

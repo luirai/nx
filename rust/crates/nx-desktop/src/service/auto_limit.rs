@@ -10,7 +10,9 @@ use crate::{
 };
 use nx_vault::{
     credential::{credential_facts, CredentialFacts},
-    quota::{automatic_targets, AccountQuota},
+    quota::{
+        automatic_targets, relay_candidates, relay_ineligible, relay_rank_summary, AccountQuota,
+    },
 };
 use std::{
     collections::HashMap,
@@ -247,6 +249,54 @@ impl Candidate {
 
 type Candidates = HashMap<String, Candidate>;
 
+#[derive(Debug)]
+struct CandidateRejection {
+    reason: &'static str,
+    quota: Option<Box<AccountQuota>>,
+}
+
+impl From<&'static str> for CandidateRejection {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            reason,
+            quota: None,
+        }
+    }
+}
+
+struct CandidateTrace {
+    quota: Option<AccountQuota>,
+    reason: &'static str,
+    slot: Option<usize>,
+}
+
+impl CandidateTrace {
+    fn summary(&self, index: usize, selected: bool) -> Json {
+        let mut row = self.quota.as_ref().map_or_else(
+            || {
+                Json::object([
+                    ("plan_type", "unknown".into()),
+                    ("remaining_5h", Json::Null),
+                    ("remaining_7d", Json::Null),
+                    ("health", Json::Null),
+                    ("effective_capacity", Json::Null),
+                ])
+            },
+            relay_rank_summary,
+        );
+        row.set("candidate", format!("cand_{}", index + 1).into());
+        row.set(
+            "reason",
+            (if selected { "selected" } else { self.reason }).into(),
+        );
+        row.set(
+            "slot",
+            self.slot.map_or(Json::Null, |slot| Json::Int(slot as i64)),
+        );
+        row
+    }
+}
+
 #[derive(Clone)]
 struct CandidateWork {
     before: CredentialFacts,
@@ -476,21 +526,15 @@ fn client_time(event: &Json) -> Option<(&'static str, u128)> {
     }
 }
 
-fn candidate_auth(store: &Store, email: &str, before: &CredentialFacts) -> Option<CredentialFacts> {
-    let facts = credential_facts(&store.snapshot_path(email).ok()?)?;
-    (facts.email.as_deref() == Some(email) && facts.account_key != before.account_key)
-        .then_some(facts)
-}
-
 fn probe_candidate<H: HttpPort>(
     store: &Store,
     net: &QuotaNet<'_, H, SystemClock>,
     email: &str,
-    auth: &CredentialFacts,
+    digest: &str,
     cancel: &CancelFlag,
     timing: &SwitchTiming,
     slot: usize,
-) -> Option<Candidate> {
+) -> Result<Candidate, CandidateRejection> {
     let [start, end] = if slot == 0 {
         ["candidate_1_start", "candidate_1_end"]
     } else {
@@ -501,57 +545,78 @@ fn probe_candidate<H: HttpPort>(
     let checked = Instant::now();
     timing.mark(end);
     let now = SystemClock.now_unix();
-    let quota = source_quota(&result, email, now)?;
-    if !quota.paid_target(now as f64)
-        || !credential_facts(&store.snapshot_path(email).ok()?)
-            .is_some_and(|facts| facts.digest == auth.digest)
+    if !store
+        .snapshot_path(email)
+        .ok()
+        .and_then(|path| credential_facts(&path))
+        .is_some_and(|facts| facts.digest == digest)
     {
-        return None;
+        return Err("credential_changed".into());
     }
-    Some(Candidate {
+    if result.bool_at("identity_verified") != Some(true) || result.str_at("email") != Some(email) {
+        return Err(if result.bool_at("ok") == Some(true) {
+            "identity_unverified"
+        } else {
+            "preflight_failed"
+        }
+        .into());
+    }
+    let quota = AccountQuota::from_json(&result).ok_or("quota_unreadable")?;
+    if let Some(reason) = relay_ineligible(&quota, None, &[], now as f64, None) {
+        return Err(CandidateRejection {
+            reason,
+            quota: Some(Box::new(quota)),
+        });
+    }
+    Ok(Candidate {
         quota,
-        digest: auth.digest.clone(),
+        digest: digest.to_owned(),
         checked,
     })
 }
 
 fn candidate_batch(
-    list: &[(String, CredentialFacts)],
+    list: &[(String, String)],
     candidates: &mut Candidates,
     timing: &SwitchTiming,
-    allowed: impl Fn(&str, &CredentialFacts) -> bool,
-    probe: impl Fn(&str, &CredentialFacts, usize) -> Option<Candidate> + Sync,
-) -> Vec<Option<Candidate>> {
+    allowed: impl Fn(&str, &str) -> bool,
+    probe: impl Fn(&str, &str, usize) -> Result<Candidate, CandidateRejection> + Sync,
+) -> Vec<Result<Candidate, CandidateRejection>> {
     let results = std::thread::scope(|scope| {
         let jobs: Vec<_> = list
             .iter()
             .enumerate()
-            .map(|(i, (email, auth))| {
-                if !allowed(email, auth) {
+            .map(|(i, (email, digest))| {
+                if !allowed(email, digest) {
                     candidates.remove(email);
-                    return (None, None);
+                    return (Some(Err("query_policy_blocked".into())), None);
                 }
                 if let Some(hot) = candidates
                     .get(email)
-                    .filter(|c| c.valid(&auth.digest, Instant::now(), SystemClock.now_unix()))
+                    .filter(|c| c.valid(digest, Instant::now(), SystemClock.now_unix()))
                 {
                     timing.mark(if i == 0 {
                         "candidate_1_hot"
                     } else {
                         "candidate_2_hot"
                     });
-                    return (Some(hot.clone()), None);
+                    return (Some(Ok(hot.clone())), None);
                 }
                 let probe = &probe;
-                (None, Some(scope.spawn(move || probe(email, auth, i))))
+                (None, Some(scope.spawn(move || probe(email, digest, i))))
             })
             .collect();
         jobs.into_iter()
-            .map(|(hot, job)| hot.or_else(|| job.and_then(|job| job.join().ok().flatten())))
+            .map(|(hot, job)| {
+                hot.unwrap_or_else(|| {
+                    job.and_then(|job| job.join().ok())
+                        .unwrap_or_else(|| Err("preflight_failed".into()))
+                })
+            })
             .collect::<Vec<_>>()
     });
     for ((email, _), result) in list.iter().zip(&results) {
-        if let Some(candidate) = result {
+        if let Ok(candidate) = result {
             candidates.insert(email.clone(), candidate.clone());
         }
     }
@@ -621,14 +686,21 @@ fn prepare_source(
     };
     let check_idle = || {
         timing.mark("idle_check_start");
-        if !desktop_resume::switch_idle(
+        match desktop_resume::switch_idle_status(
             store.codex_home(),
             now,
             &NativeProcess,
             event.as_ref().unwrap_or(&Json::Null),
         ) {
-            timing.mark("waiting_for_idle_or_unreadable");
-            return false;
+            Ok(true) => {}
+            Ok(false) => {
+                timing.mark("waiting_for_desktop_idle");
+                return false;
+            }
+            Err(()) => {
+                timing.mark("desktop_state_unreadable");
+                return false;
+            }
         }
         if crate::account_switch::journal_requires_recovery(store).unwrap_or(true) {
             timing.mark("waiting_for_recovery");
@@ -701,7 +773,8 @@ fn prepare_candidates<H: HttpPort + Sync>(
     http: &H,
 ) -> Option<Plan> {
     let from = work.before.email.as_ref()?;
-    let picked = work.settings.str_at("relay_pick");
+    let picked = work.settings.str_at("relay_pick").map(str::to_owned);
+    let picked = picked.as_deref();
     let now = SystemClock.now_unix();
     let timing = &work.timing;
     let state = QuotaState::new(store.clone());
@@ -710,54 +783,75 @@ fn prepare_candidates<H: HttpPort + Sync>(
         trigger: "relay_preflight",
         recovering: false,
     });
-    let allowed = |email: &str, auth: &CredentialFacts| {
+    let snapshot_digest = |email: &str| {
+        super::operations::relay_snapshot_digest(store, email, work.before.account_key.as_deref())
+    };
+    let allowed = |email: &str, digest: &str| {
         store.snapshot_path(email).is_ok_and(|path| {
-            credential_facts(&path).is_some_and(|facts| facts.digest == auth.digest)
+            credential_facts(&path).is_some_and(|facts| facts.digest == digest)
                 && net.candidate_policy_allows(email, &path)
         })
     };
-    let probe = |email: &str, auth: &CredentialFacts, slot| {
-        probe_candidate(store, &net, email, auth, cancel, timing, slot)
+    let probe = |email: &str, digest: &str, slot| {
+        probe_candidate(store, &net, email, digest, cancel, timing, slot)
     };
     cache.retain(|email, c| work.list.contains(email) && c.valid(&c.digest, Instant::now(), now));
-    if let Some(source) = &work.source {
-        let mut known = vec![source.clone()];
-        for row in cached_accounts(store).unwrap_or_default() {
-            if let Some(q) = AccountQuota::from_json(&row) {
-                if q.email != *from
-                    && work.list.contains(&q.email)
-                    && row.str_at("identity_key").is_some_and(|id| {
-                        super::operations::usage::key(store, &q.email).as_deref() == Some(id)
-                    })
-                {
-                    known.push(q);
-                }
-            }
-        }
-        let ordered = automatic_targets(
-            &known,
-            Some(from),
-            &work.excluded,
-            picked,
-            false,
-            now as f64,
-            None,
-        );
-        work.list.sort_by_key(|email| {
+    let known: Vec<_> = cached_accounts(store)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| row.bool_at("identity_verified") == Some(true))
+        .filter_map(|row| {
+            let quota = AccountQuota::from_json(row)?;
+            let key = super::operations::usage::key(store, &quota.email)?;
+            (work.list.contains(&quota.email) && row.str_at("identity_key") == Some(&key))
+                .then_some(quota)
+        })
+        .collect();
+    let ordered = relay_candidates(&known, Some(from), &work.excluded, now as f64, None);
+    let mut trace: HashMap<_, _> = work
+        .list
+        .iter()
+        .map(|email| {
+            let quota = known.iter().find(|q| q.email == *email).cloned();
+            let reason = if email == from {
+                "current_account"
+            } else if work.excluded.contains(email) {
+                "excluded"
+            } else {
+                "preflight_not_reached"
+            };
+            (
+                email.clone(),
+                CandidateTrace {
+                    quota,
+                    reason,
+                    slot: None,
+                },
+            )
+        })
+        .collect();
+    let mut ordered_roster = work.list.clone();
+    ordered_roster.sort_by_key(|email| {
+        (
+            Some(email.as_str()) != picked,
             ordered
                 .iter()
-                .position(|e| e == email)
-                .unwrap_or(usize::MAX)
-        });
-    } else {
-        work.list
-            .sort_by_key(|email| Some(email.as_str()) != picked);
+                .position(|&index| &known[index].email == email)
+                .unwrap_or(usize::MAX),
+        )
+    });
+    let mut candidates = Vec::new();
+    for email in ordered_roster {
+        if email == *from || work.excluded.contains(&email) {
+            continue;
+        }
+        if let Some(digest) = snapshot_digest(&email) {
+            candidates.push((email, digest));
+        } else {
+            trace.get_mut(&email)?.reason = "credential_unavailable";
+        }
     }
-    let mut candidates = work
-        .list
-        .into_iter()
-        .filter(|email| email != from && !work.excluded.contains(email))
-        .filter_map(|email| candidate_auth(store, &email, &work.before).map(|auth| (email, auth)));
+    let mut candidates = candidates.into_iter();
     let Some(source) = work.source else {
         candidate_batch(
             &candidates.take(2).collect::<Vec<_>>(),
@@ -783,7 +877,6 @@ fn prepare_candidates<H: HttpPort + Sync>(
         .map(|w| w.resets_at as i64)
         .min()?
         .min(work.started + max_age);
-    let prefer_pro = source.relay_plan() == "pro";
     let mut quotas = vec![source];
     let choose = |rows: &[AccountQuota]| {
         automatic_targets(
@@ -798,50 +891,94 @@ fn prepare_candidates<H: HttpPort + Sync>(
         .into_iter()
         .next()
     };
-    let timeout = work
+    let reserve = work
         .settings
         .int_at("query_timeout")
         .unwrap_or(crate::quota_net::DEFAULT_QUERY_TIMEOUT_SECONDS as i64)
-        .clamp(5, 180);
+        .min((crate::quota_net::QUOTA_BUDGET_MS / 1000) as i64)
+        + 1;
     while let Some(first) = candidates.next() {
         let now = SystemClock.now_unix();
-        if cancel.is_cancelled() || now >= until {
+        if cancel.is_cancelled() {
             return None;
         }
-        if quotas.len() > 1 && now + timeout + 5 >= until {
+        if now >= until {
             break;
         }
-        let hot_first = cache.get(&first.0).is_some_and(|c| {
-            c.valid(&first.1.digest, Instant::now(), now)
-                && allowed(&first.0, &first.1)
-                && (!prefer_pro || c.quota.relay_plan() == "pro")
-                && choose(&[quotas[0].clone(), c.quota.clone()]).is_some()
-        });
-        let mut batch = vec![first];
-        if !hot_first {
-            batch.extend(candidates.next());
-        }
-        for candidate in candidate_batch(&batch, cache, timing, allowed, probe)
-            .into_iter()
-            .flatten()
-        {
-            quotas.push(candidate.quota);
-        }
-        if let Some(to) = choose(&quotas) {
-            if !prefer_pro || cache.get(&to)?.quota.relay_plan() == "pro" {
+        if let Some(best) = choose(&quotas).and_then(|email| cache.get(&email)) {
+            if now + reserve >= until
+                || best.checked.elapsed() + Duration::from_secs(reserve as u64) >= HOT
+            {
                 break;
             }
+        }
+        let picked_hot = Some(first.0.as_str()) == picked
+            && cache.get(&first.0).is_some_and(|candidate| {
+                candidate.valid(&first.1, Instant::now(), now) && allowed(&first.0, &first.1)
+            });
+        let mut batch = vec![first];
+        if !picked_hot {
+            batch.extend(candidates.next());
+        }
+        for (index, result) in candidate_batch(&batch, cache, timing, allowed, probe)
+            .into_iter()
+            .enumerate()
+        {
+            let row = trace.get_mut(&batch[index].0)?;
+            row.slot = Some(index + 1);
+            match result {
+                Ok(candidate) => {
+                    row.reason = "ranked_lower";
+                    row.quota = Some(candidate.quota.clone());
+                    quotas.push(candidate.quota);
+                }
+                Err(rejected) => {
+                    row.reason = rejected.reason;
+                    if let Some(quota) = rejected.quota {
+                        row.quota = Some(*quota);
+                    }
+                }
+            }
+        }
+        if picked.is_some_and(|email| {
+            cache.get(email).is_some() && choose(&quotas).as_deref() == Some(email)
+        }) {
+            break;
         }
     }
     let now = SystemClock.now_unix();
     quotas.retain(|q| {
-        q.email == *from
+        let valid = q.email == *from
             || cache.get(&q.email).is_some_and(|c| {
-                candidate_auth(store, &q.email, &work.before).is_some_and(|auth| {
-                    c.valid(&auth.digest, Instant::now(), now) && allowed(&q.email, &auth)
+                snapshot_digest(&q.email).is_some_and(|digest| {
+                    c.valid(&digest, Instant::now(), now) && allowed(&q.email, &digest)
                 })
-            })
+            });
+        if !valid {
+            if let Some(row) = trace.get_mut(&q.email) {
+                row.reason = "proof_expired_or_changed";
+            }
+        }
+        valid
     });
+    let invalid_pick = picked.and_then(|pick| {
+        if quotas
+            .iter()
+            .any(|quota| quota.email == pick && pick != from)
+        {
+            None
+        } else {
+            Some(trace.get(pick).map_or("account_removed", |row| row.reason))
+        }
+    });
+    if let Some((pick, reason)) = picked.zip(invalid_pick) {
+        if reason != "preflight_not_reached"
+            && (super::operations::clear_invalid_relay_pick(store, pick, reason)
+                || policy(store).is_some_and(|settings| settings.str_at("relay_pick").is_none()))
+        {
+            work.settings.set("relay_pick", Json::Null);
+        }
+    }
     let to = choose(&quotas)?;
     let candidate = cache.get(&to)?;
     until = until.min(
@@ -852,7 +989,16 @@ fn prepare_candidates<H: HttpPort + Sync>(
             .map(|w| w.resets_at as i64)
             .min()?,
     );
-    timing.mark("candidate_selected");
+    if now >= until {
+        return None;
+    }
+    let rows = work
+        .list
+        .iter()
+        .enumerate()
+        .map(|(index, email)| trace[email].summary(index, email == &to))
+        .collect();
+    timing.candidate_selected(rows);
     Some(Plan {
         recheck_at: None,
         rechecks: 0,
@@ -1276,6 +1422,7 @@ mod tests {
     fn verified_zero_windows_commit_through_the_automatic_switch_transaction() {
         let active = "active@example.invalid";
         let standby = "standby@example.invalid";
+        let missing = "missing@example.invalid";
         let auth = |email: &str| {
             let claims = nx_vault::base64::encode_url_nopad(
                 format!(r#"{{"sub":"{email}","email":"{email}","https://api.openai.com/auth":{{"chatgpt_account_id":"{email}"}}}}"#).as_bytes(),
@@ -1284,7 +1431,10 @@ mod tests {
                 r#"{{"tokens":{{"account_id":"{email}","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
             )
         };
-        for duration in [300, 10080] {
+        for (duration, pick, reason) in [
+            (300, active, "current_account"),
+            (10080, missing, "credential_unavailable"),
+        ] {
             let root =
                 std::env::temp_dir().join(format!("nx-zero-switch-{}", nx_vault::random_hex(8)));
             let store = Store::new(root.join("store"), root.join("codex")).unwrap();
@@ -1298,7 +1448,7 @@ mod tests {
                 .unwrap();
             nx_vault::accounts::write_accounts(
                 store.order_path(),
-                &[active.into(), standby.into()],
+                &[active.into(), standby.into(), missing.into()],
             )
             .unwrap();
             super::super::operations::update_state(&store, |state| {
@@ -1309,6 +1459,7 @@ mod tests {
                         ("task_continuation", false.into()),
                     ]),
                 );
+                state.set("relay_pick", pick.into());
                 Ok(())
             })
             .unwrap();
@@ -1351,6 +1502,9 @@ mod tests {
                 watcher.plan.as_ref().map(|plan| plan.to.as_str()),
                 Some(standby)
             );
+            let state = nx_vault::settings::read_state(&store.state_path()).unwrap();
+            assert_eq!(state.get("relay_pick"), Some(&Json::Null));
+            assert_eq!(state.str_at("relay_pick_clear_reason"), Some(reason));
             assert!(service.poll_limit());
             assert_eq!(store.current_account().as_deref(), Some(standby));
             assert!(http.0.lock().unwrap().is_none());
@@ -1452,6 +1606,89 @@ mod tests {
     }
 
     #[test]
+    fn candidate_selected_log_contains_only_anonymous_ranking_evidence() {
+        let root =
+            std::env::temp_dir().join(format!("nx-candidate-trace-{}", nx_vault::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let quota = AccountQuota::from_json(
+            &Json::parse(
+                r#"{
+            "email":"private-account@example.invalid","plan":"prolite","ok":true,
+            "identity_key":"private-identity","workspace_id":"private-workspace",
+            "quota_credential":"private-credential","reject_reason":"private-raw-error",
+            "access_token":"private-token","cookie":"private-cookie","fetched_at":1000,
+            "windows":[{"used":0,"duration_mins":10080,"resets_at":2000}]
+        }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let trace = CandidateTrace {
+            quota: Some(quota),
+            reason: "ranked_lower",
+            slot: Some(2),
+        };
+        let missing = CandidateTrace {
+            quota: None,
+            reason: "credential_unavailable",
+            slot: None,
+        };
+        let timing = SwitchTiming::new(&root);
+        timing.candidate_selected(vec![trace.summary(0, true), missing.summary(1, false)]);
+        let contents = std::fs::read_to_string(root.join("switch-timing.jsonl")).unwrap();
+        assert!(!contents.contains("private-"));
+        let event = Json::parse(contents.trim()).unwrap();
+        let mut event_keys: Vec<_> = event
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        event_keys.sort_unstable();
+        assert_eq!(
+            event_keys,
+            ["candidates", "elapsed_ms", "id", "rule", "stage", "utc_ms"]
+        );
+        assert_eq!(event.str_at("stage"), Some("candidate_selected"));
+        assert_eq!(event.str_at("rule"), Some(nx_vault::quota::RELAY_RANK_RULE));
+        let rows = event.get("candidates").unwrap().as_array().unwrap();
+        for row in rows {
+            let mut row_keys: Vec<_> = row
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect();
+            row_keys.sort_unstable();
+            assert_eq!(
+                row_keys,
+                [
+                    "candidate",
+                    "effective_capacity",
+                    "health",
+                    "plan_type",
+                    "reason",
+                    "remaining_5h",
+                    "remaining_7d",
+                    "slot"
+                ]
+            );
+        }
+        let row = &rows[0];
+        assert_eq!(row.str_at("candidate"), Some("cand_1"));
+        assert_eq!(row.str_at("plan_type"), Some("prolite"));
+        assert_eq!(row.get("remaining_5h"), Some(&Json::Null));
+        assert_eq!(row.number_at("remaining_7d"), Some(100.0));
+        assert_eq!(row.number_at("effective_capacity"), Some(5.0));
+        assert_eq!(row.str_at("health"), Some("healthy"));
+        assert_eq!(row.int_at("slot"), Some(2));
+        assert_eq!(row.str_at("reason"), Some("selected"));
+        assert_eq!(rows[1].str_at("reason"), Some("credential_unavailable"));
+        assert_eq!(rows[1].get("slot"), Some(&Json::Null));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn candidate_preflight_is_parallel_and_hot_proof_expires() {
         let root = std::env::temp_dir();
         let timing = SwitchTiming::new(&root);
@@ -1460,19 +1697,9 @@ mod tests {
             r#"{{"email":"fixture","ok":true,"plan":"plus","fetched_at":{now},"windows":[{{"used":20,"duration_mins":300,"resets_at":{reset}}},{{"used":20,"duration_mins":10080,"resets_at":{reset}}}]}}"#,
             reset = now + 120
         )).unwrap()).unwrap();
-        let fixture = |digest: &str| CredentialFacts {
-            digest: digest.into(),
-            content: String::new(),
-            email: None,
-            subject: None,
-            chatgpt_user_id: None,
-            workspace: None,
-            account_key: None,
-            mtime_ns: 0,
-        };
         let list = [
-            ("one".into(), fixture("fixture-1")),
-            ("two".into(), fixture("fixture-2")),
+            ("one".into(), "fixture-1".into()),
+            ("two".into(), "fixture-2".into()),
         ];
         let barrier = std::sync::Barrier::new(2);
         let mut cache = Candidates::new();
@@ -1483,18 +1710,18 @@ mod tests {
             &mut cache,
             &timing,
             |_, _| true,
-            |_, auth, slot| {
+            |_, digest, slot| {
                 barrier.wait();
                 std::thread::sleep(Duration::from_millis(if slot == 0 { 200 } else { 350 }));
-                Some(Candidate {
+                Ok(Candidate {
                     quota: quota.clone(),
-                    digest: auth.digest.clone(),
+                    digest: digest.to_owned(),
                     checked: Instant::now(),
                 })
             },
         );
         elapsed[0] = begin.elapsed();
-        assert!(cold.iter().all(Option::is_some));
+        assert!(cold.iter().all(Result::is_ok));
         let begin = Instant::now();
         let hot = candidate_batch(
             &list,
@@ -1504,7 +1731,7 @@ mod tests {
             |_, _, _| panic!("hot proof must skip network"),
         );
         elapsed[1] = begin.elapsed();
-        assert!(hot.iter().all(Option::is_some));
+        assert!(hot.iter().all(Result::is_ok));
         let blocked = candidate_batch(
             &list,
             &mut cache,
@@ -1512,7 +1739,7 @@ mod tests {
             |_, _| false,
             |_, _, _| panic!("a cooling-down account must neither query nor use hot proof"),
         );
-        assert!(blocked.iter().all(Option::is_none));
+        assert!(blocked.iter().all(Result::is_err));
         assert!(cache.is_empty());
         let candidate = hot[0].as_ref().unwrap();
         assert!(!candidate.valid("different-generation", candidate.checked, now));

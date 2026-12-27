@@ -39,6 +39,7 @@
   let lastLoginResult = '';
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, usageRefreshId:null, usageRefreshResult:null, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     useExistingBrowser:false,
+    diagnosticsPath:null,
     loginBrowserMenuOpen:false,
     codexPrompt:null,
     codexCapability:"unknown",
@@ -326,11 +327,28 @@
     return (active?'resume-progress:':'resume:')+id;
   }
   function resumeNotice() {
-    const r=data.resume;if(!r||(r.delegated&&!r.done&&!r.failed&&!r.blocked&&!r.waiting))return '';
+    const r=data.resume;if(!r)return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
     if(r.phase==='queued'||(waiting&&((!ui.page&&data.accounts.length&&!data.adding&&!relay())||data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
-    const text=waiting?'暂无可用接力账号':active?`任务接续中 ${r.done}/${r.total}`:r.blocked?`未发送 ${r.blocked}/${r.total}`:r.failed?`任务接续失败 ${r.failed}/${r.total}`:`任务接续完成 ${r.done}/${r.total}`;
-    return statusBar({text,tone:waiting?'neutral':active?'progress':r.failed||r.blocked?'error':'success',symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
+    let text;
+    if(waiting)text='暂无可用接力账号';
+    else if(active)text=`任务接续中 ${r.done}/${r.total-(r.delegated||0)}`;
+    else if(r.delegated||r.superseded||r.skipped){
+      const outcomes=[
+        [r.done,'已接续','任务已接续'],
+        [r.failed,'接续失败','任务接续失败'],
+        [r.blocked,'未发送','任务接续未发送'],
+        [r.delegated,'已交 Orca','已交由 Orca 调度接力'],
+        [r.superseded,'已被新输入取代','任务已被新输入取代'],
+        [r.skipped,'已跳过','任务已跳过']
+      ].filter(([count])=>count>0);
+      text=outcomes.length===1?outcomes[0][2]:outcomes.map(([count,label])=>`${label} ${count}`).join(' · ');
+    }else if(r.blocked)text=`未发送 ${r.blocked}/${r.total}`;
+    else if(r.failed)text=`任务接续失败 ${r.failed}/${r.total}`;
+    else if(r.done)text=`任务接续完成 ${r.done}/${r.total}`;
+    else text='任务接续结果待确认';
+    const tone=waiting?'neutral':active?'progress':r.failed||r.blocked?'error':r.done?'success':'neutral';
+    return statusBar({text,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
     const entry=(key,bar)=>({key,bar});
@@ -1537,13 +1555,18 @@
       case 'diagnostics-export':{
         const token=feedback.begin(b,'正在导出…');
         try {
-          let result=await api('export_diagnostics');
+          let result=await browserDialog(()=>api('export_diagnostics'));
           while(result?.pending){
             await new Promise(resolve=>setTimeout(resolve,200));
             result=await api('export_diagnostics',true);
           }
           if(!result?.ok)throw result;
-          feedback.finish(token,{text:result.copied?'路径已复制':result.opened?'已在文件夹显示':'体检报告已保存'});
+          if(result.cancelled){feedback.finish(token);break;}
+          if(navigation.current(ticket)){
+            ui.diagnosticsPath=result.path;
+            renderSheet(true);
+          }else if(result.path)notify('体检报告已导出到 '+result.path,{tone:'success'});
+          feedback.finish(token,{text:'体检报告已导出'});
         } catch {feedback.finish(token,{text:'体检报告导出失败',tone:'error'});}
         break;
       }

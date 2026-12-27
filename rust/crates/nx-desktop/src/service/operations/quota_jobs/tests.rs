@@ -292,11 +292,16 @@ impl Fixture {
         self.store
             .write_live_raw(&self.store.read_snapshot(active).unwrap())
             .unwrap();
-        self.bridge
-            .service_mut()
-            .settings
-            .set("relay_pick", next.into());
+        self.pick_fixture(next);
         self.advance(1);
+    }
+
+    fn pick_fixture(&self, next: &str) {
+        super::super::update_state(&self.store, |state| {
+            state.set("relay_pick", next.into());
+            Ok(())
+        })
+        .unwrap();
     }
 
     fn until(&mut self, ready: impl Fn(&mut Self) -> bool) {
@@ -1540,12 +1545,52 @@ fn quota_schedule_reset_stays_pending_when_transport_fails_before_send() {
 }
 
 #[test]
+fn relay_missing_or_unusable_snapshot_releases_next_up() {
+    for snapshot_case in ["missing", "malformed", "no_access_token"] {
+        let mut f = Fixture::new(&[ACTIVE, NEXT, POOL]);
+        let now = f.clock.now_unix();
+        f.bridge
+            .service_mut()
+            .record_quota(&f.store, POOL, verified_reply(POOL, 20, now, 7));
+        let snapshot = f.store.snapshot_path(NEXT).unwrap();
+        match snapshot_case {
+            "missing" => std::fs::remove_file(&snapshot).unwrap(),
+            "malformed" => std::fs::write(&snapshot, b"unusable fixture").unwrap(),
+            _ => {
+                let mut raw = Json::parse_bytes(&auth(NEXT, "next")).unwrap();
+                raw.get_mut("tokens").unwrap().remove("access_token");
+                std::fs::write(&snapshot, raw.to_bytes().unwrap()).unwrap();
+            }
+        }
+        f.pick_fixture(NEXT);
+
+        let service = f.bridge.service_mut();
+        let mut jobs = service.extra.quota_jobs.take().unwrap();
+        service.quota_roster(&mut jobs, 0, now);
+        assert_eq!(jobs.next.as_deref(), Some(POOL), "{snapshot_case}");
+        assert!(!jobs.queue[Tier::NextUp.index()].contains_key(NEXT));
+        assert_eq!(jobs.queue[Tier::NextUp.index()].len(), 1);
+        service.extra.quota_jobs = Some(jobs);
+
+        let panel = service.get_data(false);
+        assert_eq!(panel.str_at("relay_email"), Some(POOL));
+        assert_eq!(panel.str_at("auto_relay_email"), Some(POOL));
+        assert_eq!(
+            panel.get_path(&["settings", "relay_pick"]),
+            Some(&Json::Null)
+        );
+        let state = nx_vault::settings::read_state(&f.store.state_path()).unwrap();
+        assert_eq!(
+            state.str_at("relay_pick_clear_reason"),
+            Some("credential_unavailable")
+        );
+    }
+}
+
+#[test]
 fn quota_schedule_loopback_switch_refreshes_stale_pool_and_reset_targets_one_account() {
     let mut f = Fixture::new(&[ACTIVE, NEXT, POOL, OTHER]);
-    f.bridge
-        .service_mut()
-        .settings
-        .set("relay_pick", NEXT.into());
+    f.pick_fixture(NEXT);
     f.pump();
     f.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
     f.advance(5);
@@ -1919,7 +1964,8 @@ fn item210_usage_profile_stops_when_concurrent_429_starts_cooldown() {
         now: clock.now_unix(),
     };
     std::thread::scope(|scope| {
-        let next = scope.spawn(|| QuotaNet::new(&http, clock, &state).query_usage(NEXT, false, None));
+        let next =
+            scope.spawn(|| QuotaNet::new(&http, clock, &state).query_usage(NEXT, false, None));
         wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
         let active = QuotaNet::new(&http, clock, &state).query_usage(ACTIVE, true, None);
         release.send(()).unwrap();

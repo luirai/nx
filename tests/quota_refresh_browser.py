@@ -481,9 +481,10 @@ def check_proxy_diagnostics(browser, theme, output):
               return {ok:true,operation_id:f.result.id};
             }
             if(method==='export_diagnostics'){
-              if(args[0]){f.polls++;return {ok:true,copied:true};}
+              if(args[0]){f.polls++;return {ok:true,path:'D:/已选目录/脱敏体检报告.json'};}
               f.exports++;
-              return f.exports===1?{ok:true,pending:true}:{ok:false};
+              if(f.exports===1)return {ok:true,cancelled:true};
+              return f.exports===2?{ok:true,pending:true}:{ok:false};
             }
             const value=await call(method,...args);
             return method==='get_data'?{...value,last_result:f.result,snapshot_notice:f.notice}:value;
@@ -514,14 +515,23 @@ def check_proxy_diagnostics(browser, theme, output):
 
         page.locator('#home [data-action=settings]').click()
         row = page.locator('#sheet [data-action=diagnostics-export]')
+        expect(row).to_have_count(0)
+        page.locator('#sheet [data-action=transfer-open]').click()
+        expect(page.locator('#sheet-title')).to_have_text('导入与导出')
+        expect(row).to_have_count(1)
         row.scroll_into_view_if_needed()
         expect(row).to_have_text('导出脱敏体检报告')
+        expect(row.locator('svg')).to_have_count(1)
         capture_panel(page, output / f'export-diagnostics-{theme}.png', 312, 458)
         row.click()
-        expect(row.locator('.control-feedback')).to_have_text('路径已复制')
+        expect(row.locator('.control-feedback')).to_have_count(0)
+        expect(page.locator('#sheet .transfer-file-note')).to_have_count(0)
+        row.click()
+        expect(row.locator('.control-feedback')).to_have_text('体检报告已导出')
+        expect(page.locator('#sheet .transfer-file-note')).to_have_text('已导出到 D:/已选目录/脱敏体检报告.json')
         row.click()
         expect(row.locator('.control-feedback')).to_have_text('体检报告导出失败')
-        assert page.evaluate('diagFixture.exports') == 2
+        assert page.evaluate('diagFixture.exports') == 3
         assert page.evaluate('diagFixture.polls') == 1
         assert not errors, errors
     finally:

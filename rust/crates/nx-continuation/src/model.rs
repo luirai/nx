@@ -31,6 +31,8 @@ pub enum ReasonCode {
     OrcaSubmissionUnverified,
     OrcaTurnNotLatest,
     OrcaNewInput,
+    OrcaPriorInProgress,
+    OrcaProviderChanged,
     OrcaQueueReview,
     OrcaQueuePending,
     OrcaSleeping,
@@ -61,7 +63,7 @@ pub enum ReasonCode {
 }
 
 impl ReasonCode {
-    pub const ALL: [ReasonCode; 46] = [
+    pub const ALL: [ReasonCode; 48] = [
         Self::SourceUnavailable,
         Self::SourceSchemaDrift,
         Self::SourceUnverified,
@@ -81,6 +83,8 @@ impl ReasonCode {
         Self::OrcaSubmissionUnverified,
         Self::OrcaTurnNotLatest,
         Self::OrcaNewInput,
+        Self::OrcaPriorInProgress,
+        Self::OrcaProviderChanged,
         Self::OrcaQueueReview,
         Self::OrcaQueuePending,
         Self::OrcaSleeping,
@@ -131,6 +135,8 @@ impl ReasonCode {
             Self::OrcaSubmissionUnverified => "orca_submission_unverified",
             Self::OrcaTurnNotLatest => "orca_turn_not_latest",
             Self::OrcaNewInput => "orca_new_input",
+            Self::OrcaPriorInProgress => "orca_prior_in_progress",
+            Self::OrcaProviderChanged => "orca_provider_changed",
             Self::OrcaQueueReview => "orca_queue_review",
             Self::OrcaQueuePending => "orca_queue_pending",
             Self::OrcaSleeping => "orca_sleeping",
@@ -185,7 +191,7 @@ pub fn note(code: &str) -> Option<&'static str> {
         "source_changed" => "任务来源已变化",
         "orca_no_binding" => "未找到对应的 Orca 会话绑定",
         "orca_ambiguous_place" => "Orca 会话位置不唯一或不一致",
-        "orca_dispatch_ended" => "Orca 派工已结束",
+        "orca_dispatch_ended" => "Orca 子任务已结束",
         "orca_no_active_place" => "Orca 会话已关闭，请先打开该会话",
         "orca_account_home" => "Orca 凭据目录与系统账号不符",
         "orca_no_death_evidence" => "Orca 进程交接中，尚未确认原进程退出",
@@ -195,8 +201,9 @@ pub fn note(code: &str) -> Option<&'static str> {
         "orca_unavailable" => "未能核实 Orca 状态，恢复后可重试",
         "orca_closed" => "未在 Orca 中打开，请先打开该会话",
         "orca_submission_unverified" => "未确认 Orca 原提交或结束状态",
-        "orca_turn_not_latest" => "Orca 已有后续提交",
-        "orca_new_input" => "Orca 已有后续输入",
+        "orca_turn_not_latest" | "orca_new_input" => "已有后续输入",
+        "orca_prior_in_progress" => "该会话已有接续正在处理",
+        "orca_provider_changed" => "Orca 会话正在更换提供方",
         "orca_queue_review" => "队列已变化，请核对撤回和原生接续状态后再决定是否重试",
         "orca_queue_pending" => "Orca 有待处理的队列消息",
         "orca_sleeping" => "Orca 工作区已睡眠，等待唤醒",
@@ -217,7 +224,7 @@ pub fn note(code: &str) -> Option<&'static str> {
         "model_no_candidate" => "暂无可用的模型接力账号",
         "model_switch_limit" => "任务已达模型接力次数上限",
         "model_switch_limit_global" => "已达模型接力次数上限",
-        "owned_by_orca_native" => "由 Orca 管理",
+        "owned_by_orca_native" => DELEGATED_NOTE,
         "external_managed" => "由外部工具管理",
         "system_credential_shared" => "系统凭据由其他工具管理",
         "resumed_turn_limit" => "接续后额度不足",
@@ -265,7 +272,7 @@ pub const TIMING_STAGES: [(&str, &str, &str); 4] = [
 
 pub const DELEGATED_STATE: &str = "delegated";
 pub const DELEGATED_REASON: &str = "owned_by_orca_native";
-pub const DELEGATED_NOTE: &str = "已换号，等待 Orca 原生自动继续";
+pub const DELEGATED_NOTE: &str = "Orca 子任务交由 Orca 调度接力";
 pub const LEGACY_NATIVE_NOTE: &str = "已换号，等待 Orca 原生接续";
 pub const STALE_CODE: &str = "orca_credentials_unconfirmed";
 

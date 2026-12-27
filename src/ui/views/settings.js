@@ -63,16 +63,16 @@ window.NXSettingsContent = (()=>{
     const suffix=/^[0-9a-f-]{36}$/i.test(i.thread_id||'')?i.thread_id.slice(-6):'';
     const rawTitle=i.title||(suffix?'历史任务 · '+suffix:'未命名任务');
     const title=subagent&&!rawTitle.startsWith('后台子任务：')?'后台子任务：'+rawTitle:rawTitle;
-    const status=({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
+    const status=i.status_label||({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',superseded:'已被新输入取代',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
     const reason=window.NXResumeDisplay.reason(i);
     const navigation=subagent?(target?'打开所属主任务'+(i.parent_title?'：'+i.parent_title:''):'所属主任务未确认，不能独立打开'):target?'打开原任务':'任务编号未确认';
-    const stateClass=({done:'done',failed:'failed',blocked:'skipped',delegated:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
-    const date=new Date(s.updated_at*1000),today=date.toDateString()===new Date().toDateString();
+    const stateClass=({done:'done',failed:'failed',blocked:'pending',delegated:'done',superseded:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
+    const date=new Date((i.updated_at??s.updated_at)*1000),today=date.toDateString()===new Date().toDateString();
     const time=(today?'今天 ':'')+date.toLocaleString('zh-CN',today?{hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
     const compactTime=time;
     const retry=!subagent&&i.retry_action==='retry'&&i.revision;
     const ack=!subagent&&i.can_ack&&i.revision;
-    const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对未发送：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
+    const result=retry||ack?actionButton({content:ack?'核对':'待处理 · 重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对接续结果：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
     const detail=reason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(reason)}</small>`:'';
     const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
     return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':''}">${result}</span></div>`;
@@ -82,9 +82,9 @@ window.NXSettingsContent = (()=>{
     const {ui,esc,icon,name,data,actionButton}=c;
     if(ui.inlineLoading['resume-history']==='loading')return '<div class="inline-empty" role="status">正在读取…</div>';
     if(ui.inlineLoading['resume-history']==='error')return '<button class="control control--small collection-more" data-action="inline-reload" data-value="resume-history">读取未完成，点击重试</button>';
-    const active=activeResumePhases;
-    const sessions=[...(ui.resumeDetails||[])].sort((a,b)=>Number(active.has(b.phase))-Number(active.has(a.phase))||b.updated_at-a.updated_at);
-    const records=sessions.flatMap(s=>s.items.map(i=>({s,i})));
+    const records=(ui.resumeDetails||[]).flatMap(s=>s.items.map(i=>({s,i})))
+      .sort((a,b)=>Number(!!a.i.history_expired)-Number(!!b.i.history_expired)||
+        (b.i.updated_at??b.s.updated_at)-(a.i.updated_at??a.s.updated_at));
     if(!records.length)return '<div class="inline-empty" role="status">暂无接续记录</div>';
     const pageSize=window.NXComponents.listPageSize,totalPages=Math.max(1,Math.ceil(records.length/pageSize));
     const page=Math.max(1,Math.min(totalPages,Number(ui.resumePage)||1));
@@ -110,8 +110,7 @@ window.NXViews.settings = c => {
       +x.disclosure(c,'resume-history','任务接续记录',x.resumeHistory(c),(()=>{const count=(ui.resumeDetails||[]).reduce((n,s)=>n+(s.items?.length||0),0);return count?`${count} 条`:''})()))
     +settingsGroup(window.NXDataTransfer?'账号与数据':'账号',x.disclosure(c,'hotkeys','账号快捷键',x.hotkeys(c),`${(data.hotkeys||[]).filter(h=>h.shortcut).length} 个`)
       +x.disclosure(c,'archives','已归档账号',x.archives(c),ui.archives?`${ui.archives.length} 个`:'')
-      +(window.NXDataTransfer?link('导入与导出','transfer-open'):'')
-      +link('导出脱敏体检报告','diagnostics-export',{symbol:'exportTray'}))
+      +(window.NXDataTransfer?link('导入与导出','transfer-open'):''))
     +settingsGroup('关于',link('版本更新','open-update')
       +link('联系与支持','purchase-account')
       +(window.NXDataTransfer?link('卸载 ChatGPTnx','uninstall-open'):''));

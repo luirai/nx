@@ -91,6 +91,10 @@ pub(in crate::service) fn cached_quota(
         store.snapshot_path(email).ok()?
     };
     let (raw, fingerprint) = store.read_credential_file_with_fingerprint(&path).ok()?;
+    let (owner, workspace) = crate::vault_store::strict_login_identity(&raw).ok()?;
+    if !owner.eq_ignore_ascii_case(email) {
+        return None;
+    }
     let identity = crate::vault_store::credential_identity_key(&raw, email).ok()?;
     let matching = || {
         rows.iter().filter(|row| {
@@ -135,12 +139,6 @@ pub(in crate::service) fn cached_quota(
         })
         .peekable();
     if legacy_rows.peek().is_none() {
-        return current;
-    }
-    let Ok((credential_email, workspace)) = crate::vault_store::strict_login_identity(&raw) else {
-        return current;
-    };
-    if !credential_email.eq_ignore_ascii_case(email) {
         return current;
     }
     let legacy = legacy_rows

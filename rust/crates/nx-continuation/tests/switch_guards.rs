@@ -416,7 +416,7 @@ fn apply_commit_delegates_native_and_handles_deferred_and_late_rows() {
     let row = data.get_path(&["work", "thread-1"]).unwrap();
     assert_eq!(row.str_at("state"), Some("delegated"));
     assert_eq!(row.str_at("reason"), Some("owned_by_orca_native"));
-    assert_eq!(row.str_at("note"), Some("已换号，等待 Orca 原生自动继续"));
+    assert_eq!(row.str_at("note"), Some("Orca 子任务交由 Orca 调度接力"));
     assert_eq!(row.str_at("target"), Some("b@example.com"));
 
     // Non-managed role is queued by the fast path.

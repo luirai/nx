@@ -138,7 +138,7 @@ fn malformed_cache_is_degraded_not_trusted() {
 }
 
 #[test]
-fn relay_ranking_prefers_healthy_plus_and_honors_origin_plan() {
+fn relay_ranking_requires_windows_and_prefers_healthy_capacity() {
     let now = 1_000.0;
     let mut accounts = vec![
         account("current@example.com", "plus", 100.0, 100.0, 500.0, 990.0),
@@ -146,7 +146,7 @@ fn relay_ranking_prefers_healthy_plus_and_honors_origin_plan() {
         account("tight@example.com", "plus", 90.0, 50.0, 2_000.0, 990.0),
         account("emergency@example.com", "plus", 98.0, 99.0, 2_000.0, 990.0),
     ];
-    // Weekly-only healthy account is a reserve below the healthy plus.
+    // Plus requires both windows, even with a healthy weekly window.
     let weekly_only = Json::object([
         ("email", Json::from("weekly@example.com")),
         ("plan", Json::from("plus")),
@@ -167,7 +167,6 @@ fn relay_ranking_prefers_healthy_plus_and_honors_origin_plan() {
         order,
         vec![
             "healthy@example.com",
-            "weekly@example.com",
             "tight@example.com",
             "emergency@example.com"
         ]
@@ -197,7 +196,7 @@ fn relay_ranking_prefers_healthy_plus_and_honors_origin_plan() {
         )
         .map(|index| accounts[index].email.clone())
         .as_deref(),
-        Some("weekly@example.com")
+        Some("tight@example.com")
     );
 
     // A Free source only explodes into paid targets; stale cache is ignored.
@@ -223,14 +222,45 @@ fn relay_ranking_prefers_healthy_plus_and_honors_origin_plan() {
 }
 
 #[test]
-fn automatic_targets_reserve_pro_and_respect_pick_and_balance() {
+fn weekly_pro_lite_uses_actual_capacity_and_health_before_plan_weight() {
+    let now = 1_000.0;
+    let mut lite = account("lite", "prolite", 0.0, 0.0, 2_000.0, 990.0);
+    lite.windows.remove(0);
+    let origin = account("current", "pro", 100.0, 100.0, 2_000.0, 990.0);
+    let full_pro = account("pro", "pro", 0.0, 0.0, 2_000.0, 990.0);
+    let plus_76 = account("plus_76", "plus", 24.0, 19.0, 2_000.0, 990.0);
+    let plus_84 = account("plus_84", "plus", 0.0, 16.0, 2_000.0, 990.0);
+    let healthy_plus = account("plus_80", "plus", 20.0, 20.0, 2_000.0, 990.0);
+    let targets = |accounts: &[AccountQuota], pick| {
+        automatic_targets(accounts, Some("current"), &[], pick, false, now, None)
+    };
+    for plus in [plus_76, plus_84] {
+        assert_eq!(
+            targets(&[origin.clone(), plus, lite.clone()], Some("current"))[0],
+            "lite"
+        );
+    }
+    assert_eq!(
+        targets(&[origin.clone(), lite.clone(), full_pro], None)[0],
+        "pro"
+    );
+    lite.windows[0].used = 90.0;
+    let tight_pro = account("tight_pro", "pro", 90.0, 0.0, 2_000.0, 990.0);
+    assert_eq!(
+        targets(&[origin, lite, tight_pro, healthy_plus], None)[0],
+        "plus_80"
+    );
+}
+
+#[test]
+fn automatic_targets_respect_valid_pick_and_balance() {
     let now = 1_000.0;
     let accounts = vec![
         account("origin@example.com", "pro", 100.0, 100.0, 500.0, 990.0),
         account("pro@example.com", "pro", 20.0, 20.0, 2_000.0, 990.0),
         account("plus@example.com", "plus", 10.0, 10.0, 2_000.0, 990.0),
     ];
-    // Picking a Plus cannot preempt an available Pro for a Pro source.
+    // A verified manual pick takes priority over automatic capacity ranking.
     let targets = automatic_targets(
         &accounts,
         Some("origin@example.com"),
@@ -240,7 +270,7 @@ fn automatic_targets_reserve_pro_and_respect_pick_and_balance() {
         now,
         None,
     );
-    assert_eq!(targets, vec!["pro@example.com"]);
+    assert_eq!(targets, vec!["plus@example.com"]);
     // Picking the Pro address keeps the explicit choice.
     let targets = automatic_targets(
         &accounts,
@@ -252,7 +282,7 @@ fn automatic_targets_reserve_pro_and_respect_pick_and_balance() {
         None,
     );
     assert_eq!(targets, vec!["pro@example.com"]);
-    // An excluded picked account yields no silent fallback for non-free sources.
+    // An excluded picked account falls back to an eligible target.
     let targets = automatic_targets(
         &accounts,
         Some("origin@example.com"),
@@ -262,7 +292,7 @@ fn automatic_targets_reserve_pro_and_respect_pick_and_balance() {
         now,
         None,
     );
-    assert!(targets.is_empty());
+    assert_eq!(targets, vec!["plus@example.com"]);
 
     let origin = account(
         "old@example.com",
