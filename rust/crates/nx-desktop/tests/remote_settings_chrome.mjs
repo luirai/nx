@@ -31,7 +31,9 @@ function page(theme) {
         continuitySettings: {notifications: false, notificationApps: ['ChatGPT', 'Orca'],
           tray: false, trayApps: [], elevated: false}, elevationState: 'idle'
       };
+      let consent = false, prompt = '';
       const ctx = {
+        confirm: async text => {prompt = text; return consent;},
         active: () => true,
         render: () => {root.innerHTML = NXRemote.view().body;},
         notify: message => {throw Error(message);},
@@ -67,11 +69,11 @@ function page(theme) {
       check(find('[data-name=FlClash]').getAttribute('aria-pressed') === 'true', 'tray selection');
       await act('[data-feature=elevated]');
       check(!state.continuitySettings.elevated, 'switch alone grants no elevation');
-      check(find('.remote-features').textContent.includes('Windows UAC'), 'UAC confirmation text');
-      await act('[data-action=remote-elevation-cancel]');
+      check(prompt.includes('Windows 可能不再提示'), 'elevation confirmation text');
+      check(document.activeElement === find('[data-feature=elevated]'), 'cancel restores focus');
       check(!state.continuitySettings.elevated, 'cancel grants no elevation');
+      consent = true;
       await act('[data-feature=elevated]');
-      await act('[data-action=remote-elevation-confirm]');
       check(state.continuitySettings.elevated && state.continuitySettings.elevationConfirmed, 'local consent grants elevation');
       state.elevationState = 'pending';
       await NXRemote.tick(ctx, root);

@@ -23,11 +23,13 @@ CASES = [
 }'''),
 ('status/manual-refresh', '', r'''async()=>{
  const dock=document.querySelector('.status-dock'),list=document.querySelector('.account-list');
- const size=()=>[list.scrollHeight,list.clientHeight,list.scrollTop].join(),before=size();
+ const size=()=>[list.getBoundingClientRect().top,list.clientHeight,list.scrollTop,
+   document.querySelector('[data-action-rail]').getBoundingClientRect().top].join(),before=size();
+ const initialHeight=list.scrollHeight;
  document.querySelector('[data-action=refresh]').click();
  if(dock.hidden||!dock.textContent.includes('正在刷新')||!document.querySelector('.refresh-status .spinner'))return false;
  await new Promise(r=>setTimeout(r,80));
- if(dock.hidden||!dock.textContent.includes('准备中')||size()!==before)return false;
+ if(dock.hidden||!dock.textContent.includes('准备中')||size()!==before||list.scrollHeight<=initialHeight)return false;
  if(document.querySelectorAll('.refresh-status .spinner').length!==1||!dock.querySelector('.spinner'))return false;
  await new Promise(r=>setTimeout(r,600));await NXPreview.refresh();
  return dock.textContent.includes('已刷新')&&size()===before&&dock===document.querySelector('.status-dock');
@@ -45,7 +47,7 @@ CASES = [
 }'''),
 ('status/bridge-in-sheet', 'open=settings', r'''async()=>{
  const real=NXDemo.call;
- NXDemo.call=(m,...a)=>m==='get_data'?Promise.reject(Error('offline')):real(m,...a);
+ NXDemo.call=(m,...a)=>m==='get_data'?Promise.reject(Error('bridge_destroyed')):real(m,...a);
  await NXPreview.refresh();
  const dock=document.querySelector('#sheet .status-dock');
  if(dock.hidden||!dock.textContent.includes('重新连接'))return false;

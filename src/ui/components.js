@@ -119,8 +119,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return actionButton({content:icon(mixed?'minus':'check'),action,label,iconOnly:true,className:'control--check account-select',
       attrs:`role="checkbox" aria-checked="${mixed?"mixed":!!checked}" data-email="${esc(email)}" ${disabled?'disabled':''}`});
   }
-  function switchButton({label,checked,key}) {
-    return `<button type="button" class="switch" role="switch" aria-label="${esc(label)}" aria-checked="${!!checked}" data-action="toggle" data-key="${esc(key)}"><i aria-hidden="true"></i></button>`;
+  function switchButton({label,checked,key,action='toggle',attrs=''}) {
+    return `<button type="button" class="switch" role="switch" aria-label="${esc(label)}" aria-checked="${!!checked}" data-action="${esc(action)}" data-key="${esc(key)}" ${attrs}><i aria-hidden="true"></i></button>`;
   }
 
   const system = [

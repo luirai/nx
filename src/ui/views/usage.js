@@ -117,7 +117,7 @@ window.NXViews.usage = c => {
     ['输出','',{value:output,format:'tokens'}],
   ])}</div>`:'';
   const costLine=all||costs.length?`<div class="usage-cost">${costs.join('')}</div>`:'';
-  const hint=cumulative?'<small>本机累计</small>':decimals?`<small>缓存命中 <b>${decimals}</b></small>`:'';
+  const hint=cumulative?'<small>本机累计</small>':'';
   const total=`<div class="usage-total mono" data-count-key="usage-total" data-count-value="${math.count(totalValue)??''}" data-count-format="tokens" aria-label="${math.exact(totalValue)} Tokens">${countMarkup(totalValue)}</div>`;
   const totalWithCost=!all&&costLine?`<div class="usage-total-line">${total}${costLine}</div>`:total+costLine;
   const hero=`<div class="usage-hero"><div class="usage-headline"><div class="eyebrow">${fallback?fallback.note+(fallback.value!=null?' Tokens':''):device&&platform==='antigravity'?'本机合计 Tokens':'累计 Tokens'}</div>${hint}</div>${totalWithCost}</div>`;

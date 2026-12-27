@@ -539,7 +539,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .quota-history .track { opacity:.55; }
 .roster { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-bottom: -4px; overflow:visible; }
 
-.roster .account-list { display:grid; grid-auto-rows:var(--home-row-height); align-content:start; gap:2px; margin:0 calc(-1 * var(--panel-edge)) -4px; padding:2px var(--panel-edge) 8px; }
+.roster .account-list { display:grid; grid-auto-rows:var(--home-row-height); align-content:start; gap:2px; margin:0 calc(-1 * var(--panel-edge)) -4px; padding:2px var(--panel-edge) max(8px,var(--notice-space,0px)); scroll-padding-bottom:var(--notice-space,0px); }
 :root { --edge-fade: 8px; }
 
 /* The scroll viewport owns a real shadow gutter. Hover elevation therefore
@@ -1155,16 +1155,18 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .resume-inline-task { display:flex; flex:1; align-items:center; gap:7px; min-width:0; height:100%; min-height:0; padding:0; color:var(--ink); text-align:left; background:transparent; border:0; border-radius:0; box-shadow:none; }
 .resume-inline-dot { width:6px; height:6px; flex:0 0 6px; border-radius:50%; background:var(--muted); }
 .resume-inline-dot.state-done { background:var(--ok); }
+.resume-inline-dot.state-pending { background:var(--danger-muted); }
 .resume-inline-dot.state-failed { background:var(--danger); }
 .resume-inline-dot.state-active { background:var(--ink); }
 .resume-inline-dot.state-waiting { background:#b78324; }
-.resume-inline-copy { flex:0 1 48%; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.resume-inline-copy { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
 .resume-inline-title { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--font-body); font-weight:500; }
 .resume-inline-reason { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:var(--font-caption); line-height:12px; }
-.resume-inline-time { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:var(--font-small); }
+.resume-inline-time { flex:0 0 auto; max-width:45%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:var(--font-small); }
 .resume-inline-result { display:flex; align-items:center; justify-content:center; flex:0 0 48px; width:48px; min-width:48px; height:var(--control-size-small); font-size:var(--font-small); color:var(--muted); white-space:nowrap; text-align:center; }
 .resume-inline-result.is-failed { color:var(--danger); }
-.resume-inline-retry { width:100%; }
+.resume-inline-result.is-pending { color:var(--danger-muted); }
+.resume-inline-retry { width:100%; padding-inline:4px; }
 .resume-inline-tools { height:calc(var(--control-size-small) + 2 * var(--control-clearance) + var(--control-border)); min-height:calc(var(--control-size-small) + 2 * var(--control-clearance) + var(--control-border)); padding:var(--control-clearance) 12px; display:flex; align-items:center; justify-content:space-between; border-top:1px solid var(--line); }
 .resume-inline-pager { display:flex; align-items:center; gap:7px; color:var(--muted); font-size:var(--font-small); }
 .resume-inline-page-count { flex:0 0 max(36px,var(--resume-page-width,5ch)); text-align:center; font-variant-numeric:tabular-nums; white-space:nowrap; }
@@ -1291,6 +1293,7 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   opacity:1; transform:translateY(0); visibility:visible;
   transition:opacity 140ms var(--ease),transform 140ms var(--ease);
 }
+:root[data-appearance="dark"] .login-browser-menu { --shadow-floating:0 3px 14px #0005; }
 .login-browser-menu[inert] {
   opacity:0; transform:translateY(4px); visibility:hidden; pointer-events:none;
   transition:opacity 140ms var(--ease),transform 140ms var(--ease),visibility 0s 140ms;

@@ -9,12 +9,12 @@ const call=NXDemo.call;
 for(const [id,counts,expected] of [
   ['self',{done:2,total:2},'任务接续完成 2/2'],
   ['unknown',{unresolved:2,total:2},'任务接续待核实'],
-  ['partial',{done:1,unresolved:1,total:2},'已接续 1 · 待核实 1'],
+  ['partial',{done:1,unresolved:1,total:2},'待核实 1 · 已接续 1'],
   ['skipped',{skipped:1},'任务已跳过'],
   ['superseded',{superseded:1},'任务已被新输入取代'],
   ['delegated',{delegated:1},'已交由 Orca 调度接力'],
   ['mixed',{delegated:1,skipped:1,superseded:1,done:1,total:4},
-    '已接续 1 · 已交 Orca 1 · 已被新输入取代 1 · 已跳过 1'],
+    '已接续 1 · 已交 Orca 1 · 另 2 项'],
 ]){
   const resume={id,phase:'done',done:0,failed:0,blocked:0,waiting:0,total:1,...counts};
   NXDemo.call=async(m,...args)=>{

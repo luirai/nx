@@ -142,7 +142,9 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(combined).to_have_class('quota-summary surface-card')
         expect(group.locator('.quota-summary')).to_have_count(0)
         expect(combined.get_by_text('共 9 个账号', exact=True)).to_be_visible()
-        for window, value in [('5h', '60.3%'), ('weekly', '41.5%')]:
+        # The weekly-only Pro Lite fixture has five times the Plus weight.
+        expect(combined.locator('.quota-summary-estimate')).to_have_text('按套餐估算加权')
+        for window, value in [('5h', '60.3%'), ('weekly', '52.8%')]:
             bar = combined.locator(f'[data-summary-platform=codex] [data-summary-window="{window}"]')
             expect(bar.locator('b')).to_have_text(value)
             assert bar.locator('.track > span').evaluate('node=>node.style.width') == value
@@ -155,7 +157,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         expect(combined.locator('.quota-summary-money small')).to_have_text('可用余额')
         expect(combined.locator('.quota-summary-money strong')).to_have_text('¥191.64 · $9.20')
         expect(group.locator('.quota-overview-row .avatar[data-agent-mark=codex] svg')).to_have_count(5)
-        assert sorted(group.locator('.quota-overview-row .badge').all_text_contents()) == ['Plus'] * 4 + ['Pro']
+        assert sorted(group.locator('.quota-overview-row .badge').all_text_contents()) == ['Plus'] * 4 + ['Pro Lite']
         expect(group.locator('.quota-overview-row').filter(has=page.locator('.current-chip')).locator('.badge')).to_have_text('Plus')
         deepseek = group.locator('[data-platform=deepseek]')
         copilot = group.locator('[data-platform=copilot]')
@@ -253,7 +255,7 @@ def desktop(browser, theme, output, *, material='glass', prior=False, unavailabl
         page.locator('#sheet [data-action=add]').click()
         expect(page.get_by_role('heading', name='添加账号', exact=True)).to_be_visible()
         trigger = page.locator('.sheet-head [data-action=toggle-account-platform]')
-        hero = page.get_by_role('heading', name='添加新账号', exact=True)
+        hero = page.get_by_role('heading', name='ChatGPT / Codex', exact=True)
         expect(hero).to_be_visible()
         expect(page.locator('.login-hero .confirm-mark svg')).to_be_visible()
         layout = page.locator('.login-hero, .login-material, .sheet-foot')

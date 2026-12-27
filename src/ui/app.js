@@ -282,7 +282,7 @@
       ?host.querySelector('.status-text')?.textContent:null;
     statusDock.paint(surface,html);
     if(html)window.NXLocalMotion?.loginStatus(loginText,host.querySelector('.status-text'));
-    const text=html?statusDock.host.querySelector('.status-text')?.textContent:'';
+    const text=html?host.querySelector('.status-bar')?.getAttribute('aria-label')||host.querySelector('.status-text')?.textContent:'';
     const signature=text?activeStatusKey+'|'+text:'';
     if(signature!==lastAnnouncedStatus)$('#announcer').textContent=text||'';
     lastAnnouncedStatus=signature;
@@ -387,26 +387,37 @@
     const r=data.resume;if(!r)return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
     if(r.phase==='queued'||(waiting&&((!ui.page&&data.accounts.length&&!data.adding&&!relay())||data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
-    let text;
+    let text, detail, compact;
     if(waiting)text='暂无可用接力账号';
     else if(active)text=`任务接续中 ${r.done}/${r.total-(r.delegated||0)}`;
     else if(r.unresolved||r.delegated||r.superseded||r.skipped||[r.done,r.failed,r.blocked].filter(Boolean).length>1){
       const outcomes=[
-        [r.done,'已接续','任务已接续'],
         [r.unresolved,'待核实','任务接续待核实'],
         [r.failed,'接续失败','任务接续失败'],
         [r.blocked,'未发送','任务接续未发送'],
+        [r.done,'已接续','任务已接续'],
         [r.delegated,'已交 Orca','已交由 Orca 调度接力'],
-        [r.superseded,'已被新输入取代','任务已被新输入取代'],
+        [r.superseded,'已取代','任务已被新输入取代','已被新输入取代'],
         [r.skipped,'已跳过','任务已跳过']
       ].filter(([count])=>count>0);
-      text=outcomes.length===1?outcomes[0][2]:outcomes.map(([count,label])=>`${label} ${count}`).join(' · ');
+      if(outcomes.length===1)text=outcomes[0][2];
+      else{
+        detail=outcomes.map(([count,label,,full])=>`${full||label} ${count}`).join(' · ');
+        const summary=limit=>{
+          const parts=outcomes.slice(0,limit).map(([count,label])=>`${label} ${count}`);
+          const rest=outcomes.slice(limit).reduce((sum,[count])=>sum+count,0);
+          if(rest)parts.push(`另 ${rest} 项`);
+          return parts.join(' · ');
+        };
+        text=summary(outcomes.length>3?2:3);
+        compact=summary(1);
+      }
     }else if(r.blocked)text=`未发送 ${r.blocked}/${r.total}`;
     else if(r.failed)text=`任务接续失败 ${r.failed}/${r.total}`;
     else if(r.done)text=`任务接续完成 ${r.done}/${r.total}`;
     else text='任务接续结果待确认';
     const tone=waiting?'neutral':active?'progress':r.unresolved?'warning':r.failed||r.blocked?'error':r.done?'success':'neutral';
-    return statusBar({text,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
+    return statusBar({text,detail,compact,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
     const entry=(key,bar)=>({key,bar});
@@ -755,7 +766,7 @@
     publishPanelFocus();
     setSize('home');renderHome();
     restoreFocus(home,previousFocusKey);
-    if(!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
+    if(previousFocusKey&&!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
   }
   let confirmingConnectionBack=false;
   async function back() {
@@ -802,7 +813,7 @@
     const disabled=off?' disabled':'';
     const missing=ui.codexPrompt===ui.page;
     const checking=ui.codexCapability==='unknown';
-    const main=actionButton({content:checking?'检测中…':missing?'退出后登录':'打开登录窗口',action,size:'large',className:'login-browser-start',
+    const main=actionButton({content:checking?'检测中…':missing?'退出后登录':selected?'默认浏览器登录':'打开登录窗口',action,size:'large',className:'login-browser-start',
       tone:'primary',confirmation:true,label:checking?'正在确认登录组件':missing?'备份并退出当前账号后登录':`打开登录窗口（${loginBrowserModes[selected]}）`,attrs:attrs+disabled});
     return `<div class="login-browser-split">
       ${main}
@@ -879,7 +890,7 @@
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
       accountCard,accountRow,header,footer,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
   }
-  function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
+  function remoteContext(){return {api,confirm:confirmInPanel,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
     copy:(node,value)=>copyValue(node,value,{duration:1500}),
     notify:(message,options)=>notify(message,options)};}
   let composingField=null, deferredSheet=false, localQuotaFreshness=0;
@@ -945,7 +956,7 @@
         const pickLabel=free&&!waiting&&!picked?'Free 不参与接力':waiting?'取消等待':picked?'取消下一棒':exhausted?'恢复后接力':'设为下一棒';
         const pickIcon=waiting||picked?'close':exhausted?'clock':'baton';
         const actionArea=isCurrent?
-          `<div class="detail-actions is-current"><button class="control control--large primary current-status" data-action="home" aria-label="当前使用，返回首页">${icon('check')}当前使用</button></div>`:
+          `<div class="detail-actions is-current"><button class="control control--large secondary current-status" data-action="home">返回首页</button></div>`:
           `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" ${exhausted&&!waiting&&!free?'title="额度恢复后自动接力"':''}>${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
         const archive=isCurrent?`<button class="danger-row surface-flat unavailable" disabled title="切换到其他账号后可归档">${icon('archive')}归档账号</button>`:`<button class="danger-row surface-flat" data-action="remove" ${attr}>${icon('archive')}归档账号</button>`;
         body=`${accountCard(a,true,isCurrent?'正在使用':'')}${actionArea}<div class="detail-compact"><button class="link-row detail-item detail-usage surface-flat" data-action="usage-account" ${attr}>${icon('chart')}<span>个人用量</span>${icon('chevron')}</button>${window.NXEditors.account(viewContext(),a)}${resetCredits(a)}${window.NXVault.row(viewContext(),a)}<div class="detail-archive">${archive}</div></div><div class="detail-expiry-note">${esc(expiryNote)}</div>`;
@@ -1050,9 +1061,9 @@
         const savingForm=expanded&&!entry&&!data.adding;
         const inlineProblem=expanded&&!entry&&draft.problem&&draft.original;
         headActions=window.NXViews.accountPlatformPicker(viewContext(),locked||checking||downloading||!!inlineProblem);
-        body=loginHero('plus','添加新账号','')+codexCard+loginMaterial({
-          symbol:'copy',title:email||'从剪贴板导入',
-          meta:email?draft.savedNotice||'已存登录资料':'邮箱、密码和 2FA 密钥',
+        body=loginHero('plus','ChatGPT / Codex','')+codexCard+loginMaterial({
+          symbol:'copy',title:email||'账号资料',
+          meta:email?draft.savedNotice||'已存登录资料':'从剪贴板导入',
           id:'add-fields',expanded,toggle:'toggle-add-fields',collapsed:entry?'展开':locked?'查看':'填写',
           pasteDisabled:!!(flow||data.adding||busy()||addPending),
           details:entry?window.NXVault.credentialDetails(viewContext(),entry,false,true):window.NXVault.addForm(draft,esc,locked)

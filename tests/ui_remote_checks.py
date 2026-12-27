@@ -1084,11 +1084,15 @@ def panel_fits(metrics, width, height):
             and metrics['slot']['width'] == metrics['slot']['height'] == 152)
 
 
-GEOMETRY = r"""() => {
+GEOMETRY = r"""(allowRemoval = false) => {
   const body=document.querySelector('.remote-body');
   const selectors=['.sheet-head','.sheet-head h2','.remote-power','.remote-body','.remote-routes','.remote-qr-card','.remote-qr-meta',
     '.remote-qr-timer','.remote-refresh-btn','.remote-bar','.remote-address','#remote-devices-title','.remote-device-list','.remote-device'];
   const initial=new Map();
+  const list=()=>document.querySelector('.remote-device-list');
+  const rowCount=list().childElementCount;
+  const rowStride=list().firstElementChild.offsetHeight+parseFloat(getComputedStyle(list()).rowGap);
+  const height=body.scrollHeight;
   let frames=0, delta=0, stopped=false, worst='';
   function check(label,values){
     if(!initial.has(label))initial.set(label,values);
@@ -1100,7 +1104,10 @@ GEOMETRY = r"""() => {
   function sample(){
     if(stopped)return;
     frames++;
-    check('scroll',[body.scrollTop,body.scrollHeight,body.clientHeight,body.scrollWidth]);
+    // With feature settings below the devices, removal shortens the scroll range by one row.
+    const removed=allowRemoval && rowCount-list().childElementCount===1 ? 1 : 0;
+    const expected=Math.max(body.clientHeight,height-removed*rowStride);
+    check('scroll',[body.scrollTop,body.scrollHeight-expected,body.clientHeight,body.scrollWidth]);
     for(const selector of selectors){
       const node=document.querySelector(selector);
       if(!node)continue;
@@ -1322,7 +1329,7 @@ def main(browser_path: Path, output: Path) -> int:
                 check_geometry(page)
                 page.locator('.remote-device').last.scroll_into_view_if_needed()
                 page.wait_for_timeout(200)
-                page.evaluate(GEOMETRY)
+                page.evaluate(GEOMETRY, True)
                 page.locator('[data-action=remote-rename]').first.click()
                 page.fill('#remote-name','')
                 page.click('[data-action=remote-save]')
@@ -1345,6 +1352,7 @@ def main(browser_path: Path, output: Path) -> int:
                 page.locator('[data-action=remote-revoke]').first.click()
                 page.click('[data-action=remote-confirm]')
                 page.wait_for_selector('.status-notification')
+                assert page.locator('.remote-device').count() == 1
                 page.wait_for_timeout(350)
                 assert page.evaluate("""()=>{
                   const toast=document.querySelector('.status-notification');

@@ -663,6 +663,10 @@ fn pair_with_permission(
     }
     assert_eq!(session.str_at("route"), Some("wifi"));
     assert_eq!(session.bool_at("write"), Some(write));
+    let devices = state.devices(105);
+    let device = &devices.as_array().unwrap()[0];
+    assert_eq!(device.bool_at("write"), Some(write));
+    assert_eq!(device.bool_at("ledger"), Some(true));
     (cookie, session.str_at("csrf").unwrap().to_owned())
 }
 

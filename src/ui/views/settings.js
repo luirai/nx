@@ -47,10 +47,10 @@ window.NXSettingsContent = (()=>{
 
   const activeResumePhases=new Set(['switching','resuming','queued','waiting_account']);
   function resumeClearControl(c) {
-    const {ui,icon,actionButton}=c;
+    const {ui,actionButton}=c;
     if(!(ui.resumeDetails||[]).some(s=>!activeResumePhases.has(s.phase)))return '';
     const confirming=ui.resumeClearConfirm||ui.resumeClearPending;
-    return actionButton({content:confirming?'确认':icon('archive'),action:'resume-clear',size:'small',iconOnly:!confirming,
+    return actionButton({content:confirming?'确认':'清理',action:'resume-clear',size:'small',
       tone:confirming?'danger':'neutral',confirmation:confirming,className:'resume-inline-clear',
       label:confirming?'确认清理已结束记录':'清理已结束记录',
       title:confirming?'':'清理已结束记录',
@@ -63,9 +63,14 @@ window.NXSettingsContent = (()=>{
     const suffix=/^[0-9a-f-]{36}$/i.test(i.thread_id||'')?i.thread_id.slice(-6):'';
     const rawTitle=i.title||(suffix?'历史任务 · '+suffix:'未命名任务');
     const title=subagent&&!rawTitle.startsWith('后台子任务：')?'后台子任务：'+rawTitle:rawTitle;
-    const status=i.state==='unresolved'?'待核实':i.state==='superseded'?'已取代':
-      i.status_label||({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
     const reason=window.NXResumeDisplay.reason(i);
+    const phase=i.continuation_state;
+    const status=i.state==='done'&&(phase==='Started'||(!phase&&reason==='原线程已启动新回合'))?'已启动':
+      i.state==='done'&&(phase==='Finished'||(!phase&&reason==='新回合已完成'))?'已完成':
+      i.state==='unresolved'?'待核实':i.state==='superseded'?'已取代':
+      i.status_label||({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
+    const shortReason=i.state==='superseded'&&reason==='原接续已受理，随后被新输入取代'?'受理后被新输入取代':
+      i.state==='unresolved'&&['结果待核实','待核实'].includes(reason)?'':reason;
     const navigation=subagent?(target?'打开所属主任务'+(i.parent_title?'：'+i.parent_title:''):'所属主任务未确认，不能独立打开'):target?'打开原任务':'任务编号未确认';
     const stateClass=({unresolved:'pending',done:'done',failed:'failed',blocked:'pending',delegated:'done',superseded:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
     const date=new Date((i.updated_at??s.updated_at)*1000),today=date.toDateString()===new Date().toDateString();
@@ -73,10 +78,10 @@ window.NXSettingsContent = (()=>{
     const compactTime=time;
     const retry=!subagent&&i.retry_action==='retry'&&i.revision;
     const ack=!subagent&&i.can_ack&&i.revision;
-    const result=retry||ack?actionButton({content:ack?'核对':'待处理 · 重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对接续结果：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
-    const detail=reason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(reason)}</small>`:'';
+    const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对接续结果：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
+    const detail=shortReason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(shortReason)}</small>`:'';
     const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
-    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':''}">${result}</span></div>`;
+    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':i.state==='unresolved'?'is-pending':''}">${result}</span></div>`;
   }
 
   function resumeHistory(c) {
@@ -104,7 +109,7 @@ window.NXViews.settings = c => {
   const x=window.NXSettingsContent,n=data.accounts.filter(a=>!(data.settings.auto_relay_excluded||[]).includes(a.email)).length;
   const options=[['system','系统'],['light','浅色'],['dark','深色']];
   const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options,value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:[['glass','磨砂玻璃'],['solid','纯色']],value:data.settings.window_material||'glass',className:'compact'}),options.find(([v])=>v===data.settings.appearance)?.[1]||'系统');
-  const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('连接设置','connection')+x.disclosure(c,'notifications','通知',notificationSettings(data.settings)))
+  const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('连接设置','connection')+x.disclosure(c,'notifications','本机提醒',notificationSettings(data.settings)))
     +settingsGroup('接力与接续',x.disclosure(c,'relay','自动接力',autoRelaySetting(data.settings)+x.relayNotice(c)+x.relay(c),data.settings.auto_relay?`${n} 个账号`:'未开启')
       +x.disclosure(c,'early-anchor','接力预热',x.earlyAnchor(c),data.settings.early_anchor?`${data.accounts.filter(a=>a.plan==='plus'&&(data.settings.early_anchor_accounts||[]).includes(a.email)).length} 个账号`:'未开启')
       +x.disclosure(c,'message','任务接续',taskContinuationSetting(data.settings)+x.message(c),data.settings.task_continuation?'已开启':'未开启')

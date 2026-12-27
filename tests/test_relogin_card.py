@@ -36,12 +36,12 @@ class ReloginCardTests(unittest.TestCase):
     def test_relogin_renders_the_account_credential_card(self):
         body = route_body('reauth')
         self.assertIn('loginMaterial({', body)
-        self.assertIn('window.NXVault.credentialDetails(viewContext(),a,manage)', body)
+        self.assertIn('window.NXVault.credentialDetails(viewContext(),a,manage,true)', body)
 
     def test_relogin_shares_the_login_hero_and_keeps_the_existing_actions(self):
         body = route_body('reauth')
         self.assertIn("loginHero('refresh',title,'仅更新此账号',identity)", body)
-        self.assertIn("loginHero('plus','添加新账号'", APP)
+        self.assertIn("loginHero('plus','ChatGPT / Codex'", APP)
         self.assertIn("openLoginButton('start-reauth'", body)
         self.assertIn("data-action=\"finish-reauth\"", body)
         self.assertIn('data-action="finish-${flow.kind}"', body)
@@ -130,9 +130,10 @@ class FlowEdgeTests(unittest.TestCase):
                 self.assertIn('var(--flow-edge)', rule)
 
     def test_credential_card_uses_the_shared_row_geometry(self):
-        rule = re.search(r'\.login-material \.vault-line \{[^}]*\}', COMMON)
-        self.assertIsNotNone(rule)
-        self.assertIn('height:30px; min-height:30px', rule[0])
+        vault = (ROOT / 'src/ui/vault.js').read_text(encoding='utf-8')
+        self.assertIn('class="form-row vault-line"', vault)
+        self.assertRegex(COMMON, r'\.form-row \{[^}]*min-height:var\(--height-form-row\)')
+        self.assertIn('--height-form-row:36px', TOKENS)
 
     def test_layout_audit_reports_a_card_that_leaves_the_action_bar(self):
         self.assertIn('流程主卡片未与底部操作栏同宽', PREVIEW)

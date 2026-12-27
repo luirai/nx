@@ -10,8 +10,9 @@ window.NXDemo = (() => {
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
     preferred_mode:'wifi',auto_path:true,private:null,relay_url:'',registration:'',
     routes:{relay:'relay_empty',tailscale:'unavailable',wifi:'ready'},
-    devices:[{id:'pad',name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
-             {id:'phone',name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
+    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],tray:false,trayApps:[],elevated:false},
+    devices:[{id:'pad',write:false,ledger:true,name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
+             {id:'phone',write:true,ledger:true,name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
   let holdExpiredPair = false;
   let state, usages, archives=[], resumeDetails=[], serial=0, failNext=false, previous=null, generation=0;
   const sec=()=>Math.floor(Date.now()/1000);
@@ -219,6 +220,8 @@ window.NXDemo = (() => {
           remote.enabled=!remote.enabled;
           remote.pair=null;
         }
+        if(email==='discover-tray')return {apps:['Orca','微信','Microsoft Teams']};
+        if(email==='configure-continuity')remote.continuitySettings=clone(force);
         if(email==='auto-path')remote.auto_path=force.enabled;
         if(email==='interfaces')return {interfaces:clone(privateAdapters)};
         if(email==='test-relay')return force.relay_url?{steps:['公网连接正常','证书有效','WSS 正常','电脑待登记']}:{error:'请先配置自建中继地址'};

@@ -4,12 +4,13 @@
 window.NXFeedback = (() => {
   const {esc, icon} = window.NXComponents;
   const tones = new Set(['neutral', 'progress', 'success', 'warning', 'error']);
-  function status({text, tone='neutral', action='', attrs='', className='', symbol=''}={}) {
+  function status({text, detail='', compact='', tone='neutral', action='', attrs='', className='', symbol=''}={}) {
     tone=tones.has(tone)?tone:'neutral';
     if(tone==='progress'&&!String(text??'').trim())text='正在处理…';
     const tag=action?'button':'div';
     const glyph=symbol||({progress:'refresh',success:'check',warning:'info',error:'info'}[tone]||'info');
-    return `<${tag} class="notice status-bar ${tone} ${className}" ${action?`data-action="${esc(action)}"`:''} ${attrs} title="${esc(text)}">${icon(glyph,tone==='progress'?'spinner':'')}<span class="status-text">${esc(text)}</span></${tag}>`;
+    const fallback=compact?` data-compact="${esc(compact)}"`:'';
+    return `<${tag} class="notice status-bar ${tone} ${className}" ${action?`data-action="${esc(action)}"`:''} ${attrs} title="${esc(detail||text)}"${detail?` aria-label="${esc(detail)}"`:''}>${icon(glyph,tone==='progress'?'spinner':'')}<span class="status-text"${fallback}>${esc(text)}</span></${tag}>`;
   }
   function controlKey(node) {
     if(!node?.dataset?.action)return null;
@@ -95,6 +96,22 @@ window.NXFeedback = (() => {
         bottom=offset;
         host.style.setProperty('--status-dock-bottom',offset+'px');
       }
+      const label=host.querySelector('.status-text[data-compact]');
+      if(label && label.clientWidth && label.clientWidth!==label.fitWidth){
+        label.fitWidth=label.clientWidth;
+        label.originalText??=label.textContent;
+        label.textContent=label.originalText;
+        if(label.scrollWidth>label.clientWidth)label.textContent=label.dataset.compact;
+      }
+      const list=surface.querySelector('.roster .account-list');
+      if(list){
+        const overlap=host.hidden||host.inert ? 0 :
+          (list.getBoundingClientRect().bottom-bounds.bottom)/(bounds.height/surface.offsetHeight)
+            +bottom+host.offsetHeight+6;
+        const space=Math.max(0,Math.ceil(overlap))+'px';
+        if(list.style.getPropertyValue('--notice-space')!==space)
+          list.style.setProperty('--notice-space',space);
+      }
     }
     function paint(next,html=''){
       if(!next)return;
@@ -102,6 +119,7 @@ window.NXFeedback = (() => {
         resize.disconnect();changes.disconnect();rail=undefined;
         surface=next;
         resize.observe(surface);
+        resize.observe(host);
       }
       if(host.parentElement!==surface)surface.append(host);
       window.NXDisclosure.popup(host,html);

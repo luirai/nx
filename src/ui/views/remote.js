@@ -32,7 +32,6 @@ window.NXRemote = (() => {
   let error = '', mode = '', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
   let trayDiscovered = null;
-  let confirmingElevation = false;
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -115,10 +114,15 @@ window.NXRemote = (() => {
     return segmented({label:'选择连接方式', action:'remote-mode', options,
       value: mode || 'relay', className:'remote-routes', attrs:`data-disabled="${!state.enabled}"`, disabled});
   }
-  // Metadata is optional: a device without it keeps its single-line row.
+  function permissionLabel(device) {
+    if (device.write === true) return '可远控';
+    if (device.write === false) return device.ledger === false ? '仅查看额度' : '只读账本';
+    return '';
+  }
   function deviceMeta(device) {
-    const parts = [];
+    const parts = [], permission = permissionLabel(device);
     if (device.retry) parts.push('<span class="remote-retry">保存失败，请再次移除</span>');
+    else if (permission) parts.push(permission);
     if (device.lastActive) parts.push('最近活跃 ' + esc(device.lastActive));
     else if (device.lastSeen) parts.push('最近活跃 ' + esc(device.lastSeen));
     if (device.mode && laneNames[device.mode]) parts.push(esc(laneNames[device.mode]));
@@ -126,7 +130,7 @@ window.NXRemote = (() => {
   }
   function deviceRow(device, usable, sharing=null) {
     if (sharing) {
-      const summary = '正在'+(sharing.control?'操控':'查看')+' '+esc(sharing.window);
+      const summary = [permissionLabel(device),'正在'+(sharing.control?'操控':'查看')+' '+esc(sharing.window)].filter(Boolean).join(' · ');
       return `<li class="remote-device" data-key="${esc(device.id)}" data-sharing="true">
         <div class="remote-device-copy"><span class="remote-device-icon">${icon('phone')}</span>
           <span class="remote-identity"><strong>${esc(device.name)}</strong>
@@ -176,42 +180,39 @@ window.NXRemote = (() => {
     if (!settings) return '';
     const toggle = (label, key, note='') => `<div class="remote-feature-row">
       <div><strong>${label}</strong>${note ? `<small>${note}</small>` : ''}</div>
-      ${command(settings[key] ? '开启' : '关闭', 'feature-toggle',
-        `role="switch" aria-checked="${settings[key]}" aria-label="${label}" data-feature="${key}" ${locked}`)}
+      ${window.NXComponents.switchButton({label,key,checked:settings[key],action:'remote-feature-toggle',
+        attrs:`data-feature="${key}" ${locked}`})}
     </div>`;
     const selected = new Set(settings.trayApps);
     const tray = [...new Set([...settings.trayApps, ...(trayDiscovered || [])])];
     const helperStates = {pending:'正在启动助手，请留意本机 Windows 提示', ready:'助手正在运行',
       denied:'未能启动，可关闭后重新开启', unavailable:'当前 Windows 策略或运行状态不支持启动助手'};
+    const appLabel = name => `<span class="remote-app-name" title="${esc(name)}">${esc(name)}</span>`;
     const noticeApps = settings.notificationApps.map(name => command(
-      esc(name)+' ×','notice-remove',`data-name="${esc(name)}" aria-label="移除 ${esc(name)}" ${locked}`
+      appLabel(name)+'<span aria-hidden="true">×</span>','notice-remove',`data-name="${esc(name)}" aria-label="移除 ${esc(name)}" ${locked}`
     )).join('');
     return `<section class="remote-devices" aria-labelledby="remote-features-title">
       <h3 id="remote-features-title" class="section-heading">远控设置</h3>
       <div class="remote-features surface-card">
         <div class="remote-feature">
-          ${toggle('电脑通知同步到手机','notifications','只同步应用名和新通知提示')}
-          <div class="remote-feature-apps">${noticeApps}
-            <input id="remote-notice-app" maxlength="96" aria-label="关注应用名称" placeholder="应用名称" ${locked}>
+          ${toggle('电脑通知同步到手机','notifications','仅提示应用名')}
+          <div class="remote-feature-apps">${noticeApps}</div>
+          <div class="remote-notice-entry">
+            <input id="remote-notice-app" maxlength="96" aria-label="关注应用名称" placeholder="应用名称">
             ${command('添加','notice-add',locked)}
           </div>
         </div>
         <div class="remote-feature">
           ${toggle('托盘常驻应用唤醒','tray')}
           <div class="remote-feature-apps">
-            ${tray.map(name => command(esc(name),'tray-select',
+            ${tray.map(name => command((selected.has(name)?icon('check'):'')+appLabel(name),'tray-select',
               `data-name="${esc(name)}" aria-pressed="${selected.has(name)}" ${locked}`)).join('')}
-            ${command('扫描托盘','tray-scan',locked)}
+            ${command('扫描托盘','tray-scan',locked,{className:'secondary'})}
             ${trayDiscovered?.length === 0 ? '<small role="status">未发现可唤醒的托盘应用</small>' : ''}
           </div>
         </div>
         <div class="remote-feature">
-          ${toggle('管理员窗口控制','elevated','已配对手机可按需操控管理员窗口，助手空闲后自动退出。')}
-          ${confirmingElevation ? `<div class="remote-feature-apps">
-            <small>确认后，助手将按本机 Windows UAC 策略启动，可能无需再次确认。</small>
-            ${command('取消','elevation-cancel',locked)}
-            ${command('确认开启','elevation-confirm',locked)}
-          </div>` : ''}
+          ${toggle('管理员窗口控制','elevated','允许远控手机操作管理员窗口')}
           ${settings.elevated && helperStates[state.elevationState] ? `<small role="status">${helperStates[state.elevationState]}</small>` : ''}
         </div>
       </div>
@@ -244,7 +245,7 @@ window.NXRemote = (() => {
       <div class="remote-decisions">
         <button type="button" data-action="remote-deny" ${attr}>拒绝</button>
         <button type="button" data-action="remote-readonly" aria-describedby="remote-permissions" title="只读额度和用量账本" ${attr}>只读账本</button>
-        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="允许手机读取账本、查看并操控窗口和整个屏幕" ${attr}>含远控</button>
+        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="允许手机读取账本、查看并操控窗口和整个屏幕" ${attr}>允许查看并操控屏幕</button>
       </div>
     </section>`;
   }
@@ -427,10 +428,8 @@ window.NXRemote = (() => {
   }
 
   function leave(api) {
-
     clearTimeout(pollTimer);
     ++generation;
-    confirmingElevation=false;
     const close = state.pair || state.pending?.length || state.issuing || running;
     state={...state,pair:null};
     waitingForRoute=false;
@@ -471,37 +470,42 @@ window.NXRemote = (() => {
     if (running) return;
     error = '';
     if (action==='tray-scan') return discoverTray(ctx);
-    if (action==='elevation-cancel' || action==='elevation-confirm') {
-      if (!confirmingElevation) return;
-      confirmingElevation = false;
-      if (action==='elevation-confirm') return perform(ctx,'configure-continuity',
-        {...state.continuitySettings,elevated:true,elevationConfirmed:true});
-      ctx.render();
-      return;
-    }
     if (['feature-toggle','notice-add','notice-remove','tray-select'].includes(action)) {
       const settings = {...state.continuitySettings};
       const {name,feature} = button.dataset;
       if (action==='feature-toggle') {
         if (feature==='elevated' && !settings.elevated) {
-          confirmingElevation = true;
-          ctx.render();
-          root.querySelector('[data-action="remote-elevation-confirm"]')?.focus();
-          return;
+          const epoch = generation;
+          const allowed = await ctx.confirm('允许有远控权限的手机控制管理员窗口？Windows 可能不再提示。');
+          if (epoch!==generation || !ctx.active()) return;
+          if (!allowed) {
+            root.querySelector('[data-feature="elevated"]')?.focus({preventScroll:true});
+            return;
+          }
+          return perform(ctx,'configure-continuity',
+            {...state.continuitySettings,elevated:true,elevationConfirmed:true});
         }
         settings[feature] = !settings[feature];
         if (feature==='elevated') settings.elevationConfirmed = false;
       }
+      const input = action==='notice-add' && root.querySelector('#remote-notice-app');
+      const draft = input?.value;
       if (action==='notice-add') {
-        const app = root.querySelector('#remote-notice-app')?.value.trim();
-        if (!app) {root.querySelector('#remote-notice-app')?.focus();return;}
-        if (settings.notificationApps.some(name=>name.toLowerCase()===app.toLowerCase())) return;
+        const app = draft?.trim();
+        if (!app) {input?.focus();return;}
+        const duplicate = settings.notificationApps.find(name=>name.toLowerCase()===app.toLowerCase());
+        if (duplicate) {
+          root.querySelector(`[data-action="remote-notice-remove"][data-name="${CSS.escape(duplicate)}"]`)?.focus();
+          return;
+        }
         settings.notificationApps = [...settings.notificationApps,app];
       }
       if (action==='notice-remove') settings.notificationApps = settings.notificationApps.filter(app=>app!==name);
       if (action==='tray-select') settings.trayApps = settings.trayApps.includes(name)
         ? settings.trayApps.filter(app=>app!==name) : [...settings.trayApps,name];
-      await perform(ctx,'configure-continuity',settings);
+      const saved = await perform(ctx,'configure-continuity',settings);
+      if (saved && input && input.value===draft && state.continuitySettings?.notificationApps.includes(draft.trim()))
+        input.value='';
       if (feature==='tray' && settings.tray && state.continuitySettings?.tray && ctx.active())
         await discoverTray(ctx);
       return;
@@ -608,6 +612,7 @@ window.NXRemote = (() => {
     if (!error && shouldPair()) return perform(ctx,'pair',{mode,automatic:true});
     ctx.render();
     checkIssuance(ctx);
+    return !error;
   }
 
   return {view, fadeOut, enter, tick, leave, handle};

@@ -16,6 +16,7 @@
   position:absolute; left:16px; right:16px; bottom:var(--status-dock-bottom,var(--toast-bottom-overlay));
   z-index:12; pointer-events:none;
 }
+.sheet:has(.login-browser-menu:not([inert])) > .status-dock { visibility:hidden; }
 .status-notification { --status-radius:calc(var(--status-height) * var(--control-radius-ratio));
   position:relative; height:var(--status-height); border-radius:var(--detail-row-radius,var(--status-radius));
   pointer-events:auto; }

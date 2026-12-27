@@ -1381,6 +1381,8 @@ impl Mobile {
                         ("id", Json::from(row.id.as_str())),
                         ("name", Json::from(row.name.as_str())),
                         ("mode", Json::from(row.mode.name())),
+                        ("write", Json::Bool(row.write)),
+                        ("ledger", Json::Bool(row.ledger)),
                         (
                             "live",
                             Json::Bool(
