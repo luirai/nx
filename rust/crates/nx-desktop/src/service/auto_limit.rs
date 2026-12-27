@@ -783,6 +783,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         trigger: "relay_preflight",
         recovering: false,
     });
+    use super::operations::RelaySnapshot;
     let snapshot_digest = |email: &str| {
         super::operations::relay_snapshot_digest(store, email, work.before.account_key.as_deref())
     };
@@ -845,10 +846,10 @@ fn prepare_candidates<H: HttpPort + Sync>(
         if email == *from || work.excluded.contains(&email) {
             continue;
         }
-        if let Some(digest) = snapshot_digest(&email) {
-            candidates.push((email, digest));
-        } else {
-            trace.get_mut(&email)?.reason = "credential_unavailable";
+        match snapshot_digest(&email) {
+            RelaySnapshot::Ready(digest) => candidates.push((email, digest)),
+            RelaySnapshot::Invalid => trace.get_mut(&email)?.reason = "credential_unavailable",
+            RelaySnapshot::Unreadable => trace.get_mut(&email)?.reason = "snapshot_unreadable",
         }
     }
     let mut candidates = candidates.into_iter();
@@ -948,15 +949,23 @@ fn prepare_candidates<H: HttpPort + Sync>(
     }
     let now = SystemClock.now_unix();
     quotas.retain(|q| {
+        let mut reason = "proof_expired_or_changed";
         let valid = q.email == *from
-            || cache.get(&q.email).is_some_and(|c| {
-                snapshot_digest(&q.email).is_some_and(|digest| {
-                    c.valid(&digest, Instant::now(), now) && allowed(&q.email, &digest)
-                })
-            });
+            || cache
+                .get(&q.email)
+                .is_some_and(|c| match snapshot_digest(&q.email) {
+                    RelaySnapshot::Ready(digest) => {
+                        c.valid(&digest, Instant::now(), now) && allowed(&q.email, &digest)
+                    }
+                    RelaySnapshot::Unreadable => {
+                        reason = "snapshot_unreadable";
+                        false
+                    }
+                    RelaySnapshot::Invalid => false,
+                });
         if !valid {
             if let Some(row) = trace.get_mut(&q.email) {
-                row.reason = "proof_expired_or_changed";
+                row.reason = reason;
             }
         }
         valid
@@ -972,7 +981,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         }
     });
     if let Some((pick, reason)) = picked.zip(invalid_pick) {
-        if reason != "preflight_not_reached"
+        if !matches!(reason, "preflight_not_reached" | "snapshot_unreadable")
             && (super::operations::clear_invalid_relay_pick(store, pick, reason)
                 || policy(store).is_some_and(|settings| settings.str_at("relay_pick").is_none()))
         {
@@ -1432,8 +1441,9 @@ mod tests {
             )
         };
         for (duration, pick, reason) in [
-            (300, active, "current_account"),
-            (10080, missing, "credential_unavailable"),
+            (300, active, Some("current_account")),
+            (10080, missing, Some("credential_unavailable")),
+            (300, missing, None),
         ] {
             let root =
                 std::env::temp_dir().join(format!("nx-zero-switch-{}", nx_vault::random_hex(8)));
@@ -1491,6 +1501,15 @@ mod tests {
             let watcher = service.auto_limit.as_mut().unwrap();
             watcher.admit_fresh_zero(&store, now);
             let work = watcher.queued.take().expect("fresh zero admission");
+            let lock = reason.is_none().then(|| {
+                use std::os::windows::fs::OpenOptionsExt;
+                store.write_snapshot(pick, auth(pick).as_bytes()).unwrap();
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(store.snapshot_path(pick).unwrap())
+                    .unwrap()
+            });
             watcher.plan = prepare_candidates(
                 &store,
                 work,
@@ -1503,8 +1522,13 @@ mod tests {
                 Some(standby)
             );
             let state = nx_vault::settings::read_state(&store.state_path()).unwrap();
-            assert_eq!(state.get("relay_pick"), Some(&Json::Null));
-            assert_eq!(state.str_at("relay_pick_clear_reason"), Some(reason));
+            if lock.is_some() {
+                assert_eq!(state.str_at("relay_pick"), Some(pick));
+            } else {
+                assert_eq!(state.get("relay_pick"), Some(&Json::Null));
+            }
+            assert_eq!(state.str_at("relay_pick_clear_reason"), reason);
+            drop(lock);
             assert!(service.poll_limit());
             assert_eq!(store.current_account().as_deref(), Some(standby));
             assert!(http.0.lock().unwrap().is_none());

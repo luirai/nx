@@ -91,16 +91,35 @@ pub(super) fn clear_invalid_relay_pick(store: &Store, pick: &str, reason: &'stat
     .is_ok()
 }
 
+pub(super) enum RelaySnapshot {
+    Ready(String),
+    Invalid,
+    Unreadable,
+}
+
 pub(super) fn relay_snapshot_digest(
     store: &Store,
     email: &str,
     origin_key: Option<&str>,
-) -> Option<String> {
-    let path = store.snapshot_path(email).ok()?;
-    let (raw, digest) = store.read_credential_file_with_fingerprint(&path).ok()?;
-    let (owner, _) = strict_login_identity(&raw).ok()?;
-    let key = crate::vault_store::credential_identity_key(&raw, email).ok()?;
-    (owner == email && Some(key.as_str()) != origin_key).then_some(digest)
+) -> RelaySnapshot {
+    let Ok(path) = store.snapshot_path(email) else {
+        return RelaySnapshot::Invalid;
+    };
+    let (raw, digest) = match store.try_read_credential_file_with_fingerprint(&path) {
+        Ok(value) => value,
+        Err(nx_vault::Error::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+            return RelaySnapshot::Unreadable;
+        }
+        Err(_) => return RelaySnapshot::Invalid,
+    };
+    let valid = strict_login_identity(&raw).is_ok_and(|(owner, _)| owner == email)
+        && crate::vault_store::credential_identity_key(&raw, email)
+            .is_ok_and(|key| Some(key.as_str()) != origin_key);
+    if valid {
+        RelaySnapshot::Ready(digest)
+    } else {
+        RelaySnapshot::Invalid
+    }
 }
 
 fn archives(store: &Store) -> Result<Vec<Json>> {

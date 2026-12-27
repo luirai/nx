@@ -84,6 +84,9 @@ impl Loopback {
         let thread = std::thread::spawn(move || {
             while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                 if let Ok((socket, _)) = listener.accept() {
+                    // Winsock inherits the listener's nonblocking mode. The
+                    // bounded read timeout in serve needs a blocking stream.
+                    socket.set_nonblocking(false).unwrap();
                     let (tx, script, requests) =
                         (tx.clone(), worker_script.clone(), worker_requests.clone());
                     std::thread::spawn(move || serve(socket, script, requests, tx, reset));
@@ -138,7 +141,7 @@ fn serve(
         .unwrap();
     let mut lines = BufReader::new(&mut socket);
     let mut line = String::new();
-    if lines.read_line(&mut line).unwrap_or(0) == 0 {
+    if !matches!(lines.read_line(&mut line), Ok(n) if n > 0) {
         return;
     }
     if !line.contains(PRIMARY_ENDPOINT) {
@@ -149,8 +152,10 @@ fn serve(
     let mut key = String::new();
     loop {
         line.clear();
-        if lines.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-            break;
+        match lines.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) if line.trim().is_empty() => break,
+            Ok(_) => {}
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("ChatGPT-Account-Id") {
@@ -432,20 +437,120 @@ fn external_roster_events_coalesce_without_a_database_watcher() {
         .unwrap();
     f.until(|f| scheduler(f).queue[Tier::Pool.index()][POOL].identity != previous);
     assert_eq!(f.clock.monotonic_ms(), 0);
-    f.store.write_live_raw(&auth(NEXT, "next")).unwrap();
-    f.pick_fixture(ACTIVE);
+    f.store.write_snapshot(POOL, &auth(POOL, "pool")).unwrap();
     f.pump();
     assert_eq!(scheduler(&f).roster.builds, 2);
     f.clock.set_monotonic(250);
+    f.pump();
+    assert_eq!(scheduler(&f).roster.builds, 3);
+    f.store.write_live_raw(&auth(NEXT, "next")).unwrap();
+    f.pick_fixture(ACTIVE);
+    f.clock.set_monotonic(500);
     f.until(|f| {
         scheduler(f).current.as_deref() == Some(NEXT)
             && scheduler(f).next.as_deref() == Some(ACTIVE)
     });
     nx_vault::accounts::write_accounts(f.store.order_path(), &[NEXT.to_owned()]).unwrap();
-    f.clock.set_monotonic(500);
+    f.clock.set_monotonic(750);
     f.until(|f| scheduler(f).queue.iter().map(|q| q.len()).sum::<usize>() == 1);
     assert!(scheduler(&f).next.is_none());
-    assert_eq!(f.clock.monotonic_ms(), 500);
+    assert_eq!(f.clock.monotonic_ms(), 750);
+}
+
+fn lock_fixture(path: impl AsRef<std::path::Path>) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn roster_retries_locked_accounts_until_readable_and_honors_real_empty_list() {
+    let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
+    f.pick_fixture(POOL);
+    f.pump();
+    let lock = lock_fixture(f.store.order_path());
+    f.clock.set_monotonic(2_000);
+    f.store.write_live_raw(&auth(NEXT, "next")).unwrap();
+    f.pump();
+    f.clock.set_monotonic(2_250);
+    f.pump();
+    assert_eq!(scheduler(&f).current.as_deref(), Some(ACTIVE));
+    assert_eq!(scheduler(&f).next.as_deref(), Some(POOL));
+    f.bridge.service_mut().get_data(false);
+    let state = nx_vault::settings::read_state(&f.store.state_path()).unwrap();
+    assert_eq!(state.str_at("relay_pick"), Some(POOL));
+    f.clock.set_monotonic(2_300);
+    drop(lock);
+    f.bridge
+        .service_mut()
+        .extra
+        .quota_jobs
+        .as_mut()
+        .unwrap()
+        .suspended = false;
+    f.pump();
+    assert!(scheduler(&f).running.iter().all(Option::is_none));
+    f.clock.set_monotonic(2_500);
+    f.pump();
+    assert_eq!(scheduler(&f).current.as_deref(), Some(NEXT));
+    f.until(|f| f.server.sent("next") > 0);
+    f.wait_for_delivery();
+    assert_eq!(f.server.sent("active"), 0);
+    nx_vault::accounts::write_accounts(f.store.order_path(), &[]).unwrap();
+    f.clock.set_monotonic(3_000);
+    f.until(|f| scheduler(f).queue.iter().all(|lane| lane.is_empty()));
+    let state = nx_vault::settings::read_state(&f.store.state_path()).unwrap();
+    assert_eq!(
+        state.str_at("relay_pick_clear_reason"),
+        Some("account_removed")
+    );
+}
+
+#[test]
+fn roster_retries_locked_pick_without_erasing_the_preference() {
+    let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
+    f.pick_fixture(NEXT);
+    f.pump();
+    assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
+    let lock = lock_fixture(f.store.snapshot_path(NEXT).unwrap());
+    f.store
+        .write_snapshot(POOL, &auth(POOL, "replacement"))
+        .unwrap();
+    f.pump();
+    f.clock.set_monotonic(250);
+    f.pump();
+    let panel = f.bridge.service_mut().get_data(false);
+    let state = nx_vault::settings::read_state(&f.store.state_path()).unwrap();
+    assert_eq!(state.str_at("relay_pick"), Some(NEXT));
+    assert_eq!(
+        panel
+            .get_path(&["settings", "relay_pick"])
+            .and_then(Json::as_str),
+        Some(NEXT)
+    );
+    let builds = scheduler(&f).roster.builds;
+    drop(lock);
+    f.clock.set_monotonic(500);
+    f.pump();
+    assert!(scheduler(&f).roster.builds > builds);
+    assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
+}
+
+#[test]
+fn roster_auth_event_bypasses_snapshot_coalescing() {
+    let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
+    f.pump();
+    f.store
+        .write_snapshot(POOL, &auth(POOL, "replacement"))
+        .unwrap();
+    f.until(|f| scheduler(f).roster.builds == 2);
+    f.clock.set_monotonic(10);
+    f.store.write_live_raw(&auth(NEXT, "next")).unwrap();
+    f.pump();
+    assert_eq!(scheduler(&f).current.as_deref(), Some(NEXT));
 }
 
 #[test]

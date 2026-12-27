@@ -416,6 +416,18 @@ fn report_shutdown_failure(reason: &str) {
     }
 }
 
+struct RelayView {
+    accounts: Json,
+    current: Option<String>,
+    recommended: Json,
+    automatic: Json,
+    order: Json,
+    updated: Json,
+    picked: Json,
+    accounts_readable: bool,
+    retry_pick: bool,
+}
+
 pub struct Service {
     extra: operations::Pending,
     bot_resume: Option<bot_resume::BotPoll>,
@@ -1157,14 +1169,17 @@ impl Service {
             },
             None => (Json::Array(Vec::new()), Json::Null),
         };
-        let accounts = self.public_accounts();
-        let current = self
-            .store
-            .as_ref()
-            .and_then(Store::current_account)
-            .map_or(Json::Null, Json::from);
-        let (recommended, automatic, order, updated, picked) =
-            self.relay_view(&accounts, current.as_str());
+        let RelayView {
+            accounts,
+            current,
+            recommended,
+            automatic,
+            order,
+            updated,
+            picked,
+            ..
+        } = self.relay_view();
+        let current = current.map_or(Json::Null, Json::from);
         let mut settings = self.settings.clone();
         settings.set("relay_pick", picked);
         #[cfg(windows)]
@@ -4543,9 +4558,7 @@ impl Service {
                 ])
             }
         };
-        let recommended = self
-            .relay_view(&self.public_accounts(), store.current_account().as_deref())
-            .0;
+        let recommended = self.relay_view().recommended;
         let target = recommended
             .as_str()
             .filter(|v| explicit.as_deref().is_none_or(|e| e == *v))
@@ -4762,10 +4775,15 @@ impl Service {
         }
     }
 
-    fn relay_view(&self, accounts: &Json, current: Option<&str>) -> (Json, Json, Json, Json, Json) {
+    fn relay_view(&self) -> RelayView {
         use nx_vault::quota::{
             automatic_targets, invalid_relay_pick, relay_candidates, AccountQuota,
         };
+        use operations::RelaySnapshot;
+        let roster = self.read_account_rows();
+        let accounts_readable = roster.is_some();
+        let (accounts, active) = roster.unwrap_or_else(|| (Json::Array(vec![]), None));
+        let current = active.as_deref();
         let rows = accounts.as_array().unwrap_or_default();
         let origin_key = self.store.as_ref().and_then(|store| {
             nx_vault::credential::credential_facts(store.auth_path())?.account_key
@@ -4793,6 +4811,7 @@ impl Service {
             .as_ref()
             .and_then(|store| nx_vault::settings::read_state(&store.state_path()).ok());
         let mut pending_pick = None;
+        let mut retry_pick = false;
         let picked = state
             .as_ref()
             .and_then(|state| state.get("relay_pick"))
@@ -4801,20 +4820,42 @@ impl Service {
             .filter(|pick| {
                 let row = rows.iter().find(|row| row.str_at("email") == Some(pick));
                 let reason = match row {
-                    _ if Some(*pick) == current => Some("current_account"),
-                    None => Some("account_removed"),
-                    Some(_) if excluded.iter().any(|email| email == pick) => Some("excluded"),
-                    Some(_) if self.store.as_ref().is_none_or(|store| {
-                        operations::relay_snapshot_digest(store, pick, origin_key.as_deref()).is_none()
-                    }) => Some("credential_unavailable"),
-                    Some(row) if row.get("fetched_at").is_none()
-                        && row.get("error_code").is_none()
-                        && row.bool_at("identity_verified") != Some(true) =>
-                    {
+                    _ if !accounts_readable => {
                         pending_pick = Some(*pick);
                         return false;
                     }
-                    Some(_) => invalid_relay_pick(pick, &quotas, current, &excluded, now),
+                    _ if Some(*pick) == current => Some("current_account"),
+                    None => Some("account_removed"),
+                    Some(_) if excluded.iter().any(|email| email == pick) => Some("excluded"),
+                    Some(row) => {
+                        let snapshot =
+                            self.store.as_ref().map_or(RelaySnapshot::Invalid, |store| {
+                                operations::relay_snapshot_digest(
+                                    store,
+                                    pick,
+                                    origin_key.as_deref(),
+                                )
+                            });
+                        match snapshot {
+                            RelaySnapshot::Invalid => Some("credential_unavailable"),
+                            RelaySnapshot::Unreadable => {
+                                pending_pick = Some(*pick);
+                                retry_pick = true;
+                                return false;
+                            }
+                            RelaySnapshot::Ready(_)
+                                if row.get("fetched_at").is_none()
+                                    && row.get("error_code").is_none()
+                                    && row.bool_at("identity_verified") != Some(true) =>
+                            {
+                                pending_pick = Some(*pick);
+                                return false;
+                            }
+                            RelaySnapshot::Ready(_) => {
+                                invalid_relay_pick(pick, &quotas, current, &excluded, now)
+                            }
+                        }
+                    }
                 };
                 if let Some(reason) = reason {
                     if let Some(store) = &self.store {
@@ -4845,42 +4886,56 @@ impl Service {
             .filter_map(|v| v.number_at("fetched_at"))
             .filter(|&ts| ts > 0.0 && ts <= now + 60.0)
             .max_by(f64::total_cmp);
-        (
-            recommended.map_or(Json::Null, Json::from),
-            automatic.map_or(Json::Null, Json::from),
-            Json::Array(
+        RelayView {
+            recommended: recommended.map_or(Json::Null, Json::from),
+            automatic: automatic.map_or(Json::Null, Json::from),
+            order: Json::Array(
                 order
                     .iter()
                     .map(|&i| Json::from(&quotas[i].email))
                     .collect(),
             ),
-            updated.map_or(Json::Null, Json::Float),
-            picked.or(pending_pick).map_or(Json::Null, Json::from),
-        )
+            updated: updated.map_or(Json::Null, Json::Float),
+            picked: picked.or(pending_pick).map_or(Json::Null, Json::from),
+            accounts,
+            current: active,
+            accounts_readable,
+            retry_pick,
+        }
     }
 
     fn public_accounts(&self) -> Json {
+        self.read_account_rows()
+            .map_or_else(|| Json::Array(vec![]), |(rows, _)| rows)
+    }
+
+    // Resolve the active identity against the same list used to build the
+    // rows. A failed read cannot establish that any account was removed.
+    fn read_account_rows(&self) -> Option<(Json, Option<String>)> {
         let Some(store) = self.store.as_ref() else {
             let emails = self
                 .unreadable_store
                 .as_ref()
                 .and_then(|store| store.read_accounts().ok())
                 .unwrap_or_default();
-            return Json::Array(
-                emails
-                    .into_iter()
-                    .map(|email| {
-                        Json::object([
-                            ("email", email.into()),
-                            ("ok", false.into()),
-                            ("error_code", "credential_unreadable".into()),
-                            ("windows", Json::Array(Vec::new())),
-                        ])
-                    })
-                    .collect(),
-            );
+            return Some((
+                Json::Array(
+                    emails
+                        .into_iter()
+                        .map(|email| {
+                            Json::object([
+                                ("email", email.into()),
+                                ("ok", false.into()),
+                                ("error_code", "credential_unreadable".into()),
+                                ("windows", Json::Array(Vec::new())),
+                            ])
+                        })
+                        .collect(),
+                ),
+                None,
+            ));
         };
-        let emails = store.read_accounts().unwrap_or_default();
+        let emails = store.read_accounts().ok()?;
         let state = nx_vault::settings::read_state(&store.state_path()).ok();
         let meta = state
             .as_ref()
@@ -4892,8 +4947,9 @@ impl Service {
             .and_then(|cache| cache.get("accounts"))
             .and_then(Json::as_array)
             .unwrap_or_default();
-        let current = store.current_account();
-        Json::Array(
+        let current =
+            nx_vault::accounts::current_account(store.snapshots_dir(), store.auth_path(), &emails);
+        let rows = Json::Array(
             emails
                 .iter()
                 .map(|email| {
@@ -4999,7 +5055,8 @@ impl Service {
                     row
                 })
                 .collect(),
-        )
+        );
+        Some((rows, current))
     }
 
     fn bump_revision(&mut self) {

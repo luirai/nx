@@ -1021,6 +1021,8 @@ impl Service {
         }
         if opened {
             self.quota_roster(&mut jobs, now, unix);
+        }
+        if opened && !jobs.roster.accounts_unreadable {
             if let Some(email) = jobs.current.clone() {
                 if jobs.queue[Tier::Active.index()]
                     .get(&email)
@@ -1042,9 +1044,24 @@ impl Service {
             return;
         };
         let reconcile_at = jobs.roster.arm(store, now);
-        let mut accounts = self.public_accounts();
-        let current = store.current_account();
-        let (recommended, _, order, _, picked) = self.relay_view(&accounts, current.as_deref());
+        let view = self.relay_view();
+        if !view.accounts_readable {
+            jobs.roster.defer_accounts(self.revision, now);
+            jobs.next_roster = reconcile_at;
+            return;
+        }
+        if view.retry_pick {
+            jobs.roster.retry(now);
+        }
+        let mut accounts = view.accounts;
+        let current = view.current;
+        let recommended = view.recommended;
+        let order = view.order;
+        let picked = if view.retry_pick {
+            Json::Null
+        } else {
+            view.picked
+        };
         let excluded = self
             .settings
             .get("auto_relay_excluded")
@@ -1140,6 +1157,9 @@ impl Service {
             }
             let now = self.ports.clock.monotonic_ms();
             self.quota_roster(&mut jobs, now, self.ports.clock.now_unix());
+            if jobs.roster.accounts_unreadable {
+                return Err("accounts_unavailable");
+            }
             if !foreground {
                 for name in accounts {
                     let pool = all && jobs.queue[Tier::Pool.index()].contains_key(&name);
@@ -1198,13 +1218,19 @@ impl Service {
             }
         }
         jobs.blocked = blocked;
-        if !blocked && !self.extra.pending_quota.is_empty() {
-            self.retry_quota_cache(&store, now);
-        }
         if !blocked
             && (jobs.roster.changed(&store, self.revision, now, unix) || now >= jobs.next_roster)
         {
             self.quota_roster(&mut jobs, now, unix);
+        }
+        // Keep the last queues and in-flight results intact until identity
+        // can be checked again, including foreground missing-account checks.
+        if jobs.roster.accounts_unreadable {
+            self.extra.quota_jobs = Some(jobs);
+            return;
+        }
+        if !blocked && !self.extra.pending_quota.is_empty() {
+            self.retry_quota_cache(&store, now);
         }
         for slot in 0..jobs.running.len() {
             jobs.complete(self, &store, slot, now, unix);

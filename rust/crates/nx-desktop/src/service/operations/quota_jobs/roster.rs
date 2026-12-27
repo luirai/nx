@@ -22,13 +22,13 @@ impl Sources {
         })
     }
 
-    fn changed(&mut self) -> std::io::Result<bool> {
+    fn changed(&mut self) -> std::io::Result<(bool, bool)> {
         // Drain both even when the first subscription has already fired.
         let accounts = self.accounts.changed(account_file)?;
         let login = self
             .login
             .changed(|name, _| name.eq_ignore_ascii_case("auth.json"))?;
-        Ok(accounts || login)
+        Ok((accounts, login))
     }
 }
 
@@ -56,6 +56,7 @@ pub(super) struct Roster {
     unix_due: Option<i64>,
     reconcile_at: u64,
     retry_at: Option<u64>,
+    pub(super) accounts_unreadable: bool,
     reattach_at: u64,
     #[cfg(test)]
     pub(super) builds: usize,
@@ -87,17 +88,19 @@ impl Roster {
         let mut changed = false;
         if let Some(sources) = &mut self.sources {
             match sources.changed() {
-                Ok(true) => {
+                Ok((accounts, login)) if accounts || login => {
                     // A writer can still have the file locked. Recheck once,
                     // coalescing the tail of an atomic replacement or burst.
                     // The first event runs immediately. During a burst keep
                     // the existing deadline, so writers cannot starve a check.
+                    // Never postpone a new login behind a snapshot burst.
+                    changed = login;
                     if self.retry_at.is_none_or(|due| now >= due) {
                         self.retry_at = Some(now.saturating_add(RETRY_MS));
                         changed = true;
                     }
                 }
-                Ok(false) => changed = &sources.store != store,
+                Ok(_) => changed = &sources.store != store,
                 Err(_) => {
                     self.sources = None;
                     self.reconcile_at = 0;
@@ -114,7 +117,20 @@ impl Roster {
             || self.unix_due.is_some_and(|due| unix >= due)
     }
 
+    pub(super) fn retry(&mut self, now: u64) {
+        let due = now.saturating_add(RETRY_MS);
+        self.retry_at = Some(self.retry_at.map_or(due, |old| old.min(due)));
+    }
+
+    pub(super) fn defer_accounts(&mut self, revision: u64, now: u64) {
+        self.accounts_unreadable = true;
+        self.revision = Some(revision);
+        self.unix_due = None;
+        self.retry(now);
+    }
+
     pub(super) fn built(&mut self, accounts: &Json, revision: u64, unix: i64) {
+        self.accounts_unreadable = false;
         #[cfg(test)]
         {
             self.builds += 1;

@@ -319,6 +319,15 @@ impl Store {
     /// Read a credential once and derive its on-disk fingerprint from the
     /// exact same bytes, avoiding a split read across credential and digest.
     pub fn read_credential_file_with_fingerprint(&self, path: &Path) -> Result<(Vec<u8>, String)> {
+        Ok(self.try_read_credential_file_with_fingerprint(path)?)
+    }
+
+    // Relay selection must distinguish I/O contention from a missing file
+    // before VaultError converts the underlying error to display text.
+    pub(crate) fn try_read_credential_file_with_fingerprint(
+        &self,
+        path: &Path,
+    ) -> nx_vault::Result<(Vec<u8>, String)> {
         let safe = atomic::assert_safe_path(path)?;
         let raw = fs::read(&safe)?;
         let fingerprint = sha256::digest_hex(&raw);
