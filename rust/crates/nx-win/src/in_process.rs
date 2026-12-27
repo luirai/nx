@@ -165,6 +165,17 @@ fn device() -> io::Result<(Com, Com)> {
     Ok((Com::take(device)?, Com::take(context)?))
 }
 
+fn capture_device(device: &Com) -> io::Result<Closable> {
+    let dxgi = device.query(guid(0x54ec77fa137744e68c3288fd5f44c84c))?;
+    let mut winrt = null_mut();
+    // SAFETY: dxgi owns an IDXGIDevice and winrt is a valid out pointer.
+    check(
+        unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi.raw(), &mut winrt) },
+        "CreateDirect3D11DeviceFromDXGIDevice",
+    )?;
+    Ok(Closable(Com::take(winrt)?))
+}
+
 fn pool_factory() -> io::Result<Com> {
     factory(
         "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
@@ -320,6 +331,9 @@ pub struct WgcSource {
     pointer_overlay: bool,
     pool: Closable,
     staging: Option<(TextureDesc, Com)>,
+    // Fields drop in declaration order. The pool must finish before we close
+    // its private WinRT device; the native D3D11 device outlives both.
+    _winrt: Closable,
     context: Com,
     device: Com,
     target: WindowId,
@@ -380,14 +394,7 @@ impl WgcSource {
         verify_window(target)?;
         let apartment = Apartment::open()?;
         let (device, context) = device()?;
-        let dxgi = device.query(guid(0x54ec77fa137744e68c3288fd5f44c84c))?;
-        let mut winrt = null_mut();
-        // SAFETY: dxgi owns an IDXGIDevice and winrt is a valid out pointer.
-        check(
-            unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi.raw(), &mut winrt) },
-            "CreateDirect3D11DeviceFromDXGIDevice",
-        )?;
-        let winrt = Com::take(winrt)?;
+        let winrt = capture_device(&device)?;
         let interop = item_factory()?;
         let iid = guid(0x79c3f95b31f74ec2a464632ef5d30760);
         let mut item = null_mut();
@@ -426,7 +433,7 @@ impl WgcSource {
             }
             check(
                 com!(factory.raw(), 6, (Raw, i32, i32, Size, *mut Raw) -> Hr,
-                winrt.raw(), 87, 2, size, &mut pool),
+                winrt.0.raw(), 87, 2, size, &mut pool),
                 "CreateFreeThreaded",
             )?;
             (item, Closable(Com::take(pool)?))
@@ -443,6 +450,7 @@ impl WgcSource {
             pointer_overlay,
             pool,
             staging: None,
+            _winrt: winrt,
             context,
             device,
             target,
@@ -665,18 +673,30 @@ mod audit_capture {
 
     #[test]
     #[ignore = "requires a Windows graphics capture host with a hardware D3D11 device"]
+    fn capture_owner_closes_the_winrt_device() -> io::Result<()> {
+        let _apartment = Apartment::open()?;
+        let (device, _context) = device()?;
+        let owner = capture_device(&device)?;
+        // A remaining WinRT reference must not keep the GPU device usable.
+        let witness = owner.0.query(guid(0xa37624ab8d5f46509d3e9eae3d9bc670))?;
+        let trim = || {
+            // SAFETY: IDirect3DDevice::Trim is the first method after IInspectable.
+            unsafe { com!(witness.raw(), 6, () -> Hr) }
+        };
+        check(trim(), "Trim before drop")?;
+        drop(owner);
+        const RO_E_CLOSED: Hr = 0x80000013u32 as Hr;
+        assert_eq!(trim(), RO_E_CLOSED);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Windows graphics capture host with a hardware D3D11 device"]
     fn dropping_the_owner_closes_a_live_frame_pool() -> io::Result<()> {
         // No capture item or session: never capture an actual window.
         let _apartment = Apartment::open()?;
         let (device, _context) = device()?;
-        let dxgi = device.query(guid(0x54ec77fa137744e68c3288fd5f44c84c))?;
-        let mut winrt = null_mut();
-        // SAFETY: dxgi is an IDXGIDevice and winrt is writable.
-        check(
-            unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi.raw(), &mut winrt) },
-            "CreateDirect3D11DeviceFromDXGIDevice",
-        )?;
-        let winrt = Com::take(winrt)?;
+        let winrt = capture_device(&device)?;
         let factory = pool_factory()?;
         let mut raw = null_mut();
         let size = Size {
@@ -687,7 +707,7 @@ mod audit_capture {
         check(
             unsafe {
                 com!(factory.raw(), 6, (Raw, i32, i32, Size, *mut Raw) -> Hr,
-                winrt.raw(), 87, 2, size, &mut raw)
+                winrt.0.raw(), 87, 2, size, &mut raw)
             },
             "CreateFreeThreaded",
         )?;
@@ -696,7 +716,9 @@ mod audit_capture {
         let witness = owner.0.query(guid(0x24eb6d221975422e82e7780dbd8ddf24))?;
         let recreate = || {
             // SAFETY: slot 6 is IDirect3D11CaptureFramePool::Recreate.
-            unsafe { com!(witness.raw(), 6, (Raw, i32, i32, Size) -> Hr, winrt.raw(), 87, 2, size) }
+            unsafe {
+                com!(witness.raw(), 6, (Raw, i32, i32, Size) -> Hr, winrt.0.raw(), 87, 2, size)
+            }
         };
         check(recreate(), "Recreate before drop")?;
         drop(owner);
