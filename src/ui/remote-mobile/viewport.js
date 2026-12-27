@@ -9,32 +9,42 @@ function padFeedback(){
   const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({canvas,ink:canvas.getContext('2d')}));
   if(edges.some(({ink})=>!ink)||!window.ResizeObserver)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-  let width=0,height=0,position=0,goal=0,frame=0,last=0;
+  let width=0,height=0,position=0,goal=0,side,frame=0,last=0;
   function paint(now){
     frame=0;
     if(!width||!height)return;
     const dt=Math.min(50,now-last);
     last=now;
     const remaining=goal-position;
-    position+=reduced.matches||Math.abs(remaining)<.025?remaining:remaining*(1-Math.exp(-dt/32));
-    const gap=Math.min(15,height/13),center=height*.52;
+    position+=reduced.matches||Math.abs(remaining)<.1?remaining:remaining*(1-Math.exp(-dt/36));
+    const gap=Math.min(15,height/13),center=height/2;
     for(const {canvas,ink} of edges){
       ink.clearRect(0,0,width,height);
       const x=canvas.dataset.side==='left'?15:width-15;
+      const active=!reduced.matches&&canvas.dataset.side===side;
       for(let i=-5;i<=5;i++){
-        const weight=Math.max(0,1-Math.abs(i-position)/1.9);
-        ink.fillStyle='rgba(24,24,24,'+(.19+weight*(position ? .66 : .18))+')';
+        const taper=(1-Math.abs(i)/5)**1.12;
+        const y=center+i*gap;
+        const distance=(y-position)/gap;
+        const lift=active?Math.exp(-.5*distance*distance):0;
+        ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
         ink.beginPath();
-        ink.arc(x,center+i*gap,1.65+weight*(position?1.15:.3),0,2*Math.PI);
+        ink.arc(x,y,(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
         ink.fill();
       }
     }
     if(position!==goal)frame=requestAnimationFrame(paint);
   }
-  function drawTicks(lift=0){
-    goal=Math.max(-5,Math.min(5,lift/7));
+  function drawTicks(edge,y=0){
+    // The contact is measured from the canvas top, independent of where a
+    // stroke started. Read geometry only on pointerdown, never on each move.
+    const half=Math.min(15,height/13)*5;
+    goal=height/2+Math.max(-half,Math.min(half,y-height/2));
+    if(edge!==side||!edge)position=goal;
+    side=edge;
     if(!frame)frame=requestAnimationFrame(paint);
   }
+  reduced.addEventListener('change',()=>{if(!frame)frame=requestAnimationFrame(paint)});
   new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
     width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
@@ -550,14 +560,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const rect=direct()?null:origin.getBoundingClientRect();
     padWidth=rect?.width||0;
     // The initial contact owns the entire stroke, even outside the visible grip.
-    let edge;
+    let edge,edgeTop;
     if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3){
       const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
       const right=$('#edgeWheel').getBoundingClientRect();
+      edgeTop=left.top;
       if(e.clientX<=left.right)edge='left';
       else if(e.clientX>=right.left)edge='right';
     }
-    swipe={line:e.clientY,edge};
+    swipe={line:e.clientY,edge,edgeTop};
     gestureLease=controlled&&inputLease();
     if(gestureLease&&meta.size[0]>=2300&&e.pointerType==='touch'&&
        !matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -572,6 +583,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(swipe.edge){
       clearPrecision(false);
       track.dataset.edgeScroll=edge;
+      feedback?.drawTicks(edge,e.clientY-edgeTop);
       return;
     }
     if(gestureLease&&!secondary)hold=setTimeout(()=>{
@@ -594,7 +606,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       if(!moved&&Math.abs(e.clientY-start.clientY)<6)return;
       const previous=moved?prev.clientY:start.clientY;
       moved=true;
-      feedback?.drawTicks(e.clientY-start.clientY);
+      feedback?.drawTicks(swipe.edge,e.clientY-swipe.edgeTop);
       return scrollMove(e.clientY,previous,e.timeStamp);
     }
     if(two?.tap){

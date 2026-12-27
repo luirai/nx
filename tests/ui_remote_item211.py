@@ -2007,6 +2007,233 @@ def check_tray_wake_receipt(browser):
         context.close()
 
 
+def check_foreground_intent(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        first = select_editor(page)
+        grant(page, first)
+        keyboard = page.locator('#keyboard')
+        pill = page.locator('#dynamicPill')
+        sequence = 1
+        paint_id = 1
+        touch = touch_points(page)
+
+        def status(reason, target='input_unavailable'):
+            nonlocal sequence
+            sequence += 1
+            message = dict(type='targetStatus', state='VIEWING', windowId='editor',
+                           epoch=first['epoch'], media_epoch=first['media_epoch'], generation=first['generation'],
+                           protection=first['protection'], hostInstanceId='desktop', statusSeq=sequence,
+                           revision=sequence, inputReady=not reason, inputPaused=reason, retryable=False)
+            if target:
+                message['targetState'] = target
+            page.evaluate('deliver', message)
+
+        def count():
+            return page.evaluate("commands.filter(m=>m.type==='acquire').length")
+
+        def paint():
+            nonlocal paint_id
+            paint_id += 1
+            page.evaluate('async id=>feed(await records({id}))', paint_id)
+            page.wait_for_timeout(90)
+
+        def center(selector):
+            box = page.locator(selector).bounding_box()
+            return box['x']+box['width']/2, box['y']+box['height']/2
+
+        for action, reason in (('pad', 'focus_lost'), ('trackpad', 'occluded'), ('rail', 'local_input'),
+                               ('move', 'focus_lost'), ('wheel', 'focus_lost'), ('keyboard', 'occluded'),
+                               ('typing', 'focus_lost'),
+                               ('shortcut', 'occluded')):
+            if action in ('typing','shortcut'):
+                fn_bar(page)
+            n = count()
+            if action=='move':
+                page.mouse.move(*center('#trackpad'))
+                page.mouse.down()
+            status(reason, None if action=='pad' else 'input_unavailable')
+            expect(keyboard).to_be_disabled()
+            expect(page.locator('#plane canvas')).to_be_visible()
+            expect(page.locator('#stateCard')).to_be_hidden()
+            expect(pill).not_to_contain_text('此窗口无法远程输入')
+            if action=='trackpad':
+                page.wait_for_timeout(2100)  # Occlusion can stop frame delivery.
+            else:
+                paint()
+            if action!='move':
+                page.mouse.move(*center('#trackpad'))
+            page.wait_for_timeout(310)
+            assert count() == n, (action, 'passive activation')
+            if action=='rail':
+                x, y = center('#edgeWheel')
+                touch('Start', (x,y))
+                touch('Move', (x,y+24))
+                touch('End')
+            elif action=='move':
+                x, y = center('#trackpad')
+                page.mouse.move(x+28, y, steps=3)
+                page.mouse.up()
+            elif action=='wheel':
+                page.mouse.wheel(0, 64)
+            elif action=='typing':
+                page.locator('#systemText').press('a')
+            elif action=='shortcut':
+                page.touchscreen.tap(*center('#arrowKeys button:first-child'))
+            else:
+                page.touchscreen.tap(*center('#'+action))
+            claim = page.wait_for_function("n=>commands.filter(m=>m.type==='acquire')[n]", arg=n,
+                                           timeout=1300).json_value()
+            assert claim['activate'] is True and claim['automatic'] is False and claim['frameId']==paint_id, claim
+            assert all(claim[k]==first[k] for k in ('media_epoch','windowId','epoch','generation','protection'))
+            if action=='pad':
+                page.touchscreen.tap(*center('#pad'))
+                page.wait_for_timeout(320)
+                page.touchscreen.tap(*center('#pad'))
+                assert count()==n+1
+                # A host can report a visible window before it has a fresh
+                # foreground sample. That snapshot must not cancel the claim.
+                status('capture_wait', 'ready')
+                status('stale_frame', 'ready')
+                paint()
+                status(None, 'ready')
+            expect(keyboard).to_be_disabled()
+            sequence += 1
+            page.evaluate("""([r,revision])=>deliver({...r,type:'acquired',state:'CONTROLLING',revision,
+                leaseId:'fresh-'+revision,inputAck:'lease-v1',inputReady:true,
+                targetState:'ready',hostInstanceId:'desktop',statusSeq:revision})""", [claim,sequence])
+            if action!='pad':
+                expect(keyboard).to_be_disabled()
+                if action=='wheel':
+                    paint_id += 1
+                    page.evaluate("async id=>feed(await records({id,kind:'repeat'}))", paint_id)
+                    page.wait_for_timeout(80)
+                    expect(keyboard).to_be_disabled()
+                paint()
+            expect(keyboard).to_be_enabled()
+            if action=='keyboard':
+                expect(page.locator('#systemText')).to_be_focused()
+            assert count()==n+1 and page.evaluate('opens')==1
+            assert not page.evaluate("commands.filter(m=>['tap','wheel','key','text','move','mouse_down'].includes(m.type))")
+        page.touchscreen.tap(*center('#trackpad'))  # dismiss the keyboard
+        page.touchscreen.tap(*center('#trackpad'))
+        tap = page.wait_for_function("()=>commands.find(m=>m.type==='tap')").json_value()
+        assert tap['leaseId']==f'fresh-{sequence}' and tap['frameId']==paint_id
+        # A legacy host can refuse while the PC user is still active.
+        # No automatic replay or second claim until the next deliberate gesture.
+        status('local_input')
+        paint()
+        page.wait_for_timeout(320)
+        n = count()
+        page.touchscreen.tap(*center('#trackpad'))
+        denied = page.wait_for_function("n=>commands.filter(m=>m.type==='acquire')[n]", arg=n).json_value()
+        page.evaluate("r=>deliver({...r,type:'focus',state:'VIEWING',error:'local_input'})", denied)
+        page.touchscreen.tap(*center('#trackpad'))
+        paint()
+        page.wait_for_timeout(350)
+        assert count()==n+1
+        page.touchscreen.tap(*center('#trackpad'))
+        retry = page.wait_for_function("n=>commands.filter(m=>m.type==='acquire')[n+1]", arg=n).json_value()
+        page.evaluate("r=>deliver({...r,type:'rejected',error:'focus_lost'})", retry)
+        page.wait_for_timeout(325)
+        assert count()==n+2
+        page.touchscreen.tap(*center('#trackpad'))
+        page.wait_for_function("n=>commands.filter(m=>m.type==='acquire').length===n+3", arg=n, timeout=850)
+        assert not errors, errors
+    finally:
+        context.close()
+
+    for reason, text in (('elevated','管理员权限'),('locked','电脑已锁定')):
+        context, page, errors = setup(browser, 'light')
+        try:
+            page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+            first = select_editor(page)
+            grant(page, first)
+            status(reason, reason)
+            expect(page.locator('#dynamicPill')).to_contain_text(text)
+            expect(page.locator('#keyboard')).to_be_disabled()
+            for _ in range(2):
+                page.touchscreen.tap(*center('#trackpad'))
+                page.wait_for_timeout(320)
+            assert count()==1 and not errors, errors
+        finally:
+            context.close()
+    print('Explicit foreground acquisition waits for a new paint, never replays input or overrides protection')
+
+
+def check_scroll_rail(browser, output=None):
+    photos = []
+    for theme in ('light', 'dark'):
+        context, page, errors = setup(browser, theme, reduced_motion='no-preference')
+        try:
+            stage(page)
+            settle(page.locator('#work'))
+            touch = touch_points(page)
+            rails = page.locator('.edge-wheel')
+
+            def profile():
+                # Measure the rendered canvas, including subpixel edge coverage.
+                return rails.evaluate_all("""rails=>rails.map(c=>{
+                  const w=c.width,h=c.height,p=c.getContext('2d').getImageData(0,0,w,h).data;
+                  const gap=Math.min(15*c.width/c.clientWidth,h/13);
+                  return Array.from({length:11},(_,i)=>{
+                    const y=h/2+(i-5)*gap;
+                    let mass=0,peak=0;
+                    for(let row=Math.round(y-gap/2);row<Math.round(y+gap/2);row++)
+                      for(let x=0;x<w;x++){
+                        const a=p[(row*w+x)*4+3];
+                        mass+=a;peak=Math.max(peak,a);
+                      }
+                    return [Math.sqrt(mass/peak*4/Math.PI)*c.clientWidth/w,peak];
+                  });
+                })""")
+
+            for index, side in enumerate(('left', 'right')):
+                box = rails.nth(index).bounding_box()
+                x = box['x'] + (15 if not index else box['width']-15)
+                mid = box['y'] + box['height']/2
+                gap = min(15, box['height']/13)
+                touch('Start', (x, mid-2*gap))
+                expect(page.locator('#trackpad')).to_have_attribute('data-edge-scroll', side)
+                page.wait_for_timeout(150)
+                top = profile()
+                baseline = top[1-index]
+                for half in (baseline[:6], baseline[5:][::-1]):
+                    assert all(a < c and b < d for (a, b), (c, d) in zip(half, half[1:])), half
+                    assert 1 <= half[0][0] <= 1.8 and 5.2 <= half[-1][0] <= 5.8, half
+                assert all(abs(a-c)<.25 and abs(b-d)<=3 for (a,b),(c,d) in zip(baseline,baseline[::-1])), baseline
+                touch('Move', (x, mid+2*gap))
+                page.wait_for_timeout(200)
+                bottom = profile()
+                for active, other, i in ((top, bottom, 3), (bottom, top, 7)):
+                    assert all(a>b for a,b in zip(active[index][i], other[index][i])), (active,other)
+                if output and index:
+                    touch('Move', (x, mid))
+                    page.wait_for_timeout(200)
+                    photo = shoot(page)
+                    scale = photo.width/page.viewport_size['width']
+                    y = round((page.locator('#trackpad').bounding_box()['y']-58)*scale)
+                    photos.append(photo.crop((0, y, photo.width, photo.height)))
+                page.emulate_media(reduced_motion='reduce')
+                page.wait_for_timeout(80)
+                frozen = profile()
+                touch('Move', (x, mid-2*gap))
+                page.wait_for_timeout(100)
+                assert profile() == frozen, (profile(),frozen)
+                assert frozen[0] == frozen[1], frozen
+                assert all(abs(a-c)<.25 and abs(b-d)<=3
+                           for (a,b),(c,d) in zip(frozen[0],frozen[0][::-1])), frozen
+                touch('End')
+                page.emulate_media(reduced_motion='no-preference')
+            assert not errors, errors
+        finally:
+            context.close()
+    if output:
+        montage(photos, output/'04-scroll-rail-taper.png')
+    print('Both rails taper symmetrically, follow contact and stay static with reduced motion')
+
+
 def check_same_epoch_lifecycle(browser):
     context, page, errors = setup(browser, 'light')
     try:
@@ -2115,7 +2342,7 @@ def check_same_epoch_lifecycle(browser):
         grant_claim(fourth, 4)
 
         status('focus_lost')
-        expect(pill).to_contain_text('等待窗口回到电脑前台')
+        expect(pill).not_to_contain_text('等待窗口回到电脑前台')
         expect(keyboard).to_be_disabled()
         expect(canvas).to_be_visible()
         status('ready')
@@ -2227,6 +2454,8 @@ if __name__ == '__main__':
         check_theme_and_tray(chrome, destination)
         check_landscape_notice(chrome)
         check_long_notice(chrome)
+        check_foreground_intent(chrome)
+        check_scroll_rail(chrome, destination)
         check_island_morph(chrome)
         check_notification_island(chrome, destination)
         check_tray_wake_receipt(chrome)
