@@ -77,7 +77,7 @@ fs.mkdirSync(output,{recursive:true});
         assert(Math.abs(center.dx)<.2&&Math.abs(center.dy)<.2);
         const clear=page.locator('[data-action="resume-clear"]');await hover(clear);await clear.click();
         assert.equal(await clear.innerText(),'确认');assert.equal(await clear.evaluate(node=>getComputedStyle(node).fontWeight),'550');
-        await page.keyboard.press('Escape');assert.equal(await clear.innerText(),'');
+        await page.keyboard.press('Escape');assert.equal(await clear.innerText(),'清理');
         assert.equal(await page.evaluate(async()=>{const history=await NXDemo.call('get_resume_details');return history.flatMap(s=>s.items).length;}),7);
         await clear.click();await clear.click();await page.waitForSelector('.resume-inline-row',{state:'detached'});
         assert.equal(await page.evaluate(()=>NXPreview.info().page),'settings');

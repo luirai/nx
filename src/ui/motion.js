@@ -167,7 +167,7 @@
   const primaryControl = surface => {
     // Keep login actions seated in their rail while the form and CTA change.
     if (!surface || ['remote','add','reauth'].includes(surface.dataset.page)) return null;
-    for (const node of surface.querySelectorAll('.primary, .relay')) {
+    for (const node of surface.querySelectorAll('.primary, .relay, .detail-actions.is-current .current-status')) {
       if(node.parentNode?.classList.contains('vault-form-footer'))continue;
       const value=capturePart(node,surface);
       if (value) return {node,...value,r:parseFloat(getComputedStyle(node).borderRadius)||0};

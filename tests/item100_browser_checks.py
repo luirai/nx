@@ -42,7 +42,11 @@ def check(browser, output, theme, dpr):
     dock = page.locator('#home > .status-dock')
     rows = page.locator('.account-list > .row')
     region = page.locator('.account-list')
-    list_size = region.evaluate('n=>[n.clientHeight,n.scrollHeight]')
+    def list_metrics():
+        return region.evaluate("""n=>[n.clientHeight,n.scrollHeight,
+            parseFloat(getComputedStyle(n).paddingBottom),n.scrollTop]""")
+
+    base_height, base_scroll, base_padding, _ = list_metrics()
     def capture(name, count, bottom=False):
         region.evaluate("""(n,bottom)=>n.scrollTop=bottom?n.scrollHeight:0""", bottom)
         page.wait_for_function("()=>document.querySelector('.account-list').dataset.fadeBottom==='0'" if bottom else
@@ -57,7 +61,10 @@ def check(browser, output, theme, dpr):
         }""")
         print(theme, dpr, name, height, visible, flush=True)
         assert height >= 142 and visible == count
-        assert region.evaluate('n=>[n.clientHeight,n.scrollHeight]') == list_size
+        viewport, extent, padding, _ = list_metrics()
+        assert viewport == base_height
+        assert extent - base_scroll == padding - base_padding
+        assert (padding > base_padding) == (count == 2)
         assert dock.is_hidden()==(count==3)
         if count==2:
             assert dock.evaluate("""d=>Math.abs(document.querySelector('#home [data-action-rail]').getBoundingClientRect().top
@@ -75,7 +82,25 @@ def check(browser, output, theme, dpr):
         assert text in dock.inner_text()
         capture(mode+'-top', 2)
         capture(mode+'-bottom', 2, True)
+    before = list_metrics()
+    box = rows.last.bounding_box()
     dock.locator('.status-dismiss').click()
+    dock.wait_for(state='hidden')
+    page.evaluate('NXPreview.refresh()')
+    assert list_metrics() == before
+    assert rows.last.bounding_box() == box
+    assert rows.last.evaluate("""row=>{
+        const r=row.getBoundingClientRect();
+        return row.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+    }""")
+    region.evaluate('n=>n.scrollTop-=16')
+    page.wait_for_function("""padding=>parseFloat(getComputedStyle(document.querySelector(
+        '.account-list')).paddingBottom)===padding""", arg=before[2]-16, timeout=2000)
+    assert list_metrics() == [base_height, before[1]-16, before[2]-16, before[3]-16]
+    region.evaluate('n=>n.scrollTop=0')
+    page.wait_for_function("""height=>document.querySelector('.account-list').scrollHeight===height""",
+                           arg=base_scroll, timeout=2000)
+    assert list_metrics() == [base_height, base_scroll, base_padding, 0]
     rows.last.click()
     page.evaluate("async()=>{window.resumeId='next';await NXPreview.refresh()}")
     detail = page.locator('#sheet .status-dock')

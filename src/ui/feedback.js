@@ -105,12 +105,22 @@ window.NXFeedback = (() => {
       }
       const list=surface.querySelector('.roster .account-list');
       if(list){
-        const overlap=host.hidden||host.inert ? 0 :
+        const hidden=host.hidden||host.inert;
+        const overlap=hidden ? 0 :
           (list.getBoundingClientRect().bottom-bounds.bottom)/(bounds.height/surface.offsetHeight)
             +bottom+host.offsetHeight+6;
-        const space=Math.max(0,Math.ceil(overlap))+'px';
-        if(list.style.getPropertyValue('--notice-space')!==space)
-          list.style.setProperty('--notice-space',space);
+        // Only the unused distance below the viewport can be removed without
+        // clamping scrollTop. Release the remainder as the user scrolls up.
+        let tail=0;
+        if(hidden && list.scrollTop>0){
+          const unused=list.scrollHeight-list.clientHeight-list.scrollTop;
+          tail=Math.max(0,Math.ceil(parseFloat(getComputedStyle(list).paddingBottom)-unused));
+          if(tail)list.addEventListener('scroll',schedule,{once:true,passive:true});
+        }
+        // Home survives markup patches that reset the list's inline styles.
+        for(const [key,value] of [['--notice-space',Math.max(0,Math.ceil(overlap))],['--notice-tail',tail]]){
+          if(surface.style.getPropertyValue(key)!==value+'px')surface.style.setProperty(key,value+'px');
+        }
       }
     }
     function paint(next,html=''){

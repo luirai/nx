@@ -266,8 +266,9 @@ button.remote-refresh-btn {
 .remote-app-name + span, .remote-feature-apps .icon { flex:none; }
 .remote-feature-apps [aria-pressed="true"] { background:var(--surface-2); }
 .remote-notice-entry { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-3); }
-.remote-notice-entry input, .remote-notice-entry .control { height:28px; }
+.remote-notice-entry .control { --control-size:28px; }
 .remote-notice-entry input {
+  height:28px;
   min-width:0; color:var(--ink); background:var(--surface-field); font-size:var(--font-body);
   border:var(--surface-stroke); border-radius:var(--radius-compact); padding:4px 8px;
 }
