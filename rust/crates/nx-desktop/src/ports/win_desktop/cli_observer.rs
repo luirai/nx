@@ -2,7 +2,7 @@
 //! SystemBasicProcessInformation omits thread and timing data on recent Windows 11.
 //! https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation
 
-use super::{cli_in_session, codex_processes, current_session_id, PortError, CLI_NAMES};
+use super::{cli_in_session, current_session_id, toolhelp_processes_in_session, PortError, CLI_NAMES};
 use std::ffi::{c_char, c_void};
 use std::mem::{size_of, size_of_val};
 
@@ -48,9 +48,14 @@ impl Default for CliObserver {
 
 impl CliObserver {
     pub(crate) fn scan(&mut self) -> Result<Vec<u32>, PortError> {
-        match self.candidates(CLI_NAMES) {
-            Some(pids) => cli_in_session(current_session_id()?, pids),
-            None => codex_processes(),
+        self.scan_named(CLI_NAMES)
+    }
+
+    fn scan_named(&mut self, names: &[&str]) -> Result<Vec<u32>, PortError> {
+        let session = current_session_id()?;
+        match self.candidates(names) {
+            Some(pids) => cli_in_session(session, pids),
+            None => toolhelp_processes_in_session(names, session),
         }
     }
 
@@ -85,7 +90,8 @@ impl CliObserver {
                     return parse(bytes, names);
                 }
                 LENGTH_MISMATCH if capacity < MAX_BYTES && used <= MAX_BYTES => {
-                    self.storage.resize((2 * capacity).max(used).div_ceil(8), 0);
+                    let next_capacity = (2 * capacity).max(used).min(MAX_BYTES);
+                    self.storage.resize(next_capacity.div_ceil(8), 0);
                 }
                 INVALID_CLASS => {
                     self.query = None;
@@ -250,6 +256,99 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_buffer_cannot_grow_past_its_limit() {
+        unsafe extern "system" fn needs_more(
+            _: u32,
+            _: *mut c_void,
+            _: u32,
+            used: *mut u32,
+        ) -> i32 {
+            // SAFETY: candidates passes a writable length slot.
+            unsafe { *used = 4 * 1024 * 1024 };
+            0xc0000004u32 as i32
+        }
+        let mut observer = CliObserver {
+            query: Some(needs_more),
+            storage: vec![0; 3 * 1024 * 1024 / 8],
+        };
+        assert!(observer.candidates(CLI_NAMES).is_none());
+        assert_eq!(size_of_val(observer.storage.as_slice()), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn unsupported_failed_and_malformed_queries_use_real_toolhelp() {
+        unsafe extern "system" fn unsupported(_: u32, _: *mut c_void, _: u32, _: *mut u32) -> i32 {
+            0xc0000003u32 as i32
+        }
+        unsafe extern "system" fn failed(_: u32, _: *mut c_void, _: u32, _: *mut u32) -> i32 {
+            0xc0000001u32 as i32
+        }
+        unsafe extern "system" fn malformed(_: u32, _: *mut c_void, _: u32, used: *mut u32) -> i32 {
+            // SAFETY: candidates passes a writable length slot.
+            unsafe { *used = 1 };
+            0
+        }
+        let path = std::env::current_exe().unwrap();
+        let names = [path.file_name().unwrap().to_str().unwrap()];
+        let pid = std::process::id();
+        for query in [
+            None,
+            Some(unsupported as Query),
+            Some(failed),
+            Some(malformed),
+        ] {
+            let mut observer = CliObserver {
+                query,
+                storage: Vec::new(),
+            };
+            assert!(observer.scan_named(&names).unwrap().contains(&pid));
+        }
+    }
+
+    #[test]
+    fn observer_session_filter_excludes_a_live_pid_from_a_different_session() {
+        let session = current_session_id().unwrap();
+        let pid = std::process::id();
+        assert_eq!(cli_in_session(session, [pid]).unwrap(), [pid]);
+        assert!(cli_in_session(session ^ 1, [pid]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn short_lived_process_is_seen_and_then_disappears_from_the_next_scan() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+
+        // The child is this test binary, with a pipe controlling its lifetime.
+        const CHILD: &str = "NX_CLI_OBSERVER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+            return;
+        }
+        let path = std::env::current_exe().unwrap();
+        let names = [path.file_name().unwrap().to_str().unwrap()];
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::short_lived_process_is_seen_and_then_disappears_from_the_next_scan");
+        let mut child = Command::new(&path)
+            .args(["--exact", &test])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut observer = CliObserver::default();
+        let before = observer.scan_named(&names);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(before.unwrap().contains(&pid));
+        assert!(!observer.scan_named(&names).unwrap().contains(&pid));
+    }
+
+    #[test]
     fn live_snapshot_includes_test_process_when_supported() {
         let mut observer = CliObserver::default();
         let path = std::env::current_exe().unwrap();
@@ -261,6 +360,7 @@ mod tests {
             .any(|(_, found)| *found == pid));
         if let Some(candidates) = observer.candidates(&[name]) {
             assert!(candidates.contains(&pid));
+            eprintln!("SystemBasicProcessInformation returned the current process");
         }
     }
 }

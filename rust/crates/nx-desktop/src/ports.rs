@@ -1313,8 +1313,11 @@ pub(crate) mod win_desktop {
     ];
 
     pub(crate) fn codex_processes() -> Result<Vec<u32>, PortError> {
-        let session = current_session_id()?;
-        let candidates = named_processes(CLI_NAMES)?.into_iter().map(|(_, pid)| pid);
+        toolhelp_processes_in_session(CLI_NAMES, current_session_id()?)
+    }
+
+    fn toolhelp_processes_in_session(names: &[&str], session: u32) -> Result<Vec<u32>, PortError> {
+        let candidates = named_processes(names)?.into_iter().map(|(_, pid)| pid);
         cli_in_session(session, candidates)
     }
 
