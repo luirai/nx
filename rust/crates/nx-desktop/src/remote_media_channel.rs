@@ -977,8 +977,9 @@ impl State {
 
     fn with_operation(&mut self, message: &Json, now: u64) -> io::Result<Json> {
         let kind = message.str_at("type").unwrap_or("");
-        if !matches!(kind, "text" | "key" | "operationStatus")
-            || message.get("operationId").is_none()
+        let status_query = kind == "operationStatus";
+        if !status_query
+            && (!matches!(kind, "text" | "key") || message.get("operationId").is_none())
         {
             return self.phone_control(message, now);
         }
@@ -999,14 +1000,14 @@ impl State {
         // Rebinding or ending the control session drops Active and its receipts.
         let active = self.active.as_mut().ok_or(ErrorKind::PermissionDenied)?;
         let window = active.window;
-        let status_query = kind == "operationStatus";
         if message.str_at("windowId") != Some(&window_id(window))
-            || ((message.contains_key("media_epoch") || (!status_query && active.media_epoch != 0))
+            || ((status_query || active.media_epoch != 0 || message.contains_key("media_epoch"))
                 && number(message, "media_epoch")? != active.media_epoch)
+            || number(message, "generation")? != active.proof.session_epoch
         {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        for field in ["epoch", "generation", "protection"] {
+        for field in ["epoch", "protection"] {
             if (!status_query || message.contains_key(field))
                 && number(message, field)? != active.proof.session_epoch
             {
@@ -4229,8 +4230,7 @@ mod tests {
             control.reply(&text).unwrap().unwrap().str_at("type"),
             Some("operationReceipt")
         );
-        let mut query = continuity("operationStatus", 0);
-        query.set("operationId", "draft-1".into());
+        let mut query = operation_query(generation);
         query.set("segmentIndex", Json::Int(0));
         let result = control.reply(&query).unwrap().unwrap();
         assert_eq!(result.str_at("operationStatus"), Some("recorded"));
@@ -4269,11 +4269,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn operation_receipts_do_not_cross_binding_or_control_session() {
-        let hub = MediaChannels::new(Fixture, Fixture);
-        let (control, frames, _permit) = hub.test_hold(&[]);
-        let generation = paint_for_input(&hub);
+    fn operation_query(generation: i64) -> Json {
+        Json::object([
+            ("type", "operationStatus".into()),
+            ("operationId", "draft-1".into()),
+            ("windowId", window_id(WINDOW).into()),
+            ("media_epoch", Json::Int(1)),
+            ("generation", Json::Int(generation)),
+        ])
+    }
+
+    fn record_operation_text(control: &Connection, generation: i64) -> Json {
         let acquired = control
             .reply(&submit("acquire", generation, ""))
             .unwrap()
@@ -4281,38 +4287,91 @@ mod tests {
         let mut text = submit("text", generation, acquired.str_at("leaseId").unwrap());
         text.set("value", "draft".into());
         text.set("operationId", "draft-1".into());
+        let receipt = control.reply(&text).unwrap().unwrap();
+        assert_eq!(receipt.str_at("type"), Some("ack"));
+        receipt
+    }
+
+    #[test]
+    fn operation_status_requires_current_binding_when_id_is_reused() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _permit) = hub.test_hold(&[]);
+        let old_generation = paint_for_input(&hub);
+        let old_query = operation_query(old_generation);
+        let old_receipt = record_operation_text(&control, old_generation);
         assert_eq!(
-            control.reply(&text).unwrap().unwrap().str_at("type"),
-            Some("ack")
+            control.reply(&old_query).unwrap().unwrap().get("receipt"),
+            Some(&old_receipt)
         );
 
-        let mut query = continuity("operationStatus", 0);
-        query.set("operationId", "draft-1".into());
-        let status = |control: &Connection| {
-            control
-                .reply(&query)
-                .unwrap()
-                .unwrap()
-                .str_at("operationStatus")
-                .unwrap()
-                .to_owned()
-        };
-        assert_eq!(status(&control), "recorded");
-        let hello = continuity("hello", 0);
-        let proof = frames.attach_phone(&hello, None, false).unwrap();
-        assert_ne!(proof.session_epoch, generation as u64);
-        let after_rebind = status(&control);
+        // The phone can reattach the same window with the same media epoch.
+        let proof = frames
+            .attach_phone(&continuity("hello", 0), None, false)
+            .unwrap();
+        let generation = proof.session_epoch as i64;
+        assert_ne!(generation, old_generation);
+        {
+            let mut state = hub.lock();
+            assert!(state.media.submit(
+                Frame {
+                    proof,
+                    sample_qpc_us: 0,
+                    config_rev: 1,
+                    is_keyframe: true,
+                    payload: vec![1],
+                },
+                0,
+            ));
+            state.media.next_frame(0).unwrap();
+            assert!(state.media.presented(proof));
+            state.active.as_mut().unwrap().presented = Some((proof, 0));
+        }
+        let receipt = record_operation_text(&control, generation);
+        let query = operation_query(generation);
+        assert_eq!(
+            control.reply(&query).unwrap().unwrap().get("receipt"),
+            Some(&receipt)
+        );
+        assert!(control.reply(&old_query).is_err());
+        for field in ["generation", "media_epoch"] {
+            let mut incomplete = query.clone();
+            incomplete.remove(field);
+            assert!(control.reply(&incomplete).is_err(), "missing {field}");
+        }
+        let mut stale_media = query;
+        stale_media.set("media_epoch", Json::Int(2));
+        assert!(control.reply(&stale_media).is_err());
+    }
+
+    #[test]
+    fn operation_status_does_not_cross_control_sessions_when_id_is_reused() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _permit) = hub.test_hold(&[]);
+        let old_generation = paint_for_input(&hub);
+        let old_query = operation_query(old_generation);
+        let old_receipt = record_operation_text(&control, old_generation);
+        assert_eq!(
+            control.reply(&old_query).unwrap().unwrap().get("receipt"),
+            Some(&old_receipt)
+        );
 
         drop(control);
         drop(frames);
-        let control = hub
-            .connect("fixture", Arc::new(ChannelLease::new()), true)
-            .unwrap();
-        let frames = hub
-            .connect("fixture", Arc::new(ChannelLease::new()), false)
-            .unwrap();
-        frames.attach_phone(&hello, None, false).unwrap();
-        assert_eq!([after_rebind, status(&control)], ["unknown", "unknown"]);
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        assert_ne!(generation, old_generation);
+        let query = operation_query(generation);
+        let empty = control.reply(&query).unwrap().unwrap();
+        assert_eq!(empty.str_at("operationStatus"), Some("unknown"));
+        assert!(empty.get("receipt").is_none());
+
+        let receipt = record_operation_text(&control, generation);
+        assert_ne!(old_receipt, receipt);
+        assert_eq!(
+            control.reply(&query).unwrap().unwrap().get("receipt"),
+            Some(&receipt)
+        );
+        assert!(control.reply(&old_query).is_err());
     }
 
     #[test]
