@@ -422,7 +422,7 @@ function seamEyes(){
   };
 }
 
-export function windowSwitch(close){
+export function windowSwitch(close,restoreTarget){
   const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
   const stage=$('#stage'),frozen=document.createElement('canvas');
   frozen.id='switchStill';
@@ -502,18 +502,19 @@ export function windowSwitch(close){
   }
   // Close the selector at the top of the swing. Until then it remains
   // usable, so another choice can replace the animation and media request.
-  function release(s,closePicker=true){
+  function release(s){
     if(session!==s||s.released)return;
     s.released=true;
-    if(closePicker)close();
+    close();
     if(s.ready)s.layout?.();
     showPicture(s);
   }
   tray.addEventListener('sheetclose',()=>{
     if(!session||session.released)return;
-    session.hand=false;
-    removeArtwork(session,true);
-    release(session,false);
+    const id=session.previous;
+    cancel(false,true);
+    session={id,released:true,animations:[]};
+    restoreTarget(id);
   });
   reducedMotion.addEventListener('change',()=>{
     if(!reducedMotion.matches||!session)return;
@@ -543,7 +544,8 @@ export function windowSwitch(close){
     }
     draw();
   }
-  function play(id,badge){
+  function play(id,badge,previousTarget){
+    const previousWindow=session&&!session.released?session.previous:previousTarget;
     const previous=layer.hidden?null:{
       transform:getComputedStyle(hand).transform,
       opacity:getComputedStyle(hand).opacity,
@@ -551,7 +553,7 @@ export function windowSwitch(close){
     };
     cancel(!!previous,true);
     freeze();
-    const s=session={id,animations:[],released:false,ready:false};
+    const s=session={id,previous:previousWindow,animations:[],released:false,ready:false};
     const fromDock=badge?.closest('#pick');
     if(!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
       if(previous)eyes.arrive(true);

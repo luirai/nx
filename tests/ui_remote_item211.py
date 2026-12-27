@@ -145,6 +145,77 @@ def check_private_media(browser):
         context.close()
 
 
+def pending_switch(page):
+    stage(page)
+    previous = page.locator('#cTargetName').inner_text()
+    page.locator('#pick').tap()
+    page.locator('#filmstripTray .window-find').tap()
+    page.locator('#windowSearch').fill('项目文档')
+    page.locator('#choices [data-target="browser"]').tap()
+    expect(page.locator('#switchMotion')).to_be_visible()
+    request = page.wait_for_function("()=>commands.find(m=>m.type==='selectTarget')").json_value()
+    return previous, request
+
+
+def check_protected_switch(browser):
+    for status in ({'type': 'pong', 'mediaProtected': True},
+                   {'type': 'targetSelected', 'targetState': 'protected', 'statusSeq': 1, 'mediaProtected': True}):
+        context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+        try:
+            _, switch = pending_switch(page)
+            if status['type']=='targetSelected':
+                page.evaluate("async epoch=>feed(await records({id:1,mediaEpoch:epoch,epoch:12}))", switch['media_epoch'])
+                expect(page.locator('#filmstripTray.is-shown')).to_have_count(0)
+            else:
+                expect(page.locator('#filmstripTray')).to_be_hidden()
+            expect(page.locator('#switchStill')).to_be_visible()
+            scoped = {**switch, 'epoch': 12} if status['type']=='targetSelected' else {}
+            page.evaluate('deliver', {**scoped, **status})
+            expect(page.locator('#switchStill')).to_be_hidden(timeout=800)
+            assert page.locator('#switchStill').evaluate('c=>c.width===0&&c.height===0')
+            expect(page.locator('#plane canvas')).to_be_hidden()
+            expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+            expect(page.locator('#keyboard')).to_be_disabled()
+            assert not errors, errors
+        finally:
+            context.close()
+
+
+def check_cancelled_switch(browser):
+    for first_frame in (False, True):
+        context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+        try:
+            previous, switch = pending_switch(page)
+            sample = 'c=>Array.from(c.getContext("2d").getImageData(5,5,1,1).data)'
+            still = page.locator('#switchStill')
+            pixels = still.evaluate(sample)
+            late_frame = "async epoch=>feed(await records({id:1,mediaEpoch:epoch,epoch:12,color:'#00ff00'}))"
+            if first_frame:
+                page.evaluate(late_frame, switch['media_epoch'])
+            page.keyboard.press('Escape')
+            expect(page.locator('#switchMotion')).to_be_hidden()
+            page.evaluate('deliver', {**switch, 'type': 'targetSelected', 'epoch': 12})
+            page.evaluate(late_frame, switch['media_epoch'])
+            expect(page.locator('#cTargetName')).to_have_text(previous, timeout=800)
+            expect(still).to_be_visible()
+            assert still.evaluate(sample) == pixels
+            expect(page.locator('#plane canvas')).to_be_hidden()
+            assert page.evaluate("epoch=>!commands.some(m=>m.type==='acquire'&&m.media_epoch===epoch)", switch['media_epoch'])
+            rollback = page.wait_for_function("""epoch=>commands.find(m=>m.type==='selectTarget'&&
+                m.windowId==='editor'&&m.media_epoch>epoch)""", arg=switch['media_epoch']).json_value()
+            page.evaluate('deliver', {**rollback, 'type': 'targetSelected', 'epoch': 13})
+            page.evaluate("async epoch=>feed(await records({id:1,mediaEpoch:epoch,epoch:13}))", rollback['media_epoch'])
+            expect(page.locator('#switchStill')).to_be_hidden()
+            claim = page.wait_for_function("epoch=>commands.find(m=>m.type==='acquire'&&m.media_epoch===epoch)",
+                                           arg=rollback['media_epoch']).json_value()
+            assert claim['windowId'] == 'editor' and claim['automatic'] is True
+            grant(page, claim)
+            expect(page.locator('#cTargetName')).to_have_text(previous)
+            assert not errors, errors
+        finally:
+            context.close()
+
+
 def check_feel(browser, output, settings_shots=()):
     with workspace(browser, enter=False, batch3=True) as (page, host):
         cast = page.context.new_cdp_session(page)
@@ -719,5 +790,7 @@ if __name__ == '__main__':
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
         check_private_media(chrome)
+        check_protected_switch(chrome)
+        check_cancelled_switch(chrome)
         photos = exercise(chrome, capture_settings=bool(destination))
         check_feel(chrome, destination, photos)

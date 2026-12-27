@@ -148,6 +148,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
   let activeTitle='';
   let versioned=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
+  let abandonedMediaEpoch=0,lastSelection;
   let claimSerial=0,staleRebindUsed=false,focusRebindUsed=false;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
   function stopRecovery(){
@@ -385,7 +386,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let previousTarget='';
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)});
-  const switcher=windowSwitch(close);
+  const switcher=windowSwitch(close,restoreSwitchTarget);
   const fn=$('#fnKey'),rail=$('#quickBar');
   fn.onclick=()=>{
     rail.hidden=!rail.hidden;
@@ -525,7 +526,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     return m?.targetId?{followId,targetId:m.targetId,targetRev:m.targetRev}:{};
   }
   function accepts(m){
-    if(versioned&&(m.media_epoch!==mediaEpoch||m.epoch<Math.max(captureEpoch,targetGeneration??0)))return false;
+    if(versioned&&(m.media_epoch<=abandonedMediaEpoch||m.media_epoch!==mediaEpoch||m.epoch<Math.max(captureEpoch,targetGeneration??0)))return false;
     if(m.targetId&&m.followId!==followId)return false;
     return !target||m.targetRev>target.targetRev||
       (m.targetRev===target.targetRev&&m.targetId===target.targetId&&m.epoch===target.epoch);
@@ -586,12 +587,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function leave(disconnected=false,switching=false,keepVisual=false){
     targetNotice('');targetGeneration=undefined;resumePending=modePending=false;
     stopRecovery();cancelFirstPaint();
-    clearInterval(framePing);clearTimeout(selectionTimer);selection=null;
+    clearInterval(framePing);clearTimeout(selectionTimer);selection=lastSelection=null;
     activation=null;
     protectedMedia=restoring=false;
     const keepPicker=keepVisual&&switcher.playing;
-    if(!keepVisual)switcher.cancel();
-    if(!keepPicker)close();
+    if(!keepVisual){switcher.cancel();close()}
     if(!switching)keyboardUI.toggle(false);
     view.remember();
     if(!switching){selected='';privateMode=false}
@@ -653,11 +653,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     clearTimeout(watch);clearTimeout(selectionTimer);clearInterval(framePing);
     page.classList.remove('media-reconnecting');
     activation=null;
-    selection=null;
+    selection=lastSelection=null;
     const previous=frames;frames=null;
     resetBinding();
     fragments=undefined;
     if(previous){previous.onerror=previous.onclose=null;previous.close()}
+  }
+  function protectMedia(){
+    if(!protectedMedia){
+      protectedMedia=true;resumePending=false;
+      switcher.cancel();cancelFirstPaint();player.mask(true);retireMedia();
+    }
+    targetNotice('protected');$('#hint').hidden=true;
   }
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
@@ -698,6 +705,24 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     retry();
   }
+  function restoreSwitchTarget(id){
+    stopRecovery();cancelFirstPaint();
+    activation=null;
+    selected=id;
+    targetNotice('');targetGeneration=undefined;
+    if(versioned){
+      abandonedMediaEpoch=nextMediaEpoch;
+      if(frames){
+        resetBinding();
+        selectVersioned(id);
+        updateCatalog();
+        return;
+      }
+      clearTimeout(selectionTimer);selection=null;
+    }else if(frames)leave(false,true,true);
+    updateCatalog();
+    open();
+  }
   // A switch receipt binds the target, not a usable picture. Bound the wait
   // across reattachments of the same stream, including repeated early closes.
   let firstPaint;
@@ -723,12 +748,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function commitSelection(binding){
     selection=null;clearTimeout(selectionTimer);
     resetBinding();
+    lastSelection=binding;
     active=selected=binding.windowId;
     activeTitle=binding.title??choices.find(w=>w.id===active)?.label??'';
     mediaEpoch=binding.media_epoch;
     captureEpoch=binding.epoch;
     targetGeneration=captureEpoch;targetNotice('');
-    rememberTarget(active);
     if(activation)activation.epoch=captureEpoch;
     expectFirstPaint();
     if(viewportReport)command({type:'viewport',...mediaVersion(),viewport:viewportReport});
@@ -750,7 +775,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const continuing=screenLease&&screenLease.ws===frames&&screenLease.epoch===meta.epoch;
     const first=!continuing&&(!frame||frame.epoch!==meta.epoch);
     if(first){
-      rememberTarget(active);
+      if(!switcher.blocking)rememberTarget(active);
       if(!selection)page.classList.remove('media-reconnecting');
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
       setLease(null);
@@ -765,6 +790,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     syncScreenLease();
     if(!meta.fragmented||rtc)layoutFrame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
     if(!selection)switcher.present(active,()=>{
+      rememberTarget(active);
       if(meta.targetId||versioned)painted(meta);
       else claimControl();
     });
@@ -885,7 +911,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!versioned)watch=setTimeout(lost,10000);
     }
     const decoder=annex=annexPlayer(ackFrame,valid,paint,selectedOffer);
-    const assembler=fragments=frameFragments((media,epoch)=>ws===frames&&versioned&&!masked&&
+    const assembler=fragments=frameFragments((media,epoch)=>ws===frames&&versioned&&!masked&&media>abandonedMediaEpoch&&
       (selection?media===selection.media_epoch:media===mediaEpoch&&epoch>=captureEpoch));
     // ImageBitmap decoding may resolve out of order. Serialize bitmap paints
     // and acknowledgements, never carrying the queue across a capture fence.
@@ -981,7 +1007,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const switching=!!selected&&!page.classList.contains('landing')&&!!badge;
     // Capture the chosen icon before the catalogue can replace it. Starting
     // the animation is synchronous and never waits before requesting media.
-    if(switching)switcher.play(id,badge);
+    if(switching){
+      if(versioned&&switcher.playing)abandonedMediaEpoch=nextMediaEpoch;
+      switcher.play(id,badge,active||selected);
+    }
     else close();
     if(!versioned&&active)leave(false,true,switching);
     selected=id;staleRebindUsed=focusRebindUsed=false;
@@ -1080,12 +1109,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!unavailable())expectFirstPaint();
     }
     const wasProtected=protectedMedia;
-    if(m.targetState==='protected'){
-      if(!wasProtected){
-        protectedMedia=true;resumePending=false;targetNotice('protected');switcher.cancel();
-        player.mask(true);retireMedia();video.hidden=true;
-        $('#hint').hidden=true;
-      }
+    if(m.targetState==='protected'||m.mediaProtected){
+      protectMedia();
     }else if(wasProtected&&!privateMode){
       protectedMedia=false;targetNotice('');open();
     }else if(m.windowId===active&&active){
@@ -1144,9 +1169,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       return;
     }
-    const status=consumeStatus(m);
+    if(versioned&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)return;
+    const protection=m.mediaProtected||m.targetState==='protected';
     if(m.type==='targetSelected'){
-      if(!selection||m.request_id!==selection.request_id||m.media_epoch!==selection.media_epoch||m.windowId!==selection.windowId)return;
+      const request=selection||(protection&&lastSelection);
+      if(!request||m.request_id!==request.request_id||m.media_epoch!==request.media_epoch||m.windowId!==request.windowId)return;
+    }
+    const status=consumeStatus(m);
+    if(versioned&&protection){
+      if(!status)protectMedia();
+      return;
+    }
+    if(m.type==='targetSelected'){
       if(m.error==='target_pending'){
         note('暂时未找到所选窗口，正在重试…');
         return;
@@ -1165,12 +1199,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       requestList();
       return;
     }
-    if(!status&&versioned&&m.mediaProtected){
-      protectedMedia=true;cancelFirstPaint();retireMedia();
-      return;
-    }
     if(!continuity&&versioned&&m.type==='pong'&&protectedMedia&&!privateMode){
-      protectedMedia=false;open();
+      protectedMedia=false;targetNotice('');open();
     }
     if(versioned&&m.media_epoch!==undefined&&(!accepts(m)||m.epoch!==captureEpoch))return;
     if(versioned&&m.type==='pong'&&m.inputPaused&&lease&&m.media_epoch===mediaEpoch){

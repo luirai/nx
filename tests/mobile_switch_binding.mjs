@@ -19,7 +19,7 @@ function fixture(){
       requested=false,frame={},attempt,control,rendered,fragments,viewportReport,
       draftSession='',writable=true,privateMode=false,suspended=false,restoring=false,
       lease,target,claimSerial=0,renderedAt=0,now=100,targetGeneration,background=false,
-      continuity=false,viewOnly=false,resumePending=false;
+      continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection;
     const unavailable=()=>false,targetNotice=()=>{},rememberTarget=()=>{};
     const bound=true,performance={now:()=>now},player={send:m=>sent.push(m)};
     const mediaVersion=()=>({media_epoch:mediaEpoch});
@@ -37,7 +37,7 @@ function fixture(){
     ${cut('  function selectVersioned(', '  function present(')}
     ${cut('  function select(id,', '  let recent=')}
     function reply(m){
-      ${cut("    if(m.type==='targetSelected')", '    if(!status&&versioned&&m.targetGone')}
+      ${cut('    if(versioned&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)', '    if(!status&&versioned&&m.targetGone')}
     }
     ({select,reply,sent,updates,opened,prompts,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
       expire(){now+=10000},
@@ -53,7 +53,8 @@ function fixture(){
     catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
-    frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){}
+    frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
+    consumeStatus:()=>false,protectMedia(){}
   });
 }
 
