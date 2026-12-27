@@ -210,9 +210,19 @@ pub fn credential_facts(path: &Path) -> Option<CredentialFacts> {
 }
 
 pub fn fingerprint(path: &Path) -> Option<String> {
-    let path = assert_safe_path(path).ok()?;
-    let raw = fs::read(path).ok()?;
-    Some(sha256::digest_hex(&raw))
+    try_fingerprint(path).ok()
+}
+
+pub fn try_fingerprint(path: &Path) -> Result<String> {
+    let path = assert_safe_path(path)?;
+    let raw = fs::read(path)?;
+    Ok(sha256::digest_hex(&raw))
+}
+
+/// Only a missing file establishes absence. Sharing violations and other
+/// I/O errors leave the credential's identity unknown until a later read.
+pub fn read_unavailable(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() != std::io::ErrorKind::NotFound)
 }
 
 pub fn content_fingerprint(path: &Path) -> Option<String> {
@@ -221,8 +231,12 @@ pub fn content_fingerprint(path: &Path) -> Option<String> {
 }
 
 pub fn identity(path: &Path) -> Option<(Option<String>, Option<String>)> {
-    let document = read_credential_bytes(path).ok()?;
-    let data = Json::parse_bytes(&document).ok()?;
+    try_identity(path).ok()
+}
+
+pub(crate) fn try_identity(path: &Path) -> Result<(Option<String>, Option<String>)> {
+    let document = read_credential_bytes(path)?;
+    let data = Json::parse_bytes(&document)?;
     let data = if matches!(data, Json::Object(_)) {
         data
     } else {
@@ -231,7 +245,7 @@ pub fn identity(path: &Path) -> Option<(Option<String>, Option<String>)> {
     let payload = token_claims(&data);
     let email = nonempty_str(payload.as_ref().and_then(|value| value.get("email")));
     let workspace = workspace_of(&data, payload.as_ref());
-    Some((email, workspace))
+    Ok((email, workspace))
 }
 
 pub fn account_identity_key(path: &Path, email: &str) -> String {

@@ -4936,6 +4936,16 @@ impl Service {
             ));
         };
         let emails = store.read_accounts().ok()?;
+        let current = match nx_vault::accounts::try_current_account(
+            store.snapshots_dir(),
+            store.auth_path(),
+            &emails,
+        ) {
+            Ok(current) => current,
+            // Defer the whole roster just as for an unreadable accounts.txt.
+            Err(error) if nx_vault::credential::read_unavailable(&error) => return None,
+            Err(_) => None,
+        };
         let state = nx_vault::settings::read_state(&store.state_path()).ok();
         let meta = state
             .as_ref()
@@ -4947,8 +4957,6 @@ impl Service {
             .and_then(|cache| cache.get("accounts"))
             .and_then(Json::as_array)
             .unwrap_or_default();
-        let current =
-            nx_vault::accounts::current_account(store.snapshots_dir(), store.auth_path(), &emails);
         let rows = Json::Array(
             emails
                 .iter()

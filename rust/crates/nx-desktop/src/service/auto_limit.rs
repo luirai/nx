@@ -1,4 +1,5 @@
 //! Require opt-in and confirmed exhaustion. Only a proven failed turn may be replayed.
+use super::operations::{relay_snapshot_digest, RelaySnapshot};
 use super::{Json, QuotaNet, QuotaState, Service, Store};
 use crate::{
     codex_cli_resume::CliProcesses,
@@ -545,13 +546,18 @@ fn probe_candidate<H: HttpPort>(
     let checked = Instant::now();
     timing.mark(end);
     let now = SystemClock.now_unix();
-    if !store
-        .snapshot_path(email)
-        .ok()
-        .and_then(|path| credential_facts(&path))
-        .is_some_and(|facts| facts.digest == digest)
-    {
-        return Err("credential_changed".into());
+    match relay_snapshot_digest(store, email, None) {
+        RelaySnapshot::Ready(actual) if actual == digest => {}
+        RelaySnapshot::Unreadable => return Err("snapshot_unreadable".into()),
+        _ => return Err("credential_changed".into()),
+    }
+    // A lock may have been released between the transport's delivery check
+    // and this read. Matching bytes do not turn a failed probe into proof.
+    if matches!(
+        result.str_at("error_code"),
+        Some("credential_unreadable" | "missing_snapshot")
+    ) {
+        return Err("snapshot_unreadable".into());
     }
     if result.bool_at("identity_verified") != Some(true) || result.str_at("email") != Some(email) {
         return Err(if result.bool_at("ok") == Some(true) {
@@ -579,7 +585,7 @@ fn candidate_batch(
     list: &[(String, String)],
     candidates: &mut Candidates,
     timing: &SwitchTiming,
-    allowed: impl Fn(&str, &str) -> bool,
+    allowed: impl Fn(&str, &str) -> Result<(), &'static str>,
     probe: impl Fn(&str, &str, usize) -> Result<Candidate, CandidateRejection> + Sync,
 ) -> Vec<Result<Candidate, CandidateRejection>> {
     let results = std::thread::scope(|scope| {
@@ -587,9 +593,9 @@ fn candidate_batch(
             .iter()
             .enumerate()
             .map(|(i, (email, digest))| {
-                if !allowed(email, digest) {
+                if let Err(reason) = allowed(email, digest) {
                     candidates.remove(email);
-                    return (Some(Err("query_policy_blocked".into())), None);
+                    return (Some(Err(reason.into())), None);
                 }
                 if let Some(hot) = candidates
                     .get(email)
@@ -783,15 +789,22 @@ fn prepare_candidates<H: HttpPort + Sync>(
         trigger: "relay_preflight",
         recovering: false,
     });
-    use super::operations::RelaySnapshot;
-    let snapshot_digest = |email: &str| {
-        super::operations::relay_snapshot_digest(store, email, work.before.account_key.as_deref())
-    };
     let allowed = |email: &str, digest: &str| {
-        store.snapshot_path(email).is_ok_and(|path| {
-            credential_facts(&path).is_some_and(|facts| facts.digest == digest)
-                && net.candidate_policy_allows(email, &path)
-        })
+        // Check policy and the original proof against one read. A second
+        // open could turn a sharing violation into a policy denial.
+        let path = store
+            .snapshot_path(email)
+            .map_err(|_| "credential_changed")?;
+        match store.try_read_credential_file_with_fingerprint(&path) {
+            Ok((bytes, actual)) if actual == digest => net
+                .candidate_policy_for_bytes(email, &bytes)
+                .then_some(())
+                .ok_or("query_policy_blocked"),
+            Err(error) if nx_vault::credential::read_unavailable(&error) => {
+                Err("snapshot_unreadable")
+            }
+            _ => Err("credential_changed"),
+        }
     };
     let probe = |email: &str, digest: &str, slot| {
         probe_candidate(store, &net, email, digest, cancel, timing, slot)
@@ -846,7 +859,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         if email == *from || work.excluded.contains(&email) {
             continue;
         }
-        match snapshot_digest(&email) {
+        match relay_snapshot_digest(store, &email, work.before.account_key.as_deref()) {
             RelaySnapshot::Ready(digest) => candidates.push((email, digest)),
             RelaySnapshot::Invalid => trace.get_mut(&email)?.reason = "credential_unavailable",
             RelaySnapshot::Unreadable => trace.get_mut(&email)?.reason = "snapshot_unreadable",
@@ -915,7 +928,8 @@ fn prepare_candidates<H: HttpPort + Sync>(
         }
         let picked_hot = Some(first.0.as_str()) == picked
             && cache.get(&first.0).is_some_and(|candidate| {
-                candidate.valid(&first.1, Instant::now(), now) && allowed(&first.0, &first.1)
+                candidate.valid(&first.1, Instant::now(), now)
+                    && allowed(&first.0, &first.1).is_ok()
             });
         let mut batch = vec![first];
         if !picked_hot {
@@ -949,26 +963,22 @@ fn prepare_candidates<H: HttpPort + Sync>(
     }
     let now = SystemClock.now_unix();
     quotas.retain(|q| {
-        let mut reason = "proof_expired_or_changed";
-        let valid = q.email == *from
-            || cache
-                .get(&q.email)
-                .is_some_and(|c| match snapshot_digest(&q.email) {
-                    RelaySnapshot::Ready(digest) => {
-                        c.valid(&digest, Instant::now(), now) && allowed(&q.email, &digest)
-                    }
-                    RelaySnapshot::Unreadable => {
-                        reason = "snapshot_unreadable";
-                        false
-                    }
-                    RelaySnapshot::Invalid => false,
-                });
-        if !valid {
-            if let Some(row) = trace.get_mut(&q.email) {
-                row.reason = reason;
-            }
+        if q.email == *from {
+            return true;
         }
-        valid
+        let checked = cache
+            .get(&q.email)
+            .ok_or("proof_expired_or_changed")
+            .and_then(|c| {
+                allowed(&q.email, &c.digest)?;
+                c.valid(&c.digest, Instant::now(), now)
+                    .then_some(())
+                    .ok_or("proof_expired_or_changed")
+            });
+        if let (Err(reason), Some(row)) = (checked, trace.get_mut(&q.email)) {
+            row.reason = reason;
+        }
+        checked.is_ok()
     });
     let invalid_pick = picked.and_then(|pick| {
         if quotas
@@ -1427,19 +1437,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn auth(email: &str) -> String {
+        let claims = nx_vault::base64::encode_url_nopad(
+                format!(r#"{{"sub":"{email}","email":"{email}","https://api.openai.com/auth":{{"chatgpt_account_id":"{email}"}}}}"#).as_bytes(),
+            );
+        format!(
+            r#"{{"tokens":{{"account_id":"{email}","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
+        )
+    }
+
+    fn quota_reply(email: &str, reset: i64) -> CandidateReply {
+        CandidateReply(Mutex::new(Some(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: format!(
+                r#"{{"email":"{email}","account_id":"{email}","plan_type":"plus",
+                "rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},
+                "secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
+            ).into_bytes(),
+        })))
+    }
+
+    #[test]
+    fn preflight_preserves_pick_when_snapshot_is_locked_during_delivery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct OnReply<F>(CandidateReply, F);
+        impl<F: Fn()> HttpPort for OnReply<F> {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, PortError> {
+                let response = self.0.send(request)?;
+                (self.1)();
+                Ok(response)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("nx-lock-probe-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let active = "active@example.invalid";
+        let pick = "next@example.invalid";
+        store.write_live_raw(auth(active).as_bytes()).unwrap();
+        store
+            .write_snapshot(active, auth(active).as_bytes())
+            .unwrap();
+        store.write_snapshot(pick, auth(pick).as_bytes()).unwrap();
+        nx_vault::accounts::write_accounts(store.order_path(), &[active.into(), pick.into()])
+            .unwrap();
+        super::super::operations::update_state(&store, |state| {
+            state.set("settings", Json::object([("auto_relay", true.into())]));
+            state.set("relay_pick", pick.into());
+            Ok(())
+        })
+        .unwrap();
+        let now = SystemClock.now_unix();
+        let reset = now + 1800;
+        let value = Json::parse(&format!(
+            r#"{{"email":"{active}","ok":true,"identity_verified":true,"plan":"plus","quota_round":7,
+            "fetched_at":{now},"windows":[{{"duration_mins":300,"used":100,"resets_at":{reset}}}]}}"#
+        )).unwrap();
+        let proof = fresh_zero(
+            &value,
+            active,
+            now,
+            credential_facts(store.auth_path()).unwrap().digest,
+        )
+        .unwrap();
+        let work = || zero_candidate_work(&store, &proof, now).unwrap();
+        let path = store.snapshot_path(pick).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = Mutex::new(None);
+        let http = OnReply(quota_reply(pick, reset), || {
+            *lock.lock().unwrap() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .unwrap(),
+            );
+        });
+        let cancel = CancelFlag::default();
+        let mut cache = Candidates::new();
+        assert!(prepare_candidates(&store, work(), &mut cache, &cancel, &http).is_none());
+        assert!(cache.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(lock.lock().unwrap().take());
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(matches!(
+            relay_snapshot_digest(&store, pick, None),
+            RelaySnapshot::Ready(_)
+        ));
+        let state = nx_vault::settings::read_state(&store.state_path()).unwrap();
+        assert_eq!(state.str_at("relay_pick_clear_reason"), None);
+        assert_eq!(state.str_at("relay_pick"), Some(pick));
+
+        let retry = prepare_candidates(
+            &store,
+            work(),
+            &mut cache,
+            &cancel,
+            &quota_reply(pick, reset),
+        );
+        assert_eq!(retry.map(|plan| plan.to).as_deref(), Some(pick));
+        cache.clear();
+        let replace = OnReply(quota_reply(pick, reset), || {
+            store
+                .write_snapshot(pick, auth(pick).replace("fixture", "rotated").as_bytes())
+                .unwrap();
+        });
+        assert!(prepare_candidates(&store, work(), &mut cache, &cancel, &replace).is_none());
+        let state = nx_vault::settings::read_state(&store.state_path()).unwrap();
+        assert_eq!(
+            state.str_at("relay_pick_clear_reason"),
+            Some("credential_changed")
+        );
+        assert_eq!(state.get("relay_pick"), Some(&Json::Null));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn verified_zero_windows_commit_through_the_automatic_switch_transaction() {
         let active = "active@example.invalid";
         let standby = "standby@example.invalid";
         let missing = "missing@example.invalid";
-        let auth = |email: &str| {
-            let claims = nx_vault::base64::encode_url_nopad(
-                format!(r#"{{"sub":"{email}","email":"{email}","https://api.openai.com/auth":{{"chatgpt_account_id":"{email}"}}}}"#).as_bytes(),
-            );
-            format!(
-                r#"{{"tokens":{{"account_id":"{email}","access_token":"fixture","id_token":"e30.{claims}.fixture"}}}}"#
-            )
-        };
         for (duration, pick, reason) in [
             (300, active, Some("current_account")),
             (10080, missing, Some("credential_unavailable")),
@@ -1480,16 +1598,7 @@ mod tests {
                 "fetched_at":{now},"windows":[{{"duration_mins":{duration},"used":100,"resets_at":{reset}}}]}}"#
             ))
             .unwrap();
-            let http = CandidateReply(Mutex::new(Some(HttpResponse {
-                status: 200,
-                headers: vec![],
-                body: format!(
-                    r#"{{"email":"{standby}","account_id":"{standby}","plan_type":"plus",
-                    "rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},
-                    "secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
-                )
-                .into_bytes(),
-            })));
+            let http = quota_reply(standby, reset);
             let ports = Ports {
                 clock: Box::new(SystemClock),
                 process: Box::new(FakeProcess::new(false)),
@@ -1733,7 +1842,7 @@ mod tests {
             &list,
             &mut cache,
             &timing,
-            |_, _| true,
+            |_, _| Ok(()),
             |_, digest, slot| {
                 barrier.wait();
                 std::thread::sleep(Duration::from_millis(if slot == 0 { 200 } else { 350 }));
@@ -1751,7 +1860,7 @@ mod tests {
             &list,
             &mut cache,
             &timing,
-            |_, _| true,
+            |_, _| Ok(()),
             |_, _, _| panic!("hot proof must skip network"),
         );
         elapsed[1] = begin.elapsed();
@@ -1760,7 +1869,7 @@ mod tests {
             &list,
             &mut cache,
             &timing,
-            |_, _| false,
+            |_, _| Err("query_policy_blocked"),
             |_, _, _| panic!("a cooling-down account must neither query nor use hot proof"),
         );
         assert!(blocked.iter().all(Result::is_err));

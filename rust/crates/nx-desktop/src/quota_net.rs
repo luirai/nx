@@ -458,7 +458,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     return Err(Failure::code_str("deferred"));
                 }
             }
-            check_delivery(store, &path, &before, Some(cancel))?;
+            check_delivery(&path, &before, Some(cancel))?;
             let deadline = self.clock.monotonic_ms() + QUOTA_BUDGET_MS;
             let request = HttpRequest {
                 method: "GET".into(),
@@ -477,7 +477,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 .and_then(|response| {
                     decode_json_response(response, "reset_credits", self.clock.now_unix())
                 });
-            check_delivery(store, &path, &before, Some(cancel))?;
+            check_delivery(&path, &before, Some(cancel))?;
             let detail = detail.map_err(|failure| {
                 let scope = if failure.code.as_str() == Some("reauth_required") {
                     "account"
@@ -509,7 +509,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let Ok((bytes, _)) = self.state.store.read_credential_file_with_fingerprint(path) else {
             return false;
         };
-        let Ok(credential) = credential_fingerprint(&bytes) else {
+        self.candidate_policy_for_bytes(email, &bytes)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn candidate_policy_for_bytes(&self, email: &str, bytes: &[u8]) -> bool {
+        let Ok(credential) = credential_fingerprint(bytes) else {
             return false;
         };
         policy_status(
@@ -524,7 +529,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 "account"
             },
         )
-        .is_ok_and(|status| status.ready || legacy_reauth(&status, &bytes))
+        .is_ok_and(|status| status.ready || legacy_reauth(&status, bytes))
     }
 
     pub fn query(
@@ -823,7 +828,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             identity_verified = true;
             match mode {
                 QueryMode::Usage | QueryMode::UsageWithQuota => {
-                    check_delivery(&self.state.store, &path, &before, cancel)?;
+                    check_delivery(&path, &before, cancel)?;
                     check_deadline(self.clock, deadline_ms)?;
                     let service_retry_at = {
                         let _guard = POLICY_LOCK
@@ -857,7 +862,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     let payload =
                         usage_payload(&usage_raw).map_err(|failure| failure.with_phase("usage"))?;
                     let mut result = normalize_usage(&payload, now_i)?;
-                    check_delivery(&self.state.store, &path, &before, cancel)?;
+                    check_delivery(&path, &before, cancel)?;
                     if policy_succeeded(self.state, email, &credential_fp).is_err() {
                         return Err(Failure::policy_unavailable(false));
                     }
@@ -893,7 +898,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     result.set("plan", Json::from(plan));
                     result.set("checked_at", Json::Int(now_i));
                     result.set("account_read_ok", Json::Bool(true));
-                    check_delivery(&self.state.store, &path, &before, cancel)?;
+                    check_delivery(&path, &before, cancel)?;
                     if policy_succeeded(self.state, email, &credential_fp).is_err() {
                         return Err(Failure::policy_unavailable(false));
                     }
@@ -937,7 +942,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                             warning_json.set("scope", Json::from("reset_credits"));
                             warning = Some(warning_json);
                         } else {
-                            check_delivery(&self.state.store, &path, &before, cancel)
+                            check_delivery(&path, &before, cancel)
                                 .map_err(|failure| failure.with_phase("reset_credits"))?;
                             check_deadline(self.clock, deadline_ms)
                                 .map_err(|failure| failure.with_phase("reset_credits"))?;
@@ -1001,7 +1006,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                         result.set("paused", Json::Bool(false));
                         result.set("retry_at", Json::Null);
                     }
-                    check_delivery(&self.state.store, &path, &before, cancel)?;
+                    check_delivery(&path, &before, cancel)?;
                     let warning_scope = result
                         .get_path(&["query_warning", "scope"])
                         .and_then(Json::as_str);
@@ -1053,7 +1058,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 let still_verified = identity_verified
                     && !matches!(
                         failure.code.as_str(),
-                        Some("reauth_required" | "identity_mismatch" | "cancelled")
+                        Some(
+                            "reauth_required"
+                                | "identity_mismatch"
+                                | "credential_unreadable"
+                                | "cancelled"
+                        )
                     )
                     && failure.code != Json::Int(401)
                     && failure.code != Json::Int(403)
@@ -1074,7 +1084,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
     ) -> Failure {
         if matches!(
             failure.code.as_str(),
-            Some("cancelled" | "identity_mismatch" | "deferred")
+            Some("cancelled" | "identity_mismatch" | "credential_unreadable" | "deferred")
         ) {
             let mut failure = failure.clone();
             failure.recorded = true;
@@ -1389,7 +1399,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let mut first_failure = None;
         let mut last_sent_at = None;
         for attempt in 1..=if self.context.is_some() { 2 } else { 1 } {
-            check_delivery(&self.state.store, path, before, cancel)?;
+            check_delivery(path, before, cancel)?;
             check_deadline(self.clock, deadline_ms)?;
             let start = self.clock.monotonic_ms();
             if self.foreground_slot.is_none()
@@ -1439,7 +1449,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     })?;
                     Ok(raw)
                 });
-            check_delivery(&self.state.store, path, before, cancel)?;
+            check_delivery(path, before, cancel)?;
             let mut failure = match response {
                 Ok(mut raw) => {
                     if let Some(stamp) = last_sent_at {
@@ -3026,19 +3036,17 @@ fn legacy_reauth(status: &PolicyStatus, credential: &[u8]) -> bool {
         && credential_document(credential).is_ok_and(|doc| refresh_token(&doc.document).is_some())
 }
 
-fn check_delivery(
-    store: &Store,
-    path: &Path,
-    before: &str,
-    cancel: Option<&CancelFlag>,
-) -> Result<(), Failure> {
+fn check_delivery(path: &Path, before: &str, cancel: Option<&CancelFlag>) -> Result<(), Failure> {
     if cancel.is_some_and(CancelFlag::is_cancelled) {
         return Err(Failure::code_str("cancelled").with_phase("quota"));
     }
-    if store.raw_fingerprint(path).as_deref() != Some(before) {
-        return Err(Failure::code_str("identity_mismatch").with_phase("quota"));
+    match nx_vault::credential::try_fingerprint(path) {
+        Ok(actual) if actual == before => Ok(()),
+        Err(error) if nx_vault::credential::read_unavailable(&error) => {
+            Err(Failure::code_str("credential_unreadable").with_phase("quota"))
+        }
+        _ => Err(Failure::code_str("identity_mismatch").with_phase("quota")),
     }
-    Ok(())
 }
 
 fn fatal_reset_code(code: &Json) -> bool {

@@ -107,7 +107,7 @@ pub(super) fn relay_snapshot_digest(
     };
     let (raw, digest) = match store.try_read_credential_file_with_fingerprint(&path) {
         Ok(value) => value,
-        Err(nx_vault::Error::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+        Err(error) if nx_vault::credential::read_unavailable(&error) => {
             return RelaySnapshot::Unreadable;
         }
         Err(_) => return RelaySnapshot::Invalid,

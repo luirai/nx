@@ -510,6 +510,61 @@ fn roster_retries_locked_accounts_until_readable_and_honors_real_empty_list() {
 }
 
 #[test]
+fn roster_retries_locked_login_after_switch() {
+    check_locked_switch(true);
+}
+
+#[test]
+fn roster_retries_locked_active_snapshot_after_switch() {
+    check_locked_switch(false);
+}
+
+fn check_locked_switch(lock_login: bool) {
+    let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
+    f.pick_fixture(POOL);
+    f.pump();
+    f.clock.set_monotonic(2_000);
+    f.store.write_live_raw(&auth(NEXT, "next")).unwrap();
+    let path = if lock_login {
+        f.store.auth_path().to_owned()
+    } else {
+        f.store.snapshot_path(NEXT).unwrap()
+    };
+    let lock = lock_fixture(&path);
+    assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(32));
+    f.bridge
+        .service_mut()
+        .extra
+        .quota_jobs
+        .as_mut()
+        .unwrap()
+        .suspended = false;
+    for tick in [2_000, 2_250] {
+        f.clock.set_monotonic(tick);
+        f.pump();
+        assert_eq!(scheduler(&f).current.as_deref(), Some(ACTIVE));
+        assert_eq!(scheduler(&f).next.as_deref(), Some(POOL));
+        assert!(scheduler(&f).running.iter().all(Option::is_none));
+    }
+    f.clock.set_monotonic(2_300);
+    drop(lock);
+    assert_eq!(f.store.current_account().as_deref(), Some(NEXT));
+    for tick in (2_300..=2_500).step_by(50) {
+        f.clock.set_monotonic(tick);
+        f.pump();
+    }
+    assert_eq!(scheduler(&f).current.as_deref(), Some(NEXT));
+    f.until(|f| f.server.sent("next") > 0);
+    f.wait_for_delivery();
+    assert_eq!(f.server.sent("active"), 0);
+    std::fs::remove_file(f.store.auth_path()).unwrap();
+    f.clock.set_monotonic(3_000);
+    f.pump();
+    assert!(scheduler(&f).current.is_none());
+    assert!(scheduler(&f).queue[Tier::Active.index()].is_empty());
+}
+
+#[test]
 fn roster_retries_locked_pick_without_erasing_the_preference() {
     let mut f = paused_roster(&[ACTIVE, NEXT, POOL]);
     f.pick_fixture(NEXT);

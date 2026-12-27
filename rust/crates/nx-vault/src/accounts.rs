@@ -1,6 +1,6 @@
 //! Account roster (`accounts.txt`) and encrypted snapshot compatibility.
 use crate::atomic::{assert_safe_path, atomic_replace};
-use crate::credential::{identity, read_credential_bytes, write_credential_bytes};
+use crate::credential::{read_credential_bytes, try_identity, write_credential_bytes};
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 use std::fs;
@@ -116,24 +116,36 @@ pub fn write_snapshot(snapshots: &Path, email: &str, plaintext: &[u8]) -> Result
 
 /// Match the live `auth.json` identity against the roster and its snapshots.
 pub fn current_account(snapshots: &Path, auth: &Path, accounts: &[String]) -> Option<String> {
-    let (email, account_id) = identity(auth)?;
-    let email = email?;
+    try_current_account(snapshots, auth, accounts)
+        .ok()
+        .flatten()
+}
+
+/// Preserve read errors for schedulers that must retry an unverified identity.
+pub fn try_current_account(
+    snapshots: &Path,
+    auth: &Path,
+    accounts: &[String],
+) -> Result<Option<String>> {
+    let (Some(email), account_id) = try_identity(auth)? else {
+        return Ok(None);
+    };
     let folded = email.to_lowercase();
     for item in accounts {
         if item.to_lowercase() != folded {
             continue;
         }
-        let snapshot = snapshot_path(snapshots, item).ok()?;
-        let (snap_email, snap_id) = identity(&snapshot)?;
+        let snapshot = snapshot_path(snapshots, item)?;
+        let (snap_email, snap_id) = try_identity(&snapshot)?;
         if account_id.is_some() && snap_id.is_some() && account_id != snap_id {
             continue;
         }
         if snap_email.is_some_and(|value| value.to_lowercase() != folded) {
             continue;
         }
-        return Some(item.clone());
+        return Ok(Some(item.clone()));
     }
-    None
+    Ok(None)
 }
 
 /// Read-only check that rejects links/reparse points before any credential I/O.
