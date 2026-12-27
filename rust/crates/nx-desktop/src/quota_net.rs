@@ -72,6 +72,7 @@ pub enum QueryMode {
     Quota,
     Preflight,
     Usage,
+    UsageWithQuota,
     Subscription,
 }
 
@@ -82,6 +83,7 @@ struct FlightKey {
 }
 
 pub(crate) use nx_providers::refresh_schedule::Role as Tier;
+pub(crate) const USAGE_FLIGHT_SLOTS: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RefreshContext {
@@ -104,7 +106,7 @@ struct Flight {
 #[derive(Default)]
 struct FlightTable {
     requests: HashMap<FlightKey, Arc<Flight>>,
-    occupied: [bool; 3],
+    occupied: [bool; Tier::ALL.len() + USAGE_FLIGHT_SLOTS],
     low_sends: VecDeque<u64>,
     accounts: HashMap<String, usize>,
 }
@@ -384,6 +386,7 @@ pub struct QuotaNet<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> {
     state: &'a QuotaState,
     context: Option<RefreshContext>,
     foreground_slot: Option<usize>,
+    usage_slot: Option<usize>,
 }
 
 impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
@@ -394,6 +397,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             state,
             context: None,
             foreground_slot: None,
+            usage_slot: None,
         }
     }
 
@@ -404,6 +408,12 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
 
     pub(crate) fn foreground(mut self, slot: usize) -> Self {
         self.foreground_slot = Some(slot);
+        self
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn usage_slot(mut self, slot: usize) -> Self {
+        self.usage_slot = Some(Tier::ALL.len() + slot);
         self
     }
 
@@ -671,7 +681,10 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 credential: credential_fp.clone(),
                 path: path.clone(),
             };
-            let slot = self.foreground_slot.unwrap_or_else(|| tier.index());
+            let slot = self
+                .usage_slot
+                .or(self.foreground_slot)
+                .unwrap_or_else(|| tier.index());
             let (raw, _shared) = self.run_flight(&flight_key, slot, deadline_ms, cancel, || {
                 let round = next_round();
                 let protection_scope = if self
@@ -809,7 +822,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             let quota_read_at = self.clock.now_unix();
             identity_verified = true;
             match mode {
-                QueryMode::Usage => {
+                QueryMode::Usage | QueryMode::UsageWithQuota => {
                     check_delivery(&self.state.store, &path, &before, cancel)?;
                     check_deadline(self.clock, deadline_ms)?;
                     let usage_raw = self
@@ -836,6 +849,22 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     result.set("paused", Json::Bool(false));
                     result.set("retry_at", Json::Null);
                     result.set("identity_verified", Json::Bool(true));
+                    if mode == QueryMode::UsageWithQuota {
+                        if let Ok(mut quota) = limits_payload(&raw)
+                            .and_then(|payload| normalize_limits(&payload, email, quota_read_at))
+                        {
+                            quota.set("identity_verified", true.into());
+                            quota.set("reset_details_skipped", true.into());
+                            if let Some(round) = quota_round {
+                                quota.set("quota_round", round.into());
+                                quota.set("request_sent", quota_sent_at.is_some().into());
+                            }
+                            if let Some(sent) = quota_sent_at {
+                                quota.set("quota_sent_at", sent.into());
+                            }
+                            result.set("rateLimits", quota);
+                        }
+                    }
                     Ok(result)
                 }
                 QueryMode::Subscription => {
@@ -997,7 +1026,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 let failure = if failure.recorded {
                     failure
                 } else {
-                    let scope = if failure.code.as_str() == Some("reauth_required") {
+                    let scope = if failure.code == Json::Int(429)
+                        || failure.code.as_str() == Some("reauth_required")
+                    {
                         "account"
                     } else {
                         scope

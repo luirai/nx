@@ -37,7 +37,7 @@
   let data = {accounts:[], current:null, updated:null, settings:{...defaults}, hotkeys:[], location:window.NX_SETUP||null};
   let workflowResume = false;
   let lastLoginResult = '';
-  const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
+  const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, usageRefreshId:null, usageRefreshResult:null, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     useExistingBrowser:false,
     loginBrowserMenuOpen:false,
     codexPrompt:null,
@@ -98,7 +98,7 @@
   const switchResults=new Set();
   const pendingSwitchNotices=[];
   let sequence=0,bridgeId=0,refreshId=null;
-  let backgroundRefreshKey=null,quotaFailureKeys=new Map();
+  let backgroundRefreshing=false,quotaFailureKeys=new Map();
   const dismissed=new Set();
   function dismiss(key){
     dismissed.add(key);
@@ -134,7 +134,7 @@
   function wrapStatus(html,action='dismiss-status') {
     return `<div class="status-notification floating-surface">${html}${actionButton({content:icon('close'),action,size:'small',iconOnly:true,className:'status-dismiss',label:'收起状态提示',title:'收起状态提示'})}</div>`;
   }
-  const quotaRefreshOperation=()=>data.operation?.kind==='refresh'?data.operation:null;
+  const quotaRefreshOperation=()=>data.operation?.kind==='refresh'&&!data.operation.background?data.operation:null;
   const quotaRefreshRequested=()=>['refresh','refresh_one'].includes(controlOperation?.method);
   const loginPage=()=>['add','reauth'].includes(ui.page);
   const codexResult=()=>{
@@ -160,7 +160,6 @@
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
     if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
-    if(backgroundRefreshKey&&!op)return {key:backgroundRefreshKey,bar:statusBar({text:'正在刷新…',tone:'progress'})};
     if(!['error','resume'].includes(ui.page))return notice();
   }
 
@@ -313,8 +312,8 @@
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
   }
   function footer() {
-    const refreshing=quotaRefreshOperation()||quotaRefreshRequested()||backgroundRefreshKey;
-    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span>${age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
+    const refreshing=quotaRefreshOperation()||quotaRefreshRequested();
+    return `<footer data-action-rail class="footer slim">${actionButton({content:icon('refresh',refreshing?'spinner':'')+`<span title="最近一次额度更新">${age(data.updated)}</span>`,action:'refresh',label:'刷新全部额度',className:'refresh-status',attrs:disabled()})}${actionButton({content:icon('plus')+'添加账号',action:'add',className:'add',attrs:disabled()})}</footer>`;
   }
   const quotaSortWindow=(a,minutes)=>!a.quota_retained&&!a.quota_legacy&&!a.error_code&&
     displayWindows(a).find(w=>duration(w)===minutes&&!historicalWindow(w));
@@ -342,7 +341,7 @@
     if(data.login)return entry('login:'+data.login.id,statusBar({text:progressText(data.login_progress?.message,'等待登录'),action:data.login.kind,symbol:'user',attrs:`data-email="${esc(data.login.email||'')}"`}));
     if(data.reauth)return entry('reauth:'+(data.reauth.id??data.reauth.email),statusBar({text:progressText(data.login_progress?.message,'等待重新登录'),action:'reauth',symbol:'user',attrs:`data-email="${esc(data.reauth.email)}"`}));
     if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
-    if(data.operation&&data.operation.kind!=='refresh')return entry('operation:'+data.operation.id,statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress'}));
+    if(data.operation&&!['refresh','usage'].includes(data.operation.kind))return entry('operation:'+data.operation.id,statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress'}));
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
     const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
     if(data.last_error){
@@ -1176,8 +1175,7 @@
         ui.codexCapability='available';
         ui.codexPrompt=null;
       }
-      backgroundRefreshKey=data.background_refreshing||(!quotaRefreshOperation()&&data.accounts.some(a=>a.quota_pending))
-        ?backgroundRefreshKey??'background-refresh:'+(++sequence):null;
+      backgroundRefreshing=data.background_refreshing||data.accounts.some(a=>a.quota_pending);
       quotaFailureKeys=new Map(data.accounts.filter(a=>!a.archived&&a.quota_failures>=3)
         .map(a=>[a.email,quotaFailureKeys.get(a.email)??'quota-failure:'+(++sequence)]));
       // Background polls also populate recent_results. Claim only observed or submitted refreshes.
@@ -1187,6 +1185,12 @@
         refreshId=null;
         if(!result.ok)dismiss('error:'+result.id);
         notifyRefreshResult(result);
+      }
+      const usageResult=ui.usageRefreshId&&[data.last_result,...(data.recent_results||[])].find(r=>r?.id===ui.usageRefreshId);
+      if(usageResult&&data.operation?.id!==ui.usageRefreshId){
+        ui.usageRefreshId=null;
+        ui.usageRefreshResult=usageResult.ok?(usageResult.failed?'??????????':null):'??????';
+        extraChanged=true;
       }
       applyAppearance(data.settings.appearance);
       const ticket=navigation.ticket(),period=ui.days;
@@ -1273,11 +1277,11 @@
       if(force&&navigation.current(ticket))notifyFailure(error,'用量读取失败');
     }
   }
-  async function loadUsage(animate=false) {
+  async function loadUsage(animate=false,warmActive=false) {
     const ticket=navigation.ticket(),period=ui.days;
     if(!ui.agentRefreshing)void loadAgentUsage(ticket,period);
     try {
-      const result=await api('read_usage_all',period);
+      const result=await api('read_usage_all',period,warmActive);
       if(navigation.current(ticket)&&ui.page==='usage'&&period===ui.days){ui.usage=result;ui.usageRevision=Number(data.usage_revision||0);renderSheet(true,animate);}
     } catch(error){if(navigation.current(ticket))notifyFailure(error,'用量读取失败');}
   }
@@ -1289,22 +1293,28 @@
       ui.scope=scope;show('usage',null,false);
     }
     const ticket=navigation.ticket();
-    await loadUsage();
-    if(!navigation.current(ticket))return;
-    if(scope!=='all'&&ui.usage?.rows?.some(r=>r.email===scope&&r.archived))return;
-    // Refresh is a bridge transaction; leaving the screen never causes navigation.
-    const platform=scope.startsWith('agent:')?scope.split(':')[1]:scope==='all'?ui.usagePlatform:'codex';
-    if(force) {
-      ui.agentRefreshing=true;renderSheet(true);
-      try {
-        const local=loadAgentUsage(ticket,ui.days,true,platform);
-        if(['all','codex'].includes(platform)){
-          await action('refresh_usage_scope',scope==='all'?null:scope);
-        }
-        await local;
-      } finally {ui.agentRefreshing=false;if(ui.page==='usage')renderSheet(true);}
+    if(!force){
+      await loadUsage(false,scope==='all'||scope===data.current);
+      return;
     }
-    else if(['all','codex'].includes(platform)){try{await api(scope==='all'?'get_usage_all':'get_usage',...(scope==='all'?[false]:[scope,false]));}catch(error){if(navigation.current(ticket))notifyFailure(error);}}
+    if(ui.agentRefreshing||data.operation?.kind==='usage'||ui.usage?.rows?.some(r=>r.email===scope&&r.archived))return;
+    const platform=scope.startsWith('agent:')?scope.split(':')[1]:scope==='all'?ui.usagePlatform:'codex';
+    ui.agentRefreshing=true;ui.usageRefreshResult=null;renderSheet(true);
+    try {
+      const local=loadAgentUsage(ticket,ui.days,true,platform);
+      if(['all','codex'].includes(platform)){
+        const result=await api('refresh_usage_scope',scope==='all'?null:scope);
+        if(result?.ok===false)throw result;
+        ui.usageRefreshId=result?.operation_id;
+        await poll(true);
+      }
+      await local;
+    } catch(error){
+      ui.usageRefreshResult=failure(error,'??????');
+    } finally {
+      ui.agentRefreshing=false;
+      if(ui.page==='usage')renderSheet(true);
+    }
   }
   async function loadProviderSavings(account) {
     const ticket=navigation.ticket();
@@ -2199,7 +2209,7 @@
   function schedulePoll(delay=null){
     clearTimeout(pollTimer);pollTimer=null;
     if(!panelVisible && !config.demo) return;
-    const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||backgroundRefreshKey||ui.submitted||data.login||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
+    const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||backgroundRefreshing||ui.submitted||data.login||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
     pollTimer=setTimeout(()=>poll(),wait);
   }
   applyAppearance(data.settings.appearance);

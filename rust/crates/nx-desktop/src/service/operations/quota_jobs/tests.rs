@@ -1629,3 +1629,226 @@ fn quota_schedule_switch_debounce_precise_window_and_wake_generation() {
     assert_eq!(jobs.selected(Tier::NextUp, now + 87_000), None);
     assert_eq!(jobs.generation, 1);
 }
+
+#[test]
+fn item210_candidate_promotions_reuse_identity_cooldown_and_allow_urgent_probes() {
+    let unix = 1_800_000_000;
+    let quota = |name: &str, id: &str, fetched: Option<i64>| {
+        Json::object([
+            ("email", name.into()),
+            ("identity_key", id.into()),
+            ("fetched_at", fetched.map_or(Json::Null, Json::from)),
+        ])
+    };
+    let rows = Json::Array(vec![
+        quota(NEXT, "one", Some(unix)),
+        quota(POOL, "two", Some(unix)),
+        quota(OTHER, "one", None),
+    ]);
+    let mut jobs = QuotaJobs::default();
+    for tick in 0..1200 {
+        let now = tick * 250;
+        let next = [NEXT, POOL, OTHER][tick as usize % 3];
+        jobs.reconcile(&rows, None, Some(next), now, unix + (now / 1000) as i64);
+        assert_eq!(jobs.selected(Tier::NextUp, now), None, "{next} at {now}");
+    }
+    jobs.reconcile(&rows, None, Some(NEXT), 300_000, unix + 300);
+    assert_eq!(jobs.selected(Tier::NextUp, 300_000).as_deref(), Some(NEXT));
+
+    jobs.reconcile(&rows, None, Some(POOL), 301_000, unix + 301);
+    jobs.raise(POOL, 301_000, "switch", false);
+    assert_eq!(jobs.selected(Tier::NextUp, 301_000).as_deref(), Some(POOL));
+
+    let mut reset = quota(NEXT, "one", Some(unix));
+    reset.set(
+        "windows",
+        Json::Array(vec![Json::object([("resets_at", (unix + 1).into())])]),
+    );
+    let mut jobs = QuotaJobs::default();
+    jobs.reconcile(&Json::Array(vec![reset]), None, Some(NEXT), 0, unix);
+    assert_eq!(jobs.selected(Tier::NextUp, 0), None);
+    let due = jobs.queue[Tier::NextUp.index()][NEXT].resets.due().unwrap();
+    assert!(due < 300_000);
+    assert_eq!(jobs.selected(Tier::NextUp, due).as_deref(), Some(NEXT));
+
+    jobs.raise(NEXT, 0, "switch_pool", false);
+    assert_eq!(jobs.selected(Tier::NextUp, 0).as_deref(), Some(NEXT));
+}
+
+#[test]
+fn item210_candidate_rank_holds_until_the_same_challenger_stabilizes() {
+    let mut jobs = QuotaJobs {
+        next: Some(NEXT.into()),
+        ..Default::default()
+    };
+    for tick in 0..40 {
+        let candidate = if tick % 2 == 0 { POOL } else { OTHER };
+        assert_eq!(
+            jobs.ranked_candidate(Some(candidate), Some(candidate), true, tick * 250)
+                .as_deref(),
+            Some(NEXT)
+        );
+    }
+    assert_eq!(
+        jobs.ranked_candidate(Some(POOL), Some(POOL), true, 10_000)
+            .as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(
+        jobs.ranked_candidate(Some(POOL), Some(POOL), true, 15_000)
+            .as_deref(),
+        Some(POOL)
+    );
+    assert_eq!(
+        jobs.ranked_candidate(Some(OTHER), Some(OTHER), false, 15_000)
+            .as_deref(),
+        Some(OTHER)
+    );
+}
+
+#[test]
+fn item210_usage_refresh_fetches_accounts_in_parallel_and_respects_429_cooldown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct UsageHttp {
+        primary: AtomicUsize,
+        profiles: AtomicUsize,
+        running: AtomicUsize,
+        peak: AtomicUsize,
+        throttled: AtomicUsize,
+    }
+
+    impl HttpPort for UsageHttp {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+            let key = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("ChatGPT-Account-Id"))
+                .map(|(_, key)| key.as_str())
+                .unwrap();
+            let (status, headers, body) = if request.url.ends_with(PRIMARY_ENDPOINT) {
+                self.primary.fetch_add(1, Ordering::SeqCst);
+                let count = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(count, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(140));
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                (
+                    200,
+                    vec![],
+                    response(
+                        &format!("{key}@example.invalid"),
+                        key,
+                        SystemClock.now_unix() + 600,
+                    ),
+                )
+            } else {
+                assert!(request.url.ends_with(crate::quota_net::PROFILE_ENDPOINT));
+                self.profiles.fetch_add(1, Ordering::SeqCst);
+                if key == "pool" {
+                    self.throttled.fetch_add(1, Ordering::SeqCst);
+                    (
+                        429,
+                        vec![("Retry-After".into(), "120".into())],
+                        "{}".to_owned(),
+                    )
+                } else {
+                    (
+                        200,
+                        vec![],
+                        format!(
+                            r#"{{"account_id":"{key}","email":"{key}@example.invalid","stats":{{"lifetime_tokens":10}}}}"#
+                        ),
+                    )
+                }
+            };
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    let mut f = Fixture::new(&[ACTIVE, NEXT, POOL, OTHER]);
+    let http = Arc::new(UsageHttp::default());
+    let jobs = f.bridge.service_mut().extra.quota_jobs.as_mut().unwrap();
+    jobs.http = http.clone();
+    jobs.next_roster = NEVER; // Isolate usage flights from periodic quota probes.
+    let flush = |f: &mut Fixture| {
+        let until = Instant::now() + Duration::from_secs(6);
+        while f.bridge.service_mut().active_operations() > 0 {
+            assert!(Instant::now() < until);
+            f.bridge.service_mut().poll_queries();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let empty = f.call("read_usage_all", vec![7.into()]);
+    assert_eq!(
+        empty
+            .get("result")
+            .and_then(|result| result.number_at("included_accounts")),
+        Some(0.0),
+        "{empty:?}"
+    );
+    assert_eq!(http.primary.load(Ordering::SeqCst), 0);
+    for period in [7, 30, 180] {
+        f.call("read_usage_all", vec![period.into(), true.into()]);
+    }
+    assert_eq!(f.bridge.service_mut().active_operations(), 0);
+    let until = Instant::now() + Duration::from_secs(5);
+    while f
+        .call("read_usage_all", vec![30.into()])
+        .get_path(&["result", "total_tokens"])
+        .and_then(Json::as_str)
+        != Some("10")
+    {
+        assert!(Instant::now() < until);
+        f.bridge.service_mut().poll_queries();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.call("read_usage_all", vec![30.into(), true.into()]);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 1);
+    let accepted = f.call("refresh_usage_scope", vec![]);
+    assert_eq!(
+        accepted
+            .get_path(&["result", "accepted"])
+            .and_then(Json::as_bool),
+        Some(true),
+        "{accepted:?}"
+    );
+    flush(&mut f);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 5);
+    assert_eq!(http.profiles.load(Ordering::SeqCst), 5);
+    assert_eq!(http.peak.load(Ordering::SeqCst), 2);
+    let cached = f.call("read_usage_all", vec![7.into()]);
+    assert_eq!(
+        cached
+            .get_path(&["result", "total_tokens"])
+            .and_then(Json::as_str),
+        Some("30"),
+        "{cached:?}"
+    );
+    assert_eq!(f.row(ACTIVE).str_at("plan"), Some("plus"));
+    assert_eq!(
+        f.call("refresh_usage_scope", vec![])
+            .get_path(&["result", "accepted"])
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    flush(&mut f);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 5);
+    assert_eq!(http.throttled.load(Ordering::SeqCst), 1);
+    f.clock.advance(121);
+    f.clock.set_monotonic(121_000);
+    let accepted = f.call("refresh_usage_scope", vec![]);
+    assert_eq!(
+        accepted
+            .get_path(&["result", "accepted"])
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    flush(&mut f);
+    assert_eq!(http.primary.load(Ordering::SeqCst), 9);
+    assert_eq!(http.throttled.load(Ordering::SeqCst), 2);
+}

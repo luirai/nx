@@ -503,7 +503,7 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "read_usage_all",
-        params: &[opt_int("days", 30)],
+        params: &[opt_int("days", 30), opt_bool("warm_active", false)],
     },
     MethodSpec {
         name: "read_agent_usage",

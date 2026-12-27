@@ -560,6 +560,27 @@ impl Service {
         let start = day(now - (days - 1) * 86400);
         let end = day(now);
         let state = raw_state(s)?;
+        let saved = state.get("usage");
+        let mut by_identity = HashMap::<&str, &Json>::new();
+        for value in saved
+            .and_then(Json::as_object)
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, value)| value)
+            .chain(self.usage_results.values())
+        {
+            let Some(id) = value.str_at("identity_key") else {
+                continue;
+            };
+            if value.bool_at("ok") == Some(true)
+                && value.str_at("source") == Some("account/usage/read")
+                && by_identity
+                    .get(id)
+                    .is_none_or(|old| old.int_at("fetched_at") <= value.int_at("fetched_at"))
+            {
+                by_identity.insert(id, value);
+            }
+        }
         let mut rows = vec![];
         let mut seen = HashSet::new();
         let mut sum = 0u128;
@@ -571,10 +592,11 @@ impl Service {
                 continue;
             }
             let id = key(s, email).unwrap_or_else(|| format!("email:{email}"));
-            let mut value = self
-                .usage_results
-                .get(email)
-                .or_else(|| state.get("usage")?.get(email))
+            let mut value = by_identity
+                .get(id.as_str())
+                .copied()
+                .or_else(|| self.usage_results.get(email))
+                .or_else(|| saved?.get(email))
                 .map(cached)
                 .unwrap_or(Json::Null);
             let duplicate = !seen.insert(id.clone());
@@ -737,7 +759,12 @@ impl Service {
             args.first().and_then(Json::as_i64).unwrap_or(30)
         };
         if m == "read_usage_all" {
-            return self.activity(s, days, None);
+            let result = self.activity(s, days, None);
+            #[cfg(windows)]
+            if args.get(1) == Some(&Json::Bool(true)) && result.is_ok() {
+                self.warm_active_usage(s);
+            }
+            return result;
         }
         if m == "read_agent_usage" {
             let mut report = self.cached_agent_usage();
@@ -928,18 +955,16 @@ impl Service {
             out.set("accepted", false.into());
             return Ok(out);
         }
+        if m == "get_usage_all" && args.first() != Some(&Json::Bool(true)) {
+            #[cfg(windows)]
+            self.warm_active_usage(s);
+            out.set("accepted", false.into());
+            return Ok(out);
+        }
         #[cfg(windows)]
         if self.extra.quota_jobs.is_some() {
             if m == "get_usage_all" || m == "refresh_usage_scope" {
-                let result = self.start_usage_queries(
-                    s,
-                    accounts.clone(),
-                    m == "refresh_usage_scope" || args.first() == Some(&Json::Bool(true)),
-                )?;
-                if m == "refresh_usage_scope" {
-                    self.enqueue_quota(accounts, email.is_empty(), false)?;
-                }
-                return Ok(result);
+                return self.start_usage_queries(s, accounts);
             }
             return self.enqueue_quota(accounts, email.is_empty(), true);
         }
