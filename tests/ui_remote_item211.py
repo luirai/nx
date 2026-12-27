@@ -76,13 +76,12 @@ def assert_swing(frames, notice=False):
         assert frames[15]['gaze']*side > 1
     slit = [frame['slitY'] for frame in frames]
     assert max(slit) - min(slit) < .01
-    # The wrist turns around a single pivot. Verify both radius and curvature
-    # using rendered coordinates, independent of the authored keyframes.
+    # A shortening radius must still describe an arc around the same slit.
     arc = [f for f in frames if .36 <= f['phase'] <= .7]
     radii = [math.hypot(*f['tip']) for f in arc]
-    assert max(radii)-min(radii) < 1 and min(radii) > 30, radii
+    assert radii[0] > 30 and .2 < radii[-1]/radii[0] < .45, radii
     a,b = arc[0]['tip'],arc[-1]['tip']
-    assert (a[0]-b[0])*side > 32 and b[1]-a[1] > 5, (a,b)
+    assert (a[0]-b[0])*side > 24 and a[1]-b[1] > 5, (a,b)
     sag = max(abs((x-a[0])*(b[1]-a[1])-(y-a[1])*(b[0]-a[0]))/math.dist(a,b) for x,y in (f['tip'] for f in arc))
     assert sag > 3.4, sag
     start, grip, pinch, lift, peak = (frames[i] for i in (0,15,18,20,35))
@@ -90,11 +89,64 @@ def assert_swing(frames, notice=False):
     assert abs(grip['angle']-side*2)<1 and .94<pinch['scale']<.96 and 1.01<lift['scale']<1.03
     assert pinch['span'] < grip['span']-3 and peak['span'] > pinch['span']+3
     assert grip['lookY']>1 and peak['lookY']<-1 and abs(frames[-1]['lookY'])<.1
-    assert math.dist(peak['icon'],peak['target']) < 2, peak
+    landing = frames[42]
+    assert math.dist(landing['icon'],landing['target']) < 2, landing
     assert peak['smile'] != start['smile']
 
 
+def assert_arm_continuity(page):
+    # Seek the rendered transform every 1/60 s. Compare overlapping frame
+    # pairs so a jump between two 30 fps captures cannot escape detection.
+    samples, joins = page.locator('.switch-hand').evaluate("""hand=>{
+      const [sweep,...extra]=hand.getAnimations();
+      if(extra.length)throw Error('Competing arm transforms');
+      const saved=sweep.currentTime,{duration}=sweep.effect.getTiming();
+      const pose=ms=>{
+        sweep.currentTime=ms;
+        const css=getComputedStyle(hand),m=new DOMMatrix(css.transform);
+        return {ms,angle:Math.atan2(m.b,m.a)*180/Math.PI,
+          reach:Math.hypot(m.m41,m.m42),scale:Math.hypot(m.a,m.b),opacity:+css.opacity};
+      };
+      try{
+        const samples=Array.from({length:37},(_,i)=>pose(duration*i/36));
+        const joins=sweep.effect.getKeyframes().slice(1,-1).map(k=>{
+          const ms=k.computedOffset*duration;
+          return [pose(ms-.25),pose(ms),pose(ms+.25)];
+        });
+        return [samples,joins];
+      }finally{sweep.currentTime=saved}
+    }""")
+    # Compare one-sided velocities at every keyframe, including scale and fade.
+    for a,b,c in joins:
+        for attr,tol in [('angle',.01), ('reach',.01), ('scale',.001), ('opacity',.001)]:
+            assert abs((b[attr]-a[attr])-(c[attr]-b[attr]))/.25 < tol, (attr,a,b,c)
+    assert 16 <= samples[1]['ms'] <= 20
+    assert samples[0]['reach'] == samples[-1]['reach'] == 0
+    assert samples[0]['opacity'] == samples[-1]['opacity'] == 0
+    assert all(.94 < s['scale'] < 1.03 for s in samples)
+    assert all(abs(a['angle']-b['angle']) <= 9 for a,b in zip(samples,samples[1:]))
+    delta = max(abs(a['angle']-b['angle']) for a,b in zip(samples,samples[2:]))
+    assert delta <= 16, (delta,samples)
+    peak = max(range(len(samples)), key=lambda i:samples[i]['reach'])
+    assert 180 <= samples[peak]['ms'] <= 230
+    tail = samples[peak:]
+    rebound = max(b['reach']-a['reach'] for i,a in enumerate(tail) for b in tail[i:])
+    assert rebound <= 2, (rebound,tail)
+    assert all(a['reach']-b['reach'] > .1 for a,b in zip(tail,tail[1:]) if a['reach'] > .2)
+    assert .28 < samples[25]['reach']/tail[0]['reach'] < .43
+    released = [s for s in tail if s['ms'] >= 372]
+    hidden = next(s for s in released if s['reach'] < .1 and s['opacity'] < .01)
+    assert 140 <= hidden['ms']-372 <= 220, hidden
+    assert all(s['angle']*tail[0]['angle'] < 0 for s in released), released
+    for i in range(len(samples)-2):
+        triple = samples[i:i+3]
+        assert not all(abs(s['angle']) < 2 and s['opacity'] > .1 for s in triple), triple
+    print(f"Arm 60 Hz, {tail[0]['angle']:+.2f}° at grip, max Δ33ms {delta:.6f}°, "
+          f"re-extension {rebound:.4f}px, hidden at {hidden['ms']:.1f}ms")
+
+
 def sample_held_hand(page):
+    assert_arm_continuity(page)
     return page.evaluate("""async() => {
       const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
       const slit=document.querySelector('.switch-seam');
@@ -1585,14 +1637,23 @@ def check_theme_and_tray(browser, output=None):
 
 
 def check_landscape_notice(browser):
+    check_notice_reach(browser, 844, 390, '任务已完成，点击查看结果')
+
+
+def check_long_notice(browser):
+    # The widest card puts the icon furthest from the pivot for the steepest throw.
+    check_notice_reach(browser, 390, 844, '远程协作材料已经整理完成，点此打开文档。'*5)
+
+
+def check_notice_reach(browser, width, height, text):
     context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
         stage(page)
-        page.set_viewport_size({'width': 844, 'height': 390})
+        page.set_viewport_size({'width': width, 'height': height})
         settle(page.locator('#work'))
         hold_next_switch(page)
         page.evaluate('deliver', {'type':'hostNotification','id':'wide','app':'ChatGPT',
-                                  'body':'任务已完成，点击查看结果','windowId':'browser'})
+                                  'body':text,'windowId':'browser'})
         settle(page.locator('#island'))
         icon = page.locator('#dynamicPill .pill-icon').bounding_box()
         page.locator('#dynamicPill').tap()
@@ -2153,6 +2214,7 @@ if __name__ == '__main__':
         check_same_epoch_lifecycle(chrome)
         check_theme_and_tray(chrome, destination)
         check_landscape_notice(chrome)
+        check_long_notice(chrome)
         check_island_morph(chrome)
         check_notification_island(chrome, destination)
         check_tray_wake_receipt(chrome)

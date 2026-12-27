@@ -716,7 +716,7 @@ function seamEyes(){
       eyes.classList.add('is-glancing');
       const glance=(time,x,y)=>key(time,`translate(${clamp(x/28,wide?2:4.5)}px,${y}px)`);
       animate(gaze,[glance(0,0,0),glance(64,source*.6,1.5),glance(180,contact,2),
-        glance(274,release,1.6),glance(355,release*.55,-1.6),glance(420,0,-2),
+        glance(360,release,1.6),glance(414,release*.65,-1.6),glance(460,0,-2),
         glance(475,0,-1.8),glance(600,0,0)]);
     },
     arrive(immediate=false){
@@ -880,7 +880,7 @@ export function windowSwitch(close,restoreTarget){
     layer.hidden=false;
 
     const duration=600,options={duration,fill:'both'};
-    const smooth='cubic-bezier(.37,0,.28,1)',lift='cubic-bezier(.22,1,.36,1)';
+    const smooth='cubic-bezier(.37,0,.28,1)';
     function animate(node,frames){
       const animation=node.animate(frames,options);
       s.animations.push(animation);
@@ -893,47 +893,55 @@ export function windowSwitch(close,restoreTarget){
     const reachY=notice?iconY-seam-2:size;
     const radius=Math.hypot(reachX,reachY);
     const angle=-Math.atan2(reachX,reachY)*180/Math.PI;
-    // Reserve the pupils' full width even if a new frame changes aspect
-    // ratio and moves the eyes down past the fixed slit during the return.
-    const apex=side*Math.asin(7/(radius+3))*180/Math.PI;
-    const swing=(angle,r)=>`rotate(${angle}deg) translateY(${r}px)`;
-    const clasp=[
-      [180,angle,radius,1,side*2,smooth],
-      [212,angle-side*3,radius+3,.95,side*7,'ease-in'],
-      [242,angle*.72,radius+3,1.02,side*4,'cubic-bezier(.32,.46,.62,.86)'],
-      [282,-side*5,radius+3,1,-side*4,lift]
-    ];
-    const held=icon=>clasp.map(([ms,angle,r,scale,tilt,easing])=>
-      key(ms,`${swing(angle,r)} rotate(${icon?tilt-angle:0}deg) scale(${scale})`,1,easing));
-    const handFrames=[
-      key(0,swing(side*7,-5),0),key(30,swing(side*7,-5),0,'ease-in'),
-      key(76,swing(angle*.38,radius*.28),1,'cubic-bezier(.27,.52,.36,1)'),
-      ...held(false),key(416,swing(apex,radius+3),1,'ease-out'),
-      key(448,swing(apex+side,radius+1),1,'cubic-bezier(.42,0,.34,1)'),
-      key(560,swing(angle*.48,6),1),
-      key(582,swing(angle*.3,-4),0),key(duration,swing(0,-5),0)
-    ];
-    const sweep=animate(hand,handFrames);
-    animate(shadowHand,handFrames);
+    // Independent channels of a single WAAPI effect. Each interval uses
+    // smoothstep, so both endpoint velocities match (zero) at every knot.
+    // The wrist starts withdrawing at compression, well before the fingers
+    // let go. Its angle follows through while the reach keeps decreasing.
+    const turn=[[0,angle*.78],[180,angle],[438,side*10],[duration,side*4]];
+    const reach=[[0,0],[180,radius],[216,radius+2],[548,0],[duration,0]];
+    const grip=[[0,1],[180,1],[216,.95],[240,1.02],[300,1],[duration,1]];
+    const blend='cubic-bezier(.333333,0,.666667,1)';
+    const handFrames=new Map();
+    function channel(name,values,unit=''){
+      for(const [ms,value] of values){
+        if(!handFrames.has(ms))handFrames.set(ms,{offset:ms/duration,easing:blend});
+        handFrames.get(ms)[name]=value+unit;
+      }
+    }
+    channel('--swing-angle',turn,'deg');
+    channel('--swing-reach',reach,'px');
+    channel('--swing-scale',grip);
+    channel('opacity',[[0,0],[26,0],[80,1],[474,1],[548,0],[duration,0]]);
+    const motion=[...handFrames.values()].sort((a,b)=>a.offset-b.offset);
+    const sweep=animate(hand,motion);
+    animate(shadowHand,motion);
     animate(shadowInk,[{opacity:0},{offset:.08,opacity:0},{offset:.28,opacity:.85},
       {offset:.38,opacity:1},{offset:.62,opacity:.35},{offset:.91,opacity:0},{opacity:0}]);
     const fingers=hand.querySelector('path');
     const shape=d=>`path("${d.replace(/\s+/g,' ')}")`;
     const open=shape(fingers.getAttribute('d')),pinch=shape(fingers.dataset.grip);
     animate(fingers,[{d:open},{offset:.245,d:open,easing:smooth},{offset:.36,d:pinch},
-      {offset:.43,d:pinch,easing:smooth},{offset:.58,d:open},{d:open}]);
+      {offset:.52,d:pinch,easing:blend},{offset:.68,d:open},{d:open}]);
     animate(slit,[key(0,'scaleX(0)',0),key(30,'scaleX(0)',0),
       key(96,'scaleX(1)',.96),key(220,'scaleX(.92)',.84),
       key(310,'scaleX(1.12)'),key(480,'scaleX(.98)',.85),key(duration,'scaleX(0)',0)]);
 
     const landX=frame.left-ox+frame.width/2,landY=frame.top-oy+frame.height/2-(app.height/2-8)*.56;
-    const tip=([,angle,r])=>{
-      const a=angle*Math.PI/180;
+    // Use the very same polar curve for the icon's contact point. Keep the
+    // fingers in front throughout so the departing icon never unmasks a palm.
+    function sample(track,ms){
+      const i=track.findIndex(([end])=>ms<=end);
+      if(i===0)return track[0][1];
+      const [start,a]=track[i-1],[end,b]=track[i],t=(ms-start)/(end-start);
+      return a+(b-a)*t*t*(3-2*t);
+    }
+    const tip=ms=>{
+      const a=sample(turn,ms)*Math.PI/180,r=sample(reach,ms);
       return [shoulder-r*Math.sin(a),seam+r*Math.cos(a)];
     };
-    const [catchX,catchY]=tip(clasp[0]),[startX,startY]=tip(clasp.at(-1));
-    // Sample the two free arcs only. The compositor interpolates the shared
-    // rotations in between, including the little compression at contact.
+    const detach=372,flight=132;
+    const [catchX,catchY]=tip(180),[startX,startY]=tip(detach);
+    const tilt=[[180,side*2],[216,side*7],[detach,-side*4]];
     const pose=(ms,x,y,angle,scale=1,opacity=1)=>key(ms,
       `translate(${x-shoulder}px,${y-seam}px) rotate(${angle}deg) scale(${scale})`,opacity,'linear');
     const toss=[];
@@ -941,18 +949,18 @@ export function windowSwitch(close,restoreTarget){
       const t=i/18,u=t*t*(3-2*t);
       toss.push(pose(i*10,iconX+(catchX-iconX)*u,iconY+(catchY-iconY)*u-(notice?4:24)*u*(1-u),side*2*u));
     }
-    toss.push(...held(true));
-    // Turn toward the landing point only after clearing the eyes.
-    const control=startX-side*6;
-    for(let i=1;i<=14;i++){
-      const t=i/14,u=1-t;
-      const x=u*u*startX+2*u*t*control+t*t*landX;
-      const y=u*u*startY+2*u*t*(landY+12)+t*t*landY;
-      toss.push(pose(282+138*t,x,y,-side*4*u*u,1+.09*Math.sin(Math.PI*t)-.44*t*t,Math.min(1,u*3)));
+    for(let ms=180;ms<=detach;ms+=12)toss.push(pose(ms,...tip(ms),sample(tilt,ms),sample(grip,ms)));
+    // Match the fingertip velocity at release, then bend towards the window
+    // centre only after the icon has cleared the eyes.
+    const [prevX,prevY]=tip(detach-1);
+    for(let i=1;i<=16;i++){
+      const t=i/16,u=1-t,k=t*t*(3-2*t);
+      const x=startX+(startX-prevX)*flight*t*u*u+(landX-startX)*t*t*t*(4-3*t);
+      const y=startY+(startY-prevY)*flight*t*u*u+(landY-startY)*k;
+      toss.push(pose(detach+flight*t,x,y,-side*4*(1-k),1-.44*k,Math.min(1,u*3)));
     }
     toss.push(pose(duration,landX,landY,0,.56,0));
     animate(symbol,toss);
-    animate(symbol,[{zIndex:0,easing:'steps(1,end)'},{offset:.47,zIndex:2},{zIndex:2}]);
     eyes.depart(animate,key,iconX-center,catchX-center,startX-center);
     animate($('#seamMouth path'),[mouthPath(mouthRest,0),mouthPath(mouthRest,.44),
       {...mouthPath('M2 6 Q14 12 26 6',.71),easing:smooth},mouthPath(mouthRest,1)]);

@@ -223,7 +223,13 @@ small { font-size: 12px; }
 #switchMotion { position: absolute; inset: 0; z-index: 26; pointer-events: none; }
 .switch-wrist { position: absolute; inset: 0; z-index: 1; clip-path: inset(var(--wrist-seam) 0 0); }
 .switch-hand, .switch-shadow-hand, .switch-symbol { position: absolute; top: 0; left: 0; }
-.switch-hand, .switch-shadow-hand { overflow: visible; transform-origin: 50% 100%; }
+@property --swing-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+@property --swing-reach { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --swing-scale { syntax: '<number>'; inherits: false; initial-value: 1; }
+.switch-hand, .switch-shadow-hand {
+  overflow: visible; transform-origin: 50% 100%;
+  transform: rotate(var(--swing-angle)) translateY(var(--swing-reach)) scale(var(--swing-scale));
+}
 :root[data-appearance="dark"] .switch-hand {
   stroke: #d5d5d5; stroke-width: 2.3; stroke-linejoin: round; paint-order: stroke;
 }

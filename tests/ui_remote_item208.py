@@ -263,7 +263,7 @@ def switch_samples(page):
       };
       // Sample exact moments without running the cue that dismisses the picker.
       try {
-        for(const t of [0,.08,.16,.25,.3,.36,.4,.43,.46,.52,.62,.7,.75,.87,.97,1]){
+        for(const t of [0,.08,.16,.25,.3,.36,.4,.43,.46,.52,.62,.7,.75,.84,.87,.97,1]){
           for(const animation of animations){
             const {delay,duration}=animation.effect.getTiming();
             if(animation!==cue)animation.currentTime=delay+t*duration;
@@ -358,16 +358,16 @@ def check_switch(browser):
         page.wait_for_function("""()=>getComputedStyle(document.querySelector('#filmstripTray .sh-handle'),
           '::before').opacity==='0'""")
         motion = switch_samples(page)
-        attach, charge, rise, release, peak = (motion[t] for t in ('0.3', '0.36', '0.4', '0.46', '0.7'))
+        attach, charge, rise, release, peak, land = (motion[t] for t in ('0.3', '0.36', '0.4', '0.62', '0.7', '0.84'))
         side = 1 if motion['0']['iconX'] >= 194 else -1
         assert (attach['iconX']-195)*side > 50 and attach['iconY'] < motion['0']['iconY']
-        for t in ('0.3', '0.36', '0.4', '0.43', '0.46'):
+        for t in ('0.3', '0.36', '0.4', '0.43', '0.46', '0.52', '0.62'):
             pose = motion[t]
             assert abs(pose['handX']-pose['iconX']) < 1 and abs(pose['handY']-pose['iconY']) < 1, pose
             assert pose['opacity'] > .9 and pose['handOpacity'] > .9 and pose['originalOpacity'] < .1, pose
         assert .94 < charge['scaleY'] < .96 and 1.01 < rise['handScaleY'] < 1.03
         assert charge['tilt']*side < -30 and abs(release['tilt']) < 13 and peak['tilt']*side > 7
-        assert peak['opacity'] < .01 and peak['iconY'] < peak['frameBottom']
+        assert land['opacity'] < .01 and land['iconY'] < land['frameBottom']
         start, opening, end = (motion[t] for t in ('0','0.08','1'))
         assert start['slitWidth'] == start['slitOpacity'] == start['shadowOpacity'] == 0
         assert 0 < opening['slitWidth'] < attach['slitWidth'] < motion['0.52']['slitWidth']
