@@ -211,6 +211,24 @@ def check_focus(browser):
             print(f'{reduced}: precision anchor, return, click, right click, edge wheel and pinch passed', flush=True)
 
 
+def hold_next_switch(page):
+    # Capture the new artwork before its release cue can dismiss the picker.
+    page.evaluate("""()=>{
+      const layer=document.querySelector('#switchMotion'),tray=document.querySelector('#filmstripTray');
+      window.heldSwitch=null;
+      const observer=new MutationObserver(()=>{
+        if(layer.hidden)return;
+        observer.disconnect();
+        const artwork=layer.getAnimations({subtree:true});
+        const source=tray.getAnimations().find(a=>a.effect.getKeyframes()[0]['--switch-source-opacity']!==undefined);
+        const animations=[...artwork,source];
+        for(const animation of animations){animation.pause();animation.currentTime=0}
+        window.heldSwitch={artwork,animations};
+      });
+      observer.observe(layer,{attributeFilter:['hidden']});
+    }""")
+
+
 def switch_samples(page):
     return page.evaluate("""async()=>{
       const layer=document.querySelector('#switchMotion'),hand=layer.querySelector('.switch-hand');
@@ -219,14 +237,12 @@ def switch_samples(page):
       const shadowInk=shadow.querySelector('.switch-shadow-ink'),shadowHand=shadow.querySelector('.switch-shadow-hand');
       const icon=layer.querySelector('.switch-symbol'),stage=document.querySelector('#stage');
       const tray=document.querySelector('#filmstripTray'),source=tray.querySelector('.app-slide[aria-pressed="true"] .win-icon');
-      const sourceAnimation=tray.getAnimations().find(a=>a.effect.getKeyframes()[0]['--switch-source-opacity']!==undefined);
-      const cue=layer.getAnimations()[0],animations=[...layer.getAnimations({subtree:true}),sourceAnimation];
+      const cue=layer.getAnimations()[0],{animations}=heldSwitch;
       const times=animations.map(a=>a.currentTime),samples={};
       const seam=tray.getBoundingClientRect().top,f=stage.getBoundingClientRect();
       const matrix=el=>new DOMMatrix(getComputedStyle(el).transform);
-      // Sample exact moments on the active timeline, then restore playback.
+      // Sample exact moments without running the cue that dismisses the picker.
       try {
-        for(const animation of animations)animation.pause();
         for(const t of [0,.08,.14,.205,.27,.34,.395,.47,.54,.61,.67,.72,.75,.775,.9,.97]){
           for(const animation of animations){
             const {delay,duration}=animation.effect.getTiming();
@@ -248,7 +264,7 @@ def switch_samples(page):
             matchedShadow:getComputedStyle(hand).transform===getComputedStyle(shadowHand).transform};
         }
       } finally {
-        animations.forEach((animation,i)=>{animation.currentTime=times[i];animation.play()});
+        animations.forEach((animation,i)=>{animation.currentTime=times[i]});
       }
       return samples;
     }""")
@@ -313,7 +329,9 @@ def check_switch(browser):
         host.frame_delay = .28
         expect_switch_clean(page)
         grip_style(page,'light')
+        hold_next_switch(page)
         choose(page, 'Browser', 'chrome', open_picker=True)
+        page.wait_for_function('()=>heldSwitch')
         expect(page.locator('#switchMotion')).to_be_visible()
         expect_hand_artwork(page, 'light')
         expect_grip_opacity(page,'0')
@@ -347,13 +365,10 @@ def check_switch(browser):
         assert fast['shadowOpacity'] == end['shadowOpacity'] == end['slitWidth'] == end['slitOpacity'] == 0, motion
 
         page.evaluate("""()=>{
-          const layer=document.querySelector('#switchMotion'),tray=document.querySelector('#filmstripTray');
-          const hand=layer.querySelector('.switch-hand').getAnimations()[0];
-          const source=tray.getAnimations().find(a=>a.effect.getKeyframes()[0]['--switch-source-opacity']!==undefined);
-          window.heldThrow=[...layer.getAnimations({subtree:true}),source];
-          for(const animation of heldThrow){
-            animation.pause();
-            animation.currentTime=animation.effect.getTiming().delay+hand.effect.getTiming().duration*.67;
+          const hand=document.querySelector('.switch-hand').getAnimations()[0];
+          const elapsed=hand.effect.getTiming().duration*.67;
+          for(const animation of heldSwitch.animations){
+            animation.currentTime=animation.effect.getTiming().delay+elapsed;
           }
         }""")
         browser_tile = page.locator('#choices .app-slide[aria-label^="Browser"]')
@@ -366,7 +381,7 @@ def check_switch(browser):
         expect(notes_tile.locator('.win-icon')).to_have_css('opacity', '1', timeout=800)
         expect(original).to_have_css('opacity', '0')
         expect(page.locator('.switch-symbol')).to_have_text('B')
-        page.evaluate('()=>heldThrow.forEach(animation=>animation.play())')
+        page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         expect_switch_clean(page)
         expect_grip_opacity(page,'0.88')
@@ -375,14 +390,20 @@ def check_switch(browser):
         expect(page.locator('#cTargetName')).to_have_text('Browser')
         assert host.targets[-1] == 'chrome'
 
+        hold_next_switch(page)
         choose(page, 'Notes', 'orca', open_picker=True)
-        page.evaluate("""window.previousArtwork=document.querySelector('#switchMotion').getAnimations({subtree:true})""")
+        page.wait_for_function('()=>heldSwitch')
+        expect(page.locator('#filmstripTray.is-shown:not([inert])')).to_be_visible()
+        page.evaluate('()=>{window.previousArtwork=heldSwitch.artwork}')
+        hold_next_switch(page)
         choose(page, 'Terminal', 'fixture')
+        page.wait_for_function('()=>heldSwitch')
         assert page.evaluate("""previousArtwork.length>=6 &&
           previousArtwork.every(animation=>animation.playState==='idle') &&
           document.querySelector('.switch-hand').getAnimations().length===1 &&
           document.querySelector('.switch-shadow-hand').getAnimations().length===1""")
         expect(page.locator('#seamEyes')).to_have_css('opacity', '0')
+        page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
         expect_switch_clean(page)
         expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
@@ -677,10 +698,18 @@ def check_split_toggle(browser):
 
         expect(grip).to_have_attribute('aria-valuenow','84')
         normal=stage.bounding_box()['height']
+        page.locator('#work').evaluate("""work=>{
+          window.frameScaleSettled=false;
+          function settled(event){
+            if(event.target!==work||event.propertyName!=='--frame-scale')return;
+            window.frameScaleSettled=true;
+            work.removeEventListener('transitionend',settled);
+          }
+          work.addEventListener('transitionend',settled);
+        }""")
         page.mouse.dblclick(*center())
         expect(grip).to_have_attribute('aria-valuenow','100')
-        assert page.locator('#work').evaluate("work=>work.getAnimations().some(a=>a.transitionProperty==='--frame-scale')")
-        page.wait_for_function("()=>getComputedStyle(document.querySelector('#work')).getPropertyValue('--frame-scale')==='1'")
+        page.wait_for_function('()=>frameScaleSettled')
         assert stage.bounding_box()['height']>normal*1.17
 
         # A real touch pair works without the browser's native dblclick gesture.
