@@ -11,17 +11,54 @@ const HOST: &str = "127.0.0.1:8767";
 
 #[derive(Default)]
 struct FixtureDesktop {
+    pool: usize,
     writes: usize,
     resume: bool,
     mismatch: bool,
     provider_refreshes: usize,
     inbox: Option<std::path::PathBuf>,
 }
+const LEDGER: &str = "/v2/ledger/query";
+const QUERY: &str = r#"{"schema":1,"start":"2026-12-01","endExcl":"2027-01-01","zone":"Asia/Shanghai","cursor":null,"page":null,"limit":100}"#;
+
 impl Desktop for FixtureDesktop {
+    fn ledger(&mut self) -> Option<std::sync::Arc<nx_desktop::service::mobile_ledger::Usage>> {
+        Some(Default::default())
+    }
     fn file_inbox(&self) -> Option<std::path::PathBuf> {
         self.inbox.clone()
     }
     fn snapshot(&mut self) -> Json {
+        if self.pool > 0 {
+            let accounts = (0..self.pool)
+                .map(|i| {
+                    Json::object([
+                        ("email", format!("person{i}@example.invalid").into()),
+                        ("alias", format!("Sensitive customer {i}").into()),
+                        ("plan", "business".into()),
+                        ("fetched_at", 1_798_042_200.into()),
+                        (
+                            "windows",
+                            Json::Array(
+                                [300, 10080]
+                                    .map(|minutes| {
+                                        Json::object([
+                                            ("duration_mins", minutes.into()),
+                                            ("used", Json::Float(12.3)),
+                                            ("resets_at", (1_798_042_200 + minutes * 60).into()),
+                                        ])
+                                    })
+                                    .into(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            return Json::object([
+                ("current", "person0@example.invalid".into()),
+                ("accounts", Json::Array(accounts)),
+            ]);
+        }
         Json::parse(&format!(
             r#"{{"current":"alpha@example.invalid","accounts":[{{"email":"alpha@example.invalid","alias":"private@example.invalid","plan":"plus","windows":[{{"duration_mins":300,"used":20,"resets_at":1000}}]}},{{"email":"beta@example.invalid"}}],"settings":{{"task_continuation":{}}}}}"#,
             self.resume
@@ -586,6 +623,14 @@ fn pairing_prefers_platform_markers_over_android_compatibility() {
 }
 
 fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
+    pair_with_permission(state, desktop, true)
+}
+
+fn pair_with_permission(
+    state: &mut Mobile,
+    desktop: &mut FixtureDesktop,
+    write: bool,
+) -> (String, String) {
     let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
     let first = request(
         state,
@@ -600,7 +645,7 @@ fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let pending = request(state, desktop, &poll, 102);
     assert_eq!(pending.code, 202);
     assert_eq!(data(&pending).as_object().unwrap().len(), 1);
-    assert!(state.decide(proof.str_at("id").unwrap(), true, true, 103));
+    assert!(state.decide(proof.str_at("id").unwrap(), true, write, 103));
     let paired = request(state, desktop, &poll, 104);
     assert_eq!(paired.code, 200);
     assert_eq!(paired.body, br#"{"ok":true}"#);
@@ -608,10 +653,81 @@ fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let session = request(state, desktop, &get("/v2/session", &cookie), 105);
     assert_eq!(session.code, 200);
     let session = data(&session);
-    assert_eq!(session.as_object().unwrap().len(), 7);
+    assert_eq!(session.as_object().unwrap().len(), 9);
+    assert!(session.str_at("sourceRef").is_some());
+    for flag in ["ledgerV1", "relayPreviewV1"] {
+        assert_eq!(
+            session.get("capabilities").unwrap().bool_at(flag),
+            Some(true)
+        );
+    }
     assert_eq!(session.str_at("route"), Some("wifi"));
-    assert_eq!(session.bool_at("write"), Some(true));
+    assert_eq!(session.bool_at("write"), Some(write));
     (cookie, session.str_at("csrf").unwrap().to_owned())
+}
+
+#[test]
+fn ledger_readonly_grant_requires_csrf_and_never_grants_writes() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop::default();
+    let (cookie, csrf) = pair_with_permission(&mut state, &mut desktop, false);
+    let auth = format!("{cookie}X-NX-CSRF: {csrf}\r\n");
+    let mut call = |raw: String| request(&mut state, &mut desktop, &raw, 106);
+    for headers in ["", &cookie, &format!("{cookie}X-NX-CSRF: wrong\r\n")] {
+        assert_eq!(call(post(LEDGER, headers, QUERY)).code, 403);
+    }
+    assert_eq!(call(get(LEDGER, &cookie)).code, 405);
+    assert_eq!(
+        call(post(LEDGER, &auth, QUERY).replace(ORIGIN, "https://invalid.test")).code,
+        403
+    );
+    assert_eq!(
+        call(post("/v2/resume/toggle", &auth, r#"{"enabled":true}"#)).code,
+        403
+    );
+    let status = data(&call(get("/v2/status", &cookie)));
+    let page = call(post(LEDGER, &auth, QUERY));
+    assert_eq!(page.code, 200);
+    assert_eq!(data(&page).str_at("sourceRef"), status.str_at("sourceRef"));
+    assert_eq!(data(&page).str_at("dataset"), status.str_at("dataset"));
+    assert_eq!(
+        call(post(
+            LEDGER,
+            &auth,
+            &QUERY.replacen("null", r#""expired""#, 1)
+        ))
+        .code,
+        409
+    );
+    assert_eq!(desktop.writes, 0);
+    assert!(!desktop.resume);
+}
+
+#[test]
+fn readonly_status_never_includes_free_form_account_names() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop {
+        pool: 2,
+        ..Default::default()
+    };
+    let (cookie, _) = pair_with_permission(&mut state, &mut desktop, false);
+    let raw = get("/v2/status", &cookie);
+    let first = request(&mut state, &mut desktop, &raw, 106);
+    assert_eq!(first.code, 200);
+    let text = std::str::from_utf8(&first.body).unwrap();
+    assert!(!text.contains("Sensitive customer") && !text.contains("example.invalid"));
+    let status = data(&first);
+    let rows = status.get("accounts").unwrap().as_array().unwrap();
+    assert_ne!(rows[0].str_at("name"), rows[1].str_at("name"));
+    assert_eq!(
+        rows[0].str_at("name"),
+        status.get("current").unwrap().str_at("name")
+    );
+    let again = data(&request(&mut state, &mut desktop, &raw, 107));
+    assert_eq!(
+        rows[0].str_at("name"),
+        again.get("current").unwrap().str_at("name")
+    );
 }
 
 #[test]
@@ -625,7 +741,7 @@ fn http_pair_status_revision_and_write_routes() {
     let printable = std::str::from_utf8(&first.body).unwrap();
     assert!(!printable.contains("example.invalid"));
     let status = data(&first);
-    assert_eq!(status.as_object().unwrap().len(), 16);
+    assert_eq!(status.as_object().unwrap().len(), 21);
     assert_eq!(status.get("provider_accounts"), Some(&Json::Array(vec![])));
     assert_eq!(status.get("provider_savings"), Some(&Json::Null));
     let revision = status.int_at("revision").unwrap();
@@ -920,7 +1036,11 @@ mod relay {
             let target = format!("/h/{}/{}{}", self.host, self.slot.name(), path);
             let post = matches!(
                 path,
-                "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/files/upload"
+                LEDGER
+                    | "/v2/pair"
+                    | "/v2/accounts/switch"
+                    | "/v2/resume/toggle"
+                    | "/v2/files/upload"
             );
             let mut extra = String::new();
             if !self.cookie.is_empty() {
@@ -1278,6 +1398,17 @@ mod relay {
 
     #[test]
     fn encrypted_roundtrip_against_nx_relay() {
+        encrypted_roundtrip(0);
+    }
+
+    #[test]
+    fn encrypted_status_fits_65_dual_window_accounts() {
+        for count in [65, 80, 100] {
+            encrypted_roundtrip(count);
+        }
+    }
+
+    fn encrypted_roundtrip(pool: usize) {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
             nx_relay::crypto::random_base64url(10)
@@ -1340,6 +1471,7 @@ mod relay {
             wire,
             state,
             desktop: FixtureDesktop {
+                pool,
                 inbox: Some(inbox.clone()),
                 ..FixtureDesktop::default()
             },
@@ -1359,7 +1491,7 @@ mod relay {
         assert_eq!(code, 202);
         assert!(carrier
             .state
-            .decide(proof.str_at("id").unwrap(), true, true, 101));
+            .decide(proof.str_at("id").unwrap(), true, pool == 0, 101));
         assert_eq!(
             carrier
                 .call(&mut phone, "/v2/pair", 2, payload(proof, None, None))
@@ -1382,6 +1514,44 @@ mod relay {
         );
         assert_eq!(code, 200);
         assert_eq!(status.bool_at("ok"), Some(true));
+        if pool > 0 {
+            assert_eq!(session.bool_at("write"), Some(false));
+            let size = status.to_bytes().unwrap().len();
+            eprintln!("encrypted status: {pool} accounts, {size} bytes");
+            assert!(size < 32720);
+            let rows = status.get("accounts").unwrap().as_array().unwrap();
+            assert_eq!(rows.len(), pool);
+            assert_eq!(rows[0].bool_at("current"), Some(true));
+            assert_eq!(rows[0].str_at("id"), status.str_at("currentId"));
+            for row in rows {
+                assert_eq!(row.int_at("updatedAt"), Some(1_798_042_200));
+                assert_ne!(row.bool_at("available"), Some(false));
+                let windows = row.get("windows").unwrap().as_array().unwrap();
+                for (w, duration) in windows.iter().zip([300, 10080]) {
+                    assert_eq!(w.int_at("durationMins"), Some(duration));
+                    assert_eq!(w.number_at("remaining"), Some(87.7));
+                    assert_eq!(w.int_at("resetsAt"), Some(1_798_042_200 + duration * 60));
+                }
+            }
+            assert!(rows.iter().all(|a| a.str_at("accountRef").is_some()
+                && a.get("windows").unwrap().as_array().unwrap().len() == 2));
+            assert_eq!(
+                carrier
+                    .call(
+                        &mut phone,
+                        LEDGER,
+                        5,
+                        payload(
+                            Json::parse(QUERY).unwrap(),
+                            session.str_at("csrf"),
+                            session.str_at("challenge")
+                        )
+                    )
+                    .0,
+                200
+            );
+            return;
+        }
         let args = || {
             payload(
                 Json::parse(r#"{"enabled":true}"#).unwrap(),
@@ -1421,6 +1591,20 @@ mod relay {
                 .int_at(&names[0]),
             Some(6)
         );
+        // A read remains available after a write consumed the one-shot challenge.
+        let (code, page) = carrier.call(
+            &mut phone,
+            LEDGER,
+            7,
+            payload(
+                Json::parse(QUERY).unwrap(),
+                session.str_at("csrf"),
+                session.str_at("challenge"),
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(page.str_at("sourceRef"), session.str_at("sourceRef"));
+        assert!(!page.get("rates").unwrap().as_array().unwrap().is_empty());
         let mut other = Phone {
             addr,
             host: &host,
@@ -1509,6 +1693,7 @@ mod relay {
             assert_eq!(code, 200);
             if restart {
                 assert_ne!(renewed.str_at("csrf"), Some(prior_csrf));
+                assert_eq!(renewed.str_at("sourceRef"), session.str_at("sourceRef"));
             }
             assert_eq!(
                 carrier

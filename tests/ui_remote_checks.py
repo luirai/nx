@@ -1232,7 +1232,10 @@ def main(browser_path: Path, output: Path) -> int:
                 page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-pending-inplace-{palette}.png')
                 assert page.locator('.remote-pin-code').inner_text() == '482 910'
                 assert page.evaluate('document.activeElement.dataset.action') == 'remote-toggle'
+                assert page.locator('.remote-decisions').evaluate('el => el.scrollWidth <= el.clientWidth')
                 page.focus('[data-action=remote-deny]')
+                page.keyboard.press('Tab')
+                assert page.evaluate('document.activeElement.dataset.action') == 'remote-readonly'
                 page.keyboard.press('Tab')
                 assert page.evaluate('document.activeElement.dataset.action') == 'remote-allow'
                 page.keyboard.press('Tab')

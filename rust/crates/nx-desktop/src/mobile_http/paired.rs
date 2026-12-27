@@ -37,6 +37,7 @@ impl Session {
             ),
             ("scope", Json::from(self.scope.as_str())),
             ("write", Json::Bool(self.write)),
+            ("ledger", self.ledger.into()),
             ("end", Json::Int(self.end as i64)),
             ("seen", Json::Int(self.seen as i64)),
             ("relay", self.relay.clone().unwrap_or(Json::Null)),
@@ -122,6 +123,7 @@ impl Session {
                 relay,
                 csrf: token::<32>()?,
                 write: row.bool_at("write")?,
+                ledger: row.bool_at("ledger").unwrap_or(false),
                 end,
                 seen,
                 saved_seen: seen,
@@ -157,6 +159,9 @@ impl Mobile {
             let doc = Json::parse_bytes(&decoded).ok()?;
             if doc.str_at("schema") != Some("nx-mobile-grants-v1") {
                 return None;
+            }
+            if let Some(key) = doc.get("referenceKey") {
+                self.key = decode(key.as_str()?).ok()?.try_into().ok()?;
             }
             let devices = doc.get("devices")?.as_array()?;
             if devices.len() > 64 {
@@ -198,6 +203,7 @@ impl Mobile {
         }
         let doc = Json::object([
             ("schema", Json::from("nx-mobile-grants-v1")),
+            ("referenceKey", encode(&self.key).into()),
             (
                 "devices",
                 Json::Array(
@@ -318,6 +324,7 @@ mod tests {
         let (digest, restored) = Session::restore(&document).unwrap();
         let id = restored.id.clone();
         assert!(!restored.write);
+        assert!(restored.ledger);
         mobile.sessions = BTreeMap::from([(digest, restored)]);
         assert_eq!(call(&mut mobile, &poll, None, 8).secret, delivered.secret);
         let secret = delivered.secret.as_deref().unwrap();
@@ -358,6 +365,7 @@ mod tests {
         let (_, row) = Session::restore(&legacy).unwrap();
         assert_eq!(row.id, token);
         assert!(row.receipt.is_none());
+        assert!(!row.ledger);
         legacy.set("receipt", Json::Null);
         assert_eq!(Session::restore(&legacy).unwrap().1.scope, row.scope);
     }
@@ -395,6 +403,7 @@ mod tests {
                 relay: None,
                 csrf: "csrf".into(),
                 write: false,
+                ledger: false,
                 end: 100,
                 seen: 1,
                 saved_seen: 1,
@@ -409,6 +418,23 @@ mod tests {
         assert_eq!(request(&mut mobile, "invalid"), 403);
         mobile.test_locked = false;
         assert_eq!(request(&mut mobile, &secret), 200);
+        let denied = dispatch(
+            &mut mobile,
+            &mut NoDesktop,
+            Dispatch {
+                mode: Mode::Wifi,
+                origin,
+                path: ledger::PATH,
+                post: true,
+                data: &object(),
+                secret: Some(&secret),
+                csrf: Some("csrf"),
+                peer: "127.0.0.1",
+                ua: "",
+            },
+            3,
+        );
+        assert_eq!(denied.code, 403);
         assert!(mobile.revoke("one"));
         assert_eq!(request(&mut mobile, &secret), 403);
     }

@@ -171,9 +171,9 @@ button.remote-refresh-btn {
   white-space: nowrap; color: var(--ink);
 }
 .remote-pin-source { font-size: 12px; line-height: 16px; color: var(--muted); }
-.remote-decisions { display: flex; gap: 8px; width: 100%; margin-top: 6px; }
+.remote-decisions { display: flex; gap: 4px; width: 100%; margin-top: 6px; }
 .remote-decisions button {
-  flex:1; height:var(--height-icon); border-radius:calc(var(--height-icon) * var(--control-radius-ratio)); white-space:nowrap;
+  flex:1 0 auto; padding-inline:2px; height:var(--height-icon); border-radius:calc(var(--height-icon) * var(--control-radius-ratio)); white-space:nowrap;
   background: var(--surface-2); border: var(--surface-stroke); color: var(--ink); font-size: 13px; font-weight: 550;
 }
 .remote-decisions [data-action="remote-allow"] { background: var(--action); color: var(--action-ink); }

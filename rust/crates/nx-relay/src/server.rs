@@ -1229,6 +1229,7 @@ fn handle_http(
         matches!(
             info.path.as_str(),
             "v2/pair"
+                | "v2/ledger/query"
                 | "v2/accounts/switch"
                 | "v2/resume/toggle"
                 | "v2/providers/refresh"

@@ -425,6 +425,7 @@ mod tests {
                         mode: Mode::Wifi,
                         csrf: "csrf".into(),
                         write,
+                        ledger: false,
                         scope: ORIGIN.into(),
                         end: 300,
                         seen: 100,
