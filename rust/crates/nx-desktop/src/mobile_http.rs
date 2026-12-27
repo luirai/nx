@@ -1772,18 +1772,23 @@ fn compact_large_status(status: &mut Json) {
 // complete status, including capabilities, before applying the relay limit.
 const RELAY_STATUS_LIMIT: usize = 32_720 - 12 - 16;
 
-fn status_response(mode: Mode, mut status: Json) -> Response {
+fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
     let Ok(body) = status.to_bytes() else {
         return Response::error(500);
     };
-    if mode != Mode::Relay || body.len() < RELAY_STATUS_LIMIT {
+    if input.mode != Mode::Relay || body.len() < RELAY_STATUS_LIMIT {
         return Response::json_bytes(200, body);
     }
 
     // Web renders current directly and needs a name and labelled windows
     // on every candidate. Keep the same eight-character anonymous prefix.
-    fn compact(account: &mut Json) {
+    let captured = status.int_at("capturedAt");
+    let compact = |account: &mut Json| {
         account.remove("plan");
+        // Projection inherits capturedAt only for an identical sample.
+        if account.int_at("updatedAt") == captured {
+            account.remove("updatedAt");
+        }
         if let Some(id) = account.str_at("id") {
             account.set("name", format!("{id:.8}").into());
         }
@@ -1795,34 +1800,48 @@ fn status_response(mode: Mode, mut status: Json) -> Response {
                 }
             }
         }
-    }
+    };
     if let Some(current) = status.get_mut("current") {
         compact(current);
-        for field in ["accountRef", "updatedAt", "current", "available"] {
+        for field in ["accountRef", "current", "available"] {
             current.remove(field);
         }
     }
-    let captured = status.int_at("capturedAt");
     if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-        for account in accounts {
-            compact(account);
-            if account.int_at("updatedAt") == captured {
-                account.remove("updatedAt");
-            }
-        }
+        accounts.iter_mut().for_each(compact);
     }
-    // Keep individual sample times when they fit. Projection also accepts
-    // the snapshot's capturedAt for the pool. Reset times stay per-window.
     let Ok(body) = status.to_bytes() else {
         return Response::error(500);
     };
     if body.len() < RELAY_STATUS_LIMIT {
         return Response::json_bytes(200, body);
     }
-    status.remove("provider_savings");
+    // The Web status GET includes csrf and renders the supplied labels.
+    // Native ledger reads omit it and derive labels from durationMins and
+    // names from account order. This selects presentation only, not access.
+    let web = input.csrf.is_some();
+    for field in ["usage", "lastSwitch", "provider_savings"] {
+        if status.get(field) == Some(&Json::Null) {
+            status.remove(field);
+        }
+    }
     if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
         for account in accounts {
-            account.remove("updatedAt");
+            if account.bool_at("current") == Some(true) {
+                continue;
+            }
+            if !web {
+                account.remove("name");
+            }
+            if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
+                for window in windows {
+                    if !web {
+                        window.remove("label");
+                    } else if matches!(window.int_at("durationMins"), Some(300 | 10080)) {
+                        window.remove("durationMins");
+                    }
+                }
+            }
         }
     }
     let response = Response::json(200, status);
@@ -2233,7 +2252,7 @@ fn dispatch_authenticated(
                     ("relayPreviewV1", true.into()),
                 ]),
             );
-            status_response(input.mode, status)
+            status_response(&input, status)
         }
         "/v2/providers/refresh" => {
             let Some(id) = input.data.str_at("providerId").filter(|id| {

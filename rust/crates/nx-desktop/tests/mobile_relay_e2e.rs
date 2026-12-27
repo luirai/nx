@@ -12,6 +12,7 @@ const HOST: &str = "127.0.0.1:8767";
 #[derive(Default)]
 struct FixtureDesktop {
     pool: usize,
+    staggered_providers: Option<Json>,
     writes: usize,
     resume: bool,
     mismatch: bool,
@@ -32,12 +33,17 @@ impl Desktop for FixtureDesktop {
         if self.pool > 0 {
             let accounts = (0..self.pool)
                 .map(|i| {
+                    let age = if self.staggered_providers.is_some() {
+                        2 * (self.pool - 1 - i) as i64
+                    } else {
+                        0
+                    };
                     Json::object([
                         ("email", format!("person{i}@example.invalid").into()),
                         ("alias", format!("Sensitive customer {i}").into()),
                         ("token", "fixture-secret".into()),
                         ("plan", "plus".into()),
-                        ("fetched_at", 1_798_042_200.into()),
+                        ("fetched_at", (1_798_042_200 - age).into()),
                         (
                             "windows",
                             Json::Array(
@@ -59,6 +65,10 @@ impl Desktop for FixtureDesktop {
                 ("current", "person0@example.invalid".into()),
                 ("next", "person1@example.invalid".into()),
                 ("autoNext", "person1@example.invalid".into()),
+                (
+                    "provider_accounts",
+                    self.staggered_providers.clone().unwrap_or_default(),
+                ),
                 ("accounts", Json::Array(accounts)),
             ]);
         }
@@ -1424,6 +1434,96 @@ mod relay {
         encrypted_roundtrip(256, 413);
     }
 
+    fn staggered_status(
+        carrier: &mut Host,
+        phone: &mut Phone<'_>,
+        session: &Json,
+        baseline: &Json,
+    ) {
+        let mut provider = Json::parse(
+            r#"{
+            "id":"0123456789abcdef0123456789abcdef","provider":"deepseek",
+            "account":"private@example.invalid","region":"cn",
+            "refreshing":false,"status":"pending","snapshot":null
+        }"#,
+        )
+        .unwrap();
+        let pending = provider.clone();
+        provider.set("status", "ok".into());
+        provider.set(
+            "snapshot",
+            Json::parse(
+                r#"{
+            "captured_at":1798042200,"stale":false,"delayed":false,
+            "available_for_api":true,"billing":null,"wallets":[{
+                "available":{"currency":"CNY","amount":"12.34"},
+                "purchased":{"currency":"CNY","amount":"10"},
+                "granted":{"currency":"CNY","amount":"2.34"}
+            }]
+        }"#,
+            )
+            .unwrap(),
+        );
+        let mut seq = 6;
+        let original = baseline.get("accounts").unwrap().as_array().unwrap();
+        for providers in [vec![], vec![pending], vec![provider]] {
+            carrier.desktop.staggered_providers = Some(Json::Array(providers.clone()));
+            for csrf in [None, Some(session.str_at("csrf").unwrap())] {
+                let (code, status) = carrier.call(
+                    phone,
+                    "/v2/status",
+                    seq,
+                    payload(Json::parse("{}").unwrap(), csrf, None),
+                );
+                seq += 1;
+                assert_eq!(code, 200);
+                let rows = status.get("accounts").unwrap().as_array().unwrap();
+                assert_eq!(rows.len(), original.len());
+                assert_eq!(status.int_at("capturedAt"), Some(1_798_042_200));
+                assert_eq!(
+                    status.get("current").unwrap().int_at("updatedAt"),
+                    Some(1_798_041_946)
+                );
+                for key in ["currentId", "nextId", "autoNextId"] {
+                    assert_eq!(status.str_at(key), baseline.str_at(key));
+                }
+                for (i, (row, expected)) in rows.iter().zip(original).enumerate() {
+                    assert_eq!(
+                        row.int_at("updatedAt").or(status.int_at("capturedAt")),
+                        Some(1_798_041_946 + 2 * i as i64)
+                    );
+                    for key in ["id", "accountRef"] {
+                        assert_eq!(row.str_at(key), expected.str_at(key));
+                    }
+                    let windows = row.get("windows").unwrap().as_array().unwrap();
+                    assert_eq!(windows.len(), 2);
+                    if csrf.is_some() {
+                        assert_eq!(row.str_at("name"), expected.str_at("name"));
+                    }
+                    for (w, minutes) in windows.iter().zip([300, 10080]) {
+                        assert_eq!(w.number_at("remaining"), Some(87.7));
+                        assert_eq!(w.int_at("resetsAt"), Some(1_798_042_200 + minutes * 60));
+                        if csrf.is_some() {
+                            assert_eq!(
+                                w.str_at("label"),
+                                Some(if minutes == 300 { "5h" } else { "周" })
+                            );
+                        } else {
+                            assert_eq!(w.int_at("durationMins"), Some(minutes));
+                        }
+                    }
+                }
+                let projected = status.get("provider_accounts").unwrap().as_array().unwrap();
+                assert_eq!(projected.len(), providers.len());
+                for (actual, expected) in projected.iter().zip(&providers) {
+                    assert_eq!(actual.str_at("status"), expected.str_at("status"));
+                    assert_eq!(actual.get("snapshot"), expected.get("snapshot"));
+                }
+                assert!(!status.to_compact().unwrap().contains('@'));
+            }
+        }
+    }
+
     fn encrypted_roundtrip(pool: usize, expected_status: u16) {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
@@ -1596,6 +1696,9 @@ mod relay {
                     .0,
                 200
             );
+            if pool == 128 {
+                staggered_status(&mut carrier, &mut phone, &session, &status);
+            }
             return;
         }
         let args = || {
