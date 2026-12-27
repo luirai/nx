@@ -1013,7 +1013,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   });
   // Completing a transfer can disable the focused button and move focus to body.
   document.addEventListener('keydown',e=>{
-    if(!dialog||page.hidden||e.defaultPrevented)return;
+    if(!dialog||page.hidden||e.defaultPrevented||e.isComposing||e.keyCode===229)return;
     if(e.key==='Escape'){e.preventDefault();goBack()}
     if(e.key!=='Tab')return;
     const stops=[...dialog.querySelectorAll('button, input, a[href]')]

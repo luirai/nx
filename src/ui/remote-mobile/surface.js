@@ -1036,7 +1036,7 @@ export function directory(select){
   });
   page.addEventListener('keydown',e=>{
     keepSearch=false;
-    if(e.isComposing||!searchOpen())return;
+    if(e.isComposing||e.keyCode===229||!searchOpen())return;
     if(e.key==='Escape'){e.preventDefault();showSearch(false)}
     else if(e.key==='Enter'&&e.target===search){e.preventDefault();submitSearch()}
   });

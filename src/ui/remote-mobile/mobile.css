@@ -166,9 +166,9 @@ small { font-size: 12px; }
 }
 @media (min-width:560px) and (max-height:540px) and (orientation:landscape) {
   #screen.landing .workspace { flex-direction: row; max-width: none; }
-  #screen.landing .c-top { height: 100%; width: 36%; flex-direction: column; justify-content: center; gap: 24px; }
+  #screen.landing .c-top { position: relative; height: 100%; width: 36%; flex-direction: column; justify-content: center; gap: 24px; }
   #home { flex-direction: column; max-width: 100%; }
-  .home-actions { position: absolute; top: max(var(--safe-top),6px); right: max(6px,var(--safe-end)); margin: 0; }
+  .home-actions { position: absolute; inset-block-start: 6px; inset-inline-end: max(12px,var(--safe-end)); margin: 0; }
   #screen.landing #windowHome { border-radius: var(--arch) 0 0 var(--arch); min-width: 0; padding-block: 0 10px; }
 }
 @property --frame-scale { syntax: '<number>'; inherits: true; initial-value: .84; }
@@ -940,9 +940,10 @@ small { font-size: 12px; }
 #comboValue { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #combo .ico { width: 16px; height: 16px; margin-inline-start: auto; }
 #combo[aria-expanded="true"] .ico { rotate: 180deg; }
+/* The sheet body scrolls through the options and the form footer together. */
 .key-options {
-  grid-area: 2 / 1 / auto / -1; max-height: min(240px,40dvh); overflow: auto; overscroll-behavior: contain;
-  border-radius: 12px; padding: 9px; background: var(--sheet-recess); scroll-padding-block: 8px;
+  grid-area: 2 / 1 / auto / -1;
+  border-radius: 12px; padding: 9px; background: var(--sheet-recess);
 }
 .key-group { display: flex; flex-wrap: wrap; gap: 5px; }
 .key-group + .key-group { margin-top: 12px; }
@@ -1039,7 +1040,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
   .settings-row { min-height: 46px; }
   #filmstripTray .win-row { min-height: 48px; }
-  .key-options { max-height: 36dvh; }
 }
 
 /* The pad can shrink to zero. Reserve the editor's measured height before
@@ -1152,7 +1152,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:has(#filmstripTray.is-shown) .edge-wheel { visibility: hidden; }
 @container controls (max-height: 215px) {
   #screen .overlay-sheet .sh-body { gap: 4px; }
-  #screen .overlay-sheet .key-options { max-height: min(135px,55cqh); }
 }
 @container controls (max-height: 135px) {
   #screen .overlay-sheet .sh-body { scroll-padding-block: 1px; }
@@ -1247,6 +1246,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     background: none; margin: 0; padding-inline: 12px max(4px,var(--safe-end));
   }
   #screen:not(:fullscreen,.immersive) #kbdSheet { margin: 0 0 0 7px; background: none; padding-inline: 4px; max-height: calc(100cqh - 12px); }
+  #screen:not(:fullscreen,.immersive) #quickBar { padding-inline-start: calc(var(--side-radius) * .34); }
   #screen:not(.landing,:fullscreen,.immersive) #sheetStack {
     --sheet-corners: min(17vh,62px) 0 0 min(17vh,62px);
   }

@@ -52,7 +52,10 @@ function read(key, version) {
 function write(items) {
   localStorage.setItem(storage, JSON.stringify({version: 2, items}));
 }
-function load() {
+function withStorageLock(action) {
+  return navigator.locks?.request ? navigator.locks.request(storage, action) : Promise.resolve().then(action);
+}
+function load(persistLegacy = false) {
   const saved = read(storage, 2);
   const legacy = saved === null ? read(oldStorage, 1) : null;
   const items = saved ?? legacy?.map(item => ({
@@ -65,7 +68,7 @@ function load() {
     unique.add(item.id);
     return true;
   });
-  if (legacy) {
+  if (legacy && persistLegacy) {
     try { write(clean); } catch {}
   }
   return clean;
@@ -223,7 +226,14 @@ export function shortcuts(execute) {
   const kinds = [...$('shortcutKind').querySelectorAll('button')];
   const status = $('shortcutStatus');
   const rail = shortcutRail($('keys'));
-  let items = load(), editing = null, kind = 'keys', caps = {}, enabled = false;
+  let items = load(), editing = null, kind = 'keys', caps = {}, enabled = false, saving = false;
+  if (read(storage, 2) === null && read(oldStorage, 1) !== null)
+    withStorageLock(() => { items = load(true); render(); }).catch(() => {});
+  addEventListener('storage', event => {
+    if (event.storageArea !== localStorage || (event.key !== storage && event.key !== null)) return;
+    items = load();
+    render();
+  });
   const title = item => item.name || item.value;
   const supported = item => item.kind === 'text' || caps.customKeys ||
     (caps.extendedKeys ? legacyKeys : basicKeys).has(item.value);
@@ -295,7 +305,7 @@ export function shortcuts(execute) {
       down.disabled = index === group.length - 1;
       actions.hidden = true;
       actions.append(test, action('edit', '编辑 ' + label, () => edit(item)), up, down,
-        action('remove', '删除 ' + label, () => save(items.filter(entry => entry !== item))));
+        action('remove', '删除 ' + label, () => save(latest => latest.filter(entry => entry.id !== item.id))));
       function toggle() {
         actions.hidden = !actions.hidden;
         for (const node of [more, handle]) node.setAttribute('aria-expanded', String(!actions.hidden));
@@ -351,22 +361,43 @@ export function shortcuts(execute) {
   function reveal(node) {
     motion(node, [{opacity: .3, transform: 'translateY(9px)'}, {opacity: 1, transform: 'none'}], '--dur-sheet', '--ease-spring');
   }
-  function save(next) {
-    try { write(next); }
-    catch { message('快捷键保存失败'); return false; }
-    items = next;
-    message('');
-    render();
-    return true;
+  async function save(change) {
+    if (saving) return false;
+    saving = true;
+    try {
+      return await withStorageLock(() => {
+        const latest = load();
+        const next = change(latest);
+        if (!next) {
+          items = latest;
+          render();
+          return false;
+        }
+        write(next);
+        items = next;
+        message('');
+        render();
+        return true;
+      });
+    } catch { message('快捷键保存失败'); return false; }
+    finally { saving = false; }
   }
-  function move(item, target) {
+  async function move(item, target) {
     if (!target) return;
-    const next = [...items];
-    next.splice(items.indexOf(item), 1);
-    next.splice(items.indexOf(target), 0, item);
-    if (save(next)) {
-      const row = list.children[items.filter(entry => entry.kind === kind).indexOf(item)];
-      row.querySelector('.reorder').focus({preventScroll:true});
+    const saved = await save(latest => {
+      const from = latest.findIndex(entry => entry.id === item.id);
+      const to = latest.findIndex(entry => entry.id === target.id);
+      if (from < 0 || to < 0) return;
+      const next = [...latest];
+      const [moving] = next.splice(from, 1);
+      next.splice(to, 0, moving);
+      return next;
+    });
+    if (!saved) return;
+    const index = items.filter(entry => entry.kind === kind).findIndex(entry => entry.id === item.id);
+    const row = list.children[index];
+    row?.querySelector('.reorder')?.focus({preventScroll:true});
+    if (row) {
       row.scrollIntoView({block:'nearest'});
       reveal(row);
     }
@@ -383,7 +414,7 @@ export function shortcuts(execute) {
     add.hidden = list.hidden = $('restore').hidden = true;
     manager.querySelector('.sh-body').scrollTop = 0;
     reveal(form);
-    editing = item?.id ?? null;
+    editing = item;
     const keys = item?.kind === 'keys' ? item.value.split('+') : [];
     keyPicker.set(keys.pop() || 'Enter');
     name.value = item?.name || '';
@@ -420,20 +451,29 @@ export function shortcuts(execute) {
   phrase.oninput = preview;
   add.onclick = () => edit(null);
   $('clearShortcut').onclick = done;
-  $('restore').onclick = () => { if (confirm('恢复默认快捷键？现有自定义项将被替换。') && save(makeDefaults())) done(); };
-  form.onsubmit = e => {
+  $('restore').onclick = async () => {
+    if (confirm('恢复默认快捷键？现有自定义项将被替换。') && await save(makeDefaults)) done();
+  };
+  form.onsubmit = async e => {
     e.preventDefault();
+    const original = editing;
     const item = {
-      id: editing || crypto.getRandomValues(new Uint32Array(3)).join('-'),
+      id: original?.id ?? crypto.getRandomValues(new Uint32Array(3)).join('-'),
       kind,
       name: name.value.trim(),
       value: kind === 'keys' ? selectedKeys().join('+') : phrase.value.trim(),
     };
     if (!valid(item)) return message(kind === 'keys' ? '请输入有效的快捷键' : '请输入有效的单行短语');
-    if (!editing && items.length >= limit) return message('最多保存 40 项');
-    if (items.some(entry => entry.id !== editing && entry.kind === item.kind && entry.value === item.value))
-      return message('该快捷键已存在');
-    if (save(editing ? items.map(entry => entry.id === editing ? item : entry) : [...items, item])) done();
+    if (await save(latest => {
+      if (!original && latest.length >= limit) return message('最多保存 40 项');
+      if (latest.some(entry => entry.id !== original?.id && entry.kind === item.kind && entry.value === item.value))
+        return message('该快捷键已存在');
+      if (!original) return [...latest, item];
+      const current = latest.find(entry => entry.id === original.id);
+      if (!current || ['kind', 'name', 'value'].some(key => current[key] !== original[key]))
+        return message('该快捷项已在其他页面修改，请重新打开后编辑');
+      return latest.map(entry => entry === current ? item : entry);
+    })) done();
   };
   render();
   return {capabilities(next, active) {
