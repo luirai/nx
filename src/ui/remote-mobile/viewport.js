@@ -754,6 +754,7 @@ function anchorActions(trigger,menu){
 
 export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
+  const sheetStack=$('#sheetStack');
   const selector=$('#pick'),dockRow=$('#inputBar');
   function placeControls(){
     if(selector.parentNode!==dockRow)$('#more').after(selector);
@@ -784,6 +785,26 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     for(const region of [deck,$('#stage'),$('#bar'),dockRow])sizes.observe(region);
   }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
+  let clipRevision=0;
+  function clipSheets(...sheets){
+    const shown=sheets.filter(sheet=>!sheet.hidden);
+    // Use layout offsets so the silhouette stays fixed while both sheets slide.
+    const top=Math.min(...shown.map(sheet=>sheet.offsetTop));
+    const left=Math.min(...shown.map(sheet=>sheet.offsetLeft));
+    const right=sheetStack.clientWidth-Math.max(...shown.map(sheet=>sheet.offsetLeft+sheet.offsetWidth));
+    const bottom=sheetStack.clientHeight-Math.max(...shown.map(sheet=>sheet.offsetTop+sheet.offsetHeight));
+    sheetStack.style.setProperty('--sheet-clip',`inset(${top}px ${right}px ${bottom}px ${left}px round var(--sheet-corners))`);
+    return ++clipRevision;
+  }
+  function settleClip(...sheets){
+    const revision=clipSheets(...sheets);
+    requestAnimationFrame(async()=>{
+      if(revision!==clipRevision)return;
+      const animations=sheets.flatMap(sheet=>sheet.getAnimations());
+      await Promise.allSettled(animations.map(animation=>animation.finished));
+      if(revision===clipRevision)sheetStack.style.removeProperty('--sheet-clip');
+    });
+  }
   const parents=[];
   const editor=$('#kbdSheet');
   const doc=crypto.getRandomValues(new Uint32Array(2)).join('-');
@@ -891,7 +912,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       while(parents.length>ancestor)goBack();
       return;
     }
-    const root=workspaceOpener||from,nested=!!dialog;
+    const outgoing=dialog,root=workspaceOpener||from,nested=!!outgoing;
     if(nested&&!back)parents.push({id:dialog.id,from:opener,returnFocus:from});
     if(nested&&dialog)dialog.dataset.exit=back?'right':'left';
     close(false,true);
@@ -903,6 +924,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     measureDeck();
     presence(backdrop,true);
     presence(dialog,true);
+    if(nested)settleClip(outgoing,dialog);
     if(id==='actionsSheet'&&fullscreen())unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=$('#windowHome').inert=true;
@@ -979,6 +1001,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       if(d.axis==='x'){
         d.parent=$('#'+parents.at(-1).id);
         d.parent.hidden=false;d.parent.inert=true;d.parent.dataset.preview='';
+        clipSheets(d.parent,d.sheet);
       }
     }
     if(event.cancelable)event.preventDefault();
@@ -1016,6 +1039,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const end=commit?(d.axis==='x'?`translateX(${innerWidth}px)`:`translateY(${innerHeight}px)`):'none';
     motion(d.sheet,[{transform,opacity:1},{transform:end,opacity:1}],'--dur-ui');
     if(commit&&d.parent)motion(d.parent,[{transform:parentTransform},{transform:'none'}],'--dur-ui');
+    if(d.parent)settleClip(d.parent,d.sheet);
   }
   function releaseDrag(x,y,time){
     if(!drag?.axis){endDrag();return}

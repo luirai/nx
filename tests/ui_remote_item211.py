@@ -26,6 +26,13 @@ def montage(images, path):
     canvas.save(path)
 
 
+def assert_sheet_arch(image, top):
+    y = round(top) + 5
+    assert max(image.getpixel((5, y))) < 45, 'Paper escaped the left corner of the sheet'
+    assert max(image.getpixel((image.width-6, y))) < 45, 'Paper escaped the right corner of the sheet'
+    assert min(image.getpixel((image.width//2, y))) > 220, 'The middle of the arch should remain filled'
+
+
 def exercise(browser, output=None):
     sockets = SOCKETS.replace("JSON.stringify({type:'pong'})",
                               "JSON.stringify({type:'pong',nonce:message.nonce})")
@@ -57,8 +64,9 @@ def exercise(browser, output=None):
         expect(page.locator('#startup')).to_be_hidden()
         page.wait_for_timeout(550)
         dark = shoot(page)
-        page.emulate_media(color_scheme='light')
-        expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
+    page.emulate_media(color_scheme='light')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
+    if output:
         page.wait_for_timeout(260)
         light = shoot(page)
         cast_options = {'format': 'jpeg', 'quality': 80, 'maxWidth': 390, 'maxHeight': 844}
@@ -75,7 +83,7 @@ def exercise(browser, output=None):
         touch('touchStart', x, y)
         for i in range(1, 7):
             touch('touchMove', x + dx*i/6, y + dy*i/6)
-        shot = shoot(page) if snapshot and output else None
+        shot = shoot(page) if snapshot else None
         touch('touchEnd')
         return shot
 
@@ -116,12 +124,27 @@ def exercise(browser, output=None):
     expect(page.locator('#kbdSheet')).to_be_hidden()
     page.locator('#more').tap()
     expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
+    settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+    sheet_top = settings.bounding_box()['y']
     settings.locator('[data-open="aboutSheet"]').tap()
     child = page.locator('#aboutSheet')
     expect(child).to_have_class('overlay-sheet is-shown')
+    paused = page.evaluate("""() => {
+      const sheets = [document.querySelector('#overlaySheet'), document.querySelector('#aboutSheet')];
+      window.sheetTransitions = sheets.flatMap(sheet => sheet.getAnimations());
+      for (const transition of sheetTransitions) {
+        transition.pause();
+        transition.currentTime = transition.effect.getTiming().duration * .35;
+      }
+      return sheets.map(sheet => new DOMMatrix(getComputedStyle(sheet).transform).m41);
+    }""")
+    assert paused[0] < 0 < paused[1]
+    assert_sheet_arch(shoot(page), sheet_top)
+    page.evaluate('sheetTransitions.forEach(transition => transition.play())')
     child.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
     rect = child.bounding_box()
     right_shot = swipe(rect['x'] + 95, rect['y'] + 24, 170, 1, True)
+    assert_sheet_arch(right_shot, rect['y'])
     expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
     settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
     rect = settings.locator('.sh-handle').bounding_box()

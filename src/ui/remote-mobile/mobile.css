@@ -881,7 +881,13 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #cancelFiles { font-size: 14px; min-width: 44px; }
 #screen:is(:fullscreen,.immersive) .draft-row:has(#attachments:not([hidden]),#fileStatus:not([hidden])) { flex-direction: column; align-items: stretch; gap: 2px; }
 
-.overlay-sheet { background: var(--paper); border-radius: 20px 20px 0 0; }
+#sheetStack {
+  position: absolute; inset: 0; z-index: 21; pointer-events: none;
+  --sheet-corners: var(--arch) var(--arch) 0 0;
+  clip-path: var(--sheet-clip,none);
+}
+.overlay-sheet { background: var(--paper); border-radius: var(--sheet-corners); overflow: clip; }
+.overlay-sheet.is-shown { pointer-events: auto; }
 /* Keep the click shield while leaving the live picture at full brightness. */
 #screen:not(.landing) .sheet-backdrop { background: transparent; }
 #extras[aria-expanded="true"] { background: var(--surface-inset); }
@@ -1009,13 +1015,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 /* All remote dialogs replace the pad, including nested pages and the shortcut editor.
    Keep the whole dialog inside that region while its body scrolls independently. */
 #fullSlot { display: flex; }
-#screen.landing .overlay-sheet {
-  border-radius: min(12vw,48px) min(12vw,48px) 0 0;
-}
 #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet {
   inset: var(--pad-top,36%) 0 0 var(--pad-left,0px); min-height: 0; max-height: none;
-  padding-bottom: max(10px,var(--safe-bottom)); border-radius: var(--arch) var(--arch) 0 0;
-  overflow: clip; container: controls / size;
+  padding-bottom: max(10px,var(--safe-bottom)); container: controls / size;
 }
 #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet .sh-body { flex: 1; }
 #screen:is(:fullscreen,.immersive) {
@@ -1122,8 +1124,10 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     background: none; margin: 0; padding-inline: 12px max(4px,var(--safe-end));
   }
   #screen:not(:fullscreen,.immersive) #kbdSheet { margin: 0 0 0 7px; background: none; padding-inline: 4px; max-height: calc(100cqh - 12px); }
+  #screen:not(.landing,:fullscreen,.immersive) #sheetStack {
+    --sheet-corners: min(17vh,62px) 0 0 min(17vh,62px);
+  }
   #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet {
-    border-radius: min(17vh,62px) 0 0 min(17vh,62px);
     padding: 4px max(8px,var(--safe-end)) max(6px,var(--safe-bottom)) 16px;
   }
   #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet .sh-handle { display: none; }
