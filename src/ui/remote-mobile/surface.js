@@ -78,8 +78,10 @@ export function surface(){
     const full=$('full');
     if(next)$('bar').append(full);
     else if(full.parentNode===$('bar'))$('fullSlot').prepend(full);
+    full.className=next?'icon-button':'settings-row';
     full.setAttribute('aria-label',next?'退出全屏':'全屏');
     full.replaceChildren(icon(next?'shrink':'full'));
+    if(!next){const label=document.createElement('span');label.textContent='全屏';full.append(label)}
   }
   document.addEventListener('fullscreenchange',syncFullscreen);
   new MutationObserver(syncFullscreen).observe(page,{attributeFilter:['class']});
@@ -420,6 +422,11 @@ function seamEyes(){
 
 export function windowSwitch(close){
   const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
+  const stage=$('#stage'),frozen=document.createElement('canvas');
+  frozen.id='switchStill';
+  frozen.hidden=true;
+  plane.before(frozen);
+  const still=frozen.getContext('2d');
   const wrist=layer.querySelector('.switch-wrist'),hand=wrist.querySelector('.switch-hand');
   const slit=layer.querySelector('.switch-seam');
   const shadow=layer.querySelector('.switch-shadow');
@@ -443,47 +450,75 @@ export function windowSwitch(close){
     for(const element of [hand,shadow,shadowHand,slit,symbol])element.removeAttribute('style');
     symbol.replaceChildren();
     delete tray.dataset.switchSource;
+    s?.sourceButton?.classList.remove('switch-source');
     $('#choices .switch-source')?.classList.remove('switch-source');
     restoreEyes(s,immediate);
   }
   function clearReveal(){
     reveal?.cancel();reveal=null;
     plane.classList.remove('switch-concealed');
+    frozen.hidden=true;
+    frozen.width=frozen.height=0;
   }
-  function cancel(retargeting=false){
+  function cancel(retargeting=false,keepPicture=false){
     removeArtwork(session,!retargeting);
     session=null;
-    clearReveal();
+    if(!keepPicture)clearReveal();
+  }
+  function freeze(){
+    reveal?.cancel();reveal=null;
+    if(frozen.hidden){
+      const source=plane.querySelector('#videoStage :is(canvas,video):not([hidden])');
+      if(!source)return;
+      const width=source.videoWidth||source.width,height=source.videoHeight||source.height;
+      if(!width||!height)return;
+      const box=stage.getBoundingClientRect(),image=source.getBoundingClientRect();
+      if(!box.width||!box.height||!image.width||!image.height)return;
+      const density=Math.max(1,Math.min(devicePixelRatio||1,3,Math.max(width/image.width,height/image.height)));
+      frozen.width=Math.round(box.width*density);frozen.height=Math.round(box.height*density);
+      still.scale(density,density);
+      still.drawImage(source,image.left-box.left,image.top-box.top,image.width,image.height);
+      frozen.hidden=false;
+    }
+    plane.classList.add('switch-concealed');
   }
   function showPicture(s){
-    plane.classList.remove('switch-concealed');
     if(!s.ready||!s.released||s.revealed)return;
     s.revealed=true;
-    const clip=s.hand&&!reducedMotion.matches;
-    reveal=plane.animate([{opacity:0,...(clip&&{clipPath:'inset(12% 16% round 16px)'})},
+    plane.classList.remove('switch-concealed');
+    s.onReveal?.();
+    if(reducedMotion.matches){clearReveal();return}
+    const clip=s.thrown;
+    reveal=plane.animate([{opacity:0,...(clip&&{clipPath:'inset(96% 0 0 round 5px)'})},
       {opacity:1,...(clip&&{clipPath:'inset(0% round 0px)'})}],
-    {duration:clip?155:120,easing:'ease-out'});
-    if(!s.hand)reveal.finished.then(()=>restoreEyes(s),()=>{});
+    {duration:clip?205:165,easing:'cubic-bezier(.22,.7,.18,1)'});
+    reveal.finished.then(()=>{
+      if(session!==s)return;
+      clearReveal();
+      if(!s.hand)restoreEyes(s);
+    },()=>{});
   }
   // Close the selector at the top of the swing. Until then it remains
   // usable, so another choice can replace the animation and media request.
-  function release(s){
+  function release(s,closePicker=true){
     if(session!==s||s.released)return;
     s.released=true;
-    close();
+    if(closePicker)close();
+    if(s.ready)s.layout?.();
     showPicture(s);
   }
   tray.addEventListener('sheetclose',()=>{
-    if(session&&!session.released)cancel();
-  });
-  reducedMotion.addEventListener('change',()=>{
-    if(!reducedMotion.matches||!session?.hand)return;
+    if(!session||session.released)return;
     session.hand=false;
     removeArtwork(session,true);
-    release(session);
-    clearReveal();
+    release(session,false);
   });
-  function animateSeamGlow(s,sweep,seamY,delay){
+  reducedMotion.addEventListener('change',()=>{
+    if(!reducedMotion.matches||!session)return;
+    if(session.hand){session.hand=false;removeArtwork(session,true);release(session)}
+    if(session.revealed)clearReveal();
+  });
+  function animateSeamGlow(s,sweep,seamY,delay,flight){
     const ease=(time,start,end)=>{
       const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
       return t*t*(3-2*t);
@@ -491,7 +526,7 @@ export function windowSwitch(close){
     let entered=null,lastTime;
     function draw(){
       if(session!==s||!s.hand||layer.hidden)return;
-      const time=Math.max(0,(sweep.currentTime??0)-delay);
+      const time=Math.max(0,(sweep.currentTime??0)-delay)*1000/flight;
       if(time<lastTime)entered=null;
       if(time!==lastTime){
         if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=seamY)entered=time;
@@ -512,7 +547,8 @@ export function windowSwitch(close){
       opacity:getComputedStyle(hand).opacity,
       width:parseFloat(hand.style.width)
     };
-    cancel(!!previous);
+    cancel(!!previous,true);
+    freeze();
     const s=session={id,animations:[],released:false,ready:false};
     const fromDock=badge?.closest('#pick');
     if(!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
@@ -556,9 +592,11 @@ export function windowSwitch(close){
     if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
     symbol.replaceChildren(clone);
     Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:'-8px'});
-    const sourceButton=badge.parentElement;
-    tray.dataset.switchSource=sourceButton.dataset.artworkKey;
-    sourceButton.classList.add('switch-source');
+    if(!fromDock){
+      s.sourceButton=badge.parentElement;
+      tray.dataset.switchSource=s.sourceButton.dataset.artworkKey;
+      s.sourceButton.classList.add('switch-source');
+    }
     layer.hidden=false;
 
     const cx=box.width/2,attach=ax+app.width/2,grip=ay+8;
@@ -578,7 +616,7 @@ export function windowSwitch(close){
     const charge=pose(.663,attach,grip+14,-10);
     const throwStart={...charge,offset:.68,easing:whip};
     const crossing=pose(detach,swingX,swingY,8,1,whip);
-    const flight=fromDock?440:1000,options={duration:flight,delay:fromDock?0:delay,fill:'both'};
+    const flight=1360,options={duration:flight,delay:fromDock?0:delay,fill:'both'};
     const handFrames=[
       first,pose(.14,cx,seam+38,0),
       pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
@@ -617,22 +655,26 @@ export function windowSwitch(close){
     ],options);
     const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay:options.delay});
     s.animations.push(sweep,seamTrack,shade,shadeContact,toss,edge,source,cue);
-    animateSeamGlow(s,sweep,box.top+seam,delay);
-    cue.finished.then(()=>release(s),()=>{});
+    animateSeamGlow(s,sweep,box.top+seam,options.delay,flight);
+    cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
     sweep.finished.then(()=>{
       if(session===s){
         s.hand=false;
         removeArtwork(s);
-        clearReveal();
       }
     },()=>{});
   }
-  return {play,cancel,get playing(){return !!session?.hand&&!session.released},present(id){
+  return {play,cancel,get holding(){return !frozen.hidden},get blocking(){return !!session&&!session.revealed},
+    get playing(){return !!session?.hand&&!session.released},
+    layout(id,commit){
+      if(session?.id===id&&!session.released){session.layout=commit;return}
+      commit();
+    },present(id,onReveal){
     const s=session;
-    if(!s||s.id!==id||s.ready)return;
+    if(!s||s.id!==id||s.revealed)return;
+    s.onReveal=onReveal;
     s.ready=true;
     if(s.released)showPicture(s);
-    else plane.classList.add('switch-concealed');
   }};
 }
 
@@ -686,6 +728,10 @@ export function directory(select){
   function mount(atHome){
     if(landing===atHome)return;
     const changing=landing!==undefined;
+    const sharedArch=landing&&!atHome&&innerHeight>=innerWidth;
+    const formerTop=sharedArch?home.getBoundingClientRect().top:0;
+    const bar=$('#bar');
+    bar.classList.remove('landing-arch-enter');
     if(landing!==undefined)showSearch(false,false);
     landing=atHome;
     search.value='';
@@ -698,9 +744,14 @@ export function directory(select){
       $('#appList').append(controls,state,list);
     }else{
       tray.append(controls,list);
-      $('#bar').before(state);
+      bar.before(state);
     }
     if(changing){
+      if(sharedArch){
+        const offset=formerTop-bar.getBoundingClientRect().top;
+        bar.style.setProperty('--landing-arch-offset',Math.max(0,offset)+'px');
+        bar.classList.add('landing-arch-enter');
+      }
       const panel=landing?home:$('#videoStage');
       motion(panel,[
         {clipPath:'inset(7% 1% 0 round var(--arch))',opacity:.86},

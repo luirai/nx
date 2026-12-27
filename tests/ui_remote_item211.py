@@ -2,12 +2,14 @@
 import base64
 from contextlib import contextmanager
 from io import BytesIO
+import math
 from pathlib import Path
 import sys
 
 from PIL import Image
 from playwright.sync_api import Error, expect
 
+from ui_remote_item208 import choose, touch as touch_points, wait_for_zoom, workspace
 from ui_remote_mobile_hd import SOCKETS
 from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, fn_bar, grant, select_editor, setup, stage
 from ui_remote_mobile_startup import ORIGIN, fixture
@@ -89,6 +91,226 @@ def check_arrow_tap_after_other_hold(browser):
         page.evaluate("m=>deliver({...m,type:'ack'})", first)
         keys = page.evaluate("commands.filter(m=>m.type==='key').map(m=>m.value)")
         assert keys == ['ArrowRight', 'ArrowLeft'], 'The second direction must send once after the held key receipt'
+
+
+def check_feel(browser, output):
+    with workspace(browser, enter=False, batch3=True) as (page, host):
+        cast = page.context.new_cdp_session(page)
+        recording = []
+        if output:
+            def capture(frame):
+                cast.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
+                recording.append((frame['metadata']['timestamp'], base64.b64decode(frame['data'])))
+            cast.on('Page.screencastFrame', capture)
+            cast.send('Page.startScreencast', {'format': 'jpeg', 'quality': 90, 'maxWidth': 390, 'maxHeight': 844})
+        expect(page.locator('#choices .app-slide[aria-label^="Terminal"]')).to_be_visible()
+        page.evaluate("""()=>{
+          document.querySelector('#bar').addEventListener('animationstart',event=>{
+            if(event.animationName==='landing-arch-enter'&&event.pseudoElement==='::before')window.sharedLandingArch=true;
+          });
+        }""")
+        if output:
+            page.wait_for_timeout(260)
+        choose(page, 'Terminal', 'fixture')
+        expect(page.locator('#keyboard')).to_be_enabled()
+        assert not page.evaluate('firstHand')
+        page.wait_for_function('()=>window.sharedLandingArch')
+        page.locator('#bar').evaluate('bar=>Promise.allSettled(bar.getAnimations().map(a=>a.finished))')
+        stage = page.locator('#stage')
+        start_height = stage.bounding_box()['height']
+
+        page.evaluate("""()=>{
+          const stage=document.querySelector('#stage'),bar=document.querySelector('#bar');
+          const hand=document.querySelector('.switch-hand'),plane=document.querySelector('#plane');
+          const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
+          const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
+          window.switchFrames=[];
+          function sample(now){
+            const sweep=hand.getAnimations()[0],flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
+            const stageBox=stage.getBoundingClientRect(),barBox=bar.getBoundingClientRect();
+            const timing=sweep?.effect.getTiming();
+            const phase=timing?(sweep.currentTime-timing.delay)/timing.duration:null;
+            const pixel=old.hidden?null:[...old.getContext('2d').getImageData(3,3,1,1).data];
+            switchFrames.push({wall:(performance.timeOrigin+now)/1000,phase,pixel,concealed:plane.classList.contains('switch-concealed'),
+              next:!next.hidden,h:stageBox.height,bar:barBox.top,stageBottom:stageBox.bottom,
+              eyes:eyes.getBoundingClientRect().top,split:split.getBoundingClientRect().top,
+              flip:flip?.effect.getTiming().duration??null,reveal:reveal?.effect.getTiming().duration??null});
+            if(!switchFrames.some(row=>row.flip)||flip)requestAnimationFrame(sample);
+          }
+          requestAnimationFrame(sample);
+        }""")
+        choose(page, 'Notes', 'orca', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_visible()
+        expect(page.locator('#switchStill')).to_be_hidden()
+        page.wait_for_function('()=>switchFrames.some(row=>row.flip)&&switchFrames.at(-1).flip===null')
+        expected_height = stage.bounding_box()['height']
+        assert expected_height-start_height > 30
+        frames = page.evaluate('switchFrames')
+        before_throw = [frame for frame in frames if frame['phase'] is not None and 0 <= frame['phase'] < .775]
+        assert len(before_throw) >= 20
+        assert len({tuple(frame['pixel']) for frame in before_throw}) == 1
+        assert all(frame['pixel'][3] == 255 and frame['concealed'] for frame in before_throw)
+        assert any(frame['next'] and frame['phase'] < .61 for frame in before_throw)
+        assert all(abs(frame['h']-start_height)<1 for frame in before_throw)
+        during_flip = [frame for frame in frames if frame['flip']]
+        assert len({round(frame['h']) for frame in during_flip}) >= 6
+        assert all(frame['flip'] == 280 for frame in during_flip)
+        assert any(frame['reveal'] == 205 and frame['pixel'][3] == 255 for frame in during_flip)
+        assert all(frame['next'] and not frame['concealed'] for frame in during_flip)
+        assert all(abs((f['bar']-f['stageBottom'])-(during_flip[-1]['bar']-during_flip[-1]['stageBottom']))<1.5
+                   for f in during_flip)
+        for feature in ('eyes', 'split'):
+            assert abs((during_flip[-1][feature]-during_flip[0][feature]) -
+                       (during_flip[-1]['bar']-during_flip[0]['bar'])) < 2
+
+        page.locator('#more').tap()
+        settings = page.locator('#overlaySheet')
+        expect(settings).to_be_visible()
+        expect(settings.locator('[data-open="actionsSheet"]')).to_have_count(0)
+        expect(page.locator('#actionsSheet')).to_be_hidden()
+        for selector in ('#full', '#zoomPill', '.btn-diag-act:not(.primary)', '#reconnectStage',
+                         '.btn-diag-act.primary', '#control'):
+            expect(settings.locator(selector)).to_be_visible()
+        settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+        settings_shot = shoot(page) if output else None
+        if output:
+            page.wait_for_timeout(580)
+            cast.send('Page.stopScreencast')
+        page.evaluate('history.back()')
+        expect(settings).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_enabled()
+
+        pad = page.locator('#trackpad').bounding_box()
+        left, right = pad['x'] + 17, pad['x'] + pad['width'] - 17
+        middle, comfort = pad['x'] + pad['width']/2, pad['y'] + pad['height']*.59
+        event = touch_points(page)
+        def wheels():
+            return [m['wheelDelta'] for m in host.messages if m['type'] == 'wheel']
+
+        for side in (left, right):
+            top = pad['y'] + pad['height']*.12
+            moves = sum(m['type'] == 'move' for m in host.messages)
+            event('Start', (side, top))
+            event('Move', (side, top+34))
+            event('End')
+            page.wait_for_timeout(60)
+            assert not wheels() and sum(m['type'] == 'move' for m in host.messages) > moves
+        edge_shot = None
+        for name, side, direction in (('left', left, 1), ('right', right, -1)):
+            n = len(wheels())
+            event('Start', (side, comfort))
+            expect(page.locator('#trackpad')).to_have_attribute('data-edge-scroll', name)
+            for i in range(1, 5):
+                event('Move', (side, comfort+direction*i*13))
+                page.wait_for_timeout(19)
+            event('End')
+            active = len(wheels())
+            page.wait_for_timeout(115)
+            assert len(wheels()) > active+1, 'No inertial tail after lift'
+            assert all(direction*d > 0 for d in wheels()[n:]) and any(abs(d)<120 for d in wheels()[n:])
+            event('Start', (middle, comfort))
+            count = len(wheels())
+            page.wait_for_timeout(155)
+            assert len(wheels()) == count, 'New touch did not brake momentum'
+            event('End')
+            if output and not edge_shot:
+                event('Start', (side, comfort))
+                page.wait_for_timeout(110)
+                edge_shot = shoot(page)
+                event('End')
+
+        def pair(y):
+            return (middle-30, y), (middle+30, y)
+        event('Start', *pair(comfort))
+        for y in range(1, 5):
+            event('Move', *pair(comfort-14*y))
+            page.wait_for_timeout(18)
+        event('End')
+        active = len(wheels())
+        page.wait_for_timeout(105)
+        assert len(wheels()) > active+1 and all(n<0 for n in wheels()[active:])
+        page.wait_for_timeout(380)
+        assert len(wheels()) > active
+
+        event('Start', (middle, comfort))
+        event('Move', (middle+28, comfort-6))
+        event('Move', (middle+62, comfort-9))
+        page.wait_for_timeout(365)
+        expect(page.locator('#focusZoom')).to_be_hidden()
+        event('Move', (middle+63, comfort-9))
+        for i in (64, 65, 66):
+            page.wait_for_timeout(36)
+            event('Move', (middle+i, comfort-9))
+        page.wait_for_timeout(125)
+        expect(page.locator('#focusZoom')).to_be_hidden()
+        wait_for_zoom(page, 2)
+        expect(page.locator('#focusReticle')).to_be_visible()
+        event('Move', (middle+115, comfort-8))
+        wait_for_zoom(page, 1)
+        event('End')
+
+        taps = sum(m['type']=='tap' for m in host.messages)
+        event('Start', *pair(comfort))
+        page.wait_for_timeout(100)
+        expect(page.locator('#focusZoom')).to_be_hidden()
+        wait_for_zoom(page, 2)
+        expect(page.locator('#focusZoom')).to_have_text('2.0×')
+        focus_shot = shoot(page) if output else None
+        event('End')
+        wait_for_zoom(page, 1)
+        assert sum(m['type']=='tap' for m in host.messages) == taps
+
+        host.frame_delay = 3
+        choose(page, 'Terminal', 'fixture', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_visible()
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#switchStill')).to_be_visible()
+        assert page.locator('#plane').evaluate("el=>el.classList.contains('switch-concealed')")
+        expect(page.locator('#switchStill')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_enabled()
+
+        host.frame_delay = 0
+        page.emulate_media(reduced_motion='reduce')
+        choose(page, 'Notes', 'orca', open_picker=True)
+        expect(page.locator('#keyboard')).to_be_enabled()
+        expect(page.locator('#switchStill')).to_be_hidden()
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        assert stage.bounding_box()['height'] == expected_height
+        assert stage.evaluate('el=>el.getAnimations().length') == 0
+        page.locator('#more').tap()
+        settings.locator('.btn-diag-act.primary').tap()
+        expect(page.locator('#privacyCurtain')).to_be_visible()
+        page.locator('#privacyCurtain').tap()
+        expect(page.locator('#privacyCurtain')).to_be_hidden()
+        opened = len(host.targets)
+        page.locator('#more').tap()
+        settings.locator('.btn-diag-act:not(.primary)').tap()
+        expect(page.locator('#keyboard')).to_be_enabled()
+        assert len(host.targets) > opened and host.targets[-1] == 'orca'
+
+        if output:
+            montage([settings_shot, edge_shot, focus_shot], output / '01-settings-flat-and-dual-scroll.png')
+            targets = [min(before_throw, key=lambda row: abs(row['phase']-t)) for t in (.15,.30,.50,.675)]
+            targets.append(next(row for row in reversed(during_flip) if row['reveal']))
+            images = [Image.open(BytesIO(min(recording, key=lambda entry: abs(entry[0]-row['wall']))[1])).convert('RGB') for row in targets]
+            montage(images, output / '02-switch-no-blackout-storyboard.png')
+            save_feel_loop(recording, output / '03-batch3-feel-loop.gif')
+        print('Batch 3 headless production page passed first entry, early/late swap, FLIP, flat settings, dual-edge inertia and 2× focus')
+
+
+def save_feel_loop(recording, path):
+    timestamps = [timestamp for timestamp, _ in recording]
+    frames = []
+    source = 0
+    for frame in range(math.ceil((timestamps[-1]-timestamps[0])*24)+1):
+        at = timestamps[0]+frame/24
+        while source+1<len(timestamps) and timestamps[source+1]<=at:
+            source += 1
+        frames.append(Image.open(BytesIO(recording[source][1])).convert('RGB').quantize(colors=256))
+    # GIF stores centiseconds. Four 40 ms frames and one 50 ms frame
+    # followed by another 40 ms frame average exactly 24 fps.
+    durations = [50 if i % 6 == 5 else 40 for i in range(len(frames))]
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0)
 
 
 def exercise(browser, output=None):
@@ -354,11 +576,13 @@ def exercise(browser, output=None):
     swipe(box['x'] + max(4, box['width'] - 12), box['y'] + box['height']/2, -37, 0)
     flashed = command('selectTarget', 2)
     assert flashed['windowId'] == 'editor'
+    expect(page.locator('#switchMotion')).to_be_visible()
     page.evaluate('deliver', dict(flashed, type='targetSelected', epoch=13))
     page.evaluate('async mediaEpoch => feed(await records({id:1,mediaEpoch,epoch:13}))', flashed['media_epoch'])
     expect(page.locator('#plane canvas')).to_be_visible()
+    expect(page.locator('#switchMotion')).to_be_hidden()
+    expect(page.locator('#switchStill')).to_be_hidden()
     if output:
-        expect(page.locator('#switchMotion')).to_be_hidden()
         cdp.send('Page.stopScreencast')
 
     status('minimized', epoch=13, media_epoch=flashed['media_epoch'])
@@ -420,4 +644,5 @@ if __name__ == '__main__':
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
-        exercise(chrome, destination)
+        exercise(chrome)
+        check_feel(chrome, destination)

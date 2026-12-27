@@ -411,9 +411,9 @@ impl Active {
                 self.next_at = self.next_at.min(now);
             }
         }
-        // Cover inertial scrolling without leaving a busy capture loop
-        // running while a user reads the final, high-detail still.
-        self.scroll_until = now.saturating_add(400_000);
+        // Each inertia packet extends the same window. At the end of the burst
+        // allow a retained capture to refine as soon as the image settles.
+        self.scroll_until = now.saturating_add(quality::STILL_DELAY_US);
     }
 
     fn delivery_depth(&self, now: u64) -> usize {
@@ -433,7 +433,7 @@ impl Active {
                 && self
                     .delivered
                     .is_some_and(|(p, _)| p.seq < self.scroll_from))
-            || oldest.is_some_and(|at| now.saturating_sub(at) >= 100_000)
+            || oldest.is_some_and(|at| now.saturating_sub(at) >= 84_000)
         {
             return 1;
         }
@@ -1645,6 +1645,9 @@ impl State {
                 .next_at
                 .max(now.saturating_sub(10_000))
                 .saturating_add(delay);
+            if scrolling {
+                active.next_at = active.next_at.min(active.scroll_until);
+            }
             worker
                 .requests
                 .try_send(Request {
@@ -3475,6 +3478,7 @@ impl CapturePipeline for NativePipeline {
             self.scroll_jpeg_edge = None;
         }
         let digest = if scrolling {
+            self.stillness.scrolling();
             0
         } else {
             *cached_digest.get_or_init(|| {
@@ -3484,14 +3488,19 @@ impl CapturePipeline for NativePipeline {
                 hash.finish()
             })
         };
+        let sampled = source.sample_us;
         let still = !scrolling
-            && self.stillness.ready(digest, viewport.revision, now)
+            && self.stillness.ready(
+                digest,
+                viewport.revision,
+                if fresh { now } else { sampled },
+                now,
+            )
             && previous.is_some();
         let (edge, bitrate, _) = viewport.plan(tier, annex.is_some());
         let visible = viewport.crop(dimensions);
         let still_edge =
             viewport.still_edge(visible.map_or(dimensions, |[_, _, w, h]| [w, h]), tier);
-        let sampled = source.sample_us;
         if !fresh && now.saturating_sub(sampled) >= 650_000 {
             return Err(ErrorKind::WouldBlock.into());
         }
@@ -3586,7 +3595,10 @@ impl CapturePipeline for NativePipeline {
                 let (quality, budget) = viewport.motion_jpeg(tier);
                 (edge, quality, budget)
             };
-            let moving = [Jpeg(jpeg_quality), Jpeg((jpeg_quality - 12).max(72))];
+            let moving = [
+                Jpeg(jpeg_quality),
+                Jpeg(jpeg_quality.saturating_sub(8).max(73).min(jpeg_quality)),
+            ];
             let mut formats: &[RasterFormat] = if !still {
                 &moving
             } else if viewport.still_jpeg {
@@ -3619,7 +3631,7 @@ impl CapturePipeline for NativePipeline {
                 match encoder.encode_raster(raster, edge, budget, formats) {
                     Err(error) if error.kind() == ErrorKind::InvalidData && edge > 480 => {
                         formats = &formats[formats.len() - 1..];
-                        edge = (edge * 4 / 5).max(480);
+                        edge = (edge * if scrolling { 7 } else { 6 } / 8).max(480);
                     }
                     result => break result?,
                 }
@@ -5221,16 +5233,16 @@ mod tests {
         active.written = true;
         active.prior.push_back((seed.proof, 0, 0));
         active.sent_at = Some(50_000);
-        assert!(!active.capture_blocked(99_999, false));
-        assert!(active.capture_blocked(100_000, false));
+        assert!(!active.capture_blocked(83_999, false));
+        assert!(active.capture_blocked(84_000, false));
         active.prior.clear();
         active.tier = Tier::Low;
         assert_eq!(active.delivery_depth(110_000), 1);
         active.tier = Tier::Medium;
         active.sent_at = None;
-        assert!(active.scrolling(399_999));
-        assert!(!active.scrolling(400_000));
-        assert_eq!(active.delivery_depth(400_000), 1);
+        assert!(active.scrolling(104_999));
+        assert!(!active.scrolling(105_000));
+        assert_eq!(active.delivery_depth(105_000), 1);
         active.note_scroll(500_000, false);
         active.lease = None;
         assert_eq!(active.delivery_depth(500_000), 1);

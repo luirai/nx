@@ -389,7 +389,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const fileUI=files(upload);
   const keyboardUI=keyboard(send,canType,note,fileUI,open=>view.typing(open));
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
-  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true,()=>caps.sustainedMouse===true),reset=view.reset;
+  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)});
@@ -464,7 +464,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // Only a rendered frame can opt a non-picker stream into the new contract.
   // Older hosts must see their original acquire/resume message shape.
   function frameReady(meta){
-    return meta&&meta===frame&&!background&&!resumePending&&!unavailable()&&!masked&&!page.hidden&&!document.hidden&&performance.now()-drawnAt<2000&&
+    return meta&&meta===frame&&!switcher.blocking&&!background&&!resumePending&&!unavailable()&&!masked&&!page.hidden&&!document.hidden&&performance.now()-drawnAt<2000&&
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
@@ -472,7 +472,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     $('#fullSlot').hidden=!selected;
     viewMode();
     $('#extras').disabled=!active;
-    for(const group of document.querySelectorAll('#actionsSheet .live-actions'))group.hidden=!active;
+    for(const group of document.querySelectorAll('#overlaySheet .live-actions'))group.hidden=!active;
+    const reconnect=$('#reconnectStage'),reconnectSlot=$(active?'#liveReconnect':'#linkReconnect');
+    if(reconnect.parentElement!==reconnectSlot)reconnectSlot.append(reconnect);
     $('#full').disabled=!active&&!page.classList.contains('immersive')&&!document.fullscreenElement;
   }
   function endControl(reason){
@@ -575,7 +577,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       enableInput(false);
       view.cancel();keyboardUI.clear();
       clearTimeout(watch);
-      if(!checking)clearCanvas();
+      if(!checking){switcher.cancel();clearCanvas()}
     }
     if(m.state!=='CONTROLLING')setLease(null);
     else{
@@ -639,8 +641,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         },3500);
       }
     }
-    frames=frame=null;captureEpoch=0;active=activeTitle='';setLease(null);reset(disconnected);updateCatalog();
-    clearCanvas();fragments=undefined;stop.disabled=true;$('#hint').hidden=false;
+    frames=frame=null;captureEpoch=0;active=activeTitle='';setLease(null);
+    if(!switching)reset(disconnected);
+    updateCatalog();
+    clearCanvas();fragments=undefined;stop.disabled=true;$('#hint').hidden=switcher.holding;
   }
   function resetBinding(){
     view.remember();setLease(null);takeMove();
@@ -648,7 +652,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     control=target=rendered=frame=attempt=null;requested=false;
     masked=bound=false;captureEpoch=0;targetGeneration=undefined;stableSince=0;
     catalog.clear();clearCanvas();video.hidden=true;
-    $('#hint').textContent='正在连接画面…';$('#hint').hidden=false;
+    $('#hint').textContent='正在连接画面…';$('#hint').hidden=switcher.holding;
     badge();
   }
   function retireMedia(){
@@ -761,12 +765,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
     if(versioned&&!selection)cancelFirstPaint();
-    if(!selection)switcher.present(active);
     frame=meta;drawnAt=performance.now();
     scrollPaint(meta);
     if(meta.frameBinding===frameBinding)bound=true;
     syncScreenLease();
-    if(!meta.fragmented||rtc)view.frame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
+    if(!meta.fragmented||rtc)layoutFrame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
+    if(!selection)switcher.present(active,()=>{
+      if(meta.targetId||versioned)painted(meta);
+      else claimControl();
+    });
     view.control(permitted);
     if(first)badge();
     if(meta.targetId||versioned){
@@ -776,6 +783,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     claimControl();
   }
   let probingVideo=false,videoReady=false;
+  function layoutFrame(meta){
+    if(selection)return;
+    switcher.layout(active,()=>view.frame(meta,switcher.holding));
+  }
   function open(){
     if(closing||leaving||page.hidden||!selected||frames||restoring||protectedMedia||privateMode||suspended||background||unavailable())return;
     if(versioned&&!videoReady){
@@ -867,7 +878,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         }
         if(frame&&(frame.depth||0)!==depth)
           motion(canvas,[{opacity:.64},{opacity:1}],'--dur-ui');
-        view.frame({...meta,viewId:depth?meta.viewId:active,depth});
+        layoutFrame({...meta,viewId:depth?meta.viewId:active,depth});
         picture.viewport(view.geometry(),false);
         picture.draw(meta,image);
       }else{
@@ -973,7 +984,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(id===active&&frames&&!selection&&(!versioned||frame)){close();return}
     cancelFirstPaint();
     targetNotice('');targetGeneration=undefined;
-    const switching=!!selected&&!!badge;
+    const switching=!!selected&&!page.classList.contains('landing')&&!!badge;
     // Capture the chosen icon before the catalogue can replace it. Starting
     // the animation is synchronous and never waits before requesting media.
     if(switching)switcher.play(id,badge);
@@ -1036,7 +1047,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function pauseMedia(){
     if(background)return;
     background=true;++visibilitySeq;
-    view.cancel();activation=null;cancelFirstPaint();stopRecovery();
+    view.cancel();switcher.cancel();activation=null;cancelFirstPaint();stopRecovery();
     visibilityCommand('mediaPause');
     keyboardUI.clear();setLease(null);
     frame=rendered=null;annex?.reset('idr');
@@ -1087,7 +1098,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const before=targetState;
       targetNotice(viewOnly&&m.targetState==='input_unavailable'?'':m.targetState);
       if(unavailable()&&before!==targetState){
-        view.cancel();setLease(null);cancelFirstPaint();
+        view.cancel();switcher.cancel();setLease(null);cancelFirstPaint();
         frame=rendered=null;annex?.reset('idr');clearCanvas();video.hidden=true;
         if(targetState==='destroyed'||targetState==='display_changed')requestList();
       }

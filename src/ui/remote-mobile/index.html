@@ -281,7 +281,8 @@
         </div>
         <span id="tapMark" aria-hidden="true" hidden></span>
         <span id="cursorCue" aria-hidden="true" hidden></span>
-        <span id="focusZoom" aria-hidden="true" hidden>1.8×</span>
+        <span id="focusReticle" aria-hidden="true" hidden></span>
+        <span id="focusZoom" aria-hidden="true" hidden>2.0×</span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
         <small id="hint" role="status">请选择窗口</small>
         <div id="targetNotice" hidden><span id="targetNoticeText" role="status"></span><div>
@@ -320,10 +321,11 @@
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
         <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小，双击切换比例" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="84"></div>
       </nav>
-      <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点或长按松开右键，按住后移动拖拽，双指或右侧边缘滚动">
+      <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
         <span id="secondaryHint" aria-hidden="true">右键</span>
         <span id="padRipple" aria-hidden="true"></span>
-        <canvas id="edgeWheel" aria-hidden="true"></canvas>
+        <canvas class="edge-wheel" data-side="left" aria-hidden="true"></canvas>
+        <canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true"></canvas>
       </div>
       <div id="inputBar">
         <button class="icon-button" id="more" data-open="overlaySheet" aria-label="设置与画面操作" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="adjust"></i></button>
@@ -379,11 +381,7 @@
   </section>
   <section class="overlay-sheet" id="overlaySheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="settingsTitle">设置</h2>
-      <div id="fullSlot">
-        <button class="icon-button" id="full" aria-label="全屏"><i data-icon="full"></i></button>
-        <button class="icon-button" id="options" data-open="actionsSheet" aria-label="画面操作" aria-expanded="false" aria-controls="actionsSheet"><i data-icon="more"></i></button>
-      </div><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
+    <header class="sh-head"><h2 id="settingsTitle">设置</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <section class="card settings-list">
         <button class="settings-row" id="viewOnly" type="button" role="switch" aria-checked="false" hidden><i data-icon="privacy"></i><span>只看模式</span><span class="settings-value" id="viewOnlyValue">关闭</span></button>
@@ -400,6 +398,14 @@
         <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="aboutSheet" aria-controls="aboutSheet" aria-expanded="false"><i data-icon="info"></i><span>关于</span><span class="settings-value"><i data-icon="next"></i></span></button>
       </section>
+      <section class="card settings-list live-actions" aria-label="画面与远控">
+        <div id="fullSlot"><button class="settings-row" id="full" aria-label="全屏"><i data-icon="full"></i><span>全屏</span></button></div>
+        <button class="settings-row" id="zoomPill"><i data-icon="shrink"></i><span>缩放复原</span></button>
+        <button class="settings-row btn-diag-act"><i data-icon="refresh"></i>刷新画面</button>
+        <div id="liveReconnect"><button class="settings-row" id="reconnectStage"><i data-icon="network"></i>重新连接</button></div>
+        <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>
+        <button class="settings-row c-stop-btn" id="control"><i data-icon="leave"></i>结束远控</button>
+      </section>
     </div>
   </section>
   <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
@@ -408,7 +414,7 @@
     <div class="sh-body sheet-content">
       <div class="card connection-line"><i data-icon="desktop"></i><strong id="connectionHost"></strong><span id="connectionRoute"></span></div>
       <div id="recentScroll" class="card connection-line" hidden><span>最近滚动</span><span id="scrollRate"></span></div>
-      <button class="settings-row card" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
+      <div id="linkReconnect"></div>
     </div>
   </section>
   <section class="overlay-sheet" id="aboutSheet" role="dialog" aria-modal="true" aria-labelledby="aboutTitle" hidden>
@@ -426,14 +432,6 @@
       <div class="card settings-list menu-nav">
         <button class="settings-row fullscreen-settings" id="fullscreenSettings" data-open="overlaySheet" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i><span>设置</span></button>
         <button class="settings-row" id="devicesButton" data-open="accountSheet" aria-expanded="false" aria-controls="accountSheet"><i data-icon="desktop"></i>电脑与账号接力</button>
-      </div>
-      <div class="card settings-list live-actions">
-        <button class="settings-row" id="zoomPill"><i data-icon="shrink"></i><span>缩放复原</span></button>
-        <button class="settings-row btn-diag-act"><i data-icon="refresh"></i>刷新画面</button>
-        <button class="settings-row btn-diag-act primary"><i data-icon="privacy"></i>隐私遮罩</button>
-      </div>
-      <div class="card settings-list live-actions">
-        <button class="settings-row c-stop-btn" id="control"><i data-icon="leave"></i>结束远控</button>
       </div>
     </div>
   </section>

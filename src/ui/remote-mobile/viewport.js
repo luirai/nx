@@ -6,8 +6,8 @@ const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 
 // Presentation only: never delay cursor packets on painting or a layout read.
 function padFeedback(){
-  const ticks=$('#edgeWheel'),edge=ticks.getContext('2d');
-  if(!edge||!window.ResizeObserver)return;
+  const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({canvas,ink:canvas.getContext('2d')}));
+  if(edges.some(({ink})=>!ink)||!window.ResizeObserver)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   let width=0,height=0,position=0,goal=0,frame=0,last=0;
   function paint(now){
@@ -17,14 +17,17 @@ function padFeedback(){
     last=now;
     const remaining=goal-position;
     position+=reduced.matches||Math.abs(remaining)<.025?remaining:remaining*(1-Math.exp(-dt/32));
-    edge.clearRect(0,0,width,height);
-    const gap=Math.min(15,height/13),center=height*.45;
-    for(let i=-5;i<=5;i++){
-      const weight=Math.max(0,1-Math.abs(i-position)/1.9);
-      edge.fillStyle='rgba(24,24,24,'+(.19+weight*(position ? .66 : .18))+')';
-      edge.beginPath();
-      edge.arc(width-15,center+i*gap,1.75+weight*(position?1.25:.3),0,2*Math.PI);
-      edge.fill();
+    const gap=Math.min(15,height/13),center=height*.52;
+    for(const {canvas,ink} of edges){
+      ink.clearRect(0,0,width,height);
+      const x=canvas.dataset.side==='left'?15:width-15;
+      for(let i=-5;i<=5;i++){
+        const weight=Math.max(0,1-Math.abs(i-position)/1.9);
+        ink.fillStyle='rgba(24,24,24,'+(.19+weight*(position ? .66 : .18))+')';
+        ink.beginPath();
+        ink.arc(x,center+i*gap,1.65+weight*(position?1.15:.3),0,2*Math.PI);
+        ink.fill();
+      }
     }
     if(position!==goal)frame=requestAnimationFrame(paint);
   }
@@ -34,21 +37,25 @@ function padFeedback(){
   }
   new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
-    width=ticks.clientWidth;height=ticks.clientHeight;
-    ticks.width=Math.round(width*dpr);ticks.height=Math.round(height*dpr);
-    edge.setTransform(dpr,0,0,dpr,0,0);
+    width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
+    for(const {canvas,ink} of edges){
+      canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
+      ink.setTransform(dpr,0,0,dpr,0,0);
+    }
     drawTicks();
-  }).observe(ticks);
+  }).observe(edges[0].canvas);
   return {drawTicks};
 }
 
-export function viewport(send,discardMove,release,inputLease,changed,horizontalWheel,sustainedMouse=()=>false){
+export function viewport(send,discardMove,release,inputLease,changed,capabilities=()=>({})){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
   const split=$('#split');
   let controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
+  const aspectSurfaces=[$('#stage'),$('#bar'),track];
   const feedback=padFeedback();
   let origin,gestureLease,held,drag,two,swipe,padWidth;
+  let aspectMotion;
   let full=stage.matches(':fullscreen,.immersive');
   const direct=()=>origin===area&&!full;
   const authorized=()=>controlled&&gestureLease&&gestureLease===inputLease();
@@ -61,6 +68,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   new MutationObserver(syncMode).observe(stage,{attributeFilter:['class']});
 
   function padRect(){
+    if(aspectMotion)return aspectMotion.pad;
     const box=area.getBoundingClientRect();
     const scale=Number(work.style.getPropertyValue('--split-preview-scale'));
     if(!scale||scale===1)return box;
@@ -95,6 +103,33 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   // Auto framing is temporary. A pinch or a pan takes ownership of the
   // displayed transform, and a saved view never inherits auto magnification.
   const reduceMotion=matchMedia('(prefers-reduced-motion: reduce)');
+  function stopAspectMotion(){
+    const running=aspectMotion;
+    aspectMotion=null;
+    for(const animation of running?.animations||[])animation.cancel();
+  }
+  function frameAspect(ratio,smooth){
+    if(work.style.getPropertyValue('--frame-aspect')===ratio)return;
+    const flip=smooth&&!reduceMotion.matches&&!full;
+    const first=flip&&aspectSurfaces.map(node=>node.getBoundingClientRect());
+    stopAspectMotion();
+    work.style.setProperty('--frame-aspect',ratio);
+    if(!first)return;
+    const running=aspectMotion={pad:area.getBoundingClientRect()};
+    const last=aspectSurfaces.map(node=>node.getBoundingClientRect());
+    running.animations=aspectSurfaces.map((node,i)=>{
+      const a=first[i],b=last[i];
+      if(!a.width||!a.height||!b.width||!b.height)return null;
+      return node.animate([
+        {translate:`${a.left-b.left}px ${a.top-b.top}px`,scale:`${a.width/b.width} ${a.height/b.height}`,transformOrigin:'0 0'},
+        {translate:'0px 0px',scale:'1 1',transformOrigin:'0 0'}
+      ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
+    }).filter(Boolean);
+    Promise.allSettled(running.animations.map(animation=>animation.finished)).then(()=>{
+      if(aspectMotion===running){aspectMotion=null;draw()}
+    });
+  }
+  reduceMotion.addEventListener('change',()=>{if(reduceMotion.matches&&aspectMotion){stopAspectMotion();draw()}});
   let awaitingEdit,followed,transition,focusTimer;
   function cancelFollow(){
     clearTimeout(focusTimer);
@@ -158,12 +193,13 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   const marker=document.createElement('span');
   marker.style.cssText='position:absolute;pointer-events:none;width:10px;height:10px;border-radius:50%;border:1.5px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
   marker.hidden=true;cursor.after(marker);
-  const source=$('#plane canvas'),mark=$('#tapMark'),focusPill=$('#focusZoom');
+  const source=$('#plane canvas'),mark=$('#tapMark'),focusPill=$('#focusZoom'),reticle=$('#focusReticle');
   let fade,tapTimer,tapAnimation;
   // The precision view crops the already-painted picture. It never changes
   // the requested stream ROI, the user's pinch zoom or a saved window view.
-  const precisionZoom=1.8;
-  let precision=1,precisionGoal=1,precisionFrame=0,precisionTimer,anchorX=0,anchorY=0,panX=0,panY=0;
+  const precisionZoom=2;
+  let precision=1,precisionGoal=1,precisionFrame=0,precisionTimer,slowSince,fastSince;
+  let anchorX=0,anchorY=0,panX=0,panY=0;
   const displayZoom=()=>zoom*precision;
   const precisionOffset=(anchor,pan)=>{
     const limit=(precision-1)/2;
@@ -178,7 +214,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     precisionGoal=goal;
     cancelAnimationFrame(precisionFrame);
     const from=precision,start=performance.now();
-    const duration=goal===1?220:235;
+    const duration=260;
     function tick(now){
       const t=reduceMotion.matches?1:clamp((now-start)/duration,1);
       // Critically damped return, with no undershoot past the fitted image.
@@ -191,30 +227,39 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function clearPrecision(animate){
     clearTimeout(precisionTimer);precisionTimer=undefined;
+    slowSince=fastSince=undefined;
     if(animate){animatePrecision(1);return}
     cancelAnimationFrame(precisionFrame);precisionFrame=0;
     if(precision!==1||precisionGoal!==1){
       precision=precisionGoal=1;drawMedia();
     }
   }
-  function aimPrecision(distance,velocity){
-    if(origin!==track||fingers.size!==1||held||swipe.edge||zoom!==1||followed||source.hidden)return;
-    // After a pause, the first jump can be large even if its elapsed time
-    // makes the average velocity look slow.
-    if(distance>=24||velocity>=.36)clearPrecision(true);
-    else if(velocity>=.16){
-      clearTimeout(precisionTimer);precisionTimer=undefined;
+  function canFocus(){
+    return origin===track&&authorized()&&!held&&!swipe.edge&&zoom===1&&!followed&&!source.hidden;
+  }
+  function focusPointer(){
+    const [u,v]=ratios({x:px,y:py});
+    anchorX=.5-u;anchorY=.5-v;panX=panY=0;
+    animatePrecision(precisionZoom);
+  }
+  function aimPrecision(distance,velocity,time){
+    if(!canFocus()||fingers.size!==1)return;
+    if(precisionGoal>1){
+      if(distance>=24||(velocity>.3&&time-(fastSince??=time)>=75))clearPrecision(true);
+      else if(velocity<=.3)fastSince=undefined;
+      return;
     }
-    if(precisionGoal!==1||precisionTimer!==undefined)return;
+    if(distance>4||velocity>.105){
+      clearTimeout(precisionTimer);precisionTimer=slowSince=undefined;
+      return;
+    }
+    // Require a deliberate series of small moves before a pause can focus.
+    if(slowSince===undefined){slowSince=time;return}
+    if(precisionTimer!==undefined)return;
     precisionTimer=setTimeout(()=>{
       precisionTimer=undefined;
-      if(!authorized()||fingers.size!==1||source.hidden||zoom!==1)return;
-      if(precision===1){
-        const [u,v]=ratios({x:px,y:py});
-        anchorX=.5-u;anchorY=.5-v;panX=panY=0;
-      }
-      animatePrecision(precisionZoom);
-    },precision>1?265:velocity<.16?85:155);
+      if(canFocus()&&fingers.size===1)focusPointer();
+    },Math.max(0,310-(time-slowSince)));
   }
   function acceptedTap(position,binding){
     if(!meta||binding!==inputLease()||!controlled||source.hidden)return;
@@ -233,8 +278,8 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     cursor.toggleAttribute('hidden',!controlled||meta?.overlay!==true);
   }
   function draw(){
-    $('#zoomPill').classList.toggle('hidden',zoom<=1.05);
-    $('#zoomPill span').textContent=zoom.toFixed(1)+'× · 复原';
+    $('#zoomPill').disabled=zoom<=1.05;
+    $('#zoomPill span').textContent=zoom<=1.05?'缩放复原':zoom.toFixed(1)+'× · 复原';
     const b=bounds();
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
@@ -245,7 +290,8 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function drawMedia(b=bounds()){
     const left=x+b.w*precisionOffset(anchorX,panX),top=y+b.h*precisionOffset(anchorY,panY);
     plane.style.transform='translate(-50%,-50%) translate('+left+'px,'+top+'px) scale('+displayZoom()+')';
-    focusPill.hidden=precision<=1.05;
+    reticle.hidden=focusPill.hidden=precision<=1.05;
+    reticle.style.setProperty('--focus-strength',Math.min(1,(precision-1)*1.7));
     if(meta)drawPointer(b,left,top);
   }
   // Pointer feedback never waits for a new frame or recalculates the video viewport.
@@ -265,6 +311,8 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       const cx=b.cx+(left??x+b.w*precisionOffset(anchorX,panX))+(u-.5)*shown*b.w;
       const cy=b.cy+(top??y+b.h*precisionOffset(anchorY,panY))+(v-.5)*shown*b.h;
       focusPill.style.visibility=cx>box.right-64&&cy<box.top+41?'hidden':'';
+      reticle.style.setProperty('--focus-x',clamp(cx-box.left,box.width)+'px');
+      reticle.style.setProperty('--focus-y',clamp(cy-box.top,box.height)+'px');
     }
   }
   // Only the part of a relative pointer move beyond the inset travels
@@ -344,7 +392,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   function endSwipe(){
     if(swipe?.edge){
-      clearTimeout(swipe.idle);
       delete track.dataset.edgeScroll;
       feedback?.drawTicks();
     }
@@ -354,9 +401,9 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     clearPrecision(false);mark.hidden=true;
     marker.hidden=true;
     hint.classList.remove('show');
-    cancelAnimationFrame(edgeFrame);edgeFrame=0;
+    stopScroll();
     endSwipe();
-    two=gestureLease=null;
+    clearTimeout(two?.focusHold);two=gestureLease=null;
     track.classList.remove('drag-on');
     const previous=drag;
     drag=null;
@@ -380,90 +427,74 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(clear)views.clear();
     cancelFollow();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;
-    work.style.removeProperty('--frame-aspect');
+    stopAspectMotion();work.style.removeProperty('--frame-aspect');
     visibility();draw();
   }
-  let lastTick=-Infinity,edgeFrame=0;
-  function wheel(state,y,axis){
+  let lastTick=-Infinity,scrollFrame=0,scrolling;
+  function wheel(state,y){
     const ticks=Math.max(-4,Math.min(4,Math.trunc((y-state.line)/22)));
     const now=performance.now();
     if(!authorized()||!ticks||now-lastTick<32)return;
     const pos=direct()?point(start):{x:px,y:py};
-    if(pos&&send('wheel',ticks,{...pos,...(axis?{axis}:{})})){
+    if(pos&&send('wheel',ticks,pos)){
       lastTick=now;
       state.line=Math.abs(ticks)===4?y:state.line+ticks*22;
     }
   }
-  // Keep at most one trailing packet across a normal lift. A different contact,
-  // interrupted gesture or lease change must never inherit the pending ticks.
-  function queueEdge(state,lease){
-    if(edgeFrame)return;
-    const target={x:px,y:py},deadline=performance.now()+96;
-    let due=lastTick+32,retry=true;
-    function flush(){
-      edgeFrame=0;
-      const now=performance.now();
-      if(!controlled||lease!==inputLease()||document.hidden||now>deadline){
-        state.pending=0;
-        return;
-      }
-      // Mobile browsers can defer timers until a touch ends.
-      if(now<due){edgeFrame=requestAnimationFrame(flush);return}
-      if(send('wheel',state.dir*state.pending,target))lastTick=now;
-      else if(retry){
-        retry=false;
-        due=now+32;
-        edgeFrame=requestAnimationFrame(flush);
-        return;
-      }
-      state.pending=0;
-    }
-    flush();
+  function stopScroll(){
+    cancelAnimationFrame(scrollFrame);scrollFrame=0;scrolling=null;
   }
-  function edgeMove(state,e,prev){
-    const dy=e.clientY-prev.clientY;
-    if(!dy)return;
-    const speed=Math.abs(dy)/Math.max(4,e.timeStamp-prev.timeStamp);
-    track.dataset.edgeScroll=dy<0?'up':'down';
-    // The highlighted notch follows travel and reverses with the finger.
-    const lift=state.lift||0;
-    state.lift=Math.sign(lift)===Math.sign(dy)?lift+dy:dy;
-    feedback?.drawTicks(state.lift);
-    clearTimeout(state.idle);
-    state.idle=setTimeout(()=>{
-      track.dataset.edgeScroll='idle';
-      state.lift=0;
-      feedback?.drawTicks();
-    },100);
-
-    // Measure a reversal from the last peak. Ignore 7px of finger jitter and
-    // avoid making the user unwind a partial tick before changing direction.
-    const delta=e.clientY-state.line,dir=Math.sign(delta);
-    if(!dir)return;
-    if(!state.pending&&e.timeStamp-prev.timeStamp>180)state.dir=0;
-    if(state.dir!==dir){
-      if(Math.abs(delta)<8)return;
-      state.dir=dir;
-      state.pending=0;
-      state.fraction=1+(Math.abs(delta)-8)/26;
-    }else{
-      // A slow deliberate stroke needs less travel per whole desktop notch.
-      state.fraction+=Math.abs(delta)/(18+8*Math.min(1,speed/.4));
+  function flushScroll(now){
+    scrollFrame=0;
+    const s=scrolling;
+    if(!s||!controlled||s.lease!==inputLease()||document.hidden)return stopScroll();
+    if(s.glide){
+      const dt=Math.max(0,Math.min(34,now-s.glide.time));
+      const decay=Math.exp(-dt/130);
+      s.pending+=s.glide.velocity*130*(1-decay)*5;
+      s.glide.velocity*=decay;s.glide.time=now;
+      if(Math.abs(s.glide.velocity)<.045||now>=s.glide.until)s.glide=null;
     }
-    state.line=e.clientY;
-    const ticks=Math.trunc(state.fraction);
-    state.fraction-=ticks;
-    state.pending=Math.min(2,state.pending+ticks);
-    if(state.pending)queueEdge(state,gestureLease);
+    const unit=s.fine?1:120;
+    const amount=Math.sign(s.pending)*Math.min(4*120/unit,Math.floor(Math.abs(s.pending)/unit));
+    if(amount&&now-lastTick>=24){
+      const args={x:px,y:py,...(s.axis?{axis:s.axis}:{}),...(s.fine?{wheelDelta:amount}:{})};
+      if(send('wheel',s.fine?null:amount,args)){
+        lastTick=now;s.pending-=amount*unit;
+      }else if(!s.glide&&now-s.at>100)return stopScroll();
+    }
+    if(s.glide||Math.abs(s.pending)>=unit)scrollFrame=requestAnimationFrame(flushScroll);
+  }
+  function scrollMove(y,previous,time,axis){
+    const d=y-previous;
+    if(!d||!authorized())return;
+    const s=scrolling??={lease:gestureLease,fine:capabilities().fineWheel===true,axis,pending:0,velocity:0,at:time};
+    const elapsed=time-s.at;
+    const speed=Math.max(-1.65,Math.min(1.65,d/Math.max(12,elapsed)));
+    if(Math.sign(s.velocity)!==Math.sign(d)){
+      s.pending=0;s.velocity=speed;
+    }else s.velocity=elapsed>85?speed:.68*s.velocity+.32*speed;
+    s.at=time;
+    s.pending=Math.max(-480,Math.min(480,s.pending+d*5));
+    if(!scrollFrame)flushScroll(performance.now());
+  }
+  function liftScroll(time){
+    const s=scrolling;
+    if(!s)return;
+    if(!reduceMotion.matches&&time-s.at<85&&Math.abs(s.velocity)>.23){
+      const now=performance.now();
+      s.glide={velocity:s.velocity*.68,time:now,until:now+450};
+      if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
+    }
   }
   function dragTo(next){
-    if(!authorized()||!sustainedMouse())return cancel();
+    if(!authorized()||!capabilities().sustainedMouse)return cancel();
     const pos=direct()?point(start):{x:px,y:py};
     if(!pos)return cancel();
     const a=drag??={};
     a.next=next;
     function commit(){
-      if(!authorized()||!sustainedMouse())return cancel();
+      if(!authorized()||!capabilities().sustainedMouse)return cancel();
       clearTimeout(a.timeout);a.timeout=setTimeout(cancel,8200);
       if(a.next&&send('move',null,{...a.next,gestureId:a.gestureId},[px,py])){
         trackPointer(a.next);
@@ -481,9 +512,9 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   }
   // Never convert an interrupted pinch or a second contact on a toolbar into a tap.
   document.addEventListener('pointerdown',e=>{
-    cancelAnimationFrame(edgeFrame);edgeFrame=0;
+    stopScroll();
     if(!fingers.size)return;
-    if(swipe?.edge||!origin.contains(e.target)||fingers.size>1||multi||drag){
+    if(!origin.contains(e.target)||fingers.size>1||multi||drag){
       cancel();e.stopPropagation();e.preventDefault();
     }
   },true);
@@ -491,9 +522,9 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     syncMode();
     hint.classList.remove('show');
     const pad=e.currentTarget===track&&!full;
-    if(fingers.size&&(swipe?.edge||fingers.size>=2))return cancel();
+    if(fingers.size>=2)return cancel();
     const secondary=e.button===2&&e.pointerType==='mouse';
-    if(!meta||(!fingers.size&&e.isPrimary===false)||e.clientX<10||(!pad&&e.clientX>innerWidth-10)||(!secondary&&e.button!==0)){
+    if(!meta||(!fingers.size&&e.isPrimary===false)||(!pad&&(e.clientX<10||e.clientX>innerWidth-10))||(!secondary&&e.button!==0)){
       if(fingers.size)cancel();
       return;
     }
@@ -508,17 +539,29 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
       clearPrecision(false);
+      delete track.dataset.edgeScroll;feedback?.drawTicks();swipe.edge=null;
       held=false;multi=true;track.classList.remove('drag-on');
       const [cx,cy,gap]=pair();
       two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:!moved};
+      const gesture=two;
+      if(canFocus()&&gesture.tap)gesture.focusHold=setTimeout(()=>{
+        if(two!==gesture||!gesture.tap||!canFocus()||fingers.size!==2)return;
+        gesture.kind='focus';gesture.tap=false;focusPointer();
+      },220);
       return;
     }
     start=e;moved=multi=held=false;
     const rect=direct()?null:origin.getBoundingClientRect();
     padWidth=rect?.width||0;
     // The initial contact owns the entire stroke, even outside the visible grip.
-    const inset=pad?parseFloat(getComputedStyle(track).getPropertyValue('--safe-end'))||0:0;
-    swipe={rect,line:e.clientY,edge:pad&&e.clientX>=rect.right-44-inset};
+    let edge;
+    if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3){
+      const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
+      const right=$('#edgeWheel').getBoundingClientRect();
+      if(e.clientX<=left.right)edge='left';
+      else if(e.clientX>=right.left)edge='right';
+    }
+    swipe={line:e.clientY,edge};
     gestureLease=controlled&&inputLease();
     if(gestureLease&&meta.size[0]>=2300&&e.pointerType==='touch'&&
        !matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -532,13 +575,13 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     }
     if(swipe.edge){
       clearPrecision(false);
-      track.dataset.edgeScroll='idle';
+      track.dataset.edgeScroll=edge;
       return;
     }
     if(gestureLease&&!secondary)hold=setTimeout(()=>{
       if(!authorized()||moved||multi)return;
       secondaryFeedback(true);
-      if(!sustainedMouse())return;
+      if(!capabilities().sustainedMouse)return;
       held=true;
       if(origin===track)track.classList.add('drag-on');
     },450);
@@ -549,7 +592,14 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(!authorized())return cancel();
       const prev=fingers.get(e.pointerId);
       fingers.set(e.pointerId,e);
-      return edgeMove(swipe,e,prev);
+      const dy=e.clientY-prev.clientY;
+      if(!dy)return;
+      // Ignore the small reversals that come from first resting a thumb.
+      if(!moved&&Math.abs(e.clientY-start.clientY)<6)return;
+      const previous=moved?prev.clientY:start.clientY;
+      moved=true;
+      feedback?.drawTicks(e.clientY-start.clientY);
+      return scrollMove(e.clientY,previous,e.timeStamp);
     }
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
@@ -568,6 +618,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       a=old.clientX;b=old.clientY;
     }
     if(multi){
+      if(two.kind==='focus')return;
       if(!two.kind){
         const horizontal=Math.abs(c-two.cx)>Math.abs(f-two.cy);
         // Opposing fingers can change the gap without moving the midpoint.
@@ -586,12 +637,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
           two.kind='pinch';
         }
         else two.kind=first[0]*second[0]+first[1]*second[1]<0?'pinch':horizontal?'horizontal':'vertical';
-        two.line=horizontal?two.cx:two.cy;
         a=two.cx;b=two.cy;d=two.gap;
       }
-      if(two.kind==='vertical')return wheel(two,f);
+      if(two.kind==='vertical')return scrollMove(f,b,e.timeStamp);
       if(two.kind==='horizontal'){
-        if(horizontalWheel())wheel(two,c,'horizontal');
+        if(capabilities().horizontalWheel)scrollMove(c,a,e.timeStamp,'horizontal');
         return;
       }
     }
@@ -624,7 +674,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel);
-      aimPrecision(distance,velocity);
+      aimPrecision(distance,velocity,e.timeStamp);
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
         fade=setTimeout(()=>{marker.hidden=true},240);
@@ -635,6 +685,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(!fingers.delete(e.pointerId))return;
     clearTimeout(hold);
     if(swipe.edge){
+      liftScroll(e.timeStamp);
       endSwipe();
       gestureLease=origin=start=null;
       return;
@@ -643,6 +694,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     const slop=two||held||e.timeStamp-start.timeStamp>260?9:5;
     if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=slop)moved=true;
     hint.classList.remove('show');
+    if(two){
+      clearTimeout(two.focusHold);
+      if(two.kind==='focus')clearPrecision(true);
+      if(fingers.size===1&&(two.kind==='vertical'||two.kind==='horizontal'))liftScroll(e.timeStamp);
+    }
     if(fingers.size)return;
     clearPrecision(true);
     track.classList.remove('drag-on');
@@ -670,7 +726,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   addEventListener('blur',cancel);
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
-    if(fingers.size||drag||edgeFrame)cancel();
+    if(fingers.size||drag)cancel();
     if(followed&&!transition){
       const b=bounds();
       x=(.5-followed.u)*b.w*zoom;y=(.5-followed.v)*b.h*zoom;
@@ -682,7 +738,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     resize.observe(area);
     resize.observe(track);
   }
-  addEventListener('resize',resizeView);
+  addEventListener('resize',()=>{stopAspectMotion();resizeView()});
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
     px=u;py=v;drawPointer();
@@ -695,13 +751,11 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     controlled=value;
     visibility();
   }
-  return {cancel,reset,remember,correct,control,geometry,typing,frame(m){
+  return {cancel,reset,remember,correct,control,geometry,typing,frame(m,smooth=false){
     const [width,height]=m.size;
     const entering=m.viewId&&m.viewId!==meta?.viewId;
     if(entering)remember();
-    const ratio=String(width/height);
-    if(work.style.getPropertyValue('--frame-aspect')!==ratio)
-      work.style.setProperty('--frame-aspect',ratio);
+    frameAspect(String(width/height),smooth);
     if(entering){
       const saved=views.get(m.viewId);
       for(const [id,v] of views)if(v.depth>=m.depth&&v.depth>0)views.delete(id);

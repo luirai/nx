@@ -5,6 +5,7 @@ pub(super) const FRAME_BYTES: usize = 1536 * 1024;
 pub(super) const CHUNK_BYTES: usize = 48 * 1024;
 const REGION_UNITS: usize = 10_000;
 pub(super) const SCROLL_INTERVAL_US: u64 = 1_000_000 / 30;
+pub(super) const STILL_DELAY_US: u64 = 105_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
@@ -103,12 +104,12 @@ impl Viewport {
 
     pub(super) fn plan(self, tier: Tier, video: bool) -> (usize, u32, u64) {
         let (edge, rate, fps) = match (self.preset, tier) {
-            (Preset::Smooth, Tier::Low) => (960, 1_500_000, 8),
-            (Preset::Smooth, Tier::Medium) => (1120, 2_000_000, 10),
-            (Preset::Smooth, Tier::High) => (1280, 2_500_000, 12),
-            (Preset::Auto, Tier::Low) => (1280, 3_000_000, 12),
-            (Preset::Auto, Tier::Medium) => (1600, 5_500_000, 18),
-            (Preset::Auto, Tier::High) => (1920, 7_500_000, 24),
+            (Preset::Smooth, Tier::Low) => (1024, 1_500_000, 10),
+            (Preset::Smooth, Tier::Medium) => (1200, 2_200_000, 14),
+            (Preset::Smooth, Tier::High) => (1280, 2_700_000, 18),
+            (Preset::Auto, Tier::Low) => (1280, 3_000_000, 14),
+            (Preset::Auto, Tier::Medium) => (1728, 5_800_000, 22),
+            (Preset::Auto, Tier::High) => (1920, 7_500_000, 27),
             (Preset::Hd, Tier::Low) => (1600, 5_000_000, 12),
             (Preset::Hd, Tier::Medium) => (1760, 6_500_000, 24),
             (Preset::Hd, Tier::High) => (1920, 8_000_000, 30),
@@ -119,10 +120,10 @@ impl Viewport {
     // Keep the MFT configuration stable during interaction. Changing its
     // dimensions or bitrate on each wheel burst would force a new keyframe.
     pub(super) fn interval(self, tier: Tier, video: bool, scrolling: bool) -> u64 {
-        if scrolling && tier != Tier::Low {
-            SCROLL_INTERVAL_US
-        } else {
-            self.plan(tier, video).2
+        match (scrolling, tier, video) {
+            (true, Tier::Medium | Tier::High, _) => SCROLL_INTERVAL_US,
+            (true, Tier::Low, false) => 1_000_000 / 12,
+            _ => self.plan(tier, video).2,
         }
     }
 
@@ -178,9 +179,9 @@ impl Viewport {
     // and larger budget once the last wheel event has settled.
     pub(super) fn scrolling_jpeg(self, tier: Tier) -> (usize, u32, usize) {
         let (edge, quality, chunks) = match (self.preset, tier) {
-            (_, Tier::Low) | (Preset::Smooth, _) => (768, 72, 1),
-            (_, Tier::Medium) => (960, 78, 2),
-            (_, Tier::High) => (1152, 82, 2),
+            (_, Tier::Low) | (Preset::Smooth, _) => (832, 76, 1),
+            (_, Tier::Medium) => (1088, 84, 2),
+            (_, Tier::High) => (1280, 88, 2),
         };
         (edge, quality, chunks * CHUNK_BYTES - 4096)
     }
@@ -190,15 +191,26 @@ impl Viewport {
 pub(super) struct Stillness {
     last: Option<(u64, i64)>,
     since: u64,
+    after_scroll: bool,
 }
 
 impl Stillness {
-    pub(super) fn ready(&mut self, digest: u64, revision: i64, now: u64) -> bool {
+    pub(super) fn scrolling(&mut self) {
+        self.last = None;
+        self.after_scroll = true;
+    }
+
+    pub(super) fn ready(&mut self, digest: u64, revision: i64, sample: u64, now: u64) -> bool {
         if self.last != Some((digest, revision)) {
             self.last = Some((digest, revision));
-            self.since = now;
+            // A retained capture has already been quiet since its sample time.
+            self.since = if std::mem::take(&mut self.after_scroll) {
+                sample.min(now)
+            } else {
+                now
+            };
         }
-        now.saturating_sub(self.since) >= 180_000
+        now.saturating_sub(self.since) >= STILL_DELAY_US
     }
 }
 
@@ -244,7 +256,7 @@ mod tests {
                 ..view
             }
             .plan(Tier::High, true),
-            (1280, 2_500_000, 83_333)
+            (1280, 2_700_000, 55_555)
         );
         assert_eq!(
             Viewport {
@@ -252,7 +264,7 @@ mod tests {
                 ..view
             }
             .plan(Tier::Medium, true),
-            (1600, 5_500_000, 55_555)
+            (1728, 5_800_000, 45_454)
         );
         assert_eq!(view.plan(Tier::High, true), (1920, 8_000_000, 33_333));
     }
@@ -260,7 +272,7 @@ mod tests {
     fn zoom_samples_visible_pixels_without_upscaling_or_exceeding_decoder() {
         let mut view = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":220,"dpr":300,"zoom":100,"revision":1,"preset":"auto"}"#).unwrap()).unwrap();
         assert!(!view.still_jpeg);
-        assert_eq!(view.plan(Tier::High, true), (1920, 7_500_000, 41_666));
+        assert_eq!(view.plan(Tier::High, true), (1920, 7_500_000, 37_037));
         assert_eq!(view.motion_edge([3840, 2160], 1920), 1170);
         view.region = Some([2500, 2500, 7500, 7500]);
         assert_eq!(view.motion_edge([3840, 2160], 1920), 1920);
@@ -293,7 +305,7 @@ mod tests {
         assert!(view.motion_jpeg(Tier::High).1 < FRAME_BYTES);
     }
     #[test]
-    fn scrolling_has_a_thirty_hz_target_without_raising_static_or_congested_rates() {
+    fn scrolling_targets_thirty_hz_with_congested_rates_and_jpeg_bytes_bounded() {
         let view = Viewport::parse(&Json::parse_bytes(br#"{"cssWidth":390,"cssHeight":220,"dpr":300,"zoom":100,"revision":1,"preset":"auto"}"#).unwrap()).unwrap();
         for video in [true, false] {
             for tier in [Tier::High, Tier::Medium] {
@@ -302,10 +314,17 @@ mod tests {
             }
             assert_eq!(
                 view.interval(Tier::Low, video, true),
-                view.plan(Tier::Low, video).2
+                if video {
+                    view.plan(Tier::Low, true).2
+                } else {
+                    83_333
+                }
             );
         }
-        assert!(view.scrolling_jpeg(Tier::High).2 < CHUNK_BYTES * 2);
+        assert_eq!(
+            view.scrolling_jpeg(Tier::High),
+            (1280, 88, CHUNK_BYTES * 2 - 4096)
+        );
         assert!(view.scrolling_jpeg(Tier::Low).2 < CHUNK_BYTES);
         assert_eq!(view.still_edge([3840, 2160], Tier::High), 1170);
     }
@@ -313,11 +332,16 @@ mod tests {
     #[test]
     fn new_motion_or_view_restarts_still_timer() {
         let mut state = Stillness::default();
-        assert!(!state.ready(2, 1, 0));
-        assert!(!state.ready(2, 1, 179_999));
-        assert!(state.ready(2, 1, 180_000));
-        assert!(!state.ready(2, 2, 181_000));
-        assert!(!state.ready(3, 2, 361_000));
+        assert!(!state.ready(2, 1, 0, 0));
+        assert!(!state.ready(2, 1, 0, 104_999));
+        assert!(state.ready(2, 1, 0, 105_000));
+        assert!(!state.ready(2, 2, 0, 106_000));
+        assert!(!state.ready(3, 2, 150_000, 211_000));
+        state.scrolling();
+        assert!(!state.ready(4, 2, 250_000, 354_999));
+        assert!(state.ready(4, 2, 250_000, 355_000));
+        state.scrolling();
+        assert!(!state.ready(4, 2, 400_000, 400_000));
     }
     #[test]
     fn frame_above_legacy_limit_has_bounded_records() {

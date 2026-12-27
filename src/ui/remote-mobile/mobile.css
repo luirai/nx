@@ -189,7 +189,19 @@ small { font-size: 12px; }
   border-radius: 1em; padding: 3px 7px; font-size: 11px; font-weight: 570;
   color: #fff; background: #141414c9; font-variant-numeric: tabular-nums;
 }
+#focusReticle {
+  position: absolute; left: var(--focus-x); top: var(--focus-y); width: 76px; height: 76px;
+  transform: translate(-50%,-50%); border-radius: 50%; pointer-events: none;
+  opacity: var(--focus-strength,0); box-shadow: 0 0 13px 5px #14141426, 0 0 0 180vmax #14141428;
+  border: 1px solid #ffffff59;
+}
+#focusReticle::before, #focusReticle::after {
+  content: ''; position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+  width: 12px; height: 1px; background: #fffb; box-shadow: 0 0 1px #111;
+}
+#focusReticle::after { width: 1px; height: 12px; }
 #plane.switch-concealed { opacity: 0; }
+#switchStill { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
 #switchMotion { position: absolute; inset: 0; z-index: 23; pointer-events: none; }
 .switch-wrist { position: absolute; inset: 0; z-index: 1; clip-path: inset(var(--wrist-seam) 0 0); }
 .switch-hand, .switch-shadow-hand, .switch-symbol { position: absolute; top: 0; left: 0; }
@@ -300,6 +312,13 @@ small { font-size: 12px; }
   content: ""; position: absolute; z-index: -1; inset: 0 0 auto; height: 100cqh; background: var(--paper); pointer-events: none;
   border-radius: var(--tray-radius) var(--tray-radius) 0 0;
 }
+#screen:not(:fullscreen,.immersive) #bar.landing-arch-enter::before {
+  animation: landing-arch-enter var(--dur-sheet) var(--ease-standard);
+}
+@keyframes landing-arch-enter {
+  from { clip-path: inset(var(--landing-arch-offset) 0 0 round var(--tray-radius) var(--tray-radius) 0 0); }
+  to { clip-path: inset(0 round var(--tray-radius) var(--tray-radius) 0 0); }
+}
 #dockGrip, #floatKeys, #extras { display: none; }
 #split { height: 100%; width: 102px; display: grid; place-items: center; cursor: ns-resize; }
 #split::before, #filmstripTray .sh-handle::before {
@@ -341,9 +360,14 @@ small { font-size: 12px; }
   opacity: 0; transition: opacity var(--dur-ripple) var(--ease-standard);
 }
 #secondaryHint.show { opacity: 1; transition-duration: 70ms; }
-#trackpad[data-edge-scroll] #edgeWheel { opacity: .8; transition-duration: 80ms; }
-#edgeWheel { opacity: 0; transition: opacity var(--dur-ui) var(--ease-standard); display: block; position: absolute; pointer-events: none; top: 0; right: var(--safe-end); height: 100%; width: 44px; }
-:root[data-appearance="dark"] #edgeWheel { filter: invert(1); }
+#trackpad[data-edge-scroll] .edge-wheel { opacity: .48; transition-duration: 80ms; }
+#trackpad[data-edge-scroll="left"] [data-side="left"],
+#trackpad[data-edge-scroll="right"] [data-side="right"] { opacity: .82; }
+.edge-wheel { opacity: 0; transition: opacity var(--dur-ui) var(--ease-standard); display: block;
+  position: absolute; pointer-events: none; top: 30%; height: 70%; width: 44px; }
+.edge-wheel[data-side="left"] { left: var(--safe-start); }
+.edge-wheel[data-side="right"] { right: var(--safe-end); }
+:root[data-appearance="dark"] .edge-wheel { filter: invert(1); }
 #padRipple {
   position: absolute; inset: -14px auto auto -14px; width: 28px; height: 28px;
   border-radius: 50%; background: var(--ink); pointer-events: none; opacity: 0;
@@ -891,8 +915,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 /* Keep the click shield while leaving the live picture at full brightness. */
 #screen:not(.landing) .sheet-backdrop { background: transparent; }
 #extras[aria-expanded="true"] { background: var(--surface-inset); }
-#screen:not(:fullscreen,.immersive) #fullscreenSettings,
-#screen:is(:fullscreen,.immersive) #options { display: none; }
+#screen:not(:fullscreen,.immersive) #fullscreenSettings { display: none; }
 #screen:is(:fullscreen,.immersive) #actionsSheet {
   inset: var(--menu-y,0) auto auto var(--menu-x,0); width: min(270px,100% - var(--left) - var(--right));
   transform-origin: var(--menu-pivot,center);
@@ -1014,7 +1037,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 /* All remote dialogs replace the pad, including nested pages and the shortcut editor.
    Keep the whole dialog inside that region while its body scrolls independently. */
-#fullSlot { display: flex; }
+#fullSlot:empty, #linkReconnect:empty { display: none; }
 #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet {
   inset: var(--pad-top,36%) 0 0 var(--pad-left,0px); min-height: 0; max-height: none;
   padding-bottom: max(10px,var(--safe-bottom)); container: controls / size;
@@ -1036,7 +1059,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   bottom: var(--dock-height,70px); padding: 0; gap: 0;
 }
 #screen:not(:fullscreen,.immersive) #filmstripTray.searching { bottom: 0; }
-#screen:has(#filmstripTray.is-shown) #edgeWheel { visibility: hidden; }
+#screen:has(#filmstripTray.is-shown) .edge-wheel { visibility: hidden; }
 #screen:not(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray) { padding-inline: max(6%,var(--safe-start)); }
 #screen .overlay-sheet .sh-handle { margin-bottom: 0; }
 #screen #overlaySheet .sh-handle::before { width: 52px; height: 6px; }
@@ -1053,7 +1076,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen .overlay-sheet .sh-body { scroll-padding-block: 1px; }
 }
 #screen .settings-list .settings-row { border: none; padding-inline: 8px; font-size: 15px; font-weight: 510; }
-#screen #overlaySheet .settings-row { min-height: clamp(52px,8vh,68px); border-bottom: 1px solid var(--border-subtle); }
+#screen #overlaySheet .settings-row { min-height: clamp(43px,6vh,50px); border-bottom: 1px solid var(--border-subtle); }
+#overlaySheet .live-actions:not([hidden]) { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 12px; }
+#screen #overlaySheet .live-actions .settings-row { min-height: 44px; }
 #screen .settings-row .ico { stroke-width: 2.2; }
 #screen :is(.choice-seg,.shortcut-kinds)::before { background: none; }
 #screen :is(.choice-seg,.shortcut-kinds) button:is([aria-checked="true"],[aria-pressed="true"])::before {

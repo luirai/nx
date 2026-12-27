@@ -113,10 +113,11 @@ class MobileAssetTests(unittest.TestCase):
         self.assertEqual(html.count('<textarea'), 1)
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertEqual(html.count('<canvas'), 2)  # Video and edge scroll.
+        self.assertEqual(html.count('<canvas'), 3)  # Video and both edge indicators.
         self.assertNotIn('id="aim"', html)
-        self.assertIn('id="focusZoom" aria-hidden="true" hidden>1.8×', html)
-        self.assertIn('<canvas id="edgeWheel" aria-hidden="true"', html)
+        self.assertIn('id="focusZoom" aria-hidden="true" hidden>2.0×', html)
+        self.assertIn('id="edgeWheel" data-side="right" aria-hidden="true"', html)
+        self.assertIn('class="edge-wheel" data-side="left" aria-hidden="true"', html)
         self.assertNotIn('voiceWave', html)
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
@@ -162,7 +163,7 @@ class MobileAssetTests(unittest.TestCase):
             self.assertIn(token, css)
         for token in ('button:enabled:active', 'prefers-reduced-motion',
                       '#screen:is(:fullscreen,.immersive)', '--tap: 44px',
-                      '--radius-sheet: 28px', '#windowHome', '#edgeWheel', '.sheet-dismiss:not(:focus-visible)',
+                      '--radius-sheet: 28px', '#windowHome', '.edge-wheel', '.sheet-dismiss:not(:focus-visible)',
                       '--bg-canvas', '--surface-card', '--border-subtle',
                       '#trackpad.drag-on', '#openEditor', '--split-horizontal', 'data-appearance="dark"'):
             self.assertIn(token, css)
