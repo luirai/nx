@@ -6170,6 +6170,28 @@ fn bot_only_limit_needs_recent_current_unclaimed_system_turn() {
         Some("fedcba98-7654-3210-fedc-ba9876543210")
     );
     assert!(probe(&ledger, now + 301).is_none());
+    // The same signal must survive old schemas, a missing or incompatible
+    // partial index, and the native Orca usage-limit index.
+    f.db.exec(
+        "ALTER TABLE journal_items ADD COLUMN turn_item_id TEXT;
+         UPDATE journal_items SET turn_item_id='turn1' WHERE kind='status';",
+    );
+    assert_eq!(probe(&ledger, now), Some(event.clone()));
+    f.db.exec(
+        "CREATE INDEX journal_items_usage_limit_status
+         ON journal_items(session_id,epoch) WHERE hidden=1;",
+    );
+    assert_eq!(probe(&ledger, now), Some(event.clone()));
+    f.db.exec(
+        "DROP INDEX journal_items_usage_limit_status;
+         CREATE INDEX journal_items_usage_limit_status
+         ON journal_items(session_id,epoch,turn_item_id,ordinal,item_id)
+         WHERE hidden=0 AND root=1 AND kind='status' AND turn_item_id IS NOT NULL
+           AND (CASE WHEN json_valid(payload_json) THEN
+               json_extract(payload_json,'$.body.failure.kind') END)='usageLimitReached';",
+    );
+    assert_eq!(probe(&ledger, now), Some(event.clone()));
+    assert!(probe(&ledger, now + 301).is_none());
     assert!(reader
         .orca_limit_trigger(&f.codex_home, &ledger, now, "wrong", None)
         .is_none());

@@ -1030,10 +1030,10 @@ impl OrcaRead {
             } else {
                 "CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json,'$.turnScope.turnItemId') END"
             };
-            let sql = format!(
+            let sql = |index: &str| format!(
                 "SELECT DISTINCT a.session_id AS id, a.codex_thread_id AS thread, \
                    a.codex_turn_id AS turn, {completed} AS completed \
-                 FROM journal_items s \
+                 FROM journal_items s {index} \
                  JOIN journal_items t USING(session_id,epoch) \
                  JOIN journal_submission_attempts a USING(session_id,epoch) \
                  JOIN journal_chat_state USING(session_id,epoch) \
@@ -1046,10 +1046,27 @@ impl OrcaRead {
                    AND (?3 IS NULL OR a.session_id=?3) AND {completed} BETWEEN ?1 AND ?2 \
                  ORDER BY completed DESC, id, thread, turn"
             );
-            Ok(self.query_in(session, &sql, &[
+            let params = [
                 SqlValue::Integer(after), SqlValue::Integer(now),
                 only.map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
-            ])?.iter().filter_map(|row| Some((
+            ];
+            // Without statistics SQLite can scan every status payload on each
+            // wakeup. Use Orca's partial index if the planner accepts it. Older
+            // schemas can lack the index or use a different predicate. Only
+            // retry those plan errors, on the same read-only transaction.
+            let query = |index: &str| self.query_in(session, &sql(index), &params);
+            let rows = if items.contains("turn_item_id") {
+                match query("INDEXED BY journal_items_usage_limit_status") {
+                    Err(OrcaReadError::Sqlite(message))
+                        if message == "no such index: journal_items_usage_limit_status"
+                            || message == "no query solution"
+                            || message == "no query plan" => query("")?,
+                    result => result?,
+                }
+            } else {
+                query("")?
+            };
+            Ok(rows.iter().filter_map(|row| Some((
                 row.str("id")?.to_owned(), row.str("thread")?.to_owned(),
                 row.str("turn")?.to_owned(),
             ))).collect())
