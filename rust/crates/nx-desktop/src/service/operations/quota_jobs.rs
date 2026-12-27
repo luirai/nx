@@ -821,7 +821,7 @@ impl QuotaJobs {
                     item.due = item.due.max(now + cadence);
                 }
             }
-            if data.str_at("error_code") == Some("deferred") && !explicit {
+            if usage::deferred_quota(&data) && !explicit {
                 item.due = now + 1_000;
                 item.resets.defer_until(item.due);
                 return;

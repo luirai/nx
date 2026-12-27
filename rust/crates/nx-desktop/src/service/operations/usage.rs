@@ -68,6 +68,19 @@ impl RefreshFailures {
     }
 }
 
+// A failed delivery check provides no quota observation, even if the
+// credential is readable again when the service drains the worker queue.
+// Leave initial credential validation and renewal errors on their own paths.
+pub(super) fn deferred_quota(value: &Json) -> bool {
+    match value.str_at("error_code") {
+        Some("deferred") => true,
+        Some("credential_unreadable") => {
+            matches!(value.str_at("phase"), Some("quota" | "reset_credits"))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn transient(value: &Json) -> bool {
     matches!(value.str_at("error_code"), Some("network" | "timeout"))
         && value.str_at("transport_error") != Some("tls_certificate")
@@ -1046,19 +1059,20 @@ impl Service {
     }
 
     pub(in crate::service) fn record_quota(&mut self, s: &Store, email: &str, value: Json) -> bool {
-        let Ok(Some(binding)) = quota_binding(s, email, false) else {
-            return false;
-        };
         if value.str_at("email") != Some(email)
+            || deferred_quota(&value)
             || matches!(
                 value.str_at("error_code"),
-                Some("cancelled" | "identity_mismatch" | "deferred")
+                Some("cancelled" | "identity_mismatch")
             )
             || value.bool_at("policy_shortcut") == Some(true)
                 && value.str_at("error_code") != Some("reauth_required")
         {
             return false;
         }
+        let Ok(Some(binding)) = quota_binding(s, email, false) else {
+            return false;
+        };
         let live = self
             .quota_results
             .get(email)

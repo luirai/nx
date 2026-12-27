@@ -1192,6 +1192,80 @@ fn verified_reply(email: &str, used: u8, now: i64, round: i64) -> Json {
 }
 
 #[test]
+fn next_up_retries_unreadable_delivery_without_overwriting_verified_quota() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let stamp = f.clock.now_unix() - 350;
+    f.bridge
+        .service_mut()
+        .record_quota(&f.store, NEXT, verified_reply(NEXT, 20, stamp, 7));
+    f.pick_fixture(NEXT);
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    f.server.set(
+        "next",
+        [Reply::Wait(release.clone()), Reply::QuotaUsage(35)],
+    );
+    f.pump();
+    f.wait_for_delivery();
+    f.pump();
+    assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
+    let before = super::super::raw_state(&f.store).unwrap();
+    let live = f.bridge.service().quota_results[NEXT].clone();
+    let path = f.store.snapshot_path(NEXT).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+
+    f.clock.advance(5);
+    f.clock.set_monotonic(5_500);
+    f.pump();
+    f.until(|f| f.server.sent("next") == 1);
+    let lock = lock_fixture(&path);
+    release.store(true, std::sync::atomic::Ordering::Release);
+    // Hold the lock through the worker's final fingerprint check, then
+    // deliver that exact result to the service only after the lock is gone.
+    let jobs = f.bridge.service_mut().extra.quota_jobs.as_mut().unwrap();
+    let job = jobs.running[Tier::NextUp.index()].as_mut().unwrap();
+    let delivery = job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        delivery.data.str_at("error_code"),
+        Some("credential_unreadable")
+    );
+    assert_eq!(delivery.data.str_at("phase"), Some("quota"));
+    let (tx, rx) = mpsc::channel();
+    tx.send(delivery).unwrap();
+    job.rx = rx;
+    drop(lock);
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    assert!(matches!(
+        super::super::relay_snapshot_digest(&f.store, NEXT, None),
+        super::super::RelaySnapshot::Ready(_)
+    ));
+    f.pump();
+    f.pump();
+    let state = super::super::raw_state(&f.store).unwrap();
+    assert_eq!(state.str_at("relay_pick_clear_reason"), None);
+    assert_eq!(state.str_at("relay_pick"), Some(NEXT));
+    assert!(state.get("cache") == before.get("cache"));
+    assert!(f.bridge.service().quota_results[NEXT] == live);
+    assert_eq!(f.row(NEXT).bool_at("identity_verified"), Some(true));
+    assert_eq!(f.row(NEXT).int_at("fetched_at"), Some(stamp));
+    assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
+    assert_eq!(f.server.sent("next"), 1);
+    f.advance(1);
+    f.wait_for_delivery();
+    assert_eq!(f.server.sent("next"), 2);
+    let fresh = f.row(NEXT);
+    assert_eq!(fresh.int_at("fetched_at"), Some(f.clock.now_unix()));
+    assert_eq!(fresh.bool_at("identity_verified"), Some(true));
+    let windows = fresh.get("windows").and_then(Json::as_array).unwrap();
+    assert_eq!(windows[0].number_at("used"), Some(35.0));
+    assert_eq!(
+        super::super::raw_state(&f.store)
+            .unwrap()
+            .str_at("relay_pick"),
+        Some(NEXT)
+    );
+}
+
+#[test]
 fn settings_contention_does_not_lose_the_verified_zero_switch() {
     let mut f = Fixture::new(&[ACTIVE, NEXT]);
     let now = f.clock.now_unix();
