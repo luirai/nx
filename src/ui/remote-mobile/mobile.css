@@ -362,54 +362,68 @@ small { font-size: 12px; }
 }
 #seamMouth {
   width: 28px; height: 14px; overflow: visible; pointer-events: none; scale: var(--bar-pulse);
-  transition: opacity 100ms ease-out 150ms;
 }
-#bar[data-pill-open] #seamMouth { opacity: 0; }
+#island:is([data-kind],[data-folding]) #seamMouth { display: none; }
 #seamMouth path { fill: none; stroke: var(--bar-ink); stroke-width: 4; stroke-linecap: round; }
 
 /* Retain the resize grip geometry while the painted mouth rests independently. */
 #work:not(.split-dragging) #split:not(:active)::before { clip-path: inset(100%); }
-#work.split-dragging #seamMouth, #split:active + #seamMouth,
-#work[inert] #seamMouth { visibility: hidden; }
+#screen:is(.landing,:fullscreen,.immersive) #seamMouth,
+#screen:has(#work:is(.split-dragging,[inert]),#split:active) #seamMouth { visibility: hidden; }
+#screen:has(#island:is([data-kind],[data-folding])) :is(#split,#filmstripTray .sh-handle)::before { visibility: hidden; }
 #seamEyes[data-expression="locked"] .seam-eyes-expression { transform: translateY(1px) scaleY(.65); }
 #island {
   position: absolute; z-index: 25; left: var(--island-x,50%); top: var(--island-y,44px);
   translate: -50% 0; pointer-events: none; isolation: isolate;
   --island-radius: 999px;
 }
-#island[data-kind="host"] { --island-radius: 20px; }
+#island[data-kind="host"] { --island-radius: 22px; }
 #islandShape {
   position: absolute; inset: 0 auto auto 50%; translate: -50% 0;
-  width: 100%; height: 100%; max-width: var(--island-max,292px); max-height: 62px;
-  border-radius: var(--island-radius);
-  background: var(--bar-ink); z-index: -1; opacity: 0;
-  box-shadow: var(--island-shadow, none);
+  width: 28px; height: 4px; transform-origin: 50% 0;
+  border-radius: var(--island-radius); z-index: -1;
 }
-#island[data-kind] #islandShape { opacity: 1; }
+#island[data-kind] #islandShape { width: 100%; height: 100%; }
+#island:is([data-kind],[data-folding]) #islandShape {
+  background: var(--bar-ink); box-shadow: var(--island-shadow, none); overflow: hidden;
+}
+#island:not([data-kind],[data-folding]) #islandShape {
+  left: var(--grip-x,50%); top: var(--grip-y,0px);
+}
+#island .pill-body {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 0 11px; width: 100%; min-width: 0; height: 100%; pointer-events: none;
+}
+#island .pill-mask { width: 100%; min-width: 0; align-self: stretch; display: flex; align-items: center; transform-origin: 50% 0; }
+#islandShape > .pill-body {
+  position: absolute; left: 50%; top: 0; translate: -50% 0;
+  color: var(--bar-label); font-size: 13px; font-weight: 560;
+}
+#island .pill-body.rich { gap: 10px; padding: 5px 14px 5px 10px; justify-content: start; text-align: start; }
 #dynamicPill {
   display: flex; justify-content: center; align-items: center; gap: 6px;
   width: max-content; min-width: min(96px,var(--island-max,292px));
   max-width: var(--island-max,292px); max-height: 62px; height: 30px; min-height: 0;
-  padding: 0 11px; overflow: hidden; border-radius: var(--island-radius);
+  padding: 0; overflow: hidden; border-radius: var(--island-radius);
   color: var(--bar-label); background: transparent; font-size: 13px; font-weight: 560;
   pointer-events: auto; touch-action: none;
 }
 #dynamicPill[hidden] { display: none; }
 #dynamicPill[data-passive] { pointer-events: none; }
-#dynamicPill .ico { width: 15px; height: 15px; flex: none; }
-#dynamicPill > * { pointer-events: none; }
+#island .ico { width: 15px; height: 15px; flex: none; }
+#dynamicPill * { pointer-events: none; }
 #dynamicPill:enabled:active { background: transparent; color: var(--bar-label); }
 #dynamicPill:focus-visible { outline-color: var(--bar-label); }
 .pill-label, .pill-app { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #island[data-kind="host"] #dynamicPill {
   min-height: 56px; height: auto; min-width: min(200px,var(--island-max,292px));
-  gap: 10px; padding: 5px 14px 5px 10px; text-align: start; justify-content: start;
+  text-align: start; justify-content: start;
 }
 .pill-icon, .tray-art {
   background: var(--surface-inset); color: var(--ink);
   font-size: 14px; font-weight: 650;
 }
-#dynamicPill .pill-icon { width: 36px; height: 36px; border-radius: 10px; }
+#island .pill-icon { width: 36px; height: 36px; border-radius: 10px; }
 .pill-copy { min-width: 0; }
 .pill-app { display: block; font-size: 13px; line-height: 1.25; font-weight: 600; }
 .pill-summary {
@@ -1098,6 +1112,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     width: var(--bar-thickness-current,var(--bar-thickness)); height: var(--bar-length-current,var(--bar-length));
   }
   #seamMouth { rotate: 90deg; --bar-ink: #cfcfcf; }
+  #island:not([data-kind],[data-folding]) #islandShape { width: 4px; height: 28px; margin-top: -12px; }
+  #dynamicPill { overflow: visible; }
   #trackpad { grid-area: 3/2; margin-left: 0; }
   #resumeInput { grid-area: 1/1/5/2; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }

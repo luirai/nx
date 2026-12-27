@@ -47,33 +47,47 @@ def assert_eye_clearance(frames):
     assert any(frame['phase'] < .3 for frame in live)
     assert any(frame['phase'] > .72 for frame in live)
     slit = [frame['slitX'] for frame in live]
-    assert max(slit) - min(slit) <= 6, (min(slit),max(slit))
+    assert max(slit) - min(slit) < .01, (min(slit),max(slit))
     for frame in live:
         hand, eyes = frame['hand'], frame['eyeBox']
         assert frame['eyeOpacity'] > .94 and eyes['width'] > 0, frame
-        assert hand['left'] > eyes['right'] and frame['slitX'] - (eyes['left']+eyes['right'])/2 >= 63, frame
-    assert any(frame['gaze'] > 1 for frame in live)
+        center = (eyes['left']+eyes['right'])/2
+        assert abs(frame['slitX']-center) >= eyes['width']/2 + 14, frame
+        # During an aspect-ratio change the eye band itself can cross the fixed
+        # slit. Measure the two visible pupils even then, including their gaze.
+        ink = frame['pupils']
+        assert (frame['seam'] >= ink['bottom'] or hand['bottom'] <= ink['top'] or
+                max(hand['left']-ink['right'], ink['left']-hand['right']) >= 14), frame
+    assert any(abs(frame['gaze']) > 1 for frame in live)
 
 
-def assert_right_swing(frames):
+def assert_swing(frames, notice=False):
     assert_eye_clearance(frames)
+    center = frames[0]['eyeBox']['left'] + frames[0]['eyeBox']['width']/2
+    side = -1 if frames[0]['icon'][0] < center-1 else 1
     for frame in frames:
-        assert 560 <= frame['duration'] <= 620 and frame['delay'] == 0
-        assert frame['rightHand'] and frame['hand']['right'] < frame['width'], frame
+        assert 580 <= frame['duration'] <= 620 and frame['delay'] == 0
+        assert abs(frame['slitX']-center-side*52) < .1 and frame['slitX'] > 100, frame
+        assert frame['thumb']*side < 0 and 0 < frame['hand']['left'] < frame['hand']['right'] < frame['width'], frame
+        assert frame['seam'] >= frame['eyeBox']['bottom']-.1
+    if notice:
+        assert max(abs(f['icon'][0]-frames[0]['icon'][0]) for f in frames[:16]) < 1
+        assert 0 < frames[0]['icon'][1]-frames[15]['icon'][1] < 4
+        assert frames[15]['gaze']*side > 1
     slit = [frame['slitY'] for frame in frames]
-    assert max(slit) - min(slit) <= 6
+    assert max(slit) - min(slit) < .01
     # The wrist turns around a single pivot. Verify both radius and curvature
     # using rendered coordinates, independent of the authored keyframes.
     arc = [f for f in frames if .36 <= f['phase'] <= .7]
     radii = [math.hypot(*f['tip']) for f in arc]
     assert max(radii)-min(radii) < 1 and min(radii) > 30, radii
     a,b = arc[0]['tip'],arc[-1]['tip']
-    assert b[0]-a[0] > 38 and a[1]-b[1] > 7, (a,b)
+    assert (a[0]-b[0])*side > 32 and b[1]-a[1] > 5, (a,b)
     sag = max(abs((x-a[0])*(b[1]-a[1])-(y-a[1])*(b[0]-a[0]))/math.dist(a,b) for x,y in (f['tip'] for f in arc))
-    assert sag > 5, sag
+    assert sag > 3.4, sag
     start, grip, pinch, lift, peak = (frames[i] for i in (0,15,18,20,35))
-    assert grip['icon'][0] > grip['eyeBox']['right'] and grip['icon'][1] < start['icon'][1], grip
-    assert abs(grip['angle']+10)<1 and .94<pinch['scale']<.96 and 1.01<lift['scale']<1.03
+    assert (grip['icon'][0]-center)*side > 35 and grip['icon'][1] < start['icon'][1], grip
+    assert abs(grip['angle']-side*2)<1 and .94<pinch['scale']<.96 and 1.01<lift['scale']<1.03
     assert pinch['span'] < grip['span']-3 and peak['span'] > pinch['span']+3
     assert grip['lookY']>1 and peak['lookY']<-1 and abs(frames[-1]['lookY'])<.1
     assert math.dist(peak['icon'],peak['target']) < 2, peak
@@ -85,7 +99,7 @@ def sample_held_hand(page):
       const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
       const slit=document.querySelector('.switch-seam');
       const art=document.querySelector('#switchHandArt path'),icon=document.querySelector('.switch-symbol');
-      const shadow=document.querySelector('.switch-shadow-hand use');
+      const seam=parseFloat(getComputedStyle(document.querySelector('.switch-wrist')).clipPath.match(/[0-9.]+/)[0]);
       const stage=document.querySelector('#stage').getBoundingClientRect();
       const [sweep]=hand.getAnimations(), {duration}=sweep.effect.getTiming();
       const cue=document.querySelector('#switchMotion').getAnimations()[0];
@@ -99,9 +113,10 @@ def sample_held_hand(page):
         const h=hand.getBoundingClientRect(), eyeBox=eyes.getBoundingClientRect();
         const m=new DOMMatrix(getComputedStyle(hand).transform),slitBox=slit.getBoundingClientRect();
         frames.push({phase,hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
-          tilt:Math.atan2(m.b,m.a)*180/Math.PI,
+          tilt:Math.atan2(m.b,m.a)*180/Math.PI,pupils:eyes.querySelector('.seam-eyes-lids').getBoundingClientRect().toJSON(),
           duration,delay:sweep.effect.getTiming().delay,width:innerWidth,
-          rightHand:art.getScreenCTM().a>0&&shadow.getScreenCTM().a>0&&art.getBBox().x<16,
+          seam,thumb:new DOMPoint(5,61).matrixTransform(art.getScreenCTM()).x-
+            new DOMPoint(50,61).matrixTransform(art.getScreenCTM()).x,
           span:art.getBBox().width,tip:[m.m41,m.m42],scale:Math.hypot(m.a,m.b),
           slitY:slitBox.top+slitBox.height/2,
           target:[stage.x+stage.width/2,stage.y+stage.height/2],
@@ -289,7 +304,7 @@ def check_bar_morph(page, take_shots):
     expect(page.locator('#plane canvas')).to_be_visible()
     settle(page.locator('#bar'))
     wait_bar(page, '#split', 28, 4)
-    assert split.locator('+ #seamMouth path').evaluate("""path=>{
+    assert page.locator('#islandShape #seamMouth path').evaluate("""path=>{
       const ink=path.getBBox(),stroke=parseFloat(getComputedStyle(path).strokeWidth);
       return ink.width+stroke===28&&ink.height+stroke===4&&getComputedStyle(path).strokeLinecap==='round';
     }""")
@@ -490,6 +505,89 @@ def pending_switch(page):
     return previous, request
 
 
+def check_minimized_restore(browser):
+    for entry in ('landing', 'search', 'notification', 'picker'):
+        context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+        try:
+            page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+            pill = page.locator('#dynamicPill')
+            page.evaluate("""()=>{
+              window.centralPrompts=[];
+              new MutationObserver(()=>{
+                const card=document.querySelector('#stateCard');
+                if(!card.hidden||document.querySelector('#stage :is([role=dialog],button:not([hidden],.hidden))'))
+                  centralPrompts.push(card.textContent);
+              }).observe(document.querySelector('#work'),{subtree:true,childList:true,attributes:true});
+            }""")
+            if entry == 'landing':
+                page.locator('#choices [data-target=editor]').tap()
+                page.wait_for_function('()=>!!window.hello')
+                request = page.evaluate('()=>hello')
+            elif entry == 'search':
+                _, request = pending_switch(page)
+            else:
+                stage(page)
+                if entry == 'notification':
+                    page.evaluate('deliver', {'type':'hostNotification','id':'wake','app':'浏览器',
+                                              'body':'已完成','windowId':'browser'})
+                    pill.tap()
+                else:
+                    page.locator('#pick').tap()
+                    page.locator('#choices .app-slide[aria-label^="浏览器"]').tap()
+                    page.locator('#choices [data-target=browser]').tap()
+                request = page.wait_for_function("()=>commands.find(m=>m.type==='selectTarget')").json_value()
+            media = request['media_epoch']
+            epoch = 11 if entry == 'landing' else 12
+            status = dict(windowId=request['windowId'], media_epoch=media, generation=epoch, epoch=epoch,
+                          type='targetStatus', targetState='minimized', hostInstanceId='fixture', statusSeq=1)
+            if entry == 'search':
+                page.evaluate('deliver', dict(status, type='targetSelected', request_id=request['request_id'], inputReady=False))
+            elif entry != 'landing':
+                if entry == 'picker':
+                    page.evaluate('deliver', status)
+                    assert not page.evaluate("commands.some(m=>m.type==='restoreWindow')")
+                page.evaluate('deliver', dict(request, type='targetSelected', epoch=epoch))
+            if entry in ('picker', 'search'):
+                assert page.evaluate("commands.filter(m=>m.type==='restoreWindow').length") == 1
+            page.evaluate('deliver', status)
+            page.evaluate('deliver', dict(status, type='pong', statusSeq=2))
+            page.evaluate('deliver', dict(status, type='restoreWindow', restoreState='minimized', statusSeq=2))
+
+            def restores():
+                return page.evaluate("()=>commands.filter(m=>m.type==='restoreWindow')")
+
+            assert restores() == [dict(type='restoreWindow', windowId=request['windowId'],
+                                       media_epoch=media, generation=epoch)], entry
+            expect(pill).to_be_hidden()
+            expect(page.locator('#stateCard')).to_be_hidden()
+            if entry == 'notification':
+                page.evaluate('deliver', dict(status, type='restoreWindow', error='failed', statusSeq=3))
+                expect(pill).to_have_text('恢复窗口失败 · 点此重试')
+                page.evaluate('deliver', dict(status, statusSeq=4))
+                assert len(restores()) == 1
+                pill.tap()
+                assert len(restores()) == 2
+            page.evaluate('deliver', dict(status, statusSeq=5, targetState='ready', inputReady=True))
+            page.evaluate('async args=>feed(await records(args))', dict(id=1, mediaEpoch=media, epoch=epoch))
+            claim = page.wait_for_function("media=>commands.find(m=>m.type==='acquire'&&m.media_epoch===media)",
+                                           arg=media).json_value()
+            assert not claim['automatic'], entry
+            grant(page, claim)
+            expect(pill).to_be_hidden()
+            count = len(restores())
+            page.evaluate('deliver', dict(status, statusSeq=6))
+            expect(pill).to_have_text('窗口已最小化 · 点此恢复')
+            assert len(restores()) == count
+            pill.tap()
+            assert len(restores()) == count+1
+            page.evaluate('deliver', dict(status, statusSeq=7, targetState='ready'))
+            expect(pill).to_be_hidden()
+            assert not page.evaluate('centralPrompts'), entry
+            assert not errors, errors
+        finally:
+            context.close()
+
+
 def check_picker_swing(browser):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
     try:
@@ -499,7 +597,7 @@ def check_picker_swing(browser):
         page.wait_for_function('()=>heldSwitch')
         assert page.evaluate('heldSwitch.artwork.every(a=>a.currentTime===0)')
         frames = sample_held_hand(page)
-        assert_right_swing(frames)
+        assert_swing(frames)
         assert page.locator('#switchMotion').evaluate("el=>getComputedStyle(el).pointerEvents==='none'")
         page.evaluate('()=>heldSwitch.animations.forEach(a=>a.currentTime=195)')
         page.locator('#windowSearch').tap()
@@ -704,8 +802,8 @@ def check_feel(browser, output, settings_shots=()):
             const pixel=old.hidden?null:[...old.getContext('2d').getImageData(3,3,1,1).data];
             switchFrames.push({wall:(performance.timeOrigin+now)/1000,phase,pixel,concealed:plane.classList.contains('switch-concealed'),
               next:!next.hidden,h:stageBox.height,bar:barBox.top,stageBottom:stageBox.bottom,
-              hand:handBox.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
-              tilt:Math.atan2(m.b,m.a)*180/Math.PI,
+              hand:handBox.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,seam:slitBox.y+slitBox.height/2,
+              tilt:Math.atan2(m.b,m.a)*180/Math.PI,pupils:eyes.querySelector('.seam-eyes-lids').getBoundingClientRect().toJSON(),
               eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
               gaze:new DOMMatrix(getComputedStyle(eyeGaze).transform).m41,
               eyes:eyes.getBoundingClientRect().top,split:split.getBoundingClientRect().top,
@@ -721,6 +819,11 @@ def check_feel(browser, output, settings_shots=()):
         page.wait_for_function('()=>switchFrames.some(row=>row.flip)&&switchFrames.at(-1).flip===null&&switchFrames.at(-1).phase===null')
         expected_height = stage.bounding_box()['height']
         assert expected_height-start_height > 30
+        page.wait_for_function("""()=>{
+          const grip=document.querySelector('#split').getBoundingClientRect();
+          const mouth=document.querySelector('#seamMouth').getBoundingClientRect();
+          return Math.abs(grip.top+grip.height/2-mouth.top-mouth.height/2)<1;
+        }""", timeout=1000)
         frames = page.evaluate('switchFrames')
         assert_eye_clearance([frame for frame in frames if frame['phase'] is not None])
         # The release cue and the sweep are sampled on separate compositor clocks.
@@ -1327,7 +1430,7 @@ def exercise(browser, output=None):
         cdp.send('Page.stopScreencast')
 
     status('minimized', epoch=13, media_epoch=flashed['media_epoch'])
-    expect(page.locator('#dynamicPill')).to_have_text('窗口已最小化 · 点此唤起')
+    expect(page.locator('#dynamicPill')).to_have_text('窗口已最小化 · 点此恢复')
     expect(page.locator('#switchMotion')).to_be_hidden()
     page.locator('#dynamicPill').tap()
     assert command('restoreWindow')['generation'] == 13
@@ -1481,6 +1584,78 @@ def check_theme_and_tray(browser, output=None):
         context.close()
 
 
+def check_landscape_notice(browser):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        stage(page)
+        page.set_viewport_size({'width': 844, 'height': 390})
+        settle(page.locator('#work'))
+        hold_next_switch(page)
+        page.evaluate('deliver', {'type':'hostNotification','id':'wide','app':'ChatGPT',
+                                  'body':'任务已完成，点击查看结果','windowId':'browser'})
+        settle(page.locator('#island'))
+        icon = page.locator('#dynamicPill .pill-icon').bounding_box()
+        page.locator('#dynamicPill').tap()
+        page.wait_for_function('()=>heldSwitch')
+        frames = sample_held_hand(page)
+        assert abs(frames[0]['icon'][0]-icon['x']-icon['width']/2) < .1
+        assert_swing(frames, notice=True)
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_island_morph(browser):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        stage(page)
+        settle(page.locator('#work'))
+        island = page.locator('#island')
+        for theme, ink in [('dark', 'rgb(242, 242, 245)'), ('light', 'rgb(22, 22, 24)')]:
+            page.emulate_media(color_scheme=theme)
+            expect(page.locator('html')).to_have_attribute('data-appearance', theme)
+            page.evaluate('deliver', {'type':'hostNotification','id':'morph','app':'ChatGPT',
+                                      'body':'任务已完成，点击查看结果','windowId':'browser'})
+            for opening in (True, False):
+                if not opening:
+                    page.locator('#dynamicPill').press('Escape')
+                samples = island.evaluate("""(el,opening)=>{
+                  const surface=el.querySelector('#islandShape'),lip=el.querySelector('#seamMouth');
+                  const button=el.querySelector('#dynamicPill');
+                  const icon=button.querySelector('.pill-icon');
+                  const animations=el.getAnimations({subtree:true});
+                  const morph=surface.getAnimations()[0];
+                  const {duration}=morph.effect.getTiming(),samples=[];
+                  animations.forEach(a=>a.pause());
+                  for(let ms=0;ms<duration;ms+=10){
+                    for(const a of animations)a.currentTime=ms;
+                    const box=surface.getBoundingClientRect(),style=getComputedStyle(surface);
+                    samples.push({ms,w:box.width,h:box.height,x:box.x+box.width/2,y:box.y,
+                      ink:style.backgroundColor,opacity:style.opacity,second:lip.getClientRects().length,
+                      inset:opening?icon.getBoundingClientRect().left-box.left:0,
+                      content:getComputedStyle(button).opacity});
+                  }
+                  for(const a of animations)a.finish();
+                  return samples;
+                }""", opening)
+                assert len(samples) == (36 if opening else 26)
+                for sample in samples:
+                    assert sample['ink'] == ink and sample['opacity'] == '1' and not sample['second'], sample
+                    assert abs(sample['x']-195)<.1 and abs(sample['y']-samples[0]['y'])<.1, sample
+                if opening:
+                    assert samples[0]['w'] == 28 and samples[0]['h'] == 4
+                    assert all(s['inset']>0 for s in samples[9:])
+                    assert 0 < float(samples[10]['content']) < float(samples[15]['content']) < 1
+                    assert 1.014 < max(s['w'] for s in samples)/samples[-1]['w'] < 1.021
+                else:
+                    assert samples[-1]['w'] < 28.2 and samples[-1]['h'] < 4.2
+                    expect(page.locator('#seamMouth')).to_be_visible()
+                settle(island)
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 def record_notice(page, notification, output):
     # Seek the live Chrome animations at 30 fps so PNG readback never drops a gesture.
     cdp = page.context.new_cdp_session(page)
@@ -1600,8 +1775,8 @@ def check_notification_island(browser, output=None):
         def check_rich(long):
             assert_app_icon(pill.locator('.pill-icon'), '10px')
             settle(island)
-            expect(pill).to_have_css('border-radius', '20px')
-            expect(shape).to_have_css('border-radius', '20px')
+            expect(pill).to_have_css('border-radius', '22px')
+            expect(shape).to_have_css('border-radius', '22px')
             title, summary = pill.locator('.pill-app'), pill.locator('.pill-summary')
             for element, props in ((title, {'font-size': '13px', 'font-weight': '600', 'line-height': '16.25px',
                                             'text-overflow': 'ellipsis'}),
@@ -1701,7 +1876,7 @@ def check_notification_island(browser, output=None):
         page.wait_for_function('()=>heldSwitch')
         assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
         notice = sample_held_hand(page)
-        assert_right_swing(notice)
+        assert_swing(notice, notice=True)
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         def finish_switch(window_id, epoch):
@@ -1722,8 +1897,8 @@ def check_notification_island(browser, output=None):
         pill.tap()
         page.wait_for_function('()=>heldSwitch')
         right = sample_held_hand(page)
-        assert_right_swing(right)
-        assert abs(notice[15]['slitX']-right[15]['slitX']) < 1
+        assert_swing(right, notice=True)
+        assert abs(notice[15]['slitX']-143) < .1 and abs(right[15]['slitX']-247) < .1
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
         finish_switch('editor', 13)
         pill.evaluate("el=>el.removeAttribute('dir')")
@@ -1977,12 +2152,15 @@ if __name__ == '__main__':
     with browser_session(sys.argv[1]) as chrome:
         check_same_epoch_lifecycle(chrome)
         check_theme_and_tray(chrome, destination)
+        check_landscape_notice(chrome)
+        check_island_morph(chrome)
         check_notification_island(chrome, destination)
         check_tray_wake_receipt(chrome)
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
         check_private_media(chrome)
+        check_minimized_restore(chrome)
         check_picker_swing(chrome)
         check_protected_switch(chrome)
         check_cancelled_switch(chrome)

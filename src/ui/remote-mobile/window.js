@@ -161,21 +161,54 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let hostInstance,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
   const unavailable=()=>['destroyed','display_changed','minimized','hidden','protected'].includes(targetState);
   const scope=()=>({windowId:active,...mediaVersion(),generation:targetGeneration??(captureEpoch||undefined)});
-  let shownNotice='';
+  let shownNotice='',restoreRequest,pendingVisibility;
+  function clearRestore(){
+    clearTimeout(restoreRequest?.timer);
+    restoreRequest=null;
+  }
+  function canRestore(){
+    return continuity&&versioned&&maySelect()&&!viewOnly&&!wirePaused&&!hostPaused&&!selection&&
+      active&&active===selected&&targetState==='minimized'&&Number.isSafeInteger(scope().generation);
+  }
+  function restoreFailed(){
+    if(!restoreRequest||restoreRequest.failed)return;
+    restoreRequest.failed=true;
+    clearTimeout(restoreRequest.timer);
+    if(canRestore())targetNotice('minimized');
+  }
+  function restoreWindow(){
+    if(!canRestore()||restoreRequest&&!restoreRequest.failed)return;
+    const binding=scope(),request=restoreRequest={generation:binding.generation};
+    // ShowWindowAsync can acknowledge before the window is visible again.
+    request.timer=setTimeout(()=>{if(restoreRequest===request)restoreFailed()},3000);
+    if(!command({type:'restoreWindow',...binding}))restoreFailed();
+  }
   function targetNotice(state,elevation,available,record=true){
     const before=shownNotice;
     shownNotice=state;
     if(record)targetState=state;
+    if(record&&state!=='minimized')clearRestore();
+    if(state==='minimized'){
+      $('#hint').hidden=true;
+      if(restoreRequest&&restoreRequest.generation!==scope().generation)clearRestore();
+      if(canRestore()&&activation?.id===active&&activation.mediaEpoch===mediaEpoch&&
+         !activation.painted&&!activation.restoreSent&&performance.now()<activation.until){
+        activation.restoreSent=true;
+        restoreWindow();
+      }
+      if(restoreRequest&&!restoreRequest.failed){clearPill('target');return}
+    }
     if(state==='local_input'&&before!==state)announcePill({text:'电脑正在操作',icon:'desktop'});
     const gone=state==='destroyed'||state==='display_changed'||state==='hidden';
     const elevated=elevation==='elevated_window';
     const protectionText=elevated?(available?'电脑正在等待管理员确认':'需管理员权限 · 可在电脑远控设置开启'):'电脑已锁定';
-    const text={destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:'窗口已最小化 · 点此唤起',
+    const text={destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
+      viewOnly?'窗口已最小化':'窗口已最小化 · 点此恢复',
       hidden:'窗口暂不可见',protected:protectionText,
       focus_lost:'等待窗口回到电脑前台',input_unavailable:'正在恢复窗口操控',input_blocked:'此窗口无法远程输入'}[state];
     if(!text){clearPill('target');return}
-    const onActivate=state==='minimized'&&!viewOnly&&!suspended
-      ?()=>command({type:'restoreWindow',...scope()})
+    const onActivate=state==='minimized'&&canRestore()
+      ?restoreWindow
       :gone?()=>$('#pick').click():undefined;
     announcePill({text,kind:'connection',key:'target',persistent:true,
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
@@ -448,7 +481,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     hostInputReady=ready;
     // Keep the user’s pending selection distinct from any automatic retry.
     // Previously painted frames cannot authorize either after a readiness change.
-    invalidateInput(ready||reason==='focus_lost'||reason==='capture_wait');
+    invalidateInput(ready||reason==='focus_lost'||reason==='capture_wait'||reason==='minimized');
   }
   function inputStatus(reason,retryable=true){
     const next=reason==='input_unavailable'&&!retryable?'input_blocked':reason;
@@ -738,7 +771,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const request={type:'selectTarget',windowId:id,request_id:crypto.randomUUID?.()??
       crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++nextMediaEpoch};
     clearTimeout(selectionTimer);cancelFirstPaint();
-    selection=request;
+    selection=request;pendingVisibility=null;
     fragments?.clear();
     setLease(null);takeMove();
     attempt=null;requested=false;
@@ -806,6 +839,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     expectFirstPaint();
     if(viewportReport)command({type:'viewport',...mediaVersion(),viewport:viewportReport});
     updateCatalog();
+    const report=pendingVisibility;
+    pendingVisibility=null;
+    if(report&&(!binding.targetState||report.statusSeq>binding.statusSeq))consumeStatus(report,false);
   }
   function present(meta,rtc,image){
     if(!active||background||unavailable()||masked||!accepts(meta)||meta.protection<control?.protection)return;
@@ -835,6 +871,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
     if(versioned&&!selection)cancelFirstPaint();
+    if(activation?.id===active)activation.painted=true;
     frame=meta;drawnAt=performance.now();
     scrollPaint(meta);
     if(meta.frameBinding===frameBinding)bound=true;
@@ -1239,6 +1276,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function consumeStatus(m,protection){
     if(!Number.isSafeInteger(m.statusSeq)||(!protection&&(!continuity||!m.targetState)))return false;
+    if(!protection&&selection&&m.windowId){
+      // Status and selection receipts may be delivered on different carriers.
+      if(m.windowId===selection.windowId&&m.media_epoch===selection.media_epoch&&
+         (!pendingVisibility||m.statusSeq>=pendingVisibility.statusSeq))pendingVisibility=m;
+      return false;
+    }
     if(!protection&&m.windowId&&(m.windowId!==active||m.media_epoch!==mediaEpoch||m.generation<targetGeneration))return false;
     if(hostInstance!==m.hostInstanceId){hostInstance=m.hostInstanceId;statusSeq=-1}
     if(m.statusSeq<statusSeq)return false;
@@ -1263,7 +1306,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       updateHostInput(m.inputReady,m.targetState);
       const before=targetState;
       const reason=m.targetState;
-      if(['local_input','focus_lost','input_unavailable'].includes(reason)||m.inputPaused==='stale_frame'){
+      if(['local_input','focus_lost','input_unavailable'].includes(reason)||reason!=='minimized'&&m.inputPaused==='stale_frame'){
         if(!viewOnly)inputStatus(m.inputPaused==='stale_frame'?'stale_frame':
           reason==='input_unavailable'&&['local_input','focus_lost'].includes(m.inputPaused)?m.inputPaused:reason,m.retryable);
       }else if(reason==='ready'||unavailable()||['hidden','minimized','destroyed','display_changed'].includes(reason)){
@@ -1273,14 +1316,17 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!inputReason)targetNotice(viewOnly&&reason==='input_unavailable'?'':reason);
       else targetState=reason;
       if(unavailable()&&before!==targetState){
-        invalidateInput();switcher.cancel();cancelFirstPaint();
+        const resuming=targetState==='minimized'&&!!restoreRequest;
+        invalidateInput(resuming);
+        if(!resuming)switcher.cancel();
+        cancelFirstPaint();
         frame=null;
         if(targetState!=='minimized')clearCanvas();
         video.hidden=true;
         if(targetState==='destroyed'||targetState==='display_changed')requestList();
       }
       if(!unavailable()&&before!==targetState&&['minimized','hidden'].includes(before)){
-        invalidateInput();frame=null;
+        invalidateInput(before==='minimized'&&activation?.restoreSent);frame=null;
       }
     }else if(!m.windowId&&['hidden','minimized'].includes(targetState)&&m.targetState==='capture_wait'){
       targetNotice('');
@@ -1353,6 +1399,21 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(m.visibilitySeq!==visibilitySeq||m.windowId!==active||m.media_epoch!==mediaEpoch||
          (m.type==='mediaResume'&&!currentResume(resumePending)))return;
     }
+    // Bind the chosen window before interpreting its first visibility report.
+    if(m.type==='targetSelected'&&!protection&&!m.error){
+      commitSelection(m);
+      if(!consumeStatus(m,false)&&continuity&&m.targetState==='minimized'&&m.statusSeq===undefined&&
+         !m.viewOnly&&!m.mediaPaused){
+        targetNotice('minimized');
+        cancelFirstPaint();
+      }
+      return;
+    }
+    if(m.type==='restoreWindow'&&!protection){
+      if(!restoreRequest||m.windowId!==active||m.media_epoch!==mediaEpoch||
+         m.generation!==restoreRequest.generation)return;
+      if(m.error||m.restoreState==='failed'){restoreFailed();return}
+    }
     const status=consumeStatus(m,protection);
     if(!status&&Number.isSafeInteger(m.statusSeq)&&['targetStatus','pong','mediaResume','mediaPause'].includes(m.type))return;
     if(versioned&&protection){
@@ -1364,7 +1425,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         note('暂时未找到所选窗口，正在重试…');
         return;
       }
-      if(!m.error){commitSelection(m);return}
       // A failed switch can include an earlier committed target. Retire the
       // connection rather than requesting control of that other window.
       return endControl(m.error==='target_gone'?'所选窗口已关闭，请重新选择':'无法连接该窗口，请重新选择');
