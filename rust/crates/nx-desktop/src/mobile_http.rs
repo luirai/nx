@@ -181,9 +181,12 @@ pub struct Response {
 }
 impl Response {
     pub(crate) fn json(code: u16, data: Json) -> Self {
+        Self::json_bytes(code, data.to_bytes().unwrap_or_else(|_| b"{}".to_vec()))
+    }
+    fn json_bytes(code: u16, body: Vec<u8>) -> Self {
         Self {
             code,
-            body: data.to_bytes().unwrap_or_else(|_| b"{}".to_vec()),
+            body,
             secret: None,
             clear_cookie: false,
             upgrade: None,
@@ -1765,6 +1768,73 @@ fn compact_large_status(status: &mut Json) {
     }
 }
 
+// Slot::answer adds a 12-byte nonce and a 16-byte GCM tag. Measure the
+// complete status, including capabilities, before applying the relay limit.
+const RELAY_STATUS_LIMIT: usize = 32_720 - 12 - 16;
+
+fn status_response(mode: Mode, mut status: Json) -> Response {
+    let Ok(body) = status.to_bytes() else {
+        return Response::error(500);
+    };
+    if mode != Mode::Relay || body.len() < RELAY_STATUS_LIMIT {
+        return Response::json_bytes(200, body);
+    }
+
+    // Web renders current directly and needs a name and labelled windows
+    // on every candidate. Keep the same eight-character anonymous prefix.
+    fn compact(account: &mut Json) {
+        account.remove("plan");
+        if let Some(id) = account.str_at("id") {
+            account.set("name", format!("{id:.8}").into());
+        }
+        // Json::Float serializes a full window as 100.0 rather than 100.
+        if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
+            for window in windows {
+                if let Some(n) = window.number_at("remaining").filter(|n| n.fract() == 0.0) {
+                    window.set("remaining", Json::Int(n as i64));
+                }
+            }
+        }
+    }
+    if let Some(current) = status.get_mut("current") {
+        compact(current);
+        for field in ["accountRef", "updatedAt", "current", "available"] {
+            current.remove(field);
+        }
+    }
+    let captured = status.int_at("capturedAt");
+    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        for account in accounts {
+            compact(account);
+            if account.int_at("updatedAt") == captured {
+                account.remove("updatedAt");
+            }
+        }
+    }
+    // Keep individual sample times when they fit. Projection also accepts
+    // the snapshot's capturedAt for the pool. Reset times stay per-window.
+    let Ok(body) = status.to_bytes() else {
+        return Response::error(500);
+    };
+    if body.len() < RELAY_STATUS_LIMIT {
+        return Response::json_bytes(200, body);
+    }
+    status.remove("provider_savings");
+    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        for account in accounts {
+            account.remove("updatedAt");
+        }
+    }
+    let response = Response::json(200, status);
+    if response.body.len() >= RELAY_STATUS_LIMIT {
+        return Response::json(
+            413,
+            Json::object([("ok", false.into()), ("error", "status_too_large".into())]),
+        );
+    }
+    response
+}
+
 fn plan_label(plan: &str) -> &'static str {
     match plan {
         "plus" => "Plus",
@@ -2163,7 +2233,7 @@ fn dispatch_authenticated(
                     ("relayPreviewV1", true.into()),
                 ]),
             );
-            Response::json(200, status)
+            status_response(input.mode, status)
         }
         "/v2/providers/refresh" => {
             let Some(id) = input.data.str_at("providerId").filter(|id| {
