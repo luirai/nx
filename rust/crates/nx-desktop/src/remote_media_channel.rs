@@ -475,6 +475,7 @@ struct Active {
     deferred_paint: Option<PaintReceipt>,
     target_visibility: &'static str,
     next_status_probe: u64,
+    restore_until: Option<u64>,
     // Control heartbeats renew viewing, not capture for a hidden target or lost frame route.
     target_park_until: Option<u64>,
     route_park_until: Option<u64>,
@@ -626,6 +627,7 @@ type DesktopAvailability = dyn Fn() -> bool + Send + Sync;
 
 const VISIBILITY_LEASE_US: u64 = 5_000_000;
 const VISIBILITY_GRACE_US: u64 = 1_750_000;
+const SELECT_RESTORE_GRACE_US: u64 = 750_000;
 const OPERATION_TTL_US: u64 = 60_000_000;
 const OPERATION_LIMIT: usize = 128;
 
@@ -830,6 +832,7 @@ impl State {
             deferred_paint: None,
             target_visibility: "ready",
             next_status_probe: now,
+            restore_until: None,
             target_park_until: None,
             route_park_until: None,
             captured_at: None,
@@ -1016,7 +1019,16 @@ impl State {
 
     fn probe_visibility(&mut self, now: u64) {
         let active = self.active.as_mut().unwrap();
-        let visibility = self.backend.target_visibility(active.window);
+        let mut visibility = self.backend.target_visibility(active.window);
+        if matches!(visibility, "minimized" | "hidden")
+            && active.restore_until.is_some_and(|until| now < until)
+        {
+            // SW_RESTORE is posted to the window's thread. Wait for Windows
+            // to apply it before exposing a minimized state or starting capture.
+            visibility = "capture_wait";
+        } else {
+            active.restore_until = None;
+        }
         if matches!(visibility, "destroyed" | "display_changed")
             && active.media_epoch == 0
             && !self.viewer.status_enabled
@@ -1053,6 +1065,27 @@ impl State {
             }
             let reason = if visibility == "ready" { "capture_wait" } else { visibility };
             self.suspend_media(reason, now);
+        }
+    }
+
+    fn restore_selected_window(&mut self, now: u64) {
+        if !self.permitted()
+            || self.viewer.view_only
+            || self.viewer.paused
+            || self.viewer.deadline.is_some_and(|at| now >= at)
+            || self.backend.physical_input()
+        {
+            return;
+        }
+        let active = self.active.as_mut().unwrap();
+        if !active.window.is_display()
+            && self.backend.target_visibility(active.window) == "minimized"
+            && matches!(
+                self.backend.restore_window(active.window),
+                Ok("minimized" | "hidden")
+            )
+        {
+            active.restore_until = Some(now + SELECT_RESTORE_GRACE_US);
         }
     }
 
@@ -2622,6 +2655,14 @@ impl Connection {
         if state.worker.is_none() {
             state.worker = Some(Worker::start(state.backend.clone(), state.worker_gate.clone())?);
         }
+        // A different or first phone binding is a window choice. Reattaching
+        // the same target after losing a carrier must not raise the window again.
+        let phone_selection = phone
+            && media_epoch != 0
+            && state
+                .selected_window
+                .as_ref()
+                .is_none_or(|(_, previous)| previous.id != target.id);
         let proof = if state.active.as_ref().is_some_and(|active| !active.phone) && !phone {
             match state.media.switch_target(target.id, now) {
                 Ok(proof) => proof,
@@ -2638,6 +2679,9 @@ impl Connection {
         active.viewport = viewport;
         active.paint_window = paint_window && ordered && viewport.is_some();
         active.local_pointer = local_pointer;
+        if phone_selection {
+            state.restore_selected_window(now);
+        }
         Ok(proof)
     }
 
@@ -2732,6 +2776,7 @@ impl Connection {
             (Ok(()), Some(target)) => match state.media.attach(target.id, now) {
                 Ok(proof) => {
                     state.rebind(target, proof, now, true, annex, ordered, epoch);
+                    state.restore_selected_window(now);
                     reply.set("epoch", Json::Int(proof.session_epoch as i64));
                 }
                 Err(_) => {
@@ -4940,12 +4985,14 @@ mod tests {
         sampled: u64,
         cached: bool,
     ) -> i64 {
-        let proof = {
+        let (proof, window, media_epoch) = {
             let mut state = hub.lock();
             state.test_now = Some(now);
             let active = state.active.as_mut().unwrap();
             active.proof.seq += 1;
             let proof = active.proof;
+            let window = active.window;
+            let media_epoch = active.media_epoch;
             active.captured_at = Some(now);
             active.delivered = Some((proof, sampled));
             active.written = true;
@@ -4964,13 +5011,13 @@ mod tests {
                 now,
             ));
             assert!(state.media.next_frame(now).is_some());
-            proof
+            (proof, window, media_epoch)
         };
         control
             .reply(&Json::object([
                 ("type", "painted".into()),
-                ("windowId", window_id(WINDOW).into()),
-                ("media_epoch", 1.into()),
+                ("windowId", window_id(window).into()),
+                ("media_epoch", Json::Int(media_epoch as i64)),
                 ("epoch", Json::Int(proof.session_epoch as i64)),
                 ("ack", Json::Int(proof.seq as i64)),
             ]))
@@ -6126,6 +6173,156 @@ mod tests {
             ("windowId", window_id(target).into()),
             ("media_epoch", Json::Int(epoch)),
         ])
+    }
+
+    #[derive(Clone)]
+    struct MinimizedSelection {
+        minimized: Arc<AtomicBool>,
+        restores: Arc<AtomicU64>,
+        accepts_restore: bool,
+    }
+
+    impl MinimizedSelection {
+        fn new(accepts_restore: bool) -> Self {
+            Self {
+                minimized: Arc::new(AtomicBool::new(true)),
+                restores: Arc::default(),
+                accepts_restore,
+            }
+        }
+    }
+
+    impl MediaBackend for MinimizedSelection {
+        fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+            Fixture.windows()
+        }
+
+        fn open(&self, target: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+            Fixture.open(target)
+        }
+
+        fn verify_target(&self, target: WindowId) -> io::Result<()> {
+            Fixture.verify_target(target)
+        }
+
+        fn target_visibility(&self, target: WindowId) -> &'static str {
+            if target == SECOND && self.minimized.load(Ordering::Acquire) {
+                "minimized"
+            } else {
+                "ready"
+            }
+        }
+
+        fn target_focus(&self, target: WindowId) -> Option<bool> {
+            Some(self.target_visibility(target) == "ready")
+        }
+
+        fn restore_window(&self, target: WindowId) -> io::Result<&'static str> {
+            assert_eq!(target, SECOND);
+            self.restores.fetch_add(1, Ordering::AcqRel);
+            if self.accepts_restore {
+                // Windows has queued the restore, but the HWND is still iconic.
+                Ok("minimized")
+            } else {
+                Err(ErrorKind::PermissionDenied.into())
+            }
+        }
+    }
+
+    #[test]
+    fn select_target_restores_a_minimized_window_and_allows_control() {
+        let backend = MinimizedSelection::new(true);
+        let hub = MediaChannels::new(backend.clone(), Fixture);
+        hub.lock().test_now = Some(0);
+        let (control, _frames, _permit) = channels(&hub);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+
+        let request = select(2, SECOND, "select-minimized");
+        let selected = control.reply(&request).unwrap().unwrap();
+        assert!(selected.get("error").is_none());
+        assert_eq!(control.reply(&request).unwrap().unwrap(), selected);
+        let restoring = control.pending_status().unwrap();
+        assert_eq!(restoring.str_at("targetState"), Some("capture_wait"));
+        assert_eq!(restoring.bool_at("inputReady"), Some(false));
+        assert_eq!(backend.restores.load(Ordering::Acquire), 1);
+
+        backend.minimized.store(false, Ordering::Release);
+        hub.lock().test_now = Some(150_000);
+        control.reply(&response("ping")).unwrap();
+        hub.lock().active.as_mut().unwrap().ordered = true;
+        let frame = paint_phone_sample(&hub, &control, 160_000, 160_000, false);
+        let ready = control.pending_status().unwrap();
+        assert_eq!(ready.str_at("targetState"), Some("ready"));
+        assert_eq!(ready.bool_at("inputReady"), Some(true));
+
+        let mut claim = submit("acquire", selected.int_at("epoch").unwrap(), "");
+        claim.set("windowId", window_id(SECOND).into());
+        claim.set("media_epoch", 2.into());
+        claim.set("frameId", frame.into());
+        let acquired = control.reply(&claim).unwrap().unwrap();
+        assert_eq!(acquired.str_at("type"), Some("acquired"));
+    }
+
+    #[test]
+    fn select_target_reports_minimized_when_windows_refuses_or_stays_iconic() {
+        for accepts_restore in [false, true] {
+            let backend = MinimizedSelection::new(accepts_restore);
+            let hub = MediaChannels::new(backend.clone(), Fixture);
+            hub.lock().test_now = Some(0);
+            let (control, _frames, _permit) = channels(&hub);
+            hub.lock().active.as_mut().unwrap().media_epoch = 1;
+            control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+
+            let selected = control
+                .reply(&select(2, SECOND, "blocked-restore"))
+                .unwrap()
+                .unwrap();
+            assert!(selected.get("error").is_none());
+            assert_eq!(backend.restores.load(Ordering::Acquire), 1);
+            if accepts_restore {
+                assert_eq!(
+                    control.pending_status().unwrap().str_at("targetState"),
+                    Some("capture_wait")
+                );
+                hub.lock().test_now = Some(SELECT_RESTORE_GRACE_US);
+            }
+            let minimized = control.pending_status().unwrap();
+            assert_eq!(minimized.str_at("targetState"), Some("minimized"));
+            assert_eq!(minimized.bool_at("inputReady"), Some(false));
+            assert_eq!(minimized.str_at("state"), Some("VIEWING"));
+        }
+    }
+
+    #[test]
+    fn first_phone_binding_restores_once_and_same_target_reconnect_does_not_restore() {
+        let backend = MinimizedSelection::new(true);
+        let hub = MediaChannels::new(backend.clone(), Fixture);
+        hub.lock().test_now = Some(0);
+        let control = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), true)
+            .unwrap();
+        control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        frames
+            .attach_phone(&select(1, SECOND, "first-choice"), None, true)
+            .unwrap();
+        assert_eq!(
+            control.pending_status().unwrap().str_at("targetState"),
+            Some("capture_wait")
+        );
+        assert_eq!(backend.restores.load(Ordering::Acquire), 1);
+
+        drop(frames);
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        frames
+            .attach_phone(&select(2, SECOND, "reconnect"), None, true)
+            .unwrap();
+        assert_eq!(backend.restores.load(Ordering::Acquire), 1);
     }
 
     #[test]
