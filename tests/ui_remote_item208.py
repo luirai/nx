@@ -192,25 +192,30 @@ def check_focus(browser):
 
 
 def switch_samples(page):
-    return page.evaluate("""()=>new Promise((done,fail)=>{
+    return page.evaluate("""()=>{
       const layer=document.querySelector('#switchMotion'),hand=layer.querySelector('svg');
       const icon=layer.querySelector('.switch-symbol'),stage=document.querySelector('#stage');
-      const animation=hand.getAnimations()[0],samples={};
-      const marks=[.16,.32,.37,.53,.59,.74,.875];
-      let i=0;
-      function sample(){
-        const t=animation.effect.getComputedTiming().progress;
-        if(t===null)return fail(Error('hand left before all choreography milestones'));
-        if(t>=marks[i]){
-          const h=hand.getBoundingClientRect(),a=icon.getBoundingClientRect(),f=stage.getBoundingClientRect();
-          samples[marks[i++]]={handX:h.x,handBottom:h.bottom,iconX:a.x,iconY:a.y,iconHeight:a.height,
-            opacity:Number(getComputedStyle(icon).opacity),frameBottom:f.bottom};
+      const tray=document.querySelector('#filmstripTray'),source=tray.querySelector('.app-slide[aria-pressed="true"] .win-icon');
+      const sourceAnimation=tray.getAnimations().find(a=>a.effect.getKeyframes()[0]['--switch-source-opacity']!==undefined);
+      const animations=[hand.getAnimations()[0],icon.getAnimations()[0],sourceAnimation];
+      const times=animations.map(a=>a.currentTime),samples={};
+      const seam=tray.getBoundingClientRect().top,f=stage.getBoundingClientRect();
+      const matrix=el=>new DOMMatrix(getComputedStyle(el).transform);
+      // Sample exact moments on the active timeline, then restore playback.
+      try {
+        for(const t of [.14,.27,.34,.47,.54,.61,.67,.72,.75,.775,.9]){
+          for(const animation of animations)animation.currentTime=t*animation.effect.getTiming().duration;
+          const h=matrix(hand),a=matrix(icon),box=icon.getBoundingClientRect();
+          samples[t]={handX:h.m41,handY:h.m42,iconX:a.m41,iconY:a.m42,
+            iconTop:box.top,iconHeight:box.height,scaleY:Math.hypot(a.c,a.d),
+            opacity:Number(getComputedStyle(icon).opacity),originalOpacity:Number(getComputedStyle(source).opacity),
+            handOpacity:Number(getComputedStyle(hand).opacity),seam,frameBottom:f.bottom};
         }
-        if(i<marks.length)requestAnimationFrame(sample);
-        else done(samples);
+      } finally {
+        animations.forEach((animation,i)=>animation.currentTime=times[i]);
       }
-      requestAnimationFrame(sample);
-    })""")
+      return samples;
+    }""")
 
 
 def check_switch(browser):
@@ -219,13 +224,20 @@ def check_switch(browser):
         choose(page, 'Browser', 'chrome', open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
         motion = switch_samples(page)
-        assert motion['0.16']['handX'] - motion['0.32']['handX'] > 68, motion
-        assert motion['0.53']['handX'] - motion['0.32']['handX'] > 145, motion
-        assert abs(motion['0.32']['handX'] - motion['0.37']['handX']) < 4, motion
-        assert abs(motion['0.53']['handX'] - motion['0.59']['handX']) < 4, motion
-        attach = motion['0.74']
-        assert abs(attach['handBottom']-attach['iconY']) < attach['iconHeight']*.30, motion
-        assert attach['opacity'] > .90 and motion['0.875']['iconY'] < motion['0.74']['iconY']-75, motion
+        assert motion['0.14']['handX'] - motion['0.27']['handX'] > 68, motion
+        assert motion['0.47']['handX'] - motion['0.27']['handX'] > 145, motion
+        assert motion['0.27']['handX'] == motion['0.34']['handX'], motion
+        assert motion['0.47']['handX'] == motion['0.54']['handX'], motion
+        attach, charge, fast, crossing = (motion[t] for t in ('0.61', '0.67', '0.72', '0.775'))
+        for t in ('0.61', '0.67', '0.72', '0.75', '0.775'):
+            pose = motion[t]
+            assert abs(pose['handX']-pose['iconX']) < 1 and abs(pose['handY']-pose['iconY']) < 1, motion
+            assert pose['opacity'] > .9 and pose['handOpacity'] > .9, motion
+        assert charge['originalOpacity'] < .1 and crossing['originalOpacity'] < .1, motion
+        assert 13 <= charge['iconY']-attach['iconY'] <= 15 and .91 < charge['scaleY'] < .93, motion
+        assert charge['iconY']-fast['iconY'] > 56, motion  # More than 56 CSS px in the first 40 ms of the throw.
+        assert crossing['iconTop'] < crossing['seam'] and crossing['handY'] < crossing['frameBottom'], motion
+        assert motion['0.9']['handOpacity'] < .1 and motion['0.9']['iconY'] < crossing['iconY'], motion
         expect(page.locator('#switchMotion')).to_be_hidden()
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Browser')

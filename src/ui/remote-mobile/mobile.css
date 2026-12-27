@@ -195,15 +195,19 @@ small { font-size: 12px; }
 }
 #plane.switch-concealed { opacity: 0; }
 #switchMotion { position: absolute; inset: 0; z-index: 23; pointer-events: none; }
-.switch-wrist { position: absolute; inset: 0; clip-path: inset(var(--wrist-seam) 0 0); }
+.switch-wrist { position: absolute; inset: 0; z-index: 1; clip-path: inset(var(--wrist-seam) 0 0); }
 .switch-hand, .switch-symbol { position: absolute; top: 0; left: 0; }
-.switch-hand { overflow: visible; transform-origin: 30% 0; }
-.hand-body { fill: #141414; }
-.hand-seams { fill: #fafafa; }
-:root[data-appearance="dark"] .hand-body { stroke: #d8d8d8; stroke-width: 1.25; paint-order: stroke; }
-.switch-symbol { display: grid; place-items: center; color: var(--ink); }
+.switch-hand { overflow: visible; transform-origin: 50% 100%; }
+.hand-body { fill: #141414; stroke: #e2e2e2; stroke-width: var(--hand-edge,0); paint-order: stroke; }
+.hand-seams { fill: none; stroke: #fafafa; stroke-width: 1.45; stroke-linecap: round; }
+:root[data-appearance="dark"] .hand-body { stroke-width: 1.35; }
+.switch-symbol { display: grid; place-items: center; color: var(--ink); transform-origin: 50% 8px; }
 .switch-symbol .win-icon { width: 100%; height: 100%; }
 .switch-symbol .win-icon :is(canvas,.ico) { width: 100%; height: 100%; }
+#filmstripTray[data-switch-artwork="app"] .app-slide[aria-pressed="true"] .win-icon,
+#filmstripTray[data-switch-artwork="row"] .win-row[aria-current="true"] .win-icon {
+  opacity: var(--switch-source-opacity,1);
+}
 #pad, #trackpad, #split, #dockGrip, .sh-handle { touch-action: none; }
 #hint, #stateCard { position: absolute; border-radius: 14px; padding: 8px 12px; }
 #hint { pointer-events: none; background: var(--surface-card); color: var(--ink); }

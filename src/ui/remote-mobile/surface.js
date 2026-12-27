@@ -189,11 +189,13 @@ export function surface(){
 const $=s=>document.querySelector(s);
 export function windowSwitch(close){
   const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
-  const hand=layer.querySelector('.switch-hand'),symbol=layer.querySelector('.switch-symbol');
+  const wrist=layer.querySelector('.switch-wrist'),hand=wrist.querySelector('.switch-hand');
+  const symbol=layer.querySelector('.switch-symbol');
   let session,reveal;
   function removeArtwork(){
     layer.hidden=true;
     symbol.replaceChildren();
+    delete tray.dataset.switchArtwork;
   }
   function cancel(){
     for(const animation of session?.animations||[])animation.cancel();
@@ -211,7 +213,7 @@ export function windowSwitch(close){
       {opacity:1,...(clip&&{clipPath:'inset(0% round 0px)'})}],
     {duration:clip?155:120,easing:'ease-out'});
   }
-  // Close the selector when the icon takes off. Until then it remains
+  // Close the selector at the top of the swing. Until then it remains
   // usable, so another choice can replace the animation and media request.
   function release(s){
     if(session!==s||s.released)return;
@@ -251,9 +253,9 @@ export function windowSwitch(close){
       return;
     }
     s.hand=true;
-    const size=previous?.width||Math.max(66,Math.min(99,app.width*1.45));
-    const height=size*137/113;
-    hand.style.width=size+'px';
+    const size=previous?.width||Math.max(72,Math.min(106,app.width*1.6));
+    const height=size*148/152;
+    Object.assign(hand.style,{width:size+'px',left:-size/2+'px',top:-height+'px'});
     layer.style.setProperty('--wrist-seam',seam+'px');
     const clone=badge.cloneNode(true);
     const badgeStyle=getComputedStyle(badge);
@@ -261,40 +263,54 @@ export function windowSwitch(close){
     const pixels=badge.querySelector('canvas');
     if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
     symbol.replaceChildren(clone);
-    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px'});
+    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:'-8px'});
+    tray.dataset.switchArtwork=badge.closest('.app-slide')?'app':'row';
     layer.hidden=false;
 
-    const cx=box.width/2,attach=ax+app.width*.50;
+    const cx=box.width/2,attach=ax+app.width/2,grip=ay+8;
     const side=Math.min(106,box.width*.245);
-    const tuck=seam-height-3,feel=ay-height+3;
-    const glide='cubic-bezier(.32,0,.2,1)',lift='cubic-bezier(.22,.65,.3,1)';
-    const pose=(offset,fingers,y,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
-      transform:'translate3d('+(fingers-size*.67)+'px,'+y+'px,0) rotate('+tilt+'deg)'});
+    const tuck=seam-5,feel=ay-1,detach=.775;
+    const swingX=attach+Math.min(24,app.width*.32),swingY=Math.min(seam-11,frame.bottom-oy-5);
+    const raisedSeam=Math.max(0,swingY-49);
+    const landX=frame.left-ox+frame.width*.53;
+    const landY=frame.top-oy+frame.height*.50-app.height/2+8;
+    const glide='cubic-bezier(.32,0,.2,1)',whip='cubic-bezier(.22,.71,.48,1)';
+    const pose=(offset,x,y,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
+      transform:`translate3d(${x}px,${y}px,0) rotate(${tilt}deg)`});
+    const stretch=(frame,x,y)=>({...frame,transform:`${frame.transform} scale(${x},${y})`});
     const first=previous?{offset:0,easing:glide,transform:previous.transform,opacity:previous.opacity}:pose(0,cx,tuck,0,0);
-    const flight=980,options={duration:flight,fill:'both'};
+    // Both elements rotate around the same finger-to-icon contact point.
+    const contact=pose(.61,attach,grip,0);
+    const charge=pose(.663,attach,grip+14,-10);
+    const throwStart={...charge,offset:.68,easing:whip};
+    const crossing=pose(detach,swingX,swingY,8,1,whip);
+    const flight=1000,options={duration:flight,fill:'both'};
     const sweep=hand.animate([
-      first,pose(.16,cx,seam-height*.45,0),
-      pose(.27,cx-side,feel-7,0),pose(.30,cx-side,feel,0),
-      pose(.38,cx-side,feel,0),
-      pose(.49,cx+side,feel-7,-4),pose(.52,cx+side,feel,-3),
-      pose(.60,cx+side,feel,-3),
-      pose(.70,attach,feel-4,0),pose(.74,attach,feel,0),
-      pose(.79,attach,feel+6,3,1,lift),
-      pose(.89,attach+side*.18,tuck+10,-7),
-      pose(1,cx,tuck,0,0)
+      first,pose(.14,cx,seam+49,0),
+      pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
+      pose(.445,cx+side,feel-7,0),pose(.47,cx+side,feel,0),pose(.54,cx+side,feel,0),
+      contact,charge,throwStart,crossing,
+      pose(.85,swingX+8,raisedSeam-6,-7,0),pose(1,cx,tuck,0,0)
     ],options);
-    const landX=frame.left-ox+frame.width*.56-app.width/2;
-    const landY=frame.top-oy+frame.height*.68-app.height/2;
-    const badgePose=(offset,x,y,scale,tilt,opacity,easing=glide)=>({offset,opacity,easing,
-      transform:'translate3d('+x+'px,'+y+'px,0) rotate('+tilt+'deg) scale('+scale+')'});
     const toss=symbol.animate([
-      badgePose(0,ax,ay,1,0,0),badgePose(.67,ax,ay,1,0,0),badgePose(.70,ax,ay,1,0,1),
-      badgePose(.74,ax,ay,.97,0,1),badgePose(.79,ax+2,ay+6,.96,3,1,lift),
-      badgePose(.86,(ax+landX)/2+12,(ay+landY)/2-20,.84,-8,1,lift),
-      badgePose(.93,landX,landY,1.12,0,.85),badgePose(1,landX,landY,1.95,0,0)
+      pose(0,attach,grip,0,0),pose(.607,attach,grip,0,0),contact,
+      stretch(charge,1.06,.92),stretch(throwStart,1.06,.92),stretch(crossing,.94,1.08),
+      stretch(pose(.835,(swingX+landX)/2+13,(swingY+landY)/2-20,-7,1,whip),.94,1.08),
+      stretch(pose(.90,landX,landY,0,1),1.07,1.04),
+      stretch(pose(1,landX,landY,0,0),1.78,1.64)
     ],options);
-    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*.82});
-    s.animations.push(sweep,toss,cue);
+    const edge=wrist.animate([
+      {offset:0,clipPath:`inset(${seam}px 0 0)`,'--hand-edge':0},
+      {offset:.68,clipPath:`inset(${seam}px 0 0)`,'--hand-edge':0},
+      {offset:.75,clipPath:`inset(${raisedSeam}px 0 0)`,'--hand-edge':1.35},
+      {offset:1,clipPath:`inset(${raisedSeam}px 0 0)`,'--hand-edge':1.35}
+    ],options);
+    const source=tray.animate([
+      {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
+      {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
+    ],options);
+    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach});
+    s.animations.push(sweep,toss,edge,source,cue);
     cue.finished.then(()=>release(s),()=>{});
     sweep.finished.then(()=>{
       if(session===s){
