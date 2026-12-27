@@ -102,7 +102,7 @@ def assert_swing(frames, notice=False):
     assert frames[-1]['lip'] == 28 and frames[-1]['bend'] == 0
 
 
-def assert_arm_continuity(page):
+def assert_arm_continuity(page, dock=False):
     # Seek the rendered transform every 1/60 s. Compare overlapping frame
     # pairs so a jump between two 30 fps captures cannot escape detection.
     samples, joins = page.locator('.switch-hand').evaluate("""hand=>{
@@ -136,17 +136,18 @@ def assert_arm_continuity(page):
     delta = max(abs(a['angle']-b['angle']) for a,b in zip(samples,samples[2:]))
     assert delta <= 16, (delta,samples)
     peak = max(range(len(samples)), key=lambda i:samples[i]['reach'])
-    assert 180 <= samples[peak]['ms'] <= 230
+    lag = 36 if dock else 0
+    assert 180+lag <= samples[peak]['ms'] <= 230+lag
     tail = samples[peak:]
     rebound = max(b['reach']-a['reach'] for i,a in enumerate(tail) for b in tail[i:])
     assert rebound == 0, (rebound,tail)
     assert all(a['reach']-b['reach'] > .1 for a,b in zip(tail,tail[1:]) if a['reach'] > .2)
-    assert .28 < samples[25]['reach']/tail[0]['reach'] < .43
-    released = [s for s in tail if s['ms'] >= 372]
+    assert .28 < samples[27 if dock else 25]['reach']/tail[0]['reach'] < .43
+    released = [s for s in tail if s['ms'] >= 372+lag]
     hidden = next(s for s in released if s['reach'] < .1 and s['opacity'] < .01)
-    assert 115 <= hidden['ms']-372 <= 135, hidden
+    assert 115 <= hidden['ms']-372-lag <= 135, hidden
     assert .939 <= min(s['scale'] for s in released) <= .941
-    assert all(s['opacity'] < .35 for s in released if s['ms'] >= 466)
+    assert all(s['opacity'] < .35 for s in released if s['ms'] >= 466+lag)
     assert all(s['angle']*tail[0]['angle'] < 0 for s in released), released
     for i in range(len(samples)-2):
         triple = samples[i:i+3]
@@ -155,8 +156,8 @@ def assert_arm_continuity(page):
           f"re-extension {rebound:.4f}px, hidden at {hidden['ms']:.1f}ms")
 
 
-def sample_held_hand(page):
-    assert_arm_continuity(page)
+def sample_held_hand(page, dock=False):
+    assert_arm_continuity(page, dock)
     return page.evaluate("""async() => {
       const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
       const slit=document.querySelector('.switch-seam');
@@ -175,7 +176,8 @@ def sample_held_hand(page):
         await new Promise(resolve=>requestAnimationFrame(resolve));
         const h=hand.getBoundingClientRect(), eyeBox=eyes.getBoundingClientRect();
         const m=new DOMMatrix(getComputedStyle(hand).transform),slitBox=slit.getBoundingClientRect();
-        frames.push({phase,hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
+        const symbol=new DOMMatrix(getComputedStyle(icon).transform);
+        frames.push({phase,anchor:[symbol.m41,symbol.m42],iconScale:Math.hypot(symbol.a,symbol.b),hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
           tilt:Math.atan2(m.b,m.a)*180/Math.PI,pupils:eyes.querySelector('.seam-eyes-lids').getBoundingClientRect().toJSON(),
           duration,delay:sweep.effect.getTiming().delay,width:innerWidth,
           seam,thumb:new DOMPoint(5,61).matrixTransform(art.getScreenCTM()).x-
@@ -650,6 +652,210 @@ def check_minimized_restore(browser):
             assert not errors, errors
         finally:
             context.close()
+
+
+def check_landscape_sheets(browser, output=None):
+    photos = []
+    for theme in ('light', 'dark'):
+        context, page, errors = setup(browser, theme, width=844, height=390, reduced_motion='no-preference')
+        try:
+            stage(page)
+            settle(page.locator('#work'))
+            stack = page.locator('#sheetStack')
+            settings = page.locator('#overlaySheet')
+            cdp = page.context.new_cdp_session(page)
+            cdp.send('Animation.enable')
+            cdp.send('Animation.setPlaybackRate', {'playbackRate': 0})
+
+            def check_boundary(sheet):
+                bounds = stack.evaluate("""s=>{
+                  const b=s.getBoundingClientRect(),style=getComputedStyle(s);
+                  const x=document.querySelector('#bar').getBoundingClientRect().left;
+                  const r=getComputedStyle(document.querySelector('#work'),'::before');
+                  return [b.left-x,b.top,b.bottom,b.right,style.overflow,
+                    style.borderTopLeftRadius,style.borderBottomLeftRadius,r.borderTopLeftRadius,r.borderBottomLeftRadius];
+                }""")
+                assert bounds==[0,0,390,844,'hidden','62px','62px','62px','62px'], bounds
+                # Hit-test both cutouts, including pixels within the moving
+                # child's square trailing edge, against the fixed circular mask.
+                assert sheet.evaluate("""el=>{
+                  const b=el.parentElement.getBoundingClientRect(),r=62;
+                  for(let x=2;x<r;x+=3)for(let y=2;y<r;y+=3){
+                    if(Math.hypot(r-x,r-y)<r+1)continue;
+                    for(const py of [b.top+y,b.bottom-y]){
+                      if(el.parentElement.contains(document.elementFromPoint(b.left+x,py)))return false;
+                    }
+                  }
+                  return true;
+                }""")
+
+            def slide(sheet, save=False):
+                page.wait_for_function("""id=>document.getElementById(id).getAnimations()
+                  .some(a=>a.transitionProperty==='transform')""", arg=sheet.get_attribute('id'))
+                poses = sheet.evaluate("""el=>{
+                  const animations=el.getAnimations(), box=el.parentElement.getBoundingClientRect();
+                  for(const a of animations)a.pause();
+                  const poses=[0,.08,.18,.32,.55,.9,.999].map(t=>{
+                    for(const a of animations)a.currentTime=a.effect.getTiming().duration*t;
+                    const b=el.getBoundingClientRect();
+                    return [b.x-box.x,b.top-box.top,b.width-box.width,b.height-box.height];
+                  });
+                  for(const a of animations)a.currentTime=a.effect.getTiming().duration*.26;
+                  return poses;
+                }""")
+                assert all(abs(x)+abs(w)+abs(h)<.1 for x,y,w,h in poses), poses
+                assert poses[0][1]>=389 and poses[-1][1]<.01, poses
+                assert all(a[1]>=b[1] for a,b in zip(poses, poses[1:])), poses
+                check_boundary(sheet)
+                assert 45 < sheet.bounding_box()['y'] < 345
+                if save and output:
+                    photos.append(shoot(page))
+                page.evaluate("""()=>document.querySelector('#sheetStack').getAnimations({subtree:true})
+                  .forEach(a=>a.finish())""")
+                check_boundary(sheet)
+                assert sheet.bounding_box()==stack.bounding_box()
+                if save and output:
+                    photos.append(shoot(page))
+
+            page.locator('#more').tap()
+            slide(settings, save=True)
+            check_settings(settings, remote=True)
+            assert settings.locator('.sh-head').bounding_box()['y']==16
+            assert settings.locator('.sh-body').evaluate('e=>e.scrollHeight===e.clientHeight')
+            for row in settings.locator('.settings-row:visible').all():
+                box = row.bounding_box()
+                assert box['height']==48 and box['y']+box['height']<=390-16, box
+            page.locator('#shortcuts').tap()
+            slide(page.locator('#shortcutSheet'))
+            cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
+            cdp.detach()
+            page.keyboard.press('Escape')
+            expect(page.locator('#shortcutSheet')).to_be_hidden()
+            settle(settings)
+            event = touch_points(page)
+            event('Start', (600,36))
+            event('Move', (600,92))
+            event('Move', (600,190))
+            page.wait_for_function("()=>document.querySelector('#overlaySheet').getBoundingClientRect().y>60")
+            check_boundary(settings)
+            event('End')
+            expect(settings).to_be_hidden()
+            assert not errors, errors
+        finally:
+            context.close()
+    if output:
+        montage(photos, output/'06-landscape-settings-clip.png', columns=2)
+    print('Landscape sheet stack clips both 62px arcs during vertical entry, nesting and dismissal. Six rows fit.')
+
+
+def check_dock_catch(browser, output=None):
+    # Give the two simulated windows distinct contents even at identical sizes.
+    art = WINDOW_ART.replace("'远程协作方案'", "epoch===14?'项目文档':'远程协作方案'").replace(
+        "'#272a31'", "epoch===14?'#384357':'#272a31'").replace(
+        "'一、目标与范围'", "epoch===14?'一、目录与版本':'一、目标与范围'")
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference', window_art=art)
+    try:
+        windows = [{**row, 'app': app, 'label': title, 'iconPngHd': fixture_icon(app.lower()).split(',')[1]}
+                   for row, app, title in zip(CATALOG['windows'], ('ChatGPT', 'Orca'), ('远程协作方案', '项目文档'))]
+        page.evaluate('deliver', {**CATALOG, 'windows': windows})
+        _, request = pending_switch(page)
+        touch = touch_points(page)
+
+        def present(request, epoch):
+            page.evaluate('deliver', dict(request, type='targetSelected', epoch=epoch))
+            page.evaluate('async ([mediaEpoch,epoch])=>feed(await records({id:1,mediaEpoch,epoch}))',
+                          [request['media_epoch'], epoch])
+            expect(page.locator('#plane canvas')).to_be_visible()
+
+        def flick(destination):
+            before = page.evaluate("commands.filter(m=>m.type==='selectTarget').length")
+            box = page.locator('#pick').bounding_box()
+            x, y = box['x']+box['width']-10, box['y']+box['height']/2
+            touch('Start', (x,y))
+            touch('Move', (x-40,y))
+            touch('End')
+            sent = page.evaluate("commands.filter(m=>m.type==='selectTarget')")
+            assert len(sent)==before+1 and sent[-1]['windowId']==destination, sent
+            icon = page.locator('.switch-symbol .win-icon')
+            expect(icon).to_have_attribute('data-source', destination)
+            assert_app_icon(icon)
+            return sent[-1]
+
+        present(request, 12)
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#switchStill')).to_be_hidden()
+        assert_app_icon(page.locator('#activeIcon .win-icon'))
+        dock = page.locator('#activeIcon').bounding_box()
+        hold_next_switch(page)
+        first = flick('editor')
+        page.wait_for_function('()=>heldSwitch')
+        frames = sample_held_hand(page, dock=True)
+        assert_eye_clearance(frames)
+        start, contact, pinch, release, flicked, landed = (frames[i] for i in (0,18,21,34,36,45))
+        assert math.dist(start['icon'], [dock['x']+dock['width']/2, dock['y']+dock['height']/2]) < .1
+        assert all(a['icon'][1]>b['icon'][1] for a,b in zip(frames[:18],frames[1:19]))
+        assert .84 < start['iconScale'] < .86 and 1.03 < contact['iconScale'] < 1.05
+        assert start['icon'][1]-contact['icon'][1]>350
+        x0,y0 = start['icon']
+        x1,y1 = contact['icon']
+        sag = max(abs((x-x0)*(y1-y0)-(y-y0)*(x1-x0)) / math.dist(start['icon'],contact['icon'])
+                  for x,y in (f['icon'] for f in frames[:18]))
+        assert 22 < sag < 26, sag
+        assert max(math.hypot(*f['tip']) for f in frames) < 51
+        errors_px = [math.dist(f['tip'], f['anchor']) for f in frames[18:35]]
+        assert max(errors_px)<.1, errors_px
+        assert all(f['opacity']==0 for f in frames[:11]) and contact['opacity']==1
+        assert pinch['span'] < contact['span'] and release['span'] > pinch['span']+20
+        assert abs(flicked['tilt']+18)<.1 and frames[45]['opacity']==0
+        assert frames[5]['lookY']>2 and frames[41]['lookY']<-1 and abs(frames[-1]['lookY'])<.1
+        assert 18<=frames[37]['lip']<=20 and frames[37]['bend']>2 and frames[-1]['lip']==28
+        assert math.dist(landed['icon'], landed['target'])<2
+        # Replace the pending selection before even its first reply, and
+        # prove that a late receipt cannot take the new artwork or target.
+        page.evaluate('()=>heldSwitch.animations.forEach(a=>a.currentTime=225)')
+        second = flick('browser')
+        page.evaluate('deliver', dict(first, type='targetSelected', epoch=13))
+        expect(page.locator('#cTargetName')).to_have_text('项目文档')
+        expect(page.locator('.switch-symbol .win-icon')).to_have_attribute('data-source', 'browser')
+        assert page.evaluate('heldSwitch.artwork.every(a=>a.playState==="idle")')
+        present(second, 14)
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#switchStill')).to_be_hidden()
+        if output:
+            # Seek the actual animations so screenshot latency never drops a frame.
+            cdp = page.context.new_cdp_session(page)
+            cdp.send('Animation.enable')
+            cdp.send('Animation.setPlaybackRate', {'playbackRate': 0})
+            pictures, delays = [], []
+            try:
+                pictures.append(shoot(page).quantize(colors=256))
+                delays.append(350)
+                present(flick('editor'), 15)
+                for i in range(22):
+                    page.evaluate("""async ms=>{
+                      for(const a of document.getAnimations()){
+                        const end=a.effect.getComputedTiming().endTime;
+                        if(!Number.isFinite(end))continue;
+                        const t=a.effect.target.id==='plane'?ms-456:ms;
+                        if(t>=end)a.finish();
+                        else a.currentTime=Math.max(0,t);
+                      }
+                      await new Promise(requestAnimationFrame);
+                    }""", i*1000/30)
+                    pictures.append(shoot(page).quantize(colors=256))
+                    delays.append((30,40,30)[i%3])
+                delays[-1] = 460
+                expect(page.locator('#switchMotion')).to_be_hidden()
+                pictures[0].save(output/'05-dock-quick-switch-catch.gif', save_all=True,
+                                 append_images=pictures[1:], duration=delays, loop=0)
+            finally:
+                cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
+                cdp.detach()
+        assert not errors, errors
+        print(f'Dock: {start["icon"][1]:.1f} to {contact["icon"][1]:.1f}px, '
+              f'max grasp error {max(errors_px):.5f}px, pending retarget passed')
+    finally:
+        context.close()
 
 
 def check_picker_swing(browser):
@@ -2007,6 +2213,114 @@ def check_tray_wake_receipt(browser):
         context.close()
 
 
+def check_draft_freshness(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        page.locator('#choices [data-target=editor]').tap()
+        media = page.wait_for_function('()=>window.hello?.media_epoch').json_value()
+        field, commit = page.locator('#systemText'), page.locator('#commitText')
+        attachment = page.locator('#attachments .attachment')
+        pill = page.locator('#dynamicPill')
+        draft = '保留图片和草稿'
+        uploads, finishes = [], []
+
+        def save(route):
+            data = route.request.post_data_json
+            uploads.append(data['action'])
+            if data['action']=='finish':
+                finishes.append(route)
+                return
+            payload = base64.urlsafe_b64decode(data.get('bytes', '')+'===')
+            route.fulfill(json={'ok': True, 'received': data.get('offset', 0)+len(payload)}, headers={'X-NX':'2'})
+
+        def command(kind, n=1):
+            return page.wait_for_function(
+                "([kind,n])=>commands.filter(m=>m.type===kind)[n-1]", arg=[kind,n]).json_value()
+
+        def paint(id):
+            page.evaluate('async id=>feed(await records({id,epoch:1}))', id)
+
+        def status(seq, reason, **extra):
+            page.evaluate('deliver', dict(type='targetStatus', windowId='editor', state='VIEWING',
+                hostInstanceId='desktop', statusSeq=seq, revision=seq, epoch=1, generation=1,
+                media_epoch=media, protection=1, targetState=reason, inputReady=reason=='ready') | extra)
+
+        def recover(n, frame, revision):
+            paint(frame)
+            claim = command('acquire', n)
+            assert (claim['epoch'],claim['media_epoch'],claim['frameId'])==(1,media,frame)
+            assert claim['automatic']==(n>1) and not claim.get('activate')
+            page.evaluate("""([claim,revision])=>deliver({...claim,type:'acquired',state:'CONTROLLING',
+                inputAck:'lease-v1',leaseId:'type-'+revision,revision})""", [claim,revision])
+            expect(page.locator('#keyboard')).to_be_enabled()
+
+        def retained():
+            expect(field).to_have_value(draft)
+            expect(attachment).to_have_count(1)
+            expect(page.locator('#resumeInput')).to_have_count(0)
+            assert not page.evaluate("commands.some(m=>m.type==='text')")
+
+        recover(1,1,1)
+        page.locator('#keyboard').tap()
+        field.fill(draft)
+        page.route('**/v2/files/upload', save)
+        with page.expect_file_chooser() as chooser:
+            page.locator('#files').tap()
+        command('mediaPause')
+        image = base64.b64decode(fixture_icon('chatgpt').split(',')[1])+bytes(65536)
+        chooser.value.set_files({'name':'图片.png', 'mimeType':'image/png', 'buffer':image})
+        resume = command('mediaResume')
+        status(2, 'ready', type='mediaResume', visibilitySeq=resume['visibilitySeq'], mediaPaused=False)
+        recover(2,2,3)
+        expect(commit).to_be_enabled()
+        retained()
+        status(4,'local_input')
+        expect(commit).to_be_disabled()
+        retained()
+        status(5,'ready')
+        recover(3,3,6)
+        expect(commit).to_be_enabled()
+        assert page.evaluate('opens')==1
+        # Expiry must disable submission before an input or upload is sent.
+        expect(commit).to_be_disabled(timeout=4000)
+        expect(pill).to_have_text('等待画面刷新后再提交')
+        box = commit.bounding_box()
+        page.touchscreen.tap(box['x']+box['width']/2, box['y']+box['height']/2)
+        retained()
+        assert not uploads
+        paint(4)
+        expect(commit).to_be_enabled()
+        commit.tap()
+        # Let the same lease age out during a real multipart upload.
+        page.wait_for_function("()=>fileTotal.value===fileTotal.max&&fileTotal.value>0")
+        page.wait_for_timeout(2110)
+        assert uploads.count('chunk')>=3 and len(finishes)==1, uploads
+        reference = r'D:\Inbox\图片.png'
+        finishes[0].fulfill(json={'ok':True,'name':'图片.png','reference':reference}, headers={'X-NX':'2'})
+        expect(commit).to_have_attribute('aria-busy','false')
+        expect(commit).to_be_disabled()
+        expect(pill).to_have_text('等待画面刷新后再提交')
+        retained()
+        paint(5)
+        expect(commit).to_be_enabled()
+        retained()
+        commit.tap()
+        path = command('text')
+        assert path['value']==f'"{reference}" ' and path['leaseId']=='type-6'
+        page.evaluate("m=>deliver({...m,type:'ack'})", path)
+        text = command('text',2)
+        assert text['value']==draft and text['frameId']==5
+        page.evaluate("m=>deliver({...m,type:'ack'})", text)
+        expect(field).to_have_value('')
+        expect(attachment).to_have_count(0)
+        assert uploads.count('finish')==1 and uploads.count('start')==1
+        assert not errors, errors
+        print('Picker and local input recovered in the same epoch. Expired paint retained the draft and uploaded file.')
+    finally:
+        context.close()
+
+
 def check_foreground_intent(browser):
     context, page, errors = setup(browser, 'light')
     try:
@@ -2454,6 +2768,7 @@ if __name__ == '__main__':
         check_theme_and_tray(chrome, destination)
         check_landscape_notice(chrome)
         check_long_notice(chrome)
+        check_draft_freshness(chrome)
         check_foreground_intent(chrome)
         check_scroll_rail(chrome, destination)
         check_island_morph(chrome)
@@ -2464,6 +2779,8 @@ if __name__ == '__main__':
         print('Arrow repeats stop on release and the next direction tap sends once')
         check_private_media(chrome)
         check_minimized_restore(chrome)
+        check_landscape_sheets(chrome, destination)
+        check_dock_catch(chrome, destination)
         check_picker_swing(chrome)
         check_protected_switch(chrome)
         check_cancelled_switch(chrome)

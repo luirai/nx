@@ -399,13 +399,26 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   // The static page can outlive the host connection. Require proof on each new lease.
   let inputAck=false;
-  const canType=()=>permitted&&inputAck;
+  const frameLifetime=2000;
+  const canEdit=()=>permitted&&inputAck;
+  const canType=()=>canEdit()&&!!inputLease();
+  // A still window may stop painting. Recheck at expiry, without creating a
+  // timer per frame or revoking the lease and the local editor on a stall.
+  let typingTimer;
+  function watchTyping(){
+    if(typingTimer||!canEdit())return;
+    keyboardUI.syncSubmit();
+    if(canType())typingTimer=setTimeout(()=>{
+      typingTimer=0;
+      watchTyping();
+    },Math.max(1,Math.ceil(frameLifetime-(performance.now()-drawnAt))));
+  }
   function capabilities(){
-    shortcutUI.capabilities(caps,canType());
+    shortcutUI.capabilities(caps,canEdit());
   }
   let screenLease;
   const fileUI=files(upload,()=>announcePill({text:'文件已发送',icon:'file',feel:'smile'}));
-  const keyboardUI=keyboard(send,canType,note,fileUI,open=>view.typing(open));
+  const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType);
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
@@ -421,12 +434,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function enableInput(enabled){
     permitted=enabled=enabled&&!waitingForPaint&&!selection&&!privateMode&&!suspended&&!viewOnly&&hostInputReady&&!resumePending&&!inputReason&&!unavailable();
     view.control(enabled);badge();capabilities();
-    $('#keyboard').disabled=$('#floatKeys').disabled=!canType();
-    if(!canType()&&!$('#kbdSheet').inert&&!continuity)keyboardUI.toggle(false);
+    $('#keyboard').disabled=$('#floatKeys').disabled=!canEdit();
+    if(!canEdit()&&!$('#kbdSheet').inert&&!continuity)keyboardUI.toggle(false);
     $('#inputUpdate').hidden=!enabled||inputAck;
     if(!enabled)interruptReceipts();
     if(!enabled)keyboardUI.clear();
-    else keyboardUI.refreshGuard();
+    else {keyboardUI.refreshGuard();watchTyping()}
   }
   // The host may keep the same lease during a transient display check.
   // Only a negotiated non-picker stream can prove that continuity.
@@ -531,7 +544,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // Older hosts must see their original acquire/resume message shape.
   function frameReady(meta,identifyOnly=false){
     return meta&&meta===frame&&!switcher.blocking&&!background&&!resumePending&&!unavailable()&&!masked&&!page.hidden&&!document.hidden&&
-      (identifyOnly&&bound&&!target||performance.now()-drawnAt<2000)&&
+      (identifyOnly&&bound&&!target||performance.now()-drawnAt<frameLifetime)&&
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
@@ -949,6 +962,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       else claimControl();
     });
     view.control(permitted);
+    watchTyping();
     if(first)badge();
     if(meta.targetId||versioned){
       if(!lease||waitingForPaint)painted(meta);
@@ -1220,7 +1234,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function select(id,badge){
     if(!maySelect())return;
     if(trayApps.some(w=>w.id===id)){wakeTray(id,badge);return}
-    if(!choices.some(w=>w.id===id&&w.control!==false))return;
+    const choice=choices.find(w=>w.id===id&&w.control!==false);
+    if(!choice)return;
     stopRecovery();
     if(id===selected&&switcher.playing)return;
     if(id===active&&frames&&!selection&&(!versioned||frame)){close();return}
@@ -1230,8 +1245,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     // Capture the chosen icon before the catalogue can replace it. Starting
     // the animation is synchronous and never waits before requesting media.
     if(switching){
-      if(versioned&&switcher.playing)abandonedMediaEpoch=nextMediaEpoch;
-      switcher.play(id,badge,active||selected);
+      if(versioned&&(selection||switcher.playing))abandonedMediaEpoch=nextMediaEpoch;
+      // A dock flick supplies the launch position, not the destination artwork.
+      switcher.play(id,badge,active||selected,badge.closest('#pick')?catalog.identity(choice):null);
     }
     else close();
     if(!versioned&&active)leave(false,true,switching);
@@ -1249,7 +1265,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function rememberTarget(id){recent=[id,...recent.filter(item=>item!==id)].slice(0,3)}
   const pick=$('#pick');
   pick.addEventListener('pointerdown',e=>{
-    if(!e.isPrimary||e.button!==0||!active||selection)return;
+    if(!e.isPrimary||e.button!==0||!active)return;
     flick={id:e.pointerId,x:e.clientX,y:e.clientY,at:e.timeStamp};
   });
   pick.addEventListener('pointerup',e=>{
@@ -1257,7 +1273,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const dx=e.clientX-flick.x,dy=e.clientY-flick.y,duration=e.timeStamp-flick.at;
     flick=null;
     if(Math.abs(dx)<24||Math.abs(dx)<1.5*Math.abs(dy)||duration>600)return;
-    const history=recent.filter(id=>id!==active&&choices.some(row=>row.id===id&&row.control!==false));
+    const history=recent.filter(id=>id!==selected&&choices.some(row=>row.id===id&&row.control!==false));
     const next=history[dx>0?0:history.length-1];
     if(!next)return;
     pick.dataset.flick='';

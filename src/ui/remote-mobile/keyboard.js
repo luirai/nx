@@ -2,7 +2,7 @@ import {clearPill} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note,transfer,typing){
+export function keyboard(send,can,note,transfer,typing,canType){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
@@ -128,6 +128,7 @@ export function keyboard(send,can,note,transfer,typing){
   // before advancing, and retain every unacknowledged item on interruption.
   async function submitDraft(value){
     if(submitting||!ready()||(!value&&!attachments.length))return;
+    if(!canType()){syncSubmit();return}
     // A confirmed text draft may follow a shortcut on the same ordered
     // channel. Keep multi-part file batches separate from queued commands.
     if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
@@ -140,6 +141,8 @@ export function keyboard(send,can,note,transfer,typing){
     const stop=()=>{if(current()){submitting=false;syncField()}};
     syncField();
     if(attachments.length){
+      // A frame expiry must not discard a successful upload receipt. Keep
+      // its reference and check freshness separately before inserting text.
       const sent=await transfer.send(attachments,()=>current()&&enabled());
       if(!sent||!current()||!enabled()){stop();return}
       transfer.message('已存到电脑 · 手机收件箱');
@@ -154,6 +157,7 @@ export function keyboard(send,can,note,transfer,typing){
     let remaining=value;
     function next(){
       if(!current())return;
+      if(!canType())return stop();
       const part=queue.shift();
       if(!part&&!remaining)return stop();
       let segment=part?.text;
@@ -212,7 +216,14 @@ export function keyboard(send,can,note,transfer,typing){
       item.accepted?.();
       if(item.kind==='text'&&item.value==='继续')note(continued);
       pump();
-    }}))failed();
+    }})){
+      // No packet left the phone. Do not require an uncertain-input
+      // acknowledgement or replay the pending tail on the next paint.
+      if(available()&&!canType()){
+        flight=null;pending.length=0;submitting=false;syncField();
+        if(!waitingForFrame)note(waitForFrame);
+      }else failed();
+    }
   }
   function failed(){
     // Dropping the overflowing key alone would let the tail start another command.
@@ -336,10 +347,21 @@ export function keyboard(send,can,note,transfer,typing){
     fitField();
     syncField();
   }
+  const waitForFrame='等待画面刷新后再提交';
+  let waitingForFrame=false;
+  function syncSubmit(){
+    const draft=!submitting&&!composing&&!!(field.value||attachments.length)&&enabled();
+    const stalled=draft&&!canType();
+    commit.disabled=!draft||stalled;
+    if(stalled===waitingForFrame)return;
+    waitingForFrame=stalled;
+    if(stalled)note(waitForFrame);
+    else clearPill('status',waitForFrame);
+  }
   function syncField(){
     field.readOnly=!!submitting;
     clipButton.disabled=!!submitting||!ready();
-    commit.disabled=!!submitting||composing||(!field.value&&!attachments.length)||!enabled();
+    syncSubmit();
     commit.setAttribute('aria-busy',String(!!submitting));
     for(const remove of tray.querySelectorAll('button'))remove.disabled=!!submitting;
     openEditor.disabled=!ready()||submitting;
@@ -363,7 +385,10 @@ export function keyboard(send,can,note,transfer,typing){
   };
   // Only explicit confirmation sends a complete phrase. IME Enter
   // selects a candidate locally and never presses Enter on the PC.
-  commit.onpointerdown=e=>e.preventDefault();
+  commit.onpointerdown=e=>{
+    e.preventDefault();
+    if(waitingForFrame)note(waitForFrame);
+  };
   commit.onclick=()=>{
     if(submitting||composing||!enabled())return;
     submitDraft(field.value);
@@ -516,5 +541,5 @@ export function keyboard(send,can,note,transfer,typing){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {toggle,refreshGuard,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
+  return {toggle,refreshGuard,syncSubmit,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
 }

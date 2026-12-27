@@ -835,7 +835,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const dockHeight=dockRow.offsetHeight;
     if(dockHeight)page.style.setProperty('--dock-height',bounds.bottom-top-dockHeight>=198?dockHeight+'px':'0px');
     page.style.setProperty('--pad-top',(top-bounds.top)+'px');
-    page.style.setProperty('--pad-left',wide?(row.left-bounds.left-12)+'px':'0px');
+    page.style.setProperty('--pad-left',wide?(row.left-bounds.left)+'px':'0px');
     // A phone IME can resize the sheet *after* the initial focus scroll.
     const field=document.activeElement;
     if(dialog?.contains(field)&&field.matches('input,textarea')){

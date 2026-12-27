@@ -716,15 +716,15 @@ function seamEyes(){
     reflectExpression();blinkLater();scheduleSleep();queueLayout();
   });
   return {
-    depart(animate,key,source,contact,release){
+    depart(animate,key,source,contact,release,lag){
       stopShy();stopBlink();resetGaze();tap=null;activity();
       watching=true;show();
       if(!visible)return;
       eyes.classList.add('is-glancing');
       const glance=(time,x,y)=>key(time,`translate(${clamp(x/28,wide?2:4.5)}px,${y}px)`);
-      animate(gaze,[glance(0,0,0),glance(64,source*.6,1.5),glance(180,contact,2),
-        glance(360,release,1.6),glance(414,release*.65,-1.6),glance(460,0,-2),
-        glance(475,0,-1.8),glance(600,0,0)]);
+      animate(gaze,[glance(0,0,0),glance(64,source*.6,lag?2.8:1.5),glance(180+lag,contact,2),
+        glance(360+lag,release,1.6),glance(414+lag,release*.65,-1.6),glance(460+lag,0,-2),
+        glance(475+lag,0,-1.8),glance(600,0,0)]);
     },
     arrive(immediate=false){
       restore();
@@ -834,7 +834,7 @@ export function windowSwitch(close,restoreTarget){
     release(session);
     if(session.revealed)clearReveal();
   });
-  function play(id,badge,previousTarget){
+  function play(id,badge,previousTarget,dockIcon){
     const previousWindow=session&&!session.released?session.previous:previousTarget;
     cancel(true);
     freeze();
@@ -873,10 +873,10 @@ export function windowSwitch(close,restoreTarget){
     slit.removeAttribute('hidden');
     shadow.hidden=false;
 
-    const clone=badge.cloneNode(true),badgeStyle=getComputedStyle(badge);
+    const clone=dockIcon||badge.cloneNode(true),badgeStyle=getComputedStyle(badge);
     Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
     const pixels=badge.querySelector('canvas');
-    if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
+    if(!dockIcon&&pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
     symbol.replaceChildren(clone);
     Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:(shoulder-app.width/2)+'px',top:(seam-8)+'px'});
     if(!fromDock){
@@ -888,6 +888,12 @@ export function windowSwitch(close,restoreTarget){
 
     const duration=600,options={duration,fill:'both'};
     const smooth='cubic-bezier(.37,0,.28,1)';
+    // The dock throws first. Hold the folded arm for 120ms, then use the
+    // same short reach and the original velocities from contact onward.
+    const lag=dockIcon?36:0,contact=180+lag;
+    const beat=ms=>!dockIcon||ms===duration?ms:ms<180?120+ms*96/180:ms+lag;
+    const track=knots=>!dockIcon?knots:[[0,knots[0][1]],...knots.map(([ms,...rest])=>[beat(ms),...rest])];
+    const at=ms=>beat(ms)/duration;
     function animate(node,frames){
       const animation=node.animate(frames,options);
       s.animations.push(animation);
@@ -902,12 +908,12 @@ export function windowSwitch(close,restoreTarget){
     const angle=-Math.atan2(reachX,reachY)*180/Math.PI;
     // Each knot is [time, value, velocity per ms]. Matching the outgoing
     // and incoming tangents lets the wrist lead the quicker final tuck.
-    const detach=372,flight=132,tucked=detach+126;
+    const detach=beat(372),flight=132,tucked=372+126;
     const full=radius+2,flick=side*18,rate=(flick-angle)/174;
-    const turn=[[0,angle*.78],[180,angle],[222,angle+21*rate,rate],
-      [354,flick-21*rate,rate],[396,flick],[tucked,side*9],[duration,side*9]];
-    const reach=[[0,0],[180,radius],[216,full],[390,full*.49,-full*.00175],[tucked,0],[duration,0]];
-    const grip=[[0,1],[180,1],[216,.95],[240,1.02],[300,1],[detach,1],[444,.94],[duration,.94]];
+    const turn=track([[0,angle*.78],[180,angle],[222,angle+21*rate,rate],
+      [354,flick-21*rate,rate],[396,flick],[tucked,side*9],[duration,side*9]]);
+    const reach=track([[0,0],[180,radius],[216,full],[390,full*.49,-full*.00175],[tucked,0],[duration,0]]);
+    const grip=track([[0,1],[180,1],[216,.95],[240,1.02],[300,1],[372,1],[444,.94],[duration,.94]]);
     const blend='cubic-bezier(.333333,0,.666667,1)';
     const motion=[];
     function channel(name,values,unit=''){
@@ -922,23 +928,23 @@ export function windowSwitch(close,restoreTarget){
     channel('--swing-angle',turn,'deg');
     channel('--swing-reach',reach,'px');
     channel('--swing-scale',grip);
-    channel('opacity',[[0,0],[26,0],[80,1],[414,1],[tucked,0],[duration,0]]);
+    channel('opacity',track([[0,0],[26,0],[80,1],[414,1],[tucked,0],[duration,0]]));
     motion.sort((a,b)=>a.offset-b.offset);
     const sweep=animate(hand,motion);
     animate(shadowHand,motion);
-    animate(wrist,[{offset:.67,'--wrist-fade':'0px',easing:blend},
-      {offset:.78,'--wrist-fade':'10px'},{'--wrist-fade':'10px'}]);
-    animate(shadowInk,[{opacity:0},{offset:.08,opacity:0},{offset:.28,opacity:.85},
-      {offset:.38,opacity:1},{offset:.62,opacity:.35},{offset:.81,opacity:0},{opacity:0}]);
+    animate(wrist,[{offset:at(402),'--wrist-fade':'0px',easing:blend},
+      {offset:at(468),'--wrist-fade':'10px'},{'--wrist-fade':'10px'}]);
+    animate(shadowInk,[{opacity:0},{offset:at(48),opacity:0},{offset:at(168),opacity:.85},
+      {offset:at(228),opacity:1},{offset:at(372),opacity:.35},{offset:at(486),opacity:0},{opacity:0}]);
     const fingers=hand.querySelector('path');
     const shape=d=>`path("${d.replace(/\s+/g,' ')}")`;
     const open=shape(fingers.getAttribute('d')),pinch=shape(fingers.dataset.grip),spread=shape(fingers.dataset.release);
-    animate(fingers,[{d:open},{offset:.245,d:open,easing:smooth},{offset:.36,d:pinch},
-      {offset:.53,d:pinch,easing:blend},{offset:detach/duration,d:spread,easing:blend},
-      {offset:.78,d:open},{d:open}]);
-    animate(slit,[key(0,'scaleX(0)',0),key(30,'scaleX(0)',0),
-      key(96,'scaleX(1)',.96),key(220,'scaleX(.92)',.84),
-      key(310,'scaleX(1.12)'),key(480,'scaleX(.98)',.85),key(duration,'scaleX(0)',0)]);
+    animate(fingers,[{d:open},{offset:at(147),d:open,easing:smooth},{offset:at(216),d:pinch},
+      {offset:at(318),d:pinch,easing:blend},{offset:detach/duration,d:spread,easing:blend},
+      {offset:at(468),d:open},{d:open}]);
+    animate(slit,[key(0,'scaleX(0)',0),key(beat(30),'scaleX(0)',0),
+      key(beat(96),'scaleX(1)',.96),key(beat(220),'scaleX(.92)',.84),
+      key(beat(310),'scaleX(1.12)'),key(beat(480),'scaleX(.98)',.85),key(duration,'scaleX(0)',0)]);
 
     const landX=frame.left-ox+frame.width/2,landY=frame.top-oy+frame.height/2-(app.height/2-8)*.56;
     // Use the very same polar curve for the icon's contact point. Keep the
@@ -953,16 +959,30 @@ export function windowSwitch(close,restoreTarget){
       const a=sample(turn,ms)*Math.PI/180,r=sample(reach,ms);
       return [shoulder-r*Math.sin(a),seam+r*Math.cos(a)];
     };
-    const [catchX,catchY]=tip(180),[startX,startY]=tip(detach);
-    const tilt=[[180,side*2],[216,side*7],[detach,-side*4]];
+    const [catchX,catchY]=tip(contact),[startX,startY]=tip(detach);
+    const tilt=[[contact,side*2],[beat(216),side*7],[detach,-side*4]];
     const pose=(ms,x,y,angle,scale=1,opacity=1)=>key(ms,
       `translate(${x-shoulder}px,${y-seam}px) rotate(${angle}deg) scale(${scale})`,opacity,'linear');
     const toss=[];
-    for(let i=0;i<18;i++){
+    if(dockIcon){
+      const startY=iconY+.15*(app.height/2-8);
+      for(let i=0;i<36;i++){
+        const t=i/36,u=1-(1-t)**2.2,arc=4*u*(1-u);
+        toss.push(pose(t*contact,iconX+(catchX-iconX)*u+side*24*arc,
+          startY+(catchY-startY)*u,side*(2*u+6*arc),.85+.19*u));
+      }
+      // A longer incoming title can extend beneath the old launch point.
+      animate($('#cTargetName'),[key(0,'none',0),key(100,'none'),key(duration,'none')]);
+      animate($('#activeIcon'),[key(0,'scale(.85)',0),key(68,'scale(.85)',0),
+        key(contact,'scale(1)'),key(duration,'scale(1)')]);
+    }else for(let i=0;i<18;i++){
       const t=i/18,u=t*t*(3-2*t);
       toss.push(pose(i*10,iconX+(catchX-iconX)*u,iconY+(catchY-iconY)*u-(notice?4:24)*u*(1-u),side*2*u));
     }
-    for(let ms=180;ms<=detach;ms+=12)toss.push(pose(ms,...tip(ms),sample(tilt,ms),sample(grip,ms)));
+    for(let ms=contact;ms<=detach;ms+=12){
+      const scale=sample(grip,ms)+(dockIcon?.04*Math.max(0,1-(ms-contact)/36):0);
+      toss.push(pose(ms,...tip(ms),sample(tilt,ms),scale));
+    }
     // Match the fingertip velocity at release, then bend towards the window
     // centre only after the icon has cleared the eyes.
     const [prevX,prevY]=tip(detach-1);
@@ -974,9 +994,9 @@ export function windowSwitch(close,restoreTarget){
     }
     toss.push(pose(duration,landX,landY,0,.56,0));
     animate(symbol,toss);
-    eyes.depart(animate,key,iconX-center,catchX-center,startX-center);
-    animate($('#seamMouth path'),expressionFrames('smile',.44));
-    s.cue=layer.animate([{opacity:1},{opacity:1}],{duration:420});
+    eyes.depart(animate,key,iconX-center,catchX-center,startX-center,lag);
+    animate($('#seamMouth path'),expressionFrames('smile',.44+lag/duration));
+    s.cue=layer.animate([{opacity:1},{opacity:1}],{duration:420+lag});
     s.cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
     sweep.finished.then(()=>{
       if(session===s){
@@ -1293,7 +1313,7 @@ export function directory(select){
     const selected=rows.find(w=>w.id===current);
     focusedKey=selected&&groupKey(selected);
   });
-  return {clear,film,showSearch,bind(next){
+  return {clear,film,showSearch,identity,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear();rows=[]}
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
