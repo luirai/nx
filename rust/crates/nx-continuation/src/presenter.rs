@@ -84,7 +84,7 @@ pub fn uncertain_accounts(rows: &[Json], switches: &[SwitchFact]) -> HashSet<Str
 /// Project one persisted row into a read-only UI item dictionary.
 pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
     use crate::machine::{Host, State};
-    let state = attempt.review_state();
+    let state = attempt.presentation_state();
     let (legacy_state, note) = match state {
         State::Detected | State::Waiting => ("queued", "等待可用宿主"),
         State::Ready | State::Reserved => ("queued", "等待接续"),
@@ -98,7 +98,7 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
             ("sent", "已排队，等待原线程启动")
         }
         State::AwaitingStart => ("sent", "已受理，等待原线程启动"),
-        State::Dispatching | State::Reconciling => ("failed", "结果待核实"),
+        State::Dispatching | State::Reconciling => ("unresolved", "结果待核实"),
         State::Started => ("done", "原线程已启动新回合"),
         State::Finished => ("done", "新回合已完成"),
         State::TurnFailed => ("failed", "新回合启动后失败"),
@@ -146,6 +146,7 @@ fn status_label(state: &str, retry: bool) -> &'static str {
     match state {
         "done" => "已接续",
         "failed" => "需查看",
+        "unresolved" => "待核实",
         "superseded" => "已取代",
         "delegated" => "已交 Orca",
         "skipped" => "已跳过",
@@ -342,6 +343,7 @@ pub fn build_groups(
                     ("delegated", Json::Int(0)),
                     ("skipped", Json::Int(0)),
                     ("superseded", Json::Int(0)),
+                    ("unresolved", Json::Int(0)),
                     ("waiting", Json::Int(0)),
                     ("items", Json::Array(Vec::new())),
                     ("seen", row.get("seen").cloned().unwrap_or(Json::Null)),
@@ -385,6 +387,8 @@ pub fn build_groups(
             } else {
                 "queued"
             }
+        } else if group.int_at("unresolved").unwrap_or(0) > 0 {
+            "unresolved"
         } else if group.int_at("failed").unwrap_or(0) > 0
             || group.int_at("blocked").unwrap_or(0) > 0
         {

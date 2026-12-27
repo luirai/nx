@@ -47,8 +47,16 @@ fs.mkdirSync(output, {recursive:true});
         assert.deepEqual(await page.locator('.resume-inline-title').allTextContents(),
           ['在途派工','新输入','等待位置','已结束派工','旧会话']);
         assert.deepEqual(await page.locator('.resume-inline-result').allTextContents(),
-          ['已交 Orca','已被新输入取代','未发送','已跳过','未发送']);
+          ['已交 Orca','已取代','未发送','已跳过','未发送']);
         assert((await page.locator('.resume-inline-reason').first().innerText()).includes('Orca 子任务交由 Orca 调度接力'));
+        assert.match(await page.locator('.resume-inline-reason').nth(1).innerText(),/新输入取代/);
+        await page.evaluate(async()=>{
+          const call=NXDemo.call, [session]=await call('get_resume_details');
+          const item={...session.items[0],state:'unresolved',status_label:null,note:'结果待核实',history_expired:false};
+          NXDemo.call=(key,...args)=>key==='get_resume_details'?[{...session,items:[item]}]:call(key,...args);
+          await NXPreview.refresh();
+        });
+        assert.equal(await page.locator('.resume-inline-result').innerText(),'待核实');
       });
       await load('resume-subagent-history',appearance);
       await check(name('orca-retry-only-before-dispatch'),async()=>{

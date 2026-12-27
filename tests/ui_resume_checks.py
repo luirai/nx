@@ -7,6 +7,9 @@ CASES.clear()
 add('resume/terminal-status-notices', '', """
 const call=NXDemo.call;
 for(const [id,counts,expected] of [
+  ['self',{done:2,total:2},'任务接续完成 2/2'],
+  ['unknown',{unresolved:2,total:2},'任务接续待核实'],
+  ['partial',{done:1,unresolved:1,total:2},'已接续 1 · 待核实 1'],
   ['skipped',{skipped:1},'任务已跳过'],
   ['superseded',{superseded:1},'任务已被新输入取代'],
   ['delegated',{delegated:1},'已交由 Orca 调度接力'],

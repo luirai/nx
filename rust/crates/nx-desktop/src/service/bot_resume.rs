@@ -175,14 +175,17 @@ fn review(
     if cancelled.load(Ordering::Acquire) {
         return false;
     }
-    if mode != ReviewMode::DesktopOnly
-        && expire_orca_awaiting_starts(store.data_dir(), SystemClock.now_unix()).is_err()
-    {
-        return true;
-    }
-    if mode == ReviewMode::ExpiryOnly {
-        *deadline = 0;
-        return false;
+    if mode != ReviewMode::DesktopOnly {
+        let now = SystemClock.now_unix();
+        let local = crate::continuation_exec::expire_local(store.data_dir(), now);
+        let orca = expire_orca_awaiting_starts(store.data_dir(), now);
+        let (Ok(local), Ok(())) = (local, orca) else {
+            return true;
+        };
+        if mode == ReviewMode::ExpiryOnly {
+            *deadline = local;
+            return local > 0;
+        }
     }
     if !store.data_dir().join("continuation.json").is_file()
         || crate::account_switch::journal_requires_recovery(&store).unwrap_or(true)
@@ -405,6 +408,72 @@ mod tests {
     use crate::ports::FakeClock;
     use nx_continuation::machine::{Attempt, Host, State, TurnCondition};
 
+    #[test]
+    fn expiry_only_reconciles_both_local_hosts_without_dispatch() {
+        for host in [Host::ChatGptDesktop, Host::CodexCli] {
+            for admitted in [true, false] {
+                let fixture = Fixture::new(host);
+                let store = Store::new(&fixture.folder, fixture.folder.join("codex")).unwrap();
+                let mut ledger = fixture.open();
+                if admitted {
+                    let first = fixture.reserve(&mut ledger).unwrap();
+                    let pending = exec::change(&mut ledger, &first, 12, Attempt::begin)
+                        .unwrap()
+                        .unwrap();
+                    exec::admission(&mut ledger, &pending, 12, Some("operation"), None, false)
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    ledger
+                        .transaction(12., |l| {
+                            let row = l
+                                .data
+                                .get_mut("work")
+                                .unwrap()
+                                .get_mut(&fixture.cut.target.provider_thread)
+                                .unwrap();
+                            row.set(
+                                "route",
+                                if host == Host::CodexCli {
+                                    "cli"
+                                } else {
+                                    "desktop"
+                                }
+                                .into(),
+                            );
+                            row.set("commit_fence", nx_vault::json::Json::Int(10000));
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                assert_eq!(
+                    crate::continuation_exec::expire_local(store.data_dir(), 309).unwrap(),
+                    310
+                );
+                let mut deadline = 310;
+                assert!(!review(
+                    store,
+                    PathBuf::new(),
+                    Arc::new(AtomicBool::new(false)),
+                    &mut deadline,
+                    &mut false,
+                    ReviewMode::ExpiryOnly
+                ));
+                assert_eq!(deadline, 0);
+                let mut saved = fixture.open();
+                if admitted {
+                    assert_eq!(
+                        saved.attempt(&fixture.cut).unwrap().state(),
+                        State::Reconciling
+                    );
+                    assert!(fixture.reserve(&mut saved).is_none());
+                } else {
+                    assert_eq!(saved.attempts().count(), 0);
+                    assert_eq!(saved.work_rows()[0].str_at("state"), Some("retired"));
+                }
+            }
+        }
+    }
     #[test]
     fn desktop_boot_retries_are_bounded_and_never_postpone_full_review() {
         let start = Instant::now();

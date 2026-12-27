@@ -161,7 +161,50 @@
     if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
     if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
-    if(!['error','resume'].includes(ui.page))return notice();
+    const primary=!['error','resume'].includes(ui.page)&&notice();
+    if(primary)return primary;
+    if(readHint&&!switchGate)return {key:'poll:'+readHint,bar:statusBar({text:readHint,tone:'neutral',action:'refresh-state'})};
+  }
+
+  // Native progress and the write receipt can arrive in either order.
+  let switchGate=null,pollEpoch=0,readHint='';
+  const pollDiagnostics=[];
+  function recordPoll(kind,started){
+    pollDiagnostics.push({kind,elapsedMs:Math.max(0,Date.now()-started)});
+    if(pollDiagnostics.length>32)pollDiagnostics.shift();
+  }
+  function beginSwitch(manual){
+    if(switchGate)return switchGate;
+    clearTimeout(pollTimer);pollTimer=null;
+    const gate={manual};
+    switchGate=gate;
+    pollEpoch++;
+    gate.timer=setTimeout(()=>{
+      if(switchGate!==gate)return;
+      clearSwitchProgress();
+      void endSwitch(gate);
+    },105000); // 90s write plus a 12s receipt lookup.
+    return gate;
+  }
+  function endSwitch(gate){
+    if(!gate||gate!==switchGate)return;
+    clearTimeout(gate.timer);
+    switchGate=null;
+    return poll(true);
+  }
+  function pollFailure(error,stage,started,epoch){
+    const code=error?.code||error?.message;
+    const unavailable=stage!=='view'&&['bridge_unavailable','bridge_destroyed'].includes(code);
+    const slow=stage!=='view'&&['bridge_timeout','bridge_busy'].includes(code);
+    recordPoll(unavailable||slow?code:stage,started);
+    if(!unavailable&&(epoch!==pollEpoch||switchGate))return;
+    if(unavailable){
+      if(!bridgeError)bridgeId++;
+      bridgeError=code;connected=false;
+    }else{
+      readHint=slow?'状态读取较慢，点击重试':'状态未更新，点击重试';
+    }
+    try{paintNotifications();}catch{recordPoll('view',started);}
   }
 
   function advanceSwitchNotice() {
@@ -196,6 +239,8 @@
       if(switchResults.size>64)switchResults.delete(switchResults.values().next().value);
     }
     switchInProgress=event.active===true;
+    if(switchInProgress)beginSwitch(false);
+    else if(event.result&&!switchGate?.manual)void endSwitch(switchGate);
     if(event.start){
       clearTimeout(switchNoticeTimer);
       switchNoticeTimer=null;
@@ -227,7 +272,7 @@
     if(html)window.NXLocalMotion?.loginStatus(loginText,host.querySelector('.status-text'));
     const text=html?statusDock.host.querySelector('.status-text')?.textContent:'';
     const signature=text?activeStatusKey+'|'+text:'';
-    if(signature&&signature!==lastAnnouncedStatus)$('#announcer').textContent=text;
+    if(signature!==lastAnnouncedStatus)$('#announcer').textContent=text||'';
     lastAnnouncedStatus=signature;
   }
   function clearNotification(){clearTimeout(notificationTimer);notification=null;paintNotifications();}
@@ -239,7 +284,7 @@
   const current = () => data.accounts.find(a=>a.email===data.current);
   const hotkey = raw => data.hotkeys?.find(item=>item.email===raw) || {};
   const hotkeyLabel = value => value ? value.split('+').map(part=>part==='ctrl'?'Ctrl':part[0].toUpperCase()+part.slice(1)).join(' + ') : '设置快捷键';
-  const busy = () => acting || switchInProgress || !!data.operation || !!data.switching;
+  const busy = () => acting || !!switchGate || switchInProgress || !!data.operation || !!data.switching;
   const disabled = () => busy() ? 'disabled' : '';
   const valid = a => displayWindows(a).length>0 && Number.isFinite(a.fetched_at) && a.fetched_at>=0 && a.fetched_at<=now()+60 && displayWindows(a).every(w=>w.resets_at>now());
   const duration = w => w.duration_mins || ({'5h':300,'周':10080}[w.label] || w.label);
@@ -333,9 +378,10 @@
     let text;
     if(waiting)text='暂无可用接力账号';
     else if(active)text=`任务接续中 ${r.done}/${r.total-(r.delegated||0)}`;
-    else if(r.delegated||r.superseded||r.skipped){
+    else if(r.unresolved||r.delegated||r.superseded||r.skipped||[r.done,r.failed,r.blocked].filter(Boolean).length>1){
       const outcomes=[
         [r.done,'已接续','任务已接续'],
+        [r.unresolved,'待核实','任务接续待核实'],
         [r.failed,'接续失败','任务接续失败'],
         [r.blocked,'未发送','任务接续未发送'],
         [r.delegated,'已交 Orca','已交由 Orca 调度接力'],
@@ -347,7 +393,7 @@
     else if(r.failed)text=`任务接续失败 ${r.failed}/${r.total}`;
     else if(r.done)text=`任务接续完成 ${r.done}/${r.total}`;
     else text='任务接续结果待确认';
-    const tone=waiting?'neutral':active?'progress':r.failed||r.blocked?'error':r.done?'success':'neutral';
+    const tone=waiting?'neutral':active?'progress':r.unresolved?'warning':r.failed||r.blocked?'error':r.done?'success':'neutral';
     return statusBar({text,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
@@ -390,7 +436,8 @@
   async function api(method,...args) {
     if (config.demo) return window.NXDemo.call(method,...args);
     const bridge=window.pywebview?.api;
-    if (typeof bridge?.[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
+    if (!bridge) throw new Error('bridge_unavailable');
+    if (typeof bridge[method]!=='function') throw new Error('本地接口尚未就绪或版本不匹配');
     return bridge[method](...args);
   }
   function setSize(view) {
@@ -1118,6 +1165,13 @@
     if(acting)return null;
     const ticket=navigation.ticket();
     const switchingAccount=method==='switch'||method==='relay';
+    if(switchingAccount&&switchGate)return null;
+    const gate=switchingAccount?beginSwitch(true):null;
+    const refresh=result=>{
+      if(!switchingAccount)return poll(true);
+      if(result?.operation_id&&!result.committed&&!result.already_current)ui.submitted=result.operation_id;
+      return endSwitch(gate);
+    };
     if(['set_preferences','set_account_meta'].includes(method)){const error=$('#form-error');if(error)error.textContent='';}
     acting=true;
     const dockAction=new Set(['refresh','refresh_one','retry_query','launch_chatgpt','adopt_current','add_start','add_finish','add_cancel','reauth_start','reauth_finish','reauth_cancel','switch','relay','consume_reset','remove','restore','open_resume_task']);
@@ -1132,7 +1186,7 @@
         if(dismissed.has(operation.key))dismiss('operation:'+operation.id);
         if(isRefresh(method))refreshId=result.operation_id;
       }
-      await poll(true);
+      await refresh(result);
       if(isRefresh(method)&&!result?.operation_id&&result?.ok)notifyRefreshResult(result);
       feedback.finish(token,{text:actionResults[method]||''});
       return result;
@@ -1140,12 +1194,12 @@
       if(switchingAccount&&error?.code==='bridge_result_unknown'&&error.requestId){
         const receipt=await api('get_request_status',error.requestId).catch(()=>null);
         if(receipt?.ok&&receipt.operation_id){
-          await poll(true);
+          await refresh(receipt);
           return receipt;
         }
       }
       if(switchingAccount||error?.code==='bridge_result_unknown'){
-        await poll(true);
+        await refresh();
         if(!data.switching&&data.operation?.kind!=='switch')clearSwitchProgress();
       }
       feedback.finish(token);
@@ -1159,6 +1213,7 @@
       }
       return null;
     } finally {
+      if(switchingAccount)await endSwitch(gate);
       if(switchingAccount&&switchInProgress&&!data.switching&&data.operation?.kind!=='switch')clearSwitchProgress();
       if(controlOperation===operation)controlOperation=null;
       acting=false;render();
@@ -1167,11 +1222,18 @@
   const action=(method,...args)=>actionFrom(null,method,...args);
   let panelRendered=false;
   async function performPoll() {
+    if(switchGate)return;
+    const epoch=pollEpoch,started=Date.now();
+    const stale=()=>epoch!==pollEpoch||!!switchGate;
+    let stage='core';
     try{
       const settingsTicket=preferences.readTicket();
       const accountPage=['add','quota-overview'].includes(ui.page);
       const preload=accountPage||!ui.agentUsage||(!ui.page&&ui.days===30&&ui.agentUsage.pending);
-      const value=await api('get_data',Boolean(preload));if(!value||!Array.isArray(value.accounts))throw new Error('状态格式不正确');
+      const value=await api('get_data',Boolean(preload));
+      if(stale())return;
+      stage='structure';
+      if(!value||!Array.isArray(value.accounts)||value.accounts.some(a=>!a||typeof a!=='object'))throw new Error('状态格式不正确');
       let extraChanged=false;
       if(value.agent_usage){
         if(accountPage||!ui.page){
@@ -1183,8 +1245,9 @@
         if(ui.days===30&&!ui.page){ui.agentUsage=value.agent_usage;ui.agentUsageDays=30;}
         delete value.agent_usage;
       }
-      const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError;
-      const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';workflowResume=false;
+      const previousAddStatus=data.add_login_status,revealAdd=workflowResume,recovered=!!bridgeError||!!readHint;
+      const prev=JSON.stringify(data);data={...value,settings:{...defaults,...value.settings}};preferences.reconcile(data,settingsTicket);connected=true;bridgeError='';readHint='';workflowResume=false;
+      stage='view';
       if(ui.page==='add'&&(data.adding||data.login?.kind==='add')){
         ui.addPlatform='codex';ui.addPlatformOpen=false;
       }
@@ -1213,25 +1276,34 @@
       applyAppearance(data.settings.appearance);
       const ticket=navigation.ticket(),period=ui.days;
       const usageRevision=Number(value.usage_revision||0);
-      if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
-        const usage=await api('read_usage_all',ui.days);
-        const signature=v=>JSON.stringify(v ? {...v,generated_at:0} : v);
-        if(navigation.current(ticket)&&ui.page==='usage'&&ui.days===period){extraChanged=signature(usage)!==signature(ui.usage);ui.usage=usage;ui.usageRevision=usageRevision;}
-      }
-      if(ui.page==='usage'&&!ui.agentRefreshing)void loadAgentUsage(ticket,period);
-      if(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready') {
-        const archives=await api('get_archives');
-        if(navigation.current(ticket)&&(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready')){extraChanged=JSON.stringify(archives)!==JSON.stringify(ui.archives);ui.archives=archives;}
-      }
-      if(ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history')) {
-        const details=await api('get_resume_details');
-        if(navigation.current(ticket)&&(ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history'))){
-        extraChanged=JSON.stringify(details)!==JSON.stringify(ui.resumeDetails)||extraChanged;
-        ui.resumeDetails=details;
-        const ids=new Set(details.map(s=>s.id));
-        ui.resumeExpanded=new Set([...ui.resumeExpanded].filter(id=>ids.has(id)));
-        ui.resumeCollapsed=new Set([...ui.resumeCollapsed].filter(id=>ids.has(id)));
+      try{
+        if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
+          const usage=await api('read_usage_all',ui.days);
+          if(stale())return;
+          const signature=v=>JSON.stringify(v ? {...v,generated_at:0} : v);
+          if(navigation.current(ticket)&&ui.page==='usage'&&ui.days===period){extraChanged=signature(usage)!==signature(ui.usage);ui.usage=usage;ui.usageRevision=usageRevision;}
         }
+        if(ui.page==='usage'&&!ui.agentRefreshing)void loadAgentUsage(ticket,period);
+        if(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready') {
+          const archives=await api('get_archives');
+          if(stale())return;
+          if(navigation.current(ticket)&&(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready')){extraChanged=JSON.stringify(archives)!==JSON.stringify(ui.archives);ui.archives=archives;}
+        }
+        if(ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history')) {
+          const details=await api('get_resume_details');
+          if(stale())return;
+          if(!Array.isArray(details)||details.some(row=>!row||!Array.isArray(row.items)))throw new Error('details');
+          if(navigation.current(ticket)&&(ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history'))){
+            extraChanged=JSON.stringify(details)!==JSON.stringify(ui.resumeDetails)||extraChanged;
+            ui.resumeDetails=details;
+            const ids=new Set(details.map(s=>s.id));
+            ui.resumeExpanded=new Set([...ui.resumeExpanded].filter(id=>ids.has(id)));
+            ui.resumeCollapsed=new Set([...ui.resumeCollapsed].filter(id=>ids.has(id)));
+          }
+        }
+      }catch(error){
+        pollFailure(error,'details',started,epoch);
+        if(stale())return;
       }
       if(prev!==JSON.stringify(data)||extraChanged||recovered)render();
       if(!panelRendered && app.childElementCount){panelRendered=true;window.dispatchEvent(new Event('nx-panel-rendered'));}
@@ -1264,11 +1336,8 @@
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
       if(resetDone){resetSubmission=null;if(resetDone.ok)notify('重置完成',{tone:'success'});}
-    }catch(e){
-      if(!bridgeError)bridgeId++;
-      bridgeError=failure(e,'本地连接中断');
-      renderHome();
-      if(ui.page)paintNotifications();
+    }catch(error){
+      pollFailure(error,stage,started,epoch);
     }
     finally{schedulePoll();}
   }
@@ -1493,7 +1562,6 @@
       if(r.committed)presentSwitchResult(r.operation_id,'账号已切换','success');
       return;
     }
-    if(r?.operation_id){ui.submitted=r.operation_id;await poll();}
   }
   function paintResumeClearControl() {
     for(const slot of sheet.querySelectorAll('.resume-inline-clear-slot'))
@@ -1547,7 +1615,7 @@
     if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,render:()=>renderSheet()}))return;
     if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
-      case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError?'':'已重新检测'});break;}
+      case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError||readHint?'':'已重新检测'});break;}
       case 'refresh':if(data.accounts.length)await run('refresh');else show('add');break;
       case 'refresh-one':await run('refresh_one',target);break;
       case 'retry-query':await run('retry_query',target);break;
@@ -2224,7 +2292,7 @@
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{
-    if(!panelVisible && !config.demo) return;
+    if(switchGate||(!panelVisible&&!config.demo))return;
     refreshVerifierCountdown();
     if(ui.page==='remote')window.NXRemote.tick(remoteContext(),sheet);
     for(const el of app.querySelectorAll('[data-reset]')){
@@ -2236,7 +2304,7 @@
   },1000);
   function schedulePoll(delay=null){
     clearTimeout(pollTimer);pollTimer=null;
-    if(!panelVisible && !config.demo) return;
+    if(switchGate||(!panelVisible&&!config.demo))return;
     const wait=delay ?? ((ui.vaultExpanded.size)?1000:(busy()||backgroundRefreshing||ui.submitted||data.login||data.adding||data.reauth||['checking','downloading','installing'].includes(data.update?.status))?800:5000);
     pollTimer=setTimeout(()=>poll(),wait);
   }

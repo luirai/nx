@@ -34,6 +34,25 @@ class DesktopChecks(unittest.TestCase):
                     check(page)
                     self.assertEqual(errors, [])
 
+    def test_poll_errors_preserve_panel_until_host_destroyed(self):
+        def check(page):
+            page.evaluate('''() => {
+                const call=NXDemo.call;
+                window.failRead=async code=>{
+                    NXDemo.call=(m,...args)=>m!=='get_data'?call(m,...args):
+                        code==='bad'?{}:code?Promise.reject(new Error(code)):call(m,...args);
+                    await NXPreview.refresh();
+                };
+            }''')
+            for code in ('bridge_timeout', 'bridge_busy', 'bad', 'quota_timeout'):
+                page.evaluate('code=>failRead(code)', code)
+                self.assertNotIn('本地连接中断', page.locator('body').inner_text())
+            page.evaluate("failRead('bridge_destroyed')")
+            expect(page.locator('body')).to_contain_text('本地连接中断')
+            page.evaluate("failRead('')")
+            expect(page.locator('body')).not_to_contain_text('本地连接中断')
+        self.check_in_both_themes(check)
+
     def test_invalid_credential_reselection_clears_preview(self):
         def check(page):
             page.evaluate("""() => {

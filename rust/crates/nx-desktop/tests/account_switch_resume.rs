@@ -68,10 +68,21 @@ fn jwt(payload: &Json) -> String {
 }
 
 fn make_auth(email: &str, workspace: &str, sub: &str, user: &str, marker: &str) -> Vec<u8> {
+    make_plan_auth(email, workspace, sub, user, marker, "plus")
+}
+
+fn make_plan_auth(
+    email: &str,
+    workspace: &str,
+    sub: &str,
+    user: &str,
+    marker: &str,
+    plan: &str,
+) -> Vec<u8> {
     let auth = Json::object([
         ("chatgpt_account_id", Json::from(workspace)),
         ("chatgpt_user_id", Json::from(user)),
-        ("chatgpt_plan_type", Json::from("plus")),
+        ("chatgpt_plan_type", Json::from(plan)),
     ]);
     let id_payload = Json::object([
         ("sub", Json::from(sub)),
@@ -613,6 +624,7 @@ impl SwitchIo for HookIo {
 
 #[derive(Clone)]
 struct ScriptedProcess {
+    owner_started: i64,
     busy: bool,
     inner: FakeProcess,
     desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
@@ -622,6 +634,7 @@ struct ScriptedProcess {
 impl ScriptedProcess {
     fn new(chatgpt_running: bool) -> Self {
         Self {
+            owner_started: 1_735_689_900,
             busy: false,
             inner: FakeProcess::new(chatgpt_running),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
@@ -656,7 +669,7 @@ impl ProcessPort for ScriptedProcess {
         self.busy
     }
     fn desktop_turn_owner(&self, pid: u32, started: i64, _thread: &str, _turn: &str) -> bool {
-        pid == 26044 && started == 1_735_689_900
+        pid == 26044 && started == self.owner_started
     }
     fn chatgpt_running(&self) -> Result<bool, PortError> {
         self.inner.chatgpt_running()
@@ -2119,6 +2132,140 @@ fn load_symbol<T: Copy>(module: *mut c_void, name: &str) -> T {
 }
 
 #[test]
+fn plus_pro_plus_captures_each_failed_successor_once() {
+    use nx_continuation::{machine::*, Ownership};
+    const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    let turns = [
+        "bbbbbbbb-1111-2222-3333-444444444444",
+        "cccccccc-1111-2222-3333-444444444444",
+        "dddddddd-1111-2222-3333-444444444444",
+    ];
+    let f = build_fixture("plus-pro-plus", true, false);
+    f.store
+        .write_snapshot(
+            "b@example.com",
+            &make_plan_auth(
+                "b@example.com",
+                "ws-target",
+                "sub-target",
+                "user-target",
+                "pro-only",
+                "pro",
+            ),
+        )
+        .unwrap();
+    let state = TestDb::open(&f.codex_home.join("state_5.sqlite"));
+    state.exec(&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source,cwd,rollout_path);
+       INSERT INTO threads VALUES('{ID}','desktop',0,NULL,NULL,NULL,'user','vscode','D:/fixture','D:/fixture/rollout');"));
+    let history = TestDb::open(&f.codex_home.join("thread_history_1.sqlite"));
+    history.exec("CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id)");
+    let logs = TestDb::open(&f.codex_home.join("logs_2.sqlite"));
+    logs.exec("CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)");
+    let mut start = 1_735_689_900;
+    let mut operations = vec![];
+    for (i, email) in ["b@example.com", "a@example.com"].into_iter().enumerate() {
+        let old = turns[i];
+        let next = turns[i + 1];
+        history.exec(&format!(r#"INSERT INTO thread_turns VALUES('{ID}','{old}',{start},{},'{{"codexErrorInfo":"usageLimitExceeded"}}','failed',{},'{old}')"#,start+5,[2730,3983][i]));
+        logs.exec(&format!(r#"INSERT INTO logs VALUES('{ID}',{start},'codex_core::session::turn','submission.id="{old}"','pid:26044:{ID}')"#));
+        let mut process = ScriptedProcess::new(true);
+        process.owner_started = start;
+        let clock = FakeClock::new(start + 10);
+        let mut request = SwitchRequest::relay(email);
+        request.task_continuation = true;
+        let result = AccountSwitch::new(&f.store, &process, &clock, &HookIo::new())
+            .execute(&request)
+            .unwrap();
+        let operation = result.operation_id.unwrap();
+        start = (result.commit_fence.unwrap() / 1000) + 2;
+        let mut l = ContinuationStore::open(f.store.data_dir(), start as f64).unwrap();
+        let row = l.data.get_path(&["work", ID]).unwrap().clone();
+        assert_eq!(row.str_at("operation_id"), Some(operation.as_str()));
+        assert_eq!(row.str_at("turn_id"), Some(old));
+        assert_eq!(row.str_at("target"), Some(email));
+        assert_eq!(row.str_at("state"), Some("queued"));
+        let cut = Cut {
+            target: Target {
+                host: Host::ChatGptDesktop,
+                execution_host: "local".into(),
+                profile: "test".into(),
+                session: ID.into(),
+                provider_thread: ID.into(),
+                workspace: "D:/fixture".into(),
+                epoch: "D:/fixture/rollout".into(),
+            },
+            old_turn: old.into(),
+            host_item: None,
+        };
+        let expected = Revision {
+            cursor: "fixture".into(),
+            owner_generation: "owner".into(),
+            switch_operation: Some(operation.clone()),
+            configuration: 0,
+        };
+        let snap = Snapshot {
+            cut: cut.clone(),
+            instance: "test".into(),
+            revision: expected.clone(),
+            condition: TurnCondition::UsageLimit,
+            ownership: Ownership::Nx,
+            competing_writer: false,
+            account_ready: true,
+            cancelled: false,
+            account_route: email.into(),
+        };
+        let action = PreparedAction {
+            cut: cut.clone(),
+            expected,
+            strategy: Strategy::SendMessage,
+        };
+        let reserved = l
+            .reserve_attempt(&snap, action.clone(), "runtime", start as f64)
+            .unwrap()
+            .unwrap();
+        let id = reserved.request().operation.clone();
+        let request = reserved.request().request.clone();
+        let mut step = |revision, transition: &dyn Fn(&mut Attempt) -> bool| {
+            l.update_attempt(&id, revision, start as f64, |a| transition(a))
+                .unwrap()
+                .unwrap()
+        };
+        step(0, &Attempt::begin);
+        step(1, &|a| {
+            a.record_admission(Admission::Accepted {
+                request: request.clone(),
+                operation: next.into(),
+                queued: false,
+            })
+        });
+        let mut proof = Evidence {
+            cut,
+            cursor: "observed".into(),
+            source: EvidenceSource::NxExclusive,
+            nx_operation: id.clone(),
+            request,
+            host_operation: next.into(),
+            account_route: email.into(),
+            runtime_generation: "runtime".into(),
+            event: HostEvent::Started { turn: next.into() },
+        };
+        step(2, &|a| a.confirm(&proof));
+        proof.event = HostEvent::Finished {
+            turn: next.into(),
+            failed: i == 0,
+        };
+        step(3, &|a| a.confirm(&proof));
+        assert!(l
+            .reserve_attempt(&snap, action, "runtime", start as f64)
+            .unwrap()
+            .is_none());
+        assert_eq!(l.attempts().count(), i + 1);
+        operations.push(operation);
+    }
+    assert_ne!(operations[0], operations[1]);
+}
+
+#[test]
 fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process_proof() {
     const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
     const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
@@ -2952,7 +3099,10 @@ impl OrcaCliRunner for FakeCli {
                 ("status", "timed_out".into()),
             ]);
             if let Some((turn, outcome)) = *self.wait_turn.borrow() {
-                reply.set("status", "done".into());
+                reply.set(
+                    "status",
+                    if turn == "fenced" { "fenced" } else { "done" }.into(),
+                );
                 reply.set("turn", turn.into());
                 reply.set("outcome", outcome.into());
             }
@@ -5062,6 +5212,7 @@ fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request(
         (false, "own"),
         (true, "own"),
         (true, "shared"),
+        (true, "fenced"),
         (true, "withdrawn"),
         (true, "lost"),
         (true, "missing_receipt"),
@@ -5197,8 +5348,20 @@ fn unified_orca_waits_for_exclusive_start_and_replays_only_the_original_request(
                 "CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);
                 INSERT INTO thread_turns VALUES ('{}','{next}',{now},{now},NULL,'completed',2,NULL);", f.thread_id));
             let shared = disposition == "shared";
-            *cli.wait_turn.borrow_mut() = Some((if shared { "shared" } else { "own" }, "success"));
-            if shared {
+            let fenced = disposition == "fenced";
+            *cli.wait_turn.borrow_mut() = Some((
+                if shared {
+                    "shared"
+                } else if fenced {
+                    "fenced"
+                } else {
+                    "own"
+                },
+                "success",
+            ));
+            if fenced {
+                State::Cancelled
+            } else if shared {
                 State::Superseded
             } else {
                 State::Finished

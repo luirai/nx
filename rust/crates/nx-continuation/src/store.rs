@@ -912,6 +912,7 @@ impl ContinuationStore {
                 successor: None,
                 resumed_generation: None,
                 evidence_cursor: None,
+                new_input: false,
                 host_request: None,
                 dispatched_at: None,
                 updated_at: now as i64,

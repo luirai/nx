@@ -354,3 +354,20 @@ fn groups_legacy_native_summary_and_waiting_account() {
     assert_eq!(groups[0].int_at("blocked"), Some(1));
     assert_eq!(groups[0].str_at("phase"), Some("failed"));
 }
+
+#[test]
+fn mixed_review_keeps_distinct_counts_and_never_calls_uncertainty_a_failure() {
+    let rows = ["done", "skipped", "superseded", "unresolved"].map(|state| {
+        let mut row = done_row();
+        row.set("state", state.into());
+        row.set("thread_id", state.into());
+        row
+    });
+    let groups = build_groups(&rows, &[], 2000., &PresenterOptions::default());
+    let summary = build_summary(&groups, None, 2001.).unwrap();
+    for key in ["done", "skipped", "superseded", "unresolved"] {
+        assert_eq!(summary.int_at(key), Some(1));
+    }
+    assert_eq!(summary.int_at("failed"), Some(0));
+    assert_eq!(summary.int_at("total"), Some(4));
+}
