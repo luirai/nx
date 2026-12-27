@@ -135,24 +135,39 @@ function dynamicPill(){
       iterations:feel==='search'?Infinity:1,easing:'cubic-bezier(.2,.65,.3,1)'
     });
   }
-  function present(){
+  function present(accepted=false){
     const next=[...entries.values()].reduce((top,entry)=>
       !top||islandPriorities[entry.kind]>=islandPriorities[top.kind]?entry:top,null);
     if(next===current)return;
     const oldRect=shape.getBoundingClientRect(),oldRadius=getComputedStyle(shape).borderRadius;
     const previous=current;
+    const folding=accepted&&!next&&previous?.kind==='host'&&!reducedMotion.matches;
+    const copyOpacity=folding?getComputedStyle(pill).opacity:0;
+    island.querySelector(':scope > .pill-copy')?.remove();
     current=next;press=null;
     clearTimeout(timer);
     morph?.cancel();contentMotion?.cancel();mouthVisibility?.cancel();
     if(!next){
       if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
       status.textContent='';
+      if(folding){
+        const copy=pill.querySelector('.pill-copy'),bounds=copy.getBoundingClientRect();
+        const ghost=copy.cloneNode(true);
+        ghost.setAttribute('aria-hidden','true');
+        Object.assign(ghost.style,{position:'absolute',left:(bounds.left-oldRect.left-oldRect.width/2)+'px',
+          top:(bounds.top-oldRect.top)+'px',width:bounds.width+'px',color:'var(--bar-label)'});
+        island.append(ghost);
+        const fade=ghost.animate([{opacity:copyOpacity},{opacity:0,transform:'translateY(-4px)'}],
+          {duration:74,easing:'ease-out',fill:'both'});
+        fade.finished.then(()=>ghost.remove(),()=>ghost.remove());
+      }
       pill.hidden=true;
       delete island.dataset.kind;delete bar.dataset.pillMood;delete bar.dataset.pillOpen;
       if(previous&&!reducedMotion.matches)
         morph=shape.animate([{width:oldRect.width+'px',height:oldRect.height+'px',borderRadius:oldRadius,opacity:1},
-          {width:'28px',height:'4px',borderRadius:'999px',opacity:0}],
-          {duration:260,easing:'cubic-bezier(.25,.7,.35,1)' });
+          ...(folding?[{offset:.26,width:oldRect.width*.93+'px',height:oldRect.height*.86+'px',opacity:1}]:[]),
+          {width:'28px',height:'4px',borderRadius:'999px',opacity:0,transform:folding?'translateY(-6px)':'none'}],
+          {duration:folding?220:260,easing:folding?'cubic-bezier(.42,0,.22,1)':'cubic-bezier(.25,.7,.35,1)' });
       animateMouth(null);
       return;
     }
@@ -181,7 +196,9 @@ function dynamicPill(){
       const delay=previous?0:mood==='smile'?150:80;
       morph=shape.animate([initial,{width:box.width+'px',height:box.height+'px',borderRadius:radius,opacity:1}],
         {duration:280,delay,fill:'backwards',easing:'cubic-bezier(.19,.8,.3,1)'});
-      contentMotion=pill.animate([{opacity:0},{opacity:1}],{duration:155,delay:delay+48,fill:'backwards',easing:'ease-out'});
+      // Keep the hit target live while the expanding card catches up with its content.
+      const inset=next.kind==='host'?148:48;
+      contentMotion=pill.animate([{opacity:0},{opacity:1}],{duration:155,delay:delay+inset,fill:'backwards',easing:'ease-out'});
     }
     if(!next.persistent)timer=setTimeout(dismiss,next.kind==='host'?5200:2750);
   }
@@ -216,7 +233,10 @@ function dynamicPill(){
   function accept(){
     const entry=current;
     entry?.onActivate?.(pill.querySelector('.pill-icon'));
-    if(current===entry&&!entry?.persistent)dismiss();
+    if(current===entry&&entry&&!entry.persistent){
+      entries.delete(entry.key);
+      present(true);
+    }
   }
   pill.onclick=e=>{if(e.detail===0)accept()};
   pill.onpointerdown=e=>{
@@ -642,20 +662,17 @@ function seamEyes(){
     if(reducedMotion.matches&&watching)restore();
     reflectExpression();blinkLater();scheduleSleep();queueLayout();
   });
-  function watch(targetX,targetY){
-    if(!visible||!watching)return;
-    aim(centerX+Math.sign(targetX-centerX)*halfWidth*.9,targetY);
-  }
   return {
-    depart(targetX,targetY){
+    depart(animate,key,source,contact,release){
       stopShy();stopBlink();resetGaze();tap=null;activity();
       watching=true;show();
-      if(!visible||reducedMotion.matches)return 0;
+      if(!visible)return;
       eyes.classList.add('is-glancing');
-      watch(targetX,targetY);
-      return 160;
+      const glance=(time,x,y)=>key(time,`translate(${clamp(x/28,wide?2:4.5)}px,${y}px)`);
+      animate(gaze,[glance(0,0,0),glance(64,source*.6,1.5),glance(180,contact,2),
+        glance(274,release,1.6),glance(355,contact,-1.6),glance(420,0,-2),
+        glance(475,0,-1.8),glance(600,0,0)]);
     },
-    watch,
     arrive(immediate=false){
       restore();
       blinkLater(immediate?undefined:150);
@@ -683,7 +700,6 @@ export function windowSwitch(close,restoreTarget){
     eyes.arrive(immediate);
   }
   function removeArtwork(s,immediate=false){
-    cancelAnimationFrame(s?.seamFrame);
     for(const animation of s?.animations||[])animation.cancel();
     if(s)s.animations=[];
     layer.hidden=true;
@@ -703,8 +719,9 @@ export function windowSwitch(close,restoreTarget){
     frozen.hidden=true;
     frozen.width=frozen.height=0;
   }
-  function cancel(retargeting=false,keepPicture=false){
-    removeArtwork(session,!retargeting);
+  function cancel(keepPicture=false){
+    session?.cue?.cancel();
+    removeArtwork(session,true);
     session=null;
     if(!keepPicture)clearReveal();
   }
@@ -746,6 +763,7 @@ export function windowSwitch(close,restoreTarget){
   function release(s){
     if(session!==s||s.released)return;
     s.released=true;
+    s.cue?.cancel();
     close();
     if(s.ready)s.layout?.();
     showPicture(s);
@@ -753,103 +771,52 @@ export function windowSwitch(close,restoreTarget){
   tray.addEventListener('sheetclose',()=>{
     if(!session||session.released)return;
     const id=session.previous;
-    cancel(false,true);
+    cancel(true);
     session={id,released:true,animations:[]};
     restoreTarget(id);
   });
   reducedMotion.addEventListener('change',()=>{
     if(!reducedMotion.matches||!session)return;
-    if(session.hand){session.hand=false;removeArtwork(session,true);release(session)}
+    if(session.hand){session.hand=false;removeArtwork(session,true)}
+    release(session);
     if(session.revealed)clearReveal();
   });
-  function animateSeamGlow(s,sweep,origin,delay,flight){
-    const ease=(time,start,end)=>{
-      const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
-      return t*t*(3-2*t);
-    };
-    let entered=null,lastTime;
-    function draw(){
-      if(session!==s||!s.hand||layer.hidden)return;
-      const time=Math.max(0,(sweep.currentTime??0)-delay)*1000/flight;
-      if(time<lastTime)entered=null;
-      if(time!==lastTime){
-        if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=origin.top+s.seam)entered=time;
-        const {m41:x,m42:y}=new DOMMatrix(getComputedStyle(hand).transform);
-        eyes.watch(origin.left+s.shoulder+x,origin.top+s.seam+Math.min(20,y));
-        const age=entered===null?-1:time-entered;
-        const flash=age<0?0:ease(age,-9,13)*(1-ease(age,37,98));
-        const open=ease(time,16,115)*(1-ease(time,805,951));
-        slit.style.transform=`scaleX(${open*(1+.29*flash)})`;
-        slit.style.opacity=Math.min(1,open*(.94+.12*flash));
-        lastTime=time;
-      }
-      s.seamFrame=requestAnimationFrame(draw);
-    }
-    draw();
-  }
   function play(id,badge,previousTarget){
     const previousWindow=session&&!session.released?session.previous:previousTarget;
-    const previous=layer.hidden?null:{
-      transform:getComputedStyle(hand).transform,
-      opacity:getComputedStyle(hand).opacity,
-      shoulder:session.shoulder,seam:session.seam,
-      width:parseFloat(hand.style.width)
-    };
-    cancel(!!previous,true);
+    cancel(true);
     freeze();
     const s=session={id,previous:previousWindow,animations:[],released:false,ready:false};
-    const fromNotice=badge?.closest('#dynamicPill');
-    const fromDock=fromNotice||badge?.closest('#pick');
-    if(!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
-      if(previous)eyes.arrive(true);
+    const fromDock=badge?.closest('#dynamicPill,#pick');
+    if(reducedMotion.matches||!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
       release(s);
       return;
     }
-    if(reducedMotion.matches){
-      if(previous)eyes.arrive(true);
-      release(s);
-      return;
+    const box=$('#screen').getBoundingClientRect(),frame=stage.getBoundingClientRect();
+    const app=badge.getBoundingClientRect(),pupils=eyeLayer.getBoundingClientRect();
+    const ox=box.left,oy=box.top;
+    const center=pupils.width?pupils.left+pupils.width/2-ox:box.width/2;
+    const seam=pupils.width?pupils.bottom-oy:frame.bottom-oy;
+    // Both entry points use this shoulder, independent of carousel position and text direction.
+    const room=box.width-center;
+    const size=Math.min(42,room*.27);
+    const shoulder=center+Math.min(98,room*.5);
+    if(!app.width||!frame.width||size<32||seam<=0||seam+size*1.6>box.height){
+      release(s);return;
     }
-    const box=$('#screen').getBoundingClientRect(),frame=$('#stage').getBoundingClientRect();
-    const app=badge.getBoundingClientRect();
-    const sheet=fromDock?{top:Math.min(app.top-23,frame.bottom+12),left:box.left,right:box.right,bottom:box.bottom}:tray.getBoundingClientRect();
-    const ox=box.left,oy=box.top,ax=app.left-ox,ay=app.top-oy;
-    const seam=sheet.top-oy;
-    if(!app.width||!frame.width||ay-seam<20||box.width<200){
-      if(previous)eyes.arrive(true);
-      release(s);
-      return;
-    }
-    const size=previous?.width||.77*Math.max(72,Math.min(106,app.width*1.6));
-    const height=size*148/152;
-    const pupilBox=eyeLayer.getBoundingClientRect();
-    const eyesX=pupilBox.width?pupilBox.left+pupilBox.width/2-ox:box.width/2;
-    const iconX=ax+app.width/2;
-    // Reserve enough horizontal room for the rotated palm and its outline.
-    const clearance=Math.max(66,pupilBox.width/2+size*.62+25);
-    const gutter=size/2+2;
-    let side=iconX<eyesX?-1:1;
-    if(eyesX+side*clearance<gutter||eyesX+side*clearance>box.width-gutter)side=-side;
-    const shoulder=eyesX+side*clearance;
-    if(shoulder<gutter||shoulder>box.width-gutter){
-      eyes.arrive(true);release(s);return;
-    }
-    s.shoulder=shoulder;s.seam=seam;
     s.hand=true;
     s.watchingHand=true;
-    const delay=eyes.depart(ox+shoulder,oy+seam+18);
-    Object.assign(hand.style,{width:size+'px',left:(shoulder-size/2)+'px',top:(seam-height)+'px'});
     layer.style.setProperty('--wrist-seam',seam+'px');
-    layer.style.setProperty('--hand-facing',side);
-    const paper=getComputedStyle(tray);
-    shadow.style.clipPath=`inset(${seam}px ${Math.max(0,box.right-sheet.right)}px ${Math.max(0,box.bottom-sheet.bottom)}px ${Math.max(0,sheet.left-ox)}px round ${paper.borderTopLeftRadius} ${paper.borderTopRightRadius} 0 0)`;
-    Object.assign(shadowHand.style,{width:size+'px',left:(shoulder-size/2+2.1)+'px',top:(seam-height+4.1)+'px'});
-    const slitWidth=size*.85;
+    const locate=(node,dx,dy)=>Object.assign(node.style,{width:size+'px',
+      left:(shoulder-size/2+dx)+'px',top:(seam-size+dy)+'px'});
+    locate(hand,0,0);
+    locate(shadowHand,1.4,3);
+    shadow.style.clipPath=`inset(${seam}px 0 0)`;
+    const slitWidth=size*1.36;
     Object.assign(slit.style,{width:slitWidth+'px',left:(shoulder-slitWidth/2)+'px'});
     slit.removeAttribute('hidden');
     shadow.hidden=false;
-    const clone=badge.cloneNode(true);
-    const badgeStyle=getComputedStyle(badge);
+
+    const clone=badge.cloneNode(true),badgeStyle=getComputedStyle(badge);
     Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
     const pixels=badge.querySelector('canvas');
     if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
@@ -862,89 +829,80 @@ export function windowSwitch(close,restoreTarget){
     }
     layer.hidden=false;
 
-    const grip=ay+8, depth=grip-seam;
-    const radians=Math.PI/180;
-    const room=clearance-pupilBox.width/2-size*.55-5;
-    const maxReach=Math.max(depth+22,height+30);
-    const maxTilt=Math.asin(Math.min(.38,room/maxReach))/radians;
-    const aimedTilt=Math.atan2(shoulder-iconX,depth)/radians;
-    // Reach across the center below the eyes only after extending past their lower edge.
-    const deepReach=Math.abs(aimedTilt)<=48&&grip-height*1.06-size*.54*Math.sin(Math.abs(aimedTilt)*radians)
-      >=pupilBox.bottom-oy+6;
-    const contactTilt=deepReach?aimedTilt:Math.max(-maxTilt,Math.min(maxTilt,aimedTilt));
-    const reachAt=(depth,tilt)=>depth/Math.cos(tilt*radians);
-    const point=(reach,tilt)=>[shoulder-reach*Math.sin(tilt*radians),seam+reach*Math.cos(tilt*radians)];
-    const contactReach=reachAt(depth,contactTilt);
-    const [attach]=point(contactReach,contactTilt);
-    const movesIcon=Math.abs(attach-iconX)>1;
-    const chargeTilt=Math.max(-maxTilt,Math.min(maxTilt,contactTilt+side*2));
-    const chargeReach=reachAt(depth+14,chargeTilt);
-    const feelReach=Math.min(depth-1,height*1.19);
-    const detach=.775,swingTilt=side*maxTilt*.55;
-    const swingY=Math.min(seam-11,frame.bottom-oy-5);
-    const swingReach=reachAt(swingY-seam,swingTilt);
-    const [swingX]=point(swingReach,swingTilt);
-    const raisedSeam=Math.max(0,swingY-49);
-    const landX=frame.left-ox+frame.width*.53;
-    const landY=frame.top-oy+frame.height*.50-app.height/2+8;
-    const glide='cubic-bezier(.32,0,.2,1)',whip='cubic-bezier(.22,.71,.48,1)';
-    const pose=(offset,x,y,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
-      transform:`translate3d(${x-shoulder}px,${y-seam}px,0) rotate(${tilt}deg)`});
-    const stretch=(frame,x,y)=>({...frame,transform:`${frame.transform} scale(${x},${y})`});
-    // The SVG's bottom-center transform origin is pinned to the slit.
-    // Translation extends the arm along its rotated axis through that point.
-    const arm=(offset,reach,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
-      transform:`rotate(${tilt}deg) translateY(${reach}px)`});
-    const followsPrevious=previous&&Math.abs(previous.shoulder-shoulder)<1&&Math.abs(previous.seam-seam)<1;
-    const first=followsPrevious?{offset:0,easing:glide,transform:previous.transform,opacity:previous.opacity}:
-      arm(0,-5,0,0);
-    const contact=arm(.61,contactReach,contactTilt);
-    const charge=arm(.663,chargeReach,chargeTilt);
-    const throwStart={...charge,offset:.68,easing:whip};
-    const crossing=arm(detach,swingReach,swingTilt,1,whip);
-    const flight=1360,options={duration:flight,delay:fromDock?0:delay,fill:'both'};
-    const handFrames=[
-      first,arm(.14,Math.min(38,feelReach),0),
-      arm(.245,feelReach-7,-side*maxTilt*.85),arm(.27,feelReach,-side*maxTilt*.85),
-      stretch(arm(.34,feelReach,-side*maxTilt*.85),1,1.035),
-      arm(.445,feelReach-7,side*maxTilt*.9),arm(.47,feelReach,side*maxTilt*.9),
-      stretch(arm(.54,feelReach,side*maxTilt*.9),1,1.035),
-      ...(deepReach?[arm(.56,reachAt(depth,side*maxTilt*.9),side*maxTilt*.9)]:[]),
-      contact,stretch(charge,1.055,.95),stretch(throwStart,1.055,.95),
-      stretch(crossing,.965,1.05),
-      arm(.85,-22,0,0),arm(1,-5,0,0)
+    const duration=600,options={duration,fill:'both'};
+    const smooth='cubic-bezier(.37,0,.28,1)',lift='cubic-bezier(.22,1,.36,1)';
+    function animate(node,frames){
+      const animation=node.animate(frames,options);
+      s.animations.push(animation);
+      return animation;
+    }
+    const key=(ms,transform,opacity=1,easing=smooth)=>({offset:ms/duration,transform,opacity,easing});
+    const radius=size*.92;
+    // Rotate before extending. The wrist always passes through the slit, and the
+    // icon uses the same polar coordinates until the fingers let go.
+    const swing=(angle,r)=>`rotate(${angle}deg) translateY(${r}px)`;
+    const clasp=[
+      [180,18,radius,1,-10,smooth],
+      [214,23,radius+3,.95,-10,'ease-in'],
+      [240,14,radius+3,1.02,-6,'cubic-bezier(.25,.38,.62,.8)'],
+      [280,-32,radius+3,1,4,lift]
     ];
-    const sweep=hand.animate(handFrames,options);
-    // Use the same compositor timeline for the paper shadow, so it cannot lag behind the hand.
-    const shade=shadowHand.animate(handFrames,options);
-    const shadeContact=shadowInk.animate([
-      {offset:0,opacity:0},{offset:.067,opacity:0,easing:'ease-out'},{offset:.155,opacity:1},
-      {offset:.675,opacity:1,easing:'ease-in'},{offset:.701,opacity:0},{offset:1,opacity:0}
-    ],options);
-    const toss=symbol.animate([
-      pose(0,iconX,grip,0,fromNotice?1:0),
-      ...(movesIcon?[pose(.52,iconX,grip,0,fromNotice?1:0),pose(.54,iconX,grip,0)]:
-        [pose(.607,attach,grip,0,fromNotice?1:0)]),
-      contact,
-      stretch(charge,1.06,.92),stretch(throwStart,1.06,.92),stretch(crossing,.94,1.08),
-      stretch(pose(.835,(swingX+landX)/2+13,(swingY+landY)/2-20,-7,1,whip),.94,1.08),
-      stretch(pose(.90,landX,landY,0,1),1.07,1.04),
-      stretch(pose(1,landX,landY,0,0),1.78,1.64)
-    ],options);
-    const edge=wrist.animate([
-      {offset:0,clipPath:`inset(${seam}px 0 0)`},
-      {offset:.68,clipPath:`inset(${seam}px 0 0)`},
-      {offset:.75,clipPath:`inset(${raisedSeam}px 0 0)`},
-      {offset:1,clipPath:`inset(${raisedSeam}px 0 0)`}
-    ],options);
-    const source=tray.animate([
-      {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
-      {offset:movesIcon ? .54 : .61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
-    ],options);
-    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay:options.delay});
-    s.animations.push(sweep,shade,shadeContact,toss,edge,source,cue);
-    animateSeamGlow(s,sweep,box,options.delay,flight);
-    cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
+    const held=icon=>clasp.map(([ms,angle,r,scale,tilt,easing])=>
+      key(ms,`${swing(angle,r)} rotate(${icon?tilt-angle:0}deg) scale(${scale})`,1,easing));
+    const handFrames=[
+      key(0,swing(-21,-5),0),key(38,swing(-21,-5),0,'ease-in'),
+      key(78,swing(-15,size*.26),1,'cubic-bezier(.29,.49,.36,1)'),
+      ...held(false),key(420,swing(-48,radius+3),1,'ease-out'),
+      key(450,swing(-50,radius+1),1,'cubic-bezier(.46,0,.4,1)'),
+      key(558,swing(-9,6),1),
+      key(580,swing(-5,-4),0),key(duration,swing(0,-5),0)
+    ];
+    const sweep=animate(hand,handFrames);
+    animate(shadowHand,handFrames);
+    animate(shadowInk,[{opacity:0},{offset:.08,opacity:0},{offset:.28,opacity:.85},
+      {offset:.38,opacity:1},{offset:.62,opacity:.35},{offset:.91,opacity:0},{opacity:0}]);
+    const fingers=hand.querySelector('path');
+    const shape=d=>`path("${d.replace(/\s+/g,' ')}")`;
+    const open=shape(fingers.getAttribute('d')),pinch=shape(fingers.dataset.grip);
+    animate(fingers,[{d:open},{offset:.245,d:open,easing:smooth},{offset:.36,d:pinch},
+      {offset:.43,d:pinch,easing:smooth},{offset:.58,d:open},{d:open}]);
+    animate(slit,[key(0,'scaleX(0)',0),key(30,'scaleX(0)',0),
+      key(96,'scaleX(1)',.96),key(220,'scaleX(.92)',.84),
+      key(310,'scaleX(1.12)'),key(480,'scaleX(.98)',.85),key(duration,'scaleX(0)',0)]);
+
+    const iconX=app.left+app.width/2-ox,iconY=app.top+8-oy;
+    const landX=frame.left-ox+frame.width/2,landY=frame.top-oy+frame.height/2-(app.height/2-8)*.56;
+    const tip=([,angle,r])=>{
+      const a=angle*Math.PI/180;
+      return [shoulder-r*Math.sin(a),seam+r*Math.cos(a)];
+    };
+    const [catchX,catchY]=tip(clasp[0]),[startX,startY]=tip(clasp.at(-1));
+    // Sample the two free arcs only. The compositor interpolates the shared
+    // rotations in between, including the little compression at contact.
+    const pose=(ms,x,y,angle,scale=1,opacity=1)=>key(ms,
+      `translate(${x-shoulder}px,${y-seam}px) rotate(${angle}deg) scale(${scale})`,opacity,'linear');
+    const toss=[];
+    for(let i=0;i<18;i++){
+      const t=i/18,u=t*t*(3-2*t);
+      toss.push(pose(i*10,iconX+(catchX-iconX)*u,iconY+(catchY-iconY)*u-24*u*(1-u),-10*u));
+    }
+    toss.push(...held(true));
+    // A short outward tangent clears the face before the icon sails over it.
+    const control=Math.min(box.width-app.width/2-4,startX+32);
+    for(let i=1;i<=14;i++){
+      const t=i/14,u=1-t;
+      const x=u*u*startX+2*u*t*control+t*t*landX;
+      const y=u*u*startY+2*u*t*(landY+12)+t*t*landY;
+      toss.push(pose(280+i*10,x,y,4*u*u,1+.09*Math.sin(Math.PI*t)-.44*t*t,Math.min(1,u*3)));
+    }
+    toss.push(pose(duration,landX,landY,0,.56,0));
+    animate(symbol,toss);
+    animate(symbol,[{zIndex:0,easing:'steps(1,end)'},{offset:.47,zIndex:2},{zIndex:2}]);
+    eyes.depart(animate,key,iconX-center,catchX-center,startX-center);
+    animate($('#seamMouth path'),[mouthPath(mouthRest,0),mouthPath(mouthRest,.44),
+      {...mouthPath('M2 6 Q14 12 26 6',.71),easing:smooth},mouthPath(mouthRest,1)]);
+    s.cue=layer.animate([{opacity:1},{opacity:1}],{duration:420});
+    s.cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
     sweep.finished.then(()=>{
       if(session===s){
         s.hand=false;
@@ -952,12 +910,21 @@ export function windowSwitch(close,restoreTarget){
       }
     },()=>{});
   }
+
+  // A second choice can still replace a pending target. Leave its sheet open
+  // until selection or dismissal so a pointerdown cannot swallow that click.
+  $('#screen').addEventListener('pointerdown',()=>{
+    if(!session?.hand)return;
+    session.hand=false;
+    removeArtwork(session,true);
+    if(!tray.classList.contains('is-shown'))release(session);
+  },{capture:true,passive:true});
   addEventListener('resize',()=>{
     if(!session?.hand)return;
     session.hand=false;removeArtwork(session,true);release(session);
   });
   return {play,cancel,get holding(){return !frozen.hidden},get blocking(){return !!session&&!session.revealed},
-    get playing(){return !!session?.hand&&!session.released},
+    get playing(){return !!session&&!session.released},
     layout(id,commit){
       if(session?.id===id&&!session.released){session.layout=commit;return}
       commit();

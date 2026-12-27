@@ -220,15 +220,12 @@ small { font-size: 12px; }
 #focusReticle::after { width: 1px; height: 12px; }
 #plane.switch-concealed { opacity: 0; }
 #switchStill { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
-#switchMotion { position: absolute; inset: 0; z-index: 23; pointer-events: none; }
+#switchMotion { position: absolute; inset: 0; z-index: 26; pointer-events: none; }
 .switch-wrist { position: absolute; inset: 0; z-index: 1; clip-path: inset(var(--wrist-seam) 0 0); }
 .switch-hand, .switch-shadow-hand, .switch-symbol { position: absolute; top: 0; left: 0; }
 .switch-hand, .switch-shadow-hand { overflow: visible; transform-origin: 50% 100%; }
-.switch-hand-shape {
-  transform: scaleX(var(--hand-facing, 1)); transform-box: view-box; transform-origin: center;
-}
 :root[data-appearance="dark"] .switch-hand {
-  stroke: #d5d5d5; stroke-width: 1.24; stroke-linejoin: round; paint-order: stroke;
+  stroke: #d5d5d5; stroke-width: 2.3; stroke-linejoin: round; paint-order: stroke;
 }
 .switch-shadow, .switch-shadow-ink { position: absolute; inset: 0; }
 .switch-shadow { opacity: .24; }
@@ -240,11 +237,14 @@ small { font-size: 12px; }
 }
 .switch-seam-halo { opacity: .22; }
 :root[data-appearance="dark"] .switch-shadow { opacity: .67; }
-:root[data-appearance="dark"] .switch-seam-halo { opacity: .32; }
-.switch-symbol { display: grid; place-items: center; color: var(--ink); transform-origin: 50% 8px; }
+:root[data-appearance="dark"] .switch-seam-halo { opacity: .58; }
+.switch-symbol {
+  display: grid; place-items: center; color: var(--ink); transform-origin: 50% 8px;
+  filter: drop-shadow(0 1px 2px #0002);
+}
 .switch-symbol .win-icon, .switch-symbol .win-icon .ico { width: 100%; height: 100%; }
 #filmstripTray .switch-source > .win-icon {
-  opacity: var(--switch-source-opacity,1);
+  opacity: 0;
 }
 #pad, #trackpad, #split, #dockGrip, .sh-handle { touch-action: none; }
 #hint, #stateCard { position: absolute; border-radius: 14px; padding: 8px 12px; }
@@ -292,7 +292,6 @@ small { font-size: 12px; }
   transform: translate(var(--eyes-x,0px), var(--eyes-y,0px));
   transition: transform 170ms var(--ease-standard);
 }
-#seamEyes.is-glancing .seam-eyes-gaze { transition-duration: 66ms; }
 #seamEyes:is([data-expression="waiting"],[data-expression="reconnecting"]) .seam-eyes-gaze { animation: seam-search 3.2s ease-in-out infinite; }
 @keyframes seam-search {
   0%,100% { transform: translateX(calc(-1 * var(--eyes-search))); }
@@ -370,7 +369,7 @@ small { font-size: 12px; }
 
 /* Retain the resize grip geometry while the painted mouth rests independently. */
 #work:not(.split-dragging) #split:not(:active)::before { clip-path: inset(100%); }
-#work.split-dragging #seamMouth, #split:is(:active,.switch-retreat) + #seamMouth,
+#work.split-dragging #seamMouth, #split:active + #seamMouth,
 #work[inert] #seamMouth { visibility: hidden; }
 #seamEyes[data-expression="locked"] .seam-eyes-expression { transform: translateY(1px) scaleY(.65); }
 #island {

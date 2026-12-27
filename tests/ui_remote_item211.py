@@ -44,45 +44,49 @@ def assert_app_icon(badge, radius='25%'):
 
 def assert_eye_clearance(frames):
     live = [frame for frame in frames if frame['opacity'] > .02]
-    assert any(0 <= frame['phase'] <= .18 for frame in live), live
-    assert any(.775 <= frame['phase'] <= .85 for frame in live), live
+    assert any(frame['phase'] < .3 for frame in live)
+    assert any(frame['phase'] > .72 for frame in live)
     slit = [frame['slitX'] for frame in live]
-    assert max(slit) - min(slit) <= 6, slit
-    searching = [frame['tilt'] for frame in live if .15 <= frame['phase'] <= .54]
-    assert min(searching) < -2 and max(searching) > 2 and max(searching)-min(searching) >= 8, searching
+    assert max(slit) - min(slit) <= 6, (min(slit),max(slit))
     for frame in live:
         hand, eyes = frame['hand'], frame['eyeBox']
         assert frame['eyeOpacity'] > .94 and eyes['width'] > 0, frame
-        horizontal = hand['right'] <= eyes['left'] or hand['left'] >= eyes['right']
-        vertical = hand['bottom'] <= eyes['top'] or hand['top'] >= eyes['bottom']
-        assert horizontal or vertical, frame
-        if frame['phase'] <= .18 or frame['phase'] >= .775:
-            assert horizontal, frame
-        assert abs(frame['slitX'] - (eyes['left'] + eyes['right']) / 2) >= 63, frame
-    assert any(abs(frame['gaze']) >= 1 and (frame['gaze'] > 0) ==
-               (frame['slitX'] >= frame['eyeBox']['right']) for frame in live), live
+        assert hand['left'] > eyes['right'] and frame['slitX'] - (eyes['left']+eyes['right'])/2 >= 63, frame
+    assert any(frame['gaze'] > 1 for frame in live)
 
 
-def assert_inward_thumb(frames, side):
-    reaching = [frame for frame in frames if .14 <= frame['phase'] <= .68 and frame['opacity'] > .9]
-    assert reaching
-    for frame in reaching:
-        center = frame['eyeBox']['left'] + frame['eyeBox']['width'] / 2
-        assert (frame['slitX'] - center) * side > 0, frame
-        offsets = frame['thumbOffsets']
-        assert len(offsets) == 2 and all(offset * side < -3 for offset in offsets), frame
+def assert_right_swing(frames):
+    assert_eye_clearance(frames)
+    for frame in frames:
+        assert 560 <= frame['duration'] <= 620 and frame['delay'] == 0
+        assert frame['rightHand'] and frame['hand']['right'] < frame['width'], frame
+    slit = [frame['slitY'] for frame in frames]
+    assert max(slit) - min(slit) <= 6
+    # The wrist turns around a single pivot. Verify both radius and curvature
+    # using rendered coordinates, independent of the authored keyframes.
+    arc = [f for f in frames if .36 <= f['phase'] <= .7]
+    radii = [math.hypot(*f['tip']) for f in arc]
+    assert max(radii)-min(radii) < 1 and min(radii) > 30, radii
+    a,b = arc[0]['tip'],arc[-1]['tip']
+    assert b[0]-a[0] > 38 and a[1]-b[1] > 7, (a,b)
+    sag = max(abs((x-a[0])*(b[1]-a[1])-(y-a[1])*(b[0]-a[0]))/math.dist(a,b) for x,y in (f['tip'] for f in arc))
+    assert sag > 5, sag
+    start, grip, pinch, lift, peak = (frames[i] for i in (0,15,18,20,35))
+    assert grip['icon'][0] > grip['eyeBox']['right'] and grip['icon'][1] < start['icon'][1], grip
+    assert abs(grip['angle']+10)<1 and .94<pinch['scale']<.96 and 1.01<lift['scale']<1.03
+    assert pinch['span'] < grip['span']-3 and peak['span'] > pinch['span']+3
+    assert grip['lookY']>1 and peak['lookY']<-1 and abs(frames[-1]['lookY'])<.1
+    assert math.dist(peak['icon'],peak['target']) < 2, peak
+    assert peak['smile'] != start['smile']
 
 
 def sample_held_hand(page):
     return page.evaluate("""async() => {
       const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
       const slit=document.querySelector('.switch-seam');
-      const shapes=[...document.querySelectorAll('.switch-hand-shape')];
-      const thumbOffset=shape=>{
-        const m=shape.getScreenCTM();
-        // Compare the thumb tip and the palm center at the same SVG height.
-        return new DOMPoint(14,92).matrixTransform(m).x-new DOMPoint(76,92).matrixTransform(m).x;
-      };
+      const art=document.querySelector('#switchHandArt path'),icon=document.querySelector('.switch-symbol');
+      const shadow=document.querySelector('.switch-shadow-hand use');
+      const stage=document.querySelector('#stage').getBoundingClientRect();
       const [sweep]=hand.getAnimations(), {duration}=sweep.effect.getTiming();
       const cue=document.querySelector('#switchMotion').getAnimations()[0];
       const {animations}=heldSwitch, times=animations.map(a=>a.currentTime), frames=[];
@@ -96,7 +100,17 @@ def sample_held_hand(page):
         const m=new DOMMatrix(getComputedStyle(hand).transform),slitBox=slit.getBoundingClientRect();
         frames.push({phase,hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
           tilt:Math.atan2(m.b,m.a)*180/Math.PI,
-          thumbOffsets:shapes.map(thumbOffset),
+          duration,delay:sweep.effect.getTiming().delay,width:innerWidth,
+          rightHand:art.getScreenCTM().a>0&&shadow.getScreenCTM().a>0&&art.getBBox().x<16,
+          span:art.getBBox().width,tip:[m.m41,m.m42],scale:Math.hypot(m.a,m.b),
+          slitY:slitBox.top+slitBox.height/2,
+          target:[stage.x+stage.width/2,stage.y+stage.height/2],
+          icon:[icon.getBoundingClientRect().x+icon.getBoundingClientRect().width/2,
+                icon.getBoundingClientRect().y+icon.getBoundingClientRect().height/2],
+          angle:Math.atan2(new DOMMatrix(getComputedStyle(icon).transform).b,
+            new DOMMatrix(getComputedStyle(icon).transform).a)*180/Math.PI,
+          lookY:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m42,
+          smile:getComputedStyle(document.querySelector('#seamMouth path')).d,
           eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
           gaze:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m41});
       }
@@ -476,6 +490,26 @@ def pending_switch(page):
     return previous, request
 
 
+def check_picker_swing(browser):
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+    try:
+        hold_next_switch(page)
+        _, request = pending_switch(page)
+        assert request['windowId'] == 'browser'
+        page.wait_for_function('()=>heldSwitch')
+        assert page.evaluate('heldSwitch.artwork.every(a=>a.currentTime===0)')
+        frames = sample_held_hand(page)
+        assert_right_swing(frames)
+        assert page.locator('#switchMotion').evaluate("el=>getComputedStyle(el).pointerEvents==='none'")
+        page.evaluate('()=>heldSwitch.animations.forEach(a=>a.currentTime=195)')
+        page.locator('#windowSearch').tap()
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#windowSearch')).to_be_focused()
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 def check_protected_switch(browser):
     for status in ({'type': 'pong', 'mediaProtected': True},
                    {'type': 'targetSelected', 'targetState': 'protected', 'statusSeq': 1, 'mediaProtected': True}):
@@ -691,10 +725,10 @@ def check_feel(browser, output, settings_shots=()):
         assert_eye_clearance([frame for frame in frames if frame['phase'] is not None])
         # The release cue and the sweep are sampled on separate compositor clocks.
         handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
-        assert handoff['phase'] >= .775 - 20 / 1360, handoff
+        assert handoff['phase'] >= .7 - 20 / 600, handoff
         before_throw = [frame for frame in frames if frame['phase'] is not None and
-                        0 <= frame['phase'] < .775 and not frame['closing']]
-        assert len(before_throw) >= 20
+                        0 <= frame['phase'] < .7 and not frame['closing']]
+        assert len(before_throw) >= 8
         assert len({tuple(frame['pixel']) for frame in before_throw}) == 1
         assert all(frame['pixel'][3] == 255 and frame['concealed'] for frame in before_throw)
         assert any(frame['next'] and frame['phase'] < .61 for frame in before_throw)
@@ -1447,6 +1481,55 @@ def check_theme_and_tray(browser, output=None):
         context.close()
 
 
+def record_notice(page, notification, output):
+    # Seek the live Chrome animations at 30 fps so PNG readback never drops a gesture.
+    cdp = page.context.new_cdp_session(page)
+    cdp.send('Animation.enable')
+    cdp.send('Animation.setPlaybackRate', {'playbackRate': 0})
+    frames, durations = [], []
+
+    def capture(ms, delay):
+        page.evaluate("""async time=>{
+          for(const animation of document.getAnimations()){
+            const {endTime}=animation.effect.getComputedTiming();
+            if(!Number.isFinite(endTime))continue;
+            const elapsed=animation.effect.target.id==='plane'?time-420:time;
+            if(elapsed>=endTime)animation.finish();
+            else animation.currentTime=Math.max(0,elapsed);
+          }
+          await new Promise(requestAnimationFrame);
+        }""", ms)
+        frame = Image.open(BytesIO(page.screenshot(clip=dict(x=0, y=0, width=390, height=370)))).convert('RGB')
+        assert frame.size == (780, 740)
+        frames.append(frame.quantize(colors=256))
+        durations.append(delay)
+
+    try:
+        capture(0, 240)
+        page.evaluate('deliver', notification)
+        assert_app_icon(page.locator('#dynamicPill .pill-icon'), '10px')
+        for i in range(13):
+            capture(i*1000/30, (30,40,30)[i%3])
+        capture(460, 520)
+        box = page.locator('#dynamicPill').bounding_box()
+        page.touchscreen.tap(box['x'] + box['width']/2, box['y'] + box['height']/2)
+        assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
+        command = page.evaluate("()=>commands.findLast(m=>m.type==='selectTarget')")
+        assert command['windowId'] == notification['windowId']
+        page.evaluate('deliver', dict(command, type='targetSelected', epoch=14))
+        page.evaluate('async mediaEpoch=>feed(await records({id:1,mediaEpoch,epoch:14}))', command['media_epoch'])
+        expect(page.locator('#plane canvas')).to_be_visible()
+        for i in range(21):
+            capture(i*1000/30, (30,40,30)[i%3])
+        capture(750, 400)
+        expect(page.locator('#switchMotion')).to_be_hidden()
+    finally:
+        cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
+        cdp.detach()
+    frames[0].save(output / '03-mouth-expressions-loop.gif', save_all=True,
+                   append_images=frames[1:], duration=durations, loop=0)
+
+
 def check_notification_island(browser, output=None):
     context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
@@ -1617,9 +1700,8 @@ def check_notification_island(browser, output=None):
         expect(page.locator('#switchMotion')).to_be_visible()
         page.wait_for_function('()=>heldSwitch')
         assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
-        left = sample_held_hand(page)
-        assert_eye_clearance(left)
-        assert_inward_thumb(left, -1)
+        notice = sample_held_hand(page)
+        assert_right_swing(notice)
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         def finish_switch(window_id, epoch):
@@ -1640,66 +1722,22 @@ def check_notification_island(browser, output=None):
         pill.tap()
         page.wait_for_function('()=>heldSwitch')
         right = sample_held_hand(page)
-        assert_eye_clearance(right)
-        assert_inward_thumb(right, 1)
+        assert_right_swing(right)
+        assert abs(notice[15]['slitX']-right[15]['slitX']) < 1
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
         finish_switch('editor', 13)
         pill.evaluate("el=>el.removeAttribute('dir')")
-        cdp = context.new_cdp_session(page)
-        recording = []
         if output:
-            capturing = False
-            viewport = page.viewport_size
-            clip = {'x': 0, 'y': 0, **viewport, 'scale': page.evaluate('devicePixelRatio')}
-
-            def capture(frame):
-                nonlocal capturing
-                try:
-                    if not capturing:
-                        capturing = True
-                        try:
-                            # Screencast supplies compositor timestamps at CSS resolution.
-                            # Capture directly from the surface to keep both device pixels.
-                            pixels = cdp.send('Page.captureScreenshot', {'format': 'png', 'clip': clip})['data']
-                            recording.append((frame['metadata']['timestamp'], base64.b64decode(pixels)))
-                        finally:
-                            capturing = False
-                finally:
-                    cdp.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
-
-            cdp.on('Page.screencastFrame', capture)
-            cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 25, 'maxWidth': 195,
-                                             'maxHeight': 422, 'everyNthFrame': 2})
-
-        if output:
-            page.wait_for_timeout(170)
-            page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果',
-                                      'windowId': 'terminal'})
-            settle(island)
-            page.wait_for_timeout(220)
-            pill.tap()
-            assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
-            finish_switch('terminal', 14)
+            record_notice(page, {**notification, 'body': '任务已完成，点击查看结果', 'windowId': 'terminal'}, output)
         page.evaluate("()=>{window.oldControl=ctl;ctl.onclose({code:1006})}")
         expect(pill).to_have_text('正在重连电脑…')
         assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().iterations===Infinity)")
         page.wait_for_function("()=>ctl!==oldControl")
-        if output:
-            page.wait_for_timeout(300)
         page.evaluate('deliver', listing)
         expect(pill).to_have_text('连接已恢复')
         assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().duration===380)")
-        if output:
-            page.wait_for_timeout(520)
         lock()
         expect(pill).to_have_text('电脑已锁定')
-        if output:
-            page.wait_for_timeout(480)
-            cdp.remove_listener('Page.screencastFrame', capture)
-            cdp.send('Page.stopScreencast')
-            page.wait_for_timeout(100)
-            assert Image.open(BytesIO(recording[0][1])).size == (780, 1688)
-            save_feel_loop(recording, output / '03-mouth-expressions-loop.gif')
         assert not errors, errors
     finally:
         context.close()
@@ -1945,6 +1983,7 @@ if __name__ == '__main__':
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
         check_private_media(chrome)
+        check_picker_swing(chrome)
         check_protected_switch(chrome)
         check_cancelled_switch(chrome)
         check_host_protection_during_rollback(chrome)
