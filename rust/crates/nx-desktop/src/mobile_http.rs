@@ -181,9 +181,12 @@ pub struct Response {
 }
 impl Response {
     pub(crate) fn json(code: u16, data: Json) -> Self {
+        Self::json_bytes(code, data.to_bytes().unwrap_or_else(|_| b"{}".to_vec()))
+    }
+    fn json_bytes(code: u16, body: Vec<u8>) -> Self {
         Self {
             code,
-            body: data.to_bytes().unwrap_or_else(|_| b"{}".to_vec()),
+            body,
             secret: None,
             clear_cookie: false,
             upgrade: None,
@@ -1767,6 +1770,92 @@ fn compact_large_status(status: &mut Json) {
     }
 }
 
+// Slot::answer adds a 12-byte nonce and a 16-byte GCM tag. Measure the
+// complete status, including capabilities, before applying the relay limit.
+const RELAY_STATUS_LIMIT: usize = 32_720 - 12 - 16;
+
+fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
+    let Ok(body) = status.to_bytes() else {
+        return Response::error(500);
+    };
+    if input.mode != Mode::Relay || body.len() < RELAY_STATUS_LIMIT {
+        return Response::json_bytes(200, body);
+    }
+
+    // Web renders current directly and needs a name and labelled windows
+    // on every candidate. Keep the same eight-character anonymous prefix.
+    let captured = status.int_at("capturedAt");
+    let compact = |account: &mut Json| {
+        account.remove("plan");
+        // Projection inherits capturedAt only for an identical sample.
+        if account.int_at("updatedAt") == captured {
+            account.remove("updatedAt");
+        }
+        if let Some(id) = account.str_at("id") {
+            account.set("name", format!("{id:.8}").into());
+        }
+        // Json::Float serializes a full window as 100.0 rather than 100.
+        if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
+            for window in windows {
+                if let Some(n) = window.number_at("remaining").filter(|n| n.fract() == 0.0) {
+                    window.set("remaining", Json::Int(n as i64));
+                }
+            }
+        }
+    };
+    if let Some(current) = status.get_mut("current") {
+        compact(current);
+        for field in ["accountRef", "current", "available"] {
+            current.remove(field);
+        }
+    }
+    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        accounts.iter_mut().for_each(compact);
+    }
+    let Ok(body) = status.to_bytes() else {
+        return Response::error(500);
+    };
+    if body.len() < RELAY_STATUS_LIMIT {
+        return Response::json_bytes(200, body);
+    }
+    // The Web status GET includes csrf and renders the supplied labels.
+    // Native ledger reads omit it and derive labels from durationMins and
+    // names from account order. This selects presentation only, not access.
+    let web = input.csrf.is_some();
+    for field in ["usage", "lastSwitch", "provider_savings"] {
+        if status.get(field) == Some(&Json::Null) {
+            status.remove(field);
+        }
+    }
+    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        for account in accounts {
+            if account.bool_at("current") == Some(true) {
+                continue;
+            }
+            if !web {
+                account.remove("name");
+            }
+            if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
+                for window in windows {
+                    if !web {
+                        window.remove("label");
+                    } else if matches!(window.int_at("durationMins"), Some(300 | 10080)) {
+                        window.remove("durationMins");
+                    }
+                }
+            }
+        }
+    }
+    let response = Response::json(200, status);
+    if response.body.len() >= RELAY_STATUS_LIMIT {
+        return Response::json(
+            413,
+            Json::object([("ok", false.into()), ("error", "status_too_large".into())]),
+        );
+    }
+    response
+}
+
 fn plan_label(plan: &str) -> &'static str {
     match plan {
         "plus" => "Plus",
@@ -2165,7 +2254,7 @@ fn dispatch_authenticated(
                     ("relayPreviewV1", true.into()),
                 ]),
             );
-            Response::json(200, status)
+            status_response(&input, status)
         }
         "/v2/providers/refresh" => {
             let Some(id) = input.data.str_at("providerId").filter(|id| {

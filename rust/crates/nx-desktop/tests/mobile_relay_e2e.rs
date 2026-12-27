@@ -12,6 +12,7 @@ const HOST: &str = "127.0.0.1:8767";
 #[derive(Default)]
 struct FixtureDesktop {
     pool: usize,
+    staggered_providers: Option<Json>,
     writes: usize,
     resume: bool,
     mismatch: bool,
@@ -32,11 +33,17 @@ impl Desktop for FixtureDesktop {
         if self.pool > 0 {
             let accounts = (0..self.pool)
                 .map(|i| {
+                    let age = if self.staggered_providers.is_some() {
+                        2 * (self.pool - 1 - i) as i64
+                    } else {
+                        0
+                    };
                     Json::object([
                         ("email", format!("person{i}@example.invalid").into()),
                         ("alias", format!("Sensitive customer {i}").into()),
-                        ("plan", "business".into()),
-                        ("fetched_at", 1_798_042_200.into()),
+                        ("token", "fixture-secret".into()),
+                        ("plan", "plus".into()),
+                        ("fetched_at", (1_798_042_200 - age).into()),
                         (
                             "windows",
                             Json::Array(
@@ -56,6 +63,12 @@ impl Desktop for FixtureDesktop {
                 .collect();
             return Json::object([
                 ("current", "person0@example.invalid".into()),
+                ("next", "person1@example.invalid".into()),
+                ("autoNext", "person1@example.invalid".into()),
+                (
+                    "provider_accounts",
+                    self.staggered_providers.clone().unwrap_or_default(),
+                ),
                 ("accounts", Json::Array(accounts)),
             ]);
         }
@@ -1135,6 +1148,14 @@ mod relay {
             let nonce = [seq as u8; 16];
             let boxed = phone.slot.seal_request(path, seq, nonce, &request).unwrap();
             let (code, body) = self.exchange(phone, path, &boxed);
+            if path == "/v2/status" && self.desktop.pool > 0 {
+                let pool = self.desktop.pool;
+                eprintln!(
+                    "status: {pool} accounts, HTTP {code}, {} encrypted bytes",
+                    body.len()
+                );
+                assert!(body.len() < 32_720);
+            }
             let decoded = phone
                 .slot
                 .open_response(path, seq, nonce, code, &encode(&body))
@@ -1402,17 +1423,112 @@ mod relay {
 
     #[test]
     fn encrypted_roundtrip_against_nx_relay() {
-        encrypted_roundtrip(0);
+        encrypted_roundtrip(0, 200);
     }
 
     #[test]
-    fn encrypted_status_fits_65_dual_window_accounts() {
-        for count in [65, 80, 100] {
-            encrypted_roundtrip(count);
+    fn encrypted_status_fits_dual_window_accounts() {
+        for count in [65, 80, 100, 108, 109, 128] {
+            encrypted_roundtrip(count, 200);
         }
     }
 
-    fn encrypted_roundtrip(pool: usize) {
+    #[test]
+    fn encrypted_status_reports_capacity_instead_of_truncating() {
+        encrypted_roundtrip(256, 413);
+    }
+
+    fn staggered_status(
+        carrier: &mut Host,
+        phone: &mut Phone<'_>,
+        session: &Json,
+        baseline: &Json,
+    ) {
+        let mut provider = Json::parse(
+            r#"{
+            "id":"0123456789abcdef0123456789abcdef","provider":"deepseek",
+            "account":"private@example.invalid","region":"cn",
+            "refreshing":false,"status":"pending","snapshot":null
+        }"#,
+        )
+        .unwrap();
+        let pending = provider.clone();
+        provider.set("status", "ok".into());
+        provider.set(
+            "snapshot",
+            Json::parse(
+                r#"{
+            "captured_at":1798042200,"stale":false,"delayed":false,
+            "available_for_api":true,"billing":null,"wallets":[{
+                "available":{"currency":"CNY","amount":"12.34"},
+                "purchased":{"currency":"CNY","amount":"10"},
+                "granted":{"currency":"CNY","amount":"2.34"}
+            }]
+        }"#,
+            )
+            .unwrap(),
+        );
+        let mut seq = 6;
+        let original = baseline.get("accounts").unwrap().as_array().unwrap();
+        for providers in [vec![], vec![pending], vec![provider]] {
+            carrier.desktop.staggered_providers = Some(Json::Array(providers.clone()));
+            for csrf in [None, Some(session.str_at("csrf").unwrap())] {
+                let (code, status) = carrier.call(
+                    phone,
+                    "/v2/status",
+                    seq,
+                    payload(Json::parse("{}").unwrap(), csrf, None),
+                );
+                seq += 1;
+                assert_eq!(code, 200);
+                let rows = status.get("accounts").unwrap().as_array().unwrap();
+                assert_eq!(rows.len(), original.len());
+                assert_eq!(status.int_at("capturedAt"), Some(1_798_042_200));
+                assert_eq!(
+                    status.get("current").unwrap().int_at("updatedAt"),
+                    Some(1_798_041_946)
+                );
+                for key in ["currentId", "nextId", "autoNextId"] {
+                    assert_eq!(status.str_at(key), baseline.str_at(key));
+                }
+                for (i, (row, expected)) in rows.iter().zip(original).enumerate() {
+                    assert_eq!(
+                        row.int_at("updatedAt").or(status.int_at("capturedAt")),
+                        Some(1_798_041_946 + 2 * i as i64)
+                    );
+                    for key in ["id", "accountRef"] {
+                        assert_eq!(row.str_at(key), expected.str_at(key));
+                    }
+                    let windows = row.get("windows").unwrap().as_array().unwrap();
+                    assert_eq!(windows.len(), 2);
+                    if csrf.is_some() {
+                        assert_eq!(row.str_at("name"), expected.str_at("name"));
+                    }
+                    for (w, minutes) in windows.iter().zip([300, 10080]) {
+                        assert_eq!(w.number_at("remaining"), Some(87.7));
+                        assert_eq!(w.int_at("resetsAt"), Some(1_798_042_200 + minutes * 60));
+                        if csrf.is_some() {
+                            assert_eq!(
+                                w.str_at("label"),
+                                Some(if minutes == 300 { "5h" } else { "周" })
+                            );
+                        } else {
+                            assert_eq!(w.int_at("durationMins"), Some(minutes));
+                        }
+                    }
+                }
+                let projected = status.get("provider_accounts").unwrap().as_array().unwrap();
+                assert_eq!(projected.len(), providers.len());
+                for (actual, expected) in projected.iter().zip(&providers) {
+                    assert_eq!(actual.str_at("status"), expected.str_at("status"));
+                    assert_eq!(actual.get("snapshot"), expected.get("snapshot"));
+                }
+                assert!(!status.to_compact().unwrap().contains('@'));
+            }
+        }
+    }
+
+    fn encrypted_roundtrip(pool: usize, expected_status: u16) {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
             nx_relay::crypto::random_base64url(10)
@@ -1516,29 +1632,59 @@ mod relay {
             4,
             payload(Json::parse("{}").unwrap(), None, None),
         );
-        assert_eq!(code, 200);
+        assert_eq!(code, expected_status, "pool={pool}");
+        if code == 413 {
+            assert_eq!(status.str_at("error"), Some("status_too_large"));
+            assert!(!status.contains_key("accounts"));
+            return;
+        }
         assert_eq!(status.bool_at("ok"), Some(true));
         if pool > 0 {
             assert_eq!(session.bool_at("write"), Some(false));
-            let size = status.to_bytes().unwrap().len();
-            eprintln!("encrypted status: {pool} accounts, {size} bytes");
-            assert!(size < 32720);
+            let raw = status.to_compact().unwrap();
+            assert!(
+                !raw.contains('@')
+                    && !raw.contains("Sensitive customer")
+                    && !raw.contains("fixture-secret")
+            );
             let rows = status.get("accounts").unwrap().as_array().unwrap();
             assert_eq!(rows.len(), pool);
             assert_eq!(rows[0].bool_at("current"), Some(true));
             assert_eq!(rows[0].str_at("id"), status.str_at("currentId"));
+            assert_eq!(rows[1].str_at("id"), status.str_at("nextId"));
+            assert_eq!(rows[1].str_at("id"), status.str_at("autoNextId"));
+            let recommendation = status.get("recommendation").unwrap();
+            assert_eq!(recommendation.bool_at("eligible"), Some(true));
+            assert_eq!(recommendation.int_at("expiresAt"), Some(1_798_042_800));
+            assert_eq!(recommendation.str_at("reasonCode"), Some("headroom"));
+            let current = status.get("current").unwrap();
+            assert_eq!(current.str_at("id"), rows[0].str_at("id"));
+            assert_eq!(current.str_at("name"), rows[0].str_at("name"));
+            assert_eq!(current.get("windows"), rows[0].get("windows"));
+            for field in ["id", "accountRef", "name"] {
+                let values: std::collections::HashSet<_> =
+                    rows.iter().filter_map(|row| row.str_at(field)).collect();
+                assert_eq!(values.len(), pool);
+                assert!(!values.contains(""));
+            }
             for row in rows {
-                assert_eq!(row.int_at("updatedAt"), Some(1_798_042_200));
+                assert_eq!(
+                    row.int_at("updatedAt").or(status.int_at("capturedAt")),
+                    Some(1_798_042_200)
+                );
                 assert_ne!(row.bool_at("available"), Some(false));
                 let windows = row.get("windows").unwrap().as_array().unwrap();
+                assert_eq!(windows.len(), 2);
                 for (w, duration) in windows.iter().zip([300, 10080]) {
                     assert_eq!(w.int_at("durationMins"), Some(duration));
+                    assert_eq!(
+                        w.str_at("label"),
+                        Some(if duration == 300 { "5h" } else { "周" })
+                    );
                     assert_eq!(w.number_at("remaining"), Some(87.7));
                     assert_eq!(w.int_at("resetsAt"), Some(1_798_042_200 + duration * 60));
                 }
             }
-            assert!(rows.iter().all(|a| a.str_at("accountRef").is_some()
-                && a.get("windows").unwrap().as_array().unwrap().len() == 2));
             assert_eq!(
                 carrier
                     .call(
@@ -1554,6 +1700,9 @@ mod relay {
                     .0,
                 200
             );
+            if pool == 128 {
+                staggered_status(&mut carrier, &mut phone, &session, &status);
+            }
             return;
         }
         let args = || {
