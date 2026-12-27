@@ -25,6 +25,8 @@ const paths = {
   search: '<circle cx="10.25" cy="10.25" r="6.9"/><path d="m15.5 15.5 4.6 4.6"/>',
   fileAdd: '<path d="m20.5 11.5-8.9 8.9a6 6 0 0 1-8.5-8.5l9.2-9.1a4 4 0 0 1 5.6 5.6L8.6 17.7a2 2 0 0 1-2.8-2.8l8.6-8.6"/>',
   shrink: '<path d="M3 9h4a2 2 0 0 0 2-2V3m6 0v4a2 2 0 0 0 2 2h4M3 15h4a2 2 0 0 1 2 2v4m6 0v-4a2 2 0 0 1 2-2h4"/>',
+  moon: '<path d="M20.8 14.7A9 9 0 0 1 9.3 3.2a9 9 0 1 0 11.5 11.5Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2m0 15v2M2.5 12h2m15 0h2M5.3 5.3l1.4 1.4m10.6 10.6 1.4 1.4m0-13.4-1.4 1.4M6.7 17.3l-1.4 1.4"/>',
   theme: '<circle cx="12" cy="12" r="8"/><path fill="currentColor" stroke="none" d="M12 4a8 8 0 0 1 0 16Z"/>',
   network: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
   keyboard: '<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M7 10h.01M10.33 10h.01M13.67 10h.01M17 10h.01M7 14h10"/>',

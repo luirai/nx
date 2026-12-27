@@ -209,7 +209,7 @@
       var x=from.left+from.width/2-to.left-to.width/2, y=from.top+from.height*13/32-to.top-to.height/2;
       logo.animate([{transform:'translate('+x+'px,'+y+'px) scale('+from.width/to.width+')'},{transform:'none'}],
         {duration:480,easing:'cubic-bezier(.19,.84,.25,1.06)'});
-      ['deviceIntro','homeSettings','appList'].forEach(function(id){
+      ['deviceIntro','homeTheme','homeSettings','appList'].forEach(function(id){
         document.getElementById(id).animate([{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'translateY(0)'}],
           {duration:320,delay:id==='appList'?50:140,fill:'backwards',easing:'cubic-bezier(.2,.77,.24,1)'});
       });
@@ -257,7 +257,8 @@
 </svg>
         <span id="deviceIntro"><strong id="deviceName">电脑</strong><small><span class="dot"></span><span id="deviceRoute">连接中</span></small></span>
       </button>
-      <button id="homeSettings" class="icon-button" type="button" data-open="overlaySheet" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button>
+      <div class="home-actions"><button id="homeTheme" class="icon-button" type="button" aria-label="切换外观"></button>
+      <button id="homeSettings" class="icon-button" type="button" data-open="overlaySheet" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button></div>
       <button id="pick" aria-label="选择窗口" aria-controls="filmstripTray" aria-haspopup="dialog" aria-expanded="false">
         <span id="activeIcon" aria-hidden="true"></span>
         <strong class="target-face"><span id="cTargetName">选择窗口</span><i data-icon="down"></i></strong>
@@ -284,11 +285,6 @@
         <span id="focusZoom" aria-hidden="true" hidden>2.0×</span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
         <small id="hint" role="status">请选择窗口</small>
-        <div id="targetNotice" hidden><span id="targetNoticeText" role="status"></span><div>
-          <button id="restoreWindow" class="btn-soft" hidden>恢复窗口</button>
-          <button id="otherWindow" class="btn-soft" data-open="filmstripTray" hidden>选择其他窗口</button>
-          <button id="wholeDesktop" class="btn-soft" hidden>整个桌面</button>
-        </div></div>
         <button class="privacy-curtain hidden" id="privacyCurtain"><i data-icon="privacy"></i>恢复画面</button>
       </div>
       <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
@@ -320,8 +316,7 @@
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
         <div id="splitControl">
           <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小，双击切换比例" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="84"></div>
-          <button id="dynamicPill" type="button" inert></button>
-          <span id="pillStatus" class="sr-only" role="status"></span>
+          <svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7 Q14 7 26 7"/></svg>
         </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
@@ -561,7 +556,11 @@
     <div class="switch-symbol"></div>
   </div>
   <input id="fileInput" type="file" multiple hidden>
-  <div class="toast" id="notice" role="status"></div>
+  <div id="island">
+    <div id="islandShape" aria-hidden="true"></div>
+    <button id="dynamicPill" type="button" hidden></button>
+    <span id="pillStatus" class="sr-only" role="status"></span>
+  </div>
 </main>
 <script type="module" src="./app.js?v=__NXV__" integrity="sha256-__SRI_app.js__"></script>
 </body></html>

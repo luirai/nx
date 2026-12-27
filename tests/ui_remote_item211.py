@@ -186,6 +186,10 @@ def check_bar_morph(page, take_shots):
     expect(page.locator('#plane canvas')).to_be_visible()
     settle(page.locator('#bar'))
     wait_bar(page, '#split', 28, 4)
+    assert split.locator('+ #seamMouth path').evaluate("""path=>{
+      const ink=path.getBBox(),stroke=parseFloat(getComputedStyle(path).strokeWidth);
+      return ink.width+stroke===28&&ink.height+stroke===4&&getComputedStyle(path).strokeLinecap==='round';
+    }""")
     base = bar_style(page, '#inputBar #pick', '::after')
     assert base[:3] == [28, 4, '999px'] and bar_style(page, '#split') == base
     photos = [shoot(page)] if take_shots else []
@@ -220,51 +224,43 @@ def check_bar_morph(page, take_shots):
         onActivate:action?()=>window.pillActivations=(window.pillActivations||0)+1:undefined});
     }""", BUILD)
     assert page.evaluate("showTestPill('文件已发送','file')")
-    page.wait_for_function("""()=>{
-      const s=getComputedStyle(document.querySelector('#split'),'::before');
-      return parseFloat(s.width)>35&&parseFloat(s.width)<165&&parseFloat(s.height)>5&&parseFloat(s.height)<28;
-    }""")
-    wait_bar(page, '#split', 195, 28)
-    expect(pill).to_have_css('opacity', '1')
+    shape = page.locator('#islandShape')
+    page.wait_for_function("""()=>document.querySelector('#islandShape').getAnimations().some(a=>{
+      const {progress}=a.effect.getComputedTiming();
+      return progress>0&&progress<1;
+    })""")
+    settle(shape)
+    assert 96 <= pill.bounding_box()['width'] < 160
+    assert pill.bounding_box()['height'] == 28
     expect(pill).to_have_text('文件已发送')
     expect(pill.locator('.ico')).to_be_visible()
     if take_shots:
         photos.append(shoot(page))
 
-    # Expiry must interpolate both dimensions before returning to the shared rest state.
-    page.wait_for_function("""()=>{
-      const s=getComputedStyle(document.querySelector('#split'),'::before');
-      return !document.querySelector('#splitControl').hasAttribute('data-announcing')&&
-        parseFloat(s.width)>29&&parseFloat(s.width)<194&&parseFloat(s.height)>4&&parseFloat(s.height)<28;
-    }""")
-    wait_bar(page, '#split', 28, 4)
     expect(pill).to_be_hidden()
+    settle(shape)
+    wait_bar(page, '#split', 28, 4)
 
     assert page.evaluate("showTestPill('项目文档有新通知','window', true)")
     expect(page.locator('#seamEyes')).to_have_class('is-visible')
-    assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===336)')
-    wait_bar(page, '#split', 195, 28)
-    expect(pill).to_have_css('opacity', '1')
+    assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===160)')
+    settle(page.locator('#island'))
     if take_shots:
-        assert page.evaluate("showTestPill('项目文档有新通知','window',true)")
-        page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
-          document.querySelector('.seam-eyes-lids')).transform).m22<.4""")
         photos.append(shoot(page))
     box = pill.bounding_box()
     x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
     touch('Start', (x, y))
     touch('Move', (x, y-32))
     touch('End')
-    wait_bar(page, '#split', 28, 4)
     expect(pill).to_be_hidden()
     assert page.evaluate('window.pillActivations||0') == 0
     assert page.evaluate("showTestPill('项目文档有新通知','window',true)")
-    expect(pill).to_have_css('opacity', '1')
     pill.tap()
     assert page.evaluate('window.pillActivations') == 1
+    expect(pill).to_be_hidden()
     wait_bar(page, '#split', 28, 4)
     assert bar_style(page, '#split') == base
-    print('Bar rest 28x4, press 38x5.5, drag 56x7, pill 195x28; expiry, swipe and tap verified')
+    print('Bar rest 28x4, press 38x5.5, drag 56x7, adaptive pill; expiry, swipe and tap verified')
     return photos
 
 
@@ -419,7 +415,7 @@ def check_protected_switch(browser):
             expect(page.locator('#switchStill')).to_be_hidden(timeout=800)
             assert page.locator('#switchStill').evaluate('c=>c.width===0&&c.height===0')
             expect(page.locator('#plane canvas')).to_be_hidden()
-            expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+            expect(page.locator('#dynamicPill')).to_contain_text('电脑已锁定')
             expect(page.locator('#keyboard')).to_be_disabled()
             assert not errors, errors
         finally:
@@ -483,7 +479,7 @@ def check_host_protection_during_rollback(browser):
             cleared = still.evaluate('c=>c.hidden&&c.width===0&&c.height===0')
             assert cleared, f'{kind} left the abandoned switch snapshot visible'
             expect(page.locator('#plane canvas')).to_be_hidden()
-            expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+            expect(page.locator('#dynamicPill')).to_contain_text('电脑已锁定')
             expect(page.locator('#keyboard')).to_be_disabled()
             assert not errors, errors
         finally:
@@ -499,7 +495,7 @@ def check_view_only_while_host_locked(browser):
         check_settings(page.locator('#overlaySheet'), remote=True)
         page.evaluate('deliver', {'type': 'targetStatus', 'targetState': 'protected', 'statusSeq': 10,
                                   'hostInstanceId': 'desktop', 'viewOnly': True, 'mediaProtected': True})
-        expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+        expect(page.locator('#dynamicPill')).to_contain_text('电脑已锁定')
         expect(page.locator('#plane canvas')).to_be_hidden()
         expect(page.locator('#keyboard')).to_be_disabled()
         assert not errors, errors
@@ -530,7 +526,7 @@ def check_stale_host_protection_after_recovery(browser):
                                       'windowId': 'editor', 'media_epoch': claim['media_epoch']})
             assert canvas.evaluate(pixel) == restored
             expect(canvas).to_be_visible()
-            expect(page.locator('#targetNotice')).to_be_hidden()
+            expect(page.locator('#dynamicPill')).to_be_hidden()
             expect(page.locator('#keyboard')).to_be_enabled()
         page.locator('#trackpad').tap()
         page.wait_for_function("epoch=>commands.some(m=>m.type==='tap'&&m.media_epoch===epoch)",
@@ -1192,14 +1188,14 @@ def exercise(browser, output=None):
         cdp.send('Page.stopScreencast')
 
     status('minimized', epoch=13, media_epoch=flashed['media_epoch'])
-    expect(page.locator('#targetNoticeText')).to_have_text('窗口已最小化')
+    expect(page.locator('#dynamicPill')).to_have_text('窗口已最小化 · 点此唤起')
     expect(page.locator('#switchMotion')).to_be_hidden()
-    page.locator('#restoreWindow').tap()
+    page.locator('#dynamicPill').tap()
     assert command('restoreWindow')['generation'] == 13
     status('protected', epoch=13, media_epoch=flashed['media_epoch'], mediaProtected=True)
     expect(page.locator('#plane canvas')).to_be_hidden()
     assert page.evaluate("document.querySelector('#plane canvas').getContext('2d').getImageData(0,0,1,1).data[3]") == 0
-    expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+    expect(page.locator('#dynamicPill')).to_contain_text('电脑已锁定')
     page.evaluate('deliver', {'type': 'pong', 'targetState': 'capture_wait',
                              'hostInstanceId': 'desktop', 'statusSeq': status_seq+1})
     page.wait_for_function('()=>opens>=2')
@@ -1207,8 +1203,8 @@ def exercise(browser, output=None):
     active_epoch = page.evaluate('hello.media_epoch')
     status_seq += 1
     status('destroyed', epoch=13, media_epoch=active_epoch, targetGone=active_epoch)
-    expect(page.locator('#targetNoticeText')).to_have_text('窗口已关闭')
-    expect(page.locator('#otherWindow')).to_be_visible()
+    expect(page.locator('#dynamicPill')).to_have_text('窗口已关闭')
+    expect(page.locator('#dynamicPill')).to_be_visible()
     back()
     expect(page.locator('#screen')).to_have_class('landing')
 
@@ -1250,11 +1246,249 @@ def exercise(browser, output=None):
     return settings_shots
 
 
+def check_theme_and_tray(browser, output=None):
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+    try:
+        toggle = page.locator('#homeTheme')
+        gear = page.locator('#homeSettings')
+        settle(page.locator('.c-top'))
+        metrics = page.locator('.home-actions > button').evaluate_all("""buttons=>buttons.map(button=>{
+          const svg=button.querySelector('svg'),box=button.getBoundingClientRect(),ink=svg.getBoundingClientRect();
+          return [box.x,box.y,box.width,box.height,ink.width,ink.height,parseFloat(getComputedStyle(svg).strokeWidth)];
+        })""")
+        assert all(icon[2:] == [42, 42, 19, 19, 2] for icon in metrics), metrics
+        assert metrics[0][1] == metrics[1][1] and metrics[1][0] - metrics[0][0] == 44, metrics
+        expect(toggle).to_have_attribute('aria-label', '切换到深色')
+        settle(page.locator('.c-top'))
+        photos = [shoot(page)] if output else []
+        toggle.tap()
+        expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+        expect(toggle).to_have_attribute('aria-label', '切换到浅色')
+        assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == 'dark'
+        if output:
+            settle(page.locator('#screen'))
+            photos.append(shoot(page))
+            montage(photos, output / '01-landing-theme-toggle.png')
+        gear.tap()
+        settings = page.locator('#overlaySheet')
+        expect(settings.locator('#theme [data-value=dark]')).to_have_attribute('aria-checked', 'true')
+        settings.locator('#theme [data-value=light]').tap()
+        settings.locator('[data-back]').tap()
+        expect(toggle).to_have_attribute('aria-label', '切换到深色')
+        expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
+
+        tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash'}
+        listing = {**CATALOG, 'trayApps': [tray_app], 'continuity': 'v1'}
+        page.evaluate('deliver', listing)
+        row = page.locator('#choices [data-target="tray:flclash"]')
+        search = page.locator('#windowSearch')
+        pill = page.locator('#dynamicPill')
+        page.locator('#windowHome .window-find').tap()
+        search.fill('不匹配')
+        expect(row).to_have_count(0)
+        search.fill('flclash')
+        expect(row).to_contain_text('托盘')
+        expect(page.locator('#choices .win-row')).to_have_count(1)
+        row.tap()
+        page.wait_for_function("()=>commands.some(m=>m.type==='wakeTrayApp'&&m.id==='tray:flclash')")
+        page.evaluate('deliver', {'type': 'trayWakeResult', 'id': tray_app['id'], 'ok': False,
+                                 'reason': '应用暂无可用窗口'})
+        expect(pill).to_have_text('应用暂无可用窗口')
+        search.fill('远程协作方案')
+        stage(page)
+        page.locator('#pick').tap()
+        page.locator('#filmstripTray .window-find').tap()
+        search.fill('托盘')
+        expect(row).to_be_visible()
+        row.tap()
+        page.wait_for_function("()=>commands.filter(m=>m.type==='wakeTrayApp').length===2")
+        page.evaluate('deliver', {**listing, 'windows': [*listing['windows'],
+                      {'id': 'unrelated', 'kind': 'window', 'label': 'Other app'}]})
+        assert not page.evaluate("commands.some(m=>m.type==='selectTarget')")
+        page.evaluate('deliver', {**listing, 'trayApps': [], 'windows': [*listing['windows'],
+                      {'id': 'tray-window', 'kind': 'window', 'app': 'FlClash', 'label': 'FlClash'}]})
+        page.wait_for_function("()=>commands.some(m=>m.type==='selectTarget'&&m.windowId==='tray-window')")
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_notification_island(browser, output=None):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        listing = {**CATALOG, 'continuity': 'v1'}
+        page.evaluate('deliver', listing)
+        stage(page)
+        settle(page.locator('#work'))
+        pill = page.locator('#dynamicPill')
+        island = page.locator('#island')
+        shape = page.locator('#islandShape')
+        path = page.locator('#seamMouth path')
+        wait_bar(page, '#split', 28, 4)
+        expect(pill).to_be_hidden()
+        photos = [shoot(page)] if output else []
+        page.evaluate("""async build=>{
+          const {announcePill}=await import(`/assets/${build}/surface.js?v=${build}`);
+          window.postFile=()=>announcePill({text:'文件已发送',icon:'file',feel:'smile'});
+          document.querySelector('#trackpad').addEventListener('pointerdown',()=>window.padHit=true,{once:true});
+          postFile();
+          for(const anim of document.querySelector('#islandShape').getAnimations()){
+            anim.pause();anim.currentTime=1;
+          }
+        }""", BUILD)
+        pad = page.locator('#trackpad').bounding_box()
+        page.touchscreen.tap(pad['x'] + pad['width']/2, pad['y'] + pad['height']*.55)
+        assert page.evaluate('window.padHit===true')
+        page.evaluate("document.querySelector('#islandShape').getAnimations().forEach(a=>a.play())")
+        settle(island)
+        expect(pill).to_have_text('文件已发送')
+        if output:
+            photos.append(shoot(page))
+
+        def lock(protection=1):
+            page.evaluate('deliver', {'type': 'targetStatus', 'windowId': 'editor', 'targetState': 'protected',
+                                     'protection': protection, 'mediaProtected': True, 'statusSeq': 1,
+                                     'hostInstanceId': 'fixture'})
+        lock('elevated_window')
+        expect(pill).to_contain_text('需管理员权限')
+        if output:
+            settle(island)
+            photos.append(shoot(page))
+        asset = Path(__file__).resolve().parents[1] / 'src/ui/remote-mobile/nx-icon-32.png'
+        artwork = 'data:image/png;base64,' + base64.b64encode(asset.read_bytes()).decode()
+        notification = {'type': 'hostNotification', 'id': 'notification', 'app': 'ChatGPTnx',
+                        'body': ('远程协作材料已经整理完成，点此打开文档。' * 11)[:200],
+                        'windowId': 'browser', 'iconDataUrl': artwork}
+        page.evaluate('deliver', notification)
+        page.evaluate('postFile()')
+        expect(pill).to_contain_text('需管理员权限')
+        page.evaluate('deliver', {'type': 'pong', 'targetState': 'capture_wait',
+                                 'hostInstanceId': 'fixture', 'statusSeq': 2})
+        expect(pill).to_contain_text('ChatGPTnx')
+        expect(pill.locator('.pill-icon canvas')).to_be_visible()
+        settle(island)
+        geometry = pill.evaluate("""node=>{
+          const r=node.getBoundingClientRect(),paper=document.getElementById('bar').getBoundingClientRect();
+          const summary=node.querySelector('.pill-summary'),styles=getComputedStyle(summary);
+          const icon=node.querySelector('.pill-icon').getBoundingClientRect();
+          return {width:r.width,height:r.height,limit:Math.min(300,paper.width-56),
+            left:r.left-paper.left,right:paper.right-r.right,clamp:styles.webkitLineClamp,
+            clipped:summary.scrollHeight>summary.clientHeight,icon:icon.width};
+        }""")
+        assert 52 <= geometry['height'] <= 76 and geometry['width'] <= geometry['limit'], geometry
+        assert min(geometry['left'], geometry['right']) >= 28, geometry
+        assert pill.evaluate("""node=>{
+          const bar=document.getElementById('bar'),paper=bar.getBoundingClientRect(),r=node.getBoundingClientRect();
+          const radius=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
+          const clearance=8,depth=r.top-paper.top-clearance;
+          const edge=Math.min(r.left-paper.left,paper.right-r.right)-clearance;
+          return edge>=0&&depth>=0&&Math.hypot(Math.max(0,radius-edge),Math.max(0,radius-depth))<=radius;
+        }""")
+        assert geometry['clamp'] == '2' and geometry['clipped'] and 26 <= geometry['icon'] <= 28, geometry
+        if output:
+            photos.append(shoot(page))
+            montage(photos, output / '02-dynamic-island-tiers.png')
+
+        touch = touch_points(page)
+        box = pill.bounding_box()
+        x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+        touch('Start', (x, y))
+        touch('Move', (x+35, y))
+        touch('End')
+        expect(pill).to_have_text('文件已发送')
+        expect(pill).to_be_hidden()
+
+        page.evaluate("""msg=>{
+          deliver(msg);
+          for(const el of document.querySelectorAll('#islandShape,#dynamicPill'))
+            for(const anim of el.getAnimations()){anim.pause();anim.currentTime=1}
+        }""", {**notification, 'body': '任务已完成，点击查看结果', 'iconDataUrl': None})
+        expect(pill.locator('.pill-icon')).to_have_text('C')
+        assert pill.evaluate("""el=>{
+          const r=el.getBoundingClientRect();
+          return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===el&&
+            getComputedStyle(el).opacity==='0';
+        }""")
+        box = pill.bounding_box()
+        page.touchscreen.tap(box['x'] + box['width']/2, box['y'] + box['height']/2)
+        page.wait_for_function("()=>commands.some(m=>m.type==='selectTarget'&&m.windowId==='browser')")
+        expect(pill).to_be_hidden()
+        expect(page.locator('#switchMotion')).to_be_visible()
+
+        def finish_switch(window_id, epoch):
+            selected = page.wait_for_function(
+                "id=>commands.find(m=>m.type==='selectTarget'&&m.windowId===id)", arg=window_id).json_value()
+            page.evaluate('deliver', dict(selected, type='targetSelected', epoch=epoch))
+            page.evaluate("async ([mediaEpoch,epoch])=>feed(await records({id:1,mediaEpoch,epoch}))",
+                          [selected['media_epoch'], epoch])
+            expect(page.locator('#plane canvas')).to_be_visible()
+            expect(page.locator('#switchMotion')).to_be_hidden()
+            expect(page.locator('#seamEyes')).to_have_class('is-visible')
+
+        if output:
+            finish_switch('browser', 12)
+        cdp = context.new_cdp_session(page)
+        recording = []
+        if output:
+            def capture(frame):
+                cdp.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
+                recording.append((frame['metadata']['timestamp'], base64.b64decode(frame['data'])))
+            cdp.on('Page.screencastFrame', capture)
+            cdp.send('Page.startScreencast', {'format': 'png', 'maxWidth': 580, 'maxHeight': 1240})
+
+        if output:
+            page.wait_for_timeout(170)
+            page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果',
+                                      'windowId': 'terminal'})
+            settle(island)
+            pill.tap()
+            finish_switch('terminal', 13)
+        page.evaluate("()=>{window.oldControl=ctl;ctl.onclose({code:1006})}")
+        expect(pill).to_have_text('正在重连电脑…')
+        assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().iterations===Infinity)")
+        page.wait_for_function("()=>ctl!==oldControl")
+        if output:
+            page.wait_for_timeout(300)
+        page.evaluate('deliver', listing)
+        expect(pill).to_have_text('连接已恢复')
+        assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().duration===380)")
+        if output:
+            page.wait_for_timeout(520)
+        lock()
+        expect(pill).to_have_text('电脑已锁定')
+        if output:
+            page.wait_for_timeout(480)
+            cdp.send('Page.stopScreencast')
+            save_feel_loop(recording, output / '03-mouth-expressions-loop.gif')
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_tray_wake_receipt(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {'type': 'hostNotification', 'app': 'FlClash', 'body': '已就绪',
+                                 'trayAppId': 'tray:flclash'})
+        page.locator('#dynamicPill').tap()
+        page.wait_for_function("()=>commands.some(m=>m.type==='wakeTrayApp'&&m.id==='tray:flclash')")
+        page.evaluate('deliver', {'type': 'trayWakeResult', 'id': 'tray:other', 'ok': True, 'windowId': 'wrong'})
+        assert page.evaluate('typeof hello') == 'undefined'
+        page.evaluate('deliver', {'type': 'trayWakeResult', 'id': 'tray:flclash', 'ok': True, 'windowId': 'new'})
+        page.wait_for_function("()=>window.hello?.windowId==='new'")
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 if __name__ == '__main__':
     destination = Path(sys.argv[2]) if len(sys.argv) > 2 else None
     if destination:
         destination.mkdir(parents=True, exist_ok=True)
     with browser_session(sys.argv[1]) as chrome:
+        check_theme_and_tray(chrome, destination)
+        check_notification_island(chrome, destination)
+        check_tray_wake_receipt(chrome)
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')

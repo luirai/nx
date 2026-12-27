@@ -35,52 +35,204 @@ export function motion(node,frames,duration,ease='--ease-standard'){
   animation.finished.then(clear,clear);
 }
 
-export function announcePill({text,icon: symbol='info',onActivate}){
-  const bar=$('#bar');
-  const work=$('#work');
-  if(!text?.trim()||document.hidden||work.inert||
-      $('#screen').matches('[hidden],.landing,.immersive,:fullscreen'))return false;
-  bar.dispatchEvent(new CustomEvent('pillannounce',{detail:{text,symbol,onActivate}}));
+const islandPriorities={status:0,host:1,connection:2};
+const mouthRest='M2 7 Q14 7 26 7';
+const mouthOpen='M12 7 Q14 8 16 7';
+const mouthPath=(d,offset)=>({d:`path("${d}")`,offset});
+
+export function announcePill(entry){
+  if(!entry.text?.trim()||document.hidden||$('#screen').hidden)return false;
+  $('#island').dispatchEvent(new CustomEvent('pillannounce',{detail:entry}));
   return true;
 }
 
-function dynamicPill(control,split){
-  const pill=$('#dynamicPill'),status=$('#pillStatus'),bar=control.parentElement;
-  let timer,activate,press;
-  function dismiss(){
-    clearTimeout(timer);
-    delete control.dataset.announcing;
-    split.inert=false;
-    if(document.activeElement===pill)split.focus({preventScroll:true});
-    pill.inert=true;status.textContent='';
-    activate=press=null;
+export function clearPill(key,text){
+  $('#island').dispatchEvent(new CustomEvent('pillclear',{detail:{key,text}}));
+}
+
+async function decodeIcon(encoded,small=false){
+  const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+  const header=new DataView(bytes.buffer);
+  if(bytes.length<33||header.getUint32(8)!==13||header.getUint32(12)!==0x49484452)return;
+  const edge=header.getUint32(16);
+  if(edge!==header.getUint32(20)||edge>(small?512:128)||edge<(small?1:24)||
+      (!small&&edge!==24&&edge<32))return;
+  const data=new Blob([bytes],{type:'image/png'});
+  let image,uri;
+  try{
+    if(typeof createImageBitmap==='function'){
+      try{image=await createImageBitmap(data)}catch{}
+    }
+    if(!image){
+      image=new Image();
+      image.src=uri=URL.createObjectURL(data);
+      await image.decode();
+    }
+    if(image.width!==edge||image.height!==edge)return;
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=edge;
+    const ctx=canvas.getContext('2d');
+    ctx.drawImage(image,0,0);
+    // Detect low-contrast silhouettes once, at the source resolution.
+    // Leave the application's RGB and alpha untouched on either theme.
+    const pixels=ctx.getImageData(0,0,edge,edge).data;
+    let covered=0,pale=0,ink=0;
+    for(let i=0;i<pixels.length;i+=4){
+      const a=pixels[i+3];
+      covered+=a;
+      if(Math.min(pixels[i],pixels[i+1],pixels[i+2])>190)pale+=a;
+      if(Math.max(pixels[i],pixels[i+1],pixels[i+2])<88)ink+=a;
+    }
+    if(!covered)return;
+    const contrast=covered>=edge*edge*244?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
+    return {canvas,contrast};
+  }finally{
+    image?.close?.();
+    if(uri)URL.revokeObjectURL(uri);
   }
-  bar.addEventListener('pillannounce',({detail:{text,symbol,onActivate}})=>{
-    const focused=document.activeElement===split;
-    pill.replaceChildren(icon(symbol),el('',text,'span'));
-    activate=onActivate;press=null;
-    control.dataset.announcing='';
-    pill.inert=false;
-    if(focused)pill.focus({preventScroll:true});
-    split.inert=true;
-    status.textContent=text;
-    clearTimeout(timer);timer=setTimeout(dismiss,3500);
-    bar.dispatchEvent(new Event('seamreact'));
+}
+
+function appArtwork(name,url,className){
+  const badge=el(className,Array.from(name.trim())[0]?.toUpperCase()||'·','span');
+  badge.setAttribute('aria-hidden','true');
+  const prefix='data:image/png;base64,';
+  if(typeof url==='string'&&url.length<=100000&&url.startsWith(prefix+'iVBORw0KGgo'))
+    decodeIcon(url.slice(prefix.length),true).then(image=>{
+      if(image)badge.replaceChildren(image.canvas);
+    }).catch(()=>{});
+  return badge;
+}
+
+function dynamicPill(){
+  const island=$('#island'),pill=$('#dynamicPill'),shape=$('#islandShape'),status=$('#pillStatus');
+  const bar=$('#bar'),split=$('#split'),mouth=$('#seamMouth path'),screen=$('#screen');
+  const tray=$('#filmstripTray'),home=$('#windowHome'),pad=$('#trackpad');
+  const entries=new Map();
+  let current,timer,press,morph,expression,contentMotion,mouthVisibility;
+
+  function position(){
+    const page=screen.getBoundingClientRect(),grip=split.getBoundingClientRect();
+    const landing=screen.classList.contains('landing');
+    const surface=landing?home:tray.classList.contains('is-shown')?tray:
+      isHorizontalSplit($('#work'))?pad:bar;
+    const bounds=screen.matches(':fullscreen,.immersive')?page:surface.getBoundingClientRect();
+    const width=bounds.width||page.width;
+    const center=bounds.width?bounds.left+width/2:page.left+width/2;
+    const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
+    const y=landing?bounds.top-82:grip.height&&surface!==pad?grip.top+grip.height/2+4:bounds.top+12;
+    island.style.setProperty('--island-x',center-page.left+'px');
+    island.style.setProperty('--island-y',Math.max(safeTop+8,Math.min(y-page.top,page.height-84))+'px');
+    island.style.setProperty('--island-max',Math.max(0,Math.min(300,width-56))+'px');
+  }
+  function animateMouth(feel){
+    expression?.cancel();
+    if(reducedMotion.matches||!feel)return;
+    const frames=[mouthPath(mouthRest,0)],end=mouthPath(mouthRest,1);
+    const peak={smile:'M2 6 Q14 13 26 6',lock:'M2 8 Q14 3 26 8',search:mouthOpen,open:mouthOpen}[feel];
+    frames.push(mouthPath(peak,feel==='smile'?.35:.22),end);
+    expression=mouth.animate(frames,{
+      duration:feel==='smile'?380:feel==='search'?1500:360,
+      iterations:feel==='search'?Infinity:1,easing:'cubic-bezier(.2,.65,.3,1)'
+    });
+  }
+  function present(){
+    const next=[...entries.values()].reduce((top,entry)=>
+      !top||islandPriorities[entry.kind]>=islandPriorities[top.kind]?entry:top,null);
+    if(next===current)return;
+    const oldRect=shape.getBoundingClientRect(),oldRadius=getComputedStyle(shape).borderRadius;
+    const previous=current;
+    current=next;press=null;
+    clearTimeout(timer);
+    morph?.cancel();contentMotion?.cancel();mouthVisibility?.cancel();
+    if(!next){
+      if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
+      status.textContent='';
+      pill.hidden=true;
+      delete island.dataset.kind;delete bar.dataset.pillMood;delete bar.dataset.pillOpen;
+      if(previous&&!reducedMotion.matches)
+        morph=shape.animate([{width:oldRect.width+'px',height:oldRect.height+'px',borderRadius:oldRadius,opacity:1},
+          {width:'28px',height:'4px',borderRadius:'999px',opacity:0}],
+          {duration:260,easing:'cubic-bezier(.25,.7,.35,1)' });
+      animateMouth(null);
+      return;
+    }
+    island.dataset.kind=next.kind;
+    position();
+    const copy=next.kind==='host'?el('pill-copy'):el('pill-label',next.text,'span');
+    if(next.kind==='host')copy.append(el('pill-app',next.app,'strong'),el('pill-summary',next.text,'span'));
+    pill.replaceChildren(next.kind==='host'?appArtwork(next.app,next.iconDataUrl,'pill-icon win-icon'):icon(next.icon||'info'),copy);
+    pill.setAttribute('aria-label',next.kind==='host'?`${next.app}，${next.text}`:next.text);
+    status.textContent=pill.getAttribute('aria-label');
+    pill.hidden=false;
+    updateHitArea(next);
+    const box=pill.getBoundingClientRect(),radius=getComputedStyle(pill).borderRadius;
+    const mood=next.feel||(previous?'':'open');
+    bar.toggleAttribute('data-pill-open',true);
+    if(mood==='search'||mood==='lock')bar.dataset.pillMood=mood;
+    else delete bar.dataset.pillMood;
+    animateMouth(mood);
+    bar.dispatchEvent(new CustomEvent('seamreact',{detail:{mood}}));
+    if(!reducedMotion.matches){
+      if(previous&&(mood==='smile'||mood==='lock'))mouthVisibility=mouth.parentElement.animate([
+        {opacity:0},{opacity:1,offset:.2},{opacity:1,offset:.55},{opacity:0}
+      ],{duration:mood==='smile'?380:360,easing:'ease-out'});
+      const initial=previous?{width:oldRect.width+'px',height:oldRect.height+'px',borderRadius:oldRadius,opacity:1}:
+        {width:'8px',height:'8px',borderRadius:'999px',opacity:0};
+      const delay=previous?0:mood==='smile'?150:80;
+      morph=shape.animate([initial,{width:box.width+'px',height:box.height+'px',borderRadius:radius,opacity:1}],
+        {duration:280,delay,fill:'backwards',easing:'cubic-bezier(.19,.8,.3,1)'});
+      contentMotion=pill.animate([{opacity:0},{opacity:1}],{duration:155,delay:delay+48,fill:'backwards',easing:'ease-out'});
+    }
+    if(!next.persistent)timer=setTimeout(dismiss,next.kind==='host'?5200:2750);
+  }
+  function updateHitArea(entry){
+    const passive=entry.persistent===true&&!entry.onActivate;
+    pill.toggleAttribute('data-passive',passive);
+    pill.tabIndex=passive?-1:0;
+  }
+  function dismiss(){
+    if(!current)return;
+    entries.delete(current.key);
+    present();
+  }
+  island.addEventListener('pillannounce',({detail})=>{
+    const {kind='status',key=kind}=detail;
+    const last=entries.get(key);
+    if(detail.persistent&&last?.text===detail.text&&last.feel===detail.feel){
+      last.onActivate=detail.onActivate;
+      if(last===current)updateHitArea(last);
+      return;
+    }
+    entries.delete(key);
+    // Within a tier only the newest transient needs to be read.
+    const pending=[...entries.values()].find(entry=>entry.kind===kind&&!entry.persistent);
+    if(pending)entries.delete(pending.key);
+    entries.set(key,{...detail,key,kind});
+    present();
+  });
+  island.addEventListener('pillclear',({detail:{key,text}})=>{
+    if(!text||entries.get(key)?.text===text){entries.delete(key);present()}
   });
   function accept(){
-    if(!control.hasAttribute('data-announcing'))return;
-    const action=activate;
-    dismiss();action?.();
+    const entry=current;
+    entry?.onActivate?.(pill.querySelector('.pill-icon'));
+    if(current===entry&&!entry?.persistent)dismiss();
   }
   pill.onclick=e=>{if(e.detail===0)accept()};
   pill.onpointerdown=e=>{
     if(e.isPrimary&&e.button===0){
+      for(const animation of [morph,contentMotion]){
+        if(!animation||!['running','paused'].includes(animation.playState))continue;
+        animation.updatePlaybackRate(3);
+        animation.play();
+      }
       press={id:e.pointerId,x:e.clientX,y:e.clientY};
       pill.setPointerCapture(e.pointerId);
     }
   };
   pill.onpointermove=e=>{
-    if(press?.id===e.pointerId&&press.y-e.clientY>=24&&press.y-e.clientY>Math.abs(press.x-e.clientX))dismiss();
+    if(press?.id!==e.pointerId)return;
+    if(!current?.persistent&&(press.y-e.clientY>=24||Math.abs(press.x-e.clientX)>=24))dismiss();
   };
   pill.onpointerup=e=>{
     if(press?.id===e.pointerId&&Math.hypot(e.clientX-press.x,e.clientY-press.y)<10)accept();
@@ -88,18 +240,28 @@ function dynamicPill(control,split){
   };
   pill.onpointercancel=pill.onlostpointercapture=()=>{press=null};
   pill.onkeydown=e=>{
-    if(e.key==='Escape'){
+    if(e.key==='Escape'&&current&&!current.persistent){
       e.preventDefault();e.stopPropagation();dismiss();
     }
   };
-  function contextChanged(){
-    if(control.hasAttribute('data-announcing')&&(document.hidden||bar.closest('[inert]')||
-        $('#screen').matches('[hidden],.landing,.immersive,:fullscreen')))dismiss();
-  }
-  new MutationObserver(contextChanged).observe($('#work'),{attributeFilter:['inert']});
-  new MutationObserver(contextChanged).observe($('#screen'),{attributeFilter:['class','hidden']});
-  document.addEventListener('fullscreenchange',contextChanged);
-  document.addEventListener('visibilitychange',contextChanged);
+  screen.addEventListener('pointerdown',()=>{
+    if(expression?.playState!=='running')return;
+    const pose=getComputedStyle(mouth).d;
+    expression.cancel();
+    expression=mouth.animate([{d:pose},mouthPath(mouthRest,1)],{duration:95,easing:'ease-out'});
+  },{capture:true,passive:true});
+  reducedMotion.addEventListener('change',()=>{
+    if(reducedMotion.matches)for(const animation of [morph,expression,contentMotion,mouthVisibility])animation?.cancel();
+  });
+  const resize=window.ResizeObserver&&new ResizeObserver(position);
+  for(const node of [screen,bar,split,home,pad,tray])resize?.observe(node);
+  addEventListener('resize',position);
+  new MutationObserver(position).observe(screen,{attributeFilter:['class','hidden']});
+  new MutationObserver(position).observe(tray,{attributeFilter:['class']});
+  document.addEventListener('fullscreenchange',position);
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){entries.clear();present()}
+  });
 }
 
 export function segmentedChoice(group,onChange){
@@ -174,7 +336,7 @@ export function surface(){
   syncFullscreen();
 
   const split=$('split'),work=$('work'),picture=$('stage'),editor=$('kbdSheet');
-  dynamicPill($('splitControl'),split);
+  dynamicPill();
   if(window.ResizeObserver)new ResizeObserver(([entry])=>{
     const height=entry.target.offsetHeight;
     if(height)work.style.setProperty('--editor-height',height+'px');
@@ -194,7 +356,7 @@ export function surface(){
   }
   function toggleScale(){
     setScale(scale===1?balancedScale:1,true);
-    motion(split,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
+    for(const grip of [split,$('seamMouth')])motion(grip,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
       {'--bar-pulse':1.37,offset:.57},{'--bar-pulse':.94,offset:.82},{'--bar-pulse':1}],'--dur-sheet');
     bar.dispatchEvent(new Event('seamreact'));
   }
@@ -304,7 +466,8 @@ function seamEyes(){
     const waiting=!card.hidden||!home.classList.contains('live');
     const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
     if(!visible||reducedMotion.matches)expression='rest';
-    else if(screen.classList.contains('media-reconnecting'))expression='reconnecting';
+    else if(bar.dataset.pillMood==='lock')expression='locked';
+    else if(bar.dataset.pillMood==='search'||screen.classList.contains('media-reconnecting'))expression='reconnecting';
     else if(waiting)expression='waiting';
     else if(dragging)expression='squeeze';
     else if(squint)expression='squint';
@@ -339,9 +502,16 @@ function seamEyes(){
   function stopShy(){
     clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
   }
-  bar.addEventListener('seamreact',()=>{
-    activity();stopShy();stopBlink();blinkNow(true);blinkLater();
+  bar.addEventListener('seamreact',({detail})=>{
+    reflectExpression();activity();stopShy();stopBlink();
+    if(!searching(expression))blinkNow(!detail||detail.mood==='smile');
+    if(detail?.mood==='open'){
+      aim(centerX+36,centerY+18);
+      clearTimeout(gazeTimer);gazeTimer=setTimeout(resetGaze,220);
+    }
+    blinkLater();
   });
+  new MutationObserver(reflectExpression).observe(bar,{attributeFilter:['data-pill-mood']});
   function show(){
     split.classList.toggle('switch-retreat',away);
     const next=available&&!away;
@@ -632,7 +802,7 @@ export function windowSwitch(close,restoreTarget){
     cancel(!!previous,true);
     freeze();
     const s=session={id,previous:previousWindow,animations:[],released:false,ready:false};
-    const fromDock=badge?.closest('#pick');
+    const fromDock=badge?.closest('#pick,#dynamicPill');
     if(!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
       if(previous)eyes.arrive(true);
       release(s);
@@ -764,7 +934,7 @@ export function directory(select){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
-  const groupKey=w=>isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
+  const groupKey=w=>w.kind==='tray'?w.id:isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
   const title=w=>isScreen(w)?(w.title||w.label||'整个桌面').replace(/^整个桌面 · /,'').split(' · ')[0]:w.title||w.label||w.app||'未命名窗口';
   function clear(){focusedKey=undefined}
   function enter(w,button){
@@ -871,46 +1041,6 @@ export function directory(select){
   // Decode only bounded icons supplied with this computer's authenticated list.
   // Reuse decoded pixels on search and when a window moves into the header.
   const symbols=new Map();
-  async function decode(encoded){
-    const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
-    const header=new DataView(bytes.buffer);
-    if(bytes.length<33||header.getUint32(8)!==13||header.getUint32(12)!==0x49484452)return;
-    const edge=header.getUint32(16);
-    if(edge!==header.getUint32(20)||edge>128||(edge!==24&&edge<32))return;
-    const data=new Blob([bytes],{type:'image/png'});
-    let image,uri;
-    try{
-      if(typeof createImageBitmap==='function'){
-        try{image=await createImageBitmap(data)}catch{}
-      }
-      if(!image){
-        image=new Image();
-        image.src=uri=URL.createObjectURL(data);
-        await image.decode();
-      }
-      if(image.width!==edge||image.height!==edge)return;
-      const canvas=document.createElement('canvas');
-      canvas.width=canvas.height=edge;
-      const ctx=canvas.getContext('2d');
-      ctx.drawImage(image,0,0);
-      // Detect low-contrast silhouettes once, at the source resolution.
-      // Leave the application's RGB and alpha untouched on either theme.
-      const pixels=ctx.getImageData(0,0,edge,edge).data;
-      let covered=0,pale=0,ink=0;
-      for(let i=0;i<pixels.length;i+=4){
-        const a=pixels[i+3];
-        covered+=a;
-        if(Math.min(pixels[i],pixels[i+1],pixels[i+2])>190)pale+=a;
-        if(Math.max(pixels[i],pixels[i+1],pixels[i+2])<88)ink+=a;
-      }
-      if(!covered)return;
-      const contrast=covered>=edge*edge*244?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
-      return {canvas,contrast};
-    }finally{
-      image?.close?.();
-      if(uri)URL.revokeObjectURL(uri);
-    }
-  }
   // A larger status packet can leave less space for PNGs on the next list.
   // Keep a better image only for the same approved target and unchanged icon.
   function iconEdge(data){
@@ -923,11 +1053,12 @@ export function directory(select){
       // Up to 48 decoded 128px PNGs (3 MiB of RGBA). Release bitmap handles
       // and object URLs in decode, retaining just the rendered source canvas.
       if(symbols.size>=48)symbols.delete(symbols.keys().next().value);
-      symbols.set(data,decode(data).catch(()=>null));
+      symbols.set(data,decodeIcon(data).catch(()=>null));
     }
     return symbols.get(data);
   }
   function identity(w){
+    if(w.kind==='tray')return appArtwork(title(w),w.iconDataUrl,'win-icon tray-art');
     const badge=el('win-icon');
     badge.setAttribute('aria-hidden','true');
     if(isScreen(w)){
@@ -972,6 +1103,7 @@ export function directory(select){
       }
       const name=el('target-name',title(w),'span');
       if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
+      if(w.kind==='tray')name.append(el('window-title tray-label','托盘','small'));
       b.append(name);
       if(isScreen(w)){
         const size=w.title?.match(/\d+ × \d+$/)?.[0];
@@ -988,7 +1120,7 @@ export function directory(select){
   }
   function matches(){
     const query=search.value.trim().toLocaleLowerCase();
-    showRows(rows.filter(w=>[title(w),w.label,w.app].join(' ').toLocaleLowerCase().includes(query)),true);
+    showRows(rows.filter(w=>[title(w),w.label,w.app,w.kind==='tray'?'托盘':''].join(' ').toLocaleLowerCase().includes(query)),true);
   }
   function film(){
     carousel?.destroy();
@@ -1089,7 +1221,7 @@ export function directory(select){
       return old?.iconPngHd&&iconEdge(old.iconPngHd)>iconEdge(w.iconPngHd)?{...w,iconPngHd:old.iconPngHd}:w;
     });
     const sameRows=selected===current&&items.length===rows.length&&items.every((w,i)=>
-      ['id','kind','app','label','title','control','primary'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
+      ['id','kind','app','label','title','control','primary','iconDataUrl'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
     const same=sameRows&&items.every((w,i)=>w.iconPng===rows[i].iconPng&&w.iconPngHd===rows[i].iconPngHd);
     rows=items;current=selected;
     mount(!current);

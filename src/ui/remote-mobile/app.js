@@ -1,5 +1,6 @@
+import {icon} from './icons.js?v=__NXV__';
 import './notifications.js?v=__NXV__';
-import {surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
+import {announcePill,clearPill,surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
@@ -33,23 +34,18 @@ function clearScan(attempt){
 }
 const $=s=>document.querySelector(s);
 const {failure}=globalThis.NXNotifications;
-let noticeTimer;
-function note(message,persistent=false){
-  const toast=$('#notice');
-  const text=message;
-  clearTimeout(noticeTimer);
-  const card=$('#stateCard');
-  if(persistent||!online){
-    card.hidden=false;
-    $('#stateText').textContent=text||'正在连接电脑…';
-    $('#retry').hidden=!['网络异常','请求超时'].includes(text);
-  }
-  toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
-  if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
+function note(text,persistent=false){
+  if(!text){clearPill('status');return}
+  announcePill({text,...(persistent?{kind:'connection',key:'control',persistent:true,feel:'search'}:{})});
 }
 const themeKey='nx-mobile-appearance';
 const theme=matchMedia('(prefers-color-scheme: dark)');
 const themeChoice=segmentedChoice($('#theme'),applyTheme);
+const themeButton=$('#homeTheme');
+themeButton.onclick=()=>{
+  const next=document.documentElement.dataset.appearance==='dark'?'light':'dark';
+  themeChoice.set(next);applyTheme(next);
+};
 function applyTheme(choice){
   try{localStorage.setItem(themeKey,choice)}catch{}
   syncTheme();
@@ -57,6 +53,13 @@ function applyTheme(choice){
 function syncTheme(){
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
+  if(themeButton.dataset.appearance!==next){
+    themeButton.dataset.appearance=next;
+    themeButton.title=next==='dark'?'切换到浅色':'切换到深色';
+    themeButton.setAttribute('aria-label',themeButton.title);
+    themeButton.replaceChildren(icon(next==='dark'?'sun':'moon'));
+    motion(themeButton.firstChild,[{opacity:.55,transform:'rotate(-12deg)'},{opacity:1,transform:'none'}],'--dur-ui');
+  }
   if(root.dataset.appearance===next)return;
   root.dataset.appearance=next;
   // Keep the live picture at its original brightness during a theme change.
@@ -244,6 +247,7 @@ function listRecovery(current){
 function disconnect(s,again,preserve=again){
   if(s!==ws)return;
   win.stopFiles();
+  win.resetNotifications();
   cancelProbe();
   ++generation;
   listRequests?.reset();
@@ -256,7 +260,8 @@ function disconnect(s,again,preserve=again){
   showRoute();$('#link').classList.remove('live');
   if(last&&session)status(last);
   if(again&&!document.hidden){
-    boot.show('network');
+    if($('#screen').hidden)boot.show('network');
+    else note('正在重连电脑…',true);
     retryControl();
   }
 }
@@ -267,12 +272,15 @@ function connect(){
   const identity=session,epoch=generation;
   const current=()=>s===ws&&session===identity&&generation===epoch;
   listRequests=listRecovery(()=>current()&&!document.hidden&&stoppedSession!==identity.csrf);
-  let overflow=false,lastErrorAt=0;
+  let overflow=false,lastErrorAt=0,lastRoute=route();
   received=Date.now();
   s.onroutechange=()=>{
     if(!current())return;
     received=Date.now();
     win.transport(false);win.transport(true);
+    const next=route();
+    if(online&&next!==lastRoute&&next==='局域网直连')announcePill({text:'已切回局域网',icon:'network'});
+    lastRoute=next;
     showRoute();
   };
   s.onmessage=e=>{
@@ -309,8 +317,10 @@ function connect(){
       stoppedSession=session.csrf;
       checking=false;
       win.leave(true);
+      clearPill('control');
       note('');
     }else if(m.type==='busy'){
+      clearPill('control');
       setBusy(true);disconnect(s,false,true);showWorkspace();return;
     }else if(m.type==='revoked'&&stoppedSession!==session.csrf){
       win.forgetDrafts();
@@ -337,7 +347,8 @@ function connect(){
       const reconnected=!online&&last&&!checking&&!stopped;
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
-      if(reconnected&&!win.announce({text:'已重连',icon:'check'}))note('连接已恢复');
+      if(reconnected)announcePill({text:'连接已恢复',icon:'check',feel:'smile'});
+      if(!stopped)clearPill('control');
       retryCount=0;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
@@ -356,7 +367,7 @@ function connect(){
       else listRequests.reset();
       overflow=false;
       const allowed=session.write===true&&m.supported===true;
-      if(!allowed)m.windows=[];
+      if(!allowed){m.windows=[];m.trayApps=[]}
       else {
         // Earlier Rust desktops sent title only. Preserve the opaque target id.
         const rows=m.windows;
@@ -365,7 +376,7 @@ function connect(){
             const label=[w.label,w.title].find(s=>typeof s==='string'&&s.trim());
             return {...w,label:label?.trim()||'未命名窗口'};
           });
-        if(rows.length&&!m.windows.length)m.note='error';
+        if(rows.length&&!m.windows.length&&!m.trayApps?.length)m.note='error';
       }
       if(session.write===false)m.note='readonly';
       else if(session.write!==true)m.note='error';
@@ -432,7 +443,8 @@ async function recover(){
       if(relay)useScanGrant(attempt.key);
       await startPairing(attempt);
     }else{
-      connectionState(e);
+      if($('#screen').hidden||e.terminal||e.unpaired)connectionState(e);
+      else note('正在重连电脑…',true);
       if(!e.terminal&&!e.unpaired)retryControl();
       else {
         if(e.terminal)clearScan(attempt);
@@ -474,7 +486,7 @@ addEventListener('pageshow',e=>{if(e.persisted){syncTheme();resume()}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else{syncTheme();resume()}});
 addEventListener('focus',resume);
 addEventListener('online',resume);
-addEventListener('offline',()=>{hide();if(ws)disconnect(ws,false,true)});
+addEventListener('offline',()=>{hide();if(ws)disconnect(ws,false,true);note('正在重连电脑…',true)});
 document.addEventListener('nx-picker-pause',hide);
 document.addEventListener('nx-picker-resume',resume);
 // A read/write transaction serializes the first scan across tabs. A browser

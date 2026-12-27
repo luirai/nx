@@ -1,3 +1,4 @@
+import {clearPill} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
@@ -401,8 +402,7 @@ export function keyboard(send,can,note,transfer,typing){
     bar.before(local);
   }
   function clearWarning(){
-    const toast=$('notice');
-    if(toast.textContent===continued)toast.textContent='';
+    clearPill('status',continued);
   }
   function clear(){
     interrupt();
