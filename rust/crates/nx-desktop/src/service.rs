@@ -4885,14 +4885,12 @@ impl Service {
         let meta = state
             .as_ref()
             .and_then(|value| value.get("account_meta"))
-            .cloned()
-            .unwrap_or(Json::Object(Vec::new()));
-        let cached_rows: Vec<Json> = state
+            .unwrap_or(&Json::Null);
+        let cached_rows = state
             .as_ref()
             .and_then(|value| value.get("cache"))
             .and_then(|cache| cache.get("accounts"))
             .and_then(Json::as_array)
-            .map(<[Json]>::to_vec)
             .unwrap_or_default();
         let current = store.current_account();
         Json::Array(
@@ -4901,7 +4899,7 @@ impl Service {
                 .map(|email| {
                     let source = operations::usage::cached_quota(
                         store,
-                        &cached_rows,
+                        cached_rows,
                         self.quota_results.get(email),
                         email,
                         current.as_deref() == Some(email),

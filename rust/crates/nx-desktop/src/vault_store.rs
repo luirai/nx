@@ -1192,7 +1192,22 @@ pub fn credential_fingerprint(raw: &[u8]) -> Result<String> {
 pub fn credential_identity_key(raw: &[u8], email: &str) -> Result<String> {
     let document = credential::decode_credential_bytes(raw)?;
     let data = Json::parse_bytes(&document).unwrap_or(Json::Object(Vec::new()));
-    let payload = token_claims(&data);
+    Ok(identity_key_from_document(&data, email))
+}
+
+/// Check the current bytes on every call. Reuse only the document validated
+/// in this call, never a previous snapshot for the same email.
+pub(crate) fn verified_quota_identity(raw: &[u8], email: &str) -> Option<(String, String)> {
+    let parsed = parse_credential_document(raw).ok()?;
+    if !parsed.email.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    let identity = identity_key_from_document(&parsed.document, email);
+    Some((parsed.workspace, identity))
+}
+
+fn identity_key_from_document(data: &Json, email: &str) -> String {
+    let payload = token_claims(data);
     let workspace = data
         .get_path(&["tokens", "account_id"])
         .and_then(Json::as_str)
@@ -1207,7 +1222,7 @@ pub fn credential_identity_key(raw: &[u8], email: &str) -> Result<String> {
         (Some(subject), Some(workspace)) => format!("{subject}|{workspace}"),
         _ => email.to_lowercase(),
     };
-    Ok(sha256::digest_hex(stable.as_bytes()))
+    sha256::digest_hex(stable.as_bytes())
 }
 
 // ---- backup container (PBKDF2-HMAC-SHA256 + AES-256-GCM) ---------------

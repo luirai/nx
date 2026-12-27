@@ -91,11 +91,7 @@ pub(in crate::service) fn cached_quota(
         store.snapshot_path(email).ok()?
     };
     let (raw, fingerprint) = store.read_credential_file_with_fingerprint(&path).ok()?;
-    let (owner, workspace) = crate::vault_store::strict_login_identity(&raw).ok()?;
-    if !owner.eq_ignore_ascii_case(email) {
-        return None;
-    }
-    let identity = crate::vault_store::credential_identity_key(&raw, email).ok()?;
+    let (workspace, identity) = crate::vault_store::verified_quota_identity(&raw, email)?;
     let matching = || {
         rows.iter().filter(|row| {
             row.str_at("email")

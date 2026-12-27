@@ -22,6 +22,26 @@ fn auth(email: &str, key: &str) -> Vec<u8> {
     format!(r#"{{"tokens":{{"account_id":"{key}","access_token":"fixture-{key}","id_token":"e30.{claims}.fixture"}}}}"#).into_bytes()
 }
 
+#[test]
+fn quota_identity_tracks_the_exact_current_document() {
+    use crate::vault_store::{
+        credential_identity_key, strict_login_identity, verified_quota_identity,
+    };
+
+    for key in ["first", "replaced"] {
+        let raw = auth(ACTIVE, key);
+        let (_, workspace) = strict_login_identity(&raw).unwrap();
+        let expected = credential_identity_key(&raw, ACTIVE).unwrap();
+        assert_eq!(
+            verified_quota_identity(&raw, &ACTIVE.to_uppercase()),
+            Some((workspace, expected))
+        );
+        assert!(verified_quota_identity(&raw, OTHER).is_none());
+    }
+    assert!(verified_quota_identity(b"{}", ACTIVE).is_none());
+    assert!(verified_quota_identity(b"invalid", ACTIVE).is_none());
+}
+
 fn response(email: &str, key: &str, reset: i64) -> String {
     format!(
         r#"{{"email":"{email}","account_id":"{key}","plan_type":"plus","rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},"secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
