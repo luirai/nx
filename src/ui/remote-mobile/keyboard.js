@@ -408,6 +408,12 @@ export function keyboard(send,can,note,transfer,typing){
   // viewport can resize between pointerdown and click, moving the gear away.
   for(const id of ['fnKey','manageShortcuts','files','quickBar','attachments','cancelFiles'])
     $(id).addEventListener('pointerdown',e=>{if(e.isPrimary)e.preventDefault()});
+  // Pointer guards keep the active element in place. Hide any button ring
+  // left by keyboard navigation until a new key press restores it.
+  sheet.addEventListener('pointerdown',e=>{
+    if(e.isPrimary)sheet.toggleAttribute('data-touch',e.pointerType==='touch');
+  },true);
+  document.addEventListener('keydown',()=>sheet.removeAttribute('data-touch'),true);
   document.addEventListener('pointerdown',e=>{
     if(e.target===field)return;
     if(press&&press.id!==e.pointerId){

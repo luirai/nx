@@ -112,11 +112,16 @@ def touch_composer(browser, theme):
             remove.first.focus()
             remove.first.press('Enter')
             expect(clip).to_be_focused()
+            assert clip.evaluate("el=>el.matches(':focus-visible') && getComputedStyle(el).outlineWidth==='2px'")
             expect(commit).to_be_disabled()
             assert field.bounding_box()['height'] == initial_height
 
+            def no_clip_ring():
+                assert clip.evaluate("el=>getComputedStyle(el).outlineStyle==='none'")
+
             page.locator('#fnKey').tap()
             expect(page.locator('#quickBar')).to_be_visible()
+            no_clip_ring()
             for selector in ('#files', '#fnKey', '#commitText', '#manageShortcuts'):
                 box = page.locator(selector).bounding_box()
                 assert min(box['width'], box['height']) >= 40, (selector, box)
@@ -124,6 +129,18 @@ def touch_composer(browser, theme):
                              '#arrowKeys [data-key="Delete"]', '#selectAll'):
                 page.locator(selector).tap()
                 no_focus()
+                no_clip_ring()
+
+            choose().set_files([{'name': 'last.txt', 'mimeType': 'text/plain', 'buffer': b'fixture'}])
+            expect(remove).to_have_count(1)
+            remove.first.focus()
+            page.keyboard.press('ArrowRight')
+            expect(remove.first).to_be_focused()
+            assert remove.first.evaluate("el=>el.matches(':focus-visible') && getComputedStyle(el).outlineWidth==='2px'")
+            remove.first.tap()
+            expect(remove).to_have_count(0)
+            no_clip_ring()
+            no_focus()
             if theme == 'dark':
                 screenshot(page, '02-shortcuts-without-keyboard-dark')
             page.locator('#manageShortcuts').tap()
@@ -161,6 +178,20 @@ def touch_composer(browser, theme):
               const {bottom,paddingBottom}=getComputedStyle(el);
               return bottom==='8px'&&paddingBottom==='34px'&&getComputedStyle(el).overscrollBehaviorY==='contain';
             }""")
+            field.fill('fixture')
+            expect(commit).to_be_enabled()
+            for height in (280, 220):
+                page.evaluate("""height=>{
+                  Object.defineProperty(visualViewport,'height',{configurable:true,value:height});
+                  visualViewport.dispatchEvent(new Event('resize'));
+                }""", height)
+                for target in (clip, commit):
+                    box = target.bounding_box()
+                    assert box['height'] >= 40 and box['y'] + box['height'] <= height - 34, (height, box)
+                    assert target.evaluate("""el=>{
+                      const {x,y,width,height}=el.getBoundingClientRect();
+                      return el.contains(document.elementFromPoint(x+width/2,y+height/2));
+                    }""")
             assert page.locator('#pad').evaluate("""el=>{
               const s=getComputedStyle(el);
               return s.userSelect==='none'&&s.touchAction==='none'&&

@@ -81,6 +81,7 @@ button > :is(.ico,span), .quick-cap::before { transition: transform var(--dur-pr
 button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before { transform: scale(.96); }
 .icon-button:enabled:active > .ico { transform: scale(.92); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+#kbdSheet[data-touch] button:focus-visible { outline: none; }
 input { border: 0; border-radius: 12px; background: var(--surface-card); padding: 0 12px; font-size: 16px; }
 input, textarea, select { color: var(--ink); accent-color: var(--accent); caret-color: var(--ink); }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
@@ -866,7 +867,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #systemText { max-height: 44px; }
 }
 @container workspace (max-height: 285px) {
-  #screen:is(:fullscreen,.immersive) #kbdSheet { padding-block: 1px; max-height: calc(100% - 66px); }
+  #screen:is(:fullscreen,.immersive) #kbdSheet { padding-block: 1px max(1px,var(--safe-bottom)); max-height: calc(100% - 66px); }
   #screen #systemText { min-height: 32px; max-height: 32px; }
   #screen #systemBar { margin-top: 0; }
   #screen #quickBar { padding-block: 0; }
