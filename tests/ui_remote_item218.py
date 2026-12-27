@@ -89,6 +89,98 @@ def collisions(page):
     print('20,000 segments, independent bisection', counts)
 
 
+def check_entry(browser, mode):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        if mode != 'stars':
+            page.locator('#homeSettings').tap()
+            page.locator('#ambienceToggle').tap()
+            page.locator(f'#ambience [data-value={mode}]').tap()
+            page.locator('#overlaySheet [data-back]').tap()
+            expect(page.locator('#overlaySheet')).to_be_hidden()
+        page.evaluate(r"""weather=>{
+          const ctx=document.querySelector('#seamScenery').getContext('2d');
+          const bar=document.querySelector('#bar'),stroke=ctx.stroke;
+          const clear=ctx.clearRect,glow=ctx.createRadialGradient;
+          const d=devicePixelRatio;
+          let impacts,painted;
+          window.entryRim=[];
+          ctx.clearRect=function(){
+            impacts=[];painted=false;
+            return clear.apply(this,arguments);
+          };
+          ctx.createRadialGradient=function(x,y){
+            // Weather halos are centred on the actual hit or sliding remnant.
+            if(weather)impacts.push(new DOMPoint(x,y).matrixTransform(this.getTransform()));
+            return glow.apply(this,arguments);
+          };
+          ctx.stroke=function(path){
+            if(path instanceof Path2D&&!painted){
+              painted=true;
+              const style=getComputedStyle(bar,'::before'),box=bar.getBoundingClientRect();
+              const inset=Number(style.clipPath.match(/^inset\(([\d.]+)px/)?.[1]||0);
+              const visible=box.top+inset,r=parseFloat(style.borderTopLeftRadius);
+              const drawn=this.getTransform().f/d;
+              let error=Math.abs(drawn-visible);
+              for(const point of impacts){
+                const x=point.x/d-box.left,dx=Math.max(0,r-x,r+x-box.width);
+                const surface=visible+r-Math.sqrt(Math.max(0,r*r-dx*dx));
+                error=Math.max(error,Math.abs(point.y/d-surface));
+              }
+              entryRim.push({inset,visible,drawn,error,hits:impacts.length});
+            }
+            return stroke.apply(this,arguments);
+          };
+        }""", mode != 'stars')
+        stage(page)
+        page.wait_for_function("""()=>entryRim.length&&
+          getComputedStyle(document.querySelector('#bar'),'::before').clipPath==='none'""")
+        page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))')
+        samples = page.evaluate('entryRim')
+        moving = [s for s in samples if s['inset'] > 0]
+        assert moving and moving[0]['inset'] > 25, samples[:2]
+        worst = max(samples, key=lambda s: s['error'])
+        hits = sum(s['hits'] for s in moving)
+        print(mode, 'entry paints', len(samples), 'initial inset', moving[0]['inset'],
+              'impact draws', hits, 'max error', worst['error'])
+        assert mode == 'stars' or hits > 0, mode
+        assert worst['error'] < .01, worst
+        assert samples[-1]['inset'] == 0, samples[-1]
+        assert len(moving) >= 3 and not errors, (len(moving), errors)
+    finally:
+        context.close()
+
+
+def check_landscape_rim(browser):
+    context, page, errors = setup(browser, 'dark', width=844, height=390, reduced_motion='no-preference')
+    try:
+        stage(page)
+        page.wait_for_timeout(650)
+        positions = []
+        for y in (60, 310):
+            page.mouse.move(100, y)
+            page.wait_for_timeout(320)
+            positions.append(page.evaluate("""()=>{
+              const gaze=document.querySelector('.seam-eyes-gaze');
+              const eyes=new DOMMatrixReadOnly(getComputedStyle(gaze).transform);
+              const ctx=document.querySelector('#seamScenery').getContext('2d');
+              const bar=document.querySelector('#bar').getBoundingClientRect();
+              // Sample the visible edge at physical resolution, along its straight section.
+              const d=devicePixelRatio,x=Math.floor(bar.left*d)-2,h=Math.floor(innerHeight*d);
+              const rgba=ctx.getImageData(x,0,1,h).data;
+              const blue=Array.from({length:h},(_,i)=>rgba[i*4+2]*rgba[i*4+3]);
+              const peak=blue.indexOf(Math.max(...blue))/h;
+              return {x:eyes.m41,y:eyes.m42,peak};
+            }"""))
+        up, down = positions
+        print('Landscape gaze and rim peak', positions)
+        assert up['y'] < -1 and down['y'] > 1 and abs(up['x']-down['x']) < .1, positions
+        assert up['peak'] < .4 and down['peak'] > .6, positions
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 def check(browser):
     context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
@@ -196,4 +288,7 @@ def check(browser):
 
 if __name__ == '__main__':
     with browser_session(sys.argv[1]) as chrome:
+        for mode in ('rain', 'snow', 'stars'):
+            check_entry(chrome, mode)
+        check_landscape_rim(chrome)
         check(chrome)

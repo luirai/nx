@@ -277,7 +277,7 @@
     <div id="work" class="c-main">
       <div class="stage" id="stage">
         <div id="plane">
-          <div id="videoStage"><canvas hidden></canvas><video playsinline muted autoplay hidden></video></div>
+          <div id="videoStage"><canvas id="videoCanvas" hidden></canvas><video playsinline muted autoplay hidden></video></div>
           <svg id="pointer" hidden width="13" height="16" viewBox="0 0 21 26" aria-hidden="true"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#101114" stroke-width="2" stroke-linejoin="round"/></svg>
         </div>
         <span id="tapMark" aria-hidden="true" hidden></span>
@@ -303,7 +303,7 @@
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
         <span id="secondaryHint" aria-hidden="true">右键</span>
         <span id="padRipple" aria-hidden="true"></span>
-        <canvas class="edge-wheel" data-side="left" aria-hidden="true"></canvas>
+        <canvas id="edgeWheelLeft" class="edge-wheel" data-side="left" aria-hidden="true"></canvas>
         <canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true"></canvas>
       </div>
       <div id="inputBar">

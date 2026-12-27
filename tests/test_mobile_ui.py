@@ -113,11 +113,16 @@ class MobileAssetTests(unittest.TestCase):
         self.assertEqual(html.count('<textarea'), 1)
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertEqual(html.count('<canvas'), 3)  # Video and both edge indicators.
+        canvases = re.findall(r'<canvas\b[^>]*>', html)
+        self.assertEqual(len(canvases), 4)
+        self.assertCountEqual(re.findall(r'\bid="([^"]+)"', ''.join(canvases)),
+                              ['videoCanvas', 'edgeWheelLeft', 'edgeWheel', 'seamScenery'])
+        self.assertIn('<div id="videoStage"><canvas id="videoCanvas" hidden>', html)
+        self.assertIn('<canvas id="edgeWheelLeft" class="edge-wheel" data-side="left" aria-hidden="true">', html)
+        self.assertIn('<canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true">', html)
+        self.assertIn('<canvas id="seamScenery" aria-hidden="true" hidden>', html)
         self.assertNotIn('id="aim"', html)
         self.assertIn('id="focusZoom" aria-hidden="true" hidden>2.0×', html)
-        self.assertIn('id="edgeWheel" data-side="right" aria-hidden="true"', html)
-        self.assertIn('class="edge-wheel" data-side="left" aria-hidden="true"', html)
         self.assertNotIn('voiceWave', html)
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]

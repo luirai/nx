@@ -551,6 +551,13 @@ export function seamArc(width,r){
   return {width,length,height,distance,point,contact,edge,air};
 }
 
+// The entering sheet is clipped below its layout box. Read the animated
+// inset from the same pseudo-element that paints the rounded paper.
+function archInset(style){
+  const clip=style.clipPath;
+  return clip.startsWith('inset(')?parseFloat(clip.slice(6))||0:0;
+}
+
 function seamWorld(gaze,bar,measure){
   const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
   const toggle=$('#ambienceToggle'),modes=$('#ambience'),theme=$('#theme');
@@ -621,13 +628,14 @@ function seamWorld(gaze,bar,measure){
     ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();
   }
   function clearance(x,y){
-    const dx=x+box.left-box.centerX,dy=y+box.gap/2;
+    const dx=x+box.left-box.centerX,dy=box.wide?y+box.gap/2:y+box.top-box.centerY;
     const d=box.wide?Math.hypot((x-box.left+box.centerY)/39,dy/24):Math.hypot(dx/53,dy/31);
     return Math.max(0,Math.min(1,(d-1)/.43));
   }
   function rim(now){
     const matrix=new DOMMatrixReadOnly(getComputedStyle(gaze).transform);
-    const look=Math.max(-1,Math.min(1,matrix.m41/4.5));
+    // In landscape local +x runs from the bottom of the screen to the top.
+    const look=Math.max(-1,Math.min(1,box.wide?-matrix.m42/2:matrix.m41/4.5));
     const reach=Math.sin(Math.PI*Math.min(1,(now-hand)/600));
     const phase=Math.min(1,(now-wave)/1230);
     const focus=arc.length*(.5+.335*look*(1-reach)+.27*side*reach);
@@ -698,7 +706,8 @@ function seamWorld(gaze,bar,measure){
     // A weather frame may run before the pending layout callback during a
     // spring return or window swap. Sweep to the current lip before painting.
     const paper=bar.getBoundingClientRect();
-    if(box&&box.top!==(box.wide?paper.left:paper.top)){measure();return}
+    const inset=box?.inset?archInset(getComputedStyle(bar,'::before')):0;
+    if(box&&box.top!==(box.wide?paper.left:paper.top+inset)){measure();return}
     if(performance.now()-last<31){schedule();return}
     render();
   }
@@ -740,6 +749,7 @@ function seamWorld(gaze,bar,measure){
   gaze.addEventListener('animationstart',schedule);
   gaze.addEventListener('animationcancel',schedule);
   return {
+    get hidden(){return canvas.hidden},
     layout(next){
       if(next&&box&&!canvas.hidden&&Object.keys(next).every(k=>next[k]===box[k])&&
           !reducedMotion.matches&&!document.hidden&&canvas.clientWidth===worldWidth&&
@@ -878,13 +888,17 @@ function seamEyes(){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
+    // The eyes follow the grip. Only the paper and the sky's collision
+    // boundary move with the entrance clip, leaving the spawning edge fixed.
+    const inset=wide?0:archInset(paperStyle);
     sky.layout(available&&radius>0?{
-      wide,width:edgeLength,radius,gap,centerX,centerY,
-      left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top
+      wide,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
+      left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top+inset
     }:null);
-    // FLIP translations change viewport coordinates without a ResizeObserver entry.
-    if(available&&bar.getAnimations().some(a=>a.playState==='running'&&!a.effect.pseudoElement))
-      queueLayout();
+    // Neither a FLIP translation nor the entrance clip triggers ResizeObserver.
+    // Element.getAnimations() can omit the pseudo-element's animation.
+    if(available&&((inset>0&&!sky.hidden)||
+      bar.getAnimations().some(a=>a.playState==='running'&&!a.effect.pseudoElement)))queueLayout();
     const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
     const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
     eyes.style.setProperty('--eyes-squeeze',1-compression);
