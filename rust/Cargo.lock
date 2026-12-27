@@ -812,6 +812,7 @@ dependencies = [
  "nx-win",
  "qrcodegen",
  "ruzstd",
+ "sha2",
  "str0m",
  "yaml-rust2",
 ]

@@ -1,16 +1,30 @@
 """Resource composition stays offline and shares native panel geometry."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools'))
-from build import CONFIG, panel, windows_version, APP_VERSION
+from build import CONFIG, panel, ui_source_digest, windows_version, APP_VERSION
 from nx.desktop import DEFAULT_CONFIG
 
 
 class BuildTests(unittest.TestCase):
+    def test_source_digest_normalizes_webmanifest_newlines(self):
+        with tempfile.TemporaryDirectory() as folder, patch('build.ROOT', Path(folder)):
+            manifest = Path(folder) / 'src/ui/remote-mobile/manifest.webmanifest'
+            manifest.parent.mkdir(parents=True)
+            source = b'{\n  "name": "ChatGPTnx"\n}\n'
+            manifest.write_bytes(source)
+            digest = ui_source_digest()
+            manifest.write_bytes(source.replace(b'\n', b'\r\n'))
+            self.assertEqual(ui_source_digest(), digest)
+            manifest.write_bytes(source.replace(b'ChatGPTnx', b'Fixture'))
+            self.assertNotEqual(ui_source_digest(), digest)
+
     def test_native_and_html_share_geometry(self):
         self.assertEqual(CONFIG, DEFAULT_CONFIG)
 

@@ -118,7 +118,7 @@ const quotaPlanWeights=new Map(Object.entries({pro:10,prolite:5,team:2,business:
 const quotaPlanWeight=plan=>quotaPlanWeights.get(window.NXComponents.planKey(plan))??0.2;
 
 function quotaPool(accounts,local,duration,now) {
-  const groups=new Map(),participants=new Set();
+  const groups=new Map(),participants=new Set(),planWeights=new Set();
   function add(account,platform,name,window,fraction,weight=1) {
     if(!quotaWindows.some(([id])=>id===window)||!Number.isFinite(fraction))return;
     const key=`${platform}:${name}`;
@@ -128,6 +128,7 @@ function quotaPool(accounts,local,duration,now) {
     const fractions=windows.get(window);
     if(!fractions.has(account))fractions.set(account,{fraction:Math.min(1,Math.max(0,fraction)),weight});
     participants.add(account);
+    if(platform==='codex')planWeights.add(weight);
   }
   for(const a of accounts){
     if(a.ok!==true||a.archived||a.quota_legacy||a.quota_retained)continue;
@@ -145,7 +146,7 @@ function quotaPool(accounts,local,duration,now) {
       }
     }
   }
-  return {groups:[...groups.values()],participants};
+  return {groups:[...groups.values()],participants,mixedWeights:planWeights.size>1};
 }
 
 function quotaPercentage(fractions) {
@@ -205,7 +206,7 @@ function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now
   const {esc,duration}=context;
   const all=platform==='all';
   const title=all?'综合额度换算':quotaPlatformTitle(platform);
-  const {groups,participants}=quotaPool(accounts,local,duration,now);
+  const {groups,participants,mixedWeights}=quotaPool(accounts,local,duration,now);
   const amounts=[];
   function addWallets(row,values) {
     const valid=values.map(parseWalletMoney).filter(Boolean);
@@ -221,9 +222,6 @@ function quotaSummaryCard(context,platform,accounts,providers,local,now=Date.now
     if(!row.archived&&!row.stale&&row.wallet_status==='ready')addWallets(row,row.wallets||[]);
   }
   const balances=moneyTotals(amounts);
-  const mixedWeights=groups.some(group=>group.platform==='codex'&&new Set(
-    [...group.windows.values()].flatMap(fractions=>[...fractions.values()].map(item=>item.weight))
-  ).size>1);
   const windows=groups.map(({platform,name,windows})=>{
     const label=quotaPlatformTitle(platform);
     const source=[label,name].filter(Boolean).join(' · ');

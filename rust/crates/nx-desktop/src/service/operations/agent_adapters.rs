@@ -351,6 +351,18 @@ fn db_path(agent: &str, root: &Path) -> PathBuf {
     })
 }
 
+fn db_stamp(path: &Path, wal: &Path) -> io::Result<(FileStamp, Option<FileStamp>)> {
+    nx_vault::atomic::assert_safe_path(path).map_err(io::Error::other)?;
+    let db = FileStamp::read(&mut fs::File::open(path)?)?;
+    nx_vault::atomic::assert_safe_path(wal).map_err(io::Error::other)?;
+    let wal = match fs::File::open(wal) {
+        Ok(mut file) => Some(FileStamp::read(&mut file)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok((db, wal))
+}
+
 fn read_db(agent: &str, path: &Path, mut emit: impl FnMut(Json)) -> bool {
     use crate::sqlite_ro::ReadOnlyConnection;
     if !path.is_file() || nx_vault::atomic::assert_safe_path(&path).is_err() {
@@ -554,8 +566,7 @@ pub(super) fn collect<'a>(
             "{}-wal",
             path.file_name().unwrap_or_default().to_string_lossy()
         ));
-        cache.db = FileStamp::read(&path).and_then(|stamp| {
-            let stamp = (stamp, FileStamp::read(&wal));
+        cache.db = db_stamp(&path, &wal).ok().and_then(|stamp| {
             cache
                 .db
                 .take()
@@ -596,14 +607,20 @@ pub(super) fn collect<'a>(
             } {
                 continue;
             }
-            let Some(stamp) = FileStamp::read(&p) else {
+            let Ok(mut source) = fs::File::open(&p) else {
+                continue;
+            };
+            let Ok(stamp) = FileStamp::read(&mut source) else {
                 continue;
             };
             let entry = previous
                 .remove(&p)
                 .filter(|(old, _)| *old == stamp)
                 .or_else(|| {
-                    parse(agent, |emit| read_file(agent, &p, emit)).map(|records| (stamp, records))
+                    source.rewind().ok()?;
+                    let json = p.extension().is_some_and(|extension| extension == "json");
+                    parse(agent, |emit| read_file(agent, &source, json, emit))
+                        .map(|records| (stamp, records))
                 });
             if let Some(entry) = entry {
                 paths_in_order.push(p.clone());
@@ -674,13 +691,7 @@ pub(super) fn collect<'a>(
     }
 }
 
-fn read_file(agent: &str, path: &Path, emit: &mut dyn FnMut(Json)) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let json = path
-        .extension()
-        .is_some_and(|extension| extension == "json");
+fn read_file(agent: &str, file: &fs::File, json: bool, emit: &mut dyn FnMut(Json)) -> bool {
     let mut reader = BufReader::new(file.take(512 << 20));
     let mut buf = Vec::new();
     loop {
@@ -707,6 +718,53 @@ fn read_file(agent: &str, path: &Path, emit: &mut dyn FnMut(Json)) -> bool {
             emit(event);
         }
     }
+}
+
+#[test]
+fn item210_adapter_cache_reloads_same_size_and_mtime() {
+    let root = std::env::temp_dir().join(format!("nx-adapter-{}", nx_vault::random_hex(8)));
+    let chats = root.join("chats");
+    fs::create_dir_all(&chats).unwrap();
+    let path = chats.join("session-fixture.json");
+    let write = |tokens: u32| {
+        // Vary only the middle of the source so matching endpoints cannot pass.
+        let padding = " ".repeat(72 * 1024);
+        fs::write(
+            &path,
+            format!(
+                r#"{padding}{{"type":"gemini","timestamp":"2026-12-20T10:00:00Z","tokens":{{"input":{tokens},"output":0}}}}{padding}"#
+            ),
+        )
+        .unwrap();
+    };
+    let mut cache = ScanCache::default();
+    let mut total = || {
+        scan_cached(
+            vec![("gemini", root.clone())],
+            "2026-12-01",
+            "2026-12-31",
+            &mut cache,
+        )
+        .get_path(&["stats", "gemini", "tokens"])
+        .and_then(Json::as_str)
+        .unwrap()
+        .to_owned()
+    };
+    write(5);
+    assert_eq!(total(), "5");
+    let original = fs::metadata(&path).unwrap();
+    write(9);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(original.modified().unwrap())
+        .unwrap();
+    let replaced = fs::metadata(&path).unwrap();
+    assert_eq!(replaced.len(), original.len());
+    assert_eq!(replaced.modified().unwrap(), original.modified().unwrap());
+    assert_eq!(total(), "9");
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

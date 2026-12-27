@@ -1189,7 +1189,7 @@
       const usageResult=ui.usageRefreshId&&[data.last_result,...(data.recent_results||[])].find(r=>r?.id===ui.usageRefreshId);
       if(usageResult&&data.operation?.id!==ui.usageRefreshId){
         ui.usageRefreshId=null;
-        ui.usageRefreshResult=usageResult.ok?(usageResult.failed?'??????????':null):'??????';
+        ui.usageRefreshResult=usageResult.ok?(usageResult.failed?'部分用量刷新失败':null):'用量刷新失败';
         extraChanged=true;
       }
       applyAppearance(data.settings.appearance);
@@ -1310,7 +1310,7 @@
       }
       await local;
     } catch(error){
-      ui.usageRefreshResult=failure(error,'??????');
+      ui.usageRefreshResult=failure(error,'用量刷新失败');
     } finally {
       ui.agentRefreshing=false;
       if(ui.page==='usage')renderSheet(true);

@@ -112,13 +112,52 @@ def check(browser, theme, output):
         page.close()
 
 
+def check_refresh_errors(browser):
+    page = browser.new_page(viewport={'width':312,'height':458}, reduced_motion='reduce')
+    try:
+        page.set_content(panel(demo=True))
+        page.evaluate('NXPreviewReady')
+        page.evaluate("""() => {
+            const original = NXDemo.call;
+            let lastResult = null;
+            window.usageFailure = 'submission';
+            NXDemo.call = async (method, ...args) => {
+                if (method === 'refresh_usage_scope') {
+                    if (usageFailure === 'submission') return {ok:false,error_code:'fixture'};
+                    const id = 'usage-' + usageFailure;
+                    lastResult = {id,kind:'usage',ok:usageFailure === 'partial',failed:1};
+                    return {ok:true,operation_id:id};
+                }
+                const data = await original(method, ...args);
+                return method === 'get_data' && lastResult ? {...data,last_result:lastResult} : data;
+            };
+        }""")
+        page.locator('#home [data-action=usage-all]').click()
+        refresh = page.locator('[data-action=usage-refresh]').first
+        for failure, label in (
+            ('submission', '用量刷新失败'),
+            ('partial', '部分用量刷新失败'),
+            ('completed', '用量刷新失败'),
+        ):
+            page.evaluate('value => { window.usageFailure = value; }', failure)
+            refresh.click()
+            expect(refresh).to_have_attribute('aria-label', label)
+            assert '?' not in refresh.get_attribute('aria-label')
+    finally:
+        page.close()
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('chrome',type=Path)
     parser.add_argument('output',type=Path)
+    parser.add_argument('--refresh-errors-only',action='store_true')
     args=parser.parse_args()
-    args.output.mkdir(parents=True,exist_ok=True)
     with browser_session(args.chrome) as browser:
-        for theme in ('light','dark'):
-            check(browser,theme,args.output)
-    print('Item 210 Chrome passed in both themes at 312x458')
+        check_refresh_errors(browser)
+        print('Item 210 Chrome usage refresh error labels passed')
+        if not args.refresh_errors_only:
+            args.output.mkdir(parents=True,exist_ok=True)
+            for theme in ('light','dark'):
+                check(browser,theme,args.output)
+            print('Item 210 Chrome passed in both themes at 312x458')

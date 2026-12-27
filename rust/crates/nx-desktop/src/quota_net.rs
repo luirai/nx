@@ -825,6 +825,21 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 QueryMode::Usage | QueryMode::UsageWithQuota => {
                     check_delivery(&self.state.store, &path, &before, cancel)?;
                     check_deadline(self.clock, deadline_ms)?;
+                    let service_retry_at = {
+                        let _guard = POLICY_LOCK
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        read_policy(store)
+                            .map_err(|_| Failure::policy_unavailable(true))?
+                            .service_retry_at
+                    };
+                    if service_retry_at > self.clock.now_unix() as f64 {
+                        let mut failure = Failure::new(429.into()).with_phase("policy");
+                        failure.details.set("policy_shortcut", true.into());
+                        failure.retry_at = Some(service_retry_at);
+                        failure.recorded = true;
+                        return Err(failure);
+                    }
                     let usage_raw = self
                         .http_get_json(
                             PROFILE_ENDPOINT,

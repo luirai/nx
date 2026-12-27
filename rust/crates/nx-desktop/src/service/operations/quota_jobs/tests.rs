@@ -1746,6 +1746,13 @@ fn item210_usage_refresh_fetches_accounts_in_parallel_and_respects_429_cooldown(
                 assert!(request.url.ends_with(crate::quota_net::PROFILE_ENDPOINT));
                 self.profiles.fetch_add(1, Ordering::SeqCst);
                 if key == "pool" {
+                    // Keep this fixture's other profiles in flight before setting the cooldown.
+                    let expected = 5 + 4 * self.throttled.load(Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while self.profiles.load(Ordering::SeqCst) < expected {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     self.throttled.fetch_add(1, Ordering::SeqCst);
                     (
                         429,
@@ -1851,4 +1858,76 @@ fn item210_usage_refresh_fetches_accounts_in_parallel_and_respects_429_cooldown(
     flush(&mut f);
     assert_eq!(http.primary.load(Ordering::SeqCst), 9);
     assert_eq!(http.throttled.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn item210_usage_profile_stops_when_concurrent_429_starts_cooldown() {
+    use crate::quota_net::{QuotaState, PROFILE_ENDPOINT};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct InterleavedHttp {
+        started: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        next_profiles: AtomicUsize,
+        now: i64,
+    }
+
+    impl HttpPort for InterleavedHttp {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, PortError> {
+            let (_, key) = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("ChatGPT-Account-Id"))
+                .unwrap();
+            if request.url.ends_with(PRIMARY_ENDPOINT) {
+                if key == "next" {
+                    self.started.send(()).unwrap();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: response(&format!("{key}@example.invalid"), key, self.now + 600)
+                        .into_bytes(),
+                });
+            }
+            assert!(request.url.ends_with(PROFILE_ENDPOINT));
+            if key == "next" {
+                self.next_profiles.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(HttpResponse {
+                status: 429,
+                headers: vec![("Retry-After".into(), "120".into())],
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+
+    let fixture = Fixture::new(&[ACTIVE, NEXT]);
+    let clock = &fixture.clock;
+    let state = QuotaState::new(fixture.store.clone());
+    let (started, wait_started) = mpsc::sync_channel(1);
+    let (release, wait_release) = mpsc::sync_channel(1);
+    let http = InterleavedHttp {
+        started,
+        release: Mutex::new(wait_release),
+        next_profiles: AtomicUsize::new(0),
+        now: clock.now_unix(),
+    };
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| QuotaNet::new(&http, clock, &state).query_usage(NEXT, false, None));
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let active = QuotaNet::new(&http, clock, &state).query_usage(ACTIVE, true, None);
+        release.send(()).unwrap();
+        let next = next.join().unwrap();
+        assert_eq!(active.int_at("http_status"), Some(429));
+        assert_eq!(next.int_at("error_code"), Some(429));
+        assert_eq!(next.bool_at("policy_shortcut"), Some(true));
+        assert_eq!(next.get("retry_at"), active.get("retry_at"));
+        assert_eq!(http.next_profiles.load(Ordering::SeqCst), 0);
+    });
 }

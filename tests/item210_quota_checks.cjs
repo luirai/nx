@@ -7,7 +7,8 @@ const ctx=vm.createContext({window:{NX_CONFIG:require('./ui_config_fixture.cjs')
 for(const file of ['components.js','views/accounts.js']){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/ui',file),'utf8'),ctx);
 }
-const {quotaPool,quotaPercentage,quotaPlanWeight}=vm.runInContext('({quotaPool,quotaPercentage,quotaPlanWeight})',ctx);
+const {quotaPool,quotaPercentage,quotaPlanWeight,quotaSummaryCard}=vm.runInContext(
+  '({quotaPool,quotaPercentage,quotaPlanWeight,quotaSummaryCard})',ctx);
 const now=Date.now();
 const windowOf=(duration_mins,used,resets_at=now/1000+3600)=>({duration_mins,used,resets_at});
 const account=(plan,...windows)=>({ok:true,plan,windows});
@@ -37,4 +38,13 @@ assert.equal(quotaPercentage(pool([plus,account('PLUS',windowOf(300,40))]).group
 for(const [plan,weight] of Object.entries({pro:10,plus:1,team:2,business:2,enterprise:2,free:.2,unknown:.2,constructor:.2})){
   assert.equal(quotaPlanWeight(plan),weight);
 }
+const context={esc:String,duration:w=>w.duration_mins,icon:()=>'',ui:{}};
+const estimate='按套餐估算加权';
+const summary=(...accounts)=>quotaSummaryCard(context,'all',accounts,[],[],now);
+for(const plan of ['Team','Business','Enterprise','Pro Lite']){
+  assert.ok(summary(plus,account(plan,windowOf(300,50))).includes(estimate),plan);
+}
+assert.ok(summary(account('plus',windowOf(300,20)),account('Pro Lite',windowOf(10080,90))).includes(estimate));
+assert.ok(!summary(account('team',windowOf(300,10)),account('enterprise',windowOf(300,90))).includes(estimate));
+assert.ok(!summary(plus,...ignore,account('Team',windowOf(60,20))).includes(estimate));
 console.log('Item 210 quota weighting passed');

@@ -1,9 +1,10 @@
 use super::*;
 use crate::ports::empty_agent_usage_report;
 use nx_vault::account_date::local_day;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Seek},
     sync::mpsc,
 };
 #[derive(Default)]
@@ -157,14 +158,32 @@ pub(super) mod adapters;
 struct FileStamp {
     modified: std::time::SystemTime,
     size: u64,
+    digest: [u8; 32],
 }
 
 impl FileStamp {
-    fn read(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
-        Some(Self {
-            modified: metadata.modified().ok()?,
-            size: metadata.len(),
+    fn read(file: &mut fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let modified = metadata.modified()?;
+        let size = metadata.len();
+        let mut remaining = size;
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        // A replacement can preserve every filesystem timestamp and change only the middle.
+        while remaining > 0 {
+            let n = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n])?;
+            digest.update(&buffer[..n]);
+            remaining -= n as u64;
+        }
+        let metadata = file.metadata()?;
+        if metadata.len() != size || metadata.modified()? != modified {
+            return Err(io::Error::other("usage source changed while reading"));
+        }
+        Ok(Self {
+            modified,
+            size,
+            digest: digest.finalize().into(),
         })
     }
 }
@@ -193,8 +212,7 @@ struct LogUsage {
     hour: u128,
 }
 
-fn read_log(agent: &str, path: &Path) -> Option<LogFile> {
-    let file = fs::File::open(path).ok()?;
+fn read_log(agent: &str, path: &Path, file: fs::File) -> Option<LogFile> {
     let input: Box<dyn Read> =
         if agent == "dsh" && path.extension().is_some_and(|e| e == "zstd" || e == "zst") {
             Box::new(Frames(
@@ -526,14 +544,20 @@ fn scan_cached(
                 continue;
             }
 
-            let Some(stamp) = FileStamp::read(&path) else {
+            let Ok(mut source) = fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(stamp) = FileStamp::read(&mut source) else {
                 continue;
             };
             let key = (agent, path);
             let file = previous
                 .remove(&key)
                 .filter(|(old, _)| *old == stamp)
-                .or_else(|| read_log(agent, &key.1).map(|file| (stamp, file)));
+                .or_else(|| {
+                    source.rewind().ok()?;
+                    read_log(agent, &key.1, source).map(|file| (stamp, file))
+                });
             let Some(file) = file else { continue };
             let file = &cache.logs.entry(key).or_insert(file).1;
             labels.extend(
@@ -1218,10 +1242,22 @@ fn item210_log_cache_reuses_unchanged_files_and_replaces_changed_contributions()
         "8"
     );
     assert_eq!(cache.logs[&key].1.events.as_ptr(), unchanged);
-    write(&second, 21, 18);
+    let metadata = fs::metadata(&second).unwrap();
+    write(&second, 21, 9);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&second)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(fs::metadata(&second).unwrap().len(), metadata.len());
+    assert_eq!(
+        fs::metadata(&second).unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
     assert_eq!(
         total(scan_cached(roots, "2026-12-01", "2026-12-31", &mut cache)),
-        "23"
+        "14"
     );
     assert_eq!(cache.logs[&key].1.events.as_ptr(), unchanged);
     fs::remove_dir_all(dir).unwrap();
