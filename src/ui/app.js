@@ -10,7 +10,11 @@
   }
   const {readEpoch, coalescedRefresh, focusKey, restoreFocus, captureScroll, restoreScroll, patchHTML} = window.NXRuntime;
   const navigation = readEpoch();
-  const poll = coalescedRefresh(performPoll);
+  const refresh = coalescedRefresh(performPoll);
+  function poll(force=false){
+    if(force===true)advancePollEpoch();
+    return refresh(force);
+  }
   function homeContent() {
     const c=current()||(data.adding?data.accounts.find(a=>a.email===data.add_state?.previous):null);
     const accounts=data.accounts.filter(a=>a.email!==c?.email);
@@ -168,6 +172,14 @@
 
   // Native progress and the write receipt can arrive in either order.
   let switchGate=null,pollEpoch=0,readHint='';
+  function advancePollEpoch(){
+    pollEpoch++;
+    // A stale inline read must not keep a disclosure loading or own the next reply.
+    for(const key of Object.keys(ui.inlineRequests)){
+      delete ui.inlineRequests[key];
+      if(ui.inlineLoading[key]==='loading')ui.inlineLoading[key]='idle';
+    }
+  }
   const pollDiagnostics=[];
   function recordPoll(kind,started){
     pollDiagnostics.push({kind,elapsedMs:Math.max(0,Date.now()-started)});
@@ -178,7 +190,7 @@
     clearTimeout(pollTimer);pollTimer=null;
     const gate={manual};
     switchGate=gate;
-    pollEpoch++;
+    advancePollEpoch();
     gate.timer=setTimeout(()=>{
       if(switchGate!==gate)return;
       clearSwitchProgress();
@@ -1284,17 +1296,23 @@
           if(navigation.current(ticket)&&ui.page==='usage'&&ui.days===period){extraChanged=signature(usage)!==signature(ui.usage);ui.usage=usage;ui.usageRevision=usageRevision;}
         }
         if(ui.page==='usage'&&!ui.agentRefreshing)void loadAgentUsage(ticket,period);
-        if(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready') {
+        const archivesVisible=()=>ui.page==='archives'||ui.page==='settings'&&ui.disclosures.has('archives');
+        if(archivesVisible()&&['ready','idle'].includes(ui.inlineLoading.archives)) {
           const archives=await api('get_archives');
           if(stale())return;
-          if(navigation.current(ticket)&&(ui.page==='settings'&&ui.disclosures.has('archives')&&ui.inlineLoading.archives==='ready')){extraChanged=JSON.stringify(archives)!==JSON.stringify(ui.archives);ui.archives=archives;}
+          if(navigation.current(ticket)&&archivesVisible()&&!ui.inlineRequests.archives){
+            extraChanged=ui.inlineLoading.archives!=='ready'||JSON.stringify(archives)!==JSON.stringify(ui.archives);
+            ui.archives=archives;ui.inlineLoading.archives='ready';
+          }
         }
-        if(ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history')) {
+        const historyVisible=()=>ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history');
+        if(historyVisible()&&!ui.inlineRequests['resume-history']) {
           const details=await api('get_resume_details');
           if(stale())return;
           if(!Array.isArray(details)||details.some(row=>!row||!Array.isArray(row.items)))throw new Error('details');
-          if(navigation.current(ticket)&&(ui.page==='resume'||ui.page==='settings'&&ui.disclosures.has('resume-history'))){
-            extraChanged=JSON.stringify(details)!==JSON.stringify(ui.resumeDetails)||extraChanged;
+          if(navigation.current(ticket)&&historyVisible()&&!ui.inlineRequests['resume-history']){
+            extraChanged=ui.inlineLoading['resume-history']!=='ready'||JSON.stringify(details)!==JSON.stringify(ui.resumeDetails)||extraChanged;
+            ui.inlineLoading['resume-history']='ready';
             ui.resumeDetails=details;
             const ids=new Set(details.map(s=>s.id));
             ui.resumeExpanded=new Set([...ui.resumeExpanded].filter(id=>ids.has(id)));
@@ -1481,10 +1499,13 @@
     if(event.target.matches('[data-provider-statement]'))closeStatementDialog();
   },true);
   async function openResumeDetails() {
+    if(switchGate)return;
+    const epoch=pollEpoch;
     let ticket=navigation.ticket();
     try {
       const details=await api('get_resume_details');
-      if(!navigation.current(ticket))return;
+      if(epoch!==pollEpoch||!navigation.current(ticket))return;
+      delete ui.inlineRequests['resume-history'];
       ui.resumeDetails=details;ui.resumePage=1;
       show('settings');selectSettingDisclosure('resume-history');ui.inlineLoading['resume-history']='ready';renderSheet();
       ticket=navigation.ticket();
@@ -1492,22 +1513,26 @@
       body.scrollTop+=history.getBoundingClientRect().top-body.getBoundingClientRect().top-4;
       if(data.resume?.id) await api('mark_resume_seen',data.resume.id);
       await poll(true);
-    }catch(error){if(navigation.current(ticket))notifyFailure(error,'接续记录读取失败');}
+    }catch(error){if(epoch===pollEpoch&&navigation.current(ticket))notifyFailure(error,'接续记录读取失败');}
   }
   async function loadInline(key,force=false) {
     const spec={archives:['get_archives','archives'],'resume-history':['get_resume_details','resumeDetails']}[key];
     const ticket=navigation.ticket(),previous=ui.inlineRequests[key];
-    if(!spec||!force&&ui.inlineLoading[key]==='ready'||!force&&ui.inlineLoading[key]==='loading'&&previous?.ticket===ticket)return;
-    const request={ticket};ui.inlineRequests[key]=request;ui.inlineLoading[key]='loading';renderSheet();
+    if(!spec||switchGate||!force&&ui.inlineLoading[key]==='ready'||!force&&ui.inlineLoading[key]==='loading'&&previous?.ticket===ticket)return;
+    const request={ticket,epoch:pollEpoch};
+    const current=()=>request.epoch===pollEpoch&&navigation.current(ticket);
+    ui.inlineRequests[key]=request;ui.inlineLoading[key]='loading';renderSheet();
     try {
       const value=await api(spec[0]);
       if(ui.inlineRequests[key]!==request)return;
-      if(!navigation.current(ticket)){ui.inlineLoading[key]='idle';return;}
+      if(!current()){ui.inlineLoading[key]='idle';return;}
       ui[spec[1]]=value;ui.inlineLoading[key]='ready';renderSheet();
     }catch(error){
       if(ui.inlineRequests[key]!==request)return;
-      ui.inlineLoading[key]=navigation.current(ticket)?'error':'idle';
-      if(navigation.current(ticket))renderSheet();
+      ui.inlineLoading[key]=current()?'error':'idle';
+      if(current())renderSheet();
+    }finally{
+      if(ui.inlineRequests[key]===request)delete ui.inlineRequests[key];
     }
   }
   const settingDisclosureKeys=new Set(['appearance','notifications','relay','early-anchor','message','hotkeys','archives','resume-history']);

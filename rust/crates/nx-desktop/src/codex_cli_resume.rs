@@ -563,10 +563,8 @@ impl Stream {
                 self.invalid |= !self.thread_seen || self.started;
                 self.started = true;
                 self.turn = value.str_at("turn_id").map(str::to_owned);
-                self.invalid |= self
-                    .turn
-                    .as_deref()
-                    .is_some_and(|turn| !valid_thread_id(turn));
+                self.invalid |= value.get("turn_id").is_some()
+                    && !self.turn.as_deref().is_some_and(valid_thread_id);
             }
             Some(kind @ ("turn.completed" | "turn.failed")) => {
                 self.invalid |= !self.started || self.finished.is_some();
@@ -616,7 +614,10 @@ fn child_successor(
     let (Some(Successor::Only(turn)), Some((_, observed, _))) = (history, stream) else {
         return None;
     };
-    if observed.as_ref()? != &turn {
+    // The CLI normally emits an empty turn.started. A valid stream snapshot
+    // already proves the ordered start. The unique history row is only a
+    // candidate until follow verifies the child writer and rereads history.
+    if observed.as_ref().is_some_and(|id| id != &turn) {
         return Some(Successor::Conflict);
     }
     (no_other_process == Some(true)).then_some(Successor::Only(turn))
@@ -884,6 +885,14 @@ mod tests {
         let failed = r#"{"type":"turn.failed"}"#;
         for (events, invalid) in [
             (vec![thread, turn, failed], false),
+            (
+                vec![thread, r#"{"type":"turn.started","turn_id":null}"#],
+                true,
+            ),
+            (
+                vec![thread, r#"{"type":"turn.started","turn_id":23}"#],
+                true,
+            ),
             (vec![wrong, turn], true),
             (vec![turn, thread], true),
             (vec![thread, turn, turn], true),
@@ -903,11 +912,109 @@ mod tests {
     #[test]
     fn cli_requires_stdout_to_identify_the_sparse_successor() {
         let next = "cccccccc-1111-2222-3333-444444444444";
-        let history = Some(exec::Successor::Only(next.into()));
+        let history = || Some(exec::Successor::Only(next.into()));
+        assert_eq!(child_successor(history(), None, Some(true)), None);
         assert_eq!(
-            child_successor(history, Some(&(false, None, None)), Some(true)),
+            child_successor(history(), Some(&(false, None, None)), None),
             None
         );
+        assert_eq!(
+            child_successor(history(), Some(&(false, None, None)), Some(false)),
+            Some(exec::Successor::Conflict)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn receipt_cli_empty_turn_started_claims_sparse_child_for_next_switch() {
+        use crate::{continuation_exec::tests::Fixture, desktop_resume::tests::sql};
+        let mut fixture = Fixture::new(Host::CodexCli);
+        let home = fixture.folder.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::new(&fixture.folder, &home).unwrap();
+        store.ensure_layout().unwrap();
+        let target = &mut fixture.cut.target;
+        target.profile = home.canonicalize().unwrap().to_str().unwrap().into();
+        target.workspace = home.to_str().unwrap().into();
+        target.epoch = home.join("rollout.jsonl").to_str().unwrap().into();
+        let thread = target.provider_thread.clone();
+        let next = "cccccccc-1111-2222-3333-444444444444";
+        sql(&home, "state_5.sqlite", &format!(
+            "CREATE TABLE threads(id,cwd,rollout_path,archived,thread_source,source,attached_thread_parent_id,agent_role,agent_nickname);
+             INSERT INTO threads VALUES('{thread}','{}','{}',0,'user','exec',NULL,NULL,NULL)",
+            target.workspace, target.epoch
+        ));
+        sql(&home, "thread_history_1.sqlite", &format!(
+            "CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status);
+             INSERT INTO thread_turns VALUES('{thread}','{}',1,1,10,NULL,'failed'),('{thread}','{next}',3983,13,14,NULL,'failed')",
+            fixture.cut.old_turn
+        ));
+        sql(&home, "logs_2.sqlite", &format!(
+            "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
+             INSERT INTO logs VALUES('{thread}',13,'codex_core::session::turn','submission.id=\"{next}\"','pid:42:aaaaaaaa-1111-2222-3333-444444444444')"
+        ));
+        let mut ledger = fixture.open();
+        let first = fixture.reserve(&mut ledger).unwrap();
+        let pending = exec::change(&mut ledger, &first, 12, Attempt::begin)
+            .unwrap()
+            .unwrap();
+        let operation = format!("child:42:{}", pending.request().request);
+        let accepted = exec::admission(&mut ledger, &pending, 12, Some(&operation), None, false)
+            .unwrap()
+            .unwrap();
+        let mut stream = Stream::default();
+        stream.event(
+            &Json::object([
+                ("type", "thread.started".into()),
+                ("thread_id", thread.as_str().into()),
+            ]),
+            &thread,
+        );
+        stream.event(&Json::parse(r#"{"type":"turn.started"}"#).unwrap(), &thread);
+        assert!(stream.started && !stream.invalid);
+        let history = exec::single_successor(&home, &fixture.cut, 1);
+        assert_eq!(history, Some(exec::Successor::Only(next.into())));
+        let seen = (stream.invalid, stream.turn, stream.finished);
+        assert_eq!(
+            child_successor(history, Some(&seen), Some(true)),
+            Some(exec::Successor::Only(next.into()))
+        );
+        let start = exec::history_start(&home, &thread, next, 12).unwrap();
+        let writers = exec::exact_writers(&home, &thread, next, start.started_at, 14).unwrap();
+        assert!(crate::desktop_resume::owner(
+            &writers,
+            start.started_at,
+            |pid, _| pid == 42
+        ));
+        assert_eq!(
+            exec::competing_submission(&home, &fixture.cut, next, 12, 14),
+            Some(false)
+        );
+        let auth = CredentialFacts {
+            digest: "b".repeat(64),
+            content: String::new(),
+            email: None,
+            subject: None,
+            chatgpt_user_id: None,
+            workspace: None,
+            account_key: Some("account".into()),
+            mtime_ns: 10_000_000_000,
+        };
+        assert!(!verified_child(&store, &thread, next, 42, &auth, 14));
+        let confirmed = exec::confirm(&mut ledger, &accepted, 14, next, &start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed.successor(), Some(next));
+        assert!(verified_child(&store, &thread, next, 42, &auth, 15));
+        assert!(!verified_child(&store, &thread, next, 43, &auth, 15));
+        assert!(!verified_child(
+            &store,
+            &thread,
+            &fixture.cut.old_turn,
+            42,
+            &auth,
+            15
+        ));
     }
     #[test]
     fn cli_start_rejects_concurrent_process_or_inserted_turn() {

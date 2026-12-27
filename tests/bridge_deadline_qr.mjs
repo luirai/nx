@@ -109,16 +109,19 @@ function panelClock(){
   f.context.api=(m,...args)=>f.api[m==='relay'?'switch':m](...args);
   vm.runInContext(read('src/ui/runtime.js'),f.context);
   vm.runInContext([
-    'const {coalescedRefresh}=window.NXRuntime, poll=coalescedRefresh(performPoll);',
+    'const {readEpoch,coalescedRefresh}=window.NXRuntime;',
+    block('  const navigation = readEpoch();','  function homeContent()'),
     'let bridgeId=0,bridgeError="",acting=false,switchNotice=null,switchNoticeTimer=null,switchInProgress=false,sequence=0,pollTimer=null,controlOperation=null;',
     'const pendingSwitchNotices=[],switchResults=new Set(),dismissed=new Set(),config={},panelVisible=true,defaults={},actionLabels={},actionResults={};',
-    'let data={accounts:[]},ui={vaultExpanded:new Set()},quotaFailureKeys=new Map(),refreshId=null,workflowResume=false,connected=true,backgroundRefreshing=false,resetSubmission=null;',
-    'const app={},navigation={ticket:()=>1,current:()=>true},preferences={readTicket(){},reconcile(){}},feedback={finish(){}},isRefresh=()=>false,busy=()=>acting,applyAppearance=()=>{},failure=e=>e.message,notifyFailure=()=>{},$=()=>null;',
+    'let data={accounts:[]},ui={vaultExpanded:new Set(),inlineLoading:{},inlineRequests:{},disclosures:new Set(),resumeExpanded:new Set(),resumeCollapsed:new Set()},quotaFailureKeys=new Map(),refreshId=null,workflowResume=false,connected=true,backgroundRefreshing=false,resetSubmission=null;',
+    'const app={},preferences={readTicket(){},reconcile(){}},feedback={finish(){}},isRefresh=()=>false,busy=()=>acting,applyAppearance=()=>{},failure=e=>e.message,notifyFailure=()=>{},$=()=>null;',
     'const frames=[],paintNotifications=()=>frames.push(bridgeError),renderHome=paintNotifications,render=()=>{if(window.breakRender)throw Error("view failed");paintNotifications()};',
     block('  let switchGate=', '  window.chrome?.webview'),
     block('  async function actionFrom(', '  const agentUsageReads='),
     block('  function schedulePoll(', '  applyAppearance(data.settings.appearance);'),
-    'Object.assign(window,{poll,action,presentSwitchNotice,frames,ui,pollDiagnostics,view:()=>[bridgeError,data.current,readHint]});'
+    'const renderSheet=paintNotifications;',
+    block('  async function loadInline(', '  const settingDisclosureKeys='),
+    'Object.assign(window,{poll,action,loadInline,presentSwitchNotice,frames,ui,pollDiagnostics,view:()=>[bridgeError,data.current,readHint]});'
   ].join('\n'),f.context);
   const tick=async ms=>{
     const end=now+ms;
@@ -150,6 +153,35 @@ for(const manual of [true,false])test('22s switch shields a 12s in-flight read a
   f.reply(f.reads()[0].id,{accounts:[],current:'stale'});
   await f.tick(0);assert.equal(f.view()[1],'new');assert.equal(f.reads().length,2);
   assert.equal(f.frames.some(Boolean),false);
+});
+
+test('late inline history cannot overwrite fresh details or leave a stale loading state',async()=>{
+  for(const switching of [true,false])for(const timeout of [false,true]){
+    const f=panelClock(), key='resume-history';
+    f.ui.page='settings';f.ui.disclosures.add(key);
+    const old=f.loadInline(key);
+    await f.tick(0);
+    const details=()=>f.messages.filter(m=>m.method==='get_resume_details');
+    assert.equal(f.ui.inlineLoading[key],'loading');
+    if(switching){
+      f.presentSwitchNotice({start:true,active:true,text:'切换中'});
+      f.presentSwitchNotice({result:true,operation_id:'switch-1',text:'完成'});
+    }else void f.poll(true);
+    await f.tick(0);
+    assert.equal(f.ui.inlineLoading[key],'idle');
+    assert.equal(f.ui.inlineRequests[key],undefined);
+    f.reply(f.reads()[0].id,{accounts:[],current:'new'});
+    await f.tick(0);
+    f.reply(details()[1].id,[{id:'new',items:[]}]);
+    await f.tick(0);
+    assert.equal(f.ui.resumeDetails[0].id,'new');
+    if(timeout)await f.tick(12000);
+    else f.reply(details()[0].id,[{id:'old',items:[]}]);
+    await old;
+    assert.equal(f.ui.resumeDetails[0].id,'new');
+    assert.equal(f.ui.inlineLoading[key],'ready');
+    assert.equal(f.ui.inlineRequests[key],undefined);
+  }
 });
 
 test('a lost switch looks up the receipt once before refreshing',async()=>{

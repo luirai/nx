@@ -1031,6 +1031,9 @@ impl<'a> DesktopCursor<'a> {
         let mut task_started = false;
         let mut submitted = false;
         let mut delegated = false;
+        let mut ordinary_calls = std::collections::HashSet::new();
+        let mut delegation_call = None;
+        let mut user_event = false;
         let mut competing = false;
         let mut line = Vec::new();
         loop {
@@ -1069,7 +1072,30 @@ impl<'a> DesktopCursor<'a> {
                         task_started = payload.str_at("type") == Some("task_started");
                     }
                 }
+                "event_msg" if payload.str_at("type") == Some("user_message") => {
+                    // A user.text response can have one matching event echo. A
+                    // delegation is a tool output and cannot own a user event.
+                    competing |= user_event
+                        || !started
+                        || payload
+                            .str_at("message")
+                            .is_none_or(|text| message_sha(text) != self.message_sha)
+                        || payload
+                            .get("turn_id")
+                            .is_some_and(|id| id.as_str() != Some(turn));
+                    user_event = true;
+                }
+                "response_item" if payload.str_at("type") == Some("function_call") => {
+                    let id = payload.str_at("call_id")?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    ordinary_calls.insert(message_sha(id));
+                }
                 "response_item" if payload.str_at("role") == Some("user") => {
+                    if payload.str_at("type").is_some_and(|kind| kind != "message") {
+                        return None;
+                    }
                     let meta = payload.get("internal_chat_message_metadata_passthrough")?;
                     let kinds = meta.get("content_item_kinds")?.as_array()?;
                     if !kinds.is_empty()
@@ -1112,6 +1138,16 @@ impl<'a> DesktopCursor<'a> {
                     if !output.contains("<codex_delegation") {
                         continue;
                     }
+                    if payload.get("role").is_some() {
+                        return None;
+                    }
+                    if let Some(value) = payload.get("call_id") {
+                        let id = value.as_str()?.trim();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        delegation_call = Some(message_sha(id));
+                    }
                     let (source, message) = delegation(output)?;
                     let meta = payload.get("internal_chat_message_metadata_passthrough")?;
                     if !task_started
@@ -1131,8 +1167,12 @@ impl<'a> DesktopCursor<'a> {
                 _ => {}
             }
         }
-        if competing && submitted {
+        let unpaired_event = user_event && (delegated || !submitted);
+        if unpaired_event || (competing && submitted) {
             Some(false)
+        } else if delegation_call.is_some_and(|id| ordinary_calls.contains(&id)) {
+            // Check after scanning both orders of the call/output pair.
+            None
         } else {
             submitted.then_some(true)
         }
@@ -1753,7 +1793,7 @@ pub(crate) fn poll(_: &Store, _: &OrcaRead, _: &Json, _: &AtomicBool) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(windows)]
     #[test]
@@ -1811,7 +1851,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn sql(home: &Path, name: &str, sql: &str) {
+    pub(crate) fn sql(home: &Path, name: &str, sql: &str) {
         use std::{
             ffi::{c_char, c_void, CString},
             os::windows::ffi::OsStrExt,
@@ -2415,6 +2455,73 @@ mod tests {
         ] {assert_ne!(cursor.exclusive_input(invalid.as_bytes(),turn),Some(true));}
     }
 
+    fn check_delegated_receipt(before: &str, fields: &str, after: &str, expected: State) {
+        use crate::continuation_exec::tests::Fixture;
+        let fixture = Fixture::new(Host::ChatGptDesktop);
+        let mut ledger = fixture.open();
+        let reserved = fixture.reserve(&mut ledger).unwrap();
+        let source = "dddddddd-1111-2222-3333-444444444444";
+        let next = "cccccccc-1111-2222-3333-444444444444";
+        let mut bridge = Reply(Some(Json::object([
+            (
+                "threadId",
+                fixture.cut.target.provider_thread.as_str().into(),
+            ),
+            ("turnId", next.into()),
+        ])));
+        let receipt =
+            dispatch_reserved(&mut ledger, &reserved, &mut bridge, source, "continue", 12).unwrap();
+        let key = format!("v2:1:1:{}:{}", message_sha("continue"), message_sha(source));
+        let cursor = DesktopCursor::parse(&key).unwrap();
+        let output = delegated(next, source, "continue")
+            .replace("\"output\":", &format!("{fields}\"output\":"));
+        let rollout = format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{next}\"}}}}\n{before}{output}{after}"
+        );
+        let input = cursor.exclusive_input(rollout.as_bytes(), next);
+        let start = exec::StartedTurn {
+            started_at: 13,
+            ordinal: 3983,
+            finished: None,
+        };
+        confirm_desktop_start(&mut ledger, &receipt, 13, next, &start, input);
+        let mut reopened = fixture.open();
+        let saved = reopened.attempt(&fixture.cut).unwrap();
+        assert_eq!(saved.state(), expected);
+        assert_eq!(
+            saved.successor(),
+            (expected == State::Started).then_some(next)
+        );
+        assert!(fixture.reserve(&mut reopened).is_none());
+    }
+
+    #[test]
+    fn receipt_rejects_ordinary_function_output_even_with_exact_envelope() {
+        let call = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"call_id\":\"tool-1\"}}\n";
+        let fields = "\"call_id\":\"tool-1\",";
+        check_delegated_receipt(call, fields, "", State::AwaitingStart);
+        check_delegated_receipt("", fields, call, State::AwaitingStart);
+        check_delegated_receipt(call, "\"call_id\":\"other\",", "", State::Started);
+    }
+
+    #[test]
+    fn receipt_rejects_contradictory_output_role() {
+        check_delegated_receipt("", "\"role\":\"assistant\",", "", State::AwaitingStart);
+    }
+
+    #[test]
+    fn receipt_rejects_manual_event_alongside_delegation() {
+        let manual = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"manual\"}}\n";
+        check_delegated_receipt("", "", manual, State::Superseded);
+        check_delegated_receipt(manual, "", "", State::Superseded);
+        check_delegated_receipt(
+            "",
+            "",
+            &manual.replace("manual", "continue"),
+            State::Superseded,
+        );
+    }
+
     #[test]
     fn desktop_manual_input_racing_bridge_ack_never_confirms_start() {
         use crate::continuation_exec::tests::Fixture;
@@ -2448,7 +2555,9 @@ mod tests {
                 State::Superseded,
             ),
             (start_line(next), State::AwaitingStart),
-            (automatic, State::Started),
+            (automatic.clone(), State::Started),
+            (automatic.clone() + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"continue\"}}\n", State::Started),
+            (automatic + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"manual\"}}\n", State::Superseded),
         ] {
             let fixture = Fixture::new(Host::ChatGptDesktop);
             let mut ledger = fixture.open();
