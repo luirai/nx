@@ -710,6 +710,7 @@ def check_split_toggle(browser):
         page.mouse.dblclick(*center())
         expect(grip).to_have_attribute('aria-valuenow','100')
         page.wait_for_function('()=>frameScaleSettled')
+        assert page.locator('#work').evaluate("work=>getComputedStyle(work).getPropertyValue('--frame-scale')") == '1'
         assert stage.bounding_box()['height']>normal*1.17
 
         # A real touch pair works without the browser's native dblclick gesture.
