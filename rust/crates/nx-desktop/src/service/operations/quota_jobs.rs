@@ -1030,7 +1030,7 @@ impl Service {
         };
         let mut accounts = self.public_accounts();
         let current = store.current_account();
-        let (recommended, _, order, _) = self.relay_view(&accounts, current.as_deref());
+        let (recommended, _, order, _, picked) = self.relay_view(&accounts, current.as_deref());
         let excluded = self
             .settings
             .get("auto_relay_excluded")
@@ -1040,9 +1040,10 @@ impl Service {
             Some(name) != current.as_deref()
                 && !excluded.iter().any(|item| item.as_str() == Some(name))
         };
-        let mut next = recommended
+        let mut next = picked
             .as_str()
             .filter(|email| eligible(email))
+            .or_else(|| recommended.as_str().filter(|email| eligible(email)))
             .or_else(|| {
                 order
                     .as_array()
@@ -1054,10 +1055,7 @@ impl Service {
             .map(str::to_owned);
         if let Some(previous) = jobs.next.as_deref().filter(|email| eligible(email)) {
             if jobs.current == current
-                && self
-                    .settings
-                    .str_at("relay_pick")
-                    .is_none_or(|pick| pick == previous)
+                && picked.as_str().is_none_or(|pick| pick == previous)
                 && accounts.as_array().unwrap_or_default().iter().any(|row| {
                     row.str_at("email") == Some(previous)
                         && row.bool_at("quota_retained") == Some(true)
@@ -1088,7 +1086,7 @@ impl Service {
                 .any(|row| row.as_str() == Some(email))
         };
         let keep_previous = jobs.current == current
-            && self.settings.str_at("relay_pick").is_none()
+            && picked.is_null()
             && jobs.next.as_deref().is_some_and(|email| {
                 eligible(email)
                     && ranked(email)

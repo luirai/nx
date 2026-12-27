@@ -28,7 +28,7 @@ const RANGES: [(&str, i64, i64); 3] = [
     ("query_workers", 1, 2),
 ];
 const LIST_KEYS: [&str; 2] = ["auto_relay_excluded", "early_anchor_accounts"];
-const STATE_KEYS: [&str; 15] = [
+const STATE_KEYS: [&str; 16] = [
     "settings",
     "cache",
     "account_meta",
@@ -43,6 +43,7 @@ const STATE_KEYS: [&str; 15] = [
     "reset_expiry_notices",
     "relay_wait",
     "relay_pick",
+    "relay_pick_clear_reason",
     "model_refusals",
 ];
 

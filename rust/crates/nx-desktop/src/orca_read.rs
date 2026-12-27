@@ -2124,6 +2124,33 @@ impl OrcaRead {
         digest: &str,
         only: Option<&str>,
     ) -> Option<Json> {
+        self.orca_limit_rows(home, ledger, now, digest, only, true)?
+            .next()
+    }
+
+    /// Capture all verified cuts for the current credentials before switching.
+    pub fn affected_limit_turns(
+        &self,
+        home: &Path,
+        ledger: &ContinuationStore,
+        now: i64,
+        digest: &str,
+    ) -> Vec<Json> {
+        self.orca_limit_rows(home, ledger, now, digest, None, false)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn orca_limit_rows<'a>(
+        &'a self,
+        home: &'a Path,
+        ledger: &'a ContinuationStore,
+        now: i64,
+        digest: &'a str,
+        only: Option<&str>,
+        trigger_only: bool,
+    ) -> Option<impl Iterator<Item = Json> + 'a> {
         if ledger.blocked {
             return None;
         }
@@ -2134,91 +2161,134 @@ impl OrcaRead {
         // The scheduler's wall clock is in seconds, while the host records
         // commits in milliseconds. Include the already-visible current second.
         let ms = now.checked_mul(1000)?.checked_add(999)?;
-        self.quota_failure_heads(ms.saturating_sub(300_000), ms, only)
+        let heads = self
+            .quota_failure_heads(ms.saturating_sub(300_000), ms, only)
             .ok()?
-            .into_iter()
-            .find_map(|(id, thread, turn)| {
-                if !crate::resume_dispatch::valid_thread_id(&thread)
-                    || !crate::resume_dispatch::valid_thread_id(&turn)
-                {
-                    return None;
+            .into_iter();
+        Some(heads.filter_map(move |(id, thread, turn)| {
+            if !crate::resume_dispatch::valid_thread_id(&thread)
+                || !crate::resume_dispatch::valid_thread_id(&turn)
+            {
+                return None;
+            }
+            let b = self
+                .submission_binding(&thread, &turn, None, Some(home))
+                .ok()?;
+            let submitted = b.submitted_ms?;
+            let live = b.claim_status.as_deref() == Some("live")
+                && b.unreconciled == Some(false)
+                && b.owner_start_ms
+                    .is_some_and(|start| start > auth.mtime_ms() && start <= submitted);
+            let terminated = !trigger_only && b.role == "terminated_structworker";
+            let retired = !trigger_only
+                && matches!(b.role.as_str(), "structworker" | "terminated_structworker")
+                && b.retired_owner == Some(b.fence)
+                && b.first_submission_ms
+                    .is_some_and(|first| first > auth.mtime_ms() && first <= submitted);
+            let runtime_matches = if retired {
+                b.runtime_fence.is_some_and(|runtime| runtime >= b.fence)
+            } else {
+                b.runtime_fence == Some(b.fence)
+            };
+            if b.session_id != id
+                || !(is_nx_orca_role(Some(&b.role)) || b.role == "structworker" || terminated)
+                || trigger_only && !b.latest_submission
+                || !b.system_route
+                || trigger_only && (b.provider_change_pending || b.asleep)
+                || !(live || retired)
+                || b.fence <= 0
+                || !runtime_matches
+                || b.launched_fence != Some(b.fence)
+                || submitted > ms
+            {
+                return None;
+            }
+            let cut = self
+                .usage_limit_cut(&id, &b.epoch, &thread, &turn, Some(b.fence))
+                .ok()?;
+            // Older Orca versions only record submission time.
+            let completed = cut.completed_ms.unwrap_or(submitted);
+            if completed < submitted
+                || !(ms.saturating_sub(300_000)..=ms).contains(&completed)
+                || (trigger_only
+                    && b.role != "structworker"
+                    && b.native_continue_pending
+                    && b.native_turn
+                        .as_deref()
+                        .is_none_or(|t| t == cut.turn_item_id))
+                || cut.resets_at_ms <= ms
+                || trigger_only && b.cancelled_turn.as_deref() == Some(&cut.turn_item_id)
+            {
+                return None;
+            }
+            let mut row = Json::object([
+                ("thread_id", Json::from(&thread)),
+                ("turn_id", Json::from(&turn)),
+                ("failure_kind", "usage_limit".into()),
+                ("route", "orca".into()),
+                ("orca_role", Json::from(&b.role)),
+                ("orca_proof", "live_system_v1".into()),
+                ("session", id.as_str().into()),
+                ("epoch", b.epoch.as_str().into()),
+                (
+                    "owner_start",
+                    b.owner_start_ms.map_or(Json::Null, Json::Int),
+                ),
+                ("fence", b.fence.into()),
+                ("submitted", submitted.into()),
+                ("completed", completed.into()),
+                ("completion_recorded", cut.completed_ms.is_some().into()),
+                ("orca_turn_item", cut.turn_item_id.into()),
+                ("orca_reset_ms", cut.resets_at_ms.into()),
+                ("origin_auth_sha", digest.into()),
+            ]);
+            if ledger.consumed(&row) {
+                return None;
+            }
+            if !trigger_only {
+                let reason = if b.cancelled_turn.as_deref() == row.str_at("orca_turn_item") {
+                    Some("user_stop")
+                } else if !b.latest_submission {
+                    Some("orca_turn_not_latest")
+                } else if b.provider_change_pending {
+                    Some("orca_provider_changed")
+                } else if is_nx_orca_role(Some(&b.role)) {
+                    self.idle_journal(&id, &b.epoch, &row, b.fence, false)
+                        .err()
+                        .map(|error| error.reason_code())
+                        .filter(|reason| matches!(*reason, "orca_new_input" | "user_stop"))
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    row.set("snapshot_skip", reason.into());
                 }
-                let b = self
-                    .submission_binding(&thread, &turn, None, Some(home))
-                    .ok()?;
-                let start = b.owner_start_ms?;
-                let submitted = b.submitted_ms?;
-                if b.session_id != id
-                    || !(is_nx_orca_role(Some(&b.role)) || b.role == "structworker")
-                    || !b.latest_submission
-                    || !b.system_route
-                    || b.provider_change_pending
-                    || b.asleep
-                    || b.claim_status.as_deref() != Some("live")
-                    || b.unreconciled != Some(false)
-                    || b.fence <= 0
-                    || b.runtime_fence != Some(b.fence)
-                    || b.launched_fence != Some(b.fence)
-                    || start <= auth.mtime_ms()
-                    || submitted < start
-                    || submitted > ms
-                {
-                    return None;
+                if b.asleep {
+                    row.set("orca_asleep", true.into());
                 }
-                let cut = self
-                    .usage_limit_cut(&id, &b.epoch, &thread, &turn, Some(b.fence))
-                    .ok()?;
-                // Older Orca versions only record submission time.
-                let completed = cut.completed_ms.unwrap_or(submitted);
-                if completed < submitted
-                    || !(ms.saturating_sub(300_000)..=ms).contains(&completed)
-                    || (b.role != "structworker"
-                        && b.native_continue_pending
-                        && b.native_turn
-                            .as_deref()
-                            .is_none_or(|t| t == cut.turn_item_id))
-                    || cut.resets_at_ms <= ms
-                    || b.cancelled_turn.as_deref() == Some(&cut.turn_item_id)
-                {
-                    return None;
-                }
-                let row = Json::object([
-                    ("thread_id", Json::from(&thread)),
-                    ("turn_id", Json::from(&turn)),
-                    ("failure_kind", "usage_limit".into()),
-                    ("route", "orca".into()),
-                    ("orca_role", Json::from(&b.role)),
-                    ("orca_proof", "live_system_v1".into()),
-                    ("session", id.as_str().into()),
-                    ("epoch", b.epoch.as_str().into()),
-                    ("owner_start", start.into()),
-                    ("fence", b.fence.into()),
-                    ("submitted", submitted.into()),
-                    ("completed", completed.into()),
-                    ("completion_recorded", cut.completed_ms.is_some().into()),
-                    ("orca_turn_item", cut.turn_item_id.into()),
-                    ("orca_reset_ms", cut.resets_at_ms.into()),
-                    ("origin_auth_sha", digest.into()),
-                ]);
-                if ledger.consumed(&row)
-                    || ledger
-                        .data
-                        .get("work")
-                        .and_then(|w| w.get(&thread))
-                        .is_some_and(|r| {
-                            r.str_at("turn_id") == Some(&turn)
-                                || !matches!(r.str_at("state"), Some("done" | "retired"))
-                                || ["hidden", "paused", "unresolved"]
-                                    .iter()
-                                    .any(|k| r.get(k).is_some_and(Json::truthy))
-                        })
-                {
-                    return None;
-                }
-                self.idle_journal(&id, &b.epoch, &row, b.fence, false)
-                    .ok()?;
-                Some(row)
-            })
+                return Some(row);
+            }
+            if ledger
+                .data
+                .get("work")
+                .and_then(|w| w.get(&thread))
+                .is_some_and(|r| {
+                    r.str_at("turn_id") == Some(&turn)
+                        || !matches!(
+                            r.str_at("state"),
+                            Some("done" | "retired" | "delegated" | "skipped")
+                        )
+                        || ["paused", "unresolved"]
+                            .iter()
+                            .any(|k| r.get(k).is_some_and(Json::truthy))
+                })
+            {
+                return None;
+            }
+            self.idle_journal(&id, &b.epoch, &row, b.fence, false)
+                .ok()?;
+            Some(row)
+        }))
     }
 
     pub fn owner_evidence(
@@ -2360,21 +2430,19 @@ impl OrcaRead {
         Ok((rows, switches, blocked))
     }
 
-    fn read_record_metadata(&self) -> BTreeMap<String, Json> {
+    fn read_record_metadata(&self) -> Option<BTreeMap<String, Json>> {
         let mut metadata = BTreeMap::new();
-        let Ok(root) = self.root() else {
-            return metadata;
-        };
+        let root = self.root().ok()?;
         let db = root.join("agent-session-domain.db");
-        let Ok(rows) = self.with_session(&db, |session| {
-            self.query_in(
-                session,
-                "SELECT record_json FROM agent_session_records",
-                &[],
-            )
-        }) else {
-            return metadata;
-        };
+        let rows = self
+            .with_session(&db, |session| {
+                self.query_in(
+                    session,
+                    "SELECT record_json FROM agent_session_records",
+                    &[],
+                )
+            })
+            .ok()?;
         for row in rows {
             let Some(raw) = row.str("record_json") else {
                 continue;
@@ -2410,7 +2478,7 @@ impl OrcaRead {
                 }
             }
         }
-        metadata
+        Some(metadata)
     }
 
     pub fn continuation_snapshot(&self, details: bool) -> Result<ResumeSnapshot, OrcaReadError> {
@@ -2444,21 +2512,52 @@ impl OrcaRead {
         }
         // External read-only metadata I/O happens after the continuation store
         // lock has been released by ContinuationStore::open.
-        let metadata = if details {
-            self.read_record_metadata()
-        } else {
-            BTreeMap::new()
-        };
         let now = now_unix();
+        let metadata = details.then(|| self.read_record_metadata()).flatten();
+        if let Some(metadata) = &metadata {
+            for row in &mut rows {
+                let expired = row
+                    .number_at("orca_reset_ms")
+                    .is_some_and(|ms| ms < now * 1000.0)
+                    || row
+                        .number_at("updated_at")
+                        .is_some_and(|at| at < now - 86_400.0);
+                if expired
+                    && row.str_at("state") == Some("blocked")
+                    && row.str_at("route") == Some("orca")
+                    && row
+                        .str_at("thread_id")
+                        .is_some_and(|thread| !metadata.contains_key(thread))
+                    && matches!(
+                        row.str_at("reason"),
+                        Some(
+                            "orca_no_binding"
+                                | "orca_ambiguous_place"
+                                | "orca_no_active_place"
+                                | "orca_closed"
+                        )
+                    )
+                    && !["unresolved", "claim", "request_id", "paused"]
+                        .iter()
+                        .any(|key| row.get(key).is_some_and(Json::truthy))
+                {
+                    row.set("history_expired", true.into());
+                }
+            }
+        }
         let retry_ready = |_row: &Json| false;
         let lookup = |thread: &str| {
-            metadata.get(thread).cloned().unwrap_or_else(|| {
-                Json::object([
-                    ("kind", Json::from("unknown")),
-                    ("title", Json::Null),
-                    ("parent_id", Json::Null),
-                ])
-            })
+            metadata
+                .as_ref()
+                .and_then(|rows| rows.get(thread))
+                .cloned()
+                .unwrap_or_else(|| {
+                    Json::object([
+                        ("kind", Json::from("unknown")),
+                        ("title", Json::Null),
+                        ("parent_id", Json::Null),
+                    ])
+                })
         };
         let options = PresenterOptions {
             details,
@@ -2976,7 +3075,9 @@ impl OrcaRead {
                     for (_, row) in entries.iter_mut() {
                         let state = row.str_at("state").unwrap_or("");
                         let unresolved = row.get("unresolved").is_some_and(Json::truthy);
-                        if !matches!(state, "sending" | "sent" | "queued") && !unresolved {
+                        if !matches!(state, "sending" | "sent" | "queued" | "acting" | "waiting")
+                            && !unresolved
+                        {
                             let changes = Json::object([("hidden", Json::Bool(true))]);
                             stamp_json(row, &changes, now);
                         }
@@ -3303,7 +3404,9 @@ fn inspect_resume_names() {
     let dir = PathBuf::from(std::env::var("NX_INSPECT_ROOT").unwrap()).join("_data");
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(".codex");
     let doc = Json::parse_bytes(&std::fs::read(dir.join("continuation.json")).unwrap()).unwrap();
-    let metadata = OrcaRead::system().read_record_metadata();
+    let metadata = OrcaRead::system()
+        .read_record_metadata()
+        .unwrap_or_default();
     let items = doc
         .get("work")
         .unwrap()

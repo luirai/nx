@@ -30,6 +30,246 @@ fn orca_start_expired(attempt: &Attempt, now: i64) -> bool {
         && now >= attempt.dispatched_at().saturating_add(ORCA_START_TIMEOUT)
 }
 
+fn orca_owner_snapshot(
+    session: &str,
+    epoch: &str,
+    turn: &str,
+    fence: i64,
+    start: i64,
+    commit: i64,
+) -> Json {
+    Json::object([
+        ("session", session.into()),
+        ("epoch", epoch.into()),
+        ("turn", turn.into()),
+        ("fence", fence.into()),
+        ("runtime", fence.into()),
+        ("claim", "live".into()),
+        ("unreconciled", false.into()),
+        ("start", start.into()),
+        ("launch", fence.into()),
+        ("route", "system".into()),
+        ("commit", commit.into()),
+    ])
+}
+
+/// Bind the pre-switch snapshot within the same transaction as the switch fact.
+pub(crate) fn bind_orca_limit_turns(
+    data: &mut Json,
+    rows: &[Json],
+    fact: &nx_continuation::SwitchFact,
+    now: f64,
+    ledger: &ContinuationStore,
+) {
+    if !fact.enabled || fact.origin == fact.target || fact.operation_id.is_empty() {
+        return;
+    }
+    for source in rows {
+        let (Some(thread), Some(turn), Some(session), Some(epoch), Some(fence)) = (
+            source.str_at("thread_id"),
+            source.str_at("turn_id"),
+            source.str_at("session"),
+            source.str_at("epoch"),
+            source.int_at("fence"),
+        ) else {
+            continue;
+        };
+        if source.str_at("origin_auth_sha") != Some(&fact.origin_auth_sha)
+            || source
+                .int_at("submitted")
+                .is_none_or(|at| at >= fact.commit_fence)
+            || source
+                .int_at("completed")
+                .is_none_or(|at| at > fact.commit_fence)
+            || ledger.consumed(source)
+        {
+            continue;
+        }
+        let same_cut = |row: &Json| {
+            row.str_at("thread_id") == Some(thread) && row.str_at("turn_id") == Some(turn)
+        };
+        if data
+            .get("history")
+            .and_then(Json::as_array)
+            .is_some_and(|history| {
+                history.iter().any(|row| {
+                    same_cut(row) && row.str_at("operation_id") == Some(&fact.operation_id)
+                })
+            })
+        {
+            continue;
+        }
+        let old = data.get_path(&["work", thread]).cloned();
+        let occupied = old.as_ref().is_some_and(|row| {
+            row.get("unresolved").is_some_and(Json::truthy)
+                || matches!(row.str_at("state"), Some("sending" | "sent" | "acting"))
+                || !same_cut(row)
+                    && (row.get("paused").is_some_and(Json::truthy)
+                        || row.str_at("state") == Some("queued")
+                        || row.str_at("operation_id") == Some(&fact.operation_id))
+                || same_cut(row)
+                    && (row.get("paused").is_some_and(Json::truthy)
+                        || row.get("hidden").is_some_and(Json::truthy)
+                        || row.get("claim").is_some_and(Json::truthy))
+        }) || ledger.attempts().any(|attempt| {
+            attempt.holds_session() && attempt.action().cut.target.provider_thread == thread
+        });
+        let mut row = source.clone();
+        row.set("unified_orca", true.into());
+        row.set("require_target_owner", true.into());
+        if matches!(
+            row.str_at("orca_role"),
+            Some("structworker" | "terminated_structworker")
+        ) {
+            row.remove("orca_asleep");
+        }
+        if let Some(completed) = source.int_at("completed") {
+            row.set("detected_at", Json::Float(completed as f64 / 1000.0));
+        }
+        nx_continuation::switch::ready_account(&mut row, fact, now);
+        if row.str_at("state") == Some("queued") {
+            let reason = source
+                .str_at("snapshot_skip")
+                .or(occupied.then_some("orca_prior_in_progress"));
+            if let Some(reason) = reason {
+                row.set("state", "skipped".into());
+                row.set("reason", reason.into());
+                row.set("note", note(reason).unwrap_or(reason).into());
+            } else if let Some(start) = source.int_at("owner_start") {
+                row.set(
+                    "prior_orca_owner",
+                    orca_owner_snapshot(session, epoch, turn, fence, start, fact.commit_fence),
+                );
+            }
+        }
+        if !occupied {
+            if let Some(work) = data.get_mut("work") {
+                work.set(thread, row);
+            }
+            if let Some(previous) =
+                old.filter(|row| !same_cut(row) && !row.get("hidden").is_some_and(Json::truthy))
+            {
+                if let Some(Json::Array(history)) = data.get_mut("history") {
+                    history.push(previous);
+                }
+            }
+        } else if let Some(Json::Array(history)) = data.get_mut("history") {
+            if !old.as_ref().is_some_and(|old| {
+                same_cut(old) && old.str_at("operation_id") == Some(&fact.operation_id)
+            }) {
+                history.push(row);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn one_switch_binds_every_cut_and_polling_never_sends_to_workers() {
+        struct NoOrcaCommands;
+        impl OrcaCliRunner for NoOrcaCommands {
+            fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
+                panic!("unexpected Orca command: {args:?}");
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("nx-orca-snapshot-{}", nx_vault::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fact = nx_continuation::SwitchFact {
+            operation_id: "switch-fixture".into(),
+            origin: "origin".into(),
+            target: "target".into(),
+            source: "auto-limit".into(),
+            origin_auth_sha: "origin-fixture".into(),
+            target_auth_sha: "target-fixture".into(),
+            switch_at: 110.0,
+            commit_fence: 110_000,
+            expected_account_key: "target-key".into(),
+            balance: false,
+            models: vec![],
+            enabled: true,
+            switch_started_at: None,
+        };
+        let make_cut = |thread: &str, turn: &str, role: &str| {
+            Json::object([
+                ("thread_id", thread.into()),
+                ("turn_id", turn.into()),
+                ("session", thread.into()),
+                ("epoch", "epoch".into()),
+                ("route", "orca".into()),
+                ("orca_role", role.into()),
+                ("failure_kind", "usage_limit".into()),
+                ("origin_auth_sha", "origin-fixture".into()),
+                ("submitted", 100_000.into()),
+                ("completed", 102_000.into()),
+                ("owner_start", 90_000.into()),
+                ("fence", 10.into()),
+            ])
+        };
+        let mut occupied = make_cut("busy", "prior", "ordinary_chat");
+        occupied.set("state", "sent".into());
+        occupied.set("unresolved", true.into());
+        let mut chat = make_cut("chat", "chat-cut", "ordinary_chat");
+        chat.set("snapshot_skip", "orca_new_input".into());
+        let cuts = [
+            make_cut("worker-a", "worker-cut-a", "structworker"),
+            make_cut("worker-b", "worker-cut-b", "structworker"),
+            make_cut("finished", "finished-cut", "terminated_structworker"),
+            make_cut("busy", "new-cut", "ordinary_chat"),
+            chat,
+        ];
+        let mut ledger = ContinuationStore::open(&dir, 110.0).unwrap();
+        ledger
+            .transaction(110.0, |store| {
+                let mut data = store.data.clone();
+                data.set("switches", Json::Array(vec![fact.to_json()]));
+                data.get_mut("work").unwrap().set("busy", occupied.clone());
+                bind_orca_limit_turns(&mut data, &cuts, &fact, 110.0, store);
+                assert_eq!(data.get_path(&["work", "busy"]), Some(&occupied));
+                bind_orca_limit_turns(&mut data, &cuts, &fact, 110.0, store);
+                store.data = data;
+                Ok(())
+            })
+            .unwrap();
+        let mut rows = ledger.work_rows();
+        rows.extend_from_slice(ledger.data.get("history").unwrap().as_array().unwrap());
+        let recorded: Vec<_> = rows
+            .iter()
+            .filter(|row| row.str_at("operation_id") == Some(&fact.operation_id))
+            .collect();
+        assert_eq!(recorded.len(), cuts.len());
+        for (thread, state, reason) in [
+            ("worker-a", "delegated", "owned_by_orca_native"),
+            ("worker-b", "delegated", "owned_by_orca_native"),
+            ("finished", "skipped", "orca_dispatch_ended"),
+            ("busy", "skipped", "orca_prior_in_progress"),
+            ("chat", "skipped", "orca_new_input"),
+        ] {
+            let row = recorded
+                .iter()
+                .find(|row| row.str_at("thread_id") == Some(thread))
+                .unwrap();
+            assert_eq!(row.str_at("state"), Some(state));
+            assert_eq!(row.str_at("reason"), Some(reason));
+        }
+        let reader = OrcaRead::with_paths(&dir, &dir);
+        let clock = crate::ports::FakeClock::new(110);
+        let dispatcher = ResumeDispatcher::new(&reader, &NoOrcaCommands, &clock, &dir, &dir)
+            .with_unified_execution();
+        assert!(dispatcher
+            .poll_switched_bots("continue", &ResumeDispatchOptions::default())
+            .unwrap()
+            .is_empty());
+        assert!(cuts.iter().all(|cut| !ledger.has_claim(cut)));
+        drop(ledger);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 pub(crate) fn expire_orca_awaiting_starts(folder: &Path, now: i64) -> Result<(), ResumeError> {
     let store_error =
         |error: std::io::Error| ResumeError::new("continuation_store", error.to_string());
@@ -1319,8 +1559,7 @@ impl<'a> ResumeDispatcher<'a> {
         Some(turn)
     }
 
-    /// A switch can finish before the ordinary history scan sees a bot's
-    /// usage-limit status. Recover the exact cut while its old owner is live.
+    /// Recover cuts that were not readable when the switch took its snapshot.
     pub fn discover_switched_bots(
         &self,
         options: &ResumeDispatchOptions,
@@ -1357,7 +1596,10 @@ impl<'a> ResumeDispatcher<'a> {
         }
         let replaceable = |old: &Json, turn: &str| {
             old.str_at("turn_id").is_some_and(|v| v != turn)
-                && matches!(old.str_at("state"), Some("done" | "retired"))
+                && matches!(
+                    old.str_at("state"),
+                    Some("done" | "retired" | "delegated" | "skipped")
+                )
                 && !old.get("unresolved").is_some_and(Json::truthy)
         };
         let mut added = 0;
@@ -1391,10 +1633,11 @@ impl<'a> ResumeDispatcher<'a> {
                 || !b.latest_submission
                 || b.provider_change_pending
                 || !b.system_route
-                || !(b.role == "local_bot_home"
-                    && home_heads
-                        .iter()
-                        .any(|head| head.0 == id && head.1 == thread && head.2 == turn)
+                || !(matches!(b.role.as_str(), "structworker" | "terminated_structworker")
+                    || b.role == "local_bot_home"
+                        && home_heads
+                            .iter()
+                            .any(|head| head.0 == id && head.1 == thread && head.2 == turn)
                     || self.unified && matches!(b.role.as_str(), "bot_thread" | "ordinary_chat"))
                 || b.asleep
             {
@@ -1412,6 +1655,18 @@ impl<'a> ResumeDispatcher<'a> {
             {
                 continue;
             }
+            let managed = matches!(b.role.as_str(), "structworker" | "terminated_structworker");
+            if managed
+                && !cut
+                    .completed_ms
+                    .or(b.submitted_ms)
+                    .is_some_and(|completed| {
+                        (fact.commit_fence.saturating_sub(300_000)..=fact.commit_fence)
+                            .contains(&completed)
+                    })
+            {
+                continue;
+            }
             let previous = Self::find_row(&store, &thread);
             let mut linked = None;
             if let Some(old) = &previous {
@@ -1422,17 +1677,18 @@ impl<'a> ResumeDispatcher<'a> {
                 {
                     continue;
                 }
-                let machine_finished = store.attempts().any(|attempt| {
-                    attempt.action().cut.target.provider_thread == thread
-                        && Some(attempt.action().cut.old_turn.as_str()) == old.str_at("turn_id")
-                        && matches!(
-                            attempt.state(),
-                            State::Finished
-                                | State::TurnFailed
-                                | State::Cancelled
-                                | State::Superseded
-                        )
-                });
+                let machine_finished = !old.get("unresolved").is_some_and(Json::truthy)
+                    && store.attempts().any(|attempt| {
+                        attempt.action().cut.target.provider_thread == thread
+                            && Some(attempt.action().cut.old_turn.as_str()) == old.str_at("turn_id")
+                            && matches!(
+                                attempt.state(),
+                                State::Finished
+                                    | State::TurnFailed
+                                    | State::Cancelled
+                                    | State::Superseded
+                            )
+                    });
                 if !replaceable(old, &turn) && !machine_finished {
                     linked = self.prior_admission(&store, old, &b);
                     if linked.is_none() {
@@ -1454,9 +1710,10 @@ impl<'a> ResumeDispatcher<'a> {
                 row.set("unified_orca", Json::Bool(true));
             }
             nx_continuation::switch::ready_account(&mut row, fact, now);
-            if row.str_at("state") != Some("queued")
-                || store.consumed(&row)
-                || self.check_idle_bot(&row, &b).is_err()
+            if store.consumed(&row)
+                || (!managed
+                    && (row.str_at("state") != Some("queued")
+                        || self.check_idle_bot(&row, &b).is_err()))
             {
                 continue;
             }
@@ -1480,9 +1737,11 @@ impl<'a> ResumeDispatcher<'a> {
                 }
                 row.set(
                     "prior_orca_owner",
-                    Self::owner_snapshot(
-                        &row,
-                        &b,
+                    orca_owner_snapshot(
+                        &b.session_id,
+                        &b.epoch,
+                        &turn,
+                        b.fence,
                         owner.owner_start_ms.unwrap(),
                         fact.commit_fence,
                     ),
@@ -2260,19 +2519,14 @@ impl<'a> ResumeDispatcher<'a> {
     }
 
     fn owner_snapshot(row: &Json, binding: &SubmissionBinding, start: i64, commit: i64) -> Json {
-        Json::object([
-            ("session", Json::from(&binding.session_id)),
-            ("epoch", Json::from(&binding.epoch)),
-            ("turn", Json::from(row.str_at("turn_id").unwrap_or(""))),
-            ("fence", Json::Int(binding.fence)),
-            ("runtime", Json::Int(binding.fence)),
-            ("claim", Json::from("live")),
-            ("unreconciled", Json::Bool(false)),
-            ("start", Json::Int(start)),
-            ("launch", Json::Int(binding.fence)),
-            ("route", Json::from("system")),
-            ("commit", Json::Int(commit)),
-        ])
+        orca_owner_snapshot(
+            &binding.session_id,
+            &binding.epoch,
+            row.str_at("turn_id").unwrap_or(""),
+            binding.fence,
+            start,
+            commit,
+        )
     }
 
     fn wait_for_host(
@@ -2905,6 +3159,7 @@ impl<'a> ResumeDispatcher<'a> {
                     "orca_dispatch_unknown"
                         | "orca_provider_changed"
                         | "orca_new_input"
+                        | "orca_turn_not_latest"
                         | "user_stop"
                         | "orca_limit_unverified"
                         | "orca_submission_unverified"
@@ -2921,11 +3176,19 @@ impl<'a> ResumeDispatcher<'a> {
                     let changes = Json::object([
                         (
                             "state",
-                            Json::from(if error.code == "orca_dispatch_ended" {
-                                "skipped"
-                            } else {
-                                "blocked"
-                            }),
+                            Json::from(
+                                if matches!(
+                                    error.code.as_str(),
+                                    "orca_dispatch_ended"
+                                        | "orca_new_input"
+                                        | "orca_turn_not_latest"
+                                        | "user_stop"
+                                ) {
+                                    "skipped"
+                                } else {
+                                    "blocked"
+                                },
+                            ),
                         ),
                         ("reason", Json::from(error.code.clone())),
                         (

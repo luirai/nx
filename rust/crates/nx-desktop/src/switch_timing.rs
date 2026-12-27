@@ -26,6 +26,36 @@ impl SwitchTiming {
         self.at(stage, Instant::now(), utc_ms(SystemTime::now()));
     }
 
+    #[cfg(windows)]
+    pub(crate) fn candidate_selected(
+        &self,
+        candidates: Vec<nx_vault::json::Json>,
+        invalid_pick: Option<&'static str>,
+        selection: &'static str,
+    ) {
+        use nx_vault::json::Json;
+        self.append(
+            Json::object([
+                ("id", self.id.as_str().into()),
+                ("stage", "candidate_selected".into()),
+                ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
+                (
+                    "elapsed_ms",
+                    Json::Int(self.started.elapsed().as_millis() as i64),
+                ),
+                ("rule", nx_vault::quota::RELAY_RANK_RULE.into()),
+                (
+                    "manual_pick_invalid",
+                    invalid_pick.map_or(Json::Null, Json::from),
+                ),
+                ("selection", selection.into()),
+                ("candidates", Json::Array(candidates)),
+            ])
+            .to_compact()
+            .ok(),
+        );
+    }
+
     pub(crate) fn link_operation(&self, operation_id: &str) {
         self.append(
             nx_vault::json::Json::object([

@@ -39,6 +39,7 @@
   let lastLoginResult = '';
   const ui = {page:null, email:null, locationTarget:null, history:[], scope:'all', usagePlatform:'all', agentUsage:null, agentUsageDays:null, agentRefreshing:false, usageRefreshId:null, usageRefreshResult:null, days:30, usage:null, usageRevision:-1, submitted:null, recording:null, switchKind:'manual', quotaMetric:'quota', quotaScope:'relay', resumeDetails:[], resumePage:1, resumeClearConfirm:false, resumeClearPending:false, settingsScrollFloor:0, resumeExpanded:new Set(), resumeCollapsed:new Set(), resetExpanded:new Set(), vaultExpanded:new Set(), vaultReveal:null, vaultDraft:'', vaultEditor:null, disclosures:new Set(), collectionPages:{}, inlineLoading:{archives:'idle'}, inlineRequests:{}, messageDraft:null, metaDrafts:new Map(), fieldRevisions:new Map(),
     useExistingBrowser:false,
+    diagnosticsPath:null,
     loginBrowserMenuOpen:false,
     codexPrompt:null,
     codexCapability:"unknown",
@@ -1537,13 +1538,18 @@
       case 'diagnostics-export':{
         const token=feedback.begin(b,'正在导出…');
         try {
-          let result=await api('export_diagnostics');
+          let result=await browserDialog(()=>api('export_diagnostics'));
           while(result?.pending){
             await new Promise(resolve=>setTimeout(resolve,200));
             result=await api('export_diagnostics',true);
           }
           if(!result?.ok)throw result;
-          feedback.finish(token,{text:result.copied?'路径已复制':result.opened?'已在文件夹显示':'体检报告已保存'});
+          if(result.cancelled){feedback.finish(token);break;}
+          if(navigation.current(ticket)){
+            ui.diagnosticsPath=result.path;
+            renderSheet(true);
+          }else if(result.path)notify('体检报告已导出到 '+result.path,{tone:'success'});
+          feedback.finish(token,{text:'体检报告已导出'});
         } catch {feedback.finish(token,{text:'体检报告导出失败',tone:'error'});}
         break;
       }

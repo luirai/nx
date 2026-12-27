@@ -420,70 +420,152 @@ fn remaining(account: &AccountQuota, minutes: f64) -> Option<f64> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RankKey {
-    tier: i64,
+    tier: u8,
+    capacity: f64,
     floor: f64,
-    has_five: i64,
     reset_rank: f64,
-    five: f64,
-    week: f64,
-    fresh: i64,
+    fetched_at: f64,
 }
 
-fn rank_key(account: &AccountQuota, now: f64) -> RankKey {
+pub const RELAY_RANK_RULE: &str = "available_capacity_v1";
+const PRO_CAPACITY: f64 = 10.0;
+const PRO_LITE_CAPACITY: f64 = 5.0;
+const PLUS_CAPACITY: f64 = 1.0;
+
+fn relay_plan_type(account: &AccountQuota) -> &'static str {
+    match account.plan.trim().to_ascii_lowercase().as_str() {
+        "pro" => "pro",
+        "prolite" => "prolite",
+        "plus" => "plus",
+        "free" => "free",
+        _ => "unknown",
+    }
+}
+
+fn rank_key(account: &AccountQuota) -> RankKey {
     let five = remaining(account, FIVE_HOURS);
     let week = remaining(account, WEEKLY);
-    let floor = account
-        .windows
-        .iter()
-        .map(QuotaWindow::remaining)
-        .fold(f64::INFINITY, f64::min);
-    let has_five = five.is_some();
-    let tier = if has_five && floor >= 50.0 {
-        5
-    } else if has_five && floor >= 20.0 {
-        4
-    } else if !has_five && floor >= 20.0 {
+    let plan = relay_plan_type(account);
+    let floor = match (five, week) {
+        (Some(five), Some(week)) => five.min(week),
+        (None, Some(week)) if plan == "prolite" && account.windows.len() == 1 => week,
+        _ => 0.0,
+    };
+    let weight = match plan {
+        "pro" => PRO_CAPACITY,
+        "prolite" => PRO_LITE_CAPACITY,
+        "plus" => PLUS_CAPACITY,
+        _ => 0.0,
+    };
+    let tier = if floor >= 20.0 {
         3
     } else if floor >= 5.0 {
         2
     } else {
         1
     };
-    let limiting_reset = account
-        .windows
-        .iter()
+    let limiting_reset = [FIVE_HOURS, WEEKLY]
+        .into_iter()
+        .filter_map(|minutes| account.quota_window(minutes))
         .filter(|window| (window.remaining() - floor).abs() < f64::EPSILON)
         .map(|window| window.resets_at)
-        .fold(None, |current: Option<f64>, value| {
-            Some(current.map_or(value, |existing| existing.min(value)))
-        });
+        .min_by(f64::total_cmp);
     RankKey {
         tier,
+        capacity: weight * floor / 100.0,
         floor,
-        has_five: i64::from(has_five),
         reset_rank: limiting_reset.map_or(f64::NEG_INFINITY, |value| -value),
-        five: five.unwrap_or(-1.0),
-        week: week.unwrap_or(-1.0),
-        fresh: i64::from(account.fresh_windows(now, true)),
+        fetched_at: account.fetched_at.unwrap_or(0.0),
     }
 }
 
 fn compare_rank(left: RankKey, right: RankKey) -> std::cmp::Ordering {
     left.tier
         .cmp(&right.tier)
+        .then(left.capacity.total_cmp(&right.capacity))
         .then(left.floor.total_cmp(&right.floor))
-        .then(left.has_five.cmp(&right.has_five))
         .then(left.reset_rank.total_cmp(&right.reset_rank))
-        .then(left.five.total_cmp(&right.five))
-        .then(left.week.total_cmp(&right.week))
-        .then(left.fresh.cmp(&right.fresh))
+        .then(left.fetched_at.total_cmp(&right.fetched_at))
 }
 
-fn usable(account: &AccountQuota, now: f64) -> bool {
-    account.relay_plan() != "free"
-        && account.usable_windows(now, true)
-        && !account.refused()
-        && account.exhausted_windows().is_empty()
+/// Only emit quota fields normalized to plan, capacity and window data.
+pub fn relay_rank_summary(account: &AccountQuota) -> Json {
+    let rank = rank_key(account);
+    Json::object([
+        ("plan_type", relay_plan_type(account).into()),
+        (
+            "remaining_5h",
+            remaining(account, FIVE_HOURS).map_or(Json::Null, Json::Float),
+        ),
+        (
+            "remaining_7d",
+            remaining(account, WEEKLY).map_or(Json::Null, Json::Float),
+        ),
+        (
+            "health",
+            ["critical", "tight", "healthy"][usize::from(rank.tier - 1)].into(),
+        ),
+        ("effective_capacity", Json::Float(rank.capacity)),
+        (
+            "limiting_reset",
+            if rank.reset_rank.is_finite() {
+                Json::Float(-rank.reset_rank)
+            } else {
+                Json::Null
+            },
+        ),
+        (
+            "fetched_at",
+            account.fetched_at.map_or(Json::Null, Json::Float),
+        ),
+    ])
+}
+
+pub fn relay_ineligible(
+    account: &AccountQuota,
+    current: Option<&str>,
+    excluded: &[String],
+    now: f64,
+    model_relay: Option<&ModelRelay>,
+) -> Option<&'static str> {
+    if Some(account.email.as_str()) == current {
+        Some("current_account")
+    } else if excluded.contains(&account.email) {
+        Some("excluded")
+    } else if !matches!(relay_plan_type(account), "pro" | "prolite" | "plus") {
+        Some("unsupported_plan")
+    } else if account.paused || account.locked || account.retry_at.is_some_and(|retry| retry > now)
+    {
+        Some("paused_locked_or_cooling_down")
+    } else if account.refused() {
+        Some("service_refused")
+    } else if !account.fresh_windows(now, true) {
+        Some("quota_not_fresh")
+    } else if !account.paid_target(now) {
+        Some("windows_unavailable")
+    } else if model_relay.is_some_and(|relay| !relay.available(account, None, now)) {
+        Some("model_unavailable")
+    } else {
+        None
+    }
+}
+
+pub fn invalid_relay_pick(
+    pick: &str,
+    accounts: &[AccountQuota],
+    current: Option<&str>,
+    excluded: &[String],
+    now: f64,
+) -> Option<&'static str> {
+    if Some(pick) == current {
+        return Some("current_account");
+    }
+    accounts
+        .iter()
+        .find(|account| account.email == pick)
+        .map_or(Some("account_unavailable"), |account| {
+            relay_ineligible(account, current, excluded, now, None)
+        })
 }
 
 /// One ordering shared by automatic switching and the UI suggestion.
@@ -494,35 +576,17 @@ pub fn relay_candidates(
     now: f64,
     model_relay: Option<&ModelRelay>,
 ) -> Vec<usize> {
-    let excluded: HashSet<&str> = excluded.iter().map(String::as_str).collect();
     let mut candidates: Vec<usize> = accounts
         .iter()
         .enumerate()
         .filter(|(_, account)| {
-            Some(account.email.as_str()) != current
-                && !excluded.contains(account.email.as_str())
-                && usable(account, now)
-                && model_relay.is_none_or(|relay| relay.available(account, None, now))
+            relay_ineligible(account, current, excluded, now, model_relay).is_none()
         })
         .map(|(index, _)| index)
         .collect();
     candidates.sort_by(|&left, &right| {
-        compare_rank(
-            rank_key(&accounts[left], now),
-            rank_key(&accounts[right], now),
-        )
-        .reverse()
+        compare_rank(rank_key(&accounts[left]), rank_key(&accounts[right])).reverse()
     });
-    let origin_plan = current
-        .and_then(|email| accounts.iter().find(|account| account.email == email))
-        .map(AccountQuota::relay_plan)
-        .unwrap_or_default();
-    if origin_plan == "free" {
-        candidates.retain(|&index| accounts[index].paid_target(now));
-    } else if origin_plan == "pro" {
-        candidates.retain(|&index| matches!(accounts[index].relay_plan().as_str(), "pro" | "plus"));
-        candidates.sort_by_key(|&index| accounts[index].relay_plan() != "pro");
-    }
     candidates
 }
 
@@ -556,7 +620,6 @@ pub fn automatic_targets(
     model_relay: Option<&ModelRelay>,
 ) -> Vec<String> {
     let origin = current.and_then(|email| accounts.iter().find(|account| account.email == email));
-    let origin_plan = origin.map(AccountQuota::relay_plan).unwrap_or_default();
     let mut ranked = relay_candidates(accounts, current, excluded, now, model_relay);
     if balance {
         let Some(origin) = origin else {
@@ -572,27 +635,12 @@ pub fn automatic_targets(
         });
     }
     if let Some(picked) = picked.filter(|value| !value.is_empty()) {
-        if origin_plan == "pro"
-            && ranked
-                .first()
-                .is_some_and(|&index| accounts[index].relay_plan() == "pro")
-            && accounts
-                .iter()
-                .any(|account| account.email == picked && account.relay_plan() == "plus")
-        {
-            return ranked
-                .iter()
-                .filter(|&&index| accounts[index].relay_plan() == "pro")
-                .take(2)
-                .map(|&index| accounts[index].email.clone())
-                .collect();
-        }
         let selected: Vec<String> = ranked
             .iter()
             .filter(|&&index| accounts[index].email == picked)
             .map(|&index| accounts[index].email.clone())
             .collect();
-        if !selected.is_empty() || origin_plan != "free" {
+        if !selected.is_empty() {
             return selected;
         }
     }

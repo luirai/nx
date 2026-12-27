@@ -1907,6 +1907,20 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
             .str_at("mode"),
         Some("picked")
     );
+    let mut quota = Json::parse(r#"{"email":"a@example.com","ok":true,"identity_verified":true,"allowed":true,"plan":"prolite","fetched_at":1700000000,"windows":[{"duration_mins":10080,"used":0,"resets_at":1700600000}]}"#).unwrap();
+    let identity =
+        nx_desktop::vault_store::credential_identity_key(&fixture.source_raw, "a@example.com")
+            .unwrap();
+    quota.set("identity_key", identity.into());
+    let mut state = Json::parse_bytes(&fs::read(fixture.store.state_path()).unwrap()).unwrap();
+    state.set(
+        "cache",
+        Json::object([("accounts", Json::Array(vec![quota]))]),
+    );
+    fixture
+        .store
+        .write_raw_private(&fixture.store.state_path(), &state.to_bytes().unwrap())
+        .unwrap();
     let relay = service.relay_method(&target);
     assert_eq!(relay.bool_at("ok"), Some(true));
     assert_eq!(relay.bool_at("accepted"), Some(true));
@@ -3018,6 +3032,122 @@ impl OrcaCliRunner for FakeCli {
             request_id: None,
         })
     }
+}
+
+#[test]
+fn simultaneous_orca_cuts_are_captured_independently_of_the_switch_trigger() {
+    let fixture = ResumeFixture::new("parallel-orca-limits", true);
+    set_known_times(&fixture.codex_home.join("auth.json"), 1_699_999_990, 0);
+    fixture
+        .db
+        .exec("ALTER TABLE journal_items ADD COLUMN turn_completed_at INTEGER;");
+    let cases = [
+        (
+            "orca-session-1",
+            fixture.thread_id.as_str(),
+            "fedcba98-7654-3210-fedc-ba9876543210",
+            "structworker",
+            3000,
+        ),
+        (
+            "worker-2",
+            "a1234567-89ab-cdef-0123-456789abcdef",
+            "aedcba98-7654-3210-fedc-ba9876543210",
+            "structworker",
+            2000,
+        ),
+        (
+            "chat-1",
+            "b1234567-89ab-cdef-0123-456789abcdef",
+            "bedcba98-7654-3210-fedc-ba9876543210",
+            "ordinary_chat",
+            1000,
+        ),
+        (
+            "worker-ended",
+            "c1234567-89ab-cdef-0123-456789abcdef",
+            "cedcba98-7654-3210-fedc-ba9876543210",
+            "terminated_structworker",
+            4000,
+        ),
+        (
+            "worker-unverified",
+            "d1234567-89ab-cdef-0123-456789abcdef",
+            "dedcba98-7654-3210-fedc-ba9876543210",
+            "structworker",
+            5000,
+        ),
+    ];
+    let orchestration = TestDb::open(&fixture.orca_root.join("orchestration.db"));
+    orchestration.exec(
+        "INSERT INTO dispatch_contexts VALUES ('worker-2','dispatched',NULL),
+        ('worker-ended','stopped',1700000004), ('worker-unverified','dispatched',NULL);",
+    );
+    drop(orchestration);
+    for (session, thread, turn, role, elapsed) in cases {
+        if session != fixture.session_id {
+            insert_initial_domain(
+                &fixture.db,
+                session,
+                &fixture.epoch,
+                thread,
+                turn,
+                10,
+                &fixture.codex_home,
+            );
+        }
+        if role == "terminated_structworker" {
+            fixture.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,
+                '$.lease.ownerProcess',NULL,'$.lease.claimStatus','released','$.lease.runtimeFence',11,
+                '$.lease.deathEvidence',json_object('kind','exit-observed','ownerFence',10))
+                WHERE session_id='worker-ended';");
+        }
+        let completed = 1_700_000_000_000_i64 + elapsed;
+        let status_fence = if session == "worker-unverified" {
+            11
+        } else {
+            10
+        };
+        let status = r#"{"turnScope":{"turnItemId":"turn1"},"body":{"failure":{"kind":"usageLimitReached","usageLimit":{"resetsAt":1800000000000}}}}"#;
+        fixture.db.exec(&format!("INSERT INTO journal_items(session_id,epoch,item_id,kind,ordinal,provider_turn_id,owner_fence,root,hidden,lifecycle_state,message_role,live_work,unverified_end,payload_json,sequence,signed_out,turn_completed_at)
+            VALUES ('{session}','epoch-1','user1','message',1,NULL,10,0,0,NULL,'user',0,0,'{{}}',1,0,NULL),
+            ('{session}','epoch-1','turn1','turn',2,'{turn}',10,1,0,'completed',NULL,0,0,'{{}}',2,0,{completed}),
+            ('{session}','epoch-1','status1','status',3,NULL,{status_fence},1,0,NULL,NULL,0,0,'{status}',3,0,NULL);"));
+    }
+    let reader = fixture.reader();
+    let mut ledger = ContinuationStore::open(&fixture.continuation_dir, 1_700_000_006.0).unwrap();
+    ledger
+        .transaction(1_700_000_006.0, |store| {
+            store.data.set("work", Json::Object(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let cuts = reader.affected_limit_turns(
+        &fixture.codex_home,
+        &ledger,
+        1_700_000_006,
+        &fixture.target_auth_sha,
+    );
+    assert_eq!(cuts.len(), 4, "{cuts:?}");
+    for (session, thread, turn, role, _) in &cases[..4] {
+        let cut = cuts
+            .iter()
+            .find(|cut| cut.str_at("session") == Some(session))
+            .unwrap();
+        assert_eq!(cut.str_at("thread_id"), Some(*thread));
+        assert_eq!(cut.str_at("turn_id"), Some(*turn));
+        assert_eq!(cut.str_at("orca_role"), Some(*role));
+    }
+    let trigger = reader
+        .orca_limit_trigger(
+            &fixture.codex_home,
+            &ledger,
+            1_700_000_006,
+            &fixture.target_auth_sha,
+            None,
+        )
+        .unwrap();
+    assert_eq!(trigger.str_at("session"), Some("orca-session-1"));
 }
 
 #[test]
@@ -5476,6 +5606,48 @@ fn relay_requires_fresh_matching_identity_and_respects_exclusion() {
         );
     }
 }
+
+#[test]
+fn relay_panel_clears_a_pick_that_matches_the_current_account() {
+    let fixture = build_fixture("relay-current-pick", false, false);
+    fixture
+        .store
+        .write_snapshot("a@example.com", &fixture.source_raw)
+        .unwrap();
+    let next = "b@example.com";
+    let raw = fixture.store.read_snapshot(next).unwrap();
+    let identity = nx_desktop::vault_store::credential_identity_key(&raw, next).unwrap();
+    let mut quota = Json::parse(r#"{"email":"b@example.com","ok":true,"identity_verified":true,"allowed":true,"plan":"prolite","fetched_at":1700000000,"windows":[{"duration_mins":10080,"used":0,"resets_at":1700600000}]}"#).unwrap();
+    quota.set("identity_key", identity.into());
+    let state = Json::object([
+        ("relay_pick", "a@example.com".into()),
+        (
+            "cache",
+            Json::object([("accounts", Json::Array(vec![quota]))]),
+        ),
+    ]);
+    fixture
+        .store
+        .write_raw_private(&fixture.store.state_path(), &state.to_bytes().unwrap())
+        .unwrap();
+    let mut ports = Ports::headless();
+    ports.clock = Box::new(FakeClock::new(1_700_000_000));
+    let service = Service::with_ports(ports).with_store(fixture.store.clone());
+    let panel = service.get_data(false);
+    assert_eq!(panel.str_at("relay_email"), Some(next));
+    assert_eq!(panel.str_at("auto_relay_email"), Some(next));
+    assert_eq!(
+        panel.get_path(&["settings", "relay_pick"]),
+        Some(&Json::Null)
+    );
+    let saved = nx_vault::settings::read_state(&fixture.store.state_path()).unwrap();
+    assert_eq!(saved.get("relay_pick"), Some(&Json::Null));
+    assert_eq!(
+        saved.str_at("relay_pick_clear_reason"),
+        Some("current_account")
+    );
+}
+
 #[test]
 fn native_usage_filters_stale_identity_and_deduplicates_rollouts() {
     let f = build_fixture("native-usage", true, false);

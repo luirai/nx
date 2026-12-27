@@ -133,6 +133,46 @@ fn presenter_separates_intended_target_from_verified_account() {
 }
 
 #[test]
+fn history_orders_events_and_keeps_expired_orphans_below_new_work() {
+    let mut expired = done_row();
+    expired.set("operation_id", "old-orphan".into());
+    expired.set("state", "blocked".into());
+    expired.set("reason", "orca_no_active_place".into());
+    expired.set("note", Json::Null);
+    expired.set("history_expired", true.into());
+    expired.set("updated_at", 2200.into());
+    let mut skipped = done_row();
+    skipped.set("state", "skipped".into());
+    skipped.set("reason", "orca_dispatch_ended".into());
+    skipped.set("note", "未发送".into());
+    skipped.set("updated_at", 2100.into());
+    let mut delegated = done_row();
+    delegated.set("state", "delegated".into());
+    let groups = build_groups(
+        &[expired, delegated, skipped],
+        &[],
+        2300.0,
+        &PresenterOptions {
+            details: true,
+            ..PresenterOptions::default()
+        },
+    );
+    assert_eq!(groups[0].str_at("id"), Some("op-1"));
+    assert_eq!(groups[0].int_at("skipped"), Some(1));
+    assert_eq!(groups[0].int_at("delegated"), Some(1));
+    let rows = groups[0].get("items").unwrap().as_array().unwrap();
+    assert_eq!(rows[0].str_at("status_label"), Some("已跳过"));
+    assert_eq!(rows[0].str_at("note"), Some("Orca 子任务已结束"));
+    assert_eq!(rows[1].str_at("status_label"), Some("已交 Orca"));
+    let blocked = &groups[1].get("items").unwrap().as_array().unwrap()[0];
+    assert_eq!(blocked.str_at("status_label"), Some("未发送"));
+    assert_eq!(
+        blocked.str_at("note"),
+        Some("Orca 会话已关闭，请先打开该会话")
+    );
+}
+
+#[test]
 fn display_item_retry_ack_and_subagent_projection() {
     let row = Json::object([
         ("thread_id", Json::from("thread-1")),
@@ -237,7 +277,8 @@ fn groups_legacy_native_summary_and_waiting_account() {
     let item = &groups[0].get("items").unwrap().as_array().unwrap()[0];
     assert_eq!(item.str_at("state"), Some("delegated"));
     assert_eq!(item.str_at("reason"), Some("owned_by_orca_native"));
-    assert_eq!(item.str_at("note"), Some("已换号，等待 Orca 原生自动继续"));
+    assert_eq!(item.str_at("note"), Some("Orca 子任务交由 Orca 调度接力"));
+    assert_eq!(item.str_at("status_label"), Some("已交 Orca"));
     assert!(build_summary(&groups, None, 600.0).is_none());
 
     let waiting = Json::object([

@@ -118,7 +118,7 @@ fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
     }
     Ok(rows)
 }
-fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
+pub(in crate::service) fn write_user_export(s: &Store, path: &Path, bytes: &[u8]) -> Result<()> {
     nx_vault::atomic::assert_safe_path(path).map_err(|_| "unsafe_path")?;
     let parent = path
         .parent()
@@ -126,17 +126,21 @@ fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
         .ok_or("invalid_folder")?;
     let parent = parent.to_string_lossy().to_lowercase();
     for root in [s.root(), s.codex_home()] {
-        let root = root
-            .canonicalize()
-            .map_err(|_| "unsafe_path")?
-            .to_string_lossy()
-            .to_lowercase();
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("unsafe_path"),
+        };
+        let root = root.to_string_lossy().to_lowercase();
         if Path::new(&parent).starts_with(root) {
             return Err("请选择程序和账号目录外的位置");
         }
     }
+    nx_vault::atomic::atomic_export(path, bytes).map_err(|_| "save_failed")
+}
+fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
     let filename = path.file_name().ok_or("invalid_filename")?;
-    nx_vault::atomic::atomic_export(path, bytes).map_err(|_| "save_failed")?;
+    write_user_export(s, path, bytes)?;
     Ok(Json::object([
         ("ok", true.into()),
         ("filename", filename.to_string_lossy().as_ref().into()),

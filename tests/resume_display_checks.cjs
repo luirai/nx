@@ -15,7 +15,8 @@ fs.mkdirSync(output, {recursive:true});
     await context.route('**/*',route=>route.abort());
     const page=await context.newPage(),errors=[];
     page.on('pageerror',error=>errors.push(error.message));
-    const html=fs.readFileSync(path.join(root,'_wip/build/resources/demo.html'),'utf8');
+    const build=process.env.NX_BUILD_ROOT||path.join(root,'_wip/build');
+    const html=fs.readFileSync(path.join(build,'resources/demo.html'),'utf8');
     async function load(scenario,appearance){
       await page.goto('about:blank');
       await page.setContent(html.replaceAll('location.search',JSON.stringify('?open=resume&scenario='+scenario+'&appearance='+appearance)));
@@ -28,6 +29,27 @@ fs.mkdirSync(output, {recursive:true});
     }
     for(const appearance of ['light','dark']){
       const name=test=>appearance+'/'+test;
+      await load('resume-subagent-history',appearance);
+      await check(name('history-statuses-and-event-order'),async()=>{
+        await page.evaluate(async()=>{
+          const call=NXDemo.call, [session]=await call('get_resume_details');
+          const make=(title,state,note,updated_at)=>({...session.items[0],title,state,note,updated_at,is_subagent:false,retry_action:null,can_ack:false});
+          const rows=[
+            {...make('旧会话','blocked','Orca 会话已关闭，请先打开该会话',session.updated_at+5),history_expired:true},
+            make('已结束派工','skipped','Orca 子任务已结束',session.updated_at+1),
+            make('在途派工','delegated','Orca 子任务交由 Orca 调度接力',session.updated_at+4),
+            make('新输入','superseded','原接续已受理，随后被新输入取代',session.updated_at+3),
+            make('等待位置','blocked','Orca 会话位置不唯一或不一致',session.updated_at+2),
+          ];
+          NXDemo.call=(method,...args)=>method==='get_resume_details'?[{...session,items:rows}]:call(method,...args);
+          await NXPreview.refresh();
+        });
+        assert.deepEqual(await page.locator('.resume-inline-title').allTextContents(),
+          ['在途派工','新输入','等待位置','已结束派工','旧会话']);
+        assert.deepEqual(await page.locator('.resume-inline-result').allTextContents(),
+          ['已交 Orca','已被新输入取代','未发送','已跳过','未发送']);
+        assert((await page.locator('.resume-inline-reason').first().innerText()).includes('Orca 子任务交由 Orca 调度接力'));
+      });
       await load('resume-subagent-history',appearance);
       await check(name('orca-retry-only-before-dispatch'),async()=>{
         await page.evaluate(async()=>{

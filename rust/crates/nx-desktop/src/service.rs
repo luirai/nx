@@ -1161,7 +1161,10 @@ impl Service {
             .as_ref()
             .and_then(Store::current_account)
             .map_or(Json::Null, Json::from);
-        let (recommended, automatic, order, updated) = self.relay_view(&accounts, current.as_str());
+        let (recommended, automatic, order, updated, picked) =
+            self.relay_view(&accounts, current.as_str());
+        let mut settings = self.settings.clone();
+        settings.set("relay_pick", picked);
         #[cfg(windows)]
         let background = self.quota_refreshing();
         #[cfg(not(windows))]
@@ -1263,7 +1266,7 @@ impl Service {
                 Json::Array(self.switch_result.iter().cloned().collect()),
             ),
             ("hotkeys", self.hotkey_rows()),
-            ("settings", self.settings.clone()),
+            ("settings", settings),
             ("relay_wait", self.relay_wait()),
             ("terminal_relay", self.terminal_relay()),
             ("relay_email", recommended),
@@ -4695,10 +4698,16 @@ impl Service {
         }
     }
 
-    fn relay_view(&self, accounts: &Json, current: Option<&str>) -> (Json, Json, Json, Json) {
-        use nx_vault::quota::{automatic_targets, relay_candidates, AccountQuota};
+    fn relay_view(&self, accounts: &Json, current: Option<&str>) -> (Json, Json, Json, Json, Json) {
+        use nx_vault::quota::{
+            automatic_targets, invalid_relay_pick, relay_candidates, AccountQuota,
+        };
         let rows = accounts.as_array().unwrap_or_default();
-        let quotas: Vec<_> = rows.iter().filter_map(AccountQuota::from_json).collect();
+        let quotas: Vec<_> = rows
+            .iter()
+            .filter(|row| row.bool_at("identity_verified") == Some(true))
+            .filter_map(AccountQuota::from_json)
+            .collect();
         let excluded: Vec<_> = self
             .settings
             .get("auto_relay_excluded")
@@ -4709,12 +4718,40 @@ impl Service {
             .map(str::to_owned)
             .collect();
         let now = self.ports.clock.now_unix() as f64;
-        let picked = self.settings.str_at("relay_pick").filter(|e| {
-            Some(*e) != current
-                && quotas
-                    .iter()
-                    .any(|q| q.email == *e && q.relay_plan() != "free")
-        });
+        let state = self
+            .store
+            .as_ref()
+            .and_then(|store| nx_vault::settings::read_state(&store.state_path()).ok());
+        let mut pending_pick = None;
+        let picked = state
+            .as_ref()
+            .and_then(|state| state.get("relay_pick"))
+            .or_else(|| self.settings.get("relay_pick"))
+            .and_then(Json::as_str)
+            .filter(|pick| {
+                let row = rows.iter().find(|row| row.str_at("email") == Some(pick));
+                let reason = match row {
+                    _ if Some(*pick) == current => Some("current_account"),
+                    None => Some("account_removed"),
+                    Some(_) if excluded.iter().any(|email| email == pick) => Some("excluded"),
+                    Some(row) if row.get("fetched_at").is_none()
+                        && row.get("error_code").is_none()
+                        && row.bool_at("identity_verified") != Some(true) =>
+                    {
+                        pending_pick = Some(*pick);
+                        return false;
+                    }
+                    Some(_) => invalid_relay_pick(pick, &quotas, current, &excluded, now),
+                };
+                if let Some(reason) = reason {
+                    if let Some(store) = &self.store {
+                        operations::clear_invalid_relay_pick(store, pick, reason);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         let order = relay_candidates(&quotas, current, &[], now, None);
         let recommended = picked.or_else(|| {
             order
@@ -4745,6 +4782,7 @@ impl Service {
                     .collect(),
             ),
             updated.map_or(Json::Null, Json::Float),
+            picked.or(pending_pick).map_or(Json::Null, Json::from),
         )
     }
 
@@ -4825,6 +4863,7 @@ impl Service {
                             "attempted_at",
                             "quota_sent_at",
                             "paused",
+                            "locked",
                             "retry_at",
                             "identity_verified",
                             "identity_key",
@@ -5260,17 +5299,23 @@ const RESUME_GROUP_SCALARS: &[&str] = &[
     "failed",
     "blocked",
     "delegated",
+    "skipped",
+    "superseded",
     "waiting",
     "seen",
 ];
 const RESUME_ITEM_SCALARS: &[&str] = &[
     "continuation_state",
     "thread_id",
+    "turn_id",
     "route",
     "revision",
     "state",
+    "status_label",
     "reason",
     "note",
+    "updated_at",
+    "history_expired",
     "title",
     "is_subagent",
     "parent_thread_id",

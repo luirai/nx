@@ -1194,7 +1194,8 @@ pub fn bridge_adapter_js() -> String {
         || ['backup_info','codex_capability','observe_update'].includes(method)
         || method === 'remote_connection' && args[0] === 'status';
       const dialog = ['backup_choose','backup_export','credential_import_choose','choose_program_folder',
-        'account_export_credential','install_location'].includes(method);
+        'account_export_credential','install_location'].includes(method)
+        || method === 'export_diagnostics' && !args[0];
       const timeout = dialog ? 300000 : read ? 12000 : 90000;
       const timer = setTimeout(() => {{
         if (!pending.delete(id)) return;

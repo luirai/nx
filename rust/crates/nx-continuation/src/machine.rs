@@ -536,7 +536,8 @@ impl Attempt {
         self.dispatched_at.unwrap_or(self.updated_at)
     }
 
-    pub(crate) fn holds_session(&self) -> bool {
+    /// Whether another attempt must leave this session reserved.
+    pub fn holds_session(&self) -> bool {
         matches!(
             self.state,
             State::Ready

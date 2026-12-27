@@ -292,11 +292,16 @@ impl Fixture {
         self.store
             .write_live_raw(&self.store.read_snapshot(active).unwrap())
             .unwrap();
-        self.bridge
-            .service_mut()
-            .settings
-            .set("relay_pick", next.into());
+        self.pick_fixture(next);
         self.advance(1);
+    }
+
+    fn pick_fixture(&self, next: &str) {
+        super::super::update_state(&self.store, |state| {
+            state.set("relay_pick", next.into());
+            Ok(())
+        })
+        .unwrap();
     }
 
     fn until(&mut self, ready: impl Fn(&mut Self) -> bool) {
@@ -1542,10 +1547,7 @@ fn quota_schedule_reset_stays_pending_when_transport_fails_before_send() {
 #[test]
 fn quota_schedule_loopback_switch_refreshes_stale_pool_and_reset_targets_one_account() {
     let mut f = Fixture::new(&[ACTIVE, NEXT, POOL, OTHER]);
-    f.bridge
-        .service_mut()
-        .settings
-        .set("relay_pick", NEXT.into());
+    f.pick_fixture(NEXT);
     f.pump();
     f.until(|f| f.row(ACTIVE).bool_at("ok") == Some(true));
     f.advance(5);
@@ -1919,7 +1921,8 @@ fn item210_usage_profile_stops_when_concurrent_429_starts_cooldown() {
         now: clock.now_unix(),
     };
     std::thread::scope(|scope| {
-        let next = scope.spawn(|| QuotaNet::new(&http, clock, &state).query_usage(NEXT, false, None));
+        let next =
+            scope.spawn(|| QuotaNet::new(&http, clock, &state).query_usage(NEXT, false, None));
         wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
         let active = QuotaNet::new(&http, clock, &state).query_usage(ACTIVE, true, None);
         release.send(()).unwrap();

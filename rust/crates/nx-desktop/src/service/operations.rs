@@ -17,6 +17,7 @@ mod pricing;
 #[cfg(windows)]
 mod quota_jobs;
 mod transfer;
+pub(super) use transfer::write_user_export;
 pub(super) mod usage;
 #[cfg(windows)]
 mod zcode;
@@ -76,6 +77,18 @@ pub(super) fn update_state(store: &Store, f: impl FnOnce(&mut Json) -> Result<()
     store
         .write_raw_private(&path, &state.to_bytes().map_err(|_| "invalid_state")?)
         .map_err(|_| "state_write_failed")
+}
+
+pub(super) fn clear_invalid_relay_pick(store: &Store, pick: &str, reason: &'static str) -> bool {
+    update_state(store, |state| {
+        if state.str_at("relay_pick") != Some(pick) {
+            return Err("relay_pick_changed");
+        }
+        state.set("relay_pick", Json::Null);
+        state.set("relay_pick_clear_reason", reason.into());
+        Ok(())
+    })
+    .is_ok()
 }
 fn archives(store: &Store) -> Result<Vec<Json>> {
     let dir = store.removed_dir();
@@ -354,7 +367,8 @@ impl Service {
                     .map_err(|_| "busy")?;
             let mut state = raw_state(s)?;
             if state.str_at("relay_pick") == Some(&name) {
-                state.set("relay_pick", Json::Null)
+                state.set("relay_pick", Json::Null);
+                state.set("relay_pick_clear_reason", "account_removed".into());
             }
             if state.get("relay_wait").and_then(|w| w.str_at("email")) == Some(&name) {
                 state.set("relay_wait", Json::Null)
@@ -424,6 +438,7 @@ impl Service {
                 return Ok(());
             }
             let clear = m == "cancel_relay_pick" || email.is_empty();
+            state.remove("relay_pick_clear_reason");
             let mut mode = "cancelled";
             if email.is_empty() || state.str_at("relay_pick") == Some(email) {
                 state.set("relay_pick", Json::Null)

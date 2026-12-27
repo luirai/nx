@@ -2619,6 +2619,27 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
 
+            #[cfg(windows)]
+            let orca_turns = if request.task_continuation && request.kind != SwitchKind::Park {
+                let now = self.clock.now_unix();
+                ContinuationStore::open(self.store.data_dir(), now as f64)
+                    .map(|ledger| {
+                        crate::OrcaRead::system()
+                            .with_store_dir(self.store.data_dir())
+                            .affected_limit_turns(
+                                self.store.codex_home(),
+                                &ledger,
+                                now,
+                                &baseline_sha,
+                            )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(windows))]
+            let orca_turns = Vec::new();
+
             // 4. Park moves live out only after the verified backup.
             if request.kind == SwitchKind::Park {
                 if let Err(error) = self.verify_writers_stopped(desktop_was_running) {
@@ -3037,6 +3058,13 @@ impl<'a> AccountSwitch<'a> {
                             consumed: &|row| store.consumed(row),
                         };
                         apply_commit(&mut data, &input).map(|result| {
+                            crate::resume_dispatch::bind_orca_limit_turns(
+                                &mut data,
+                                &orca_turns,
+                                &result.fact,
+                                now,
+                                store,
+                            );
                             crate::desktop_resume::bind(
                                 &mut data,
                                 &cli_turns,
