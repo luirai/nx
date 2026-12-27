@@ -20,7 +20,7 @@ window.NXViews.resume = context => {
       ['今天',sessions.filter(s=>!activePhases.includes(s.phase)&&s.updated_at*1000>=day.getTime())],
       ['近 7 天',sessions.filter(s=>!activePhases.includes(s.phase)&&s.updated_at*1000<day.getTime())]];
     const row=s=>{
-      const {done,failed,blocked,skipped=0,superseded=0,delegated=0,waiting:pending}=s;
+      const {done,failed,blocked,skipped=0,unresolved=0,superseded=0,delegated=0,waiting:pending}=s;
       const active=activePhases.includes(s.phase);
       const expanded=ui.resumeExpanded.has(s.id);
       const account=data.accounts.find(a=>a.email===(s.target||s.origin));
@@ -33,7 +33,7 @@ window.NXViews.resume = context => {
       const progressMarkup=(progress,failed=false)=>progress==='0/1'&&failed?'<span class="resume-zero">0</span>/1':esc(progress);
       const rows=expanded?window.NXComponents.pagedList(context,'resume:'+s.id,s.items,i=>window.NXSettingsContent.resumeRecord(context,s,i,true),{label:'接续任务'}):'';
       const progress=delegated===s.items.length?'已交 Orca':`${done}/${s.items.length-delegated}`;
-      const counts=`成功 ${done}${delegated?' · 已交 Orca '+delegated:''}${skipped?' · 已跳过 '+skipped:''}${superseded?' · 已被新输入取代 '+superseded:''} · 未发送 ${blocked} · 需查看 ${failed}${pending?' · 待处理 '+pending:''}`;
+      const counts=`成功 ${done}${unresolved?' · 待核实 '+unresolved:''}${delegated?' · 已交 Orca '+delegated:''}${skipped?' · 已跳过 '+skipped:''}${superseded?' · 已被新输入取代 '+superseded:''} · 未发送 ${blocked} · 需查看 ${failed}${pending?' · 待处理 '+pending:''}`;
       const hint=`${account?name(account):'账号接力'} · ${time} · 已接续 ${progress} · ${counts}`;
       const explanation=s.items.some(i=>i.is_subagent===true)?'<p class="resume-subagent-note">后台子任务，当前版本不单独接续；可点击的记录打开所属主任务。原处理结果保留如下。</p>':'';
       return `<section class="resume-session control-container" data-disclosure="resume:${esc(s.id)}"><button class="resume-summary control-header" data-action="resume-toggle" data-value="${esc(s.id)}" aria-expanded="${expanded}" title="${esc(counts)}" aria-label="${esc(hint)}"><span title="${esc(account?name(account):'账号接力')} · ${esc(time)}">${esc(account?name(account):'账号接力')} · ${esc(time)}</span><strong class="resume-progress mono">${progressMarkup(progress,failed>0)}</strong>${icon('chevron')}</button>${expanded?`<div class="resume-tasks">${explanation}${rows}</div>`:''}</section>`;

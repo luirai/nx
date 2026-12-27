@@ -25,8 +25,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WINDOW: i64 = 300;
+const WINDOW: i64 = exec::LOCAL_WINDOW;
 const CLI_PROOF: &str = "standalone_submission_v2";
+
+pub(super) fn independent_proof(row: &Json, start: i64, end: i64) -> Option<()> {
+    let mut owner = row.str_at("cli_owner")?.split(':');
+    let pid = owner.next()?.parse::<u32>().ok()?;
+    let birth = owner.next()?.parse::<i64>().ok()?;
+    let token = owner.next()?;
+    let auth = row.int_at("origin_auth_mtime_ns")?;
+    let submitted = row.int_at("submission_ns")?;
+    (row.str_at("cli_proof") == Some(CLI_PROOF)
+        && Path::new(row.str_at("cli_program")?).is_absolute()
+        && pid > 0
+        && valid_thread_id(token)
+        && owner.next().is_none()
+        && auth > 0
+        && birth > auth
+        && submitted > birth
+        && (start..=end).contains(&(submitted / 1_000_000_000)))
+    .then_some(())
+}
 
 #[cfg(windows)]
 mod processes;
@@ -108,9 +127,14 @@ fn capture_owned(
             if !valid_thread_id(token) {
                 return None;
             }
-            let created_ms = owned_cli_thread(home, thread, &auth)?;
             let process = owner(pid)?;
-            if !matches_generation(&auth, &process, created_ms, submitted) {
+            let original = owned_cli_thread(home, thread, &auth).is_some_and(|created_ms| {
+                matches_generation(&auth, &process, created_ms, submitted)
+            });
+            if !original
+                && !(process_matches(&auth, &process, submitted)
+                    && verified_child(store, thread, &turn, pid, &auth, now))
+            {
                 return None;
             }
             let (cwd, rollout) = exec::thread_location(home, thread)?;
@@ -137,6 +161,64 @@ fn capture_owned(
             ]))
         })
         .collect()
+}
+
+// A resumed CLI thread keeps its original creator. Only the exact previously
+// confirmed local child can substitute for that creator, never a thread ID alone.
+fn verified_child(
+    store: &Store,
+    thread: &str,
+    turn: &str,
+    pid: u32,
+    auth: &CredentialFacts,
+    now: i64,
+) -> bool {
+    let home = store.codex_home();
+    if !store.data_dir().join("continuation.json").is_file() || !standalone_thread(home, thread) {
+        return false;
+    }
+    let Ok(ledger) = ContinuationStore::open(store.data_dir(), now as f64) else {
+        return false;
+    };
+    let Some(fact) = SwitchFact::from_switches(&ledger.data).pop() else {
+        return false;
+    };
+    if ledger.blocked
+        || fact.target_auth_sha != auth.digest
+        || fact.commit_fence != auth.mtime_ms()
+        || auth.account_key.as_ref() != Some(&fact.expected_account_key)
+    {
+        return false;
+    }
+    let location = exec::thread_location(home, thread);
+    let profile = home.canonicalize().ok();
+    let found = ledger.visible_attempts().any(|a| {
+        let target = &a.action().cut.target;
+        let Some(nx_continuation::machine::Admission::Accepted { operation, .. }) = a.admission()
+        else {
+            return false;
+        };
+        target.host == Host::CodexCli
+            && target.execution_host == "local"
+            && target.provider_thread == thread
+            && target.session == thread
+            && profile.as_deref() == Some(Path::new(&target.profile))
+            && location
+                .as_ref()
+                .is_some_and(|(cwd, path)| cwd == &target.workspace && path == &target.epoch)
+            && a.successor() == Some(turn)
+            && a.account_route() == fact.expected_account_key
+            && a.action().expected.switch_operation.as_ref() == Some(&fact.operation_id)
+            && *operation == format!("child:{pid}:{}", a.request().request)
+    });
+    found
+}
+
+fn process_matches(auth: &CredentialFacts, process: &ProcessEvidence, submitted: u64) -> bool {
+    auth.mtime_ns > 0
+        && process.birth_ns > auth.mtime_ns
+        && process.birth_ns < submitted
+        && process.exit_ns.is_none_or(|exit| submitted <= exit)
 }
 
 fn owned_cli_thread(home: &Path, thread: &str, auth: &CredentialFacts) -> Option<u64> {
@@ -200,12 +282,7 @@ fn matches_generation(
     // both the creator match and a process born after this exact auth write.
     // The submission belongs to that process only inside its OS lifetime.
     created_ms.checked_mul(1_000_000).is_some_and(|created| {
-        auth.mtime_ns != 0
-            && process.birth_ns > auth.mtime_ns
-            && created > auth.mtime_ns
-            && created <= submitted
-            && process.birth_ns < submitted
-            && process.exit_ns.is_none_or(|exit| submitted <= exit)
+        created > auth.mtime_ns && created <= submitted && process_matches(auth, process, submitted)
     })
 }
 
@@ -261,14 +338,10 @@ pub(crate) fn poll(
         deadline = deadline.max(review(&mut ledger, home, &attempt, now));
     }
     let until = (fact.commit_fence / 1000).saturating_add(WINDOW);
-    if now >= until
-        || !fact.enabled
-        || fact.balance
-        || fact.origin == fact.target
-        || !crate::desktop_resume::guard(store, fact, settings, cancelled)
-    {
+    if now >= until || !fact.enabled || fact.balance || fact.origin == fact.target {
         return deadline;
     }
+    let can_dispatch = crate::desktop_resume::guard(store, fact, settings, cancelled);
     for row in ledger.work_rows() {
         if row.str_at("cli_proof") != Some(CLI_PROOF)
             || row.str_at("route") != Some("cli")
@@ -279,6 +352,30 @@ pub(crate) fn poll(
                 .iter()
                 .any(|k| row.get(k).is_some_and(Json::truthy))
         {
+            continue;
+        }
+        if !can_dispatch {
+            deadline = deadline.max(until);
+            continue;
+        }
+        if latest(home, row.str_at("thread_id").unwrap_or("")).is_some_and(
+            |(last, status, start, end, quota)| {
+                row.str_at("turn_id") != Some(&last)
+                    || status != "failed"
+                    || !quota
+                    || row.int_at("started_at") != Some(start)
+                    || row.int_at("completed_at") != Some(end)
+            },
+        ) {
+            crate::desktop_resume::update(
+                &mut ledger,
+                &row,
+                Json::object([
+                    ("state", "retired".into()),
+                    ("note", "原回合已变化，未发送".into()),
+                ]),
+                now,
+            );
             continue;
         }
         deadline = deadline.max(until);
@@ -380,7 +477,7 @@ fn dispatch(
     let now = SystemClock.now_unix().max(now);
     if !eligible() {
         exec::change(ledger, &reserved, now, |a| {
-            a.stop_before_dispatch(State::Superseded)
+            a.stop_before_dispatch(State::Cancelled)
         })
         .ok()?;
         return None;
@@ -405,7 +502,7 @@ fn dispatch(
             .flatten()?;
             exec::change(ledger, &ready, now, |a| {
                 a.stop_before_dispatch(if result.is_none() {
-                    State::Superseded
+                    State::Cancelled
                 } else {
                     State::Blocked
                 })
@@ -466,10 +563,8 @@ impl Stream {
                 self.invalid |= !self.thread_seen || self.started;
                 self.started = true;
                 self.turn = value.str_at("turn_id").map(str::to_owned);
-                self.invalid |= self
-                    .turn
-                    .as_deref()
-                    .is_some_and(|turn| !valid_thread_id(turn));
+                self.invalid |= value.get("turn_id").is_some()
+                    && !self.turn.as_deref().is_some_and(valid_thread_id);
             }
             Some(kind @ ("turn.completed" | "turn.failed")) => {
                 self.invalid |= !self.started || self.finished.is_some();
@@ -519,7 +614,10 @@ fn child_successor(
     let (Some(Successor::Only(turn)), Some((_, observed, _))) = (history, stream) else {
         return None;
     };
-    if observed.as_ref().is_some_and(|observed| observed != &turn) {
+    // The CLI normally emits an empty turn.started. A valid stream snapshot
+    // already proves the ordered start. The unique history row is only a
+    // candidate until follow verifies the child writer and rereads history.
+    if observed.as_ref().is_some_and(|id| id != &turn) {
         return Some(Successor::Conflict);
     }
     (no_other_process == Some(true)).then_some(Successor::Only(turn))
@@ -565,6 +663,7 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
     let mut exit = None;
     let mut disconnected = false;
     let mut conflict = false;
+    let mut competing_input = false;
     loop {
         if disconnected {
             std::thread::sleep(Duration::from_millis(250));
@@ -595,11 +694,21 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
         }
         let home = store.codex_home();
         let cut = &attempt.action().cut;
+        let current = now < (commit / 1000).saturating_add(WINDOW)
+            && SwitchFact::from_switches(&ledger.data)
+                .last()
+                .is_some_and(|f| {
+                    Some(&f.operation_id) == attempt.action().expected.switch_operation.as_ref()
+                        && f.commit_fence == commit
+                });
+        if !current && attempt.state() == State::AwaitingStart {
+            conflict = true;
+        }
         let turn = if conflict {
             None
         } else if let Some(turn) = attempt.successor() {
             Some(turn.to_owned())
-        } else if matches!(attempt.state(), State::AwaitingStart | State::Reconciling) {
+        } else if attempt.state() == State::AwaitingStart {
             match child_successor(
                 ordinal.and_then(|ordinal| exec::single_successor(home, cut, ordinal)),
                 seen.as_ref(),
@@ -629,6 +738,10 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
                     });
                     let other =
                         exec::competing_submission(home, cut, &turn, attempt.dispatched_at(), now);
+                    competing_input = other == Some(true)
+                        && owns_turn
+                        && credential_facts(store.auth_path())
+                            .is_some_and(|a| a.digest == digest && a.mtime_ms() == commit);
                     conflict = other == Some(true)
                         || writers.is_some_and(|writers| !writers.is_empty() && !owns_turn);
                     let candidate = owns_turn
@@ -664,15 +777,22 @@ fn follow(mut child: Child, store: Store, mut attempt: Attempt, digest: String, 
                 }
             }
         }
-        if conflict {
-            if let Some(closed) = exec::supersede(&mut ledger, &attempt, now) {
+        if conflict && attempt.state() == State::AwaitingStart {
+            let closed = if competing_input {
+                exec::supersede(&mut ledger, &attempt, now)
+            } else {
+                exec::change(&mut ledger, &attempt, now, Attempt::reconcile)
+                    .ok()
+                    .flatten()
+            };
+            if let Some(closed) = closed {
                 attempt = closed;
             }
         }
         if exit.is_some()
             && matches!(
                 attempt.state(),
-                State::Finished | State::TurnFailed | State::Superseded
+                State::Finished | State::TurnFailed | State::Superseded | State::Reconciling
             )
         {
             break;
@@ -765,6 +885,14 @@ mod tests {
         let failed = r#"{"type":"turn.failed"}"#;
         for (events, invalid) in [
             (vec![thread, turn, failed], false),
+            (
+                vec![thread, r#"{"type":"turn.started","turn_id":null}"#],
+                true,
+            ),
+            (
+                vec![thread, r#"{"type":"turn.started","turn_id":23}"#],
+                true,
+            ),
             (vec![wrong, turn], true),
             (vec![turn, thread], true),
             (vec![thread, turn, turn], true),
@@ -781,6 +909,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cli_requires_stdout_to_identify_the_sparse_successor() {
+        let next = "cccccccc-1111-2222-3333-444444444444";
+        let history = || Some(exec::Successor::Only(next.into()));
+        assert_eq!(child_successor(history(), None, Some(true)), None);
+        assert_eq!(
+            child_successor(history(), Some(&(false, None, None)), None),
+            None
+        );
+        assert_eq!(
+            child_successor(history(), Some(&(false, None, None)), Some(false)),
+            Some(exec::Successor::Conflict)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn receipt_cli_empty_turn_started_claims_sparse_child_for_next_switch() {
+        use crate::{continuation_exec::tests::Fixture, desktop_resume::tests::sql};
+        let mut fixture = Fixture::new(Host::CodexCli);
+        let home = fixture.folder.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::new(&fixture.folder, &home).unwrap();
+        store.ensure_layout().unwrap();
+        let target = &mut fixture.cut.target;
+        target.profile = home.canonicalize().unwrap().to_str().unwrap().into();
+        target.workspace = home.to_str().unwrap().into();
+        target.epoch = home.join("rollout.jsonl").to_str().unwrap().into();
+        let thread = target.provider_thread.clone();
+        let next = "cccccccc-1111-2222-3333-444444444444";
+        sql(&home, "state_5.sqlite", &format!(
+            "CREATE TABLE threads(id,cwd,rollout_path,archived,thread_source,source,attached_thread_parent_id,agent_role,agent_nickname);
+             INSERT INTO threads VALUES('{thread}','{}','{}',0,'user','exec',NULL,NULL,NULL)",
+            target.workspace, target.epoch
+        ));
+        sql(&home, "thread_history_1.sqlite", &format!(
+            "CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status);
+             INSERT INTO thread_turns VALUES('{thread}','{}',1,1,10,NULL,'failed'),('{thread}','{next}',3983,13,14,NULL,'failed')",
+            fixture.cut.old_turn
+        ));
+        sql(&home, "logs_2.sqlite", &format!(
+            "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
+             INSERT INTO logs VALUES('{thread}',13,'codex_core::session::turn','submission.id=\"{next}\"','pid:42:aaaaaaaa-1111-2222-3333-444444444444')"
+        ));
+        let mut ledger = fixture.open();
+        let first = fixture.reserve(&mut ledger).unwrap();
+        let pending = exec::change(&mut ledger, &first, 12, Attempt::begin)
+            .unwrap()
+            .unwrap();
+        let operation = format!("child:42:{}", pending.request().request);
+        let accepted = exec::admission(&mut ledger, &pending, 12, Some(&operation), None, false)
+            .unwrap()
+            .unwrap();
+        let mut stream = Stream::default();
+        stream.event(
+            &Json::object([
+                ("type", "thread.started".into()),
+                ("thread_id", thread.as_str().into()),
+            ]),
+            &thread,
+        );
+        stream.event(&Json::parse(r#"{"type":"turn.started"}"#).unwrap(), &thread);
+        assert!(stream.started && !stream.invalid);
+        let history = exec::single_successor(&home, &fixture.cut, 1);
+        assert_eq!(history, Some(exec::Successor::Only(next.into())));
+        let seen = (stream.invalid, stream.turn, stream.finished);
+        assert_eq!(
+            child_successor(history, Some(&seen), Some(true)),
+            Some(exec::Successor::Only(next.into()))
+        );
+        let start = exec::history_start(&home, &thread, next, 12).unwrap();
+        let writers = exec::exact_writers(&home, &thread, next, start.started_at, 14).unwrap();
+        assert!(crate::desktop_resume::owner(
+            &writers,
+            start.started_at,
+            |pid, _| pid == 42
+        ));
+        assert_eq!(
+            exec::competing_submission(&home, &fixture.cut, next, 12, 14),
+            Some(false)
+        );
+        let auth = CredentialFacts {
+            digest: "b".repeat(64),
+            content: String::new(),
+            email: None,
+            subject: None,
+            chatgpt_user_id: None,
+            workspace: None,
+            account_key: Some("account".into()),
+            mtime_ns: 10_000_000_000,
+        };
+        assert!(!verified_child(&store, &thread, next, 42, &auth, 14));
+        let confirmed = exec::confirm(&mut ledger, &accepted, 14, next, &start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed.successor(), Some(next));
+        assert!(verified_child(&store, &thread, next, 42, &auth, 15));
+        assert!(!verified_child(&store, &thread, next, 43, &auth, 15));
+        assert!(!verified_child(
+            &store,
+            &thread,
+            &fixture.cut.old_turn,
+            42,
+            &auth,
+            15
+        ));
+    }
     #[test]
     fn cli_start_rejects_concurrent_process_or_inserted_turn() {
         use crate::continuation_exec::{tests::Fixture, Successor};

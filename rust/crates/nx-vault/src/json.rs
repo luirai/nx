@@ -414,6 +414,7 @@ struct Parser {
     chars: Vec<char>,
     position: usize,
     exact_decimals: bool,
+    unique_keys: bool,
 }
 
 impl Parser {
@@ -499,6 +500,9 @@ impl Parser {
                 return Err(JsonError::UnexpectedByte);
             }
             let value = self.value(depth + 1)?;
+            if self.unique_keys && object.get(&key).is_some() {
+                return Err(JsonError::UnexpectedByte);
+            }
             object.set(&key, value);
             self.skip_whitespace();
             match self.next() {
@@ -635,7 +639,21 @@ pub fn parse(text: &str) -> Result<Json, JsonError> {
 }
 
 fn parse_with_decimal_mode(text: &str, exact_decimals: bool) -> Result<Json, JsonError> {
+    parse_options(text, exact_decimals, false)
+}
+
+/// Use for evidence records where a duplicate key makes the source ambiguous.
+pub fn parse_unique_keys(raw: &[u8]) -> Result<Json, JsonError> {
+    parse_options(
+        std::str::from_utf8(raw).map_err(|_| JsonError::UnicodeError)?,
+        false,
+        true,
+    )
+}
+
+fn parse_options(text: &str, exact_decimals: bool, unique_keys: bool) -> Result<Json, JsonError> {
     let mut parser = Parser {
+        unique_keys,
         chars: text.chars().collect(),
         position: 0,
         exact_decimals,

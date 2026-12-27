@@ -63,11 +63,11 @@ window.NXSettingsContent = (()=>{
     const suffix=/^[0-9a-f-]{36}$/i.test(i.thread_id||'')?i.thread_id.slice(-6):'';
     const rawTitle=i.title||(suffix?'历史任务 · '+suffix:'未命名任务');
     const title=subagent&&!rawTitle.startsWith('后台子任务：')?'后台子任务：'+rawTitle:rawTitle;
-    const status=i.state==='superseded'?'已取代':
+    const status=i.state==='unresolved'?'待核实':i.state==='superseded'?'已取代':
       i.status_label||({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
     const reason=window.NXResumeDisplay.reason(i);
     const navigation=subagent?(target?'打开所属主任务'+(i.parent_title?'：'+i.parent_title:''):'所属主任务未确认，不能独立打开'):target?'打开原任务':'任务编号未确认';
-    const stateClass=({done:'done',failed:'failed',blocked:'pending',delegated:'done',superseded:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
+    const stateClass=({unresolved:'pending',done:'done',failed:'failed',blocked:'pending',delegated:'done',superseded:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
     const date=new Date((i.updated_at??s.updated_at)*1000),today=date.toDateString()===new Date().toDateString();
     const time=(today?'今天 ':'')+date.toLocaleString('zh-CN',today?{hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
     const compactTime=time;

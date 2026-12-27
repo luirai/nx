@@ -486,6 +486,7 @@ pub struct Attempt {
     pub(crate) successor: Option<String>,
     pub(crate) resumed_generation: Option<String>,
     pub(crate) evidence_cursor: Option<String>,
+    pub(crate) new_input: bool,
     pub(crate) host_request: Option<String>,
     pub(crate) dispatched_at: Option<i64>,
     pub(crate) updated_at: i64,
@@ -500,6 +501,15 @@ impl Attempt {
             State::Reconciling
         } else {
             self.state
+        }
+    }
+    /// Older adapters closed ambiguous admissions as superseded too.
+    /// Keep the durable cut terminal, but never infer competition on replay.
+    pub fn presentation_state(&self) -> State {
+        if self.state == State::Superseded && !self.new_input {
+            State::Reconciling
+        } else {
+            self.review_state()
         }
     }
     pub fn request(&self) -> &Request {
@@ -564,6 +574,7 @@ impl Attempt {
         {
             return false;
         }
+        self.new_input = state == State::Superseded;
         self.move_to(state);
         true
     }
@@ -641,7 +652,17 @@ impl Attempt {
         {
             return false;
         }
+        self.new_input = disposition == State::Superseded;
         self.move_to(disposition);
+        true
+    }
+
+    /// A shared host operation is terminal without proving a new user input.
+    pub fn close_shared(&mut self, operation: &str) -> bool {
+        if !self.close_admitted(operation, State::Superseded) {
+            return false;
+        }
+        self.new_input = false;
         true
     }
 
@@ -838,6 +859,7 @@ impl Attempt {
                 optional_text(&self.resumed_generation),
             ),
             ("evidence_cursor", optional_text(&self.evidence_cursor)),
+            ("new_input", Json::Bool(self.new_input)),
             ("host_request", optional_text(&self.host_request)),
             (
                 "dispatched_at",
@@ -924,6 +946,7 @@ impl Attempt {
             successor: string("successor"),
             resumed_generation: string("resumed_generation"),
             evidence_cursor: string("evidence_cursor"),
+            new_input: value.bool_at("new_input").unwrap_or(false),
             host_request: string("host_request"),
             dispatched_at: value.int_at("dispatched_at"),
             account_route: string("account_route")?,

@@ -239,6 +239,27 @@ fn journal_replays_after_fsync_and_blocks_a_new_epoch_until_reconciled() {
 }
 
 #[test]
+fn unresolved_admission_has_its_own_counter_and_label() {
+    let fixture = Fixture::new();
+    let observation = snapshot();
+    let mut attempt = fixture
+        .open()
+        .reserve_attempt(
+            &observation,
+            action(&observation, Strategy::SendMessage),
+            "runtime",
+            100.,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(attempt.begin());
+    let row = attempt_row(&attempt);
+    let item = nx_continuation::presenter::display_item(&row, &Json::Null, &|_| true, false);
+    assert_eq!(item.str_at("status_label"), Some("待核实"));
+    assert_eq!(row.bool_at("unresolved"), Some(true));
+}
+
+#[test]
 fn accepted_input_replaced_by_a_new_turn_has_a_distinct_history_status() {
     let fixture = Fixture::new();
     let mut store = fixture.open();

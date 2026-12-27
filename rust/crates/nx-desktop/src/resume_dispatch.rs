@@ -1205,14 +1205,14 @@ impl<'a> ResumeDispatcher<'a> {
         };
         if self.attempt_profile().as_ref() != Some(&reserved.action().cut.target.profile) {
             exec::change(store, &reserved, now, |a| {
-                a.stop_before_dispatch(State::Superseded)
+                a.stop_before_dispatch(State::Cancelled)
             })
             .map_err(machine_error)?;
             return unsupported("source_changed");
         }
         if let Err(error) = self.final_binding_check(row, binding) {
             exec::change(store, &reserved, now, |a| {
-                a.stop_before_dispatch(State::Superseded)
+                a.stop_before_dispatch(State::Cancelled)
             })
             .map_err(machine_error)?;
             return unsupported(&error.code);
@@ -1394,12 +1394,18 @@ impl<'a> ResumeDispatcher<'a> {
             } else if shared {
                 (State::Superseded, "orca_shared_turn")
             } else if fenced {
-                (State::Superseded, "source_changed")
+                (State::Cancelled, "source_changed")
             } else {
-                (State::Superseded, "orca_provider_changed")
+                (State::Cancelled, "orca_provider_changed")
             };
-            exec::change(store, attempt, now, |a| a.close_admitted(operation, state))
-                .map_err(machine_error)?;
+            exec::change(store, attempt, now, |a| {
+                if state == State::Superseded {
+                    a.close_shared(operation)
+                } else {
+                    a.close_admitted(operation, state)
+                }
+            })
+            .map_err(machine_error)?;
             return Ok(Some(DispatchOutcome::new(DispatchStatus::Blocked {
                 reason: reason.into(),
             })));

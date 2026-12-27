@@ -13,6 +13,14 @@ pub enum SwitchNotice {
     Resuming,
     Resumed,
     ResumeNeedsReview,
+    ResumeSuperseded,
+    ResumeSkipped,
+    ResumeMixed {
+        done: usize,
+        review: usize,
+        replaced: usize,
+        skipped: usize,
+    },
 }
 
 pub type SwitchNoticeSink = Arc<dyn Fn(Option<&str>, SwitchNotice) + Send + Sync>;
@@ -35,9 +43,36 @@ impl SwitchNotice {
     pub(crate) fn tone(self) -> &'static str {
         match self {
             Self::Switched | Self::Resumed | Self::AlreadyCurrent => "success",
-            Self::Failed(_) | Self::ResumeNeedsReview => "warning",
+            Self::Failed(_)
+            | Self::ResumeNeedsReview
+            | Self::ResumeSuperseded
+            | Self::ResumeSkipped
+            | Self::ResumeMixed { .. } => "warning",
             _ => "progress",
         }
+    }
+
+    pub(crate) fn display_text(self) -> String {
+        if let Self::ResumeMixed {
+            done,
+            review,
+            replaced,
+            skipped,
+        } = self
+        {
+            return [
+                ("已接续", done),
+                ("待核实", review),
+                ("已被新输入取代", replaced),
+                ("已跳过", skipped),
+            ]
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(label, n)| format!("{label} {n}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        }
+        self.text().to_owned()
     }
 
     pub fn text(self) -> &'static str {
@@ -59,7 +94,10 @@ impl SwitchNotice {
             Self::Failed(message) => message,
             Self::Resuming => "账号已切换，正在接续任务…",
             Self::Resumed => "任务已接续",
-            Self::ResumeNeedsReview => "任务接续待确认",
+            Self::ResumeNeedsReview => "任务接续待核实",
+            Self::ResumeSuperseded => "任务已被新输入取代",
+            Self::ResumeSkipped => "任务已跳过",
+            Self::ResumeMixed { .. } => "部分任务需要查看",
         }
     }
 }
@@ -86,8 +124,7 @@ pub(super) fn continuation_notice(
     operation: &str,
 ) -> Option<SwitchNotice> {
     let mut waiting = false;
-    let mut review = false;
-    let mut started = false;
+    let (mut review, mut started, mut replaced, mut skipped) = (0, 0, 0, 0);
     let mut tracked = HashSet::new();
     for attempt in ledger
         .attempts()
@@ -95,13 +132,15 @@ pub(super) fn continuation_notice(
     {
         let cut = &attempt.action().cut;
         tracked.insert((cut.target.provider_thread.as_str(), cut.old_turn.as_str()));
-        match attempt.state() {
-            State::Started | State::SameTurnResumed | State::Finished => started = true,
-            State::Blocked | State::TurnFailed => review = true,
-            State::Superseded | State::Cancelled => {}
+        match attempt.presentation_state() {
+            State::Started | State::SameTurnResumed | State::Finished => started += 1,
+            State::Reconciling | State::Blocked | State::TurnFailed => review += 1,
+            State::Superseded => replaced += 1,
+            State::Cancelled => skipped += 1,
             _ => waiting = true,
         }
     }
+    let mixed_attempts = review > 0 && started > 0;
     for row in ledger.work_rows().iter().filter(|r| {
         r.str_at("operation_id") == Some(operation)
             || r.str_at("review_operation") == Some(operation)
@@ -114,16 +153,36 @@ pub(super) fn continuation_notice(
         }
         match row.str_at("state") {
             Some("queued" | "sending" | "sent" | "awaiting_start" | "resuming") => waiting = true,
-            Some("blocked" | "failed" | "uncertain") => review = true,
-            Some("done") if row.str_at("linked").is_some() => started = true,
+            Some("blocked" | "failed" | "uncertain") => review += 1,
+            Some("done") if row.str_at("linked").is_some() => started += 1,
+            Some("superseded") => replaced += 1,
+            Some("skipped" | "retired") => skipped += 1,
+            Some("unresolved") => review += 1,
             _ => {}
         }
     }
     if waiting {
         Some(SwitchNotice::Resuming)
-    } else if review {
+    } else if (mixed_attempts || replaced + skipped > 0)
+        && [started, review, replaced, skipped]
+            .into_iter()
+            .filter(|n| *n > 0)
+            .count()
+            > 1
+    {
+        Some(SwitchNotice::ResumeMixed {
+            done: started,
+            review,
+            replaced,
+            skipped,
+        })
+    } else if replaced > 0 {
+        Some(SwitchNotice::ResumeSuperseded)
+    } else if skipped > 0 {
+        Some(SwitchNotice::ResumeSkipped)
+    } else if review > 0 {
         Some(SwitchNotice::ResumeNeedsReview)
-    } else if started {
+    } else if started > 0 {
         Some(SwitchNotice::Resumed)
     } else {
         None
@@ -198,6 +257,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn settled_notice_separates_verified_competition_from_cancelled_and_shared() {
+        for status in [
+            SwitchNotice::ResumeSuperseded,
+            SwitchNotice::ResumeSkipped,
+            SwitchNotice::ResumeNeedsReview,
+        ] {
+            let fixture = Fixture::new(Host::ChatGptDesktop);
+            let mut l = fixture.open();
+            let r = fixture.reserve(&mut l).unwrap();
+            let p = exec::change(&mut l, &r, 12, Attempt::begin)
+                .unwrap()
+                .unwrap();
+            let accepted = exec::admission(&mut l, &p, 12, Some("receipt"), None, false)
+                .unwrap()
+                .unwrap();
+            exec::change(&mut l, &accepted, 13, |a| match status {
+                SwitchNotice::ResumeSuperseded => a.close_admitted("receipt", State::Superseded),
+                SwitchNotice::ResumeSkipped => a.close_admitted("receipt", State::Cancelled),
+                _ => a.close_shared("receipt"),
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                continuation_notice(&fixture.open(), "switch-1"),
+                Some(status)
+            );
+        }
+        assert_eq!(
+            SwitchNotice::ResumeMixed {
+                done: 1,
+                review: 2,
+                replaced: 1,
+                skipped: 0
+            }
+            .display_text(),
+            "已接续 1 · 待核实 2 · 已被新输入取代 1"
+        );
+    }
+
+    #[test]
+    fn an_unverified_operation_is_not_an_active_send() {
+        let fixture = Fixture::new(Host::ChatGptDesktop);
+        let mut ledger = fixture.open();
+        let reserved = fixture.reserve(&mut ledger).unwrap();
+        let pending = exec::change(&mut ledger, &reserved, 12, Attempt::begin)
+            .unwrap()
+            .unwrap();
+        exec::admission(&mut ledger, &pending, 12, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            continuation_notice(&ledger, "switch-1"),
+            Some(SwitchNotice::ResumeNeedsReview)
+        );
+    }
     #[test]
     fn switch_notice_accounts_for_all_work_before_reporting_completion() {
         let fixture = Fixture::new(Host::CodexCli);

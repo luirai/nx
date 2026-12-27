@@ -3,15 +3,113 @@ use crate::desktop_resume::{database, text};
 use crate::sqlite_ro::{SqlRow, SqlValue, SqliteRead, Winsqlite3};
 use nx_continuation::{
     machine::{
-        Admission, Attempt, Cut, Evidence, EvidenceSource, HostEvent, PreparedAction, Revision,
-        Snapshot, State, Strategy, TurnCondition,
+        Admission, Attempt, Cut, Evidence, EvidenceSource, Host, HostEvent, PreparedAction,
+        Revision, Snapshot, State, Strategy, TurnCondition,
     },
     policy::ContinuationError,
     store::ContinuationStore,
-    Ownership,
+    Ownership, SwitchFact,
 };
 use nx_vault::json::Json;
 use std::path::Path;
+
+pub(crate) const LOCAL_WINDOW: i64 = 300;
+
+/// No host probes or sends here. This also runs on the first tick after sleep.
+pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationError> {
+    if !folder.join("continuation.json").is_file() {
+        return Ok(0);
+    }
+    let mut ledger = ContinuationStore::open(folder, now as f64)?;
+    if ledger.blocked {
+        return Ok(0);
+    }
+    let switches = SwitchFact::from_switches(&ledger.data);
+    let current = switches.last();
+    let live = |operation: Option<&str>| {
+        current.filter(|f| {
+            Some(f.operation_id.as_str()) == operation
+                && f.enabled
+                && !f.balance
+                && f.origin != f.target
+                && now < (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)
+        })
+    };
+    let local_attempt = |a: &Attempt| {
+        matches!(
+            a.action().cut.target.host,
+            Host::ChatGptDesktop | Host::CodexCli
+        ) && matches!(
+            a.state(),
+            State::Reserved | State::Dispatching | State::AwaitingStart
+        )
+    };
+    let local_row = |row: &Json| {
+        matches!(row.str_at("route"), Some("cli" | "desktop"))
+            && row.str_at("state") == Some("queued")
+            && row.str_at("operation_id").is_some()
+            && !["hidden", "paused", "unresolved"]
+                .iter()
+                .any(|k| row.get(k).is_some_and(Json::truthy))
+    };
+    let pending = ledger
+        .attempts()
+        .filter(|a| {
+            local_attempt(a) && live(a.action().expected.switch_operation.as_deref()).is_none()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for attempt in pending {
+        change(&mut ledger, &attempt, now, |a| {
+            if a.state() == State::Reserved {
+                a.stop_before_dispatch(State::Cancelled)
+            } else {
+                a.reconcile()
+            }
+        })?;
+    }
+    let expired = ledger
+        .work_rows()
+        .into_iter()
+        .filter(|row| {
+            local_row(row) && live(row.str_at("operation_id")).is_none() && !ledger.consumed(row)
+        })
+        .collect::<Vec<_>>();
+    if !expired.is_empty() {
+        ledger.transaction(now as f64, |l| {
+            for row in expired {
+                let Some(id) = row.str_at("thread_id") else {
+                    continue;
+                };
+                if l.data.get_path(&["work", id]) != Some(&row) || l.consumed(&row) {
+                    continue;
+                }
+                let mut next = row.clone();
+                nx_continuation::model::stamp_json(
+                    &mut next,
+                    &Json::object([
+                        ("state", "retired".into()),
+                        ("note", "账号已变化或等待超时，未发送".into()),
+                    ]),
+                    now as f64,
+                );
+                if let Some(work) = l.data.get_mut("work") {
+                    work.set(id, next);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    // An expiry-only tick can race a fresh switch. Keep its first full review.
+    let active = ledger.attempts().any(|a| {
+        local_attempt(a) && live(a.action().expected.switch_operation.as_deref()).is_some()
+    }) || ledger.work_rows().iter().any(|row| {
+        local_row(row) && live(row.str_at("operation_id")).is_some() && !ledger.consumed(row)
+    });
+    Ok(current
+        .filter(|_| active)
+        .map_or(0, |f| (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)))
+}
 
 pub(crate) fn reserve(
     ledger: &mut ContinuationStore,
@@ -176,11 +274,18 @@ pub(crate) enum Successor {
 }
 
 pub(crate) fn single_successor(home: &Path, cut: &Cut, ordinal: i64) -> Option<Successor> {
-    let rows = Winsqlite3::system().query(&database(home, "thread_history_")?,
-        "SELECT turn_id,rollout_ordinal FROM thread_turns WHERE thread_id=?1
+    let rows = Winsqlite3::system()
+        .query(
+            &database(home, "thread_history_")?,
+            "SELECT turn_id,rollout_ordinal FROM thread_turns WHERE thread_id=?1
          AND (rollout_ordinal>=?2 OR rollout_ordinal IS NULL)
          ORDER BY rollout_ordinal LIMIT 3",
-        &[text(&cut.target.provider_thread), SqlValue::Integer(ordinal)]).ok()?;
+            &[
+                text(&cut.target.provider_thread),
+                SqlValue::Integer(ordinal),
+            ],
+        )
+        .ok()?;
     adjacent_successor(&rows, &cut.old_turn, ordinal)
 }
 
@@ -189,13 +294,20 @@ fn adjacent_successor(rows: &[SqlRow], old_turn: &str, ordinal: i64) -> Option<S
     if old.str("turn_id") != Some(old_turn) || old.int("rollout_ordinal") != Some(ordinal) {
         return None;
     }
+    for row in tail {
+        let turn = row.str("turn_id")?;
+        if turn == old_turn || !crate::resume_dispatch::valid_thread_id(turn) {
+            return None;
+        }
+        row.int("rollout_ordinal")?;
+    }
     match tail {
         [] => Some(Successor::Pending),
-        [next] if next.int("rollout_ordinal") == ordinal.checked_add(1) => {
+        [next] => {
             let turn = next.str("turn_id")?;
-            (turn != old_turn && crate::resume_dispatch::valid_thread_id(turn))
-                .then(|| Successor::Only(turn.into()))
+            (next.int("rollout_ordinal")? > ordinal).then(|| Successor::Only(turn.to_owned()))
         }
+        [a, b] if a.str("turn_id") == b.str("turn_id") => None,
         _ => Some(Successor::Conflict),
     }
 }
@@ -243,7 +355,22 @@ pub(crate) fn confirm(
         event: HostEvent::Started { turn: turn.into() },
     };
     let entered = if matches!(attempt.state(), State::AwaitingStart | State::Reconciling) {
-        change(ledger, attempt, now, |a| a.confirm(&evidence))?
+        if attempt.action().cut.target.host == Host::Orca {
+            change(ledger, attempt, now, |a| a.confirm(&evidence))?
+        } else if attempt.state() == State::Reconciling {
+            return Ok(None);
+        } else {
+            ledger.transaction(now as f64, |l| {
+                let current = SwitchFact::from_switches(&l.data).pop();
+                if !current.is_some_and(|f| {
+                    Some(&f.operation_id) == attempt.action().expected.switch_operation.as_ref()
+                        && now < (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)
+                }) {
+                    return change(l, attempt, now, Attempt::reconcile);
+                }
+                change(l, attempt, now, |a| a.confirm(&evidence))
+            })?
+        }
     } else {
         None
     };
@@ -267,7 +394,7 @@ pub(super) mod tests {
     use std::path::PathBuf;
 
     pub(crate) struct Fixture {
-        folder: PathBuf,
+        pub(crate) folder: PathBuf,
         row: Json,
         pub(crate) cut: Cut,
     }
@@ -276,7 +403,7 @@ pub(super) mod tests {
         pub(crate) fn new(host: Host) -> Self {
             let folder =
                 std::env::temp_dir().join(format!("nx-continuation-{}", nx_vault::random_hex(8)));
-            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir_all(folder.join("_data")).unwrap();
             let thread = "aabbccdd-1111-2222-3333-444444444444";
             let old = "bbbbbbbb-1111-2222-3333-444444444444";
             let cut = Cut {
@@ -332,7 +459,7 @@ pub(super) mod tests {
         }
 
         pub(crate) fn open(&self) -> ContinuationStore {
-            ContinuationStore::open(&self.folder, 11.0).unwrap()
+            ContinuationStore::open(&self.folder.join("_data"), 11.0).unwrap()
         }
 
         pub(crate) fn reserve(&self, ledger: &mut ContinuationStore) -> Option<Attempt> {
@@ -354,6 +481,55 @@ pub(super) mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn second_switch_or_timeout_cannot_supply_missing_local_start_proof() {
+        for host in [Host::ChatGptDesktop, Host::CodexCli] {
+            for another_switch in [true, false] {
+                let f = Fixture::new(host);
+                let mut l = f.open();
+                let r = f.reserve(&mut l).unwrap();
+                let p = change(&mut l, &r, 12, Attempt::begin).unwrap().unwrap();
+                let next = "cccccccc-1111-2222-3333-444444444444";
+                let accepted = admission(&mut l, &p, 12, Some(next), None, false)
+                    .unwrap()
+                    .unwrap();
+                let now = if another_switch {
+                    f.open()
+                        .transaction(15., |other| {
+                            let mut fact = SwitchFact::from_switches(&other.data).remove(0);
+                            fact.operation_id = "next-generation".into();
+                            other
+                                .data
+                                .get_mut("switches")
+                                .unwrap()
+                                .as_array_mut()
+                                .unwrap()
+                                .push(fact.to_json());
+                            Ok(())
+                        })
+                        .unwrap();
+                    20
+                } else {
+                    310
+                };
+                let start = StartedTurn {
+                    started_at: 13,
+                    ordinal: 3983,
+                    finished: None,
+                };
+                let reviewed = confirm(&mut l, &accepted, now, next, &start)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reviewed.state(), State::Reconciling);
+                assert!(confirm(&mut l, &reviewed, now + 1, next, &start)
+                    .unwrap()
+                    .is_none());
+                assert!(f.reserve(&mut f.open()).is_none());
+                assert!(f.open().attempt(&f.cut).unwrap().successor().is_none());
+            }
         }
     }
 
@@ -430,9 +606,39 @@ pub(super) mod tests {
         }
         assert_eq!(
             adjacent_successor(&[row(old, 1), row(automatic, 3)], old, 1),
-            Some(Successor::Conflict)
+            Some(Successor::Only(automatic.into()))
         );
         assert_eq!(adjacent_successor(&[row(automatic, 2)], old, 1), None);
+        for (a, b) in [
+            (2730, 3983),
+            (3956, 3988),
+            (223, 391),
+            (4454, 4656),
+            (831, 956),
+            (24460, 25403),
+        ] {
+            let rows = [row(old, a), row(automatic, b)];
+            assert_eq!(
+                adjacent_successor(&rows, old, a),
+                Some(Successor::Only(automatic.into()))
+            );
+            assert_eq!(adjacent_successor(&rows, old, a + 1), None);
+            assert_eq!(
+                adjacent_successor(&[row(old, a), row(human, a + 1), row(automatic, b)], old, a),
+                Some(Successor::Conflict)
+            );
+        }
+        for invalid in [
+            row(old, 3),
+            row("", 3),
+            row(automatic, 1),
+            row(automatic, 0),
+        ] {
+            assert_ne!(
+                adjacent_successor(&[row(old, 1), invalid], old, 1),
+                Some(Successor::Only(automatic.into()))
+            );
+        }
     }
 }
 

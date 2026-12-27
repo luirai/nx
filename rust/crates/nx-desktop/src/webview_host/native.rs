@@ -117,7 +117,7 @@ fn post_switch_notice(id: Option<&str>, notice: SwitchNotice) {
         ("start", notice.begins().into()),
         ("active", notice.in_progress().into()),
         ("tone", notice.tone().into()),
-        ("text", notice.text().into()),
+        ("text", notice.display_text().into()),
     ]);
     if let Ok(json) = message.to_compact() {
         let _ = invoke!(view.0,32,i32,*const u16=>wide(&json).as_ptr());

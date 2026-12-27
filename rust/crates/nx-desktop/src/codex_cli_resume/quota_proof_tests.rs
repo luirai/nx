@@ -223,3 +223,98 @@ fn cli_owner_process_handle_keeps_exact_lifetime_after_exit() {
     assert_eq!(same_birth, birth);
     assert!(ended.unwrap() >= birth);
 }
+
+#[test]
+fn sparse_cli_history_requires_one_rechecked_stdout_turn() {
+    let f = Fixture::new();
+    let mut cut = exec::tests::Fixture::new(Host::CodexCli).cut.clone();
+    cut.target.provider_thread = THREAD.into();
+    let next = "cccccccc-1111-2222-3333-444444444444";
+    f.sql("thread_history_1.sqlite",&format!("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal) VALUES('{THREAD}','{next}',3983)"));
+    let history = || exec::single_successor(f.store.codex_home(), &cut, 1);
+    let stdout = (false, Some(next.into()), None);
+    assert_eq!(
+        child_successor(history(), Some(&stdout), Some(true)),
+        Some(exec::Successor::Only(next.into()))
+    );
+    f.sql("thread_history_1.sqlite",&format!("INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal) VALUES('{THREAD}','{THREAD}',3)"));
+    assert_eq!(
+        child_successor(history(), Some(&stdout), Some(true)),
+        Some(exec::Successor::Conflict)
+    );
+    f.sql(
+        "thread_history_1.sqlite",
+        "UPDATE thread_turns SET rollout_ordinal=NULL WHERE rollout_ordinal=3",
+    );
+    assert_eq!(history(), None);
+}
+
+#[test]
+fn cli_relay_recaptures_only_the_confirmed_child_when_creator_is_stale() {
+    let f = Fixture::new();
+    let home = f.store.codex_home();
+    let auth = credential_facts(f.store.auth_path()).unwrap();
+    let mut ledger = ContinuationStore::open(f.store.data_dir(), START as f64).unwrap();
+    let prior = exec::tests::Fixture::new(Host::CodexCli);
+    let mut fact = SwitchFact::from_switches(&prior.open().data).remove(0);
+    fact.target_auth_sha = auth.digest.clone();
+    fact.commit_fence = auth.mtime_ms();
+    fact.switch_at = START as f64;
+    fact.expected_account_key = auth.account_key.clone().unwrap();
+    let mut cut = prior.cut.clone();
+    cut.target.profile = home.canonicalize().unwrap().to_str().unwrap().into();
+    cut.target.session = THREAD.into();
+    cut.target.provider_thread = THREAD.into();
+    cut.old_turn = "dddddddd-1111-2222-3333-444444444444".into();
+    (cut.target.workspace, cut.target.epoch) = exec::thread_location(home, THREAD).unwrap();
+    let mut row = prior.open().work_rows().remove(0);
+    row.set("route", "cli".into());
+    row.set("thread_id", THREAD.into());
+    row.set("turn_id", cut.old_turn.clone().into());
+    ledger
+        .transaction(START as f64, |l| {
+            l.data.set("switches", Json::Array(vec![fact.to_json()]));
+            l.data.get_mut("work").unwrap().set(THREAD, row.clone());
+            Ok(())
+        })
+        .unwrap();
+    let r = exec::reserve(
+        &mut ledger,
+        &row,
+        cut,
+        TurnCondition::UsageLimit,
+        "owner",
+        "1",
+        &fact.expected_account_key,
+        "owner",
+        START,
+    )
+    .unwrap()
+    .unwrap();
+    let pending = exec::change(&mut ledger, &r, START, Attempt::begin)
+        .unwrap()
+        .unwrap();
+    let child = format!("child:42:{}", pending.request().request);
+    let accepted = exec::admission(&mut ledger, &pending, START, Some(&child), None, false)
+        .unwrap()
+        .unwrap();
+    f.sql("state_5.sqlite","UPDATE threads SET created_at_ms=1,creator_user_id='previous-user',creator_account_id='previous-workspace'");
+    let process = evidence(250_000_000, None);
+    assert!(f.scan(Some(process.clone())).is_empty());
+    exec::confirm(
+        &mut ledger,
+        &accepted,
+        START,
+        TURN,
+        &exec::StartedTurn {
+            started_at: START,
+            ordinal: 3983,
+            finished: Some(true),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(f.scan(Some(process.clone())).len(), 1);
+    f.auth_written(SECOND + 200_000_000);
+    assert!(f.scan(Some(process)).is_empty());
+}
