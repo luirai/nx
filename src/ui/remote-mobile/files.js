@@ -25,7 +25,7 @@ function localFile({reference,name}) {
 }
 
 // Picking a file is local. Nothing leaves the phone until the composer submits.
-export function files(request) {
+export function files(request, onSent) {
   const $ = id => document.getElementById(id);
   const status = $('fileStatus'), total = $('fileTotal'), cancel = $('cancelFiles');
   let session, run, paused, removal, nextRelay = 0;
@@ -206,6 +206,7 @@ export function files(request) {
       }
       check(active);
       message();
+      onSent();
       return true;
     } catch (error) {
       if (owns(active)) {

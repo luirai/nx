@@ -50,6 +50,16 @@ export function keyboard(send,can,note,transfer,typing){
   }
   const picker=$('fileInput'),clipButton=$('files');
   let picking,reopenDraft=false;
+  function pickerReturned(){
+    const token=picking;
+    if(!token)return;
+    setTimeout(()=>{
+      if(picking===token&&!document.hidden&&document.hasFocus()&&!picker.files.length&&finishPicking())
+        restoreDraft();
+    },300);
+  }
+  addEventListener('focus',pickerReturned);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)pickerReturned()});
   clipButton.onclick=()=>{
     if(!ready()||submitting)return;
     if(!transfer.enabled())return transfer.message('当前连接无法发送附件',true);
@@ -59,6 +69,7 @@ export function keyboard(send,can,note,transfer,typing){
     // as the visual viewport expands, and keeping focus can reopen the IME.
     field.blur();
     picker.value='';
+    document.dispatchEvent(new Event('nx-picker-pause'));
     picker.click();
   };
   function restoreDraft(){
@@ -69,6 +80,7 @@ export function keyboard(send,can,note,transfer,typing){
   function finishPicking(){
     const pending=picking;
     picking=null;
+    document.dispatchEvent(new Event('nx-picker-resume'));
     return pending&&pending.target===draftTarget&&pending.session===draftSession&&
       pending.list===attachments&&!submitting;
   }
@@ -120,6 +132,8 @@ export function keyboard(send,can,note,transfer,typing){
     if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
     if(invalid.test(value))return note('文字中包含无法输入的控制字符');
     const target=draftTarget,session=draftSession,token={};
+    const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
+    let segmentIndex=0;
     submitting=token;
     const current=()=>submitting===token&&target===draftTarget&&session===draftSession;
     const stop=()=>{if(current()){submitting=false;syncField()}};
@@ -127,6 +141,7 @@ export function keyboard(send,can,note,transfer,typing){
     if(attachments.length){
       const sent=await transfer.send(attachments,()=>current()&&enabled());
       if(!sent||!current()||!enabled()){stop();return}
+      transfer.message('已存到电脑 · 手机收件箱');
     }
     const queue=attachments.map(item=>({item,text:'"'+item.reference+'" '}));
     if(queue.some(part=>!validText(part.text))){
@@ -154,6 +169,7 @@ export function keyboard(send,can,note,transfer,typing){
         if(part){
           attachments=attachments.filter(item=>item!==part.item);
           renderAttachments();
+          if(!queue.length)transfer.message('路径已输入窗口');
         }else{
           if(field.value!==remaining)return stop();
           remaining=remaining.slice(segment.length);
@@ -163,7 +179,7 @@ export function keyboard(send,can,note,transfer,typing){
         }
         syncField();
         next();
-      }))stop();
+      },{operationId,segmentIndex:segmentIndex++}))stop();
     }
     syncField();
     next();
@@ -182,13 +198,13 @@ export function keyboard(send,can,note,transfer,typing){
   const enabled=()=>available()&&!uncertain&&!sheet.inert;
   // This local guard never grants control or sends a pointer command.
   let uncertain=false,confirmButton;
-  const pending=[];
+  let pending=[];
   let flight;
   function pump(){
     if(flight||!pending.length)return;
     const item=flight=pending.shift();
     if(!available()||performance.now()-item.at>1500)return failed();
-    if(!send(item.kind,item.value,{receipt(ok){
+    if(!send(item.kind,item.value,{operation:item.operation,receipt(ok){
       if(flight!==item)return;
       if(!ok||!available())return failed();
       flight=null;
@@ -199,17 +215,19 @@ export function keyboard(send,can,note,transfer,typing){
   }
   function failed(){
     // Dropping the overflowing key alone would let the tail start another command.
+    if(submitting&&attachments.some(item=>item.reference))
+      transfer.message('已存到电脑 · 手机收件箱。请核对窗口中的路径。',true);
     interrupt();
   }
   const invalid=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u;
   const validText=value=>value&&!invalid.test(value)&&Array.from(value).length<=256;
-  function input(kind,value,shortcut=false,accepted){
+  function input(kind,value,shortcut=false,accepted,operation,repeatPress){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(kind==='text'&&!validText(value)){
       note('这段文字无法输入');return false;
     }
     if(pending.length>=32){failed();return false}
-    pending.push({kind,value,accepted,at:performance.now()});
+    pending.push({kind,value,accepted,operation,repeatPress,at:performance.now()});
     pump();
     return true;
   }
@@ -224,7 +242,44 @@ export function keyboard(send,can,note,transfer,typing){
   function stopLocal(){
     if(press)blocked=true;
     revision++;clearTimeout(holdGuard);press=null;
+    stopArrow();
   }
+  let arrow,arrowClick;
+  function stopArrow(){
+    const hold=arrow;
+    if(!hold)return;
+    arrow=null;
+    clearTimeout(hold.timer);
+    pending=pending.filter(item=>item.repeatPress!==hold);
+    if(hold.repeating)arrowClick={key:hold.key,until:performance.now()+350};
+  }
+  const arrows=$('arrowKeys');
+  arrows.addEventListener('pointerdown',e=>{
+    const key=e.target.closest('button[data-key^="Arrow"]');
+    if(!key||key.disabled||!e.isPrimary||e.button!==0||!available()||uncertain||submitting||composing)return;
+    stopArrow();
+    if(arrowClick?.key===key)arrowClick=null;
+    key.setPointerCapture(e.pointerId);
+    const hold=arrow={key,id:e.pointerId};
+    function repeat(){
+      if(arrow!==hold)return;
+      if(!available()||submitting||composing||key.disabled){stopArrow();return}
+      hold.repeating=true;
+      if(!input('key',key.dataset.key,true,()=>{
+        if(arrow===hold)hold.timer=setTimeout(repeat,45);
+      },false,hold))stopArrow();
+    }
+    hold.timer=setTimeout(repeat,400);
+  });
+  for(const type of ['pointerup','pointercancel','lostpointercapture'])arrows.addEventListener(type,e=>{
+    if(arrow?.id===e.pointerId)stopArrow();
+  });
+  arrows.addEventListener('click',e=>{
+    if(!e.detail||!arrowClick?.key.contains(e.target)||performance.now()>=arrowClick.until)return;
+    arrowClick=null;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },true);
   let composing=false,draftTarget='',draftSession='',submitting=false;
   const drafts=new Map();
   const storageKey='nx.mobile.text.v1';
@@ -312,9 +367,13 @@ export function keyboard(send,can,note,transfer,typing){
     if(submitting||composing||!enabled())return;
     submitDraft(field.value);
   };
+  let interrupting=false;
   function interrupt(){
     if(submitting)transfer.stop();
-    field.blur();composing=false;submitting=false;syncField();
+    interrupting=true;
+    field.blur();
+    interrupting=false;
+    composing=false;submitting=false;syncField();
     stopLocal();
     const interrupted=flight||pending.length;
     if(interrupted){
@@ -378,7 +437,7 @@ export function keyboard(send,can,note,transfer,typing){
     toggle(false);
   }
   sheet.addEventListener('focusout',e=>{
-    if(picking||sheet.contains(e.relatedTarget))return;
+    if(interrupting||picking||sheet.contains(e.relatedTarget))return;
     // Opening the system IME can temporarily move focus to the browser.
     // An explicit tap outside is handled synchronously below. For an
     // unassigned focus change, let the next paint restore the input first.

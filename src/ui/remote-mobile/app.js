@@ -49,7 +49,6 @@ function note(message,persistent=false){
 }
 const themeKey='nx-mobile-appearance';
 const theme=matchMedia('(prefers-color-scheme: dark)');
-const homeTheme=$('#homeTheme');
 const themeChoice=segmentedChoice($('#theme'),applyTheme);
 function applyTheme(choice){
   try{localStorage.setItem(themeKey,choice)}catch{}
@@ -58,7 +57,6 @@ function applyTheme(choice){
 function syncTheme(){
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
-  homeTheme.setAttribute('aria-label',next==='dark'?'切换为浅色':'切换为深色');
   if(root.dataset.appearance===next)return;
   root.dataset.appearance=next;
   // Keep the live picture at its original brightness during a theme change.
@@ -71,11 +69,6 @@ function restoreTheme(){
   themeChoice.set(saved==='light'||saved==='dark'?saved:'system');
   syncTheme();
 }
-homeTheme.onclick=()=>{
-  const next=document.documentElement.dataset.appearance==='dark'?'light':'dark';
-  themeChoice.set(next);
-  applyTheme(next);
-};
 if(theme.addEventListener)theme.addEventListener('change',syncTheme);
 else theme.addListener?.(syncTheme);
 addEventListener('storage',event=>{if(event.key===themeKey||event.key===null)restoreTheme()});
@@ -183,7 +176,24 @@ scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);
 $('#connectionSheet').addEventListener('sheetopen',showRoute);
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
+let busy=false,takeover=false,probe,probeSerial=0;
+const ownership=typeof BroadcastChannel==='function'?new BroadcastChannel('nx-mobile-control'):null;
+const busyCard=$('#controlBusy');
+function setBusy(value){
+  busy=value;
+  busyCard.hidden=!value;
+  if(!value)delete busyCard.dataset.peer;
+}
+if(ownership)ownership.onmessage=({data})=>{
+  if(busy&&data==='controlling')busyCard.dataset.peer='true';
+};
+$('#takeover').onclick=()=>{
+  if(!busy)return;
+  setBusy(false);takeover=true;recover();
+};
+function cancelProbe(){clearTimeout(probe?.timer);probe=null}
 function retryControl(){
+  if(busy||document.hidden||navigator.onLine===false)return;
   const delay=Math.min(8000,500*2**Math.min(retryCount++,4));
   retry=setTimeout(recover,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
 }
@@ -234,6 +244,7 @@ function listRecovery(current){
 function disconnect(s,again,preserve=again){
   if(s!==ws)return;
   win.stopFiles();
+  cancelProbe();
   ++generation;
   listRequests?.reset();
   if(preserve&&win.transport)win.transport(false);
@@ -250,11 +261,12 @@ function disconnect(s,again,preserve=again){
   }
 }
 function connect(){
-  if(document.hidden||ws)return;
-  const s=ws=socket('control');
+  if(document.hidden||ws||busy)return;
+  const s=ws=socket('control',{...win.hello(),...(takeover?{takeover:true}:{})});
+  takeover=false;
   const identity=session,epoch=generation;
-  const current=()=>s===ws&&session===identity&&generation===epoch&&!document.hidden;
-  listRequests=listRecovery(()=>current()&&stoppedSession!==identity.csrf);
+  const current=()=>s===ws&&session===identity&&generation===epoch;
+  listRequests=listRecovery(()=>current()&&!document.hidden&&stoppedSession!==identity.csrf);
   let overflow=false,lastErrorAt=0;
   received=Date.now();
   s.onroutechange=()=>{
@@ -267,6 +279,11 @@ function connect(){
     if(!current())return;
     received=Date.now();
     const m=JSON.parse(e.data);
+    if(m.type==='pong'&&probe&&m.nonce===probe.nonce){
+      cancelProbe();
+      win.resumeMedia();
+    }
+    if(document.hidden&&m.type==='list'&&!m.stopped&&!['stopped','readonly'].includes(m.note))return;
     // A failed catalog refresh does not change the active target.
     if(m.type==='list'&&m.note==='error'&&!m.status&&stoppedSession!==session.csrf){
       // Clear once per failure episode. A manual refresh still gets its
@@ -293,8 +310,10 @@ function connect(){
       checking=false;
       win.leave(true);
       note('');
-    }else if((m.type==='revoked'||m.type==='busy')&&stoppedSession!==session.csrf){
-      if(m.type==='revoked')win.forgetDrafts();
+    }else if(m.type==='busy'){
+      setBusy(true);disconnect(s,false,true);showWorkspace();return;
+    }else if(m.type==='revoked'&&stoppedSession!==session.csrf){
+      win.forgetDrafts();
       // Retire this socket before rechecking /session so queued lists cannot rearm it.
       checking=true;
       disconnect(s,false);
@@ -315,9 +334,10 @@ function connect(){
       for(const key of ['hostName','route','capabilities'])if(m[key]!=null)session[key]=m[key];
       win.bind(session);
       $('#hubTitle').textContent=session.hostName||'ChatGPTnx';
-      if(!online&&last&&!checking&&!stopped)note('连接已恢复');
+      const reconnected=!online&&last&&!checking&&!stopped;
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
+      if(reconnected&&!win.announce({text:'已重连',icon:'check'}))note('连接已恢复');
       retryCount=0;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
@@ -354,6 +374,7 @@ function connect(){
       $('#permission').hidden=true;
       win.message(m);
       if(allowed)win.transport?.(true);
+      if(allowed)ownership?.postMessage('controlling');
       $('#permission').hidden=!allowed||!m.windows.length;
       $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
       return;
@@ -374,12 +395,16 @@ function connect(){
       else note('正在重新读取电脑窗口…',true);
       requestWindows();
     }
-    if(Date.now()-sent>=2000){sent=Date.now();command({type:'ping'})}
+    if(Date.now()-sent>=2000){sent=Date.now();command(win.heartbeat())}
   },250);
-  s.onerror=s.onclose=()=>disconnect(s,true);
+  s.onerror=s.onclose=e=>{
+    if(s!==ws)return;
+    if(e?.code===4009){setBusy(true);disconnect(s,false,true);showWorkspace();return}
+    disconnect(s,true);
+  };
 }
 async function recover(){
-  if(document.hidden||ws||pairing||!sessionWanted)return;
+  if(document.hidden||ws||pairing||!sessionWanted||busy||navigator.onLine===false)return;
   clearTimeout(retry);
   const epoch=++generation,attempt=scan;
   const current=()=>epoch===generation&&!document.hidden&&currentScan(attempt);
@@ -425,32 +450,33 @@ function retryConnection(){
   recover();
 }
 $('#retry').onclick=retryConnection;
-function hide(event){
-  // The native Android picker can background this tab. Retire the transport
-  // as usual, but keep the local draft bound to this window and session.
-  if(event?.type!=='pagehide'&&ws&&win.mediaSessions&&(win.choosingFile||win.transferring)){
-    disconnect(ws,false,true);
-    return;
-  }
-  if(event?.type!=='pagehide'&&ws&&directLabel()){
-    win.leave(true);
-    listRequests?.reset();
-    return;
-  }
-  if(ws)disconnect(ws,false);
-  else {++generation;clearTimeout(retry)}
+function hide(){
+  cancelProbe();clearTimeout(retry);
+  listRequests?.reset();
+  $('#windowSearch').blur();
+  win.pauseMedia();
 }
 function resume(){
-  if(document.hidden||!sessionWanted)return;
-  if(!ws)recover();
-  else if(directLabel()){
-    received=Date.now();
-    requestWindows();
+  if(document.hidden||!sessionWanted||busy||navigator.onLine===false)return;
+  if(!ws){win.resumeMedia();recover();return}
+  if(probe||!win.needsResume)return;
+  if(!win.continuity){
+    win.resumeMedia();received=Date.now();
+    if(!online)requestWindows();
+    return;
   }
+  const s=ws,nonce=++probeSerial;
+  if(!command({...win.heartbeat(),nonce})){disconnect(s,true);return}
+  probe={nonce,timer:setTimeout(()=>{win.resumeMedia();disconnect(s,true)},1100)};
 }
 addEventListener('pagehide',hide);
 addEventListener('pageshow',e=>{if(e.persisted){syncTheme();resume()}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else{syncTheme();resume()}});
+addEventListener('focus',resume);
+addEventListener('online',resume);
+addEventListener('offline',()=>{hide();if(ws)disconnect(ws,false,true)});
+document.addEventListener('nx-picker-pause',hide);
+document.addEventListener('nx-picker-resume',resume);
 // A read/write transaction serializes the first scan across tabs. A browser
 // with disabled storage can still finish a single open pairing.
 function createPairingProof(){

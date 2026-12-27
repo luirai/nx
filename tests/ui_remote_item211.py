@@ -1,0 +1,1268 @@
+"""Drive the production mobile UI in Chrome with a controlled desktop peer."""
+import base64
+from contextlib import contextmanager
+from io import BytesIO
+import math
+from pathlib import Path
+import sys
+
+from PIL import Image
+from playwright.sync_api import Error, expect
+
+from ui_remote_item208 import choose, touch as touch_points, wait_for_zoom, workspace
+from ui_remote_mobile_hd import SOCKETS
+from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, fn_bar, grant, select_editor, setup, stage
+from ui_remote_mobile_startup import BUILD, ORIGIN, fixture
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from browser_session import browser_session
+
+
+def shoot(page):
+    return Image.open(BytesIO(page.screenshot())).convert('RGB')
+
+
+def montage(images, path):
+    width, height = images[0].size
+    canvas = Image.new('RGB', (width * len(images), height))
+    for column, image in enumerate(images):
+        assert image.size == (width, height)
+        canvas.paste(image, (width * column, 0))
+    canvas.save(path)
+
+
+def assert_sheet_arch(image, top):
+    scale = image.width / 390
+    x, y = round(5 * scale), round((top + 5) * scale)
+    assert max(image.getpixel((x, y))) < 45, 'Paper escaped the left corner of the sheet'
+    assert max(image.getpixel((image.width-x-1, y))) < 45, 'Paper escaped the right corner of the sheet'
+    assert min(image.getpixel((image.width//2, y))) > 220, 'The middle of the arch should remain filled'
+
+
+def settle(locator):
+    locator.evaluate('el => Promise.allSettled(el.getAnimations({subtree:true}).filter(a=>'
+                     'Number.isFinite(a.effect.getComputedTiming().endTime)).map(a=>a.finished))')
+
+
+def assert_header_icon(sheet, selector, edge='right'):
+    icon = sheet.locator(selector).evaluate("""button=>{
+      const sheet=button.closest('section').getBoundingClientRect();
+      const row=button.closest('.sh-head,.window-search-dock').getBoundingClientRect();
+      const control=button.getBoundingClientRect(),svg=button.querySelector('.ico'),box=svg.getBoundingClientRect();
+      return {cx:box.x+box.width/2,cy:box.y+box.height/2,relativeY:box.y+box.height/2-sheet.y,
+        start:control.left-sheet.left,end:sheet.right-control.right,row:[row.y-sheet.y,row.height],
+        button:[control.width,control.height],icon:[box.width,box.height],stroke:parseFloat(getComputedStyle(svg).strokeWidth),
+        centered:Math.abs(control.x+control.width/2-box.x-box.width/2)<.1&&
+          Math.abs(control.y+control.height/2-box.y-box.height/2)<.1};
+    }""")
+    assert icon['row'] == [42, 42] and icon['button'] == [42, 42], icon
+    assert icon['icon'] == [19, 19] and icon['stroke'] == 2 and icon['centered'], icon
+    if edge:
+        assert icon['start' if edge == 'left' else 'end'] == 24, icon
+    return icon
+
+
+def assert_icon_alignment(reference, other, same_sheet_top=True):
+    coordinates = ('cx', 'relativeY', 'cy') if same_sheet_top else ('cx', 'relativeY')
+    assert all(abs(reference[key] - other[key]) <= 1 for key in coordinates), (reference, other)
+
+
+def assert_search_arch(sheet, expanded, baseline):
+    dock = sheet.locator('.window-search-dock')
+    settle(sheet)
+    measurements = dock.evaluate("""(dock, expanded) => {
+      const sheet=dock.closest('section'),paper=sheet.getBoundingClientRect();
+      const radius=parseFloat(getComputedStyle(sheet).borderTopLeftRadius);
+      const list=sheet.querySelector('.win-index').getBoundingClientRect();
+      const find=dock.querySelector('.window-find'),icon=find.querySelector('.ico');
+      const field=dock.querySelector('.window-search-panel'),input=field.querySelector('input');
+      const controls=expanded?[field,input,find,icon]:[find,icon];
+      const areas=controls.map(node=>{
+        const r=node.getBoundingClientRect();
+        const corners=[[r.left,r.top],[r.right,r.top],[r.left,r.bottom],[r.right,r.bottom]];
+        const safe=corners.every(([x,y])=>{
+          const edge=Math.min(x-paper.left,paper.right-x)-8,depth=y-paper.top-8;
+          return edge>=0&&depth>=0&&Math.hypot(Math.max(0,radius-edge),Math.max(0,radius-depth))<radius;
+        });
+        return {safe,hit:sheet.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
+      });
+      const r=controls[0].getBoundingClientRect(),header=dock.getBoundingClientRect();
+      const style=getComputedStyle(field),i=icon.getBoundingClientRect(),f=find.getBoundingClientRect();
+      const arrow=list.width&&sheet.querySelector('.win-row > .ico:last-child').getBoundingClientRect();
+      const inputStyle=getComputedStyle(input),text=input.getBoundingClientRect();
+      const capsule=field.getBoundingClientRect(),drawing=icon.getBBox(),unit=i.width/icon.viewBox.baseVal.width;
+      const stroke=parseFloat(getComputedStyle(icon).strokeWidth)/2;
+      return {areas, inset:[header.left-paper.left,paper.right-header.right],
+        baseline:header.top-paper.top, controlRight:paper.right-r.right,
+        findGutter:paper.right-f.right, arrowOffset:i.x+i.width/2-arrow.x-arrow.width/2,
+        aligns:Math.abs(header.left-list.left)<.5&&Math.abs(header.right-list.right)<.5,
+        fills:Math.abs(r.left-list.left)<.5&&Math.abs(r.right-list.right)<.5,
+        textStart:text.left-header.left+parseFloat(inputStyle.paddingLeft),
+        textEnd:f.left-text.right+parseFloat(inputStyle.paddingRight),
+        capsule:[capsule.height,style.borderRadius],
+        svgInsets:[i.top-capsule.top,capsule.bottom-i.bottom,capsule.right-i.right],
+        inkInsets:[i.top+(drawing.y-stroke)*unit-capsule.top,
+          capsule.bottom-i.top-(drawing.y+drawing.height+stroke)*unit,
+          capsule.right-i.left-(drawing.x+drawing.width+stroke)*unit],
+        border:[style.borderLeftWidth,style.borderLeftColor],
+        elements:[...dock.querySelectorAll('button,input,svg')].map(node=>node.tagName.toLowerCase())};
+    }""", expanded)
+    assert all(area['safe'] and area['hit'] for area in measurements['areas']), measurements
+    assert measurements['inset'] == [24, 24] and measurements['findGutter'] == 24, measurements
+    assert abs(measurements['baseline'] - baseline) < 1, measurements
+    assert measurements['controlRight'] == 24 and measurements['aligns'], measurements
+    assert abs(measurements['arrowOffset']) < .5, measurements
+    assert measurements['elements'] == ['input', 'button', 'svg'], measurements
+    if expanded:
+        assert measurements['fills'] and 16 <= measurements['textStart'] <= 18, measurements
+        assert measurements['textEnd'] >= 8, measurements
+        assert measurements['capsule'] == [42, '21px'], measurements
+        assert measurements['svgInsets'] == [11.5, 11.5, 11.5], measurements
+        insets = measurements['inkInsets']
+        assert min(insets) >= 10 and max(insets) - min(insets) <= 2, measurements
+        assert measurements['border'][0] == '1px'
+        assert measurements['border'][1] in ('rgba(16, 16, 16, 0.26)', 'rgba(255, 255, 255, 0.28)')
+    return assert_header_icon(sheet, '.window-find')
+
+
+def record_search_motion(dock):
+    dock.evaluate("""dock=>{
+      const panel=dock.querySelector('.window-search-panel'),icon=dock.querySelector('.window-find .ico');
+      const trace=window.searchTrace={frames:[],done:false};
+      let frame;
+      function sample(){
+        const d=dock.getBoundingClientRect(),p=panel.getBoundingClientRect(),i=icon.getBoundingClientRect();
+        trace.frames.push({width:p.width,dockWidth:d.width,right:p.right-d.right,x:i.x-d.x,y:i.y-d.y});
+      }
+      function loop(){sample();frame=requestAnimationFrame(loop)}
+      function end(e){
+        if(e.propertyName!=='width')return;
+        cancelAnimationFrame(frame);sample();trace.done=true;
+        panel.removeEventListener('transitionend',end);
+      }
+      panel.addEventListener('transitionend',end);
+      loop();
+    }""")
+
+
+def assert_search_motion(page, opening):
+    frames = page.wait_for_function('()=>window.searchTrace.done&&window.searchTrace.frames').json_value()
+    full = frames[0]['dockWidth']
+    widths = [frame['width'] for frame in frames]
+    assert (widths[0], widths[-1]) == ((42, full) if opening else (full, 42)), widths
+    assert any(43 < width < full-1 for width in widths), widths
+    assert widths == sorted(widths, reverse=not opening), widths
+    assert all(abs(frame['right']) < .1 and abs(frame['x']-frames[0]['x']) < .1
+               and abs(frame['y']-frames[0]['y']) < .1 for frame in frames), frames
+
+
+def assert_search_closed(page, sheet):
+    expect(sheet.locator('.window-find')).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('#windowSearch')).to_have_value('')
+
+
+BAR_STYLE = """(node, pseudo) => {
+  const s=getComputedStyle(node,pseudo);
+  return [parseFloat(s.width),parseFloat(s.height),s.borderRadius,s.backgroundColor,s.opacity];
+}"""
+
+
+def bar_style(page, selector, pseudo='::before'):
+    return page.locator(selector).evaluate(BAR_STYLE, pseudo)
+
+
+def wait_bar(page, selector, width, height, *, minimum=False):
+    return page.wait_for_function("""([selector, width, height, minimum])=>{
+      const s=getComputedStyle(document.querySelector(selector),'::before');
+      const w=parseFloat(s.width),h=parseFloat(s.height);
+      return minimum?w>=width&&h>=height:Math.abs(w-width)<.01&&Math.abs(h-height)<.01;
+    }""", arg=[selector, width, height, minimum])
+
+
+def check_bar_morph(page, take_shots):
+    split = page.locator('#split')
+    pill = page.locator('#dynamicPill')
+    lids = page.locator('.seam-eyes-lids')
+    expect(page.locator('#plane canvas')).to_be_visible()
+    settle(page.locator('#bar'))
+    wait_bar(page, '#split', 28, 4)
+    base = bar_style(page, '#inputBar #pick', '::after')
+    assert base[:3] == [28, 4, '999px'] and bar_style(page, '#split') == base
+    photos = [shoot(page)] if take_shots else []
+    touch = touch_points(page)
+    box = split.bounding_box()
+    x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+    touch('Start', (x, y))
+    wait_bar(page, '#split', 38, 5.5)
+    for travel in (18, 36, 54, 74):
+        touch('Move', (x, y-travel))
+    wait_bar(page, '#split', 56, 7)
+    if take_shots:
+        photos.append(shoot(page))
+    touch('Move', (x, y))
+    touch('End')
+    wait_bar(page, '#split', 28, 4)
+    assert bar_style(page, '#split') == base
+
+    for value in ('100', '84'):
+        split.dblclick()
+        expect(split).to_have_attribute('aria-valuenow', value)
+        assert split.evaluate("""split=>split.getAnimations().some(a=>{
+          const pulse=a.effect.getKeyframes().map(frame=>Number(frame['--bar-pulse']));
+          return Math.min(...pulse)<1&&Math.max(...pulse)>1;
+        })""")
+        assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===336)')
+        settle(page.locator('#work'))
+
+    page.evaluate("""async build=>{
+      const {announcePill}=await import(`/assets/${build}/surface.js?v=${build}`);
+      window.showTestPill=(text,icon,action=false)=>announcePill({text,icon,
+        onActivate:action?()=>window.pillActivations=(window.pillActivations||0)+1:undefined});
+    }""", BUILD)
+    assert page.evaluate("showTestPill('文件已发送','file')")
+    page.wait_for_function("""()=>{
+      const s=getComputedStyle(document.querySelector('#split'),'::before');
+      return parseFloat(s.width)>35&&parseFloat(s.width)<165&&parseFloat(s.height)>5&&parseFloat(s.height)<28;
+    }""")
+    wait_bar(page, '#split', 195, 28)
+    expect(pill).to_have_css('opacity', '1')
+    expect(pill).to_have_text('文件已发送')
+    expect(pill.locator('.ico')).to_be_visible()
+    if take_shots:
+        photos.append(shoot(page))
+
+    # Expiry must interpolate both dimensions before returning to the shared rest state.
+    page.wait_for_function("""()=>{
+      const s=getComputedStyle(document.querySelector('#split'),'::before');
+      return !document.querySelector('#splitControl').hasAttribute('data-announcing')&&
+        parseFloat(s.width)>29&&parseFloat(s.width)<194&&parseFloat(s.height)>4&&parseFloat(s.height)<28;
+    }""")
+    wait_bar(page, '#split', 28, 4)
+    expect(pill).to_be_hidden()
+
+    assert page.evaluate("showTestPill('项目文档有新通知','window', true)")
+    expect(page.locator('#seamEyes')).to_have_class('is-visible')
+    assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===336)')
+    wait_bar(page, '#split', 195, 28)
+    expect(pill).to_have_css('opacity', '1')
+    if take_shots:
+        assert page.evaluate("showTestPill('项目文档有新通知','window',true)")
+        page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
+          document.querySelector('.seam-eyes-lids')).transform).m22<.4""")
+        photos.append(shoot(page))
+    box = pill.bounding_box()
+    x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+    touch('Start', (x, y))
+    touch('Move', (x, y-32))
+    touch('End')
+    wait_bar(page, '#split', 28, 4)
+    expect(pill).to_be_hidden()
+    assert page.evaluate('window.pillActivations||0') == 0
+    assert page.evaluate("showTestPill('项目文档有新通知','window',true)")
+    expect(pill).to_have_css('opacity', '1')
+    pill.tap()
+    assert page.evaluate('window.pillActivations') == 1
+    wait_bar(page, '#split', 28, 4)
+    assert bar_style(page, '#split') == base
+    print('Bar rest 28x4, press 38x5.5, drag 56x7, pill 195x28; expiry, swipe and tap verified')
+    return photos
+
+
+@contextmanager
+def arrow_controls(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        stage(page)
+        fn_bar(page)
+        cdp = context.new_cdp_session(page)
+        def touch(direction=None):
+            points = []
+            if direction:
+                box = page.locator(f'#arrowKeys [data-key=Arrow{direction}]').bounding_box()
+                points = [{'x': box['x'] + box['width']/2, 'y': box['y'] + box['height']/2}]
+            cdp.send('Input.dispatchTouchEvent',
+                     {'type': 'touchStart' if points else 'touchEnd', 'touchPoints': points})
+        yield page, touch
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_arrow_release_with_late_ack(browser):
+    with arrow_controls(browser) as (page, touch):
+        touch('Up')
+        touch()
+        first = page.wait_for_function("() => commands.find(m=>m.type==='key'&&m.value==='ArrowUp')").json_value()
+        touch('Right')
+        # The repeat becomes eligible while the Up tap still owns the receipt slot.
+        page.wait_for_timeout(480)
+        touch()
+        keys = "() => commands.filter(m=>m.type==='key').map(m=>m.value)"
+        assert page.evaluate(keys) == ['ArrowUp']
+        page.evaluate("m=>deliver({...m,type:'ack'})", first)
+        page.wait_for_timeout(120)
+        assert page.evaluate(keys) == ['ArrowUp'], 'A late ACK sent a repeat from the released press'
+
+
+def check_arrow_tap_after_other_hold(browser):
+    with arrow_controls(browser) as (page, touch):
+        page.evaluate("""() => {
+          window.addEventListener('pointerup', e => {
+            if(e.target.closest('#arrowKeys [data-key="ArrowRight"]')) window.arrowReleasedAt = e.timeStamp;
+          }, true);
+          window.addEventListener('click', e => {
+            if(e.target.closest('#arrowKeys [data-key="ArrowLeft"]')) window.arrowTapDelay = e.timeStamp - arrowReleasedAt;
+          }, true);
+        }""")
+        touch('Right')
+        first = page.wait_for_function("() => commands.find(m=>m.type==='key'&&m.value==='ArrowRight')").json_value()
+        touch()
+        touch('Left')
+        touch()
+        assert 0 <= page.evaluate('arrowTapDelay') < 350, 'The other key must be tapped within the suppression window'
+        page.evaluate("m=>deliver({...m,type:'ack'})", first)
+        keys = page.evaluate("commands.filter(m=>m.type==='key').map(m=>m.value)")
+        assert keys == ['ArrowRight', 'ArrowLeft'], 'The second direction must send once after the held key receipt'
+
+
+def check_settings(settings, remote):
+    expect(settings).to_be_visible()
+    expect(settings.locator('.sh-body > *')).to_have_count(1)
+    expect(settings.locator('.live-actions, .card, [data-open="actionsSheet"], #zoomPill, #reconnectStage')).to_have_count(0)
+    expect(settings.get_by_text('刷新画面')).to_have_count(0)
+    rows = settings.locator('.settings-list > .settings-row:visible')
+    labels = ['外观', '快捷键与短语', '电脑与账号接力', '连接', '关于']
+    if remote:
+        labels[1:1] = ['隐私遮罩']
+    assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
+    assert rows.evaluate_all('rows=>new Set(rows.map(row=>row.offsetHeight)).size') == 1
+    assert rows.evaluate_all("rows=>rows.every(row=>row.querySelector('.ico').getBoundingClientRect().width===18)")
+    for css, label in (('#full', '全屏'), ('#control', '退出远控')):
+        button = settings.locator('.sh-head ' + css)
+        expect(button).to_have_text('')
+        expect(button).to_have_attribute('aria-label', label)
+        expect(button).to_have_attribute('title', label)
+        if remote:
+            expect(button).to_be_visible()
+            assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
+        else:
+            expect(button).to_be_hidden()
+    expect(settings.locator('[role="switch"]:visible')).to_have_count(1 if remote else 0)
+    expect(settings.locator('#viewOnly')).to_have_count(0)
+
+
+def check_private_media(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        stage(page)
+        page.locator('#more').tap()
+        privacy = page.locator('#privacyMode')
+        canvas = page.locator('#plane canvas')
+        shutter = page.locator('#privacyCurtain')
+        epoch = page.evaluate('hello.media_epoch')
+        privacy.tap()
+        assert page.evaluate('epoch=>commands.some(c=>c.type==="leave"&&c.media_epoch===epoch)', epoch)
+        expect(privacy).to_have_attribute('aria-checked', 'true')
+        expect(shutter).to_be_visible()
+        expect(canvas).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_disabled()
+        privacy.tap()
+        expect(privacy).to_have_attribute('aria-checked', 'false')
+        expect(shutter).to_be_hidden()
+        page.wait_for_function('epoch=>hello.media_epoch>epoch', arg=epoch)
+        await_frame = 'async () => feed(await records({id:1,epoch:12}))'
+        page.evaluate(await_frame)
+        expect(canvas).to_be_visible()
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def pending_switch(page):
+    stage(page)
+    previous = page.locator('#cTargetName').inner_text()
+    page.locator('#pick').tap()
+    page.locator('#filmstripTray .window-find').tap()
+    page.locator('#windowSearch').fill('项目文档')
+    page.locator('#choices [data-target="browser"]').tap()
+    expect(page.locator('#switchMotion')).to_be_visible()
+    expect(page.locator('#filmstripTray .window-find')).to_have_attribute('aria-expanded', 'true')
+    request = page.wait_for_function("()=>commands.find(m=>m.type==='selectTarget')").json_value()
+    return previous, request
+
+
+def check_protected_switch(browser):
+    for status in ({'type': 'pong', 'mediaProtected': True},
+                   {'type': 'targetSelected', 'targetState': 'protected', 'statusSeq': 1, 'mediaProtected': True}):
+        context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+        try:
+            _, switch = pending_switch(page)
+            if status['type']=='targetSelected':
+                # Deliver the receipt at the handoff, before the short reveal removes the old frame.
+                page.evaluate("""async message=>{
+                  const tray=document.querySelector('#filmstripTray');
+                  const observer=new MutationObserver(()=>{
+                    if(tray.classList.contains('is-shown'))return;
+                    observer.disconnect();
+                    window.protectedHandoff=!document.querySelector('#switchStill').hidden;
+                    deliver(message);
+                  });
+                  observer.observe(tray,{attributeFilter:['class']});
+                  await feed(await records({id:1,mediaEpoch:message.media_epoch,epoch:message.epoch}));
+                }""", {**switch, 'epoch': 12, **status})
+                page.wait_for_function('()=>window.protectedHandoff!==undefined')
+                assert page.evaluate('window.protectedHandoff'), 'No frozen frame at handoff'
+            else:
+                expect(page.locator('#filmstripTray')).to_be_hidden()
+                expect(page.locator('#switchStill')).to_be_visible()
+                page.evaluate('deliver', status)
+            expect(page.locator('#switchStill')).to_be_hidden(timeout=800)
+            assert page.locator('#switchStill').evaluate('c=>c.width===0&&c.height===0')
+            expect(page.locator('#plane canvas')).to_be_hidden()
+            expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+            expect(page.locator('#keyboard')).to_be_disabled()
+            assert not errors, errors
+        finally:
+            context.close()
+
+
+def check_cancelled_switch(browser):
+    for first_frame in (False, True):
+        context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+        try:
+            previous, switch = pending_switch(page)
+            sample = 'c=>Array.from(c.getContext("2d").getImageData(5,5,1,1).data)'
+            still = page.locator('#switchStill')
+            pixels = still.evaluate(sample)
+            late_frame = "async epoch=>feed(await records({id:1,mediaEpoch:epoch,epoch:12,color:'#00ff00'}))"
+            if first_frame:
+                page.evaluate(late_frame, switch['media_epoch'])
+            page.keyboard.press('Escape')
+            expect(page.locator('#switchMotion')).to_be_hidden()
+            page.evaluate('deliver', {**switch, 'type': 'targetSelected', 'epoch': 12})
+            page.evaluate(late_frame, switch['media_epoch'])
+            expect(page.locator('#cTargetName')).to_have_text(previous, timeout=800)
+            expect(still).to_be_visible()
+            assert still.evaluate(sample) == pixels
+            expect(page.locator('#plane canvas')).to_be_hidden()
+            assert page.evaluate("epoch=>!commands.some(m=>m.type==='acquire'&&m.media_epoch===epoch)", switch['media_epoch'])
+            rollback = page.wait_for_function("""epoch=>commands.find(m=>m.type==='selectTarget'&&
+                m.windowId==='editor'&&m.media_epoch>epoch)""", arg=switch['media_epoch']).json_value()
+            page.evaluate('deliver', {**rollback, 'type': 'targetSelected', 'epoch': 13})
+            page.evaluate("async epoch=>feed(await records({id:1,mediaEpoch:epoch,epoch:13}))", rollback['media_epoch'])
+            expect(page.locator('#switchStill')).to_be_hidden()
+            claim = page.wait_for_function("epoch=>commands.find(m=>m.type==='acquire'&&m.media_epoch===epoch)",
+                                           arg=rollback['media_epoch']).json_value()
+            assert claim['windowId'] == 'editor' and claim['automatic'] is True
+            grant(page, claim)
+            expect(page.locator('#cTargetName')).to_have_text(previous)
+            assert not errors, errors
+        finally:
+            context.close()
+
+
+def check_host_protection_during_rollback(browser):
+    for kind in ('pong', 'targetStatus'):
+        context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+        try:
+            page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+            previous, switch = pending_switch(page)
+            reply = {**switch, 'type': 'targetSelected', 'epoch': 12}
+            page.evaluate('deliver', reply)
+            page.keyboard.press('Escape')
+            page.wait_for_function("""epoch=>commands.some(m=>m.type==='selectTarget'&&
+                m.windowId==='editor'&&m.media_epoch>epoch)""", arg=switch['media_epoch'])
+            still = page.locator('#switchStill')
+            expect(still).to_be_visible()
+            expect(page.locator('#cTargetName')).to_have_text(previous)
+            page.evaluate('deliver', {**reply, 'targetState': 'protected', 'mediaProtected': True, 'statusSeq': 1})
+            expect(still).to_be_visible()
+            page.evaluate('deliver', {'type': kind, 'windowId': switch['windowId'], 'media_epoch': switch['media_epoch'],
+                                      'targetState': 'protected', 'statusSeq': 2, 'hostInstanceId': 'desktop',
+                                      **({'mediaProtected': True} if kind=='pong' else {})})
+            cleared = still.evaluate('c=>c.hidden&&c.width===0&&c.height===0')
+            assert cleared, f'{kind} left the abandoned switch snapshot visible'
+            expect(page.locator('#plane canvas')).to_be_hidden()
+            expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+            expect(page.locator('#keyboard')).to_be_disabled()
+            assert not errors, errors
+        finally:
+            context.close()
+
+
+def check_view_only_while_host_locked(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        stage(page)
+        page.locator('#more').tap()
+        check_settings(page.locator('#overlaySheet'), remote=True)
+        page.evaluate('deliver', {'type': 'targetStatus', 'targetState': 'protected', 'statusSeq': 10,
+                                  'hostInstanceId': 'desktop', 'viewOnly': True, 'mediaProtected': True})
+        expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+        expect(page.locator('#plane canvas')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_disabled()
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_stale_host_protection_after_recovery(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        stage(page)
+        canvas = page.locator('#plane canvas')
+        status = {'type': 'targetStatus', 'hostInstanceId': 'desktop'}
+        protected = {**status, 'targetState': 'protected', 'mediaProtected': True}
+        page.evaluate('deliver', {**protected, 'statusSeq': 9})
+        expect(canvas).to_be_hidden()
+        page.evaluate('deliver', {**status, 'targetState': 'ready', 'statusSeq': 11})
+        page.wait_for_function('()=>hello.media_epoch>1')
+        page.evaluate("async()=>feed(await records({id:1,epoch:12,color:'#325a81'}))")
+        claim = page.wait_for_function("()=>commands.find(m=>m.type==='acquire'&&m.epoch===12)").json_value()
+        grant(page, claim)
+        pixel = 'c=>Array.from(c.getContext("2d").getImageData(5,5,1,1).data)'
+        restored = canvas.evaluate(pixel)
+        assert restored[3] == 255
+        for kind in ('pong', 'targetStatus'):
+            page.evaluate('deliver', {**protected, 'type': kind, 'statusSeq': 10,
+                                      'windowId': 'editor', 'media_epoch': claim['media_epoch']})
+            assert canvas.evaluate(pixel) == restored
+            expect(canvas).to_be_visible()
+            expect(page.locator('#targetNotice')).to_be_hidden()
+            expect(page.locator('#keyboard')).to_be_enabled()
+        page.locator('#trackpad').tap()
+        page.wait_for_function("epoch=>commands.some(m=>m.type==='tap'&&m.media_epoch===epoch)",
+                               arg=claim['media_epoch'])
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_feel(browser, output, settings_shots=()):
+    with workspace(browser, enter=False, batch3=True, scale=2 if output else 1) as (page, host):
+        cast = page.context.new_cdp_session(page)
+        recording = []
+        if output:
+            def capture(frame):
+                cast.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
+                recording.append((frame['metadata']['timestamp'], base64.b64decode(frame['data'])))
+            cast.on('Page.screencastFrame', capture)
+            cast.send('Page.startScreencast', {'format': 'jpeg', 'quality': 90, 'maxWidth': 390, 'maxHeight': 844})
+        expect(page.locator('#choices .app-slide[aria-label^="Terminal"]')).to_be_visible()
+        page.evaluate("""()=>{
+          document.querySelector('#bar').addEventListener('animationstart',event=>{
+            if(event.animationName==='landing-arch-enter'&&event.pseudoElement==='::before')window.sharedLandingArch=true;
+          });
+        }""")
+        if output:
+            page.wait_for_timeout(260)
+        choose(page, 'Terminal', 'fixture')
+        expect(page.locator('#keyboard')).to_be_enabled()
+        assert not page.evaluate('firstHand')
+        page.wait_for_function('()=>window.sharedLandingArch')
+        page.locator('#bar').evaluate('bar=>Promise.allSettled(bar.getAnimations().map(a=>a.finished))')
+        stage = page.locator('#stage')
+        start_height = stage.bounding_box()['height']
+
+        page.evaluate("""()=>{
+          const stage=document.querySelector('#stage'),bar=document.querySelector('#bar');
+          const hand=document.querySelector('.switch-hand'),plane=document.querySelector('#plane');
+          const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
+          const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
+          const tray=document.querySelector('#filmstripTray'),find=tray.querySelector('.window-find');
+          window.switchFrames=[];
+          function sample(now){
+            const sweep=hand.getAnimations()[0],flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
+            const stageBox=stage.getBoundingClientRect(),barBox=bar.getBoundingClientRect();
+            const timing=sweep?.effect.getTiming();
+            const phase=timing?(sweep.currentTime-timing.delay)/timing.duration:null;
+            const pixel=old.hidden?null:[...old.getContext('2d').getImageData(3,3,1,1).data];
+            switchFrames.push({wall:(performance.timeOrigin+now)/1000,phase,pixel,concealed:plane.classList.contains('switch-concealed'),
+              next:!next.hidden,h:stageBox.height,bar:barBox.top,stageBottom:stageBox.bottom,
+              eyes:eyes.getBoundingClientRect().top,split:split.getBoundingClientRect().top,
+              flip:flip?.effect.getTiming().duration??null,reveal:reveal?.effect.getTiming().duration??null,
+              closing:!tray.classList.contains('is-shown'),find:Number(getComputedStyle(find).opacity)});
+            if(!switchFrames.some(row=>row.flip)||flip)requestAnimationFrame(sample);
+          }
+          requestAnimationFrame(sample);
+        }""")
+        choose(page, 'Notes', 'orca', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_visible()
+        expect(page.locator('#switchStill')).to_be_hidden()
+        page.wait_for_function('()=>switchFrames.some(row=>row.flip)&&switchFrames.at(-1).flip===null')
+        expected_height = stage.bounding_box()['height']
+        assert expected_height-start_height > 30
+        frames = page.evaluate('switchFrames')
+        before_throw = [frame for frame in frames if frame['phase'] is not None and 0 <= frame['phase'] < .775]
+        assert len(before_throw) >= 20
+        assert len({tuple(frame['pixel']) for frame in before_throw}) == 1
+        assert all(frame['pixel'][3] == 255 and frame['concealed'] for frame in before_throw)
+        assert any(frame['next'] and frame['phase'] < .61 for frame in before_throw)
+        assert all(abs(frame['h']-start_height)<1 for frame in before_throw)
+        during_flip = [frame for frame in frames if frame['flip']]
+        assert len({round(frame['h']) for frame in during_flip}) >= 6
+        assert all(frame['flip'] == 280 for frame in during_flip)
+        assert any(frame['reveal'] == 205 and frame['pixel'][3] == 255 for frame in during_flip)
+        assert all(frame['next'] and not frame['concealed'] for frame in during_flip)
+        closing = [frame['find'] for frame in during_flip if frame['closing']]
+        assert closing and closing[-1] == 0 and closing == sorted(closing, reverse=True), closing
+        assert all(abs((f['bar']-f['stageBottom'])-(during_flip[-1]['bar']-during_flip[-1]['stageBottom']))<1.5
+                   for f in during_flip)
+        for feature in ('eyes', 'split'):
+            assert abs((during_flip[-1][feature]-during_flip[0][feature]) -
+                       (during_flip[-1]['bar']-during_flip[0]['bar'])) < 2
+
+        page.locator('#more').tap()
+        settings = page.locator('#overlaySheet')
+        check_settings(settings, remote=True)
+        expect(page.locator('#actionsSheet')).to_be_hidden()
+        settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+        if output:
+            page.wait_for_timeout(580)
+            cast.send('Page.stopScreencast')
+        page.evaluate('history.back()')
+        expect(settings).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_enabled()
+
+        pad = page.locator('#trackpad').bounding_box()
+        left, right = pad['x'] + 17, pad['x'] + pad['width'] - 17
+        middle, comfort = pad['x'] + pad['width']/2, pad['y'] + pad['height']*.59
+        event = touch_points(page)
+        def wheels():
+            return [m['wheelDelta'] for m in host.messages if m['type'] == 'wheel']
+
+        for side in (left, right):
+            top = pad['y'] + pad['height']*.12
+            moves = sum(m['type'] == 'move' for m in host.messages)
+            event('Start', (side, top))
+            event('Move', (side, top+34))
+            event('End')
+            page.wait_for_timeout(60)
+            assert not wheels() and sum(m['type'] == 'move' for m in host.messages) > moves
+        edge_shot = None
+        for name, side, direction in (('left', left, 1), ('right', right, -1)):
+            n = len(wheels())
+            event('Start', (side, comfort))
+            expect(page.locator('#trackpad')).to_have_attribute('data-edge-scroll', name)
+            for i in range(1, 5):
+                event('Move', (side, comfort+direction*i*13))
+                page.wait_for_timeout(19)
+            event('End')
+            active = len(wheels())
+            page.wait_for_timeout(115)
+            assert len(wheels()) > active+1, 'No inertial tail after lift'
+            assert all(direction*d > 0 for d in wheels()[n:]) and any(abs(d)<120 for d in wheels()[n:])
+            event('Start', (middle, comfort))
+            count = len(wheels())
+            page.wait_for_timeout(155)
+            assert len(wheels()) == count, 'New touch did not brake momentum'
+            event('End')
+            if output and not edge_shot:
+                event('Start', (side, comfort))
+                page.wait_for_timeout(110)
+                edge_shot = shoot(page)
+                event('End')
+
+        def pair(y):
+            return (middle-30, y), (middle+30, y)
+        event('Start', *pair(comfort))
+        for y in range(1, 5):
+            event('Move', *pair(comfort-14*y))
+            page.wait_for_timeout(18)
+        event('End')
+        active = len(wheels())
+        page.wait_for_timeout(105)
+        assert len(wheels()) > active+1 and all(n<0 for n in wheels()[active:])
+        page.wait_for_timeout(380)
+        assert len(wheels()) > active
+
+        event('Start', (middle, comfort))
+        event('Move', (middle+28, comfort-6))
+        event('Move', (middle+62, comfort-9))
+        page.wait_for_timeout(365)
+        expect(page.locator('#focusZoom')).to_be_hidden()
+        event('Move', (middle+63, comfort-9))
+        for i in (64, 65, 66):
+            page.wait_for_timeout(36)
+            event('Move', (middle+i, comfort-9))
+        page.wait_for_timeout(125)
+        expect(page.locator('#focusZoom')).to_be_hidden()
+        wait_for_zoom(page, 2)
+        expect(page.locator('#focusReticle')).to_be_visible()
+        event('Move', (middle+115, comfort-8))
+        wait_for_zoom(page, 1)
+        event('End')
+
+        taps = sum(m['type']=='tap' for m in host.messages)
+        event('Start', *pair(comfort))
+        page.wait_for_timeout(100)
+        expect(page.locator('#focusZoom')).to_be_hidden()
+        wait_for_zoom(page, 2)
+        expect(page.locator('#focusZoom')).to_have_text('2.0×')
+        focus_shot = shoot(page) if output else None
+        event('End')
+        wait_for_zoom(page, 1)
+        assert sum(m['type']=='tap' for m in host.messages) == taps
+
+        host.frame_delay = 3
+        choose(page, 'Terminal', 'fixture', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_visible()
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#switchStill')).to_be_visible()
+        assert page.locator('#plane').evaluate("el=>el.classList.contains('switch-concealed')")
+        expect(page.locator('#switchStill')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_enabled()
+
+        host.frame_delay = 0
+        page.emulate_media(reduced_motion='reduce')
+        choose(page, 'Notes', 'orca', open_picker=True)
+        expect(page.locator('#keyboard')).to_be_enabled()
+        expect(page.locator('#switchStill')).to_be_hidden()
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        assert stage.bounding_box()['height'] == expected_height
+        assert stage.evaluate('el=>el.getAnimations().length') == 0
+        page.locator('#more').tap()
+        privacy = settings.locator('#privacyMode')
+        privacy.tap()
+        expect(privacy).to_have_attribute('aria-checked', 'true')
+        expect(page.locator('#privacyCurtain')).to_be_visible()
+        expect(page.locator('#keyboard')).to_be_disabled()
+        privacy.tap()
+        expect(privacy).to_have_attribute('aria-checked', 'false')
+        expect(page.locator('#keyboard')).to_be_enabled()
+        privacy.tap()
+        settings.locator('[data-back]').tap()
+        page.locator('#privacyCurtain').tap()
+        expect(page.locator('#privacyCurtain')).to_be_hidden()
+        page.locator('#more').tap()
+        expect(privacy).to_have_attribute('aria-checked', 'false')
+        settings.locator('[data-open="connectionSheet"]').tap()
+        connection = page.locator('#connectionSheet')
+        expect(connection.locator('#reconnectStage')).to_be_visible()
+        connection.locator('[data-back]').tap()
+        settings.locator('#control').tap()
+        expect(page.locator('#screen')).to_have_class('landing')
+        expect(settings).to_be_hidden()
+
+        if output:
+            montage([*settings_shots, edge_shot, focus_shot], output / '01-settings-flat-and-dual-scroll.png')
+            targets = [min(before_throw, key=lambda row: abs(row['phase']-t)) for t in (.15,.30,.50,.675)]
+            targets.append(next(row for row in reversed(during_flip) if row['reveal']))
+            images = [Image.open(BytesIO(min(recording, key=lambda entry: abs(entry[0]-row['wall']))[1])).convert('RGB') for row in targets]
+            montage(images, output / '02-switch-no-blackout-storyboard.png')
+            save_feel_loop(recording, output / '03-batch3-feel-loop.gif')
+        print('Batch 3 headless production page passed first entry, early/late swap, FLIP, flat settings, dual-edge inertia and 2× focus')
+
+
+def save_feel_loop(recording, path):
+    timestamps = [timestamp for timestamp, _ in recording]
+    frames = []
+    source = 0
+    for frame in range(math.ceil((timestamps[-1]-timestamps[0])*24)+1):
+        at = timestamps[0]+frame/24
+        while source+1<len(timestamps) and timestamps[source+1]<=at:
+            source += 1
+        frames.append(Image.open(BytesIO(recording[source][1])).convert('RGB').quantize(colors=256))
+    # GIF stores centiseconds. Four 40 ms frames and one 50 ms frame
+    # followed by another 40 ms frame average exactly 24 fps.
+    durations = [50 if i % 6 == 5 else 40 for i in range(len(frames))]
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0)
+
+
+def exercise(browser, output=None):
+    sockets = SOCKETS.replace("JSON.stringify({type:'pong'})",
+                              "JSON.stringify({type:'pong',nonce:message.nonce})")
+    artwork = WINDOW_ART.replace("!roi && kind === 'jpeg'", "!roi && kind === 'jpeg' && mediaEpoch !== 2")
+    sockets = sockets.replace("  const image = await", artwork + "  const image = await")
+    context, page, _ = fixture(browser, init=sockets, replies=[(200, SESSION)],
+                               mock_socket=False, dpr=2 if output else 1)
+    page.route('**/v2/status', lambda route: route.fulfill(json=CATALOG['status'], headers={'X-NX': '2'}))
+    page.set_default_timeout(5000)
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    cdp = context.new_cdp_session(page)
+    recording = []
+    if output:
+        def capture(frame):
+            try:
+                cdp.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
+            except Error:
+                if not page.is_closed():
+                    raise
+            recording.append((frame['metadata']['timestamp'], base64.b64decode(frame['data'])))
+        cdp.on('Page.screencastFrame', capture)
+    page.goto(ORIGIN + '/')
+    page.wait_for_function('() => !!window.ctl')
+    listing = {**CATALOG, 'continuity': 'v1'}
+    listing['windows'] = [*listing['windows'], *(
+        {'id': f'result-{i}', 'kind': 'window', 'app': '浏览器', 'label': f'回归结果 {i:02d}', 'control': True}
+        for i in range(16)
+    )]
+    page.evaluate('deliver', listing)
+    home = page.locator('#windowHome')
+    search = page.locator('#windowSearch')
+    home_find = home.locator('.window-find')
+    results = page.locator('#choices .win-index')
+    expect(home.locator('.window-find')).to_be_visible()
+    expect(page.locator('#homeSettings')).to_be_visible()
+    if output:
+        expect(page.locator('#startup')).to_be_hidden()
+        page.wait_for_timeout(550)
+        dark = shoot(page)
+    page.emulate_media(color_scheme='light')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
+    if output:
+        page.wait_for_timeout(260)
+        light = shoot(page)
+        cast_options = {'format': 'jpeg', 'quality': 80, 'maxWidth': 390, 'maxHeight': 844}
+        cdp.send('Page.startScreencast', cast_options)
+
+    def back():
+        page.evaluate('history.back()')
+
+    def touch(kind, x=0, y=0):
+        cdp.send('Input.dispatchTouchEvent', {
+            'type': kind, 'touchPoints': [{'x': x, 'y': y}] if kind != 'touchEnd' else []})
+
+    def swipe(x, y, dx, dy, snapshot=False, pull=None):
+        touch('touchStart', x, y)
+        for i in range(1, 7):
+            touch('touchMove', x + dx*i/6, y + dy*i/6)
+        if pull:
+            wait_bar(page, pull, 56, 7)
+        shot = shoot(page) if snapshot else None
+        touch('touchEnd')
+        return shot
+
+    def command(kind, count=1):
+        return page.wait_for_function(
+            '([type,n])=>commands.filter(m=>m.type===type).length>=n&&commands.filter(m=>m.type===type).at(-1)',
+            arg=[kind, count]).json_value()
+
+    page.locator('#homeSettings').tap()
+    settings = page.locator('#overlaySheet')
+    check_settings(settings, remote=False)
+    settle(settings)
+    baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    home_back = assert_header_icon(settings, '[data-back]', 'left')
+    settings.locator('[data-open="aboutSheet"]').tap()
+    expect(page.locator('#aboutSheet.is-shown')).to_be_visible()
+    back()
+    expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
+    back()
+    expect(settings).to_be_hidden()
+    expect(home.locator('.sh-handle')).to_have_count(0)
+    home_anchor = assert_search_arch(home, False, baseline)
+    if output:
+        collapsed_shot = shoot(page)
+    record_search_motion(home.locator('.window-search-dock'))
+    home_find.tap()
+    expect(search).to_be_focused()
+    assert_search_motion(page, opening=True)
+    search.fill('work')
+    expect(results.locator('.win-row')).to_have_count(1)
+    search.fill('workspacex')
+    expect(results.locator('.win-row')).to_have_count(0)
+    search.fill('workspace')
+    expect(results.locator('[data-target=terminal]')).to_be_visible()
+    assert assert_search_arch(home, True, baseline) == home_anchor
+    search_shot = shoot(page) if output else None
+    page.emulate_media(color_scheme='dark')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+    assert assert_search_arch(home, True, baseline) == home_anchor
+    dark_search_shot = shoot(page) if output else None
+    page.emulate_media(color_scheme='light')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
+    home_find.tap()
+    expect(search).not_to_be_focused()
+    expect(search).to_have_value('workspace')
+    expect(home_find).to_have_attribute('aria-expanded', 'true')
+    expect(results.locator('.win-row')).to_have_count(1)
+    page.touchscreen.tap(195, 780)
+    assert_search_closed(page, home)
+    expect(home.locator('.app-wheel')).to_be_visible()
+    home_find.tap()
+    expect(search).to_be_focused()
+    settle(home.locator('.window-search-dock'))
+    record_search_motion(home.locator('.window-search-dock'))
+    home_find.tap()
+    assert_search_closed(page, home)
+    assert_search_motion(page, opening=False)
+    assert assert_search_arch(home, False, baseline) == home_anchor
+    home_find.tap()
+    search.fill('workspace')
+    box = results.bounding_box()
+    page.touchscreen.tap(box['x'] + box['width']/2, box['y'] + box['height'] - 12)
+    assert_search_closed(page, home)
+
+    home_find.tap()
+    search.fill('远程协作方案')
+    expect(results.locator('.win-row')).to_have_count(1)
+    home_find.tap()
+    expect(search).not_to_be_focused()
+    grant(page, select_editor(page))
+    expect(search).to_have_value('')
+    bar_shots = check_bar_morph(page, bool(output))
+    page.locator('#keyboard').tap()
+    page.locator('#systemText').fill('草稿保持')
+    back()
+    expect(page.locator('#kbdSheet')).to_be_hidden()
+    page.locator('#more').tap()
+    expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
+    settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+    sheet_top = settings.bounding_box()['y']
+    child = page.locator('#aboutSheet')
+    page.evaluate("""() => {
+      const sheets = [document.querySelector('#overlaySheet'), document.querySelector('#aboutSheet')];
+      const seen=new Map();
+      sheets.forEach(sheet=>sheet.addEventListener('transitionrun',event=>{
+        if(event.target!==sheet||event.propertyName!=='transform')return;
+        if(seen.has(sheet))return;
+        const transitions=sheet.getAnimations().filter(a=>['transform','opacity'].includes(a.transitionProperty));
+        for(const transition of transitions){
+          transition.pause();
+          transition.currentTime=transition.effect.getTiming().duration*.35;
+        }
+        seen.set(sheet,transitions);
+        if(seen.size===sheets.length) window.sheetTransitions=[...seen.values()].flat();
+      }));
+    }""")
+    settings.locator('[data-open="aboutSheet"]').tap()
+    expect(child).to_have_class('overlay-sheet is-shown')
+    page.wait_for_function("()=>window.sheetTransitions?.filter(a=>a.transitionProperty==='transform').length===2")
+    paused = page.evaluate("""()=>['#overlaySheet','#aboutSheet'].map(id=>
+      new DOMMatrix(getComputedStyle(document.querySelector(id)).transform).m41)""")
+    assert paused[0] < 0 < paused[1]
+    assert_sheet_arch(shoot(page), sheet_top)
+    page.evaluate('sheetTransitions.forEach(transition => transition.play())')
+    child.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+    rect = child.bounding_box()
+    right_shot = swipe(rect['x'] + 95, rect['y'] + 24, 170, 1, True)
+    assert_sheet_arch(right_shot, rect['y'])
+    expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
+    settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+    rect = settings.locator('.sh-handle').bounding_box()
+    down_shot = swipe(rect['x'] + rect['width']/2, rect['y'] + 4, 0, 135, bool(output),
+                      pull='#overlaySheet .sh-handle')
+    expect(settings).to_be_hidden()
+
+    status_seq = 0
+    def status(state, *, kind='pong', epoch=11, media_epoch=1, **extra):
+        nonlocal status_seq
+        status_seq += 1
+        page.evaluate('deliver', dict(type=kind, windowId='editor', media_epoch=media_epoch,
+                                      epoch=epoch, generation=epoch, protection=epoch,
+                                      targetState=state, hostInstanceId='desktop', statusSeq=status_seq, **extra))
+
+    page.locator('#more').tap()
+    check_settings(settings, remote=True)
+    settle(settings)
+    remote_baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    remote_back = assert_header_icon(settings, '[data-back]', 'left')
+    remote_right = assert_header_icon(settings, '#control')
+    full = assert_header_icon(settings, '#full', edge=None)
+    assert full['cy'] == remote_right['cy']
+    assert_icon_alignment(home_back, remote_back, same_sheet_top=False)
+    assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
+    settings_shots = []
+    if output:
+        settings_shots.append(shoot(page))
+    page.emulate_media(color_scheme='dark')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+    settle(settings)
+    assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
+    if output:
+        settings_shots.append(shoot(page))
+    page.emulate_media(color_scheme='light')
+    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#scan'),
+                        ('connectionSheet', '[data-close]'), ('aboutSheet', '[data-close]')):
+        settings.locator(f'[data-open="{name}"]').tap()
+        nested = page.locator('#' + name)
+        expect(nested).to_be_visible()
+        settle(nested)
+        assert_icon_alignment(remote_back, assert_header_icon(nested, '[data-back]', 'left'))
+        assert_icon_alignment(remote_right, assert_header_icon(nested, right))
+        nested.locator('[data-back]').tap()
+        expect(settings).to_be_visible()
+    back()
+    expect(settings).to_be_hidden()
+    page.locator('#pick').tap()
+    picker = page.locator('#filmstripTray')
+    picker_anchor = assert_search_arch(picker, False, remote_baseline)
+    assert_icon_alignment(home_anchor, picker_anchor, same_sheet_top=False)
+    assert_icon_alignment(remote_right, picker_anchor)
+    assert bar_style(page, '#filmstripTray .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
+    picker_find = picker.locator('.window-find')
+    picker_find.tap()
+    search.fill('项目文档')
+    assert assert_search_arch(picker, True, remote_baseline) == picker_anchor
+    picker_shot = shoot(page) if output else None
+    search.fill('回归结果')
+    expect(results.locator('.win-row')).to_have_count(16)
+    box = results.bounding_box()
+    x = box['x'] + box['width']/2
+    swipe(x, box['y'] + 190, 0, -130)
+    page.wait_for_function("()=>document.querySelector('#choices .win-index').scrollTop>20")
+    settle(results)
+    expect(search).to_have_value('回归结果')
+    expect(picker_find).to_have_attribute('aria-expanded', 'true')
+    results.evaluate('el => el.scrollTop=0')
+    swipe(x, box['y'] + 30, 0, 145)
+    expect(picker).to_be_visible()
+    expect(picker_find).to_have_attribute('aria-expanded', 'true')
+    expect(search).to_have_value('回归结果')
+    page.keyboard.press('Escape')
+    assert_search_closed(page, picker)
+    assert assert_search_arch(picker, False, remote_baseline) == picker_anchor
+
+    picker_find.tap()
+    search.fill('项目文档')
+    page.wait_for_function("()=>history.state.layers.at(-1)==='search'")
+    back()
+    assert_search_closed(page, picker)
+    expect(picker).to_be_visible()
+
+    picker_find.tap()
+    search.fill('项目文档')
+    settle(picker)
+    grip = picker.locator('.sh-handle').bounding_box()
+    swipe(grip['x'] + grip['width']/2, grip['y'] + grip['height']/2, 0, 150)
+    expect(picker).to_be_hidden()
+    assert_search_closed(page, picker)
+    page.locator('#pick').tap()
+    assert_search_closed(page, picker)
+    back()
+    expect(picker).to_be_hidden()
+
+    status('input_unavailable', kind='viewOnly', viewOnly=True)
+    expect(page.locator('#keyboard')).to_be_disabled()
+    expect(page.locator('#plane canvas')).to_be_visible()
+    status('ready', kind='viewOnly', epoch=12, viewOnly=False)
+    page.evaluate('async () => feed(await records({id:2,epoch:12}))')
+    grant(page, command('acquire', 2))
+    if output:
+        cdp.send('Page.stopScreencast')
+    page.evaluate('async () => feed(await records({id:3,epoch:12,shape:[2400,1440],overlay:true}))')
+    box = page.locator('#trackpad').bounding_box()
+    touch('touchStart', box['x'] + box['width']/2, box['y'] + box['height']/2)
+    expect(page.locator('#cursorCue')).to_be_visible()
+    touch('touchEnd')
+    if page.locator('#kbdSheet').get_attribute('inert') is not None:
+        page.locator('#keyboard').tap()
+    expect(page.locator('#systemText')).to_have_value('草稿保持')
+    page.locator('#fnKey').tap()
+    arrow = page.locator('#arrowKeys [data-key=ArrowRight]')
+    expect(arrow).to_be_visible()
+    expect(arrow).to_be_enabled()
+    page.locator('#kbdSheet').evaluate('sheet=>Promise.allSettled(sheet.getAnimations({subtree:true}).map(a=>a.finished))')
+    page.evaluate("""() => {
+      const send=ctl.send.bind(ctl);
+      ctl.send=raw=>{
+        send(raw);const m=JSON.parse(raw);
+        if(m.type==='key')setTimeout(()=>{
+          deliver({...m,type:'ack'});
+          window.keyAck=m.seq;
+        },65);
+      };
+    }""")
+    arrow.tap()
+    first_key = command('key')
+    page.wait_for_function('seq=>window.keyAck===seq', arg=first_key['seq'])
+    page.evaluate('async () => feed(await records({id:4,epoch:12,shape:[2400,1440],overlay:true}))')
+    expect(arrow).to_be_enabled()
+    rect = arrow.bounding_box()
+    touch('touchStart', rect['x'] + rect['width']/2, rect['y'] + rect['height']/2)
+    command('key', 4)
+    touch('touchEnd')
+    count = page.evaluate("commands.filter(m=>m.type==='key').length")
+    page.wait_for_timeout(240)
+    assert page.evaluate("commands.filter(m=>m.type==='key').length") == count
+
+    page.evaluate('async () => feed(await records({id:5,epoch:12,shape:[2400,1440],overlay:true}))')
+    page.locator('#commitText').tap()
+    text = command('text')
+    query = command('operationStatus')
+    for key in ('operationId', 'segmentIndex', 'windowId', 'media_epoch', 'generation'):
+        assert text[key] == query[key]
+    page.evaluate('deliver', {'type': 'operationReceipt', 'windowId': 'editor',
+                             'operationId': text['operationId'], 'segmentIndex': text['segmentIndex'],
+                             'operationStatus': 'unknown'})
+    expect(page.locator('#systemText')).to_have_value('草稿保持')
+
+    page.locator('#resumeInput').tap()
+    if page.locator('#kbdSheet').get_attribute('inert') is not None:
+        page.locator('#keyboard').tap()
+    uploads = []
+    def save(route):
+        request = route.request.post_data_json
+        uploads.append(request['action'])
+        payload = base64.urlsafe_b64decode(request.get('bytes', '') + '===')
+        reply = {'ok': True, 'received': request.get('offset', 0) + len(payload)}
+        if request['action'] == 'finish':
+            reply.update(name='计划.txt', reference='D:\\Inbox\\计划.txt')
+        route.fulfill(json=reply, headers={'X-NX': '2'})
+    page.route('**/v2/files/upload', save)
+    with page.expect_file_chooser() as chooser:
+        page.locator('#files').tap()
+    chooser.value.set_files({'name': '计划.txt', 'mimeType': 'text/plain', 'buffer': b'plan'})
+    picker_resume = command('mediaResume')
+    status('ready', kind='mediaResume', epoch=13, visibilitySeq=picker_resume['visibilitySeq'], mediaPaused=False)
+    page.evaluate('async () => feed(await records({id:1,epoch:13}))')
+    grant(page, command('acquire', 3))
+    page.locator('#commitText').tap()
+    path_input = command('text', 2)
+    expect(page.locator('#fileStatus')).to_have_text('已存到电脑 · 手机收件箱')
+    expect(page.locator('#dynamicPill')).to_have_text('文件已发送')
+    assert path_input['value'].startswith('"D:\\Inbox\\')
+    page.evaluate('m=>deliver({...m,type:"rejected",error:"focus_denied"})', path_input)
+    expect(page.locator('#attachments .attachment')).to_have_count(1)
+    expect(page.locator('#systemText')).to_have_value('草稿保持')
+    assert uploads.count('finish') == 1
+
+    back()
+    expect(page.locator('#kbdSheet')).to_be_hidden()
+    page.locator('#more').tap()
+    settings.locator('[data-open="connectionSheet"]').tap()
+    page.evaluate("""() => {
+      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    paused = command('mediaPause', 2)
+    expect(page.locator('#connectionSheet.is-shown')).to_be_visible()
+    page.evaluate("""() => {
+      Object.defineProperty(document,'hidden',{configurable:true,value:false});
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    resumed = command('mediaResume', 2)
+    assert resumed['visibilitySeq'] > paused['visibilitySeq']
+    status('capture_wait', kind='mediaResume', epoch=13, visibilitySeq=resumed['visibilitySeq'], mediaPaused=False)
+    expect(page.locator('#connectionSheet.is-shown')).to_be_visible()
+    assert not page.locator('#systemText').evaluate('el=>document.activeElement===el')
+    back()
+    expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
+    back()
+    expect(settings).to_be_hidden()
+    if page.locator('#kbdSheet').get_attribute('inert') is None:
+        back()
+        expect(page.locator('#kbdSheet')).to_be_hidden()
+
+    def choose(target, epoch, serial):
+        page.locator('#pick').tap()
+        expect(page.locator('#filmstripTray .window-find')).to_be_visible()
+        if output:
+            sheet = page.locator('#filmstripTray')
+            sheet.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+            montage([light, dark, shoot(page)], output / '01-landing-unified-light-dark.png')
+        page.locator('#filmstripTray .window-find').tap()
+        page.locator('#windowSearch').fill('项目文档')
+        row = page.locator(f'#choices [data-target={target}]')
+        box = row.bounding_box()
+        page.mouse.move(box['x'] + box['width']/2, box['y'] + box['height']/2)
+        page.mouse.down()
+        expect(search).not_to_be_focused()
+        expect(search).to_have_value('项目文档')
+        expect(row).to_be_visible()
+        page.mouse.up()
+        select = command('selectTarget', serial)
+        assert select['windowId'] == target
+        page.evaluate('deliver', dict(select, type='targetSelected', epoch=epoch))
+        page.evaluate("async ([mediaEpoch,epoch]) => feed(await records({id:1,mediaEpoch,epoch,color:'#273a51'}))",
+                      [select['media_epoch'], epoch])
+        expect(page.locator('#plane canvas')).to_be_visible()
+        return select
+
+    if output:
+        cdp.send('Page.startScreencast', cast_options)
+    choose('browser', 12, 1)
+    expect(page.locator('#filmstripTray')).to_be_hidden()
+    assert_search_closed(page, picker)
+    box = page.locator('#pick').bounding_box()
+    swipe(box['x'] + max(4, box['width'] - 12), box['y'] + box['height']/2, -37, 0)
+    flashed = command('selectTarget', 2)
+    assert flashed['windowId'] == 'editor'
+    expect(page.locator('#switchMotion')).to_be_visible()
+    page.evaluate('deliver', dict(flashed, type='targetSelected', epoch=13))
+    page.evaluate('async mediaEpoch => feed(await records({id:1,mediaEpoch,epoch:13}))', flashed['media_epoch'])
+    expect(page.locator('#plane canvas')).to_be_visible()
+    expect(page.locator('#switchMotion')).to_be_hidden()
+    expect(page.locator('#switchStill')).to_be_hidden()
+    if output:
+        cdp.send('Page.stopScreencast')
+
+    status('minimized', epoch=13, media_epoch=flashed['media_epoch'])
+    expect(page.locator('#targetNoticeText')).to_have_text('窗口已最小化')
+    expect(page.locator('#switchMotion')).to_be_hidden()
+    page.locator('#restoreWindow').tap()
+    assert command('restoreWindow')['generation'] == 13
+    status('protected', epoch=13, media_epoch=flashed['media_epoch'], mediaProtected=True)
+    expect(page.locator('#plane canvas')).to_be_hidden()
+    assert page.evaluate("document.querySelector('#plane canvas').getContext('2d').getImageData(0,0,1,1).data[3]") == 0
+    expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+    page.evaluate('deliver', {'type': 'pong', 'targetState': 'capture_wait',
+                             'hostInstanceId': 'desktop', 'statusSeq': status_seq+1})
+    page.wait_for_function('()=>opens>=2')
+    page.wait_for_function('()=>hello.media_epoch>3')
+    active_epoch = page.evaluate('hello.media_epoch')
+    status_seq += 1
+    status('destroyed', epoch=13, media_epoch=active_epoch, targetGone=active_epoch)
+    expect(page.locator('#targetNoticeText')).to_have_text('窗口已关闭')
+    expect(page.locator('#otherWindow')).to_be_visible()
+    back()
+    expect(page.locator('#screen')).to_have_class('landing')
+
+    page.evaluate('deliver', {'type': 'busy', 'reason': 'taken_over'})
+    expect(page.locator('#controlBusy')).to_be_visible()
+    count = len(page.evaluate("commands.filter(m=>m.csrf)"))
+    page.wait_for_timeout(950)
+    assert len(page.evaluate("commands.filter(m=>m.csrf)")) == count
+    page.locator('#takeover').tap()
+    page.wait_for_function("()=>commands.some(m=>m.csrf&&m.takeover===true)")
+    assert not errors, errors
+    print(f'Search stayed inside both arches with 24px gutters and settings baselines '
+          f'{baseline:g}px / {remote_baseline:g}px in all four states')
+    print(f'Headers use 42px targets and 19px icons with stroke 2. Right center x={remote_right["cx"]:g}px, '
+          f'y={remote_right["relativeY"]:g}px from each sheet top. Search SVG inset 11.5px on three sides.')
+    if output:
+        montage([search_shot, collapsed_shot, down_shot, right_shot, picker_shot],
+                output / '02-search-morph-and-gestures.png')
+        montage([collapsed_shot, search_shot, dark_search_shot, picker_shot],
+                output / '04-search-arch-clearance.png')
+        montage(bar_shots, output / '05-dynamic-bar-morph.png')
+        frames = []
+        start = recording[0][0]
+        for index, (timestamp, image) in enumerate(recording):
+            if index and timestamp-recording[index-1][0] > .27:
+                start += timestamp-recording[index-1][0]-.27
+            target = round((timestamp-start)*24)
+            if target < len(frames):
+                continue
+            frame = Image.open(BytesIO(image)).convert('RGB').quantize(colors=40)
+            if frames:
+                frames.extend([frames[-1]] * (target-len(frames)))
+            frames.append(frame)
+        frames[0].save(output / '03-item211-interactions.gif', save_all=True,
+                       append_images=frames[1:], duration=[50 if i%6 == 5 else 40 for i in range(len(frames))],
+                       loop=0, optimize=True)
+    context.close()
+    print('Item 211 Chrome navigation, gestures, input and continuity passed')
+    return settings_shots
+
+
+if __name__ == '__main__':
+    destination = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    if destination:
+        destination.mkdir(parents=True, exist_ok=True)
+    with browser_session(sys.argv[1]) as chrome:
+        check_arrow_release_with_late_ack(chrome)
+        check_arrow_tap_after_other_hold(chrome)
+        print('Arrow repeats stop on release and the next direction tap sends once')
+        check_private_media(chrome)
+        check_protected_switch(chrome)
+        check_cancelled_switch(chrome)
+        check_host_protection_during_rollback(chrome)
+        check_view_only_while_host_locked(chrome)
+        check_stale_host_protection_after_recovery(chrome)
+        photos = exercise(chrome, destination)
+        check_feel(chrome, destination, photos)

@@ -2019,6 +2019,7 @@ fn dispatch_authenticated(
                             "middleButton",
                             "xButtons",
                             "horizontalWheel",
+                            "fineWheel",
                             "multiClick",
                         ]
                         .into_iter()

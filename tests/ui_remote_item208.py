@@ -16,7 +16,7 @@ from sync_mobile_assets import sync_public
 
 
 @contextmanager
-def workspace(browser, theme='light', reduced='no-preference', scale=1):
+def workspace(browser, theme='light', reduced='no-preference', scale=1, *, enter=True, batch3=False):
     """Serve the ordinary remote page with synthetic windows and JPEG frames."""
     with fixture(True) as host:
         host.paths.resources = host.paths.data / 'resources'
@@ -50,13 +50,14 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1):
             names = {'fixture': 'Terminal', 'chrome': 'Browser', 'orca': 'Notes'}
             background = '#1b2026' if dark else '#f4f6fa'
             ink = '#f0f4f8' if dark else '#202732'
-            image = Image.new('RGB', (960, 600), background)
+            width, height = (800, 700) if batch3 and target == 'orca' else (960, 600)
+            image = Image.new('RGB', (width, height), background)
             draw = ImageDraw.Draw(image)
             regular = ImageFont.truetype('consola.ttf', 26)
             small = ImageFont.truetype('consola.ttf', 21)
-            draw.rectangle((0, 0, 960, 53), fill='#313944' if dark else '#dce4f0')
+            draw.rectangle((0, 0, width, 53), fill='#313944' if dark else '#dce4f0')
             draw.text((24, 14), names.get(target, 'Desktop'), font=regular, fill=ink)
-            draw.text((851, 14), '-  □  ×', font=regular, fill=ink)
+            draw.text((width-109, 14), '-  □  ×', font=regular, fill=ink)
             if dark:
                 for i, line in enumerate([
                     ('C:\\Projects\\ChatGPTnx> python check.py', ink),
@@ -67,9 +68,9 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1):
                 ]):
                     draw.text((42, 105 + i * 64), line[0], font=regular, fill=line[1])
             else:
-                draw.rounded_rectangle((45, 93, 911, 151), radius=18, fill='#e4ebf5')
+                draw.rounded_rectangle((45, 93, width-49, 151), radius=18, fill='#e4ebf5')
                 draw.text((69, 110), 'Local workspace  /  Preview', font=small, fill='#3c526b')
-                draw.rounded_rectangle((45, 180, 911, 549), radius=16, fill='#ffffff', outline='#dce4f0', width=2)
+                draw.rounded_rectangle((45, 180, width-49, height-51), radius=16, fill='#ffffff', outline='#dce4f0', width=2)
                 draw.text((80, 219), 'Workspace overview', font=regular, fill=ink)
                 for i, line in enumerate(['Assets and source files', 'Preview is ready', 'Local connection available']):
                     draw.text((80, 297 + i * 60), line, font=small, fill='#3c526b')
@@ -87,9 +88,27 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1):
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.set_default_timeout(4500)
         try:
-            page.goto(host.url)
-            choose(page, 'Terminal', 'fixture')
-            expect(page.locator('#keyboard')).to_be_enabled()
+            if batch3:
+                def fine_wheel(route):
+                    response = route.fetch()
+                    body = response.json()
+                    if response.ok:
+                        body.setdefault('capabilities', {})['fineWheel'] = True
+                    route.fulfill(response=response, json=body)
+                page.route('**/v2/session', fine_wheel)
+            response = page.goto(host.url, wait_until='domcontentloaded')
+            assert response and response.ok, f'Mobile document HTTP status: {response.status if response else "missing"}'
+            page.locator('#switchMotion').wait_for(state='attached')
+            page.evaluate("""()=>{
+              const layer=document.querySelector('#switchMotion');
+              window.firstHand=false;
+              new MutationObserver(()=>window.firstHand ||= !layer.hidden).observe(layer,{attributeFilter:['hidden']});
+            }""")
+            if enter:
+                choose(page, 'Terminal', 'fixture')
+                expect(page.locator('#keyboard')).to_be_enabled()
+                assert not page.evaluate('firstHand'), 'The landing selection played a hand animation'
+                page.locator('#bar').evaluate('bar=>Promise.allSettled(bar.getAnimations().map(a=>a.finished))')
             yield page, host
             assert not errors, errors
         finally:
@@ -136,24 +155,23 @@ def wait_for_zoom(page, scale):
 def focus(page, reduced=False):
     pad = page.locator('#trackpad')
     bounds = pad.bounding_box()
-    x, y = bounds['x'] + 81, bounds['y'] + 124
+    x, y = bounds['x'] + 81, bounds['y'] + bounds['height']*.53
     layout = pad.bounding_box()
     stage_frame = zoom_state(page)['frame']
     event = touch(page)
-    event('Start', (x, y))
-    page.evaluate("""()=>document.addEventListener('pointermove',()=>{
+    page.evaluate("""()=>{
       const path=document.querySelector('#pointer path');
       const tip=new DOMPoint(2,2).matrixTransform(path.getScreenCTM());
       window.precisionAnchor=[tip.x,tip.y];
-    },{once:true})""")
-    event('Move', (x+29, y-12))
+    }""")
+    event('Start', (x, y), (x+58, y))
     if not reduced:
         page.wait_for_function("""()=>{
           const z=new DOMMatrix(getComputedStyle(document.querySelector('#plane')).transform).a;
           return z>1.08&&z<1.78;
         }""")
     expect(page.locator('#focusZoom')).to_be_visible()
-    wait_for_zoom(page, 1.8)
+    wait_for_zoom(page, 2)
     after = zoom_state(page)
     anchor = page.evaluate('precisionAnchor')
     assert all(abs(current-original)<1.5 for current,original in zip(after['tip'],anchor)), (anchor, after)
@@ -176,10 +194,8 @@ def check_focus(browser):
                   const bar=document.querySelector('#bar').getBoundingClientRect();
                   return eye.top-stage.bottom>4&&bar.top-eye.bottom>4;
                 }""")
-            event('Move', (x+155, y+8))
-            wait_for_zoom(page, 1)
-            event('Move', (x+29, y-12))
             event('End')
+            wait_for_zoom(page, 1)
             event, x, y = focus(page, reduced == 'reduce')
             event('End')
             wait_for_zoom(page, 1)
@@ -272,6 +288,7 @@ def switch_samples(page):
 
 def expect_switch_clean(page):
     expect(page.locator('#switchMotion')).to_be_hidden()
+    expect(page.locator('#switchStill')).to_be_hidden()
     expect(page.locator('.switch-seam')).to_have_attribute('hidden', '')
     expect(page.locator('.switch-shadow')).to_have_attribute('hidden', '')
     expect(page.locator('.switch-symbol')).to_be_empty()
@@ -310,14 +327,14 @@ def expect_hand_artwork(page, theme):
 
 def grip_style(page, theme):
     grip=page.locator('#split')
-    color,opacity=('rgb(207, 207, 207)','0.78') if theme=='dark' else ('rgb(26, 26, 26)','0.88')
+    color='rgb(207, 207, 207)' if theme=='dark' else 'rgb(26, 26, 26)'
     assert grip.evaluate("""(grip,color)=>{
       return [grip,document.querySelector('#filmstripTray .sh-handle')].every(node=>{
         const s=getComputedStyle(node,'::before');
-        return s.width==='44px'&&s.height==='4.5px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
+        return s.width==='28px'&&s.height==='4px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
       });
     }""",color)
-    expect_grip_opacity(page,opacity)
+    expect_grip_opacity(page,'1')
 
 
 def expect_grip_opacity(page,value):
@@ -333,6 +350,7 @@ def check_switch(browser):
         choose(page, 'Browser', 'chrome', open_picker=True)
         page.wait_for_function('()=>heldSwitch')
         expect(page.locator('#switchMotion')).to_be_visible()
+        assert 1320 <= page.locator('.switch-hand').evaluate('h=>h.getAnimations()[0].effect.getTiming().duration') <= 1400
         expect_hand_artwork(page, 'light')
         expect_grip_opacity(page,'0')
         page.wait_for_function("""()=>getComputedStyle(document.querySelector('#filmstripTray .sh-handle'),
@@ -350,7 +368,7 @@ def check_switch(browser):
         assert charge['originalOpacity'] < .1 and crossing['originalOpacity'] < .1, motion
         assert 13 <= charge['iconY']-attach['iconY'] <= 15 and .91 < charge['scaleY'] < .93, motion
         assert .94 < charge['handScaleY'] < .96 and 1.04 < crossing['handScaleY'] < 1.06, motion
-        assert charge['iconY']-fast['iconY'] > 56, motion  # More than 56 CSS px in the first 40 ms of the throw.
+        assert charge['iconY']-fast['iconY'] > 56, motion  # First 54 ms of the throw.
         assert crossing['iconTop'] < crossing['seam'] and crossing['handY'] < crossing['frameBottom'], motion
         assert motion['0.9']['handOpacity'] < .1 and motion['0.9']['iconY'] < crossing['iconY'], motion
         start, opening, left, right, peak, end = (
@@ -384,7 +402,7 @@ def check_switch(browser):
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         expect_switch_clean(page)
-        expect_grip_opacity(page,'0.88')
+        expect_grip_opacity(page,'1')
         expect(original).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Browser')
@@ -417,7 +435,7 @@ def check_switch(browser):
         expect_hand_artwork(page, 'dark')
         expect_grip_opacity(page,'0')
         expect_switch_clean(page)
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
     with workspace(browser, theme='dark', reduced='reduce') as (page, host):
         host.frame_delay = .38
         page.evaluate("""()=>{
@@ -432,14 +450,13 @@ def check_switch(browser):
         expect_switch_clean(page)
         expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         expect(page.locator('#filmstripTray')).to_be_hidden()
-        page.wait_for_function("()=>pictureAnimations.length===1")
-        assert page.evaluate('()=>pictureAnimations') == [dict(duration=120, frames=[dict(opacity=0), dict(opacity=1)])]
+        assert page.evaluate('()=>pictureAnimations') == []
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
         expect(page.locator('.seam-stars')).to_have_css('display','none')
         assert host.targets[-1] == 'chrome'
-        print('reduced motion uses only the matching window picture fade', flush=True)
+        print('reduced motion presents the next ready picture immediately', flush=True)
 
 
 def check_reduced_motion_mid_switch(browser):
@@ -454,7 +471,7 @@ def check_reduced_motion_mid_switch(browser):
               const [reveal]=plane.getAnimations();
               if(!hand)return false;
               if(duringReveal ? !reveal||getComputedStyle(plane).clipPath==='none'
-                              : !plane.classList.contains('switch-concealed'))return false;
+                              : !plane.classList.contains('switch-concealed')||document.querySelector('#plane canvas').hidden)return false;
 
               // Hold the current frame so elapsed time cannot end either animation.
               const artwork=layer.getAnimations({subtree:true});
@@ -465,7 +482,7 @@ def check_reduced_motion_mid_switch(browser):
             }""", arg=during_reveal)
             page.emulate_media(reduced_motion='reduce')
             expect_switch_clean(page)
-            expect_grip_opacity(page,'0.88')
+            expect_grip_opacity(page,'1')
             expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
             assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
             state = page.evaluate("""()=>{
@@ -641,11 +658,11 @@ def check_seam_eyes(browser):
 
         expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=27500)
         expect(eyes.locator('.seam-eyes-expression')).to_have_css('animation-name','seam-breathe')
-        expect_grip_opacity(page,'0.42')
+        expect_grip_opacity(page,'1')
         page.wait_for_function("()=>getComputedStyle(document.querySelector('.seam-eyes-lids span'),'::after').opacity>.5")
         event('Start',(x,y))
         expect(eyes).to_have_attribute('data-expression','rest')
-        expect_grip_opacity(page,'0.88')
+        expect_grip_opacity(page,'1')
         event('End')
 
         # Watch production frames without seeking the retreat or the hand animation.
@@ -756,11 +773,12 @@ def check_landscape_eyes(browser):
         grip=page.locator('#split')
         expect(grip).to_have_attribute('aria-orientation','vertical')
         expect(eyes).to_have_css('opacity','1')
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
         seam_geometry(page,wide=True)
-        assert grip.evaluate("""grip=>{
+        page.wait_for_function("""()=>{
+          const grip=document.querySelector('#split');
           const style=getComputedStyle(grip,'::before');
-          return style.width==='4.5px'&&style.height==='44px'&&style.backgroundColor==='rgb(207, 207, 207)';
+          return style.width==='4px'&&style.height==='28px'&&style.backgroundColor==='rgb(207, 207, 207)';
         }""")
         start=eyes.bounding_box()['x']
         grip.dblclick()
@@ -793,10 +811,10 @@ def check_landscape_eyes(browser):
 
         tap_seam_eyes(page)
         expect(eyes).to_have_attribute('data-expression','sleep',timeout=28000)
-        expect_grip_opacity(page,'0.42')
+        expect_grip_opacity(page,'1')
         page.mouse.move(x+10,y+10)
         expect(eyes).to_have_attribute('data-expression','rest')
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
 
         choose(page,'Browser','chrome',open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
@@ -804,7 +822,7 @@ def check_landscape_eyes(browser):
         expect_grip_opacity(page,'0')
         expect_switch_clean(page)
         expect(eyes).to_have_css('opacity','1')
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
         seam_geometry(page,wide=True)
 
         page.locator('#work').evaluate("work=>work.style.setProperty('--side-gap','17px')")

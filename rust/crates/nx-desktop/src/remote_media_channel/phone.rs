@@ -379,13 +379,21 @@ pub(super) fn phone_events(value: &Json) -> io::Result<Vec<Event>> {
         "double_click" => events.extend([Event::Click(0), Event::Click(0)]),
         "triple_click" => events.extend([Event::Click(0), Event::Click(0), Event::Click(0)]),
         "wheel" => {
-            let ticks = value
-                .int_at("value")
-                .filter(|ticks| (-4..=4).contains(ticks) && *ticks != 0)
-                .ok_or(invalid)? as i16;
+            let delta = if value.get("wheelDelta").is_some() {
+                value
+                    .int_at("wheelDelta")
+                    .filter(|delta| (-480..=480).contains(delta))
+            } else {
+                value
+                    .int_at("value")
+                    .filter(|ticks| (-4..=4).contains(ticks))
+                    .map(|ticks| ticks * 120)
+            }
+            .filter(|delta| *delta != 0)
+            .ok_or(invalid)? as i16;
             events.push(match value.str_at("axis") {
-                None | Some("vertical") => Event::Wheel(ticks * 120),
-                Some("horizontal") => Event::HorizontalWheel(ticks * 120),
+                None | Some("vertical") => Event::Wheel(delta),
+                Some("horizontal") => Event::HorizontalWheel(delta),
                 _ => return Err(invalid.into()),
             });
         }
@@ -409,6 +417,29 @@ pub(super) fn phone_events(value: &Json) -> io::Result<Vec<Event>> {
         _ => return Err(invalid.into()),
     }
     Ok(events)
+}
+
+#[test]
+fn fine_wheel_units_preserve_direction_and_legacy_notches() {
+    let mut message = Json::parse_bytes(br#"{"type":"wheel","x":0,"y":0,"value":-2}"#).unwrap();
+    assert!(matches!(
+        phone_events(&message).unwrap().last(),
+        Some(Event::Wheel(-240))
+    ));
+    message.set("wheelDelta", Json::Int(19));
+    assert!(matches!(
+        phone_events(&message).unwrap().last(),
+        Some(Event::Wheel(19))
+    ));
+    message.set("axis", "horizontal".into());
+    assert!(matches!(
+        phone_events(&message).unwrap().last(),
+        Some(Event::HorizontalWheel(19))
+    ));
+    for invalid in [Json::Null, Json::Int(0), Json::Int(481), Json::Int(-481)] {
+        message.set("wheelDelta", invalid);
+        assert!(phone_events(&message).is_err());
+    }
 }
 
 #[test]
