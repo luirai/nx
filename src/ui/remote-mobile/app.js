@@ -1,5 +1,6 @@
+import {icon} from './icons.js?v=__NXV__';
 import './notifications.js?v=__NXV__';
-import {surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
+import {announcePill,clearPill,surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
 import {render} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
@@ -33,23 +34,18 @@ function clearScan(attempt){
 }
 const $=s=>document.querySelector(s);
 const {failure}=globalThis.NXNotifications;
-let noticeTimer;
-function note(message,persistent=false){
-  const toast=$('#notice');
-  const text=message;
-  clearTimeout(noticeTimer);
-  const card=$('#stateCard');
-  if(persistent||!online){
-    card.hidden=false;
-    $('#stateText').textContent=text||'正在连接电脑…';
-    $('#retry').hidden=!['网络异常','请求超时'].includes(text);
-  }
-  toast.textContent=persistent||!online||(!card.hidden&&$('#stateText').textContent===text)?'':text;
-  if(toast.textContent)noticeTimer=setTimeout(()=>toast.textContent='',3500);
+function note(text,persistent=false){
+  if(!text){clearPill('status');return}
+  announcePill({text,...(persistent?{kind:'connection',key:'control',persistent:true,feel:'search'}:{})});
 }
 const themeKey='nx-mobile-appearance';
 const theme=matchMedia('(prefers-color-scheme: dark)');
 const themeChoice=segmentedChoice($('#theme'),applyTheme);
+const themeButton=$('#homeTheme');
+themeButton.onclick=()=>{
+  const next=document.documentElement.dataset.appearance==='dark'?'light':'dark';
+  themeChoice.set(next);applyTheme(next);
+};
 function applyTheme(choice){
   try{localStorage.setItem(themeKey,choice)}catch{}
   syncTheme();
@@ -57,6 +53,13 @@ function applyTheme(choice){
 function syncTheme(){
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
+  if(themeButton.dataset.appearance!==next){
+    themeButton.dataset.appearance=next;
+    themeButton.title=next==='dark'?'切换到浅色':'切换到深色';
+    themeButton.setAttribute('aria-label',themeButton.title);
+    themeButton.replaceChildren(icon(next==='dark'?'sun':'moon'));
+    motion(themeButton.firstChild,[{opacity:.55,transform:'rotate(-12deg)'},{opacity:1,transform:'none'}],'--dur-ui');
+  }
   if(root.dataset.appearance===next)return;
   root.dataset.appearance=next;
   // Keep the live picture at its original brightness during a theme change.
@@ -157,7 +160,7 @@ async function post(path,data){
 }
 function socket(path,hello={}){
   const s=relay?channel(path):new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/v2/'+path);
-  s.onopen=()=>s.send(JSON.stringify({...hello,csrf:session.csrf}));
+  s.onopen=()=>s.send(JSON.stringify({...(typeof hello==='function'?hello():hello),csrf:session.csrf}));
   return s;
 }
 function command(data){return ws?.readyState===1&&ws.send(JSON.stringify(data))!==false}
@@ -244,6 +247,7 @@ function listRecovery(current){
 function disconnect(s,again,preserve=again){
   if(s!==ws)return;
   win.stopFiles();
+  win.resetNotifications();
   cancelProbe();
   ++generation;
   listRequests?.reset();
@@ -256,32 +260,43 @@ function disconnect(s,again,preserve=again){
   showRoute();$('#link').classList.remove('live');
   if(last&&session)status(last);
   if(again&&!document.hidden){
-    boot.show('network');
+    if($('#screen').hidden)boot.show('network');
+    else note('正在重连电脑…',true);
     retryControl();
   }
 }
 function connect(){
-  if(document.hidden||ws||busy)return;
-  const s=ws=socket('control',{...win.hello(),...(takeover?{takeover:true}:{})});
+  if(lifecycleHidden()||ws||busy)return;
+  const takeoverRequested=takeover;
+  const s=ws=socket('control',()=>({...win.hello(),...(takeoverRequested?{takeover:true}:{})}));
   takeover=false;
   const identity=session,epoch=generation;
   const current=()=>s===ws&&session===identity&&generation===epoch;
   listRequests=listRecovery(()=>current()&&!document.hidden&&stoppedSession!==identity.csrf);
-  let overflow=false,lastErrorAt=0;
+  let overflow=false,lastErrorAt=0,lastRoute=route();
   received=Date.now();
-  s.onroutechange=()=>{
-    if(!current())return;
+  s.onroutechange=event=>{
+    if(!current()||event?.routeGeneration!==undefined&&event.routeGeneration!==s.routeGeneration)return;
+    cancelProbe();
     received=Date.now();
     win.transport(false);win.transport(true);
+    const next=route();
+    if(online&&next!==lastRoute&&next==='局域网直连')announcePill({text:'已切回局域网',icon:'network'});
+    lastRoute=next;
     showRoute();
+    scheduleLifecycle();
   };
   s.onmessage=e=>{
-    if(!current())return;
-    received=Date.now();
+    if(!current()||e.routeGeneration!==undefined&&e.routeGeneration!==s.routeGeneration)return;
     const m=JSON.parse(e.data);
-    if(m.type==='pong'&&probe&&m.nonce===probe.nonce){
+    const isProbe=m.type==='pong'&&m.nonce!==undefined;
+    if(isProbe&&(!currentProbe(probe)||m.nonce!==probe.nonce))return;
+    received=Date.now();
+    if(isProbe){
       cancelProbe();
+      win.message(m);
       win.resumeMedia();
+      return;
     }
     if(document.hidden&&m.type==='list'&&!m.stopped&&!['stopped','readonly'].includes(m.note))return;
     // A failed catalog refresh does not change the active target.
@@ -309,8 +324,10 @@ function connect(){
       stoppedSession=session.csrf;
       checking=false;
       win.leave(true);
+      clearPill('control');
       note('');
     }else if(m.type==='busy'){
+      clearPill('control');
       setBusy(true);disconnect(s,false,true);showWorkspace();return;
     }else if(m.type==='revoked'&&stoppedSession!==session.csrf){
       win.forgetDrafts();
@@ -337,7 +354,8 @@ function connect(){
       const reconnected=!online&&last&&!checking&&!stopped;
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
-      if(reconnected&&!win.announce({text:'已重连',icon:'check'}))note('连接已恢复');
+      if(reconnected)announcePill({text:'连接已恢复',icon:'check',feel:'smile'});
+      if(!stopped)clearPill('control');
       retryCount=0;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
@@ -356,7 +374,7 @@ function connect(){
       else listRequests.reset();
       overflow=false;
       const allowed=session.write===true&&m.supported===true;
-      if(!allowed)m.windows=[];
+      if(!allowed){m.windows=[];m.trayApps=[]}
       else {
         // Earlier Rust desktops sent title only. Preserve the opaque target id.
         const rows=m.windows;
@@ -365,7 +383,7 @@ function connect(){
             const label=[w.label,w.title].find(s=>typeof s==='string'&&s.trim());
             return {...w,label:label?.trim()||'未命名窗口'};
           });
-        if(rows.length&&!m.windows.length)m.note='error';
+        if(rows.length&&!m.windows.length&&!m.trayApps?.length)m.note='error';
       }
       if(session.write===false)m.note='readonly';
       else if(session.write!==true)m.note='error';
@@ -373,7 +391,7 @@ function connect(){
       checking=false;
       $('#permission').hidden=true;
       win.message(m);
-      if(allowed)win.transport?.(true);
+      if(allowed){win.transport?.(true);scheduleLifecycle()}
       if(allowed)ownership?.postMessage('controlling');
       $('#permission').hidden=!allowed||!m.windows.length;
       $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
@@ -385,7 +403,7 @@ function connect(){
   const opened=Date.now();
   let sent=0,requested=false;
   ping=setInterval(()=>{
-    if(s!==ws||document.hidden)return;
+    if(s!==ws||lifecycleHidden())return;
     const elapsed=Date.now()-opened;
     if(online&&Date.now()-received>=3500&&s.recoverDirect?.()){received=Date.now();return}
     if(Date.now()-received>=11000||(!online&&elapsed>=11000))return disconnect(s,true);
@@ -399,15 +417,16 @@ function connect(){
   },250);
   s.onerror=s.onclose=e=>{
     if(s!==ws)return;
-    if(e?.code===4009){setBusy(true);disconnect(s,false,true);showWorkspace();return}
+    if(e?.routeGeneration!==undefined&&e.routeGeneration!==s.routeGeneration)return;
+    if(e?.code===4009&&e.side!=='frames'){setBusy(true);disconnect(s,false,true);showWorkspace();return}
     disconnect(s,true);
   };
 }
 async function recover(){
-  if(document.hidden||ws||pairing||!sessionWanted||busy||navigator.onLine===false)return;
+  if(lifecycleHidden()||ws||pairing||!sessionWanted||busy)return;
   clearTimeout(retry);
   const epoch=++generation,attempt=scan;
-  const current=()=>epoch===generation&&!document.hidden&&currentScan(attempt);
+  const current=()=>epoch===generation&&!lifecycleHidden()&&currentScan(attempt);
   try{
     const previous=attempt.ticket&&await recoverSavedRoute();
     if(!current())return;
@@ -432,7 +451,8 @@ async function recover(){
       if(relay)useScanGrant(attempt.key);
       await startPairing(attempt);
     }else{
-      connectionState(e);
+      if($('#screen').hidden||e.terminal||e.unpaired)connectionState(e);
+      else note('正在重连电脑…',true);
       if(!e.terminal&&!e.unpaired)retryControl();
       else {
         if(e.terminal)clearScan(attempt);
@@ -450,33 +470,68 @@ function retryConnection(){
   recover();
 }
 $('#retry').onclick=retryConnection;
-function hide(){
-  cancelProbe();clearTimeout(retry);
-  listRequests?.reset();
-  $('#windowSearch').blur();
-  win.pauseMedia();
+let pageAway=false,pickerOpen=false,lifecycleTimer,hideSince,lastProbe;
+function lifecycleHidden(){
+  return pageAway||pickerOpen||document.hidden||navigator.onLine===false;
 }
-function resume(){
-  if(document.hidden||!sessionWanted||busy||navigator.onLine===false)return;
+function currentProbe(request){
+  return request&&probe===request&&request.socket===ws&&request.generation===generation&&
+    request.routeGeneration===ws?.routeGeneration&&!lifecycleHidden();
+}
+function resumeLifecycle(){
+  if(lifecycleHidden()||!sessionWanted||busy)return;
   if(!ws){win.resumeMedia();recover();return}
-  if(probe||!win.needsResume)return;
-  if(!win.continuity){
-    win.resumeMedia();received=Date.now();
-    if(!online)requestWindows();
+  if(!online||probe)return;
+  const recentlyProbed=lastProbe?.socket===ws&&lastProbe.generation===generation&&
+    lastProbe.routeGeneration===ws.routeGeneration&&Date.now()-lastProbe.at<3500;
+  if(win.continuity&&!recentlyProbed&&(Date.now()-received>=3500||win.staleMedia)){
+    const socket=ws,nonce=++probeSerial;
+    if(!command({...win.heartbeat(),nonce,transportGeneration:generation,routeGeneration:socket.routeGeneration??0})){
+      disconnect(socket,true);return;
+    }
+    const request=probe=lastProbe={socket,nonce,generation,routeGeneration:socket.routeGeneration,at:Date.now()};
+    request.timer=setTimeout(()=>{
+      if(!currentProbe(request))return;
+      disconnect(socket,true);
+    },1100);
     return;
   }
-  const s=ws,nonce=++probeSerial;
-  if(!command({...win.heartbeat(),nonce})){disconnect(s,true);return}
-  probe={nonce,timer:setTimeout(()=>{win.resumeMedia();disconnect(s,true)},1100)};
+  win.resumeMedia();
 }
-addEventListener('pagehide',hide);
-addEventListener('pageshow',e=>{if(e.persisted){syncTheme();resume()}});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();else{syncTheme();resume()}});
-addEventListener('focus',resume);
-addEventListener('online',resume);
-addEventListener('offline',()=>{hide();if(ws)disconnect(ws,false,true)});
-document.addEventListener('nx-picker-pause',hide);
-document.addEventListener('nx-picker-resume',resume);
+function scheduleLifecycle(){
+  clearTimeout(lifecycleTimer);
+  if(lifecycleHidden()){
+    if(hideSince===undefined){
+      hideSince=performance.now();
+      cancelProbe();lastProbe=null;clearTimeout(retry);
+      listRequests?.reset();
+      $('#windowSearch').blur();
+      win.pauseMedia();
+    }
+    lifecycleTimer=setTimeout(()=>{
+      if(lifecycleHidden())win.pauseMedia(true);
+    },Math.max(0,260-(performance.now()-hideSince)));
+  }else{
+    hideSince=undefined;
+    lifecycleTimer=setTimeout(resumeLifecycle,70);
+  }
+}
+addEventListener('pagehide',()=>{pageAway=true;scheduleLifecycle()});
+addEventListener('pageshow',()=>{pageAway=false;syncTheme();scheduleLifecycle()});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden)syncTheme();
+  scheduleLifecycle();
+});
+addEventListener('blur',()=>win.interruptGesture());
+addEventListener('focus',scheduleLifecycle);
+addEventListener('online',scheduleLifecycle);
+addEventListener('offline',()=>{
+  scheduleLifecycle();
+  if(ws)disconnect(ws,false,true);
+  note('正在重连电脑…',true);
+});
+document.addEventListener('nx-picker-pause',()=>{pickerOpen=true;scheduleLifecycle()});
+document.addEventListener('nx-picker-resume',()=>{pickerOpen=false;scheduleLifecycle()});
 // A read/write transaction serializes the first scan across tabs. A browser
 // with disabled storage can still finish a single open pairing.
 function createPairingProof(){

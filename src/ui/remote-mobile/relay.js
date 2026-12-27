@@ -259,6 +259,7 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
 // The relay authenticates the SDP fingerprints. Move the control lease only
 // after the desktop confirms the transfer on the ordered DTLS channel.
 let live,cloudFrames,retryAt=0,nextLane='wifi';
+const lifecycle=body=>['mediaPause','mediaResume'].includes(body?.type)||body?.type==='ping'&&body.nonce!==undefined;
 const lowPriority=type=>['painted','framePing'].includes(type);
 const releases=type=>['leave','release','releaseTargetInput','mouse_up'].includes(type);
 const input=body=>body&&!releases(body.type)&&(body.leaseId||['acquire','resume'].includes(body.type));
@@ -307,8 +308,8 @@ function negotiate(control,csrf,retire,fail){
           wire(pc,ch);
           beat=setInterval(()=>send({op:'beat'}),900);
           if(leaving)send({op:'control',body:leaving});
-          frame?.close();
-          control.onroutechange?.();
+          frame?.close({reason:'route_change'});
+          control.routeChanged();
           send({op:'control',body:{type:'windows'}});
           later();
         }
@@ -368,7 +369,7 @@ function negotiate(control,csrf,retire,fail){
         taking=false;live=api;
         retire();probe();
         cloudFrames?.close();
-        control.onroutechange?.();
+        control.routeChanged();
         send({op:'control',body:{type:'windows'}});
       }else if(live===api){
         if(m.op==='standby'){
@@ -381,7 +382,7 @@ function negotiate(control,csrf,retire,fail){
         else if(m.op==='closed'){if(frame?.id===m.id)frame.close()}
         else {
           if(m.type==='released'&&m.left)leaving=null;
-          control.onmessage?.({data});
+          control.onmessage?.({data,routeGeneration:control.routeGeneration});
         }
       }
       return;
@@ -412,7 +413,7 @@ function negotiate(control,csrf,retire,fail){
     media.binaryType='arraybuffer';
     media.onmessage=e=>{
       if(pc!==peer||changing)return;
-      try{receive(new Uint8Array(e.data))}catch{frame?.close()}
+      try{receive(new Uint8Array(e.data))}catch{parts=[]}
     };
     media.onclose=media.onerror=()=>{if(pc===peer&&!changing)retry()};
     return media;
@@ -475,12 +476,12 @@ function negotiate(control,csrf,retire,fail){
       frame?.close();
       let first=true;
       const id=++serial;
-      const f=frame={id,readyState:0,
-        close(){
+      const f=frame={id,readyState:0,routeGeneration:control.routeGeneration,
+        close(event={}){
           if(f.readyState===3)return;
           f.readyState=3;
           if(frame===f){frame=null;parts=[];if(live===api&&!first)send({op:'close',id})}
-          queueMicrotask(()=>f.onclose?.());
+          queueMicrotask(()=>f.onclose?.({code:1000,side:'frames',routeGeneration:f.routeGeneration,...event}));
         },
         send(value){
           if(frame!==f||live!==api)return;
@@ -513,12 +514,18 @@ export function channel(path) {
     waiting = 0,
     waitingBytes = 0;
   const fail = () => {
+    if(client.readyState===3)return;
     client.close();
-    client.onerror?.();
+    client.onclose?.({code:1006,side:path,routeGeneration:client.routeGeneration,reason:'transport'});
   };
   let direct,csrf,retired=false,waitingLeave;
   const client = {
     readyState: 0,
+    routeGeneration:0,
+    routeChanged(){
+      ++client.routeGeneration;
+      client.onroutechange?.({routeGeneration:client.routeGeneration});
+    },
     recoverDirect(){return retired&&direct?.recover()},
     close() {
       direct?.close();
@@ -533,7 +540,7 @@ export function channel(path) {
       if(direct?.taking&&ws.readyState!==1)return false;
       if(path==='control'&&tx===0&&!csrf)csrf=body.csrf;
       if((lowPriority(type)||input(body))&&(pending>=4||ws.bufferedAmount>65536))return false;
-      if(pending>=24&&!releases(type))return false;
+      if(pending>=24&&!releases(type)&&!lifecycle(body))return false;
       if(pending>=32||ws.bufferedAmount>1024*1024){fail();return false}
       pending++;
       const at = Date.now();
@@ -550,14 +557,13 @@ export function channel(path) {
       return true;
     },
   };
-  ws.onclose = () => {
-    if(retired||direct?.taking)return;
+  ws.onclose = event => {
+    if(client.readyState===3||retired||direct?.taking&&event.code!==4009)return;
     if(cloudFrames===client)cloudFrames=null;
     direct?.close();
     client.readyState = 3;
-    client.onclose?.();
+    client.onclose?.({code:event.code,reason:event.reason,wasClean:event.wasClean,side:path,routeGeneration:client.routeGeneration});
   };
-  ws.onerror = ()=>{if(!retired&&!direct?.taking)fail()};
   ws.onmessage = (e) => {
     if(retired)return;
     waitingBytes+=e.data.byteLength;
@@ -591,7 +597,7 @@ export function channel(path) {
           }
         }
         if (client.readyState === 1)
-          client.onmessage?.({ data: path === 'frames' ? b : text.decode(b) });
+          client.onmessage?.({data:path==='frames'?b:text.decode(b),routeGeneration:client.routeGeneration});
       })
       .catch(fail);
   };

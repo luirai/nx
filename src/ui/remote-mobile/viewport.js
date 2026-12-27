@@ -6,44 +6,86 @@ const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 
 // Presentation only: never delay cursor packets on painting or a layout read.
 function padFeedback(){
-  const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({canvas,ink:canvas.getContext('2d')}));
+  const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({
+    canvas,ink:canvas.getContext('2d'),side:canvas.dataset.side,center:0,gap:0
+  }));
   if(edges.some(({ink})=>!ink)||!window.ResizeObserver)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-  let width=0,height=0,position=0,goal=0,frame=0,last=0;
+  let width=0,height=0,position=0,goal=0,side,frame=0,last=0;
+  const work=$('#work');
+  let pairs=5;
+  function fitLeftRail(edge){
+    const r=parseFloat(getComputedStyle(work,'::before').borderTopLeftRadius);
+    if(!r||!height)return;
+    const sheet=work.getBoundingClientRect(),rail=edge.canvas.getBoundingClientRect();
+    const extra=rail.left-$('#trackpad').getBoundingClientRect().left;
+    // Inset both quarter circles by the largest lifted dot plus antialiasing.
+    // Keep a straight rail, shortening it only if it cannot fit in the canvas.
+    const clearance=5.5*1.22/2+1;
+    const inset=d=>r-Math.sqrt(Math.max(0,(r-clearance)**2-Math.max(0,r-d)**2));
+    const margin=height/2-pairs*edge.gap;
+    const room=Math.min(rail.top-sheet.top,sheet.bottom-rail.bottom)+margin;
+    edge.x=Math.max(edge.x,Math.min(width-clearance,inset(room)-extra));
+    const end=inset(edge.x+extra);
+    const top=Math.max(margin,sheet.top+end-rail.top);
+    const bottom=Math.min(height-margin,sheet.bottom-end-rail.top);
+    edge.center=(top+bottom)/2;
+    edge.gap=Math.max(0,bottom-top)/(2*pairs);
+  }
   function paint(now){
     frame=0;
     if(!width||!height)return;
     const dt=Math.min(50,now-last);
     last=now;
     const remaining=goal-position;
-    position+=reduced.matches||Math.abs(remaining)<.025?remaining:remaining*(1-Math.exp(-dt/32));
-    const gap=Math.min(15,height/13),center=height*.52;
-    for(const {canvas,ink} of edges){
+    position+=reduced.matches||Math.abs(remaining)<.1?remaining:remaining*(1-Math.exp(-dt/36));
+    for(const {side:name,ink,x,center,gap,scale} of edges){
       ink.clearRect(0,0,width,height);
-      const x=canvas.dataset.side==='left'?15:width-15;
-      for(let i=-5;i<=5;i++){
-        const weight=Math.max(0,1-Math.abs(i-position)/1.9);
-        ink.fillStyle='rgba(24,24,24,'+(.19+weight*(position ? .66 : .18))+')';
+      if(!gap)continue;
+      const active=!reduced.matches&&name===side;
+      for(let i=-pairs;i<=pairs;i++){
+        const taper=(1-Math.abs(i)/pairs)**1.12;
+        const y=center+i*gap;
+        const distance=(y-position)/gap;
+        const lift=active?Math.exp(-.5*distance*distance):0;
+        ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
         ink.beginPath();
-        ink.arc(x,center+i*gap,1.65+weight*(position?1.15:.3),0,2*Math.PI);
+        ink.arc(x,y,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
         ink.fill();
       }
     }
     if(position!==goal)frame=requestAnimationFrame(paint);
   }
-  function drawTicks(lift=0){
-    goal=Math.max(-5,Math.min(5,lift/7));
+  function drawTicks(edge,y=0){
+    // The contact is measured from the canvas top, independent of where a
+    // stroke started. Read geometry only on pointerdown, never on each move.
+    const {center,gap}=edges.find(e=>e.side===edge)||edges[0];
+    const half=gap*pairs;
+    goal=center+Math.max(-half,Math.min(half,y-center));
+    if(edge!==side||!edge)position=goal;
+    side=edge;
     if(!frame)frame=requestAnimationFrame(paint);
   }
-  new ResizeObserver(()=>{
+  reduced.addEventListener('change',()=>{if(!frame)frame=requestAnimationFrame(paint)});
+  const observer=new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
     width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
-    for(const {canvas,ink} of edges){
+    // The keyboard and shortcut row can leave just 24px for the rail.
+    const compact=!$('#kbdSheet').inert&&height<78;
+    pairs=compact?Math.max(2,Math.floor(height/13)):5;
+    const gap=Math.min(15,height/(compact?2*pairs+2:13));
+    for(const edge of edges){
+      const {canvas,ink}=edge,left=edge.side==='left';
+      edge.x=left?15:width-15;edge.center=height/2;edge.gap=gap;
+      if(left)fitLeftRail(edge);
+      edge.scale=compact?Math.min(1,edge.gap/7):1;
       canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
       ink.setTransform(dpr,0,0,dpr,0,0);
     }
     drawTicks();
-  }).observe(edges[0].canvas);
+  });
+  observer.observe(edges[0].canvas);
+  observer.observe(work);
   return {drawTicks};
 }
 
@@ -550,14 +592,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const rect=direct()?null:origin.getBoundingClientRect();
     padWidth=rect?.width||0;
     // The initial contact owns the entire stroke, even outside the visible grip.
-    let edge;
+    let edge,edgeTop;
     if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3){
       const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
       const right=$('#edgeWheel').getBoundingClientRect();
+      edgeTop=left.top;
       if(e.clientX<=left.right)edge='left';
       else if(e.clientX>=right.left)edge='right';
     }
-    swipe={line:e.clientY,edge};
+    swipe={line:e.clientY,edge,edgeTop};
     gestureLease=controlled&&inputLease();
     if(gestureLease&&meta.size[0]>=2300&&e.pointerType==='touch'&&
        !matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -572,6 +615,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(swipe.edge){
       clearPrecision(false);
       track.dataset.edgeScroll=edge;
+      feedback?.drawTicks(edge,e.clientY-edgeTop);
       return;
     }
     if(gestureLease&&!secondary)hold=setTimeout(()=>{
@@ -594,7 +638,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       if(!moved&&Math.abs(e.clientY-start.clientY)<6)return;
       const previous=moved?prev.clientY:start.clientY;
       moved=true;
-      feedback?.drawTicks(e.clientY-start.clientY);
+      feedback?.drawTicks(swipe.edge,e.clientY-swipe.edgeTop);
       return scrollMove(e.clientY,previous,e.timeStamp);
     }
     if(two?.tap){
@@ -823,7 +867,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const dockHeight=dockRow.offsetHeight;
     if(dockHeight)page.style.setProperty('--dock-height',bounds.bottom-top-dockHeight>=198?dockHeight+'px':'0px');
     page.style.setProperty('--pad-top',(top-bounds.top)+'px');
-    page.style.setProperty('--pad-left',wide?(row.left-bounds.left-12)+'px':'0px');
+    page.style.setProperty('--pad-left',wide?(row.left-bounds.left)+'px':'0px');
     // A phone IME can resize the sheet *after* the initial focus scroll.
     const field=document.activeElement;
     if(dialog?.contains(field)&&field.matches('input,textarea')){
@@ -1013,7 +1057,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   });
   // Completing a transfer can disable the focused button and move focus to body.
   document.addEventListener('keydown',e=>{
-    if(!dialog||page.hidden||e.defaultPrevented)return;
+    if(!dialog||page.hidden||e.defaultPrevented||e.isComposing||e.keyCode===229)return;
     if(e.key==='Escape'){e.preventDefault();goBack()}
     if(e.key!=='Tab')return;
     const stops=[...dialog.querySelectorAll('button, input, a[href]')]

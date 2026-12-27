@@ -35,52 +35,301 @@ export function motion(node,frames,duration,ease='--ease-standard'){
   animation.finished.then(clear,clear);
 }
 
-export function announcePill({text,icon: symbol='info',onActivate}){
-  const bar=$('#bar');
-  const work=$('#work');
-  if(!text?.trim()||document.hidden||work.inert||
-      $('#screen').matches('[hidden],.landing,.immersive,:fullscreen'))return false;
-  bar.dispatchEvent(new CustomEvent('pillannounce',{detail:{text,symbol,onActivate}}));
+const islandPriorities={status:0,host:1,connection:2};
+const mouthRest='M2 7 Q14 7 26 7';
+const mouthSmall='M6.5 7 Q14 7 21.5 7';
+const mouthSmile='M6.5 6 Q14 11 21.5 6';
+const mouthEase='cubic-bezier(.35,0,.35,1)';
+const mouthPath=(d,offset)=>({d:`path("${d}")`,offset,easing:mouthEase});
+function expressionFrames(feel,start=0){
+  const peak={smile:mouthSmile,lock:'M6.5 8 Q14 4 21.5 8',
+    search:'M7 7 Q14 9 21 7',open:'M7 7 Q14 10 21 7'}[feel];
+  const at=t=>start+(1-start)*t;
+  return [mouthPath(mouthRest,0),...(start?[mouthPath(mouthRest,start)]:[]),
+    mouthPath(mouthSmall,at(.24)),mouthPath(peak,at(.49)),
+    mouthPath(mouthSmall,at(.75)),mouthPath(mouthRest,1)];
+}
+
+export function announcePill(entry){
+  if(!entry.text?.trim()||document.hidden||$('#screen').hidden)return false;
+  $('#island').dispatchEvent(new CustomEvent('pillannounce',{detail:entry}));
   return true;
 }
 
-function dynamicPill(control,split){
-  const pill=$('#dynamicPill'),status=$('#pillStatus'),bar=control.parentElement;
-  let timer,activate,press;
-  function dismiss(){
-    clearTimeout(timer);
-    delete control.dataset.announcing;
-    split.inert=false;
-    if(document.activeElement===pill)split.focus({preventScroll:true});
-    pill.inert=true;status.textContent='';
-    activate=press=null;
+export function clearPill(key,text){
+  $('#island').dispatchEvent(new CustomEvent('pillclear',{detail:{key,text}}));
+}
+
+async function decodeIcon(encoded,small=false){
+  const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+  const header=new DataView(bytes.buffer);
+  if(bytes.length<33||header.getUint32(8)!==13||header.getUint32(12)!==0x49484452)return;
+  const edge=header.getUint32(16);
+  if(edge!==header.getUint32(20)||edge>(small?512:128)||edge<(small?1:24)||
+      (!small&&edge!==24&&edge<32))return;
+  const data=new Blob([bytes],{type:'image/png'});
+  let image,uri;
+  try{
+    if(typeof createImageBitmap==='function'){
+      try{image=await createImageBitmap(data)}catch{}
+    }
+    if(!image){
+      image=new Image();
+      image.src=uri=URL.createObjectURL(data);
+      await image.decode();
+    }
+    if(image.width!==edge||image.height!==edge)return;
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=edge;
+    const ctx=canvas.getContext('2d');
+    ctx.drawImage(image,0,0);
+    // Detect low-contrast silhouettes once, at the source resolution.
+    // Leave the application's RGB and alpha untouched on either theme.
+    const pixels=ctx.getImageData(0,0,edge,edge).data;
+    let covered=0,pale=0,ink=0;
+    for(let i=0;i<pixels.length;i+=4){
+      const a=pixels[i+3];
+      covered+=a;
+      if(Math.min(pixels[i],pixels[i+1],pixels[i+2])>190)pale+=a;
+      if(Math.max(pixels[i],pixels[i+1],pixels[i+2])<88)ink+=a;
+    }
+    if(!covered)return;
+    const contrast=covered>=edge*edge*128?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
+    return {canvas,contrast};
+  }finally{
+    image?.close?.();
+    if(uri)URL.revokeObjectURL(uri);
   }
-  bar.addEventListener('pillannounce',({detail:{text,symbol,onActivate}})=>{
-    const focused=document.activeElement===split;
-    pill.replaceChildren(icon(symbol),el('',text,'span'));
-    activate=onActivate;press=null;
-    control.dataset.announcing='';
-    pill.inert=false;
-    if(focused)pill.focus({preventScroll:true});
-    split.inert=true;
-    status.textContent=text;
-    clearTimeout(timer);timer=setTimeout(dismiss,3500);
-    bar.dispatchEvent(new Event('seamreact'));
+}
+
+function appArtwork(name,url,className){
+  const badge=el(className,Array.from(name.trim())[0]?.toUpperCase()||'·','span');
+  badge.setAttribute('aria-hidden','true');
+  const prefix='data:image/png;base64,';
+  if(typeof url==='string'&&url.length<=100000&&url.startsWith(prefix+'iVBORw0KGgo'))
+    decodeIcon(url.slice(prefix.length),true).then(image=>{
+      if(image){badge.classList.add('has-artwork');badge.replaceChildren(image.canvas)}
+    }).catch(()=>{});
+  return badge;
+}
+
+function dynamicPill(){
+  const island=$('#island'),pill=$('#dynamicPill'),shape=$('#islandShape'),status=$('#pillStatus');
+  const bar=$('#bar'),split=$('#split'),mouth=$('#seamMouth path'),screen=$('#screen');
+  const tray=$('#filmstripTray'),home=$('#windowHome'),pad=$('#trackpad');
+  const editor=$('#kbdSheet');
+  const composing=()=>editor.matches(':not([inert]),[data-folding]')&&!screen.matches('.landing,:fullscreen,.immersive');
+  const entries=new Map();
+  let current,timer,press,morph,expression,contentMotion,reveal,fit,followFrame,sideBySide,bubbleMotion;
+
+  function position(){
+    // The aspect-ratio transition translates the bar without a resize event.
+    cancelAnimationFrame(followFrame);
+    if(bar.getAnimations().some(a=>a.playState==='running'))followFrame=requestAnimationFrame(position);
+    const page=screen.getBoundingClientRect(),grip=split.getBoundingClientRect();
+    const landing=screen.classList.contains('landing');
+    const surface=landing?home:tray.classList.contains('is-shown')?tray:
+      isHorizontalSplit($('#work'))?pad:bar;
+    const bounds=screen.matches(':fullscreen,.immersive')?page:surface.getBoundingClientRect();
+    const width=bounds.width||page.width;
+    // In landscape keep the badge within reach of the vertical divider.
+    sideBySide=surface===pad&&bounds!==page&&grip.height>0;
+    const writing=composing(),bubble=writing&&current?.kind==='host';
+    island.toggleAttribute('data-bubble',bubble);
+    if(bubble){
+      const paper=bar.getBoundingClientRect();
+      const edge=sideBySide?$('#work'):bar;
+      const radius=parseFloat(getComputedStyle(edge,'::before').borderTopLeftRadius);
+      const inset=sideBySide?Math.max(12,parseFloat(getComputedStyle(screen).getPropertyValue('--safe-end'))||0):12;
+      island.style.setProperty('--island-x',bounds.right-page.left-inset-20+'px');
+      island.style.setProperty('--island-y',paper.top-page.top+radius-20+'px');
+      return;
+    }
+    let center=bounds.width?bounds.left+(sideBySide?Math.min(width/2,174):width/2):page.left+width/2;
+    const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
+    // Keep status and recovery text clear of both the caret and the eyes.
+    let y=landing?bounds.top-82:grip.height&&(surface!==pad||sideBySide)?grip.top+grip.height/2-2:bounds.top+12;
+    if(writing){
+      if(sideBySide)center=(page.left+bounds.left)/2;
+      y=sideBySide?page.top+12:bar.getBoundingClientRect().top-74;
+    }
+    island.style.setProperty('--island-x',center-page.left+'px');
+    const top=Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
+    island.style.setProperty('--island-y',top+'px');
+    island.style.setProperty('--grip-x',`calc(50% + ${grip.left+grip.width/2-center}px)`);
+    island.style.setProperty('--grip-y',(grip.top+grip.height/2-page.top-top-2)+'px');
+    island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-56))+'px');
+  }
+  function animateMouth(feel){
+    expression?.cancel();
+    if(reducedMotion.matches||!feel)return;
+    expression=mouth.animate(expressionFrames(feel),{
+      duration:feel==='smile'?380:feel==='search'?1500:360,
+      iterations:feel==='search'?Infinity:1
+    });
+  }
+  const rest={width:'28px',height:'4px',borderRadius:'999px'};
+  const outline=(width,height,radius)=>({width:width+'px',height:height+'px',borderRadius:radius});
+  function fold(initial,accepted){
+    const body=pill.querySelector('.pill-body');
+    if(!body)return;
+    // Keep the departing text inside the shrinking outline. The live button
+    // stops taking input immediately and the picked icon moves independently.
+    const bounds=pill.getBoundingClientRect(),ghost=body.cloneNode(true);
+    if(accepted)ghost.querySelector('.pill-icon')?.style.setProperty('visibility','hidden');
+    const canvas=body.querySelector('canvas');
+    if(canvas&&!accepted)ghost.querySelector('canvas').getContext('2d').drawImage(canvas,0,0);
+    ghost.setAttribute('aria-hidden','true');
+    Object.assign(ghost.style,{width:bounds.width+'px',height:bounds.height+'px'});
+    shape.append(ghost);
+    const fade=ghost.animate([{opacity:getComputedStyle(pill).opacity,transform:'none',filter:'blur(0)'},
+      {opacity:0,transform:'translateY(-4px) scale(.83)',filter:'blur(3px)'}],
+      {duration:90,easing:'ease-out',fill:'both'});
+    fade.finished.then(()=>ghost.remove(),()=>ghost.remove());
+    island.toggleAttribute('data-folding',true);
+    const grip=split.getBoundingClientRect();
+    const end=sideBySide?{...outline(4,28,'999px'),
+      transform:`translate(${grip.left+grip.width/2-bounds.left-bounds.width/2}px,-12px)`}:rest;
+    const closing=morph=shape.animate([
+      {...initial,easing:'cubic-bezier(.34,.04,.62,1)'},
+      {...outline(49,8,'8px'),offset:.45,easing:'cubic-bezier(.22,1,.36,1)'},
+      end
+    ],{duration:260,fill:'both'});
+    closing.finished.then(()=>{
+      if(morph!==closing)return;
+      island.removeAttribute('data-folding');
+      closing.cancel();
+      if(!accepted)animateMouth('smile');
+    },()=>{});
+  }
+  function present(accepted=false){
+    const next=[...entries.values()].reduce((top,entry)=>
+      !top||islandPriorities[entry.kind]>=islandPriorities[top.kind]?entry:top,null);
+    if(next===current)return;
+    const old=shape.getBoundingClientRect(),previous=current;
+    const initial=outline(old.width,old.height,getComputedStyle(shape).borderRadius);
+    current=next;press=null;
+    clearTimeout(timer);
+    shape.querySelector('.pill-body')?.remove();
+    island.removeAttribute('data-folding');
+    morph?.cancel();expression?.cancel();bubbleMotion?.cancel();
+    if(!next){
+      island.removeAttribute('data-bubble');
+      if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
+      if(previous&&!composing()&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
+      contentMotion?.cancel();reveal?.cancel();fit?.cancel();
+      status.textContent='';
+      pill.hidden=true;
+      delete island.dataset.kind;delete bar.dataset.pillMood;
+      return;
+    }
+    contentMotion?.cancel();reveal?.cancel();fit?.cancel();
+    island.dataset.kind=next.kind;
+    position();
+    const rich=next.kind==='host';
+    const copy=rich?el('pill-copy'):el('pill-label',next.text,'span');
+    if(rich)copy.append(el('pill-app',next.app,'strong'),el('pill-summary',next.text,'span'));
+    const body=el(rich?'pill-body rich':'pill-body',null,'span');
+    body.append(rich?appArtwork(next.app,next.iconDataUrl,'pill-icon win-icon'):icon(next.icon||'info'),copy);
+    const mask=el('pill-mask','','span');
+    mask.append(body);
+    pill.replaceChildren(mask);
+    pill.setAttribute('aria-label',rich?`${next.app}，${next.text}`:next.text);
+    status.textContent=pill.getAttribute('aria-label');
+    pill.hidden=false;
+    updateHitArea(next);
+    const box=pill.getBoundingClientRect(),radius=getComputedStyle(pill).borderRadius;
+    const mood=next.feel||(previous?'':'open');
+    if(mood==='search'||mood==='lock')bar.dataset.pillMood=mood;
+    else delete bar.dataset.pillMood;
+    animateMouth(mood);
+    bar.dispatchEvent(new CustomEvent('seamreact',{detail:{mood}}));
+    if(!reducedMotion.matches&&composing()){
+      if(rich&&previous?.kind!=='host')bubbleMotion=island.animate([{scale:0,opacity:0},{scale:1,opacity:1}],
+        {duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
+    }else if(!reducedMotion.matches){
+      // The same top edge and solid ink persist from the 28 × 4 resting bar
+      // through expansion, slight overshoot, interruption and return.
+      if(sideBySide)initial.transform=`translate(${old.left+old.width/2-box.left-box.width/2}px,${old.top-box.top}px)`;
+      const frames=[
+        {...initial,easing:'cubic-bezier(.4,0,.33,1)'},
+        {...outline(box.width*1.018,box.height*1.018,rich?'23px':radius),offset:.69,
+          easing:'cubic-bezier(.34,0,.28,1)'},
+        outline(box.width,box.height,radius)
+      ];
+      morph=shape.animate(frames,{duration:360});
+      // Fit both the icon and copy inside the growing surface throughout the
+      // reveal. Keep the full button hit area available on frame one.
+      fit=mask.animate(frames.map(({width,height,offset,easing,transform})=>({
+        transform:`${transform||'translate(0,0)'} scale(${Math.min(1,parseFloat(width)/box.width,parseFloat(height)/box.height)})`,
+        offset,easing
+      })),{duration:360});
+      const timing={duration:158,delay:86,fill:'backwards',easing:'cubic-bezier(.22,.6,.35,1)'};
+      contentMotion=pill.animate([{opacity:0},{opacity:1}],timing);
+      reveal=body.animate([
+        {transform:'scale(.88) translateY(-2px)',filter:'blur(4px)'},
+        {transform:'none',filter:'blur(0)'}
+      ],timing);
+    }
+    if(!next.persistent)timer=setTimeout(()=>{
+      if(!island.hasAttribute('data-bubble')||reducedMotion.matches)return dismiss();
+      bubbleMotion=island.animate([{scale:1,opacity:1},{scale:.6,opacity:0}],{duration:145,easing:'ease-out'});
+      bubbleMotion.finished.then(()=>{if(current===next)dismiss()},()=>{});
+    },rich?5200:2750);
+  }
+  function updateHitArea(entry){
+    const passive=entry.persistent===true&&!entry.onActivate;
+    pill.toggleAttribute('data-passive',passive);
+    pill.tabIndex=passive?-1:0;
+  }
+  function dismiss(){
+    if(!current)return;
+    entries.delete(current.key);
+    present();
+  }
+  island.addEventListener('pillannounce',({detail})=>{
+    const {kind='status',key=kind}=detail;
+    const last=entries.get(key);
+    if(detail.persistent&&last?.text===detail.text&&last.feel===detail.feel){
+      last.onActivate=detail.onActivate;
+      if(last===current)updateHitArea(last);
+      return;
+    }
+    entries.delete(key);
+    // Within a tier only the newest transient needs to be read.
+    const pending=[...entries.values()].find(entry=>entry.kind===kind&&!entry.persistent);
+    if(pending)entries.delete(pending.key);
+    entries.set(key,{...detail,key,kind});
+    present();
+  });
+  island.addEventListener('pillclear',({detail:{key,text}})=>{
+    if(!text||entries.get(key)?.text===text){entries.delete(key);present()}
   });
   function accept(){
-    if(!control.hasAttribute('data-announcing'))return;
-    const action=activate;
-    dismiss();action?.();
+    const entry=current;
+    for(const a of [reveal,fit])if(a?.playState==='running'||a?.playState==='paused')a.finish();
+    entry?.onActivate?.(pill.querySelector('.pill-icon'));
+    if(current===entry&&entry&&!entry.persistent){
+      entries.delete(entry.key);
+      present(true);
+    }
   }
   pill.onclick=e=>{if(e.detail===0)accept()};
   pill.onpointerdown=e=>{
     if(e.isPrimary&&e.button===0){
+      if(island.hasAttribute('data-bubble'))e.preventDefault();
+      for(const animation of [morph,contentMotion,reveal,fit]){
+        if(!animation||!['running','paused'].includes(animation.playState))continue;
+        animation.updatePlaybackRate(3);
+        animation.play();
+      }
       press={id:e.pointerId,x:e.clientX,y:e.clientY};
       pill.setPointerCapture(e.pointerId);
     }
   };
   pill.onpointermove=e=>{
-    if(press?.id===e.pointerId&&press.y-e.clientY>=24&&press.y-e.clientY>Math.abs(press.x-e.clientX))dismiss();
+    if(press?.id!==e.pointerId)return;
+    if(!current?.persistent&&(press.y-e.clientY>=24||Math.abs(press.x-e.clientX)>=24))dismiss();
   };
   pill.onpointerup=e=>{
     if(press?.id===e.pointerId&&Math.hypot(e.clientX-press.x,e.clientY-press.y)<10)accept();
@@ -88,18 +337,39 @@ function dynamicPill(control,split){
   };
   pill.onpointercancel=pill.onlostpointercapture=()=>{press=null};
   pill.onkeydown=e=>{
-    if(e.key==='Escape'){
+    if(e.key==='Escape'&&current&&!current.persistent){
       e.preventDefault();e.stopPropagation();dismiss();
     }
   };
-  function contextChanged(){
-    if(control.hasAttribute('data-announcing')&&(document.hidden||bar.closest('[inert]')||
-        $('#screen').matches('[hidden],.landing,.immersive,:fullscreen')))dismiss();
-  }
-  new MutationObserver(contextChanged).observe($('#work'),{attributeFilter:['inert']});
-  new MutationObserver(contextChanged).observe($('#screen'),{attributeFilter:['class','hidden']});
-  document.addEventListener('fullscreenchange',contextChanged);
-  document.addEventListener('visibilitychange',contextChanged);
+  screen.addEventListener('pointerdown',()=>{
+    if(expression?.playState!=='running')return;
+    const pose=getComputedStyle(mouth).d;
+    expression.cancel();
+    expression=mouth.animate([{d:pose},mouthPath(mouthRest,1)],{duration:95,easing:'ease-out'});
+  },{capture:true,passive:true});
+  reducedMotion.addEventListener('change',()=>{
+    if(!reducedMotion.matches)return;
+    for(const animation of [morph,expression,...pill.getAnimations({subtree:true})])animation?.cancel();
+    island.removeAttribute('data-folding');
+    shape.querySelector('.pill-body')?.remove();
+  });
+  new MutationObserver(()=>{
+    if(composing()){
+      for(const a of [morph,contentMotion,reveal,fit])a?.cancel();
+      island.removeAttribute('data-folding');
+      shape.querySelector('.pill-body')?.remove();
+    }
+    position();
+  }).observe(editor,{attributeFilter:['inert','data-folding']});
+  const resize=window.ResizeObserver&&new ResizeObserver(position);
+  for(const node of [screen,bar,split,home,pad,tray,$('#stage')])resize?.observe(node);
+  addEventListener('resize',position);
+  new MutationObserver(position).observe(screen,{attributeFilter:['class','hidden']});
+  new MutationObserver(position).observe(tray,{attributeFilter:['class']});
+  document.addEventListener('fullscreenchange',position);
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){entries.clear();present()}
+  });
 }
 
 export function segmentedChoice(group,onChange){
@@ -174,7 +444,7 @@ export function surface(){
   syncFullscreen();
 
   const split=$('split'),work=$('work'),picture=$('stage'),editor=$('kbdSheet');
-  dynamicPill($('splitControl'),split);
+  dynamicPill();
   if(window.ResizeObserver)new ResizeObserver(([entry])=>{
     const height=entry.target.offsetHeight;
     if(height)work.style.setProperty('--editor-height',height+'px');
@@ -194,7 +464,7 @@ export function surface(){
   }
   function toggleScale(){
     setScale(scale===1?balancedScale:1,true);
-    motion(split,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
+    for(const grip of [split,$('seamMouth')])motion(grip,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
       {'--bar-pulse':1.37,offset:.57},{'--bar-pulse':.94,offset:.82},{'--bar-pulse':1}],'--dur-sheet');
     bar.dispatchEvent(new Event('seamreact'));
   }
@@ -221,6 +491,7 @@ export function surface(){
       if(work.classList.contains('split-toggling'))
         setScale(Number(getComputedStyle(work).getPropertyValue('--frame-scale'))||scale);
       drag.length=drag.wide?rect.width:rect.height;
+      drag.room=Math.max(0,Math.min(180,$('trackpad').clientHeight-96-drag.length*(1/scale-1)));
       drag.moved=true;
       lastTap=null;
     }
@@ -228,6 +499,11 @@ export function surface(){
     work.style.setProperty('--bar-stretch',Math.min(1,Math.abs(drag.wide?dx:dy)/72));
     const preview=drag.value/scale;
     const offset=drag.length*(preview-1);
+    // Beyond maximum zoom the lower pane alone yields to the finger.
+    if(!drag.wide&&drag.room&&!reducedMotion.matches){
+      const pull=drag.room*Math.tanh(Math.max(0,dy-offset)/drag.room);
+      bar.style.setProperty('--seam-pull',pull+'px');
+    }
     // Keep video geometry and relay viewport stable until pointer release.
     work.style.setProperty('--split-preview-scale',preview);
     work.style.setProperty('--split-preview-offset',offset+'px');
@@ -245,6 +521,7 @@ export function surface(){
       }else lastTap=null;
     }else lastTap=null;
     drag=null;
+    bar.style.removeProperty('--seam-pull');
     work.classList.remove('split-dragging');
     work.style.removeProperty('--bar-stretch');
     work.style.removeProperty('--split-preview-scale');
@@ -266,18 +543,279 @@ export function surface(){
 const $=s=>document.querySelector(s);
 const isHorizontalSplit=work=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
 
+// The moving sheet is a horizontal segment and two quarter circles. Work in
+// its local coordinates (rotated in landscape), with the flat edge at y = 0.
+export function seamArc(width,r){
+  const quarter=Math.PI*r/2,length=2*quarter+width-2*r;
+  const height=x=>r-Math.sqrt(Math.max(0,r*r-Math.max(0,r-x,x-width+r)**2));
+  function distance(x){
+    if(x<r)return r*Math.acos(1-x/r);
+    if(x>width-r)return length-r*Math.acos(1-(width-x)/r);
+    return quarter+x-r;
+  }
+  function point(s){
+    s=Math.min(length,Math.max(0,s));
+    if(s>=quarter&&s<=length-quarter)return {x:s-quarter+r,y:0,angle:0};
+    const left=s<quarter,angle=(s-(left?quarter:length-quarter))/r;
+    return {x:(left?r:width-r)+r*Math.sin(angle),y:r*(1-Math.cos(angle)),angle};
+  }
+  function contact(x,y,dx,dy){
+    // Relative dy includes the sweep of the sheet since the last sample.
+    // The entry root also catches a transient crossing with both ends outside.
+    const a=dx*dx+dy*dy;
+    if(!a)return null;
+    const flat=-y/dy,at=x+dx*flat;
+    if(dy>0&&flat>=0&&flat<=1&&at>=r&&at<=width-r)return at;
+    for(const cx of [r,width-r]){
+      const full=r===width-r;
+      if(!full&&(cx===r?Math.min(x,x+dx)>r:Math.max(x,x+dx)<width-r))continue;
+      const u=x-cx,v=y-r,m=u*dx+v*dy,d=m*m-a*(u*u+v*v-r*r);
+      if(d<0)continue;
+      const t=(-m-Math.sqrt(d))/a,h=x+dx*t;
+      if(t>=0&&t<=1&&y+t*dy<=r&&(full||(cx===r?h<=r:h>=width-r)))
+        return Math.max(0,Math.min(width,h));
+    }
+    return null;
+  }
+  const edge=new Path2D();
+  edge.arc(r,r,r,Math.PI,1.5*Math.PI);
+  edge.lineTo(width-r,0);
+  edge.arc(width-r,r,r,-Math.PI/2,0);
+  const air=new Path2D(edge);
+  air.lineTo(width,-10000);air.lineTo(0,-10000);air.closePath();
+  return {width,length,height,distance,point,contact,edge,air};
+}
+
+// The entering sheet is clipped below its layout box. Read the animated
+// inset from the same pseudo-element that paints the rounded paper.
+function archInset(style){
+  const clip=style.clipPath;
+  return clip.startsWith('inset(')?parseFloat(clip.slice(6))||0:0;
+}
+
+function seamWorld(gaze,bar,measure){
+  const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
+  const toggle=$('#ambienceToggle'),modes=$('#ambience'),theme=$('#theme');
+  const key='nx-mobile-ambience';
+  let mode='stars',box,arc,frame=0,last=0,wave=-Infinity,hand=-Infinity,side=0;
+  let drops=[],hits=[],stars=[],worldWidth=0;
+  const choices=segmentedChoice(modes,value=>{
+    mode=value;
+    try{localStorage.setItem(key,value)}catch{}
+    label();
+    drops=[];hits=[];
+    last=0;render();
+  });
+  try{
+    const saved=localStorage.getItem(key);
+    if([...modes.children].some(button=>button.dataset.value===saved))mode=saved;
+  }catch{}
+  choices.set(mode);
+  function label(){
+    const name=modes.querySelector('[aria-checked=true]').textContent;
+    toggle.querySelector('span').textContent=modes.hidden?name:'返回';
+    toggle.setAttribute('aria-label',modes.hidden?'间隙氛围，'+name:'返回外观');
+  }
+  function expand(open){
+    modes.hidden=!open;theme.hidden=open;
+    toggle.setAttribute('aria-expanded',String(open));
+    label();
+  }
+  label();
+  toggle.onclick=()=>expand(modes.hidden);
+  new MutationObserver(()=>expand(false)).observe($('#overlaySheet'),{attributeFilter:['hidden']});
+
+  function world(){
+    // Remap only on physical width/orientation changes, never on IME height,
+    // window aspect, zoom, dialog or divider changes.
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    const dpr=Math.min(3,devicePixelRatio||1),pw=Math.round(w*dpr),ph=Math.round(h*dpr);
+    if(canvas.width!==pw||canvas.height!==ph){
+      canvas.width=pw;canvas.height=ph;
+      ctx.setTransform(pw/w,0,0,ph/h,0,0);
+    }
+    if(w===worldWidth)return;
+    worldWidth=w;
+    let seed=218;
+    const random=()=>((seed=(Math.imul(1664525,seed)+1013904223)>>>0)/4294967296);
+    // Include both the narrow resting seam of a desktop frame and the
+    // portion exposed by pulling beyond maximum zoom.
+    const lanes=[
+      [.035,.27],[.956,.34],[.076,.45],[.451,1.55],[.28,.572],[.776,.58],[.13,.598],
+      [.948,.639],[.024,.667],[.69,.684],[.32,.709],[.088,.742],[.887,.79],
+      [.07,1.716],[.97,.99],[.045,1.16],[.82,1.30],[.825,1.771],[.95,1.49],
+      [.244,1.511],[.734,1.523],[.073,1.57],[.896,1.612],[.36,1.669],[.645,1.74],[.19,1.79]
+    ];
+    stars=lanes.map(([u,v],i)=>{
+      const near=i%3===1;
+      const x=w>h?w*(.32+i*.018):w*u,y=w>h?h*u:Math.min(w,h*.54)*v;
+      return {x,y,near,r:near ? .92+.31*random() : .59+.32*random(),alpha:.64+.35*random()};
+    });
+  }
+  function haze(x,y,size,alpha){
+    const glow=ctx.createRadialGradient(x,y,0,x,y,size);
+    glow.addColorStop(0,'rgba(185,217,255,'+alpha+')');
+    glow.addColorStop(1,'rgba(156,201,255,0)');
+    ctx.fillStyle=glow;ctx.fillRect(x-size,y-size,size*2,size*2);
+  }
+  function dot(x,y,r,alpha){
+    ctx.fillStyle='rgba(232,243,255,'+alpha+')';
+    ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();
+  }
+  function clearance(x,y){
+    const dx=x+box.left-box.centerX,dy=box.wide?y+box.gap/2:y+box.top-box.centerY;
+    const d=box.wide?Math.hypot((x-box.left+box.centerY)/39,dy/24):Math.hypot(dx/53,dy/31);
+    return Math.max(0,Math.min(1,(d-1)/.43));
+  }
+  function rim(now){
+    const matrix=new DOMMatrixReadOnly(getComputedStyle(gaze).transform);
+    // In landscape local +x runs from the bottom of the screen to the top.
+    const look=Math.max(-1,Math.min(1,box.wide?-matrix.m42/2:matrix.m41/4.5));
+    const reach=Math.sin(Math.PI*Math.min(1,(now-hand)/600));
+    const phase=Math.min(1,(now-wave)/1230);
+    const focus=arc.length*(.5+.335*look*(1-reach)+.27*side*reach);
+    const light=ctx.createLinearGradient(0,0,arc.width,0);
+    for(let i=0;i<=64;i++){
+      const s=arc.length*i/64;
+      const base=.09+.67*Math.exp(-.5*((s-focus)/(70-12*reach))**2);
+      const pulse=.74*Math.sin(Math.PI*phase)*Math.exp(-.5*((s+50-(arc.length+100)*phase)/33)**2);
+      light.addColorStop(arc.point(s).x/arc.width,'rgba(184,214,255,'+Math.min(.98,base+pulse)+')');
+    }
+    ctx.strokeStyle=light;
+    for(const [width,opacity] of [[18,.05],[10,.09],[5,.16],[3,.29],[1.6,1]]){
+      ctx.lineWidth=width;ctx.globalAlpha=opacity;ctx.stroke(arc.edge);
+    }
+    ctx.globalAlpha=1;
+  }
+  function spawn(initial){
+    const x=2+Math.random()*(arc.width-4),v=Math.random(),rain=mode==='rain';
+    const y=initial?Math.random()*(box.gap+arc.height(x)-1)-box.gap:-box.gap-2-12*Math.random();
+    return {x,y,v,dx:rain?-17-14*v:-4+7*Math.random(),dy:rain?158+91*v:24+31*v,phase:Math.random()*6.28};
+  }
+  function weather(now,dt,sweep){
+    const rain=mode==='rain',lifetime=rain?350:470;
+    if(!drops.length)drops=Array.from({length:rain?33:39},()=>spawn(true));
+    for(const [i,p] of drops.entries()){
+      const dx=dt*(p.dx+(rain?0:8*Math.sin(now*.0019+p.phase))),dy=dt*p.dy+sweep;
+      const hit=arc.contact(p.x,p.y,dx,dy);
+      if(hit!==null){
+        hits.push({s:arc.distance(hit),at:now});
+        drops[i]=spawn(false);continue;
+      }
+      p.x+=dx;p.y+=dy;
+      if(p.x<0||p.x>arc.width||p.y<-box.gap-28){drops[i]=spawn(false);continue}
+      const alpha=clearance(p.x,p.y);
+      if(!alpha)continue;
+      if(rain){
+        const length=5+6*p.v,tail=p.x-length*p.dx/p.dy;
+        const thread=ctx.createLinearGradient(p.x,p.y,tail,p.y-length);
+        thread.addColorStop(0,'rgba(220,232,249,'+alpha*(.32+.4*p.v)+')');
+        thread.addColorStop(1,'rgba(220,232,249,0)');
+        ctx.strokeStyle=thread;ctx.lineWidth=.78;ctx.beginPath();
+        ctx.moveTo(p.x,p.y);ctx.lineTo(tail,p.y-length);ctx.stroke();
+      }else dot(p.x,p.y,.5+.63*p.v,alpha*(.41+.47*p.v));
+    }
+    hits=hits.filter(hit=>now-hit.at<lifetime);
+    for(const hit of hits){
+      const k=(now-hit.at)/lifetime;
+      const slide=rain?17*k*Math.sin(arc.point(hit.s).angle):0;
+      const {x,y,angle}=arc.point(hit.s+slide),alpha=clearance(x,y)*(1-k)**1.4;
+      if(!alpha)continue;
+      ctx.save();ctx.translate(x,y);ctx.rotate(angle);
+      haze(0,0,6+6*k,(rain ? .28 : .42)*alpha);
+      if(rain){
+        ctx.strokeStyle='rgba(220,238,255,'+alpha+')';ctx.lineWidth=.83;
+        ctx.beginPath();ctx.ellipse(0,0,2+k,.62+1.3*k,0,0,2*Math.PI);ctx.stroke();
+      }else{
+        dot(0,0,1.25,alpha);
+        dot(-4*k,-5*k,.76,alpha);dot(3*k,-3*k,.68,alpha);
+      }
+      ctx.restore();
+    }
+  }
+  function schedule(){
+    if(!frame&&!canvas.hidden)frame=requestAnimationFrame(paintSeam);
+  }
+  function paintSeam(){
+    frame=0;
+    // A weather frame may run before the pending layout callback during a
+    // spring return or window swap. Sweep to the current lip before painting.
+    const paper=bar.getBoundingClientRect();
+    const inset=box?.inset?archInset(getComputedStyle(bar,'::before')):0;
+    if(box&&box.top!==(box.wide?paper.left:paper.top+inset)){measure();return}
+    if(performance.now()-last<31){schedule();return}
+    render();
+  }
+  function render(sweep=0){
+    if(!box||!ctx||mode==='clean'||document.hidden||reducedMotion.matches){
+      cancelAnimationFrame(frame);frame=last=0;
+      wave=hand=-Infinity;drops=[];hits=[];
+      if(!canvas.hidden){canvas.hidden=true;canvas.width=0}
+      return;
+    }
+    if(canvas.hidden)canvas.hidden=false;
+    world();
+    const now=performance.now(),dt=last?Math.min(.1,(now-last)/1000):0;
+    last=now;
+    ctx.clearRect(0,0,worldWidth,canvas.clientHeight);
+    const viewport=mode==='stars'&&ctx.getTransform();
+    ctx.save();
+    if(box.wide){ctx.translate(box.top,box.left);ctx.rotate(-Math.PI/2)}
+    else ctx.translate(box.left,box.top);
+    ctx.clip(arc.air);
+    if(mode==='stars'){
+      // Only the clip and eye mask belong to the moving sheet. Draw directly
+      // in viewport space to avoid even subpixel transform round trips.
+      ctx.save();ctx.setTransform(viewport);
+      for(const star of stars){
+        const x=box.wide?box.left-star.y:star.x-box.left;
+        const y=(box.wide?star.x:star.y)-box.top;
+        const alpha=star.alpha*clearance(x,y);
+        if(star.near)haze(star.x,star.y,star.r*5,.22*alpha);
+        dot(star.x,star.y,star.r,alpha);
+      }
+      ctx.restore();
+    }else weather(now,dt,sweep);
+    rim(now);
+    ctx.restore();
+    if(mode!=='stars'||now-wave<1230||now-hand<600||gaze.getAnimations().some(a=>a.playState==='running'))schedule();
+  }
+  gaze.addEventListener('transitionstart',schedule);
+  gaze.addEventListener('animationstart',schedule);
+  gaze.addEventListener('animationcancel',schedule);
+  return {
+    get hidden(){return canvas.hidden},
+    layout(next){
+      if(next&&box&&!canvas.hidden&&Object.keys(next).every(k=>next[k]===box[k])&&
+          !reducedMotion.matches&&!document.hidden&&canvas.clientWidth===worldWidth&&
+          canvas.height===Math.round(canvas.clientHeight*Math.min(3,devicePixelRatio||1)))return;
+      let sweep=0;
+      if(next&&(!box||box.width!==next.width||box.radius!==next.radius||box.wide!==next.wide)){
+        arc=seamArc(next.width,next.radius);drops=[];hits=[];
+      }else if(next)sweep=box.top-next.top;
+      box=next;
+      render(sweep);
+    },
+    wave(){
+      const now=performance.now();
+      if(!canvas.hidden&&now-wave>=1230){wave=now;schedule()}
+    },
+    reach(source){
+      if(!canvas.hidden){side=source< -1?-1:1;hand=performance.now();schedule()}
+    }
+  };
+}
+
 function seamEyes(){
   const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
-  const scene=$('#seamScenery'),paperEdge=$('#seamPaperEdge'),darkSpace=scene.querySelector('clipPath path');
-  const stars=[...scene.querySelectorAll('circle')];
-  const constellation=[[.11,.64],[.34,.38],[.65,.52],[.61,.56],[.30,.36],[.13,.72]];
+  const sky=seamWorld(gaze,bar,measure);
   const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
   const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
   const searching=value=>value==='waiting'||value==='reconnecting';
-  let available=false,visible=false,away=false,closedUntil=0,dragging,wide,gap,centerX,centerY,halfWidth;
+  let available=false,visible=false,watching=false,dragging,wide,gap,centerX,centerY,halfWidth;
   let expression,tap,pointerX,pointerY,lastActivity=performance.now(),asleep=false;
-  let blinkTimer,blink,gazeTimer,gazeFrame,sleepTimer,layoutFrame,glanceTimer,returnTimer,shyTimer;
+  let blinkTimer,blink,gazeTimer,gazeFrame,sleepTimer,layoutFrame,shyTimer;
 
   function resetGaze(){
     clearTimeout(gazeTimer);cancelAnimationFrame(gazeFrame);gazeFrame=0;
@@ -304,7 +842,8 @@ function seamEyes(){
     const waiting=!card.hidden||!home.classList.contains('live');
     const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
     if(!visible||reducedMotion.matches)expression='rest';
-    else if(screen.classList.contains('media-reconnecting'))expression='reconnecting';
+    else if(bar.dataset.pillMood==='lock')expression='locked';
+    else if(bar.dataset.pillMood==='search'||screen.classList.contains('media-reconnecting'))expression='reconnecting';
     else if(waiting)expression='waiting';
     else if(dragging)expression='squeeze';
     else if(squint)expression='squint';
@@ -316,6 +855,7 @@ function seamEyes(){
       if(searching(expression))asleep=false;
       stopBlink();resetGaze();
     }else if(searching(prior)&&visible){
+      if(!waiting&&available)sky.wave();
       lastActivity=performance.now();asleep=false;blinkLater(50,true);
     }else if(prior==='sleep'&&visible)blinkLater();
   }
@@ -339,12 +879,20 @@ function seamEyes(){
   function stopShy(){
     clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
   }
-  bar.addEventListener('seamreact',()=>{
-    activity();stopShy();stopBlink();blinkNow(true);blinkLater();
+  bar.addEventListener('seamreact',({detail})=>{
+    if(detail)sky.wave();
+    reflectExpression();activity();stopShy();stopBlink();
+    if(!searching(expression))blinkNow(!detail||detail.mood==='smile');
+    if(detail?.mood==='open'&&!watching){
+      aim(centerX+36,centerY+18);
+      clearTimeout(gazeTimer);gazeTimer=setTimeout(resetGaze,220);
+    }
+    blinkLater();
   });
+  new MutationObserver(reflectExpression).observe(bar,{attributeFilter:['data-pill-mood']});
   function show(){
-    split.classList.toggle('switch-retreat',away);
-    const next=available&&!away;
+    split.classList.toggle('switch-retreat',watching);
+    const next=available;
     if(next===visible){reflectExpression();return}
     visible=next;
     eyes.classList.toggle('is-visible',visible);
@@ -353,19 +901,6 @@ function seamEyes(){
     }else{
       stopBlink();resetGaze();stopShy();clearTimeout(sleepTimer);sleepTimer=0;
       reflectExpression();
-    }
-  }
-  function drawScenery(width,radius){
-    const right=width-radius,bottom=gap+radius;
-    const edge=`M0 ${bottom}A${radius} ${radius} 0 0 1 ${radius} ${gap}H${right}A${radius} ${radius} 0 0 1 ${width} ${bottom}`;
-    scene.setAttribute('viewBox',`0 0 ${width} ${bottom}`);
-    paperEdge.setAttribute('d',edge);
-    darkSpace.setAttribute('d',`${edge}V0H0Z`);
-    for(const [index,[u,v]] of constellation.entries()){
-      const x=index<3?radius*u:width-radius*u,fromShoulder=radius*(1-u);
-      const floor=bottom-Math.sqrt(radius*radius-fromShoulder*fromShoulder);
-      stars[index].setAttribute('cx',x);
-      stars[index].setAttribute('cy',gap+(floor-gap)*v);
     }
   }
   function measure(){
@@ -388,11 +923,17 @@ function seamEyes(){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
-    bar.style.setProperty('--seam-edge-length',edgeLength+'px');
-    bar.style.setProperty('--seam-scene-height',(gap+radius)+'px');
-    const decorated=available&&radius>0;
-    scene.classList.toggle('is-visible',decorated);
-    if(decorated)drawScenery(edgeLength,radius);
+    // The eyes follow the grip. Only the paper and the sky's collision
+    // boundary move with the entrance clip, leaving the spawning edge fixed.
+    const inset=wide?0:archInset(paperStyle);
+    sky.layout(available&&radius>0?{
+      wide,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
+      left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top+inset
+    }:null);
+    // Neither a FLIP translation nor the entrance clip triggers ResizeObserver.
+    // Element.getAnimations() can omit the pseudo-element's animation.
+    if(available&&((inset>0&&!sky.hidden)||
+      bar.getAnimations().some(a=>a.playState==='running'&&!a.effect.pseudoElement)))queueLayout();
     const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
     const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
     eyes.style.setProperty('--eyes-squeeze',1-compression);
@@ -403,7 +944,7 @@ function seamEyes(){
     if(!layoutFrame)layoutFrame=requestAnimationFrame(measure);
   }
   const observer=window.ResizeObserver&&new ResizeObserver(measure);
-  for(const node of [bar,stage,split,work])observer?.observe(node);
+  for(const node of [bar,stage,split,work,trackpad])observer?.observe(node);
   const layout=new MutationObserver(queueLayout);
   layout.observe(screen,{attributeFilter:['class','hidden']});
   layout.observe(work,{attributeFilter:['class','style']});
@@ -411,7 +952,7 @@ function seamEyes(){
   for(const node of [home,trackpad,focus,hint,card])expressions.observe(node,{attributeFilter:['class','hidden']});
   addEventListener('resize',queueLayout);
   document.addEventListener('fullscreenchange',queueLayout);
-  document.addEventListener('visibilitychange',queueLayout);
+  document.addEventListener('visibilitychange',measure);
   measure();
 
   function aim(x,y){
@@ -421,7 +962,7 @@ function seamEyes(){
     gaze.style.setProperty('--eyes-y',clamp((y-centerY)/100,1)*yRoom+'px');
   }
   function look(event){
-    if(!visible||reducedMotion.matches||!event.isPrimary||glanceTimer)return;
+    if(!visible||reducedMotion.matches||!event.isPrimary||watching)return;
     pointerX=event.clientX;pointerY=event.clientY;
     if(gazeFrame)return;
     gazeFrame=requestAnimationFrame(()=>{
@@ -442,7 +983,7 @@ function seamEyes(){
     // A new tap can arrive before the frame scheduled by the preceding split gesture.
     if(layoutFrame)measure();
     activity();
-    if(event.isPrimary&&event.button===0&&visible&&!reducedMotion.matches&&!dragging&&!glanceTimer&&inside(event))
+    if(event.isPrimary&&event.button===0&&visible&&!reducedMotion.matches&&!dragging&&!watching&&inside(event))
       tap={id:event.pointerId,x:event.clientX,y:event.clientY,t:event.timeStamp};
   },passive);
   screen.addEventListener('pointermove',event=>{
@@ -452,7 +993,7 @@ function seamEyes(){
   screen.addEventListener('pointerup',event=>{
     if(tap?.id!==event.pointerId)return;
     const start=tap;tap=null;
-    if(!visible||dragging||glanceTimer||reducedMotion.matches||!inside(event)||
+    if(!visible||dragging||watching||reducedMotion.matches||!inside(event)||
        Math.hypot(event.clientX-start.x,event.clientY-start.y)>4||event.timeStamp-start.t>280)return;
     stopShy();stopBlink();blinkNow(true);
     shyTimer=setTimeout(()=>{
@@ -462,40 +1003,31 @@ function seamEyes(){
   },passive);
   screen.addEventListener('keydown',activity,passive);
 
-  function stopGlance(){
-    clearTimeout(glanceTimer);glanceTimer=0;eyes.classList.remove('is-glancing');
-  }
   function restore(){
-    clearTimeout(returnTimer);returnTimer=0;
-    away=false;closedUntil=0;show();
+    watching=false;
+    eyes.classList.remove('is-glancing');
+    resetGaze();show();
   }
   reducedMotion.addEventListener('change',()=>{
     stopBlink();resetGaze();stopShy();tap=null;asleep=false;
-    if(reducedMotion.matches&&glanceTimer){stopGlance();away=true;show()}
-    if(reducedMotion.matches&&returnTimer)restore();
-    reflectExpression();blinkLater();scheduleSleep();queueLayout();
+    if(reducedMotion.matches&&watching)restore();
+    reflectExpression();blinkLater();scheduleSleep();measure();
   });
   return {
-    depart(targetX,targetY){
-      const now=performance.now();
-      clearTimeout(returnTimer);returnTimer=0;
+    depart(animate,key,source,contact,release,lag){
       stopShy();stopBlink();resetGaze();tap=null;activity();
-      if(visible&&!reducedMotion.matches){
-        closedUntil=now+160;
-        eyes.classList.add('is-glancing');
-        aim(targetX,targetY);
-        glanceTimer=setTimeout(()=>{
-          stopGlance();away=true;show();
-        },70);
-      }else{away=true;show()}
-      return reducedMotion.matches?0:Math.max(0,closedUntil-now);
+      watching=true;show();
+      if(!visible)return;
+      sky.reach(source);
+      eyes.classList.add('is-glancing');
+      const glance=(time,x,y)=>key(time,`translate(${clamp(x/28,wide?2:4.5)}px,${y}px)`);
+      animate(gaze,[glance(0,0,0),glance(64,source*.6,lag?2.8:1.5),glance(180+lag,contact,2),
+        glance(360+lag,release,1.6),glance(414+lag,release*.65,-1.6),glance(460+lag,0,-2),
+        glance(475+lag,0,-1.8),glance(600,0,0)]);
     },
     arrive(immediate=false){
-      if(glanceTimer){stopGlance();resetGaze();restore();blinkLater();return}
-      if(immediate||reducedMotion.matches||!available){restore();return}
-      returnTimer=setTimeout(()=>{
-        restore();blinkLater(150);
-      },140);
+      restore();
+      blinkLater(immediate?undefined:150);
     }
   };
 }
@@ -512,15 +1044,14 @@ export function windowSwitch(close,restoreTarget){
   const shadow=layer.querySelector('.switch-shadow');
   const shadowInk=shadow.firstElementChild,shadowHand=shadowInk.firstElementChild;
   const symbol=layer.querySelector('.switch-symbol');
-  const eyes=seamEyes();
+  const eyes=seamEyes(),eyeLayer=$('#seamEyes');
   let session,reveal;
   function restoreEyes(s,immediate){
-    if(!s?.eyesAway)return;
-    s.eyesAway=false;
+    if(!s?.watchingHand)return;
+    s.watchingHand=false;
     eyes.arrive(immediate);
   }
   function removeArtwork(s,immediate=false){
-    cancelAnimationFrame(s?.seamFrame);
     for(const animation of s?.animations||[])animation.cancel();
     if(s)s.animations=[];
     layer.hidden=true;
@@ -540,8 +1071,9 @@ export function windowSwitch(close,restoreTarget){
     frozen.hidden=true;
     frozen.width=frozen.height=0;
   }
-  function cancel(retargeting=false,keepPicture=false){
-    removeArtwork(session,!retargeting);
+  function cancel(keepPicture=false){
+    session?.cue?.cancel();
+    removeArtwork(session,true);
     session=null;
     if(!keepPicture)clearReveal();
   }
@@ -583,6 +1115,7 @@ export function windowSwitch(close,restoreTarget){
   function release(s){
     if(session!==s||s.released)return;
     s.released=true;
+    s.cue?.cancel();
     close();
     if(s.ready)s.layout?.();
     showPicture(s);
@@ -590,90 +1123,61 @@ export function windowSwitch(close,restoreTarget){
   tray.addEventListener('sheetclose',()=>{
     if(!session||session.released)return;
     const id=session.previous;
-    cancel(false,true);
+    cancel(true);
     session={id,released:true,animations:[]};
     restoreTarget(id);
   });
   reducedMotion.addEventListener('change',()=>{
     if(!reducedMotion.matches||!session)return;
-    if(session.hand){session.hand=false;removeArtwork(session,true);release(session)}
+    if(session.hand){session.hand=false;removeArtwork(session,true)}
+    release(session);
     if(session.revealed)clearReveal();
   });
-  function animateSeamGlow(s,sweep,seamY,delay,flight){
-    const ease=(time,start,end)=>{
-      const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
-      return t*t*(3-2*t);
-    };
-    let entered=null,lastTime;
-    function draw(){
-      if(session!==s||!s.hand||layer.hidden)return;
-      const time=Math.max(0,(sweep.currentTime??0)-delay)*1000/flight;
-      if(time<lastTime)entered=null;
-      if(time!==lastTime){
-        if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=seamY)entered=time;
-        const age=entered===null?-1:time-entered;
-        const flash=age<0?0:ease(age,-9,13)*(1-ease(age,37,98));
-        const open=ease(time,16,115)*(1-ease(time,805,951));
-        slit.style.transform=`scaleX(${open*(1+.29*flash)})`;
-        slit.style.opacity=Math.min(1,open*(.94+.12*flash));
-        lastTime=time;
-      }
-      s.seamFrame=requestAnimationFrame(draw);
-    }
-    draw();
-  }
-  function play(id,badge,previousTarget){
+  function play(id,badge,previousTarget,dockIcon){
     const previousWindow=session&&!session.released?session.previous:previousTarget;
-    const previous=layer.hidden?null:{
-      transform:getComputedStyle(hand).transform,
-      opacity:getComputedStyle(hand).opacity,
-      width:parseFloat(hand.style.width)
-    };
-    cancel(!!previous,true);
+    cancel(true);
     freeze();
     const s=session={id,previous:previousWindow,animations:[],released:false,ready:false};
-    const fromDock=badge?.closest('#pick');
-    if(!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
-      if(previous)eyes.arrive(true);
+    const fromDock=badge?.closest('#dynamicPill,#pick');
+    if(reducedMotion.matches||!badge||(!fromDock&&!tray.classList.contains('is-shown'))){
       release(s);
       return;
     }
-    if(reducedMotion.matches){
-      if(previous)eyes.arrive(true);
-      release(s);
-      return;
-    }
-    const box=$('#screen').getBoundingClientRect(),frame=$('#stage').getBoundingClientRect();
-    const app=badge.getBoundingClientRect();
-    const sheet=fromDock?{top:Math.min(app.top-23,frame.bottom+12),left:box.left,right:box.right,bottom:box.bottom}:tray.getBoundingClientRect();
-    const ox=box.left,oy=box.top,ax=app.left-ox,ay=app.top-oy;
-    const seam=sheet.top-oy;
-    if(!app.width||!frame.width||ay-seam<20||box.width<200){
-      if(previous)eyes.arrive(true);
-      release(s);
-      return;
+    const box=$('#screen').getBoundingClientRect(),frame=stage.getBoundingClientRect();
+    const app=badge.getBoundingClientRect(),pupils=eyeLayer.getBoundingClientRect();
+    const ox=box.left,oy=box.top;
+    const center=pupils.width?pupils.left+pupils.width/2-ox:box.width/2;
+    const seam=pupils.width?pupils.bottom-oy:frame.bottom-oy;
+    const iconX=app.left+app.width/2-ox,iconY=app.top+8-oy;
+    const notice=badge.classList.contains('pill-icon');
+    const side=iconX<center-1?-1:1;
+    const room=side<0?center:box.width-center;
+    const size=Math.min(36,room*.24);
+    const shoulder=center+side*52;
+    const art=hand.querySelector('#switchHandArt');
+    art.setAttribute('transform',side<0?'translate(100 0) scale(-1 1)':'translate(0 0)');
+    if(!app.width||!frame.width||size<32||seam<=0||seam+size*1.6>box.height){
+      release(s);return;
     }
     s.hand=true;
-    s.eyesAway=true;
-    const delay=eyes.depart(app.left+app.width/2,app.top+app.height/2);
-    const size=previous?.width||.77*Math.max(72,Math.min(106,app.width*1.6));
-    const height=size*148/152;
-    Object.assign(hand.style,{width:size+'px',left:-size/2+'px',top:-height+'px'});
+    s.watchingHand=true;
     layer.style.setProperty('--wrist-seam',seam+'px');
-    const paper=getComputedStyle(tray);
-    shadow.style.clipPath=`inset(${seam}px ${Math.max(0,box.right-sheet.right)}px ${Math.max(0,box.bottom-sheet.bottom)}px ${Math.max(0,sheet.left-ox)}px round ${paper.borderTopLeftRadius} ${paper.borderTopRightRadius} 0 0)`;
-    Object.assign(shadowHand.style,{width:size+'px',left:(-size/2+2.1)+'px',top:(-height+4.1)+'px'});
-    const slitWidth=size*.85;
-    Object.assign(slit.style,{width:slitWidth+'px',left:-slitWidth/2+'px'});
+    const locate=(node,dx,dy)=>Object.assign(node.style,{width:size+'px',
+      left:(shoulder-size/2+dx)+'px',top:(seam-size+dy)+'px'});
+    locate(hand,0,0);
+    locate(shadowHand,1.4,3);
+    shadow.style.clipPath=`inset(${seam}px 0 0)`;
+    const slitWidth=size*1.09;
+    Object.assign(slit.style,{width:slitWidth+'px',left:(shoulder-slitWidth/2)+'px'});
     slit.removeAttribute('hidden');
     shadow.hidden=false;
-    const clone=badge.cloneNode(true);
-    const badgeStyle=getComputedStyle(badge);
+
+    const clone=dockIcon||badge.cloneNode(true),badgeStyle=getComputedStyle(badge);
     Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
     const pixels=badge.querySelector('canvas');
-    if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
+    if(!dockIcon&&pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
     symbol.replaceChildren(clone);
-    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:'-8px'});
+    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:(shoulder-app.width/2)+'px',top:(seam-8)+'px'});
     if(!fromDock){
       s.sourceButton=badge.parentElement;
       tray.dataset.switchSource=s.sourceButton.dataset.artworkKey;
@@ -681,64 +1185,118 @@ export function windowSwitch(close,restoreTarget){
     }
     layer.hidden=false;
 
-    const cx=box.width/2,attach=ax+app.width/2,grip=ay+8;
-    const side=Math.min(106,box.width*.245);
-    const tuck=seam-5,feel=Math.min(ay-1,seam+height*1.19),detach=.775;
-    const swingX=attach+Math.min(24,app.width*.32),swingY=Math.min(seam-11,frame.bottom-oy-5);
-    const raisedSeam=Math.max(0,swingY-49);
-    const landX=frame.left-ox+frame.width*.53;
-    const landY=frame.top-oy+frame.height*.50-app.height/2+8;
-    const glide='cubic-bezier(.32,0,.2,1)',whip='cubic-bezier(.22,.71,.48,1)';
-    const pose=(offset,x,y,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
-      transform:`translate3d(${x}px,${y}px,0) rotate(${tilt}deg)`});
-    const stretch=(frame,x,y)=>({...frame,transform:`${frame.transform} scale(${x},${y})`});
-    const first=previous?{offset:0,easing:glide,transform:previous.transform,opacity:previous.opacity}:pose(0,cx,tuck,0,0);
-    // Both elements rotate around the same finger-to-icon contact point.
-    const contact=pose(.61,attach,grip,0);
-    const charge=pose(.663,attach,grip+14,-10);
-    const throwStart={...charge,offset:.68,easing:whip};
-    const crossing=pose(detach,swingX,swingY,8,1,whip);
-    const flight=1360,options={duration:flight,delay:fromDock?0:delay,fill:'both'};
-    const handFrames=[
-      first,pose(.14,cx,seam+38,0),
-      pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
-      pose(.445,cx+side,feel-7,0),pose(.47,cx+side,feel,0),pose(.54,cx+side,feel,0),
-      contact,stretch(charge,1.055,.95),stretch(throwStart,1.055,.95),stretch(crossing,.965,1.05),
-      pose(.85,swingX+8,raisedSeam-6,-7,0),pose(1,cx,tuck,0,0)
-    ];
-    const sweep=hand.animate(handFrames,options);
-    // Animate the forearm's intersection with the seam on the same timeline as the hand.
-    const seamTrack=slit.animate(handFrames.map(({offset,easing,transform})=>{
-      const {m41,m42,m21,m22}=new DOMMatrix(transform);
-      return {offset,easing,translate:`${m41+(seam-m42)*m21/m22}px`};
-    }),options);
-    // Use the same compositor timeline for the paper shadow, so it cannot lag behind the hand.
-    const shade=shadowHand.animate(handFrames,options);
-    const shadeContact=shadowInk.animate([
-      {offset:0,opacity:0},{offset:.067,opacity:0,easing:'ease-out'},{offset:.155,opacity:1},
-      {offset:.675,opacity:1,easing:'ease-in'},{offset:.701,opacity:0},{offset:1,opacity:0}
-    ],options);
-    const toss=symbol.animate([
-      pose(0,attach,grip,0,0),pose(.607,attach,grip,0,0),contact,
-      stretch(charge,1.06,.92),stretch(throwStart,1.06,.92),stretch(crossing,.94,1.08),
-      stretch(pose(.835,(swingX+landX)/2+13,(swingY+landY)/2-20,-7,1,whip),.94,1.08),
-      stretch(pose(.90,landX,landY,0,1),1.07,1.04),
-      stretch(pose(1,landX,landY,0,0),1.78,1.64)
-    ],options);
-    const edge=wrist.animate([
-      {offset:0,clipPath:`inset(${seam}px 0 0)`},
-      {offset:.68,clipPath:`inset(${seam}px 0 0)`},
-      {offset:.75,clipPath:`inset(${raisedSeam}px 0 0)`},
-      {offset:1,clipPath:`inset(${raisedSeam}px 0 0)`}
-    ],options);
-    const source=tray.animate([
-      {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
-      {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
-    ],options);
-    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay:options.delay});
-    s.animations.push(sweep,seamTrack,shade,shadeContact,toss,edge,source,cue);
-    animateSeamGlow(s,sweep,box.top+seam,options.delay,flight);
-    cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
+    const duration=600,options={duration,fill:'both'};
+    const smooth='cubic-bezier(.37,0,.28,1)';
+    // The dock throws first. Hold the folded arm for 120ms, then use the
+    // same short reach and the original velocities from contact onward.
+    const lag=dockIcon?36:0,contact=180+lag;
+    const beat=ms=>!dockIcon||ms===duration?ms:ms<180?120+ms*96/180:ms+lag;
+    const track=knots=>!dockIcon?knots:[[0,knots[0][1]],...knots.map(([ms,...rest])=>[beat(ms),...rest])];
+    const at=ms=>beat(ms)/duration;
+    function animate(node,frames){
+      const animation=node.animate(frames,options);
+      s.animations.push(animation);
+      return animation;
+    }
+    const key=(ms,transform,opacity=1,easing=smooth)=>({offset:ms/duration,transform,opacity,easing});
+    // A notification waits under its own icon. Only the wrist extends to
+    // compensate for different card widths. Picker tiles rise from below.
+    const reachX=notice?iconX-shoulder:side*32;
+    const reachY=notice?iconY-seam-2:size;
+    const radius=Math.hypot(reachX,reachY);
+    const angle=-Math.atan2(reachX,reachY)*180/Math.PI;
+    // Each knot is [time, value, velocity per ms]. Matching the outgoing
+    // and incoming tangents lets the wrist lead the quicker final tuck.
+    const detach=beat(372),flight=132,tucked=372+126;
+    const full=radius+2,flick=side*18,rate=(flick-angle)/174;
+    const turn=track([[0,angle*.78],[180,angle],[222,angle+21*rate,rate],
+      [354,flick-21*rate,rate],[396,flick],[tucked,side*9],[duration,side*9]]);
+    const reach=track([[0,0],[180,radius],[216,full],[390,full*.49,-full*.00175],[tucked,0],[duration,0]]);
+    const grip=track([[0,1],[180,1],[216,.95],[240,1.02],[300,1],[372,1],[444,.94],[duration,.94]]);
+    const blend='cubic-bezier(.333333,0,.666667,1)';
+    const motion=[];
+    function channel(name,values,unit=''){
+      for(const [i,[ms,value,v=0]] of values.entries()){
+        const [end,next,w=0]=values[i+1]||[];
+        const factor=(v||w)?(end-ms)/(3*(next-value)):0;
+        // Linear time controls turn the Hermite velocities into Bézier slopes.
+        const easing=factor?`cubic-bezier(.333333,${v*factor},.666667,${1-w*factor})`:blend;
+        motion.push({offset:ms/duration,easing,[name]:value+unit});
+      }
+    }
+    channel('--swing-angle',turn,'deg');
+    channel('--swing-reach',reach,'px');
+    channel('--swing-scale',grip);
+    channel('opacity',track([[0,0],[26,0],[80,1],[414,1],[tucked,0],[duration,0]]));
+    motion.sort((a,b)=>a.offset-b.offset);
+    const sweep=animate(hand,motion);
+    animate(shadowHand,motion);
+    animate(wrist,[{offset:at(402),'--wrist-fade':'0px',easing:blend},
+      {offset:at(468),'--wrist-fade':'10px'},{'--wrist-fade':'10px'}]);
+    animate(shadowInk,[{opacity:0},{offset:at(48),opacity:0},{offset:at(168),opacity:.85},
+      {offset:at(228),opacity:1},{offset:at(372),opacity:.35},{offset:at(486),opacity:0},{opacity:0}]);
+    const fingers=hand.querySelector('path');
+    const shape=d=>`path("${d.replace(/\s+/g,' ')}")`;
+    const open=shape(fingers.getAttribute('d')),pinch=shape(fingers.dataset.grip),spread=shape(fingers.dataset.release);
+    animate(fingers,[{d:open},{offset:at(147),d:open,easing:smooth},{offset:at(216),d:pinch},
+      {offset:at(318),d:pinch,easing:blend},{offset:detach/duration,d:spread,easing:blend},
+      {offset:at(468),d:open},{d:open}]);
+    animate(slit,[key(0,'scaleX(0)',0),key(beat(30),'scaleX(0)',0),
+      key(beat(96),'scaleX(1)',.96),key(beat(220),'scaleX(.92)',.84),
+      key(beat(310),'scaleX(1.12)'),key(beat(480),'scaleX(.98)',.85),key(duration,'scaleX(0)',0)]);
+
+    const landX=frame.left-ox+frame.width/2,landY=frame.top-oy+frame.height/2-(app.height/2-8)*.56;
+    // Use the very same polar curve for the icon's contact point. Keep the
+    // fingers in front throughout so the departing icon never unmasks a palm.
+    function sample(track,ms){
+      const i=track.findIndex(([end])=>ms<=end);
+      if(i===0)return track[0][1];
+      const [start,a,v=0]=track[i-1],[end,b,w=0]=track[i],t=(ms-start)/(end-start);
+      return a+(b-a)*t*t*(3-2*t)+(end-start)*t*(1-t)*(v*(1-t)-w*t);
+    }
+    const tip=ms=>{
+      const a=sample(turn,ms)*Math.PI/180,r=sample(reach,ms);
+      return [shoulder-r*Math.sin(a),seam+r*Math.cos(a)];
+    };
+    const [catchX,catchY]=tip(contact),[startX,startY]=tip(detach);
+    const tilt=[[contact,side*2],[beat(216),side*7],[detach,-side*4]];
+    const pose=(ms,x,y,angle,scale=1,opacity=1)=>key(ms,
+      `translate(${x-shoulder}px,${y-seam}px) rotate(${angle}deg) scale(${scale})`,opacity,'linear');
+    const toss=[];
+    if(dockIcon){
+      const startY=iconY+.15*(app.height/2-8);
+      for(let i=0;i<36;i++){
+        const t=i/36,u=1-(1-t)**2.2,arc=4*u*(1-u);
+        toss.push(pose(t*contact,iconX+(catchX-iconX)*u+side*24*arc,
+          startY+(catchY-startY)*u,side*(2*u+6*arc),.85+.19*u));
+      }
+      // A longer incoming title can extend beneath the old launch point.
+      animate($('#cTargetName'),[key(0,'none',0),key(100,'none'),key(duration,'none')]);
+      animate($('#activeIcon'),[key(0,'scale(.85)',0),key(68,'scale(.85)',0),
+        key(contact,'scale(1)'),key(duration,'scale(1)')]);
+    }else for(let i=0;i<18;i++){
+      const t=i/18,u=t*t*(3-2*t);
+      toss.push(pose(i*10,iconX+(catchX-iconX)*u,iconY+(catchY-iconY)*u-(notice?4:24)*u*(1-u),side*2*u));
+    }
+    for(let ms=contact;ms<=detach;ms+=12){
+      const scale=sample(grip,ms)+(dockIcon?.04*Math.max(0,1-(ms-contact)/36):0);
+      toss.push(pose(ms,...tip(ms),sample(tilt,ms),scale));
+    }
+    // Match the fingertip velocity at release, then bend towards the window
+    // centre only after the icon has cleared the eyes.
+    const [prevX,prevY]=tip(detach-1);
+    for(let i=1;i<=16;i++){
+      const t=i/16,u=1-t,k=t*t*(3-2*t);
+      const x=startX+(startX-prevX)*flight*t*u*u+(landX-startX)*t*t*t*(4-3*t);
+      const y=startY+(startY-prevY)*flight*t*u*u+(landY-startY)*k;
+      toss.push(pose(detach+flight*t,x,y,-side*4*(1-k),1-.44*k,Math.min(1,u*3)));
+    }
+    toss.push(pose(duration,landX,landY,0,.56,0));
+    animate(symbol,toss);
+    eyes.depart(animate,key,iconX-center,catchX-center,startX-center,lag);
+    animate($('#seamMouth path'),expressionFrames('smile',.44+lag/duration));
+    s.cue=layer.animate([{opacity:1},{opacity:1}],{duration:420+lag});
+    s.cue.finished.then(()=>{s.thrown=true;release(s)},()=>{});
     sweep.finished.then(()=>{
       if(session===s){
         s.hand=false;
@@ -746,8 +1304,21 @@ export function windowSwitch(close,restoreTarget){
       }
     },()=>{});
   }
+
+  // A second choice can still replace a pending target. Leave its sheet open
+  // until selection or dismissal so a pointerdown cannot swallow that click.
+  $('#screen').addEventListener('pointerdown',()=>{
+    if(!session?.hand)return;
+    session.hand=false;
+    removeArtwork(session,true);
+    if(!tray.classList.contains('is-shown'))release(session);
+  },{capture:true,passive:true});
+  addEventListener('resize',()=>{
+    if(!session?.hand)return;
+    session.hand=false;removeArtwork(session,true);release(session);
+  });
   return {play,cancel,get holding(){return !frozen.hidden},get blocking(){return !!session&&!session.revealed},
-    get playing(){return !!session?.hand&&!session.released},
+    get playing(){return !!session&&!session.released},
     layout(id,commit){
       if(session?.id===id&&!session.released){session.layout=commit;return}
       commit();
@@ -764,7 +1335,7 @@ export function directory(select){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
-  const groupKey=w=>isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
+  const groupKey=w=>w.kind==='tray'?w.id:isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
   const title=w=>isScreen(w)?(w.title||w.label||'整个桌面').replace(/^整个桌面 · /,'').split(' · ')[0]:w.title||w.label||w.app||'未命名窗口';
   function clear(){focusedKey=undefined}
   function enter(w,button){
@@ -827,7 +1398,7 @@ export function directory(select){
   });
   page.addEventListener('keydown',e=>{
     keepSearch=false;
-    if(e.isComposing||!searchOpen())return;
+    if(e.isComposing||e.keyCode===229||!searchOpen())return;
     if(e.key==='Escape'){e.preventDefault();showSearch(false)}
     else if(e.key==='Enter'&&e.target===search){e.preventDefault();submitSearch()}
   });
@@ -871,46 +1442,6 @@ export function directory(select){
   // Decode only bounded icons supplied with this computer's authenticated list.
   // Reuse decoded pixels on search and when a window moves into the header.
   const symbols=new Map();
-  async function decode(encoded){
-    const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
-    const header=new DataView(bytes.buffer);
-    if(bytes.length<33||header.getUint32(8)!==13||header.getUint32(12)!==0x49484452)return;
-    const edge=header.getUint32(16);
-    if(edge!==header.getUint32(20)||edge>128||(edge!==24&&edge<32))return;
-    const data=new Blob([bytes],{type:'image/png'});
-    let image,uri;
-    try{
-      if(typeof createImageBitmap==='function'){
-        try{image=await createImageBitmap(data)}catch{}
-      }
-      if(!image){
-        image=new Image();
-        image.src=uri=URL.createObjectURL(data);
-        await image.decode();
-      }
-      if(image.width!==edge||image.height!==edge)return;
-      const canvas=document.createElement('canvas');
-      canvas.width=canvas.height=edge;
-      const ctx=canvas.getContext('2d');
-      ctx.drawImage(image,0,0);
-      // Detect low-contrast silhouettes once, at the source resolution.
-      // Leave the application's RGB and alpha untouched on either theme.
-      const pixels=ctx.getImageData(0,0,edge,edge).data;
-      let covered=0,pale=0,ink=0;
-      for(let i=0;i<pixels.length;i+=4){
-        const a=pixels[i+3];
-        covered+=a;
-        if(Math.min(pixels[i],pixels[i+1],pixels[i+2])>190)pale+=a;
-        if(Math.max(pixels[i],pixels[i+1],pixels[i+2])<88)ink+=a;
-      }
-      if(!covered)return;
-      const contrast=covered>=edge*edge*244?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
-      return {canvas,contrast};
-    }finally{
-      image?.close?.();
-      if(uri)URL.revokeObjectURL(uri);
-    }
-  }
   // A larger status packet can leave less space for PNGs on the next list.
   // Keep a better image only for the same approved target and unchanged icon.
   function iconEdge(data){
@@ -923,11 +1454,12 @@ export function directory(select){
       // Up to 48 decoded 128px PNGs (3 MiB of RGBA). Release bitmap handles
       // and object URLs in decode, retaining just the rendered source canvas.
       if(symbols.size>=48)symbols.delete(symbols.keys().next().value);
-      symbols.set(data,decode(data).catch(()=>null));
+      symbols.set(data,decodeIcon(data).catch(()=>null));
     }
     return symbols.get(data);
   }
   function identity(w){
+    if(w.kind==='tray')return appArtwork(title(w),w.iconDataUrl,'win-icon tray-art');
     const badge=el('win-icon');
     badge.setAttribute('aria-hidden','true');
     if(isScreen(w)){
@@ -949,6 +1481,7 @@ export function directory(select){
       if(!image||!badge.isConnected)return;
       const canvas=image.canvas.cloneNode();
       canvas.getContext('2d').drawImage(image.canvas,0,0);
+      badge.classList.add('has-artwork');
       if(image.contrast)badge.classList.add(image.contrast);
       badge.classList.remove('fallback');
       badge.replaceChildren(canvas);
@@ -972,6 +1505,7 @@ export function directory(select){
       }
       const name=el('target-name',title(w),'span');
       if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
+      if(w.kind==='tray')name.append(el('window-title tray-label','托盘','small'));
       b.append(name);
       if(isScreen(w)){
         const size=w.title?.match(/\d+ × \d+$/)?.[0];
@@ -988,7 +1522,7 @@ export function directory(select){
   }
   function matches(){
     const query=search.value.trim().toLocaleLowerCase();
-    showRows(rows.filter(w=>[title(w),w.label,w.app].join(' ').toLocaleLowerCase().includes(query)),true);
+    showRows(rows.filter(w=>[title(w),w.label,w.app,w.kind==='tray'?'托盘':''].join(' ').toLocaleLowerCase().includes(query)),true);
   }
   function film(){
     carousel?.destroy();
@@ -1078,7 +1612,7 @@ export function directory(select){
     const selected=rows.find(w=>w.id===current);
     focusedKey=selected&&groupKey(selected);
   });
-  return {clear,film,showSearch,bind(next){
+  return {clear,film,showSearch,identity,bind(next){
     if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear();rows=[]}
     session={hostName:next.hostName,csrf:next.csrf};
   },update(items,selected,fallbackTitle=''){
@@ -1089,7 +1623,7 @@ export function directory(select){
       return old?.iconPngHd&&iconEdge(old.iconPngHd)>iconEdge(w.iconPngHd)?{...w,iconPngHd:old.iconPngHd}:w;
     });
     const sameRows=selected===current&&items.length===rows.length&&items.every((w,i)=>
-      ['id','kind','app','label','title','control','primary'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
+      ['id','kind','app','label','title','control','primary','iconDataUrl'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
     const same=sameRows&&items.every((w,i)=>w.iconPng===rows[i].iconPng&&w.iconPngHd===rows[i].iconPngHd);
     rows=items;current=selected;
     mount(!current);

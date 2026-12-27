@@ -64,8 +64,8 @@ WINDOW_ART = """
 
 
 def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False,
-          reduced_motion='reduce', appearance='system'):
-    init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", WINDOW_ART + "  const image = await")
+          reduced_motion='reduce', appearance='system', window_art=WINDOW_ART):
+    init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", window_art + "  const image = await")
     if appearance is not None:
         init += f"if(!localStorage.getItem('nx-mobile-appearance'))localStorage.setItem('nx-mobile-appearance',{json.dumps(appearance)});"
     if migration:

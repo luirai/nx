@@ -71,7 +71,7 @@ def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=Tr
         else:
             route.fulfill(body=html, headers=headers, content_type='text/html; charset=utf-8')
 
-    page.route(ORIGIN + '/**', serve)
+    context.route(ORIGIN + '/**', serve)
     return context, page, calls
 
 

@@ -1,10 +1,13 @@
+import {clearPill} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note,transfer,typing){
+export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
+  const screen=$('screen'),reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  const docked=()=>!screen.matches(':fullscreen,.immersive,.landing');
   const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
   // Attachments are per-window, local draft state. The host resolves the actual
   // filename after collision handling. Never derive a path from a phone filename.
@@ -127,6 +130,7 @@ export function keyboard(send,can,note,transfer,typing){
   // before advancing, and retain every unacknowledged item on interruption.
   async function submitDraft(value){
     if(submitting||!ready()||(!value&&!attachments.length))return;
+    if(!canType()){syncSubmit(true);requestDraftFrame();return}
     // A confirmed text draft may follow a shortcut on the same ordered
     // channel. Keep multi-part file batches separate from queued commands.
     if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
@@ -139,6 +143,8 @@ export function keyboard(send,can,note,transfer,typing){
     const stop=()=>{if(current()){submitting=false;syncField()}};
     syncField();
     if(attachments.length){
+      // A frame expiry must not discard a successful upload receipt. Keep
+      // its reference and check freshness separately before inserting text.
       const sent=await transfer.send(attachments,()=>current()&&enabled());
       if(!sent||!current()||!enabled()){stop();return}
       transfer.message('已存到电脑 · 手机收件箱');
@@ -153,6 +159,7 @@ export function keyboard(send,can,note,transfer,typing){
     let remaining=value;
     function next(){
       if(!current())return;
+      if(!canType())return stop();
       const part=queue.shift();
       if(!part&&!remaining)return stop();
       let segment=part?.text;
@@ -211,7 +218,14 @@ export function keyboard(send,can,note,transfer,typing){
       item.accepted?.();
       if(item.kind==='text'&&item.value==='继续')note(continued);
       pump();
-    }}))failed();
+    }})){
+      // No packet left the phone. Do not require an uncertain-input
+      // acknowledgement or replay the pending tail on the next paint.
+      if(available()&&!canType()){
+        flight=null;pending.length=0;submitting=false;syncField();
+        if(!waitingForFrame)note(waitForFrame);
+      }else failed();
+    }
   }
   function failed(){
     // Dropping the overflowing key alone would let the tail start another command.
@@ -335,10 +349,23 @@ export function keyboard(send,can,note,transfer,typing){
     fitField();
     syncField();
   }
+  const waitForFrame='等待画面刷新后再提交';
+  let waitingForFrame=false;
+  function syncSubmit(remind=false){
+    const draft=!submitting&&!composing&&!!(field.value||attachments.length)&&enabled();
+    const stalled=draft&&!canType();
+    commit.disabled=!draft||stalled;
+    commit.setAttribute('aria-label',submitting?'正在发送':stalled?waitForFrame:'输入到电脑');
+    commit.toggleAttribute('data-waiting',stalled);
+    if(stalled===waitingForFrame&&!(stalled&&remind))return;
+    waitingForFrame=stalled;
+    if(stalled)note(waitForFrame);
+    else clearPill('status',waitForFrame);
+  }
   function syncField(){
     field.readOnly=!!submitting;
     clipButton.disabled=!!submitting||!ready();
-    commit.disabled=!!submitting||composing||(!field.value&&!attachments.length)||!enabled();
+    syncSubmit();
     commit.setAttribute('aria-busy',String(!!submitting));
     for(const remove of tray.querySelectorAll('button'))remove.disabled=!!submitting;
     openEditor.disabled=!ready()||submitting;
@@ -350,21 +377,45 @@ export function keyboard(send,can,note,transfer,typing){
   }
   field.addEventListener('compositionstart',()=>{composing=true;syncField()});
   field.addEventListener('compositionend',()=>{composing=false;remember();syncField()});
-  function fitField(){
+  let growth,fieldWidth;
+  function fitField(animate=false){
     if(sheet.inert)return;
+    const before=field.offsetHeight,scroll=field.scrollTop;
+    growth?.cancel();
     field.style.height='auto';
     field.style.height=Math.min(92,field.scrollHeight)+'px';
+    const height=field.offsetHeight;
+    fieldWidth=field.clientWidth;
+    if(animate&&docked()&&before!==height&&!reduced.matches){
+      growth=field.animate([{height:before+'px'},{height:height+'px'}],{
+        duration:180,easing:'cubic-bezier(.22,.7,.18,1)'
+      });
+    }
+    field.scrollTop=scroll;
   }
-  field.oninput=()=>{remember();fitField();syncField()};
+  // A new line can also wrap when a notification takes the rightmost 48px.
+  if(window.ResizeObserver)new ResizeObserver(()=>{
+    if(!sheet.inert&&field.clientWidth!==fieldWidth)fitField(true);
+  }).observe(field);
+  field.oninput=()=>{remember();fitField(true);syncField()};
   field.onkeydown=e=>{
     if(composing||e.isComposing||e.keyCode===229)return;
     if(e.key==='Escape'){e.preventDefault();dismiss()}
   };
   // Only explicit confirmation sends a complete phrase. IME Enter
   // selects a candidate locally and never presses Enter on the PC.
-  commit.onpointerdown=e=>e.preventDefault();
-  commit.onclick=()=>{
-    if(submitting||composing||!enabled())return;
+  let refreshOnly=false;
+  commit.onpointerdown=e=>{
+    e.preventDefault();
+    if(!e.isTrusted||!e.isPrimary||e.button!==0)return;
+    syncSubmit(true);
+    refreshOnly=waitingForFrame;
+    if(refreshOnly)requestDraftFrame();
+  };
+  commit.onclick=e=>{
+    // A new paint can re-enable the button before the finger lifts. That
+    // first tap only requested the picture, never permission to send.
+    if((refreshOnly&&e.detail)||submitting||composing||!enabled())return;
     submitDraft(field.value);
   };
   let interrupting=false;
@@ -401,8 +452,7 @@ export function keyboard(send,can,note,transfer,typing){
     bar.before(local);
   }
   function clearWarning(){
-    const toast=$('notice');
-    if(toast.textContent===continued)toast.textContent='';
+    clearPill('status',continued);
   }
   function clear(){
     interrupt();
@@ -410,9 +460,56 @@ export function keyboard(send,can,note,transfer,typing){
   }
   addEventListener('online',refreshGuard);
   addEventListener('focus',refreshGuard);
+  // The actual editor is the moving surface. Keep it inert during its return
+  // so a second tap cannot submit or reach the remote window.
+  let morph,content=[],imeVisible=false,imeTimer;
+  function morphEditor(open){
+    const split=$('split'),grip=split.getBoundingClientRect();
+    if(!docked()||reduced.matches||!grip.height||!sheet.offsetWidth){
+      sheet.removeAttribute('data-folding');
+      return;
+    }
+    if(morph?.playState==='running'){
+      for(const a of [morph,...content])a.reverse();
+      return;
+    }
+    const box=sheet.getBoundingClientRect(),wide=split.getAttribute('aria-orientation')==='vertical';
+    const dx=grip.left+grip.width/2-box.left-box.width/2;
+    const dy=wide?grip.top+grip.height/2-14-box.top:3;
+    const start=`translate(${dx}px,${dy}px) scale(${(wide?4:28)/box.width},${(wide?28:4)/box.height})`;
+    const timing={duration:open?330:260,fill:'both',direction:open?'normal':'reverse',
+      easing:open?'cubic-bezier(.22,.76,.2,1)':'cubic-bezier(.32,0,.42,1)'};
+    const transition=morph=sheet.animate([{transform:start},{transform:'none'}],timing);
+    content=[field,tray.parentElement,$('systemBar'),$('quickBar')].map(child=>
+      child.animate([{opacity:0},{opacity:0,offset:.42},{opacity:1}],timing));
+    transition.finished.then(()=>{
+      if(morph!==transition)return;
+      sheet.removeAttribute('data-folding');
+      for(const a of [morph,...content])a.cancel();
+    },()=>{});
+  }
+  // Only dismiss after an observed IME occlusion returns to full height.
+  // Ignore browser chrome, rotation, and the temporary blur of a file picker.
+  window.visualViewport?.addEventListener('resize',()=>{
+    clearTimeout(imeTimer);
+    if(sheet.inert||!docked()||picking||document.hidden||visualViewport.scale!==1)return;
+    const covered=innerHeight-visualViewport.height;
+    if(covered>100&&document.activeElement===field)imeVisible=true;
+    if(imeVisible&&covered<48){
+      imeTimer=setTimeout(()=>{
+        imeVisible=false;
+        if(!picking&&!document.hidden&&document.activeElement===field)dismiss();
+      },100);
+    }
+  });
   function toggle(open,focus=true){
     stopLocal();
     const changed=open===sheet.inert,key=$('keyboard');
+    if(changed){
+      clearTimeout(imeTimer);
+      imeVisible=false;
+      sheet.toggleAttribute('data-folding',!open&&docked()&&!reduced.matches);
+    }
     sheet.inert=!open;
     syncField();
     if(!open){
@@ -427,7 +524,7 @@ export function keyboard(send,can,note,transfer,typing){
     }
     openEditor.setAttribute('aria-expanded',String(open));
     key.setAttribute('aria-expanded',String(open));
-    if(changed)typing(open);
+    if(changed){morphEditor(open);typing(open)}
   }
   // Leaving a draft is a local action. The tap that closes the IME must
   // not click the PC or land on a newly exposed button after reflow.
@@ -450,7 +547,7 @@ export function keyboard(send,can,note,transfer,typing){
   let consumed;
   document.addEventListener('pointerdown',e=>{
     if(e.isPrimary)consumed=undefined;
-    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput'))return;
+    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput,#island[data-bubble]'))return;
     if(e.target.closest('#work')&&!e.target.closest('button,[data-open]')){
       consumed=e.pointerId;
       e.preventDefault();
@@ -478,7 +575,7 @@ export function keyboard(send,can,note,transfer,typing){
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
-    if(bar.contains(e.target))return;
+    if(bar.contains(e.target)||e.target.closest('#island[data-bubble]'))return;
     const shortcut=e.target.closest('#keys button,#arrowKeys button,#selectAll,#resumeInput');
     if(e.target.closest('#shortcutSheet,[data-open],#files,#cancelFiles'))return;
     if(!sheet.contains(e.target)&&!shortcut){
@@ -516,5 +613,5 @@ export function keyboard(send,can,note,transfer,typing){
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {toggle,refreshGuard,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
+  return {toggle,refreshGuard,syncSubmit,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
 }
