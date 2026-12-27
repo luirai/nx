@@ -112,7 +112,7 @@ small { font-size: 12px; }
 
 #screen {
   position: relative; width: 100%; height: 100%; height: var(--visible-height, 100%);
-  color: var(--ink); background: var(--back); overflow: clip;
+  color: var(--ink); background: var(--back); overflow: clip; isolation: isolate;
   transition: background-color var(--dur-ui) var(--ease-standard);
   --safe-top: env(safe-area-inset-top);
   --safe-bottom: env(safe-area-inset-bottom);
@@ -271,23 +271,16 @@ small { font-size: 12px; }
   position: absolute; inset: 0; width: 100%; display: grid; align-content: center;
   justify-items: center; gap: 8px; background: var(--back); color: #fff;
 }
+@property --seam-pull { syntax: '<length>'; inherits: false; initial-value: 0px; }
+#work:not(.split-dragging) #bar { transition: --seam-pull 320ms var(--ease-standard); }
 #bar {
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
-  margin: var(--grip-gap) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
+  margin: calc(var(--grip-gap) + var(--seam-pull,0px)) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
   --eyes-search: 3px;
 }
 #seamScenery {
-  position: absolute; left: 0; top: calc(-1 * var(--eyes-gap,0px));
-  width: 100%; height: var(--seam-scene-height,0px); pointer-events: none; visibility: hidden;
+  position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none;
 }
-#seamScenery.is-visible { visibility: visible; }
-.seam-matte { fill: none; stroke: #727272; stroke-width: 12px; opacity: .18; filter: blur(4px); }
-.seam-silver-edge { fill: none; stroke: url(#seamSilverEdge); stroke-width: 1.5px; opacity: .46; }
-:root[data-appearance="dark"] .seam-silver-edge { opacity: .37; }
-.seam-stars { fill: #f2f2f2; }
-#seamScenery.is-visible .seam-stars circle:nth-child(2) { animation: seam-starlight 11s ease-in-out infinite alternate; }
-#seamScenery.is-visible .seam-stars circle:nth-child(5) { animation: seam-starlight 17s -7s ease-in-out infinite alternate; }
-@keyframes seam-starlight { from { opacity: .15; } to { opacity: .48; } }
 #seamEyes {
   position: absolute; bottom: 100%; left: var(--eyes-center,50%); transform: translateX(-50%);
   width: 58px; height: var(--eyes-gap,0px); display: grid; place-items: center; overflow: hidden;
@@ -296,8 +289,8 @@ small { font-size: 12px; }
 }
 #seamEyes.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; transition-duration: 145ms, 0s; }
 #seamEyes.is-shy { opacity: 0; }
-#screen:is(.landing,:fullscreen,.immersive) :is(#seamEyes,#seamScenery),
-#bar[data-seam-hidden] :is(#seamEyes,#seamScenery) { display: none; }
+#screen:is(.landing,:fullscreen,.immersive) #seamEyes,
+#bar[data-seam-hidden] #seamEyes { display: none; }
 .seam-eyes-gaze {
   transform: translate(var(--eyes-x,0px), var(--eyes-y,0px));
   transition: transform 170ms var(--ease-standard);
@@ -1109,10 +1102,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
   .seam-eyes-lids { gap: 5.5px; }
   .seam-eyes-lids span { width: 4.8px; height: 7.2px; }
-  #seamScenery {
-    left: calc(-1 * var(--eyes-gap,0px)); top: 0; width: var(--seam-edge-length,0px);
-    transform-origin: top left; transform: translateY(var(--seam-edge-length,0px)) rotate(-90deg);
-  }
   #splitControl {
     position: absolute; grid-column: auto; left: calc((var(--side-gap) + 24px) / -2);
     top: calc(50cqh - 34px); width: 24px; height: 68px;
@@ -1186,8 +1175,25 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #screen .settings-list .settings-row { border: none; padding-inline: 8px; font-size: 15px; font-weight: 510; }
 #screen #overlaySheet .settings-row { min-height: 48px; border-bottom: 1px solid var(--border-subtle); }
-#screen #overlaySheet .settings-choice-row { display: flex; flex-wrap: nowrap; padding-block: 0; }
+#screen #overlaySheet .settings-choice-row { display: flex; flex-wrap: nowrap; padding-block: 0; column-gap: 8px; }
 #screen #overlaySheet .settings-choice-row > .choice-seg { margin-inline-start: auto; }
+#ambienceToggle {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex: none;
+  font-size: 13px; color: var(--muted); padding-inline: 4px;
+}
+#ambienceToggle .ico { width: 12px; height: 12px; }
+#ambienceToggle[aria-expanded=true] .ico { transform: rotate(180deg); }
+#screen #overlaySheet .choice-seg button { padding-inline: 7px; }
+#overlaySheet .settings-list { container-type: inline-size; }
+@container (max-width: 320px) {
+  #screen #overlaySheet .settings-choice-row { column-gap: 4px; padding-inline: 0; }
+  #screen #overlaySheet .choice-seg button { padding-inline: 4px; }
+}
+@container (max-width: 302px) {
+  #screen #overlaySheet .settings-choice-row { column-gap: 2px; }
+  #screen #overlaySheet .choice-seg button { min-width: 35px; padding-inline: 2px; }
+  #ambienceToggle { padding: 0; }
+}
 #overlaySheet .settings-row > .ico { width: 18px; height: 18px; }
 #overlaySheet .settings-actions { display: flex; align-items: center; gap: 2px; }
 #overlaySheet #full { position: relative; }
@@ -1295,7 +1301,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @media(prefers-reduced-motion: reduce) {
   .window-search-panel, .window-find, .overlay-sheet.is-shown { transition-duration: 0s; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-  .seam-stars { display: none; }
   button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before,
   .icon-button:enabled:active > .ico { transform: none; }
 }

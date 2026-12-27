@@ -1,0 +1,199 @@
+"""Real mobile UI, controlled peer and installed headless Chrome."""
+import sys
+from playwright.sync_api import expect
+from ui_remote_item211 import BUILD, browser_session, check_settings, setup, stage
+
+
+# Observe real canvas calls after their transforms, including masked stars.
+# No production debug counters or alternate drawing path.
+PROBE = """() => {
+  const canvas=document.querySelector('#seamScenery'),ctx=canvas.getContext('2d');
+  const stats=window.skyStats={stars:[],pending:new Set(),hits:0,shoulders:0,frames:0,leaks:0};
+  const request=window.requestAnimationFrame,cancel=window.cancelAnimationFrame;
+  window.requestAnimationFrame=fn=>{
+    if(fn.name!=='paintSeam')return request(fn);
+    const id=request(t=>{stats.pending.delete(id);fn(t)});
+    stats.pending.add(id);
+    return id;
+  };
+  window.cancelAnimationFrame=id=>{stats.pending.delete(id);cancel(id)};
+  const observe=(name,sample)=>{
+    const orig=ctx[name];
+    ctx[name]=function(...args){sample(...args);return orig.apply(this,args)};
+  };
+  let top,r,w,impact;
+  observe('clearRect',()=>{
+    const bar=document.querySelector('#bar');
+    top=bar.getBoundingClientRect().top;
+    impact=false;
+    w=bar.offsetWidth;
+    r=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
+    stats.frames++;
+    stats.stars=[];
+  });
+  function sample(x,y){
+    const point=new DOMPoint(x,y).matrixTransform(ctx.getTransform());
+    const px=point.x/devicePixelRatio,py=point.y/devicePixelRatio;
+    if(document.querySelector('#ambience [aria-checked=true]').dataset.value==='stars'){
+      stats.stars.push([px,py]);
+    }else if(!impact){
+      const d=Math.max(0,r-px,px-w+r);
+      if(py>top+r-Math.sqrt(Math.max(0,r*r-d*d))+.01){
+        stats.leaks++;
+        stats.firstLeak??={x,y,px,py,top,r,w,paintTop:ctx.getTransform().m42/devicePixelRatio};
+      }
+    }
+  }
+  observe('arc',sample);
+  observe('moveTo',sample);
+  observe('translate',(x,y)=>{
+    if(ctx.getTransform().m42){
+      impact=true;
+      stats.hits++;
+      if(x<r||x>w-r)stats.shoulders++;
+    }
+  });
+}"""
+
+
+def collisions(page):
+    counts = page.evaluate("""async build=>{
+      const {seamArc}=await import('/assets/'+build+'/surface.js?v='+build);
+      let seed=519,maxError=0,hits=0,shoulders=0;
+      const rand=()=>((seed=(Math.imul(1664525,seed)+1013904223)>>>0)/4294967296);
+      for(const [width,r] of [[390,74.1],[320,60.8],[844,80],[124,62]]){
+        const arc=seamArc(width,r);
+        const y=x=>r-Math.sqrt(Math.max(0,r*r-Math.max(0,r-Math.min(x,width-x))**2));
+        for(let i=0;i<5000;i++){
+          const a=rand()*width,b=rand()*width,h=y(a)-.001-rand()*120;
+          const dy=rand()*230-30;
+          if(h+dy<y(b))continue;
+          const x=arc.contact(a,h,b-a,dy);
+          if(x===null)throw Error('missed impact '+[width,a,h,b,dy]);
+          let lo=0,hi=1;
+          for(let j=0;j<50;j++){
+            const t=(lo+hi)/2;
+            if(h+dy*t>=y(a+t*(b-a)))hi=t;else lo=t;
+          }
+          const point=arc.point(arc.distance(x));
+          maxError=Math.max(maxError,Math.abs(x-a-hi*(b-a)),Math.abs(point.x-x),Math.abs(point.y-y(x)));
+          hits++;
+          if(x<r||x>width-r)shoulders++;
+        }
+        // A fast side sweep can enter a shoulder then exit before t=1.
+        if(arc.contact(0,r*.5,width,0)===null)throw Error('transient crossing');
+      }
+      return {hits,shoulders,maxError};
+    }""", BUILD)
+    assert counts['hits'] > 8000 and counts['shoulders'] > 1000 and counts['maxError'] < 1e-8, counts
+    print('20,000 segments, independent bisection', counts)
+
+
+def check(browser):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        collisions(page)
+        stage(page)
+        page.wait_for_timeout(650)
+        page.evaluate(PROBE)
+        canvas = page.locator('#seamScenery')
+        grip = page.locator('#split')
+        grip.press('End')
+        page.wait_for_function('()=>skyStats.stars.length===26')
+        stars = page.evaluate('skyStats.stars')
+        assert len(set(map(tuple, stars))) == 26
+        start = grip.bounding_box()
+        y = start['y'] + start['height']/2
+        page.mouse.move(195, y)
+        page.mouse.down()
+        for delta in [12, 44, 89, 155, 190, 112, 41, -25, -64]:
+            page.mouse.move(195, y+delta)
+            page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))')
+            assert page.evaluate('skyStats.stars') == stars, delta
+            if delta == 190:
+                assert grip.bounding_box()['y'] > start['y'] + 120
+        page.mouse.up()
+        page.locator('#pick').tap()
+        expect(page.locator('#filmstripTray')).to_be_visible()
+        assert page.evaluate('skyStats.stars') == stars
+        page.locator('#filmstripTray .window-find').tap()
+        page.locator('#windowSearch').fill('项目文档')
+        page.locator('#choices [data-target=browser]').tap()
+        request = page.wait_for_function("()=>commands.find(m=>m.type==='selectTarget')").json_value()
+        page.evaluate('deliver', dict(request, type='targetSelected', epoch=12))
+        page.evaluate("async mediaEpoch=>feed(await records({id:1,mediaEpoch,epoch:12,shape:[800,700]}))",
+                      request['media_epoch'])
+        expect(page.locator('#filmstripTray')).to_be_hidden()
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        page.wait_for_function("()=>document.querySelector('#stage').getBoundingClientRect().height>200")
+        assert page.evaluate('skyStats.stars') == stars
+        for theme in ('light', 'dark'):
+            page.emulate_media(color_scheme=theme)
+            assert page.evaluate("""()=>document.elementFromPoint(195,64).closest('#stage')!==null""")
+        page.locator('#more').tap()
+        sheet = page.locator('#overlaySheet')
+        check_settings(sheet, remote=True)
+        assert page.evaluate('skyStats.stars') == stars
+        page.locator('#ambienceToggle').tap()
+        for width in [390, 320, 360, 390]:
+            page.set_viewport_size({'width': width, 'height': 844})
+            assert page.locator('#ambience').evaluate('el=>el.getBoundingClientRect().right<=el.parentNode.getBoundingClientRect().right+1'), width
+        expect(canvas).to_have_css('pointer-events', 'none')
+        expect(canvas).to_have_css('position', 'fixed')
+
+        def choose(mode):
+            page.locator(f'#ambience [data-value={mode}]').tap()
+            assert page.evaluate("localStorage.getItem('nx-mobile-ambience')") == mode
+
+        def stopped():
+            expect(canvas).to_be_hidden()
+            assert page.evaluate('skyStats.pending.size') == 0
+            count = page.evaluate('skyStats.frames')
+            page.wait_for_timeout(140)
+            assert page.evaluate('skyStats.frames') == count
+
+        for mode in ('snow', 'rain'):
+            page.evaluate('skyStats.hits=skyStats.shoulders=0')
+            choose(mode)
+            page.wait_for_function('()=>skyStats.shoulders>0')
+            sheet.locator('[data-back]').tap()
+            expect(sheet).to_be_hidden()
+            grip.press('End')
+            pos = grip.bounding_box()
+            y = pos['y'] + pos['height']/2
+            page.mouse.move(195, y)
+            page.mouse.down()
+            page.mouse.move(195, y+170, steps=8)
+            page.mouse.up()
+            page.wait_for_timeout(420)
+            assert page.evaluate('skyStats.leaks') == 0, page.evaluate('skyStats.firstLeak')
+            print(mode, page.evaluate('()=>[skyStats.hits,skyStats.shoulders,skyStats.leaks]'), 'impact draws, shoulder draws, leaks')
+            page.locator('#more').tap()
+            page.locator('#ambienceToggle').tap()
+        choose('clean')
+        stopped()
+        choose('rain')
+        page.emulate_media(reduced_motion='reduce')
+        stopped()
+        page.emulate_media(reduced_motion='no-preference')
+        expect(canvas).to_be_visible()
+        page.evaluate("""()=>{Object.defineProperty(document,'hidden',{value:true,configurable:true});
+          document.dispatchEvent(new Event('visibilitychange'))}""")
+        stopped()
+        page.evaluate("""()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))}""")
+        expect(canvas).to_be_visible()
+        page.locator('#screen').evaluate('el=>el.requestFullscreen()')
+        stopped()
+        page.evaluate('()=>document.exitFullscreen()')
+        expect(canvas).to_be_visible()
+        page.reload()
+        expect(page.locator('#ambience [data-value=rain]')).to_have_attribute('aria-checked','true')
+        assert not errors, errors
+        print('26 fixed stars, touch targets, themes, persistence and all four pause paths passed')
+    finally:
+        context.close()
+
+
+if __name__ == '__main__':
+    with browser_session(sys.argv[1]) as chrome:
+        check(chrome)

@@ -247,6 +247,7 @@
 <!-- /nx-startup -->
 <link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
 <main id="screen" class="landing" hidden>
+  <canvas id="seamScenery" aria-hidden="true" hidden></canvas>
   <div class="workspace">
     <header class="c-top">
       <button id="home" data-open="accountSheet" aria-label="电脑与账号接力" aria-expanded="false" aria-controls="accountSheet"><svg id="nx-brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
@@ -289,25 +290,6 @@
       </div>
       <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
       <nav id="bar" aria-label="画面工具" data-seam-hidden>
-        <svg id="seamScenery" aria-hidden="true">
-          <defs>
-            <clipPath id="seamDarkSpace"><path/></clipPath>
-            <path id="seamPaperEdge"/>
-            <linearGradient id="seamSilverEdge">
-              <stop stop-color="#929292"/><stop offset=".17" stop-color="#dedede"/>
-              <stop offset=".48" stop-color="#c2c2c2"/><stop offset=".84" stop-color="#dedede"/><stop offset="1" stop-color="#929292"/>
-            </linearGradient>
-          </defs>
-          <g clip-path="url(#seamDarkSpace)">
-            <use class="seam-matte" href="#seamPaperEdge"/>
-            <use class="seam-silver-edge" href="#seamPaperEdge"/>
-            <g class="seam-stars">
-              <circle r=".62" opacity=".36"/><circle r=".46" opacity=".23"/>
-              <circle r=".42" opacity=".28"/><circle r=".55" opacity=".41"/>
-              <circle r=".69" opacity=".46"/><circle r=".47" opacity=".26"/>
-            </g>
-          </g>
-        </svg>
         <div id="seamEyes" aria-hidden="true">
           <div class="seam-eyes-gaze"><div class="seam-eyes-expression"><div class="seam-eyes-lids"><span></span><span></span></div></div></div>
         </div>
@@ -390,6 +372,15 @@
       <div class="settings-list">
         <div class="settings-row settings-choice-row">
           <i data-icon="theme"></i><span id="themeTitle">外观</span>
+          <button id="ambienceToggle" type="button" aria-expanded="false" aria-controls="ambience">
+            <span>星穹</span><i data-icon="down"></i>
+          </button>
+          <div id="ambience" class="choice-seg" role="radiogroup" aria-label="间隙氛围" hidden>
+            <button type="button" role="radio" data-value="stars" aria-checked="true">星穹</button>
+            <button type="button" role="radio" data-value="snow" aria-checked="false" tabindex="-1">微雪</button>
+            <button type="button" role="radio" data-value="rain" aria-checked="false" tabindex="-1">微雨</button>
+            <button type="button" role="radio" data-value="clean" aria-checked="false" tabindex="-1">纯净</button>
+          </div>
           <div id="theme" class="choice-seg" role="radiogroup" aria-labelledby="themeTitle">
             <button type="button" role="radio" data-value="light" aria-checked="false" tabindex="-1"><span>浅色</span></button>
             <button type="button" role="radio" data-value="dark" aria-checked="false" tabindex="-1"><span>深色</span></button>
