@@ -839,6 +839,12 @@ fn verify(
         // A newly registered slot proves this host is online. Without it an
         // absent registration can simply mean the host is still reconnecting.
         Some("expired")
+    } else if upgrade && matches!(path, "v2/control" | "v2/frames") {
+        Some(if host_id.is_some() {
+            "host_reconnecting"
+        } else {
+            "host_offline"
+        })
     } else {
         return Ok(None);
     };
@@ -865,6 +871,9 @@ fn verify(
     };
     if !cookie.is_empty() {
         decode_wire(cookie, Some(71))?;
+    }
+    if upgrade && authorization.is_some() && cookie.is_empty() {
+        return Ok(None);
     }
     if path == "v2/pair" {
         state.rate(now_ms, &format!("pair{key}"), 4.0, 8.0)?;
@@ -1036,7 +1045,7 @@ fn cleanup_host(state: &mut State, host: Host) {
             }
             StreamKind::Control { phone } => {
                 *controls = controls.saturating_sub(1);
-                phone.close(1013);
+                phone.close_reason(1013, "host_reconnecting");
             }
             StreamKind::Frames {
                 phone,
@@ -1048,7 +1057,7 @@ fn cleanup_host(state: &mut State, host: Host) {
                 if let Some(frame) = frame {
                     frame.terminate();
                 }
-                phone.close(1013);
+                phone.close_reason(1013, "host_reconnecting");
             }
         }
     }
@@ -1751,7 +1760,7 @@ fn mobile_attach(
     state: &mut State,
     info: &Verified,
     ws: &Arc<WsConn>,
-) -> Result<(String, u64, bool), ()> {
+) -> Result<(String, u64, bool), (u16, &'static str)> {
     let State {
         hosts,
         attachments,
@@ -1761,13 +1770,16 @@ fn mobile_attach(
         ..
     } = state;
     let frames = info.path == "v2/frames";
-    let host_id = info.host_id.clone().ok_or(())?;
-    if info.cookie.is_empty() {
-        return Err(());
+    if let Some(reason) = info.authorization {
+        return Err((1013, reason));
     }
-    let host = hosts.get_mut(&host_id).ok_or(())?;
+    let host_id = info.host_id.clone().ok_or((1013, "host_offline"))?;
+    if info.cookie.is_empty() {
+        return Err((1008, "authorization_required"));
+    }
+    let host = hosts.get_mut(&host_id).ok_or((1013, "host_reconnecting"))?;
     if !host.ws.is_open() {
-        return Err(());
+        return Err((1013, "host_reconnecting"));
     }
     let same: Vec<(String, bool, bool)> = host
         .streams
@@ -1775,15 +1787,15 @@ fn mobile_attach(
         .filter(|stream| stream.p == info.p && stream.has_phone())
         .map(|stream| (stream.path.clone(), stream.has_token(), stream.ready))
         .collect();
-    if same.iter().any(|(path, _, _)| *path == info.path) {
-        return Err(());
-    }
     if frames {
         let control_ready = same
             .iter()
             .any(|(_, has_token, ready)| !has_token && *ready);
-        if host.video || *videos >= 4 || !control_ready {
-            return Err(());
+        if host.video || *videos >= 4 {
+            return Err((4009, "busy"));
+        }
+        if !control_ready {
+            return Err((1013, "control_unavailable"));
         }
     } else {
         let host_controls = host
@@ -1791,12 +1803,19 @@ fn mobile_attach(
             .values()
             .filter(|stream| stream.has_phone() && !stream.has_token())
             .count();
-        if *controls >= 32 || host_controls >= 4 {
-            return Err(());
+        if *controls >= 32
+            || host_controls >= 4
+            || same
+                .iter()
+                .filter(|(path, _, _)| *path == info.path)
+                .count()
+                >= 2
+        {
+            return Err((4009, "busy"));
         }
     }
     let Some(id) = alloc_stream_id(next_stream_id) else {
-        return Err(());
+        return Err((1013, "control_unavailable"));
     };
     let token = if frames {
         Some(crypto::random_base64url(32))
@@ -1938,16 +1957,17 @@ fn run_mobile(
             .unwrap_or_else(|error| error.into_inner());
         mobile_attach(&mut state, &info, &ws)
     };
-    let Ok((host_id, stream_id, frames)) = attached else {
-        {
+    let (host_id, stream_id, frames) = match attached {
+        Ok(attached) => attached,
+        Err((code, reason)) => {
             let mut state = context
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             state.peers.remove(&ws_id);
+            ws.close_reason(code, reason);
+            return;
         }
-        ws.terminate();
-        return;
     };
     let mut fragments = FragState::default();
     loop {

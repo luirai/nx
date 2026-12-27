@@ -430,6 +430,7 @@ mod tests {
                         seen: 100,
                         results: Default::default(),
                         channels: Default::default(),
+                        competing_control: Default::default(),
                         receipt: None,
                     },
                 );

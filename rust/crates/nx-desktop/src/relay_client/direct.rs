@@ -245,7 +245,13 @@ impl Session {
     }
 
     pub(crate) fn revoke(&mut self) {
-        let _ = self.peer.write(br#"{"type":"revoked"}"#);
+        if let Some(status) = self.control.auth.protected().cloned() {
+            let _ = self.peer.reply(status);
+        } else if self.control.auth.taken_over() {
+            let _ = self.peer.write(br#"{"type":"busy","reason":"taken_over"}"#);
+        } else {
+            let _ = self.peer.write(br#"{"type":"revoked"}"#);
+        }
         self.peer.poll();
     }
 
@@ -300,6 +306,14 @@ impl Session {
                 self.retiring = Some(Instant::now());
             }
             return Ok(());
+        }
+        if let Some(status) = self
+            .control
+            .connection
+            .as_ref()
+            .and_then(|c| c.pending_status())
+        {
+            self.peer.reply(status)?;
         }
         while let Some(msg) = self.peer.inbox.pop_front() {
             if !self.control.auth.live() {
@@ -381,7 +395,8 @@ impl Session {
                     if !auth.verify(data) {
                         return Err(());
                     }
-                    let Ok(Some(frames)) = auth.connect(mobile.media().as_ref(), false) else {
+                    let Ok(Some(frames)) = auth.connect(mobile.media().as_ref(), false, false)
+                    else {
                         self.closed(id)?;
                         continue;
                     };

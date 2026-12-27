@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,6 +43,12 @@ pub trait InputController: Send {
         Ok(())
     }
 
+    // Native SendInput uses a single packet per Down. Fixture backends may
+    // fail after a partial press and therefore need conservative cleanup.
+    fn atomic_press(&self) -> bool {
+        false
+    }
+
     // A display Down rejected with WouldBlock is a pre-injection refusal.
     // For any other error cleanup conservatively assumes a partial press.
     fn execute(&mut self, target: WindowId, event: &Event) -> io::Result<()>;
@@ -52,7 +57,7 @@ pub trait InputController: Send {
 
 struct Pending {
     controller: Box<dyn InputController>,
-    held: BTreeSet<Held>,
+    held: Vec<Held>,
 }
 
 #[derive(Default)]
@@ -75,11 +80,23 @@ fn retry_orphans(cleanup: &Cleanup) -> io::Result<MutexGuard<'_, CleanupState>> 
     Ok(state)
 }
 
+fn retain_unreleased(held: &mut Vec<Held>, mut failed: impl FnMut(Held) -> bool) {
+    // Unwind a chord in reverse press order. Release keyboard keys before
+    // pointer buttons, as on the existing mixed-input cleanup path.
+    held.reverse();
+    held.sort_by_key(|held| match held {
+        Held::Key(_) => (0, 0),
+        Held::Mouse(button) => (1, *button),
+    });
+    held.retain(|held| failed(*held));
+    held.reverse();
+}
+
 fn retry_pending(state: &mut CleanupState) -> io::Result<()> {
     if let Some(entry) = &mut state.pending {
-        entry
-            .held
-            .retain(|held| entry.controller.release(*held).is_err());
+        retain_unreleased(&mut entry.held, |held| {
+            entry.controller.release(held).is_err()
+        });
         if !entry.held.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -127,7 +144,7 @@ pub struct InputGuard {
     controller: Option<Box<dyn InputController>>,
     domain: Cleanup,
     token: Arc<()>,
-    held: BTreeSet<Held>,
+    held: Vec<Held>,
     cleanup: bool,
     owner: Option<WindowId>,
 }
@@ -138,7 +155,7 @@ impl InputGuard {
             controller: Some(Box::new(controller)),
             domain: Cleanup::default(),
             token: Arc::new(()),
-            held: BTreeSet::new(),
+            held: Vec::new(),
             cleanup: false,
             owner: None,
         }
@@ -205,12 +222,14 @@ impl InputGuard {
                 if !self.held.contains(&held) {
                     // Track before calling the backend in case injection fails partway.
                     self.owner = Some(target);
-                    self.held.insert(held);
+                    self.held.push(held);
                     if let Err(error) = controller.execute(target, &event) {
-                        if target.is_display() && error.kind() == io::ErrorKind::WouldBlock {
+                        if controller.atomic_press()
+                            || (target.is_display() && error.kind() == io::ErrorKind::WouldBlock)
+                        {
                             // No press reached Windows. A synthetic release
                             // here could interrupt a local click or shortcut.
-                            self.held.remove(&held);
+                            self.held.retain(|key| *key != held);
                             if self.held.is_empty() {
                                 self.owner = None;
                             }
@@ -222,7 +241,7 @@ impl InputGuard {
             Event::Up(held) => {
                 if self.held.contains(&held) {
                     controller.execute(target, &event)?;
-                    self.held.remove(&held);
+                    self.held.retain(|key| *key != held);
                     if self.held.is_empty() {
                         self.owner = None;
                     }
@@ -307,7 +326,7 @@ impl InputGuard {
         let controller = self.controller.as_mut().unwrap();
         let mut failure = None;
         let was_pending = self.cleanup;
-        self.held.retain(|held| match controller.release(*held) {
+        retain_unreleased(&mut self.held, |held| match controller.release(held) {
             Ok(()) => false,
             Err(error) => {
                 failure = Some(error);

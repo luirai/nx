@@ -268,6 +268,7 @@ enum WsEvent {
 }
 
 struct WsClient {
+    close_reason: Vec<u8>,
     stream: TcpStream,
     buffer: Vec<u8>,
     position: usize,
@@ -349,6 +350,7 @@ impl WsClient {
         }
         let leftover = buffer[header_end + 4..].to_vec();
         Ok(Self {
+            close_reason: Vec::new(),
             stream,
             buffer: leftover,
             position: 0,
@@ -453,6 +455,7 @@ impl WsClient {
             1 => Ok(WsEvent::Text(payload)),
             2 => Ok(WsEvent::Binary(payload)),
             8 => Ok(WsEvent::Close(if payload.len() >= 2 {
+                self.close_reason = payload[2..].to_vec();
                 Some(u16::from_be_bytes([payload[0], payload[1]]))
             } else {
                 None
@@ -1353,6 +1356,36 @@ fn websocket_auth_close_and_host_teardown() {
     .expect("control handshake");
     let open = host.recv_json(Duration::from_secs(2)).expect("open");
     let control_id = open.as_array().unwrap()[1].as_integer().unwrap();
+    let connect_control = || {
+        WsClient::connect(
+            fixture.addr,
+            &format!("{base}v2/control"),
+            Some(ORIGIN_HOST),
+            Some(ORIGIN),
+            Some(&cookie_header),
+            None,
+        )
+        .unwrap()
+    };
+    let mut challenger = connect_control();
+    let open = host
+        .recv_json(Duration::from_secs(2))
+        .expect("challenger open");
+    let challenger_id = open.as_array().unwrap()[1].as_integer().unwrap();
+    let mut third = connect_control();
+    assert!(matches!(
+        third.recv_event_auto_pong(Duration::from_secs(2)),
+        Ok(WsEvent::Close(Some(4009)))
+    ));
+    assert_eq!(third.close_reason, b"busy");
+    challenger.close_clean();
+    let closed = host
+        .recv_json(Duration::from_secs(2))
+        .expect("challenger close");
+    assert_eq!(
+        closed.as_array().unwrap()[1].as_integer(),
+        Some(challenger_id)
+    );
     control.send_frame(9, b"hello");
     loop {
         match control.recv_event(Duration::from_secs(2)).unwrap() {
@@ -1388,6 +1421,13 @@ fn websocket_auth_close_and_host_teardown() {
     host.close_clean();
     let event = control.recv_event(Duration::from_secs(2));
     assert!(matches!(event, Ok(WsEvent::Close(Some(1013))) | Err(_)));
+    assert_eq!(control.close_reason, b"host_reconnecting");
+    let mut offline_control = connect_control();
+    assert!(matches!(
+        offline_control.recv_event_auto_pong(Duration::from_secs(2)),
+        Ok(WsEvent::Close(Some(1013)))
+    ));
+    assert_eq!(offline_control.close_reason, b"host_offline");
     let box_value = crypto::base64url_encode(&[1u8; 64]);
     let offline = http_request(
         fixture.addr,

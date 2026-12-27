@@ -28,6 +28,8 @@ extern "system" {
     #[cfg(test)]
     fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetDesktopWindow() -> isize;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn ShowWindowAsync(hwnd: isize, command: i32) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn GetWindowTextW(hwnd: isize, text: *mut u16, count: i32) -> i32;
@@ -98,6 +100,38 @@ pub fn monotonic_qpc_us() -> u64 {
 }
 pub struct Desktop;
 impl Desktop {
+    pub fn window_visibility(window: WindowId) -> io::Result<&'static str> {
+        if Self::identity(window.hwnd)? != window {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut cloak = 0u32;
+        // The identity check above limits this probe to the selected window.
+        unsafe {
+            if IsIconic(window.hwnd) != 0 {
+                return Ok("minimized");
+            }
+            DwmGetWindowAttribute(window.hwnd, 14, (&mut cloak as *mut u32).cast(), 4);
+            Ok(if IsWindowVisible(window.hwnd) == 0 || cloak != 0 {
+                "hidden"
+            } else {
+                "ready"
+            })
+        }
+    }
+
+    pub fn restore_window(window: WindowId) -> io::Result<&'static str> {
+        let status = Self::window_visibility(window)?;
+        if status == "minimized" {
+            // SW_RESTORE is an explicit user action. The receiver can finish
+            // asynchronously, so report the observed state after the request.
+            if unsafe { ShowWindowAsync(window.hwnd, 9) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Self::window_visibility(window);
+        }
+        Ok(status)
+    }
+
     pub(crate) fn identity(hwnd: isize) -> io::Result<WindowId> {
         Self::inspect(hwnd, false).map(|(id, _)| id)
     }

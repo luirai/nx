@@ -40,6 +40,7 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
       headers: { Host: 'fixture.invalid', ...headers },
     });
     sockets.push(socket);
+    const closed = once(socket, 'close');
     const inbox = [];
     let waiter;
     socket.on('message', data => {
@@ -47,7 +48,7 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
       else inbox.push(data);
     });
     await once(socket, 'open');
-    return { socket, send: data => socket.send(data, { binary: true }),
+    return { socket, closed, send: data => socket.send(data, { binary: true }),
       receive: () => inbox.length ? Promise.resolve(inbox.shift()) : new Promise(resolve => { waiter = resolve; }) };
   }
   const relayHost = await connect('/_relay/host', 'nx.relay.v1');
@@ -64,6 +65,15 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   const context = Buffer.alloc(16, 5);
   record('data', id, context.toString('base64url'));
   assert.deepEqual(await control.receive(), context);
+  const challenger = await connect(base + 'control', undefined, headers);
+  const [, challengerId] = await read();
+  assert.notEqual(challengerId, id);
+  const third = await connect(base + 'control', undefined, headers);
+  const [busy, busyReason] = await third.closed;
+  assert.equal(busy, 4009);
+  assert.equal(busyReason.toString(), 'busy');
+  challenger.socket.close();
+  assert.deepEqual(await read(), ['close', challengerId]);
   const phone = await connect(base + 'frames', undefined, headers);
   const [, , , , , attachment] = await read();
   const desktop = await connect('/_relay/frames', 'nx.relay.v1');
@@ -87,4 +97,12 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   desktop.send(Buffer.alloc(262145));
   await closed;
   assert.equal(control.socket.readyState, WebSocket.OPEN);
+  relayHost.socket.terminate();
+  const [reconnecting, renewing] = await control.closed;
+  assert.equal(reconnecting, 1013);
+  assert.equal(renewing.toString(), 'host_reconnecting');
+  const offline = await connect(base + 'control', undefined, headers);
+  const [offlineCode, offlineReason] = await offline.closed;
+  assert.equal(offlineCode, 1013);
+  assert.equal(offlineReason.toString(), 'host_offline');
 });

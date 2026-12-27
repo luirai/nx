@@ -127,6 +127,7 @@ impl Session {
                 saved_seen: seen,
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
+                competing_control: Default::default(),
                 receipt,
             },
         ))
@@ -366,7 +367,9 @@ mod tests {
         mobile.test_locked = true;
         let origin = "http://127.0.0.1:8767";
         let request = |mobile: &mut Mobile, secret: &str| {
-            let raw=format!("GET /v2/session HTTP/1.1\r\nHost: 127.0.0.1:8767\r\nCookie: nx_lan={secret}\r\n\r\n");
+            let raw = format!(
+                "GET /v2/session HTTP/1.1\r\nHost: 127.0.0.1:8767\r\nCookie: nx_lan={secret}\r\n\r\n"
+            );
             handle(
                 mobile,
                 &mut NoDesktop,
@@ -396,6 +399,7 @@ mod tests {
                 saved_seen: 1,
                 results: VecDeque::new(),
                 channels: BTreeMap::new(),
+                competing_control: Default::default(),
                 receipt: None,
             },
         );

@@ -148,12 +148,21 @@ unsafe extern "system" fn inspect_control(hwnd: isize, data: isize) -> i32 {
     }
 }
 
+#[cfg(test)]
 pub(super) fn picker(root: WindowId, hwnd: isize) -> Option<WindowId> {
-    if hwnd == 0
-        || hwnd == root.hwnd
-        || !owned_by(hwnd, root.hwnd, owner)
-        || class(hwnd) != "#32770"
-    {
+    dialog(root, hwnd, false)
+}
+
+pub(super) fn owned_dialog(root: WindowId, hwnd: isize) -> Option<WindowId> {
+    dialog(root, hwnd, true)
+}
+
+fn dialog(root: WindowId, hwnd: isize, modal: bool) -> Option<WindowId> {
+    if hwnd == 0 || hwnd == root.hwnd || !owned_by(hwnd, root.hwnd, owner) {
+        return None;
+    }
+    let standard_dialog = class(hwnd) == "#32770";
+    if !modal && !standard_dialog {
         return None;
     }
     let id = Desktop::identity(hwnd).ok()?;
@@ -169,9 +178,17 @@ pub(super) fn picker(root: WindowId, hwnd: isize) -> Option<WindowId> {
         }
         EnumChildWindows(hwnd, inspect_control, &mut controls as *mut _ as isize);
     }
-    (controls.valid()
+    let owned_modal = modal
+        && !controls.sensitive
+        && id.pid == root.pid
+        && id.created_filetime == root.created_filetime
+        && Desktop::window_visibility(id).ok() == Some("ready")
+        // A regular owned tool window must never become the capture base.
+        && unsafe { IsWindowEnabled(root.hwnd) == 0 };
+    ((standard_dialog && controls.valid() || owned_modal)
         && foreground() == hwnd
         && owned_by(hwnd, root.hwnd, owner)
+        && Desktop::identity(root.hwnd).ok() == Some(root)
         && Desktop::identity(hwnd).ok() == Some(id))
     .then_some(id)
 }

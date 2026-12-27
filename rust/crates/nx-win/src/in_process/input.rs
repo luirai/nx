@@ -1,3 +1,5 @@
+pub mod physical;
+
 use super::{scene::Rect, verify_window, WindowId, WindowScene};
 use std::io;
 
@@ -102,7 +104,7 @@ fn mouse(dx: i32, dy: i32, flags: u32, data: u32) -> Input {
                 data,
                 flags,
                 time: 0,
-                extra: 0,
+                extra: physical::MARKER,
             },
         },
     }
@@ -117,7 +119,7 @@ fn key(vk: u16, scan: u16, flags: u32) -> Input {
                 scan,
                 flags,
                 time: 0,
-                extra: 0,
+                extra: physical::MARKER,
             },
         },
     }
@@ -127,6 +129,13 @@ fn foreground(window: WindowId) -> io::Result<()> {
     // Membership of the active popup may change while handling a click.
     // Only a genuine foreground change revokes the lease.
     super::scene::check_foreground(window)
+}
+
+pub fn focused(window: WindowId) -> bool {
+    !foreground(window).is_err_and(|err| {
+        !err.get_ref()
+            .is_some_and(|cause| cause.is::<super::scene::NoForeground>())
+    })
 }
 
 /// Only for a heartbeat. The probe must neither activate a window nor send input.
@@ -151,6 +160,12 @@ pub fn heartbeat_focus(mut probe: impl FnMut() -> io::Result<()>) -> io::Result<
 }
 
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
+    if !window.is_display() && super::Desktop::window_visibility(window)? != "ready" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if physical::blocked() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     // A display handle is not an HWND. Selecting a monitor must not activate
     // an arbitrary app, click anything or disturb the user's current focus.
     if automatic || window.is_display() {
@@ -312,7 +327,13 @@ fn hit(scene: &WindowScene, point: Point) -> bool {
     // SAFETY: WindowFromPoint takes a point by value; GetAncestor accepts HWND.
     let leaf = unsafe { WindowFromPoint(point) };
     if !scene.root().is_display() {
-        return scene.hit(unsafe { GetAncestor(leaf, 2) }, point.x, point.y);
+        let root = |hwnd| unsafe { GetAncestor(hwnd, 2) };
+        return scene.hit(root(leaf), point.x, point.y)
+            && gui_thread().is_some_and(|gui| {
+                [gui.capture, gui.move_size, gui.menu]
+                    .into_iter()
+                    .all(|hwnd| hwnd == 0 || scene.hit(root(hwnd), point.x, point.y))
+            });
     }
     let monitor = scene.root().hwnd;
     // SAFETY: the monitor query accepts a POINT by value, without fallback.
@@ -480,6 +501,9 @@ pub fn mouse_button(scene: Option<&WindowScene>, button: u8, down: bool) -> io::
         4 => (0x80, 2),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
+    if !down && physical::held([1, 4, 2, 5, 6][button as usize]) {
+        return Ok(());
+    }
     send(&[mouse(0, 0, if down { flag } else { flag << 1 }, data)])
 }
 
@@ -491,6 +515,9 @@ pub fn keyboard(scene: Option<&WindowScene>, vk: u16, down: bool) -> io::Result<
     }
     if !(0x08..=0xfe).contains(&vk) || matches!(vk, 0x5b | 0x5c) {
         return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if !down && physical::held(vk as usize) {
+        return Ok(());
     }
     let extended = u32::from(matches!(vk, 0x21..=0x28 | 0x2d..=0x2e | 0x5b | 0x6f | 0xa3 | 0xa5));
     send(&[key(vk, 0, extended | if down { 0 } else { 2 })])

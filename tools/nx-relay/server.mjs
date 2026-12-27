@@ -202,9 +202,13 @@ function verify(req, upgrade = false) {
   const replacement = h['x-nx-replacement-slot'];
   let authorization = revoked ? 'revoked' : null;
   if (!revoked && !(hst?.slots.get(p) > Date.now())) {
-    if (upgrade || req.method !== 'GET' || path !== 'v2/session' ||
-        !(hst?.slots.get(replacement) > Date.now())) return null;
-    authorization = 'expired';
+    if (upgrade && ['v2/control', 'v2/frames'].includes(path)) {
+      authorization = hst ? 'host_reconnecting' : 'host_offline';
+    } else {
+      if (req.method !== 'GET' || path !== 'v2/session' ||
+          !(hst?.slots.get(replacement) > Date.now())) return null;
+      authorization = 'expired';
+    }
   }
   const name = '__Host-nx_' + id;
   const cookies = (h.cookie || '')
@@ -216,6 +220,7 @@ function verify(req, upgrade = false) {
   const dot = value.indexOf('.');
   const cookie = dot === -1 ? value : value.slice(0, dot) === p ? value.slice(dot + 1) : '';
   if (cookie) bytes(cookie, 71);
+  if (upgrade && authorization && !cookie) return null;
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
   if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
   return { hst, p, path, cookie, name, asset, authorization };
@@ -300,7 +305,7 @@ function send(ws, body, media = false) {
   });
 }
 const record = (ws, ...a) => send(ws, Buffer.from(JSON.stringify(a)));
-function finish(s, notify = true) {
+function finish(s, notify = true, reason) {
   if (!s.hst.streams.delete(s.id)) return;
   clearTimeout(s.timer);
   if (s.res) {
@@ -314,7 +319,7 @@ function finish(s, notify = true) {
       s.hst.video = false;
       s.frame?.terminate();
     } else controls--;
-    s.phone.close(1013);
+    s.phone.close(1013, reason);
   }
   if (notify && s.hst.ws.readyState === 1) record(s.hst.ws, 'close', s.id);
 }
@@ -545,7 +550,7 @@ function authenticate(ws, req, key) {
       });
       ws.once('close', () => {
         if (hosts.get(id) === h) hosts.delete(id);
-        for (const s of h.streams.values()) finish(s, false);
+        for (const s of h.streams.values()) finish(s, false, 'host_reconnecting');
       });
       record(ws, 'ready', random(16));
     } catch {
@@ -554,15 +559,19 @@ function authenticate(ws, req, key) {
   });
 }
 function mobile(ws, info) {
-  const { hst, p, path, cookie } = info;
+  const { hst, p, path, cookie, authorization } = info;
+  if (authorization || hst.ws.readyState !== 1)
+    return ws.close(1013, authorization || 'host_reconnecting');
   const frames = path === 'v2/frames';
   const same = [...hst.streams.values()].filter((s) => s.p === p && s.phone);
-  check(cookie && !same.some((s) => s.path === path));
-  check(
-    frames
-      ? !hst.video && videos < 4 && same.some((s) => !s.token && s.ready)
-      : controls < 32 && [...hst.streams.values()].filter((s) => s.phone && !s.token).length < 4,
-  );
+  check(cookie);
+  if (frames) {
+    if (hst.video || videos >= 4) return ws.close(4009, 'busy');
+    if (!same.some((s) => !s.token && s.ready)) return ws.close(1013, 'control_unavailable');
+  } else if (same.filter((s) => s.path === path).length >= 2 || controls >= 32 ||
+      [...hst.streams.values()].filter((s) => s.phone && !s.token).length >= 4) {
+    return ws.close(4009, 'busy');
+  }
   const token = frames ? random(32) : null;
   const s = stream(info, { phone: ws, token }, frames ? 15000 : 5000);
   if (frames) {
