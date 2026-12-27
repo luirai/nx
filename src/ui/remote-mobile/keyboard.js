@@ -26,11 +26,15 @@ export function keyboard(send,can,note,transfer,typing){
       remove.append(icon('close'));
       remove.onclick=()=>{
         if(submitting)return;
+        const hadFocus=document.activeElement===remove;
+        const index=attachments.indexOf(item);
         transfer.remove(item);
         transfer.message();
         attachments=attachments.filter(a=>a!==item);
         renderAttachments();
         syncField();
+        if(hadFocus)(tray.children[Math.min(index,attachments.length-1)]?.querySelector('button')||clipButton)
+          .focus({preventScroll:true});
       };
       const thumb=document.createElement('div');
       thumb.className='thumb';
@@ -51,6 +55,9 @@ export function keyboard(send,can,note,transfer,typing){
     if(!transfer.enabled())return transfer.message('当前连接无法发送附件',true);
     // This call must stay synchronous with the trusted tap on mobile browsers.
     picking={target:draftTarget,session:draftSession,list:attachments};
+    // Blur after the tap lands. Blurring on pointerdown can move the button
+    // as the visual viewport expands, and keeping focus can reopen the IME.
+    field.blur();
     picker.value='';
     picker.click();
   };
@@ -59,15 +66,20 @@ export function keyboard(send,can,note,transfer,typing){
     if(sheet.inert&&ready()){toggle(true,false);reopenDraft=false}
     else if(!sheet.inert)reopenDraft=false;
   }
-  picker.oncancel=()=>{if(picking)restoreDraft();picking=null};
-  picker.onchange=()=>{
+  function finishPicking(){
     const pending=picking;
     picking=null;
+    return pending&&pending.target===draftTarget&&pending.session===draftSession&&
+      pending.list===attachments&&!submitting;
+  }
+  picker.oncancel=()=>{if(finishPicking())restoreDraft()};
+  picker.onchange=()=>{
+    const current=finishPicking();
     const picked=Array.from(picker.files);
     picker.value='';
-    if(!pending||pending.target!==draftTarget||pending.session!==draftSession||
-       pending.list!==attachments||submitting||!picked.length)return;
+    if(!current)return;
     restoreDraft();
+    if(!picked.length)return;
     const list=attachments;
     const reason=transfer.validate(picked,list.length);
     if(reason)return transfer.message(reason,true);
@@ -85,7 +97,13 @@ export function keyboard(send,can,note,transfer,typing){
           canvas.getContext('2d')?.drawImage(bitmap,(bitmap.width-w)/2,(bitmap.height-h)/2,w,h,0,0,canvas.width,canvas.height);
           bitmap.close();
           item.preview=canvas;
-          if(list===attachments&&list.includes(item))renderAttachments();
+          if(list===attachments){
+            const thumb=tray.children[list.indexOf(item)]?.querySelector('.thumb');
+            if(thumb){
+              thumb.firstElementChild.replaceWith(canvas);
+              thumb.lastElementChild.className='sr-only';
+            }
+          }
         }).catch(()=>{});
       }
     }
@@ -266,6 +284,7 @@ export function keyboard(send,can,note,transfer,typing){
     field.readOnly=!!submitting;
     clipButton.disabled=!!submitting||!ready();
     commit.disabled=!!submitting||composing||(!field.value&&!attachments.length)||!enabled();
+    commit.setAttribute('aria-busy',String(!!submitting));
     for(const remove of tray.querySelectorAll('button'))remove.disabled=!!submitting;
     openEditor.disabled=!ready()||submitting;
     const files=attachments.length ? attachments.length+' 个附件' : '';
@@ -354,17 +373,17 @@ export function keyboard(send,can,note,transfer,typing){
   // Leaving a draft is a local action. The tap that closes the IME must
   // not click the PC or land on a newly exposed button after reflow.
   function dismiss(){
-    if(sheet.inert||picking)return;
+    if(sheet.inert)return;
     if(submitting){field.blur();return}
     toggle(false);
   }
   sheet.addEventListener('focusout',e=>{
-    if(sheet.contains(e.relatedTarget))return;
+    if(picking||sheet.contains(e.relatedTarget))return;
     // Opening the system IME can temporarily move focus to the browser.
     // An explicit tap outside is handled synchronously below. For an
     // unassigned focus change, let the next paint restore the input first.
     const check=()=>{
-      if(!sheet.contains(document.activeElement)&&document.hasFocus()&&!submitting)dismiss();
+      if(!picking&&!sheet.contains(document.activeElement)&&document.hasFocus()&&!submitting)dismiss();
     };
     if(e.relatedTarget)queueMicrotask(check);
     else requestAnimationFrame(()=>requestAnimationFrame(check));

@@ -233,6 +233,9 @@ fn short_name(value: &str) -> Option<String> {
         || value.chars().count() > 40
         || value.contains(['\\', '/', ':'])
         || value.to_ascii_lowercase().ends_with(".exe")
+        || value
+            .replace(['®', '™'], "")
+            .eq_ignore_ascii_case("Microsoft Windows Operating System")
         || value.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
@@ -1098,6 +1101,8 @@ mod tests {
             r"\\server\folder",
             "bin/demo",
             "Demo.EXE",
+            "Microsoft® Windows® Operating System",
+            "Microsoft Windows Operating System",
             "bad\nvalue",
             "a\u{202e}b",
             &"x".repeat(41),

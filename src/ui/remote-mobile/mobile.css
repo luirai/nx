@@ -73,6 +73,10 @@ button {
 }
 button:disabled { opacity: .45; cursor: default; }
 button:enabled:active { background: var(--accent-soft); color: var(--ink); opacity: .84; }
+button, #pad, #trackpad, #split, #dockGrip, .sh-handle, .reorder, .app-wheel {
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
 button > :is(.ico,span), .quick-cap::before { transition: transform var(--dur-press) var(--ease-spring); }
 button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before { transform: scale(.96); }
 .icon-button:enabled:active > .ico { transform: scale(.92); }
@@ -223,7 +227,7 @@ small { font-size: 12px; }
 #trackpad {
   margin-inline: calc(0px - var(--left)) calc(0px - var(--right));
   flex: 1; min-height: 0; position: relative; overflow: hidden;
-  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: default;
+  cursor: default;
 }
 #trackpad.drag-on { cursor: grabbing; }
 #aim {
@@ -283,7 +287,8 @@ small { font-size: 12px; }
 #work:has(#kbdSheet:not([inert])) #inputBar { display: none; }
 .kbd-sheet {
   flex: none; min-width: 0; margin-inline: calc(0px - var(--left)) calc(0px - var(--right));
-  overflow: auto; padding: 14px max(16px,var(--safe-end)) max(11px,min(2.25vh,19px),var(--safe-bottom)) max(16px,var(--safe-start));
+  overflow: auto; overscroll-behavior: contain;
+  padding: 14px max(16px,var(--safe-end)) max(11px,min(2.25vh,19px),var(--safe-bottom)) max(16px,var(--safe-start));
   border-radius: 22px 22px 0 0; background: var(--surface-card); color: var(--ink);
   border-top: 1px solid var(--border-subtle);
 }
@@ -388,7 +393,7 @@ small { font-size: 12px; }
 #screen:is(:fullscreen,.immersive) #bar #extras { order: 2; }
 #screen:is(:fullscreen,.immersive) #kbdSheet {
   border-radius: 20px;
-  position: absolute; inset: auto auto max(8px,var(--safe-bottom)) var(--left);
+  position: absolute; inset: auto auto 8px var(--left);
   width: min(420px,100% - var(--left) - var(--right)); max-height: calc(100% - 70px); z-index: 6; margin: 0;
 }
 
@@ -864,7 +869,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:is(:fullscreen,.immersive) #kbdSheet { padding-block: 1px; max-height: calc(100% - 66px); }
   #screen #systemText { min-height: 32px; max-height: 32px; }
   #screen #systemBar { margin-top: 0; }
-  #screen #systemBar button { min-height: 38px; height: 38px; }
   #screen #quickBar { padding-block: 0; }
   #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:not([inert])) { --grip-height: 8px; }
 }

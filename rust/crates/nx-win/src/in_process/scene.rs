@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub(super) struct Rect {
+pub(crate) struct Rect {
     pub left: i32,
     pub top: i32,
     pub right: i32,

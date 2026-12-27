@@ -607,6 +607,7 @@ pub use display::displays;
 pub mod input;
 
 mod scene;
+pub(crate) use scene::Rect;
 pub use scene::{EditFocus, WindowCapture, WindowScene};
 
 mod encoder;

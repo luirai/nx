@@ -170,9 +170,12 @@ class Upload(network.Rescan):
         self.assertFalse((inbox / '协作记录.bin').exists())
         held = []
         hold = True
+        starts = []
 
         def delay_next_chunk(route):
             data = route.request.post_data_json
+            if data['action'] == 'start':
+                starts.append(data)
             if hold and data['action'] == 'chunk' and data['offset'] > 0:
                 held.append(route)
             else:
@@ -186,6 +189,10 @@ class Upload(network.Rescan):
         page.wait_for_function('() => document.querySelector("#fileTotal").value > 0')
         self.assertLess(progress.evaluate('p => p.value'), len(PAYLOAD))
         expect(send).to_be_disabled()
+        expect(send).to_have_attribute('aria-busy', 'true')
+        target = send.bounding_box()
+        for _ in range(2):
+            page.touchscreen.tap(target['x'] + target['width'] / 2, target['y'] + target['height'] / 2)
         expect(page.locator('#cancelFiles')).to_be_visible()
         expect(page.locator('#systemText')).to_have_value(text)
         self.no_pending_input(page)
@@ -195,7 +202,9 @@ class Upload(network.Rescan):
         for route in held:
             route.continue_()
         self.confirm_input(page, ['协作记录.bin'], text)
+        self.assertEqual(len(starts), 1)
         expect(progress).to_be_hidden()
+        expect(send).to_have_attribute('aria-busy', 'false')
         self.verify_bytes('协作记录.bin', PAYLOAD)
 
         # A later file can fail after the desktop has already renamed the

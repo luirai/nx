@@ -149,6 +149,7 @@ export function surface(){
     split.setAttribute('aria-valuenow',Math.round(scale*100));
   }
   split.setAttribute('aria-valuemin','55');
+  split.oncontextmenu=event=>event.preventDefault();
   split.onpointerdown=event=>{
     if(drag||!event.isPrimary||event.button!==0)return;
     split.setPointerCapture(event.pointerId);

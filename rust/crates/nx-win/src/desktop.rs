@@ -1,4 +1,5 @@
 use super::*;
+use crate::in_process::Rect;
 use std::{ffi::c_void, sync::OnceLock};
 #[link(name = "kernel32")]
 extern "system" {
@@ -13,6 +14,12 @@ extern "system" {
         user: *mut u64,
     ) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn QueryFullProcessImageNameW(
+        process: *mut c_void,
+        flags: u32,
+        path: *mut u16,
+        len: *mut u32,
+    ) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -24,7 +31,57 @@ extern "system" {
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn GetWindowTextW(hwnd: isize, text: *mut u16, count: i32) -> i32;
+    fn GetClassNameW(hwnd: isize, text: *mut u16, count: i32) -> i32;
+    fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: isize, attribute: u32, value: *mut c_void, size: u32) -> i32;
+}
+
+const NON_INTERACTIVE_STYLES: i32 = 0x80 /* WS_EX_TOOLWINDOW */ | 0x0800_0000 /* WS_EX_NOACTIVATE */;
+
+fn visible_application(visible: bool, style: i32, cloaked: bool, bounds: [i32; 4]) -> bool {
+    let [left, top, right, bottom] = bounds;
+    visible && style & NON_INTERACTIVE_STYLES == 0 && !cloaked && right > left && bottom > top
+}
+
+fn shell_overlay(class: &str, title: &str, image: Option<&str>) -> bool {
+    if matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return true;
+    }
+    let Some(image) = image else {
+        return matches!(
+            title.trim(),
+            "Windows 输入体验" | "Windows Input Experience"
+        );
+    };
+    let name = image
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image)
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "textinputhost.exe"
+            | "inputapp.exe"
+            | "tabtip.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "lockapp.exe"
+            | "widgets.exe"
+    ) || class == "Windows.UI.Core.CoreWindow"
+        && matches!(
+            name.as_str(),
+            "applicationframehost.exe" | "runtimebroker.exe" | "explorer.exe"
+        )
 }
 pub fn monotonic_qpc_us() -> u64 {
     static HZ: OnceLock<i64> = OnceLock::new();
@@ -42,6 +99,10 @@ pub fn monotonic_qpc_us() -> u64 {
 pub struct Desktop;
 impl Desktop {
     pub(crate) fn identity(hwnd: isize) -> io::Result<WindowId> {
+        Self::inspect(hwnd, false).map(|(id, _)| id)
+    }
+
+    fn inspect(hwnd: isize, image_name: bool) -> io::Result<(WindowId, Option<String>)> {
         let mut pid = 0;
         // SAFETY: User32 validates the handle and writes to this PID slot.
         if hwnd == 0 || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 {
@@ -56,6 +117,17 @@ impl Desktop {
             let (mut created, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
             let ok = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user);
             let error = (ok == 0).then(io::Error::last_os_error);
+            let image = if ok != 0 && image_name {
+                let mut path = [0; 1024];
+                let mut len = path.len() as u32;
+                if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0 {
+                    Some(String::from_utf16_lossy(&path[..len as usize]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if CloseHandle(process) == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -66,11 +138,14 @@ impl Desktop {
             if GetWindowThreadProcessId(hwnd, &mut current) == 0 || current != pid {
                 return Err(io::ErrorKind::NotFound.into());
             }
-            Ok(WindowId {
-                hwnd,
-                pid,
-                created_filetime: created,
-            })
+            Ok((
+                WindowId {
+                    hwnd,
+                    pid,
+                    created_filetime: created,
+                },
+                image,
+            ))
         }
     }
 
@@ -102,12 +177,28 @@ unsafe extern "system" fn visit(hwnd: isize, data: isize) -> i32 {
     // requested sizes. The process handle is owned until the single CloseHandle.
     unsafe {
         const GWL_EXSTYLE: i32 = -20;
-        const WS_EX_TOOLWINDOW: i32 = 0x80;
-        if hwnd == GetShellWindow()
-            || hwnd == GetDesktopWindow()
-            || IsWindowVisible(hwnd) == 0
-            || GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW != 0
-        {
+        if hwnd == GetShellWindow() || hwnd == GetDesktopWindow() || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut bounds = Rect::default();
+        if GetWindowRect(hwnd, &mut bounds) == 0 {
+            return 1;
+        }
+        let mut cloaked = 0u32;
+        const DWMWA_CLOAKED: u32 = 14;
+        let is_cloaked = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        ) >= 0
+            && cloaked != 0;
+        if !visible_application(
+            true,
+            GetWindowLongW(hwnd, GWL_EXSTYLE),
+            is_cloaked,
+            [bounds.left, bounds.top, bounds.right, bounds.bottom],
+        ) {
             return 1;
         }
         let mut buf = [0; 1024];
@@ -119,12 +210,82 @@ unsafe extern "system" fn visit(hwnd: isize, data: isize) -> i32 {
         if title.trim().is_empty() {
             return 1;
         }
-        if let Ok(id) = Desktop::identity(hwnd) {
+        let mut class = [0; 256];
+        let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..len as usize]);
+        if let Ok((id, image)) = Desktop::inspect(hwnd, true) {
+            if shell_overlay(&class, &title, image.as_deref()) {
+                return 1;
+            }
             // EnumWindows passes the original exclusive Vec pointer back unchanged.
             (*(data as *mut Vec<WindowEntry>)).push(WindowEntry { id, title });
         }
     }
     1
+}
+
+#[test]
+fn catalogue_rejects_hidden_cloaked_small_and_non_interactive_windows() {
+    let normal = [10, 10, 610, 410];
+    assert!(visible_application(true, 0, false, normal));
+    assert!(!visible_application(false, 0, false, normal));
+    assert!(!visible_application(true, 0, true, normal));
+    assert!(!visible_application(true, 0x80, false, normal));
+    assert!(!visible_application(true, 0x0800_0000, false, normal));
+    assert!(!visible_application(true, 0, false, [0; 4]));
+}
+
+#[test]
+fn catalogue_filters_input_and_shell_surfaces_without_filtering_uwp_apps() {
+    for process in [
+        "TextInputHost.exe",
+        "InputApp.exe",
+        "ShellExperienceHost.exe",
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "LockApp.exe",
+        "Widgets.exe",
+    ] {
+        assert!(shell_overlay("SomeWindow", "Window", Some(process)));
+    }
+    assert!(shell_overlay("SomeWindow", "Windows 输入体验", None));
+    assert!(shell_overlay(
+        "Windows.UI.Core.CoreWindow",
+        "Input",
+        Some(r"C:\Windows\SystemApps\Package\TextInputHost.EXE")
+    ));
+    assert!(shell_overlay(
+        "SomeWindow",
+        "Windows Input Experience",
+        None
+    ));
+    assert!(shell_overlay("WorkerW", "Desktop", Some("explorer.exe")));
+    assert!(shell_overlay("Progman", "Desktop", Some("explorer.exe")));
+    assert!(shell_overlay(
+        "Windows.UI.Core.CoreWindow",
+        "Host",
+        Some("RuntimeBroker.exe")
+    ));
+    assert!(!shell_overlay(
+        "Windows.UI.Core.CoreWindow",
+        "Calculator",
+        Some("CalculatorApp.exe")
+    ));
+    assert!(!shell_overlay(
+        "Windows.UI.Core.CoreWindow",
+        "Calculator",
+        None
+    ));
+    assert!(!shell_overlay(
+        "ApplicationFrameWindow",
+        "Photos",
+        Some("ApplicationFrameHost.exe")
+    ));
+    assert!(!shell_overlay(
+        "CabinetWClass",
+        "Explorer",
+        Some("explorer.exe")
+    ));
 }
 #[test]
 fn clock_and_catalog() {
