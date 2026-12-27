@@ -1229,6 +1229,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(owner!==draftSession)return;
       if(typeof m.windowId==='string'&&m.windowId.trim())selectAnnounced(m.windowId,badge,details);
       else wakeTray(m.trayAppId,badge,details);
+      // Let the hand capture the live icon at its original position first.
+      if(!$('#kbdSheet').inert)keyboardUI.toggle(false);
     }});
   }
   function select(id,badge){

@@ -79,7 +79,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-[hidden], .hidden, #kbdSheet[inert] { display: none !important; }
+[hidden], .hidden, #kbdSheet[inert]:not([data-folding]) { display: none !important; }
 html, body { margin: 0; background: var(--bg-canvas); color: var(--ink); }
 body { position: fixed; inset: 0; overflow: hidden; }
 button, input, summary { font: inherit; color: inherit; min-width: var(--tap); min-height: var(--tap); }
@@ -511,7 +511,7 @@ small { font-size: 12px; }
   content: ""; position: absolute; right: 7px; top: 9px; width: 8px; height: 8px;
   background: var(--ink); border-radius: 50%; box-shadow: 0 0 0 2px var(--paper);
 }
-#work:has(#kbdSheet:not([inert])) #inputBar { display: none; }
+#work:has(#kbdSheet:is(:not([inert]),[data-folding])) #inputBar { display: none; }
 .kbd-sheet {
   flex: none; min-width: 0; margin-inline: calc(0px - var(--left)) calc(0px - var(--right));
   overflow: auto; overscroll-behavior: contain;
@@ -1141,7 +1141,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 @container workspace (max-height: 360px) and (max-width: 559px) {
   #screen:has(#kbdSheet:not([inert])) .c-top { display: none; }
-  #screen:not(:fullscreen,.immersive) #work:has(#quickBar:not([hidden])) { --grip-height: 22px; }
   #systemText { max-height: 44px; }
 }
 @container workspace (max-height: 285px) {
@@ -1149,7 +1148,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen #systemText { min-height: 32px; max-height: 32px; }
   #screen #systemBar { margin-top: 0; }
   #screen #quickBar { padding-block: 0; }
-  #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:not([inert])) { --grip-height: 8px; }
 }
 @container workspace (max-height: 260px) {
   #screen .attachment .thumb { height: 32px; flex-direction: row; gap: 4px; }
@@ -1215,39 +1213,93 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @keyframes mark-in { from { transform: scaleX(.2); opacity: .3; } }
 @keyframes reveal { from { opacity: .1; transform: translateY(14px); } }
 @keyframes fade-picture { from { opacity: 0; } }
-#inputBar, #kbdSheet:not([inert]), .attachment,
+#inputBar, #screen:is(:fullscreen,.immersive) #kbdSheet:not([inert]), .attachment,
 .window-filters:not([hidden]), #quickBar:not([hidden]) #arrowKeys {
   animation: reveal var(--dur-sheet) var(--ease-spring);
 }
 #plane :is(canvas,video):not([hidden]) { animation: fade-picture .16s var(--ease-standard); }
-#screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:not([inert])) .stage {
-  --controls-min: calc(var(--editor-height, 68px) + var(--grip-gap) + var(--grip-height) - var(--safe-bottom));
+/* One sheet, with the same center of curvature as the paper behind it.
+   Keep the editor in flow through the last frame of a local dismissal. */
+#screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) {
+  --composer-gap: 12px;
+  --grip-height: var(--composer-gap);
+  --composer-radius: max(24px,calc(var(--tray-radius) - var(--composer-gap)));
+  --pad-min: clamp(28px,9cqh,56px);
+}
+#screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) .stage {
+  --controls-min: calc(var(--editor-height,122px) + var(--grip-gap) + var(--grip-height) + var(--pad-min));
   flex-shrink: 1; min-height: var(--min-frame);
 }
-#screen:not(:fullscreen,.immersive) .kbd-sheet {
-  position: relative; z-index: 1;
-  max-height: calc(100cqh - var(--grip-gap) - var(--grip-height) - var(--min-frame));
-  display: grid; grid-template-columns: 44px minmax(0,1fr) repeat(2,44px); align-items: center;
-  padding: 9px max(12px,var(--safe-end)) max(10px,var(--safe-bottom)) max(12px,var(--safe-start));
-  background: transparent; border: none; border-radius: 0;
+#screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) #trackpad { order: 2; }
+#screen:not(:fullscreen,.immersive) #kbdSheet {
+  position: relative; z-index: 2; display: flex; flex-direction: column; gap: 6px;
+  margin-inline: calc(var(--composer-gap) - var(--left)) calc(var(--composer-gap) - var(--right) + var(--bubble-space,0px));
+  transition: margin-right 280ms var(--ease-standard);
+  max-height: calc(100cqh - var(--grip-gap) - var(--grip-height) - var(--min-frame) - var(--pad-min));
+  padding: 20px 13px 10px; border: none; border-radius: var(--composer-radius) var(--composer-radius) 31px 31px;
+  background: var(--bar-ink); color: var(--bar-label); box-shadow: var(--island-shadow,0 2px 7px #0002);
+  transform-origin: 50% 0;
+  --key: color-mix(in srgb,var(--bar-label) 12%,transparent);
+  --accent-soft: color-mix(in srgb,var(--bar-label) 22%,transparent);
+}
+#screen:not(:fullscreen,.immersive) #kbdSheet::before {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--bar-label) 10%,transparent);
 }
 #screen:not(:fullscreen,.immersive) .draft-row { display: contents; }
-#screen:not(:fullscreen,.immersive) .draft-files { grid-area: 1/1/2/-1; }
-#screen:not(:fullscreen,.immersive) #systemBar { display: contents; }
-#screen:not(:fullscreen,.immersive) #files { grid-area: 2/1; }
-#screen:not(:fullscreen,.immersive) #systemText { grid-area: 2/2; }
-#screen:not(:fullscreen,.immersive) #fnKey { grid-area: 2/3; }
-#screen:not(:fullscreen,.immersive) #commitText { grid-area: 2/4; margin: 0; }
-#screen:not(:fullscreen,.immersive) #quickBar { grid-row: 3; }
-#screen:not(:fullscreen,.immersive) #systemText { width: calc(100% - 8px); padding: 10px 12px; background: var(--surface-inset); border-radius: 18px; font-size: 16px; }
-#screen:not(:fullscreen,.immersive) #quickBar { grid-column: 1/-1; padding-top: 10px; }
+#screen:not(:fullscreen,.immersive) .draft-files { flex: none; padding-inline: 15px; }
+#screen:not(:fullscreen,.immersive) .attachment .thumb { color: var(--ink); }
+#screen:not(:fullscreen,.immersive) #systemText {
+  order: -1; flex: none; width: calc(100% - 30px); margin: 0 15px; padding: 0; border-radius: 0;
+  min-height: 46px; max-height: 69px; font-size: 16px; line-height: 23px; caret-color: currentColor;
+}
+#screen:not(:fullscreen,.immersive) #systemText::placeholder { color: currentColor; opacity: .58; }
+/* Include the send button's 44px touch target in this row's bounds. */
+#screen:not(:fullscreen,.immersive) #systemBar { flex: none; margin: -2px -4px; padding: 2px 4px; gap: 4px; }
+#screen:not(:fullscreen,.immersive) #systemBar :is(#files,#fnKey) {
+  margin: 0; width: 40px; height: 40px; min-width: 40px; min-height: 40px; color: inherit;
+}
+#screen:not(:fullscreen,.immersive) #systemBar :is(#files,#fnKey) .ico { width: 22px; height: 22px; stroke-width: 1.85; }
+#screen:not(:fullscreen,.immersive) #systemBar #commitText {
+  position: relative; margin-left: auto; width: 36px; height: 36px; min-width: 36px; min-height: 36px;
+  background: var(--bar-label); color: var(--bar-ink);
+}
+#screen:not(:fullscreen,.immersive) #commitText::after { content: ""; position: absolute; inset: -4px; }
+#screen:not(:fullscreen,.immersive) #commitText .ico { width: 23px; height: 23px; stroke-width: 2.6; }
+#screen:not(:fullscreen,.immersive) #commitText:disabled { opacity: .38; }
+#screen:not(:fullscreen,.immersive) #commitText[aria-busy=true] { opacity: 1; }
+#commitText[aria-busy=true] { position: relative; }
+#commitText[data-waiting] .ico, #commitText[aria-busy=true] .ico { visibility: hidden; }
+#commitText[data-waiting] { position: relative; }
+#commitText[data-waiting]::before {
+  content: ""; position: absolute; width: 18px; height: 18px; border-radius: 50%; border: 2px solid;
+  background: linear-gradient(currentColor,currentColor) center 2px / 2px 6px no-repeat,
+    linear-gradient(currentColor,currentColor) 7px center / 5px 2px no-repeat;
+}
+#commitText[aria-busy=true]::before {
+  content: ""; position: absolute; width: 17px; height: 17px; border: 2px solid; border-right-color: transparent;
+  border-radius: 50%; animation: rotate var(--dur-spin) linear infinite;
+}
+#screen:not(:fullscreen,.immersive) #quickBar { flex: none; }
+#screen:not(:fullscreen,.immersive) #quickBar button { min-width: 0; color: inherit; }
+#screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) #splitControl,
+#screen:not(:fullscreen,.immersive):has(#kbdSheet:is(:not([inert]),[data-folding])) #seamMouth { visibility: hidden; }
+#work:has(#kbdSheet:not([inert])) #trackpad:not([data-edge-scroll]) .edge-wheel { opacity: .46; }
+#screen:has(#island[data-bubble]) #kbdSheet { --bubble-space: 48px; }
+#island[data-bubble] { --island-radius: 50%; transform-origin: right center; }
+#island[data-bubble] #dynamicPill {
+  width: 40px; height: 40px; min-height: 40px; min-width: 40px; max-width: 40px;
+}
+#island[data-bubble] .pill-body.rich { justify-content: center; padding: 0; width: 100%; gap: 0; }
+#island[data-bubble] .pill-copy { display: none; }
+#island[data-bubble] .pill-icon { width: 26px; height: 26px; border-radius: 7px; }
+#island[data-bubble]::after {
+  content: ""; position: absolute; right: 2px; top: 0; width: 7px; height: 7px; border-radius: 50%;
+  background: #fa6556; box-shadow: 0 0 0 1.5px var(--paper);
+}
 @container workspace (max-height: 285px) {
-  #screen:not(:fullscreen,.immersive) #systemText {
-    grid-row: 1;
-    padding-block: 4px;
-  }
-  #screen:not(:fullscreen,.immersive) :is(#files,#fnKey,#commitText) { grid-row: 1; }
-  #screen:not(:fullscreen,.immersive) .draft-files { grid-row: 2; }
+  #screen:not(:fullscreen,.immersive) #kbdSheet { gap: 2px; padding-block: 16px 6px; }
+  #screen:not(:fullscreen,.immersive) #kbdSheet #systemText { min-height: 23px; max-height: 46px; }
 }
 #fnKey .ico { width: 24px; height: 24px; stroke-width: 2; }
 #quickBar:not([hidden]) :is(#selectAll,#keys,#manageShortcuts) { animation: reveal var(--dur-sheet) var(--ease-spring) 35ms backwards; }
@@ -1274,8 +1326,14 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(:fullscreen,.immersive) #inputBar {
     background: none; margin: 0; padding-inline: 12px max(4px,var(--safe-end));
   }
-  #screen:not(:fullscreen,.immersive) #kbdSheet { margin: 0 0 0 7px; background: none; padding-inline: 4px; max-height: calc(100cqh - 12px); }
-  #screen:not(:fullscreen,.immersive) #quickBar { padding-inline-start: calc(var(--side-radius) * .34); }
+  #screen:not(:fullscreen,.immersive) #kbdSheet {
+    --composer-radius: max(24px,calc(var(--side-radius) - var(--composer-gap)));
+    grid-area: 2/2; min-width: 0; margin-left: var(--composer-gap); margin-top: var(--composer-gap);
+    margin-right: calc(max(var(--composer-gap),var(--safe-end)) - var(--right) + var(--bubble-space,0px));
+    border-radius: var(--composer-radius) 31px 31px var(--composer-radius);
+    padding-left: max(13px,calc(var(--composer-radius) * .52));
+    max-height: calc(100cqh - 24px - var(--pad-min));
+  }
   #screen:not(.landing,:fullscreen,.immersive) #sheetStack {
     /* The mask belongs to the stationary pane, even during a drag. */
     --sheet-header-top: max(16px,var(--safe-top));

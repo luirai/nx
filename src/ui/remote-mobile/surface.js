@@ -117,8 +117,10 @@ function dynamicPill(){
   const island=$('#island'),pill=$('#dynamicPill'),shape=$('#islandShape'),status=$('#pillStatus');
   const bar=$('#bar'),split=$('#split'),mouth=$('#seamMouth path'),screen=$('#screen');
   const tray=$('#filmstripTray'),home=$('#windowHome'),pad=$('#trackpad');
+  const editor=$('#kbdSheet');
+  const composing=()=>editor.matches(':not([inert]),[data-folding]')&&!screen.matches('.landing,:fullscreen,.immersive');
   const entries=new Map();
-  let current,timer,press,morph,expression,contentMotion,reveal,fit,followFrame,sideBySide;
+  let current,timer,press,morph,expression,contentMotion,reveal,fit,followFrame,sideBySide,bubbleMotion;
 
   function position(){
     // The aspect-ratio transition translates the bar without a resize event.
@@ -132,9 +134,25 @@ function dynamicPill(){
     const width=bounds.width||page.width;
     // In landscape keep the badge within reach of the vertical divider.
     sideBySide=surface===pad&&bounds!==page&&grip.height>0;
-    const center=bounds.width?bounds.left+(sideBySide?Math.min(width/2,174):width/2):page.left+width/2;
+    const writing=composing(),bubble=writing&&current?.kind==='host';
+    island.toggleAttribute('data-bubble',bubble);
+    if(bubble){
+      const paper=bar.getBoundingClientRect();
+      const edge=sideBySide?$('#work'):bar;
+      const radius=parseFloat(getComputedStyle(edge,'::before').borderTopLeftRadius);
+      const inset=sideBySide?Math.max(12,parseFloat(getComputedStyle(screen).getPropertyValue('--safe-end'))||0):12;
+      island.style.setProperty('--island-x',bounds.right-page.left-inset-20+'px');
+      island.style.setProperty('--island-y',paper.top-page.top+radius-20+'px');
+      return;
+    }
+    let center=bounds.width?bounds.left+(sideBySide?Math.min(width/2,174):width/2):page.left+width/2;
     const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
-    const y=landing?bounds.top-82:grip.height&&(surface!==pad||sideBySide)?grip.top+grip.height/2-2:bounds.top+12;
+    // Keep status and recovery text clear of both the caret and the eyes.
+    let y=landing?bounds.top-82:grip.height&&(surface!==pad||sideBySide)?grip.top+grip.height/2-2:bounds.top+12;
+    if(writing){
+      if(sideBySide)center=(page.left+bounds.left)/2;
+      y=sideBySide?page.top+12:bar.getBoundingClientRect().top-74;
+    }
     island.style.setProperty('--island-x',center-page.left+'px');
     const top=Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
     island.style.setProperty('--island-y',top+'px');
@@ -194,10 +212,11 @@ function dynamicPill(){
     clearTimeout(timer);
     shape.querySelector('.pill-body')?.remove();
     island.removeAttribute('data-folding');
-    morph?.cancel();expression?.cancel();
+    morph?.cancel();expression?.cancel();bubbleMotion?.cancel();
     if(!next){
+      island.removeAttribute('data-bubble');
       if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
-      if(previous&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
+      if(previous&&!composing()&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
       contentMotion?.cancel();reveal?.cancel();fit?.cancel();
       status.textContent='';
       pill.hidden=true;
@@ -225,7 +244,10 @@ function dynamicPill(){
     else delete bar.dataset.pillMood;
     animateMouth(mood);
     bar.dispatchEvent(new CustomEvent('seamreact',{detail:{mood}}));
-    if(!reducedMotion.matches){
+    if(!reducedMotion.matches&&composing()){
+      if(rich&&previous?.kind!=='host')bubbleMotion=island.animate([{scale:0,opacity:0},{scale:1,opacity:1}],
+        {duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
+    }else if(!reducedMotion.matches){
       // The same top edge and solid ink persist from the 28 × 4 resting bar
       // through expansion, slight overshoot, interruption and return.
       if(sideBySide)initial.transform=`translate(${old.left+old.width/2-box.left-box.width/2}px,${old.top-box.top}px)`;
@@ -249,7 +271,11 @@ function dynamicPill(){
         {transform:'none',filter:'blur(0)'}
       ],timing);
     }
-    if(!next.persistent)timer=setTimeout(dismiss,rich?5200:2750);
+    if(!next.persistent)timer=setTimeout(()=>{
+      if(!island.hasAttribute('data-bubble')||reducedMotion.matches)return dismiss();
+      bubbleMotion=island.animate([{scale:1,opacity:1},{scale:.6,opacity:0}],{duration:145,easing:'ease-out'});
+      bubbleMotion.finished.then(()=>{if(current===next)dismiss()},()=>{});
+    },rich?5200:2750);
   }
   function updateHitArea(entry){
     const passive=entry.persistent===true&&!entry.onActivate;
@@ -291,6 +317,7 @@ function dynamicPill(){
   pill.onclick=e=>{if(e.detail===0)accept()};
   pill.onpointerdown=e=>{
     if(e.isPrimary&&e.button===0){
+      if(island.hasAttribute('data-bubble'))e.preventDefault();
       for(const animation of [morph,contentMotion,reveal,fit]){
         if(!animation||!['running','paused'].includes(animation.playState))continue;
         animation.updatePlaybackRate(3);
@@ -326,6 +353,14 @@ function dynamicPill(){
     island.removeAttribute('data-folding');
     shape.querySelector('.pill-body')?.remove();
   });
+  new MutationObserver(()=>{
+    if(composing()){
+      for(const a of [morph,contentMotion,reveal,fit])a?.cancel();
+      island.removeAttribute('data-folding');
+      shape.querySelector('.pill-body')?.remove();
+    }
+    position();
+  }).observe(editor,{attributeFilter:['inert','data-folding']});
   const resize=window.ResizeObserver&&new ResizeObserver(position);
   for(const node of [screen,bar,split,home,pad,tray,$('#stage')])resize?.observe(node);
   addEventListener('resize',position);
