@@ -1,0 +1,268 @@
+"""Exercise production mobile assets over loopback using trusted Chrome touch."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sys
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+from playwright.sync_api import expect
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from browser_session import browser_session
+from build_mobile_harness import fixture
+from nx.remote_stream import packet
+
+
+@contextmanager
+def workspace(browser, theme='light', reduced='no-preference', scale=1):
+    """Serve the ordinary remote page with synthetic windows and JPEG frames."""
+    with fixture(True) as host:
+        normal_control = host.control
+        host.targets = []
+        host.frame_delay = 0
+
+        def catalogue(ws):
+            original = ws.send
+
+            def send(raw):
+                message = json.loads(raw)
+                if message['type'] == 'list':
+                    for row in message['windows']:
+                        name = {'fixture': 'Terminal', 'chrome': 'Browser', 'orca': 'Notes'}.get(row['id'])
+                        if name:
+                            row.update(app=name, title=name)
+                original(json.dumps(message))
+
+            ws.send = send
+            normal_control(ws)
+
+        def frames(ws, hello):
+            target = hello['windowId']
+            host.targets.append(target)
+            time.sleep(host.frame_delay)
+            dark = target == 'fixture'
+            names = {'fixture': 'Terminal', 'chrome': 'Browser', 'orca': 'Notes'}
+            background = '#1b2026' if dark else '#f4f6fa'
+            ink = '#f0f4f8' if dark else '#202732'
+            image = Image.new('RGB', (960, 600), background)
+            draw = ImageDraw.Draw(image)
+            regular = ImageFont.truetype('consola.ttf', 26)
+            small = ImageFont.truetype('consola.ttf', 21)
+            draw.rectangle((0, 0, 960, 53), fill='#313944' if dark else '#dce4f0')
+            draw.text((24, 14), names.get(target, 'Desktop'), font=regular, fill=ink)
+            draw.text((851, 14), '-  □  ×', font=regular, fill=ink)
+            if dark:
+                for i, line in enumerate([
+                    ('C:\\Projects\\ChatGPTnx> python check.py', ink),
+                    ('  Looking for local resources...', '#c3ccd8'),
+                    ('  [OK]  Desktop preview', '#9fdbb5'),
+                    ('  [OK]  Mobile preview', '#9fdbb5'),
+                    ('C:\\Projects\\ChatGPTnx> _', ink),
+                ]):
+                    draw.text((42, 105 + i * 64), line[0], font=regular, fill=line[1])
+            else:
+                draw.rounded_rectangle((45, 93, 911, 151), radius=18, fill='#e4ebf5')
+                draw.text((69, 110), 'Local workspace  /  Preview', font=small, fill='#3c526b')
+                draw.rounded_rectangle((45, 180, 911, 549), radius=16, fill='#ffffff', outline='#dce4f0', width=2)
+                draw.text((80, 219), 'Workspace overview', font=regular, fill=ink)
+                for i, line in enumerate(['Assets and source files', 'Preview is ready', 'Local connection available']):
+                    draw.text((80, 297 + i * 60), line, font=small, fill='#3c526b')
+            for i in range(1, 300):
+                ws.send(packet(image, dict(epoch=target, frameId=i, size=image.size,
+                                           overlay=True, protection=0), 960))
+                assert json.loads(ws.recv(timeout=3)) == {'ack': i}
+                time.sleep(.06)
+
+        host.control, host.frames = catalogue, frames
+        page = browser.new_page(viewport={'width': 390, 'height': 844}, is_mobile=True,
+                                has_touch=True, color_scheme=theme, reduced_motion=reduced,
+                                device_scale_factor=scale)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.set_default_timeout(4500)
+        try:
+            page.goto(host.url)
+            choose(page, 'Terminal', 'fixture')
+            expect(page.locator('#keyboard')).to_be_enabled()
+            yield page, host
+            assert not errors, errors
+        finally:
+            page.close()
+
+
+def choose(page, name, target, *, open_picker=False):
+    if open_picker:
+        page.locator('#pick').tap()
+    tile = page.locator(f'#choices .app-slide[aria-label^="{name}"]')
+    tile.tap()
+    expect(tile).to_have_attribute('aria-pressed', 'true')
+    page.locator(f'#choices [data-target="{target}"]').tap()
+
+
+def touch(page):
+    cdp = page.context.new_cdp_session(page)
+
+    def send(kind, *points):
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touch' + kind,
+                 'touchPoints': [dict(x=x, y=y, id=i) for i, (x, y) in enumerate(points, 1)]})
+
+    return send
+
+
+def zoom_state(page):
+    return page.evaluate("""()=>{
+      const picture=document.querySelector('#plane'),path=document.querySelector('#pointer path');
+      const tip=new DOMPoint(2,2).matrixTransform(path.getScreenCTM());
+      const box=document.querySelector('#stage').getBoundingClientRect();
+      return {scale:new DOMMatrix(getComputedStyle(picture).transform).a,
+        tip:[tip.x,tip.y],frame:[box.left,box.top,box.right,box.bottom]};
+    }""")
+
+
+def wait_for_zoom(page, scale):
+    page.wait_for_function("""scale=>{
+      const plane=document.querySelector('#plane');
+      return new DOMMatrix(getComputedStyle(plane).transform).a===scale;
+    }""", arg=scale)
+
+
+def focus(page, reduced=False):
+    pad = page.locator('#trackpad')
+    bounds = pad.bounding_box()
+    x, y = bounds['x'] + 81, bounds['y'] + 124
+    layout = pad.bounding_box()
+    event = touch(page)
+    event('Start', (x, y))
+    event('Move', (x+29, y-12))
+    before = zoom_state(page)
+    if not reduced:
+        page.wait_for_function("""()=>{
+          const z=new DOMMatrix(getComputedStyle(document.querySelector('#plane')).transform).a;
+          return z>1.08&&z<1.78;
+        }""")
+    expect(page.locator('#focusZoom')).to_be_visible()
+    wait_for_zoom(page, 1.8)
+    after = zoom_state(page)
+    assert abs(after['tip'][0]-before['tip'][0]) < 1.5, (before, after)
+    assert abs(after['tip'][1]-before['tip'][1]) < 1.5, (before, after)
+    assert before['frame'] == after['frame'] and pad.bounding_box() == layout
+    assert page.locator('#aim').count() == 0
+    return event, x, y
+
+
+def check_focus(browser):
+    for reduced in ('no-preference', 'reduce'):
+        with workspace(browser, reduced=reduced) as (page, host):
+            event, x, y = focus(page, reduced == 'reduce')
+            event('Move', (x+155, y+8))
+            wait_for_zoom(page, 1)
+            expect(page.locator('#focusZoom')).to_be_hidden()
+            event('Move', (x+29, y-12))
+            event('End')
+            event, x, y = focus(page, reduced == 'reduce')
+            event('End')
+            wait_for_zoom(page, 1)
+            expect(page.locator('#focusZoom')).to_be_hidden()
+
+            def packets(kind):
+                return [m for m in host.messages if m['type'] == kind]
+
+            page.touchscreen.tap(x, y)
+            page.touchscreen.tap(x, y)
+            event('Start', (x, y))
+            page.wait_for_timeout(475)
+            event('End')
+            page.wait_for_timeout(60)
+            assert [m['value'] for m in packets('tap')] == ['left', 'left', 'right']
+            pad = page.locator('#trackpad').bounding_box()
+            right = pad['x'] + pad['width'] - 17
+            event('Start', (right, y))
+            event('Move', (right, y+42))
+            event('End')
+            page.wait_for_timeout(115)
+            assert packets('wheel') and zoom_state(page)['scale'] == 1
+            event('Start', (x, y), (x+55, y))
+            event('Move', (x-20, y), (x+80, y))
+            event('Move', (x-42, y), (x+104, y))
+            event('End')
+            assert zoom_state(page)['scale'] > 1.15
+            expect(page.locator('#focusZoom')).to_be_hidden()
+            print(f'{reduced}: precision anchor, return, click, right click, edge wheel and pinch passed', flush=True)
+
+
+def switch_samples(page):
+    return page.evaluate("""()=>new Promise((done,fail)=>{
+      const layer=document.querySelector('#switchMotion'),hand=layer.querySelector('svg');
+      const icon=layer.querySelector('.switch-symbol'),stage=document.querySelector('#stage');
+      const animation=hand.getAnimations()[0],samples={};
+      const marks=[.16,.32,.37,.53,.59,.74,.875];
+      let i=0;
+      function sample(){
+        const t=animation.effect.getComputedTiming().progress;
+        if(t===null)return fail(Error('hand left before all choreography milestones'));
+        if(t>=marks[i]){
+          const h=hand.getBoundingClientRect(),a=icon.getBoundingClientRect(),f=stage.getBoundingClientRect();
+          samples[marks[i++]]={handX:h.x,handBottom:h.bottom,iconX:a.x,iconY:a.y,iconHeight:a.height,
+            opacity:Number(getComputedStyle(icon).opacity),frameBottom:f.bottom};
+        }
+        if(i<marks.length)requestAnimationFrame(sample);
+        else done(samples);
+      }
+      requestAnimationFrame(sample);
+    })""")
+
+
+def check_switch(browser):
+    with workspace(browser) as (page, host):
+        host.frame_delay = .28
+        choose(page, 'Browser', 'chrome', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_visible()
+        motion = switch_samples(page)
+        assert motion['0.16']['handX'] - motion['0.32']['handX'] > 68, motion
+        assert motion['0.53']['handX'] - motion['0.32']['handX'] > 145, motion
+        assert abs(motion['0.32']['handX'] - motion['0.37']['handX']) < 4, motion
+        assert abs(motion['0.53']['handX'] - motion['0.59']['handX']) < 4, motion
+        attach = motion['0.74']
+        assert abs(attach['handBottom']-attach['iconY']) < attach['iconHeight']*.30, motion
+        assert attach['opacity'] > .90 and motion['0.875']['iconY'] < motion['0.74']['iconY']-75, motion
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_enabled()
+        expect(page.locator('#cTargetName')).to_have_text('Browser')
+        assert host.targets[-1] == 'chrome'
+
+        choose(page, 'Notes', 'orca', open_picker=True)
+        page.evaluate("window.previousHand=document.querySelector('.switch-hand').getAnimations()[0]")
+        choose(page, 'Terminal', 'fixture')
+        assert page.evaluate("""previousHand.playState==='idle' &&
+          document.querySelector('.switch-hand').getAnimations().length===1""")
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_enabled()
+        expect(page.locator('#cTargetName')).to_have_text('Terminal')
+        assert host.targets[-1] == 'fixture'
+        expect(page.locator('#switchMotion .switch-symbol')).to_be_empty()
+        print('hand stops, horizontal travel, attachment overlap, throw and rapid retarget passed', flush=True)
+    with workspace(browser, theme='dark', reduced='reduce') as (page, host):
+        host.frame_delay = .18
+        page.evaluate("""()=>{
+          const plane=document.querySelector('#plane'),animate=plane.animate.bind(plane);
+          window.pictureAnimations=[];
+          plane.animate=(frames,options)=>{
+            pictureAnimations.push({frames,duration:options.duration});
+            return animate(frames,options);
+          };
+        }""")
+        choose(page, 'Browser', 'chrome', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#filmstripTray')).to_be_hidden()
+        page.wait_for_function("()=>pictureAnimations.length===1")
+        assert page.evaluate('()=>pictureAnimations') == [dict(duration=120, frames=[dict(opacity=0), dict(opacity=1)])]
+        expect(page.locator('#keyboard')).to_be_enabled()
+        assert host.targets[-1] == 'chrome'
+        print('reduced motion uses only the matching window picture fade', flush=True)
+
+
+if __name__ == '__main__':
+    with browser_session(sys.argv[1]) as chrome:
+        check_focus(chrome)
+        check_switch(chrome)

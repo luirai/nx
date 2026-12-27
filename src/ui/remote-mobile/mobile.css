@@ -188,11 +188,28 @@ small { font-size: 12px; }
 #plane canvas, #plane video, #pad { position: absolute; inset: 0; width: 100%; height: 100%; }
 #plane video[hidden].decoding { display: block !important; transform: scale(0); transform-origin: 0 0; }
 #pointer { position: absolute; transform-origin: top left; overflow: visible; filter: drop-shadow(0 1px 1px #0006); }
+#focusZoom {
+  position: absolute; top: 7px; right: 7px; pointer-events: none;
+  border-radius: 1em; padding: 3px 7px; font-size: 11px; font-weight: 570;
+  color: #fff; background: #141414c9; font-variant-numeric: tabular-nums;
+}
+#plane.switch-concealed { opacity: 0; }
+#switchMotion { position: absolute; inset: 0; z-index: 23; pointer-events: none; }
+.switch-wrist { position: absolute; inset: 0; clip-path: inset(var(--wrist-seam) 0 0); }
+.switch-hand, .switch-symbol { position: absolute; top: 0; left: 0; }
+.switch-hand { overflow: visible; transform-origin: 30% 0; }
+.hand-body { fill: #141414; }
+.hand-seams { fill: #fafafa; }
+:root[data-appearance="dark"] .hand-body { stroke: #d8d8d8; stroke-width: 1.25; paint-order: stroke; }
+.switch-symbol { display: grid; place-items: center; color: var(--ink); }
+.switch-symbol .win-icon { width: 100%; height: 100%; }
+.switch-symbol .win-icon :is(canvas,.ico) { width: 100%; height: 100%; }
 #pad, #trackpad, #split, #dockGrip, .sh-handle { touch-action: none; }
 #hint, #stateCard { position: absolute; border-radius: 14px; padding: 8px 12px; }
 #hint { pointer-events: none; background: var(--surface-card); color: var(--ink); }
 #hint { inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: 90%; text-align: center; }
 #work:has(#stateCard:not([hidden])) #hint { visibility: hidden; }
+#screen.choosing:has(#switchMotion:not([hidden])) #hint { visibility: hidden; }
 #stateCard {
   inset: 12px 24px auto; z-index: 3; text-align: center; background: var(--compact-sheet);
   border: 1px solid var(--border-subtle); color: var(--ink);
@@ -231,18 +248,11 @@ small { font-size: 12px; }
   cursor: default;
 }
 #trackpad.drag-on { cursor: grabbing; }
-#aim {
-  position: absolute; width: 104px; height: 60px; top: 9px; left: calc(50% - 52px);
-  border-radius: 15px; overflow: hidden; background: #353535; pointer-events: none;
-  box-shadow: 0 0 0 1px #8886, 0 3px 9px #0002;
-}
-#aim canvas { display: block; width: 100%; height: 100%; }
-#aim::after, #tapMark {
+#tapMark {
   position: absolute; width: 10px; height: 10px; pointer-events: none;
   border-radius: 50%; border: 1.5px solid #fff; box-shadow: 0 0 0 1px #161616, inset 0 0 0 1px #161616;
+  margin: -5px;
 }
-#aim::after { content: ""; top: 50%; left: 50%; transform: translate(-50%,-50%); }
-#tapMark { margin: -5px; }
 #secondaryHint {
   position: absolute; pointer-events: none; transform: translate(-50%,-50%);
   left: var(--tap-x); top: var(--tap-y); background: var(--ink); color: var(--paper);

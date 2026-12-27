@@ -187,6 +187,131 @@ export function surface(){
 
 
 const $=s=>document.querySelector(s);
+export function windowSwitch(close){
+  const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
+  const hand=layer.querySelector('.switch-hand'),symbol=layer.querySelector('.switch-symbol');
+  let session,reveal;
+  function removeArtwork(){
+    layer.hidden=true;
+    symbol.replaceChildren();
+  }
+  function cancel(){
+    for(const animation of session?.animations||[])animation.cancel();
+    session=null;
+    reveal?.cancel();reveal=null;
+    plane.classList.remove('switch-concealed');
+    removeArtwork();
+  }
+  function showPicture(s){
+    plane.classList.remove('switch-concealed');
+    if(!s.ready||!s.released||s.revealed)return;
+    s.revealed=true;
+    const clip=s.hand&&!reducedMotion.matches;
+    reveal=plane.animate([{opacity:0,...(clip&&{clipPath:'inset(12% 16% round 16px)'})},
+      {opacity:1,...(clip&&{clipPath:'inset(0% round 0px)'})}],
+    {duration:clip?155:120,easing:'ease-out'});
+  }
+  // Close the selector when the icon takes off. Until then it remains
+  // usable, so another choice can replace the animation and media request.
+  function release(s){
+    if(session!==s||s.released)return;
+    s.released=true;
+    close();
+    showPicture(s);
+  }
+  tray.addEventListener('sheetclose',()=>{
+    if(session&&!session.released)cancel();
+  });
+  reducedMotion.addEventListener('change',()=>{
+    if(!reducedMotion.matches||!session?.hand)return;
+    for(const animation of session.animations)animation.cancel();
+    session.hand=false;
+    removeArtwork();
+    release(session);
+  });
+  function play(id,badge){
+    const previous=layer.hidden?null:{
+      transform:getComputedStyle(hand).transform,
+      opacity:getComputedStyle(hand).opacity,
+      width:parseFloat(hand.style.width)
+    };
+    cancel();
+    const s=session={id,animations:[],released:false,ready:false};
+    if(reducedMotion.matches||!badge||!tray.classList.contains('is-shown')){
+      release(s);
+      return;
+    }
+    const box=$('#screen').getBoundingClientRect(),frame=$('#stage').getBoundingClientRect();
+    const sheet=tray.getBoundingClientRect(),app=badge.getBoundingClientRect();
+    const ox=box.left,oy=box.top,ax=app.left-ox,ay=app.top-oy;
+    const seam=sheet.top-oy;
+    if(!app.width||!frame.width||ay-seam<20||box.width<200){
+      release(s);
+      return;
+    }
+    s.hand=true;
+    const size=previous?.width||Math.max(66,Math.min(99,app.width*1.45));
+    const height=size*137/113;
+    hand.style.width=size+'px';
+    layer.style.setProperty('--wrist-seam',seam+'px');
+    const clone=badge.cloneNode(true);
+    const badgeStyle=getComputedStyle(badge);
+    Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
+    const pixels=badge.querySelector('canvas');
+    if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
+    symbol.replaceChildren(clone);
+    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px'});
+    layer.hidden=false;
+
+    const cx=box.width/2,attach=ax+app.width*.50;
+    const side=Math.min(106,box.width*.245);
+    const tuck=seam-height-3,feel=ay-height+3;
+    const glide='cubic-bezier(.32,0,.2,1)',lift='cubic-bezier(.22,.65,.3,1)';
+    const pose=(offset,fingers,y,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
+      transform:'translate3d('+(fingers-size*.67)+'px,'+y+'px,0) rotate('+tilt+'deg)'});
+    const first=previous?{offset:0,easing:glide,transform:previous.transform,opacity:previous.opacity}:pose(0,cx,tuck,0,0);
+    const flight=980,options={duration:flight,fill:'both'};
+    const sweep=hand.animate([
+      first,pose(.16,cx,seam-height*.45,0),
+      pose(.27,cx-side,feel-7,0),pose(.30,cx-side,feel,0),
+      pose(.38,cx-side,feel,0),
+      pose(.49,cx+side,feel-7,-4),pose(.52,cx+side,feel,-3),
+      pose(.60,cx+side,feel,-3),
+      pose(.70,attach,feel-4,0),pose(.74,attach,feel,0),
+      pose(.79,attach,feel+6,3,1,lift),
+      pose(.89,attach+side*.18,tuck+10,-7),
+      pose(1,cx,tuck,0,0)
+    ],options);
+    const landX=frame.left-ox+frame.width*.56-app.width/2;
+    const landY=frame.top-oy+frame.height*.68-app.height/2;
+    const badgePose=(offset,x,y,scale,tilt,opacity,easing=glide)=>({offset,opacity,easing,
+      transform:'translate3d('+x+'px,'+y+'px,0) rotate('+tilt+'deg) scale('+scale+')'});
+    const toss=symbol.animate([
+      badgePose(0,ax,ay,1,0,0),badgePose(.67,ax,ay,1,0,0),badgePose(.70,ax,ay,1,0,1),
+      badgePose(.74,ax,ay,.97,0,1),badgePose(.79,ax+2,ay+6,.96,3,1,lift),
+      badgePose(.86,(ax+landX)/2+12,(ay+landY)/2-20,.84,-8,1,lift),
+      badgePose(.93,landX,landY,1.12,0,.85),badgePose(1,landX,landY,1.95,0,0)
+    ],options);
+    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*.82});
+    s.animations.push(sweep,toss,cue);
+    cue.finished.then(()=>release(s),()=>{});
+    sweep.finished.then(()=>{
+      if(session===s){
+        removeArtwork();
+        for(const animation of s.animations)animation.cancel();
+        s.animations=[];
+      }
+    },()=>{});
+  }
+  return {play,cancel,get playing(){return !!session?.hand&&!session.released},present(id){
+    const s=session;
+    if(!s||s.id!==id||s.ready)return;
+    s.ready=true;
+    if(s.released)showPicture(s);
+    else plane.classList.add('switch-concealed');
+  }};
+}
+
 export function directory(select){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
@@ -194,8 +319,10 @@ export function directory(select){
   const groupKey=w=>isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
   const title=w=>isScreen(w)?(w.title||w.label||'整个桌面').replace(/^整个桌面 · /,'').split(' · ')[0]:w.title||w.label||w.app||'未命名窗口';
   function clear(){focusedKey=undefined}
-  function enter(w){
-    if(rows.some(row=>row.id===w.id&&row.control!==false)&&!document.hidden)select(w.id);
+  function enter(w,button){
+    if(!rows.some(row=>row.id===w.id&&row.control!==false)||document.hidden)return;
+    const badge=button.querySelector('.win-icon')||track.querySelector('[aria-pressed="true"] .win-icon');
+    select(w.id,badge);
   }
   // Keep the very same controls on the landing page and in the switcher.
   // This way selection, refresh, permissions and search always share a catalogue.
@@ -340,7 +467,7 @@ export function directory(select){
   function showRows(items,withIcons,animate=false){
     const content=document.createDocumentFragment();
     for(const w of items){
-      const active=w.id===current,b=button('target-item fs-card win-row','',()=>enter(w));
+      const active=w.id===current,b=button('target-item fs-card win-row','',event=>enter(w,event.currentTarget));
       b.dataset.target=w.id;
       b.disabled=w.control===false;
       if(active)b.setAttribute('aria-current','true');

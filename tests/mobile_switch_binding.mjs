@@ -33,7 +33,7 @@ function fixture(){
     ${cut('  function sameAttempt(', '  // Only a rendered frame')}
     ${cut('  function endControl(', '  function accepts(')}
     ${cut('  function selectVersioned(', '  function present(')}
-    ${cut('  function select(id)', '  refresh.onclick')}
+    ${cut('  function select(id,', '  refresh.onclick')}
     function reply(m){
       ${cut("    if(m.type==='targetSelected')", '    if(versioned&&m.targetGone')}
     }
@@ -51,7 +51,7 @@ function fixture(){
     catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
-    frameReady:()=>true,note(){},requestList(){},stopRecovery(){},close(){}
+    frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){}
   });
 }
 

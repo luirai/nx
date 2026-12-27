@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {directory,motion} from './surface.js?v=__NXV__';
+import {directory,motion,windowSwitch} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -163,7 +163,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     $('#privacyCurtain').classList.toggle('hidden',!value);
     if(value){
       activation=null;cancelFirstPaint();
-      catalog.clear();close();
+      catalog.clear();switcher.cancel();close();
       if(versioned&&active){command({type:'leave',...mediaVersion()});retireMedia();protectedMedia=true}
     }else if(protectedMedia){
       protectedMedia=false;
@@ -324,6 +324,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps.horizontalWheel===true,()=>caps.sustainedMouse===true),reset=view.reset;
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI);
+  const switcher=windowSwitch(close);
   const fn=$('#fnKey'),rail=$('#quickBar');
   fn.onclick=()=>{
     rail.hidden=!rail.hidden;
@@ -512,20 +513,26 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     claimControl();
     badge();
   }
-  function leave(disconnected=false,switching=false){
+  function leave(disconnected=false,switching=false,keepVisual=false){
     stopRecovery();cancelFirstPaint();
     clearInterval(framePing);clearTimeout(selectionTimer);selection=null;
     activation=null;
     protectedMedia=restoring=false;
-    close();view.remember();
+    const keepPicker=keepVisual&&switcher.playing;
+    if(!keepVisual)switcher.cancel();
+    if(!keepPicker)close();
+    view.remember();
     if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
     if(disconnected){
       refreshArtwork(false);
       catalog.clear();choices=[];keyboardUI.targetDraft('','');
     }
     annex?.reset();annex=null;
-    player.close();rtcLive=false;page.classList.remove('immersive','choosing');
-    if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+    player.close();rtcLive=false;
+    if(!keepPicker){
+      page.classList.remove('immersive','choosing');
+      if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+    }
     control=target=rendered=followId=attempt=null;bound=false;requested=false;masked=false;
     if(page.hidden&&!disconnected){
       choices=[];catalog.clear();
@@ -668,10 +675,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
       setLease(null);
       if(failures)note('画面已恢复');
-      if(!versioned)page.classList.remove('choosing');
+      if(!versioned&&!switcher.playing)page.classList.remove('choosing');
     }
     if(frame&&(frame.depth!==meta.depth||frame.viewId!==meta.viewId))keyboardUI.clear();
     if(versioned&&!selection)cancelFirstPaint();
+    if(!selection)switcher.present(active);
     frame=meta;drawnAt=performance.now();
     scrollPaint(meta);
     if(meta.frameBinding===frameBinding)bound=true;
@@ -874,14 +882,19 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }catch{lost()}
     };
   }
-  function select(id){
+  function select(id,badge){
     if(!writable||privateMode||suspended||restoring||document.hidden||page.hidden||
        !choices.some(w=>w.id===id&&w.control!==false))return;
     stopRecovery();
-    close();
-    if(id===active&&frames&&!selection&&(!versioned||frame))return;
+    if(id===selected&&switcher.playing)return;
+    if(id===active&&frames&&!selection&&(!versioned||frame)){close();return}
     cancelFirstPaint();
-    if(!versioned&&active)leave(false,true);
+    const switching=!!selected&&!!badge;
+    // Capture the chosen icon before the catalogue can replace it. Starting
+    // the animation is synchronous and never waits before requesting media.
+    if(switching)switcher.play(id,badge);
+    else close();
+    if(!versioned&&active)leave(false,true,switching);
     selected=id;staleRebindUsed=focusRebindUsed=false;
     activation={id,mediaEpoch:nextMediaEpoch+1,until:performance.now()+5000};
     updateCatalog();
@@ -926,7 +939,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   },suspend(value){
     const wasSuspended=suspended;
     suspended=value;
-    if(value){activation=null;stopRecovery();cancelFirstPaint();view.cancel();}
+    if(value){activation=null;stopRecovery();cancelFirstPaint();switcher.cancel();view.cancel();}
     enableInput(!!lease&&!masked&&!screenLease?.paused);
     if(wasSuspended&&!value&&versioned&&selected&&!frames&&!document.hidden)open();
     if(wasSuspended&&!value&&versioned&&selected&&frames&&!selection&&!frame)expectFirstPaint();

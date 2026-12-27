@@ -153,42 +153,68 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function typing(open){
     if(!open)unfollow();
   }
-  function zoomHome(){cancelFollow();zoom=1;x=y=0;draw()}
+  function zoomHome(){cancelFollow();clearPrecision(false);zoom=1;x=y=0;draw()}
   $('#zoomPill').onclick=zoomHome;
   const marker=document.createElement('span');
   marker.style.cssText='position:absolute;pointer-events:none;width:10px;height:10px;border-radius:50%;border:1.5px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
   marker.hidden=true;cursor.after(marker);
-  // Sample only the current displayed raster. No second stream or screen
-  // history is needed. The magnifier lives in the touchpad, outside the PC.
-  const aim=$('#aim'),lens=aim.querySelector('canvas'),source=$('#plane canvas'),mark=$('#tapMark');
-  let fade,aimFrame=0,aimTimer,tapTimer,tapAnimation;
-  function clearAim(){
-    cancelAnimationFrame(aimFrame);aimFrame=0;clearTimeout(aimTimer);
-    if(!aim.hidden){aim.hidden=true;lens.getContext('2d').clearRect(0,0,lens.width,lens.height)}
-  }
+  const source=$('#plane canvas'),mark=$('#tapMark'),focusPill=$('#focusZoom');
+  let fade,tapTimer,tapAnimation;
+  // The precision view crops the already-painted picture. It never changes
+  // the requested stream ROI, the user's pinch zoom or a saved window view.
+  const precisionZoom=1.8;
+  let precision=1,precisionGoal=1,precisionFrame=0,precisionTimer,anchorX=0,anchorY=0,panX=0,panY=0;
+  const displayZoom=()=>zoom*precision;
+  const precisionOffset=(anchor,pan)=>{
+    const limit=(precision-1)/2;
+    return clamp(anchor*(precision-1)+pan*limit+limit,2*limit)-limit;
+  };
   function ratios(pos){
     const [l,t,w,h]=meta.client||[0,0,...meta.size];
     return [(l+pos.x*w)/meta.size[0],(t+pos.y*h)/meta.size[1]];
   }
-  function showAim(){
-    if(aimFrame)return;
-    aimFrame=requestAnimationFrame(()=>{
-      aimFrame=0;
-      if(!controlled||!meta||source.hidden||track.clientHeight<84||zoom>=2.5)return clearAim();
-      const rect=source.getBoundingClientRect(),p=plane.getBoundingClientRect();
-      const [u,v]=ratios({x:px,y:py});
-      const cx=p.left+u*p.width-rect.left,cy=p.top+v*p.height-rect.top;
-      if(!rect.width||!rect.height||cx<0||cy<0||cx>rect.width||cy>rect.height)return clearAim();
-      const sx=source.width/rect.width,sy=source.height/rect.height;
-      const ctx=lens.getContext('2d');
-      ctx.clearRect(0,0,lens.width,lens.height);
-      ctx.drawImage(source,(cx-13)*sx,(cy-7.5)*sy,26*sx,15*sy,0,0,lens.width,lens.height);
-      if(aim.hidden){
-        aim.hidden=false;
-        motion(aim,[{opacity:0,transform:'scale(.91)'},{opacity:1,transform:'none'}],'--dur-press');
+  function animatePrecision(goal){
+    if(precisionGoal===goal)return;
+    precisionGoal=goal;
+    cancelAnimationFrame(precisionFrame);
+    const from=precision,start=performance.now();
+    const duration=goal===1?220:235;
+    function tick(now){
+      const t=reduceMotion.matches?1:clamp((now-start)/duration,1);
+      // Critically damped return, with no undershoot past the fitted image.
+      const progress=goal===1?(1-(1+7*t)*Math.exp(-7*t))/(1-8*Math.exp(-7)):1-(1-t)**3;
+      precision=t===1?goal:from+(goal-from)*progress;
+      drawMedia();
+      precisionFrame=t===1?0:requestAnimationFrame(tick);
+    }
+    tick(start);
+  }
+  function clearPrecision(animate){
+    clearTimeout(precisionTimer);precisionTimer=undefined;
+    if(animate){animatePrecision(1);return}
+    cancelAnimationFrame(precisionFrame);precisionFrame=0;
+    if(precision!==1||precisionGoal!==1){
+      precision=precisionGoal=1;drawMedia();
+    }
+  }
+  function aimPrecision(distance,velocity){
+    if(origin!==track||fingers.size!==1||held||swipe.edge||zoom!==1||followed||source.hidden)return;
+    // After a pause, the first jump can be large even if its elapsed time
+    // makes the average velocity look slow.
+    if(distance>=24||velocity>=.36)clearPrecision(true);
+    else if(velocity>=.16){
+      clearTimeout(precisionTimer);precisionTimer=undefined;
+    }
+    if(precisionGoal!==1||precisionTimer!==undefined)return;
+    precisionTimer=setTimeout(()=>{
+      precisionTimer=undefined;
+      if(!authorized()||fingers.size!==1||source.hidden||zoom!==1)return;
+      if(precision===1){
+        const [u,v]=ratios({x:px,y:py});
+        anchorX=.5-u;anchorY=.5-v;panX=panY=0;
       }
-      clearTimeout(aimTimer);aimTimer=setTimeout(clearAim,640);
-    });
+      animatePrecision(precisionZoom);
+    },precision>1?265:velocity<.16?85:155);
   }
   function acceptedTap(position,binding){
     if(!meta||binding!==inputLease()||!controlled||source.hidden)return;
@@ -212,28 +238,42 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     const b=bounds();
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
-    Object.assign(plane.style,{width:b.w+'px',height:b.h+'px',
-      transform:'translate(-50%,-50%) translate('+x+'px,'+y+'px) scale('+zoom+')'});
-    if(meta)drawPointer();
+    Object.assign(plane.style,{width:b.w+'px',height:b.h+'px'});
+    drawMedia(b);
     if(changed)changed(geometry());
   }
+  function drawMedia(b=bounds()){
+    const left=x+b.w*precisionOffset(anchorX,panX),top=y+b.h*precisionOffset(anchorY,panY);
+    plane.style.transform='translate(-50%,-50%) translate('+left+'px,'+top+'px) scale('+displayZoom()+')';
+    focusPill.hidden=precision<=1.05;
+    if(meta)drawPointer(b,left,top);
+  }
   // Pointer feedback never waits for a new frame or recalculates the video viewport.
-  function drawPointer(){
+  function drawPointer(b,left,top){
     const [u,v]=ratios({x:px,y:py}),node=meta.overlay?cursor:marker;
+    const shown=displayZoom();
     node.style.left=(u*100)+'%';
     node.style.top=(v*100)+'%';
     // The SVG tip is (2,2) in a 21×26 viewBox. Mirror about the tip
     // near an edge so the cursor remains visible on title-bar buttons.
     node.style.transform=meta.overlay
-      ? 'scale('+(u>.94?-1:1)/zoom+','+(v>.9?-1:1)/zoom+') translate(-9.524%,-7.692%)'
-      : 'translate(-50%,-50%) scale('+(1/zoom)+')';
+      ? 'scale('+(u>.94?-1:1)/shown+','+(v>.9?-1:1)/shown+') translate(-9.524%,-7.692%)'
+      : 'translate(-50%,-50%) scale('+(1/shown)+')';
+    if(!focusPill.hidden){
+      const box=padRect();
+      b??=bounds(box);
+      const cx=b.cx+(left??x+b.w*precisionOffset(anchorX,panX))+(u-.5)*shown*b.w;
+      const cy=b.cy+(top??y+b.h*precisionOffset(anchorY,panY))+(v-.5)*shown*b.h;
+      focusPill.style.visibility=cx>box.right-64&&cy<box.top+41?'hidden':'';
+    }
   }
   // Only the part of a relative pointer move beyond the inset travels
   // through the document. No momentum: reversing immediately moves the
   // cursor away from the edge. Use the client inset, including title bars.
   function trackPointer(next,travel=next){
     px=next.x;py=next.y;
-    if(zoom<=1||direct())return drawPointer();
+    const shown=displayZoom();
+    if(shown<=1||direct())return drawPointer();
     const box=padRect(),b=bounds(box);
     const [sw,sh]=meta.size,[l,t,w,h]=meta.client||[0,0,sw,sh];
     // Non-client margins can be wider than the pointer inset. Continue
@@ -241,13 +281,20 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     // Only the clamped position is sent to the PC.
     function overflow(offset,size,limit,ratio,residual){
       const edge=Math.max(0,limit/2-Math.min(16,limit*.08));
-      const position=offset+(ratio-.5)*size*zoom;
+      const position=offset+(ratio-.5)*size*shown;
       const excess=position-Math.max(-edge,Math.min(edge,position));
-      return excess+residual*size*zoom;
+      return excess+residual*size*shown;
     }
-    const dx=overflow(x,b.w,box.width,(l+px*w)/sw,(travel.x-px)*w/sw);
-    const dy=overflow(y,b.h,box.height,(t+py*h)/sh,(travel.y-py)*h/sh);
+    const left=precisionOffset(anchorX,panX),top=precisionOffset(anchorY,panY);
+    const dx=overflow(x+b.w*left,b.w,box.width,(l+px*w)/sw,(travel.x-px)*w/sw);
+    const dy=overflow(y+b.h*top,b.h,box.height,(t+py*h)/sh,(travel.y-py)*h/sh);
     if(!dx&&!dy)return drawPointer();
+    if(precision>1){
+      const limit=(precision-1)/2;
+      panX=clamp((left-dx/b.w)/limit+1,2)-1-2*anchorX;
+      panY=clamp((top-dy/b.h)/limit+1,2)-1-2*anchorY;
+      return drawMedia(b);
+    }
     if(followed){
       // A deliberate motion past the temporary focus region takes over panning.
       cancelFollow();
@@ -258,8 +305,9 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function point(e){
     if(!meta)return;
     const b=bounds(),[w,h]=meta.size,[l,t,cw,ch]=meta.client||[0,0,w,h];
-    const u=((e.clientX-b.cx-x)/(zoom*b.w)+.5)*w;
-    const v=((e.clientY-b.cy-y)/(zoom*b.h)+.5)*h;
+    const shown=displayZoom();
+    const u=((e.clientX-b.cx-x-b.w*precisionOffset(anchorX,panX))/(shown*b.w)+.5)*w;
+    const v=((e.clientY-b.cy-y-b.h*precisionOffset(anchorY,panY))/(shown*b.h)+.5)*h;
     if(!Number.isFinite(u)||!Number.isFinite(v)||u<l||v<t||u>=l+cw||v>=t+ch)return;
     return {x:(u-l)/cw,y:(v-t)/ch};
   }
@@ -303,7 +351,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     swipe=null;
   }
   function cancel(finished=false){
-    clearAim();mark.hidden=true;
+    clearPrecision(false);mark.hidden=true;
     marker.hidden=true;
     hint.classList.remove('show');
     cancelAnimationFrame(edgeFrame);edgeFrame=0;
@@ -459,7 +507,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     origin.setPointerCapture(e.pointerId);
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
-      clearAim();
+      clearPrecision(false);
       held=false;multi=true;track.classList.remove('drag-on');
       const [cx,cy,gap]=pair();
       two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:!moved};
@@ -473,7 +521,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     swipe={rect,line:e.clientY,edge:pad&&e.clientX>=rect.right-44-inset};
     gestureLease=controlled&&inputLease();
     if(swipe.edge){
-      clearAim();
+      clearPrecision(false);
       track.dataset.edgeScroll='idle';
       return;
     }
@@ -555,9 +603,10 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       y+=dy*sy+((b-rect.top-rect.height/2)*sy-y)*(1-z/zoom);
       zoom=z;draw();
     }else if(authorized()&&padWidth>0){
-      const velocity=Math.hypot(dx,dy)/Math.max(4,e.timeStamp-old.timeStamp);
-      const precise=Math.hypot(dx,dy)<=10&&zoom<2.5;
-      const gain=(precise ? .24+1.86*velocity/(.55+velocity) : .55+1.55*velocity/(.65+velocity))/zoom;
+      const distance=Math.hypot(dx,dy);
+      const velocity=distance/Math.max(4,e.timeStamp-old.timeStamp);
+      const precise=distance<=10&&zoom<2.5;
+      const gain=(precise ? .24+1.86*velocity/(.55+velocity) : .55+1.55*velocity/(.65+velocity))/displayZoom();
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const travel={x:(drag?.next?.x??px)+dx*gain/padWidth,
                     y:(drag?.next?.y??py)+dy*gain/(padWidth*h/w)};
@@ -565,8 +614,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel);
-      if(origin===track&&precise&&velocity<.16)showAim();
-      else clearAim();
+      aimPrecision(distance,velocity);
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
         fade=setTimeout(()=>{marker.hidden=true},240);
@@ -586,6 +634,7 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
     if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=slop)moved=true;
     hint.classList.remove('show');
     if(fingers.size)return;
+    clearPrecision(true);
     track.classList.remove('drag-on');
     if(drag)return cancel(true);
     if(two){
@@ -627,7 +676,6 @@ export function viewport(send,discardMove,release,inputLease,changed,horizontalW
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
     px=u;py=v;drawPointer();
-    if(!aim.hidden)showAim();
   }
   function control(value){
     // A gesture begun while viewing (including a local pinch) must never
