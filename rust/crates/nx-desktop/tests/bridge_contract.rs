@@ -1732,23 +1732,17 @@ fn nx_desktop_mobile_source_digest(files: &[(&str, &[u8])]) -> String {
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, bytes)| *bytes)
             .unwrap_or(&[]);
-        let mut normalized = Vec::with_capacity(bytes.len());
-        let mut index = 0;
-        while index < bytes.len() {
-            if !name.ends_with(".png")
-                && bytes[index] == b'\r'
-                && bytes.get(index + 1) == Some(&b'\n')
-            {
-                normalized.push(b'\n');
-                index += 2;
-            } else {
-                normalized.push(bytes[index]);
-                index += 1;
-            }
-        }
         hasher.update(name.as_bytes());
         hasher.update(&[0]);
-        hasher.update(&normalized);
+        if matches!(
+            Path::new(name).extension().and_then(|ext| ext.to_str()),
+            Some("html" | "css" | "js" | "webmanifest")
+        ) {
+            let text = std::str::from_utf8(bytes).expect("UTF-8 mobile resource");
+            hasher.update(text.replace("\r\n", "\n").as_bytes());
+        } else {
+            hasher.update(bytes);
+        }
         hasher.update(&[0]);
     }
     nx_vault::sha256::hex(&hasher.finalize())
