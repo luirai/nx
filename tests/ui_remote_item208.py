@@ -450,7 +450,7 @@ def check_switch(browser):
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
-        expect(page.locator('.seam-stars')).to_have_css('display','none')
+        expect(page.locator('#seamScenery')).to_be_hidden()
         assert host.targets[-1] == 'chrome'
         print('reduced motion presents the next ready picture immediately', flush=True)
 
@@ -557,18 +557,14 @@ def check_seam_eyes(browser):
             getComputedStyle(document.querySelector('#screen')).backgroundColor==='rgb(10, 10, 10)';
         }""")
         expect(eyes.locator('span').first).to_have_css('background-color', 'rgb(242, 242, 242)')
-        assert page.evaluate("""()=>{
-          const scene=document.querySelector('#seamScenery'),clip=scene.querySelector('clipPath path');
-          const stars=[...scene.querySelectorAll('circle')],gap=+getComputedStyle(document.querySelector('#bar'))
-            .getPropertyValue('--eyes-gap').slice(0,-2);
-          const center=scene.viewBox.baseVal.width/2;
-          const radius=scene.viewBox.baseVal.height-gap;
-          return stars.length===6&&stars.every(star=>{
-            const {x,y}=new DOMPoint(star.cx.baseVal.value,star.cy.baseVal.value);
-            return y>gap&&(x<radius||x>center*2-radius)&&clip.isPointInFill(new DOMPoint(x,y));
-          }) &&
-            clip.isPointInFill(new DOMPoint(center,gap/2)) &&
-            !clip.isPointInFill(new DOMPoint(center,-.1))&&!clip.isPointInFill(new DOMPoint(center,gap+.1));
+        scene=page.locator('#seamScenery')
+        expect(scene).to_be_visible()
+        expect(scene).to_have_css('position','fixed')
+        expect(scene).to_have_css('pointer-events','none')
+        assert scene.evaluate("""node=>{
+          const rect=node.getBoundingClientRect();
+          return rect.x===0&&rect.y===0&&rect.width===innerWidth&&rect.height===innerHeight&&
+            node.width===innerWidth*devicePixelRatio&&node.height===innerHeight*devicePixelRatio;
         }""")
         pad=page.locator('#trackpad').bounding_box()
         event=touch(page)

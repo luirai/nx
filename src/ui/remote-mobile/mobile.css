@@ -112,7 +112,7 @@ small { font-size: 12px; }
 
 #screen {
   position: relative; width: 100%; height: 100%; height: var(--visible-height, 100%);
-  color: var(--ink); background: var(--back); overflow: clip;
+  color: var(--ink); background: var(--back); overflow: clip; isolation: isolate;
   transition: background-color var(--dur-ui) var(--ease-standard);
   --safe-top: env(safe-area-inset-top);
   --safe-bottom: env(safe-area-inset-bottom);
@@ -188,7 +188,7 @@ small { font-size: 12px; }
 }
 .stage {
   --aspect: var(--frame-aspect, 1.6);
-  --frame-width: min(100cqw, calc(max(40px, 100cqh - var(--controls-min, 235px) - var(--safe-bottom)) * var(--aspect)));
+  --frame-width: min(100cqw, calc(max(var(--frame-floor,40px), 100cqh - var(--controls-min, 235px) - var(--safe-bottom)) * var(--aspect)));
   position: relative; flex: none; align-self: center; width: calc(var(--frame-width) * var(--frame-scale, 1));
   aspect-ratio: var(--aspect); overflow: hidden; border-radius: 5px;
   background: var(--back); color: #fff;
@@ -271,23 +271,16 @@ small { font-size: 12px; }
   position: absolute; inset: 0; width: 100%; display: grid; align-content: center;
   justify-items: center; gap: 8px; background: var(--back); color: #fff;
 }
+@property --seam-pull { syntax: '<length>'; inherits: false; initial-value: 0px; }
+#work:not(.split-dragging) #bar { transition: --seam-pull 320ms var(--ease-standard); }
 #bar {
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
-  margin: var(--grip-gap) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
+  margin: calc(var(--grip-gap) + var(--seam-pull,0px)) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
   --eyes-search: 3px;
 }
 #seamScenery {
-  position: absolute; left: 0; top: calc(-1 * var(--eyes-gap,0px));
-  width: 100%; height: var(--seam-scene-height,0px); pointer-events: none; visibility: hidden;
+  position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none;
 }
-#seamScenery.is-visible { visibility: visible; }
-.seam-matte { fill: none; stroke: #727272; stroke-width: 12px; opacity: .18; filter: blur(4px); }
-.seam-silver-edge { fill: none; stroke: url(#seamSilverEdge); stroke-width: 1.5px; opacity: .46; }
-:root[data-appearance="dark"] .seam-silver-edge { opacity: .37; }
-.seam-stars { fill: #f2f2f2; }
-#seamScenery.is-visible .seam-stars circle:nth-child(2) { animation: seam-starlight 11s ease-in-out infinite alternate; }
-#seamScenery.is-visible .seam-stars circle:nth-child(5) { animation: seam-starlight 17s -7s ease-in-out infinite alternate; }
-@keyframes seam-starlight { from { opacity: .15; } to { opacity: .48; } }
 #seamEyes {
   position: absolute; bottom: 100%; left: var(--eyes-center,50%); transform: translateX(-50%);
   width: 58px; height: var(--eyes-gap,0px); display: grid; place-items: center; overflow: hidden;
@@ -296,8 +289,8 @@ small { font-size: 12px; }
 }
 #seamEyes.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; transition-duration: 145ms, 0s; }
 #seamEyes.is-shy { opacity: 0; }
-#screen:is(.landing,:fullscreen,.immersive) :is(#seamEyes,#seamScenery),
-#bar[data-seam-hidden] :is(#seamEyes,#seamScenery) { display: none; }
+#screen:is(.landing,:fullscreen,.immersive) #seamEyes,
+#bar[data-seam-hidden] #seamEyes { display: none; }
 .seam-eyes-gaze {
   transform: translate(var(--eyes-x,0px), var(--eyes-y,0px));
   transition: transform 170ms var(--ease-standard);
@@ -1109,10 +1102,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
   .seam-eyes-lids { gap: 5.5px; }
   .seam-eyes-lids span { width: 4.8px; height: 7.2px; }
-  #seamScenery {
-    left: calc(-1 * var(--eyes-gap,0px)); top: 0; width: var(--seam-edge-length,0px);
-    transform-origin: top left; transform: translateY(var(--seam-edge-length,0px)) rotate(-90deg);
-  }
   #splitControl {
     position: absolute; grid-column: auto; left: calc((var(--side-gap) + 24px) / -2);
     top: calc(50cqh - 34px); width: 24px; height: 68px;
@@ -1137,7 +1126,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #work { --grip-gap: 6px; }
 }
 @container workspace (max-height: 480px) and (max-width: 559px) {
-  #work:has(#kbdSheet:not([inert])) { --grip-gap: 6px; }
+  #work:has(#kbdSheet:is(:not([inert]),[data-folding])) { --grip-gap: 14px; }
 }
 @container workspace (max-height: 360px) and (max-width: 559px) {
   #screen:has(#kbdSheet:not([inert])) .c-top { display: none; }
@@ -1184,8 +1173,25 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #screen .settings-list .settings-row { border: none; padding-inline: 8px; font-size: 15px; font-weight: 510; }
 #screen #overlaySheet .settings-row { min-height: 48px; border-bottom: 1px solid var(--border-subtle); }
-#screen #overlaySheet .settings-choice-row { display: flex; flex-wrap: nowrap; padding-block: 0; }
+#screen #overlaySheet .settings-choice-row { display: flex; flex-wrap: nowrap; padding-block: 0; column-gap: 8px; }
 #screen #overlaySheet .settings-choice-row > .choice-seg { margin-inline-start: auto; }
+#ambienceToggle {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex: none;
+  font-size: 13px; color: var(--muted); padding-inline: 4px;
+}
+#ambienceToggle .ico { width: 12px; height: 12px; }
+#ambienceToggle[aria-expanded=true] .ico { transform: rotate(180deg); }
+#screen #overlaySheet .choice-seg button { padding-inline: 7px; }
+#overlaySheet .settings-list { container-type: inline-size; }
+@container (max-width: 320px) {
+  #screen #overlaySheet .settings-choice-row { column-gap: 4px; padding-inline: 0; }
+  #screen #overlaySheet .choice-seg button { padding-inline: 4px; }
+}
+@container (max-width: 302px) {
+  #screen #overlaySheet .settings-choice-row { column-gap: 2px; }
+  #screen #overlaySheet .choice-seg button { min-width: 35px; padding-inline: 2px; }
+  #ambienceToggle { padding: 0; }
+}
 #overlaySheet .settings-row > .ico { width: 18px; height: 18px; }
 #overlaySheet .settings-actions { display: flex; align-items: center; gap: 2px; }
 #overlaySheet #full { position: relative; }
@@ -1224,7 +1230,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   --composer-gap: 12px;
   --grip-height: var(--composer-gap);
   --composer-radius: max(24px,calc(var(--tray-radius) - var(--composer-gap)));
-  --pad-min: clamp(28px,9cqh,56px);
+  --pad-min: clamp(32px,9cqh,56px);
 }
 #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) .stage {
   --controls-min: calc(var(--editor-height,122px) + var(--grip-gap) + var(--grip-height) + var(--pad-min));
@@ -1297,10 +1303,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   content: ""; position: absolute; right: 2px; top: 0; width: 7px; height: 7px; border-radius: 50%;
   background: #fa6556; box-shadow: 0 0 0 1.5px var(--paper);
 }
-@container workspace (max-height: 285px) {
-  #screen:not(:fullscreen,.immersive) #kbdSheet { gap: 2px; padding-block: 16px 6px; }
-  #screen:not(:fullscreen,.immersive) #kbdSheet #systemText { min-height: 23px; max-height: 46px; }
-}
 #fnKey .ico { width: 24px; height: 24px; stroke-width: 2; }
 #quickBar:not([hidden]) :is(#selectAll,#keys,#manageShortcuts) { animation: reveal var(--dur-sheet) var(--ease-spring) 35ms backwards; }
 #commitText { transition: background-color var(--dur-ui) var(--ease-standard), color var(--dur-press); }
@@ -1332,7 +1334,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     margin-right: calc(max(var(--composer-gap),var(--safe-end)) - var(--right) + var(--bubble-space,0px));
     border-radius: var(--composer-radius) 31px 31px var(--composer-radius);
     padding-left: max(13px,calc(var(--composer-radius) * .52));
-    max-height: calc(100cqh - 24px - var(--pad-min));
+    max-height: calc(100cqh - var(--composer-gap) - var(--pad-min));
   }
   #screen:not(.landing,:fullscreen,.immersive) #sheetStack {
     /* The mask belongs to the stationary pane, even during a drag. */
@@ -1359,6 +1361,44 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(.landing,:fullscreen,.immersive) #filmstripTray { padding-block-start: var(--sheet-header-top); }
   #screen:not(.landing,:fullscreen,.immersive) #filmstripTray .window-search-dock { margin-top: 0; }
 }
+@container workspace (max-height: 285px) and (max-width: 559px) {
+  #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) {
+    padding-top: 4px;
+    --frame-floor: var(--min-frame);
+  }
+}
+@container workspace (max-height: 340px) {
+  /* If adjacent radii exceed the box height CSS shrinks all four corners.
+     Keep the arch at its measured radius and budget a smaller foot instead. */
+  #screen:not(:fullscreen,.immersive) #kbdSheet {
+    min-height: calc(var(--composer-radius) + 25px);
+    border-bottom-left-radius: 24px; border-bottom-right-radius: 24px;
+    gap: 2px; padding-block: 14px 6px;
+  }
+  #screen:not(:fullscreen,.immersive) #kbdSheet #systemText {
+    line-height: 20px; min-height: 20px; max-height: 40px;
+  }
+  #screen:not(:fullscreen,.immersive) #kbdSheet #systemBar :is(#files,#fnKey) {
+    min-height: 36px; height: 36px;
+  }
+  /* One native horizontal scroller owns the fixed and custom keys. Give
+     the inner track its full width so its normal carousel goes idle. */
+  #screen:not(:fullscreen,.immersive) #kbdSheet #quickBar {
+    display: flex; --key-gap: 4px; padding: 0; overflow-x: auto; overflow-y: hidden;
+    overscroll-behavior-inline: contain;
+  }
+  #screen:not(:fullscreen,.immersive) #quickBar button {
+    flex: none; height: 34px; min-height: 34px; min-width: 36px;
+  }
+  #screen:not(:fullscreen,.immersive) #quickBar #arrowKeys { display: flex; flex: none; }
+  #screen:not(:fullscreen,.immersive) #arrowKeys button { padding: 0; }
+  #screen:not(:fullscreen,.immersive) #quickBar #keys {
+    flex: none; container-type: normal; overflow: visible; mask-image: none; touch-action: auto;
+  }
+  #screen:not(:fullscreen,.immersive) #keys .quick-track { touch-action: auto; }
+  #screen:not(:fullscreen,.immersive) #keys .quick-cap { max-width: 132px; padding-inline: 10px; }
+  #screen:not(:fullscreen,.immersive) #quickBar #manageShortcuts { width: 36px; }
+}
 #screen { overscroll-behavior-y: none; }
 #cursorCue { --cursor-cue: 210ms; position: absolute; z-index: 3; width: 19px; height: 19px;
   translate: -50% -50%; border: 1px solid white; border-radius: 50%; opacity: 0; pointer-events: none; }
@@ -1369,7 +1409,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @media(prefers-reduced-motion: reduce) {
   .window-search-panel, .window-find, .overlay-sheet.is-shown { transition-duration: 0s; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-  .seam-stars { display: none; }
   button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before,
   .icon-button:enabled:active > .ico { transform: none; }
 }

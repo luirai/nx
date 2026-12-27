@@ -392,14 +392,23 @@ def check_bar_morph(page, take_shots):
     wait_bar(page, '#split', 28, 4)
     assert bar_style(page, '#split') == base
 
+    # Capture both animations in the seam reaction, before a busy driver
+    # can miss the whole pulse between dblclick and the next evaluation.
     for value in ('100', '84'):
+        split.evaluate("""split=>{
+          split.reaction=null;
+          document.querySelector('#bar').addEventListener('seamreact',()=>{
+            const pulse=split.getAnimations().some(a=>{
+              const values=a.effect.getKeyframes().map(frame=>Number(frame['--bar-pulse']));
+              return Math.min(...values)<1&&Math.max(...values)>1;
+            });
+            const lids=document.querySelector('.seam-eyes-lids');
+            split.reaction={pulse,blink:lids.getAnimations().some(a=>a.effect.getTiming().duration===336)};
+          },{once:true});
+        }""")
         split.dblclick()
         expect(split).to_have_attribute('aria-valuenow', value)
-        assert split.evaluate("""split=>split.getAnimations().some(a=>{
-          const pulse=a.effect.getKeyframes().map(frame=>Number(frame['--bar-pulse']));
-          return Math.min(...pulse)<1&&Math.max(...pulse)>1;
-        })""")
-        assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===336)')
+        assert split.evaluate('split=>split.reaction')=={'pulse':True,'blink':True}
         settle(page.locator('#work'))
 
     page.evaluate("""async build=>{
@@ -1146,18 +1155,49 @@ def check_feel(browser, output, settings_shots=()):
             event('End')
             page.wait_for_timeout(60)
             assert not wheels() and sum(m['type'] == 'move' for m in host.messages) > moves
+        # Anchor a 19ms touch cadence to Chrome's real pointerdown timestamp.
+        # DevTools round trips must not turn a flick into a slow drag or a
+        # pause before lift (the production inertia cutoff is 85ms).
+        page.evaluate("""()=>{
+          const pad=document.querySelector('#trackpad');
+          pad.addEventListener('pointerdown',e=>{
+            if(e.isPrimary)window.stroke={start:performance.timeOrigin+e.timeStamp};
+          });
+          pad.addEventListener('pointermove',e=>{if(e.isPrimary)stroke.move=e.timeStamp});
+          pad.addEventListener('pointerup',e=>{if(e.isPrimary)stroke.liftGap=e.timeStamp-stroke.move});
+        }""")
+
+        def flick_scroll(points, edge=None):
+            def contacts(i):
+                return [dict(x=x,y=y,id=j) for j,(x,y) in enumerate(points(i),1)]
+            cast.send('Input.dispatchTouchEvent', dict(type='touchStart', touchPoints=contacts(0)))
+            if edge:
+                expect(page.locator('#trackpad')).to_have_attribute('data-edge-scroll', edge)
+            start = page.evaluate('stroke.start')
+            for i in range(1, 5):
+                cast.send('Input.dispatchTouchEvent', dict(type='touchMove', touchPoints=contacts(i),
+                          timestamp=(start+i*19)/1000))
+            cast.send('Input.dispatchTouchEvent', dict(type='touchEnd', touchPoints=[], timestamp=(start+95)/1000))
+            active = len(wheels())
+            assert 0 <= page.evaluate('stroke.liftGap') < 85
+            # Sample real paint opportunities, including at least two 24ms
+            # wheel intervals even when Chrome drops animation frames.
+            page.evaluate("""()=>new Promise(resolve=>{
+              const start=performance.now();
+              let frames=0;
+              function sample(now){
+                if(++frames>=4&&now-start>=115)resolve();
+                else requestAnimationFrame(sample);
+              }
+              requestAnimationFrame(sample);
+            })""")
+            assert len(wheels()) > active+1, 'No inertial tail after lift'
+            return active
+
         edge_shot = None
         for name, side, direction in (('left', left, 1), ('right', right, -1)):
             n = len(wheels())
-            event('Start', (side, comfort))
-            expect(page.locator('#trackpad')).to_have_attribute('data-edge-scroll', name)
-            for i in range(1, 5):
-                event('Move', (side, comfort+direction*i*13))
-                page.wait_for_timeout(19)
-            event('End')
-            active = len(wheels())
-            page.wait_for_timeout(115)
-            assert len(wheels()) > active+1, 'No inertial tail after lift'
+            flick_scroll(lambda i: [(side, comfort+direction*i*13)], name)
             assert all(direction*d > 0 for d in wheels()[n:]) and any(abs(d)<120 for d in wheels()[n:])
             event('Start', (middle, comfort))
             count = len(wheels())
@@ -1172,14 +1212,8 @@ def check_feel(browser, output, settings_shots=()):
 
         def pair(y):
             return (middle-30, y), (middle+30, y)
-        event('Start', *pair(comfort))
-        for y in range(1, 5):
-            event('Move', *pair(comfort-14*y))
-            page.wait_for_timeout(18)
-        event('End')
-        active = len(wheels())
-        page.wait_for_timeout(105)
-        assert len(wheels()) > active+1 and all(n<0 for n in wheels()[active:])
+        active = flick_scroll(lambda i: pair(comfort-14*i))
+        assert all(n<0 for n in wheels()[active:])
         page.wait_for_timeout(380)
         assert len(wheels()) > active
 
@@ -2286,11 +2320,30 @@ def check_draft_freshness(browser):
         expect(commit).to_be_disabled(timeout=4000)
         expect(pill).to_have_text('等待画面刷新后再提交')
         box = commit.bounding_box()
-        page.touchscreen.tap(box['x']+box['width']/2, box['y']+box['height']/2)
+
+        def viewport_reports():
+            return page.evaluate("commands.filter(m=>m.type==='viewport')")
+
+        before = viewport_reports()
+        last = before[-1]['viewport'] if before else page.evaluate('hello.viewport')
+        point = (box['x']+box['width']/2, box['y']+box['height']/2)
+        page.touchscreen.tap(*point)
+        press = touch_points(page)
+        press('Start', point)
+        refreshes = viewport_reports()[len(before):]
+        assert len(refreshes)==1, refreshes
+        refresh = refreshes[0]
+        assert refresh['media_epoch']==media and refresh['viewport']['revision']>last['revision']
+        assert refresh['viewport']==dict(last, revision=refresh['viewport']['revision'])
         retained()
         assert not uploads
+        # A fresh paint during the second press must not turn it into a send.
         paint(4)
         expect(commit).to_be_enabled()
+        press('End')
+        assert page.evaluate("opens===1 && commands.filter(m=>m.type==='acquire').length===3")
+        retained()
+        assert not uploads
         commit.tap()
         # Let the same lease age out during a real multipart upload.
         page.wait_for_function("()=>fileTotal.value===fileTotal.max&&fileTotal.value>0")
@@ -2359,9 +2412,9 @@ def check_foreground_intent(browser):
 
         for action, reason in (('pad', 'focus_lost'), ('trackpad', 'occluded'), ('rail', 'local_input'),
                                ('move', 'focus_lost'), ('wheel', 'focus_lost'), ('keyboard', 'occluded'),
-                               ('typing', 'focus_lost'),
+                               ('files', 'occluded'), ('files', 'focus_lost'), ('typing', 'focus_lost'),
                                ('shortcut', 'occluded')):
-            if action in ('typing','shortcut'):
+            if action in ('files','typing','shortcut'):
                 fn_bar(page)
             n = count()
             if action=='move':
@@ -2391,6 +2444,11 @@ def check_foreground_intent(browser):
                 page.mouse.up()
             elif action=='wheel':
                 page.mouse.wheel(0, 64)
+            elif action=='files':
+                # A disabled button blocks click, but a real touch must request
+                # control without opening a picker or replaying the action.
+                expect(page.locator('#files')).to_be_disabled()
+                page.touchscreen.tap(*center('#files'))
             elif action=='typing':
                 page.locator('#systemText').press('a')
             elif action=='shortcut':

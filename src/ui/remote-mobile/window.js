@@ -413,12 +413,25 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       watchTyping();
     },Math.max(1,Math.ceil(frameLifetime-(performance.now()-drawnAt))));
   }
+  let lastDraftRefresh=-Infinity;
+  function requestDraftFrame(){
+    const now=performance.now();
+    if(!versioned||!frames||!viewportReport||!canEdit()||!lease||!maySelect()||
+       selection||!frame||!accepts(frame)||masked||hostPaused||wirePaused||
+       now-drawnAt<frameLifetime||now-lastDraftRefresh<400)return;
+    // Reassert the same geometry with a newer revision. The host schedules
+    // an immediate capture without changing target, media epoch or lease.
+    lastDraftRefresh=now;
+    clearTimeout(viewportTimer);
+    viewportReport={...viewportReport,revision:++viewportRevision};
+    command({type:'viewport',...mediaVersion(),viewport:viewportReport});
+  }
   function capabilities(){
     shortcutUI.capabilities(caps,canEdit());
   }
   let screenLease;
   const fileUI=files(upload,()=>announcePill({text:'文件已发送',icon:'file',feel:'smile'}));
-  const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType);
+  const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType,requestDraftFrame);
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
@@ -582,7 +595,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   const work=$('#work');
   const inputSurface='#pad,#trackpad';
-  const typingSurface='#keyboard,#floatKeys,#openEditor,#systemText,#commitText,#fnKey,#arrowKeys button,#keys button,#selectAll';
+  const typingSurface='#keyboard,#floatKeys,#openEditor,#systemText,#commitText,#files,#fnKey,#arrowKeys button,#keys button,#selectAll';
   work.addEventListener('pointerdown',e=>{
     if(e.isPrimary&&(e.button===0||e.button===2)&&e.target.closest(inputSurface+','+typingSurface))
       requestForeground(e);

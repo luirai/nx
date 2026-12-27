@@ -491,6 +491,7 @@ export function surface(){
       if(work.classList.contains('split-toggling'))
         setScale(Number(getComputedStyle(work).getPropertyValue('--frame-scale'))||scale);
       drag.length=drag.wide?rect.width:rect.height;
+      drag.room=Math.max(0,Math.min(180,$('trackpad').clientHeight-96-drag.length*(1/scale-1)));
       drag.moved=true;
       lastTap=null;
     }
@@ -498,6 +499,11 @@ export function surface(){
     work.style.setProperty('--bar-stretch',Math.min(1,Math.abs(drag.wide?dx:dy)/72));
     const preview=drag.value/scale;
     const offset=drag.length*(preview-1);
+    // Beyond maximum zoom the lower pane alone yields to the finger.
+    if(!drag.wide&&drag.room&&!reducedMotion.matches){
+      const pull=drag.room*Math.tanh(Math.max(0,dy-offset)/drag.room);
+      bar.style.setProperty('--seam-pull',pull+'px');
+    }
     // Keep video geometry and relay viewport stable until pointer release.
     work.style.setProperty('--split-preview-scale',preview);
     work.style.setProperty('--split-preview-offset',offset+'px');
@@ -515,6 +521,7 @@ export function surface(){
       }else lastTap=null;
     }else lastTap=null;
     drag=null;
+    bar.style.removeProperty('--seam-pull');
     work.classList.remove('split-dragging');
     work.style.removeProperty('--bar-stretch');
     work.style.removeProperty('--split-preview-scale');
@@ -536,12 +543,273 @@ export function surface(){
 const $=s=>document.querySelector(s);
 const isHorizontalSplit=work=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
 
+// The moving sheet is a horizontal segment and two quarter circles. Work in
+// its local coordinates (rotated in landscape), with the flat edge at y = 0.
+export function seamArc(width,r){
+  const quarter=Math.PI*r/2,length=2*quarter+width-2*r;
+  const height=x=>r-Math.sqrt(Math.max(0,r*r-Math.max(0,r-x,x-width+r)**2));
+  function distance(x){
+    if(x<r)return r*Math.acos(1-x/r);
+    if(x>width-r)return length-r*Math.acos(1-(width-x)/r);
+    return quarter+x-r;
+  }
+  function point(s){
+    s=Math.min(length,Math.max(0,s));
+    if(s>=quarter&&s<=length-quarter)return {x:s-quarter+r,y:0,angle:0};
+    const left=s<quarter,angle=(s-(left?quarter:length-quarter))/r;
+    return {x:(left?r:width-r)+r*Math.sin(angle),y:r*(1-Math.cos(angle)),angle};
+  }
+  function contact(x,y,dx,dy){
+    // Relative dy includes the sweep of the sheet since the last sample.
+    // The entry root also catches a transient crossing with both ends outside.
+    const a=dx*dx+dy*dy;
+    if(!a)return null;
+    const flat=-y/dy,at=x+dx*flat;
+    if(dy>0&&flat>=0&&flat<=1&&at>=r&&at<=width-r)return at;
+    for(const cx of [r,width-r]){
+      const full=r===width-r;
+      if(!full&&(cx===r?Math.min(x,x+dx)>r:Math.max(x,x+dx)<width-r))continue;
+      const u=x-cx,v=y-r,m=u*dx+v*dy,d=m*m-a*(u*u+v*v-r*r);
+      if(d<0)continue;
+      const t=(-m-Math.sqrt(d))/a,h=x+dx*t;
+      if(t>=0&&t<=1&&y+t*dy<=r&&(full||(cx===r?h<=r:h>=width-r)))
+        return Math.max(0,Math.min(width,h));
+    }
+    return null;
+  }
+  const edge=new Path2D();
+  edge.arc(r,r,r,Math.PI,1.5*Math.PI);
+  edge.lineTo(width-r,0);
+  edge.arc(width-r,r,r,-Math.PI/2,0);
+  const air=new Path2D(edge);
+  air.lineTo(width,-10000);air.lineTo(0,-10000);air.closePath();
+  return {width,length,height,distance,point,contact,edge,air};
+}
+
+// The entering sheet is clipped below its layout box. Read the animated
+// inset from the same pseudo-element that paints the rounded paper.
+function archInset(style){
+  const clip=style.clipPath;
+  return clip.startsWith('inset(')?parseFloat(clip.slice(6))||0:0;
+}
+
+function seamWorld(gaze,bar,measure){
+  const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
+  const toggle=$('#ambienceToggle'),modes=$('#ambience'),theme=$('#theme');
+  const key='nx-mobile-ambience';
+  let mode='stars',box,arc,frame=0,last=0,wave=-Infinity,hand=-Infinity,side=0;
+  let drops=[],hits=[],stars=[],worldWidth=0;
+  const choices=segmentedChoice(modes,value=>{
+    mode=value;
+    try{localStorage.setItem(key,value)}catch{}
+    label();
+    drops=[];hits=[];
+    last=0;render();
+  });
+  try{
+    const saved=localStorage.getItem(key);
+    if([...modes.children].some(button=>button.dataset.value===saved))mode=saved;
+  }catch{}
+  choices.set(mode);
+  function label(){
+    const name=modes.querySelector('[aria-checked=true]').textContent;
+    toggle.querySelector('span').textContent=modes.hidden?name:'返回';
+    toggle.setAttribute('aria-label',modes.hidden?'间隙氛围，'+name:'返回外观');
+  }
+  function expand(open){
+    modes.hidden=!open;theme.hidden=open;
+    toggle.setAttribute('aria-expanded',String(open));
+    label();
+  }
+  label();
+  toggle.onclick=()=>expand(modes.hidden);
+  new MutationObserver(()=>expand(false)).observe($('#overlaySheet'),{attributeFilter:['hidden']});
+
+  function world(){
+    // Remap only on physical width/orientation changes, never on IME height,
+    // window aspect, zoom, dialog or divider changes.
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    const dpr=Math.min(3,devicePixelRatio||1),pw=Math.round(w*dpr),ph=Math.round(h*dpr);
+    if(canvas.width!==pw||canvas.height!==ph){
+      canvas.width=pw;canvas.height=ph;
+      ctx.setTransform(pw/w,0,0,ph/h,0,0);
+    }
+    if(w===worldWidth)return;
+    worldWidth=w;
+    let seed=218;
+    const random=()=>((seed=(Math.imul(1664525,seed)+1013904223)>>>0)/4294967296);
+    // Include both the narrow resting seam of a desktop frame and the
+    // portion exposed by pulling beyond maximum zoom.
+    const lanes=[
+      [.035,.27],[.956,.34],[.076,.45],[.451,1.55],[.28,.572],[.776,.58],[.13,.598],
+      [.948,.639],[.024,.667],[.69,.684],[.32,.709],[.088,.742],[.887,.79],
+      [.07,1.716],[.97,.99],[.045,1.16],[.82,1.30],[.825,1.771],[.95,1.49],
+      [.244,1.511],[.734,1.523],[.073,1.57],[.896,1.612],[.36,1.669],[.645,1.74],[.19,1.79]
+    ];
+    stars=lanes.map(([u,v],i)=>{
+      const near=i%3===1;
+      const x=w>h?w*(.32+i*.018):w*u,y=w>h?h*u:Math.min(w,h*.54)*v;
+      return {x,y,near,r:near ? .92+.31*random() : .59+.32*random(),alpha:.64+.35*random()};
+    });
+  }
+  function haze(x,y,size,alpha){
+    const glow=ctx.createRadialGradient(x,y,0,x,y,size);
+    glow.addColorStop(0,'rgba(185,217,255,'+alpha+')');
+    glow.addColorStop(1,'rgba(156,201,255,0)');
+    ctx.fillStyle=glow;ctx.fillRect(x-size,y-size,size*2,size*2);
+  }
+  function dot(x,y,r,alpha){
+    ctx.fillStyle='rgba(232,243,255,'+alpha+')';
+    ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill();
+  }
+  function clearance(x,y){
+    const dx=x+box.left-box.centerX,dy=box.wide?y+box.gap/2:y+box.top-box.centerY;
+    const d=box.wide?Math.hypot((x-box.left+box.centerY)/39,dy/24):Math.hypot(dx/53,dy/31);
+    return Math.max(0,Math.min(1,(d-1)/.43));
+  }
+  function rim(now){
+    const matrix=new DOMMatrixReadOnly(getComputedStyle(gaze).transform);
+    // In landscape local +x runs from the bottom of the screen to the top.
+    const look=Math.max(-1,Math.min(1,box.wide?-matrix.m42/2:matrix.m41/4.5));
+    const reach=Math.sin(Math.PI*Math.min(1,(now-hand)/600));
+    const phase=Math.min(1,(now-wave)/1230);
+    const focus=arc.length*(.5+.335*look*(1-reach)+.27*side*reach);
+    const light=ctx.createLinearGradient(0,0,arc.width,0);
+    for(let i=0;i<=64;i++){
+      const s=arc.length*i/64;
+      const base=.09+.67*Math.exp(-.5*((s-focus)/(70-12*reach))**2);
+      const pulse=.74*Math.sin(Math.PI*phase)*Math.exp(-.5*((s+50-(arc.length+100)*phase)/33)**2);
+      light.addColorStop(arc.point(s).x/arc.width,'rgba(184,214,255,'+Math.min(.98,base+pulse)+')');
+    }
+    ctx.strokeStyle=light;
+    for(const [width,opacity] of [[18,.05],[10,.09],[5,.16],[3,.29],[1.6,1]]){
+      ctx.lineWidth=width;ctx.globalAlpha=opacity;ctx.stroke(arc.edge);
+    }
+    ctx.globalAlpha=1;
+  }
+  function spawn(initial){
+    const x=2+Math.random()*(arc.width-4),v=Math.random(),rain=mode==='rain';
+    const y=initial?Math.random()*(box.gap+arc.height(x)-1)-box.gap:-box.gap-2-12*Math.random();
+    return {x,y,v,dx:rain?-17-14*v:-4+7*Math.random(),dy:rain?158+91*v:24+31*v,phase:Math.random()*6.28};
+  }
+  function weather(now,dt,sweep){
+    const rain=mode==='rain',lifetime=rain?350:470;
+    if(!drops.length)drops=Array.from({length:rain?33:39},()=>spawn(true));
+    for(const [i,p] of drops.entries()){
+      const dx=dt*(p.dx+(rain?0:8*Math.sin(now*.0019+p.phase))),dy=dt*p.dy+sweep;
+      const hit=arc.contact(p.x,p.y,dx,dy);
+      if(hit!==null){
+        hits.push({s:arc.distance(hit),at:now});
+        drops[i]=spawn(false);continue;
+      }
+      p.x+=dx;p.y+=dy;
+      if(p.x<0||p.x>arc.width||p.y<-box.gap-28){drops[i]=spawn(false);continue}
+      const alpha=clearance(p.x,p.y);
+      if(!alpha)continue;
+      if(rain){
+        const length=5+6*p.v,tail=p.x-length*p.dx/p.dy;
+        const thread=ctx.createLinearGradient(p.x,p.y,tail,p.y-length);
+        thread.addColorStop(0,'rgba(220,232,249,'+alpha*(.32+.4*p.v)+')');
+        thread.addColorStop(1,'rgba(220,232,249,0)');
+        ctx.strokeStyle=thread;ctx.lineWidth=.78;ctx.beginPath();
+        ctx.moveTo(p.x,p.y);ctx.lineTo(tail,p.y-length);ctx.stroke();
+      }else dot(p.x,p.y,.5+.63*p.v,alpha*(.41+.47*p.v));
+    }
+    hits=hits.filter(hit=>now-hit.at<lifetime);
+    for(const hit of hits){
+      const k=(now-hit.at)/lifetime;
+      const slide=rain?17*k*Math.sin(arc.point(hit.s).angle):0;
+      const {x,y,angle}=arc.point(hit.s+slide),alpha=clearance(x,y)*(1-k)**1.4;
+      if(!alpha)continue;
+      ctx.save();ctx.translate(x,y);ctx.rotate(angle);
+      haze(0,0,6+6*k,(rain ? .28 : .42)*alpha);
+      if(rain){
+        ctx.strokeStyle='rgba(220,238,255,'+alpha+')';ctx.lineWidth=.83;
+        ctx.beginPath();ctx.ellipse(0,0,2+k,.62+1.3*k,0,0,2*Math.PI);ctx.stroke();
+      }else{
+        dot(0,0,1.25,alpha);
+        dot(-4*k,-5*k,.76,alpha);dot(3*k,-3*k,.68,alpha);
+      }
+      ctx.restore();
+    }
+  }
+  function schedule(){
+    if(!frame&&!canvas.hidden)frame=requestAnimationFrame(paintSeam);
+  }
+  function paintSeam(){
+    frame=0;
+    // A weather frame may run before the pending layout callback during a
+    // spring return or window swap. Sweep to the current lip before painting.
+    const paper=bar.getBoundingClientRect();
+    const inset=box?.inset?archInset(getComputedStyle(bar,'::before')):0;
+    if(box&&box.top!==(box.wide?paper.left:paper.top+inset)){measure();return}
+    if(performance.now()-last<31){schedule();return}
+    render();
+  }
+  function render(sweep=0){
+    if(!box||!ctx||mode==='clean'||document.hidden||reducedMotion.matches){
+      cancelAnimationFrame(frame);frame=last=0;
+      wave=hand=-Infinity;drops=[];hits=[];
+      if(!canvas.hidden){canvas.hidden=true;canvas.width=0}
+      return;
+    }
+    if(canvas.hidden)canvas.hidden=false;
+    world();
+    const now=performance.now(),dt=last?Math.min(.1,(now-last)/1000):0;
+    last=now;
+    ctx.clearRect(0,0,worldWidth,canvas.clientHeight);
+    const viewport=mode==='stars'&&ctx.getTransform();
+    ctx.save();
+    if(box.wide){ctx.translate(box.top,box.left);ctx.rotate(-Math.PI/2)}
+    else ctx.translate(box.left,box.top);
+    ctx.clip(arc.air);
+    if(mode==='stars'){
+      // Only the clip and eye mask belong to the moving sheet. Draw directly
+      // in viewport space to avoid even subpixel transform round trips.
+      ctx.save();ctx.setTransform(viewport);
+      for(const star of stars){
+        const x=box.wide?box.left-star.y:star.x-box.left;
+        const y=(box.wide?star.x:star.y)-box.top;
+        const alpha=star.alpha*clearance(x,y);
+        if(star.near)haze(star.x,star.y,star.r*5,.22*alpha);
+        dot(star.x,star.y,star.r,alpha);
+      }
+      ctx.restore();
+    }else weather(now,dt,sweep);
+    rim(now);
+    ctx.restore();
+    if(mode!=='stars'||now-wave<1230||now-hand<600||gaze.getAnimations().some(a=>a.playState==='running'))schedule();
+  }
+  gaze.addEventListener('transitionstart',schedule);
+  gaze.addEventListener('animationstart',schedule);
+  gaze.addEventListener('animationcancel',schedule);
+  return {
+    get hidden(){return canvas.hidden},
+    layout(next){
+      if(next&&box&&!canvas.hidden&&Object.keys(next).every(k=>next[k]===box[k])&&
+          !reducedMotion.matches&&!document.hidden&&canvas.clientWidth===worldWidth&&
+          canvas.height===Math.round(canvas.clientHeight*Math.min(3,devicePixelRatio||1)))return;
+      let sweep=0;
+      if(next&&(!box||box.width!==next.width||box.radius!==next.radius||box.wide!==next.wide)){
+        arc=seamArc(next.width,next.radius);drops=[];hits=[];
+      }else if(next)sweep=box.top-next.top;
+      box=next;
+      render(sweep);
+    },
+    wave(){
+      const now=performance.now();
+      if(!canvas.hidden&&now-wave>=1230){wave=now;schedule()}
+    },
+    reach(source){
+      if(!canvas.hidden){side=source< -1?-1:1;hand=performance.now();schedule()}
+    }
+  };
+}
+
 function seamEyes(){
   const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
-  const scene=$('#seamScenery'),paperEdge=$('#seamPaperEdge'),darkSpace=scene.querySelector('clipPath path');
-  const stars=[...scene.querySelectorAll('circle')];
-  const constellation=[[.11,.64],[.34,.38],[.65,.52],[.61,.56],[.30,.36],[.13,.72]];
+  const sky=seamWorld(gaze,bar,measure);
   const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
   const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
   const searching=value=>value==='waiting'||value==='reconnecting';
@@ -587,6 +855,7 @@ function seamEyes(){
       if(searching(expression))asleep=false;
       stopBlink();resetGaze();
     }else if(searching(prior)&&visible){
+      if(!waiting&&available)sky.wave();
       lastActivity=performance.now();asleep=false;blinkLater(50,true);
     }else if(prior==='sleep'&&visible)blinkLater();
   }
@@ -611,6 +880,7 @@ function seamEyes(){
     clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
   }
   bar.addEventListener('seamreact',({detail})=>{
+    if(detail)sky.wave();
     reflectExpression();activity();stopShy();stopBlink();
     if(!searching(expression))blinkNow(!detail||detail.mood==='smile');
     if(detail?.mood==='open'&&!watching){
@@ -633,19 +903,6 @@ function seamEyes(){
       reflectExpression();
     }
   }
-  function drawScenery(width,radius){
-    const right=width-radius,bottom=gap+radius;
-    const edge=`M0 ${bottom}A${radius} ${radius} 0 0 1 ${radius} ${gap}H${right}A${radius} ${radius} 0 0 1 ${width} ${bottom}`;
-    scene.setAttribute('viewBox',`0 0 ${width} ${bottom}`);
-    paperEdge.setAttribute('d',edge);
-    darkSpace.setAttribute('d',`${edge}V0H0Z`);
-    for(const [index,[u,v]] of constellation.entries()){
-      const x=index<3?radius*u:width-radius*u,fromShoulder=radius*(1-u);
-      const floor=bottom-Math.sqrt(radius*radius-fromShoulder*fromShoulder);
-      stars[index].setAttribute('cx',x);
-      stars[index].setAttribute('cy',gap+(floor-gap)*v);
-    }
-  }
   function measure(){
     cancelAnimationFrame(layoutFrame);
     layoutFrame=0;
@@ -666,11 +923,17 @@ function seamEyes(){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
-    bar.style.setProperty('--seam-edge-length',edgeLength+'px');
-    bar.style.setProperty('--seam-scene-height',(gap+radius)+'px');
-    const decorated=available&&radius>0;
-    scene.classList.toggle('is-visible',decorated);
-    if(decorated)drawScenery(edgeLength,radius);
+    // The eyes follow the grip. Only the paper and the sky's collision
+    // boundary move with the entrance clip, leaving the spawning edge fixed.
+    const inset=wide?0:archInset(paperStyle);
+    sky.layout(available&&radius>0?{
+      wide,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
+      left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top+inset
+    }:null);
+    // Neither a FLIP translation nor the entrance clip triggers ResizeObserver.
+    // Element.getAnimations() can omit the pseudo-element's animation.
+    if(available&&((inset>0&&!sky.hidden)||
+      bar.getAnimations().some(a=>a.playState==='running'&&!a.effect.pseudoElement)))queueLayout();
     const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
     const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
     eyes.style.setProperty('--eyes-squeeze',1-compression);
@@ -681,7 +944,7 @@ function seamEyes(){
     if(!layoutFrame)layoutFrame=requestAnimationFrame(measure);
   }
   const observer=window.ResizeObserver&&new ResizeObserver(measure);
-  for(const node of [bar,stage,split,work])observer?.observe(node);
+  for(const node of [bar,stage,split,work,trackpad])observer?.observe(node);
   const layout=new MutationObserver(queueLayout);
   layout.observe(screen,{attributeFilter:['class','hidden']});
   layout.observe(work,{attributeFilter:['class','style']});
@@ -689,7 +952,7 @@ function seamEyes(){
   for(const node of [home,trackpad,focus,hint,card])expressions.observe(node,{attributeFilter:['class','hidden']});
   addEventListener('resize',queueLayout);
   document.addEventListener('fullscreenchange',queueLayout);
-  document.addEventListener('visibilitychange',queueLayout);
+  document.addEventListener('visibilitychange',measure);
   measure();
 
   function aim(x,y){
@@ -748,13 +1011,14 @@ function seamEyes(){
   reducedMotion.addEventListener('change',()=>{
     stopBlink();resetGaze();stopShy();tap=null;asleep=false;
     if(reducedMotion.matches&&watching)restore();
-    reflectExpression();blinkLater();scheduleSleep();queueLayout();
+    reflectExpression();blinkLater();scheduleSleep();measure();
   });
   return {
     depart(animate,key,source,contact,release,lag){
       stopShy();stopBlink();resetGaze();tap=null;activity();
       watching=true;show();
       if(!visible)return;
+      sky.reach(source);
       eyes.classList.add('is-glancing');
       const glance=(time,x,y)=>key(time,`translate(${clamp(x/28,wide?2:4.5)}px,${y}px)`);
       animate(gaze,[glance(0,0,0),glance(64,source*.6,lag?2.8:1.5),glance(180+lag,contact,2),

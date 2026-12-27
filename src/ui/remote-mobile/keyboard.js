@@ -2,7 +2,7 @@ import {clearPill} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note,transfer,typing,canType){
+export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
@@ -130,7 +130,7 @@ export function keyboard(send,can,note,transfer,typing,canType){
   // before advancing, and retain every unacknowledged item on interruption.
   async function submitDraft(value){
     if(submitting||!ready()||(!value&&!attachments.length))return;
-    if(!canType()){syncSubmit();return}
+    if(!canType()){syncSubmit(true);requestDraftFrame();return}
     // A confirmed text draft may follow a shortcut on the same ordered
     // channel. Keep multi-part file batches separate from queued commands.
     if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
@@ -351,13 +351,13 @@ export function keyboard(send,can,note,transfer,typing,canType){
   }
   const waitForFrame='等待画面刷新后再提交';
   let waitingForFrame=false;
-  function syncSubmit(){
+  function syncSubmit(remind=false){
     const draft=!submitting&&!composing&&!!(field.value||attachments.length)&&enabled();
     const stalled=draft&&!canType();
     commit.disabled=!draft||stalled;
     commit.setAttribute('aria-label',submitting?'正在发送':stalled?waitForFrame:'输入到电脑');
     commit.toggleAttribute('data-waiting',stalled);
-    if(stalled===waitingForFrame)return;
+    if(stalled===waitingForFrame&&!(stalled&&remind))return;
     waitingForFrame=stalled;
     if(stalled)note(waitForFrame);
     else clearPill('status',waitForFrame);
@@ -404,12 +404,18 @@ export function keyboard(send,can,note,transfer,typing,canType){
   };
   // Only explicit confirmation sends a complete phrase. IME Enter
   // selects a candidate locally and never presses Enter on the PC.
+  let refreshOnly=false;
   commit.onpointerdown=e=>{
     e.preventDefault();
-    if(waitingForFrame)note(waitForFrame);
+    if(!e.isTrusted||!e.isPrimary||e.button!==0)return;
+    syncSubmit(true);
+    refreshOnly=waitingForFrame;
+    if(refreshOnly)requestDraftFrame();
   };
-  commit.onclick=()=>{
-    if(submitting||composing||!enabled())return;
+  commit.onclick=e=>{
+    // A new paint can re-enable the button before the finger lifts. That
+    // first tap only requested the picture, never permission to send.
+    if((refreshOnly&&e.detail)||submitting||composing||!enabled())return;
     submitDraft(field.value);
   };
   let interrupting=false;

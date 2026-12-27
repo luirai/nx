@@ -3,7 +3,8 @@ import sys
 
 from playwright.sync_api import expect
 
-from ui_remote_item211 import browser_session, fixture_icon
+from ui_remote_item211 import browser_session, fixture_icon, touch_points
+from ui_remote_item218 import PROBE
 from ui_remote_mobile_phase4 import CATALOG, setup, stage
 
 
@@ -187,6 +188,163 @@ def check_switch(browser):
         context.close()
 
 
+def check_stale_press(browser):
+    context, page, errors = setup(browser, 'dark')
+    try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+        stage(page)
+        page.locator('#keyboard').tap()
+        field = page.locator('#systemText')
+        field.fill(DRAFT)
+        commit = page.locator('#commitText')
+        expect(commit).to_be_enabled()
+        expect(commit).to_be_disabled(timeout=4000)
+        expect(commit).to_have_attribute('data-waiting', '')
+        box = commit.bounding_box()
+        touch = touch_points(page)
+        touch('Start', (box['x'] + box['width']/2, box['y'] + box['height']/2))
+        page.evaluate('async()=>feed(await records({id:2}))')
+        expect(commit).to_be_enabled()
+        touch('End')
+        page.wait_for_timeout(100)
+        assert not page.evaluate("commands.some(m=>m.type==='text')"), 'Sent on release after fresh paint'
+        expect(field).to_have_value(DRAFT)
+        commit.tap()
+        assert page.evaluate("commands.filter(m=>m.type==='text').length===1")
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_short(browser, width, height, ime):
+    context, page, errors = setup(browser, 'dark', width, height)
+    try:
+        stage(page)
+        page.locator('#keyboard').tap()
+        viewport(page, ime)
+        notify(page)
+        for state in ('empty', 'draft', 'shortcuts'):
+            if state == 'draft':
+                page.locator('#systemText').fill(DRAFT)
+            elif state == 'shortcuts':
+                page.locator('#fnKey').tap()
+            page.evaluate('()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
+            shape = geometry(page, True, width > height)
+            # CSS scales every radius down if any opposing pair exceeds its edge.
+            # A computed top-left radius on its own does not catch this.
+            data = page.evaluate("""()=>{
+              const style=getComputedStyle(kbdSheet),box=kbdSheet.getBoundingClientRect();
+              const [tl,tr,br,bl]=['TopLeft','TopRight','BottomRight','BottomLeft']
+                .map(c=>parseFloat(style['border'+c+'Radius']));
+              const buttons=[...quickBar.querySelectorAll('button')];
+              return {scale:Math.min(1,box.width/Math.max(tl+tr,bl+br),box.height/Math.max(tl+bl,tr+br)),
+                overflow:kbdSheet.scrollHeight-kbdSheet.clientHeight,scroll:kbdSheet.scrollTop,
+                lines:systemText.clientHeight/parseFloat(getComputedStyle(systemText).lineHeight),
+                rows:new Set(buttons.map(b=>b.getBoundingClientRect().top)).size,
+                extra:quickBar.scrollWidth-quickBar.clientWidth};
+            }""")
+            assert data['scale'] == 1 and not data['overflow'] and not data['scroll'], (state, shape, data)
+            assert shape['space'] >= 32, (state, shape)
+            if state != 'empty':
+                assert data['lines'] >= 2, data
+            if state == 'shortcuts':
+                assert data['rows'] == 1 and data['extra'] > 0, data
+                # Count distinct runs of painted pixels, not just canvas bounds.
+                dots = page.locator('.edge-wheel').evaluate_all("""rails=>rails.map(c=>{
+                  const pixels=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
+                  let groups=0,previous=false;
+                  for(let y=0;y<c.height;y++){
+                    let painted=false;
+                    for(let x=0;x<c.width;x++)painted ||= pixels[4*(y*c.width+x)+3]>3;
+                    if(painted&&!previous)groups++;
+                    previous=painted;
+                  }
+                  return groups;
+                })""")
+                assert dots[0] == dots[1] and dots[0] >= 5, dots
+                box = page.locator('#quickBar').bounding_box()
+                x, y = box['x'] + box['width'] - 26, box['y'] + box['height']/2
+                swipe = touch_points(page)
+                swipe('Start', (x, y))
+                for step in range(1, 6):
+                    swipe('Move', (x - step*22, y))
+                swipe('End')
+                page.wait_for_function('()=>quickBar.scrollLeft>0')
+                expect(page.locator('#systemText')).to_be_focused()
+                assert not page.evaluate("commands.some(m=>['key','text'].includes(m.type))")
+                for selector in ('#arrowKeys button', '#selectAll', '#keys button', '#manageShortcuts'):
+                    assert page.locator(selector).first.evaluate("""button=>{
+                      const row=button.closest('#quickBar');
+                      const bounds=row.getBoundingClientRect(),r=button.getBoundingClientRect();
+                      row.scrollLeft+=r.x+r.width/2-bounds.x-bounds.width/2;
+                      const b=button.getBoundingClientRect();
+                      return button.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
+                    }"""), selector
+        expect(page.locator('#systemText')).to_have_value(DRAFT)
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_ambience(browser, mode):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        if mode != 'stars':
+            page.locator('#homeSettings').tap()
+            page.locator('#ambienceToggle').tap()
+            page.locator(f'#ambience [data-value={mode}]').tap()
+            page.locator('#overlaySheet [data-back]').tap()
+            expect(page.locator('#overlaySheet')).to_be_hidden()
+        canvas = page.locator('canvas#seamScenery')
+        expect(canvas).to_have_count(1)
+        if mode == 'stars':
+            page.evaluate(PROBE)
+        stage(page)
+        page.wait_for_timeout(550)
+        if mode != 'stars':
+            page.evaluate(PROBE)
+        page.locator('#keyboard').tap()
+        page.wait_for_timeout(380)
+        if mode == 'stars':
+            page.wait_for_function('()=>skyStats.stars.length===26')
+            stars = page.evaluate('skyStats.stars')
+        viewport(page, 574)
+        page.locator('#systemText').fill(DRAFT)
+        notify(page)
+        page.wait_for_timeout(400)
+        geometry(page, True)
+        expect(page.locator('#seamEyes')).to_be_visible()
+        if mode == 'clean':
+            expect(canvas).to_be_hidden()
+            assert page.evaluate('!skyStats.frames&&!skyStats.pending.size')
+        else:
+            expect(canvas).to_be_visible()
+            expect(canvas).to_have_css('pointer-events', 'none')
+            if mode == 'stars':
+                page.wait_for_function('()=>!skyStats.pending.size')
+                assert page.evaluate('skyStats.stars') == stars
+            else:
+                page.wait_for_function('()=>skyStats.hits>0')
+                assert not page.evaluate('skyStats.leaks'), page.evaluate('skyStats.firstLeak')
+            page.emulate_media(reduced_motion='reduce')
+            expect(canvas).to_be_hidden()
+            assert page.evaluate('skyStats.pending.size') == 0
+        expect(page.locator('#systemText')).to_have_value(DRAFT)
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_integration(browser):
+    check_stale_press(browser)
+    for size in ((390, 844, 220), (430, 932, 220), (320, 568, 220), (844, 390, 210), (568, 320, 180)):
+        check_short(browser, *size)
+    print('Manual submit after fresh paint, unscaled corners and compact shortcut scroll passed')
+    for mode in ('stars', 'rain', 'snow', 'clean'):
+        check_ambience(browser, mode)
+        print(mode, 'with the composer and notification bubble passed')
+
+
 def check_sizes(browser):
     for width, height, ime in [(320, 568, 300), (390, 844, 220), (430, 932, 550), (568, 320, 180), (844, 390, 210)]:
         context, page, errors = setup(browser, 'light', width, height)
@@ -214,6 +372,7 @@ def check_sizes(browser):
 
 if __name__ == '__main__':
     with browser_session(sys.argv[1]) as chrome:
+        check_integration(chrome)
         check_sizes(chrome)
         print('Portrait and landscape edges, safe area, eye clearance, both rails and hit testing passed')
         for color in ('dark', 'light'):

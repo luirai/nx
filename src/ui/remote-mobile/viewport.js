@@ -10,6 +10,7 @@ function padFeedback(){
   if(edges.some(({ink})=>!ink)||!window.ResizeObserver)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   let width=0,height=0,position=0,goal=0,side,frame=0,last=0;
+  let pairs=5,gap=0,scale=1;
   function paint(now){
     frame=0;
     if(!width||!height)return;
@@ -17,19 +18,19 @@ function padFeedback(){
     last=now;
     const remaining=goal-position;
     position+=reduced.matches||Math.abs(remaining)<.1?remaining:remaining*(1-Math.exp(-dt/36));
-    const gap=Math.min(15,height/13),center=height/2;
+    const center=height/2;
     for(const {canvas,ink} of edges){
       ink.clearRect(0,0,width,height);
       const x=canvas.dataset.side==='left'?15:width-15;
       const active=!reduced.matches&&canvas.dataset.side===side;
-      for(let i=-5;i<=5;i++){
-        const taper=(1-Math.abs(i)/5)**1.12;
+      for(let i=-pairs;i<=pairs;i++){
+        const taper=(1-Math.abs(i)/pairs)**1.12;
         const y=center+i*gap;
         const distance=(y-position)/gap;
         const lift=active?Math.exp(-.5*distance*distance):0;
         ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
         ink.beginPath();
-        ink.arc(x,y,(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
+        ink.arc(x,y,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
         ink.fill();
       }
     }
@@ -38,7 +39,7 @@ function padFeedback(){
   function drawTicks(edge,y=0){
     // The contact is measured from the canvas top, independent of where a
     // stroke started. Read geometry only on pointerdown, never on each move.
-    const half=Math.min(15,height/13)*5;
+    const half=gap*pairs;
     goal=height/2+Math.max(-half,Math.min(half,y-height/2));
     if(edge!==side||!edge)position=goal;
     side=edge;
@@ -48,6 +49,11 @@ function padFeedback(){
   new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
     width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
+    // The keyboard and shortcut row can leave just 24px for the rail.
+    const compact=!$('#kbdSheet').inert&&height<78;
+    pairs=compact?Math.max(2,Math.floor(height/13)):5;
+    gap=Math.min(15,height/(compact?2*pairs+2:13));
+    scale=compact?Math.min(1,gap/7):1;
     for(const {canvas,ink} of edges){
       canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
       ink.setTransform(dpr,0,0,dpr,0,0);
