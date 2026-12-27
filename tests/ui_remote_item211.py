@@ -44,6 +44,29 @@ def settle(locator):
                      'Number.isFinite(a.effect.getComputedTiming().endTime)).map(a=>a.finished))')
 
 
+def assert_header_icon(sheet, selector, edge='right'):
+    icon = sheet.locator(selector).evaluate("""button=>{
+      const sheet=button.closest('section').getBoundingClientRect();
+      const row=button.closest('.sh-head,.window-search-dock').getBoundingClientRect();
+      const control=button.getBoundingClientRect(),svg=button.querySelector('.ico'),box=svg.getBoundingClientRect();
+      return {cx:box.x+box.width/2,cy:box.y+box.height/2,relativeY:box.y+box.height/2-sheet.y,
+        start:control.left-sheet.left,end:sheet.right-control.right,row:[row.y-sheet.y,row.height],
+        button:[control.width,control.height],icon:[box.width,box.height],stroke:parseFloat(getComputedStyle(svg).strokeWidth),
+        centered:Math.abs(control.x+control.width/2-box.x-box.width/2)<.1&&
+          Math.abs(control.y+control.height/2-box.y-box.height/2)<.1};
+    }""")
+    assert icon['row'] == [42, 42] and icon['button'] == [42, 42], icon
+    assert icon['icon'] == [19, 19] and icon['stroke'] == 2 and icon['centered'], icon
+    if edge:
+        assert icon['start' if edge == 'left' else 'end'] == 24, icon
+    return icon
+
+
+def assert_icon_alignment(reference, other, same_sheet_top=True):
+    coordinates = ('cx', 'relativeY', 'cy') if same_sheet_top else ('cx', 'relativeY')
+    assert all(abs(reference[key] - other[key]) <= 1 for key in coordinates), (reference, other)
+
+
 def assert_search_arch(sheet, expanded, baseline):
     dock = sheet.locator('.window-search-dock')
     settle(sheet)
@@ -66,14 +89,21 @@ def assert_search_arch(sheet, expanded, baseline):
       const r=controls[0].getBoundingClientRect(),header=dock.getBoundingClientRect();
       const style=getComputedStyle(field),i=icon.getBoundingClientRect(),f=find.getBoundingClientRect();
       const arrow=list.width&&sheet.querySelector('.win-row > .ico:last-child').getBoundingClientRect();
-      const inputStyle=getComputedStyle(input);
+      const inputStyle=getComputedStyle(input),text=input.getBoundingClientRect();
+      const capsule=field.getBoundingClientRect(),drawing=icon.getBBox(),unit=i.width/icon.viewBox.baseVal.width;
+      const stroke=parseFloat(getComputedStyle(icon).strokeWidth)/2;
       return {areas, inset:[header.left-paper.left,paper.right-header.right],
         baseline:header.top-paper.top, controlRight:paper.right-r.right,
-        anchor:[i.left-paper.left,i.top-paper.top,i.width,i.height],
         findGutter:paper.right-f.right, arrowOffset:i.x+i.width/2-arrow.x-arrow.width/2,
         aligns:Math.abs(header.left-list.left)<.5&&Math.abs(header.right-list.right)<.5,
         fills:Math.abs(r.left-list.left)<.5&&Math.abs(r.right-list.right)<.5,
-        textOnLeft:input.getBoundingClientRect().left-header.left+parseFloat(inputStyle.paddingLeft)<24,
+        textStart:text.left-header.left+parseFloat(inputStyle.paddingLeft),
+        textEnd:f.left-text.right+parseFloat(inputStyle.paddingRight),
+        capsule:[capsule.height,style.borderRadius],
+        svgInsets:[i.top-capsule.top,capsule.bottom-i.bottom,capsule.right-i.right],
+        inkInsets:[i.top+(drawing.y-stroke)*unit-capsule.top,
+          capsule.bottom-i.top-(drawing.y+drawing.height+stroke)*unit,
+          capsule.right-i.left-(drawing.x+drawing.width+stroke)*unit],
         border:[style.borderLeftWidth,style.borderLeftColor],
         elements:[...dock.querySelectorAll('button,input,svg')].map(node=>node.tagName.toLowerCase())};
     }""", expanded)
@@ -84,10 +114,15 @@ def assert_search_arch(sheet, expanded, baseline):
     assert abs(measurements['arrowOffset']) < .5, measurements
     assert measurements['elements'] == ['input', 'button', 'svg'], measurements
     if expanded:
-        assert measurements['fills'] and measurements['textOnLeft'], measurements
+        assert measurements['fills'] and 16 <= measurements['textStart'] <= 18, measurements
+        assert measurements['textEnd'] >= 8, measurements
+        assert measurements['capsule'] == [42, '21px'], measurements
+        assert measurements['svgInsets'] == [11.5, 11.5, 11.5], measurements
+        insets = measurements['inkInsets']
+        assert min(insets) >= 10 and max(insets) - min(insets) <= 2, measurements
         assert measurements['border'][0] == '1px'
         assert measurements['border'][1] in ('rgba(16, 16, 16, 0.26)', 'rgba(255, 255, 255, 0.28)')
-    return measurements['anchor']
+    return assert_header_icon(sheet, '.window-find')
 
 
 def record_search_motion(dock):
@@ -114,8 +149,8 @@ def assert_search_motion(page, opening):
     frames = page.wait_for_function('()=>window.searchTrace.done&&window.searchTrace.frames').json_value()
     full = frames[0]['dockWidth']
     widths = [frame['width'] for frame in frames]
-    assert (widths[0], widths[-1]) == ((44, full) if opening else (full, 44)), widths
-    assert any(45 < width < full-1 for width in widths), widths
+    assert (widths[0], widths[-1]) == ((42, full) if opening else (full, 42)), widths
+    assert any(43 < width < full-1 for width in widths), widths
     assert widths == sorted(widths, reverse=not opening), widths
     assert all(abs(frame['right']) < .1 and abs(frame['x']-frames[0]['x']) < .1
                and abs(frame['y']-frames[0]['y']) < .1 for frame in frames), frames
@@ -743,6 +778,7 @@ def exercise(browser, output=None):
     sockets = sockets.replace("  const image = await", artwork + "  const image = await")
     context, page, _ = fixture(browser, init=sockets, replies=[(200, SESSION)],
                                mock_socket=False, dpr=2 if output else 1)
+    page.route('**/v2/status', lambda route: route.fulfill(json=CATALOG['status'], headers={'X-NX': '2'}))
     page.set_default_timeout(5000)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -810,6 +846,7 @@ def exercise(browser, output=None):
     check_settings(settings, remote=False)
     settle(settings)
     baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    home_back = assert_header_icon(settings, '[data-back]', 'left')
     settings.locator('[data-open="aboutSheet"]').tap()
     expect(page.locator('#aboutSheet.is-shown')).to_be_visible()
     back()
@@ -923,6 +960,11 @@ def exercise(browser, output=None):
     check_settings(settings, remote=True)
     settle(settings)
     remote_baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    remote_back = assert_header_icon(settings, '[data-back]', 'left')
+    remote_right = assert_header_icon(settings, '#control')
+    full = assert_header_icon(settings, '#full', edge=None)
+    assert full['cy'] == remote_right['cy']
+    assert_icon_alignment(home_back, remote_back, same_sheet_top=False)
     assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     settings_shots = []
     if output:
@@ -934,11 +976,23 @@ def exercise(browser, output=None):
     if output:
         settings_shots.append(shoot(page))
     page.emulate_media(color_scheme='light')
+    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#scan'),
+                        ('connectionSheet', '[data-close]'), ('aboutSheet', '[data-close]')):
+        settings.locator(f'[data-open="{name}"]').tap()
+        nested = page.locator('#' + name)
+        expect(nested).to_be_visible()
+        settle(nested)
+        assert_icon_alignment(remote_back, assert_header_icon(nested, '[data-back]', 'left'))
+        assert_icon_alignment(remote_right, assert_header_icon(nested, right))
+        nested.locator('[data-back]').tap()
+        expect(settings).to_be_visible()
     back()
     expect(settings).to_be_hidden()
     page.locator('#pick').tap()
     picker = page.locator('#filmstripTray')
     picker_anchor = assert_search_arch(picker, False, remote_baseline)
+    assert_icon_alignment(home_anchor, picker_anchor, same_sheet_top=False)
+    assert_icon_alignment(remote_right, picker_anchor)
     assert bar_style(page, '#filmstripTray .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     picker_find = picker.locator('.window-find')
     picker_find.tap()
@@ -1168,6 +1222,8 @@ def exercise(browser, output=None):
     assert not errors, errors
     print(f'Search stayed inside both arches with 24px gutters and settings baselines '
           f'{baseline:g}px / {remote_baseline:g}px in all four states')
+    print(f'Headers use 42px targets and 19px icons with stroke 2. Right center x={remote_right["cx"]:g}px, '
+          f'y={remote_right["relativeY"]:g}px from each sheet top. Search SVG inset 11.5px on three sides.')
     if output:
         montage([search_shot, collapsed_shot, down_shot, right_shot, picker_shot],
                 output / '02-search-morph-and-gestures.png')
