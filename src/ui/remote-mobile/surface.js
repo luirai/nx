@@ -137,30 +137,47 @@ export function surface(){
     const height=entry.target.offsetHeight;
     if(height)work.style.setProperty('--editor-height',height+'px');
   }).observe(editor,{box:'border-box'});
-  let drag,scale=1;
+  const balancedScale=.84;
+  let drag,lastTap,scale=balancedScale;
   const horizontal=()=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');
   if(window.ResizeObserver)new ResizeObserver(orient).observe(work);
   else {orient();addEventListener('resize',orient)}
   const clampScale=value=>Math.min(1,Math.max(.55,value));
-  function setScale(value){
+  function setScale(value,smooth=false){
     scale=clampScale(value);
+    work.classList.toggle('split-toggling',smooth);
     work.style.setProperty('--frame-scale',scale);
     split.setAttribute('aria-valuenow',Math.round(scale*100));
   }
+  function toggleScale(){setScale(scale===1?balancedScale:1,true)}
   split.setAttribute('aria-valuemin','55');
   split.oncontextmenu=event=>event.preventDefault();
   split.onpointerdown=event=>{
     if(drag||!event.isPrimary||event.button!==0)return;
+    if(event.pointerType==='touch'){
+      // Touch adjustment can target the grip from inside the eyes' seam.
+      const box=split.getBoundingClientRect();
+      if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)return;
+    }
     split.setPointerCapture(event.pointerId);
     const wide=horizontal();
-    const rect=picture.getBoundingClientRect();
-    drag={id:event.pointerId,wide,start:wide?event.clientX:event.clientY,length:wide?rect.width:rect.height,value:scale};
+    drag={id:event.pointerId,wide,x:event.clientX,y:event.clientY,at:event.timeStamp};
     work.classList.add('split-dragging');
   };
   split.onpointermove=event=>{
     if(drag?.id!==event.pointerId)return;
-    drag.value=clampScale(scale*(1+((drag.wide?event.clientX:event.clientY)-drag.start)/Math.max(1,drag.length)));
+    const dx=event.clientX-drag.x,dy=event.clientY-drag.y;
+    if(!drag.moved){
+      if(Math.hypot(dx,dy)<=4)return;
+      const rect=picture.getBoundingClientRect();
+      if(work.classList.contains('split-toggling'))
+        setScale(Number(getComputedStyle(work).getPropertyValue('--frame-scale'))||scale);
+      drag.length=drag.wide?rect.width:rect.height;
+      drag.moved=true;
+      lastTap=null;
+    }
+    drag.value=clampScale(scale*(1+(drag.wide?dx:dy)/Math.max(1,drag.length)));
     const preview=drag.value/scale;
     const offset=drag.length*(preview-1);
     // Keep video geometry and relay viewport stable until pointer release.
@@ -171,17 +188,28 @@ export function surface(){
     if(drag?.id!==event.pointerId)return;
     if(event.type==='pointerup'&&drag.wide===horizontal()){
       split.onpointermove(event);
-      setScale(drag.value);
-    }
+      if(drag.moved)setScale(drag.value);
+      else if(event.timeStamp-drag.at<=280){
+        const {clientX:x,clientY:y,timeStamp:at,pointerType:type}=event;
+        if(lastTap&&type===lastTap.type&&at-lastTap.at<=320&&Math.hypot(x-lastTap.x,y-lastTap.y)<=16){
+          lastTap=null;toggleScale();
+        }else lastTap={x,y,at,type};
+      }else lastTap=null;
+    }else lastTap=null;
     drag=null;
     work.classList.remove('split-dragging');
     work.style.removeProperty('--split-preview-scale');
     work.style.removeProperty('--split-preview-offset');
   };
   split.onkeydown=event=>{
+    if(event.key==='Enter'||event.key===' '){
+      event.preventDefault();
+      if(!event.repeat){lastTap=null;toggleScale()}
+      return;
+    }
     const value={ArrowUp:scale-.05,ArrowDown:scale+.05,ArrowLeft:scale-.05,ArrowRight:scale+.05,Home:.55,End:1}[event.key];
     if(value===undefined)return;
-    event.preventDefault();setScale(value);
+    event.preventDefault();lastTap=null;setScale(value);
   };
 }
 
@@ -262,6 +290,7 @@ function seamEyes(){
     clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
   }
   function show(){
+    split.classList.toggle('switch-retreat',away);
     const next=available&&!away;
     if(next===visible){reflectExpression();return}
     visible=next;
@@ -396,9 +425,9 @@ function seamEyes(){
       }else{away=true;show()}
       return reducedMotion.matches?0:Math.max(0,closedUntil-now);
     },
-    arrive(){
-      if(glanceTimer){stopGlance();resetGaze();closedUntil=0;blinkLater();return}
-      if(reducedMotion.matches||!available){restore();return}
+    arrive(immediate=false){
+      if(glanceTimer){stopGlance();resetGaze();restore();blinkLater();return}
+      if(immediate||reducedMotion.matches||!available){restore();return}
       returnTimer=setTimeout(()=>{
         restore();blinkLater(150);
       },140);
@@ -415,12 +444,12 @@ export function windowSwitch(close){
   const symbol=layer.querySelector('.switch-symbol');
   const eyes=seamEyes();
   let session,reveal;
-  function restoreEyes(s){
+  function restoreEyes(s,immediate){
     if(!s?.eyesAway)return;
     s.eyesAway=false;
-    eyes.arrive();
+    eyes.arrive(immediate);
   }
-  function removeArtwork(s){
+  function removeArtwork(s,immediate=false){
     cancelAnimationFrame(s?.seamFrame);
     for(const animation of s?.animations||[])animation.cancel();
     if(s)s.animations=[];
@@ -432,14 +461,14 @@ export function windowSwitch(close){
     symbol.replaceChildren();
     delete tray.dataset.switchSource;
     $('#choices .switch-source')?.classList.remove('switch-source');
-    restoreEyes(s);
+    restoreEyes(s,immediate);
   }
   function clearReveal(){
     reveal?.cancel();reveal=null;
     plane.classList.remove('switch-concealed');
   }
-  function cancel(){
-    removeArtwork(session);
+  function cancel(retargeting=false){
+    removeArtwork(session,!retargeting);
     session=null;
     clearReveal();
   }
@@ -467,7 +496,7 @@ export function windowSwitch(close){
   reducedMotion.addEventListener('change',()=>{
     if(!reducedMotion.matches||!session?.hand)return;
     session.hand=false;
-    removeArtwork(session);
+    removeArtwork(session,true);
     release(session);
     clearReveal();
   });
@@ -508,13 +537,15 @@ export function windowSwitch(close){
       opacity:getComputedStyle(hand).opacity,
       width:parseFloat(hand.style.width)
     };
-    cancel();
+    cancel(!!previous);
     const s=session={id,animations:[],released:false,ready:false};
     if(!badge||!tray.classList.contains('is-shown')){
+      if(previous)eyes.arrive(true);
       release(s);
       return;
     }
     if(reducedMotion.matches){
+      if(previous)eyes.arrive(true);
       release(s);
       return;
     }
@@ -523,19 +554,22 @@ export function windowSwitch(close){
     const ox=box.left,oy=box.top,ax=app.left-ox,ay=app.top-oy;
     const seam=sheet.top-oy;
     if(!app.width||!frame.width||ay-seam<20||box.width<200){
+      if(previous)eyes.arrive(true);
       release(s);
       return;
     }
     s.hand=true;
     s.eyesAway=true;
     const delay=eyes.depart(app.left+app.width/2,app.top+app.height/2);
-    const size=previous?.width||Math.max(72,Math.min(106,app.width*1.6));
+    const size=previous?.width||.77*Math.max(72,Math.min(106,app.width*1.6));
     const height=size*148/152;
     Object.assign(hand.style,{width:size+'px',left:-size/2+'px',top:-height+'px'});
     layer.style.setProperty('--wrist-seam',seam+'px');
     const paper=getComputedStyle(tray);
     shadow.style.clipPath=`inset(${seam}px ${Math.max(0,box.right-sheet.right)}px ${Math.max(0,box.bottom-sheet.bottom)}px ${Math.max(0,sheet.left-ox)}px round ${paper.borderTopLeftRadius} ${paper.borderTopRightRadius} 0 0)`;
     Object.assign(shadowHand.style,{width:size+'px',left:(-size/2+2.1)+'px',top:(-height+4.1)+'px'});
+    const slitWidth=size*.85;
+    Object.assign(slit.style,{width:slitWidth+'px',left:-slitWidth/2+'px'});
     slit.removeAttribute('hidden');
     shadow.hidden=false;
     const clone=badge.cloneNode(true);
@@ -552,7 +586,7 @@ export function windowSwitch(close){
 
     const cx=box.width/2,attach=ax+app.width/2,grip=ay+8;
     const side=Math.min(106,box.width*.245);
-    const tuck=seam-5,feel=ay-1,detach=.775;
+    const tuck=seam-5,feel=Math.min(ay-1,seam+height*1.19),detach=.775;
     const swingX=attach+Math.min(24,app.width*.32),swingY=Math.min(seam-11,frame.bottom-oy-5);
     const raisedSeam=Math.max(0,swingY-49);
     const landX=frame.left-ox+frame.width*.53;
@@ -569,7 +603,7 @@ export function windowSwitch(close){
     const crossing=pose(detach,swingX,swingY,8,1,whip);
     const flight=1000,options={duration:flight,delay,fill:'both'};
     const handFrames=[
-      first,pose(.14,cx,seam+49,0),
+      first,pose(.14,cx,seam+38,0),
       pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
       pose(.445,cx+side,feel-7,0),pose(.47,cx+side,feel,0),pose(.54,cx+side,feel,0),
       contact,stretch(charge,1.055,.95),stretch(throwStart,1.055,.95),stretch(crossing,.965,1.05),

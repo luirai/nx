@@ -162,6 +162,7 @@ small { font-size: 12px; }
   #screen.landing #windowHome { border-radius: var(--arch) 0 0 var(--arch); min-width: 0; padding-block: 10px; }
   #windowHome .sh-handle { display: none; }
 }
+@property --frame-scale { syntax: '<number>'; inherits: true; initial-value: .84; }
 .c-main {
   position: relative; display: flex; flex: 1; flex-direction: column; align-items: stretch;
   min-height: 0; min-width: 0; container-type: size;
@@ -169,6 +170,7 @@ small { font-size: 12px; }
   --tray-radius: var(--arch);
   --grip-gap: clamp(6px,2.25vh,22px);
   --grip-height: 34px;
+  --frame-scale: .84;
   --min-frame: min(26px,10cqh);
   isolation: isolate;
 }
@@ -206,12 +208,12 @@ small { font-size: 12px; }
 .switch-shadow-ink { opacity: 0; }
 .switch-shadow-hand { filter: blur(2.6px); }
 .switch-seam {
-  position: absolute; left: -39px; top: calc(var(--wrist-seam) - 8px);
-  width: 78px; height: 16px; opacity: 0; transform-origin: center;
+  position: absolute; top: calc(var(--wrist-seam) - 8px);
+  height: 16px; opacity: 0; transform-origin: center;
 }
-.switch-seam-halo { opacity: .39; }
+.switch-seam-halo { opacity: .22; }
 :root[data-appearance="dark"] .switch-shadow { opacity: .67; }
-:root[data-appearance="dark"] .switch-seam-halo { opacity: .58; }
+:root[data-appearance="dark"] .switch-seam-halo { opacity: .32; }
 .switch-symbol { display: grid; place-items: center; color: var(--ink); transform-origin: 50% 8px; }
 .switch-symbol .win-icon { width: 100%; height: 100%; }
 .switch-symbol .win-icon :is(canvas,.ico) { width: 100%; height: 100%; }
@@ -304,11 +306,21 @@ small { font-size: 12px; }
 }
 #dockGrip, #floatKeys, #extras { display: none; }
 #split { height: 100%; width: 102px; display: grid; place-items: center; cursor: ns-resize; }
-#split::before {
-  content: ""; height: 6px; width: 52px; border-radius: 3px; background: var(--grip);
-  transition: transform var(--dur-press) var(--ease-spring), background var(--dur-press) var(--ease-standard);
+#split::before, #filmstripTray .sh-handle::before {
+  content: ""; height: 4.5px; width: 44px; border-radius: 999px;
+  background: var(--split-ink,#1a1a1a); opacity: var(--split-opacity,.88);
+  transition: transform 160ms var(--ease-spring), opacity 145ms var(--ease-standard);
 }
-.split-dragging #split::before, #split:active::before { transform: scaleX(1.34); background: var(--muted); }
+:root[data-appearance="dark"] :is(#split,#filmstripTray .sh-handle) { --split-ink: #cfcfcf; --split-opacity: .78; }
+#bar:has(> #seamEyes[data-expression="sleep"]) #split::before { opacity: .42; }
+.split-dragging #split::before, #split:active::before {
+  transform: scale(var(--split-stretch-x,1.14),var(--split-stretch-y,1)); opacity: 1;
+}
+#split.switch-retreat::before,
+#screen:has(#split.switch-retreat) #filmstripTray .sh-handle::before {
+  opacity: 0; transform: scale(.82); transition-duration: 85ms;
+}
+.split-toggling { transition: --frame-scale 240ms var(--ease-standard); }
 .split-dragging :is(.stage,#trackpad) { pointer-events: none; }
 .split-dragging .stage { transform-origin: center top; transform: scale(var(--split-preview-scale,1)); }
 /* The grip and the entire curved sheet share one surface in every frame.
@@ -933,6 +945,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #split {
     position: absolute; grid-column: auto; left: -23px;
     top: calc(50cqh - 42px); width: 28px; height: 84px; cursor: ew-resize;
+    --split-stretch-x: 1; --split-stretch-y: 1.14;
   }
   #split::before { height: 41px; width: 3px; }
   #trackpad { grid-area: 3/2; margin-left: 0; }
@@ -991,7 +1004,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:has(#filmstripTray.is-shown) #edgeWheel { visibility: hidden; }
 #screen:not(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray) { padding-inline: max(6%,var(--safe-start)); }
 #screen .overlay-sheet .sh-handle { margin-bottom: 0; }
-#screen :is(#filmstripTray,#overlaySheet) .sh-handle::before { width: 52px; height: 6px; }
+#screen #overlaySheet .sh-handle::before { width: 52px; height: 6px; }
 #screen .overlay-sheet .sh-head { padding-inline: 8px; }
 #screen .overlay-sheet .sh-head h2 { font-weight: 570; font-size: 17px; }
 @container controls (max-height: 215px) {

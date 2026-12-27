@@ -208,6 +208,7 @@ def check_focus(browser):
 def switch_samples(page):
     return page.evaluate("""async()=>{
       const layer=document.querySelector('#switchMotion'),hand=layer.querySelector('.switch-hand');
+      const wrist=hand.querySelector('path');
       const slit=layer.querySelector('.switch-seam'),shadow=layer.querySelector('.switch-shadow');
       const shadowInk=shadow.querySelector('.switch-shadow-ink'),shadowHand=shadow.querySelector('.switch-shadow-hand');
       const icon=layer.querySelector('.switch-symbol'),stage=document.querySelector('#stage');
@@ -229,12 +230,15 @@ def switch_samples(page):
           await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
           const h=matrix(hand),a=matrix(icon),box=icon.getBoundingClientRect();
           const slitBox=slit.getBoundingClientRect(),p=matrix(slit);
+          const wristAtSeam=wrist.isPointInFill(new DOMPoint(slitBox.left+slitBox.width/2,seam)
+            .matrixTransform(wrist.getScreenCTM().inverse()));
           samples[t]={handX:h.m41,handY:h.m42,iconX:a.m41,iconY:a.m42,
             iconTop:box.top,iconHeight:box.height,scaleY:Math.hypot(a.c,a.d),handScaleY:Math.hypot(h.c,h.d),
             opacity:Number(getComputedStyle(icon).opacity),originalOpacity:Number(getComputedStyle(source).opacity),
             handOpacity:Number(getComputedStyle(hand).opacity),seam,frameBottom:f.bottom,
             slitX:p.m41,slitWidth:slitBox.width,slitY:slitBox.top+slitBox.height/2,
             slitOpacity:Number(getComputedStyle(slit).opacity),shadowOpacity:Number(getComputedStyle(shadowInk).opacity),
+            wristAtSeam,
             matchedShadow:getComputedStyle(hand).transform===getComputedStyle(shadowHand).transform};
         }
       } finally {
@@ -250,6 +254,7 @@ def expect_switch_clean(page):
     expect(page.locator('.switch-shadow')).to_have_attribute('hidden', '')
     expect(page.locator('.switch-symbol')).to_be_empty()
     expect(page.locator('#choices .switch-source')).to_have_count(0)
+    expect(page.locator('#split.switch-retreat')).to_have_count(0)
     assert page.evaluate("""()=>{
       const layer=document.querySelector('#switchMotion'),plane=document.querySelector('#plane');
       return !layer.getAnimations({subtree:true}).length &&
@@ -264,18 +269,50 @@ def expect_hand_artwork(page, theme):
     expect(path).to_have_css('fill', 'rgb(0, 0, 0)')
     expect(path).to_have_css('stroke', 'rgb(213, 213, 213)' if theme == 'dark' else 'none')
     assert path.evaluate('(path)=>{const b=path.getBBox(); return b.width>118&&b.height>200}')
+    assert path.evaluate("""()=>{
+      const hand=document.querySelector('.switch-hand'),slit=document.querySelector('.switch-seam');
+      const width=parseFloat(getComputedStyle(hand).width);
+      const original=Math.min(106,Math.max(72,parseFloat(document.querySelector('.switch-symbol').style.width)*1.6));
+      const halo=slit.querySelector('.switch-seam-halo');
+      const slitWidth=parseFloat(slit.style.width);
+      const haloWidthRatio=halo.rx.baseVal.value*slitWidth/(39*78);
+      return Math.abs(width/original-.77)<.01&&Math.abs(slitWidth/width-.85)<.01&&
+        haloWidthRatio>.48&&haloWidthRatio<.62&&Math.abs(halo.ry.baseVal.value/7-.54)<.01&&
+        slit.getAttribute('preserveAspectRatio')==='none';
+    }""")
+    expect(page.locator('.switch-seam-halo')).to_have_css('opacity', '0.32' if theme == 'dark' else '0.22')
     expect(page.locator('.switch-shadow-hand')).to_have_css('filter', 'blur(2.6px)')
     expect(page.locator('.switch-shadow')).to_have_css('opacity', '0.67' if theme == 'dark' else '0.24')
     assert page.locator('.switch-shadow').evaluate("shadow=>getComputedStyle(shadow).clipPath.startsWith('inset(')")
+
+
+def grip_style(page, theme):
+    grip=page.locator('#split')
+    color,opacity=('rgb(207, 207, 207)','0.78') if theme=='dark' else ('rgb(26, 26, 26)','0.88')
+    assert grip.evaluate("""(grip,color)=>{
+      return [grip,document.querySelector('#filmstripTray .sh-handle')].every(node=>{
+        const s=getComputedStyle(node,'::before');
+        return s.width==='44px'&&s.height==='4.5px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
+      });
+    }""",color)
+    expect_grip_opacity(page,opacity)
+
+
+def expect_grip_opacity(page,value):
+    page.wait_for_function("value=>getComputedStyle(document.querySelector('#split'),'::before').opacity===value",arg=value)
 
 
 def check_switch(browser):
     with workspace(browser) as (page, host):
         host.frame_delay = .28
         expect_switch_clean(page)
+        grip_style(page,'light')
         choose(page, 'Browser', 'chrome', open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
         expect_hand_artwork(page, 'light')
+        expect_grip_opacity(page,'0')
+        page.wait_for_function("""()=>getComputedStyle(document.querySelector('#filmstripTray .sh-handle'),
+          '::before').opacity==='0'""")
         motion = switch_samples(page)
         assert motion['0.14']['handX'] - motion['0.27']['handX'] > 68, motion
         assert motion['0.47']['handX'] - motion['0.27']['handX'] > 145, motion
@@ -299,6 +336,7 @@ def check_switch(browser):
         assert peak['slitWidth'] > left['slitWidth']*1.2 and peak['slitOpacity'] > left['slitOpacity'], motion
         assert right['slitX'] - left['slitX'] > 145 and abs(peak['slitY']-peak['seam']) < 1, motion
         assert all(abs(stop['slitX']-stop['handX']) < 2 for stop in (left,right)), motion
+        assert all(stop['wristAtSeam'] for stop in (left,right,attach,charge)), motion
         assert charge['shadowOpacity'] > .9 and all(pose['matchedShadow'] for pose in motion.values()), motion
         assert fast['shadowOpacity'] == end['shadowOpacity'] == end['slitWidth'] == end['slitOpacity'] == 0, motion
 
@@ -325,6 +363,7 @@ def check_switch(browser):
         page.evaluate('()=>heldThrow.forEach(animation=>animation.play())')
 
         expect_switch_clean(page)
+        expect_grip_opacity(page,'0.88')
         expect(original).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Browser')
@@ -345,11 +384,13 @@ def check_switch(browser):
         assert host.targets[-1] == 'fixture'
         print('hand, wrist tracking, peak glow, paper shadow, complete cleanup and rapid retarget passed', flush=True)
     with workspace(browser, theme='dark') as (page, host):
+        grip_style(page,'dark')
         choose(page, 'Browser', 'chrome', open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
         expect_hand_artwork(page, 'dark')
-        expect(page.locator('.switch-seam-halo')).to_have_css('opacity', '0.58')
+        expect_grip_opacity(page,'0')
         expect_switch_clean(page)
+        expect_grip_opacity(page,'0.78')
     with workspace(browser, theme='dark', reduced='reduce') as (page, host):
         host.frame_delay = .38
         page.evaluate("""()=>{
@@ -397,6 +438,7 @@ def check_reduced_motion_mid_switch(browser):
             }""", arg=during_reveal)
             page.emulate_media(reduced_motion='reduce')
             expect_switch_clean(page)
+            expect_grip_opacity(page,'0.88')
             expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
             assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
             state = page.evaluate("""()=>{
@@ -522,9 +564,11 @@ def check_seam_eyes(browser):
 
         expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=27500)
         expect(eyes.locator('.seam-eyes-expression')).to_have_css('animation-name','seam-breathe')
+        expect_grip_opacity(page,'0.42')
         page.wait_for_function("()=>getComputedStyle(document.querySelector('.seam-eyes-lids span'),'::after').opacity>.5")
         event('Start',(x,y))
         expect(eyes).to_have_attribute('data-expression','rest')
+        expect_grip_opacity(page,'0.88')
         event('End')
 
         # Watch production frames without seeking the retreat or the hand animation.
@@ -566,6 +610,59 @@ def check_seam_eyes(browser):
         print('eye expressions, clipped stars and rim, easter egg, split response and switch sequence passed',flush=True)
 
 
+def check_split_toggle(browser):
+    with workspace(browser) as (page, host):
+        grip=page.locator('#split')
+        stage=page.locator('#stage')
+
+        def center():
+            box=grip.bounding_box()
+            return box['x']+box['width']/2,box['y']+box['height']/2
+
+        expect(grip).to_have_attribute('aria-valuenow','84')
+        normal=stage.bounding_box()['height']
+        page.mouse.dblclick(*center())
+        expect(grip).to_have_attribute('aria-valuenow','100')
+        assert page.locator('#work').evaluate("work=>work.getAnimations().some(a=>a.transitionProperty==='--frame-scale')")
+        page.wait_for_function("()=>getComputedStyle(document.querySelector('#work')).getPropertyValue('--frame-scale')==='1'")
+        assert stage.bounding_box()['height']>normal*1.17
+
+        # A real touch pair works without the browser's native dblclick gesture.
+        x,y=center()
+        page.touchscreen.tap(x,y)
+        expect(grip).to_have_attribute('aria-valuenow','100')
+        page.touchscreen.tap(x,y)
+        expect(grip).to_have_attribute('aria-valuenow','84')
+        page.wait_for_function("()=>getComputedStyle(document.querySelector('#work')).getPropertyValue('--frame-scale')==='0.84'")
+        assert abs(stage.bounding_box()['height']-normal)<1
+
+        x,y=center()
+        page.mouse.move(x,y)
+        page.mouse.down()
+        expect_grip_opacity(page,'1')
+        page.mouse.move(x,y-31,steps=4)
+        page.mouse.up()
+        adjusted=int(grip.get_attribute('aria-valuenow'))
+        assert adjusted<84
+        page.mouse.click(*center())
+        expect(grip).to_have_attribute('aria-valuenow',str(adjusted))
+        expect(page.locator('#seamEyes.is-shy')).to_have_count(0)
+
+        x,y=center()
+        event=touch(page)
+        event('Start',(x,y))
+        event('Move',(x,y+22))
+        event('End')
+        assert int(grip.get_attribute('aria-valuenow'))>adjusted
+
+        eyes=page.locator('#seamEyes')
+        bounds=eyes.bounding_box()
+        page.touchscreen.tap(bounds['x']+bounds['width']/2,bounds['y']+bounds['height']/2)
+        expect(eyes).to_have_class('is-visible is-shy')
+        expect(eyes).to_have_css('opacity','1')
+        print('mouse double-click, touch double-tap, independent split drags and eye tap passed',flush=True)
+
+
 def check_disconnection_landing(browser):
     with workspace(browser) as (page, host):
         host.control_socket.close()
@@ -605,6 +702,7 @@ if __name__ == '__main__':
         check_focus(chrome)
         check_switch(chrome)
         check_reduced_motion_mid_switch(chrome)
+        check_split_toggle(chrome)
         check_seam_eyes(chrome)
         check_media_reconnect(chrome)
         check_disconnection_landing(chrome)
