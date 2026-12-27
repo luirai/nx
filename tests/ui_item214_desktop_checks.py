@@ -90,6 +90,28 @@ class DesktopChecks(unittest.TestCase):
             expect(success).to_have_count(0)
         self.check_in_both_themes(check)
 
+    def test_diagnostics_cancel_clears_previous_success(self):
+        def check(page):
+            page.evaluate("""() => {
+                const call = NXDemo.call;
+                const responses = [
+                    {ok:true, path:'D:/synthetic-report.json'},
+                    {ok:true, cancelled:true},
+                ];
+                NXDemo.call = (name, ...args) => name === 'export_diagnostics'
+                    ? Promise.resolve(responses.shift())
+                    : call(name, ...args);
+            }""")
+            page.evaluate("NXPreview.open(new URLSearchParams('open=data-transfer'))")
+            export = page.locator('[data-action="diagnostics-export"]')
+            success = page.get_by_text("已导出到 D:/synthetic-report.json", exact=True)
+            export.click()
+            expect(success).to_be_visible()
+            export.click()
+            expect(export).to_be_enabled()
+            expect(success).to_have_count(0)
+        self.check_in_both_themes(check)
+
     def test_quota_badges_survive_long_aliases(self):
         def check(page):
             page.evaluate("""() => {

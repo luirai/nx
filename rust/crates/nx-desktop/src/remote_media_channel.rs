@@ -1068,19 +1068,19 @@ impl State {
             return;
         }
         let focus_pause = matches!(active.input_paused, Some("local_input" | "focus_lost"));
-        if probe_due && self.backend.target_focus(active.window) == Some(false) {
+        let awaiting_focus_recovery = focus_pause && active.input_resume_after.is_none();
+        if (probe_due || awaiting_focus_recovery)
+            && self.backend.target_focus(active.window) == Some(false)
+        {
             if focus_pause || active.lease.is_some() || active.next_lease > 0 {
                 self.pause_input("focus_lost");
             }
             return;
         }
-        if focus_pause && active.input_resume_after.is_none() {
-            if !probe_due {
-                return;
-            }
+        if awaiting_focus_recovery {
             // Frames sampled while physical input or lost focus blocked claims
             // may still paint later. Require a sample from the recovered state.
-            active.input_resume_after.get_or_insert(now);
+            active.input_resume_after = Some(now);
         }
         if matches!(
             active.input_paused,
@@ -1180,13 +1180,17 @@ impl State {
             reason @ ("local_input" | "focus_lost") => Some(reason),
             _ => None,
         };
+        let revoke_reason = if status.reason == "ready" {
+            "stale_frame"
+        } else {
+            status.reason
+        };
         if elevation_required
             && matches!(status.reason, "ready" | "focus_lost" | "input_unavailable")
         {
             status.reason = "elevated_window";
         }
-        let authority = self.active.as_ref().and_then(|active| active.lease.clone());
-        let pause_reason =
+        let mut pause_reason =
             focus_pause.or_else(|| self.active.as_ref().and_then(|active| active.input_paused));
         status.input_ready = !protected
             && !self.viewer.paused
@@ -1197,6 +1201,16 @@ impl State {
             && self.active.as_ref().is_some_and(|active| {
                 active.resume != Some(ResumeMedia::Route) && active.claimable_frame(None, now)
             });
+        // The phone clears its lease on a not-ready status. Retire the host
+        // lease before publishing that status so the next acquire starts fresh.
+        if !status.input_ready
+            && self.active.as_ref().is_some_and(|active| active.lease.is_some())
+        {
+            let reason = pause_reason.unwrap_or(revoke_reason);
+            self.pause_input(reason);
+            pause_reason = Some(reason);
+        }
+        let authority = self.active.as_ref().and_then(|active| active.lease.clone());
         if self.status.as_ref() != Some(&status) || self.status_authority != (authority.clone(), pause_reason) {
             self.status_seq += 1;
             self.status = Some(status.clone());
@@ -1212,7 +1226,7 @@ impl State {
         reply.set("mediaPaused", Json::Bool(self.viewer.paused));
         reply.set("viewOnly", Json::Bool(self.viewer.view_only));
         reply.set("revision", Json::Int(self.status_seq as i64));
-        reply.set("state", if authority.is_some() && !protected { "CONTROLLING" } else { "VIEWING" }.into());
+        reply.set("state", if authority.is_some() { "CONTROLLING" } else { "VIEWING" }.into());
         reply.set("inputReady", Json::Bool(status.input_ready));
         if let Some(reason) = pause_reason {
             reply.set("inputPaused", reason.into());
@@ -4917,6 +4931,162 @@ mod tests {
         assert!(expired.int_at("statusSeq") > fresh.int_at("statusSeq"));
         hub.lock().test_now = Some(0);
         assert_eq!(control.reply(&claim).unwrap().unwrap().str_at("type"), Some("acquired"));
+    }
+
+    fn paint_phone_sample(
+        hub: &MediaChannels,
+        control: &Connection,
+        now: u64,
+        sampled: u64,
+        cached: bool,
+    ) -> i64 {
+        let proof = {
+            let mut state = hub.lock();
+            state.test_now = Some(now);
+            let active = state.active.as_mut().unwrap();
+            active.proof.seq += 1;
+            let proof = active.proof;
+            active.captured_at = Some(now);
+            active.delivered = Some((proof, sampled));
+            active.written = true;
+            active.sent_at = Some(now);
+            if cached {
+                active.visual_only.push_back(proof);
+            }
+            assert!(state.media.submit(
+                Frame {
+                    proof,
+                    sample_qpc_us: sampled,
+                    config_rev: 1,
+                    is_keyframe: true,
+                    payload: vec![1],
+                },
+                now,
+            ));
+            assert!(state.media.next_frame(now).is_some());
+            proof
+        };
+        control
+            .reply(&Json::object([
+                ("type", "painted".into()),
+                ("windowId", window_id(WINDOW).into()),
+                ("media_epoch", 1.into()),
+                ("epoch", Json::Int(proof.session_epoch as i64)),
+                ("ack", Json::Int(proof.seq as i64)),
+            ]))
+            .unwrap();
+        proof.seq as i64
+    }
+
+    fn check_unsequenced_reacquire(
+        backend: WindowHealth,
+        pause_reason: &'static str,
+        interrupt: impl FnOnce(&MediaChannels, &Connection),
+        recover: impl FnOnce(&MediaChannels, &Connection) -> u64,
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hub = MediaChannels::new(
+            backend,
+            CountedInput {
+                log: log.clone(),
+                gate: Arc::new(AtomicBool::new(true)),
+                interrupt_on_enter: false,
+            },
+        );
+        hub.lock().test_now = Some(0);
+        let (control, _frames, _permit) = hub.test_hold(&[Held::Key(0x10)]);
+        let generation = paint_for_input(&hub);
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.ordered = true;
+            active.captured_at = Some(0);
+            active.sent_at = None;
+        }
+        control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+        let mut claim = submit("acquire", generation, "");
+        claim.remove("seq");
+        claim.remove("leaseId");
+        let acquired = control.reply(&claim).unwrap().unwrap();
+        assert_eq!(acquired.str_at("type"), Some("acquired"));
+        let first_lease = acquired.str_at("leaseId").unwrap();
+        let controlling = control.pending_status().unwrap();
+        assert_eq!(controlling.str_at("state"), Some("CONTROLLING"));
+        assert_eq!(controlling.bool_at("inputReady"), Some(true));
+
+        interrupt(&hub, &control);
+        let paused = control.pending_status().unwrap();
+        let pong = control.reply(&response("ping")).unwrap().unwrap();
+        let lease_revoked = hub.lock().active.as_ref().unwrap().lease.is_none();
+        let released = log.lock().unwrap().clone();
+        let now = recover(&hub, &control);
+        let frame = paint_phone_sample(&hub, &control, now, now, false);
+        claim.set("frameId", Json::Int(frame));
+        claim.set("claim_id", Json::Int(2));
+        let ready = control.pending_status().unwrap();
+        let reacquired = control.reply(&claim);
+
+        assert_eq!(paused.str_at("state"), Some("VIEWING"), "reacquire returned {reacquired:?}");
+        assert_eq!(paused.bool_at("inputReady"), Some(false));
+        assert_eq!(paused.str_at("inputPaused"), Some(pause_reason));
+        assert_eq!(pong.str_at("state"), Some("VIEWING"));
+        assert_eq!(pong.bool_at("inputReady"), Some(false));
+        assert_eq!(pong.str_at("inputPaused"), Some(pause_reason));
+        assert!(lease_revoked);
+        assert_eq!(
+            released,
+            [Event::Down(Held::Key(0x10)), Event::Up(Held::Key(0x10))]
+        );
+        assert_eq!(ready.str_at("state"), Some("VIEWING"));
+        assert_eq!(ready.bool_at("inputReady"), Some(true));
+        let reacquired = reacquired.unwrap().unwrap();
+        assert_eq!(reacquired.str_at("type"), Some("acquired"));
+        assert_ne!(reacquired.str_at("leaseId"), Some(first_lease));
+    }
+
+    #[test]
+    fn short_focus_loss_revokes_input_and_accepts_an_unsequenced_reacquire() {
+        let backend = WindowHealth::default();
+        let focus = backend.state.clone();
+        check_unsequenced_reacquire(
+            backend,
+            "focus_lost",
+            |hub, _| {
+                hub.lock().test_now = Some(10_000);
+                focus.store(4, Ordering::Release);
+            },
+            |hub, control| {
+                hub.lock().test_now = Some(70_000);
+                focus.store(0, Ordering::Release);
+                let recovering = control.reply(&response("ping")).unwrap().unwrap();
+                assert_eq!(recovering.bool_at("inputReady"), Some(false));
+                71_000
+            },
+        );
+    }
+
+    #[test]
+    fn cached_paint_revokes_input_and_accepts_an_unsequenced_reacquire() {
+        check_unsequenced_reacquire(
+            WindowHealth::default(),
+            "stale_frame",
+            |hub, control| {
+                paint_phone_sample(hub, control, 20_000, 0, true);
+            },
+            |_, _| 30_000,
+        );
+    }
+
+    #[test]
+    fn expired_paint_revokes_input_and_accepts_an_unsequenced_reacquire() {
+        check_unsequenced_reacquire(
+            WindowHealth::default(),
+            "stale_frame",
+            |hub, _| {
+                hub.lock().test_now = Some(crate::remote_media::MAX_AGE_US + 1);
+            },
+            |_, _| crate::remote_media::MAX_AGE_US + 2,
+        );
     }
 
     #[test]

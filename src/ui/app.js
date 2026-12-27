@@ -1561,12 +1561,11 @@
             result=await api('export_diagnostics',true);
           }
           if(!result?.ok)throw result;
-          if(result.cancelled){feedback.finish(token);break;}
           if(navigation.current(ticket)){
-            ui.diagnosticsPath=result.path;
+            ui.diagnosticsPath=result.cancelled?null:result.path;
             renderSheet(true);
-          }else if(result.path)notify('体检报告已导出到 '+result.path,{tone:'success'});
-          feedback.finish(token,{text:'体检报告已导出'});
+          }else if(!result.cancelled&&result.path)notify('体检报告已导出到 '+result.path,{tone:'success'});
+          feedback.finish(token,result.cancelled?undefined:{text:'体检报告已导出'});
         } catch {
           if(navigation.current(ticket)){
             ui.diagnosticsPath=null;
