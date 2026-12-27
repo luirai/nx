@@ -1,6 +1,8 @@
 use super::*;
 use crate::ports::empty_agent_usage_report;
 use nx_vault::account_date::local_day;
+#[cfg(windows)]
+use nx_vault::{file_identity, FileIdentity};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -154,11 +156,35 @@ impl Read for Frames {
 }
 #[path = "agent_adapters.rs"]
 pub(super) mod adapters;
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    change_time: (i64, i64),
+}
+
+#[cfg(unix)]
+impl FileIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            change_time: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     modified: std::time::SystemTime,
     size: u64,
     digest: [u8; 32],
+    #[cfg(any(windows, unix))]
+    identity: FileIdentity,
 }
 
 impl FileStamp {
@@ -166,15 +192,24 @@ impl FileStamp {
         let metadata = file.metadata()?;
         let modified = metadata.modified()?;
         let size = metadata.len();
+        #[cfg(windows)]
+        let identity = file_identity(file)?;
+        #[cfg(unix)]
+        let identity = FileIdentity::from_metadata(&metadata);
         let digest = Self::sample_digest(file, size)?;
         let metadata = file.metadata()?;
-        if metadata.len() != size || metadata.modified()? != modified {
+        let changed = metadata.len() != size || metadata.modified()? != modified;
+        #[cfg(unix)]
+        let changed = changed || FileIdentity::from_metadata(&metadata) != identity;
+        if changed {
             return Err(io::Error::other("usage source changed while reading"));
         }
         Ok(Self {
             modified,
             size,
             digest,
+            #[cfg(any(windows, unix))]
+            identity,
         })
     }
 
@@ -1243,6 +1278,68 @@ fn item210_file_stamp_reads_at_most_eight_kib() {
         FileStamp::sample_digest(&mut source, size as u64).unwrap();
         assert_eq!(source.bytes_read, size.min(8192), "source size: {size}");
     }
+}
+
+#[test]
+#[cfg(any(windows, unix))]
+fn item210_cache_reloads_replaced_logs_with_unchanged_samples_and_mtime() {
+    let root = std::env::temp_dir().join(format!("nx-replaced-{}", nx_vault::random_hex(8)));
+    let mut cache = ScanCache::default();
+    for (agent, name, entry) in [
+        (
+            "codex",
+            "rollout-replaced.jsonl",
+            r#"{"timestamp":"2026-12-20T12:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":TOKENS},"last_token_usage":{"total_tokens":TOKENS,"input_tokens":TOKENS}}}}"#,
+        ),
+        (
+            "gemini",
+            "chats/session-replaced.json",
+            r#"{"type":"gemini","timestamp":"2026-12-20T12:00:00Z","tokens":{"input":TOKENS,"output":0}}"#,
+        ),
+    ] {
+        let dir = root.join(agent);
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = |path: &Path, tokens: &str| {
+            let offset = 64 * 1024;
+            let entry = entry.replace("TOKENS", tokens);
+            let mut bytes = vec![b' '; 512 * 1024];
+            bytes[offset..offset + entry.len()].copy_from_slice(entry.as_bytes());
+            fs::write(path, bytes).unwrap();
+        };
+        let mut total = || {
+            scan_cached(
+                vec![(agent, dir.clone())],
+                "2026-12-01",
+                "2026-12-31",
+                &mut cache,
+            )
+            .get_path(&["stats", agent, "tokens"])
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned()
+        };
+
+        write(&path, "5");
+        let before = FileStamp::read(&mut fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(total(), "5", "{agent}");
+        let replacement = dir.join("replacement.tmp");
+        write(&replacement, "9");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(before.modified)
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let after = FileStamp::read(&mut fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(before.size, after.size);
+        assert_eq!(before.modified, after.modified);
+        assert_eq!(before.digest, after.digest);
+        assert_eq!(total(), "9", "{agent}");
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

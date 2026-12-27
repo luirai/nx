@@ -32,3 +32,5 @@ pub use credential::{
 pub use error::{Error, Result};
 pub use json::Json;
 pub use win32::{random_hex, FileLock};
+#[cfg(windows)]
+pub use win32::{file_identity, FileIdentity};
