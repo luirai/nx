@@ -776,37 +776,60 @@ export function directory(select){
   // Keep the very same controls on the landing page and in the switcher.
   // This way selection, refresh, permissions and search always share a catalogue.
   const page=$('#screen'),home=$('#windowHome'),tray=$('#filmstripTray'),pick=$('#pick');
-  const searchField=el('search-field'),refresh=$('#refresh'),state=$('#stateCard');
+  const refresh=$('#refresh'),state=$('#stateCard'),handle=tray.querySelector('.sh-handle');
   const controls=el('window-filters'),wheel=el('app-wheel'),track=el('app-track');
   const searchDock=el('window-search-dock'),searchPanel=el('window-search-panel');
   const caption=el('app-caption'),results=el('win-index');
-  const find=button('icon-button window-find','',()=>showSearch(true));
+  const find=button('icon-button window-find','',submitSearch);
   find.setAttribute('aria-label','搜索窗口');
   find.setAttribute('aria-expanded','false');
-  const cancel=button('window-cancel','取消',()=>showSearch(false));
-  const wipe=button('window-clear','×',()=>{search.value='';matches();search.focus({preventScroll:true})});
-  wipe.setAttribute('aria-label','清空搜索');
-  searchField.append(search,wipe);
-  searchPanel.append(searchField,cancel);
-  searchDock.append(searchPanel,find,icon('search'));
+  find.setAttribute('aria-controls',search.id);
+  find.append(icon('search'));
+  searchPanel.append(search);
+  searchDock.append(searchPanel,find);
   controls.append(refresh);
   wheel.append(track);
   wheel.setAttribute('role','group');
   wheel.setAttribute('aria-label','切换应用');
   caption.setAttribute('aria-live','polite');
   list.append(wheel,caption,results);
+  const searchSheet=()=>landing?home:tray;
+  const searchOpen=()=>searchSheet().classList.contains('searching');
   function showSearch(open,focus=true){
-    const panel=landing?home:tray;
-    if(panel.classList.contains('searching')===open)return;
+    if(searchOpen()===open)return;
+    searchSheet().classList.toggle('searching',open);
     if(!open){search.blur();search.value=''}
-    panel.classList.toggle('searching',open);
-    searchPanel.inert=!open;find.inert=open;
+    searchPanel.inert=!open;
+    search.tabIndex=open?0:-1;
     find.setAttribute('aria-expanded',String(open));
     film();
     if(focus)(open?search:find).focus({preventScroll:true});
   }
-  search.addEventListener('keydown',e=>{
+  function submitSearch(){
+    if(!searchOpen())showSearch(true);
+    else if(!search.value.trim())showSearch(false);
+    else find.focus({preventScroll:true});
+  }
+  const withinSearch=node=>searchDock.contains(node)||results.contains(node);
+  let keepSearch=false;
+  page.addEventListener('pointerdown',e=>{
+    if(e.isPrimary&&e.button===0)keepSearch=withinSearch(e.target)||handle.contains(e.target);
+  },true);
+  page.addEventListener('focusout',e=>{
+    // A touch can blur the input without reporting its next focus target.
+    // Leave the result nodes in place until the click or scroll has landed.
+    if(withinSearch(e.target)&&!withinSearch(e.relatedTarget)&&!keepSearch)showSearch(false,false);
+  });
+  page.addEventListener('click',e=>{
+    keepSearch=false;
+    const path=e.composedPath();
+    if(!path.includes(searchDock)&&!(path.includes(results)&&e.target.closest('.win-row')))showSearch(false,false);
+  });
+  page.addEventListener('keydown',e=>{
+    keepSearch=false;
+    if(e.isComposing||!searchOpen())return;
     if(e.key==='Escape'){e.preventDefault();showSearch(false)}
+    else if(e.key==='Enter'&&e.target===search){e.preventDefault();submitSearch()}
   });
   function mount(atHome){
     if(landing===atHome)return;
@@ -821,7 +844,7 @@ export function directory(select){
     page.classList.toggle('landing',landing);
     home.classList.remove('searching');
     tray.classList.remove('searching');
-    searchPanel.inert=true;find.inert=false;
+    searchPanel.inert=true;search.tabIndex=-1;
     if(landing){
       const apps=$('#appList');
       apps.before(searchDock);

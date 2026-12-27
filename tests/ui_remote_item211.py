@@ -51,9 +51,9 @@ def assert_search_arch(sheet, expanded, baseline):
       const sheet=dock.closest('section'),paper=sheet.getBoundingClientRect();
       const radius=parseFloat(getComputedStyle(sheet).borderTopLeftRadius);
       const list=sheet.querySelector('.win-index').getBoundingClientRect();
-      const controls=(expanded?['.window-search-panel','.search-field','input','.window-clear','.window-cancel']:
-        ['.window-find']).map(selector=>dock.querySelector(selector));
-      controls.push(dock.querySelector(':scope > .ico'));
+      const find=dock.querySelector('.window-find'),icon=find.querySelector('.ico');
+      const field=dock.querySelector('.window-search-panel'),input=field.querySelector('input');
+      const controls=expanded?[field,input,find,icon]:[find,icon];
       const areas=controls.map(node=>{
         const r=node.getBoundingClientRect();
         const corners=[[r.left,r.top],[r.right,r.top],[r.left,r.bottom],[r.right,r.bottom]];
@@ -64,20 +64,66 @@ def assert_search_arch(sheet, expanded, baseline):
         return {safe,hit:sheet.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
       });
       const r=controls[0].getBoundingClientRect(),header=dock.getBoundingClientRect();
-      const field=getComputedStyle(dock.querySelector('.search-field'));
+      const style=getComputedStyle(field),i=icon.getBoundingClientRect(),f=find.getBoundingClientRect();
+      const arrow=list.width&&sheet.querySelector('.win-row > .ico:last-child').getBoundingClientRect();
+      const inputStyle=getComputedStyle(input);
       return {areas, inset:[header.left-paper.left,paper.right-header.right],
         baseline:header.top-paper.top, controlRight:paper.right-r.right,
+        anchor:[i.left-paper.left,i.top-paper.top,i.width,i.height],
+        findGutter:paper.right-f.right, arrowOffset:i.x+i.width/2-arrow.x-arrow.width/2,
         aligns:Math.abs(header.left-list.left)<.5&&Math.abs(header.right-list.right)<.5,
-        border:[field.borderLeftWidth,field.borderLeftColor]};
+        fills:Math.abs(r.left-list.left)<.5&&Math.abs(r.right-list.right)<.5,
+        textOnLeft:input.getBoundingClientRect().left-header.left+parseFloat(inputStyle.paddingLeft)<24,
+        border:[style.borderLeftWidth,style.borderLeftColor],
+        elements:[...dock.querySelectorAll('button,input,svg')].map(node=>node.tagName.toLowerCase())};
     }""", expanded)
     assert all(area['safe'] and area['hit'] for area in measurements['areas']), measurements
-    assert all(20 <= margin <= 24 for margin in measurements['inset']), measurements
+    assert measurements['inset'] == [24, 24] and measurements['findGutter'] == 24, measurements
     assert abs(measurements['baseline'] - baseline) < 1, measurements
-    assert 20 <= measurements['controlRight'] <= 24 and measurements['aligns'], measurements
+    assert measurements['controlRight'] == 24 and measurements['aligns'], measurements
+    assert abs(measurements['arrowOffset']) < .5, measurements
+    assert measurements['elements'] == ['input', 'button', 'svg'], measurements
     if expanded:
+        assert measurements['fills'] and measurements['textOnLeft'], measurements
         assert measurements['border'][0] == '1px'
         assert measurements['border'][1] in ('rgba(16, 16, 16, 0.26)', 'rgba(255, 255, 255, 0.28)')
-    return measurements
+    return measurements['anchor']
+
+
+def record_search_motion(dock):
+    dock.evaluate("""dock=>{
+      const panel=dock.querySelector('.window-search-panel'),icon=dock.querySelector('.window-find .ico');
+      const trace=window.searchTrace={frames:[],done:false};
+      let frame;
+      function sample(){
+        const d=dock.getBoundingClientRect(),p=panel.getBoundingClientRect(),i=icon.getBoundingClientRect();
+        trace.frames.push({width:p.width,dockWidth:d.width,right:p.right-d.right,x:i.x-d.x,y:i.y-d.y});
+      }
+      function loop(){sample();frame=requestAnimationFrame(loop)}
+      function end(e){
+        if(e.propertyName!=='width')return;
+        cancelAnimationFrame(frame);sample();trace.done=true;
+        panel.removeEventListener('transitionend',end);
+      }
+      panel.addEventListener('transitionend',end);
+      loop();
+    }""")
+
+
+def assert_search_motion(page, opening):
+    frames = page.wait_for_function('()=>window.searchTrace.done&&window.searchTrace.frames').json_value()
+    full = frames[0]['dockWidth']
+    widths = [frame['width'] for frame in frames]
+    assert (widths[0], widths[-1]) == ((44, full) if opening else (full, 44)), widths
+    assert any(45 < width < full-1 for width in widths), widths
+    assert widths == sorted(widths, reverse=not opening), widths
+    assert all(abs(frame['right']) < .1 and abs(frame['x']-frames[0]['x']) < .1
+               and abs(frame['y']-frames[0]['y']) < .1 for frame in frames), frames
+
+
+def assert_search_closed(page, sheet):
+    expect(sheet.locator('.window-find')).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('#windowSearch')).to_have_value('')
 
 
 BAR_STYLE = """(node, pseudo) => {
@@ -305,6 +351,7 @@ def pending_switch(page):
     page.locator('#windowSearch').fill('项目文档')
     page.locator('#choices [data-target="browser"]').tap()
     expect(page.locator('#switchMotion')).to_be_visible()
+    expect(page.locator('#filmstripTray .window-find')).to_have_attribute('aria-expanded', 'true')
     request = page.wait_for_function("()=>commands.find(m=>m.type==='selectTarget')").json_value()
     return previous, request
 
@@ -713,8 +760,15 @@ def exercise(browser, output=None):
     page.goto(ORIGIN + '/')
     page.wait_for_function('() => !!window.ctl')
     listing = {**CATALOG, 'continuity': 'v1'}
+    listing['windows'] = [*listing['windows'], *(
+        {'id': f'result-{i}', 'kind': 'window', 'app': '浏览器', 'label': f'回归结果 {i:02d}', 'control': True}
+        for i in range(16)
+    )]
     page.evaluate('deliver', listing)
     home = page.locator('#windowHome')
+    search = page.locator('#windowSearch')
+    home_find = home.locator('.window-find')
+    results = page.locator('#choices .win-index')
     expect(home.locator('.window-find')).to_be_visible()
     expect(page.locator('#homeSettings')).to_be_visible()
     if output:
@@ -763,28 +817,56 @@ def exercise(browser, output=None):
     back()
     expect(settings).to_be_hidden()
     expect(home.locator('.sh-handle')).to_have_count(0)
-    assert_search_arch(home, False, baseline)
+    home_anchor = assert_search_arch(home, False, baseline)
     if output:
         collapsed_shot = shoot(page)
-    home.locator('.window-find').tap()
-    expect(page.locator('#windowSearch')).to_be_focused()
-    page.locator('#windowSearch').fill('workspace')
-    expect(page.locator('#choices [data-target=terminal]')).to_be_visible()
-    assert_search_arch(home, True, baseline)
+    record_search_motion(home.locator('.window-search-dock'))
+    home_find.tap()
+    expect(search).to_be_focused()
+    assert_search_motion(page, opening=True)
+    search.fill('work')
+    expect(results.locator('.win-row')).to_have_count(1)
+    search.fill('workspacex')
+    expect(results.locator('.win-row')).to_have_count(0)
+    search.fill('workspace')
+    expect(results.locator('[data-target=terminal]')).to_be_visible()
+    assert assert_search_arch(home, True, baseline) == home_anchor
     search_shot = shoot(page) if output else None
     page.emulate_media(color_scheme='dark')
     expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
-    assert_search_arch(home, True, baseline)
+    assert assert_search_arch(home, True, baseline) == home_anchor
     dark_search_shot = shoot(page) if output else None
     page.emulate_media(color_scheme='light')
     expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
-    page.locator('.window-clear').tap()
-    expect(page.locator('#windowSearch')).to_have_value('')
-    page.locator('.window-cancel').tap()
-    expect(home).not_to_have_class('searching')
-    assert_search_arch(home, False, baseline)
+    home_find.tap()
+    expect(search).not_to_be_focused()
+    expect(search).to_have_value('workspace')
+    expect(home_find).to_have_attribute('aria-expanded', 'true')
+    expect(results.locator('.win-row')).to_have_count(1)
+    page.touchscreen.tap(195, 780)
+    assert_search_closed(page, home)
+    expect(home.locator('.app-wheel')).to_be_visible()
+    home_find.tap()
+    expect(search).to_be_focused()
+    settle(home.locator('.window-search-dock'))
+    record_search_motion(home.locator('.window-search-dock'))
+    home_find.tap()
+    assert_search_closed(page, home)
+    assert_search_motion(page, opening=False)
+    assert assert_search_arch(home, False, baseline) == home_anchor
+    home_find.tap()
+    search.fill('workspace')
+    box = results.bounding_box()
+    page.touchscreen.tap(box['x'] + box['width']/2, box['y'] + box['height'] - 12)
+    assert_search_closed(page, home)
 
+    home_find.tap()
+    search.fill('远程协作方案')
+    expect(results.locator('.win-row')).to_have_count(1)
+    home_find.tap()
+    expect(search).not_to_be_focused()
     grant(page, select_editor(page))
+    expect(search).to_have_value('')
     bar_shots = check_bar_morph(page, bool(output))
     page.locator('#keyboard').tap()
     page.locator('#systemText').fill('草稿保持')
@@ -856,14 +938,47 @@ def exercise(browser, output=None):
     expect(settings).to_be_hidden()
     page.locator('#pick').tap()
     picker = page.locator('#filmstripTray')
-    assert_search_arch(picker, False, remote_baseline)
+    picker_anchor = assert_search_arch(picker, False, remote_baseline)
     assert bar_style(page, '#filmstripTray .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
-    picker.locator('.window-find').tap()
-    page.locator('#windowSearch').fill('项目文档')
-    assert_search_arch(picker, True, remote_baseline)
+    picker_find = picker.locator('.window-find')
+    picker_find.tap()
+    search.fill('项目文档')
+    assert assert_search_arch(picker, True, remote_baseline) == picker_anchor
     picker_shot = shoot(page) if output else None
-    picker.locator('.window-cancel').tap()
-    assert_search_arch(picker, False, remote_baseline)
+    search.fill('回归结果')
+    expect(results.locator('.win-row')).to_have_count(16)
+    box = results.bounding_box()
+    x = box['x'] + box['width']/2
+    swipe(x, box['y'] + 190, 0, -130)
+    page.wait_for_function("()=>document.querySelector('#choices .win-index').scrollTop>20")
+    settle(results)
+    expect(search).to_have_value('回归结果')
+    expect(picker_find).to_have_attribute('aria-expanded', 'true')
+    results.evaluate('el => el.scrollTop=0')
+    swipe(x, box['y'] + 30, 0, 145)
+    expect(picker).to_be_visible()
+    expect(picker_find).to_have_attribute('aria-expanded', 'true')
+    expect(search).to_have_value('回归结果')
+    page.keyboard.press('Escape')
+    assert_search_closed(page, picker)
+    assert assert_search_arch(picker, False, remote_baseline) == picker_anchor
+
+    picker_find.tap()
+    search.fill('项目文档')
+    page.wait_for_function("()=>history.state.layers.at(-1)==='search'")
+    back()
+    assert_search_closed(page, picker)
+    expect(picker).to_be_visible()
+
+    picker_find.tap()
+    search.fill('项目文档')
+    settle(picker)
+    grip = picker.locator('.sh-handle').bounding_box()
+    swipe(grip['x'] + grip['width']/2, grip['y'] + grip['height']/2, 0, 150)
+    expect(picker).to_be_hidden()
+    assert_search_closed(page, picker)
+    page.locator('#pick').tap()
+    assert_search_closed(page, picker)
     back()
     expect(picker).to_be_hidden()
 
@@ -988,8 +1103,16 @@ def exercise(browser, output=None):
             montage([light, dark, shoot(page)], output / '01-landing-unified-light-dark.png')
         page.locator('#filmstripTray .window-find').tap()
         page.locator('#windowSearch').fill('项目文档')
-        page.locator(f'#choices [data-target={target}]').tap()
+        row = page.locator(f'#choices [data-target={target}]')
+        box = row.bounding_box()
+        page.mouse.move(box['x'] + box['width']/2, box['y'] + box['height']/2)
+        page.mouse.down()
+        expect(search).not_to_be_focused()
+        expect(search).to_have_value('项目文档')
+        expect(row).to_be_visible()
+        page.mouse.up()
         select = command('selectTarget', serial)
+        assert select['windowId'] == target
         page.evaluate('deliver', dict(select, type='targetSelected', epoch=epoch))
         page.evaluate("async ([mediaEpoch,epoch]) => feed(await records({id:1,mediaEpoch,epoch,color:'#273a51'}))",
                       [select['media_epoch'], epoch])
@@ -1000,6 +1123,7 @@ def exercise(browser, output=None):
         cdp.send('Page.startScreencast', cast_options)
     choose('browser', 12, 1)
     expect(page.locator('#filmstripTray')).to_be_hidden()
+    assert_search_closed(page, picker)
     box = page.locator('#pick').bounding_box()
     swipe(box['x'] + max(4, box['width'] - 12), box['y'] + box['height']/2, -37, 0)
     flashed = command('selectTarget', 2)

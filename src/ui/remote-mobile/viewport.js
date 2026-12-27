@@ -1027,6 +1027,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   const excluded='input,textarea,select,[contenteditable],.app-wheel,.quick-track,.attachments,[draggable="true"],.reorder,[data-sort],#stage,#split';
   function startDrag(target,x,y,time){
     if(drag||!dialog?.contains(target)||target.closest(excluded))return;
+    if(dialog.matches('#filmstripTray.searching')&&target.closest('.win-index'))return;
     let atTop=true,horizontal=false;
     for(let node=target;node&&node!==dialog;node=node.parentElement){
       const styles=getComputedStyle(node);
