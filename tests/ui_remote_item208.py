@@ -192,37 +192,75 @@ def check_focus(browser):
 
 
 def switch_samples(page):
-    return page.evaluate("""()=>{
-      const layer=document.querySelector('#switchMotion'),hand=layer.querySelector('svg');
+    return page.evaluate("""async()=>{
+      const layer=document.querySelector('#switchMotion'),hand=layer.querySelector('.switch-hand');
+      const slit=layer.querySelector('.switch-seam'),shadow=layer.querySelector('.switch-shadow');
+      const shadowInk=shadow.querySelector('.switch-shadow-ink'),shadowHand=shadow.querySelector('.switch-shadow-hand');
       const icon=layer.querySelector('.switch-symbol'),stage=document.querySelector('#stage');
       const tray=document.querySelector('#filmstripTray'),source=tray.querySelector('.app-slide[aria-pressed="true"] .win-icon');
       const sourceAnimation=tray.getAnimations().find(a=>a.effect.getKeyframes()[0]['--switch-source-opacity']!==undefined);
-      const animations=[hand.getAnimations()[0],icon.getAnimations()[0],sourceAnimation];
+      const cue=layer.getAnimations()[0],animations=[...layer.getAnimations({subtree:true}),sourceAnimation];
       const times=animations.map(a=>a.currentTime),samples={};
       const seam=tray.getBoundingClientRect().top,f=stage.getBoundingClientRect();
       const matrix=el=>new DOMMatrix(getComputedStyle(el).transform);
       // Sample exact moments on the active timeline, then restore playback.
       try {
-        for(const t of [.14,.27,.34,.47,.54,.61,.67,.72,.75,.775,.9]){
-          for(const animation of animations)animation.currentTime=t*animation.effect.getTiming().duration;
+        for(const animation of animations)animation.pause();
+        for(const t of [0,.08,.14,.27,.34,.47,.54,.61,.67,.72,.75,.775,.9,.97]){
+          for(const animation of animations){
+            if(animation!==cue)animation.currentTime=t*animation.effect.getTiming().duration;
+          }
+          // Let the production wrist tracker consume the sampled compositor pose.
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
           const h=matrix(hand),a=matrix(icon),box=icon.getBoundingClientRect();
+          const slitBox=slit.getBoundingClientRect(),p=matrix(slit);
           samples[t]={handX:h.m41,handY:h.m42,iconX:a.m41,iconY:a.m42,
             iconTop:box.top,iconHeight:box.height,scaleY:Math.hypot(a.c,a.d),handScaleY:Math.hypot(h.c,h.d),
             opacity:Number(getComputedStyle(icon).opacity),originalOpacity:Number(getComputedStyle(source).opacity),
-            handOpacity:Number(getComputedStyle(hand).opacity),seam,frameBottom:f.bottom};
+            handOpacity:Number(getComputedStyle(hand).opacity),seam,frameBottom:f.bottom,
+            slitX:p.m41,slitWidth:slitBox.width,slitY:slitBox.top+slitBox.height/2,
+            slitOpacity:Number(getComputedStyle(slit).opacity),shadowOpacity:Number(getComputedStyle(shadowInk).opacity),
+            matchedShadow:getComputedStyle(hand).transform===getComputedStyle(shadowHand).transform};
         }
       } finally {
-        animations.forEach((animation,i)=>animation.currentTime=times[i]);
+        animations.forEach((animation,i)=>{animation.currentTime=times[i];animation.play()});
       }
       return samples;
     }""")
 
 
+def expect_switch_clean(page):
+    expect(page.locator('#switchMotion')).to_be_hidden()
+    expect(page.locator('.switch-seam')).to_have_attribute('hidden', '')
+    expect(page.locator('.switch-shadow')).to_have_attribute('hidden', '')
+    expect(page.locator('.switch-symbol')).to_be_empty()
+    expect(page.locator('#choices .switch-source')).to_have_count(0)
+    assert page.evaluate("""()=>{
+      const layer=document.querySelector('#switchMotion'),plane=document.querySelector('#plane');
+      return !layer.getAnimations({subtree:true}).length &&
+        !layer.style.getPropertyValue('--wrist-seam') &&
+        !layer.querySelector(':is(.switch-seam,.switch-shadow,.switch-shadow-hand)[style]') &&
+        !plane.classList.contains('switch-concealed') && getComputedStyle(plane).clipPath==='none';
+    }""")
+
+
+def expect_hand_artwork(page, theme):
+    path = page.locator('#switchHandArt path')
+    expect(path).to_have_css('fill', 'rgb(0, 0, 0)')
+    expect(path).to_have_css('stroke', 'rgb(213, 213, 213)' if theme == 'dark' else 'none')
+    assert path.evaluate('(path)=>{const b=path.getBBox(); return b.width>118&&b.height>200}')
+    expect(page.locator('.switch-shadow-hand')).to_have_css('filter', 'blur(2.6px)')
+    expect(page.locator('.switch-shadow')).to_have_css('opacity', '0.67' if theme == 'dark' else '0.24')
+    assert page.locator('.switch-shadow').evaluate("shadow=>getComputedStyle(shadow).clipPath.startsWith('inset(')")
+
+
 def check_switch(browser):
     with workspace(browser) as (page, host):
         host.frame_delay = .28
+        expect_switch_clean(page)
         choose(page, 'Browser', 'chrome', open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
+        expect_hand_artwork(page, 'light')
         motion = switch_samples(page)
         assert motion['0.14']['handX'] - motion['0.27']['handX'] > 68, motion
         assert motion['0.47']['handX'] - motion['0.27']['handX'] > 145, motion
@@ -239,6 +277,15 @@ def check_switch(browser):
         assert charge['iconY']-fast['iconY'] > 56, motion  # More than 56 CSS px in the first 40 ms of the throw.
         assert crossing['iconTop'] < crossing['seam'] and crossing['handY'] < crossing['frameBottom'], motion
         assert motion['0.9']['handOpacity'] < .1 and motion['0.9']['iconY'] < crossing['iconY'], motion
+        start, opening, left, right, peak, end = (
+            motion[t] for t in ('0','0.08','0.27','0.47','0.75','0.97'))
+        assert start['slitWidth'] == start['slitOpacity'] == start['shadowOpacity'] == 0, motion
+        assert 0 < opening['slitWidth'] < left['slitWidth'], motion
+        assert peak['slitWidth'] > left['slitWidth']*1.2 and peak['slitOpacity'] > left['slitOpacity'], motion
+        assert right['slitX'] - left['slitX'] > 145 and abs(peak['slitY']-peak['seam']) < 1, motion
+        assert all(abs(stop['slitX']-stop['handX']) < 2 for stop in (left,right)), motion
+        assert charge['shadowOpacity'] > .9 and all(pose['matchedShadow'] for pose in motion.values()), motion
+        assert fast['shadowOpacity'] == end['shadowOpacity'] == end['slitWidth'] == end['slitOpacity'] == 0, motion
 
         page.evaluate("""()=>{
           const layer=document.querySelector('#switchMotion'),tray=document.querySelector('#filmstripTray');
@@ -262,23 +309,30 @@ def check_switch(browser):
         expect(page.locator('.switch-symbol')).to_have_text('B')
         page.evaluate('()=>heldThrow.forEach(animation=>animation.play())')
 
-        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect_switch_clean(page)
         expect(original).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Browser')
         assert host.targets[-1] == 'chrome'
 
         choose(page, 'Notes', 'orca', open_picker=True)
-        page.evaluate("window.previousHand=document.querySelector('.switch-hand').getAnimations()[0]")
+        page.evaluate("""window.previousArtwork=document.querySelector('#switchMotion').getAnimations({subtree:true})""")
         choose(page, 'Terminal', 'fixture')
-        assert page.evaluate("""previousHand.playState==='idle' &&
-          document.querySelector('.switch-hand').getAnimations().length===1""")
-        expect(page.locator('#switchMotion')).to_be_hidden()
+        assert page.evaluate("""previousArtwork.length>=6 &&
+          previousArtwork.every(animation=>animation.playState==='idle') &&
+          document.querySelector('.switch-hand').getAnimations().length===1 &&
+          document.querySelector('.switch-shadow-hand').getAnimations().length===1""")
+        expect_switch_clean(page)
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Terminal')
         assert host.targets[-1] == 'fixture'
-        expect(page.locator('#switchMotion .switch-symbol')).to_be_empty()
-        print('hand stops, horizontal travel, attachment overlap, throw and rapid retarget passed', flush=True)
+        print('hand, wrist tracking, peak glow, paper shadow, complete cleanup and rapid retarget passed', flush=True)
+    with workspace(browser, theme='dark') as (page, host):
+        choose(page, 'Browser', 'chrome', open_picker=True)
+        expect(page.locator('#switchMotion')).to_be_visible()
+        expect_hand_artwork(page, 'dark')
+        expect(page.locator('.switch-seam-halo')).to_have_css('opacity', '0.58')
+        expect_switch_clean(page)
     with workspace(browser, theme='dark', reduced='reduce') as (page, host):
         host.frame_delay = .18
         page.evaluate("""()=>{
@@ -290,7 +344,7 @@ def check_switch(browser):
           };
         }""")
         choose(page, 'Browser', 'chrome', open_picker=True)
-        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect_switch_clean(page)
         expect(page.locator('#filmstripTray')).to_be_hidden()
         page.wait_for_function("()=>pictureAnimations.length===1")
         assert page.evaluate('()=>pictureAnimations') == [dict(duration=120, frames=[dict(opacity=0), dict(opacity=1)])]
@@ -306,27 +360,31 @@ def check_reduced_motion_mid_switch(browser):
             choose(page, 'Browser', 'chrome', open_picker=True)
             page.wait_for_function("""duringReveal=>{
               const plane=document.querySelector('#plane');
-              const [hand]=document.querySelector('.switch-hand').getAnimations();
+              const layer=document.querySelector('#switchMotion');
+              const [hand]=layer.querySelector('.switch-hand').getAnimations();
               const [reveal]=plane.getAnimations();
               if(!hand)return false;
               if(duringReveal ? !reveal||getComputedStyle(plane).clipPath==='none'
                               : !plane.classList.contains('switch-concealed'))return false;
 
               // Hold the current frame so elapsed time cannot end either animation.
-              hand.pause();
+              const artwork=layer.getAnimations({subtree:true});
+              for(const animation of artwork)animation.pause();
               reveal?.pause();
-              window.interruptedSwitch={hand,reveal};
+              window.interruptedSwitch={artwork,reveal};
               return true;
             }""", arg=during_reveal)
             page.emulate_media(reduced_motion='reduce')
-            expect(page.locator('#switchMotion')).to_be_hidden()
-            expect(page.locator('#choices .switch-source')).to_have_count(0)
-            assert page.evaluate("""()=>{
-              const {hand,reveal}=interruptedSwitch,plane=document.querySelector('#plane');
+            expect_switch_clean(page)
+            state = page.evaluate("""()=>{
+              const {artwork,reveal}=interruptedSwitch,plane=document.querySelector('#plane');
               const style=getComputedStyle(plane);
-              return hand.playState==='idle'&&(!reveal||reveal.playState==='idle')&&
-                !plane.getAnimations().length&&style.clipPath==='none'&&style.opacity==='1';
+              return {artwork:artwork.map(animation=>animation.playState),reveal:reveal?.playState??null,
+                activeReveals:plane.getAnimations().length,clip:style.clipPath,opacity:style.opacity};
             }""")
+            assert len(state['artwork']) >= 5 and set(state['artwork']) == {'idle'}, state
+            assert state['reveal'] == ('idle' if during_reveal else None), state
+            assert state['activeReveals'] == 0 and state['clip'] == 'none' and state['opacity'] == '1', state
             expect(page.locator('#keyboard')).to_be_enabled()
     print('enabling reduced motion mid-switch cancels the hand and reveals the full picture immediately', flush=True)
 

@@ -190,20 +190,32 @@ const $=s=>document.querySelector(s);
 export function windowSwitch(close){
   const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
   const wrist=layer.querySelector('.switch-wrist'),hand=wrist.querySelector('.switch-hand');
+  const art=hand.querySelector('#switchHandArt'),slit=layer.querySelector('.switch-seam');
+  const shadow=layer.querySelector('.switch-shadow');
+  const shadowInk=shadow.firstElementChild,shadowHand=shadowInk.firstElementChild;
   const symbol=layer.querySelector('.switch-symbol');
   let session,reveal;
-  function removeArtwork(){
+  function removeArtwork(s){
+    cancelAnimationFrame(s?.seamFrame);
+    for(const animation of s?.animations||[])animation.cancel();
+    if(s)s.animations=[];
     layer.hidden=true;
+    layer.style.removeProperty('--wrist-seam');
+    slit.setAttribute('hidden','');
+    shadow.hidden=true;
+    for(const element of [hand,shadow,shadowHand,slit,symbol])element.removeAttribute('style');
     symbol.replaceChildren();
     delete tray.dataset.switchSource;
     $('#choices .switch-source')?.classList.remove('switch-source');
   }
-  function cancel(){
-    for(const animation of session?.animations||[])animation.cancel();
-    session=null;
+  function clearReveal(){
     reveal?.cancel();reveal=null;
     plane.classList.remove('switch-concealed');
-    removeArtwork();
+  }
+  function cancel(){
+    removeArtwork(session);
+    session=null;
+    clearReveal();
   }
   function showPicture(s){
     plane.classList.remove('switch-concealed');
@@ -227,12 +239,42 @@ export function windowSwitch(close){
   });
   reducedMotion.addEventListener('change',()=>{
     if(!reducedMotion.matches||!session?.hand)return;
-    for(const animation of session.animations)animation.cancel();
     session.hand=false;
-    removeArtwork();
+    removeArtwork(session);
     release(session);
-    reveal?.cancel();reveal=null;
+    clearReveal();
   });
+  function followSeam(s,sweep,box,seam){
+    const seamY=box.top+seam;
+    const ease=(time,start,end)=>{
+      const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
+      return t*t*(3-2*t);
+    };
+    let entered=null,lastTime;
+    function draw(){
+      if(session!==s||!s.hand||layer.hidden)return;
+      const time=sweep.currentTime??0;
+      if(time<lastTime)entered=null;
+      if(time!==lastTime){
+        const matrix=art.getScreenCTM();
+        if(matrix){
+          // Follow the traced forearm where its centerline meets the paper, including during tilt.
+          const upper=new DOMPoint(91.9,32).matrixTransform(matrix);
+          const lower=new DOMPoint(92,104).matrixTransform(matrix);
+          const x=upper.x+(lower.x-upper.x)*(seamY-upper.y)/(lower.y-upper.y)-box.left;
+          if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=seamY)entered=time;
+          const age=entered===null?-1:time-entered;
+          const flash=age<0?0:ease(age,-9,13)*(1-ease(age,37,98));
+          const open=ease(time,16,115)*(1-ease(time,805,951));
+          slit.style.transform=`translateX(${x}px) scaleX(${open*(1+.29*flash)})`;
+          slit.style.opacity=Math.min(1,open*(.94+.12*flash));
+          lastTime=time;
+        }
+      }
+      s.seamFrame=requestAnimationFrame(draw);
+    }
+    draw();
+  }
   function play(id,badge){
     const previous=layer.hidden?null:{
       transform:getComputedStyle(hand).transform,
@@ -258,6 +300,11 @@ export function windowSwitch(close){
     const height=size*148/152;
     Object.assign(hand.style,{width:size+'px',left:-size/2+'px',top:-height+'px'});
     layer.style.setProperty('--wrist-seam',seam+'px');
+    const paper=getComputedStyle(tray);
+    shadow.style.clipPath=`inset(${seam}px ${Math.max(0,box.right-sheet.right)}px ${Math.max(0,box.bottom-sheet.bottom)}px ${Math.max(0,sheet.left-ox)}px round ${paper.borderTopLeftRadius} ${paper.borderTopRightRadius} 0 0)`;
+    Object.assign(shadowHand.style,{width:size+'px',left:(-size/2+2.1)+'px',top:(-height+4.1)+'px'});
+    slit.removeAttribute('hidden');
+    shadow.hidden=false;
     const clone=badge.cloneNode(true);
     const badgeStyle=getComputedStyle(badge);
     Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
@@ -288,12 +335,19 @@ export function windowSwitch(close){
     const throwStart={...charge,offset:.68,easing:whip};
     const crossing=pose(detach,swingX,swingY,8,1,whip);
     const flight=1000,options={duration:flight,fill:'both'};
-    const sweep=hand.animate([
+    const handFrames=[
       first,pose(.14,cx,seam+49,0),
       pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
       pose(.445,cx+side,feel-7,0),pose(.47,cx+side,feel,0),pose(.54,cx+side,feel,0),
       contact,stretch(charge,1.055,.95),stretch(throwStart,1.055,.95),stretch(crossing,.965,1.05),
       pose(.85,swingX+8,raisedSeam-6,-7,0),pose(1,cx,tuck,0,0)
+    ];
+    const sweep=hand.animate(handFrames,options);
+    // Use the same compositor timeline for the paper shadow, so it cannot lag behind the hand.
+    const shade=shadowHand.animate(handFrames,options);
+    const shadeContact=shadowInk.animate([
+      {offset:0,opacity:0},{offset:.067,opacity:0,easing:'ease-out'},{offset:.155,opacity:1},
+      {offset:.675,opacity:1,easing:'ease-in'},{offset:.701,opacity:0},{offset:1,opacity:0}
     ],options);
     const toss=symbol.animate([
       pose(0,attach,grip,0,0),pose(.607,attach,grip,0,0),contact,
@@ -303,23 +357,24 @@ export function windowSwitch(close){
       stretch(pose(1,landX,landY,0,0),1.78,1.64)
     ],options);
     const edge=wrist.animate([
-      {offset:0,clipPath:`inset(${seam}px 0 0)`,'--hand-edge':0},
-      {offset:.68,clipPath:`inset(${seam}px 0 0)`,'--hand-edge':0},
-      {offset:.75,clipPath:`inset(${raisedSeam}px 0 0)`,'--hand-edge':1.35},
-      {offset:1,clipPath:`inset(${raisedSeam}px 0 0)`,'--hand-edge':1.35}
+      {offset:0,clipPath:`inset(${seam}px 0 0)`},
+      {offset:.68,clipPath:`inset(${seam}px 0 0)`},
+      {offset:.75,clipPath:`inset(${raisedSeam}px 0 0)`},
+      {offset:1,clipPath:`inset(${raisedSeam}px 0 0)`}
     ],options);
     const source=tray.animate([
       {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
       {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
     ],options);
     const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach});
-    s.animations.push(sweep,toss,edge,source,cue);
+    s.animations.push(sweep,shade,shadeContact,toss,edge,source,cue);
+    followSeam(s,sweep,box,seam);
     cue.finished.then(()=>release(s),()=>{});
     sweep.finished.then(()=>{
       if(session===s){
-        removeArtwork();
-        for(const animation of s.animations)animation.cancel();
-        s.animations=[];
+        s.hand=false;
+        removeArtwork(s);
+        clearReveal();
       }
     },()=>{});
   }
