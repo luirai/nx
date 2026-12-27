@@ -20,19 +20,26 @@ from browser_session import browser_session
 
 # ChatGPT app icon from OpenAI Help Center article 20001723.
 # FlClash app icon extracted from the installed FlClash executable.
+# Orca app icon from the installed Orca resources.
 def fixture_icon(app):
     data = (Path(__file__).with_name('fixtures') / f'item211-{app}.png').read_bytes()
     return 'data:image/png;base64,' + base64.b64encode(data).decode()
 
 
-def assert_app_icon(badge, radius='8px'):
-    expect(badge.locator('canvas')).to_be_visible()
+def assert_app_icon(badge, radius='25%'):
+    artwork = badge.locator('canvas')
+    expect(artwork).to_be_visible()
     expect(badge).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
     expect(badge).to_have_css('border-radius', radius)
+    expect(badge).to_have_css('overflow', 'hidden')
     expect(badge).to_have_css('border-width', '0px')
     expect(badge).to_have_css('box-shadow', 'none')
-    expect(badge.locator('canvas')).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-    expect(badge.locator('canvas')).to_have_css('object-fit', 'contain')
+    expect(artwork).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
+    expect(artwork).to_have_css('object-fit', 'cover')
+    assert badge.evaluate("""el=>{
+      const image=el.querySelector('canvas');
+      return el.clientWidth===image.clientWidth&&el.clientHeight===image.clientHeight;
+    }""")
 
 
 def assert_eye_clearance(frames):
@@ -85,12 +92,14 @@ def shoot(page):
     return Image.open(BytesIO(page.screenshot())).convert('RGB')
 
 
-def montage(images, path):
+def montage(images, path, columns=None):
     width, height = images[0].size
-    canvas = Image.new('RGB', (width * len(images), height))
-    for column, image in enumerate(images):
+    columns = columns or len(images)
+    canvas = Image.new('RGB', (width * columns, height * math.ceil(len(images) / columns)))
+    for index, image in enumerate(images):
         assert image.size == (width, height)
-        canvas.paste(image, (width * column, 0))
+        row, column = divmod(index, columns)
+        canvas.paste(image, (width * column, height * row))
     canvas.save(path)
 
 
@@ -294,7 +303,7 @@ def check_bar_morph(page, take_shots):
     })""")
     settle(shape)
     assert 96 <= pill.bounding_box()['width'] < 160
-    assert pill.bounding_box()['height'] == 28
+    assert pill.bounding_box()['height'] == 30
     expect(pill).to_have_text('文件已发送')
     expect(pill.locator('.ico')).to_be_visible()
     if take_shots:
@@ -1330,6 +1339,35 @@ def check_theme_and_tray(browser, output=None):
     try:
         toggle = page.locator('#homeTheme')
         gear = page.locator('#homeSettings')
+        tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash',
+                    'iconDataUrl': fixture_icon('flclash')}
+        windows = [
+            {**CATALOG['windows'][0], 'app': 'ChatGPT', 'iconPngHd': fixture_icon('chatgpt').split(',')[1]},
+            {**CATALOG['windows'][1], 'app': 'Orca', 'label': 'ChatGPTnx',
+             'iconPngHd': fixture_icon('orca').split(',')[1]},
+        ]
+        listing = {**CATALOG, 'windows': windows, 'trayApps': [tray_app], 'continuity': 'v1'}
+        page.evaluate('deliver', listing)
+        home = page.locator('#windowHome')
+        row = page.locator('#choices [data-target="tray:flclash"]')
+        search = page.locator('#windowSearch')
+        pill = page.locator('#dynamicPill')
+
+        def check_home_icons():
+            settle(home)
+            expect(home.locator('.app-caption')).to_have_text('ChatGPT')
+            for name in ('ChatGPT', 'Orca', 'FlClash'):
+                assert_app_icon(home.get_by_role('button', name=f'{name}，1 个窗口').locator('.win-icon'))
+            carousel_photo = shoot(page) if output else None
+            home.locator('.window-find').tap()
+            for target in ('editor', 'browser', 'tray:flclash'):
+                assert_app_icon(page.locator(f'#choices [data-target="{target}"] .win-icon'))
+            settle(home)
+            if output:
+                photos.extend((carousel_photo, shoot(page)))
+            search.press('Escape')
+            expect(home.locator('.app-wheel')).to_be_visible()
+
         settle(page.locator('.c-top'))
         metrics = page.locator('.home-actions > button').evaluate_all("""buttons=>buttons.map(button=>{
           const svg=button.querySelector('svg'),box=button.getBoundingClientRect(),ink=svg.getBoundingClientRect();
@@ -1339,15 +1377,15 @@ def check_theme_and_tray(browser, output=None):
         assert metrics[0][1] == metrics[1][1] and metrics[1][0] - metrics[0][0] == 44, metrics
         expect(toggle).to_have_attribute('aria-label', '切换到深色')
         settle(page.locator('.c-top'))
-        photos = [shoot(page)] if output else []
+        photos = []
+        check_home_icons()
         toggle.tap()
         expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
         expect(toggle).to_have_attribute('aria-label', '切换到浅色')
         assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == 'dark'
+        check_home_icons()
         if output:
-            settle(page.locator('#screen'))
-            photos.append(shoot(page))
-            montage(photos, output / '01-landing-theme-toggle.png')
+            montage(photos, output / '01-landing-theme-toggle.png', columns=2)
         gear.tap()
         settings = page.locator('#overlaySheet')
         expect(settings.locator('#theme [data-value=dark]')).to_have_attribute('aria-checked', 'true')
@@ -1356,13 +1394,6 @@ def check_theme_and_tray(browser, output=None):
         expect(toggle).to_have_attribute('aria-label', '切换到深色')
         expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
 
-        tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash',
-                    'iconDataUrl': fixture_icon('flclash')}
-        listing = {**CATALOG, 'trayApps': [tray_app], 'continuity': 'v1'}
-        page.evaluate('deliver', listing)
-        row = page.locator('#choices [data-target="tray:flclash"]')
-        search = page.locator('#windowSearch')
-        pill = page.locator('#dynamicPill')
         page.locator('#windowHome .window-find').tap()
         search.fill('不匹配')
         expect(row).to_have_count(0)
@@ -1380,6 +1411,7 @@ def check_theme_and_tray(browser, output=None):
         expect(pill).to_have_text('应用暂无可用窗口')
         search.fill('远程协作方案')
         stage(page)
+        assert_app_icon(page.locator('#activeIcon .win-icon'))
         page.locator('#pick').tap()
         page.locator('#filmstripTray .window-find').tap()
         search.fill('托盘')
@@ -1411,7 +1443,22 @@ def check_notification_island(browser, output=None):
         path = page.locator('#seamMouth path')
         wait_bar(page, '#split', 28, 4)
         expect(pill).to_be_hidden()
-        photos = [shoot(page)] if output else []
+        photos = {'light': [], 'dark': []}
+
+        def capture_tier():
+            if not output:
+                return
+            for theme in photos:
+                page.emulate_media(color_scheme=theme)
+                expect(page.locator('html')).to_have_attribute('data-appearance', theme)
+                settle(island)
+                grip = page.locator('#split').bounding_box()
+                image = shoot(page)
+                assert image.width == 780
+                seam = round((grip['y'] + grip['height'] / 2) * 2)
+                photos[theme].append(image.crop((0, seam - 104, image.width, seam + 186)))
+
+        capture_tier()
         page.evaluate("""async build=>{
           const {announcePill}=await import(`/assets/${build}/surface.js?v=${build}`);
           window.postFile=()=>announcePill({text:'文件已发送',icon:'file',feel:'smile'});
@@ -1427,8 +1474,10 @@ def check_notification_island(browser, output=None):
         page.evaluate("document.querySelector('#islandShape').getAnimations().forEach(a=>a.play())")
         settle(island)
         expect(pill).to_have_text('文件已发送')
-        if output:
-            photos.append(shoot(page))
+        assert 96 <= pill.bounding_box()['width'] < 160
+        expect(pill).to_have_css('height', '30px')
+        expect(pill).to_have_css('border-radius', '999px')
+        capture_tier()
 
         def lock(protection=1):
             page.evaluate('deliver', {'type': 'targetStatus', 'windowId': 'editor', 'targetState': 'protected',
@@ -1436,9 +1485,8 @@ def check_notification_island(browser, output=None):
                                      'hostInstanceId': 'fixture'})
         lock('elevated_window')
         expect(pill).to_contain_text('需管理员权限')
-        if output:
-            settle(island)
-            photos.append(shoot(page))
+        expect(pill).to_have_css('height', '30px')
+        capture_tier()
         notification = {'type': 'hostNotification', 'id': 'notification', 'app': 'ChatGPT',
                         'body': ('远程协作材料已经整理完成，点此打开文档。' * 11)[:200],
                         'windowId': 'browser', 'iconDataUrl': fixture_icon('chatgpt')}
@@ -1448,29 +1496,63 @@ def check_notification_island(browser, output=None):
         page.evaluate('deliver', {'type': 'pong', 'targetState': 'capture_wait',
                                  'hostInstanceId': 'fixture', 'statusSeq': 2})
         expect(pill.locator('.pill-app')).to_have_text('ChatGPT')
-        assert_app_icon(pill.locator('.pill-icon'))
-        settle(island)
-        geometry = pill.evaluate("""node=>{
-          const r=node.getBoundingClientRect(),paper=document.getElementById('bar').getBoundingClientRect();
-          const summary=node.querySelector('.pill-summary'),styles=getComputedStyle(summary);
-          const icon=node.querySelector('.pill-icon').getBoundingClientRect();
-          return {width:r.width,height:r.height,limit:Math.min(300,paper.width-56),
-            left:r.left-paper.left,right:paper.right-r.right,clamp:styles.webkitLineClamp,
-            clipped:summary.scrollHeight>summary.clientHeight,icon:icon.width};
-        }""")
-        assert 52 <= geometry['height'] <= 76 and geometry['width'] <= geometry['limit'], geometry
-        assert min(geometry['left'], geometry['right']) >= 28, geometry
-        assert pill.evaluate("""node=>{
-          const bar=document.getElementById('bar'),paper=bar.getBoundingClientRect(),r=node.getBoundingClientRect();
-          const radius=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
-          const clearance=8,depth=r.top-paper.top-clearance;
-          const edge=Math.min(r.left-paper.left,paper.right-r.right)-clearance;
-          return edge>=0&&depth>=0&&Math.hypot(Math.max(0,radius-edge),Math.max(0,radius-depth))<=radius;
-        }""")
-        assert geometry['clamp'] == '2' and geometry['clipped'] and 26 <= geometry['icon'] <= 28, geometry
-        if output:
-            photos.append(shoot(page))
-            montage(photos, output / '02-dynamic-island-tiers.png')
+
+        def check_rich(long):
+            assert_app_icon(pill.locator('.pill-icon'), '10px')
+            settle(island)
+            expect(pill).to_have_css('border-radius', '20px')
+            expect(shape).to_have_css('border-radius', '20px')
+            title, summary = pill.locator('.pill-app'), pill.locator('.pill-summary')
+            for element, props in ((title, {'font-size': '13px', 'font-weight': '600', 'line-height': '16.25px',
+                                            'text-overflow': 'ellipsis'}),
+                                   (summary, {'font-size': '12px', 'font-weight': '400', 'line-height': '16.2px',
+                                              'margin-top': '2px', '-webkit-line-clamp': '2'})):
+                for name, value in props.items():
+                    expect(element).to_have_css(name, value)
+            geometry = pill.evaluate("""node=>{
+              const bar=document.getElementById('bar'),paper=bar.getBoundingClientRect();
+              const r=node.getBoundingClientRect(), s=node.querySelector('.pill-summary');
+              const copy=s.parentElement.getBoundingClientRect();
+              const icon=node.querySelector('.pill-icon').getBoundingClientRect();
+              const arch=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
+              const radius=parseFloat(getComputedStyle(node).borderTopLeftRadius);
+              const gutter=Math.min(r.left-paper.left,paper.right-r.right),clearance=8;
+              const safe=Array.from({length:91},(_,degree)=>{
+                const angle=degree*Math.PI/180;
+                const x=gutter+radius*(1-Math.cos(angle))-clearance;
+                const y=r.top-paper.top+radius*(1-Math.sin(angle))-clearance;
+                return x>=0&&y>=0&&Math.hypot(Math.max(0,arch-x),Math.max(0,arch-y))<=arch;
+              }).every(Boolean);
+              return {width:r.width,height:r.height,limit:Math.min(292,paper.width-56),gutter,
+                safe,
+                clipped:s.scrollHeight>s.clientHeight,lines:Math.round(s.clientHeight/16.2),
+                icon:[icon.width,icon.height,icon.left-r.left,copy.left-icon.right],
+                iconCenter:icon.top+icon.height/2-r.top-r.height/2};
+            }""")
+            assert 56 <= geometry['height'] <= 62 and geometry['width'] <= geometry['limit'], geometry
+            assert geometry['gutter'] >= 28 and geometry['safe'], geometry
+            assert geometry['icon'] == [36, 36, 10, 10] and abs(geometry['iconCenter']) < .01, geometry
+            assert geometry['clipped'] == long and geometry['lines'] == (2 if long else 1), geometry
+            if long:
+                assert geometry['width'] == geometry['limit'], geometry
+            else:
+                assert 200 <= geometry['width'] <= 240, geometry
+
+        check_rich(long=True)
+        for theme, fill, ink, secondary in (
+            ('light', 'rgb(22, 22, 24)', 'rgb(255, 255, 255)', 'rgba(255, 255, 255, 0.74)'),
+            ('dark', 'rgb(242, 242, 245)', 'rgb(17, 17, 20)', 'rgb(82, 82, 91)'),
+        ):
+            page.emulate_media(color_scheme=theme)
+            expect(shape).to_have_css('background-color', fill)
+            expect(pill.locator('.pill-app')).to_have_css('color', ink)
+            expect(pill.locator('.pill-summary')).to_have_css('color', secondary)
+        capture_tier()
+        page.set_viewport_size({'width': 320, 'height': 720})
+        expect(pill).to_have_css('max-width', '264px')
+        check_rich(long=True)
+        page.set_viewport_size({'width': 390, 'height': 844})
+        expect(pill).to_have_css('max-width', '292px')
 
         touch = touch_points(page)
         box = pill.bounding_box()
@@ -1483,7 +1565,19 @@ def check_notification_island(browser, output=None):
 
         page.emulate_media(color_scheme='light')
         page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果'})
-        assert_app_icon(pill.locator('.pill-icon'))
+        check_rich(long=False)
+        artwork = pill.locator('.pill-icon').bounding_box()
+        x, y = round(artwork['x'] * 2), round(artwork['y'] * 2)
+        shot = shoot(page)
+        assert shot.width == 780
+        assert max(shot.getpixel((x + 1, y + 1))) < 40
+        assert min(shot.getpixel((x + 2, y + 36))) > 240
+        if output:
+            capture_tier()
+            # Keep the short card before the long card for both themes.
+            for images in photos.values():
+                images[-2], images[-1] = images[-1], images[-2]
+            montage(photos['light'] + photos['dark'], output / '02-dynamic-island-tiers.png', columns=5)
         page.emulate_media(color_scheme='dark')
         page.evaluate('deliver', {**notification, 'iconDataUrl': None})
         expect(pill.locator('.pill-icon')).to_have_text('C')
@@ -1493,7 +1587,7 @@ def check_notification_island(browser, output=None):
           for(const el of document.querySelectorAll('#islandShape,#dynamicPill'))
             for(const anim of el.getAnimations()){anim.pause();anim.currentTime=1}
         }""", {**notification, 'body': '任务已完成，点击查看结果'})
-        assert_app_icon(pill.locator('.pill-icon'))
+        assert_app_icon(pill.locator('.pill-icon'), '10px')
         assert pill.evaluate("""el=>{
           const r=el.getBoundingClientRect();
           return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===el&&
@@ -1505,7 +1599,7 @@ def check_notification_island(browser, output=None):
         expect(pill).to_be_hidden()
         expect(page.locator('#switchMotion')).to_be_visible()
         page.wait_for_function('()=>heldSwitch')
-        assert_app_icon(page.locator('.switch-symbol .pill-icon'))
+        assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
         assert_eye_clearance(sample_held_hand(page))
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
@@ -1524,19 +1618,37 @@ def check_notification_island(browser, output=None):
         cdp = context.new_cdp_session(page)
         recording = []
         if output:
+            capturing = False
+            viewport = page.viewport_size
+            clip = {'x': 0, 'y': 0, **viewport, 'scale': page.evaluate('devicePixelRatio')}
+
             def capture(frame):
-                cdp.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
-                recording.append((frame['metadata']['timestamp'], base64.b64decode(frame['data'])))
+                nonlocal capturing
+                try:
+                    if not capturing:
+                        capturing = True
+                        try:
+                            # Screencast supplies compositor timestamps at CSS resolution.
+                            # Capture directly from the surface to keep both device pixels.
+                            pixels = cdp.send('Page.captureScreenshot', {'format': 'png', 'clip': clip})['data']
+                            recording.append((frame['metadata']['timestamp'], base64.b64decode(pixels)))
+                        finally:
+                            capturing = False
+                finally:
+                    cdp.send('Page.screencastFrameAck', {'sessionId': frame['sessionId']})
+
             cdp.on('Page.screencastFrame', capture)
-            cdp.send('Page.startScreencast', {'format': 'png', 'maxWidth': 580, 'maxHeight': 1240})
+            cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 25, 'maxWidth': 195,
+                                             'maxHeight': 422, 'everyNthFrame': 2})
 
         if output:
             page.wait_for_timeout(170)
             page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果',
                                       'windowId': 'terminal'})
             settle(island)
+            page.wait_for_timeout(220)
             pill.tap()
-            assert_app_icon(page.locator('.switch-symbol .pill-icon'))
+            assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
             finish_switch('terminal', 13)
         page.evaluate("()=>{window.oldControl=ctl;ctl.onclose({code:1006})}")
         expect(pill).to_have_text('正在重连电脑…')
@@ -1553,7 +1665,10 @@ def check_notification_island(browser, output=None):
         expect(pill).to_have_text('电脑已锁定')
         if output:
             page.wait_for_timeout(480)
+            cdp.remove_listener('Page.screencastFrame', capture)
             cdp.send('Page.stopScreencast')
+            page.wait_for_timeout(100)
+            assert Image.open(BytesIO(recording[0][1])).size == (780, 1688)
             save_feel_loop(recording, output / '03-mouth-expressions-loop.gif')
         assert not errors, errors
     finally:

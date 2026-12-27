@@ -84,7 +84,7 @@ async function decodeIcon(encoded,small=false){
       if(Math.max(pixels[i],pixels[i+1],pixels[i+2])<88)ink+=a;
     }
     if(!covered)return;
-    const contrast=covered>=edge*edge*244?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
+    const contrast=covered>=edge*edge*128?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
     return {canvas,contrast};
   }finally{
     image?.close?.();
@@ -122,7 +122,7 @@ function dynamicPill(){
     const y=landing?bounds.top-82:grip.height&&surface!==pad?grip.top+grip.height/2+4:bounds.top+12;
     island.style.setProperty('--island-x',center-page.left+'px');
     island.style.setProperty('--island-y',Math.max(safeTop+8,Math.min(y-page.top,page.height-84))+'px');
-    island.style.setProperty('--island-max',Math.max(0,Math.min(300,width-56))+'px');
+    island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-56))+'px');
   }
   function animateMouth(feel){
     expression?.cancel();
@@ -849,7 +849,7 @@ export function windowSwitch(close,restoreTarget){
     shadow.hidden=false;
     const clone=badge.cloneNode(true);
     const badgeStyle=getComputedStyle(badge);
-    Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:'8px'});
+    Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
     const pixels=badge.querySelector('canvas');
     if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
     symbol.replaceChildren(clone);
@@ -1119,6 +1119,7 @@ export function directory(select){
       if(!image||!badge.isConnected)return;
       const canvas=image.canvas.cloneNode();
       canvas.getContext('2d').drawImage(image.canvas,0,0);
+      badge.classList.add('has-artwork');
       if(image.contrast)badge.classList.add(image.contrast);
       badge.classList.remove('fallback');
       badge.replaceChildren(canvas);
