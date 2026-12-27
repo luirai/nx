@@ -216,20 +216,21 @@ def check_stale_press(browser):
         context.close()
 
 
-def check_short(browser, width, height, ime):
-    context, page, errors = setup(browser, 'dark', width, height)
+def check_short(browser, width, height, ime, *, theme='dark', bubble=True):
+    context, page, errors = setup(browser, theme, width, height)
     try:
         stage(page)
         page.locator('#keyboard').tap()
         viewport(page, ime)
-        notify(page)
+        if bubble:
+            notify(page)
         for state in ('empty', 'draft', 'shortcuts'):
             if state == 'draft':
                 page.locator('#systemText').fill(DRAFT)
             elif state == 'shortcuts':
                 page.locator('#fnKey').tap()
             page.evaluate('()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
-            shape = geometry(page, True, width > height)
+            shape = geometry(page, bubble, width > height)
             # CSS scales every radius down if any opposing pair exceeds its edge.
             # A computed top-left radius on its own does not catch this.
             data = page.evaluate("""()=>{
@@ -262,6 +263,24 @@ def check_short(browser, width, height, ime):
                   return groups;
                 })""")
                 assert dots[0] == dots[1] and dots[0] >= 5, dots
+                if width > height:
+                    # Check the outermost corner of every painted pixel against
+                    # the two left quarter circles, including antialiasing.
+                    leak = page.locator('#edgeWheelLeft').evaluate("""c=>{
+                      const rail=c.getBoundingClientRect(),pad=trackpad.getBoundingClientRect();
+                      const sheet=work.getBoundingClientRect();
+                      const r=parseFloat(getComputedStyle(work,'::before').borderTopLeftRadius);
+                      const pixels=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
+                      for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){
+                        if(!pixels[(y*c.width+x)*4+3])continue;
+                        const dx=rail.left+x*rail.width/c.width-pad.left;
+                        const dy=Math.min(rail.top+y*rail.height/c.height-sheet.top,
+                          sheet.bottom-rail.top-(y+1)*rail.height/c.height);
+                        if(Math.hypot(Math.max(0,r-dx),Math.max(0,r-dy))>=r)return {r,dx,dy};
+                      }
+                      return null;
+                    }""")
+                    assert leak is None, (width, height, ime, theme, bubble, leak)
                 box = page.locator('#quickBar').bounding_box()
                 x, y = box['x'] + box['width'] - 26, box['y'] + box['height']/2
                 swipe = touch_points(page)
@@ -338,7 +357,12 @@ def check_ambience(browser, mode):
 def check_integration(browser):
     check_stale_press(browser)
     for size in ((390, 844, 220), (430, 932, 220), (320, 568, 220), (844, 390, 210), (568, 320, 180)):
-        check_short(browser, *size)
+        if size[0] > size[1]:
+            for theme in ('light', 'dark'):
+                for bubble in (False, True):
+                    check_short(browser, *size, theme=theme, bubble=bubble)
+        else:
+            check_short(browser, *size)
     print('Manual submit after fresh paint, unscaled corners and compact shortcut scroll passed')
     for mode in ('stars', 'rain', 'snow', 'clean'):
         check_ambience(browser, mode)

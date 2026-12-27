@@ -6,11 +6,32 @@ const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 
 // Presentation only: never delay cursor packets on painting or a layout read.
 function padFeedback(){
-  const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({canvas,ink:canvas.getContext('2d')}));
+  const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({
+    canvas,ink:canvas.getContext('2d'),side:canvas.dataset.side,center:0,gap:0
+  }));
   if(edges.some(({ink})=>!ink)||!window.ResizeObserver)return;
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   let width=0,height=0,position=0,goal=0,side,frame=0,last=0;
-  let pairs=5,gap=0,scale=1;
+  const work=$('#work');
+  let pairs=5;
+  function fitLeftRail(edge){
+    const r=parseFloat(getComputedStyle(work,'::before').borderTopLeftRadius);
+    if(!r||!height)return;
+    const sheet=work.getBoundingClientRect(),rail=edge.canvas.getBoundingClientRect();
+    const extra=rail.left-$('#trackpad').getBoundingClientRect().left;
+    // Inset both quarter circles by the largest lifted dot plus antialiasing.
+    // Keep a straight rail, shortening it only if it cannot fit in the canvas.
+    const clearance=5.5*1.22/2+1;
+    const inset=d=>r-Math.sqrt(Math.max(0,(r-clearance)**2-Math.max(0,r-d)**2));
+    const margin=height/2-pairs*edge.gap;
+    const room=Math.min(rail.top-sheet.top,sheet.bottom-rail.bottom)+margin;
+    edge.x=Math.max(edge.x,Math.min(width-clearance,inset(room)-extra));
+    const end=inset(edge.x+extra);
+    const top=Math.max(margin,sheet.top+end-rail.top);
+    const bottom=Math.min(height-margin,sheet.bottom-end-rail.top);
+    edge.center=(top+bottom)/2;
+    edge.gap=Math.max(0,bottom-top)/(2*pairs);
+  }
   function paint(now){
     frame=0;
     if(!width||!height)return;
@@ -18,11 +39,10 @@ function padFeedback(){
     last=now;
     const remaining=goal-position;
     position+=reduced.matches||Math.abs(remaining)<.1?remaining:remaining*(1-Math.exp(-dt/36));
-    const center=height/2;
-    for(const {canvas,ink} of edges){
+    for(const {side:name,ink,x,center,gap,scale} of edges){
       ink.clearRect(0,0,width,height);
-      const x=canvas.dataset.side==='left'?15:width-15;
-      const active=!reduced.matches&&canvas.dataset.side===side;
+      if(!gap)continue;
+      const active=!reduced.matches&&name===side;
       for(let i=-pairs;i<=pairs;i++){
         const taper=(1-Math.abs(i)/pairs)**1.12;
         const y=center+i*gap;
@@ -39,27 +59,33 @@ function padFeedback(){
   function drawTicks(edge,y=0){
     // The contact is measured from the canvas top, independent of where a
     // stroke started. Read geometry only on pointerdown, never on each move.
+    const {center,gap}=edges.find(e=>e.side===edge)||edges[0];
     const half=gap*pairs;
-    goal=height/2+Math.max(-half,Math.min(half,y-height/2));
+    goal=center+Math.max(-half,Math.min(half,y-center));
     if(edge!==side||!edge)position=goal;
     side=edge;
     if(!frame)frame=requestAnimationFrame(paint);
   }
   reduced.addEventListener('change',()=>{if(!frame)frame=requestAnimationFrame(paint)});
-  new ResizeObserver(()=>{
+  const observer=new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
     width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
     // The keyboard and shortcut row can leave just 24px for the rail.
     const compact=!$('#kbdSheet').inert&&height<78;
     pairs=compact?Math.max(2,Math.floor(height/13)):5;
-    gap=Math.min(15,height/(compact?2*pairs+2:13));
-    scale=compact?Math.min(1,gap/7):1;
-    for(const {canvas,ink} of edges){
+    const gap=Math.min(15,height/(compact?2*pairs+2:13));
+    for(const edge of edges){
+      const {canvas,ink}=edge,left=edge.side==='left';
+      edge.x=left?15:width-15;edge.center=height/2;edge.gap=gap;
+      if(left)fitLeftRail(edge);
+      edge.scale=compact?Math.min(1,edge.gap/7):1;
       canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
       ink.setTransform(dpr,0,0,dpr,0,0);
     }
     drawTicks();
-  }).observe(edges[0].canvas);
+  });
+  observer.observe(edges[0].canvas);
+  observer.observe(work);
   return {drawTicks};
 }
 
