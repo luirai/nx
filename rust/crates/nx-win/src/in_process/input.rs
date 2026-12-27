@@ -547,24 +547,72 @@ fn unicode_packet(code: u16) -> [Input; 2] {
     [key(0, code, UNICODE), key(0, code, UNICODE | UP)]
 }
 
+#[derive(Debug)]
+pub struct TextInterrupted {
+    pub utf16_units_sent: usize,
+}
+
+impl std::fmt::Display for TextInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Physical input interrupted remote text")
+    }
+}
+
+impl std::error::Error for TextInterrupted {}
+
 pub fn text(scene: &WindowScene, value: &str) -> io::Result<()> {
+    let generation = physical::generation();
+    send_text(
+        value,
+        || keyboard_recipient(scene),
+        || physical::generation() != generation || physical::blocked(),
+        send,
+    )
+}
+
+fn send_text(
+    value: &str,
+    mut recipient_at: impl FnMut() -> io::Result<isize>,
+    mut interrupted: impl FnMut() -> bool,
+    mut send: impl FnMut(&[Input]) -> io::Result<()>,
+) -> io::Result<()> {
     if value.len() > 1024 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut recipient = None;
-    for code in value.encode_utf16() {
-        let current = keyboard_recipient(scene)?;
+    let mut utf16_units_sent = 0;
+    let interrupt = |utf16_units_sent| {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            TextInterrupted { utf16_units_sent },
+        )
+    };
+    for character in value.chars() {
+        if interrupted() {
+            return Err(interrupt(utf16_units_sent));
+        }
+        let current = recipient_at()?;
         if recipient
             .replace(current)
             .is_some_and(|prior| prior != current)
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let packet = unicode_packet(code);
-        if let Err(error) = send(&packet) {
-            let _ = send(&packet[1..]);
+        let mut codes = [0; 2];
+        let units = character.encode_utf16(&mut codes);
+        let [first_down, first_up] = unicode_packet(units[0]);
+        let [second_down, second_up] = unicode_packet(*units.last().unwrap());
+        let packet = [first_down, first_up, second_down, second_up];
+        if interrupted() {
+            return Err(interrupt(utf16_units_sent));
+        }
+        if let Err(error) = send(&packet[..units.len() * 2]) {
+            for &code in units.iter().rev() {
+                let _ = send(&unicode_packet(code)[1..]);
+            }
             return Err(error);
         }
+        utf16_units_sent += units.len();
     }
     Ok(())
 }
@@ -572,6 +620,32 @@ pub fn text(scene: &WindowScene, value: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_activity_interrupts_remaining_text_packets() {
+        let sent = std::cell::Cell::new(0);
+        let result = send_text(
+            "A\u{1f642}Z",
+            || Ok(1),
+            || sent.get() >= 2,
+            |packet| {
+                sent.set(sent.get() + packet.len());
+                Ok(())
+            },
+        );
+        assert_eq!(sent.get(), 2);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<TextInterrupted>()
+                .unwrap()
+                .utf16_units_sent,
+            1
+        );
+    }
 
     #[test]
     fn heartbeat_rechecks_only_a_null_foreground() {

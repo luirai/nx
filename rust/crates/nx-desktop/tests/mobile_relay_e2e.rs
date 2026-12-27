@@ -394,7 +394,7 @@ mod service_regressions {
         ]));
         let mut client = Client::new(ORIGIN.into(), host.clone(), MemoryCounters);
         client.authenticate(&mut wire, &encode(&[22; 32])).unwrap();
-        client.unlocked(true, &mut state);
+        client.unlocked(true);
         let slots = || Slot::new(ORIGIN, &host, &name, [42; 32], [53; 32]).unwrap();
         client.bind(slots(), 120).unwrap();
         let phone = slots();
@@ -1155,7 +1155,7 @@ mod relay {
             if client.authenticate(&mut wire, &encode(&[22; 32])).is_err() {
                 continue;
             }
-            client.unlocked(true, &mut state);
+            client.unlocked(true);
             if fresh {
                 let name = encode(&[31; 16]);
                 let slot = Slot::new(&origin, &host, &name, [42; 32], [53; 32]).unwrap();
@@ -1333,7 +1333,7 @@ mod relay {
         let ticket = state
             .issue(Mode::Relay, ORIGIN, Some(names[0].clone()), 100)
             .unwrap();
-        client.unlocked(true, &mut state);
+        client.unlocked(true);
         let inbox = dir.0.join("inbox");
         let mut carrier = Host {
             client,
@@ -1480,7 +1480,7 @@ mod relay {
                 .client
                 .authenticate(&mut carrier.wire, &encode(&secret))
                 .unwrap();
-            carrier.client.unlocked(true, &mut carrier.state);
+            carrier.client.unlocked(true);
             let bindings = carrier
                 .client
                 .restored_bindings(&carrier.state, 103)

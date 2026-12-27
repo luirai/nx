@@ -589,7 +589,7 @@ fn relay_client_delivers_encrypted_phone_media_on_the_attached_channel() {
     client
         .authenticate(&mut carrier, &encode(&[22; 32]))
         .unwrap();
-    client.unlocked(true, &mut mobile);
+    client.unlocked(true);
     client.bind(slots(), 120).unwrap();
     let mut exchange = |record, mobile: &mut Mobile| {
         carrier.incoming = Some(record);

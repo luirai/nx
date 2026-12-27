@@ -83,6 +83,7 @@ impl ChannelLease {
 #[derive(Default)]
 struct DeliveryGeneration {
     number: AtomicU64,
+    cancellation: AtomicU64,
     submit: Mutex<()>,
 }
 
@@ -94,6 +95,12 @@ impl DeliveryGeneration {
     }
 
     fn invalidate(&self) {
+        let _submit = self.lock();
+        self.cancellation.fetch_add(1, Ordering::Release);
+        self.number.fetch_add(1, Ordering::Release);
+    }
+
+    fn discard_unsubmitted(&self) {
         let _submit = self.lock();
         self.number.fetch_add(1, Ordering::Release);
     }
@@ -377,6 +384,14 @@ struct Active {
     next_status_probe: u64,
     captured_at: Option<u64>,
     capture_reset: u64,
+    operations: VecDeque<Operation>,
+    resume: Option<ResumeMedia>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeMedia {
+    Frame,
+    Route,
 }
 
 impl Active {
@@ -503,8 +518,6 @@ struct Viewer {
 }
 
 struct Operation {
-    owner: String,
-    window: WindowId,
     id: String,
     segment: Option<u64>,
     kind: &'static str,
@@ -549,7 +562,6 @@ struct State {
     host_instance: String,
     status: Option<TargetStatus>,
     status_seq: u64,
-    operations: VecDeque<Operation>,
     delivery_generation: Arc<DeliveryGeneration>,
 }
 
@@ -650,6 +662,8 @@ impl State {
             next_status_probe: now,
             captured_at: None,
             capture_reset: 0,
+            operations: VecDeque::new(),
+            resume: None,
         });
     }
 
@@ -713,9 +727,11 @@ impl State {
                 execute(self, self.now())
             })
         });
-        if !control.live() || !frames.live() || !self.media.active() {
+        if !control.live() || !self.media.active() {
             self.stop();
             frames.revoke();
+        } else if !frames.live() {
+            self.end_frames(self.now());
         }
         result
     }
@@ -723,7 +739,8 @@ impl State {
     fn suspend_media(&mut self, reason: &'static str, now: u64) {
         self.pause_input(reason);
         self.backend.clear_focus();
-        self.drop_pending_media(now);
+        let visibility = reason == "media_paused";
+        self.drop_pending_media(now, visibility);
         if self.viewer.paused {
             // Disconnect the worker so its capture pool and encoder can close
             // as soon as the current request unwinds.
@@ -733,6 +750,13 @@ impl State {
         self.media.recover();
         self.health.reset(&());
         if let Some(active) = &mut self.active {
+            if visibility {
+                active.resume = Some(if self.frames.is_some() {
+                    ResumeMedia::Frame
+                } else {
+                    ResumeMedia::Route
+                });
+            }
             active.presented = None;
             active.captured_at = None;
             // Fence an in-flight result even before the capture worker wakes.
@@ -740,6 +764,26 @@ impl State {
             active.discarded_through = active.proof.seq - 1;
             active.capture_reset += 1;
             active.next_at = now;
+        }
+    }
+
+    fn end_frames(&mut self, now: u64) {
+        if let Some(lease) = self.frames.take() {
+            lease.revoke();
+        }
+        if !self.paused()
+            && (self.desktop_available)()
+            && self.control.as_ref().is_some_and(|(_, lease)| lease.live())
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.resume.is_some())
+        {
+            self.suspend_media("media_paused", now);
+            self.worker = None;
+            self.waiting = false;
+        } else {
+            self.stop();
         }
     }
 
@@ -952,26 +996,36 @@ impl State {
             .get("segmentIndex")
             .map(|_| number(message, "segmentIndex"))
             .transpose()?;
-        let (owner, selected) = self
-            .selected_window
-            .as_ref()
-            .ok_or(ErrorKind::PermissionDenied)?;
-        let window = selected.id;
-        if message.str_at("windowId") != Some(&window_id(window)) {
+        // Rebinding or ending the control session drops Active and its receipts.
+        let active = self.active.as_mut().ok_or(ErrorKind::PermissionDenied)?;
+        let window = active.window;
+        let status_query = kind == "operationStatus";
+        if message.str_at("windowId") != Some(&window_id(window))
+            || ((message.contains_key("media_epoch") || (!status_query && active.media_epoch != 0))
+                && number(message, "media_epoch")? != active.media_epoch)
+        {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        self.operations.retain(|entry| now < entry.expires);
-        let found = self.operations.iter().find(|op| {
-            op.owner == *owner && op.window == window && op.id == id && op.segment == segment
-        });
-        if kind == "operationStatus" || found.is_some() {
+        for field in ["epoch", "generation", "protection"] {
+            if (!status_query || message.contains_key(field))
+                && number(message, field)? != active.proof.session_epoch
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
+        active.operations.retain(|entry| now < entry.expires);
+        let found = active
+            .operations
+            .iter()
+            .find(|op| op.id == id && op.segment == segment);
+        if status_query || found.is_some() {
             let mut reply = response("operationReceipt");
             reply.set("operationId", id.into());
             reply.set("windowId", window_id(window).into());
             if let Some(segment) = segment {
                 reply.set("segmentIndex", Json::Int(segment as i64));
             }
-            if let Some(previous) = found.filter(|_| kind != "operationStatus") {
+            if let Some(previous) = found.filter(|_| !status_query) {
                 if previous.kind != kind {
                     reply.set("operationStatus", "conflict".into());
                     return Ok(reply);
@@ -991,27 +1045,28 @@ impl State {
             }
             return Ok(reply);
         }
-        if self.operations.len() >= OPERATION_LIMIT {
+        if active.operations.len() >= OPERATION_LIMIT {
             let mut reply = response("rejected");
             reply.set("operationId", id.into());
             reply.set("error", "operation_busy".into());
             return Ok(reply);
         }
-        let owner = owner.clone();
         let mut reply = self.phone_control(message, now)?;
         reply.set("operationId", id.into());
         if let Some(segment) = segment {
             reply.set("segmentIndex", Json::Int(segment as i64));
         }
-        self.operations.push_back(Operation {
-            owner,
-            window,
-            id: id.into(),
-            segment,
-            kind: if kind == "key" { "key" } else { "text" },
-            expires: now + OPERATION_TTL_US,
-            reply: reply.clone(),
-        });
+        self.active
+            .as_mut()
+            .unwrap()
+            .operations
+            .push_back(Operation {
+                id: id.into(),
+                segment,
+                kind: if kind == "key" { "key" } else { "text" },
+                expires: now + OPERATION_TTL_US,
+                reply: reply.clone(),
+            });
         Ok(reply)
     }
 
@@ -1250,6 +1305,28 @@ impl State {
             });
             if result.is_err() {
                 let released = self.media.release_input();
+                #[cfg(windows)]
+                if let Some(interruption) = result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .and_then(|cause| {
+                        cause.downcast_ref::<nx_win::in_process::input::TextInterrupted>()
+                    })
+                {
+                    active.lease = None;
+                    active.gesture = None;
+                    active.input_paused = Some("local_input");
+                    receipt.set("type", "rejected".into());
+                    receipt.set("error", "local_input".into());
+                    receipt.set("state", "VIEWING".into());
+                    receipt.set("seq", Json::Int(request as i64));
+                    receipt.set(
+                        "utf16UnitsSent",
+                        Json::Int(interruption.utf16_units_sent as i64),
+                    );
+                    return Ok(receipt);
+                }
                 if active.window.is_display()
                     && kind != "move"
                     && result
@@ -1328,17 +1405,21 @@ impl State {
                 }
                 return Err(ErrorKind::TimedOut.into());
             }
-            self.drop_pending_media(now);
+            self.drop_pending_media(now, false);
             self.pause_input("stale_frame");
         }
         Ok(())
     }
 
-    fn drop_pending_media(&mut self, now: u64) {
+    fn drop_pending_media(&mut self, now: u64, finish_submitted: bool) {
         let Some(active) = &mut self.active else {
             return;
         };
-        self.delivery_generation.invalidate();
+        if finish_submitted {
+            self.delivery_generation.discard_unsubmitted();
+        } else {
+            self.delivery_generation.invalidate();
+        }
         active.discarded_through = active.proof.seq.saturating_sub(1);
         active.prior.clear();
         active.fragments = None;
@@ -1429,7 +1510,6 @@ impl State {
             if self.paused() || !(self.desktop_available)() {
                 self.target_status(&mut response("targetStatus"), true, now);
             }
-            self.stop();
             return Err(ErrorKind::PermissionDenied.into());
         }
         self.refresh_target(now);
@@ -1513,7 +1593,7 @@ impl State {
                         }
                         Err(_) if active.media_epoch != 0 => {
                             self.health.failed((), now);
-                            self.drop_pending_media(now);
+                            self.drop_pending_media(now, false);
                             return Ok(());
                         }
                         Err(error) => {
@@ -1658,7 +1738,6 @@ impl MediaChannels {
                     .unwrap_or_else(|_| format!("{}-{:?}", std::process::id(), Instant::now())),
                 status: None,
                 status_seq: 0,
-                operations: VecDeque::new(),
                 delivery_generation: delivery_generation.clone(),
             })),
             input,
@@ -1814,9 +1893,11 @@ impl MediaChannels {
             .control
             .as_ref()
             .is_some_and(|(_, lease)| !lease.live())
-            || state.frames.as_ref().is_some_and(|lease| !lease.live())
         {
             state.stop();
+        } else if state.frames.as_ref().is_some_and(|lease| !lease.live()) {
+            let now = state.now();
+            state.end_frames(now);
         }
         let cleaned = state.media.retry_cleanup().is_ok();
         #[cfg(windows)]
@@ -2062,6 +2143,19 @@ impl Connection {
             .ok_or(ErrorKind::NotFound)?;
         if target.id.is_display() && (!phone || media_epoch == 0 || viewport.is_none()) {
             return Err(ErrorKind::PermissionDenied.into());
+        }
+        if let Some(active) = state.active.as_ref().filter(|active| {
+            active.resume == Some(ResumeMedia::Route)
+                && active.window == target.id
+                && active.media_epoch == media_epoch
+                && active.phone == phone
+        }) {
+            state.backend.verify_target(target.id)?;
+            let proof = active.proof;
+            let active = state.active.as_mut().unwrap();
+            active.resume = Some(ResumeMedia::Frame);
+            active.next_at = 0;
+            return Ok(proof);
         }
         if media_epoch != 0
             && state
@@ -2533,7 +2627,12 @@ impl Connection {
         }
         let mut state = self.hub.lock();
         let now = state.now();
-        if !self.lease.live() {
+        if !self.lease.live()
+            || !state
+                .frames
+                .as_ref()
+                .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease))
+        {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let generation = state.delivery_generation.clone();
@@ -2603,7 +2702,7 @@ impl Connection {
             Ok(None)
         })();
         if result.is_err() {
-            state.stop();
+            state.end_frames(now);
         }
         drop(state);
         if let Some((packet, permit)) = result? {
@@ -2637,6 +2736,7 @@ pub(crate) struct DeliveryPermit {
     proof: Proof,
     generation: Arc<DeliveryGeneration>,
     issued: u64,
+    cancellation: u64,
     chunk_index: Option<usize>,
     reservation: Arc<AtomicBool>,
     submitted: Arc<AtomicBool>,
@@ -2648,6 +2748,7 @@ pub(crate) struct FrameWrite {
     result: Arc<AtomicU8>,
     generation: Arc<DeliveryGeneration>,
     issued: u64,
+    cancellation: u64,
     submitted: Arc<AtomicBool>,
 }
 
@@ -2666,8 +2767,13 @@ impl FrameWrite {
         }
     }
 
-    pub(crate) fn retiring_in_flight(&self) -> bool {
-        self.generation.current() != self.issued && self.submitted.load(Ordering::Acquire)
+    pub(crate) fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancelled_after_submit(&self) -> bool {
+        self.generation.cancellation.load(Ordering::Acquire) != self.cancellation
+            && self.submitted()
     }
 }
 
@@ -2685,13 +2791,27 @@ impl MediaCommit<'_> {
             .is_none_or(|(carrier, route)| carrier.live() && route.live())
     }
 
+    fn live(&self) -> bool {
+        self.route_live()
+            && self.control.live()
+            && self.permit.frames.live()
+            && !self.pause.load(Ordering::Acquire)
+            && !self.permit.hub.closing.load(Ordering::Acquire)
+            && (self.desktop_available)()
+    }
+
+    fn finishing_record(&self) -> bool {
+        self.permit.submitted.load(Ordering::Acquire)
+            && self.permit.generation.cancellation.load(Ordering::Acquire)
+                == self.permit.cancellation
+    }
+
+    pub(crate) fn may_finish(&self) -> bool {
+        self.live() && self.finishing_record()
+    }
+
     pub(crate) fn check(&self) -> io::Result<()> {
-        if !self.route_live()
-            || !self.control.live()
-            || !self.permit.frames.live()
-            || self.pause.load(Ordering::Acquire)
-            || self.permit.hub.closing.load(Ordering::Acquire)
-        {
+        if !self.live() {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if !self.permit.current() {
@@ -2712,7 +2832,9 @@ impl MediaCommit<'_> {
                     {
                         return Err(ErrorKind::PermissionDenied.into());
                     }
-                    if !self.permit.current() {
+                    // A visibility pause discards new writes. Bytes already
+                    // admitted to the same carrier may finish one record.
+                    if !self.permit.current() && !self.finishing_record() {
                         return Err(ErrorKind::Interrupted.into());
                     }
                     if !(self.desktop_available)() {
@@ -2755,6 +2877,7 @@ impl DeliveryPermit {
             proof,
             generation: generation.clone(),
             issued: generation.current(),
+            cancellation: generation.cancellation.load(Ordering::Acquire),
             chunk_index,
             reservation,
             submitted: Arc::default(),
@@ -2770,6 +2893,7 @@ impl DeliveryPermit {
             result,
             generation: self.generation.clone(),
             issued: self.issued,
+            cancellation: self.cancellation,
             submitted: self.submitted.clone(),
         }
     }
@@ -2835,7 +2959,7 @@ impl DeliveryPermit {
                 .is_none_or(|age| age > crate::remote_media::MAX_AGE_US)
             {
                 if active.media_epoch != 0 {
-                    state.drop_pending_media(now);
+                    state.drop_pending_media(now, false);
                     state.pause_input("stale_frame");
                     return Err(ErrorKind::Interrupted.into());
                 }
@@ -2879,6 +3003,7 @@ impl DeliveryPermit {
                 if self.final_chunk {
                     active.fragments = None;
                     active.written = true;
+                    active.resume = None;
                     if active.viewport.is_none() {
                         active.sent_at = Some(now);
                     }
@@ -2924,8 +3049,8 @@ impl Drop for Connection {
             .as_ref()
             .is_some_and(|lease| Arc::ptr_eq(lease, &self.lease))
         {
-            state.frames = None;
-            state.stop();
+            let now = state.now();
+            state.end_frames(now);
         }
         self.lease.revoke();
     }
@@ -3755,6 +3880,14 @@ mod tests {
         fn open(&self, _: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
             Err(ErrorKind::Unsupported.into())
         }
+
+        fn verify_target(&self, target: WindowId) -> io::Result<()> {
+            self.windows()?
+                .iter()
+                .any(|entry| entry.id == target)
+                .then_some(())
+                .ok_or_else(|| ErrorKind::NotFound.into())
+        }
     }
 
     impl InputController for Fixture {
@@ -4134,6 +4267,119 @@ mod tests {
                 .str_at("operationStatus"),
             Some("unknown")
         );
+    }
+
+    #[test]
+    fn operation_receipts_do_not_cross_binding_or_control_session() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let acquired = control
+            .reply(&submit("acquire", generation, ""))
+            .unwrap()
+            .unwrap();
+        let mut text = submit("text", generation, acquired.str_at("leaseId").unwrap());
+        text.set("value", "draft".into());
+        text.set("operationId", "draft-1".into());
+        assert_eq!(
+            control.reply(&text).unwrap().unwrap().str_at("type"),
+            Some("ack")
+        );
+
+        let mut query = continuity("operationStatus", 0);
+        query.set("operationId", "draft-1".into());
+        let status = |control: &Connection| {
+            control
+                .reply(&query)
+                .unwrap()
+                .unwrap()
+                .str_at("operationStatus")
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(status(&control), "recorded");
+        let hello = continuity("hello", 0);
+        let proof = frames.attach_phone(&hello, None, false).unwrap();
+        assert_ne!(proof.session_epoch, generation as u64);
+        let after_rebind = status(&control);
+
+        drop(control);
+        drop(frames);
+        let control = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), true)
+            .unwrap();
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        frames.attach_phone(&hello, None, false).unwrap();
+        assert_eq!([after_rebind, status(&control)], ["unknown", "unknown"]);
+    }
+
+    #[test]
+    fn visibility_pause_preserves_binding_after_unacknowledged_frame_route_closes() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        hub.lock().test_now = Some(0);
+        let (control, frames, mut permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.annex = Some(AnnexMode::V1);
+            active.presented = None;
+        }
+        let write = permit.track();
+        std::thread::scope(|scope| {
+            let (submitted, pending) = mpsc::sync_channel(0);
+            let (finish, completion) = mpsc::channel();
+            let writer = scope.spawn(move || {
+                permit.write_fenced(|commit| {
+                    commit.submit(|| Ok(()))?;
+                    submitted.send(()).unwrap();
+                    completion.recv().unwrap();
+                    assert!(commit.may_finish());
+                    Ok(())
+                })
+            });
+            pending.recv().unwrap();
+            let pause = control.reply(&continuity("mediaPause", 1));
+            let pending = (write.result(), write.cancelled_after_submit());
+            finish.send(()).unwrap();
+            assert_eq!(
+                writer.join().unwrap().unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(pause.unwrap().unwrap().bool_at("mediaPaused"), Some(true));
+            assert_eq!(pending, (None, false));
+        });
+        assert_eq!(write.result(), Some(true));
+        drop(frames);
+        hub.lock().test_now = Some(1_600_000);
+        hub.revoke_expired();
+        let resume = control
+            .reply(&continuity("mediaResume", 2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resume.bool_at("mediaPaused"), Some(false));
+        assert_eq!(resume.int_at("generation"), Some(generation));
+        let frames = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), false)
+            .unwrap();
+        let proof = frames
+            .attach_phone(&continuity("hello", 0), Some(AnnexMode::V1), false)
+            .unwrap();
+        assert_eq!(proof.session_epoch, generation as u64);
+        let (requests, captures) = mpsc::sync_channel(1);
+        let (_output, frames_rx) = mpsc::channel();
+        hub.lock().worker = Some(Worker {
+            requests,
+            frames: frames_rx,
+        });
+        frames
+            .deliver(|_, _| panic!("previous frame reached replacement route"))
+            .unwrap();
+        let first = captures.try_recv().unwrap();
+        assert_eq!(first.window, WINDOW);
+        assert!(first.annex.is_none() && first.previous.is_none());
     }
 
     #[test]

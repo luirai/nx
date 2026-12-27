@@ -395,7 +395,11 @@ impl<C: Counters> Client<C> {
             };
             if let Some(pending) = &channel.frame_write {
                 match pending.result() {
-                    None | Some(false) if pending.retiring_in_flight() => {
+                    None if pending.cancelled_after_submit() => {
+                        closed.push(id);
+                        continue;
+                    }
+                    Some(false) if pending.submitted() => {
                         closed.push(id);
                         continue;
                     }

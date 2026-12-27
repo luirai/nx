@@ -391,7 +391,7 @@ impl MediaSocket {
         }
         drop(buffer);
         self.completion(&done, Some(Instant::now() + TIMEOUT), || {
-            live() && commit.is_none_or(|commit| commit.check().is_ok())
+            live() && commit.is_none_or(MediaCommit::may_finish)
         })?;
         self.events
             .outgoing

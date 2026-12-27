@@ -12,6 +12,7 @@ pub(super) const MARKER: usize = 0x4e58_494e;
 static WATCHERS: AtomicUsize = AtomicUsize::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST: AtomicU64 = AtomicU64::new(0);
+static ACTIVITY: AtomicU64 = AtomicU64::new(0);
 static HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 #[repr(C)]
@@ -50,12 +51,17 @@ unsafe extern "system" {
 }
 
 fn activity(key: Option<(usize, bool)>) {
+    ACTIVITY.fetch_add(1, Ordering::AcqRel);
     LAST.store(monotonic_qpc_us(), Ordering::Release);
     if let Some((key, down)) = key {
         if let Some(held) = HELD.get(key) {
             held.store(down, Ordering::Release);
         }
     }
+}
+
+pub(super) fn generation() -> u64 {
+    ACTIVITY.load(Ordering::Acquire)
 }
 
 unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize {
