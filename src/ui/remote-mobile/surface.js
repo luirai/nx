@@ -66,25 +66,27 @@ export function segmentedChoice(group,onChange){
 export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');
+  const settings=$('overlaySheet'),full=$('full'),slot=$('fullSlot'),bar=$('bar');
   const fullscreen=()=>document.fullscreenElement===page||page.classList.contains('immersive');
   let fullMode;
   function syncFullscreen(){
     const next=fullscreen();
+    // In fullscreen the same button is available on the floating bar and in settings.
+    if(next&&!settings.classList.contains('is-shown')){
+      if(full.parentNode!==bar)bar.append(full);
+    }else if(full.parentNode!==slot)slot.prepend(full);
     if(fullMode===next)return;
     if(fullMode!==undefined)
       motion(next?$('bar'):document.querySelector('.c-top'),[{opacity:.65},{opacity:1}],'--dur-ui','--ease-spring');
     fullMode=next;
-    // Keep a single fullscreen control with the same activation handler.
-    const full=$('full');
-    if(next)$('bar').append(full);
-    else if(full.parentNode===$('bar'))$('fullSlot').prepend(full);
-    full.className=next?'icon-button':'settings-row';
-    full.setAttribute('aria-label',next?'退出全屏':'全屏');
+    full.title=next?'退出全屏':'全屏';
+    full.setAttribute('aria-label',full.title);
+    full.setAttribute('aria-pressed',String(next));
     full.replaceChildren(icon(next?'shrink':'full'));
-    if(!next){const label=document.createElement('span');label.textContent='全屏';full.append(label)}
   }
   document.addEventListener('fullscreenchange',syncFullscreen);
   new MutationObserver(syncFullscreen).observe(page,{attributeFilter:['class']});
+  new MutationObserver(syncFullscreen).observe(settings,{attributeFilter:['class']});
   let measure;
   function resize(){
     if(measure)return;

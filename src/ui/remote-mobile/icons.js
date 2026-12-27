@@ -33,6 +33,7 @@ const paths = {
   more: '<g stroke="none" fill="currentColor"><circle cx="5" cy="12" r="2.35"/><circle cx="12" cy="12" r="2.35"/><circle cx="19" cy="12" r="2.35"/></g>',
   refresh: '<g class="sync-action"><path d="M20.4 9a8.8 8.8 0 1 0 .2 5.2M20.4 3v6h-6"/></g><path class="sync-loading" d="M20 12a8 8 0 1 1-8-8"/>',
   privacy: '<path d="m3 3 18 18M9 5.5A10 10 0 0 1 12 5c4 0 7.5 2.7 9 7a11 11 0 0 1-2.2 3.5M5.3 8A12 12 0 0 0 3 12c1.5 4.3 5 7 9 7 1.5 0 3-.4 4.1-1"/>',
+  view: '<path d="M3 12s3-7 9-7 9 7 9 7-3 7-9 7-9-7-9-7Z"/><circle cx="12" cy="12" r="2.5"/>',
   full: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/>',
   launch: '<path d="M6 18 18 6M7 6h11v11"/>',
   leave: '<path d="M11 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h6M10 12h11m-4-4 4 4-4 4"/>',

@@ -93,7 +93,59 @@ def check_arrow_tap_after_other_hold(browser):
         assert keys == ['ArrowRight', 'ArrowLeft'], 'The second direction must send once after the held key receipt'
 
 
-def check_feel(browser, output):
+def check_settings(settings, remote):
+    expect(settings).to_be_visible()
+    expect(settings.locator('.sh-body > *')).to_have_count(1)
+    expect(settings.locator('.live-actions, .card, [data-open="actionsSheet"], #zoomPill, #reconnectStage')).to_have_count(0)
+    expect(settings.get_by_text('刷新画面')).to_have_count(0)
+    rows = settings.locator('.settings-list > .settings-row:visible')
+    labels = ['外观', '快捷键与短语', '电脑与账号接力', '连接', '关于']
+    if remote:
+        labels[1:1] = ['只看模式', '隐私遮罩']
+    assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
+    assert rows.evaluate_all('rows=>new Set(rows.map(row=>row.offsetHeight)).size') == 1
+    assert rows.evaluate_all("rows=>rows.every(row=>row.querySelector('.ico').getBoundingClientRect().width===18)")
+    for css, label in (('#full', '全屏'), ('#control', '退出远控')):
+        button = settings.locator('.sh-head ' + css)
+        expect(button).to_have_text('')
+        expect(button).to_have_attribute('aria-label', label)
+        expect(button).to_have_attribute('title', label)
+        if remote:
+            expect(button).to_be_visible()
+            assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
+        else:
+            expect(button).to_be_hidden()
+    expect(settings.locator('[role="switch"]:visible')).to_have_count(2 if remote else 0)
+
+
+def check_private_media(browser):
+    context, page, errors = setup(browser, 'light')
+    try:
+        stage(page)
+        page.locator('#more').tap()
+        privacy = page.locator('#privacyMode')
+        canvas = page.locator('#plane canvas')
+        shutter = page.locator('#privacyCurtain')
+        epoch = page.evaluate('hello.media_epoch')
+        privacy.tap()
+        assert page.evaluate('epoch=>commands.some(c=>c.type==="leave"&&c.media_epoch===epoch)', epoch)
+        expect(privacy).to_have_attribute('aria-checked', 'true')
+        expect(shutter).to_be_visible()
+        expect(canvas).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_disabled()
+        privacy.tap()
+        expect(privacy).to_have_attribute('aria-checked', 'false')
+        expect(shutter).to_be_hidden()
+        page.wait_for_function('epoch=>hello.media_epoch>epoch', arg=epoch)
+        await_frame = 'async () => feed(await records({id:1,epoch:12}))'
+        page.evaluate(await_frame)
+        expect(canvas).to_be_visible()
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def check_feel(browser, output, settings_shots=()):
     with workspace(browser, enter=False, batch3=True) as (page, host):
         cast = page.context.new_cdp_session(page)
         recording = []
@@ -124,6 +176,7 @@ def check_feel(browser, output):
           const hand=document.querySelector('.switch-hand'),plane=document.querySelector('#plane');
           const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
           const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
+          const tray=document.querySelector('#filmstripTray'),find=tray.querySelector('.window-find');
           window.switchFrames=[];
           function sample(now){
             const sweep=hand.getAnimations()[0],flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
@@ -134,7 +187,8 @@ def check_feel(browser, output):
             switchFrames.push({wall:(performance.timeOrigin+now)/1000,phase,pixel,concealed:plane.classList.contains('switch-concealed'),
               next:!next.hidden,h:stageBox.height,bar:barBox.top,stageBottom:stageBox.bottom,
               eyes:eyes.getBoundingClientRect().top,split:split.getBoundingClientRect().top,
-              flip:flip?.effect.getTiming().duration??null,reveal:reveal?.effect.getTiming().duration??null});
+              flip:flip?.effect.getTiming().duration??null,reveal:reveal?.effect.getTiming().duration??null,
+              closing:!tray.classList.contains('is-shown'),find:Number(getComputedStyle(find).opacity)});
             if(!switchFrames.some(row=>row.flip)||flip)requestAnimationFrame(sample);
           }
           requestAnimationFrame(sample);
@@ -157,6 +211,8 @@ def check_feel(browser, output):
         assert all(frame['flip'] == 280 for frame in during_flip)
         assert any(frame['reveal'] == 205 and frame['pixel'][3] == 255 for frame in during_flip)
         assert all(frame['next'] and not frame['concealed'] for frame in during_flip)
+        closing = [frame['find'] for frame in during_flip if frame['closing']]
+        assert closing and closing[-1] == 0 and closing == sorted(closing, reverse=True), closing
         assert all(abs((f['bar']-f['stageBottom'])-(during_flip[-1]['bar']-during_flip[-1]['stageBottom']))<1.5
                    for f in during_flip)
         for feature in ('eyes', 'split'):
@@ -165,14 +221,9 @@ def check_feel(browser, output):
 
         page.locator('#more').tap()
         settings = page.locator('#overlaySheet')
-        expect(settings).to_be_visible()
-        expect(settings.locator('[data-open="actionsSheet"]')).to_have_count(0)
+        check_settings(settings, remote=True)
         expect(page.locator('#actionsSheet')).to_be_hidden()
-        for selector in ('#full', '#zoomPill', '.btn-diag-act:not(.primary)', '#reconnectStage',
-                         '.btn-diag-act.primary', '#control'):
-            expect(settings.locator(selector)).to_be_visible()
         settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
-        settings_shot = shoot(page) if output else None
         if output:
             page.wait_for_timeout(580)
             cast.send('Page.stopScreencast')
@@ -278,18 +329,30 @@ def check_feel(browser, output):
         assert stage.bounding_box()['height'] == expected_height
         assert stage.evaluate('el=>el.getAnimations().length') == 0
         page.locator('#more').tap()
-        settings.locator('.btn-diag-act.primary').tap()
+        privacy = settings.locator('#privacyMode')
+        privacy.tap()
+        expect(privacy).to_have_attribute('aria-checked', 'true')
         expect(page.locator('#privacyCurtain')).to_be_visible()
+        expect(page.locator('#keyboard')).to_be_disabled()
+        privacy.tap()
+        expect(privacy).to_have_attribute('aria-checked', 'false')
+        expect(page.locator('#keyboard')).to_be_enabled()
+        privacy.tap()
+        settings.locator('[data-back]').tap()
         page.locator('#privacyCurtain').tap()
         expect(page.locator('#privacyCurtain')).to_be_hidden()
-        opened = len(host.targets)
         page.locator('#more').tap()
-        settings.locator('.btn-diag-act:not(.primary)').tap()
-        expect(page.locator('#keyboard')).to_be_enabled()
-        assert len(host.targets) > opened and host.targets[-1] == 'orca'
+        expect(privacy).to_have_attribute('aria-checked', 'false')
+        settings.locator('[data-open="connectionSheet"]').tap()
+        connection = page.locator('#connectionSheet')
+        expect(connection.locator('#reconnectStage')).to_be_visible()
+        connection.locator('[data-back]').tap()
+        settings.locator('#control').tap()
+        expect(page.locator('#screen')).to_have_class('landing')
+        expect(settings).to_be_hidden()
 
         if output:
-            montage([settings_shot, edge_shot, focus_shot], output / '01-settings-flat-and-dual-scroll.png')
+            montage([*settings_shots, edge_shot, focus_shot], output / '01-settings-flat-and-dual-scroll.png')
             targets = [min(before_throw, key=lambda row: abs(row['phase']-t)) for t in (.15,.30,.50,.675)]
             targets.append(next(row for row in reversed(during_flip) if row['reveal']))
             images = [Image.open(BytesIO(min(recording, key=lambda entry: abs(entry[0]-row['wall']))[1])).convert('RGB') for row in targets]
@@ -313,7 +376,7 @@ def save_feel_loop(recording, path):
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0)
 
 
-def exercise(browser, output=None):
+def exercise(browser, output=None, *, capture_settings=False):
     sockets = SOCKETS.replace("JSON.stringify({type:'pong'})",
                               "JSON.stringify({type:'pong',nonce:message.nonce})")
     artwork = WINDOW_ART.replace("!roi && kind === 'jpeg'", "!roi && kind === 'jpeg' && mediaEpoch !== 2")
@@ -374,8 +437,7 @@ def exercise(browser, output=None):
 
     page.locator('#homeSettings').tap()
     settings = page.locator('#overlaySheet')
-    expect(settings).to_be_visible()
-    expect(page.locator('#fullSlot')).to_be_hidden()
+    check_settings(settings, remote=False)
     settings.locator('[data-open="aboutSheet"]').tap()
     expect(page.locator('#aboutSheet.is-shown')).to_be_visible()
     back()
@@ -440,6 +502,16 @@ def exercise(browser, output=None):
                                       targetState=state, hostInstanceId='desktop', statusSeq=status_seq, **extra))
 
     page.locator('#more').tap()
+    check_settings(settings, remote=True)
+    settings_shots = []
+    if capture_settings:
+        settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+        settings_shots.append(shoot(page))
+        page.emulate_media(color_scheme='dark')
+        expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+        page.wait_for_timeout(245)
+        settings_shots.append(shoot(page))
+        page.emulate_media(color_scheme='light')
     page.locator('#viewOnly').tap()
     assert command('viewOnly')['viewOnly']
     status('input_unavailable', kind='viewOnly', viewOnly=True)
@@ -450,6 +522,7 @@ def exercise(browser, output=None):
     page.locator('#viewOnly').tap()
     assert not command('viewOnly', 2)['viewOnly']
     status('ready', kind='viewOnly', epoch=12, viewOnly=False)
+    expect(page.locator('#viewOnly')).to_have_attribute('aria-checked', 'false')
     back()
     expect(settings).to_be_hidden()
     page.evaluate('async () => feed(await records({id:2,epoch:12}))')
@@ -634,6 +707,7 @@ def exercise(browser, output=None):
                        loop=0, optimize=True)
     context.close()
     print('Item 211 Chrome navigation, gestures, input and continuity passed')
+    return settings_shots
 
 
 if __name__ == '__main__':
@@ -644,5 +718,6 @@ if __name__ == '__main__':
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
-        exercise(chrome)
-        check_feel(chrome, destination)
+        check_private_media(chrome)
+        photos = exercise(chrome, capture_settings=bool(destination))
+        check_feel(chrome, destination, photos)

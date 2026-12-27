@@ -175,10 +175,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function viewMode(){
     page.classList.toggle('view-only',viewOnly);
-    $('#viewOnly').hidden=!continuity||!selected;
-    $('#viewOnly').disabled=modePending||!active||unavailable()||suspended;
+    $('#viewOnly').hidden=!selected;
+    $('#viewOnly').disabled=!continuity||modePending||!active||unavailable()||suspended||privateMode;
     $('#viewOnly').setAttribute('aria-checked',String(viewOnly));
-    $('#viewOnlyValue').textContent=viewOnly?'开启':'关闭';
   }
   $('#viewOnly').onclick=()=>{
     const next=!viewOnly;
@@ -200,10 +199,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function privacy(value){
     privateMode=value;
-    $('#privacyCurtain').classList.toggle('hidden',!value);
     if(value){
       activation=null;cancelFirstPaint();
-      catalog.clear();switcher.cancel();close();
+      catalog.clear();switcher.cancel();
       if(versioned&&active){command({type:'leave',...mediaVersion()});retireMedia();protectedMedia=true}
     }else if(protectedMedia){
       protectedMedia=false;
@@ -211,14 +209,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     enableInput(!!lease&&!masked&&!screenLease?.paused);
   }
-  $('.btn-diag-act.primary').onclick=()=>privacy(true);
+  $('#privacyMode').onclick=()=>privacy(!privateMode);
   $('#privacyCurtain').onclick=()=>privacy(false);
-  $('.btn-diag-act:not(.primary)').onclick=()=>{
-    if(!active)return;
-    close(true);
-    if(versioned){retireMedia();scheduleMedia()}
-    else {leave(false,true);open()}
-  };
 
   let iconTimer,iconPass=0,iconSet='';
   function refreshArtwork(pending){
@@ -471,10 +463,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function syncCapsules(){
     $('#fullSlot').hidden=!selected;
     viewMode();
+    const privacySwitch=$('#privacyMode');
+    privacySwitch.hidden=!selected;
+    privacySwitch.disabled=!active;
+    privacySwitch.setAttribute('aria-checked',String(privateMode));
+    $('#privacyCurtain').classList.toggle('hidden',!privateMode);
     $('#extras').disabled=!active;
-    for(const group of document.querySelectorAll('#overlaySheet .live-actions'))group.hidden=!active;
-    const reconnect=$('#reconnectStage'),reconnectSlot=$(active?'#liveReconnect':'#linkReconnect');
-    if(reconnect.parentElement!==reconnectSlot)reconnectSlot.append(reconnect);
     $('#full').disabled=!active&&!page.classList.contains('immersive')&&!document.fullscreenElement;
   }
   function endControl(reason){
@@ -600,7 +594,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!keepPicker)close();
     if(!switching)keyboardUI.toggle(false);
     view.remember();
-    if(!switching){selected='';privateMode=false;$('#privacyCurtain').classList.add('hidden')}
+    if(!switching){selected='';privateMode=false}
     if(disconnected){
       refreshArtwork(false);
       catalog.clear();choices=[];keyboardUI.targetDraft('','');
@@ -644,7 +638,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     frames=frame=null;captureEpoch=0;active=activeTitle='';setLease(null);
     if(!switching)reset(disconnected);
     updateCatalog();
-    clearCanvas();fragments=undefined;stop.disabled=true;$('#hint').hidden=switcher.holding;
+    clearCanvas();fragments=undefined;$('#hint').hidden=switcher.holding;
   }
   function resetBinding(){
     view.remember();setLease(null);takeMove();
@@ -799,7 +793,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       return;
     }
     if(active!==selected)activeTitle='';
-    active=selected;stop.disabled=false;updateCatalog();$('#hint').textContent='正在连接画面…';
+    active=selected;updateCatalog();$('#hint').textContent='正在连接画面…';
     if(versioned){
       clearTimeout(selectionTimer);selection=null;
       mediaEpoch=++nextMediaEpoch;

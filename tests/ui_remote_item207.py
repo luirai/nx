@@ -129,6 +129,9 @@ def check_workspace(browser, theme):
             return sheet
 
         settings = full_settings_sheet('overlaySheet')
+        expect(settings.locator('#full')).to_have_attribute('aria-label', '退出全屏')
+        expect(settings.locator('#full')).to_have_attribute('aria-pressed', 'true')
+        expect(settings.locator('#control')).to_be_visible()
         expect(settings.locator('#theme')).to_be_visible()
         for child in ('shortcutSheet', 'accountSheet', 'connectionSheet', 'aboutSheet'):
             entry = settings.locator(f'[data-open="{child}"]')
@@ -142,7 +145,11 @@ def check_workspace(browser, theme):
         expect(settings_button).to_be_focused()
         page.locator('#actionsSheet [data-back]').click()
         expect(page.locator('#extras')).to_be_focused()
-        page.locator('#full').click()
+        expect(page.locator('#bar #full')).to_be_visible()
+        page.locator('#extras').click()
+        settings_button.click()
+        settings.locator('#full').click()
+        expect(page.locator('#screen:is(:fullscreen,.immersive)')).to_have_count(0)
         assert not errors, errors
         page.close()
 

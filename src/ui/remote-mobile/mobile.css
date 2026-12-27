@@ -538,6 +538,9 @@ small { font-size: 12px; }
   transition: clip-path 190ms var(--ease-standard),opacity 170ms var(--ease-standard); }
 .searching .window-search-panel { clip-path: inset(0 round 24px); opacity: 1; pointer-events: auto; }
 .searching .window-find { opacity: 0; pointer-events: none; }
+#filmstripTray:not(.is-shown) :is(.window-find,.window-search-panel) {
+  opacity: 0; pointer-events: none; transition-duration: 100ms;
+}
 .window-search-panel .search-field { flex: 1; min-width: 0; margin: 0; border: 0; box-shadow: none; background: transparent; }
 .window-search-panel .search-field:focus-within { outline: none; }
 .window-search-panel input::-webkit-search-cancel-button { display: none; }
@@ -748,7 +751,7 @@ small { font-size: 12px; }
 .scan-form input { min-width: 0; flex: 1; }
 #pairSheet p { font-size: 14px; line-height: 1.55; }
 #scanPreview { width: 100%; max-height: 200px; object-fit: cover; border-radius: 14px; }
-.inline-error, .c-stop-btn, #clearHistory { color: var(--danger); }
+.inline-error, #clearHistory { color: var(--danger); }
 
 /* Account and relay details. Nested summaries use dividers inside their group. */
 .acct-top, .pool-main, .q-head, .usage-summary > div, .confirm-btns, .form-actions {
@@ -1037,7 +1040,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 /* All remote dialogs replace the pad, including nested pages and the shortcut editor.
    Keep the whole dialog inside that region while its body scrolls independently. */
-#fullSlot:empty, #linkReconnect:empty { display: none; }
 #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet {
   inset: var(--pad-top,36%) 0 0 var(--pad-left,0px); min-height: 0; max-height: none;
   padding-bottom: max(10px,var(--safe-bottom)); container: controls / size;
@@ -1076,9 +1078,29 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen .overlay-sheet .sh-body { scroll-padding-block: 1px; }
 }
 #screen .settings-list .settings-row { border: none; padding-inline: 8px; font-size: 15px; font-weight: 510; }
-#screen #overlaySheet .settings-row { min-height: clamp(43px,6vh,50px); border-bottom: 1px solid var(--border-subtle); }
-#overlaySheet .live-actions:not([hidden]) { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 12px; }
-#screen #overlaySheet .live-actions .settings-row { min-height: 44px; }
+#screen #overlaySheet .settings-row { min-height: 48px; border-bottom: 1px solid var(--border-subtle); }
+#screen #overlaySheet .settings-choice-row { display: flex; flex-wrap: nowrap; padding-block: 0; }
+#screen #overlaySheet .settings-choice-row > .choice-seg { margin-inline-start: auto; }
+#overlaySheet .settings-row > .ico { width: 18px; height: 18px; }
+#overlaySheet .settings-actions { display: flex; align-items: center; gap: 2px; }
+#overlaySheet .sh-head .icon-button { position: relative; width: 44px; height: 44px; }
+#overlaySheet .sh-head .icon-button > .ico { width: 19px; height: 19px; stroke-width: 2; }
+#overlaySheet .sh-head .icon-button:active { background: transparent; }
+#overlaySheet #full[aria-pressed="true"]::after {
+  content: ''; position: absolute; bottom: 6px; width: 10px; height: 2px;
+  border-radius: 2px; background: currentColor; opacity: .55;
+}
+.settings-switch {
+  display: inline-flex; align-items: center; flex: none; width: 38px; height: 22px;
+  margin-inline-start: auto; padding-inline: 2px; border: 1px solid var(--muted);
+  border-radius: var(--radius-pill); color: var(--ink);
+}
+.settings-switch::before {
+  content: ''; width: 16px; height: 16px; border-radius: 50%; background: currentColor;
+  transition: transform var(--dur-press) var(--ease-standard);
+}
+#overlaySheet [aria-checked="true"] .settings-switch { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+#overlaySheet [aria-checked="true"] .settings-switch::before { transform: translateX(16px); }
 #screen .settings-row .ico { stroke-width: 2.2; }
 #screen :is(.choice-seg,.shortcut-kinds)::before { background: none; }
 #screen :is(.choice-seg,.shortcut-kinds) button:is([aria-checked="true"],[aria-pressed="true"])::before {

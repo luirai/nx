@@ -188,8 +188,6 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function typing(open){
     if(!open)unfollow();
   }
-  function zoomHome(){cancelFollow();clearPrecision(false);zoom=1;x=y=0;draw()}
-  $('#zoomPill').onclick=zoomHome;
   const marker=document.createElement('span');
   marker.style.cssText='position:absolute;pointer-events:none;width:10px;height:10px;border-radius:50%;border:1.5px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
   marker.hidden=true;cursor.after(marker);
@@ -278,8 +276,6 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     cursor.toggleAttribute('hidden',!controlled||meta?.overlay!==true);
   }
   function draw(){
-    $('#zoomPill').disabled=zoom<=1.05;
-    $('#zoomPill span').textContent=zoom<=1.05?'缩放复原':zoom.toFixed(1)+'× · 复原';
     const b=bounds();
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
@@ -1193,7 +1189,6 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=e=>{
     if(dock?.id===e.pointerId)dock=null;
   };
-  $('#zoomPill').addEventListener('click',()=>close(true));
   $('#full').onclick=async()=>{
     close(true);
     if(document.fullscreenElement){await document.exitFullscreen();return}

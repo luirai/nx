@@ -122,6 +122,10 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]
         self.assertNotIn('data-open="filmstripTray"', settings)
+        for removed in ('live-actions', 'zoomPill', '刷新画面', 'reconnectStage', 'actionsSheet'):
+            self.assertNotIn(removed, settings)
+        self.assertEqual(settings.count('role="switch"'), 2)
+        self.assertIn('id="reconnectStage"', html.split('id="connectionSheet"', 1)[1].split('id="aboutSheet"', 1)[0])
         for action in ('accountSheet', 'connectionSheet', 'shortcutSheet', 'aboutSheet'):
             self.assertIn(f'data-open="{action}"', settings)
         self.assertEqual(html.count('<video'), 2)
