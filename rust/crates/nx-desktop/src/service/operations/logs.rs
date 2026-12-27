@@ -4,7 +4,7 @@ use nx_vault::account_date::local_day;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{self, BufRead, BufReader, Read, Seek},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     sync::mpsc,
 };
 #[derive(Default)]
@@ -166,16 +166,7 @@ impl FileStamp {
         let metadata = file.metadata()?;
         let modified = metadata.modified()?;
         let size = metadata.len();
-        let mut remaining = size;
-        let mut digest = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        // A replacement can preserve every filesystem timestamp and change only the middle.
-        while remaining > 0 {
-            let n = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..n])?;
-            digest.update(&buffer[..n]);
-            remaining -= n as u64;
-        }
+        let digest = Self::sample_digest(file, size)?;
         let metadata = file.metadata()?;
         if metadata.len() != size || metadata.modified()? != modified {
             return Err(io::Error::other("usage source changed while reading"));
@@ -183,8 +174,32 @@ impl FileStamp {
         Ok(Self {
             modified,
             size,
-            digest: digest.finalize().into(),
+            digest,
         })
+    }
+
+    fn sample_digest(file: &mut (impl Read + Seek), size: u64) -> io::Result<[u8; 32]> {
+        let mut sample = [0; 8 * 1024];
+        let length = if size <= sample.len() as u64 {
+            file.rewind()?;
+            let length = size as usize;
+            file.read_exact(&mut sample[..length])?;
+            length
+        } else {
+            // Cover the middle as well as both ends with a fixed read budget.
+            let (head, rest) = sample.split_at_mut(2 * 1024);
+            let (middle, tail) = rest.split_at_mut(4 * 1024);
+            for (offset, bytes) in [
+                (0, head),
+                (size / 2 - middle.len() as u64 / 2, middle),
+                (size - tail.len() as u64, tail),
+            ] {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(bytes)?;
+            }
+            sample.len()
+        };
+        Ok(Sha256::digest(&sample[..length]).into())
     }
 }
 
@@ -1196,6 +1211,37 @@ fn inspect_cached_usage() {
         assert!(rows
             .iter()
             .any(|r| r.str_at("platform") == Some("dsh") && r.get("wallets").is_some()));
+    }
+}
+
+#[test]
+fn item210_file_stamp_reads_at_most_eight_kib() {
+    struct CountedFile {
+        data: io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl Read for CountedFile {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let count = self.data.read(output)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for CountedFile {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.data.seek(position)
+        }
+    }
+
+    for size in [0, 4096, 8192, 8193, 2 << 20, 4 << 20] {
+        let mut source = CountedFile {
+            data: io::Cursor::new(vec![0; size]),
+            bytes_read: 0,
+        };
+        FileStamp::sample_digest(&mut source, size as u64).unwrap();
+        assert_eq!(source.bytes_read, size.min(8192), "source size: {size}");
     }
 }
 
