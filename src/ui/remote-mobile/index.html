@@ -288,6 +288,28 @@
       </div>
       <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
       <nav id="bar" aria-label="画面工具">
+        <svg id="seamScenery" aria-hidden="true">
+          <defs>
+            <clipPath id="seamDarkSpace"><path/></clipPath>
+            <path id="seamPaperEdge"/>
+            <linearGradient id="seamSilverEdge">
+              <stop stop-color="#929292"/><stop offset=".17" stop-color="#dedede"/>
+              <stop offset=".48" stop-color="#c2c2c2"/><stop offset=".84" stop-color="#dedede"/><stop offset="1" stop-color="#929292"/>
+            </linearGradient>
+          </defs>
+          <g clip-path="url(#seamDarkSpace)">
+            <use class="seam-matte" href="#seamPaperEdge"/>
+            <use class="seam-silver-edge" href="#seamPaperEdge"/>
+            <g class="seam-stars">
+              <circle r=".62" opacity=".36"/><circle r=".46" opacity=".23"/>
+              <circle r=".42" opacity=".28"/><circle r=".55" opacity=".41"/>
+              <circle r=".69" opacity=".46"/><circle r=".47" opacity=".26"/>
+            </g>
+          </g>
+        </svg>
+        <div id="seamEyes" aria-hidden="true">
+          <div class="seam-eyes-gaze"><div class="seam-eyes-expression"><div class="seam-eyes-lids"><span></span><span></span></div></div></div>
+        </div>
         <button id="dockGrip" aria-label="移动工具栏"><i data-icon="grip"></i></button>
         <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>

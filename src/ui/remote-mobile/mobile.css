@@ -237,6 +237,65 @@ small { font-size: 12px; }
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
   margin: var(--grip-gap) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
 }
+#seamScenery {
+  position: absolute; left: 0; top: calc(-1 * var(--eyes-gap,0px));
+  width: 100%; height: var(--seam-scene-height,0px); pointer-events: none; visibility: hidden;
+}
+#seamScenery.is-visible { visibility: visible; }
+.seam-matte { fill: none; stroke: #727272; stroke-width: 12px; opacity: .18; filter: blur(4px); }
+.seam-silver-edge { fill: none; stroke: url(#seamSilverEdge); stroke-width: 1.5px; opacity: .46; }
+:root[data-appearance="dark"] .seam-silver-edge { opacity: .37; }
+.seam-stars { fill: #f2f2f2; }
+.is-visible .seam-stars circle:nth-child(2) { animation: seam-starlight 11s ease-in-out infinite alternate; }
+.is-visible .seam-stars circle:nth-child(5) { animation: seam-starlight 17s -7s ease-in-out infinite alternate; }
+@keyframes seam-starlight { from { opacity: .15; } to { opacity: .48; } }
+#seamEyes {
+  position: absolute; bottom: 100%; left: var(--eyes-center,50%); transform: translateX(-50%);
+  width: 58px; height: var(--eyes-gap,0px); display: grid; place-items: center; overflow: hidden;
+  pointer-events: none; opacity: 0; visibility: hidden;
+  transition: opacity 90ms var(--ease-standard), visibility 0s 90ms;
+}
+#seamEyes.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; transition-duration: 145ms, 0s; }
+#seamEyes.is-shy { opacity: 0; }
+#screen:is(.landing,:fullscreen,.immersive) :is(#seamEyes,#seamScenery) { display: none; }
+.seam-eyes-gaze {
+  transform: translate(var(--eyes-x,0px), var(--eyes-y,0px));
+  transition: transform 170ms var(--ease-standard);
+}
+#seamEyes.is-glancing .seam-eyes-gaze { transition-duration: 66ms; }
+#seamEyes[data-expression="waiting"] .seam-eyes-gaze { animation: seam-search 3.2s ease-in-out infinite; }
+@keyframes seam-search {
+  0%,100% { transform: translateX(-3px); }
+  50% { transform: translateX(3px); }
+}
+.seam-eyes-expression {
+  transform: scale(var(--eyes-spread,1), var(--eyes-squeeze,1));
+  transition: transform 140ms var(--ease-standard), opacity 170ms var(--ease-standard);
+}
+#seamEyes[data-expression="focus"] .seam-eyes-expression { transform: scale(1.12,1.15); }
+#seamEyes[data-expression="squint"] .seam-eyes-expression { transform: scale(1.035,.58); }
+#seamEyes[data-expression="sleep"] .seam-eyes-expression { animation: seam-breathe 5.2s ease-in-out infinite; }
+@keyframes seam-breathe { 0%,100% { opacity: .59; } 50% { opacity: .82; } }
+.seam-eyes-lids {
+  display: flex; gap: clamp(7px, calc(var(--eyes-gap) * .5), 10px);
+  transform: scaleY(.1); transition: transform 90ms var(--ease-standard);
+}
+#seamEyes.is-visible .seam-eyes-lids { transform: scaleY(1); transition-duration: 145ms; }
+.seam-eyes-lids span {
+  position: relative;
+  width: clamp(5px, calc(var(--eyes-gap) * .37), 7.5px);
+  height: min(10px, calc(var(--eyes-gap) * .50)); border-radius: 999px;
+  background: #f2f2f2; box-shadow: 0 0 6px rgb(255 255 255 / 18%);
+  transition: background-color 280ms var(--ease-standard), box-shadow 280ms var(--ease-standard);
+}
+.seam-eyes-lids span::after {
+  content: ""; position: absolute; inset: 50% 0 auto; height: 4px; transform: translateY(-65%) rotate(-8deg);
+  border-bottom: 1.25px solid #f2f2f2; border-radius: 0 0 55% 55%; opacity: 0;
+  transition: opacity 280ms var(--ease-standard);
+}
+.seam-eyes-lids span + span::after { transform: translateY(-65%) rotate(8deg); }
+#seamEyes[data-expression="sleep"] .seam-eyes-lids span { background: transparent; box-shadow: none; }
+#seamEyes[data-expression="sleep"] .seam-eyes-lids span::after { opacity: 1; }
 #split { z-index: 1; }
 #screen:not(:fullscreen,.immersive) #bar::before {
   /* Stay behind unpositioned form controls, even after reveal drops its transform. */
@@ -1027,6 +1086,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 @media(prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  .seam-stars { display: none; }
   button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before,
   .icon-button:enabled:active > .ico,
   .split-dragging #split::before { transform: none; }

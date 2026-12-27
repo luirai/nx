@@ -187,6 +187,222 @@ export function surface(){
 
 
 const $=s=>document.querySelector(s);
+
+function seamEyes(){
+  const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
+  const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
+  const scene=$('#seamScenery'),paperEdge=$('#seamPaperEdge'),darkSpace=scene.querySelector('clipPath path');
+  const stars=[...scene.querySelectorAll('circle')];
+  const constellation=[[.031,.64],[.071,.53],[.292,.34],[.667,.67],[.927,.45],[.971,.80]];
+  const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
+  const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
+  let available=false,visible=false,away=false,closedUntil=0,dragging,gap,centerX,centerY,halfWidth;
+  let expression,tap,pointerX,pointerY,lastActivity=performance.now(),asleep=false;
+  let blinkTimer,blink,gazeTimer,gazeFrame,sleepTimer,layoutFrame,glanceTimer,returnTimer,shyTimer;
+
+  function resetGaze(){
+    clearTimeout(gazeTimer);cancelAnimationFrame(gazeFrame);gazeFrame=0;
+    gaze.style.removeProperty('--eyes-x');gaze.style.removeProperty('--eyes-y');
+  }
+  function stopBlink(){
+    clearTimeout(blinkTimer);blinkTimer=0;blink?.cancel();blink=null;
+  }
+  function blinkNow(twice=false){
+    if(!visible||reducedMotion.matches)return;
+    blink?.cancel();
+    const frames=twice?[[0,1],[.18,.1],[.43,1],[.62,.1],[1,1]]:[[0,1],[.45,.1],[.55,.1],[1,1]];
+    blink=lids.animate(frames.map(([offset,y])=>({offset,transform:`scaleY(${y})`})),{
+      duration:twice?336:160,easing:'ease-in-out'
+    });
+  }
+  function blinkLater(delay=4500+Math.random()*2000,twice=false){
+    clearTimeout(blinkTimer);blinkTimer=0;
+    if(!visible||reducedMotion.matches||['waiting','sleep'].includes(expression))return;
+    blinkTimer=setTimeout(()=>{blinkNow(twice);blinkLater()},delay);
+  }
+  function reflectExpression(){
+    const prior=expression;
+    const waiting=!card.hidden||!home.classList.contains('live');
+    const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
+    if(!visible||reducedMotion.matches)expression='rest';
+    else if(waiting)expression='waiting';
+    else if(dragging)expression='squeeze';
+    else if(squint)expression='squint';
+    else if(!focus.hidden)expression='focus';
+    else expression=asleep?'sleep':'rest';
+    if(prior===expression)return;
+    eyes.dataset.expression=expression;
+    if(expression==='waiting'||expression==='sleep'){
+      stopBlink();resetGaze();
+    }else if(prior==='waiting'&&visible){
+      lastActivity=performance.now();asleep=false;blinkLater(50,true);
+    }else if(prior==='sleep'&&visible)blinkLater();
+  }
+  function scheduleSleep(){
+    clearTimeout(sleepTimer);sleepTimer=0;
+    if(!visible||reducedMotion.matches||asleep)return;
+    const delay=Math.max(0,25000-(performance.now()-lastActivity));
+    sleepTimer=setTimeout(()=>{
+      sleepTimer=0;
+      if(expression!=='rest'||eyes.classList.contains('is-shy')){
+        lastActivity=performance.now();scheduleSleep();return;
+      }
+      asleep=true;reflectExpression();
+    },delay);
+  }
+  function activity(){
+    lastActivity=performance.now();
+    if(asleep){asleep=false;reflectExpression()}
+    if(!sleepTimer)scheduleSleep();
+  }
+  function stopShy(){
+    clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
+  }
+  function show(){
+    const next=available&&!away;
+    if(next===visible){reflectExpression();return}
+    visible=next;
+    eyes.classList.toggle('is-visible',visible);
+    if(visible){
+      lastActivity=performance.now();asleep=false;reflectExpression();blinkLater();scheduleSleep();
+    }else{
+      stopBlink();resetGaze();stopShy();clearTimeout(sleepTimer);sleepTimer=0;
+      reflectExpression();
+    }
+  }
+  function drawScenery(width,radius){
+    const right=width-radius,bottom=gap+radius;
+    const edge=`M0 ${bottom}A${radius} ${radius} 0 0 1 ${radius} ${gap}H${right}A${radius} ${radius} 0 0 1 ${width} ${bottom}`;
+    scene.setAttribute('viewBox',`0 0 ${width} ${bottom}`);
+    paperEdge.setAttribute('d',edge);
+    darkSpace.setAttribute('d',`${edge}V0H0Z`);
+    for(const [index,[u,v]] of constellation.entries()){
+      const x=width*u,fromShoulder=Math.max(0,radius-Math.min(x,width-x));
+      const floor=bottom-Math.sqrt(radius*radius-fromShoulder*fromShoulder);
+      stars[index].setAttribute('cx',x);
+      stars[index].setAttribute('cy',floor*v);
+    }
+  }
+  function measure(){
+    layoutFrame=0;
+    const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=split.getBoundingClientRect();
+    gap=Math.max(0,paper.top-picture.bottom);
+    centerX=grip.left+grip.width/2;centerY=paper.top-gap/2;halfWidth=paper.width/2;
+    dragging=work.classList.contains('split-dragging');
+    const eligible=grip.height>0&&centerX>=picture.left&&centerX<=picture.right&&
+      !document.hidden&&!screen.hidden&&!screen.matches('.landing,:fullscreen,.immersive')&&
+      getComputedStyle(bar,'::before').display!=='none';
+    const radius=Math.min(parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius)||0,halfWidth);
+    bar.style.setProperty('--eyes-gap',gap+'px');
+    bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
+    bar.style.setProperty('--seam-scene-height',(gap+radius)+'px');
+    const decorated=eligible&&gap>0&&radius>0;
+    scene.classList.toggle('is-visible',decorated);
+    if(decorated)drawScenery(paper.width,radius);
+    const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
+    const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
+    eyes.style.setProperty('--eyes-squeeze',1-compression);
+    eyes.style.setProperty('--eyes-spread',1+compression*.22);
+    available=eligible&&gap>=12;
+    show();
+  }
+  function queueLayout(){
+    if(!layoutFrame)layoutFrame=requestAnimationFrame(measure);
+  }
+  const observer=window.ResizeObserver&&new ResizeObserver(measure);
+  for(const node of [bar,stage,split,work])observer?.observe(node);
+  const layout=new MutationObserver(queueLayout);
+  layout.observe(screen,{attributeFilter:['class','hidden']});
+  layout.observe(work,{attributeFilter:['class','style']});
+  const expressions=new MutationObserver(reflectExpression);
+  for(const node of [home,trackpad,focus,hint,card])expressions.observe(node,{attributeFilter:['class','hidden']});
+  addEventListener('resize',queueLayout);
+  document.addEventListener('fullscreenchange',queueLayout);
+  document.addEventListener('visibilitychange',queueLayout);
+  measure();
+
+  function aim(x,y){
+    const room=Math.max(0,(gap-Math.min(gap*.575,11.5))/2-1);
+    gaze.style.setProperty('--eyes-x',clamp((x-centerX)/halfWidth,1)*4.5+'px');
+    gaze.style.setProperty('--eyes-y',clamp((y-centerY)/100,1)*Math.min(2,room)+'px');
+  }
+  function look(event){
+    if(!visible||reducedMotion.matches||!event.isPrimary||glanceTimer)return;
+    pointerX=event.clientX;pointerY=event.clientY;
+    if(gazeFrame)return;
+    gazeFrame=requestAnimationFrame(()=>{
+      gazeFrame=0;
+      activity();
+      if(expression==='waiting')return;
+      aim(pointerX,pointerY);
+      clearTimeout(gazeTimer);gazeTimer=setTimeout(resetGaze,1800);
+    });
+  }
+  const passive={passive:true,capture:true};
+  for(const node of [stage,trackpad]){
+    for(const event of ['pointerdown','pointermove'])node.addEventListener(event,look,passive);
+  }
+  const inside=event=>Math.abs(event.clientX-centerX)<=21&&Math.abs(event.clientY-centerY)<=gap/2;
+  screen.addEventListener('pointerdown',event=>{
+    activity();
+    if(event.isPrimary&&event.button===0&&visible&&!reducedMotion.matches&&!dragging&&!glanceTimer&&inside(event))
+      tap={id:event.pointerId,x:event.clientX,y:event.clientY,t:event.timeStamp};
+  },passive);
+  screen.addEventListener('pointermove',event=>{
+    if(tap?.id===event.pointerId&&Math.hypot(event.clientX-tap.x,event.clientY-tap.y)>4)tap=null;
+  },passive);
+  screen.addEventListener('pointercancel',()=>{tap=null},passive);
+  screen.addEventListener('pointerup',event=>{
+    if(tap?.id!==event.pointerId)return;
+    const start=tap;tap=null;
+    if(!visible||dragging||glanceTimer||reducedMotion.matches||!inside(event)||
+       Math.hypot(event.clientX-start.x,event.clientY-start.y)>4||event.timeStamp-start.t>280)return;
+    stopShy();stopBlink();blinkNow(true);
+    shyTimer=setTimeout(()=>{
+      eyes.classList.add('is-shy');
+      shyTimer=setTimeout(()=>{stopShy();blinkLater()},450);
+    },318);
+  },passive);
+  screen.addEventListener('keydown',activity,passive);
+
+  function stopGlance(){
+    clearTimeout(glanceTimer);glanceTimer=0;eyes.classList.remove('is-glancing');
+  }
+  function restore(){
+    clearTimeout(returnTimer);returnTimer=0;
+    away=false;closedUntil=0;show();
+  }
+  reducedMotion.addEventListener('change',()=>{
+    stopBlink();resetGaze();stopShy();tap=null;asleep=false;
+    if(reducedMotion.matches&&glanceTimer){stopGlance();away=true;show()}
+    if(reducedMotion.matches&&returnTimer)restore();
+    reflectExpression();blinkLater();scheduleSleep();queueLayout();
+  });
+  return {
+    depart(targetX,targetY){
+      const now=performance.now();
+      clearTimeout(returnTimer);returnTimer=0;
+      stopShy();stopBlink();resetGaze();tap=null;activity();
+      if(visible&&!reducedMotion.matches){
+        closedUntil=now+160;
+        eyes.classList.add('is-glancing');
+        aim(targetX,targetY);
+        glanceTimer=setTimeout(()=>{
+          stopGlance();away=true;show();
+        },70);
+      }else{away=true;show()}
+      return reducedMotion.matches?0:Math.max(0,closedUntil-now);
+    },
+    arrive(){
+      if(glanceTimer){stopGlance();resetGaze();closedUntil=0;blinkLater();return}
+      if(reducedMotion.matches||!available){restore();return}
+      returnTimer=setTimeout(()=>{
+        restore();blinkLater(150);
+      },140);
+    }
+  };
+}
+
 export function windowSwitch(close){
   const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
   const wrist=layer.querySelector('.switch-wrist'),hand=wrist.querySelector('.switch-hand');
@@ -194,7 +410,13 @@ export function windowSwitch(close){
   const shadow=layer.querySelector('.switch-shadow');
   const shadowInk=shadow.firstElementChild,shadowHand=shadowInk.firstElementChild;
   const symbol=layer.querySelector('.switch-symbol');
+  const eyes=seamEyes();
   let session,reveal;
+  function restoreEyes(s){
+    if(!s?.eyesAway)return;
+    s.eyesAway=false;
+    eyes.arrive();
+  }
   function removeArtwork(s){
     cancelAnimationFrame(s?.seamFrame);
     for(const animation of s?.animations||[])animation.cancel();
@@ -207,6 +429,7 @@ export function windowSwitch(close){
     symbol.replaceChildren();
     delete tray.dataset.switchSource;
     $('#choices .switch-source')?.classList.remove('switch-source');
+    restoreEyes(s);
   }
   function clearReveal(){
     reveal?.cancel();reveal=null;
@@ -225,6 +448,7 @@ export function windowSwitch(close){
     reveal=plane.animate([{opacity:0,...(clip&&{clipPath:'inset(12% 16% round 16px)'})},
       {opacity:1,...(clip&&{clipPath:'inset(0% round 0px)'})}],
     {duration:clip?155:120,easing:'ease-out'});
+    if(!s.hand)reveal.finished.then(()=>restoreEyes(s),()=>{});
   }
   // Close the selector at the top of the swing. Until then it remains
   // usable, so another choice can replace the animation and media request.
@@ -244,7 +468,7 @@ export function windowSwitch(close){
     release(session);
     clearReveal();
   });
-  function followSeam(s,sweep,box,seam){
+  function followSeam(s,sweep,box,seam,delay){
     const seamY=box.top+seam;
     const ease=(time,start,end)=>{
       const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
@@ -253,7 +477,7 @@ export function windowSwitch(close){
     let entered=null,lastTime;
     function draw(){
       if(session!==s||!s.hand||layer.hidden)return;
-      const time=sweep.currentTime??0;
+      const time=Math.max(0,(sweep.currentTime??0)-delay);
       if(time<lastTime)entered=null;
       if(time!==lastTime){
         const matrix=art.getScreenCTM();
@@ -283,7 +507,11 @@ export function windowSwitch(close){
     };
     cancel();
     const s=session={id,animations:[],released:false,ready:false};
-    if(reducedMotion.matches||!badge||!tray.classList.contains('is-shown')){
+    if(!badge||!tray.classList.contains('is-shown')){
+      release(s);
+      return;
+    }
+    if(reducedMotion.matches){
       release(s);
       return;
     }
@@ -296,6 +524,8 @@ export function windowSwitch(close){
       return;
     }
     s.hand=true;
+    s.eyesAway=true;
+    const delay=eyes.depart(app.left+app.width/2,app.top+app.height/2);
     const size=previous?.width||Math.max(72,Math.min(106,app.width*1.6));
     const height=size*148/152;
     Object.assign(hand.style,{width:size+'px',left:-size/2+'px',top:-height+'px'});
@@ -334,7 +564,7 @@ export function windowSwitch(close){
     const charge=pose(.663,attach,grip+14,-10);
     const throwStart={...charge,offset:.68,easing:whip};
     const crossing=pose(detach,swingX,swingY,8,1,whip);
-    const flight=1000,options={duration:flight,fill:'both'};
+    const flight=1000,options={duration:flight,delay,fill:'both'};
     const handFrames=[
       first,pose(.14,cx,seam+49,0),
       pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
@@ -366,9 +596,9 @@ export function windowSwitch(close){
       {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
       {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
     ],options);
-    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach});
+    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay});
     s.animations.push(sweep,shade,shadeContact,toss,edge,source,cue);
-    followSeam(s,sweep,box,seam);
+    followSeam(s,sweep,box,seam,delay);
     cue.finished.then(()=>release(s),()=>{});
     sweep.finished.then(()=>{
       if(session===s){

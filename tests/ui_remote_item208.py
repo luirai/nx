@@ -12,17 +12,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from browser_session import browser_session
 from build_mobile_harness import fixture
 from nx.remote_stream import packet
+from sync_mobile_assets import sync_public
 
 
 @contextmanager
 def workspace(browser, theme='light', reduced='no-preference', scale=1):
     """Serve the ordinary remote page with synthetic windows and JPEG frames."""
     with fixture(True) as host:
+        host.paths.resources = host.paths.data / 'resources'
+        sync_public(host.paths.resources / 'remote-mobile')
         normal_control = host.control
         host.targets = []
         host.frame_delay = 0
 
         def catalogue(ws):
+            host.control_socket = ws
             original = ws.send
 
             def send(raw):
@@ -68,7 +72,7 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1):
                 draw.text((80, 219), 'Workspace overview', font=regular, fill=ink)
                 for i, line in enumerate(['Assets and source files', 'Preview is ready', 'Local connection available']):
                     draw.text((80, 297 + i * 60), line, font=small, fill='#3c526b')
-            for i in range(1, 300):
+            for i in range(1, 1000):
                 ws.send(packet(image, dict(epoch=target, frameId=i, size=image.size,
                                            overlay=True, protection=0), 960))
                 assert json.loads(ws.recv(timeout=3)) == {'ack': i}
@@ -132,10 +136,15 @@ def focus(page, reduced=False):
     bounds = pad.bounding_box()
     x, y = bounds['x'] + 81, bounds['y'] + 124
     layout = pad.bounding_box()
+    stage_frame = zoom_state(page)['frame']
     event = touch(page)
     event('Start', (x, y))
+    page.evaluate("""()=>document.addEventListener('pointermove',()=>{
+      const path=document.querySelector('#pointer path');
+      const tip=new DOMPoint(2,2).matrixTransform(path.getScreenCTM());
+      window.precisionAnchor=[tip.x,tip.y];
+    },{once:true})""")
     event('Move', (x+29, y-12))
-    before = zoom_state(page)
     if not reduced:
         page.wait_for_function("""()=>{
           const z=new DOMMatrix(getComputedStyle(document.querySelector('#plane')).transform).a;
@@ -144,9 +153,9 @@ def focus(page, reduced=False):
     expect(page.locator('#focusZoom')).to_be_visible()
     wait_for_zoom(page, 1.8)
     after = zoom_state(page)
-    assert abs(after['tip'][0]-before['tip'][0]) < 1.5, (before, after)
-    assert abs(after['tip'][1]-before['tip'][1]) < 1.5, (before, after)
-    assert before['frame'] == after['frame'] and pad.bounding_box() == layout
+    anchor = page.evaluate('precisionAnchor')
+    assert all(abs(current-original)<1.5 for current,original in zip(after['tip'],anchor)), (anchor, after)
+    assert after['frame'] == stage_frame and pad.bounding_box() == layout
     assert page.locator('#aim').count() == 0
     return event, x, y
 
@@ -155,6 +164,10 @@ def check_focus(browser):
     for reduced in ('no-preference', 'reduce'):
         with workspace(browser, reduced=reduced) as (page, host):
             event, x, y = focus(page, reduced == 'reduce')
+            expect(page.locator('#seamEyes')).to_have_attribute('data-expression', 'rest' if reduced=='reduce' else 'focus')
+            if reduced!='reduce':
+                page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
+                  document.querySelector('.seam-eyes-expression')).transform).m22>1.1""")
             event('Move', (x+155, y+8))
             wait_for_zoom(page, 1)
             expect(page.locator('#focusZoom')).to_be_hidden()
@@ -208,7 +221,8 @@ def switch_samples(page):
         for(const animation of animations)animation.pause();
         for(const t of [0,.08,.14,.27,.34,.47,.54,.61,.67,.72,.75,.775,.9,.97]){
           for(const animation of animations){
-            if(animation!==cue)animation.currentTime=t*animation.effect.getTiming().duration;
+            const {delay,duration}=animation.effect.getTiming();
+            if(animation!==cue)animation.currentTime=delay+t*duration;
           }
           // Let the production wrist tracker consume the sampled compositor pose.
           await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -294,7 +308,7 @@ def check_switch(browser):
           window.heldThrow=[...layer.getAnimations({subtree:true}),source];
           for(const animation of heldThrow){
             animation.pause();
-            animation.currentTime=hand.effect.getTiming().duration*.67;
+            animation.currentTime=animation.effect.getTiming().delay+hand.effect.getTiming().duration*.67;
           }
         }""")
         browser_tile = page.locator('#choices .app-slide[aria-label^="Browser"]')
@@ -322,7 +336,9 @@ def check_switch(browser):
           previousArtwork.every(animation=>animation.playState==='idle') &&
           document.querySelector('.switch-hand').getAnimations().length===1 &&
           document.querySelector('.switch-shadow-hand').getAnimations().length===1""")
+        expect(page.locator('#seamEyes')).to_have_css('opacity', '0')
         expect_switch_clean(page)
+        expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Terminal')
         assert host.targets[-1] == 'fixture'
@@ -334,7 +350,7 @@ def check_switch(browser):
         expect(page.locator('.switch-seam-halo')).to_have_css('opacity', '0.58')
         expect_switch_clean(page)
     with workspace(browser, theme='dark', reduced='reduce') as (page, host):
-        host.frame_delay = .18
+        host.frame_delay = .38
         page.evaluate("""()=>{
           const plane=document.querySelector('#plane'),animate=plane.animate.bind(plane);
           window.pictureAnimations=[];
@@ -345,10 +361,14 @@ def check_switch(browser):
         }""")
         choose(page, 'Browser', 'chrome', open_picker=True)
         expect_switch_clean(page)
+        expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         expect(page.locator('#filmstripTray')).to_be_hidden()
         page.wait_for_function("()=>pictureAnimations.length===1")
         assert page.evaluate('()=>pictureAnimations') == [dict(duration=120, frames=[dict(opacity=0), dict(opacity=1)])]
         expect(page.locator('#keyboard')).to_be_enabled()
+        expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
+        assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
+        expect(page.locator('.seam-stars')).to_have_css('display','none')
         assert host.targets[-1] == 'chrome'
         print('reduced motion uses only the matching window picture fade', flush=True)
 
@@ -376,6 +396,8 @@ def check_reduced_motion_mid_switch(browser):
             }""", arg=during_reveal)
             page.emulate_media(reduced_motion='reduce')
             expect_switch_clean(page)
+            expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
+            assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
             state = page.evaluate("""()=>{
               const {artwork,reveal}=interruptedSwitch,plane=document.querySelector('#plane');
               const style=getComputedStyle(plane);
@@ -389,8 +411,167 @@ def check_reduced_motion_mid_switch(browser):
     print('enabling reduced motion mid-switch cancels the hand and reveals the full picture immediately', flush=True)
 
 
+def check_seam_eyes(browser):
+    with workspace(browser) as (page, host):
+        eyes=page.locator('#seamEyes')
+        expect(eyes).to_have_css('opacity', '1')
+        expect(eyes).to_have_attribute('aria-hidden', 'true')
+        expect(eyes).to_have_css('pointer-events', 'none')
+        assert eyes.evaluate("""eyes=>{
+          const stage=document.querySelector('.stage').getBoundingClientRect();
+          const bar=document.querySelector('#bar').getBoundingClientRect();
+          const grip=document.querySelector('#split').getBoundingClientRect();
+          const [a,b]=[...eyes.querySelectorAll('span')].map(eye=>eye.getBoundingClientRect());
+          const gap=bar.top-stage.bottom;
+          return a.top>=stage.bottom && a.bottom<=bar.top &&
+            Math.abs((a.top+a.bottom)-(stage.bottom+bar.top))<.5 &&
+            Math.abs(a.left+b.right-grip.left-grip.right)<.5 &&
+            a.height>=9 && a.height<=gap*.58 && a.width>=6.5 && a.width<=7.5 &&
+            b.left-a.right>=9 && b.left-a.right<=10 &&
+            getComputedStyle(document.querySelector('#screen')).backgroundColor==='rgb(10, 10, 10)';
+        }""")
+        expect(eyes.locator('span').first).to_have_css('background-color', 'rgb(242, 242, 242)')
+        assert page.evaluate("""()=>{
+          const scene=document.querySelector('#seamScenery'),clip=scene.querySelector('clipPath path');
+          const stars=[...scene.querySelectorAll('circle')],gap=+getComputedStyle(document.querySelector('#bar'))
+            .getPropertyValue('--eyes-gap').slice(0,-2);
+          const center=scene.viewBox.baseVal.width/2;
+          return stars.length===6&&stars.every(star=>clip.isPointInFill(new DOMPoint(star.cx.baseVal.value,star.cy.baseVal.value))) &&
+            clip.isPointInFill(new DOMPoint(center,gap/2)) &&
+            !clip.isPointInFill(new DOMPoint(center,-.1))&&!clip.isPointInFill(new DOMPoint(center,gap+.1));
+        }""")
+        pad=page.locator('#trackpad').bounding_box()
+        event=touch(page)
+        x,y=pad['x']+pad['width']*.70,pad['y']+pad['height']*.38
+        event('Start',(x,y))
+        event('Move',(x+30,y+8))
+        event('End')
+        offset="""()=>{
+          const eye=document.querySelector('.seam-eyes-gaze');
+          return new DOMMatrix(getComputedStyle(eye).transform).m41;
+        }"""
+        page.wait_for_function(f'()=>({offset})()>2')
+        assert 2 < page.evaluate(offset) <= 4.51
+        page.wait_for_function(f'()=>({offset})()===0', timeout=3000)
+        page.wait_for_function("""()=>document.querySelector('.seam-eyes-lids').getAnimations()
+          .some(a=>a.effect.getTiming().duration===160)""",timeout=7000)
+
+        event('Start',(x,y))
+        expect(page.locator('#secondaryHint.show')).to_have_count(1)
+        expect(eyes).to_have_attribute('data-expression', 'squint')
+        page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
+          document.querySelector('.seam-eyes-expression')).transform).m22<.65""")
+        event('Move',(x+16,y+9))
+        expect(page.locator('#trackpad.drag-on')).to_have_count(1)
+        expect(page.locator('#secondaryHint.show')).to_have_count(0)
+        expect(eyes).to_have_attribute('data-expression', 'squint')
+        event('End')
+        expect(eyes).to_have_attribute('data-expression', 'rest')
+
+        page.locator('#stateCard').evaluate('card=>card.hidden=false')
+        expect(eyes).to_have_attribute('data-expression', 'waiting')
+        gaze = eyes.locator('.seam-eyes-gaze')
+        expect(gaze).to_have_css('animation-name', 'seam-search')
+        page.wait_for_function(f'()=>({offset})()<-2', timeout=3500)
+        page.wait_for_function(f'()=>({offset})()>2', timeout=3500)
+        page.locator('#stateCard').evaluate('card=>card.hidden=true')
+        expect(eyes).to_have_attribute('data-expression', 'rest')
+        page.wait_for_function("""()=>document.querySelector('.seam-eyes-lids').getAnimations()
+          .some(a=>a.effect.getTiming().duration===336)""",timeout=1500)
+
+        bounds=eyes.bounding_box()
+        event('Start',(bounds['x']+bounds['width']/2,bounds['y']+bounds['height']/2))
+        event('End')
+        page.wait_for_function("()=>document.querySelector('#seamEyes').classList.contains('is-shy')")
+        expect(eyes).to_have_css('opacity', '0')
+        expect(eyes).to_have_css('opacity', '1')
+
+        grip=page.locator('#split').bounding_box()
+        gx,gy=grip['x']+grip['width']/2,grip['y']+grip['height']/2
+        page.mouse.move(gx,gy)
+        page.mouse.down()
+        page.mouse.move(gx,gy-45,steps=4)
+        expect(eyes).to_have_attribute('data-expression', 'squeeze')
+        page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
+          document.querySelector('.seam-eyes-expression')).transform).m22<.88""")
+        page.mouse.up()
+        assert int(page.locator('#split').get_attribute('aria-valuenow'))<100
+        page.locator('#split').press('End')
+        expect(eyes).to_have_css('opacity', '1')
+
+        page.locator('#screen').evaluate('screen=>screen.requestFullscreen()')
+        expect(eyes).to_be_hidden()
+        page.evaluate('()=>document.exitFullscreen()')
+        expect(eyes).to_have_css('opacity', '1')
+        page.set_viewport_size({'width':390,'height':480})
+        expect(eyes).to_have_css('opacity', '0')
+        assert page.evaluate("""()=>document.querySelector('#bar').getBoundingClientRect().top-
+          document.querySelector('.stage').getBoundingClientRect().bottom<12""")
+        page.set_viewport_size({'width':390,'height':844})
+        expect(eyes).to_have_css('opacity', '1')
+
+        expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=27500)
+        expect(eyes.locator('.seam-eyes-expression')).to_have_css('animation-name','seam-breathe')
+        page.wait_for_function("()=>getComputedStyle(document.querySelector('.seam-eyes-lids span'),'::after').opacity>.5")
+        event('Start',(x,y))
+        expect(eyes).to_have_attribute('data-expression','rest')
+        event('End')
+
+        # Watch production frames without seeking the retreat or the hand animation.
+        page.evaluate("""()=>{
+          const layer=document.querySelector('#switchMotion'),eyes=document.querySelector('#seamEyes');
+          window.eyeSwitch={frames:[],end:null,restored:null};
+          function sample(now){
+            const hand=layer.querySelector('.switch-hand'),slit=layer.querySelector('.switch-seam');
+            const [sweep]=hand.getAnimations();
+            if(sweep){
+              eyeSwitch.frames.push({t:sweep.currentTime,delay:sweep.effect.getTiming().delay,
+                down:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m42,
+                eye:Number(getComputedStyle(eyes).opacity),hand:Number(getComputedStyle(hand).opacity),
+                slit:Number(getComputedStyle(slit).opacity)});
+            }else if(eyeSwitch.frames.length){
+              eyeSwitch.end??=now;
+              if(eyes.classList.contains('is-visible')){eyeSwitch.restored=now;return}
+            }
+            requestAnimationFrame(sample);
+          }
+          requestAnimationFrame(sample);
+        }""")
+        choose(page,'Browser','chrome',open_picker=True)
+        page.wait_for_function('()=>eyeSwitch.restored!==null')
+        state=page.evaluate('eyeSwitch')
+        assert state['restored']-state['end'] >= 115, state
+        frames=state['frames']
+        assert any(frame['delay'] >= 150 and frame['eye'] > .4 and frame['down'] > .7 for frame in frames), frames[:12]
+        active=[sample for sample in frames if sample['hand']>.03 or sample['slit']>.03]
+        assert active and all(sample['eye']<.01 for sample in active), active[:10]
+        page.wait_for_function("""()=>document.querySelector('.seam-eyes-lids').getAnimations()
+          .some(a=>a.effect.getTiming().duration===160)""",timeout=1100)
+
+        choose(page,'Notes','orca',open_picker=True)
+        expect(eyes).to_have_css('opacity', '0')
+        page.locator('#pick').tap()
+        expect_switch_clean(page)
+        expect(eyes).to_have_css('opacity', '1')
+        print('eye expressions, clipped stars and rim, easter egg, split response and switch sequence passed',flush=True)
+
+
+def check_disconnection_landing(browser):
+    with workspace(browser) as (page, host):
+        host.control_socket.close()
+        expect(page.locator('#screen.landing')).to_have_count(1)
+        expect(page.locator('#seamEyes')).to_be_hidden()
+        expect(page.locator('#seamScenery')).to_be_hidden()
+        expect(page.locator('#home.live')).to_have_count(1)
+        expect(page.locator('#screen.landing')).to_have_count(1)
+        expect(page.locator('#seamEyes')).to_be_hidden()
+        print('actual control reconnect respects the landing visibility guard',flush=True)
+
+
 if __name__ == '__main__':
     with browser_session(sys.argv[1]) as chrome:
         check_focus(chrome)
         check_switch(chrome)
         check_reduced_motion_mid_switch(chrome)
+        check_seam_eyes(chrome)
+        check_disconnection_landing(chrome)
