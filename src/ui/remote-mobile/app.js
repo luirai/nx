@@ -334,9 +334,10 @@ function connect(){
       for(const key of ['hostName','route','capabilities'])if(m[key]!=null)session[key]=m[key];
       win.bind(session);
       $('#hubTitle').textContent=session.hostName||'ChatGPTnx';
-      if(!online&&last&&!checking&&!stopped)note('连接已恢复');
+      const reconnected=!online&&last&&!checking&&!stopped;
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
+      if(reconnected&&!win.announce({text:'已重连',icon:'check'}))note('连接已恢复');
       retryCount=0;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');

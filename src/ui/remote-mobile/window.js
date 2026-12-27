@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {directory,motion,windowSwitch} from './surface.js?v=__NXV__';
+import {announcePill,directory,motion,windowSwitch} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -156,11 +156,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     page.classList.remove('media-reconnecting');
   }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
-  let continuity=false,visibilitySeq=0,viewOnly=false,modePending=false,resumePending=false,background=false;
+  let continuity=false,visibilitySeq=0,viewOnly=false,resumePending=false,background=false;
   let hostInstance,statusSeq=-1,targetState='',targetGeneration;
   const unavailable=()=>['destroyed','display_changed','minimized','hidden','protected'].includes(targetState);
   const scope=()=>({windowId:active,...mediaVersion(),generation:targetGeneration??(captureEpoch||undefined)});
   function targetNotice(state){
+    if(state==='local_input'&&targetState!==state)announcePill({text:'电脑操作中',icon:'desktop'});
     targetState=state;
     const gone=state==='destroyed'||state==='display_changed';
     const msg={destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:'窗口已最小化',
@@ -174,19 +175,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     $('#wholeDesktop').hidden=!gone||!choices.some(w=>w.kind==='display');
     if(msg)$('#hint').hidden=true;
   }
-  function viewMode(){
-    page.classList.toggle('view-only',viewOnly);
-    $('#viewOnly').hidden=!selected;
-    $('#viewOnly').disabled=!continuity||modePending||!active||unavailable()||suspended||privateMode;
-    $('#viewOnly').setAttribute('aria-checked',String(viewOnly));
-  }
-  $('#viewOnly').onclick=()=>{
-    const next=!viewOnly;
-    if(!command({type:'viewOnly',...scope(),viewOnly:next}))return;
-    modePending=true;
-    if(next){viewOnly=true;view.cancel();setLease(null)}
-    viewMode();
-  };
   $('#restoreWindow').onclick=()=>command({type:'restoreWindow',...scope()});
   $('#wholeDesktop').onclick=()=>{
     const displays=choices.filter(w=>w.kind==='display');
@@ -379,7 +367,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     shortcutUI.capabilities(caps,canType());
   }
   let screenLease;
-  const fileUI=files(upload);
+  const fileUI=files(upload,()=>announcePill({text:'文件已发送',icon:'file'}));
   const keyboardUI=keyboard(send,canType,note,fileUI,open=>view.typing(open));
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
@@ -463,7 +451,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function syncCapsules(){
     $('#fullSlot').hidden=!selected;
-    viewMode();
     const privacySwitch=$('#privacyMode');
     privacySwitch.hidden=!selected;
     privacySwitch.disabled=!active;
@@ -585,7 +572,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     badge();
   }
   function leave(disconnected=false,switching=false,keepVisual=false){
-    targetNotice('');targetGeneration=undefined;resumePending=modePending=false;
+    targetNotice('');targetGeneration=undefined;resumePending=false;
     stopRecovery();cancelFirstPaint();
     clearInterval(framePing);clearTimeout(selectionTimer);selection=lastSelection=null;
     activation=null;
@@ -665,7 +652,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       switcher.cancel();cancelFirstPaint();player.mask(true);retireMedia();
     }
     targetNotice('protected');$('#hint').hidden=true;
-    viewMode();
   }
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
@@ -1099,8 +1085,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(hostInstance!==m.hostInstanceId){hostInstance=m.hostInstanceId;statusSeq=-1}
     if(m.statusSeq<statusSeq)return false;
     statusSeq=m.statusSeq;
-    if(typeof m.viewOnly==='boolean'&&(!modePending||m.type==='viewOnly')){
-      viewOnly=m.viewOnly;modePending=false;
+    if(typeof m.viewOnly==='boolean'){
+      viewOnly=m.viewOnly;
       if(viewOnly)setLease(null);
     }
     if(protection){protectMedia();return true}
@@ -1125,10 +1111,16 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         ++visibilitySeq;requestResume();
       }
     }
-    viewMode();
     return true;
   }
+  function announce({text,icon,targetId}){
+    const owner=draftSession;
+    return announcePill({text,icon,onActivate:targetId?()=>{
+      if(owner===draftSession&&!protectedMedia&&!unavailable())select(targetId);
+    }:undefined});
+  }
   const api={stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
+    announce,
     get continuity(){return continuity},get needsResume(){return background&&!keyboardUI.choosingFile}, pauseMedia,resumeMedia,
     hello:()=>({continuity:'v1',viewOnly,visibilitySeq,visible:!background}),
     heartbeat:()=>({type:'ping',visibilitySeq,visible:!background&&!document.hidden}),
@@ -1136,7 +1128,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
     restoring=!ready;badge();
-    if(!ready){resumePending=modePending=false;statusSeq=-1;stopRecovery();cancelFirstPaint();retireMedia();return}
+    if(!ready){resumePending=false;statusSeq=-1;stopRecovery();cancelFirstPaint();retireMedia();return}
     open();
   },bind(session){
     if(session.csrf!==draftSession){unresolved.clear();recent=[]}

@@ -35,6 +35,73 @@ export function motion(node,frames,duration,ease='--ease-standard'){
   animation.finished.then(clear,clear);
 }
 
+export function announcePill({text,icon: symbol='info',onActivate}){
+  const bar=$('#bar');
+  const work=$('#work');
+  if(!text?.trim()||document.hidden||work.inert||
+      $('#screen').matches('[hidden],.landing,.immersive,:fullscreen'))return false;
+  bar.dispatchEvent(new CustomEvent('pillannounce',{detail:{text,symbol,onActivate}}));
+  return true;
+}
+
+function dynamicPill(control,split){
+  const pill=$('#dynamicPill'),status=$('#pillStatus'),bar=control.parentElement;
+  let timer,activate,press;
+  function dismiss(){
+    clearTimeout(timer);
+    delete control.dataset.announcing;
+    split.inert=false;
+    if(document.activeElement===pill)split.focus({preventScroll:true});
+    pill.inert=true;status.textContent='';
+    activate=press=null;
+  }
+  bar.addEventListener('pillannounce',({detail:{text,symbol,onActivate}})=>{
+    const focused=document.activeElement===split;
+    pill.replaceChildren(icon(symbol),el('',text,'span'));
+    activate=onActivate;press=null;
+    control.dataset.announcing='';
+    pill.inert=false;
+    if(focused)pill.focus({preventScroll:true});
+    split.inert=true;
+    status.textContent=text;
+    clearTimeout(timer);timer=setTimeout(dismiss,3500);
+    bar.dispatchEvent(new Event('seamreact'));
+  });
+  function accept(){
+    if(!control.hasAttribute('data-announcing'))return;
+    const action=activate;
+    dismiss();action?.();
+  }
+  pill.onclick=e=>{if(e.detail===0)accept()};
+  pill.onpointerdown=e=>{
+    if(e.isPrimary&&e.button===0){
+      press={id:e.pointerId,x:e.clientX,y:e.clientY};
+      pill.setPointerCapture(e.pointerId);
+    }
+  };
+  pill.onpointermove=e=>{
+    if(press?.id===e.pointerId&&press.y-e.clientY>=24&&press.y-e.clientY>Math.abs(press.x-e.clientX))dismiss();
+  };
+  pill.onpointerup=e=>{
+    if(press?.id===e.pointerId&&Math.hypot(e.clientX-press.x,e.clientY-press.y)<10)accept();
+    press=null;
+  };
+  pill.onpointercancel=pill.onlostpointercapture=()=>{press=null};
+  pill.onkeydown=e=>{
+    if(e.key==='Escape'){
+      e.preventDefault();e.stopPropagation();dismiss();
+    }
+  };
+  function contextChanged(){
+    if(control.hasAttribute('data-announcing')&&(document.hidden||bar.closest('[inert]')||
+        $('#screen').matches('[hidden],.landing,.immersive,:fullscreen')))dismiss();
+  }
+  new MutationObserver(contextChanged).observe($('#work'),{attributeFilter:['inert']});
+  new MutationObserver(contextChanged).observe($('#screen'),{attributeFilter:['class','hidden']});
+  document.addEventListener('fullscreenchange',contextChanged);
+  document.addEventListener('visibilitychange',contextChanged);
+}
+
 export function segmentedChoice(group,onChange){
   const options=[...group.querySelectorAll('[role="radio"]')];
   let selected=options.find(option=>option.getAttribute('aria-checked')==='true');
@@ -107,6 +174,7 @@ export function surface(){
   syncFullscreen();
 
   const split=$('split'),work=$('work'),picture=$('stage'),editor=$('kbdSheet');
+  dynamicPill($('splitControl'),split);
   if(window.ResizeObserver)new ResizeObserver(([entry])=>{
     const height=entry.target.offsetHeight;
     if(height)work.style.setProperty('--editor-height',height+'px');
@@ -124,7 +192,12 @@ export function surface(){
     work.style.setProperty('--frame-scale',scale);
     split.setAttribute('aria-valuenow',Math.round(scale*100));
   }
-  function toggleScale(){setScale(scale===1?balancedScale:1,true)}
+  function toggleScale(){
+    setScale(scale===1?balancedScale:1,true);
+    motion(split,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
+      {'--bar-pulse':1.37,offset:.57},{'--bar-pulse':.94,offset:.82},{'--bar-pulse':1}],'--dur-sheet');
+    bar.dispatchEvent(new Event('seamreact'));
+  }
   split.setAttribute('aria-valuemin','55');
   split.oncontextmenu=event=>event.preventDefault();
   split.onpointerdown=event=>{
@@ -152,6 +225,7 @@ export function surface(){
       lastTap=null;
     }
     drag.value=clampScale(scale*(1+(drag.wide?dx:dy)/Math.max(1,drag.length)));
+    work.style.setProperty('--bar-stretch',Math.min(1,Math.abs(drag.wide?dx:dy)/72));
     const preview=drag.value/scale;
     const offset=drag.length*(preview-1);
     // Keep video geometry and relay viewport stable until pointer release.
@@ -172,6 +246,7 @@ export function surface(){
     }else lastTap=null;
     drag=null;
     work.classList.remove('split-dragging');
+    work.style.removeProperty('--bar-stretch');
     work.style.removeProperty('--split-preview-scale');
     work.style.removeProperty('--split-preview-offset');
   };
@@ -264,6 +339,9 @@ function seamEyes(){
   function stopShy(){
     clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
   }
+  bar.addEventListener('seamreact',()=>{
+    activity();stopShy();stopBlink();blinkNow(true);blinkLater();
+  });
   function show(){
     split.classList.toggle('switch-retreat',away);
     const next=available&&!away;
@@ -698,18 +776,19 @@ export function directory(select){
   // Keep the very same controls on the landing page and in the switcher.
   // This way selection, refresh, permissions and search always share a catalogue.
   const page=$('#screen'),home=$('#windowHome'),tray=$('#filmstripTray'),pick=$('#pick');
-  const searchRow=search.closest('label'),refresh=$('#refresh'),state=$('#stateCard');
+  const searchField=el('search-field'),refresh=$('#refresh'),state=$('#stateCard');
   const controls=el('window-filters'),wheel=el('app-wheel'),track=el('app-track');
   const searchDock=el('window-search-dock'),searchPanel=el('window-search-panel');
   const caption=el('app-caption'),results=el('win-index');
   const find=button('icon-button window-find','',()=>showSearch(true));
-  find.append(icon('search'));
   find.setAttribute('aria-label','搜索窗口');
+  find.setAttribute('aria-expanded','false');
   const cancel=button('window-cancel','取消',()=>showSearch(false));
   const wipe=button('window-clear','×',()=>{search.value='';matches();search.focus({preventScroll:true})});
   wipe.setAttribute('aria-label','清空搜索');
-  searchPanel.append(searchRow,wipe,cancel);
-  searchDock.append(searchPanel,find);
+  searchField.append(search,wipe);
+  searchPanel.append(searchField,cancel);
+  searchDock.append(searchPanel,find,icon('search'));
   controls.append(refresh);
   wheel.append(track);
   wheel.setAttribute('role','group');
@@ -743,11 +822,12 @@ export function directory(select){
     home.classList.remove('searching');
     tray.classList.remove('searching');
     searchPanel.inert=true;find.inert=false;
-    (landing?home:tray).append(searchDock);
     if(landing){
-      $('#appList').append(controls,state,list);
+      const apps=$('#appList');
+      apps.before(searchDock);
+      apps.append(controls,state,list);
     }else{
-      tray.append(controls,list);
+      tray.append(searchDock,controls,list);
       bar.before(state);
     }
     if(changing){

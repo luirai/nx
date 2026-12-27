@@ -327,14 +327,14 @@ def expect_hand_artwork(page, theme):
 
 def grip_style(page, theme):
     grip=page.locator('#split')
-    color,opacity=('rgb(207, 207, 207)','0.78') if theme=='dark' else ('rgb(26, 26, 26)','0.88')
+    color='rgb(207, 207, 207)' if theme=='dark' else 'rgb(26, 26, 26)'
     assert grip.evaluate("""(grip,color)=>{
       return [grip,document.querySelector('#filmstripTray .sh-handle')].every(node=>{
         const s=getComputedStyle(node,'::before');
-        return s.width==='44px'&&s.height==='4.5px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
+        return s.width==='28px'&&s.height==='4px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
       });
     }""",color)
-    expect_grip_opacity(page,opacity)
+    expect_grip_opacity(page,'1')
 
 
 def expect_grip_opacity(page,value):
@@ -402,7 +402,7 @@ def check_switch(browser):
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         expect_switch_clean(page)
-        expect_grip_opacity(page,'0.88')
+        expect_grip_opacity(page,'1')
         expect(original).to_have_css('opacity', '1')
         expect(page.locator('#keyboard')).to_be_enabled()
         expect(page.locator('#cTargetName')).to_have_text('Browser')
@@ -435,7 +435,7 @@ def check_switch(browser):
         expect_hand_artwork(page, 'dark')
         expect_grip_opacity(page,'0')
         expect_switch_clean(page)
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
     with workspace(browser, theme='dark', reduced='reduce') as (page, host):
         host.frame_delay = .38
         page.evaluate("""()=>{
@@ -482,7 +482,7 @@ def check_reduced_motion_mid_switch(browser):
             }""", arg=during_reveal)
             page.emulate_media(reduced_motion='reduce')
             expect_switch_clean(page)
-            expect_grip_opacity(page,'0.88')
+            expect_grip_opacity(page,'1')
             expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
             assert page.locator('#seamEyes').evaluate('eyes=>eyes.getAnimations({subtree:true}).length===0')
             state = page.evaluate("""()=>{
@@ -658,11 +658,11 @@ def check_seam_eyes(browser):
 
         expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=27500)
         expect(eyes.locator('.seam-eyes-expression')).to_have_css('animation-name','seam-breathe')
-        expect_grip_opacity(page,'0.42')
+        expect_grip_opacity(page,'1')
         page.wait_for_function("()=>getComputedStyle(document.querySelector('.seam-eyes-lids span'),'::after').opacity>.5")
         event('Start',(x,y))
         expect(eyes).to_have_attribute('data-expression','rest')
-        expect_grip_opacity(page,'0.88')
+        expect_grip_opacity(page,'1')
         event('End')
 
         # Watch production frames without seeking the retreat or the hand animation.
@@ -773,11 +773,12 @@ def check_landscape_eyes(browser):
         grip=page.locator('#split')
         expect(grip).to_have_attribute('aria-orientation','vertical')
         expect(eyes).to_have_css('opacity','1')
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
         seam_geometry(page,wide=True)
-        assert grip.evaluate("""grip=>{
+        page.wait_for_function("""()=>{
+          const grip=document.querySelector('#split');
           const style=getComputedStyle(grip,'::before');
-          return style.width==='4.5px'&&style.height==='44px'&&style.backgroundColor==='rgb(207, 207, 207)';
+          return style.width==='4px'&&style.height==='28px'&&style.backgroundColor==='rgb(207, 207, 207)';
         }""")
         start=eyes.bounding_box()['x']
         grip.dblclick()
@@ -810,10 +811,10 @@ def check_landscape_eyes(browser):
 
         tap_seam_eyes(page)
         expect(eyes).to_have_attribute('data-expression','sleep',timeout=28000)
-        expect_grip_opacity(page,'0.42')
+        expect_grip_opacity(page,'1')
         page.mouse.move(x+10,y+10)
         expect(eyes).to_have_attribute('data-expression','rest')
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
 
         choose(page,'Browser','chrome',open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
@@ -821,7 +822,7 @@ def check_landscape_eyes(browser):
         expect_grip_opacity(page,'0')
         expect_switch_clean(page)
         expect(eyes).to_have_css('opacity','1')
-        expect_grip_opacity(page,'0.78')
+        expect_grip_opacity(page,'1')
         seam_geometry(page,wide=True)
 
         page.locator('#work').evaluate("work=>work.style.setProperty('--side-gap','17px')")

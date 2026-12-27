@@ -12,28 +12,179 @@ from playwright.sync_api import Error, expect
 from ui_remote_item208 import choose, touch as touch_points, wait_for_zoom, workspace
 from ui_remote_mobile_hd import SOCKETS
 from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, fn_bar, grant, select_editor, setup, stage
-from ui_remote_mobile_startup import ORIGIN, fixture
+from ui_remote_mobile_startup import BUILD, ORIGIN, fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from browser_session import browser_session
 
 
 def shoot(page):
-    return Image.open(BytesIO(page.screenshot(scale='css'))).convert('RGB')
+    return Image.open(BytesIO(page.screenshot())).convert('RGB')
 
 
 def montage(images, path):
-    canvas = Image.new('RGB', (390 * len(images), 844))
+    width, height = images[0].size
+    canvas = Image.new('RGB', (width * len(images), height))
     for column, image in enumerate(images):
-        canvas.paste(image, (390 * column, 0))
+        assert image.size == (width, height)
+        canvas.paste(image, (width * column, 0))
     canvas.save(path)
 
 
 def assert_sheet_arch(image, top):
-    y = round(top) + 5
-    assert max(image.getpixel((5, y))) < 45, 'Paper escaped the left corner of the sheet'
-    assert max(image.getpixel((image.width-6, y))) < 45, 'Paper escaped the right corner of the sheet'
+    scale = image.width / 390
+    x, y = round(5 * scale), round((top + 5) * scale)
+    assert max(image.getpixel((x, y))) < 45, 'Paper escaped the left corner of the sheet'
+    assert max(image.getpixel((image.width-x-1, y))) < 45, 'Paper escaped the right corner of the sheet'
     assert min(image.getpixel((image.width//2, y))) > 220, 'The middle of the arch should remain filled'
+
+
+def settle(locator):
+    locator.evaluate('el => Promise.allSettled(el.getAnimations({subtree:true}).filter(a=>'
+                     'Number.isFinite(a.effect.getComputedTiming().endTime)).map(a=>a.finished))')
+
+
+def assert_search_arch(sheet, expanded, baseline):
+    dock = sheet.locator('.window-search-dock')
+    settle(sheet)
+    measurements = dock.evaluate("""(dock, expanded) => {
+      const sheet=dock.closest('section'),paper=sheet.getBoundingClientRect();
+      const radius=parseFloat(getComputedStyle(sheet).borderTopLeftRadius);
+      const list=sheet.querySelector('.win-index').getBoundingClientRect();
+      const controls=(expanded?['.window-search-panel','.search-field','input','.window-clear','.window-cancel']:
+        ['.window-find']).map(selector=>dock.querySelector(selector));
+      controls.push(dock.querySelector(':scope > .ico'));
+      const areas=controls.map(node=>{
+        const r=node.getBoundingClientRect();
+        const corners=[[r.left,r.top],[r.right,r.top],[r.left,r.bottom],[r.right,r.bottom]];
+        const safe=corners.every(([x,y])=>{
+          const edge=Math.min(x-paper.left,paper.right-x)-8,depth=y-paper.top-8;
+          return edge>=0&&depth>=0&&Math.hypot(Math.max(0,radius-edge),Math.max(0,radius-depth))<radius;
+        });
+        return {safe,hit:sheet.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
+      });
+      const r=controls[0].getBoundingClientRect(),header=dock.getBoundingClientRect();
+      const field=getComputedStyle(dock.querySelector('.search-field'));
+      return {areas, inset:[header.left-paper.left,paper.right-header.right],
+        baseline:header.top-paper.top, controlRight:paper.right-r.right,
+        aligns:Math.abs(header.left-list.left)<.5&&Math.abs(header.right-list.right)<.5,
+        border:[field.borderLeftWidth,field.borderLeftColor]};
+    }""", expanded)
+    assert all(area['safe'] and area['hit'] for area in measurements['areas']), measurements
+    assert all(20 <= margin <= 24 for margin in measurements['inset']), measurements
+    assert abs(measurements['baseline'] - baseline) < 1, measurements
+    assert 20 <= measurements['controlRight'] <= 24 and measurements['aligns'], measurements
+    if expanded:
+        assert measurements['border'][0] == '1px'
+        assert measurements['border'][1] in ('rgba(16, 16, 16, 0.26)', 'rgba(255, 255, 255, 0.28)')
+    return measurements
+
+
+BAR_STYLE = """(node, pseudo) => {
+  const s=getComputedStyle(node,pseudo);
+  return [parseFloat(s.width),parseFloat(s.height),s.borderRadius,s.backgroundColor,s.opacity];
+}"""
+
+
+def bar_style(page, selector, pseudo='::before'):
+    return page.locator(selector).evaluate(BAR_STYLE, pseudo)
+
+
+def wait_bar(page, selector, width, height, *, minimum=False):
+    return page.wait_for_function("""([selector, width, height, minimum])=>{
+      const s=getComputedStyle(document.querySelector(selector),'::before');
+      const w=parseFloat(s.width),h=parseFloat(s.height);
+      return minimum?w>=width&&h>=height:Math.abs(w-width)<.01&&Math.abs(h-height)<.01;
+    }""", arg=[selector, width, height, minimum])
+
+
+def check_bar_morph(page, take_shots):
+    split = page.locator('#split')
+    pill = page.locator('#dynamicPill')
+    lids = page.locator('.seam-eyes-lids')
+    expect(page.locator('#plane canvas')).to_be_visible()
+    settle(page.locator('#bar'))
+    wait_bar(page, '#split', 28, 4)
+    base = bar_style(page, '#inputBar #pick', '::after')
+    assert base[:3] == [28, 4, '999px'] and bar_style(page, '#split') == base
+    photos = [shoot(page)] if take_shots else []
+    touch = touch_points(page)
+    box = split.bounding_box()
+    x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+    touch('Start', (x, y))
+    wait_bar(page, '#split', 38, 5.5)
+    for travel in (18, 36, 54, 74):
+        touch('Move', (x, y-travel))
+    wait_bar(page, '#split', 56, 7)
+    if take_shots:
+        photos.append(shoot(page))
+    touch('Move', (x, y))
+    touch('End')
+    wait_bar(page, '#split', 28, 4)
+    assert bar_style(page, '#split') == base
+
+    for value in ('100', '84'):
+        split.dblclick()
+        expect(split).to_have_attribute('aria-valuenow', value)
+        assert split.evaluate("""split=>split.getAnimations().some(a=>{
+          const pulse=a.effect.getKeyframes().map(frame=>Number(frame['--bar-pulse']));
+          return Math.min(...pulse)<1&&Math.max(...pulse)>1;
+        })""")
+        assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===336)')
+        settle(page.locator('#work'))
+
+    page.evaluate("""async build=>{
+      const {announcePill}=await import(`/assets/${build}/surface.js?v=${build}`);
+      window.showTestPill=(text,icon,action=false)=>announcePill({text,icon,
+        onActivate:action?()=>window.pillActivations=(window.pillActivations||0)+1:undefined});
+    }""", BUILD)
+    assert page.evaluate("showTestPill('文件已发送','file')")
+    page.wait_for_function("""()=>{
+      const s=getComputedStyle(document.querySelector('#split'),'::before');
+      return parseFloat(s.width)>35&&parseFloat(s.width)<165&&parseFloat(s.height)>5&&parseFloat(s.height)<28;
+    }""")
+    wait_bar(page, '#split', 195, 28)
+    expect(pill).to_have_css('opacity', '1')
+    expect(pill).to_have_text('文件已发送')
+    expect(pill.locator('.ico')).to_be_visible()
+    if take_shots:
+        photos.append(shoot(page))
+
+    # Expiry must interpolate both dimensions before returning to the shared rest state.
+    page.wait_for_function("""()=>{
+      const s=getComputedStyle(document.querySelector('#split'),'::before');
+      return !document.querySelector('#splitControl').hasAttribute('data-announcing')&&
+        parseFloat(s.width)>29&&parseFloat(s.width)<194&&parseFloat(s.height)>4&&parseFloat(s.height)<28;
+    }""")
+    wait_bar(page, '#split', 28, 4)
+    expect(pill).to_be_hidden()
+
+    assert page.evaluate("showTestPill('项目文档有新通知','window', true)")
+    expect(page.locator('#seamEyes')).to_have_class('is-visible')
+    assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===336)')
+    wait_bar(page, '#split', 195, 28)
+    expect(pill).to_have_css('opacity', '1')
+    if take_shots:
+        assert page.evaluate("showTestPill('项目文档有新通知','window',true)")
+        page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
+          document.querySelector('.seam-eyes-lids')).transform).m22<.4""")
+        photos.append(shoot(page))
+    box = pill.bounding_box()
+    x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+    touch('Start', (x, y))
+    touch('Move', (x, y-32))
+    touch('End')
+    wait_bar(page, '#split', 28, 4)
+    expect(pill).to_be_hidden()
+    assert page.evaluate('window.pillActivations||0') == 0
+    assert page.evaluate("showTestPill('项目文档有新通知','window',true)")
+    expect(pill).to_have_css('opacity', '1')
+    pill.tap()
+    assert page.evaluate('window.pillActivations') == 1
+    wait_bar(page, '#split', 28, 4)
+    assert bar_style(page, '#split') == base
+    print('Bar rest 28x4, press 38x5.5, drag 56x7, pill 195x28; expiry, swipe and tap verified')
+    return photos
 
 
 @contextmanager
@@ -101,7 +252,7 @@ def check_settings(settings, remote):
     rows = settings.locator('.settings-list > .settings-row:visible')
     labels = ['外观', '快捷键与短语', '电脑与账号接力', '连接', '关于']
     if remote:
-        labels[1:1] = ['只看模式', '隐私遮罩']
+        labels[1:1] = ['隐私遮罩']
     assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
     assert rows.evaluate_all('rows=>new Set(rows.map(row=>row.offsetHeight)).size') == 1
     assert rows.evaluate_all("rows=>rows.every(row=>row.querySelector('.ico').getBoundingClientRect().width===18)")
@@ -115,7 +266,8 @@ def check_settings(settings, remote):
             assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
         else:
             expect(button).to_be_hidden()
-    expect(settings.locator('[role="switch"]:visible')).to_have_count(2 if remote else 0)
+    expect(settings.locator('[role="switch"]:visible')).to_have_count(1 if remote else 0)
+    expect(settings.locator('#viewOnly')).to_have_count(0)
 
 
 def check_private_media(browser):
@@ -262,15 +414,12 @@ def check_view_only_while_host_locked(browser):
         page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
         stage(page)
         page.locator('#more').tap()
-        view_only = page.locator('#viewOnly')
-        expect(view_only).to_be_enabled()
+        check_settings(page.locator('#overlaySheet'), remote=True)
         page.evaluate('deliver', {'type': 'targetStatus', 'targetState': 'protected', 'statusSeq': 10,
                                   'hostInstanceId': 'desktop', 'viewOnly': True, 'mediaProtected': True})
         expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
-        view_only.evaluate('button=>button.click()')
-        assert page.evaluate("()=>!commands.some(m=>m.type==='viewOnly')")
-        expect(view_only).to_be_disabled()
-        expect(view_only).to_have_attribute('aria-checked', 'true')
+        expect(page.locator('#plane canvas')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_disabled()
         assert not errors, errors
     finally:
         context.close()
@@ -310,7 +459,7 @@ def check_stale_host_protection_after_recovery(browser):
 
 
 def check_feel(browser, output, settings_shots=()):
-    with workspace(browser, enter=False, batch3=True) as (page, host):
+    with workspace(browser, enter=False, batch3=True, scale=2 if output else 1) as (page, host):
         cast = page.context.new_cdp_session(page)
         recording = []
         if output:
@@ -540,12 +689,13 @@ def save_feel_loop(recording, path):
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0)
 
 
-def exercise(browser, output=None, *, capture_settings=False):
+def exercise(browser, output=None):
     sockets = SOCKETS.replace("JSON.stringify({type:'pong'})",
                               "JSON.stringify({type:'pong',nonce:message.nonce})")
     artwork = WINDOW_ART.replace("!roi && kind === 'jpeg'", "!roi && kind === 'jpeg' && mediaEpoch !== 2")
     sockets = sockets.replace("  const image = await", artwork + "  const image = await")
-    context, page, _ = fixture(browser, init=sockets, replies=[(200, SESSION)], mock_socket=False, dpr=1)
+    context, page, _ = fixture(browser, init=sockets, replies=[(200, SESSION)],
+                               mock_socket=False, dpr=2 if output else 1)
     page.set_default_timeout(5000)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -586,10 +736,12 @@ def exercise(browser, output=None, *, capture_settings=False):
         cdp.send('Input.dispatchTouchEvent', {
             'type': kind, 'touchPoints': [{'x': x, 'y': y}] if kind != 'touchEnd' else []})
 
-    def swipe(x, y, dx, dy, snapshot=False):
+    def swipe(x, y, dx, dy, snapshot=False, pull=None):
         touch('touchStart', x, y)
         for i in range(1, 7):
             touch('touchMove', x + dx*i/6, y + dy*i/6)
+        if pull:
+            wait_bar(page, pull, 56, 7)
         shot = shoot(page) if snapshot else None
         touch('touchEnd')
         return shot
@@ -602,28 +754,38 @@ def exercise(browser, output=None, *, capture_settings=False):
     page.locator('#homeSettings').tap()
     settings = page.locator('#overlaySheet')
     check_settings(settings, remote=False)
+    settle(settings)
+    baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
     settings.locator('[data-open="aboutSheet"]').tap()
     expect(page.locator('#aboutSheet.is-shown')).to_be_visible()
     back()
     expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
     back()
     expect(settings).to_be_hidden()
+    expect(home.locator('.sh-handle')).to_have_count(0)
+    assert_search_arch(home, False, baseline)
+    if output:
+        collapsed_shot = shoot(page)
     home.locator('.window-find').tap()
     expect(page.locator('#windowSearch')).to_be_focused()
     page.locator('#windowSearch').fill('workspace')
     expect(page.locator('#choices [data-target=terminal]')).to_be_visible()
-    if output:
-        page.wait_for_timeout(220)
+    assert_search_arch(home, True, baseline)
     search_shot = shoot(page) if output else None
+    page.emulate_media(color_scheme='dark')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+    assert_search_arch(home, True, baseline)
+    dark_search_shot = shoot(page) if output else None
+    page.emulate_media(color_scheme='light')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
     page.locator('.window-clear').tap()
     expect(page.locator('#windowSearch')).to_have_value('')
     page.locator('.window-cancel').tap()
     expect(home).not_to_have_class('searching')
-    if output:
-        page.wait_for_timeout(220)
-        collapsed_shot = shoot(page)
+    assert_search_arch(home, False, baseline)
 
     grant(page, select_editor(page))
+    bar_shots = check_bar_morph(page, bool(output))
     page.locator('#keyboard').tap()
     page.locator('#systemText').fill('草稿保持')
     back()
@@ -663,7 +825,8 @@ def exercise(browser, output=None, *, capture_settings=False):
     expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
     settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
     rect = settings.locator('.sh-handle').bounding_box()
-    down_shot = swipe(rect['x'] + rect['width']/2, rect['y'] + 4, 0, 135, True)
+    down_shot = swipe(rect['x'] + rect['width']/2, rect['y'] + 4, 0, 135, bool(output),
+                      pull='#overlaySheet .sh-handle')
     expect(settings).to_be_hidden()
 
     status_seq = 0
@@ -676,28 +839,38 @@ def exercise(browser, output=None, *, capture_settings=False):
 
     page.locator('#more').tap()
     check_settings(settings, remote=True)
+    settle(settings)
+    remote_baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     settings_shots = []
-    if capture_settings:
-        settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
+    if output:
         settings_shots.append(shoot(page))
-        page.emulate_media(color_scheme='dark')
-        expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
-        page.wait_for_timeout(245)
+    page.emulate_media(color_scheme='dark')
+    expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
+    settle(settings)
+    assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
+    if output:
         settings_shots.append(shoot(page))
-        page.emulate_media(color_scheme='light')
-    page.locator('#viewOnly').tap()
-    assert command('viewOnly')['viewOnly']
-    status('input_unavailable', kind='viewOnly', viewOnly=True)
-    expect(page.locator('#viewOnly')).to_have_attribute('aria-checked', 'true')
-    expect(page.locator('#keyboard')).to_be_disabled()
-    expect(page.locator('#plane canvas')).to_be_visible()
-    view_shot = shoot(page) if output else None
-    page.locator('#viewOnly').tap()
-    assert not command('viewOnly', 2)['viewOnly']
-    status('ready', kind='viewOnly', epoch=12, viewOnly=False)
-    expect(page.locator('#viewOnly')).to_have_attribute('aria-checked', 'false')
+    page.emulate_media(color_scheme='light')
     back()
     expect(settings).to_be_hidden()
+    page.locator('#pick').tap()
+    picker = page.locator('#filmstripTray')
+    assert_search_arch(picker, False, remote_baseline)
+    assert bar_style(page, '#filmstripTray .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
+    picker.locator('.window-find').tap()
+    page.locator('#windowSearch').fill('项目文档')
+    assert_search_arch(picker, True, remote_baseline)
+    picker_shot = shoot(page) if output else None
+    picker.locator('.window-cancel').tap()
+    assert_search_arch(picker, False, remote_baseline)
+    back()
+    expect(picker).to_be_hidden()
+
+    status('input_unavailable', kind='viewOnly', viewOnly=True)
+    expect(page.locator('#keyboard')).to_be_disabled()
+    expect(page.locator('#plane canvas')).to_be_visible()
+    status('ready', kind='viewOnly', epoch=12, viewOnly=False)
     page.evaluate('async () => feed(await records({id:2,epoch:12}))')
     grant(page, command('acquire', 2))
     if output:
@@ -772,6 +945,7 @@ def exercise(browser, output=None, *, capture_settings=False):
     page.locator('#commitText').tap()
     path_input = command('text', 2)
     expect(page.locator('#fileStatus')).to_have_text('已存到电脑 · 手机收件箱')
+    expect(page.locator('#dynamicPill')).to_have_text('文件已发送')
     assert path_input['value'].startswith('"D:\\Inbox\\')
     page.evaluate('m=>deliver({...m,type:"rejected",error:"focus_denied"})', path_input)
     expect(page.locator('#attachments .attachment')).to_have_count(1)
@@ -868,9 +1042,14 @@ def exercise(browser, output=None, *, capture_settings=False):
     page.locator('#takeover').tap()
     page.wait_for_function("()=>commands.some(m=>m.csrf&&m.takeover===true)")
     assert not errors, errors
+    print(f'Search stayed inside both arches with 24px gutters and settings baselines '
+          f'{baseline:g}px / {remote_baseline:g}px in all four states')
     if output:
-        montage([search_shot, collapsed_shot, down_shot, right_shot, view_shot],
+        montage([search_shot, collapsed_shot, down_shot, right_shot, picker_shot],
                 output / '02-search-morph-and-gestures.png')
+        montage([collapsed_shot, search_shot, dark_search_shot, picker_shot],
+                output / '04-search-arch-clearance.png')
+        montage(bar_shots, output / '05-dynamic-bar-morph.png')
         frames = []
         start = recording[0][0]
         for index, (timestamp, image) in enumerate(recording):
@@ -905,5 +1084,5 @@ if __name__ == '__main__':
         check_host_protection_during_rollback(chrome)
         check_view_only_while_host_locked(chrome)
         check_stale_host_protection_after_recovery(chrome)
-        photos = exercise(chrome, capture_settings=bool(destination))
+        photos = exercise(chrome, destination)
         check_feel(chrome, destination, photos)

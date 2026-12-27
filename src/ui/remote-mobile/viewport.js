@@ -821,7 +821,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     // If the app rail and a window row cannot both fit above the dock,
     // let the picker use the full control area instead of clipping the row.
     const dockHeight=dockRow.offsetHeight;
-    if(dockHeight)page.style.setProperty('--dock-height',bounds.bottom-top-dockHeight>=158?dockHeight+'px':'0px');
+    if(dockHeight)page.style.setProperty('--dock-height',bounds.bottom-top-dockHeight>=198?dockHeight+'px':'0px');
     page.style.setProperty('--pad-top',(top-bounds.top)+'px');
     page.style.setProperty('--pad-left',wide?(row.left-bounds.left-12)+'px':'0px');
     // A phone IME can resize the sheet *after* the initial focus scroll.
@@ -1048,6 +1048,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       else if(Math.abs(dx)>Math.abs(dy)*1.35||Math.abs(dy)>Math.abs(dx)*1.35){endDrag();return}
       else return;
       d.sheet.dataset.dragging='';
+      if(d.axis==='y')d.sheet.dataset.pulling='';
       if(d.axis==='x'){
         d.parent=$('#'+parents.at(-1).id);
         d.parent.hidden=false;d.parent.inert=true;d.parent.dataset.preview='';
@@ -1062,6 +1063,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       d.paint=0;
       const ratio=Math.min(1,d.travel/(d.axis==='x'?d.width:d.height));
       d.sheet.style.setProperty('--sheet-'+d.axis,(d.travel*(d.axis==='y'?.82:1))+'px');
+      if(d.axis==='y')d.sheet.style.setProperty('--bar-stretch',Math.min(1,d.travel/72));
       if(d.parent)d.parent.style.setProperty('--parent-x',(-.22*(1-ratio)*d.width)+'px');
       else backdrop.style.opacity=String(1-ratio);
     });
@@ -1073,6 +1075,8 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const transform=getComputedStyle(d.sheet).transform;
     const parentTransform=d.parent&&getComputedStyle(d.parent).transform;
     delete d.sheet.dataset.dragging;
+    delete d.sheet.dataset.pulling;
+    d.sheet.style.removeProperty('--bar-stretch');
     d.sheet.style.removeProperty('--sheet-x');
     d.sheet.style.removeProperty('--sheet-y');
     backdrop.style.removeProperty('opacity');

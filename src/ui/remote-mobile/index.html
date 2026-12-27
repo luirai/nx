@@ -265,7 +265,6 @@
       </button>
     </header>
     <section id="windowHome" aria-labelledby="appsTitle">
-      <div class="sh-handle" aria-hidden="true"></div>
       <div id="appList">
         <div class="list-head">
           <h2 id="appsTitle">应用窗口</h2>
@@ -319,7 +318,11 @@
         <button id="dockGrip" aria-label="移动工具栏"><i data-icon="grip"></i></button>
         <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
-        <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小，双击切换比例" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="84"></div>
+        <div id="splitControl">
+          <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小，双击切换比例" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="84"></div>
+          <button id="dynamicPill" type="button" inert></button>
+          <span id="pillStatus" class="sr-only" role="status"></span>
+        </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
         <span id="secondaryHint" aria-hidden="true">右键</span>
@@ -369,7 +372,7 @@
       <button class="sheet-dismiss" data-close aria-label="关闭">关闭</button>
     </header>
     <div class="sh-body" id="choices"></div>
-    <label class="search-field"><i data-icon="search"></i><input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="搜索应用或窗口"></label>
+    <input id="windowSearch" type="search" aria-label="搜索窗口" placeholder="搜索应用或窗口">
   </section>
   <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
@@ -399,7 +402,6 @@
             <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
           </div>
         </div>
-        <button class="settings-row" id="viewOnly" type="button" role="switch" aria-checked="false" hidden><i data-icon="view"></i><span>只看模式</span><span class="settings-switch" aria-hidden="true"></span></button>
         <button class="settings-row" id="privacyMode" type="button" role="switch" aria-checked="false" hidden><i data-icon="privacy"></i><span>隐私遮罩</span><span class="settings-switch" aria-hidden="true"></span></button>
         <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与账号接力</span><span class="settings-value"><i data-icon="next"></i></span></button>
