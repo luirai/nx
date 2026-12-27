@@ -34,6 +34,7 @@ pub(crate) mod bot_resume;
 pub(crate) mod diagnostics;
 #[cfg(windows)]
 mod early_anchor;
+pub mod mobile_ledger;
 mod notices;
 mod switch_notice;
 pub use switch_notice::{SwitchNotice, SwitchNoticeSink};
@@ -678,6 +679,14 @@ fn relay_identity_in(
 }
 
 impl crate::mobile_http::Desktop for Service {
+    fn ledger(&mut self) -> Option<std::sync::Arc<mobile_ledger::Usage>> {
+        self.extra.logs.ledger(
+            self.store.as_ref()?,
+            self.ports.clock.now_unix(),
+            self.ports.process.usage_home(),
+        )
+    }
+
     fn file_inbox(&self) -> Option<std::path::PathBuf> {
         if self.quitting || self.remote_input_gate().is_err() {
             return None;
@@ -694,13 +703,18 @@ impl crate::mobile_http::Desktop for Service {
             .as_ref()
             .and_then(Store::current_account)
             .map_or(Json::Null, Json::from);
+        let accounts = self.public_accounts();
+        let (next, auto, _, _, pick) = self.relay_projection(&accounts, current.as_str(), false);
         let provider_accounts = self.billing_accounts();
         let provider_savings = current
             .as_str()
             .map(|account| self.billing_savings(account))
             .unwrap_or(Json::Null);
         Json::object([
-            ("accounts", self.public_accounts()),
+            ("accounts", accounts),
+            ("next", next),
+            ("autoNext", auto),
+            ("pick", pick),
             ("provider_accounts", provider_accounts),
             ("provider_savings", provider_savings),
             ("current", current),
@@ -2660,7 +2674,12 @@ impl Service {
                     }
                 }
                 "allow" | "deny" => {
-                    if !mobile.decide(text("id"), action == "allow", true, now) {
+                    if !mobile.decide(
+                        text("id"),
+                        action == "allow",
+                        data.and_then(|v| v.bool_at("write")).unwrap_or(true),
+                        now,
+                    ) {
                         error = "pairing_unavailable";
                     }
                 }
@@ -4699,6 +4718,15 @@ impl Service {
     }
 
     fn relay_view(&self, accounts: &Json, current: Option<&str>) -> (Json, Json, Json, Json, Json) {
+        self.relay_projection(accounts, current, true)
+    }
+
+    fn relay_projection(
+        &self,
+        accounts: &Json,
+        current: Option<&str>,
+        clear_invalid: bool,
+    ) -> (Json, Json, Json, Json, Json) {
         use nx_vault::quota::{
             automatic_targets, invalid_relay_pick, relay_candidates, AccountQuota,
         };
@@ -4753,7 +4781,7 @@ impl Service {
                     Some(_) => invalid_relay_pick(pick, &quotas, current, &excluded, now),
                 };
                 if let Some(reason) = reason {
-                    if let Some(store) = &self.store {
+                    if let Some(store) = self.store.as_ref().filter(|_| clear_invalid) {
                         operations::clear_invalid_relay_pick(store, pick, reason);
                     }
                     false

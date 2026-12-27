@@ -17,7 +17,13 @@ struct FixtureDesktop {
     provider_refreshes: usize,
     inbox: Option<std::path::PathBuf>,
 }
+const LEDGER: &str = "/v2/ledger/query";
+const QUERY: &str = r#"{"schema":1,"start":"2026-12-01","endExcl":"2027-01-01","zone":"Asia/Shanghai","cursor":null,"page":null,"limit":100}"#;
+
 impl Desktop for FixtureDesktop {
+    fn ledger(&mut self) -> Option<std::sync::Arc<nx_desktop::service::mobile_ledger::Usage>> {
+        Some(Default::default())
+    }
     fn file_inbox(&self) -> Option<std::path::PathBuf> {
         self.inbox.clone()
     }
@@ -586,6 +592,14 @@ fn pairing_prefers_platform_markers_over_android_compatibility() {
 }
 
 fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
+    pair_with_permission(state, desktop, true)
+}
+
+fn pair_with_permission(
+    state: &mut Mobile,
+    desktop: &mut FixtureDesktop,
+    write: bool,
+) -> (String, String) {
     let ticket = state.issue(Mode::Wifi, ORIGIN, None, 100).unwrap();
     let first = request(
         state,
@@ -600,7 +614,7 @@ fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let pending = request(state, desktop, &poll, 102);
     assert_eq!(pending.code, 202);
     assert_eq!(data(&pending).as_object().unwrap().len(), 1);
-    assert!(state.decide(proof.str_at("id").unwrap(), true, true, 103));
+    assert!(state.decide(proof.str_at("id").unwrap(), true, write, 103));
     let paired = request(state, desktop, &poll, 104);
     assert_eq!(paired.code, 200);
     assert_eq!(paired.body, br#"{"ok":true}"#);
@@ -608,10 +622,54 @@ fn pair(state: &mut Mobile, desktop: &mut FixtureDesktop) -> (String, String) {
     let session = request(state, desktop, &get("/v2/session", &cookie), 105);
     assert_eq!(session.code, 200);
     let session = data(&session);
-    assert_eq!(session.as_object().unwrap().len(), 7);
+    assert_eq!(session.as_object().unwrap().len(), 9);
+    assert!(session.str_at("sourceRef").is_some());
+    for flag in ["ledgerV1", "relayPreviewV1"] {
+        assert_eq!(
+            session.get("capabilities").unwrap().bool_at(flag),
+            Some(true)
+        );
+    }
     assert_eq!(session.str_at("route"), Some("wifi"));
-    assert_eq!(session.bool_at("write"), Some(true));
+    assert_eq!(session.bool_at("write"), Some(write));
     (cookie, session.str_at("csrf").unwrap().to_owned())
+}
+
+#[test]
+fn ledger_readonly_grant_requires_csrf_and_never_grants_writes() {
+    let mut state = appliance();
+    let mut desktop = FixtureDesktop::default();
+    let (cookie, csrf) = pair_with_permission(&mut state, &mut desktop, false);
+    let auth = format!("{cookie}X-NX-CSRF: {csrf}\r\n");
+    let mut call = |raw: String| request(&mut state, &mut desktop, &raw, 106);
+    for headers in ["", &cookie, &format!("{cookie}X-NX-CSRF: wrong\r\n")] {
+        assert_eq!(call(post(LEDGER, headers, QUERY)).code, 403);
+    }
+    assert_eq!(call(get(LEDGER, &cookie)).code, 405);
+    assert_eq!(
+        call(post(LEDGER, &auth, QUERY).replace(ORIGIN, "https://invalid.test")).code,
+        403
+    );
+    assert_eq!(
+        call(post("/v2/resume/toggle", &auth, r#"{"enabled":true}"#)).code,
+        403
+    );
+    let status = data(&call(get("/v2/status", &cookie)));
+    let page = call(post(LEDGER, &auth, QUERY));
+    assert_eq!(page.code, 200);
+    assert_eq!(data(&page).str_at("sourceRef"), status.str_at("sourceRef"));
+    assert_eq!(data(&page).str_at("dataset"), status.str_at("dataset"));
+    assert_eq!(
+        call(post(
+            LEDGER,
+            &auth,
+            &QUERY.replacen("null", r#""expired""#, 1)
+        ))
+        .code,
+        409
+    );
+    assert_eq!(desktop.writes, 0);
+    assert!(!desktop.resume);
 }
 
 #[test]
@@ -625,7 +683,7 @@ fn http_pair_status_revision_and_write_routes() {
     let printable = std::str::from_utf8(&first.body).unwrap();
     assert!(!printable.contains("example.invalid"));
     let status = data(&first);
-    assert_eq!(status.as_object().unwrap().len(), 16);
+    assert_eq!(status.as_object().unwrap().len(), 21);
     assert_eq!(status.get("provider_accounts"), Some(&Json::Array(vec![])));
     assert_eq!(status.get("provider_savings"), Some(&Json::Null));
     let revision = status.int_at("revision").unwrap();
@@ -920,7 +978,11 @@ mod relay {
             let target = format!("/h/{}/{}{}", self.host, self.slot.name(), path);
             let post = matches!(
                 path,
-                "/v2/pair" | "/v2/accounts/switch" | "/v2/resume/toggle" | "/v2/files/upload"
+                LEDGER
+                    | "/v2/pair"
+                    | "/v2/accounts/switch"
+                    | "/v2/resume/toggle"
+                    | "/v2/files/upload"
             );
             let mut extra = String::new();
             if !self.cookie.is_empty() {
@@ -1421,6 +1483,20 @@ mod relay {
                 .int_at(&names[0]),
             Some(6)
         );
+        // A read remains available after a write consumed the one-shot challenge.
+        let (code, page) = carrier.call(
+            &mut phone,
+            LEDGER,
+            7,
+            payload(
+                Json::parse(QUERY).unwrap(),
+                session.str_at("csrf"),
+                session.str_at("challenge"),
+            ),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(page.str_at("sourceRef"), session.str_at("sourceRef"));
+        assert!(!page.get("rates").unwrap().as_array().unwrap().is_empty());
         let mut other = Phone {
             addr,
             host: &host,
@@ -1509,6 +1585,7 @@ mod relay {
             assert_eq!(code, 200);
             if restart {
                 assert_ne!(renewed.str_at("csrf"), Some(prior_csrf));
+                assert_eq!(renewed.str_at("sourceRef"), session.str_at("sourceRef"));
             }
             assert_eq!(
                 carrier

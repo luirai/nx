@@ -426,6 +426,8 @@ struct Records {
 }
 
 struct Record {
+    seconds: i64,
+    details: Details,
     key: Option<String>,
     attempt: i64,
     date: String,
@@ -506,6 +508,8 @@ fn parse(agent: &str, mut read: impl FnMut(&mut dyn FnMut(Json)) -> bool) -> Opt
                 .map(|id| format!("id:{id}:{}", if agent == "copilot" { model } else { "" }))
                 .map(|id| nx_vault::sha256::digest_hex(id.as_bytes()));
             records.usage.push(Record {
+                seconds,
+                details: Details::from_raw(u, num("write", "cacheWriteTokens").unwrap_or(0)),
                 key,
                 attempt: v.int_at("attempt").unwrap_or(0),
                 date: date.clone(),
@@ -557,6 +561,7 @@ pub(super) fn collect<'a>(
     owners: &mut BTreeMap<String, Totals>,
     labels: &mut Labels,
     cache: &mut SourceCache,
+    usage: &mut Usage,
 ) {
     let mut previous = std::mem::take(&mut cache.files);
     let mut paths_in_order = Vec::new();
@@ -639,6 +644,19 @@ pub(super) fn collect<'a>(
             owner,
             ..
         } = record;
+        usage.record(
+            agent,
+            Some(record.seconds),
+            owner.as_deref(),
+            model,
+            *input,
+            *cached,
+            *output,
+            record.details,
+        );
+        if date.as_str() < start || date.as_str() > end {
+            return;
+        }
         add(
             totals.entry(agent).or_default(),
             date,
@@ -671,9 +689,6 @@ pub(super) fn collect<'a>(
                 .map(|(id, label)| (id.clone(), label.clone())),
         );
         for record in &records.usage {
-            if record.date.as_str() < start || record.date.as_str() > end {
-                continue;
-            }
             if let Some(key) = &record.key {
                 if dedup
                     .get(key.as_str())

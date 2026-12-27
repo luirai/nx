@@ -32,7 +32,7 @@ pub(super) struct Pending {
     pending_quota: HashMap<String, usage::PendingQuota>,
     pub(super) operation: Option<Json>,
     pub(super) result: Option<Json>,
-    logs: logs::Cache,
+    pub(super) logs: logs::Cache,
     last_discovery: Option<i64>,
     discovery: Option<std::thread::JoinHandle<()>>,
     agent_quota: agent_quota::Probe,

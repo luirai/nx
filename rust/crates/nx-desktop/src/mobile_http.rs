@@ -1,4 +1,5 @@
 use crate::remote_media_channel::{window_id, ChannelLease, MediaChannels};
+use crate::service::mobile_ledger as ledger;
 use nx_vault::{base64, json::Json, sha256::sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -290,6 +291,7 @@ struct Session {
     scope: String,
     csrf: String,
     write: bool,
+    ledger: bool,
     end: u64,
     seen: u64,
     results: VecDeque<(String, Json)>,
@@ -973,6 +975,9 @@ impl Channel {
 }
 
 pub trait Desktop {
+    fn ledger(&mut self) -> Option<Arc<ledger::Usage>> {
+        None
+    }
     fn snapshot(&mut self) -> Json;
     fn file_inbox(&self) -> Option<std::path::PathBuf> {
         None
@@ -984,6 +989,7 @@ pub trait Desktop {
     fn set_resume(&mut self, enabled: bool) -> Option<bool>;
 }
 pub struct Mobile {
+    ledger: ledger::History,
     paired: Option<paired::Store>,
     pending_removals: BTreeMap<String, Json>,
     key: [u8; 32],
@@ -1014,6 +1020,7 @@ impl Mobile {
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key,
+            ledger: Default::default(),
             paired: None,
             pending_removals: BTreeMap::new(),
             ticket: None,
@@ -1543,6 +1550,7 @@ impl Mobile {
                 mode: input.mode,
                 csrf,
                 write,
+                ledger: true,
                 scope: input.scope().into(),
                 end: now.saturating_add(MAX_AGE),
                 seen: now,
@@ -1612,6 +1620,7 @@ impl Dispatch<'_> {
 fn endpoint(path: &str) -> Option<bool> {
     match path {
         "/v2/pair"
+        | ledger::PATH
         | "/v2/accounts/switch"
         | "/v2/resume/toggle"
         | "/v2/providers/refresh"
@@ -1637,7 +1646,8 @@ fn display_name(alias: &str, email: &str) -> String {
     let alias = alias.trim();
     if !alias.is_empty()
         && alias.chars().count() <= 48
-        && !alias.contains(['@', '\\'])
+        && !alias.contains(['@', '\\', '/', '='])
+        && !alias.to_ascii_lowercase().contains("cookie")
         && !alias.contains("://")
         && !alias.to_ascii_lowercase().contains("bearer ")
         && !alias.to_ascii_lowercase().contains("sk-")
@@ -1696,9 +1706,14 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
                         return None;
                     }
                     let used = (used.clamp(0.0, 100.0) * 10.0).round() / 10.0;
-                    let duration = window.int_at("duration_mins").unwrap_or_default();
+                    let duration = nx_vault::quota::QuotaWindow::from_json(window)?
+                        .duration()
+                        .unwrap_or_default() as i64;
                     Some(Json::object([
                         ("durationMins", Json::Int(duration)),
+                        ("windowKind", ledger::window_kind(duration).into()),
+                        ("windowKey", format!("duration-{duration}").into()),
+                        ("capturedAt", ledger::captured(account).into()),
                         (
                             "label",
                             Json::from(match duration {
@@ -1723,6 +1738,10 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
             Some(Json::object([
                 ("id", Json::from(mobile.id(email))),
                 (
+                    "accountRef",
+                    ledger::account_ref(&mobile.key, account, email).into(),
+                ),
+                (
                     "name",
                     Json::from(display_name(
                         account.str_at("alias").unwrap_or_default(),
@@ -1736,10 +1755,7 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
                 ("current", Json::Bool(email == current_email)),
                 ("available", Json::Bool(!windows.is_empty())),
                 ("windows", Json::Array(windows)),
-                (
-                    "updatedAt",
-                    Json::Int(account.int_at("fetched_at").unwrap_or_default()),
-                ),
+                ("updatedAt", Json::Int(ledger::captured(account))),
             ]))
         })
         .collect();
@@ -1794,6 +1810,10 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
             ]),
         ),
     ]);
+    ledger::preview(&mut result, source, now, |email| mobile.id(email));
+    result.set("sourceRef", ledger::source(&mobile.key).into());
+    result.set("dataset", ledger::DATASET.into());
+    result.set("capturedAt", quota.into());
     let mut stable = result.clone();
     compact_revision(&mut stable);
     let digest = sha256(&stable.to_bytes().unwrap_or_default());
@@ -1803,20 +1823,8 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
     }
     result.set("revision", Json::Int(mobile.status_revision));
     // Billing updates do not invalidate a pending account-switch confirmation.
-    result.set(
-        "provider_accounts",
-        source
-            .get("provider_accounts")
-            .cloned()
-            .unwrap_or_else(|| Json::Array(vec![])),
-    );
-    result.set(
-        "provider_savings",
-        source
-            .get("provider_savings")
-            .cloned()
-            .unwrap_or(Json::Null),
-    );
+    result.set("provider_accounts", ledger::providers(&mobile.key, source));
+    result.set("provider_savings", ledger::savings(source));
     result
 }
 // Session metadata only. Do not put the machine name in the public relay URL.
@@ -1980,8 +1988,13 @@ fn dispatch_authenticated(
     if !available {
         return Response::error(503);
     }
+    let permitted = if input.path == ledger::PATH {
+        session.ledger
+    } else {
+        session.write
+    };
     if post
-        && (!session.write
+        && (!permitted
             || !input
                 .csrf
                 .is_some_and(|csrf| equal(csrf.as_bytes(), session.csrf.as_bytes())))
@@ -1990,6 +2003,11 @@ fn dispatch_authenticated(
     }
     session.seen = now;
     match input.path {
+        ledger::PATH => mobile
+            .ledger
+            .query(&mobile.key, &session.id, input.data, now, || {
+                desktop.ledger()
+            }),
         upload::PATH => mobile.uploads.dispatch(desktop, input, key, now),
         "/v2/session" => Response::json(
             200,
@@ -2001,6 +2019,8 @@ fn dispatch_authenticated(
                     Json::from(hex(&sha256(session.id.as_bytes())[..16])),
                 ),
                 ("write", Json::Bool(session.write)),
+                ("sourceRef", ledger::source(&mobile.key).into()),
+                ("dataset", ledger::DATASET.into()),
                 ("autoEnter", Json::Bool(false)),
                 ("route", Json::from(input.mode.name())),
                 (
@@ -2027,6 +2047,8 @@ fn dispatch_authenticated(
                         .chain({
                             let upload = session.write && desktop.file_inbox().is_some();
                             [
+                                ("ledgerV1", session.ledger.into()),
+                                ("relayPreviewV1", true.into()),
                                 ("fileUpload", Json::Bool(upload)),
                                 ("uploadResume", Json::Bool(upload)),
                             ]
@@ -2035,7 +2057,18 @@ fn dispatch_authenticated(
                 ),
             ]),
         ),
-        "/v2/status" => Response::json(200, snapshot(mobile, &desktop.snapshot(), now)),
+        "/v2/status" => {
+            let granted = session.ledger;
+            let mut status = snapshot(mobile, &desktop.snapshot(), now);
+            status.set(
+                "capabilities",
+                Json::object([
+                    ("ledgerV1", granted.into()),
+                    ("relayPreviewV1", true.into()),
+                ]),
+            );
+            Response::json(200, status)
+        }
         "/v2/providers/refresh" => {
             let Some(id) = input.data.str_at("providerId").filter(|id| {
                 fields(input.data, 1)
@@ -2366,6 +2399,7 @@ fn direct_calls_require_the_original_live_write_lease() {
             mode: Mode::Relay,
             csrf: "fixture".into(),
             write: true,
+            ledger: false,
             scope: "slot".into(),
             end: 200,
             seen: 100,

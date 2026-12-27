@@ -1236,6 +1236,7 @@ impl<C: Counters> Client<C> {
         let post = matches!(
             path.as_str(),
             "/v2/pair"
+                | crate::service::mobile_ledger::PATH
                 | "/v2/accounts/switch"
                 | "/v2/resume/toggle"
                 | "/v2/providers/refresh"
@@ -1252,7 +1253,11 @@ impl<C: Counters> Client<C> {
             return Err(Rejected);
         }
         self.counters.advance(&slot.name, seq)?;
-        let write = post && path != "/v2/pair";
+        let write = post
+            && !matches!(
+                path.as_str(),
+                "/v2/pair" | crate::service::mobile_ledger::PATH
+            );
         let challenged = !write
             || slot
                 .challenge

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::empty_agent_usage_report;
+use crate::service::mobile_ledger::{Details, Usage};
 use nx_vault::account_date::local_day;
 #[cfg(windows)]
 use nx_vault::{file_identity, FileIdentity};
@@ -7,10 +8,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
-    sync::mpsc,
+    sync::{mpsc, Arc},
 };
 #[derive(Default)]
-pub(super) struct Cache {
+pub(in crate::service) struct Cache {
+    usage: Option<Arc<Usage>>,
     work: Option<mpsc::Receiver<(i64, Json, ScanCache)>>,
     files: ScanCache,
     ready: HashMap<i64, (i64, Json)>,
@@ -20,6 +22,8 @@ impl Cache {
         if let Some(rx) = &self.work {
             match rx.try_recv() {
                 Ok((period, data, files)) => {
+                    let mut files = files;
+                    self.usage = Some(Arc::new(std::mem::take(&mut files.usage)));
                     self.files = files;
                     self.work = None;
                     self.ready.insert(period, (now, data));
@@ -29,6 +33,20 @@ impl Cache {
             }
         }
     }
+    // Never fall back to reading agent-usage.json on the mobile request thread.
+    pub(in crate::service) fn ledger(
+        &mut self,
+        store: &Store,
+        now: i64,
+        home: Option<PathBuf>,
+    ) -> Option<Arc<Usage>> {
+        self.drain(now);
+        if self.usage.as_ref().is_none_or(|v| now - v.captured >= 30) {
+            self.start_scan(store, 30, now, home);
+        }
+        self.usage.clone()
+    }
+
     pub(super) fn prefetch(&mut self, store: &Store, now: i64, home: PathBuf) {
         self.drain(now);
         if self.work.is_none()
@@ -59,6 +77,19 @@ impl Cache {
                 return v.clone();
             }
         }
+        self.start_scan(s, days, now, home);
+        // Serve the last matching period immediately, even during a forced refresh.
+        let mut out = self
+            .ready
+            .get(&days)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| cached(s.data_dir(), days));
+        out.set("pending", true.into());
+        out.set("scanning", true.into());
+        out
+    }
+
+    fn start_scan(&mut self, s: &Store, days: i64, now: i64, home: Option<PathBuf>) {
         if self.work.is_none() {
             let mut roots = vec![
                 ("codex", s.codex_home().join("sessions")),
@@ -108,18 +139,10 @@ impl Cache {
                         }
                     }
                 }
+                files.usage.captured = now;
                 let _ = tx.send((days, report, files));
             });
         }
-        // Serve the last matching period immediately, even during a forced refresh.
-        let mut out = self
-            .ready
-            .get(&days)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| cached(s.data_dir(), days));
-        out.set("pending", true.into());
-        out.set("scanning", true.into());
-        out
     }
 }
 #[derive(Default)]
@@ -240,6 +263,7 @@ impl FileStamp {
 
 #[derive(Default)]
 struct ScanCache {
+    usage: Usage,
     logs: HashMap<(&'static str, PathBuf), (FileStamp, LogFile)>,
     adapters: adapters::Cache,
 }
@@ -251,6 +275,8 @@ struct LogFile {
 }
 
 struct LogUsage {
+    seconds: Option<i64>,
+    details: Details,
     date: String,
     label: String,
     key: Option<String>,
@@ -509,6 +535,10 @@ fn read_log(agent: &str, path: &Path, file: fs::File) -> Option<LogFile> {
             .unwrap_or(0)
             .max(0) as u128;
         events.push(LogUsage {
+            seconds: stamp
+                .and_then(timestamp)
+                .or_else(|| event.int_at("time").map(|ms| ms / 1000)),
+            details: Details::from_raw(raw, write),
             date,
             label,
             key,
@@ -538,6 +568,7 @@ fn scan_cached(
     end: &str,
     cache: &mut ScanCache,
 ) -> Json {
+    cache.usage = Usage::default();
     let mut totals = BTreeMap::<&str, Totals>::new();
     let mut labels = BTreeMap::new();
     let mut owners = BTreeMap::<String, Totals>::new();
@@ -563,6 +594,7 @@ fn scan_cached(
                 &mut owners,
                 &mut labels,
                 files,
+                &mut cache.usage,
             );
             continue;
         }
@@ -628,6 +660,23 @@ fn scan_cached(
                     hour,
                     ..
                 } = event;
+                // No guessed offset for timestamp strings without an unambiguous zone.
+                if event.seconds.is_none() && nx_vault::account_date::valid_date(date) {
+                    cache.usage.missing.insert(date.clone());
+                }
+                cache.usage.record(
+                    agent,
+                    event.seconds,
+                    owner.as_deref(),
+                    label,
+                    *input,
+                    *cached,
+                    *output,
+                    event.details,
+                );
+                if date.as_str() < start || date.as_str() > end {
+                    return;
+                }
                 if let Some(id) = owner {
                     adapters::add(
                         owners.entry(id.clone()).or_default(),
@@ -655,9 +704,6 @@ fn scan_cached(
                 *t.daily.entry(date.clone()).or_default() += total;
             };
             for event in &file.events {
-                if event.date.as_str() < start || event.date.as_str() > end {
-                    continue;
-                }
                 if agent == "dsh" {
                     if let Some(key) = &event.key {
                         committed.insert(key, event);
@@ -1404,4 +1450,45 @@ fn item210_log_cache_reuses_unchanged_files_and_replaces_changed_contributions()
     );
     assert_eq!(cache.logs[&key].1.events.as_ptr(), unchanged);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mobile_ledger_uses_deduplicated_logs_before_period_filtering() {
+    use crate::service::mobile_ledger::History;
+    let dir = std::env::temp_dir().join(format!("nx-ledger-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let raw = r#"{"type":"session_meta","payload":{"user_id":"private-user","account_id":"private-workspace"}}
+{"type":"turn_context","payload":{"model":"deepseek-v4-pro"}}
+{"timestamp":"2026-12-23T16:10:00Z","payload":{"type":"token_count","prompt":"private-prompt","info":{"total_token_usage":{"total_tokens":112},"last_token_usage":{"total_tokens":112,"input_tokens":110,"cached_input_tokens":10,"output_tokens":2,"market":"cn","tier":"peak","scope_id":"private-scope","funding":"api"}}}}"#;
+    fs::write(dir.join("rollout-no-zone.jsonl"),r#"{"timestamp":"2026-12-24T01:00:00","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1},"last_token_usage":{"total_tokens":1,"input_tokens":1}}}}"#).unwrap();
+    for name in ["rollout-first.jsonl", "rollout-copy.jsonl"] {
+        fs::write(dir.join(name), raw).unwrap();
+    }
+    let mut cache = ScanCache::default();
+    scan_cached(
+        vec![("codex", dir.clone())],
+        "2026-01-01",
+        "2026-01-02",
+        &mut cache,
+    );
+    fs::remove_dir_all(dir).unwrap();
+    let q=Json::parse(r#"{"schema":1,"start":"2026-12-24","endExcl":"2026-12-25","zone":"Asia/Shanghai","cursor":null,"page":null,"limit":100}"#).unwrap();
+    let response = History::default().query(&[1; 32], "device", &q, 1798042200, || {
+        Some(Arc::new(cache.usage))
+    });
+    assert_eq!(response.code, 200);
+    assert!(!std::str::from_utf8(&response.body)
+        .unwrap()
+        .contains("private-"));
+    let page = Json::parse_bytes(&response.body).unwrap();
+    assert_eq!(
+        page.get("missingDays").unwrap().as_array().unwrap()[0].as_str(),
+        Some("2026-12-24")
+    );
+    let rows = page.get("rows").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].str_at("observed"), Some("112"));
+    assert_eq!(rows[0].str_at("equivalent"), Some("0.000957"));
+    assert_eq!(rows[0].str_at("funding"), Some("api"));
+    assert_eq!(rows[0].str_at("market"), Some("cn"));
 }
