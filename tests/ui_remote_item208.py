@@ -257,6 +257,10 @@ def switch_samples(page):
       const times=animations.map(a=>a.currentTime),samples={};
       const seam=tray.getBoundingClientRect().top,f=stage.getBoundingClientRect();
       const matrix=el=>new DOMMatrix(getComputedStyle(el).transform);
+      const pivot=el=>{
+        const css=getComputedStyle(el),[x,y]=css.transformOrigin.split(' ').map(parseFloat);
+        return [parseFloat(css.left)+x,parseFloat(css.top)+y];
+      };
       // Sample exact moments without running the cue that dismisses the picker.
       try {
         for(const t of [0,.08,.14,.205,.27,.34,.395,.47,.54,.61,.67,.72,.75,.775,.9,.97]){
@@ -267,14 +271,16 @@ def switch_samples(page):
           // Let the production wrist tracker consume the sampled compositor pose.
           await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
           const h=matrix(hand),a=matrix(icon),box=icon.getBoundingClientRect();
+          const [originX,originY]=pivot(hand),[iconOriginX,iconOriginY]=pivot(icon);
           const slitBox=slit.getBoundingClientRect();
           const wristAtSeam=wrist.isPointInFill(new DOMPoint(slitBox.left+slitBox.width/2,seam)
             .matrixTransform(wrist.getScreenCTM().inverse()));
-          samples[t]={handX:h.m41,handY:h.m42,iconX:a.m41,iconY:a.m42,
+          samples[t]={handX:originX+h.m41,handY:originY+h.m42,
+            tilt:Math.atan2(h.b,h.a)*180/Math.PI,iconX:iconOriginX+a.m41,iconY:iconOriginY+a.m42,
             iconTop:box.top,iconHeight:box.height,scaleY:Math.hypot(a.c,a.d),handScaleY:Math.hypot(h.c,h.d),
             opacity:Number(getComputedStyle(icon).opacity),originalOpacity:Number(getComputedStyle(source).opacity),
             handOpacity:Number(getComputedStyle(hand).opacity),seam,frameBottom:f.bottom,
-            slitX:Number.parseFloat(getComputedStyle(slit).translate),slitWidth:slitBox.width,slitY:slitBox.top+slitBox.height/2,
+            slitX:slitBox.left+slitBox.width/2,slitWidth:slitBox.width,slitY:slitBox.top+slitBox.height/2,
             slitOpacity:Number(getComputedStyle(slit).opacity),shadowOpacity:Number(getComputedStyle(shadowInk).opacity),
             wristAtSeam,
             matchedShadow:getComputedStyle(hand).transform===getComputedStyle(shadowHand).transform};
@@ -356,11 +362,12 @@ def check_switch(browser):
         page.wait_for_function("""()=>getComputedStyle(document.querySelector('#filmstripTray .sh-handle'),
           '::before').opacity==='0'""")
         motion = switch_samples(page)
-        assert motion['0.14']['handX'] - motion['0.27']['handX'] > 68, motion
-        assert motion['0.47']['handX'] - motion['0.27']['handX'] > 145, motion
-        assert motion['0.27']['handX'] == motion['0.34']['handX'], motion
-        assert motion['0.47']['handX'] == motion['0.54']['handX'], motion
+        assert motion['0.27']['tilt'] * motion['0.47']['tilt'] < 0, motion
+        assert abs(motion['0.47']['tilt']-motion['0.27']['tilt']) > 8, motion
+        assert abs(motion['0.27']['handX']-motion['0.34']['handX']) < 1, motion
+        assert abs(motion['0.47']['handX']-motion['0.54']['handX']) < 1, motion
         attach, charge, fast, crossing = (motion[t] for t in ('0.61', '0.67', '0.72', '0.775'))
+        assert abs(attach['iconX']-motion['0']['iconX']) < 1, motion
         for t in ('0.61', '0.67', '0.72', '0.75', '0.775'):
             pose = motion[t]
             assert abs(pose['handX']-pose['iconX']) < 1 and abs(pose['handY']-pose['iconY']) < 1, motion
@@ -376,8 +383,8 @@ def check_switch(browser):
         assert start['slitWidth'] == start['slitOpacity'] == start['shadowOpacity'] == 0, motion
         assert 0 < opening['slitWidth'] < left['slitWidth'], motion
         assert peak['slitWidth'] > left['slitWidth']*1.2 and peak['slitOpacity'] > left['slitOpacity'], motion
-        assert right['slitX'] - left['slitX'] > 145 and abs(peak['slitY']-peak['seam']) < 1, motion
-        assert all(abs(stop['slitX']-stop['handX']) < 2 for stop in (left,right)), motion
+        slit_x = [pose['slitX'] for pose in motion.values()]
+        assert max(slit_x)-min(slit_x) <= 6 and abs(peak['slitY']-peak['seam']) < 1, motion
         assert all(pose['wristAtSeam'] for pose in (left,right,attach,charge,motion['0.205'],motion['0.395'])), motion
         assert charge['shadowOpacity'] > .9 and all(pose['matchedShadow'] for pose in motion.values()), motion
         assert fast['shadowOpacity'] == end['shadowOpacity'] == end['slitWidth'] == end['slitOpacity'] == 0, motion
@@ -420,7 +427,7 @@ def check_switch(browser):
           previousArtwork.every(animation=>animation.playState==='idle') &&
           document.querySelector('.switch-hand').getAnimations().length===1 &&
           document.querySelector('.switch-shadow-hand').getAnimations().length===1""")
-        expect(page.locator('#seamEyes')).to_have_css('opacity', '0')
+        expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
         expect_switch_clean(page)
         expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
@@ -674,12 +681,13 @@ def check_seam_eyes(browser):
             const [sweep]=hand.getAnimations();
             if(sweep){
               eyeSwitch.frames.push({t:sweep.currentTime,delay:sweep.effect.getTiming().delay,
-                down:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m42,
+                gaze:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m41,
+                side:Math.sign(hand.getBoundingClientRect().x-eyes.getBoundingClientRect().x),
                 eye:Number(getComputedStyle(eyes).opacity),hand:Number(getComputedStyle(hand).opacity),
                 slit:Number(getComputedStyle(slit).opacity)});
             }else if(eyeSwitch.frames.length){
               eyeSwitch.end??=now;
-              if(eyes.classList.contains('is-visible')){eyeSwitch.restored=now;return}
+              if(!eyes.classList.contains('is-glancing')){eyeSwitch.restored=now;return}
             }
             requestAnimationFrame(sample);
           }
@@ -688,16 +696,16 @@ def check_seam_eyes(browser):
         choose(page,'Browser','chrome',open_picker=True)
         page.wait_for_function('()=>eyeSwitch.restored!==null')
         state=page.evaluate('eyeSwitch')
-        assert state['restored']-state['end'] >= 115, state
+        assert 0 <= state['restored']-state['end'] < 100, state
         frames=state['frames']
-        assert any(frame['delay'] >= 150 and frame['eye'] > .4 and frame['down'] > .7 for frame in frames), frames[:12]
+        assert any(frame['delay'] >= 150 and frame['eye'] > .94 and frame['gaze']*frame['side'] > 1 for frame in frames), frames[:12]
         active=[sample for sample in frames if sample['hand']>.03 or sample['slit']>.03]
-        assert active and all(sample['eye']<.01 for sample in active), active[:10]
+        assert active and all(sample['eye']>.94 for sample in active), active[:10]
         page.wait_for_function("""()=>document.querySelector('.seam-eyes-lids').getAnimations()
           .some(a=>a.effect.getTiming().duration===160)""",timeout=1100)
 
         choose(page,'Notes','orca',open_picker=True)
-        expect(eyes).to_have_css('opacity', '0')
+        expect(eyes).to_have_css('opacity', '1')
         page.locator('#pick').tap()
         expect_switch_clean(page)
         expect(eyes).to_have_css('opacity', '1')
@@ -818,7 +826,7 @@ def check_landscape_eyes(browser):
 
         choose(page,'Browser','chrome',open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
-        expect(eyes).to_have_css('opacity','0')
+        expect(eyes).to_have_css('opacity','1')
         expect_grip_opacity(page,'0')
         expect_switch_clean(page)
         expect(eyes).to_have_css('opacity','1')

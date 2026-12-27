@@ -9,13 +9,76 @@ import sys
 from PIL import Image
 from playwright.sync_api import Error, expect
 
-from ui_remote_item208 import choose, touch as touch_points, wait_for_zoom, workspace
+from ui_remote_item208 import choose, hold_next_switch, touch as touch_points, wait_for_zoom, workspace
 from ui_remote_mobile_hd import SOCKETS
 from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, fn_bar, grant, select_editor, setup, stage
 from ui_remote_mobile_startup import BUILD, ORIGIN, fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from browser_session import browser_session
+
+
+# ChatGPT app icon from OpenAI Help Center article 20001723.
+# FlClash app icon extracted from the installed FlClash executable.
+def fixture_icon(app):
+    data = (Path(__file__).with_name('fixtures') / f'item211-{app}.png').read_bytes()
+    return 'data:image/png;base64,' + base64.b64encode(data).decode()
+
+
+def assert_app_icon(badge, radius='8px'):
+    expect(badge.locator('canvas')).to_be_visible()
+    expect(badge).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
+    expect(badge).to_have_css('border-radius', radius)
+    expect(badge).to_have_css('border-width', '0px')
+    expect(badge).to_have_css('box-shadow', 'none')
+    expect(badge.locator('canvas')).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
+    expect(badge.locator('canvas')).to_have_css('object-fit', 'contain')
+
+
+def assert_eye_clearance(frames):
+    live = [frame for frame in frames if frame['opacity'] > .02]
+    assert any(0 <= frame['phase'] <= .18 for frame in live), live
+    assert any(.775 <= frame['phase'] <= .85 for frame in live), live
+    slit = [frame['slitX'] for frame in live]
+    assert max(slit) - min(slit) <= 6, slit
+    searching = [frame['tilt'] for frame in live if .15 <= frame['phase'] <= .54]
+    assert min(searching) < -2 and max(searching) > 2 and max(searching)-min(searching) >= 8, searching
+    for frame in live:
+        hand, eyes = frame['hand'], frame['eyeBox']
+        assert frame['eyeOpacity'] > .94 and eyes['width'] > 0, frame
+        horizontal = hand['right'] <= eyes['left'] or hand['left'] >= eyes['right']
+        vertical = hand['bottom'] <= eyes['top'] or hand['top'] >= eyes['bottom']
+        assert horizontal or vertical, frame
+        if frame['phase'] <= .18 or frame['phase'] >= .775:
+            assert horizontal, frame
+        assert abs(frame['slitX'] - (eyes['left'] + eyes['right']) / 2) >= 63, frame
+    assert any(abs(frame['gaze']) >= 1 and (frame['gaze'] > 0) ==
+               (frame['slitX'] >= frame['eyeBox']['right']) for frame in live), live
+
+
+def sample_held_hand(page):
+    return page.evaluate("""async() => {
+      const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
+      const slit=document.querySelector('.switch-seam');
+      const [sweep]=hand.getAnimations(), {duration}=sweep.effect.getTiming();
+      const cue=document.querySelector('#switchMotion').getAnimations()[0];
+      const {animations}=heldSwitch, times=animations.map(a=>a.currentTime), frames=[];
+      for(let step=0;step<=50;step++){
+        const phase=step/50;
+        for(const animation of animations){
+          if(animation!==cue)animation.currentTime=animation.effect.getTiming().delay+phase*duration;
+        }
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+        const h=hand.getBoundingClientRect(), eyeBox=eyes.getBoundingClientRect();
+        const m=new DOMMatrix(getComputedStyle(hand).transform),slitBox=slit.getBoundingClientRect();
+        frames.push({phase,hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
+          tilt:Math.atan2(m.b,m.a)*180/Math.PI,
+          eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
+          gaze:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m41});
+      }
+      animations.forEach((animation,i)=>{animation.currentTime=times[i]});
+      return frames;
+    }""")
 
 
 def shoot(page):
@@ -565,6 +628,7 @@ def check_feel(browser, output, settings_shots=()):
         page.evaluate("""()=>{
           const stage=document.querySelector('#stage'),bar=document.querySelector('#bar');
           const hand=document.querySelector('.switch-hand'),plane=document.querySelector('#plane');
+          const slit=document.querySelector('.switch-seam');
           const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
           const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
           const tray=document.querySelector('#filmstripTray'),find=tray.querySelector('.window-find');
@@ -574,23 +638,31 @@ def check_feel(browser, output, settings_shots=()):
             const stageBox=stage.getBoundingClientRect(),barBox=bar.getBoundingClientRect();
             const timing=sweep?.effect.getTiming();
             const phase=timing?(sweep.currentTime-timing.delay)/timing.duration:null;
+            const handBox=hand.getBoundingClientRect(),eyeBox=eyes.getBoundingClientRect();
+            const slitBox=slit.getBoundingClientRect(),m=new DOMMatrix(getComputedStyle(hand).transform);
+            const eyeGaze=eyes.querySelector('.seam-eyes-gaze');
             const pixel=old.hidden?null:[...old.getContext('2d').getImageData(3,3,1,1).data];
             switchFrames.push({wall:(performance.timeOrigin+now)/1000,phase,pixel,concealed:plane.classList.contains('switch-concealed'),
               next:!next.hidden,h:stageBox.height,bar:barBox.top,stageBottom:stageBox.bottom,
+              hand:handBox.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
+              tilt:Math.atan2(m.b,m.a)*180/Math.PI,
+              eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
+              gaze:new DOMMatrix(getComputedStyle(eyeGaze).transform).m41,
               eyes:eyes.getBoundingClientRect().top,split:split.getBoundingClientRect().top,
               flip:flip?.effect.getTiming().duration??null,reveal:reveal?.effect.getTiming().duration??null,
               closing:!tray.classList.contains('is-shown'),find:Number(getComputedStyle(find).opacity)});
-            if(!switchFrames.some(row=>row.flip)||flip)requestAnimationFrame(sample);
+            if(sweep||!switchFrames.some(row=>row.flip)||flip)requestAnimationFrame(sample);
           }
           requestAnimationFrame(sample);
         }""")
         choose(page, 'Notes', 'orca', open_picker=True)
         expect(page.locator('#switchMotion')).to_be_visible()
         expect(page.locator('#switchStill')).to_be_hidden()
-        page.wait_for_function('()=>switchFrames.some(row=>row.flip)&&switchFrames.at(-1).flip===null')
+        page.wait_for_function('()=>switchFrames.some(row=>row.flip)&&switchFrames.at(-1).flip===null&&switchFrames.at(-1).phase===null')
         expected_height = stage.bounding_box()['height']
         assert expected_height-start_height > 30
         frames = page.evaluate('switchFrames')
+        assert_eye_clearance([frame for frame in frames if frame['phase'] is not None])
         before_throw = [frame for frame in frames if frame['phase'] is not None and 0 <= frame['phase'] < .775]
         assert len(before_throw) >= 20
         assert len({tuple(frame['pixel']) for frame in before_throw}) == 1
@@ -1277,7 +1349,8 @@ def check_theme_and_tray(browser, output=None):
         expect(toggle).to_have_attribute('aria-label', '切换到深色')
         expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
 
-        tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash'}
+        tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash',
+                    'iconDataUrl': fixture_icon('flclash')}
         listing = {**CATALOG, 'trayApps': [tray_app], 'continuity': 'v1'}
         page.evaluate('deliver', listing)
         row = page.locator('#choices [data-target="tray:flclash"]')
@@ -1288,6 +1361,10 @@ def check_theme_and_tray(browser, output=None):
         expect(row).to_have_count(0)
         search.fill('flclash')
         expect(row).to_contain_text('托盘')
+        assert_app_icon(row.locator('.tray-art'))
+        page.locator('html').evaluate("root=>root.dataset.appearance='dark'")
+        assert_app_icon(row.locator('.tray-art'))
+        page.locator('html').evaluate("root=>root.dataset.appearance='light'")
         expect(page.locator('#choices .win-row')).to_have_count(1)
         row.tap()
         page.wait_for_function("()=>commands.some(m=>m.type==='wakeTrayApp'&&m.id==='tray:flclash')")
@@ -1300,6 +1377,7 @@ def check_theme_and_tray(browser, output=None):
         page.locator('#filmstripTray .window-find').tap()
         search.fill('托盘')
         expect(row).to_be_visible()
+        assert_app_icon(row.locator('.tray-art'))
         row.tap()
         page.wait_for_function("()=>commands.filter(m=>m.type==='wakeTrayApp').length===2")
         page.evaluate('deliver', {**listing, 'windows': [*listing['windows'],
@@ -1354,18 +1432,16 @@ def check_notification_island(browser, output=None):
         if output:
             settle(island)
             photos.append(shoot(page))
-        asset = Path(__file__).resolve().parents[1] / 'src/ui/remote-mobile/nx-icon-32.png'
-        artwork = 'data:image/png;base64,' + base64.b64encode(asset.read_bytes()).decode()
-        notification = {'type': 'hostNotification', 'id': 'notification', 'app': 'ChatGPTnx',
+        notification = {'type': 'hostNotification', 'id': 'notification', 'app': 'ChatGPT',
                         'body': ('远程协作材料已经整理完成，点此打开文档。' * 11)[:200],
-                        'windowId': 'browser', 'iconDataUrl': artwork}
+                        'windowId': 'browser', 'iconDataUrl': fixture_icon('chatgpt')}
         page.evaluate('deliver', notification)
         page.evaluate('postFile()')
         expect(pill).to_contain_text('需管理员权限')
         page.evaluate('deliver', {'type': 'pong', 'targetState': 'capture_wait',
                                  'hostInstanceId': 'fixture', 'statusSeq': 2})
-        expect(pill).to_contain_text('ChatGPTnx')
-        expect(pill.locator('.pill-icon canvas')).to_be_visible()
+        expect(pill.locator('.pill-app')).to_have_text('ChatGPT')
+        assert_app_icon(pill.locator('.pill-icon'))
         settle(island)
         geometry = pill.evaluate("""node=>{
           const r=node.getBoundingClientRect(),paper=document.getElementById('bar').getBoundingClientRect();
@@ -1398,12 +1474,19 @@ def check_notification_island(browser, output=None):
         expect(pill).to_have_text('文件已发送')
         expect(pill).to_be_hidden()
 
+        page.emulate_media(color_scheme='light')
+        page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果'})
+        assert_app_icon(pill.locator('.pill-icon'))
+        page.emulate_media(color_scheme='dark')
+        page.evaluate('deliver', {**notification, 'iconDataUrl': None})
+        expect(pill.locator('.pill-icon')).to_have_text('C')
+        hold_next_switch(page)
         page.evaluate("""msg=>{
           deliver(msg);
           for(const el of document.querySelectorAll('#islandShape,#dynamicPill'))
             for(const anim of el.getAnimations()){anim.pause();anim.currentTime=1}
-        }""", {**notification, 'body': '任务已完成，点击查看结果', 'iconDataUrl': None})
-        expect(pill.locator('.pill-icon')).to_have_text('C')
+        }""", {**notification, 'body': '任务已完成，点击查看结果'})
+        assert_app_icon(pill.locator('.pill-icon'))
         assert pill.evaluate("""el=>{
           const r=el.getBoundingClientRect();
           return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===el&&
@@ -1414,6 +1497,10 @@ def check_notification_island(browser, output=None):
         page.wait_for_function("()=>commands.some(m=>m.type==='selectTarget'&&m.windowId==='browser')")
         expect(pill).to_be_hidden()
         expect(page.locator('#switchMotion')).to_be_visible()
+        page.wait_for_function('()=>heldSwitch')
+        assert_app_icon(page.locator('.switch-symbol .pill-icon'))
+        assert_eye_clearance(sample_held_hand(page))
+        page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
 
         def finish_switch(window_id, epoch):
             selected = page.wait_for_function(
@@ -1442,6 +1529,7 @@ def check_notification_island(browser, output=None):
                                       'windowId': 'terminal'})
             settle(island)
             pill.tap()
+            assert_app_icon(page.locator('.switch-symbol .pill-icon'))
             finish_switch('terminal', 13)
         page.evaluate("()=>{window.oldControl=ctl;ctl.onclose({code:1006})}")
         expect(pill).to_have_text('正在重连电脑…')
