@@ -1094,10 +1094,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function consumeStatus(m){
     if(!continuity||!m.targetState||!Number.isSafeInteger(m.statusSeq))return false;
-    if(m.targetState!=='protected'&&m.windowId&&(m.windowId!==active||m.media_epoch!==mediaEpoch))return false;
+    const protection=m.targetState==='protected'||m.mediaProtected;
+    if(!protection&&m.windowId&&(m.windowId!==active||m.media_epoch!==mediaEpoch))return false;
     if(hostInstance!==m.hostInstanceId){hostInstance=m.hostInstanceId;statusSeq=-1}
     if(m.statusSeq<statusSeq)return false;
     statusSeq=m.statusSeq;
+    if(protection){protectMedia();return true}
     if(!background&&m.type==='pong'&&!m.mediaProtected)checkInterrupted(m);
     if(Number.isSafeInteger(m.generation))targetGeneration=Math.max(m.generation,targetGeneration??0);
     if(typeof m.viewOnly==='boolean'&&(!modePending||m.type==='viewOnly')){
@@ -1109,9 +1111,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!unavailable())expectFirstPaint();
     }
     const wasProtected=protectedMedia;
-    if(m.targetState==='protected'||m.mediaProtected){
-      protectMedia();
-    }else if(wasProtected&&!privateMode){
+    if(wasProtected&&!privateMode){
       protectedMedia=false;targetNotice('');open();
     }else if(m.windowId===active&&active){
       const before=targetState;
@@ -1169,8 +1169,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       return;
     }
-    if(versioned&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)return;
     const protection=m.mediaProtected||m.targetState==='protected';
+    // A host lock applies to every stream, even when the status names a retired target.
+    const hostProtection=protection&&(m.type==='pong'||m.type==='targetStatus');
+    if(versioned&&!hostProtection&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)return;
     if(m.type==='targetSelected'){
       const request=selection||(protection&&lastSelection);
       if(!request||m.request_id!==request.request_id||m.media_epoch!==request.media_epoch||m.windowId!==request.windowId)return;

@@ -37,7 +37,7 @@ function fixture(){
     ${cut('  function selectVersioned(', '  function present(')}
     ${cut('  function select(id,', '  let recent=')}
     function reply(m){
-      ${cut('    if(versioned&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)', '    if(!status&&versioned&&m.targetGone')}
+      ${cut("    const protection=m.mediaProtected||m.targetState==='protected';", '    if(!status&&versioned&&m.targetGone')}
     }
     ({select,reply,sent,updates,opened,prompts,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
       expire(){now+=10000},

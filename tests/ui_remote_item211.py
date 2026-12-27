@@ -216,6 +216,35 @@ def check_cancelled_switch(browser):
             context.close()
 
 
+def check_host_protection_during_rollback(browser):
+    for kind in ('pong', 'targetStatus'):
+        context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+        try:
+            page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
+            previous, switch = pending_switch(page)
+            reply = {**switch, 'type': 'targetSelected', 'epoch': 12}
+            page.evaluate('deliver', reply)
+            page.keyboard.press('Escape')
+            page.wait_for_function("""epoch=>commands.some(m=>m.type==='selectTarget'&&
+                m.windowId==='editor'&&m.media_epoch>epoch)""", arg=switch['media_epoch'])
+            still = page.locator('#switchStill')
+            expect(still).to_be_visible()
+            expect(page.locator('#cTargetName')).to_have_text(previous)
+            page.evaluate('deliver', {**reply, 'targetState': 'protected', 'mediaProtected': True, 'statusSeq': 1})
+            expect(still).to_be_visible()
+            page.evaluate('deliver', {'type': kind, 'windowId': switch['windowId'], 'media_epoch': switch['media_epoch'],
+                                      'targetState': 'protected', 'statusSeq': 2, 'hostInstanceId': 'desktop',
+                                      **({'mediaProtected': True} if kind=='pong' else {})})
+            cleared = still.evaluate('c=>c.hidden&&c.width===0&&c.height===0')
+            assert cleared, f'{kind} left the abandoned switch snapshot visible'
+            expect(page.locator('#plane canvas')).to_be_hidden()
+            expect(page.locator('#targetNoticeText')).to_contain_text('电脑已锁定')
+            expect(page.locator('#keyboard')).to_be_disabled()
+            assert not errors, errors
+        finally:
+            context.close()
+
+
 def check_feel(browser, output, settings_shots=()):
     with workspace(browser, enter=False, batch3=True) as (page, host):
         cast = page.context.new_cdp_session(page)
@@ -539,18 +568,27 @@ def exercise(browser, output=None, *, capture_settings=False):
     expect(page.locator('#overlaySheet.is-shown')).to_be_visible()
     settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
     sheet_top = settings.bounding_box()['y']
-    settings.locator('[data-open="aboutSheet"]').tap()
     child = page.locator('#aboutSheet')
-    expect(child).to_have_class('overlay-sheet is-shown')
-    paused = page.evaluate("""() => {
+    page.evaluate("""() => {
       const sheets = [document.querySelector('#overlaySheet'), document.querySelector('#aboutSheet')];
-      window.sheetTransitions = sheets.flatMap(sheet => sheet.getAnimations());
-      for (const transition of sheetTransitions) {
-        transition.pause();
-        transition.currentTime = transition.effect.getTiming().duration * .35;
-      }
-      return sheets.map(sheet => new DOMMatrix(getComputedStyle(sheet).transform).m41);
+      const seen=new Map();
+      sheets.forEach(sheet=>sheet.addEventListener('transitionrun',event=>{
+        if(event.target!==sheet||event.propertyName!=='transform')return;
+        if(seen.has(sheet))return;
+        const transitions=sheet.getAnimations().filter(a=>['transform','opacity'].includes(a.transitionProperty));
+        for(const transition of transitions){
+          transition.pause();
+          transition.currentTime=transition.effect.getTiming().duration*.35;
+        }
+        seen.set(sheet,transitions);
+        if(seen.size===sheets.length) window.sheetTransitions=[...seen.values()].flat();
+      }));
     }""")
+    settings.locator('[data-open="aboutSheet"]').tap()
+    expect(child).to_have_class('overlay-sheet is-shown')
+    page.wait_for_function("()=>window.sheetTransitions?.filter(a=>a.transitionProperty==='transform').length===2")
+    paused = page.evaluate("""()=>['#overlaySheet','#aboutSheet'].map(id=>
+      new DOMMatrix(getComputedStyle(document.querySelector(id)).transform).m41)""")
     assert paused[0] < 0 < paused[1]
     assert_sheet_arch(shoot(page), sheet_top)
     page.evaluate('sheetTransitions.forEach(transition => transition.play())')
@@ -610,16 +648,24 @@ def exercise(browser, output=None, *, capture_settings=False):
     expect(page.locator('#systemText')).to_have_value('草稿保持')
     page.locator('#fnKey').tap()
     arrow = page.locator('#arrowKeys [data-key=ArrowRight]')
+    expect(arrow).to_be_visible()
     expect(arrow).to_be_enabled()
+    page.locator('#kbdSheet').evaluate('sheet=>Promise.allSettled(sheet.getAnimations({subtree:true}).map(a=>a.finished))')
     page.evaluate("""() => {
       const send=ctl.send.bind(ctl);
       ctl.send=raw=>{
         send(raw);const m=JSON.parse(raw);
-        if(m.type==='key')setTimeout(()=>deliver({...m,type:'ack'}),65);
+        if(m.type==='key')setTimeout(()=>{
+          deliver({...m,type:'ack'});
+          window.keyAck=m.seq;
+        },65);
       };
     }""")
     arrow.tap()
-    command('key')
+    first_key = command('key')
+    page.wait_for_function('seq=>window.keyAck===seq', arg=first_key['seq'])
+    page.evaluate('async () => feed(await records({id:4,epoch:12,shape:[2400,1440],overlay:true}))')
+    expect(arrow).to_be_enabled()
     rect = arrow.bounding_box()
     touch('touchStart', rect['x'] + rect['width']/2, rect['y'] + rect['height']/2)
     command('key', 4)
@@ -628,7 +674,7 @@ def exercise(browser, output=None, *, capture_settings=False):
     page.wait_for_timeout(240)
     assert page.evaluate("commands.filter(m=>m.type==='key').length") == count
 
-    page.evaluate('async () => feed(await records({id:4,epoch:12,shape:[2400,1440],overlay:true}))')
+    page.evaluate('async () => feed(await records({id:5,epoch:12,shape:[2400,1440],overlay:true}))')
     page.locator('#commitText').tap()
     text = command('text')
     query = command('operationStatus')
@@ -792,5 +838,6 @@ if __name__ == '__main__':
         check_private_media(chrome)
         check_protected_switch(chrome)
         check_cancelled_switch(chrome)
+        check_host_protection_during_rollback(chrome)
         photos = exercise(chrome, capture_settings=bool(destination))
         check_feel(chrome, destination, photos)
