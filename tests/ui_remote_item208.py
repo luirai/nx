@@ -207,7 +207,7 @@ def switch_samples(page):
           for(const animation of animations)animation.currentTime=t*animation.effect.getTiming().duration;
           const h=matrix(hand),a=matrix(icon),box=icon.getBoundingClientRect();
           samples[t]={handX:h.m41,handY:h.m42,iconX:a.m41,iconY:a.m42,
-            iconTop:box.top,iconHeight:box.height,scaleY:Math.hypot(a.c,a.d),
+            iconTop:box.top,iconHeight:box.height,scaleY:Math.hypot(a.c,a.d),handScaleY:Math.hypot(h.c,h.d),
             opacity:Number(getComputedStyle(icon).opacity),originalOpacity:Number(getComputedStyle(source).opacity),
             handOpacity:Number(getComputedStyle(hand).opacity),seam,frameBottom:f.bottom};
         }
@@ -235,6 +235,7 @@ def check_switch(browser):
             assert pose['opacity'] > .9 and pose['handOpacity'] > .9, motion
         assert charge['originalOpacity'] < .1 and crossing['originalOpacity'] < .1, motion
         assert 13 <= charge['iconY']-attach['iconY'] <= 15 and .91 < charge['scaleY'] < .93, motion
+        assert .94 < charge['handScaleY'] < .96 and 1.04 < crossing['handScaleY'] < 1.06, motion
         assert charge['iconY']-fast['iconY'] > 56, motion  # More than 56 CSS px in the first 40 ms of the throw.
         assert crossing['iconTop'] < crossing['seam'] and crossing['handY'] < crossing['frameBottom'], motion
         assert motion['0.9']['handOpacity'] < .1 and motion['0.9']['iconY'] < crossing['iconY'], motion

@@ -292,7 +292,7 @@ export function windowSwitch(close){
       first,pose(.14,cx,seam+49,0),
       pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
       pose(.445,cx+side,feel-7,0),pose(.47,cx+side,feel,0),pose(.54,cx+side,feel,0),
-      contact,charge,throwStart,crossing,
+      contact,stretch(charge,1.055,.95),stretch(throwStart,1.055,.95),stretch(crossing,.965,1.05),
       pose(.85,swingX+8,raisedSeam-6,-7,0),pose(1,cx,tuck,0,0)
     ],options);
     const toss=symbol.animate([
