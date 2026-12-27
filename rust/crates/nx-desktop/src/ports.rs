@@ -1303,14 +1303,27 @@ pub(crate) mod win_desktop {
         )
     }
 
+    mod cli_observer;
+    pub(crate) use cli_observer::CliObserver;
+
+    const CLI_NAMES: &[&str] = &[
+        "codex.exe",
+        "codex-x86_64-pc-windows-msvc.exe",
+        "codex-aarch64-pc-windows-msvc.exe",
+    ];
+
     pub(crate) fn codex_processes() -> Result<Vec<u32>, PortError> {
         let session = current_session_id()?;
+        let candidates = named_processes(CLI_NAMES)?.into_iter().map(|(_, pid)| pid);
+        cli_in_session(session, candidates)
+    }
+
+    fn cli_in_session(
+        session: u32,
+        candidates: impl IntoIterator<Item = u32>,
+    ) -> Result<Vec<u32>, PortError> {
         let mut pids = Vec::new();
-        for (_, pid) in named_processes(&[
-            "codex.exe",
-            "codex-x86_64-pc-windows-msvc.exe",
-            "codex-aarch64-pc-windows-msvc.exe",
-        ])? {
+        for pid in candidates {
             if process_session(pid)? == session {
                 pids.push(pid);
             }

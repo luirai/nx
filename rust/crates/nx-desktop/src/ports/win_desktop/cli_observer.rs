@@ -1,0 +1,266 @@
+//! Only for the 150 ms CLI observer. Action-time checks still use Toolhelp.
+//! SystemBasicProcessInformation omits thread and timing data on recent Windows 11.
+//! https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation
+
+use super::{cli_in_session, codex_processes, current_session_id, PortError, CLI_NAMES};
+use std::ffi::{c_char, c_void};
+use std::mem::{size_of, size_of_val};
+
+type Query = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+type FarProc = Option<unsafe extern "system" fn() -> isize>;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> FarProc;
+}
+
+fn resolve() -> Option<Query> {
+    let name: Vec<_> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll stays loaded for the process lifetime. Both names are
+    // terminated and Query matches the signature in winternl.h.
+    unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"NtQuerySystemInformation".as_ptr())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            Query,
+        >(proc))
+    }
+}
+
+pub(crate) struct CliObserver {
+    query: Option<Query>,
+    storage: Vec<u64>,
+}
+
+impl Default for CliObserver {
+    fn default() -> Self {
+        Self {
+            query: resolve(),
+            storage: Vec::new(),
+        }
+    }
+}
+
+impl CliObserver {
+    pub(crate) fn scan(&mut self) -> Result<Vec<u32>, PortError> {
+        match self.candidates(CLI_NAMES) {
+            Some(pids) => cli_in_session(current_session_id()?, pids),
+            None => codex_processes(),
+        }
+    }
+
+    fn candidates(&mut self, names: &[&str]) -> Option<Vec<u32>> {
+        const BASIC: u32 = 252;
+        const LENGTH_MISMATCH: i32 = 0xc0000004u32 as i32;
+        const INVALID_CLASS: i32 = 0xc0000003u32 as i32;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        let query = self.query?;
+        if self.storage.is_empty() {
+            self.storage.resize(65536 / 8, 0);
+        }
+        loop {
+            let capacity = size_of_val(self.storage.as_slice());
+            let mut used = 0u32;
+            // SAFETY: initialized, aligned, exclusively owned buffer, bounded by MAX_BYTES.
+            let status = unsafe {
+                query(
+                    BASIC,
+                    self.storage.as_mut_ptr().cast(),
+                    capacity as u32,
+                    &mut used,
+                )
+            };
+            let used = used as usize;
+            match status {
+                0 if used <= capacity => {
+                    // SAFETY: only inspect initialized bytes within this allocation.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), used)
+                    };
+                    return parse(bytes, names);
+                }
+                LENGTH_MISMATCH if capacity < MAX_BYTES && used <= MAX_BYTES => {
+                    self.storage.resize((2 * capacity).max(used).div_ceil(8), 0);
+                }
+                INVALID_CLASS => {
+                    self.query = None;
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+// SYSTEM_BASICPROCESS_INFORMATION with the embedded UNICODE_STRING.
+// Store the returned address as an integer. Never dereference an OS-provided pointer.
+#[repr(C)]
+struct Entry {
+    next: u32,
+    pid: usize,
+    parent: usize,
+    sequence: u64,
+    length: u16,
+    maximum: u16,
+    address: usize,
+}
+
+fn parse(mut bytes: &[u8], names: &[&str]) -> Option<Vec<u32>> {
+    let mut pids = Vec::new();
+    loop {
+        let header = bytes.get(..size_of::<Entry>())?;
+        // SAFETY: Entry contains only integers, the whole header is in bounds.
+        let row = unsafe { header.as_ptr().cast::<Entry>().read_unaligned() };
+        let size = if row.next == 0 {
+            bytes.len()
+        } else {
+            row.next as usize
+        };
+        if size < header.len()
+            || size > bytes.len()
+            || row.length > row.maximum
+            || row.length % 2 != 0
+        {
+            return None;
+        }
+        if row.length != 0 {
+            let start = row.address.checked_sub(bytes.as_ptr() as usize)?;
+            if start < header.len() || start % 2 != 0 {
+                return None;
+            }
+            let name = bytes[..size].get(start..start.checked_add(row.length as usize)?)?;
+            if names.iter().any(|expected| {
+                expected.len() * 2 == name.len()
+                    && name
+                        .chunks_exact(2)
+                        .zip(expected.bytes())
+                        .all(|(unit, ascii)| unit[1] == 0 && unit[0].eq_ignore_ascii_case(&ascii))
+            }) {
+                pids.push(u32::try_from(row.pid).ok()?);
+            }
+        }
+        if row.next == 0 {
+            return Some(pids);
+        }
+        bytes = &bytes[size..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    fn entry(buffer: &mut [u8], pid: usize, text: &str, next: u32) {
+        let len = (text.encode_utf16().count() * 2) as u16;
+        let addr = buffer.as_ptr() as usize + size_of::<Entry>();
+        let mut set = |at: usize, value: &[u8]| buffer[at..at + value.len()].copy_from_slice(value);
+        set(0, &next.to_ne_bytes());
+        set(offset_of!(Entry, pid), &pid.to_ne_bytes());
+        set(offset_of!(Entry, length), &len.to_ne_bytes());
+        set(offset_of!(Entry, maximum), &len.to_ne_bytes());
+        set(offset_of!(Entry, address), &addr.to_ne_bytes());
+        for (i, unit) in text.encode_utf16().enumerate() {
+            set(size_of::<Entry>() + 2 * i, &unit.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn filters_exact_cli_names_including_last_record() {
+        let mut data = [0; 6 * 128];
+        for (i, name) in [
+            "",
+            "codex.exe.bak",
+            "cōdex.exe",
+            "CoDeX.EXE",
+            CLI_NAMES[1],
+            CLI_NAMES[2],
+        ]
+        .iter()
+        .enumerate()
+        {
+            entry(&mut data[i * 128..], i, name, if i == 5 { 0 } else { 128 });
+        }
+        assert_eq!(parse(&data, CLI_NAMES), Some(vec![3, 4, 5]));
+    }
+
+    #[test]
+    fn malformed_snapshot_never_returns_partial_results() {
+        let mut data = [0; 256];
+        entry(&mut data, 1, "codex.exe", 128);
+        for bad in [1, 127, 128, 260] {
+            entry(&mut data[128..], 2, "codex.exe", bad);
+            assert_eq!(parse(&data, CLI_NAMES), None);
+        }
+        entry(&mut data[128..], 2, "codex.exe", 0);
+        data[128 + offset_of!(Entry, length)] = 3;
+        assert!(parse(&data, CLI_NAMES).is_none());
+        entry(&mut data[128..], 2, "codex.exe", 0);
+        data[128 + offset_of!(Entry, address)..][..size_of::<usize>()].fill(0xff);
+        assert!(parse(&data, CLI_NAMES).is_none());
+        assert!(parse(&data[..127], CLI_NAMES).is_none());
+        assert!(parse(&[], CLI_NAMES).is_none());
+    }
+
+    #[test]
+    fn unsupported_class_is_remembered() {
+        unsafe extern "system" fn unsupported(_: u32, _: *mut c_void, _: u32, _: *mut u32) -> i32 {
+            0xc0000003u32 as i32
+        }
+        let mut observer = CliObserver {
+            query: Some(unsupported),
+            storage: Vec::new(),
+        };
+        assert!(observer.candidates(CLI_NAMES).is_none());
+        assert!(observer.query.is_none());
+    }
+
+    #[test]
+    fn retries_small_buffer_and_does_not_reuse_previous_snapshot() {
+        unsafe extern "system" fn emulate(
+            _: u32,
+            ptr: *mut c_void,
+            size: u32,
+            used: *mut u32,
+        ) -> i32 {
+            // SAFETY: called only by candidates with live, writable storage.
+            unsafe {
+                if size < 131072 {
+                    *used = 131072;
+                    return 0xc0000004u32 as i32;
+                }
+                let data = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 128);
+                let prev = data[offset_of!(Entry, pid)];
+                entry(data, prev as usize + 1, "codex.exe", 0);
+                *used = 128;
+            }
+            0
+        }
+        let mut observer = CliObserver {
+            query: Some(emulate),
+            storage: Vec::new(),
+        };
+        assert_eq!(observer.candidates(CLI_NAMES), Some(vec![1]));
+        assert_eq!(observer.candidates(CLI_NAMES), Some(vec![2]));
+    }
+
+    #[test]
+    fn live_snapshot_includes_test_process_when_supported() {
+        let mut observer = CliObserver::default();
+        let path = std::env::current_exe().unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let pid = std::process::id();
+        assert!(super::super::named_processes(&[name])
+            .unwrap()
+            .iter()
+            .any(|(_, found)| *found == pid));
+        if let Some(candidates) = observer.candidates(&[name]) {
+            assert!(candidates.contains(&pid));
+        }
+    }
+}

@@ -33,8 +33,9 @@ impl CliProcesses {
             .name("nx-cli-owners".into())
             .spawn(move || {
                 let mut previous = HashSet::new();
+                let mut observer = crate::ports::win_desktop::CliObserver::default();
                 while !stop.load(Ordering::Acquire) {
-                    if let Ok(pids) = crate::ports::win_desktop::codex_processes() {
+                    if let Ok(pids) = observer.scan() {
                         let current: HashSet<_> = pids.into_iter().collect();
                         let discovered = current
                             .difference(&previous)
