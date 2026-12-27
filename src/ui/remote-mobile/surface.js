@@ -137,30 +137,47 @@ export function surface(){
     const height=entry.target.offsetHeight;
     if(height)work.style.setProperty('--editor-height',height+'px');
   }).observe(editor,{box:'border-box'});
-  let drag,scale=1;
-  const horizontal=()=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+  const balancedScale=.84;
+  let drag,lastTap,scale=balancedScale;
+  const horizontal=()=>isHorizontalSplit(work);
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');
   if(window.ResizeObserver)new ResizeObserver(orient).observe(work);
   else {orient();addEventListener('resize',orient)}
   const clampScale=value=>Math.min(1,Math.max(.55,value));
-  function setScale(value){
+  function setScale(value,smooth=false){
     scale=clampScale(value);
+    work.classList.toggle('split-toggling',smooth);
     work.style.setProperty('--frame-scale',scale);
     split.setAttribute('aria-valuenow',Math.round(scale*100));
   }
+  function toggleScale(){setScale(scale===1?balancedScale:1,true)}
   split.setAttribute('aria-valuemin','55');
   split.oncontextmenu=event=>event.preventDefault();
   split.onpointerdown=event=>{
     if(drag||!event.isPrimary||event.button!==0)return;
+    if(event.pointerType==='touch'){
+      // Touch adjustment can target the grip from inside the eyes' seam.
+      const box=split.getBoundingClientRect();
+      if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)return;
+    }
     split.setPointerCapture(event.pointerId);
     const wide=horizontal();
-    const rect=picture.getBoundingClientRect();
-    drag={id:event.pointerId,wide,start:wide?event.clientX:event.clientY,length:wide?rect.width:rect.height,value:scale};
+    drag={id:event.pointerId,wide,x:event.clientX,y:event.clientY,at:event.timeStamp};
     work.classList.add('split-dragging');
   };
   split.onpointermove=event=>{
     if(drag?.id!==event.pointerId)return;
-    drag.value=clampScale(scale*(1+((drag.wide?event.clientX:event.clientY)-drag.start)/Math.max(1,drag.length)));
+    const dx=event.clientX-drag.x,dy=event.clientY-drag.y;
+    if(!drag.moved){
+      if(Math.hypot(dx,dy)<=4)return;
+      const rect=picture.getBoundingClientRect();
+      if(work.classList.contains('split-toggling'))
+        setScale(Number(getComputedStyle(work).getPropertyValue('--frame-scale'))||scale);
+      drag.length=drag.wide?rect.width:rect.height;
+      drag.moved=true;
+      lastTap=null;
+    }
+    drag.value=clampScale(scale*(1+(drag.wide?dx:dy)/Math.max(1,drag.length)));
     const preview=drag.value/scale;
     const offset=drag.length*(preview-1);
     // Keep video geometry and relay viewport stable until pointer release.
@@ -171,22 +188,482 @@ export function surface(){
     if(drag?.id!==event.pointerId)return;
     if(event.type==='pointerup'&&drag.wide===horizontal()){
       split.onpointermove(event);
-      setScale(drag.value);
-    }
+      if(drag.moved)setScale(drag.value);
+      else if(event.timeStamp-drag.at<=280){
+        const {clientX:x,clientY:y,timeStamp:at,pointerType:type}=event;
+        if(lastTap&&type===lastTap.type&&at-lastTap.at<=320&&Math.hypot(x-lastTap.x,y-lastTap.y)<=16){
+          lastTap=null;toggleScale();
+        }else lastTap={x,y,at,type};
+      }else lastTap=null;
+    }else lastTap=null;
     drag=null;
     work.classList.remove('split-dragging');
     work.style.removeProperty('--split-preview-scale');
     work.style.removeProperty('--split-preview-offset');
   };
   split.onkeydown=event=>{
+    if(event.key==='Enter'||event.key===' '){
+      event.preventDefault();
+      if(!event.repeat){lastTap=null;toggleScale()}
+      return;
+    }
     const value={ArrowUp:scale-.05,ArrowDown:scale+.05,ArrowLeft:scale-.05,ArrowRight:scale+.05,Home:.55,End:1}[event.key];
     if(value===undefined)return;
-    event.preventDefault();setScale(value);
+    event.preventDefault();lastTap=null;setScale(value);
   };
 }
 
 
 const $=s=>document.querySelector(s);
+const isHorizontalSplit=work=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+
+function seamEyes(){
+  const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
+  const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
+  const scene=$('#seamScenery'),paperEdge=$('#seamPaperEdge'),darkSpace=scene.querySelector('clipPath path');
+  const stars=[...scene.querySelectorAll('circle')];
+  const constellation=[[.11,.64],[.34,.38],[.65,.52],[.61,.56],[.30,.36],[.13,.72]];
+  const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
+  const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
+  const searching=value=>value==='waiting'||value==='reconnecting';
+  let available=false,visible=false,away=false,closedUntil=0,dragging,wide,gap,centerX,centerY,halfWidth;
+  let expression,tap,pointerX,pointerY,lastActivity=performance.now(),asleep=false;
+  let blinkTimer,blink,gazeTimer,gazeFrame,sleepTimer,layoutFrame,glanceTimer,returnTimer,shyTimer;
+
+  function resetGaze(){
+    clearTimeout(gazeTimer);cancelAnimationFrame(gazeFrame);gazeFrame=0;
+    gaze.style.removeProperty('--eyes-x');gaze.style.removeProperty('--eyes-y');
+  }
+  function stopBlink(){
+    clearTimeout(blinkTimer);blinkTimer=0;blink?.cancel();blink=null;
+  }
+  function blinkNow(twice=false){
+    if(!visible||reducedMotion.matches)return;
+    blink?.cancel();
+    const frames=twice?[[0,1],[.18,.1],[.43,1],[.62,.1],[1,1]]:[[0,1],[.45,.1],[.55,.1],[1,1]];
+    blink=lids.animate(frames.map(([offset,y])=>({offset,transform:`scaleY(${y})`})),{
+      duration:twice?336:160,easing:'ease-in-out'
+    });
+  }
+  function blinkLater(delay=4500+Math.random()*2000,twice=false){
+    clearTimeout(blinkTimer);blinkTimer=0;
+    if(!visible||reducedMotion.matches||searching(expression)||expression==='sleep')return;
+    blinkTimer=setTimeout(()=>{blinkNow(twice);blinkLater()},delay);
+  }
+  function reflectExpression(){
+    const prior=expression;
+    const waiting=!card.hidden||!home.classList.contains('live');
+    const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
+    if(!visible||reducedMotion.matches)expression='rest';
+    else if(screen.classList.contains('media-reconnecting'))expression='reconnecting';
+    else if(waiting)expression='waiting';
+    else if(dragging)expression='squeeze';
+    else if(squint)expression='squint';
+    else if(!focus.hidden)expression='focus';
+    else expression=asleep?'sleep':'rest';
+    if(prior===expression)return;
+    eyes.dataset.expression=expression;
+    if(searching(expression)||expression==='sleep'){
+      if(searching(expression))asleep=false;
+      stopBlink();resetGaze();
+    }else if(searching(prior)&&visible){
+      lastActivity=performance.now();asleep=false;blinkLater(50,true);
+    }else if(prior==='sleep'&&visible)blinkLater();
+  }
+  function scheduleSleep(){
+    clearTimeout(sleepTimer);sleepTimer=0;
+    if(!visible||reducedMotion.matches||asleep)return;
+    const delay=Math.max(0,25000-(performance.now()-lastActivity));
+    sleepTimer=setTimeout(()=>{
+      sleepTimer=0;
+      if(expression!=='rest'||eyes.classList.contains('is-shy')){
+        lastActivity=performance.now();scheduleSleep();return;
+      }
+      asleep=true;reflectExpression();
+    },delay);
+  }
+  function activity(){
+    lastActivity=performance.now();
+    if(asleep){asleep=false;reflectExpression()}
+    if(!sleepTimer)scheduleSleep();
+  }
+  function stopShy(){
+    clearTimeout(shyTimer);shyTimer=0;eyes.classList.remove('is-shy');
+  }
+  function show(){
+    split.classList.toggle('switch-retreat',away);
+    const next=available&&!away;
+    if(next===visible){reflectExpression();return}
+    visible=next;
+    eyes.classList.toggle('is-visible',visible);
+    if(visible){
+      lastActivity=performance.now();asleep=false;reflectExpression();blinkLater();scheduleSleep();
+    }else{
+      stopBlink();resetGaze();stopShy();clearTimeout(sleepTimer);sleepTimer=0;
+      reflectExpression();
+    }
+  }
+  function drawScenery(width,radius){
+    const right=width-radius,bottom=gap+radius;
+    const edge=`M0 ${bottom}A${radius} ${radius} 0 0 1 ${radius} ${gap}H${right}A${radius} ${radius} 0 0 1 ${width} ${bottom}`;
+    scene.setAttribute('viewBox',`0 0 ${width} ${bottom}`);
+    paperEdge.setAttribute('d',edge);
+    darkSpace.setAttribute('d',`${edge}V0H0Z`);
+    for(const [index,[u,v]] of constellation.entries()){
+      const x=index<3?radius*u:width-radius*u,fromShoulder=radius*(1-u);
+      const floor=bottom-Math.sqrt(radius*radius-fromShoulder*fromShoulder);
+      stars[index].setAttribute('cx',x);
+      stars[index].setAttribute('cy',gap+(floor-gap)*v);
+    }
+  }
+  function measure(){
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame=0;
+    const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=split.getBoundingClientRect();
+    wide=isHorizontalSplit(work);
+    gap=Math.max(0,wide?paper.left-picture.right:paper.top-picture.bottom);
+    centerX=wide?paper.left-gap/2:grip.left+grip.width/2;
+    centerY=wide?grip.top-7:paper.top-gap/2;
+    halfWidth=(wide?work.clientWidth:paper.width)/2;
+    dragging=work.classList.contains('split-dragging');
+    const edgeLength=wide?picture.height:paper.width;
+    const paperStyle=getComputedStyle(wide?work:bar,'::before');
+    const radius=Math.min(parseFloat(paperStyle.borderTopLeftRadius)||0,edgeLength/2);
+    const aligned=wide?centerY>=picture.top&&centerY<=picture.bottom:centerX>=picture.left&&centerX<=picture.right;
+    available=grip.height>0&&aligned&&gap>=(wide?18:14)&&paperStyle.display!=='none'&&
+      !document.hidden&&!screen.hidden&&!screen.matches('.landing,:fullscreen,.immersive');
+    bar.toggleAttribute('data-seam-hidden',!available);
+    bar.style.setProperty('--eyes-gap',gap+'px');
+    bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
+    bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
+    bar.style.setProperty('--seam-edge-length',edgeLength+'px');
+    bar.style.setProperty('--seam-scene-height',(gap+radius)+'px');
+    const decorated=available&&radius>0;
+    scene.classList.toggle('is-visible',decorated);
+    if(decorated)drawScenery(edgeLength,radius);
+    const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
+    const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
+    eyes.style.setProperty('--eyes-squeeze',1-compression);
+    eyes.style.setProperty('--eyes-spread',1+compression*.22);
+    show();
+  }
+  function queueLayout(){
+    if(!layoutFrame)layoutFrame=requestAnimationFrame(measure);
+  }
+  const observer=window.ResizeObserver&&new ResizeObserver(measure);
+  for(const node of [bar,stage,split,work])observer?.observe(node);
+  const layout=new MutationObserver(queueLayout);
+  layout.observe(screen,{attributeFilter:['class','hidden']});
+  layout.observe(work,{attributeFilter:['class','style']});
+  const expressions=new MutationObserver(reflectExpression);
+  for(const node of [home,trackpad,focus,hint,card])expressions.observe(node,{attributeFilter:['class','hidden']});
+  addEventListener('resize',queueLayout);
+  document.addEventListener('fullscreenchange',queueLayout);
+  document.addEventListener('visibilitychange',queueLayout);
+  measure();
+
+  function aim(x,y){
+    const xRoom=wide?Math.min(2,Math.max(0,(gap-17)/2-1)):4.5;
+    const yRoom=wide?2:Math.min(2,Math.max(0,(gap-Math.min(gap*.575,11.5))/2-1));
+    gaze.style.setProperty('--eyes-x',clamp((x-centerX)/halfWidth,1)*xRoom+'px');
+    gaze.style.setProperty('--eyes-y',clamp((y-centerY)/100,1)*yRoom+'px');
+  }
+  function look(event){
+    if(!visible||reducedMotion.matches||!event.isPrimary||glanceTimer)return;
+    pointerX=event.clientX;pointerY=event.clientY;
+    if(gazeFrame)return;
+    gazeFrame=requestAnimationFrame(()=>{
+      gazeFrame=0;
+      activity();
+      if(searching(expression))return;
+      aim(pointerX,pointerY);
+      clearTimeout(gazeTimer);gazeTimer=setTimeout(resetGaze,1800);
+    });
+  }
+  const passive={passive:true,capture:true};
+  for(const node of [stage,trackpad]){
+    for(const event of ['pointerdown','pointermove'])node.addEventListener(event,look,passive);
+  }
+  const inside=event=>Math.abs(event.clientX-centerX)<=(wide?gap/2:21)&&
+    Math.abs(event.clientY-centerY)<=(wide?9:gap/2);
+  screen.addEventListener('pointerdown',event=>{
+    // A new tap can arrive before the frame scheduled by the preceding split gesture.
+    if(layoutFrame)measure();
+    activity();
+    if(event.isPrimary&&event.button===0&&visible&&!reducedMotion.matches&&!dragging&&!glanceTimer&&inside(event))
+      tap={id:event.pointerId,x:event.clientX,y:event.clientY,t:event.timeStamp};
+  },passive);
+  screen.addEventListener('pointermove',event=>{
+    if(tap?.id===event.pointerId&&Math.hypot(event.clientX-tap.x,event.clientY-tap.y)>4)tap=null;
+  },passive);
+  screen.addEventListener('pointercancel',()=>{tap=null},passive);
+  screen.addEventListener('pointerup',event=>{
+    if(tap?.id!==event.pointerId)return;
+    const start=tap;tap=null;
+    if(!visible||dragging||glanceTimer||reducedMotion.matches||!inside(event)||
+       Math.hypot(event.clientX-start.x,event.clientY-start.y)>4||event.timeStamp-start.t>280)return;
+    stopShy();stopBlink();blinkNow(true);
+    shyTimer=setTimeout(()=>{
+      eyes.classList.add('is-shy');
+      shyTimer=setTimeout(()=>{stopShy();blinkLater()},450);
+    },318);
+  },passive);
+  screen.addEventListener('keydown',activity,passive);
+
+  function stopGlance(){
+    clearTimeout(glanceTimer);glanceTimer=0;eyes.classList.remove('is-glancing');
+  }
+  function restore(){
+    clearTimeout(returnTimer);returnTimer=0;
+    away=false;closedUntil=0;show();
+  }
+  reducedMotion.addEventListener('change',()=>{
+    stopBlink();resetGaze();stopShy();tap=null;asleep=false;
+    if(reducedMotion.matches&&glanceTimer){stopGlance();away=true;show()}
+    if(reducedMotion.matches&&returnTimer)restore();
+    reflectExpression();blinkLater();scheduleSleep();queueLayout();
+  });
+  return {
+    depart(targetX,targetY){
+      const now=performance.now();
+      clearTimeout(returnTimer);returnTimer=0;
+      stopShy();stopBlink();resetGaze();tap=null;activity();
+      if(visible&&!reducedMotion.matches){
+        closedUntil=now+160;
+        eyes.classList.add('is-glancing');
+        aim(targetX,targetY);
+        glanceTimer=setTimeout(()=>{
+          stopGlance();away=true;show();
+        },70);
+      }else{away=true;show()}
+      return reducedMotion.matches?0:Math.max(0,closedUntil-now);
+    },
+    arrive(immediate=false){
+      if(glanceTimer){stopGlance();resetGaze();restore();blinkLater();return}
+      if(immediate||reducedMotion.matches||!available){restore();return}
+      returnTimer=setTimeout(()=>{
+        restore();blinkLater(150);
+      },140);
+    }
+  };
+}
+
+export function windowSwitch(close){
+  const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
+  const wrist=layer.querySelector('.switch-wrist'),hand=wrist.querySelector('.switch-hand');
+  const slit=layer.querySelector('.switch-seam');
+  const shadow=layer.querySelector('.switch-shadow');
+  const shadowInk=shadow.firstElementChild,shadowHand=shadowInk.firstElementChild;
+  const symbol=layer.querySelector('.switch-symbol');
+  const eyes=seamEyes();
+  let session,reveal;
+  function restoreEyes(s,immediate){
+    if(!s?.eyesAway)return;
+    s.eyesAway=false;
+    eyes.arrive(immediate);
+  }
+  function removeArtwork(s,immediate=false){
+    cancelAnimationFrame(s?.seamFrame);
+    for(const animation of s?.animations||[])animation.cancel();
+    if(s)s.animations=[];
+    layer.hidden=true;
+    layer.style.removeProperty('--wrist-seam');
+    slit.setAttribute('hidden','');
+    shadow.hidden=true;
+    for(const element of [hand,shadow,shadowHand,slit,symbol])element.removeAttribute('style');
+    symbol.replaceChildren();
+    delete tray.dataset.switchSource;
+    $('#choices .switch-source')?.classList.remove('switch-source');
+    restoreEyes(s,immediate);
+  }
+  function clearReveal(){
+    reveal?.cancel();reveal=null;
+    plane.classList.remove('switch-concealed');
+  }
+  function cancel(retargeting=false){
+    removeArtwork(session,!retargeting);
+    session=null;
+    clearReveal();
+  }
+  function showPicture(s){
+    plane.classList.remove('switch-concealed');
+    if(!s.ready||!s.released||s.revealed)return;
+    s.revealed=true;
+    const clip=s.hand&&!reducedMotion.matches;
+    reveal=plane.animate([{opacity:0,...(clip&&{clipPath:'inset(12% 16% round 16px)'})},
+      {opacity:1,...(clip&&{clipPath:'inset(0% round 0px)'})}],
+    {duration:clip?155:120,easing:'ease-out'});
+    if(!s.hand)reveal.finished.then(()=>restoreEyes(s),()=>{});
+  }
+  // Close the selector at the top of the swing. Until then it remains
+  // usable, so another choice can replace the animation and media request.
+  function release(s){
+    if(session!==s||s.released)return;
+    s.released=true;
+    close();
+    showPicture(s);
+  }
+  tray.addEventListener('sheetclose',()=>{
+    if(session&&!session.released)cancel();
+  });
+  reducedMotion.addEventListener('change',()=>{
+    if(!reducedMotion.matches||!session?.hand)return;
+    session.hand=false;
+    removeArtwork(session,true);
+    release(session);
+    clearReveal();
+  });
+  function animateSeamGlow(s,sweep,seamY,delay){
+    const ease=(time,start,end)=>{
+      const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
+      return t*t*(3-2*t);
+    };
+    let entered=null,lastTime;
+    function draw(){
+      if(session!==s||!s.hand||layer.hidden)return;
+      const time=Math.max(0,(sweep.currentTime??0)-delay);
+      if(time<lastTime)entered=null;
+      if(time!==lastTime){
+        if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=seamY)entered=time;
+        const age=entered===null?-1:time-entered;
+        const flash=age<0?0:ease(age,-9,13)*(1-ease(age,37,98));
+        const open=ease(time,16,115)*(1-ease(time,805,951));
+        slit.style.transform=`scaleX(${open*(1+.29*flash)})`;
+        slit.style.opacity=Math.min(1,open*(.94+.12*flash));
+        lastTime=time;
+      }
+      s.seamFrame=requestAnimationFrame(draw);
+    }
+    draw();
+  }
+  function play(id,badge){
+    const previous=layer.hidden?null:{
+      transform:getComputedStyle(hand).transform,
+      opacity:getComputedStyle(hand).opacity,
+      width:parseFloat(hand.style.width)
+    };
+    cancel(!!previous);
+    const s=session={id,animations:[],released:false,ready:false};
+    if(!badge||!tray.classList.contains('is-shown')){
+      if(previous)eyes.arrive(true);
+      release(s);
+      return;
+    }
+    if(reducedMotion.matches){
+      if(previous)eyes.arrive(true);
+      release(s);
+      return;
+    }
+    const box=$('#screen').getBoundingClientRect(),frame=$('#stage').getBoundingClientRect();
+    const sheet=tray.getBoundingClientRect(),app=badge.getBoundingClientRect();
+    const ox=box.left,oy=box.top,ax=app.left-ox,ay=app.top-oy;
+    const seam=sheet.top-oy;
+    if(!app.width||!frame.width||ay-seam<20||box.width<200){
+      if(previous)eyes.arrive(true);
+      release(s);
+      return;
+    }
+    s.hand=true;
+    s.eyesAway=true;
+    const delay=eyes.depart(app.left+app.width/2,app.top+app.height/2);
+    const size=previous?.width||.77*Math.max(72,Math.min(106,app.width*1.6));
+    const height=size*148/152;
+    Object.assign(hand.style,{width:size+'px',left:-size/2+'px',top:-height+'px'});
+    layer.style.setProperty('--wrist-seam',seam+'px');
+    const paper=getComputedStyle(tray);
+    shadow.style.clipPath=`inset(${seam}px ${Math.max(0,box.right-sheet.right)}px ${Math.max(0,box.bottom-sheet.bottom)}px ${Math.max(0,sheet.left-ox)}px round ${paper.borderTopLeftRadius} ${paper.borderTopRightRadius} 0 0)`;
+    Object.assign(shadowHand.style,{width:size+'px',left:(-size/2+2.1)+'px',top:(-height+4.1)+'px'});
+    const slitWidth=size*.85;
+    Object.assign(slit.style,{width:slitWidth+'px',left:-slitWidth/2+'px'});
+    slit.removeAttribute('hidden');
+    shadow.hidden=false;
+    const clone=badge.cloneNode(true);
+    const badgeStyle=getComputedStyle(badge);
+    Object.assign(clone.style,{transform:'none',fontSize:badgeStyle.fontSize,borderRadius:badgeStyle.borderRadius});
+    const pixels=badge.querySelector('canvas');
+    if(pixels)clone.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
+    symbol.replaceChildren(clone);
+    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:'-8px'});
+    const sourceButton=badge.parentElement;
+    tray.dataset.switchSource=sourceButton.dataset.artworkKey;
+    sourceButton.classList.add('switch-source');
+    layer.hidden=false;
+
+    const cx=box.width/2,attach=ax+app.width/2,grip=ay+8;
+    const side=Math.min(106,box.width*.245);
+    const tuck=seam-5,feel=Math.min(ay-1,seam+height*1.19),detach=.775;
+    const swingX=attach+Math.min(24,app.width*.32),swingY=Math.min(seam-11,frame.bottom-oy-5);
+    const raisedSeam=Math.max(0,swingY-49);
+    const landX=frame.left-ox+frame.width*.53;
+    const landY=frame.top-oy+frame.height*.50-app.height/2+8;
+    const glide='cubic-bezier(.32,0,.2,1)',whip='cubic-bezier(.22,.71,.48,1)';
+    const pose=(offset,x,y,tilt,opacity=1,easing=glide)=>({offset,opacity,easing,
+      transform:`translate3d(${x}px,${y}px,0) rotate(${tilt}deg)`});
+    const stretch=(frame,x,y)=>({...frame,transform:`${frame.transform} scale(${x},${y})`});
+    const first=previous?{offset:0,easing:glide,transform:previous.transform,opacity:previous.opacity}:pose(0,cx,tuck,0,0);
+    // Both elements rotate around the same finger-to-icon contact point.
+    const contact=pose(.61,attach,grip,0);
+    const charge=pose(.663,attach,grip+14,-10);
+    const throwStart={...charge,offset:.68,easing:whip};
+    const crossing=pose(detach,swingX,swingY,8,1,whip);
+    const flight=1000,options={duration:flight,delay,fill:'both'};
+    const handFrames=[
+      first,pose(.14,cx,seam+38,0),
+      pose(.245,cx-side,feel-7,0),pose(.27,cx-side,feel,0),pose(.34,cx-side,feel,0),
+      pose(.445,cx+side,feel-7,0),pose(.47,cx+side,feel,0),pose(.54,cx+side,feel,0),
+      contact,stretch(charge,1.055,.95),stretch(throwStart,1.055,.95),stretch(crossing,.965,1.05),
+      pose(.85,swingX+8,raisedSeam-6,-7,0),pose(1,cx,tuck,0,0)
+    ];
+    const sweep=hand.animate(handFrames,options);
+    // Animate the forearm's intersection with the seam on the same timeline as the hand.
+    const seamTrack=slit.animate(handFrames.map(({offset,easing,transform})=>{
+      const {m41,m42,m21,m22}=new DOMMatrix(transform);
+      return {offset,easing,translate:`${m41+(seam-m42)*m21/m22}px`};
+    }),options);
+    // Use the same compositor timeline for the paper shadow, so it cannot lag behind the hand.
+    const shade=shadowHand.animate(handFrames,options);
+    const shadeContact=shadowInk.animate([
+      {offset:0,opacity:0},{offset:.067,opacity:0,easing:'ease-out'},{offset:.155,opacity:1},
+      {offset:.675,opacity:1,easing:'ease-in'},{offset:.701,opacity:0},{offset:1,opacity:0}
+    ],options);
+    const toss=symbol.animate([
+      pose(0,attach,grip,0,0),pose(.607,attach,grip,0,0),contact,
+      stretch(charge,1.06,.92),stretch(throwStart,1.06,.92),stretch(crossing,.94,1.08),
+      stretch(pose(.835,(swingX+landX)/2+13,(swingY+landY)/2-20,-7,1,whip),.94,1.08),
+      stretch(pose(.90,landX,landY,0,1),1.07,1.04),
+      stretch(pose(1,landX,landY,0,0),1.78,1.64)
+    ],options);
+    const edge=wrist.animate([
+      {offset:0,clipPath:`inset(${seam}px 0 0)`},
+      {offset:.68,clipPath:`inset(${seam}px 0 0)`},
+      {offset:.75,clipPath:`inset(${raisedSeam}px 0 0)`},
+      {offset:1,clipPath:`inset(${raisedSeam}px 0 0)`}
+    ],options);
+    const source=tray.animate([
+      {offset:0,'--switch-source-opacity':1,easing:'steps(1,end)'},
+      {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
+    ],options);
+    const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay});
+    s.animations.push(sweep,seamTrack,shade,shadeContact,toss,edge,source,cue);
+    animateSeamGlow(s,sweep,box.top+seam,delay);
+    cue.finished.then(()=>release(s),()=>{});
+    sweep.finished.then(()=>{
+      if(session===s){
+        s.hand=false;
+        removeArtwork(s);
+        clearReveal();
+      }
+    },()=>{});
+  }
+  return {play,cancel,get playing(){return !!session?.hand&&!session.released},present(id){
+    const s=session;
+    if(!s||s.id!==id||s.ready)return;
+    s.ready=true;
+    if(s.released)showPicture(s);
+    else plane.classList.add('switch-concealed');
+  }};
+}
+
 export function directory(select){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
@@ -194,8 +671,11 @@ export function directory(select){
   const groupKey=w=>isScreen(w)?'display':w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
   const title=w=>isScreen(w)?(w.title||w.label||'整个桌面').replace(/^整个桌面 · /,'').split(' · ')[0]:w.title||w.label||w.app||'未命名窗口';
   function clear(){focusedKey=undefined}
-  function enter(w){
-    if(rows.some(row=>row.id===w.id&&row.control!==false)&&!document.hidden)select(w.id);
+  function enter(w,button){
+    if(!rows.some(row=>row.id===w.id&&row.control!==false)||document.hidden)return;
+    const badge=button.querySelector('.win-icon')||
+      track.querySelector(`[data-artwork-key="${CSS.escape(groupKey(w))}"] > .win-icon`);
+    select(w.id,badge);
   }
   // Keep the very same controls on the landing page and in the switcher.
   // This way selection, refresh, permissions and search always share a catalogue.
@@ -337,14 +817,21 @@ export function directory(select){
     });
     return badge;
   }
+  function markArtwork(button,key){
+    button.dataset.artworkKey=key;
+    button.classList.toggle('switch-source',tray.dataset.switchSource===key);
+  }
   function showRows(items,withIcons,animate=false){
     const content=document.createDocumentFragment();
     for(const w of items){
-      const active=w.id===current,b=button('target-item fs-card win-row','',()=>enter(w));
+      const active=w.id===current,b=button('target-item fs-card win-row','',event=>enter(w,event.currentTarget));
       b.dataset.target=w.id;
       b.disabled=w.control===false;
       if(active)b.setAttribute('aria-current','true');
-      if(withIcons)b.append(identity(w));
+      if(withIcons){
+        markArtwork(b,'window:'+w.id);
+        b.append(identity(w));
+      }
       const name=el('target-name',title(w),'span');
       if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
       b.append(name);
@@ -394,6 +881,7 @@ export function directory(select){
     const initial=apps.findIndex(app=>app.key===activeKey);
     const slides=apps.map((app,i)=>{
       const slide=button('app-slide','',()=>carousel?.scrollTo(i));
+      markArtwork(slide,app.key);
       slide.setAttribute('aria-label',app.name+'，'+app.items.length+(app.key==='display'?' 个屏幕':' 个窗口'));
       slide.append(identity(app.items.find(w=>w.iconPng)||app.items[0]));
       track.append(slide);

@@ -113,8 +113,9 @@ class MobileAssetTests(unittest.TestCase):
         self.assertEqual(html.count('<textarea'), 1)
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
-        self.assertEqual(html.count('<canvas'), 3)  # Video, edge scroll and local magnifier.
-        self.assertIn('id="aim" aria-hidden="true" hidden><canvas', html)
+        self.assertEqual(html.count('<canvas'), 2)  # Video and edge scroll.
+        self.assertNotIn('id="aim"', html)
+        self.assertIn('id="focusZoom" aria-hidden="true" hidden>1.8×', html)
         self.assertIn('<canvas id="edgeWheel" aria-hidden="true"', html)
         self.assertNotIn('voiceWave', html)
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)

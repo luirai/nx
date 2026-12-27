@@ -29,8 +29,13 @@ def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=Tr
     page = context.new_page()
     if mock_socket:
         page.route_web_socket(re.compile('/v2/control'), lambda socket: None)
-    assets = {file.name: file.read_bytes().replace(b'__NXV__', BUILD.encode())
-              for file in (UI / 'remote-mobile').iterdir() if file.suffix in ('.js', '.css', '.html')}
+    asset_types = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
+                   '.png': 'image/png', '.webmanifest': 'application/manifest+json'}
+    assets = {}
+    for file in (UI / 'remote-mobile').iterdir():
+        if file.suffix in asset_types:
+            data = file.read_bytes()
+            assets[file.name] = data if file.suffix == '.png' else data.replace(b'__NXV__', BUILD.encode())
     assets['tokens.css'] = (UI / 'tokens.css').read_bytes()
     html = assets['index.html'].decode()
     for name in ('app.js', 'tokens.css', 'mobile.css'):
@@ -59,8 +64,10 @@ def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=Tr
                 route.fulfill(status=404)
             elif fault == 'timeout' and name == 'keyboard.js':
                 return
+            elif name in assets:
+                route.fulfill(body=assets[name], content_type=asset_types[Path(name).suffix])
             else:
-                route.fulfill(body=assets[name], content_type='text/css' if name.endswith('.css') else 'text/javascript')
+                route.fulfill(status=404)
         else:
             route.fulfill(body=html, headers=headers, content_type='text/html; charset=utf-8')
 

@@ -25,7 +25,7 @@ function view(write=true){
   const env={s,ws:s,$,showWorkspace(){},current:()=>true,listRequests:{failed(){},reset(){}},Date:{now:()=>now},received:0,online:false,last:null,checking:false,
     stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(){},
     note(text){if(text){state.hint=text;state.renders++}},
-    win:{leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
+    win:{forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
          message(m){state.renders++;state.hint=m.note||'';state.rows=m.windows.length}}};
   runInNewContext(source.slice(start,end),env,{timeout:500});
   return {state,emit:m=>s.onmessage({data:JSON.stringify(m)}),advance:ms=>now+=ms,

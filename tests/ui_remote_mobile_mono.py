@@ -493,7 +493,7 @@ def control_sheets(browser):
 
 
 def pointer_hit_test(browser):
-    """The hot spot, magnifier and acknowledgement must agree on the point."""
+    """The cursor hot spot and acknowledgement must agree on the point."""
     ctx, p, errors = setup(browser, 'dark', 390, 844)
     try:
         grant(p, select_editor(p, overlay=True))
@@ -503,7 +503,7 @@ def pointer_hit_test(browser):
         p.mouse.down()
         p.mouse.move(x+265, y-120)
         p.mouse.up()
-        expect(p.locator('#aim')).to_be_visible()
+        expect(p.locator('#focusZoom')).to_be_hidden()
         pointer = p.locator('#pointer').bounding_box()
         assert pointer['width'] <= 14 and pointer['height'] <= 17
         p.touchscreen.tap(x, y)
@@ -525,9 +525,9 @@ def pointer_hit_test(browser):
         expect(p.locator('#notice')).to_have_text('此操作需在电脑上完成')
         screen = p.locator('#pad').bounding_box()
         assert p.locator('#notice').bounding_box()['y'] > screen['y'] + screen['height']
-        assert p.locator('#tapMark').is_hidden() and p.locator('#aim').is_hidden()
+        assert p.locator('#tapMark').is_hidden() and p.locator('#focusZoom').is_hidden()
         assert not errors, errors
-        print('OK cursor hotspot, loupe, accepted tap and protected panel', flush=True)
+        print('OK cursor hotspot, accepted tap and protected panel', flush=True)
     finally:
         ctx.close()
 
