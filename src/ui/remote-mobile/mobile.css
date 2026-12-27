@@ -168,7 +168,7 @@ small { font-size: 12px; }
   min-height: 0; min-width: 0; container-type: size;
   padding: clamp(7px,2.4vh,24px) var(--right) 0 var(--left);
   --tray-radius: var(--arch);
-  --grip-gap: clamp(6px,2.25vh,22px);
+  --grip-gap: clamp(6px,3vh,28px);
   --grip-height: 34px;
   --frame-scale: .84;
   --min-frame: min(26px,10cqh);
@@ -238,6 +238,7 @@ small { font-size: 12px; }
 #bar {
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
   margin: var(--grip-gap) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
+  --eyes-search: 3px;
 }
 #seamScenery {
   position: absolute; left: 0; top: calc(-1 * var(--eyes-gap,0px));
@@ -259,7 +260,8 @@ small { font-size: 12px; }
 }
 #seamEyes.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; transition-duration: 145ms, 0s; }
 #seamEyes.is-shy { opacity: 0; }
-#screen:is(.landing,:fullscreen,.immersive) :is(#seamEyes,#seamScenery) { display: none; }
+#screen:is(.landing,:fullscreen,.immersive) :is(#seamEyes,#seamScenery),
+#bar[data-seam-hidden] :is(#seamEyes,#seamScenery) { display: none; }
 .seam-eyes-gaze {
   transform: translate(var(--eyes-x,0px), var(--eyes-y,0px));
   transition: transform 170ms var(--ease-standard);
@@ -267,8 +269,8 @@ small { font-size: 12px; }
 #seamEyes.is-glancing .seam-eyes-gaze { transition-duration: 66ms; }
 #seamEyes:is([data-expression="waiting"],[data-expression="reconnecting"]) .seam-eyes-gaze { animation: seam-search 3.2s ease-in-out infinite; }
 @keyframes seam-search {
-  0%,100% { transform: translateX(-3px); }
-  50% { transform: translateX(3px); }
+  0%,100% { transform: translateX(calc(-1 * var(--eyes-search))); }
+  50% { transform: translateX(var(--eyes-search)); }
 }
 .seam-eyes-expression {
   transform: scale(var(--eyes-spread,1), var(--eyes-squeeze,1));
@@ -932,31 +934,51 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #notice { top: max(3px,env(safe-area-inset-top)); padding-block: 6px; font-size: 14px; }
   .c-main {
     --split-horizontal: 1; --pane: calc(min(57%,100% - 286px) * var(--frame-scale,1));
+    --side-gap: 24px; --side-radius: min(17vh,62px);
     display: grid; grid-template-columns: var(--pane) minmax(0,1fr);
     grid-template-rows: auto auto minmax(0,1fr) auto;
-    padding: 0 var(--right) 0 var(--left); column-gap: 18px;
+    padding: 0 var(--right) 0 var(--left); column-gap: var(--side-gap);
   }
   .stage {
     grid-area: 1/1/5/2; width: 100%; height: 100%; min-height: 0;
     align-self: center; background: transparent;
   }
   #plane { border-radius: 10px; }
-  #bar { grid-area: 1/2; height: 0; margin: 0; }
+  #bar {
+    grid-area: 1/2; height: 0; margin: 0;
+    --eyes-search: clamp(0px,calc((var(--eyes-gap,24px) - 17px) / 2 - 1px),2px);
+  }
+  #seamEyes {
+    top: var(--eyes-top,0px); bottom: auto; width: var(--eyes-gap,0px); height: 22px;
+  }
+  .seam-eyes-lids { gap: 5.5px; }
+  .seam-eyes-lids span { width: 4.8px; height: 7.2px; }
+  #seamScenery {
+    left: calc(-1 * var(--eyes-gap,0px)); top: 0; width: var(--seam-edge-length,0px);
+    transform-origin: top left; transform: translateY(var(--seam-edge-length,0px)) rotate(-90deg);
+  }
   #split {
-    position: absolute; grid-column: auto; left: -23px;
-    top: calc(50cqh - 42px); width: 28px; height: 84px; cursor: ew-resize;
+    position: absolute; grid-column: auto; left: calc((var(--side-gap) + 24px) / -2);
+    top: calc(50cqh - 34px); width: 24px; height: 68px; cursor: ew-resize;
     --split-stretch-x: 1; --split-stretch-y: 1.14;
   }
-  #split::before { height: 41px; width: 3px; }
+  #split::before { height: 44px; width: 4.5px; }
+  :root:not([data-appearance="dark"]) #split::before { box-shadow: inset 0 0 0 1px #858585; }
   #trackpad { grid-area: 3/2; margin-left: 0; }
   #resumeInput { grid-area: 1/1/5/2; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }
   #inputBar { grid-area: 4/2; padding-block: 0 max(6px,var(--safe-bottom)); }
-  .split-dragging .stage { transform-origin: left center; }
+  .split-dragging .stage { transform-origin: left center; transform: scaleX(var(--split-preview-scale,1)); }
   .split-dragging #bar { transform: translateX(var(--split-preview-offset,0px)); }
   .split-dragging #trackpad { margin: 0 calc(0px - var(--right)) 0 var(--split-preview-offset,0px); }
 }
 /* The OS keyboard can shrink the visible viewport without changing orientation. */
+@media (max-width: 559px) and (max-height: 480px) {
+  #work { --grip-gap: 6px; }
+}
+@container workspace (max-height: 480px) and (max-width: 559px) {
+  #work:has(#kbdSheet:not([inert])) { --grip-gap: 6px; }
+}
 @container workspace (max-height: 360px) and (max-width: 559px) {
   #screen:has(#kbdSheet:not([inert])) .c-top { display: none; }
   #screen:not(:fullscreen,.immersive) #work:has(#quickBar:not([hidden])) { --grip-height: 22px; }
@@ -1082,11 +1104,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(:fullscreen,.immersive) #bar::before, .stage::after { display: none; }
   #screen:not(:fullscreen,.immersive) #work::before {
     content: ""; grid-area: 1/2/5/3; background: var(--paper);
-    margin: 0 calc(-1 * var(--right)) 0 calc(var(--split-preview-offset,0px) - 12px); border-radius: min(17vh,62px) 0 0 min(17vh,62px);
+    margin: 0 calc(-1 * var(--right)) 0 var(--split-preview-offset,0px); border-radius: var(--side-radius) 0 0 var(--side-radius);
   }
   #screen:not(:fullscreen,.immersive) #trackpad { background: none; }
-  #screen:not(:fullscreen,.immersive) #split { left: -10px; }
-  #split::before { width: 5px; height: 42px; }
   #screen:not(:fullscreen,.immersive) #inputBar {
     background: none; margin: 0; padding-inline: 12px max(4px,var(--safe-end));
   }

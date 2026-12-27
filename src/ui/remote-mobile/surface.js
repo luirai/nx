@@ -139,7 +139,7 @@ export function surface(){
   }).observe(editor,{box:'border-box'});
   const balancedScale=.84;
   let drag,lastTap,scale=balancedScale;
-  const horizontal=()=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+  const horizontal=()=>isHorizontalSplit(work);
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');
   if(window.ResizeObserver)new ResizeObserver(orient).observe(work);
   else {orient();addEventListener('resize',orient)}
@@ -215,17 +215,18 @@ export function surface(){
 
 
 const $=s=>document.querySelector(s);
+const isHorizontalSplit=work=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
 
 function seamEyes(){
   const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
   const scene=$('#seamScenery'),paperEdge=$('#seamPaperEdge'),darkSpace=scene.querySelector('clipPath path');
   const stars=[...scene.querySelectorAll('circle')];
-  const constellation=[[.031,.64],[.071,.53],[.292,.34],[.667,.67],[.927,.45],[.971,.80]];
+  const constellation=[[.11,.64],[.34,.38],[.65,.52],[.61,.56],[.30,.36],[.13,.72]];
   const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
   const clamp=(value,limit)=>Math.min(limit,Math.max(-limit,value));
   const searching=value=>value==='waiting'||value==='reconnecting';
-  let available=false,visible=false,away=false,closedUntil=0,dragging,gap,centerX,centerY,halfWidth;
+  let available=false,visible=false,away=false,closedUntil=0,dragging,wide,gap,centerX,centerY,halfWidth;
   let expression,tap,pointerX,pointerY,lastActivity=performance.now(),asleep=false;
   let blinkTimer,blink,gazeTimer,gazeFrame,sleepTimer,layoutFrame,glanceTimer,returnTimer,shyTimer;
 
@@ -309,29 +310,37 @@ function seamEyes(){
     paperEdge.setAttribute('d',edge);
     darkSpace.setAttribute('d',`${edge}V0H0Z`);
     for(const [index,[u,v]] of constellation.entries()){
-      const x=width*u,fromShoulder=Math.max(0,radius-Math.min(x,width-x));
+      const x=index<3?radius*u:width-radius*u,fromShoulder=radius*(1-u);
       const floor=bottom-Math.sqrt(radius*radius-fromShoulder*fromShoulder);
       stars[index].setAttribute('cx',x);
-      stars[index].setAttribute('cy',floor*v);
+      stars[index].setAttribute('cy',gap+(floor-gap)*v);
     }
   }
   function measure(){
+    cancelAnimationFrame(layoutFrame);
     layoutFrame=0;
     const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=split.getBoundingClientRect();
-    gap=Math.max(0,paper.top-picture.bottom);
-    centerX=grip.left+grip.width/2;centerY=paper.top-gap/2;halfWidth=paper.width/2;
+    wide=isHorizontalSplit(work);
+    gap=Math.max(0,wide?paper.left-picture.right:paper.top-picture.bottom);
+    centerX=wide?paper.left-gap/2:grip.left+grip.width/2;
+    centerY=wide?grip.top-7:paper.top-gap/2;
+    halfWidth=(wide?work.clientWidth:paper.width)/2;
     dragging=work.classList.contains('split-dragging');
-    const eligible=grip.height>0&&centerX>=picture.left&&centerX<=picture.right&&
-      !document.hidden&&!screen.hidden&&!screen.matches('.landing,:fullscreen,.immersive')&&
-      getComputedStyle(bar,'::before').display!=='none';
-    const radius=Math.min(parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius)||0,halfWidth);
+    const edgeLength=wide?picture.height:paper.width;
+    const paperStyle=getComputedStyle(wide?work:bar,'::before');
+    const radius=Math.min(parseFloat(paperStyle.borderTopLeftRadius)||0,edgeLength/2);
+    const aligned=wide?centerY>=picture.top&&centerY<=picture.bottom:centerX>=picture.left&&centerX<=picture.right;
+    available=grip.height>0&&aligned&&gap>=(wide?18:14)&&paperStyle.display!=='none'&&
+      !document.hidden&&!screen.hidden&&!screen.matches('.landing,:fullscreen,.immersive');
+    bar.toggleAttribute('data-seam-hidden',!available);
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
+    bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
+    bar.style.setProperty('--seam-edge-length',edgeLength+'px');
     bar.style.setProperty('--seam-scene-height',(gap+radius)+'px');
-    available=eligible&&gap>=12;
     const decorated=available&&radius>0;
     scene.classList.toggle('is-visible',decorated);
-    if(decorated)drawScenery(paper.width,radius);
+    if(decorated)drawScenery(edgeLength,radius);
     const displacement=Math.abs(parseFloat(work.style.getPropertyValue('--split-preview-offset'))||0);
     const compression=dragging&&!reducedMotion.matches?Math.min(.44,displacement/150):0;
     eyes.style.setProperty('--eyes-squeeze',1-compression);
@@ -354,9 +363,10 @@ function seamEyes(){
   measure();
 
   function aim(x,y){
-    const room=Math.max(0,(gap-Math.min(gap*.575,11.5))/2-1);
-    gaze.style.setProperty('--eyes-x',clamp((x-centerX)/halfWidth,1)*4.5+'px');
-    gaze.style.setProperty('--eyes-y',clamp((y-centerY)/100,1)*Math.min(2,room)+'px');
+    const xRoom=wide?Math.min(2,Math.max(0,(gap-17)/2-1)):4.5;
+    const yRoom=wide?2:Math.min(2,Math.max(0,(gap-Math.min(gap*.575,11.5))/2-1));
+    gaze.style.setProperty('--eyes-x',clamp((x-centerX)/halfWidth,1)*xRoom+'px');
+    gaze.style.setProperty('--eyes-y',clamp((y-centerY)/100,1)*yRoom+'px');
   }
   function look(event){
     if(!visible||reducedMotion.matches||!event.isPrimary||glanceTimer)return;
@@ -374,8 +384,11 @@ function seamEyes(){
   for(const node of [stage,trackpad]){
     for(const event of ['pointerdown','pointermove'])node.addEventListener(event,look,passive);
   }
-  const inside=event=>Math.abs(event.clientX-centerX)<=21&&Math.abs(event.clientY-centerY)<=gap/2;
+  const inside=event=>Math.abs(event.clientX-centerX)<=(wide?gap/2:21)&&
+    Math.abs(event.clientY-centerY)<=(wide?9:gap/2);
   screen.addEventListener('pointerdown',event=>{
+    // A new tap can arrive before the frame scheduled by the preceding split gesture.
+    if(layoutFrame)measure();
     activity();
     if(event.isPrimary&&event.button===0&&visible&&!reducedMotion.matches&&!dragging&&!glanceTimer&&inside(event))
       tap={id:event.pointerId,x:event.clientX,y:event.clientY,t:event.timeStamp};
@@ -438,7 +451,7 @@ function seamEyes(){
 export function windowSwitch(close){
   const layer=$('#switchMotion'),tray=$('#filmstripTray'),plane=$('#plane');
   const wrist=layer.querySelector('.switch-wrist'),hand=wrist.querySelector('.switch-hand');
-  const art=hand.querySelector('#switchHandArt'),slit=layer.querySelector('.switch-seam');
+  const slit=layer.querySelector('.switch-seam');
   const shadow=layer.querySelector('.switch-shadow');
   const shadowInk=shadow.firstElementChild,shadowHand=shadowInk.firstElementChild;
   const symbol=layer.querySelector('.switch-symbol');
@@ -500,8 +513,7 @@ export function windowSwitch(close){
     release(session);
     clearReveal();
   });
-  function followSeam(s,sweep,box,seam,delay){
-    const seamY=box.top+seam;
+  function animateSeamGlow(s,sweep,seamY,delay){
     const ease=(time,start,end)=>{
       const t=Math.min(1,Math.max(0,(time-start)/(end-start)));
       return t*t*(3-2*t);
@@ -512,20 +524,13 @@ export function windowSwitch(close){
       const time=Math.max(0,(sweep.currentTime??0)-delay);
       if(time<lastTime)entered=null;
       if(time!==lastTime){
-        const matrix=art.getScreenCTM();
-        if(matrix){
-          // Follow the traced forearm where its centerline meets the paper, including during tilt.
-          const upper=new DOMPoint(91.9,32).matrixTransform(matrix);
-          const lower=new DOMPoint(92,104).matrixTransform(matrix);
-          const x=upper.x+(lower.x-upper.x)*(seamY-upper.y)/(lower.y-upper.y)-box.left;
-          if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=seamY)entered=time;
-          const age=entered===null?-1:time-entered;
-          const flash=age<0?0:ease(age,-9,13)*(1-ease(age,37,98));
-          const open=ease(time,16,115)*(1-ease(time,805,951));
-          slit.style.transform=`translateX(${x}px) scaleX(${open*(1+.29*flash)})`;
-          slit.style.opacity=Math.min(1,open*(.94+.12*flash));
-          lastTime=time;
-        }
+        if(entered===null&&time>=680&&time<900&&symbol.getBoundingClientRect().top<=seamY)entered=time;
+        const age=entered===null?-1:time-entered;
+        const flash=age<0?0:ease(age,-9,13)*(1-ease(age,37,98));
+        const open=ease(time,16,115)*(1-ease(time,805,951));
+        slit.style.transform=`scaleX(${open*(1+.29*flash)})`;
+        slit.style.opacity=Math.min(1,open*(.94+.12*flash));
+        lastTime=time;
       }
       s.seamFrame=requestAnimationFrame(draw);
     }
@@ -610,6 +615,11 @@ export function windowSwitch(close){
       pose(.85,swingX+8,raisedSeam-6,-7,0),pose(1,cx,tuck,0,0)
     ];
     const sweep=hand.animate(handFrames,options);
+    // Animate the forearm's intersection with the seam on the same timeline as the hand.
+    const seamTrack=slit.animate(handFrames.map(({offset,easing,transform})=>{
+      const {m41,m42,m21,m22}=new DOMMatrix(transform);
+      return {offset,easing,translate:`${m41+(seam-m42)*m21/m22}px`};
+    }),options);
     // Use the same compositor timeline for the paper shadow, so it cannot lag behind the hand.
     const shade=shadowHand.animate(handFrames,options);
     const shadeContact=shadowInk.animate([
@@ -634,8 +644,8 @@ export function windowSwitch(close){
       {offset:.61,'--switch-source-opacity':0},{offset:1,'--switch-source-opacity':0}
     ],options);
     const cue=layer.animate([{opacity:1},{opacity:1}],{duration:flight*detach,delay});
-    s.animations.push(sweep,shade,shadeContact,toss,edge,source,cue);
-    followSeam(s,sweep,box,seam,delay);
+    s.animations.push(sweep,seamTrack,shade,shadeContact,toss,edge,source,cue);
+    animateSeamGlow(s,sweep,box.top+seam,delay);
     cue.finished.then(()=>release(s),()=>{});
     sweep.finished.then(()=>{
       if(session===s){
