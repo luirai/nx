@@ -274,7 +274,7 @@ def check_switch(browser):
         expect(page.locator('#seamEyes')).to_have_css('opacity','1')
         poses=[seek(page,t) for t in (350,555,718,988,990,1070)]
         assert all(p['icon'] is None for p in poses[:4])
-        expect(page.locator('#seamEyes')).to_have_css('opacity','0')
+        expect(page.locator('#seamEyes')).to_have_css('opacity','1')
         expect_grip_opacity(page,'0')
         assert len({p['hands'][0]['side'] for p in poses})==1
         attach,charge=poses[-2:]

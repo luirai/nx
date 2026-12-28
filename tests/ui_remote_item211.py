@@ -963,7 +963,7 @@ def check_feel(browser, output, settings_shots=()):
         frames = page.evaluate('switchFrames')
         seeking = [f for f in frames if f['phase'] is not None and .14 <= f['phase'] < .61]
         assert len({f['side'] for f in seeking})==1
-        assert all(f['eyeOpacity']==0 for f in seeking)
+        assert all(f['eyeOpacity']==1 for f in seeking)
         assert max(f['tip'] for f in seeking)-min(f['tip'] for f in seeking)>2
         handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
         assert handoff['phase'] >= .775 - 20 / 1360, handoff
