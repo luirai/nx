@@ -1,5 +1,5 @@
 import {clearPill} from './surface.js?v=__NXV__';
-import {icon} from './icons.js?v=__NXV__';
+import {fileIcon,icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
 export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame){
@@ -54,7 +54,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         if(item.preview){
           const copy=item.preview.cloneNode();
           copy.getContext('2d').drawImage(item.preview,0,0);thumb.append(copy);
-        }else thumb.append(icon('file'));
+        }else thumb.append(fileIcon(item.name));
         const name=document.createElement('span');
         name.textContent=name.title=item.name;
         if(parent===history)row.append(thumb,name);

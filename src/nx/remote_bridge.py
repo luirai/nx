@@ -27,7 +27,10 @@ ACCOUNT_ID = re.compile(r'[0-9a-f]{16}')
 # so an address is never skipped just for its spelling.
 ADDRESS = re.compile(r'[^\s@]{1,64}@[^\s@,;:<>()\[\]{}"]{1,255}')
 RESUME_STATES = {'queued': '排队中', 'resuming': '正在接续', 'waiting_account': '等待账号',
-                 'failed': '接续失败', 'done': '接续完成'}
+                 'failed': '接续失败', 'done': '已完成', 'unresolved': '待核实', 'blocked': '未发送'}
+RESUME_OUTCOMES = {'done': '已完成', 'waiting': '等待', 'blocked': '未发送', 'failed': '接续失败',
+                   'unresolved': '待核实', 'skipped': '已跳过', 'superseded': '已被新输入取代',
+                   'delegated': '已交由 Orca 接力'}
 PLAN_LABELS = {'plus': 'Plus', 'pro': 'Pro', 'prolite': 'Pro', 'free': 'Free', 'go': 'Go',
                'team': 'Team', 'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu'}
 
@@ -85,12 +88,17 @@ def resume_activity(summary):
     state = str(summary.get('phase') or '')
     if state not in RESUME_STATES:
         return None
-    counts = {k: count(summary.get(k)) for k in ('done','failed','blocked','waiting')}
-    if sum(counts.values()) != summary.get('total') or state not in ('done','failed','resuming','queued','waiting_account'):
+    counts = {key: count(summary.get(key)) for key in RESUME_OUTCOMES}
+    if sum(counts.values()) != summary.get('total'):
         return None
+    label = RESUME_STATES[state]
+    if state in ('done', 'failed', 'blocked', 'unresolved'):
+        labels = [text for key, text in RESUME_OUTCOMES.items() if counts[key]]
+        if not labels:
+            return None
+        label = labels[0] if len(labels) == 1 else '多种状态'
     stamp = summary.get('updated_at')
-    return dict(counts, total=sum(counts.values()), phase=state,
-                label='需处理' if counts['blocked'] and not counts['failed'] and not counts['waiting'] else RESUME_STATES[state],
+    return dict(counts, total=sum(counts.values()), phase=state, label=label,
                 updatedAt=int(stamp) if isinstance(stamp,(int,float)) else 0)
 
 

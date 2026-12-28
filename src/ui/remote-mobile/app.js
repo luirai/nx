@@ -127,12 +127,11 @@ function showRoute(){
   $('#link span:last-child').textContent=label;
   badge.textContent=label.replace(/直连$/,'');
   badge.hidden=false;
-  $('#connectionHost').textContent=$('#computerName').textContent;
-  $('#connectionRoute').textContent=label;
+  $('#hubTitle').textContent=$('#computerName').textContent;
   $('#deviceName').textContent=$('#computerName').textContent;
   $('#deviceRoute').textContent=label;
   $('#home').classList.toggle('live',online);
-  $('#home').setAttribute('aria-label',['电脑与账号接力',$('#computerName').textContent,label].join(' '));
+  $('#home').setAttribute('aria-label',['电脑与连接',$('#computerName').textContent,label].join(' '));
 }
 async function refreshStatus(){
   if(!online)return;
@@ -178,7 +177,7 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
 surface();
 scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);
-$('#connectionSheet').addEventListener('sheetopen',showRoute);
+$('#connectionSheet').addEventListener('sheetopen',()=>{showRoute();refreshStatus()});
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
 let busy=false,takeover=false,probe,probeSerial=0;
 const ownership=typeof BroadcastChannel==='function'?new BroadcastChannel('nx-mobile-control'):null;
@@ -351,7 +350,6 @@ function connect(){
     if(m.status){
       for(const key of ['hostName','route','capabilities'])if(m[key]!=null)session[key]=m[key];
       win.bind(session);
-      $('#hubTitle').textContent=session.hostName||'ChatGPTnx';
       const reconnected=!online&&last&&!checking&&!stopped;
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;

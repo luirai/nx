@@ -5,13 +5,48 @@ import sys
 
 from playwright.sync_api import expect
 from ui_remote_composer import DRAFT, notify
-from ui_remote_item211 import CATALOG, browser_session, fixture_icon, montage, setup, shoot, stage
+from ui_remote_item211 import BUILD, CATALOG, browser_session, fixture_icon, montage, setup, shoot, stage
 
 
 def screen(page, folder, name, theme):
     assert page.evaluate('[innerWidth,innerHeight,devicePixelRatio]') == [390,844,2]
     if folder:
         page.screenshot(path=folder / f'{name}-{theme}.png')
+
+
+def resume_states(browser):
+    ctx,page,errors=setup(browser,'light')
+    try:
+        page.evaluate("""async build=>{
+          const {render}=await import('/assets/'+build+'/control.js?v='+build);
+          window.testSummary=state=>{
+            render(state,false,()=>{},()=>{});
+            const detail=document.querySelector('#panel details[data-section=resume]');
+            detail.open=true;
+            return detail.querySelector('.relay-body').textContent;
+          };
+        }""",BUILD)
+        outcomes=[
+            ('unresolved','待核实','待核实'),('skipped','已跳过','跳过'),
+            ('superseded','已被新输入取代','被取代'),('delegated','已交由 Orca 接力','已委派'),
+            ('done','已完成','完成'),('failed','接续失败','失败'),
+            ('blocked','未发送','未发送'),('waiting','等待账号','等待'),
+        ]
+        def show(latest):
+            return page.evaluate('testSummary',dict(CATALOG['status'],resume=dict(enabled=True,latest=latest)))
+        assert '暂无接续记录' in show(None)
+        for key,label,count in outcomes:
+            value=show(dict(label=label,note='private',**{key:2}))
+            assert label in value and count+' 2' in value and 'private' not in value,(key,value)
+            assert ('已完成' in value)==(key=='done'),value
+        mixed={key:n for n,(key,_,_) in enumerate(outcomes,1)}
+        value=show(dict(label='正在接续',**mixed))
+        for key,_,count in outcomes:
+            assert count+' '+str(mixed[key]) in value,value
+        assert not errors,errors
+        print('Resume summary: empty, 8 individual outcomes and mixed counts passed')
+    finally:
+        ctx.close()
 
 
 def gallery(browser, folder, theme):
@@ -95,6 +130,10 @@ def gallery(browser, folder, theme):
         }""")
         print(theme,'tool offsets and shortcut clearance',gap)
         assert all(18<=v<=22 for v in gap[:2]) and 6<=gap[2]<=12,gap
+        assert page.locator('#keys .quick-cap').first.evaluate("""key=>{
+          const s=getComputedStyle(key,'::before'),ratio=parseFloat(s.borderRadius)/parseFloat(s.height);
+          return ratio>=.28&&ratio<=.32;
+        }""")
         screen(page,folder,'09-shortcuts',theme)
         page.locator('#trackpad').tap()
         expect(page.locator('#quickBar')).to_be_hidden()
@@ -102,26 +141,51 @@ def gallery(browser, folder, theme):
         page.locator('#more').tap()
         page.wait_for_timeout(450)
         expect(page.locator('#full,#privacyMode,#privacyCurtain')).to_have_count(0)
+        expect(page.locator('#accountBadge')).to_have_text('日常工作')
+        expect(page.locator('#routeBadge')).to_have_text('局域网')
+        expect(page.locator('#overlaySheet .settings-list > .settings-row')).to_have_count(5)
         screen(page,folder,'05-settings',theme)
+
+        def check_options(selector,labels):
+            options=page.locator(selector)
+            rows=options.get_by_role('switch')
+            expect(rows).to_have_text(labels)
+            expect(options.locator('.target-sub,.settings-value')).to_have_count(0)
+            assert rows.evaluate_all("""a=>a.every(r=>r.offsetHeight===48)&&new Set(a.map(r=>
+              r.querySelector('.settings-switch').getBoundingClientRect().right)).size===1""")
+            for n in range(len(labels)):
+                row=rows.nth(n)
+                for after in ('false','true'):
+                    with page.expect_response('**/v2/status'):
+                        row.tap()
+                    expect(row).to_have_attribute('aria-checked',after)
+                    expect(row).to_be_enabled()
+
         page.locator('#overlaySheet [data-open=accountSheet]').tap()
         page.wait_for_timeout(550)
+        expect(page.locator('#accountTitle')).to_have_text('账号接力')
         expect(page.locator('#panel')).to_contain_text('日常工作')
-        expect(page.locator('#panel')).to_contain_text('完成 2')
-        options=page.locator('#panel .relay-options')
-        rows=options.get_by_role('switch')
-        expect(rows).to_have_text(['自动接力','任务接续','电脑通知同步到手机'])
-        expect(options.locator('.target-sub,.settings-value')).to_have_count(0)
-        assert rows.evaluate_all("""a=>a.every(r=>r.offsetHeight===48)&&new Set(a.map(r=>
-          r.querySelector('.settings-switch').getBoundingClientRect().right)).size===1""")
+        expect(page.locator('#panel > details > summary')).to_have_text(['更多账号（1）','接续记录'])
+        expect(page.locator('#panel details[open],#accountSheet #scan,#accountSheet #permission')).to_have_count(0)
         screen(page,folder,'06-accounts',theme)
-        for n in range(3):
-            row=rows.nth(n)
-            for after in ('false','true'):
-                with page.expect_response('**/v2/status'):
-                    row.tap()
-                expect(row).to_have_attribute('aria-checked',after)
-                expect(row).to_be_enabled()
-        for sheet in ('accountSheet','overlaySheet'):
+        page.locator('#panel [data-section=resume] summary').tap()
+        expect(page.locator('#panel [data-section=resume] .relay-body')).to_be_visible()
+        expect(page.locator('#panel [data-section=resume]')).to_contain_text('完成 2')
+        check_options('#panel .relay-options',['自动接力','任务接续'])
+        page.locator('#accountSheet [data-back]').tap()
+        page.wait_for_timeout(420)
+        page.locator('#overlaySheet [data-open=connectionSheet]').tap()
+        page.wait_for_timeout(550)
+        expect(page.locator('#connectionTitle')).to_have_text('电脑与连接')
+        expect(page.locator('#connectionSheet #hubTitle')).to_have_text('MateBook GT14')
+        expect(page.locator('#connectionSheet #permission')).to_be_visible()
+        expect(page.locator('#connectionSheet #link')).to_have_text('局域网')
+        expect(page.locator('#connectionSheet #scan')).to_be_visible()
+        assert page.locator('#connectionSheet .sh-body .ico').evaluate_all("""icons=>icons.length===4&&
+          new Set(icons.map(i=>i.getBoundingClientRect().left)).size===1""")
+        screen(page,folder,'10-pc-connection',theme)
+        check_options('#connectionControls',['电脑通知同步到手机'])
+        for sheet in ('connectionSheet','overlaySheet'):
             page.locator('#'+sheet+' [data-back]').tap()
             page.wait_for_timeout(420)
         page.locator('#keyboard').tap()
@@ -165,14 +229,22 @@ def gallery(browser, folder, theme):
         page.wait_for_function("()=>Number(attachments.querySelector('.received').style.strokeDashoffset)<90")
         page.wait_for_timeout(470)
         assert held and len(names)==1
-        gaps=page.locator('#attachments .thumb > .ico').evaluate_all("""icons=>icons.map(icon=>{
-          const card=icon.closest('.attachment');
-          const ring=card.querySelector('.cancel-upload svg:last-child').getBoundingClientRect();
-          const name=card.querySelector('.thumb span').getBoundingClientRect();
-          return [ring.left-icon.getBoundingClientRect().right,name.top-ring.bottom];
+        metrics=page.locator('#attachments .attachment').evaluate_all("""cards=>cards.map(card=>{
+          const thumb=card.querySelector('.thumb'),r=thumb.getBoundingClientRect();
+          const center=el=>{
+            const a=el.getBoundingClientRect();
+            return Math.hypot(a.left+a.width/2-r.left-r.width/2,a.top+a.height/2-r.top-r.height/2);
+          };
+          const ring=card.querySelector('.cancel-upload svg:last-child');
+          const icon=thumb.querySelector('.ico'),name=thumb.querySelector('span');
+          const offsets=[center(ring),center(card.querySelector('.cancel-upload .ico')),center(icon||thumb.firstChild)];
+          return {offset:Math.max(...offsets),ratio:parseFloat(getComputedStyle(thumb).borderRadius)/r.height,
+            gap:icon?name.getBoundingClientRect().top-ring.getBoundingClientRect().bottom:null,
+            legible:!icon||parseFloat(getComputedStyle(name).fontSize)>=12&&name.scrollWidth<=name.clientWidth};
         })""")
-        print(theme,'document clearances and shortcut insets',gaps,insets)
-        assert len(gaps)==2 and all(dx>=4 and dy>=2 for dx,dy in gaps),gaps
+        print(theme,'attachment geometry and shortcut insets',metrics,insets)
+        assert len(metrics)==3 and all(m['offset']<=.5 and .22<=m['ratio']<=.26 and m['legible'] for m in metrics)
+        assert all(m['gap']>=3 for m in metrics[1:]),metrics
         assert min(insets[0])>=9 and all(abs(a-b)<1 for a,b in zip(*insets[:2])),insets
         assert insets[2]>=6,insets  # Keep Esc legible before the scroll rail fades.
         screen(page,folder,'03-composer-attach-ring',theme)
@@ -180,6 +252,17 @@ def gallery(browser, folder, theme):
         page.locator('#files').tap()
         page.wait_for_timeout(500)
         expect(page.locator('#transferList .cancel-upload')).to_have_count(3)
+        assert page.locator('#transferList .thumb').evaluate_all("""a=>a.length===3&&a.every(e=>
+          e.clientWidth===40&&e.clientHeight===40&&getComputedStyle(e).borderRadius==='10px'&&
+          (e.firstChild.tagName!=='CANVAS'||getComputedStyle(e.firstChild).objectFit==='cover'))""")
+        assert page.evaluate("""async build=>{
+          const {fileIcon}=await import('/assets/'+build+'/icons.js?v='+build);
+          const svg=name=>fileIcon(name).innerHTML;
+          const types=['x.pdf','x.csv','x.md','x.ZIP','x.js','x.bin'].map(svg);
+          return new Set(types).size===6 && svg('x.XLSX')===types[1] && svg('x.doc')===types[2] &&
+            svg('x.7z')===types[3] && ['#attachments','#transferList'].every(sel=>
+              [...document.querySelectorAll(sel+' .thumb > .ico')].every((e,i)=>e.innerHTML===types[i]));
+        }""",BUILD)
         screen(page,folder,'08-attachment-list',theme)
         page.locator('#transferList .cancel-upload').first.tap()
         expect(rings).to_have_count(2)
@@ -261,6 +344,7 @@ if __name__=='__main__':
     if folder:
         folder.mkdir(parents=True,exist_ok=True)
     with browser_session(sys.argv[1]) as browser:
+        resume_states(browser)
         for theme in ('light','dark'):
             gallery(browser,folder,theme)
         peel(browser,folder)

@@ -103,11 +103,11 @@ def check_workspace(browser, theme):
             entry = page.locator(f'#overlaySheet [data-open="{child}"]')
             entry.click()
             below_picture('#' + child)
-            if child == 'accountSheet':
+            if child == 'connectionSheet':
                 page.locator('#scan').click()
                 below_picture('#pairSheet')
                 page.locator('#pairSheet [data-back]').click()
-                below_picture('#accountSheet')
+                below_picture('#connectionSheet')
             page.locator(f'#{child} [data-back]').click()
             expect(entry).to_be_focused()
         page.locator('#overlaySheet [data-back]').click()

@@ -533,23 +533,24 @@ small { font-size: 12px; }
 #commitText:disabled { background: var(--accent-soft); color: var(--muted); opacity: .8; }
 #commitText .ico { width: 24px; height: 24px; stroke-width: 2; }
 #attachments { display: flex; gap: 9px; flex: none; max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
-.attachment { flex: none; position: relative; padding: 4px 3px 2px 0; }
+.attachment { flex: none; position: relative; }
 .attachment .thumb {
-  display: flex; width: clamp(62px,21vw,82px); height: clamp(44px,15.4vw,60px); overflow: hidden;
-  border-radius: 8px; background: var(--surface-inset); flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  display: grid; grid-template: 100% / 100%; place-items: center; width: clamp(88px,24vw,98px); height: 84px;
+  overflow: hidden; border-radius: 20px; background: var(--surface-inset);
 }
 .attachment .thumb canvas { width: 100%; height: 100%; object-fit: cover; }
-.attachment .thumb span { max-width: 88%; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* Keep the file label below the ring and reserve its corner in the icon row. */
-.attachment .thumb:has(> .ico) {
-  display: grid; grid-template: 36px 1fr / 100%; justify-items: center; gap: 0;
-  min-height: 54px; padding-bottom: 3px;
+.attachment .thumb span:not(.sr-only) {
+  position: absolute; bottom: 5px; max-width: calc(100% - 12px); line-height: 15px;
+  font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.attachment .thumb .ico { width: 17px; height: 17px; margin-inline-end: 32px; }
+.attachment .thumb .ico { width: 42px; height: 42px; stroke-width: 1.3; opacity: .4; }
 .attachment button {
-  position: absolute; right: 0; top: 0; width: 44px; height: 44px;
-  display: grid; place-items: start end; padding: 7px 6px 0 0; color: white;
+  position: absolute; inset: 0; margin: auto; width: 44px; height: 44px; padding: 0;
+  display: grid; place-items: center; color: white; border-radius: 50%;
 }
+/* On failure give retry and cancel separate, non-overlapping touch targets. */
+.attachment:has(button + button) button { margin-inline: 0 auto; }
+.attachment button + button { left: auto; }
 .attachment button .ico { padding: 3px; width: 19px; height: 19px; stroke-width: 2.2; background: #111b; border-radius: 50%; }
 @media (max-height: 630px) {
   .kbd-sheet { padding: 9px 12px max(10px,var(--safe-bottom)); }
@@ -587,7 +588,7 @@ small { font-size: 12px; }
   white-space: nowrap; padding-inline: 5px; font-size: 14px; font-weight: 570;
 }
 .quick-cap::before, #manageShortcuts::before {
-  content: ""; position: absolute; z-index: -1; inset: 2px 0; border-radius: 12px; background: var(--key);
+  content: ""; position: absolute; z-index: -1; inset: 2px 0; border-radius: 10.5px; background: var(--key);
 }
 #manageShortcuts { grid-area: 2/-2/3/-1; position: relative; isolation: isolate; width: 100%; min-width: 0; }
 #manageShortcuts::before { background: transparent; border: 1.5px solid var(--grip); }
@@ -838,8 +839,7 @@ small { font-size: 12px; }
 /* Shared actions, settings, connection and pairing. */
 .btn-brand, .btn-cfm-ok { background: var(--accent); color: var(--accent-ink); border-radius: var(--radius-pill); font-weight: 650; padding-inline: 16px; }
 .btn-brand:enabled:active, .btn-cfm-ok:enabled:active { background: var(--muted); color: var(--accent-ink); }
-.btn-soft, .btn-sw, .btn-refresh { background: var(--surface-inset); border-radius: 12px; }
-.overlay-sheet :is(.btn-brand,.btn-cfm-ok) { border-radius: 14px; }
+.btn-soft, .btn-sw, .btn-refresh { background: var(--surface-inset); border-radius: var(--radius-pill); }
 .overlay-sheet :is(.btn-soft,.btn-sw,.btn-refresh) {
   flex: none; padding-inline: 13px; background: var(--sheet-recess); font-size: 14px; font-weight: 550;
 }
@@ -847,18 +847,18 @@ small { font-size: 12px; }
 .btn-refresh .ico { width: 17px; height: 17px; }
 .settings-row > :is(.choice-seg,.settings-value) { margin-inline-start: auto; }
 .settings-value {
-  display: inline-flex; align-items: center; gap: 4px; color: var(--muted);
+  display: inline-flex; align-items: center; gap: 4px; color: var(--muted); min-width: 0;
   font-size: 13px; font-weight: 550; white-space: nowrap;
 }
-.settings-value .ico { width: 18px; height: 18px; }
+.settings-value .ico { width: 18px; height: 18px; flex: none; }
+#accountBadge { overflow: hidden; text-overflow: ellipsis; }
+#overlaySheet button.settings-row > span:first-of-type { flex: none; }
 .settings-choice-row { flex-wrap: wrap; row-gap: 0; }
 .connection-line { flex-wrap: wrap; gap: 6px 10px; min-height: 52px; }
-.connection-line strong, #connectionRoute, #fileStatus, .inline-error { overflow-wrap: anywhere; }
+.connection-line strong, #fileStatus, .inline-error { overflow-wrap: anywhere; }
 .connection-line strong { flex: 1; min-width: 70px; font-weight: 600; }
-#connectionRoute, #link, #permission { color: var(--muted); font-size: 13px; }
-#link { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
-#permission { flex-basis: 100%; }
-#reconnectStage { border-radius: 16px; justify-content: center; }
+#link, #permission { color: var(--muted); font-size: 13px; }
+#link { margin-left: auto; display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
 .scan-form { display: flex; gap: 8px; }
 .scan-form input { min-width: 0; flex: 1; }
 #pairSheet p { font-size: 14px; line-height: 1.55; }
@@ -1113,10 +1113,10 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen #quickBar { padding-block: 0; }
 }
 @container workspace (max-height: 260px) {
-  #screen .attachment .thumb { height: 32px; flex-direction: row; gap: 4px; }
-  #screen .attachment .thumb:has(> .ico) { display: flex; width: 136px; min-height: 0; padding: 0 36px 0 0; }
-  #screen .attachment .thumb .ico { margin-inline-end: 0; }
-  #screen .attachment .thumb span { max-width: 58%; }
+  #screen .attachment .thumb { height: 56px; border-radius: 14px; }
+  #screen .attachment .thumb .ico { width: 30px; height: 30px; }
+  #screen .attachment .thumb span { bottom: 1px; line-height: 13px; }
+  #screen .attachment .cancel-upload svg:last-child { width: 22px; height: 22px; }
 }
 /* All remote dialogs replace the pad, including nested pages and the shortcut editor.
    Keep the whole dialog inside that region while its body scrolls independently. */
@@ -1417,18 +1417,18 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #transferList:not(:empty) { margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
 .file-entry { display: flex; align-items: center; gap: 8px; min-height: 58px; font-size: 14px; }
 .file-entry > span { min-width: 0; overflow-wrap: anywhere; flex: 1; }
-.file-entry .thumb, .file-entry canvas { width: 38px; height: 38px; border-radius: 9px; object-fit: cover; }
+.file-entry .thumb { grid-template: 100% / 100%; width: 40px; height: 40px; border-radius: 10px; overflow: hidden; background: var(--sheet-recess); }
+.file-entry canvas { width: 100%; height: 100%; object-fit: cover; }
+.file-entry .thumb .ico { width: 26px; height: 26px; stroke-width: 1.55; }
 .file-entry .thumb, .file-entry button { display: grid; place-items: center; flex: none; }
 .file-entry button { width: 38px; min-width: 0; position: relative; }
 .file-entry button .ico { width: 18px; height: 18px; }
-.attachment button { padding: 0; place-items: center; }
-.attachment button:not(.cancel-upload) { left: 0; right: auto; }
-.attachment .cancel-upload, .file-entry .cancel-upload { display: grid; place-items: center; }
 .cancel-upload svg { grid-area: 1/1; }
 .cancel-upload svg:last-child { width: 30px; height: 30px; fill: none; stroke: currentColor; stroke-width: 2; rotate: -90deg; }
-.attachment .cancel-upload svg:last-child { background: #111a; border-radius: 50%; }
-.attachment .cancel-upload .ico { z-index: 1; background: none; }
+.attachment .cancel-upload svg:last-child { width: 32px; height: 32px; background: #000c; border-radius: 50%; }
+.attachment .cancel-upload .ico { z-index: 1; padding: 1px; background: none; }
 .cancel-upload .base { opacity: .24; }
+.attachment .cancel-upload .base { opacity: .48; }
 .cancel-upload .received { stroke-dasharray: 100; stroke-linecap: round; transition: stroke-dashoffset 120ms linear; }
 
 #screen #overlaySheet .settings-choice-row { min-height: 58px; }
@@ -1440,19 +1440,25 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen #overlaySheet .settings-choice-row { column-gap: 3px; }
   #screen #overlaySheet .choice-seg button { padding-inline: 3px; }
 }
-#accountSheet .sh-body { gap: 0; padding: 8px 14px 8px 16px; mask-image: linear-gradient(transparent,#000 10px); }
-#accountSheet .connection-line { display: grid; grid-template-columns: auto 1fr auto; gap: 3px 10px; padding: 5px 0 13px; }
-#accountSheet .connection-line > .ico { width: 18px; height: 18px; }
-#accountSheet #permission { grid-column: 2; }
+#accountSheet .sh-body, #connectionSheet .sh-body {
+  gap: 0; padding: 8px 14px 8px 16px; mask-image: linear-gradient(transparent,#000 10px);
+}
+#connectionSheet :is(.connection-line,.settings-row) {
+  padding: 0; min-height: 48px; gap: 10px; font-size: 15px; font-weight: 500;
+  border-bottom: 1px solid var(--border-subtle);
+}
+#connectionSheet :is(.connection-line,.settings-row) > .ico { width: 18px; height: 18px; }
+#connectionSheet #permission { margin-left: auto; }
+#connectionSheet #reconnectStage { border: 0; }
 #panel { gap: 0; }
 #panel .card { border-top: 1px solid var(--border-subtle); border-radius: 0; padding: 12px 0; }
 #panel .acct-top > div, #panel .acct-tags { display: flex; align-items: center; gap: 8px; margin-top: 0; }
 #panel .pool-name .tag { margin-left: 8px; }
-#panel .tag { font-size: 11px; font-weight: 550; padding: 1px 6px; border-radius: 6px; vertical-align: middle; }
+#panel .tag { font-size: 11px; font-weight: 550; padding: 1px 6px; border-radius: var(--radius-pill); vertical-align: middle; }
 #panel :is(.btn-refresh,.btn-sw) {
   position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   min-height: 0; height: 31px; padding-inline: 13px; color: var(--ink); background: transparent;
-  border: 1px solid color-mix(in srgb,currentColor 22%,transparent); border-radius: 30px;
+  border: 1px solid color-mix(in srgb,currentColor 22%,transparent); border-radius: var(--radius-pill);
   font-size: 13px; font-weight: 510; flex: none;
 }
 #panel :is(.btn-refresh,.btn-sw)::after { content: ""; position: absolute; inset: -6px 0; }
@@ -1462,8 +1468,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #panel .q-fill { background: var(--ink); }
 #panel .pool-bars { gap: 12px; margin-top: 6px; }
 #panel .m-bar { grid-template-columns: auto minmax(28px,44px) auto; }
-#panel .relay-options { padding: 12px 0 0; }
-#panel .relay-options .section-label { margin: 0 0 2px; }
+#panel article.card { border-top: none; }
+#panel .relay-options { padding: 0; }
 #panel .account-switch { padding: 0; min-height: 48px; }
 #panel .relay-detail { padding-block: 0; }
 #panel summary { display: flex; align-items: center; justify-content: space-between; list-style: none; }

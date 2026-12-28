@@ -1866,25 +1866,42 @@ fn display_name(account: &Json, index: usize) -> String {
 
 fn mobile_resume(source: &Json) -> Json {
     let Some(row) = source.get("resume") else { return Json::Null };
-    let count = |key| row.int_at(key).unwrap_or_default().max(0);
+    // The presenter folds skipped, superseded and delegated rows into the
+    // settled "done" phase. Only the counters describe what actually happened.
+    let outcomes = [
+        ("done", "已完成"),
+        ("waiting", "等待"),
+        ("blocked", "未发送"),
+        ("failed", "接续失败"),
+        ("unresolved", "待核实"),
+        ("skipped", "已跳过"),
+        ("superseded", "已被新输入取代"),
+        ("delegated", "已交由 Orca 接力"),
+    ];
+    let mut latest = Json::object([(
+        "updatedAt",
+        Json::Int(row.number_at("updated_at").unwrap_or_default() as i64),
+    )]);
+    let mut result_label = None;
+    for (key, label) in outcomes {
+        let count = row.int_at(key).unwrap_or_default().max(0);
+        latest.set(key, Json::Int(count));
+        if count > 0 {
+            result_label = Some(if result_label.is_some() { "多种状态" } else { label });
+        }
+    }
     let label = match row.str_at("phase") {
         Some("queued") => "排队中",
         Some("waiting_account") => "等待账号",
         Some("resuming") => "正在接续",
-        Some("done") if count("blocked") > 0 => "需处理",
-        Some("done") => "已完成",
-        Some("failed") => "未完成",
-        Some("blocked") => "需处理",
+        Some("done" | "failed" | "blocked" | "unresolved") => {
+            let Some(label) = result_label else { return Json::Null };
+            label
+        }
         _ => return Json::Null,
     };
-    Json::object([
-        ("label", label.into()),
-        ("updatedAt", Json::Int(row.number_at("updated_at").unwrap_or_default() as i64)),
-        ("done", count("done").into()),
-        ("waiting", count("waiting").into()),
-        ("blocked", count("blocked").into()),
-        ("failed", count("failed").into()),
-    ])
+    latest.set("label", label.into());
+    latest
 }
 
 // M2 derives the key and kind from durationMins and inherits capturedAt
@@ -2826,6 +2843,52 @@ fn direct_calls_require_the_original_live_write_lease() {
         .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
         .unwrap();
     assert!(mobile.direct_frames(&read, "slot", 100).is_none());
+}
+
+#[test]
+fn mobile_resume_projects_presenter_outcomes_without_misreporting_completion() {
+    use nx_continuation::presenter::{build_groups, build_summary, PresenterOptions};
+    let states = [
+        ("unresolved", "待核实"),
+        ("skipped", "已跳过"),
+        ("superseded", "已被新输入取代"),
+        ("delegated", "已交由 Orca 接力"),
+        ("done", "已完成"),
+        ("failed", "接续失败"),
+        ("blocked", "未发送"),
+        ("waiting", "等待账号"),
+    ];
+    let project = |keys: &[&str]| {
+        let rows: Vec<_> = keys.iter().map(|&key| {
+            Json::object([
+                ("state", Json::from(if key == "waiting" { "queued" } else { key })),
+                ("operation_id", "private-id".into()),
+                ("origin", "private@example.org".into()),
+                ("note", "private-message".into()),
+                ("updated_at", Json::Int(123)),
+            ])
+        }).collect();
+        let groups = build_groups(&rows, &[], 130.0, &PresenterOptions::default());
+        let summary = build_summary(&groups, None, 130.0).unwrap();
+        let source = Json::object([("resume", summary)]);
+        let result = snapshot(&mut Mobile::new([12; 32]), &source, 130);
+        let latest = result.get_path(&["resume", "latest"]).unwrap();
+        assert!(!latest.to_compact().unwrap().contains("private"));
+        assert_eq!(latest.int_at("updatedAt"), Some(123), "{keys:?}");
+        for (key, _) in states {
+            let expected = keys.iter().filter(|&&k| k == key).count() as i64;
+            assert_eq!(latest.int_at(key), Some(expected), "{keys:?} / {key}");
+        }
+        latest.str_at("label").unwrap().to_owned()
+    };
+    for (key, label) in states {
+        assert_eq!(project(&[key]), label, "{key}");
+    }
+    let mut mixed = states.map(|(key, _)| key).to_vec();
+    mixed.push("unresolved");
+    assert_eq!(project(&mixed), "等待账号");
+    assert_eq!(project(&mixed[..7]), "多种状态");
+    assert_eq!(project(&["skipped", "delegated"]), "多种状态");
 }
 
 #[test]

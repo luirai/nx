@@ -250,7 +250,7 @@
   <canvas id="seamScenery" aria-hidden="true" hidden></canvas>
   <div class="workspace">
     <header class="c-top">
-      <button id="home" data-open="accountSheet" aria-label="电脑与账号接力" aria-expanded="false" aria-controls="accountSheet"><svg id="nx-brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <button id="home" data-open="connectionSheet" aria-label="电脑与连接" aria-expanded="false" aria-controls="connectionSheet"><svg id="nx-brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
   <rect width="32" height="32" rx="10" fill="#171717"/>
   <g stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
     <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20"/>
@@ -358,9 +358,8 @@
   </section>
   <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="accountTitle">电脑与账号接力</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
+    <header class="sh-head"><h2 id="accountTitle">账号接力</h2><button class="icon-button" type="button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
     <div class="sh-body sheet-content">
-      <div class="card connection-line"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><span id="link"><span class="dot"></span><span>连接中</span></span><small id="permission" hidden></small></div>
       <div id="panel"></div>
     </div>
   </section>
@@ -393,19 +392,21 @@
           </div>
         </div>
         <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
-        <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与账号接力</span><span class="settings-value"><i data-icon="next"></i></span></button>
-        <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="network"></i><span>连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="account"></i><span>账号接力</span><span class="settings-value"><span id="accountBadge"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="aboutSheet" aria-controls="aboutSheet" aria-expanded="false"><i data-icon="info"></i><span>关于</span><span class="settings-value"><i data-icon="next"></i></span></button>
       </div>
     </div>
   </section>
   <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="connectionTitle">连接</h2><button class="icon-button" type="button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="connectionTitle">电脑与连接</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
-      <div class="card connection-line"><i data-icon="desktop"></i><strong id="connectionHost"></strong><span id="connectionRoute"></span></div>
+      <div class="connection-line"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><small id="permission" hidden></small></div>
+      <div class="connection-line"><i data-icon="network"></i>连接方式<span id="link"><span class="dot"></span><span>连接中</span></span></div>
+      <div id="connectionControls"></div>
       <div id="recentScroll" class="card connection-line" hidden><span>最近滚动</span><span id="scrollRate"></span></div>
-      <button class="settings-row" id="reconnectStage"><i data-icon="network"></i>重新连接</button>
+      <button class="settings-row" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
     </div>
   </section>
   <section class="overlay-sheet" id="aboutSheet" role="dialog" aria-modal="true" aria-labelledby="aboutTitle" hidden>
@@ -422,7 +423,7 @@
     <div class="sh-body sheet-content">
       <div class="card settings-list menu-nav">
         <button class="settings-row fullscreen-settings" id="fullscreenSettings" data-open="overlaySheet" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i><span>设置</span></button>
-        <button class="settings-row" id="devicesButton" data-open="accountSheet" aria-expanded="false" aria-controls="accountSheet"><i data-icon="desktop"></i>电脑与账号接力</button>
+        <button class="settings-row" id="devicesButton" data-open="connectionSheet" aria-expanded="false" aria-controls="connectionSheet"><i data-icon="desktop"></i>电脑与连接</button>
       </div>
     </div>
   </section>

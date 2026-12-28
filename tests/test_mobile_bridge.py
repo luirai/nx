@@ -237,18 +237,29 @@ class StatusTests(unittest.TestCase):
                                   'done': 0, 'failed': 0, 'blocked': 0, 'waiting': 2, 'total': 2})
         status = MobileBridge(service).status()
         activity = status['resume']['latest']
-        self.assertEqual(activity, {'phase': 'waiting_account', 'label': '等待账号',
+        other_counts = dict(unresolved=0, skipped=0, superseded=0, delegated=0)
+        self.assertEqual(activity, {**other_counts, 'phase': 'waiting_account', 'label': '等待账号',
                                     'done': 0, 'failed': 0, 'blocked': 0, 'waiting': 2, 'updatedAt': 0, 'total': 2})
         text = json.dumps(status, ensure_ascii=False)
         self.assertNotIn('backup@example.com', text)
         self.assertNotIn('waiting:', text)
         self.assertEqual(resume_activity({'id': 'r1', 'phase': 'resuming', 'done': 3,
                                           'failed': 1, 'blocked': 1, 'waiting': 0, 'updatedAt': 0, 'total': 5}),
-                         {'phase': 'resuming', 'label': '正在接续', 'done': 3, 'failed': 1,
+                         {**other_counts, 'phase': 'resuming', 'label': '正在接续', 'done': 3, 'failed': 1,
                           'blocked': 1, 'waiting': 0, 'updatedAt': 0, 'total': 5})
         self.assertIsNone(resume_activity({'phase': 'unknown_phase'}))
         self.assertIsNone(resume_activity(None))
         self.assertIsNone(resume_activity('waiting:backup@example.com'))
+
+    def test_settled_resume_outcomes_are_not_implied_by_phase(self):
+        for state, label in [('unresolved', '待核实'), ('skipped', '已跳过'),
+                             ('delegated', '已交由 Orca 接力'), ('superseded', '已被新输入取代')]:
+            phase = 'unresolved' if state == 'unresolved' else 'done'
+            summary = resume_activity(dict(phase=phase, total=2, **{state: 2}))
+            self.assertEqual((summary['label'], summary[state]), (label, 2))
+        mixed = resume_activity(dict(phase='done', skipped=1, delegated=2, total=3))
+        self.assertEqual(mixed['label'], '多种状态')
+        self.assertIsNone(resume_activity(dict(phase='done', total=1, unknown=1)))
 
     def test_latest_blocked_and_older_active_are_distinct(self):
         service = Service()
@@ -257,7 +268,7 @@ class StatusTests(unittest.TestCase):
             dict(phase='resuming', blocked=1, waiting=1, done=1, failed=1, total=4)]
         resume = MobileBridge(service).status()['resume']
         service.resumer.groups.assert_called_once_with(False)
-        self.assertEqual(resume['latest']['label'], '需处理')
+        self.assertEqual(resume['latest']['label'], '未发送')
         self.assertEqual(resume['active']['waiting'], 1)
 
     def test_status_reports_whether_a_lan_listener_is_open(self):

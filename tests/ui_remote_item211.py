@@ -551,7 +551,7 @@ def check_settings(settings, remote):
     expect(settings.locator('.live-actions, .card, [data-open="actionsSheet"], #zoomPill, #reconnectStage')).to_have_count(0)
     expect(settings.get_by_text('刷新画面')).to_have_count(0)
     rows = settings.locator('.settings-list > .settings-row:visible')
-    labels = ['外观', '快捷键与短语', '电脑与账号接力', '连接', '关于']
+    labels = ['外观', '快捷键与短语', '电脑与连接', '账号接力', '关于']
     expect(settings.locator('#privacyMode')).to_have_count(0)
     assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
     assert rows.evaluate_all('rows=>new Set(rows.slice(1).map(row=>row.offsetHeight)).size') == 1
@@ -1522,8 +1522,8 @@ def exercise(browser, output=None):
     if output:
         settings_shots.append(shoot(page))
     page.emulate_media(color_scheme='light')
-    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#scan'),
-                        ('connectionSheet', '[data-close]'), ('aboutSheet', '[data-close]')):
+    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '[data-close]'),
+                        ('connectionSheet', '#scan'), ('aboutSheet', '[data-close]')):
         settings.locator(f'[data-open="{name}"]').tap()
         nested = page.locator('#' + name)
         expect(nested).to_be_visible()

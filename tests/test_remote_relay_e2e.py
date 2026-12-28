@@ -145,7 +145,8 @@ class Loopback(unittest.TestCase):
         # Opening the panel fetches a fresh status and replaces the cards.
         # Wait for that render before clicking the synthetic account.
         old_card = page.wait_for_selector('#panel .btn-sw',state='attached')
-        page.click('#home')
+        page.click('#homeSettings')
+        page.click('#overlaySheet [data-open=accountSheet]')
         page.wait_for_function('card=>!card.isConnected',arg=old_card)
         page.locator('#panel .btn-sw').first.click()
         r.bridge.switch.assert_not_called()

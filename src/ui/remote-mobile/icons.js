@@ -1,3 +1,4 @@
+const page = '<path d="M13.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8.5Z"/><path d="M13.5 2v5a1.5 1.5 0 0 0 1.5 1.5h5"/>';
 const paths = {
   windows: '<path fill="#0984ed" stroke="none" d="M1 1h10.45v10.45H1zm11.55 0H23v10.45H12.55zM1 12.55h10.45V23H1zm11.55 0H23V23H12.55z"/>',
   adjust: '<path d="M3 5h3m4 0h11M3 12h11m4 0h3M3 19h5m4 0h9"/><circle cx="8" cy="5" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="19" r="2"/>',
@@ -18,6 +19,8 @@ const paths = {
   list: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 15h10"/>',
   clipboard: '<rect x="8" y="2.5" width="8" height="5" rx="2"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5"/>',
   window: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/>',
+  bell: '<path d="M5.5 10a6.5 6.5 0 0 1 13 0c0 3 1 4.5 2 6a.7.7 0 0 1-.6 1H4.1a.7.7 0 0 1-.6-1c1-1.5 2-3 2-6Zm4.5 10a2.8 2.8 0 0 0 4 0M12 2v1"/>',
+  account: '<circle cx="12" cy="7.5" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/>',
   desktop: '<rect x="3" y="4" width="18" height="13" rx="3"/><path d="M8 21h8m-4-4v4"/>',
   updown: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
   scan: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3m2-4h14"/><path d="M8 8h2m4 0h2m-8 8h2m4 0h2"/>',
@@ -32,7 +35,12 @@ const paths = {
   network: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
   keyboard: '<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M7 10h.01M10.33 10h.01M13.67 10h.01M17 10h.01M7 14h10"/>',
   shortcuts: '<path d="M9 9V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3Z"/>',
-  file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Z"/><path d="M13 3v7h7m-12 5h8"/>',
+  file: page,
+  pdf: page + '<path stroke-width="1.25" d="M7 17.5V13h1.2a1.35 1.35 0 0 1 0 2.7H7m4 1.8V13h.7a2.25 2.25 0 0 1 0 4.5Zm4.4 0V13h2m-2 2h1.5"/>',
+  table: page + '<g stroke-width="1.35"><rect x="7.5" y="11.5" width="9" height="7" rx="1"/><path d="M8 15h8m-5-3v6"/></g>',
+  document: page + '<path d="M8 11.5h8M8 15h8m-8 3.5h5"/>',
+  archive: page + '<path d="M9 3v1h1.8v2H9v2h1.8v2H9v2"/><rect x="8" y="13" width="4" height="5" rx="1"/>',
+  code: page + '<path stroke-width="1.5" d="m9 13-2 2.5L9 18m6-5 2 2.5-2 2.5m-4 1 2-7"/>',
   more: '<g stroke="none" fill="currentColor"><circle cx="5" cy="12" r="2.35"/><circle cx="12" cy="12" r="2.35"/><circle cx="19" cy="12" r="2.35"/></g>',
   refresh: '<g class="sync-action"><path d="M20.4 9a8.8 8.8 0 1 0 .2 5.2M20.4 3v6h-6"/></g><path class="sync-loading" d="M20 12a8 8 0 1 1-8-8"/>',
   view: '<path d="M3 12s3-7 9-7 9 7 9 7-3 7-9 7-9-7-9-7Z"/><circle cx="12" cy="12" r="2.5"/>',
@@ -57,6 +65,21 @@ export function icon(name) {
   node.innerHTML = paths[name];
   return node;
 }
+
+// Only static glyphs enter the SVG. The file name stays in the text node.
+export function fileIcon(name) {
+  const suffix = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  const kind = fileKinds.find(([,types]) => types.includes(suffix))?.[0] || 'file';
+  return icon(kind);
+}
+
+const fileKinds = [
+  ['pdf', ['pdf']],
+  ['table', ['csv','tsv','xls','xlsx','ods']],
+  ['document', ['doc','docx','txt','md','rtf','odt']],
+  ['archive', ['zip','7z','rar','tar','gz','bz2','xz']],
+  ['code', ['js','jsx','ts','tsx','py','rs','java','c','cpp','h','go','html','css','json','xml','sh','sql']],
+];
 
 export function mountIcons() {
   for (const slot of document.querySelectorAll('[data-icon]')) {
