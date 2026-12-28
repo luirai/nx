@@ -27,7 +27,8 @@ SCRIPTS = ('material.js', 'usage.js', 'agent-marks.js', 'components.js', 'runtim
 
 def ui_source_digest():
     """One fingerprint for capture and gallery, including injected native policy."""
-    sources = sorted((ROOT / 'src/ui').rglob('*')) + [
+    # Path ordering folds case on Windows but not on Linux (jsQR.js vs jsQR.LICENSE).
+    sources = sorted((ROOT / 'src/ui').rglob('*'), key=lambda path: path.parts) + [
         ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
         ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'tools/build.py']
