@@ -34,12 +34,70 @@ impl ProcessPort for Desktop {
         Ok(vec![])
     }
 }
-struct Pipe {
+// Fire only after the real Dispatching revision is visible on disk.
+struct RaceClock<'a> {
+    clock: &'a crate::ports::FakeClock,
+    folder: &'a Path,
+    home: &'a Path,
+    rollout: &'a Path,
+    human: &'a str,
+    mode: &'a str,
+    fired: AtomicBool,
+}
+impl crate::ports::Clock for RaceClock<'_> {
+    fn now_unix(&self) -> i64 {
+        if self.mode.starts_with("after_begin_") && !self.fired.load(Ordering::SeqCst) {
+            let bytes = fs::read(self.folder.join("continuation.json")).unwrap();
+            let data = Json::parse_bytes(&bytes).unwrap();
+            if data
+                .get("attempts")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .iter()
+                .any(|(_, a)| {
+                    a.str_at("old_turn") == Some(B) && a.str_at("state") == Some("Dispatching")
+                })
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                if self.mode == "after_begin_expired" {
+                    self.clock.set(END + 4 + 301);
+                } else {
+                    use std::io::Write;
+                    File::options()
+                        .append(true)
+                        .open(self.rollout)
+                        .unwrap()
+                        .write_all(self.human.as_bytes())
+                        .unwrap();
+                    if self.mode == "after_begin_changed" {
+                        sql(self.home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',4052,{},NULL,'{C}','inProgress',NULL,NULL)",END+9));
+                        writer(self.home, C, END + 9, 42);
+                    }
+                }
+            }
+        }
+        self.clock.now_unix()
+    }
+    fn monotonic_ms(&self) -> u64 {
+        self.clock.monotonic_ms()
+    }
+}
+struct Pipe<'a> {
+    mode: &'a str,
     turn: &'static str,
     sends: usize,
 }
-impl Bridge for Pipe {
+impl Bridge for Pipe<'_> {
     fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+        if method == "tools/list" {
+            let capability = if self.mode == "unsupported" {
+                ""
+            } else {
+                r#","expectedTurnId":{"type":"string"}"#
+            };
+            return Json::parse(&format!(r#"{{"tools":[{{"namespace":"codex_app","name":"send_message_to_thread","inputSchema":{{"properties":{{"threadId":{{}},"prompt":{{}}{capability}}}}}}}]}}"#)).ok();
+        }
         assert_eq!(params.str_at("threadId"), Some(SOURCE));
         assert_eq!(
             params
@@ -50,6 +108,11 @@ impl Bridge for Pipe {
         let doc=match params.str_at("tool")?{
             "read_thread"=>Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"idle"}}}},"turns":[{{"id":"{}","status":"{}"}}]}}"#,self.turn,if self.turn==A{"inProgress"}else{"failed"})).unwrap(),
             "send_message_to_thread"=>{
+                let expected=params.get_path(&["arguments","expectedTurnId"]).and_then(Json::as_str);
+                if self.mode=="host_cas" && expected==Some(B){
+                    // Latest turn changed inside the host after the last successful read.
+                    return Some(Json::object([("success",false.into())]))
+                }
                 self.sends+=1;
                 Json::object([("threadId",ID.into()),("turnId",if self.turn==A{B}else{C}.into())])
             }
@@ -171,7 +234,11 @@ fn replay(legacy: bool, mode: &str) {
         fact: &first,
     };
     let old = open().work_rows().remove(0);
-    let mut pipe = Pipe { turn: A, sends: 0 };
+    let mut pipe = Pipe {
+        mode: "await",
+        turn: A,
+        sends: 0,
+    };
     if legacy {
         let cut = Cut {
             target: Target {
@@ -202,8 +269,10 @@ fn replay(legacy: bool, mode: &str) {
         .unwrap();
         dispatch_reserved(&mut l, &reserved, &mut pipe, SOURCE, "继续", BASE + 37).unwrap();
     } else {
-        ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37)
-            .unwrap();
+        assert_eq!(
+            ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37),
+            ("consumed", "accepted")
+        );
     }
     assert_eq!(pipe.sends, 1);
     let attempt = || {
@@ -323,6 +392,55 @@ fn replay(legacy: bool, mode: &str) {
     );
     let mut at = END + 9;
     let reject = match mode {
+        "after_begin_expired" => Some("expired"),
+        "after_begin_changed" => Some("turn_changed"),
+        "after_begin_input" => Some("competing_input"),
+        "host_cas" => Some("admission_unknown"),
+        "unsupported" => Some("conditional_send_unavailable"),
+        "other_call" => {
+            log = log.replace(
+                r#""name":"send_message_to_thread""#,
+                r#""name":"send_message_to_thread","call_id":"delegated""#,
+            );
+            log = log.replace(
+                r#""type":"FunctionCallOutput""#,
+                r#""type":"FunctionCallOutput","call_id":"delegated""#,
+            );
+            log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"other"}}"#;
+            log += "\n";
+            Some("ordinary_tool_call")
+        }
+        "echo_id" => {
+            log = log
+                .replace(
+                    r#""name":"send_message_to_thread""#,
+                    r#""name":"send_message_to_thread","call_id":"delegated""#,
+                )
+                .replace(
+                    r#""type":"FunctionCallOutput""#,
+                    r#""type":"FunctionCallOutput","call_id":"other""#,
+                );
+            Some("echo_id_mismatch")
+        }
+        "echo_source" => {
+            let index = log.find("FunctionCallOutput").unwrap();
+            log = log[..index].to_owned() + &log[index..].replace(SOURCE, C);
+            Some("echo_output_mismatch")
+        }
+        "echo_role" => {
+            log = log.replace(
+                r#""type":"FunctionCallOutput""#,
+                r#""type":"FunctionCallOutput","role":"user""#,
+            );
+            Some("invalid_delegation_role")
+        }
+        "output_role" => {
+            log = log.replace(
+                r#""type":"function_call_output""#,
+                r#""type":"function_call_output","role":"user""#,
+            );
+            Some("invalid_delegation_role")
+        }
         "input" => {
             log += &human;
             Some("competing_input")
@@ -336,6 +454,10 @@ fn replay(legacy: bool, mode: &str) {
             log = log.replace(
                 r#""name":"send_message_to_thread""#,
                 r#""name":"send_message_to_thread","call_id":"ordinary""#,
+            );
+            log = log.replace(
+                r#""type":"FunctionCallOutput""#,
+                r#""type":"FunctionCallOutput","call_id":"ordinary""#,
             );
             log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"ordinary"}}"#;
             log += "\n";
@@ -392,17 +514,30 @@ fn replay(legacy: bool, mode: &str) {
         _ => panic!("unexpected case"),
     };
     fs::write(&path, log).unwrap();
+    let race = RaceClock {
+        clock: &clock,
+        folder: store.data_dir(),
+        home: &home,
+        rollout: &path,
+        human: &human,
+        mode,
+        fired: AtomicBool::new(false),
+    };
     let dispatch = |barrier: Option<&std::sync::Barrier>| {
         let mut l = open();
         let row = l.work_rows().remove(0);
-        let mut pipe = Pipe { turn: B, sends: 0 };
+        let mut pipe = Pipe {
+            mode,
+            turn: B,
+            sends: 0,
+        };
         if let Some(barrier) = barrier {
             barrier.wait();
         }
         if matches_switch(&row, &second) {
             let local_reader = OrcaRead::with_root(f.folder.join("orca"));
-            Review {
-                clock: &clock,
+            let outcome = Review {
+                clock: &race,
                 store: &store,
                 reader: &local_reader,
                 settings: &settings,
@@ -410,17 +545,30 @@ fn replay(legacy: bool, mode: &str) {
                 fact: &second,
             }
             .dispatch(&mut l, &row, &mut pipe, "new", at);
+            let mut batch = decision::Batch::new(&l.data);
+            batch.push(&row, at, outcome);
+            batch.flush(&mut l, at);
         }
         pipe.sends
     };
     clock.set(at);
     let barrier = std::sync::Barrier::new(2);
-    let mut sends = std::thread::scope(|scope| {
-        let peer = scope.spawn(|| dispatch(Some(&barrier)));
-        dispatch(Some(&barrier)) + peer.join().unwrap()
-    });
+    let mut sends = if mode.starts_with("after_begin_") {
+        let count = dispatch(None);
+        assert!(race.fired.load(Ordering::SeqCst));
+        count
+    } else {
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| dispatch(Some(&barrier)));
+            dispatch(Some(&barrier)) + peer.join().unwrap()
+        })
+    };
     for _ in 0..2 {
-        let mut retry = Pipe { turn: B, sends: 0 };
+        let mut retry = Pipe {
+            mode,
+            turn: B,
+            sends: 0,
+        };
         poll_with(
             &store,
             &reader,
@@ -428,9 +576,7 @@ fn replay(legacy: bool, mode: &str) {
             &cancelled,
             &clock,
             |pid, _, _, _| pid == 42,
-            |ctx, l, row, at| {
-                ctx.dispatch(l, row, &mut retry, "new", at);
-            },
+            |ctx, l, row, at| ctx.dispatch(l, row, &mut retry, "new", at),
         );
         sends += retry.sends;
     }
@@ -452,7 +598,21 @@ fn replay(legacy: bool, mode: &str) {
             "missing {reason} for {mode}"
         );
         assert!(l.consumed(&old));
-        assert_eq!(l.attempts().count(), 1);
+        if mode.starts_with("after_begin_") || mode == "host_cas" {
+            assert_eq!(l.attempts().count(), 2);
+            assert!(l.consumed(&captured[0]));
+            if mode.starts_with("after_begin_") {
+                assert_eq!(
+                    l.attempts()
+                        .find(|a| a.action().cut.old_turn == B)
+                        .unwrap()
+                        .state(),
+                    State::Cancelled
+                );
+            }
+        } else {
+            assert_eq!(l.attempts().count(), 1);
+        }
         return;
     }
     assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
@@ -556,4 +716,95 @@ fn diagnostics_are_bounded_and_do_not_copy_sensitive_fields() {
     assert_eq!(events[0].int_at("at"), Some(54));
     let encoded = data.to_compact().unwrap();
     assert!(!encoded.contains(secret) && !encoded.contains(ID));
+}
+
+#[test]
+fn dispatching_rechecks_expiry() {
+    replay(false, "after_begin_expired")
+}
+#[test]
+fn dispatching_rechecks_new_turn() {
+    replay(false, "after_begin_changed")
+}
+#[test]
+fn dispatching_rechecks_rollout_before_history() {
+    replay(false, "after_begin_input")
+}
+#[test]
+fn host_conditional_send_rejects_new_turn() {
+    replay(false, "host_cas")
+}
+#[test]
+fn unsupported_host_does_not_reserve() {
+    replay(false, "unsupported")
+}
+#[test]
+fn conflicting_tool_with_different_id() {
+    replay(false, "other_call")
+}
+#[test]
+fn echo_id_must_match() {
+    replay(false, "echo_id")
+}
+#[test]
+fn echo_source_must_match() {
+    replay(false, "echo_source")
+}
+#[test]
+fn echo_role_must_be_absent() {
+    replay(false, "echo_role")
+}
+#[test]
+fn invalid_role_is_explained() {
+    replay(false, "output_role")
+}
+
+#[test]
+fn repeated_257_decisions_do_not_rewrite_projection() {
+    let f = Fixture::new(Host::ChatGptDesktop);
+    let mut l = f.open();
+    let rows = (0..257)
+        .map(|i| {
+            Json::object([
+                (
+                    "thread_id",
+                    format!("{i:08x}-1234-4567-8abc-000000000000").into(),
+                ),
+                ("turn_id", B.into()),
+                ("state", "queued".into()),
+                ("operation_id", "op".into()),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let mut scan = |at, changed| {
+        let mut batch = decision::Batch::new(&l.data);
+        let mut writes = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let before = fs::read(&l.path).unwrap();
+            let outcome = if Some(i) == changed {
+                skip("turn_changed")
+            } else {
+                wait("guard_changed")
+            };
+            batch.push(row, at, outcome);
+            writes += usize::from(before != fs::read(&l.path).unwrap());
+        }
+        let before = fs::read(&l.path).unwrap();
+        batch.flush(&mut l, at);
+        writes + usize::from(before != fs::read(&l.path).unwrap())
+    };
+    assert_eq!((scan(10, None), scan(11, None)), (1, 0));
+    // A changed outcome must not start a one-eviction-per-poll cascade.
+    assert_eq!((scan(12, Some(100)), scan(13, Some(100))), (1, 0));
+    assert_eq!((scan(14, Some(0)), scan(15, Some(0))), (1, 0));
+    let disk = f.open();
+    assert_eq!(
+        disk.data
+            .get("local_decisions")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        256
+    );
 }

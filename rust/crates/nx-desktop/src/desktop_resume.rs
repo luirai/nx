@@ -925,6 +925,29 @@ trait Bridge {
     fn request(&mut self, method: &str, params: Json) -> Option<Json>;
 }
 
+// A read followed by an unconditional write cannot exclude a concurrent
+// submission. Only use the target-turn precondition advertised on this pipe.
+fn conditional_send(doc: &Json) -> bool {
+    let Some(tools) = doc.get("tools").and_then(Json::as_array) else {
+        return false;
+    };
+    let mut send = tools.iter().filter(|t| {
+        t.str_at("namespace") == Some("codex_app")
+            && t.str_at("name") == Some("send_message_to_thread")
+    });
+    let Some(tool) = send.next() else {
+        return false;
+    };
+    send.next().is_none()
+        && tool
+            .get_path(&["inputSchema", "properties"])
+            .is_some_and(|fields| {
+                fields.contains_key("threadId")
+                    && fields.contains_key("prompt")
+                    && fields.get("expectedTurnId").and_then(|f| f.str_at("type")) == Some("string")
+            })
+}
+
 fn compatible(doc: &Json) -> bool {
     bridge_capability(doc).1
 }
@@ -973,7 +996,7 @@ pub(crate) fn shadow_probe(
         });
     nx_continuation::machine::ChannelCapability {
         command,
-        parameters,
+        parameters: parameters && conditional_send(&catalog),
         reachable,
         preserves_context: reachable,
         // The bridge can return a successor ID, but does not publish a
@@ -1091,6 +1114,7 @@ fn send(
             ("threadId", Json::from(id)),
             ("hostId", Json::from("local")),
             ("prompt", Json::from(message)),
+            ("expectedTurnId", Json::from(turn)),
         ]),
         &format!("nx-{request}"),
     )?;
@@ -1150,6 +1174,89 @@ fn delegation(output: &str) -> Option<(&str, String)> {
         input.push_str(tail);
     }
     Some((source, input))
+}
+
+// Keep only the identity and content digests until the corresponding
+// item_completed event. An echo is never a second source of admission.
+struct DelegatedOutput {
+    output: String,
+    source: String,
+    call: Option<String>,
+    item: Option<String>,
+    echoed: bool,
+}
+
+fn output_id(doc: &Json, keys: &[&str]) -> Result<Option<String>, Outcome> {
+    let mut result = None;
+    for value in keys.iter().filter_map(|key| doc.get(key)) {
+        let id = value
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(skip("echo_id_mismatch"))?;
+        let digest = message_sha(id);
+        if result.as_ref().is_some_and(|r| r != &digest) {
+            return Err(skip("echo_id_mismatch"));
+        }
+        result = Some(digest);
+    }
+    Ok(result)
+}
+
+impl DelegatedOutput {
+    fn check_fields(&self, doc: &Json, turn: &str) -> Result<(), Outcome> {
+        if doc.contains_key("role") {
+            return Err(skip("invalid_delegation_role"));
+        }
+        if doc
+            .get("namespace")
+            .is_some_and(|v| v.as_str() != Some("codex_app"))
+            || doc
+                .get("name")
+                .is_some_and(|v| v.as_str() != Some("send_message_to_thread"))
+        {
+            return Err(skip("invalid_tool"));
+        }
+        if ["turn_id", "turnId"]
+            .iter()
+            .filter_map(|k| doc.get(k))
+            .any(|v| v.as_str() != Some(turn))
+        {
+            return Err(skip("echo_id_mismatch"));
+        }
+        if output_id(doc, &["source_thread_id", "sourceThreadId"])?
+            .is_some_and(|s| s != self.source)
+        {
+            return Err(skip("source_mismatch"));
+        }
+        Ok(())
+    }
+
+    fn check_echo(&mut self, payload: &Json, item: &Json, turn: &str) -> Result<(), Outcome> {
+        if self.echoed {
+            return Err(skip("duplicate_output"));
+        }
+        for doc in [payload, item] {
+            self.check_fields(doc, turn)?;
+            if let Some(meta) = doc.get("internal_chat_message_metadata_passthrough") {
+                self.check_fields(meta, turn)?
+            }
+        }
+        if output_id(item, &["call_id", "callId"])? != self.call
+            || output_id(item, &["id", "item_id", "itemId"])? != self.item
+            || output_id(payload, &["call_id", "callId"])?
+                .is_some_and(|id| Some(&id) != self.call.as_ref())
+        {
+            return Err(skip("echo_id_mismatch"));
+        }
+        if !item
+            .str_at("output")
+            .is_some_and(|s| message_sha(s) == self.output)
+        {
+            return Err(skip("echo_output_mismatch"));
+        }
+        self.echoed = true;
+        Ok(())
+    }
 }
 
 impl<'a> DesktopCursor<'a> {
@@ -1216,9 +1323,8 @@ impl<'a> DesktopCursor<'a> {
         let mut started = false;
         let mut task_started = false;
         let mut submitted = false;
-        let mut delegated = false;
-        let mut ordinary_calls = std::collections::HashSet::new();
-        let mut delegation_call = None;
+        let mut delegated: Option<DelegatedOutput> = None;
+        let mut ordinary_call = false;
         let mut user_event = false;
         let mut user_item = false;
         let mut competing = false;
@@ -1261,6 +1367,39 @@ impl<'a> DesktopCursor<'a> {
                 }
                 "event_msg"
                     if payload.str_at("type") == Some("item_completed")
+                        && payload.get("item").and_then(|i| i.str_at("type"))
+                            == Some("FunctionCallOutput") =>
+                {
+                    let item = payload.get("item")?;
+                    let envelope = item
+                        .str_at("output")
+                        .is_some_and(|s| s.contains("<codex_delegation"));
+                    match delegated.as_mut() {
+                        Some(d) if !d.echoed || envelope => {
+                            if let Err(outcome) = d.check_echo(payload, item, turn) {
+                                *reason = outcome;
+                                return None;
+                            }
+                        }
+                        None if envelope => {
+                            *reason = skip("orphan_echo");
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                "response_item"
+                    if payload.str_at("type") == Some("function_call_output")
+                        && payload.contains_key("role")
+                        && payload
+                            .str_at("output")
+                            .is_some_and(|s| s.contains("<codex_delegation")) =>
+                {
+                    *reason = skip("invalid_delegation_role");
+                    return None;
+                }
+                "event_msg"
+                    if payload.str_at("type") == Some("item_completed")
                         && payload.get("item").and_then(|item| item.str_at("type"))
                             == Some("UserMessage") =>
                 {
@@ -1287,7 +1426,12 @@ impl<'a> DesktopCursor<'a> {
                     if id.is_empty() {
                         return None;
                     }
-                    ordinary_calls.insert(message_sha(id));
+                    // A normal tool call cannot authenticate a delegation,
+                    // even with another id. Only a completed id-less handoff
+                    // can be followed by the new turn's own tool activity.
+                    ordinary_call |= !delegated
+                        .as_ref()
+                        .is_some_and(|d| d.echoed && d.call.is_none());
                 }
                 "response_item" if payload.str_at("role") == Some("user") => {
                     if payload.str_at("type").is_some_and(|kind| kind != "message") {
@@ -1335,27 +1479,9 @@ impl<'a> DesktopCursor<'a> {
                     if !output.contains("<codex_delegation") {
                         continue;
                     }
-                    if delegated {
+                    if delegated.is_some() {
                         *reason = skip("duplicate_output");
                         return None;
-                    }
-                    if payload.get("role").is_some()
-                        || payload
-                            .get("name")
-                            .is_some_and(|v| v.as_str() != Some("send_message_to_thread"))
-                        || payload
-                            .get("namespace")
-                            .is_some_and(|v| v.as_str() != Some("codex_app"))
-                    {
-                        *reason = skip("invalid_tool");
-                        return None;
-                    }
-                    if let Some(value) = payload.get("call_id") {
-                        let id = value.as_str()?.trim();
-                        if id.is_empty() {
-                            return None;
-                        }
-                        delegation_call = Some(message_sha(id));
                     }
                     let (source, message) = delegation(output)?;
                     let meta = payload.get("internal_chat_message_metadata_passthrough")?;
@@ -1369,17 +1495,35 @@ impl<'a> DesktopCursor<'a> {
                     {
                         return None;
                     }
+                    let identity = || -> Result<DelegatedOutput, Outcome> {
+                        let d = DelegatedOutput {
+                            output: message_sha(output),
+                            source: message_sha(source),
+                            call: output_id(payload, &["call_id", "callId"])?,
+                            item: output_id(payload, &["id", "item_id", "itemId"])?,
+                            echoed: false,
+                        };
+                        d.check_fields(payload, turn)?;
+                        d.check_fields(meta, turn)?;
+                        Ok(d)
+                    };
+                    delegated = match identity() {
+                        Ok(d) => Some(d),
+                        Err(outcome) => {
+                            *reason = outcome;
+                            return None;
+                        }
+                    };
                     competing |= submitted;
-                    delegated = true;
                     submitted = true;
                 }
                 _ => {}
             }
         }
-        let unpaired_event = (user_item || user_event) && (delegated || !submitted);
+        let unpaired_event = (user_item || user_event) && (delegated.is_some() || !submitted);
         if unpaired_event || (competing && submitted) {
             Some(false)
-        } else if delegation_call.is_some_and(|id| ordinary_calls.contains(&id)) {
+        } else if delegated.is_some() && ordinary_call {
             // Check after scanning both orders of the call/output pair.
             *reason = skip("ordinary_tool_call");
             None
@@ -1540,15 +1684,13 @@ impl Review<'_> {
         pipe: &mut dyn Bridge,
         runtime: &str,
         now: i64,
-    ) -> Option<()> {
+    ) -> Outcome {
         let result = self.try_dispatch(ledger, row, pipe, runtime, now);
-        let outcome = match result {
+        match result {
             Ok(State::AwaitingStart) => ("consumed", "accepted"),
             Ok(_) => wait("admission_unknown"),
             Err(outcome) => outcome,
-        };
-        decision::dispatch(ledger, row, now, outcome);
-        result.ok().map(|_| ())
+        }
     }
 
     fn try_dispatch(
@@ -1580,6 +1722,15 @@ impl Review<'_> {
         }
         if occupied(ledger, row) {
             return Err(("consumed", "turn_claimed"));
+        }
+        let catalog = pipe
+            .request(
+                "tools/list",
+                Json::object([("threadStartKind", "all".into())]),
+            )
+            .ok_or(wait("catalog_unavailable"))?;
+        if !conditional_send(&catalog) {
+            return Err(skip("conditional_send_unavailable"));
         }
         let source = caller(home, settings, id, ledger).ok_or(wait("caller_unavailable"))?;
         let message = resume_text(
@@ -1633,10 +1784,9 @@ impl Review<'_> {
         }
         let ordinal = exec::turn_ordinal(home, id, turn).ok_or(wait("ordinal_missing"))?;
         let mut rollout = File::open(&epoch).map_err(|_| wait("rollout_missing"))?;
-        let offset = rollout
-            .metadata()
-            .map_err(|_| wait("rollout_missing"))?
-            .len();
+        let metadata = rollout.metadata().map_err(|_| wait("rollout_missing"))?;
+        let offset = metadata.len();
+        let modified = metadata.modified().map_err(|_| wait("rollout_missing"))?;
         if !rollout_boundary(&mut rollout, offset) {
             return Err(wait("rollout_incomplete"));
         }
@@ -1752,22 +1902,25 @@ impl Review<'_> {
             })
             .map_err(|_| wait("ledger_error"))??;
         let now = clock();
+        // Reopening can add the canonical cut_key. Compare the work revision,
+        // restrictions and reservation instead of requiring identical JSON.
+        let check_claim = |l: &ContinuationStore, attempt: &Attempt| {
+            if !l.data.get_path(&["work", id]).is_some_and(|w| {
+                w.str_at("revision") == row.str_at("revision")
+                    && w.str_at("turn_id") == Some(turn)
+                    && w.str_at("state") == Some("queued")
+                    && matches_switch(w, fact)
+                    && w.get("desktop_predecessor") == row.get("desktop_predecessor")
+            }) || !l.consumed(row)
+                || l.attempt(&cut) != Some(attempt)
+            {
+                return Err(skip("work_changed"));
+            }
+            verify(l, clock()).map(|_| ())
+        };
         let pending = ledger
             .transaction(now as f64, |l| {
-                // Reopening the projection may add the canonical cut_key. The
-                // switch, revision, restrictions and claim must still agree.
-                let current = l.data.get_path(&["work", id]).is_some_and(|w| {
-                    w.str_at("revision") == row.str_at("revision")
-                        && w.str_at("turn_id") == Some(turn)
-                        && w.str_at("state") == Some("queued")
-                        && matches_switch(w, fact)
-                        && w.get("desktop_predecessor") == row.get("desktop_predecessor")
-                });
-                let check = if current && l.consumed(row) {
-                    verify(l, clock())
-                } else {
-                    Err(skip("work_changed"))
-                };
+                let check = check_claim(l, &reserved);
                 if let Err(reason) = check {
                     let state = if reason == skip("turn_changed")
                         && matches!(
@@ -1785,7 +1938,64 @@ impl Review<'_> {
                     .ok_or(wait("reservation_changed")))
             })
             .map_err(|_| wait("ledger_error"))??;
-        send_pending(ledger, &pending, pipe, &source, message, clock())
+        // Dispatching is now durable. Its fsync and the last host read can
+        // both stall. No more journal writes between this check and submission.
+        let mut final_check = || -> Result<i64, Outcome> {
+            if !live(clock()) {
+                return Err(skip("expired"));
+            }
+            if !verify_state(pipe, &source, id, turn, check()) {
+                return Err(skip("bridge_turn_changed"));
+            }
+            if !eligible(row, &latest(home, id).ok_or(wait("history_missing"))?) {
+                return Err(skip("turn_changed"));
+            }
+            ledger
+                .transaction(clock() as f64, |l| Ok(check_claim(l, &pending)))
+                .map_err(|_| wait("ledger_error"))??;
+            let stamp = clock();
+            if !live(stamp) {
+                return Err(skip("expired"));
+            }
+            if !eligible(row, &latest(home, id).ok_or(wait("history_missing"))?) {
+                return Err(skip("turn_changed"));
+            }
+            let after =
+                std::fs::metadata(&cut.target.epoch).map_err(|_| wait("rollout_missing"))?;
+            if after.len() != offset || after.modified().ok() != Some(modified) {
+                return Err(skip("rollout_changed"));
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(skip("cancelled"));
+            }
+            let at = clock();
+            if !live(at) {
+                return Err(skip("expired"));
+            }
+            Ok(at)
+        };
+        let at = match final_check() {
+            Ok(at) => at,
+            Err(reason) => {
+                // Only the dispatch owner may attest that the bridge was
+                // never called. Cancel the hold without releasing this cut.
+                let at = clock();
+                ledger
+                    .transaction(at as f64, |l| {
+                        if let Some(ready) = exec::change(l, &pending, at, |a| {
+                            a.record_admission(Admission::NotInvoked)
+                        })? {
+                            exec::change(l, &ready, at, |a| {
+                                a.stop_before_dispatch(State::Cancelled)
+                            })?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|_| wait("ledger_error"))?;
+                return Err(reason);
+            }
+        };
+        send_pending(ledger, &pending, pipe, &source, message, at)
             .map(|a| a.state())
             .ok_or(wait("admission_unavailable"))
     }
@@ -1855,15 +2065,15 @@ pub(crate) fn poll(
         |ctx, ledger, row, now| {
             if let Some(mut pipe) = windows::Pipe::connect(ctx.fact.commit_fence) {
                 let runtime = pipe.generation();
-                ctx.dispatch(ledger, row, &mut pipe, &runtime, now);
+                ctx.dispatch(ledger, row, &mut pipe, &runtime, now)
             } else {
-                decision::dispatch(ledger, row, now, wait("pipe_unavailable"));
                 SwitchTiming::resume_delay(
                     store.data_dir(),
                     ResumeDelay::PipeUnavailable,
                     ctx.fact.commit_fence / 1000,
                     now,
                 );
+                wait("pipe_unavailable")
             }
         },
     )
@@ -1877,7 +2087,7 @@ fn poll_with(
     cancelled: &AtomicBool,
     clock: &dyn crate::ports::Clock,
     writer: fn(u32, i64, i64, &str) -> bool,
-    mut dispatch: impl FnMut(&Review<'_>, &mut ContinuationStore, &Json, i64),
+    mut dispatch: impl FnMut(&Review<'_>, &mut ContinuationStore, &Json, i64) -> Outcome,
 ) -> i64 {
     let now = clock.now_unix();
     let Ok(mut ledger) = ContinuationStore::open(store.data_dir(), now as f64) else {
@@ -1916,51 +2126,47 @@ fn poll_with(
             writer,
         ));
     }
+    let mut batch = decision::Batch::new(&ledger.data);
     for row in ledger
         .work_rows()
         .into_iter()
         .filter(|row| row.str_at("route") == Some("desktop"))
     {
-        let record = |ledger: &mut ContinuationStore, outcome| {
-            decision::dispatch(ledger, &row, now, outcome)
-        };
+        let mut record = |outcome| batch.push(&row, now, outcome);
         if cancelled.load(Ordering::Acquire) {
-            record(&mut ledger, skip("cancelled"));
+            record(skip("cancelled"));
             continue;
         }
         if row.str_at("desktop_proof") != Some("submission_process_v1") {
-            record(&mut ledger, skip("missing_proof"));
+            record(skip("missing_proof"));
             continue;
         }
         let (Some(id), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) else {
-            record(&mut ledger, skip("missing_identity"));
+            record(skip("missing_identity"));
             continue;
         };
         if !valid_thread_id(id) || !valid_thread_id(turn) {
-            record(&mut ledger, skip("invalid_identity"));
+            record(skip("invalid_identity"));
             continue;
         }
         if ledger
             .attempts()
             .any(|a| a.action().cut.target.provider_thread == id && a.action().cut.old_turn == turn)
         {
-            record(&mut ledger, ("consumed", "turn_claimed"));
+            record(("consumed", "turn_claimed"));
             continue;
         }
         let state = row.str_at("state");
         if !matches!(state, Some("queued" | "sent" | "sending")) {
-            record(&mut ledger, skip("inactive_work"));
+            record(skip("inactive_work"));
             continue;
         }
         if state == Some("queued") && !matches_switch(&row, fact) {
-            record(
-                &mut ledger,
-                skip(if restricted(&row) {
-                    "restricted"
-                } else {
-                    "switch_mismatch"
-                }),
-            );
+            record(skip(if restricted(&row) {
+                "restricted"
+            } else {
+                "switch_mismatch"
+            }));
             if row.str_at("desktop_switch") != Some(&fact.operation_id) && !ledger.consumed(&row) {
                 update(
                     &mut ledger,
@@ -1975,7 +2181,7 @@ fn poll_with(
             continue;
         }
         let Some(bound) = facts.iter().rev().find(|f| matches_switch(&row, f)) else {
-            record(&mut ledger, skip("unbound_switch"));
+            record(skip("unbound_switch"));
             continue;
         };
         let until = (bound.commit_fence / 1000).saturating_add(WINDOW);
@@ -2003,7 +2209,7 @@ fn poll_with(
                         ]),
                         now,
                     );
-                    record(&mut ledger,("consumed","receipt_linked"));
+                    record(("consumed","receipt_linked"));
                     continue;
                 }
             }
@@ -2020,37 +2226,32 @@ fn poll_with(
                 ]),
                 now,
             );
-            record(
-                &mut ledger,
-                skip(if now >= until {
-                    "expired"
-                } else {
-                    "turn_changed"
-                }),
-            );
+            record(skip(if now >= until {
+                "expired"
+            } else {
+                "turn_changed"
+            }));
             continue;
         }
         if now >= until {
-            record(&mut ledger, skip("expired"));
+            record(skip("expired"));
             update(&mut ledger, &row, uncertain(), now);
             continue;
         }
         deadline = deadline.max(until);
         if state == Some("queued") && current.is_some() && guard(store, fact, settings, cancelled) {
-            dispatch(&ctx, &mut ledger, &row, now);
+            record(dispatch(&ctx, &mut ledger, &row, now));
         } else {
-            record(
-                &mut ledger,
-                wait(if state != Some("queued") {
-                    "awaiting_receipt"
-                } else if current.is_none() {
-                    "history_missing"
-                } else {
-                    "guard_changed"
-                }),
-            );
+            record(wait(if state != Some("queued") {
+                "awaiting_receipt"
+            } else if current.is_none() {
+                "history_missing"
+            } else {
+                "guard_changed"
+            }));
         }
     }
+    batch.flush(&mut ledger, now);
     deadline
 }
 
@@ -2927,7 +3128,7 @@ pub(crate) mod tests {
         let fields = "\"call_id\":\"tool-1\",";
         check_delegated_receipt(call, fields, "", State::AwaitingStart);
         check_delegated_receipt("", fields, call, State::AwaitingStart);
-        check_delegated_receipt(call, "\"call_id\":\"other\",", "", State::Started);
+        check_delegated_receipt(call, "\"call_id\":\"other\",", "", State::AwaitingStart);
     }
 
     #[test]
