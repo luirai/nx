@@ -101,12 +101,19 @@ def check_landscape_header(browser):
             page.keyboard.press('Escape')
             page.keyboard.press('Escape')
             expect(page.locator('#overlaySheet')).to_be_hidden()
-            page.locator('#homeTheme').tap()
+            page.locator('#homePair').tap()
+            expect(page.locator('#pairLink')).to_be_visible()
+            page.locator('#pairSheet [data-back]').tap()
+            page.locator('#homeSettings').tap()
+            page.locator('#overlaySheet [data-open=appearanceSheet]').tap()
+            page.locator(f'#theme [data-value={switched}]').tap()
+            page.locator('#appearanceSheet [data-back]').tap()
+            page.locator('#overlaySheet [data-back]').tap()
             expect(page.locator('html')).to_have_attribute('data-appearance', switched)
         assert not errors, errors
     finally:
         context.close()
-    print('Landscape theme and settings buttons are hit-testable from the sidebar in both themes')
+    print('Landscape pairing and settings buttons are hit-testable from the sidebar in both themes')
 
 
 def check_composing_escape(browser):
@@ -174,6 +181,8 @@ def check_landscape_keyboard_arch(browser):
             fn_bar(page)
             key = page.locator('#selectAll')
             expect(key).to_be_visible()
+            # Commands share one horizontal row with the send button.
+            key.scroll_into_view_if_needed()
             geometry = key.evaluate("""el=>{
               const work=document.querySelector('#work'),panel=work.getBoundingClientRect();
               const left=document.querySelector('#trackpad').getBoundingClientRect().left;
@@ -182,11 +191,11 @@ def check_landscape_keyboard_arch(browser):
               const ink=Math.hypot(Math.max(0,left+radius+1-r.left),Math.max(0,r.bottom-panel.bottom+radius+1));
               return {ink,radius,hit:el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
             }""")
-            assert geometry['radius'] == 62 and geometry['ink'] <= geometry['radius'] and geometry['hit'], geometry
+            assert geometry['radius'] == 0 and geometry['hit'], geometry
             assert not errors, errors
         finally:
             context.close()
-    print('Landscape select-all key fits inside the bottom-left corner in both themes')
+    print('Landscape select-all key is reachable on the scrolled command row in both themes')
 
 
 def check_host_input_readiness(browser, proof_id=6):

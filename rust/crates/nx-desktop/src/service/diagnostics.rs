@@ -565,7 +565,7 @@ impl Service {
             let day = nx_vault::account_date::day(now);
             let seconds = now.rem_euclid(86_400);
             let filename = format!(
-                "ChatGPTnx-脱敏体检报告-{day}-{:02}{:02}{:02}Z.json",
+                "nx-脱敏体检报告-{day}-{:02}{:02}{:02}Z.json",
                 seconds / 3600,
                 seconds / 60 % 60,
                 seconds % 60,
@@ -747,7 +747,7 @@ mod tests {
             }
             fn choose_paths(&self, kind: &str, name: &str) -> Result<Vec<PathBuf>, PortError> {
                 assert_eq!(kind, "diagnostics");
-                assert_eq!(name, "ChatGPTnx-脱敏体检报告-1970-01-01-000042Z.json");
+                assert_eq!(name, "nx-脱敏体检报告-1970-01-01-000042Z.json");
                 Ok(vec![])
             }
         }

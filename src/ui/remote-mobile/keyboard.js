@@ -1,6 +1,5 @@
-import {clearPill} from './surface.js?v=__NXV__';
+import {announcePill,clearPill} from './surface.js?v=__NXV__';
 import {fileIcon,icon} from './icons.js?v=__NXV__';
-import {button} from './control.js?v=__NXV__';
 
 export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame,actor){
   const $=id=>document.getElementById(id);
@@ -93,7 +92,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           item.trayRing=null;
         }else if(item.reference){
           row.append(action('复制路径 '+item.name,'copy',async()=>{
-            try{await navigator.clipboard.writeText(item.reference);actor.react('wink')}
+            try{await navigator.clipboard.writeText(item.reference);actor.react('wink');note('路径已复制')}
             catch{transfer.message('无法访问剪贴板',true)}
           }),action('输入路径 '+item.name,'insertText',()=>insert(item)));
         }else{
@@ -142,7 +141,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     sending=null;
     if(current()){
       item.failed=!ok;
-      if(ok)actor.react('happy_arc');
+      if(ok){
+        actor.react('happy_arc');
+        // A late upload receipt must not replace the draft's recovery action.
+        if(!waitingForFrame)note('文件已上传');
+      }
       if(ok&&item.selection===selection&&!insert(item))item.awaiting=true;
       renderAttachments();syncField();
     }
@@ -202,7 +205,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function enqueue(picked){
     if(!picked.length)return;
     const reason=transfer.validate(picked,attachments.filter(a=>!a.reference).length);
-    if(reason){transfer.message(reason,true);if(!sheet.inert)note(reason);return}
+    if(reason){transfer.message(reason,true);return}
     transfer.message();
     const recent=attachments.filter(a=>a.reference).slice(-20);
     attachments=attachments.filter(a=>!a.reference||recent.includes(a));
@@ -284,7 +287,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   const available=()=>can()&&!document.hidden&&navigator.onLine!==false;
   const enabled=()=>available()&&!uncertain&&!sheet.inert;
   // This local guard never grants control or sends a pointer command.
-  let uncertain=false,confirmButton;
+  let uncertain=false;
   let pending=[];
   let flight;
   function pump(){
@@ -337,14 +340,12 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     stopRepeat();
   }
   let heldKey,suppressClick;
-  function stopRepeat(tap=false){
+  function stopRepeat(){
     const hold=heldKey;
     if(!hold)return;
     heldKey=null;
     clearTimeout(hold.timer);
-    // Retain a short tap queued behind a previous receipt, never a repeat.
-    if(!tap||performance.now()-hold.start>=380)
-      pending=pending.filter(item=>item.repeatPress!==hold);
+    pending=pending.filter(item=>item.repeatPress!==hold);
   }
   const repeatable=/^(?:[A-Z0-9]|Backspace|Delete|Tab|Space|Enter|Shift\+Tab|Ctrl\+(?:Z|Y|Backspace|Delete)|(?:Ctrl\+)?(?:Shift\+)?(?:Arrow(?:Up|Down|Left|Right)|PageUp|PageDown))$/;
   const quick=$('quickBar');
@@ -359,25 +360,31 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     stopRepeat();
     key.setPointerCapture(e.pointerId);
     suppressClick=key;
-    const hold=heldKey={id:e.pointerId,x:e.clientX,y:e.clientY,start:performance.now()};
-    function fire(first=false){
+    const hold=heldKey={id:e.pointerId,x:e.clientX,y:e.clientY,fire};
+    function fire(tap=false){
       if(heldKey!==hold)return;
       if(!available()||submitting||composing||key.disabled||!key.getClientRects().length||
           key.closest('[inert]')||field.value&&!fixed)return stopRepeat();
-      const due=performance.now()+(first?380:80);
+      // A tap survives a pending ACK. A released repeat must never do so.
+      if(tap){stopRepeat();input('key',value,true);return}
+      hold.repeating=true;
+      const due=performance.now()+80;
       if(!input('key',value,true,()=>{
         if(heldKey===hold)hold.timer=setTimeout(fire,Math.max(0,due-performance.now()));
       },null,hold))stopRepeat();
     }
-    fire(true);
+    hold.timer=setTimeout(fire,370);
   });
-  quick.addEventListener('pointermove',e=>{
-    if(heldKey?.id!==e.pointerId)return;
-    if(Math.hypot(e.clientX-heldKey.x,e.clientY-heldKey.y)>12||
-        !suppressClick.contains(document.elementFromPoint(e.clientX,e.clientY)))stopRepeat();
+  for(const type of ['pointermove','pointerup'])quick.addEventListener(type,e=>{
+    const hold=heldKey;
+    if(hold?.id!==e.pointerId)return;
+    const moved=p=>Math.hypot(p.clientX-hold.x,p.clientY-hold.y)>8;
+    if(moved(e)||e.getCoalescedEvents?.().some(moved)||
+        !suppressClick.contains(document.elementFromPoint(e.clientX,e.clientY)))return stopRepeat();
+    if(type==='pointerup')hold.repeating?stopRepeat():hold.fire(true);
   });
-  for(const type of ['pointerup','pointercancel','lostpointercapture'])quick.addEventListener(type,e=>{
-    if(heldKey?.id===e.pointerId)stopRepeat(type==='pointerup');
+  for(const type of ['pointercancel','lostpointercapture'])quick.addEventListener(type,e=>{
+    if(heldKey?.id===e.pointerId)stopRepeat();
   });
   quick.addEventListener('click',e=>{
     if(!e.detail||!suppressClick?.contains(e.target))return;
@@ -493,7 +500,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   // Reflow when rotation changes the usable text width.
   if(window.ResizeObserver)new ResizeObserver(()=>{
-    if(!sheet.inert&&field.clientWidth!==fieldWidth)fitField(true);
+    if(!sheet.inert&&field.clientWidth!==fieldWidth)fitField();
   }).observe(field);
   field.oninput=()=>{remember();fitField(true);syncField()};
   field.onkeydown=e=>{
@@ -533,19 +540,13 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   const continued='已输入「继续」，未提交。可点 Enter 提交';
   function refreshGuard(){
     syncField();
-    confirmButton?.remove();
-    confirmButton=null;
-    if(!uncertain||!available())return;
-    const local=confirmButton=button('current','输入中断 · 核对后恢复',e=>{
-      if(local!==confirmButton||!available()||flight||pending.length||blocked&&e.detail)return;
-      uncertain=false;
-      clearWarning();syncField();
-      refreshGuard();
-    });
-    local.id='resumeInput';
-    // The Fn rail lives inside the inert keyboard when collapsed.
-    // Recovery must remain operable even while direct input is suspended.
-    bar.before(local);
+    if(!uncertain||!available()){clearPill('input-review');return}
+    announcePill({kind:'connection',key:'input-review',persistent:true,text:'输入中断 · 核对后恢复',
+      onActivate(event){
+        if(!uncertain||!available()||flight||pending.length||blocked&&event.detail)return;
+        uncertain=false;
+        clearWarning();refreshGuard();
+      }});
   }
   function clearWarning(){
     clearPill('status',continued);
@@ -585,7 +586,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const timing={duration:open?330:260,fill:'both',direction:open?'normal':'reverse',
       easing:open?'cubic-bezier(.22,.76,.2,1)':'cubic-bezier(.32,0,.42,1)'};
     const transition=morph=sheet.animate([{transform:start},{transform:'none'}],timing);
-    content=[field,tray.parentElement,$('systemBar'),$('quickBar')].map(child=>
+    content=[field,tray.parentElement,$('systemBar')].map(child=>
       child.animate([{opacity:0},{opacity:0,offset:.42},{opacity:1}],timing));
     transition.finished.then(()=>{
       if(morph!==transition)return;
@@ -596,6 +597,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   // Only dismiss after an observed IME occlusion returns to full height.
   // Ignore browser chrome, rotation, and the temporary blur of a file picker.
   window.visualViewport?.addEventListener('resize',()=>{
+    growth?.cancel();
     clearTimeout(imeTimer);
     if(sheet.inert||!docked()||picking||document.hidden||visualViewport.scale!==1)return;
     const covered=innerHeight-visualViewport.height;

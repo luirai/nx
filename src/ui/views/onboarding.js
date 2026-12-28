@@ -2,7 +2,7 @@
 'use strict';
 window.NXViews ??= {};
 window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,statusRegion,brandMark,connected=true,bridgeError=''}) => {
-  const header=(tools,extra='')=>`<header class="onboarding-head"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx</div>${config.demo?'<span class="demo-tag">演示</span>':''}${extra}${tools?tool('settings','settings','设置'):''}</header>`;
+  const header=(tools,extra='')=>`<header class="onboarding-head"><div class="brand pywebview-drag-region">${brandMark()}nx</div>${config.demo?'<span class="demo-tag">演示</span>':''}${extra}${tools?tool('settings','settings','设置'):''}</header>`;
   if(data.location){
     const installing=data.operation?.kind==='location';
     const changed=ui.locationTarget&&ui.locationTarget!==data.location.recommended;

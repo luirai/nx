@@ -104,6 +104,45 @@ def rebound(browser):
         ctx.close()
 
 
+def touch_carousel(browser):
+    ctx,page,errors=setup(browser,'dark',reduced_motion='no-preference')
+    try:
+        cdp=ctx.new_cdp_session(page)
+        for home in (True,False):
+            if not home:
+                page.locator('#pick').tap()
+            wheel=page.locator(('#windowHome' if home else '#filmstripTray')+' .app-wheel')
+            expect(wheel).to_be_visible()
+            wheel.evaluate("el=>Promise.all(el.closest('#windowHome,#filmstripTray').getAnimations().map(a=>a.finished))")
+            slide=wheel.locator('.app-slide[aria-pressed=true]')
+            box=slide.bounding_box()
+            x,y=box['x']+box['width']/2,box['y']+box['height']/2
+            for direction,target in [(-1,'browser'),(1,'editor')]:
+                for i in range(9):
+                    point=dict(x=x+direction*box['width']*i/8,y=y+i*.5)
+                    cdp.send('Input.dispatchTouchEvent',dict(type='touchMove' if i else 'touchStart',touchPoints=[point]))
+                page.wait_for_timeout(90)
+                assert abs(slide.bounding_box()['x']-box['x']-direction*box['width'])<3
+                cdp.send('Input.dispatchTouchEvent',dict(type='touchEnd',touchPoints=[]))
+                expect(page.locator(f'#choices [data-target="{target}"]')).to_be_visible(timeout=1000)
+                expect(wheel).to_be_visible()
+                assert not page.evaluate("commands.some(m=>m.type==='selectTarget')")
+                if home:
+                    assert not page.evaluate('!!window.hello')
+            if home:
+                slide.tap()
+                page.wait_for_function('()=>!!window.hello')
+                page.evaluate('async()=>feed(await records({id:1}))')
+                from ui_remote_mobile_phase4 import grant
+                claim=page.wait_for_function("()=>commands.find(m=>m.type==='acquire')",timeout=1500).json_value()
+                assert claim['windowId']=='editor' and not claim['automatic']
+                grant(page,claim)
+        cdp.detach()
+        assert not errors,errors
+    finally:
+        ctx.close()
+
+
 def carousel(browser):
     ctx,page,errors=setup(browser,'dark',reduced_motion='no-preference')
     try:
@@ -139,6 +178,7 @@ if __name__ == '__main__':
         artwork(browser)
         rebound(browser)
         carousel(browser)
+        touch_carousel(browser)
         ctx, page, errors = session(browser)
         try:
             takeover(page)

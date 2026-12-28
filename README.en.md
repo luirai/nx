@@ -9,24 +9,24 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/nx-mark-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/nx-mark-light.png">
-  <img src="docs/images/nx-mark.png" width="76" alt="ChatGPTnx">
+  <img src="docs/images/nx-mark.png" width="76" alt="nx">
 </picture>
 
-<h1>ChatGPTnx</h1>
+<h1>nx</h1>
 
 <p><strong>Track quotas, switch accounts, resume tasks from the system tray, and control your PC from a phone.</strong></p>
 
 <p>
-  <a href="https://github.com/luirai/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
+  <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/luirai/ChatGPTnx/releases/latest">Release Notes &amp; Offline Demo</a>
+  <a href="https://github.com/luirai/nx/releases/latest">Release Notes &amp; Offline Demo</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">User Guide (Chinese)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-<p>If version 2.3.2 or earlier rejects the release URL, quit from the system tray and replace only ChatGPTnx.exe in the original folder. Keep all other files.</p>
+<p>If an older version rejects the release URL, quit from the system tray and replace only ChatGPTnx.exe in the original folder. Keep all other files.</p>
 
 <p>
   <img src="docs/images/badges/platform.svg" alt="Supported operating systems" height="20">
@@ -90,7 +90,7 @@ The Windows app now runs on Rust. This release restores progress text and smooth
   <tr>
     <td width="50%" valign="top">
       <h3>Resume Tasks After Switching Accounts</h3>
-      <p>After verifying the new account, ChatGPTnx can resume tasks in supported desktop and command-line sessions. In a collaboration window, it sends a prompt only when it can identify a single eligible idle conversation.</p>
+      <p>After verifying the new account, nx can resume tasks in supported desktop and command-line sessions. In a collaboration window, it sends a prompt only when it can identify a single eligible idle conversation.</p>
     </td>
     <td width="50%" valign="top">
       <h3>Control Your PC from a Phone Browser</h3>
@@ -124,7 +124,7 @@ The Windows app now runs on Rust. This release restores progress text and smooth
 ## Remote Connection & Screen Control
 
 <div align="center">
-  <img src="docs/images/remote-pairing.png" width="220" alt="ChatGPTnx Remote panel with cloud relay, private network, and Wi-Fi pairing">
+  <img src="docs/images/remote-pairing.png" width="220" alt="nx Remote panel with cloud relay, private network, and Wi-Fi pairing">
 </div>
 
 <br>
@@ -148,7 +148,7 @@ Open **Remote** on your PC and choose a route. Scan the QR code or open the copi
 Enable **Automatic handoff** and **Task continuation** under **Settings → Handoff and continuation**:
 
 - **Desktop and command line** The desktop app uses its built-in continuation action or sends your configured prompt. Supported command-line sessions use the default credentials file and resume from local history with the native resume command.
-- **Collaboration windows** Use system credentials and disable automatic account selection and server sharing. After a quota limit triggers a manual or automatic switch, ChatGPTnx verifies the new account and sends one prompt if it can identify a single eligible idle conversation. It skips orchestration tasks and external bot sessions.
+- **Collaboration windows** Use system credentials and disable automatic account selection and server sharing. After a quota limit triggers a manual or automatic switch, nx verifies the new account and sends one prompt if it can identify a single eligible idle conversation. It skips orchestration tasks and external bot sessions.
 
 ---
 
@@ -164,7 +164,7 @@ Enable **Automatic handoff** and **Task continuation** under **Settings → Hand
 
 ### Setup
 
-1. **Launch**: Run `ChatGPTnx.exe` and select a program folder. Open NX anytime from the system tray.
+1. **Launch**: Run `ChatGPTnx.exe` and select a program folder. Open nx anytime from the system tray.
 2. **Add Accounts**: Click **Add account** to sign in and refresh quotas in an isolated window, then select **Done** or **Switch to this account**.
 3. **Configure Relay**: Click **Next account** on the home panel for manual handoff, or turn on **Automatic handoff** and **Task continuation** in Settings.
 4. **Stay Updated**: Check for and install releases under **Settings → About → Version update** while preserving accounts, usage history, and settings.
@@ -185,6 +185,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/ChatGPTnx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.5.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/nx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.5.html) · [MIT License](LICENSE)
 
 </div>

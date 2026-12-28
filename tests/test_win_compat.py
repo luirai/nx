@@ -126,7 +126,7 @@ class RuntimeTests(unittest.TestCase):
                 chatgptnx.main()
         self.assertEqual(result.exception.code, 1)
         user.MessageBoxW.assert_called_once_with(None, win_compat.WEBVIEW_HELP,
-                                                'ChatGPTnx · 运行环境', 0x10)
+                                                'nx · 运行环境', 0x10)
         paths.assert_not_called(); service.assert_not_called(); protect.assert_not_called()
 
 

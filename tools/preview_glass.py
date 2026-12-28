@@ -166,9 +166,9 @@ def main():
         board_html=board_html.replace('</style>','body{background:repeating-conic-gradient(#163d72 0% 25%,#f1bd67 0% 50%) 0 0/10px 10px}main{background:#e9eef4f0}</style>')
     x, y = max(20,(width-1000)//2), max(20,(height-650)//2)
     bridge = Bridge()
-    board = webview.create_window('ChatGPTnx · 玻璃背景对照', html=board_html, js_api=bridge,
+    board = webview.create_window('nx · 玻璃背景对照', html=board_html, js_api=bridge,
                                   width=1000, height=650, x=x, y=y, resizable=False)
-    preview = webview.create_window('ChatGPTnx · 玻璃预览', html=html, js_api=bridge,
+    preview = webview.create_window('nx · 玻璃预览', html=html, js_api=bridge,
                                     width=312, height=458, x=x+580, y=y+100,
                                     frameless=True, easy_drag=False, shadow=False,
                                     hidden=True, resizable=False, background_color='#ffffff')

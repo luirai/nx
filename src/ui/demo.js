@@ -271,7 +271,7 @@ window.NXDemo = (() => {
       case 'cancel_update_download':state.update={...state.update,status:'error',failure_stage:'download',progress:null,message:'下载已取消，可重新下载'};return {ok:true};
       case 'install_update':if(state.adding||state.reauth||state.operation)return {ok:false,error:'请完成当前操作后再更新'};state.update={...state.update,status:'installing',message:'正在重启并更新…'};return {ok:true};
       case 'get_diagnostics':return {ok:true,text:JSON.stringify({version:window.NX_CONFIG.version,monitor:{state:'ok'},accounts:[{account:1,ok:true,paused:false}]},null,2)};
-      case 'export_diagnostics':return {ok:true,path:'D:/导出/ChatGPTnx-脱敏体检报告.json'};
+      case 'export_diagnostics':return {ok:true,path:'D:/导出/nx-脱敏体检报告.json'};
       case 'retry_query':return operation('refresh',email,()=>{const a=state.accounts.find(a=>a.email===email);if(a){a.ok=true;a.error_code=null;a.paused=false;a.retry_at=null;delete a.query_warning;a.fetched_at=sec();}});
       case 'codex_capability':return state.codex_missing?{state:'missing',source:null}:{state:'available',source:'system'};
       case 'get_data':{
@@ -597,7 +597,7 @@ window.NXDemo = (() => {
         if(state.demo_hold_save)return new Promise(()=>{});
         const a=state.accounts.find(a=>a.email===email);if(a){a.alias=args[1];memberDate(a,args[2]);}return {ok:true};}
       case 'open_github':
-        window.open('https://github.com/luirai/ChatGPTnx','_blank','noopener,noreferrer');
+        window.open('https://github.com/luirai/nx','_blank','noopener,noreferrer');
         return {ok:true};
       case 'resize_panel':case 'hide':case 'quit':return {ok:true};
       default:throw new Error('演示适配器不支持 '+method);

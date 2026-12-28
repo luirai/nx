@@ -258,7 +258,7 @@ impl Window {
             let hwnd = CreateWindowExW(
                 0x88,
                 name.as_ptr(),
-                wide("ChatGPTnx").as_ptr(),
+                wide("nx").as_ptr(),
                 0x80000000,
                 0,
                 0,
@@ -273,7 +273,7 @@ impl Window {
                 UnregisterClassW(name.as_ptr(), module);
                 return Err(error("Cannot create panel"));
             }
-            let tray = TrayController::new(Win32TrayPort, hwnd as isize, 1, "ChatGPTnx");
+            let tray = TrayController::new(Win32TrayPort, hwnd as isize, 1, "nx");
             PANEL_BLUR.with(|panel| *panel.borrow_mut() = blur_leases.clone());
             Ok(Self {
                 hwnd,
@@ -374,12 +374,12 @@ impl Window {
             if menu.is_null() {
                 return OPEN;
             }
-            let ok = AppendMenuW(menu, 0, 1, wide("打开 ChatGPTnx").as_ptr()) != 0
+            let ok = AppendMenuW(menu, 0, 1, wide("打开 nx").as_ptr()) != 0
                 && AppendMenuW(
                     menu,
                     if pinned { 1 } else { 0 },
                     2,
-                    wide("退出 ChatGPTnx").as_ptr(),
+                    wide("退出 nx").as_ptr(),
                 ) != 0;
             if !ok {
                 DestroyMenu(menu);
@@ -397,7 +397,7 @@ impl Window {
         }
     }
     pub fn notify(&mut self, message: &str) -> bool {
-        self.tray.notify(message, "ChatGPTnx")
+        self.tray.notify(message, "nx")
     }
     pub fn update(&mut self) -> bool {
         if !messages() {

@@ -1294,14 +1294,14 @@ pub fn seal_document(document: &Json, password: &str) -> Result<Vec<u8>> {
 
 pub fn unseal_document(raw: &[u8], password: &str) -> Result<Json> {
     if raw.len() > MAX_BACKUP_SIZE || raw.len() < MAGIC.len() + 44 || !raw.starts_with(MAGIC) {
-        return Err(VaultError::new("这个文件不是完整的 NX 备份，请重新选择"));
+        return Err(VaultError::new("这个文件不是完整的 nx 备份，请重新选择"));
     }
     validate_backup_password(password)?;
     let offset = MAGIC.len();
     let salt = &raw[offset..offset + 16];
     let nonce: &[u8; 12] = raw[offset + 16..offset + 28]
         .try_into()
-        .map_err(|_| VaultError::new("这个文件不是完整的 NX 备份，请重新选择"))?;
+        .map_err(|_| VaultError::new("这个文件不是完整的 nx 备份，请重新选择"))?;
     let body = &raw[offset + 28..];
     let key = password_key(password, salt)?;
     let plain = cng::aes_gcm_open(&key, nonce, MAGIC, body)?;
@@ -1312,7 +1312,7 @@ pub fn unseal_document(raw: &[u8], password: &str) -> Result<Json> {
 
 pub fn validate_backup_document(document: &Json) -> Result<Json> {
     let Some(entries) = document.as_object() else {
-        return Err(VaultError::new("不支持的 NX 备份格式"));
+        return Err(VaultError::new("不支持的 nx 备份格式"));
     };
     let schema = entries
         .iter()
@@ -1326,7 +1326,7 @@ pub fn validate_backup_document(document: &Json) -> Result<Json> {
         .and_then(|(_, value)| value.as_array())
         .map(<[Json]>::to_vec);
     if schema != Some(1) || accounts.is_none() {
-        return Err(VaultError::new("不支持的 NX 备份格式"));
+        return Err(VaultError::new("不支持的 nx 备份格式"));
     }
     let accounts = accounts.unwrap_or_default();
     if accounts.is_empty() || accounts.len() > 500 {
@@ -1539,7 +1539,7 @@ impl BackupSession {
             return Err(VaultError::new("备份文件过大"));
         }
         if !raw.starts_with(MAGIC) {
-            return Err(VaultError::new("这个文件不是 NX 备份，请重新选择"));
+            return Err(VaultError::new("这个文件不是 nx 备份，请重新选择"));
         }
         self.encrypted = Some(raw);
         self.name = name.to_owned();

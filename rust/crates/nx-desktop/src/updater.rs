@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub(crate) const REPO: &str = "luirai/ChatGPTnx";
+pub(crate) const REPO: &str = "luirai/nx";
+const LEGACY_REPO: &str = "luirai/ChatGPTnx";
 const API: &str = "https://api.github.com/repositories/1390625230/releases/latest";
 pub const METADATA_LIMIT: usize = 1024 * 1024;
 pub const BINARY_LIMIT: usize = 150 * 1024 * 1024;
@@ -235,7 +236,13 @@ fn fetch_with_progress(
     let mut url = start.to_owned();
     for _ in 0..6 {
         check_cancel(cancel)?;
-        if !allow_url(&url) {
+        // Only the repository rename may change a GitHub asset path before the CDN.
+        if !allow_url(&url)
+            || (url != start
+                && (url.starts_with("https://api.github.com/")
+                    || (url.starts_with("https://github.com/")
+                        && url != start.replacen(LEGACY_REPO, REPO, 1))))
+        {
             return Err(err("release redirect rejected"));
         }
         let response = source.get_with_progress(
@@ -355,19 +362,18 @@ pub fn check(source: &dyn ReleaseSource, current: &str, cancel: &AtomicBool) -> 
     }
     let url = text(asset, "browser_download_url")?;
     // The numeric endpoint pins repository identity. Never infer the owner from the asset.
-    let (owner, id) = release
+    let (repo, id) = release
         .str_at("url")
         .and_then(|s| s.strip_prefix("https://api.github.com/repos/"))
-        .and_then(|s| s.split_once("/ChatGPTnx/releases/"))
+        .and_then(|s| s.split_once("/releases/"))
         .ok_or_else(|| err("invalid release origin"))?;
-    if owner.is_empty()
-        || !owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    if !matches!(repo, REPO | LEGACY_REPO)
+        || (release.get("repository_id").is_some()
+            && integer(&release, "repository_id")? != 1390625230)
         || id.is_empty()
         || id.starts_with('0')
         || !id.bytes().all(|b| b.is_ascii_digit())
-        || url != format!("https://github.com/{owner}/ChatGPTnx/releases/download/{tag}/{NAME}")
+        || url != format!("https://github.com/{repo}/releases/download/{tag}/{NAME}")
     {
         return Err(err("unexpected release asset URL"));
     }

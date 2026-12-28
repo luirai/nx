@@ -30,10 +30,17 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
         current.filter(|f| {
             Some(f.operation_id.as_str()) == operation
                 && f.enabled
-                && !f.balance
                 && f.origin != f.target
                 && now < (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)
         })
+    };
+    let live_attempt = |a: &Attempt| {
+        live(a.action().expected.switch_operation.as_deref()).is_some_and(|f| {
+            !f.balance || (f.source == "auto" && a.action().cut.target.host == Host::ChatGptDesktop)
+        })
+    };
+    let live_row = |row: &Json| {
+        live(row.str_at("operation_id")).is_some_and(|f| !f.balance || f.desktop_handoff(row))
     };
     let local_attempt = |a: &Attempt| {
         matches!(
@@ -54,9 +61,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
     };
     let pending = ledger
         .attempts()
-        .filter(|a| {
-            local_attempt(a) && live(a.action().expected.switch_operation.as_deref()).is_none()
-        })
+        .filter(|a| local_attempt(a) && !live_attempt(a))
         .cloned()
         .collect::<Vec<_>>();
     for attempt in pending {
@@ -71,9 +76,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
     let expired = ledger
         .work_rows()
         .into_iter()
-        .filter(|row| {
-            local_row(row) && live(row.str_at("operation_id")).is_none() && !ledger.consumed(row)
-        })
+        .filter(|row| local_row(row) && !live_row(row) && !ledger.consumed(row))
         .collect::<Vec<_>>();
     if !expired.is_empty() {
         ledger.transaction(now as f64, |l| {
@@ -120,11 +123,13 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
         })?;
     }
     // An expiry-only tick can race a fresh switch. Keep its first full review.
-    let active = ledger.attempts().any(|a| {
-        local_attempt(a) && live(a.action().expected.switch_operation.as_deref()).is_some()
-    }) || ledger.work_rows().iter().any(|row| {
-        local_row(row) && live(row.str_at("operation_id")).is_some() && !ledger.consumed(row)
-    });
+    let active = ledger
+        .attempts()
+        .any(|a| local_attempt(a) && live_attempt(a))
+        || ledger
+            .work_rows()
+            .iter()
+            .any(|row| local_row(row) && live_row(row) && !ledger.consumed(row));
     Ok(current
         .filter(|_| active)
         .map_or(0, |f| (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)))

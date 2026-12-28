@@ -328,7 +328,12 @@ function selection(c,event){
   if(!Number.isFinite(o.center)||o.center<=0||o.center>=o.width)return null;
   if(direct)return {mode,o,duration:360,releaseAt:360};
   if(!Number.isFinite(o.seam)||o.seam<=0||sampleRig(0,o).done)return null;
-  if(mode==='picker')return {mode,o,duration:timings.picker,releaseAt:160+1120*.775};
+  if(mode==='picker'){
+    // Reveal home at 771 ms, leaving room for paint and the first frame's
+    // one-second proof. Keep the full gesture and the in-session timing.
+    const scale=event.home ? .75 : 1;
+    return {mode,o,scale,duration:timings.picker*scale,releaseAt:(160+1120*.775)*scale};
+  }
   const lag=airborne(o)?36:0;
   return {mode,o,duration:timings[origin],releaseAt:420+lag};
 }
@@ -425,7 +430,7 @@ export function eyePair(name,ms,{dx=0,dy=0,blink=0,smile=0,lid=1}={},gap=26,wide
       case 'locked_rest': scaleX=1.24;scaleY=.16;x=y=0;break;
     }
     scaleY=Math.max(.14,scaleY*(1-blink*(1-arcSmile)));
-    const halfHeight=wide?3.6:Math.min(5,gap*.25);
+    const halfHeight=Math.min(5,gap*.25);
     const room=Math.max(0,(wide?11:gap/2)-halfHeight*scaleY-4.8*Math.abs(Math.sin(tilt*deg))-.6);
     return {dx:x,dy:Math.min(room,Math.max(-room,y)),scaleX,scaleY,upperLid,lowerLid,arcSmile,tilt};
   });
@@ -439,8 +444,9 @@ export function sampleCharacter(state,now){
   const moving=!hidden&&!c.reduced;
   let pose=neutral(),continuous=false,wakeAt=Infinity;
   if(moving&&action&&transfer(mode)){
-    pose=mode==='notify_tap_composer'?directFlight(ms,action.o):sampleRig(ms,action.o);
-    if(mode==='picker'&&ms<160+1120*.61)pose.icon=null;
+    const t=ms/(action.scale??1);
+    pose=mode==='notify_tap_composer'?directFlight(t,action.o):sampleRig(t,action.o);
+    if(mode==='picker'&&t<160+1120*.61)pose.icon=null;
     if(pose.done){pose.icon=null;pose.hands=[]}
   }else if(moving){
     const e=pose.eyes;

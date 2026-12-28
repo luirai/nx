@@ -76,7 +76,7 @@ def run(browser, width, height, native):
         # The same finger distance on either axis covers the same
         # number of desktop pixels, independent of touchpad height.
         _,_,pw,ph=box('plane')
-        expected=[.5+(bx-ax)*gain/w,.5+(by-ay)*gain*pw/(w*ph)]
+        expected=[.5+(bx-ax)*gain/360,.5+(by-ay)*gain*pw/(360*ph)]
         msg=messages('move')[-1]
         actual=[msg['x'],msg['y']]
         check('move',near(actual,expected),actual=actual,expected=expected,track=[l,t,w,h],stage=box('pad'))

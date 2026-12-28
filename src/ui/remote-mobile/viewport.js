@@ -1,4 +1,4 @@
-import {motion,presence,spring} from './surface.js?v=__NXV__';
+import {announcePill,clearPill,motion,presence,spring,isHorizontalSplit,viewportOrientation} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
@@ -19,6 +19,17 @@ function dotWave(ink,{center,gap,pairs,cross,sign,position,phase=0,scale=1,horiz
     ink.arc(horizontal?along:normal,horizontal?normal:along,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
     ink.fill();
   }
+}
+
+// CSS finger travel is independent of the available pad. Apply gain in
+// desktop pixels before normalizing each axis for the wire protocol.
+const fingerSpan=360;
+export function pointerDelta(dx,dy,elapsed,width,height,zoom,magnification){
+  const distance=Math.hypot(dx,dy),velocity=distance/Math.max(4,elapsed);
+  const precise=distance<=10&&zoom<2.5;
+  const gain=precise ? .24+1.86*velocity/(.55+velocity) : .55+1.55*velocity/(.65+velocity);
+  const pixels=width*gain/(fingerSpan*magnification);
+  return {x:dx*pixels/width,y:dy*pixels/height,distance,velocity};
 }
 
 export function wheelGain(speed){
@@ -131,7 +142,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
   const aspectSurfaces=[$('#stage'),$('#bar'),track];
   const feedback=padFeedback();
-  let origin,gestureLease,held,drag,two,swipe,padWidth;
+  let origin,gestureLease,held,drag,two,swipe;
   let aspectMotion;
   let full=stage.matches(':fullscreen,.immersive');
   const direct=()=>origin===area&&!full;
@@ -188,7 +199,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const physical=[cssWidth,cssHeight].map(n=>Math.max(1,Math.min(3072,Math.round(n*dpr))));
     return {rect,physical,cssWidth:Math.round(cssWidth),cssHeight:Math.round(cssHeight),
       dpr:Math.round(dpr*100),zoom:zoom>1.05?Math.max(106,Math.round(zoom*100)):100,
-      orientation:innerWidth>innerHeight?'landscape':'portrait',
+      orientation:viewportOrientation(),
       roi:zoom>1.05?rect.map(n=>Math.round(n*10000)):undefined};
   }
   // Auto framing is temporary. A pinch or a pan takes ownership of the
@@ -297,7 +308,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   const marker=document.createElement('span');
   marker.style.cssText='position:absolute;pointer-events:none;width:10px;height:10px;border-radius:50%;border:1.5px solid white;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009';
   marker.hidden=true;cursor.after(marker);
-  const source=$('#plane canvas'),mark=$('#tapMark'),focusPill=$('#focusZoom'),reticle=$('#focusReticle');
+  const source=$('#plane canvas'),mark=$('#tapMark'),reticle=$('#focusReticle');
   let fade,tapTimer,tapAnimation;
   // The precision view crops the already-painted picture. It never changes
   // the requested stream ROI, the user's pinch zoom or a saved window view.
@@ -431,7 +442,11 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function drawMedia(b=bounds()){
     const left=x+b.w*precisionOffset(anchorX,panX),top=y+b.h*precisionOffset(anchorY,panY);
     plane.style.transform='translate(-50%,-50%) translate3d('+left+'px,'+top+'px,0) scale('+displayZoom()+')';
-    reticle.hidden=focusPill.hidden=precision<=1.05;
+    if(reticle.hidden!==(precision<=1.05)){
+      reticle.hidden=precision<=1.05;
+      if(reticle.hidden)clearPill('precision');
+      else announcePill({key:'precision',text:'2.0×',persistent:true});
+    }
     reticle.style.setProperty('--focus-strength',Math.min(1,(precision-1)*1.7));
     if(meta)drawPointer(b,left,top);
   }
@@ -446,12 +461,11 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     node.style.transform=meta.overlay
       ? 'scale('+(u>.94?-1:1)/shown+','+(v>.9?-1:1)/shown+') translate(-9.524%,-7.692%)'
       : 'translate(-50%,-50%) scale('+(1/shown)+')';
-    if(!focusPill.hidden){
+    if(!reticle.hidden){
       const box=padRect();
       b??=bounds(box);
       const cx=b.cx+(left??x+b.w*precisionOffset(anchorX,panX))+(u-.5)*shown*b.w;
       const cy=b.cy+(top??y+b.h*precisionOffset(anchorY,panY))+(v-.5)*shown*b.h;
-      focusPill.style.visibility=cx>box.right-64&&cy<box.top+41?'hidden':'';
       reticle.style.setProperty('--focus-x',clamp(cx-box.left,box.width)+'px');
       reticle.style.setProperty('--focus-y',clamp(cy-box.top,box.height)+'px');
     }
@@ -516,18 +530,19 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!Number.isFinite(u)||!Number.isFinite(v)||u<l||v<t||u>=l+cw||v>=t+ch)return;
     return {x:(u-l)/cw,y:(v-t)/ch};
   }
-  const hint=$('#secondaryHint');
   let hideHint;
+  function clearSecondary(){
+    if(!track.classList.contains('secondary'))return;
+    track.classList.remove('secondary');
+    clearTimeout(hideHint);
+    clearPill('secondary');
+  }
   function secondaryFeedback(holding){
     if(origin!==track)return;
-    const rect=track.getBoundingClientRect();
-    const top=start.clientY-rect.top;
-    hint.style.setProperty('--tap-x',clamp(start.clientX-rect.left-48,rect.width-96)+48+'px');
-    hint.style.setProperty('--tap-y',Math.min(rect.height-18,top>76?top-56:top+56)+'px');
-    hint.textContent=holding?'松开右键':'右键';
-    hint.classList.add('show');
+    track.classList.add('secondary');
     clearTimeout(hideHint);
-    if(!holding)hideHint=setTimeout(()=>hint.classList.remove('show'),480);
+    announcePill({key:'secondary',text:holding?'松开右键':'右键',persistent:true});
+    if(!holding)hideHint=setTimeout(clearSecondary,480);
   }
   function tap(button){
     if(!authorized())return;
@@ -557,7 +572,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function cancel(finished=false){
     clearPrecision(false);mark.hidden=true;
     marker.hidden=true;
-    hint.classList.remove('show');
+    clearSecondary();
     stopScroll();
     endSwipe();
     clearTimeout(two?.focusHold);two=gestureLease=null;
@@ -700,7 +715,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   },true);
   function down(e){
     syncMode();
-    hint.classList.remove('show');
+    clearSecondary();
     stopPan();
     const pad=e.currentTarget===track&&!full;
     if(fingers.size>=2)return cancel();
@@ -733,7 +748,6 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
     start=e;moved=multi=held=false;
     const rect=direct()?null:origin.getBoundingClientRect();
-    padWidth=rect?.width||0;
     // The initial contact owns the entire stroke, even outside the visible grip.
     let edge,edgeTop;
     if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3){
@@ -796,7 +810,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!multi){
       const slop=held||e.timeStamp-start.timeStamp>260?9:5;
       if(!moved&&Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY)<slop)return;
-      hint.classList.remove('show');
+      clearSecondary();
       moved=true;clearTimeout(hold);
       a=old.clientX;b=old.clientY;
     }
@@ -845,19 +859,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       x+=dx*sx+((a-rect.left-rect.width/2)*sx-x)*(1-z/zoom);
       y+=dy*sy+((b-rect.top-rect.height/2)*sy-y)*(1-z/zoom);
       zoom=z;draw();
-    }else if(authorized()&&padWidth>0){
-      const distance=Math.hypot(dx,dy);
-      const velocity=distance/Math.max(4,e.timeStamp-old.timeStamp);
-      const precise=distance<=10&&zoom<2.5;
-      const gain=(precise ? .24+1.86*velocity/(.55+velocity) : .55+1.55*velocity/(.65+velocity))/displayZoom();
+    }else if(authorized()){
       const [,,w,h]=meta.client||[0,0,...meta.size];
-      const travel={x:(drag?.next?.x??px)+dx*gain/padWidth,
-                    y:(drag?.next?.y??py)+dy*gain/(padWidth*h/w)};
+      const delta=pointerDelta(dx,dy,e.timeStamp-old.timeStamp,w,h,zoom,displayZoom());
+      const travel={x:(drag?.next?.x??px)+delta.x,y:(drag?.next?.y??py)+delta.y};
       const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel);
-      aimPrecision(distance,velocity,e.timeStamp);
+      aimPrecision(delta.distance,delta.velocity,e.timeStamp);
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
         fade=setTimeout(()=>{marker.hidden=true},240);
@@ -876,7 +886,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const initial=two?two.initial.find(t=>t.pointerId===e.pointerId):start;
     const slop=two||held||e.timeStamp-start.timeStamp>260?9:5;
     if(Math.hypot(e.clientX-initial.clientX,e.clientY-initial.clientY)>=slop)moved=true;
-    hint.classList.remove('show');
+    clearSecondary();
     if(two){
       clearTimeout(two.focusHold);
       if(two.kind==='focus')clearPrecision(true);
@@ -1001,7 +1011,16 @@ function anchorActions(trigger,menu){
 
 export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,actor){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
-  const sheetStack=$('#sheetStack');
+  const sheetStack=$('#sheetStack'),homePanel=$('#windowHome');
+  const stackParent=sheetStack.parentNode;
+  function syncStack(){
+    const home=page.classList.contains('landing')&&(dialog||activeMotion);
+    const host=home?homePanel:stackParent;
+    if(sheetStack.parentNode!==host)host.append(sheetStack);
+    homePanel.inert=!!dialog&&!home;
+    for(const node of homePanel.querySelectorAll(':scope > #appList,:scope > .window-search-dock'))
+      node.inert=!!home&&!!dialog;
+  }
   const selector=$('#pick'),dockRow=$('#inputBar');
   function placeControls(){
     if(selector.parentNode!==dockRow)$('#more').after(selector);
@@ -1015,7 +1034,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     if(deck.classList.contains('split-dragging')||$('#bar').getAnimations().some(a=>!a.effect.pseudoElement&&a.playState==='running'))return;
     const row=$('#bar').getBoundingClientRect(),bounds=page.getBoundingClientRect();
     if(!row.width||page.classList.contains('landing')||fullscreen())return;
-    const wide=getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()==='1';
+    const wide=isHorizontalSplit(deck);
     const top=wide?deck.getBoundingClientRect().top:row.top;
     // If the app rail and a window row cannot both fit above the dock,
     // let the picker use the full control area instead of clipping the row.
@@ -1066,7 +1085,10 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     }
     sheetStack.style.removeProperty('--sheet-clip');
     queueMicrotask(()=>{
-      if(!activeMotion)actor.patch({subpage:!!dialog&&dialog.id!=='filmstripTray'});
+      if(!activeMotion){
+        syncStack();
+        actor.patch({subpage:!!dialog&&dialog.id!=='filmstripTray'&&!page.classList.contains('landing')});
+      }
     });
   }
   reduced.addEventListener('change',finishMotion);
@@ -1074,7 +1096,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     finishMotion();
     child.hidden=false;
     if(parent)parent.hidden=false;
-    const axis=parent?'X':'Y';
+    const axis=parent||gesture?.axis==='x'?'X':'Y';
     const start=gesture?.progress??(exiting?0:1),end=exiting?1:0;
     const duration=gesture?Math.max(160,Math.round(300*Math.sqrt(Math.abs(end-start))))
       :parent?exiting?290:340:exiting?260:330;
@@ -1182,9 +1204,10 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       opener?.setAttribute('aria-expanded','false');
       dialog=null;
       if(!replacing){
+        syncStack();
         parents.length=0;
         presence(backdrop,false);
-        header.inert=deck.inert=$('#windowHome').inert=false;
+        header.inert=deck.inert=false;
       }
       if(restore===true)workspaceOpener?.focus({preventScroll:true});
       opener=null;
@@ -1203,7 +1226,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       while(parents.length>ancestor)goBack();
       return;
     }
-    if(id!=='filmstripTray')actor.patch({subpage:true});
+    if(id!=='filmstripTray'&&!page.classList.contains('landing'))actor.patch({subpage:true});
     const outgoing=dialog,root=workspaceOpener||from,nested=!!outgoing;
     if(nested&&!back)parents.push({id:dialog.id,from:opener,returnFocus:from});
     if(nested&&dialog)dialog.dataset.exit=back?'right':'left';
@@ -1213,6 +1236,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     delete dialog.dataset.exit;
     if(nested)dialog.dataset.step=back?'back':'forward';
     else delete dialog.dataset.step;
+    syncStack();
     measureDeck();
     presence(backdrop,true);
     dialog.hidden=false;dialog.inert=false;dialog.classList.add('is-shown');
@@ -1220,7 +1244,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     else slide(dialog,outgoing,false);
     if(id==='actionsSheet'&&fullscreen())unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
-    header.inert=deck.inert=$('#windowHome').inert=true;
+    header.inert=deck.inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
     dialog.dispatchEvent(new Event('sheetopen'));
     dialog.tabIndex=-1;
@@ -1287,14 +1311,14 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const dx=x-d.x,dy=y-d.y;
     if(!d.axis){
       if(Math.max(Math.abs(dx),Math.abs(dy))<10)return;
-      if(dx>Math.abs(dy)*1.35&&parents.length)d.axis='x';
+      if(dx>Math.abs(dy)*1.35&&(parents.length||homePanel.contains(dialog)))d.axis='x';
       else if(dy>Math.abs(dx)*1.35&&d.atTop)d.axis='y';
       else if(Math.abs(dx)>Math.abs(dy)*1.35||Math.abs(dy)>Math.abs(dx)*1.35){endDrag();return}
       else return;
       finishMotion();
       d.sheet.dataset.dragging='';
       if(d.axis==='y')d.sheet.dataset.pulling='';
-      if(d.axis==='x'){
+      if(d.axis==='x'&&parents.length){
         d.parent=$('#'+parents.at(-1).id);
         d.parent.hidden=false;d.parent.inert=true;d.parent.dataset.preview='';
         clipSheets(d.parent,d.sheet);d.sheet.style.zIndex='23';
@@ -1423,7 +1447,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       flight?.cancel();flight=null;
       measureDeck();
     };
-    if(reduced.matches||getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()!=='1'){
+    if(reduced.matches||!isHorizontalSplit(deck)){
       finish();return;
     }
     // Keep the right column at its natural width as it leaves the viewport.

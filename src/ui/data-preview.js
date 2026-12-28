@@ -17,14 +17,14 @@ window.NXDataDemo=(()=>{
   const sampleLine=email=>`${email}----DemoPass2026----JBSWY3DPEHPK3PXP`;
   function accountFile(payload,suffix){
     const email=String(payload?.email||'account');
-    return `ChatGPTnx-${email.replace(/[^A-Za-z0-9._-]+/g,'-')}-${new Date().toLocaleDateString('sv-SE')}.${suffix}`;
+    return `nx-${email.replace(/[^A-Za-z0-9._-]+/g,'-')}-${new Date().toLocaleDateString('sv-SE')}.${suffix}`;
   }
   function accountState(email){
     const account=(context?.data.accounts||[]).find(item=>item.email===email);
     const entry=(context?.data.vault||[]).find(item=>String(item.email||'').toLowerCase()===String(email||'').toLowerCase());
     return {account,entry};
   }
-  const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
+  const filename=()=>`nx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
   function fixture(c){
     if(state.loadedAccounts)return state.loadedAccounts;
     const existing=c.data.accounts.slice(0,2).map(a=>({...copy(a),duplicate:true}));
@@ -50,7 +50,7 @@ window.NXDataDemo=(()=>{
       }
       state.importSelected=new Set(fixture(c).map(a=>a.email));
       if(flow==='import-wrong'){state.importStage='unlock';state.error='密码不正确，请重新输入。';}
-      if(flow==='import-invalid'){state.importStage='choose';state.error='这个文件不是 NX 备份，请重新选择。';}
+      if(flow==='import-invalid'){state.importStage='choose';state.error='这个文件不是 nx 备份，请重新选择。';}
       if(flow==='import-damaged'){state.importStage='choose';state.error='备份文件不完整，请重新导出后再试。';}
     }
     if(flow==='uninstall-delete')state.keep=false;

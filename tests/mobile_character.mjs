@@ -12,6 +12,14 @@ function select(x,origin='picker',state=initial(),extra={}){
 }
 const patch=(state,patch,t=1)=>updateCharacter(state,{type:'context',patch},t);
 
+test('home picker completes the full swing within the first paint proof',()=>{
+  const home=select(195,'picker',initial(),{home:true});
+  assert.equal(sampleCharacter(home,770).release,false);
+  assert.equal(sampleCharacter(home,771).release,true);
+  assert.ok(sampleCharacter(home,660).icon);
+  assert.equal(sampleCharacter(home,960).done,true);
+});
+
 test('picker locks its side at the splitter including equality and ±1px',()=>{
   for(const width of [304,390,430]){
     const center=width/2;

@@ -14,27 +14,24 @@ CASES = [
       await NXPreview.refresh();
       return NXDemo.state().settings.balance_quota===true && toggle().getAttribute('aria-checked')==='true';
     }'''),
-('relay/confirm-interruption-once', 'open=confirm&kind=relay', r'''async()=>{
+('relay/no-interruption-prompt', 'open=confirm&kind=relay', r'''async()=>{
       const real=NXDemo.call,calls=[];
+      const blocked={ok:false,code:'handoff_unverified',operation_id:'blocked',error:'blocked-marker'};
       NXDemo.call=async(method,...args)=>{
-        if(method!=='relay')return real(method,...args);
-        calls.push(args);
-        return args[1]?{ok:true,committed:true,operation_id:'done',resume_message:'已强制切换，未接续任务'}:
-          {ok:false,code:'handoff_unverified',operation_id:'blocked'};
+        if(method==='relay'){calls.push(args);return blocked;}
+        const result=await real(method,...args);
+        if(method==='get_data'&&calls.length){
+          result.last_result={...blocked,id:'blocked'};
+          result.last_error={id:'blocked',kind:'switch',message:blocked.error};
+        }
+        return result;
       };
-      const dialog=document.querySelector('.panel-confirm');
-      const wait=async check=>{for(let i=0;i<40&&!check();i++)await new Promise(r=>setTimeout(r,20));};
-      const submit=()=>document.querySelector('[data-action="execute-switch"]').click();
-      submit();await wait(()=>dialog.open);
-      if(!dialog.open||!dialog.textContent.includes('可能中断')||calls.length!==1)return false;
-      const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
-      dialog.querySelector('[value="cancel"]').click();await closed;
-      if(calls.length!==1)return false;
-      submit();await wait(()=>dialog.open);
-      dialog.querySelector('[value="confirm"]').click();await wait(()=>calls.length===3);
-      await wait(()=>document.querySelector('#announcer').textContent.includes('未接续'));
-      return calls.length===3&&calls[2][0]===calls[1][0]&&calls[2][1]==='blocked'
-        &&document.querySelector('#announcer').textContent.includes('未接续');
+      document.querySelector('[data-action="execute-switch"]').click();
+      await new Promise(resolve=>setTimeout(resolve,300));
+      await NXPreview.refresh();
+      return calls.length===1&&calls[0].length===1&&!document.querySelector('.panel-confirm[open]')
+        &&!document.body.innerText.includes(blocked.error)
+        &&!document.querySelector('#announcer').textContent.includes(blocked.error);
     }'''),
 ('expiry/default-detail-fits-viewport', 'open=detail&email=backup%40example.com', r'''()=>{
       const body=document.querySelector('.detail-body'), note=body.querySelector('.detail-expiry-note');

@@ -60,7 +60,7 @@ def panel(*, demo=False, proposal=None):
     catalog = 'window.NX_CATALOG='+json.dumps(CASES,ensure_ascii=False)+';\n' if demo else ''
     body_class = 'demo' if demo else 'live'
     return f'''<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>n× · ChatGPTnx</title><style>{css}</style></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>nx</title><style>{css}</style></head>
 <body class="{body_class}"><div id="app"></div><script>window.NX_CONFIG=Object.freeze({json.dumps(cfg, ensure_ascii=False)});\n{brand}{catalog}{js}</script></body></html>'''
 
 
@@ -72,11 +72,11 @@ def windows_version():
   ffi=FixedFileInfo(filevers={version!r}, prodvers={version!r}, mask=0x3f,
     flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[StringFileInfo([StringTable('040904b0', [
-    StringStruct('FileDescription', 'ChatGPTnx'),
+    StringStruct('FileDescription', 'nx'),
     StringStruct('FileVersion', '{APP_VERSION}'),
     StringStruct('InternalName', 'ChatGPTnx'),
     StringStruct('OriginalFilename', 'ChatGPTnx.exe'),
-    StringStruct('ProductName', 'ChatGPTnx'),
+    StringStruct('ProductName', 'nx'),
     StringStruct('ProductVersion', '{APP_VERSION}')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])])
 '''
@@ -144,7 +144,7 @@ def build():
     build_backdrop(RESOURCES/'ChatGPTnx.Backdrop.dll')
     if helper:
         print('Built independent Windows updater')
-    print('Built ChatGPTnx resources')
+    print('Built nx resources')
 
 
 if __name__ == '__main__':

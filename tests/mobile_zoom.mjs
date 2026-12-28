@@ -2,6 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {splitAxis,scrubZoom,taskActivity} from '../src/ui/remote-mobile/surface.js';
 
+import {pointerDelta} from '../src/ui/remote-mobile/viewport.js';
+
+test('equal finger travel moves equal desktop pixels on tall and flat pads',()=>{
+  function stroke(padWidth,padHeight,ms){
+    const x=padWidth/2,y=padHeight/2;
+    const delta=pointerDelta(x+40-x,y+40-y,ms,1920,1200,1,1);
+    return [delta.x*1920,delta.y*1200];
+  }
+  const phone=stroke(360,380,50),tablet=stroke(540,180,50);
+  assert.deepEqual(phone,tablet);
+  assert.ok(Math.abs(phone[0]-phone[1])<1e-9);
+  assert.ok(stroke(360,380,150)[0]<phone[0]&&phone[0]<stroke(360,380,15)[0]);
+});
+
 test('divider ignores jitter and diagonals, then locks the dominant axis',()=>{
   assert.equal(splitAxis(8,0),null);
   assert.equal(splitAxis(11,10),null);

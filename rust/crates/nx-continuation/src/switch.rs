@@ -97,11 +97,22 @@ pub fn direct_review(row: &Json, now: f64) -> Option<Json> {
     ]))
 }
 
+impl SwitchFact {
+    pub fn desktop_handoff(&self, row: &Json) -> bool {
+        self.source == "auto"
+            && row.str_at("route") == Some("desktop")
+            && row.str_at("failure_kind") == Some("manual_restart")
+            && row.str_at("desktop_proof") == Some("submission_process_v1")
+            && row.bool_at("zero_handoff") == Some(true)
+    }
+}
+
 /// Apply a committed switch fact to a queued row (or block/delegate it).
 pub fn ready_account(row: &mut Json, fact: &SwitchFact, now: f64) {
     let route_orca = row.str_at("route") == Some("orca");
     let usage_limit = row.str_at("failure_kind") == Some("usage_limit");
-    if !fact.enabled || (fact.balance && !(route_orca && usage_limit)) {
+    if !fact.enabled || (fact.balance && !(route_orca && usage_limit) && !fact.desktop_handoff(row))
+    {
         let changes = Json::object([
             ("state", Json::from("blocked")),
             ("note", Json::from("未启用本次接续")),

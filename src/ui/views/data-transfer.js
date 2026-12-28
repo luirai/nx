@@ -7,7 +7,7 @@ window.NXDataTransfer = (() => {
   let credentialClear=Promise.resolve();
   const authenticatorKey='authenticator-import';
   let authenticator=null;
-  const filename=()=>`ChatGPTnx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
+  const filename=()=>`nx-${new Date().toLocaleDateString('sv-SE')}.nxbackup`;
   const {failure}=window.NXNotifications;
   function reset(c){
     ticket++;
@@ -146,7 +146,7 @@ window.NXDataTransfer = (() => {
       body=outcome(c,'正在导出','正在加密账号与所选记录…','',true);
       foot=button(c,'正在导出…','export-save',{disabled:true});
     }else if(state.exportStage==='done'){
-      body=outcome(c,'备份已导出','在另一台电脑的 NX 中选择“导入备份”。',`<div class="transfer-file-note surface-card">${c.icon('archive')}<span>${c.esc(state.exportFilename||filename())}</span></div>${packageRows(c)}`);
+      body=outcome(c,'备份已导出','在另一台电脑的 nx 中选择“导入备份”。',`<div class="transfer-file-note surface-card">${c.icon('archive')}<span>${c.esc(state.exportFilename||filename())}</span></div>${packageRows(c)}`);
       foot=button(c,'完成','transfer-finish');
     }else{
       const rows=exportAccounts(c),chosen=rows.filter(a=>state.selected.has(a.email));
@@ -181,7 +181,7 @@ window.NXDataTransfer = (() => {
   function importView(c){
     let body='',foot='';
     if(state.importStage==='choose'){
-      body=`<p class="section-note">从 NX 备份中恢复账号与记录。</p><p class="section-note">选择 .nxbackup 文件后，输入导出时设置的密码。</p>${error()}`;
+      body=`<p class="section-note">从 nx 备份中恢复账号与记录。</p><p class="section-note">选择 .nxbackup 文件后，输入导出时设置的密码。</p>${error()}`;
       foot=button(c,'导入已有凭据','import-credential-open',{secondary:true})+button(c,'选择备份文件','import-file');
     }else if(state.importStage==='unlock'){
       body=`<p class="section-note">输入密码以查看备份内容。</p><div class="transfer-file-note surface-card">${c.icon('archive')}<span>${c.esc(state.file)}</span></div><button class="control secondary control--small" data-action="import-file">重新选择</button><div class="transfer-passwords">${field(c,'backup-unlock','备份密码',state.unlock,'current-password')}</div><p id="transfer-password-help" class="section-note">使用导出这份备份时设置的密码。</p>${error()}`;
@@ -504,14 +504,14 @@ window.NXDataTransfer = (() => {
       body=outcome(c,'正在卸载','正在退出程序并清理应用文件…','',true);
       foot=button(c,'正在卸载…','uninstall-start',{disabled:true});
     }else if(state.uninstallStage==='done'){
-      body=outcome(c,'卸载完成',state.keep?'账号与数据已保留。重新安装到原位置后可继续使用。':'程序及此设备上的 NX 数据已移除。');
+      body=outcome(c,'卸载完成',state.keep?'账号与数据已保留。重新安装到原位置后可继续使用。':'程序及此设备上的 nx 数据已移除。');
       foot=button(c,'关闭','uninstall-finish');
     }else{
       const blocked=state.blocked||!!(c.data.operation||c.data.adding||c.data.reauth||['switching','resuming'].includes(c.data.resume?.phase));
-      body=`<section class="update-identity uninstall-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3><p class="update-version">当前版本 ${c.esc(c.config.version)}</p></section><p class="section-note">卸载后将退出程序，清理应用文件、旧版本与开机启动项。</p><div class="transfer-card surface-card">${option(c,'保留账号与数据','再次安装时可继续使用','keep',state.keep)}</div><p class="section-note ${state.keep?'':'transfer-danger'}">${state.keep?'保留账号、用量记录及设置。':`将删除此设备保存的 ${c.data.accounts.length} 个账号、用量记录及设置。`}</p>${error()}${blocked?'<p class="transfer-error" role="status">请先完成当前的切号、登录或更新。</p>':''}`;
+      body=`<section class="update-identity uninstall-identity">${c.brandMark('update-mark')}<h3 class="update-brand">nx</h3><p class="update-version">当前版本 ${c.esc(c.config.version)}</p></section><p class="section-note">卸载后将退出程序，清理应用文件、旧版本与开机启动项。</p><div class="transfer-card surface-card">${option(c,'保留账号与数据','再次安装时可继续使用','keep',state.keep)}</div><p class="section-note ${state.keep?'':'transfer-danger'}">${state.keep?'保留账号、用量记录及设置。':`将删除此设备保存的 ${c.data.accounts.length} 个账号、用量记录及设置。`}</p>${error()}${blocked?'<p class="transfer-error" role="status">请先完成当前的切号、登录或更新。</p>':''}`;
       foot=button(c,'取消','back',{secondary:true})+button(c,state.keep?'确认卸载':'卸载并删除数据','uninstall-start',{confirm:true,danger:!state.keep,disabled:blocked});
     }
-    return {title:'卸载 ChatGPTnx',body,foot,cls:'transfer-body uninstall-body',footClass:'transfer-footer'};
+    return {title:'卸载 nx',body,foot,cls:'transfer-body uninstall-body',footClass:'transfer-footer'};
   }
   function view(page,c){
     if(!pages.has(page))return null;

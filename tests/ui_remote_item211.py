@@ -382,6 +382,7 @@ def check_key_repeat(browser):
           },5);
         }""")
         for value, end in [('Backspace','touchEnd'), ('Tab','touchCancel')]:
+            page.evaluate('async id=>feed(await records({id}))', 2 if value=='Backspace' else 3)
             key = page.locator(f'#quickBar [data-key="{value}"]').first
             key.scroll_into_view_if_needed()
             box = key.bounding_box()
@@ -389,8 +390,13 @@ def check_key_repeat(browser):
             page.evaluate('sentKeys.length=0')
             cdp.send('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]})
             page.wait_for_timeout(100)
+            assert not page.evaluate('sentKeys')
+            cdp.send('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]})
+            page.wait_for_timeout(50)
             assert page.evaluate('sentKeys.map(k=>k[0])') == [value], (value,box,page.evaluate('sentKeys'))
-            page.wait_for_timeout(570)
+            page.evaluate('sentKeys.length=0')
+            cdp.send('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]})
+            page.wait_for_timeout(730)
             cdp.send('Input.dispatchTouchEvent', {'type':end,'touchPoints':[]})
             page.wait_for_timeout(25)
             sent = page.evaluate('sentKeys')
@@ -971,11 +977,13 @@ def check_feel(browser, output, settings_shots=()):
           const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
           const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
           const tray=document.querySelector('#filmstripTray'),find=tray.querySelector('.window-find');
+          // The final home swing can still be visible while the picker opens.
+          const previousSerial=window.rigFrame?.serial;
           window.switchFrames=[];
           function sample(now){
             const flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
             const stageBox=stage.getBoundingClientRect(),barBox=bar.getBoundingClientRect();
-            const sweep=window.rigFrame?.mode==='picker'&&!switchMotion.hidden;
+            const sweep=window.rigFrame?.mode==='picker'&&rigFrame.serial!==previousSerial&&!switchMotion.hidden;
             const phase=sweep?(rigFrame.ms-160)/1120:null;
             const hand=rigFrame?.hands[0];
             const eyeGaze=eyes.querySelector('.seam-eyes-gaze');
@@ -1123,13 +1131,20 @@ def check_feel(browser, output, settings_shots=()):
         event('Move', (middle+62, comfort-9))
         page.wait_for_timeout(365)
         expect(page.locator('#focusZoom')).to_be_hidden()
+        # Measure the actual browser interval. CDP round trips on a loaded
+        # machine can outlast the 310 ms pause before Python samples the DOM.
+        page.evaluate('''()=>{
+          trackpad.addEventListener('pointermove',e=>window.slowStart=e.timeStamp,{once:true});
+          new MutationObserver(()=>{
+            if(!focusReticle.hidden)window.focusDelay=performance.now()-slowStart;
+          }).observe(focusReticle,{attributeFilter:['hidden']});
+        }''')
         event('Move', (middle+63, comfort-9))
         for i in (64, 65, 66):
             page.wait_for_timeout(36)
             event('Move', (middle+i, comfort-9))
-        page.wait_for_timeout(125)
-        expect(page.locator('#focusZoom')).to_be_hidden()
         wait_for_zoom(page, 2)
+        assert page.evaluate('focusDelay') >= 300
         expect(page.locator('#focusReticle')).to_be_visible()
         event('Move', (middle+115, comfort-8))
         wait_for_zoom(page, 1)
@@ -1675,7 +1690,7 @@ def exercise(browser, output=None):
 def check_theme_and_tray(browser, output=None):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
     try:
-        toggle = page.locator('#homeTheme')
+        pair = page.locator('#homePair')
         gear = page.locator('#homeSettings')
         tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash',
                     'iconDataUrl': fixture_icon('flclash')}
@@ -1713,13 +1728,19 @@ def check_theme_and_tray(browser, output=None):
         })""")
         assert all(icon[2:] == [42, 42, 19, 19, 2] for icon in metrics), metrics
         assert metrics[0][1] == metrics[1][1] and metrics[1][0] - metrics[0][0] == 44, metrics
-        expect(toggle).to_have_attribute('aria-label', '切换到深色')
+        expect(pair).to_have_attribute('aria-label', '添加电脑')
         settle(page.locator('.c-top'))
         photos = []
         check_home_icons()
-        toggle.tap()
+        pair.tap()
+        expect(page.locator('#windowHome #pairLink')).to_be_visible()
+        page.locator('#pairSheet [data-back]').tap()
+        gear.tap()
+        page.locator('#overlaySheet [data-open=appearanceSheet]').tap()
+        page.locator('#theme [data-value=dark]').tap()
+        page.locator('#appearanceSheet [data-back]').tap()
+        page.locator('#overlaySheet [data-back]').tap()
         expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
-        expect(toggle).to_have_attribute('aria-label', '切换到浅色')
         assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == 'dark'
         check_home_icons()
         if output:
@@ -1731,7 +1752,7 @@ def check_theme_and_tray(browser, output=None):
         page.locator('#theme [data-value=light]').tap()
         page.locator('#appearanceSheet [data-back]').tap()
         settings.locator('[data-back]').tap()
-        expect(toggle).to_have_attribute('aria-label', '切换到深色')
+        expect(pair).to_have_attribute('aria-label', '添加电脑')
         expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
 
         page.locator('#windowHome .window-find').tap()
@@ -2215,6 +2236,11 @@ def check_draft_freshness(browser):
         retained()
         status(5,'ready')
         expect(pill).to_contain_text('电脑正在操作')
+        assert page.evaluate('''()=>{
+          const box=n=>n.getBoundingClientRect(),b=box(dynamicPill),e=box(kbdSheet);
+          return b.top>=0&&b.bottom<=e.top&&Math.abs(b.left+b.right-e.left-e.right)<1&&
+            !document.querySelector('#trackpad :is(#dynamicPill,#resumeInput,.toast,.banner)');
+        }''')
         pill.tap()
         recover(3,3,6)
         expect(commit).to_be_enabled()

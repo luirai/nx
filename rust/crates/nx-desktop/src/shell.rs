@@ -702,7 +702,7 @@ pub fn tray_menu(
             action: TrayMenuAction::ToggleAutostart,
         },
         TrayMenuItem {
-            label: "退出 ChatGPTnx".to_owned(),
+            label: "退出 nx".to_owned(),
             enabled: true,
             checked: false,
             action: TrayMenuAction::Quit,

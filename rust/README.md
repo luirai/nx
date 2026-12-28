@@ -1,4 +1,4 @@
-# ChatGPTnx v2.4.0 全 Rust 架构
+# nx v2.4.0 全 Rust 架构
 
 工作区使用 Rust 2021，桌面端用 ruzstd 读取压缩会话（首次离线构建前运行 cargo fetch --locked），所有 crate 均可独立于桌面程序运行测试。v2.4.0 桌面程序使用 Rust 和内嵌的 WebView2 界面。桌面版本由 `crates/nx-desktop/Cargo.toml` 定义，旧版 Python 保留在 v2.3.2。
 
@@ -35,7 +35,7 @@
 
 ## nx-continuation 要点
 
-- **归属**：`classify_ownership("orca", role)` 只把 `structworker` 判为 `orca_native`；`local_bot_home`、`bot_thread`、`external_bot_thread`、`ordinary_chat`、桌面与 CLI 均由 NX 接续；未知角色或派工状态返回 `unknown` + `orca_dispatch_unknown`，`split_client_owned_events` 以同一分类器切分事件。
+- **归属**：`classify_ownership("orca", role)` 只把 `structworker` 判为 `orca_native`；`local_bot_home`、`bot_thread`、`external_bot_thread`、`ordinary_chat`、桌面与 CLI 均由 nx 接续；未知角色或派工状态返回 `unknown` + `orca_dispatch_unknown`，`split_client_owned_events` 以同一分类器切分事件。
 - **`#133` 安全不变量**：
   - `send_once.jsonl` 只追加认领；认领前 `fsync`，崩溃后 `sending` 或已认领的 `queued` 行变为 `failed` + `unresolved`（“发送结果待核实”），不会重发；不完整尾行在下次追加前截断；`manual_ack` / `pre_send_abort` 必须匹配现有 claim 才能释放。
   - 切换前未确认凭据保持待定（`queued` + `orca_credentials_unconfirmed`，原生角色为 `delegated`），不会提前显示“未发送”。

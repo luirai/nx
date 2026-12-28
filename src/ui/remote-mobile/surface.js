@@ -296,22 +296,25 @@ function dynamicPill(actor){
     const width=bounds.width||page.width;
     const wide=surface===pad&&bounds!==page;
     const writing=composing();
-    const paper=writing?pad.getBoundingClientRect():null;
+
     const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
     island.toggleAttribute('data-peel',writing);
     if(!writing)delete island.dataset.compact;
     if(writing){
-      island.toggleAttribute('data-compact',paper.height<62);
-
-      island.style.setProperty('--island-x',paper.left-page.left+paper.width/2+'px');
-      // Anchor inside the touchpad below the editor in either orientation.
-      island.style.setProperty('--island-y',Math.min(page.height,paper.top-page.top+Math.min(paper.height,68))+'px');
-      island.style.setProperty('--island-max',Math.max(0,Math.min(292,paper.width-40))+'px');
+      // Use the stationary layout edge, not the editor's animated scale.
+      // In a split the right pane reserves a compact lane above the editor.
+      const rim=bar.getBoundingClientRect(),top=rim.top-page.top;
+      const bottom=wide?top+40:top+6;
+      island.toggleAttribute('data-compact',wide||bottom-safeTop<68);
+      const center=editor.offsetParent.getBoundingClientRect().left+editor.offsetLeft+editor.offsetWidth/2;
+      island.style.setProperty('--island-x',center-page.left+'px');
+      island.style.setProperty('--island-y',bottom+'px');
+      island.style.setProperty('--island-max',Math.max(0,Math.min(292,rim.width-40))+'px');
       return;
     }
     const center=bounds.width?bounds.left+width/2:page.left+width/2;
     // Keep status and recovery text clear of both the caret and the eyes.
-    const y=landing?$('#homeGrip').getBoundingClientRect().top+7:grip.height&&!wide?grip.top+grip.height/2-2:bounds.top+(wide?8:12);
+    const y=landing?$('#homeGrip').getBoundingClientRect().top+5:grip.height&&!wide?grip.top+grip.height/2-2:wide?$('#bar').getBoundingClientRect().top+8:bounds.top+12;
     island.style.setProperty('--island-x',center-page.left+'px');
     const top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
     island.style.setProperty('--island-y',top+'px');
@@ -361,6 +364,7 @@ function dynamicPill(actor){
     clearTimeout(timer);
     shape.querySelector('.pill-body')?.remove();
     island.removeAttribute('data-folding');
+    pill.querySelector('#resumeInput,#focusZoom,#secondaryHint')?.removeAttribute('id');
     morph?.cancel();peelMotion?.cancel();
     if(!next){
       if(writing&&previous&&!reducedMotion.matches&&!document.hidden){
@@ -392,6 +396,9 @@ function dynamicPill(actor){
     const copy=rich?el('pill-copy'):el('pill-label',next.text,'span');
     if(rich)copy.append(el('pill-app',next.app,'strong'),el('pill-summary',next.text,'span'));
     const body=el(rich?'pill-body rich':'pill-body',null,'span');
+    if(next.key==='input-review')copy.id='resumeInput';
+    if(next.key==='precision')copy.id='focusZoom';
+    if(next.key==='secondary'){copy.id='secondaryHint';copy.classList.add('show')}
     body.append(rich?appArtwork(next.app,next.iconDataUrl,'pill-icon win-icon',next.artwork):icon(next.icon||'info'),copy);
     const mask=el('pill-mask','','span');
     mask.append(body);
@@ -495,6 +502,7 @@ function dynamicPill(actor){
   pill.onpointermove=e=>{
     if(press?.id!==e.pointerId)return;
     if(press.y-e.clientY<24&&Math.abs(press.x-e.clientX)<24)return;
+    if(current?.key==='input-review')return;
     if(!current?.persistent||screen.matches(':fullscreen,.immersive')||isHorizontalSplit($('#work')))dismiss();
   };
   pill.onpointerup=e=>{
@@ -526,7 +534,7 @@ function dynamicPill(actor){
     present();position();
   }).observe(editor,{attributeFilter:['inert','data-folding']});
   const resize=window.ResizeObserver&&new ResizeObserver(position);
-  for(const node of [screen,bar,split,home,pad,tray,$('#stage')])resize?.observe(node);
+  for(const node of [screen,bar,split,home,pad,tray,editor,$('#stage')])resize?.observe(node);
   addEventListener('resize',position);
   bar.addEventListener('seamlayout',position);
   new MutationObserver(position).observe(screen,{attributeFilter:['class','hidden']});
@@ -592,12 +600,18 @@ export function surface(lens){
   function resize(){
     if(measure)return;
     measure=requestAnimationFrame(()=>{
-    measure=0;
-    const v=window.visualViewport;
-    document.body.style.height=(v?.height||innerHeight)+'px';
-    document.body.style.top=(v?.offsetTop||0)+'px';
-    page.style.setProperty('--visible-height',document.body.style.height);
-    page.style.setProperty('--offset',document.body.style.top);
+      measure=0;
+      const v=window.visualViewport;
+      const height=(v?.height||innerHeight)+'px',top=(v?.offsetTop||0)+'px';
+      // Follow the system IME once per frame without a second easing curve.
+      if(document.body.style.height!==height){
+        document.body.style.height=height;
+        page.style.setProperty('--visible-height',height);
+      }
+      if(document.body.style.top!==top){
+        document.body.style.top=top;
+        page.style.setProperty('--offset',top);
+      }
     });
   }
   window.visualViewport?.addEventListener('resize',resize);
@@ -608,7 +622,8 @@ export function surface(lens){
 
   const split=$('split'),work=$('work'),picture=$('stage'),editor=$('kbdSheet');
   const actor=character(page);
-  seamEyes(actor);
+  let bounce;
+  const scenery=seamEyes(actor,()=>paint&&drag?.origin,()=>bounce);
   dynamicPill(actor);
   if(window.ResizeObserver)new ResizeObserver(([entry])=>{
     const height=entry.target.offsetHeight;
@@ -623,7 +638,7 @@ export function surface(lens){
   function reset(){
     actor.drop(paint);paint=0;actor.cancel(drag?.serial);
     for(const animation of rebound)animation.cancel();
-    rebound=[];
+    rebound=[];bounce=null;
     if(drag?.axis==='zoom')lens.finish();
     drag=null;
     work.classList.remove('split-dragging');
@@ -676,6 +691,10 @@ export function surface(lens){
     drag={normal,axis:normal&&!wide&&lens.ready?null:'resize',id:event.pointerId,wide,length,limit,start,base:scale,
       x:event.clientX,y:event.clientY,at:event.timeStamp,
       value:scale,pull:carry,offset:0,velocity:0,stretch:0};
+    if(!wide){
+      const video=$('plane').getBoundingClientRect();
+      drag.origin={picture:rect,video,top:bar.getBoundingClientRect().top};
+    }
     work.style.setProperty('--seam-pull',carry+'px');
     work.classList.add('split-dragging');
     stable();
@@ -723,7 +742,7 @@ export function surface(lens){
     work.style.setProperty('--seam-pull',drag.pull+'px');
     work.style.setProperty('--split-preview-scale',drag.value/scale);
     work.style.setProperty('--split-preview-offset',drag.offset+'px');
-    bar.dispatchEvent(new Event('seamoffset'));
+    scenery.preview(drag);
   }
   split.onpointermove=event=>{
     if(drag?.id!==event.pointerId)return;
@@ -762,13 +781,17 @@ export function surface(lens){
       return i===48?0:(d.pull+(speed+26*d.pull)*t)*Math.exp(-26*t);
     });
     if(d.pull){
-      const frames=samples.map(y=>({transform:'translate3d(0,'+y+'px,0)','--seam-pull':y+'px'}));
+      const frames=samples.map(y=>({transform:'translate3d(0,'+y+'px,0)'}));
       rebound=[bar,pad].map(node=>node.animate(frames,{duration:400}));
+      bounce={drag:d,samples,animation:rebound[0]};
+      rebound.push($('seamEyes').animate(samples.map(y=>({translate:'0 '+(-y/2)+'px'})),{duration:400}));
     }
     const pose='scaleX('+(1.36+.64*d.stretch)+') scaleY('+(1.375+.375*d.stretch)+')';
     rebound.push(mouth.animate([{transform:pose},{transform:'none'}],{duration:230,easing:'cubic-bezier(.22,.7,.18,1)'}));
     const run=rebound;
-    Promise.allSettled(run.map(a=>a.finished)).then(()=>{if(rebound===run){rebound=[];stable()}});
+    Promise.allSettled(run.map(a=>a.finished)).then(()=>requestAnimationFrame(()=>{
+      if(rebound===run){bounce=null;rebound=[];stable()}
+    }));
     stable();
   };
   split.onkeydown=event=>{
@@ -792,7 +815,8 @@ export function surface(lens){
 
 
 const $=s=>document.querySelector(s);
-const isHorizontalSplit=work=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+export const viewportOrientation=()=>matchMedia('(min-aspect-ratio: 23/20)').matches?'landscape':'portrait';
+export const isHorizontalSplit=work=>getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
 
 // The moving sheet is a horizontal segment and two quarter circles. Work in
 // its local coordinates (rotated in landscape), with the flat edge at y = 0.
@@ -843,7 +867,7 @@ function archInset(style){
   return clip.startsWith('inset(')?parseFloat(clip.slice(6))||0:0;
 }
 
-function seamWorld(bar,measure,actor){
+function seamWorld(bar,measure,actor,previewPending,reboundState){
   const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
   const stage=$('#stage'),plane=$('#plane');
   const modes=$('#ambience'),key='nx-mobile-ambience',seed=619;
@@ -934,25 +958,70 @@ function seamWorld(bar,measure,actor){
         rate:.59+rand()*1.36,ray:4.8+rand()*2.8});
       i++;
     }
-    return field;
+    // Batch faint stars by colour and brightness. Their slow twinkle is
+    // shared within each band, while brighter stars keep individual pulses.
+    const bands=new Map();
+    for(const star of field){
+      if(star.mid)continue;
+      const key=star.c+Math.round(star.a*20);
+      if(!bands.has(key))bands.set(key,[]);
+      bands.get(key).push(star);
+    }
+    return {rays:[],bright:field.filter(s=>s.mid),bands:[...bands.values()]};
   }
-  function diffraction(x,y,length,a) {
-    halo(blue,x,y,.34*a,3.6);
+  // Cache the two tapered rays at half-pixel intervals. The star field
+  // stays fixed, so moving the aperture only changes which sprites show.
+  function rays(length){
+    const sprite=document.createElement('canvas');
+    const edge=Math.ceil(9*scale);
+    sprite.width=sprite.height=2*edge;
+    const pen=sprite.getContext('2d'),x=0,y=0;
+    pen.setTransform(scale,0,0,scale,edge,edge);
+    pen.globalCompositeOperation='lighter';
     for (let axis=0;axis<2;axis++) {
       const dx=axis?length*.78:0, dy=axis?0:length;
-      const light=ctx.createLinearGradient(x-dx,y-dy,x+dx,y+dy);
+      const light=pen.createLinearGradient(x-dx,y-dy,x+dx,y+dy);
       for (const [k,c] of [[0,0],[.31,.29],[.5,1],[.69,.29],[1,0]])
         light.addColorStop(k,'rgba(191,225,255,'+c+')');
-      ctx.globalAlpha=a; ctx.fillStyle=light;
+      pen.fillStyle=light;
       const wx=axis?0 : .29, wy=axis ? .27:0;
-      ctx.beginPath();ctx.moveTo(x-dx,y-dy);ctx.lineTo(x+wx,y+wy);
-      ctx.lineTo(x+dx,y+dy);ctx.lineTo(x-wx,y-wy);ctx.fill();
+      pen.beginPath();pen.moveTo(x-dx,y-dy);pen.lineTo(x+wx,y+wy);
+      pen.lineTo(x+dx,y+dy);pen.lineTo(x-wx,y-wy);pen.fill();
     }
+    return sprite;
+  }
+  function diffraction(x,y,length,a){
+    const margin=10;
+    if(y>box.h+margin||x>box.w+margin||
+       (x>box.l+margin&&x<box.right-margin&&y>box.top+margin&&y<box.bottom-margin))return;
+    halo(blue,x,y,.34*a,3.6);
+    const key=round(length*2);
+    const sprite=stars.rays[key]??=rays(key/2);
+    halo(sprite,x,y,a,sprite.width/(2*scale));
   }
   function firmament(t) {
-    for (const s of stars) {
+    for(const band of stars.bands){
+      const first=band[0];
+      const brightness=first.a*(.96+.04*sin(first.rate*t+first.phase));
+      ctx.fillStyle=first.c;
+      ctx.beginPath();
+      for(const s of band){
+        const visibility=clearAir(s.x,s.y);
+        if(visibility<1){
+          ctx.globalAlpha=brightness;ctx.fill();
+          point(s.x,s.y,s.d,s.c,brightness*visibility);
+          ctx.beginPath();
+          continue;
+        }
+        ctx.moveTo(s.x+s.d/2,s.y);
+        ctx.arc(s.x,s.y,s.d/2,0,TAU);
+      }
+      ctx.globalAlpha=brightness;
+      ctx.fill();
+    }
+    for (const s of stars.bright) {
       const pulse=sin(s.rate*t+s.phase)*.72+.28*cos(2.3*s.rate*t+s.phase);
-      const a=clearAir(s.x,s.y)*s.a*(s.mid ? .87+.24*pulse:.96+.04*pulse);
+      const a=clearAir(s.x,s.y)*s.a*(.87+.24*pulse);
       if (s.primary) diffraction(s.x,s.y,s.ray*(1+.12*pulse),a);
       point(s.x,s.y,s.d,s.c,a);
     }
@@ -1233,8 +1302,20 @@ function seamWorld(bar,measure,actor){
     frame=0;
     if(!box)return;
     if(document.hidden||reducedMotion.matches||bar.closest('.landing'))return layout(null);
-    // A pending paint can precede the resize observer or the last
-    // rebound callback. Sample the actual lip before drawing that frame.
+    // The queued preview projects this frame from the pointer-down bounds.
+    // Avoid drawing the previous frame or reading animated styles first.
+    if(previewPending())return;
+    // WAAPI interpolates the same evenly spaced samples on the compositor.
+    // Read its clock instead of flushing the moving sheet's layout.
+    const bounce=reboundState();
+    if(bounce&&bounce.drag.origin&&bounce.drag.value===bounce.drag.base){
+      const {samples,animation,drag}=bounce;
+      const index=min(48,max(0,(animation.currentTime??400)*.12)),i=floor(index);
+      const pull=samples[i]+((samples[i+1]??0)-samples[i])*(index-i);
+      preview({...drag,pull});
+      return;
+    }
+    // Other animations can precede the resize observer. Sample the actual lip.
     const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),video=plane.getBoundingClientRect();
     if(layoutBox.inset||(box.wide?paper.left:paper.top)!==layoutBox.top||
         max(video.top,picture.top)!==layoutBox.videoTop||min(video.bottom,picture.bottom)!==layoutBox.videoBottom||
@@ -1269,16 +1350,28 @@ function seamWorld(bar,measure,actor){
     scale=dpr;build(reset);
     draw();
   }
-  return {layout};
+  // Preview transforms scale about the stage's top center. Project the
+  // clipped video and lip together without forcing layout after CSS writes.
+  function preview({origin,value,base,offset,pull}){
+    if(!box||box.wide||!origin)return;
+    const {picture:p,video:v,top}=origin,k=value/base,cx=p.left+p.width/2;
+    const paperTop=top+offset+pull,bottom=p.top+p.height*k;
+    layout({...layoutBox,paperTop,top:paperTop+layoutBox.inset,
+      centerY:(bottom+paperTop)/2,gap:paperTop-bottom+layoutBox.inset,
+      videoLeft:cx+(max(v.left,p.left)-cx)*k,videoRight:cx+(min(v.right,p.right)-cx)*k,
+      videoTop:p.top+(max(v.top,p.top)-p.top)*k,videoBottom:p.top+(min(v.bottom,p.bottom)-p.top)*k});
+    if(box&&!frame)draw();
+  }
+  return {layout,preview};
 }
 
-function seamEyes(actor){
+function seamEyes(actor,previewPending,reboundState){
   const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
   const mouth=$('#seamMouth path'),trayMouth=$('#filmstripTray .sh-handle path');
   const homeMouth=$('#homeGrip svg'),header=$('.c-top'),landingPanel=$('#windowHome');
-  const sky=seamWorld(bar,measure,actor);
-  const refresh=$('#refresh'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
+  const sky=seamWorld(bar,measure,actor,previewPending,reboundState);
+  const refresh=$('#refresh'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusReticle');
   let visible=false,dragging=false,wide,gap,centerX,centerY,tap,sleepTimer,shyTimer,asleep=false;
   let curve=0,current,last=0,flash,tracking,peekTimer,previousBlink=0;
   const nodes=[...lids.children];
@@ -1357,7 +1450,7 @@ function seamEyes(actor){
   }
   function reflectExpression(){
     const waiting=refresh.hasAttribute('aria-busy')||!home.classList.contains('live');
-    const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
+    const squint=trackpad.classList.contains('secondary')||trackpad.classList.contains('drag-on');
     const expression=!visible||reducedMotion.matches?'rest':
       bar.dataset.pillMood==='lock'?'locked':
       bar.dataset.pillMood==='search'||screen.classList.contains('media-reconnecting')?'reconnecting':
@@ -1402,7 +1495,7 @@ function seamEyes(actor){
     if(availableGap!==gap)current=null;
     gap=availableGap;
     centerX=wide?paper.left-gap/2:grip.left+grip.width/2;
-    centerY=wide?grip.top-7:paper.top-gap/2;
+    centerY=wide?grip.top+grip.height/2:paper.top-gap/2;
     dragging=work.classList.contains('split-dragging');
     const edgeLength=wide?picture.height:paper.width;
     const paperStyle=getComputedStyle(wide?work:bar,'::before');
@@ -1413,11 +1506,11 @@ function seamEyes(actor){
     const inset=wide?0:archInset(paperStyle);
     actor.patch({wide,invalid:!available,width:bounds.width,height:bounds.height,
       radius,center:centerX-bounds.left,seam:paper.top+inset-bounds.top});
+    const video=$('#plane').getBoundingClientRect();
     bar.toggleAttribute('data-seam-hidden',!available);
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
-    const video=$('#plane').getBoundingClientRect();
     sky.layout(available&&radius>0?{
       videoTop:Math.max(video.top,picture.top),videoLeft:Math.max(video.left,picture.left),
         videoRight:Math.min(video.right,picture.right),paperTop:paper.top,videoBottom:Math.min(video.bottom,picture.bottom),
@@ -1441,9 +1534,8 @@ function seamEyes(actor){
   layout.observe(screen,{attributeFilter:['class','hidden']});
   layout.observe(work,{attributeFilter:['class']});
   bar.addEventListener('seamlayout',queueLayout);
-  bar.addEventListener('seamoffset',measure);
   const expressions=new MutationObserver(reflectExpression);
-  for(const node of [home,trackpad,focus,hint,refresh,bar])expressions.observe(node,{attributeFilter:['class','hidden','aria-busy','data-pill-mood']});
+  for(const node of [home,trackpad,focus,refresh,bar])expressions.observe(node,{attributeFilter:['class','hidden','aria-busy','data-pill-mood']});
   document.addEventListener('fullscreenchange',queueLayout);
   const passive={passive:true,capture:true};
   function look(event){
@@ -1477,7 +1569,7 @@ function seamEyes(actor){
     if(tracking){tracking.until=performance.now()+450;actor.redraw()}
     if(tap?.id!==event.pointerId)return;
     const start=tap;tap=null;
-    if(!visible||dragging||reducedMotion.matches||!inside(event)||
+    if(!visible||dragging&&!wide||reducedMotion.matches||!inside(event)||
        Math.hypot(event.clientX-start.x,event.clientY-start.y)>4||event.timeStamp-start.t>280)return;
     stopShy();
     shyTimer=setTimeout(()=>{
@@ -1492,6 +1584,7 @@ function seamEyes(actor){
   });
   trackpad.addEventListener('zoomrestore',()=>react('wink'));
   actor.mount({render:draw,react,reset,measure:queueLayout,hide:()=>sky.layout(null)});
+  return sky;
 }
 
 export function windowSwitch(close,restoreTarget,enter){
@@ -1609,7 +1702,7 @@ export function windowSwitch(close,restoreTarget,enter){
     const local=r=>({left:r.left-box.left,top:r.top-box.top,width:r.width,height:r.height});
     const rest=actor.context;
     actor.patch({center,seam});
-    s.visualSerial=actor.select({type:'select',origin,app:local(app),frame:local(frame),composing},{
+    s.visualSerial=actor.select({type:'select',origin,home,app:local(app),frame:local(frame),composing},{
       radius,
       render(pose){
         if(s!==session||s.visualSerial!==pose.serial)return;
@@ -1775,7 +1868,11 @@ function createWheel(wheel,track,slides,initial,settle,actor){
     if(blockClick&&e.detail){e.preventDefault();e.stopImmediatePropagation();blockClick=false}
   },{capture:true,signal});
   window.addEventListener('pointercancel',e=>{if(e.pointerId===drag?.id)cancel()},{signal});
-  wheel.addEventListener('lostpointercapture',e=>{if(e.pointerId===drag?.id)cancel()},{signal});
+  // Touch implicitly captures the slide. Its loss bubbles here when the
+  // wheel takes capture, before the wheel's own gotpointercapture.
+  wheel.addEventListener('lostpointercapture',e=>{
+    if(e.target===wheel&&e.pointerId===drag?.id)cancel();
+  },{signal});
   reducedMotion.addEventListener('change',cancel,{signal});
   for(const event of ['blur','orientationchange'])window.addEventListener(event,cancel,{signal});
   document.addEventListener('visibilitychange',cancel,{signal});
@@ -1864,7 +1961,7 @@ export function directory(select,command,actor){
   function mount(atHome){
     if(landing===atHome)return;
     const changing=landing!==undefined;
-    const sharedArch=landing&&!atHome&&innerHeight>=innerWidth;
+    const sharedArch=landing&&!atHome&&viewportOrientation()==='portrait';
     const formerTop=sharedArch?home.getBoundingClientRect().top:0;
     const bar=$('#bar');
     bar.classList.remove('landing-arch-enter');
@@ -2085,7 +2182,10 @@ export function directory(select,command,actor){
     if(count===3||count===4)apps.unshift(apps.pop());
     const initial=apps.findIndex(app=>app.key===activeKey);
     const slides=apps.map((app,i)=>{
-      const slide=button('app-slide','',()=>carousel?.scrollTo(i));
+      const slide=button('app-slide','',()=>{
+        if(slide.getAttribute('aria-pressed')==='true'&&app.items.length===1)enter(app.items[0],slide);
+        else carousel?.scrollTo(i);
+      });
       markArtwork(slide,app.key);
       slide.setAttribute('aria-label',app.name+'，'+app.items.length+(app.key==='display'?' 个屏幕':' 个窗口'));
       slide.append(identity(app.items.find(w=>w.iconPng)||app.items[0]));
@@ -2231,10 +2331,11 @@ export function scanPairing(){
     sequence++;
     stream?.getTracks().forEach(track=>track.stop());
     stream=null;video.srcObject=null;video.hidden=true;start.disabled=false;
-    input.value='';message.hidden=true;
+    input.value='';message.hidden=true;clearPill('scan');
   }
   function report(text){
     message.textContent=text;message.hidden=false;
+    announcePill({key:'scan',text});
   }
   function open(value){
     let url;

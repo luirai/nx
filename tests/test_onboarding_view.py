@@ -81,6 +81,7 @@ class OnboardingViewTests(unittest.TestCase):
         self.assertIn('继续使用当前位置', view)
         self.assertIn('安装到推荐位置', view)
         self.assertIn('D:/ChatGPTnx', view)
+        self.assertIn('<span class="brand-mark"></span>nx</div>', view)
 
     def test_location_screen_requires_the_local_bridge_connection(self):
         connected = self.views['location']

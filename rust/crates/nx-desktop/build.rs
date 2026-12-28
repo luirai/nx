@@ -327,8 +327,8 @@ BEGIN
  BEGIN
   BLOCK "040904B0"
   BEGIN
-   VALUE "ProductName", "ChatGPTnx"
-   VALUE "FileDescription", "ChatGPTnx"
+   VALUE "ProductName", "nx"
+   VALUE "FileDescription", "nx"
    VALUE "OriginalFilename", "ChatGPTnx.exe"
    VALUE "FileVersion", "{version}"
    VALUE "ProductVersion", "{version}"
@@ -515,7 +515,7 @@ fn main() {
         format!("window.NX_BRAND_MARK={brand_mark_json};\nwindow.NX_SUPPORT_QR={support_json};\n");
 
     let html = format!(
-        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>n× · ChatGPTnx</title><style>{css}</style></head>\n<body class=\"live\"><div id=\"app\"></div><script>window.NX_CONFIG=Object.freeze({config_json});\n{brand_block}{js}</script></body></html>"
+        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>nx</title><style>{css}</style></head>\n<body class=\"live\"><div id=\"app\"></div><script>window.NX_CONFIG=Object.freeze({config_json});\n{brand_block}{js}</script></body></html>"
     );
     fs::write(out_dir.join("panel.html"), html.as_bytes())
         .unwrap_or_else(|error| fail(format!("failed to write generated panel HTML: {error}")));

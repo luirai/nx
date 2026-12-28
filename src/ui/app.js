@@ -354,7 +354,7 @@
     return `<section class="card current-card${detail?' detail-overview':''}" data-motion-surface="account-context" data-motion-identity="${esc(a?.email||'')}">${top}${bars(a,detail&&!a.archived)}</section>`;
   }
   function header() {
-    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}ChatGPTnx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
+    return `<header class="header"><div class="brand pywebview-drag-region">${brandMark()}nx${config.demo?'<span class="demo-tag">演示</span>':''}</div>${tool('phone','remote','远程连接')}${tool('chart','usage-all','用量总览与分账号')}${tool('settings','settings','设置')}</header>`;
   }
   function relayButton(a=relay()) {
     if (!data.accounts.length) return '';
@@ -364,8 +364,8 @@
     const exhausted=data.accounts.filter(item=>item.email!==data.current);
     const waiting=exhausted.length>0&&exhausted.every(item=>displayWindows(item).some(w=>w.used>=100));
     if (!a) return `<button class="relay" data-action="refresh" ${disabled()}><span><strong class="relay-label">${icon('baton')}等待可用接力账号</strong><small>${waiting?'等待额度恢复 · 点击刷新':'点击刷新账号额度'}</small></span>${icon('refresh')}</button>`;
-    const choice=data.settings.relay_pick===a.email?'已指定一次':'自动推荐';
-    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，${choice}，切换到${esc(name(a))}"><span><span class="relay-heading"><strong class="relay-label">${icon('baton')}下一棒 · ${esc(name(a))}</strong><span>${choice}</span></span><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
+    const choice=data.settings.relay_pick===a.email?'已指定一次，':'';
+    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，${choice}切换到${esc(name(a))}"><span><strong class="relay-label" title="${esc(name(a))}">${icon('baton')}下一棒 · ${esc(name(a))}</strong><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
   }
   function accountRow(a) {
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
@@ -433,6 +433,9 @@
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
     const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
     if(data.last_error){
+      const id=data.last_error.id;
+      if(id&&[data.last_result,...(data.recent_results||[])].some(result=>
+        result?.id===id&&result.code==='handoff_unverified'))return null;
       const error=data.last_error, isCodex=data.codex_download_result?.id===error.id;
       return entry('error:'+(error.id||error.error_code||'operation'),statusBar({
         text:isCodex?codexFailure(error):failure(error),tone:'error',action:isCodex?error.kind:undefined,
@@ -1233,7 +1236,7 @@
         if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(failure(error,'保存失败'));
         else if(switchingAccount&&error?.operation_id){
           dismiss('error:'+error.operation_id);
-          if(error.code==='handoff_unverified')return error;
+          if(error.code==='handoff_unverified')return null;
           presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning');
         }else if(isRefresh(method))notifyRefreshResult(error??{ok:false});
         else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
@@ -1364,7 +1367,7 @@
         }
         else if(!done.ok){
           dismiss('error:'+done.id);
-          presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning');
+          if(done.code!=='handoff_unverified')presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning');
         }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
@@ -1596,12 +1599,7 @@
     if(ui.page!=='confirm'&&ui.page!=='add')show('confirm',target);
     ui.submittedEpoch=navigation.ticket();
     const method=ui.switchKind==='relay'?'relay':'switch';
-    let r=await actionFrom(source,method,target);
-    if(r?.code==='handoff_unverified'&&r.operation_id&&navigation.current(ui.submittedEpoch)){
-      const force=await confirmInPanel('检测到运行中任务暂未确认可接续。强制切换可能中断当前任务，且不会自动接续。可等任务结束后再试。','暂不切换','仍强制切换');
-      if(!force||!navigation.current(ui.submittedEpoch)||busy())return;
-      r=await actionFrom(source,method,target,r.operation_id);
-    }
+    const r=await actionFrom(source,method,target);
     if(r?.already_current||r?.committed){
       clearSwitchProgress();
       if(navigation.current(ui.submittedEpoch))closeSheet();

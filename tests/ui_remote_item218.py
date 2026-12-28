@@ -102,6 +102,36 @@ def collisions(page):
     print('20,000 segments, independent bisection', counts)
 
 
+def home_settings(browser, folder):
+    for theme in ('light','dark'):
+        context,page,errors=setup(browser,theme,reduced_motion='no-preference',appearance=theme)
+        try:
+            panel=page.locator('#windowHome')
+            bounds=panel.bounding_box()
+            grip=panel.locator('#homeGrip').bounding_box()
+            assert abs(grip['y']+grip['height']/2-bounds['y']-17)<.1
+            page.locator('#homeSettings').tap()
+            for name in ('overlaySheet','appearanceSheet'):
+                sheet=panel.locator('#'+name)
+                expect(sheet).to_be_visible()
+                sheet.evaluate('el=>Promise.all(el.getAnimations().map(a=>a.finished))')
+                assert sheet.bounding_box()==bounds
+                assert panel.locator('#homeGrip').bounding_box()==grip
+                title=sheet.locator('.sh-head h2').bounding_box()
+                assert title['y']-(grip['y']+grip['height'])>=12, (title,grip)
+                expect(sheet).to_have_css('border-top-left-radius','0px')
+                expect(panel.locator('.window-find')).to_be_hidden()
+                expect(page.locator('#seamEyes')).to_be_visible()
+                assert sheet.locator('.sh-handle').evaluate("el=>getComputedStyle(el,'::before').content==='none'")
+                if name=='overlaySheet':
+                    if folder:
+                        shoot(page).save(folder/f'25-home-settings-single-sheet-{theme}.png')
+                    sheet.locator('[data-open=appearanceSheet]').tap()
+            assert not errors,errors
+        finally:
+            context.close()
+
+
 def check_entry(browser, mode):
     context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
@@ -161,6 +191,54 @@ def check_entry(browser, mode):
         assert worst['error'] < .01, worst
         assert samples[-1]['inset'] == 0, samples[-1]
         assert len(moving) >= 3 and not errors, (len(moving), errors)
+    finally:
+        context.close()
+
+
+def viewport_layout(browser, folder):
+    context,page,errors=setup(browser,'dark')
+    try:
+        stage(page)
+        mouth=page.locator('#seamMouth').bounding_box()
+        assert abs(mouth['y']+mouth['height']/2-page.locator('#bar').bounding_box()['y']-17)<.1
+        for width,height in ((844,390),(1180,820),(1280,760),(1280,800),(820,1180),(800,800),(920,800),(919,800)):
+            page.set_viewport_size(dict(width=width,height=height))
+            wide=width*20>=height*23
+            expect(page.locator('#split')).to_have_attribute('aria-orientation','vertical' if wide else 'horizontal')
+            page.wait_for_timeout(370)
+            def bounds():
+                return page.evaluate("""()=>{
+                  const rect=id=>document.getElementById(id).getBoundingClientRect();
+                  const s=rect('stage'),p=rect('trackpad'),b=rect('inputBar');
+                  return [s.right<=p.left+1,s.bottom<=p.top+1,b.right<=innerWidth+1,
+                    b.bottom<=innerHeight+1,p.width>0,p.height>0,b.width>0,
+                    document.documentElement.scrollWidth<=innerWidth];
+                }""")
+            checks=bounds()
+            assert all([checks[0 if wide else 1],*checks[2:]]),(width,height,checks)
+            if wide:
+                box=page.locator('#split').bounding_box()
+                bar=page.locator('#bar').bounding_box()
+                eyes=page.locator('#seamEyes').bounding_box()
+                assert abs(eyes['y']+eyes['height']/2-box['y']-box['height']/2)<1
+                assert 14<=bar['x']-eyes['x']-eyes['width']/2<=18
+                if width>=900:
+                    assert abs(width-bar['x']-min(400,max(320,width*.32)))<1,(width,bar)
+                if (width,height)==(1280,760) and folder:
+                    page.locator('#split').blur()
+                    page.screenshot(path=folder/'26-tablet-landscape-split-dark.png')
+                x,y=box['x']+box['width']/2,box['y']+box['height']/2
+                before=page.locator('#stage').bounding_box()['width']
+                page.mouse.move(x,y)
+                page.mouse.down()
+                page.mouse.move(x-60,y,steps=6)
+                page.mouse.up()
+                page.wait_for_timeout(350)
+                assert page.locator('#stage').bounding_box()['width']<before-10
+                assert all(bounds()[2:])
+                page.locator('#split').press('End')
+                page.wait_for_timeout(350)
+        assert not errors,errors
     finally:
         context.close()
 
@@ -331,7 +409,7 @@ def appearance(browser, folder=None):
                 rect = page.locator(selector).bounding_box()
                 return rect['y'] + rect['height']/2
             assert 12 <= page.locator('#windowHome').bounding_box()['y'] - center('#seamEyes') <= 16
-            assert abs(center('#homeGrip') - center('#windowHome .window-find')) < 1
+            assert abs(center('#homeGrip') - page.locator('#windowHome').bounding_box()['y'] - 17) < .1
             def positions():
                 return [el.evaluate('n=>n.getBoundingClientRect().toJSON()') for el in (dock, wheel)]
             capture('24-home-character-bar')
@@ -341,7 +419,7 @@ def appearance(browser, folder=None):
             expect(page.locator('#dynamicPill canvas')).to_be_visible()
             expect(dock).to_have_css('opacity','0')
             capture('24-home-notification')
-            assert abs(center('#islandShape') - center('#homeGrip')) < 1
+            assert abs(page.locator('#islandShape').bounding_box()['y'] - (center('#homeGrip') - 2)) < 1
             assert before == positions(), (before, positions())
             assert page.locator('#dynamicPill').bounding_box()['y']>=page.locator('#windowHome').bounding_box()['y']
             page.locator('#dynamicPill').press('Escape')
@@ -386,7 +464,7 @@ def appearance(browser, folder=None):
 
 
 def optical_masks(browser):
-    for width,height in [(390,844),(844,390)]:
+    for width,height in [(390,844),(844,390),(1280,760)]:
         context,page,errors=setup(browser,'dark',width=width,height=height,reduced_motion='no-preference')
         try:
             home="""()=>seamScenery.hidden&&seamScenery.width===0&&
@@ -473,6 +551,8 @@ if __name__ == '__main__':
         output = Path(sys.argv[2]) if len(sys.argv)>2 else None
         if output:
             output.mkdir(parents=True,exist_ok=True)
+        viewport_layout(chrome, output)
+        home_settings(chrome, output)
         appearance(chrome, output)
         cosmos(chrome, output)
         for mode in ('rain', 'snow', 'stars'):

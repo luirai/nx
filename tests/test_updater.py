@@ -20,19 +20,21 @@ def fixture_release(content, tag='v1.4'):
 
 
 class UpdateTests(unittest.TestCase):
-    def test_renamed_owner_must_match_release_from_numeric_endpoint(self):
-        from nx.updater import API
+    def test_repository_rename_keeps_numeric_endpoint_and_asset(self):
+        from nx.updater import API, REPOSITORY
+        self.assertEqual(REPOSITORY, 'luirai/nx')
         self.assertEqual(API, 'https://api.github.com/repositories/1390625230/releases/latest')
-        doc = fixture_release(b'x' * 1024)
-        doc['url'] = doc['url'].replace('luirai', 'new-owner')
-        with self.assertRaises(UpdateError):
-            release_asset(doc, '1.3')
-        asset = doc['assets'][0]
-        asset['browser_download_url'] = asset['browser_download_url'].replace('luirai', 'new-owner')
-        self.assertTrue(release_asset(doc, '1.3')['available'])
-        doc['url'] = doc['url'].replace('ChatGPTnx', 'other')
-        with self.assertRaises(UpdateError):
-            release_asset(doc, '1.3')
+        for repo in ('luirai/nx', 'luirai/ChatGPTnx'):
+            raw = json.dumps(fixture_release(self.content)).replace('luirai/ChatGPTnx', repo)
+            doc = json.loads(raw)
+            self.assertTrue(release_asset(dict(doc, repository_id=1390625230), '1.3')['available'])
+            for bad in (dict(doc, repository_id=1390625231),
+                        json.loads(raw.replace('luirai', 'new-owner')),
+                        json.loads(raw.replace(repo, 'luirai/other')),
+                        json.loads(raw.replace('ChatGPTnx.exe', 'nx.exe')),
+                        json.loads(raw.replace(repo, 'luirai/other', 1))):
+                with self.assertRaises(UpdateError):
+                    release_asset(bad, '1.3')
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -94,6 +96,21 @@ class UpdateTests(unittest.TestCase):
         self.assertGreater(version_key('v1.4'), version_key('1.3.9'))
         for value in ('1.4-beta','latest','1.3/../../x','-1.3'):
             with self.assertRaises(UpdateError):version_key(value)
+
+    def test_download_redirect_preserves_repository_tag_and_asset(self):
+        from urllib.request import Request
+        from nx.updater import ReleaseRedirect
+        original = self.document['assets'][0]['browser_download_url']
+        renamed = original.replace('luirai/ChatGPTnx', 'luirai/nx')
+
+        def redirect(url):
+            return ReleaseRedirect().redirect_request(Request(original), None, 301, '', {}, url)
+
+        self.assertEqual(redirect(renamed).full_url, renamed)
+        for url in (renamed.replace('luirai', 'other'), renamed.replace('ChatGPTnx.exe', 'nx.exe'),
+                    renamed.replace('v1.4', 'v1.5')):
+            with self.assertRaises(UpdateError):
+                redirect(url)
 
     def test_untrusted_assets_and_redirects_are_rejected(self):
         for url in ('http://github.com/file','https://github.com@evil.test/file',

@@ -42,11 +42,6 @@ function note(text,persistent=false){
 const themeKey='nx-mobile-appearance';
 const theme=matchMedia('(prefers-color-scheme: dark)');
 const themeChoice=segmentedChoice($('#theme'),applyTheme);
-const themeButton=$('#homeTheme');
-themeButton.onclick=()=>{
-  const next=document.documentElement.dataset.appearance==='dark'?'light':'dark';
-  themeChoice.set(next);applyTheme(next);
-};
 function applyTheme(choice){
   try{localStorage.setItem(themeKey,choice)}catch{}
   syncTheme();
@@ -55,13 +50,6 @@ function syncTheme(){
   $('#themeName').textContent=$('#theme [aria-checked=true]').textContent;
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
-  if(themeButton.dataset.appearance!==next){
-    themeButton.dataset.appearance=next;
-    themeButton.title=next==='dark'?'切换到浅色':'切换到深色';
-    themeButton.setAttribute('aria-label',themeButton.title);
-    themeButton.replaceChildren(icon(next==='dark'?'sun':'moon'));
-    motion(themeButton.firstChild,[{opacity:.55,transform:'rotate(-12deg)'},{opacity:1,transform:'none'}],'--dur-ui');
-  }
   if(root.dataset.appearance===next)return;
   root.dataset.appearance=next;
   // Keep the live picture at its original brightness during a theme change.
@@ -687,8 +675,7 @@ async function startPairing(attempt){
     const proof=await api('pair',{ticket:attempt.ticket,proof:attempt.proof});
     if(!currentScan(attempt))return;
     if(!proof.ok){
-      const id=String(proof.id),split=Math.ceil(id.length/2);
-      boot.show('pairing','',id.slice(0,split)+' '+id.slice(split));
+      boot.show('pairing');
       while(currentScan(attempt)){
         await new Promise(r=>setTimeout(r,900));
         if(!currentScan(attempt))return;

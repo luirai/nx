@@ -4,7 +4,7 @@ window.NXRemote = (() => {
   const desktopLabels = {
     connecting:['正在读取设备',''],
     switching:['正在切换账号',''],
-    package:['远程组件缺失','重新安装 ChatGPTnx。']
+    package:['远程组件缺失','重新安装 nx。']
   };
   const routeLabels = {
     relay_empty:['配置中继地址','请先在自有服务器上部署自托管 HTTPS 中继服务。'],

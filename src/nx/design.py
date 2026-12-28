@@ -2,7 +2,7 @@
 
 PANEL_CONFIG = {
     'id': 'relay',
-    'name': 'ChatGPTnx · Relay',
+    'name': 'nx',
     'mode': 'tray',
     'background': '#ffffff',
     'radius': 16,

@@ -1,6 +1,6 @@
 import {el, button} from './control.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
-import {motion} from './surface.js?v=__NXV__';
+import {announcePill,clearPill,motion} from './surface.js?v=__NXV__';
 import {EmblaCarousel} from './vendor.js?v=__NXV__';
 
 const keyGroups = [
@@ -168,7 +168,7 @@ function shortcutRail(viewport) {
     dragged = false;
   });
   viewport.addEventListener('pointermove', event => {
-    if (down?.pointerId === event.pointerId && Math.abs(event.clientX - down.clientX) > 6)
+    if (down?.pointerId === event.pointerId && Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) > 8)
       dragged = true;
   });
   viewport.addEventListener('click', event => {
@@ -238,6 +238,8 @@ export function shortcuts(execute) {
   const supported = item => item.kind === 'text' || caps.customKeys ||
     (caps.extendedKeys ? legacyKeys : basicKeys).has(item.value);
   function message(text) {
+    if(text)announcePill({key:'shortcut',text});
+    else clearPill('shortcut');
     status.textContent = text;
     status.hidden = !text;
   }

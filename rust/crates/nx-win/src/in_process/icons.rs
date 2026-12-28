@@ -1802,7 +1802,7 @@ mod tests {
         assert!(artwork.tray_path("HUAWEI Drive").is_none());
         assert!(
             artwork
-                .notification(r"D:\Tools\ChatGPTnx\ChatGPTnx.exe")
+                .notification(r"C:\Example\Apps\ChatGPTnx.exe")
                 .is_empty()
         );
         assert!(

@@ -17,7 +17,7 @@ from sync_mobile_assets import sync_public
 
 
 @contextmanager
-def workspace(browser, theme='light', reduced='no-preference', scale=1, *, enter=True, batch3=False):
+def workspace(browser, theme='light', reduced='no-preference', scale=2, *, enter=True, batch3=False):
     """Serve the ordinary remote page with synthetic windows and JPEG frames."""
     with fixture(True) as host:
         host.paths.resources = host.paths.data / 'resources'
@@ -122,8 +122,9 @@ def choose(page, name, target, *, open_picker=False):
     if open_picker:
         page.locator('#pick').tap()
     tile = page.locator(f'#choices .app-slide[aria-label^="{name}"]')
-    tile.tap()
-    expect(tile).to_have_attribute('aria-pressed', 'true')
+    if tile.get_attribute('aria-pressed')!='true':
+        tile.tap()
+        expect(tile).to_have_attribute('aria-pressed', 'true')
     page.locator(f'#choices [data-target="{target}"]').tap()
 
 
@@ -151,7 +152,7 @@ def wait_for_zoom(page, scale):
     page.wait_for_function("""scale=>{
       const plane=document.querySelector('#plane');
       return new DOMMatrix(getComputedStyle(plane).transform).a===scale&&
-        (scale!==1||document.querySelector('#focusZoom').hidden);
+        (scale!==1||!document.querySelector('#focusZoom'));
     }""", arg=scale)
 
 
@@ -401,11 +402,11 @@ def seam_geometry(page, wide=False):
       const a=first.getBoundingClientRect(),b=second.getBoundingClientRect();
       const gap=wide?bar.left-stage.right:bar.top-stage.bottom;
       if(wide){
-        return Math.abs(gap-24)<.2&&Math.abs(eyes.left+eyes.right-stage.right-bar.left)<.3&&
+        return Math.abs(gap-32)<.2&&Math.abs(eyes.left+eyes.right-stage.right-bar.left)<.3&&
           Math.abs(eyes.left+eyes.right-grip.left-grip.right)<.3&&
-          Math.abs(eyes.top+eyes.height/2-grip.top+7)<.2&&b.left-a.right>5&&
-          Math.abs(parseFloat(getComputedStyle(first).width)-4.8)<.1&&
-          Math.abs(a.top-b.top)<.1&&a.left-stage.right>3&&bar.left-b.right>3&&a.bottom<grip.top;
+          Math.abs(eyes.top+eyes.height/2-grip.top-grip.height/2)<.2&&b.left-a.right>5&&
+          Math.abs(parseFloat(getComputedStyle(first).width)-7.5)<.1&&
+          Math.abs(a.top-b.top)<.1&&a.left-stage.right>1&&bar.left-b.right>1&&a.bottom<rect('seamMouth').top;
       }
       const dy=window.rigFrame?.mode==='sheet_drag'?rigFrame.eyes.dy:0;
       return Math.abs(dy)<=4&&a.top>stage.bottom+3&&bar.top>a.bottom+3&&gap>=24&&gap<=28&&Math.abs(eyes.top+eyes.bottom-stage.bottom-bar.top)<.3&&

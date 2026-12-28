@@ -319,6 +319,8 @@ def realtime(browser):
             print(kind, len(intervals), 'RAF mean', round(statistics.mean(intervals), 3),
                   'P95', p95(intervals), 'gaps >1.5x', sum(t>1.5*typical for t in intervals),
                   'actor calls', len(costs), 'P95 ms', p95(costs), 'nested layouts', forced)
+            if kind == "split":
+                assert forced == 0, (kind, forced)
             assert p95(costs) <= 2, (kind, p95(costs))
         assert not errors, errors
     finally:

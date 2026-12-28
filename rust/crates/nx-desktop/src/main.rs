@@ -102,7 +102,7 @@ fn launch_redirect(target: &Path, args: &[String]) -> i32 {
     let rewritten = match lifecycle::redirect_launch_args(args, target) {
         Ok(rewritten) => rewritten,
         Err(error) => {
-            eprintln!("ChatGPTnx 无法准备定位目标启动参数：{error}");
+            eprintln!("nx 无法准备定位目标启动参数：{error}");
             return 1;
         }
     };
@@ -115,7 +115,7 @@ fn launch_redirect(target: &Path, args: &[String]) -> i32 {
     {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
-            eprintln!("ChatGPTnx 无法启动定位目标：{error}");
+            eprintln!("nx 无法启动定位目标：{error}");
             1
         }
     }
@@ -150,8 +150,8 @@ fn run(args: &[String]) -> i32 {
     }
     if options.help {
         println!(
-            "ChatGPTnx {PRODUCT_VERSION}\n\
-             usage: ChatGPTnx [--once | --uninstall | --home DIR | --bridge-check | --version | --help]"
+            "nx {PRODUCT_VERSION}\n\
+             usage: ChatGPTnx.exe [--once | --uninstall | --home DIR | --bridge-check | --version | --help]"
         );
         return 0;
     }
@@ -210,7 +210,7 @@ fn run(args: &[String]) -> i32 {
             match lifecycle::handle_duplicate_launch(&root, &options, &mut tray) {
                 Ok(outcome) => {
                     if options.uninstall && !outcome.uninstall_written {
-                        eprintln!("ChatGPTnx 无法写入卸载请求。");
+                        eprintln!("nx 无法写入卸载请求。");
                         return 1;
                     }
                     0
@@ -243,7 +243,7 @@ fn run(args: &[String]) -> i32 {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        eprintln!("ChatGPTnx 无法完成旧数据迁移：{error}");
+                        eprintln!("nx 无法完成旧数据迁移：{error}");
                         port.release(handle);
                         return 1;
                     }
@@ -383,7 +383,7 @@ fn run(args: &[String]) -> i32 {
             1
         }
         Err(code) => {
-            eprintln!("ChatGPTnx 无法创建单实例锁（错误 {code}）。");
+            eprintln!("nx 无法创建单实例锁（错误 {code}）。");
             1
         }
     }

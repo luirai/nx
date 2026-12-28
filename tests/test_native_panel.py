@@ -187,7 +187,7 @@ class PanelTests(unittest.TestCase):
         bridge = desktop.Bridge(SimpleNamespace(), self.host)
         with patch.object(desktop.os, 'startfile', create=True) as open_url:
             self.assertTrue(bridge.open_github()['ok'])
-        open_url.assert_called_once_with('https://github.com/luirai/ChatGPTnx')
+        open_url.assert_called_once_with('https://github.com/luirai/nx')
 
     def test_shape_also_works_without_dwm_library(self):
         del self.dlls.dwmapi
@@ -390,7 +390,7 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(self.host.visible)
         service.stop.set.assert_not_called()
         self.form.Hide.assert_not_called()
-        self.host.icon.notify.assert_called_once_with('请等待安装完成', 'ChatGPTnx')
+        self.host.icon.notify.assert_called_once_with('请等待安装完成', 'nx')
         # Alt+F4 is vetoed instead of ending the bootstrap.
         self.assertFalse(self.host.on_closing())
         self.assertFalse(self.host.closing)
@@ -428,7 +428,7 @@ class PanelTests(unittest.TestCase):
         self.host.quit()
         self.assertFalse(self.host.closing)
         service.stop.set.assert_not_called()
-        self.host.icon.notify.assert_called_once_with('请等待安装完成', 'ChatGPTnx')
+        self.host.icon.notify.assert_called_once_with('请等待安装完成', 'nx')
 
     def test_folder_dialog_starts_at_an_existing_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -50,10 +50,6 @@
 }
 #bootState { margin: 0; font-size: clamp(22px,6.7vw,28px); font-weight: 650; line-height: 1.35; }
 #bootHint { max-width: 23em; margin: 14px auto 0; color: var(--secondary); font-size: clamp(15px,4.3vw,18px); text-wrap: balance; }
-#bootPair {
-  display: block; font: 600 clamp(22px,7.3vw,35px)/1.25 system-ui,sans-serif;
-  font-variant-numeric: tabular-nums; margin: 28px 0; letter-spacing: .04em; overflow-wrap: anywhere;
-}
 #startup form { margin: 0; padding: 0; }
 #bootRetry {
   display: inline-flex; align-items: center; justify-content: center; gap: 11px; margin-top: clamp(22px,6vh,48px);
@@ -92,10 +88,9 @@
   #bootPanel { padding-top: 44px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
   #bootState { font-size: 22px; }
   #bootHint { margin-top: 8px; font-size: 15px; }
-  #bootPair { margin: 14px 0; font-size: 24px; }
   #bootRetry { margin-top: 12px; }
 }
-@media (orientation: landscape) and (min-width: 560px) and (max-height: 540px) {
+@media (min-aspect-ratio: 23/20) {
   #startup section { flex-direction: row; }
   #bootBrand { flex-basis: 36%; padding-left: env(safe-area-inset-left); }
   #bootPanel {
@@ -119,7 +114,6 @@
     <div id="bootPanel">
       <div role="status" aria-live="polite" aria-atomic="true">
         <h1 id="bootState">正在连接电脑</h1>
-        <strong hidden class="pair-code" id="bootPair"></strong>
         <p id="bootHint"></p>
         <small hidden id="bootCode"></small>
       </div>
@@ -139,7 +133,7 @@
     capability:['浏览器不支持远控','请更新浏览器，或换一个浏览器打开。'],
     ended:['请重新扫码','本次授权已失效，请扫描电脑端的新二维码。'],
     missing:['扫码连接电脑','打开电脑端的「远程连接」，用手机扫描二维码。', '重试'],
-    pairing:['核对确认码','号码一致后，在电脑上允许连接']
+    pairing:['请在电脑端点击允许配对','']
   };
   var mode=shell.getAttribute('data-state'), timer, loaded=false;
   // A browser's own dark chrome need not imply a dark site preference.
@@ -153,8 +147,8 @@
   function canMove(){
     return shell.animate&&window.matchMedia&&matchMedia('(prefers-reduced-motion: no-preference)').matches;
   }
-  function show(state,code,number){
-    var value=states[state]||states.network, pair=document.getElementById('bootPair');
+  function show(state,code){
+    var value=states[state]||states.network;
     var screen=document.getElementById('screen');
     if(screen){
       screen.setAttribute('inert','');
@@ -168,8 +162,6 @@
     var heading=document.getElementById('bootState'),hint=document.getElementById('bootHint');
     if(heading.textContent!==value[0])heading.textContent=value[0];
     if(state!=='retrying'&&hint.textContent!==value[1])hint.textContent=value[1];
-    pair.hidden=!number;
-    pair.textContent=number||'';
     if(changed&&canMove()){
       heading.parentNode.animate([{opacity:.42,transform:'translateY(8px)'},{opacity:1,transform:'translateY(0)'}],
         {duration:300,easing:'cubic-bezier(.18,.86,.28,1.2)'});
@@ -199,7 +191,6 @@
       var screen=document.getElementById('screen');
       var from=canMove()&&screen.classList.contains('landing')&&document.getElementById('bootArt').getBoundingClientRect();
       shell.hidden=true;
-      document.getElementById('bootPair').textContent='';
       screen.removeAttribute('inert');
       screen.hidden=false;
       if(!from||!from.width)return;
@@ -209,7 +200,7 @@
       var x=from.left+from.width/2-to.left-to.width/2, y=from.top+from.height*13/32-to.top-to.height/2;
       logo.animate([{transform:'translate('+x+'px,'+y+'px) scale('+from.width/to.width+')'},{transform:'none'}],
         {duration:480,easing:'cubic-bezier(.19,.84,.25,1.06)'});
-      ['deviceIntro','homeTheme','homeSettings','appList'].forEach(function(id){
+      ['deviceIntro','homePair','homeSettings','appList'].forEach(function(id){
         document.getElementById(id).animate([{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'translateY(0)'}],
           {duration:320,delay:id==='appList'?50:140,fill:'backwards',easing:'cubic-bezier(.2,.77,.24,1)'});
       });
@@ -258,7 +249,7 @@
 </svg>
         <span id="deviceIntro"><strong id="deviceName">电脑</strong><small><span class="dot"></span><span id="deviceRoute">连接中</span></small></span>
       </button>
-      <div class="home-actions"><button id="homeTheme" class="icon-button" type="button" aria-label="切换外观"></button>
+      <div class="home-actions"><button id="homePair" class="icon-button" type="button" data-open="pairSheet" aria-label="添加电脑" aria-haspopup="dialog" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button>
       <button id="homeSettings" class="icon-button" type="button" data-open="overlaySheet" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button></div>
       <button id="pick" aria-label="选择窗口" aria-controls="filmstripTray" aria-haspopup="dialog" aria-expanded="false">
         <span id="activeIcon" aria-hidden="true"></span>
@@ -306,8 +297,6 @@
         </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
-        <span id="focusZoom" aria-hidden="true" hidden>2.0×</span>
-        <span id="secondaryHint" aria-hidden="true">右键</span>
         <span id="padRipple" aria-hidden="true"></span>
         <canvas id="edgeWheelLeft" class="edge-wheel" data-side="left" aria-hidden="true"></canvas>
         <canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true"></canvas>
@@ -355,7 +344,7 @@
     <div class="sh-body">
       <button id="choosePhoto" type="button">照片<i data-icon="launch"></i></button>
       <button id="chooseFile" type="button">文件<i data-icon="launch"></i></button>
-      <div id="fileStatus" role="status" hidden></div>
+      <div id="fileStatus" class="sr-only" hidden></div>
       <div id="transferList"></div>
     </div>
   </section>
@@ -409,7 +398,7 @@
   </section>
   <section class="overlay-sheet" id="connectionSheet" role="dialog" aria-modal="true" aria-labelledby="connectionTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="connectionTitle">电脑与连接</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
+    <header class="sh-head"><h2 id="connectionTitle">电脑与连接</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="添加电脑" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
       <section class="computers" aria-labelledby="pairedTitle">
         <h3 class="section-label" id="pairedTitle">配对设备</h3>
@@ -447,16 +436,16 @@
   </section>
   <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="pairTitle">扫码重连或配对</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
+    <header class="sh-head"><h2 id="pairTitle">添加电脑</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
-      <p>扫描电脑端「远程连接」中的二维码。也可以用系统相机扫码后打开链接。</p>
+      <p>扫描电脑端「远程连接」中的二维码，或粘贴配对链接。</p>
       <video id="scanPreview" playsinline muted hidden></video>
       <button class="btn-brand" id="startScan" hidden><span>打开相机</span></button>
       <form class="scan-form" id="scanForm">
         <input id="pairLink" type="url" aria-label="配对链接" placeholder="粘贴配对链接" autocomplete="off" required>
-        <button class="btn-soft">打开</button>
+        <button class="btn-soft">配对</button>
       </form>
-      <p id="scanMessage" class="inline-error" role="status" hidden></p>
+      <p id="scanMessage" class="sr-only" hidden></p>
     </div>
   </section>
     <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
@@ -483,7 +472,7 @@
           </div>
           <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut">取消</button><button class="btn-brand" id="saveShortcut"><span>添加</span></button></div>
         </form>
-        <p class="inline-error" id="shortcutStatus" role="status" hidden></p>
+        <p class="sr-only" id="shortcutStatus" hidden></p>
         <div id="items" class="shortcut-list"></div>
         <button id="restore">恢复默认</button>
       </div>

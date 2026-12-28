@@ -7,10 +7,10 @@ import re
 NET_KEY = r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
 WEBVIEW_KEY = r'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
 NET_HELP = ('需要 Microsoft .NET Framework 4.6.2 或更高版本。\n'
-            '请安装后重新启动 ChatGPTnx。\n'
+            '请安装后重新启动 nx。\n'
             '官方下载：https://dotnet.microsoft.com/download/dotnet-framework')
 WEBVIEW_HELP = ('需要 Microsoft Edge WebView2 Runtime。\n'
-                '请安装 Evergreen 独立安装程序（x64）后重新启动 ChatGPTnx。\n'
+                '请安装 Evergreen 独立安装程序（x64）后重新启动 nx。\n'
                 '官方下载：https://developer.microsoft.com/microsoft-edge/webview2/')
 
 

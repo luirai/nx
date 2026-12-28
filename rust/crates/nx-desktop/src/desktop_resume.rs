@@ -910,7 +910,11 @@ fn bind_one(
     now: f64,
     ledger: &ContinuationStore,
 ) -> Outcome {
-    if !fact.enabled || fact.balance || fact.origin == fact.target || fact.operation_id.is_empty() {
+    if !fact.enabled
+        || (fact.balance && !fact.desktop_handoff(row))
+        || fact.origin == fact.target
+        || fact.operation_id.is_empty()
+    {
         return skip("switch_ineligible");
     }
     let Some(id) = row.str_at("thread_id").filter(|id| valid_thread_id(id)) else {
@@ -1751,15 +1755,14 @@ fn caller(
 
 fn matches_switch(row: &Json, f: &SwitchFact) -> bool {
     f.enabled
-        && !f.balance
+        && (!f.balance || f.desktop_handoff(row))
         && f.origin != f.target
         && !f.operation_id.is_empty()
         && row.str_at("route") == Some("desktop")
         && row.str_at("desktop_proof") == Some("submission_process_v1")
         && (row.str_at("failure_kind") == Some("usage_limit")
             || (row.str_at("failure_kind") == Some(INTERRUPTED)
-                && (matches!(f.source.as_str(), "manual" | "relay")
-                    || (f.source == "auto" && row.bool_at("zero_handoff") == Some(true)))
+                && (matches!(f.source.as_str(), "manual" | "relay") || f.desktop_handoff(row))
                 && row.int_at("stop_at").is_some_and(|t| {
                     t <= f.commit_fence / 1000 && t >= row.int_at("detected_at").unwrap_or(i64::MAX)
                 })))
@@ -2724,6 +2727,53 @@ pub(crate) mod tests {
         assert_eq!(rows[0].str_at("failure_kind"), Some("usage_limit"));
         assert!(eligible(&rows[0], &latest(&home, id).unwrap()));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn balance_keeps_only_the_verified_desktop_handoff_queued() {
+        let fixture = exec::tests::Fixture::new(Host::ChatGptDesktop);
+        let mut ledger = fixture.open();
+        let mut fact = SwitchFact::from_switches(&ledger.data).remove(0);
+        fact.source = "auto".into();
+        fact.balance = true;
+        let mut row = ledger.work_rows().remove(0);
+        row.set("route", "desktop".into());
+        row.set("desktop_proof", "submission_process_v1".into());
+        row.set("failure_kind", INTERRUPTED.into());
+        row.set("origin_auth_sha", fact.origin_auth_sha.as_str().into());
+        row.set("detected_at", Json::Int(8));
+        row.set("stop_at", Json::Int(9));
+        let mut data = ledger.data.clone();
+        data.set("switches", Json::Array(vec![fact.to_json()]));
+        data.get_mut("work")
+            .unwrap()
+            .remove(&fixture.cut.target.provider_thread);
+        assert_eq!(
+            bind_one(&mut data, &row, &fact, 11., &ledger),
+            skip("switch_ineligible")
+        );
+        row.set("zero_handoff", true.into());
+        assert_eq!(
+            bind_one(&mut data, &row, &fact, 11., &ledger),
+            ("queued", "bound")
+        );
+        ledger
+            .transaction(11., |l| {
+                l.data = data.clone();
+                Ok(())
+            })
+            .unwrap();
+        let bound = ledger.work_rows().remove(0);
+        assert_eq!(bound.str_at("state"), Some("queued"));
+        assert!(matches_switch(&bound, &fact));
+        assert_eq!(
+            exec::expire_local(&fixture.folder.join("_data"), 12).unwrap(),
+            10 + exec::LOCAL_WINDOW
+        );
+        assert_eq!(
+            fixture.open().work_rows()[0].str_at("state"),
+            Some("queued")
+        );
     }
 
     #[test]

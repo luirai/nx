@@ -54,7 +54,7 @@ pub fn default_settings() -> Json {
         ("window_material", Json::from("glass")),
         ("autostart", Json::from(false)),
         ("auto_relay", Json::from(false)),
-        ("balance_quota", Json::from(false)),
+        ("balance_quota", Json::from(true)),
         ("auto_relay_excluded", Json::Array(Vec::new())),
         ("terminal_profiles", Json::from("")),
         ("early_anchor", Json::from(false)),
