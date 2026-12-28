@@ -490,6 +490,13 @@ class Bridge:
         return {'ok': True}
 
     def check_update(self): return self._service.check_update()
+    def open_x(self):
+        try:
+            os.startfile('https://x.com/CaolaseX')
+            return {'ok': True}
+        except OSError:
+            return {'ok': False, 'error': '未能打开浏览器，请稍后重试'}
+
     def open_github(self):
         try:
             from .updater import REPOSITORY

@@ -145,10 +145,10 @@ class PanelChecks(unittest.TestCase):
             self.capture(p, f'{n:02}-remote-{theme}.png', 730)
             with self.subTest(theme=theme, issue='P1-3'):
                 self.assertTrue(p.locator('.remote-decisions button').evaluate_all("""buttons=>{
-                  const [a,b,c]=buttons.map(e=>e.getBoundingClientRect());
-                  return a.top===b.top && c.top>a.bottom && c.width>=a.width+b.width &&
+                  const [a,b]=buttons.map(e=>e.getBoundingClientRect());
+                  return buttons.length===2 && a.top===b.top &&
                     buttons.every(e=>e.scrollWidth<=e.clientWidth) &&
-                    buttons[2].textContent==='允许查看并操控屏幕';
+                    buttons[0].textContent==='拒绝' && buttons[1].textContent==='允许配对';
                 }"""))
                 expect(p.locator('.remote-device').first).to_contain_text('只读账本')
                 expect(p.locator('.remote-device').last).to_contain_text('可远控')

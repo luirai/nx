@@ -44,11 +44,14 @@ def check(browser, quota):
     show('settings')
     header = origin()
     assert header[:3] == [45, 0, '8px'] and '6px' in header[3], header
-    for route in ('purchase', 'update', 'relay-accounts'):
+    for route in ('update', 'relay-accounts'):
         show(route)
         # Fade opacity depends on overflow. Compare the shared geometry.
         actual = origin()
-        assert actual[:3] == header[:3] and '6px' in actual[3] and '8px' in actual[3], (route, actual)
+        expected = [45, 0, '0px'] if route == 'update' else header[:3]
+        if route == 'update':
+            assert page.locator('.update-main').evaluate('e=>getComputedStyle(e).paddingTop') == '20px'
+        assert actual[:3] == expected and '6px' in actual[3] and '8px' in actual[3], (route, actual)
     show('')
     page.evaluate("""quota=>{
       const original=NXDemo.call;
@@ -120,7 +123,7 @@ def check(browser, quota):
     assert 'CNY 12.00 / USD 2.00' in page.locator('.usage-wallet').inner_text()
 
     for theme in ('light', 'dark'):
-        show('remote', theme)
+        show('remote&private=manual', theme)
         assert origin()[:3] == [44, 0, '4px']
         if theme == 'light':
             click('.sheet-head [data-action=remote-toggle]')

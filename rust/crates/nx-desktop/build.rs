@@ -290,7 +290,7 @@ fn escape_inline_json(text: &str) -> String {
     output
 }
 
-fn desktop_resources(root: &Path, out: &Path, version: &str) {
+fn desktop_resources(root: &Path, out: &Path, version: &str, epoch: u64, build: u64) {
     if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") {
         return;
     }
@@ -332,6 +332,7 @@ BEGIN
    VALUE "OriginalFilename", "ChatGPTnx.exe"
    VALUE "FileVersion", "{version}"
    VALUE "ProductVersion", "{version}"
+   VALUE "NxRelease", "nx.desktop.windows/{version}/{epoch}/{build}"
   END
  END
  BLOCK "VarFileInfo"
@@ -401,11 +402,16 @@ fn main() {
     let design_source = read_text(&design_py, "panel design");
     let account_meta_source = read_text(&account_meta_py, "account metadata");
 
-    let version = env::var("CARGO_PKG_VERSION").expect("desktop package version");
-    desktop_resources(&root, &out_dir, &version);
-    if version.is_empty() || version == "0.1.0" {
-        fail(format!("refusing product version {version:?}"));
-    }
+    println!("cargo:rerun-if-env-changed=NX_BRIDGE");
+    println!("cargo:rerun-if-env-changed=NX_UPDATE_TRUST");
+    let (version, epoch, build) = match env::var("NX_BRIDGE").as_deref() {
+        Ok("1") => ("2.4.6".to_owned(), 1, 246),
+        Err(env::VarError::NotPresent) => (env::var("CARGO_PKG_VERSION").unwrap(), 2, 1),
+        _ => panic!("NX_BRIDGE must be unset or 1"),
+    };
+    println!("cargo:rustc-env=NX_RELEASE_EPOCH={epoch}");
+    println!("cargo:rustc-env=NX_BUILD_NUMBER={build}");
+    desktop_resources(&root, &out_dir, &version, epoch, build);
     let alias_limit = parse_int_constant(&account_meta_source, "ALIAS_LIMIT", &account_meta_py);
 
     let styles: Vec<String> = parse_python_tuple(&build_source, "STYLES", &build_py)
@@ -492,27 +498,14 @@ fn main() {
     }
 
     let brand_svg_path = root.join("src/assets/nx-mark.svg");
-    let support_png_path = root.join("src/assets/support-alipay.png");
     println!("cargo:rerun-if-changed={}", brand_svg_path.display());
-    println!("cargo:rerun-if-changed={}", support_png_path.display());
     let brand_svg = read_text(&brand_svg_path, "brand mark").trim().to_owned();
-    let support_png = read_bytes(&support_png_path, "support QR image");
-    let support_uri = format!(
-        "data:image/png;base64,{}",
-        nx_vault::base64::encode(&support_png)
-    );
     let brand_mark_json = escape_inline_json(
         &Json::Str(brand_svg)
             .to_compact()
             .unwrap_or_else(|error| fail(format!("failed to encode brand mark: {error}"))),
     );
-    let support_json = escape_inline_json(
-        &Json::Str(support_uri)
-            .to_compact()
-            .unwrap_or_else(|error| fail(format!("failed to encode support QR: {error}"))),
-    );
-    let brand_block =
-        format!("window.NX_BRAND_MARK={brand_mark_json};\nwindow.NX_SUPPORT_QR={support_json};\n");
+    let brand_block = format!("window.NX_BRAND_MARK={brand_mark_json};\n");
 
     let html = format!(
         "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>nx</title><style>{css}</style></head>\n<body class=\"live\"><div id=\"app\"></div><script>window.NX_CONFIG=Object.freeze({config_json});\n{brand_block}{js}</script></body></html>"

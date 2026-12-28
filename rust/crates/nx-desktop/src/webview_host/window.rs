@@ -399,6 +399,22 @@ impl Window {
     pub fn notify(&mut self, message: &str) -> bool {
         self.tray.notify(message, "nx")
     }
+    pub fn tray_added(&self) -> bool {
+        self.tray.added()
+    }
+
+    #[cfg(all(test, nx_static_webview))]
+    pub(super) fn register_fixture_icon(&mut self) {
+        self.tray.register();
+    }
+
+    pub(super) fn activate(&mut self, leases: BlurLeases) {
+        PANEL_BLUR.with(|panel| *panel.borrow_mut() = leases.clone());
+        self.focus = FocusGuardController::with_blur_leases(leases.clone());
+        self.blur_leases = leases;
+        self.show();
+    }
+
     pub fn update(&mut self) -> bool {
         if !messages() {
             return false;

@@ -233,19 +233,13 @@ window.NXRemote = (() => {
     const pending = pendingRequest();
     if (!pending) return '';
     const attr = 'data-device="'+esc(pending.id)+'" '+locked;
-    const code = String(pending.id);
-    const half = Math.ceil(code.length / 2);
-    const pin = half===3 || half===4 || half===6 ? code.slice(0,half)+' '+code.slice(half) : code;
-    const permission = '两种授权均允许手机读取额度和用量账本。允许远控还可查看并操控窗口和整个屏幕。';
+    const permission = '允许手机读取额度和用量账本、查看并操控窗口和整个屏幕。';
     return `<section class="remote-confirmation" role="group" aria-labelledby="remote-confirm-title">
-      <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对':'核对手机确认码'}</h3>
-      <strong class="remote-pin-code">${esc(pin)}</strong>
-      <span class="remote-pin-source">${esc(laneNames[mode])} · ${esc(pending.ua)}</span>
+      <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对 · ':''}${esc(pending.ua||'未知设备')}</h3>
       <span class="sr-only" id="remote-permissions">${permission}</span>
       <div class="remote-decisions">
         <button type="button" data-action="remote-deny" ${attr}>拒绝</button>
-        <button type="button" data-action="remote-readonly" aria-describedby="remote-permissions" title="只读额度和用量账本" ${attr}>只读账本</button>
-        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="允许手机读取账本、查看并操控窗口和整个屏幕" ${attr}>允许查看并操控屏幕</button>
+        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="允许手机读取账本、查看并操控窗口和整个屏幕" ${attr}>允许配对</button>
       </div>
     </section>`;
   }
@@ -510,7 +504,6 @@ window.NXRemote = (() => {
         await discoverTray(ctx);
       return;
     }
-    if (action==='readonly') return perform(ctx,'allow',{id,write:false});
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
     if(action==='registration')return ctx.copy(button,state.registration);
     if (action==='toggle') {

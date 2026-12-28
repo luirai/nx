@@ -1,6 +1,8 @@
 //! Quota HTTP queries, credential renewal, reset-credit entitlement/consume, persistent
 //! query policy, in-flight coalescing and the native WinHTTP port.
 
+pub(crate) mod update;
+pub(crate) use update::update_get;
 use crate::assets::PRODUCT_VERSION;
 use crate::login::{CancelFlag, CandidateVerifier};
 use crate::ports::{Clock, HttpPort, HttpRequest, HttpResponse, PortError};

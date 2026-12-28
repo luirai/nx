@@ -39,6 +39,10 @@ impl Source {
     }
 }
 impl ReleaseSource for Source {
+    fn check_desktop(&self, _: &Path, cancel: &AtomicBool) -> Result<updater::Release> {
+        updater::check(self, nx_desktop::PRODUCT_VERSION, cancel)
+    }
+
     fn get(&self, req: &HttpRequest, _: usize, cancelled: &AtomicBool) -> Result<HttpResponse> {
         if req.url.starts_with("https://api.github.com/") {
             assert_eq!(
@@ -183,7 +187,10 @@ fn non_allowlisted_redirect_and_cancellation_fail_before_accepting_bytes() {
         },
         response(200, bytes.clone()),
     ]);
-    assert_eq!(updater::download(&source, &release, &cancel).unwrap(), bytes);
+    assert_eq!(
+        updater::download(&source, &release, &cancel).unwrap(),
+        bytes
+    );
     let mut source = Source::new(vec![response(200, bytes)]);
     source.1 = true;
     assert_eq!(
@@ -200,7 +207,8 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let home = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        // Candidate files must not inherit a low-integrity build cache label.
+        let home = std::env::temp_dir()
             .join("nx-maintenance")
             .join(nx_vault::random_hex(16));
         let install = home.join("installed");
@@ -421,7 +429,7 @@ fn upgrade_verifies_started_and_keeps_previous() {
     let fixture = Fixture::new();
     let transaction = fixture.transaction();
     let mut port = Processes {
-        acks: [Ack::CleanExit].into(),
+        acks: [Ack::Good].into(),
         ..Default::default()
     };
     assert_eq!(transaction.apply(&mut port).unwrap(), Outcome::Installed);
@@ -449,7 +457,13 @@ fn failed_candidate_launch_restores_and_restarts_previous_image() {
 
 #[test]
 fn mismatched_or_dead_ack_and_timeout_trigger_fresh_recovery() {
-    for first in [Ack::WrongToken, Ack::WrongPid, Ack::Dead, Ack::Timeout] {
+    for first in [
+        Ack::WrongToken,
+        Ack::WrongPid,
+        Ack::Dead,
+        Ack::CleanExit,
+        Ack::Timeout,
+    ] {
         let fixture = Fixture::new();
         let transaction = fixture.transaction();
         let mut port = Processes {
@@ -757,4 +771,57 @@ fn check_retry_intervals(download_failure: bool) {
     clock.advance(1);
     await_status(&service, "available");
     assert!(source.0.lock().unwrap().is_empty());
+    // The next scheduled check fails. Previous metadata must cease to be actionable.
+    clock.advance(6 * 60 * 60);
+    await_status(&service, "error");
+    assert_eq!(
+        service
+            .get_data(false)
+            .get("update")
+            .unwrap()
+            .get("available"),
+        Some(&Json::Bool(false))
+    );
+}
+
+#[test]
+fn signed_identity_orders_bridge_reset_and_same_display_reissue() {
+    use updater::v2::ReleaseIdentity;
+    let records = [
+        ("2.4.5", 1, 245),
+        ("2.4.6", 1, 246),
+        ("0.1.0", 2, 1),
+        ("0.1.1", 2, 2),
+        ("0.1.1", 2, 3),
+    ]
+    .map(|(version, release_epoch, build_number)| ReleaseIdentity {
+        display_version: version.into(),
+        release_epoch,
+        build_number,
+    });
+    for pair in records.windows(2) {
+        assert!(pair[1].compare(&pair[0]).unwrap().is_gt());
+        assert!(pair[0].compare(&pair[1]).unwrap().is_lt());
+        assert!(pair[0].compare(&pair[0]).unwrap().is_eq());
+    }
+}
+
+#[test]
+fn frozen_v1_bridge_asset_is_available_from_245() {
+    let bytes = image(8);
+    let body = String::from_utf8(metadata(bytes.len(), &sha256::digest_hex(&bytes)).body)
+        .unwrap()
+        .replace("v3.0.1", "v2.4.6");
+    let source = Source::new(vec![
+        response(200, body.into_bytes()),
+        response(200, bytes.clone()),
+    ]);
+    let cancel = AtomicBool::new(false);
+    let release = updater::check(&source, "2.4.5", &cancel).unwrap();
+    assert!(release.available);
+    assert_eq!(release.version, "2.4.6");
+    assert_eq!(
+        updater::download(&source, &release, &cancel).unwrap(),
+        bytes
+    );
 }

@@ -712,17 +712,16 @@ pub fn evaluate_location(
                 initialized,
             );
         }
-        let target_exe = target_root.join("ChatGPTnx.exe");
-        if !target_exe.is_file() {
+        let Ok(target_exe) = crate::updater::installed_path(&target_root) else {
             return invalid_result(
                 &original_root,
                 LocationIssue::MissingTarget,
                 true,
                 initialized,
             );
-        }
+        };
         let comparison_exe = current_exe.map(Path::to_path_buf).or_else(|| {
-            let candidate = original_root.join("ChatGPTnx.exe");
+            let candidate = crate::updater::installed_path(&original_root).ok()?;
             candidate.is_file().then_some(candidate)
         });
         if let Some(comparison) = comparison_exe.as_deref() {

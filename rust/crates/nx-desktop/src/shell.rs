@@ -495,6 +495,7 @@ pub struct TrayController<P: TrayPort> {
     id: u32,
     tip: String,
     registered: bool,
+    added: bool,
     version_set: bool,
     retry_pending: bool,
     taskbar_readds: u32,
@@ -512,6 +513,7 @@ impl<P: TrayPort> TrayController<P> {
             id,
             tip: truncate_chars(&title.into(), 127),
             registered: false,
+            added: false,
             version_set: false,
             retry_pending: false,
             taskbar_readds: 0,
@@ -528,6 +530,10 @@ impl<P: TrayPort> TrayController<P> {
 
     pub fn registered(&self) -> bool {
         self.registered
+    }
+
+    pub fn added(&self) -> bool {
+        self.registered && self.added
     }
 
     pub fn version_set(&self) -> bool {
@@ -573,6 +579,7 @@ impl<P: TrayPort> TrayController<P> {
         };
         let data = self.base_data(flags, h_icon);
         let mut added = self.port.notify_icon(TrayCommand::Add, &data);
+        self.added = added || self.added && self.registered;
         if !added {
             // TaskbarCreated can arrive while the icon still exists; restore
             // its callback and tooltip instead of giving up.
@@ -597,6 +604,7 @@ impl<P: TrayPort> TrayController<P> {
     }
 
     pub fn taskbar_created(&mut self) -> bool {
+        self.added = false;
         self.taskbar_readds = self.taskbar_readds.saturating_add(1);
         self.register()
     }
@@ -1239,6 +1247,14 @@ impl TrayPort for Win32TrayPort {
     }
 
     fn icon_handle(&mut self) -> Option<usize> {
+        #[cfg(all(test, nx_static_webview))]
+        if win32::application_icon().is_none() {
+            // The libtest executable has no desktop.rc icon group. Use the
+            // shared system application icon for the isolated tray fixture.
+            use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+            let icon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+            return (!icon.is_null()).then_some(icon as usize);
+        }
         win32::application_icon()
     }
 }
@@ -1506,7 +1522,7 @@ pub(crate) mod win32 {
             data: *mut c_void,
             size: *mut u32,
         ) -> i32;
-        fn RegDeleteKeyW(key: *mut c_void, subkey: *const u16) -> i32;
+
         fn RegDeleteValueW(key: *mut c_void, value_name: *const u16) -> i32;
         fn RegCloseKey(key: *mut c_void) -> i32;
     }
@@ -1567,7 +1583,17 @@ pub(crate) mod win32 {
         raw.u_version = data.version;
         // SAFETY: `raw` is initialized and matches NOTIFYICONDATAW for 64-bit
         // and 32-bit Windows; Shell_NotifyIconW only reads it synchronously.
-        unsafe { Shell_NotifyIconW(command.as_u32(), &raw) != 0 }
+        let ok = unsafe { Shell_NotifyIconW(command.as_u32(), &raw) != 0 };
+        #[cfg(all(test, nx_static_webview))]
+        if !ok {
+            eprintln!(
+                "{command:?} {:?} icon={} size={}",
+                std::io::Error::last_os_error(),
+                h_icon.is_some(),
+                raw.cb_size
+            );
+        }
+        ok
     }
 
     // Resource IDs match desktop.rc in build.rs. Shared handles belong to user32.
@@ -1839,25 +1865,8 @@ pub(crate) mod win32 {
     }
 
     pub fn remove_install_registration(exe: &std::path::Path) -> Result<(), RegistryError> {
-        const APP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatGPTnx";
-        let expected = super::autostart_command(exe);
-        if registry_string(super::AUTOSTART_KEY, super::AUTOSTART_VALUE)?
-            .is_some_and(|value| value.eq_ignore_ascii_case(&expected))
-        {
-            registry_delete_value(super::AUTOSTART_KEY, super::AUTOSTART_VALUE)?;
-        }
-        let root = exe.parent().unwrap().to_string_lossy();
-        if registry_string(APP_KEY, "InstallLocation")?
-            .is_some_and(|value| value.eq_ignore_ascii_case(&root))
-        {
-            let key = wide_null(APP_KEY);
-            // SAFETY: The registry root is predefined and key is NUL-terminated.
-            match unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) } {
-                0 | 2 | 3 => {}
-                error => return Err(RegistryError::with_code(error as u32)),
-            }
-        }
-        Ok(())
+        crate::updater::windows::remove_owned(exe)
+            .map_err(|_| RegistryError::new("cannot remove owned shell entries"))
     }
 
     pub fn registry_delete_value(key: &str, value_name: &str) -> Result<(), RegistryError> {

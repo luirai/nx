@@ -118,29 +118,9 @@ window.NXViews.settings = c => {
       +x.disclosure(c,'archives','已归档账号',x.archives(c),ui.archives?`${ui.archives.length} 个`:'')
       +(window.NXDataTransfer?link('导入与导出','transfer-open'):''))
     +settingsGroup('关于',link('版本更新','open-update')
-      +link('联系与支持','purchase-account')
       +(window.NXDataTransfer?link('卸载 nx','uninstall-open'):''));
   return {title:'设置',body:`<div class="settings-content" style="min-height:${ui.settingsScrollFloor||0}px">${body}</div>`,cls:'settings-body'};
 };
-window.NXViews.purchase = c => ({
-  title:'联系与支持',cls:'purchase-body',
-  body:`<section class="purchase-contact" aria-labelledby="purchase-contact-title">
-      <h3 id="purchase-contact-title">咨询</h3>
-      <p class="purchase-services">Plus 账号 · 接码服务 · 使用咨询</p>
-      <div class="purchase-number"><label for="purchase-qq">QQ号：</label><input id="purchase-qq" class="purchase-qq" aria-label="QQ号" value="210037309" readonly spellcheck="false"></div>
-      <p class="purchase-note">添加时请备注“nx”</p>
-      <button class="control control--large primary purchase-copy" data-action="copy-purchase-qq" aria-label="复制 QQ 号">${c.icon('copy')}<span>复制 QQ 号</span></button>
-    </section>
-    <section class="support-card surface-card"><div class="support-copy"><h3>打赏作者</h3>
-      <p>如果这个工具帮到了你，<br>欢迎随意打赏。</p>
-      <p class="support-scan">支付宝 · 点击放大</p></div>
-      <button class="support-code" data-action="support-qr" aria-label="放大支付宝收款码"><img src="${window.NX_SUPPORT_QR||''}" alt="支付宝收款二维码" width="528" height="528"></button>
-    </section>`
-});
-window.NXViews.supportQr = () => ({
-  title:'支付宝收款码',cls:'support-body support-zoom',
-  body:`<img class="support-full-code" src="${window.NX_SUPPORT_QR||''}" alt="支付宝收款二维码" width="528" height="528"><p class="support-note">打开支付宝扫一扫</p>`
-});
 window.NXViews.update = c => {
   const {data,esc,icon}=c,u=data.update||{},status=u.status||'idle';
   const working=['checking','downloading','installing'].includes(status);
@@ -154,7 +134,7 @@ window.NXViews.update = c => {
   const message=status==='error'?window.NXNotifications.failure(u,
     u.failure_stage==='check'?'检查更新失败，请重试':u.failure_stage==='download'?'下载更新失败，请重试':'更新失败'):
     {checking:'正在检查更新…',current:'已是最新版本',available:'有新版本',downloading:'',ready:'更新已准备好',installing:'正在重启并更新…'}[status]??'检查是否有新版本';
-  const versionLabel=`新版本 ${esc(u.version)}`,versionClass='control control--large update-version-entry';
+  const versionLabel=u.current==='2.4.6'?`ChatGPTnx 2.4.6 → nx ${esc(u.version)}`:`新版本 ${esc(u.version)}`,versionClass='control control--large update-version-entry';
   const versionEntry=hasNotes?`<button id="update-notes-toggle" class="${versionClass} update-notes-toggle" data-action="toggle-update-notes" aria-controls="update-notes-body" aria-expanded="${notesOpen}" aria-label="${notesOpen?'收起':'查看'}${versionLabel}的更新说明">${versionLabel}${icon('chevron')}</button>`:
     `<span class="${versionClass}">${versionLabel}</span>`;
   const contextMessage=status==='ready'?(blocked?'请完成登录、切号或任务接续后更新。':'已通过校验'):
@@ -162,7 +142,8 @@ window.NXViews.update = c => {
   const currentVersion=esc(data.version||window.NX_CONFIG.version);
   return {title:'版本更新',cls:'update-body',
     body:`<div class="update-main"><section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">nx</h3>
-      <button class="control update-github" data-action="open-github" title="GitHub" aria-label="打开 nx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>GitHub · v${currentVersion}</span>${icon('external')}</button></section>
+      <div class="update-links"><button class="control update-link update-github" data-action="open-github" title="GitHub" aria-label="打开 nx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>GitHub · v${currentVersion}</span>${icon('external')}</button>
+        <button class="control update-link" data-action="open-x" title="X" aria-label="在 X 上打开 @CaolaseX">${icon('xMark')}<span>@CaolaseX</span>${icon('external')}</button></div></section>
       <section class="update-state update-release" data-disclosure="update-notes" aria-live="polite">
       <div class="update-summary">
       <div id="update-description" class="update-description${showVersion?'':' update-message'}" ${showVersion||message?'':'hidden'}>${showVersion?versionEntry:esc(message)}</div>

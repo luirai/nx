@@ -6,7 +6,6 @@ The builder never reads or overwrites accounts.txt, snapshots/ or _data/.
 from pathlib import Path
 import json
 import hashlib
-import base64
 import os
 import subprocess
 import sys
@@ -31,7 +30,7 @@ def ui_source_digest():
     sources = sorted((ROOT / 'src/ui').rglob('*')) + [
         ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
         ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
-        ROOT/'src/assets/nx-mark.svg', ROOT/'src/assets/support-alipay.png', ROOT/'tools/build.py']
+        ROOT/'src/assets/nx-mark.svg', ROOT/'tools/build.py']
     text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest'}
     digest = hashlib.sha256()
     for path in sources:
@@ -56,7 +55,6 @@ def panel(*, demo=False, proposal=None):
     if not demo and ('@example.com' in js or 'function seed(' in js):
         raise RuntimeError('demonstration data leaked into production panel')
     brand = 'window.NX_BRAND_MARK='+json.dumps((ROOT/'src/assets/nx-mark.svg').read_text(encoding='utf-8').strip())+';\n'
-    brand += 'window.NX_SUPPORT_QR='+json.dumps('data:image/png;base64,' + base64.b64encode((ROOT/'src/assets/support-alipay.png').read_bytes()).decode('ascii'))+';\n'
     catalog = 'window.NX_CATALOG='+json.dumps(CASES,ensure_ascii=False)+';\n' if demo else ''
     body_class = 'demo' if demo else 'live'
     return f'''<!doctype html>

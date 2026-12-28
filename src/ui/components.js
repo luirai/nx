@@ -25,6 +25,7 @@ window.NXComponents = (() => {
     archive:'M3 6h12v9H3zM2 3h14v3H2zM7 9h4', folder:'M2.5 6a2 2 0 0 1 2-2h3.2l1.6 2h6.2a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V6Z', user:'M12 5a3 3 0 1 1-6 0 3 3 0 0 1 6 0M3 16v-2a6 6 0 0 1 12 0v2',
     edit:'M11 3l4 4M3 15l4-1L15 6 12 3 3 12v3', info:'M9 8v5M9 5h.01M16 9A7 7 0 1 1 2 9a7 7 0 0 1 14 0',
     expand:'M3 7V3h4M11 3h4v4M15 11v4h-4M7 15H3v-4', stack:'M9 2l7 4-7 4-7-4 7-4M2 9l7 4 7-4M2 12l7 4 7-4',
+    xMark:'M2 2h4l10 14h-4L2 2ZM16 2l-5.8 6.5M7.8 10L2 16',
     external:'M10 3h5v5M15 3L8 10M7 4H3v11h11v-4', clock:'M9 5v4l3 2M16 9A7 7 0 1 1 2 9a7 7 0 0 1 14 0',
     keyboard:'M2 5h14v9H2zM4 8h1M7 8h1M10 8h1M13 8h1M4 11h7M13 11h1',
     sliders:'M3 4h4m0-2v4m0-2h8M3 9h8m0-2v4m0-2h4M3 14h4m0-2v4m0-2h8',

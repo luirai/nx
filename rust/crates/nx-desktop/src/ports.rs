@@ -301,6 +301,10 @@ pub trait ProcessPort {
         Err(PortError::Unavailable)
     }
 
+    fn open_x(&self) -> Result<(), PortError> {
+        Err(PortError::Unavailable)
+    }
+
     /// Activate the installed desktop app through the Windows shell.
     fn start_desktop(&self) -> Result<(), PortError> {
         Err(PortError::Unavailable)
@@ -548,6 +552,10 @@ impl ProcessPort for FakeProcess {
         Ok(())
     }
     fn open_repository(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn open_x(&self) -> Result<(), PortError> {
         Ok(())
     }
 
@@ -994,6 +1002,10 @@ impl ProcessPort for NativeProcess {
     #[cfg(windows)]
     fn open_repository(&self) -> Result<(), PortError> {
         open_default_browser_url(&format!("https://github.com/{}", crate::updater::REPO))
+    }
+
+    fn open_x(&self) -> Result<(), PortError> {
+        open_default_browser_url("https://x.com/CaolaseX")
     }
 
     fn chatgpt_running(&self) -> Result<bool, PortError> {

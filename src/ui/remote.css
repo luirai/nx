@@ -160,23 +160,17 @@ button.remote-refresh-btn {
 .remote-glass-panel p:empty { display: none; }
 .remote-glass-panel button { flex: none; margin-top: 3px; }
 
-/* 确认码特写 */
+/* 配对审批 */
 .remote-confirmation {
   display: grid; width: 100%; gap: 4px; justify-items: center;
   grid-template-columns: minmax(0, 1fr);
 }
-.remote-confirmation h3 { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; }
-.remote-confirmation .remote-pin-code {
-  font: 700 18px/26px Consolas, ui-monospace, monospace;
-  white-space: nowrap; color: var(--ink);
-}
-.remote-pin-source { font-size: 12px; line-height: 16px; color: var(--muted); }
+.remote-confirmation h3 { overflow-wrap:anywhere; text-align:center; margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; }
 .remote-decisions { display:grid; grid-template-columns:2fr 3fr; gap:5px; width:100%; margin-top:4px; }
 .remote-decisions button {
   padding-inline:8px; height:var(--height-icon); border-radius:calc(var(--height-icon) * var(--control-radius-ratio)); white-space:nowrap;
   background: var(--surface-2); border: var(--surface-stroke); color: var(--ink); font-size: 13px; font-weight: 550;
 }
-.remote-decisions [data-action="remote-allow"] { grid-column:1 / -1; }
 .remote-decisions button:hover { opacity: .85; }
 
 .remote-actions-row {
@@ -213,8 +207,6 @@ button.remote-refresh-btn {
 .remote-device, .remote-device-copy { display:flex; align-items:center; min-width:0; gap:8px; }
 .remote-device { flex:none; }
 .remote-actions-row .control { flex:1; --control-size:var(--height-control); }
-.remote-pin-source .segment-dot { margin-right:5px; vertical-align:middle; }
-.remote-pin-source { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .remote-address { position:relative; }
 .sheet[data-page="remote"] :is(button,input):focus-visible { outline:2px solid var(--ink); outline-offset:1px; }
 @media (prefers-reduced-motion: reduce) {

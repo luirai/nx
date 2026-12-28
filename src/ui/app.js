@@ -984,9 +984,6 @@
         ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
       case 'settings':
         ({title,body,cls}=window.NXViews.settings(viewContext()));break;
-      case 'purchase':
-        ({title,body,cls}=window.NXViews.purchase(viewContext()));break;
-      case 'support-qr':({title,body,cls}=window.NXViews.supportQr(viewContext()));break;
       case 'update':({title,body,cls,foot,footClass}=window.NXViews.update(viewContext()));break;
       case 'resume':
         title='任务接续';body=resumeContent();cls='resume-body';headActions=`<span class="resume-inline-clear-slot">${window.NXSettingsContent.resumeClearControl(viewContext())}</span>`;break;
@@ -1717,28 +1714,14 @@
       }
       case 'remote':show('remote');break;
       case 'settings':show('settings');break;
-      case 'purchase-account':show('purchase');break;
-      case 'support-qr':show('support-qr');break;
       case 'open-update':show('update');break;
       case 'toggle-update-notes':disclose(()=>{const key='update-notes';ui.disclosures.has(key)?ui.disclosures.delete(key):ui.disclosures.add(key);renderSheet();});break;
+      case 'open-x':await actionFrom(b,'open_x');break;
       case 'open-github':await actionFrom(b,'open_github');break;
       case 'check-update':await actionFrom(b,'check_update');break;
       case 'download-update':await actionFrom(b,'download_update');break;
       case 'cancel-update-download':await actionFrom(b,'cancel_update_download');break;
       case 'install-update':await actionFrom(b,'install_update');break;
-      case 'copy-purchase-qq':{
-        const field=$('#purchase-qq');if(!field)break;
-        let copied=false;
-        try {if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(field.value);copied=true;}}catch{}
-        if(!navigation.current(ticket))break;
-        if(!copied&&field.isConnected){
-          field.focus({preventScroll:true});field.select();
-          try {copied=document.execCommand('copy');}catch{}
-          if(copied&&b.isConnected)b.focus({preventScroll:true});
-        }
-        notify(copied?'QQ号已复制':'复制未完成，请选中QQ号手动复制',{tone:copied?'success':'error'});
-        break;
-      }
       case 'automation':show('automation');break;
       case 'notifications':show('notifications');break;
       case 'resume-clear':{

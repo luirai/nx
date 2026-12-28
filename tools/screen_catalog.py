@@ -100,8 +100,6 @@ add(G,'settings-private-advanced','私网 · 高级选项',route='connection-pri
 add(G,'query-forbidden','权限拒绝 · 暂停查询',scenario='query-forbidden')
 add(G,'query-cooling','请求过频 · 等待冷却',scenario='query-cooling')
 add(G,'monitor-degraded','任务监控 · 延迟重试',scenario='monitor-degraded')
-add(G,'purchase-account','联系与支持 · 账号服务与自愿打赏',route='purchase')
-add(G,'support-author-qr','打赏作者 · 放大收款码',route='support-qr')
 add(G,'version-update','版本更新 · 检查与下载',route='update')
 add(G,'settings-automation','接力与接续 · 默认',route='automation')
 add(G,'automation-on','接力与接续 · 已开启',route='automation',scenario='automation-on')

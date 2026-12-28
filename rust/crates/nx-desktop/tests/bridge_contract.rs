@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SPEC_METHODS: [&str; 97] = [
+const SPEC_METHODS: [&str; 98] = [
     "get_data",
     "get_diagnostics",
     "export_diagnostics",
@@ -61,6 +61,7 @@ const SPEC_METHODS: [&str; 97] = [
     "copy_text",
     "check_update",
     "open_github",
+    "open_x",
     "download_update",
     "cancel_update_download",
     "install_update",
@@ -1597,8 +1598,19 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
 #[test]
 fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let root = repo_root();
-    assert_eq!(PRODUCT_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_ne!(PRODUCT_VERSION, "0.1.0");
+    let record = (
+        PRODUCT_VERSION,
+        env!("NX_RELEASE_EPOCH"),
+        env!("NX_BUILD_NUMBER"),
+    );
+    assert_eq!(
+        record,
+        if option_env!("NX_BRIDGE").is_some() {
+            ("2.4.6", "1", "246")
+        } else {
+            ("0.1.0", "2", "1")
+        }
+    );
 
     let build_source = fs::read_to_string(root.join("tools/build.py")).expect("tools/build.py");
     let styles = parse_python_tuple(&build_source, "STYLES");
@@ -1609,7 +1621,9 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     assert!(html.contains("<body class=\"live\"><div id=\"app\"></div>"));
     assert!(html.contains("window.NX_CONFIG=Object.freeze("));
     assert!(html.contains("window.NX_BRAND_MARK="));
-    assert!(html.contains("window.NX_SUPPORT_QR=\"data:image/png;base64,"));
+    assert!(html.contains("@CaolaseX"));
+    assert!(!html.contains("NX_SUPPORT_QR"));
+    assert!(!html.contains("remote-pin-code"));
     assert!(html.contains("--panel-width:312px;--panel-height:458px;--list-page-size:5;"));
     assert!(!html.contains("window.NX_SETUP="));
     assert!(!html.contains("@example.com"));

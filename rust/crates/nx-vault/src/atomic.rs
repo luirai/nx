@@ -104,7 +104,26 @@ where
         data,
         private,
         preserve_times_ns,
-        verify,
+        (verify, None),
+        true,
+        win32::secure_path,
+    )
+}
+
+/// Check the current destination immediately before every rename, including
+/// retries after a sharing violation. A rejected check never gets retried.
+/// On Windows, exclude in-place writers from validation through rename.
+pub fn atomic_replace_guarded(
+    path: &Path,
+    data: &[u8],
+    mut guard: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    atomic_replace_with_parent_hardener(
+        path,
+        data,
+        false,
+        None,
+        (|_| Ok(()), Some(&mut guard)),
         true,
         win32::secure_path,
     )
@@ -127,7 +146,7 @@ fn atomic_replace_with_parent_hardener<F, H>(
     data: &[u8],
     private: bool,
     preserve_times_ns: Option<(u64, u64)>,
-    verify: F,
+    (verify, mut check_destination): (F, Option<&mut dyn FnMut() -> Result<()>>),
     secure_parent: bool,
     harden_parent: H,
 ) -> Result<()>
@@ -186,6 +205,37 @@ where
             std::thread::sleep(Duration::from_millis(*delay_ms));
         }
         assert_safe_path(&path)?;
+        #[cfg(windows)]
+        let _destination = if let Some(check) = check_destination.as_mut() {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Allow readers and our rename, but no writers. If an editor is
+            // already writing, the check may veto immediately; even if it
+            // passes and the editor closes, only a fresh attempt can commit.
+            let opened = OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
+                .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .open(&path);
+            match opened {
+                Ok(file) => {
+                    checked_metadata(&file)?;
+                    check()?;
+                    Some(file)
+                }
+                Err(error) if error.raw_os_error() == Some(32) => {
+                    check()?;
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(Error::Io(error)),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        if let Some(check) = check_destination.as_mut() {
+            check()?;
+        }
         match fs::rename(&temp, &path) {
             Ok(()) => {
                 guard.armed = false;
@@ -226,7 +276,7 @@ pub fn atomic_export(path: &Path, data: &[u8]) -> Result<()> {
         data,
         true,
         None,
-        |_| Ok(()),
+        (|_| Ok(()), None),
         false,
         win32::secure_path,
     )
@@ -318,7 +368,7 @@ mod tests {
             b"replacement",
             true,
             None,
-            |_| Ok(()),
+            (|_| Ok(()), None),
             true,
             |parent| {
                 assert_eq!(parent, assert_safe_path(&folder).unwrap().as_path());

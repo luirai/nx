@@ -154,7 +154,8 @@ fn installation_marker(root: &Path) -> bool {
         .ok()
         .and_then(|(raw, _)| document(&raw))
         .is_some_and(|marker| matches!(marker.get("schema"), Some(Json::Int(1))))
-        || Pinned::read(&root.join("ChatGPTnx.exe"))
+        || crate::updater::installed_path(root)
+            .and_then(|exe| Pinned::read(&exe))
             .and_then(|handle| handle.file.metadata())
             .is_ok_and(|meta| meta.is_file())
 }

@@ -443,6 +443,9 @@ pub struct WebViewRuntime<H: WebViewHost> {
 
 impl<H: WebViewHost> WebViewRuntime<H> {
     fn deliver(&mut self) -> Result<(), WebViewError> {
+        self.deliver_mode(false)
+    }
+    fn deliver_mode(&mut self, health: bool) -> Result<(), WebViewError> {
         for _ in 0..32 {
             if let Some(visible) = self.host.panel_visible() {
                 self.bridge.service_mut().set_panel_focus_visible(visible);
@@ -455,6 +458,9 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 .as_ref()
                 .and_then(|v| v.str_at("method"))
                 .unwrap_or_default();
+            if health && !matches!(method, "get_data" | "native_appearance") {
+                continue;
+            }
             let reply = self.dispatch_web_message(&request);
             self.host.reply(&reply, self.bridge.service(), method)?;
         }
@@ -1058,6 +1064,82 @@ mod win32 {
     }
 }
 
+impl DynamicWebView2Host {
+    fn ping(&mut self, challenge: &str) -> Result<(), WebViewError> {
+        self.run_script(&format!(
+            "if(document.getElementById('app')?.childElementCount) window.chrome.webview.postMessage('nx-health:{challenge}')"
+        ))
+    }
+
+    pub fn healthy_panel(&self, _challenge: Option<&str>) -> Option<isize> {
+        #[cfg(windows)]
+        return self.panel.as_ref()?.health(_challenge);
+        #[cfg(not(windows))]
+        None
+    }
+}
+
+impl WebViewRuntime<DynamicWebView2Host> {
+    /// Keep the actual WebView, window, STA and tray alive across the commit.
+    /// Until then only the in-memory headless service may answer rendering calls.
+    pub fn start_health(
+        &mut self,
+        health: crate::updater::Health,
+        activate: impl FnOnce() -> Result<Service, String>,
+    ) -> Result<i32, WebViewError> {
+        let failure = |e: std::io::Error| WebViewError::new("health_failed", e.to_string());
+        self.create(&WebViewConfig {
+            hidden: true,
+            ..Default::default()
+        })?;
+        self.navigate_desktop(None)?;
+        let mut ping = false;
+        let mut acknowledged = false;
+        while health.pending().map_err(failure)? {
+            if !self.host.pump()? {
+                return Err(WebViewError::new("health_failed", "panel closed"));
+            }
+            self.deliver_mode(true)?;
+            if !ping && !self.host.needs_handshake() {
+                self.host.ping(health.challenge())?;
+                ping = true;
+            }
+            if let Some(hwnd) = self.host.healthy_panel(Some(health.challenge())) {
+                if !acknowledged {
+                    health.acknowledge(hwnd).map_err(failure)?;
+                    acknowledged = true;
+                }
+            } else if acknowledged {
+                return Err(WebViewError::new("health_failed", "lost tray or panel"));
+            }
+        }
+        if !acknowledged {
+            return Err(WebViewError::new(
+                "health_failed",
+                "missing acknowledgement",
+            ));
+        }
+        let mut service = activate().map_err(|e| WebViewError::new("activation_failed", e))?;
+        service.set_switch_notice_sink(self.host.switch_notice_sink());
+        self.host.set_blur_leases(service.blur_leases().clone());
+        #[cfg(windows)]
+        if let Some(panel) = self.host.panel.as_mut() {
+            panel.activate(service.blur_leases().clone())
+        }
+        *self.bridge.service_mut() = service;
+        while self.host.pump()? {
+            self.deliver()?;
+            if self.bridge.service().is_quitting() {
+                break;
+            }
+            self.poll_background();
+        }
+        let clean = self.bridge.service_mut().shutdown();
+        self.destroy();
+        Ok(i32::from(!clean))
+    }
+}
+
 impl crate::updater::Readiness for DynamicWebView2Host {
     fn window_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
         #[cfg(windows)]
@@ -1068,6 +1150,93 @@ impl crate::updater::Readiness for DynamicWebView2Host {
     fn bridge_and_app_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
         self.window_ready(_timeout)
     }
+}
+
+#[cfg(all(test, windows, nx_static_webview))]
+#[test]
+#[ignore = "Requires an isolated D: WebView2 profile and a Windows shell"]
+fn private_health_round_trip() {
+    private_health_fixture(true);
+}
+
+#[cfg(all(test, windows, nx_static_webview))]
+#[test]
+#[ignore = "Requires an isolated D: WebView2 profile"]
+fn private_panel_ping_without_tray_is_not_ready() {
+    private_health_fixture(false);
+}
+
+#[cfg(all(test, windows, nx_static_webview))]
+fn private_health_fixture(with_tray: bool) {
+    use std::time::{Duration, Instant};
+    let root = PathBuf::from(std::env::var_os("NX_PANEL_FIXTURE").expect("private profile"));
+    assert!(root.is_absolute() && root.to_string_lossy().starts_with("D:\\"));
+    let profile = root.join(if with_tray { "health" } else { "panel-only" });
+    assert!(!profile.exists());
+    let mut runtime = WebViewRuntime::new(
+        DynamicWebView2Host::new().with_profile(profile),
+        Service::new(),
+    );
+    let end = Instant::now() + Duration::from_secs(15);
+    runtime
+        .create(&WebViewConfig {
+            hidden: true,
+            ..Default::default()
+        })
+        .unwrap();
+    runtime.navigate_desktop(None).unwrap();
+    while runtime.host.needs_handshake() {
+        assert!(Instant::now() < end && runtime.host.pump().unwrap());
+        runtime.deliver_mode(true).unwrap();
+    }
+    assert!(runtime.host.healthy_panel(None).is_none());
+    let challenge = crate::updater::random_token().unwrap();
+    runtime.host.ping(&challenge).unwrap();
+    while !runtime
+        .host
+        .panel
+        .as_ref()
+        .unwrap()
+        .ping_received(&challenge)
+    {
+        assert!(Instant::now() < end && runtime.host.pump().unwrap());
+        runtime.deliver_mode(true).unwrap();
+    }
+    assert!(runtime.host.healthy_panel(Some(&challenge)).is_none());
+    if with_tray {
+        for _ in 0..3 {
+            runtime.host.panel.as_mut().unwrap().register_fixture_icon();
+            if runtime.host.healthy_panel(None).is_some() {
+                break;
+            }
+            let retry = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < retry {
+                assert!(runtime.host.pump().unwrap());
+                runtime.deliver_mode(true).unwrap();
+            }
+        }
+        assert!(
+            runtime.host.healthy_panel(None).is_some(),
+            "Shell_NotifyIconW(NIM_ADD)"
+        );
+    }
+    let stable = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < stable {
+        assert!(Instant::now() < end && runtime.host.pump().unwrap());
+        runtime.deliver_mode(true).unwrap();
+        assert!(runtime
+            .host
+            .panel
+            .as_ref()
+            .unwrap()
+            .ping_received(&challenge));
+        assert_eq!(
+            runtime.host.healthy_panel(Some(&challenge)).is_some(),
+            with_tray
+        );
+        assert!(runtime.host.healthy_panel(Some("old")).is_none());
+    }
+    assert!(runtime.destroy().host_destroyed);
 }
 
 #[cfg(all(test, windows))]

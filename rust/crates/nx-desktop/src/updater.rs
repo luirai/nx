@@ -1,11 +1,21 @@
 //! Release validation and the single-binary update transaction.
+mod health;
+mod install;
+mod transaction;
+pub mod v2;
+#[cfg(windows)]
+pub(crate) mod windows;
 use crate::ports::{HttpPort, HttpRequest, HttpResponse};
+pub use health::Health;
+pub use install::{default_name, enroll, installed_path, InstallIdentity};
 use nx_vault::{atomic, json::Json, sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, Read, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+pub(crate) use transaction::uninstall_files;
+pub use transaction::{cold_ready, recover, startup};
 
 pub(crate) const REPO: &str = "luirai/nx";
 const LEGACY_REPO: &str = "luirai/ChatGPTnx";
@@ -30,9 +40,9 @@ pub(crate) fn safe(path: &Path) -> Result<PathBuf> {
 }
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(safe(path)?)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let file = File::open(safe(path)?)?;
+    atomic::checked_metadata(&file).map_err(|e| err(e.to_string()))?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(err("file exceeds size limit"));
     }
@@ -92,9 +102,22 @@ pub(crate) fn fresh_batch(base: &Path, token: &str) -> Result<PathBuf> {
     fs::create_dir(&batch)?;
     Ok(batch)
 }
-pub fn lock(install_root: &Path) -> Result<File> {
+pub struct InstallLock {
+    _legacy: File,
+    _identity: File,
+}
+pub fn lock(install_root: &Path) -> Result<InstallLock> {
     let root = safe(install_root)?;
     let key = sha256::digest_hex(root.to_string_lossy().to_lowercase().as_bytes());
+    // Keep the v1 lock for bridge startup. Aliases of the same directory also
+    // contend on a volume/file-ID lock during update, recovery and uninstall.
+    let [volume, index] = install::file_id(&root)?;
+    Ok(InstallLock {
+        _legacy: lock_file(&key)?,
+        _identity: lock_file(&format!("{volume:016x}-{index:016x}"))?,
+    })
+}
+fn lock_file(key: &str) -> Result<File> {
     let path = safe(&std::env::temp_dir().join(format!("chatgptnx-maintenance-{key}.lock")))?;
     let file = OpenOptions::new()
         .read(true)
@@ -108,12 +131,8 @@ pub fn lock(install_root: &Path) -> Result<File> {
 
 pub(crate) fn install_image(exe: &Path) -> Result<PathBuf> {
     let exe = safe(exe)?;
-    if !exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case(NAME))
-        || !exe.is_file()
-        || exe.parent().and_then(Path::parent).is_none()
+    if exe.parent().and_then(Path::parent).is_none()
+        || installed_path(exe.parent().unwrap())? != exe
     {
         return Err(err("not an installed application image"));
     }
@@ -157,6 +176,10 @@ pub(crate) fn allow_url(url: &str) -> bool {
 pub type DownloadProgress<'a> = &'a (dyn Fn(usize, Option<usize>) + Sync);
 
 pub trait ReleaseSource: Send + Sync {
+    fn check_desktop(&self, _exe: &Path, _cancel: &AtomicBool) -> Result<Release> {
+        Err(err("signed desktop update transport unavailable"))
+    }
+
     fn get(&self, request: &HttpRequest, limit: usize, cancel: &AtomicBool)
         -> Result<HttpResponse>;
 
@@ -176,6 +199,10 @@ pub trait ReleaseSource: Send + Sync {
 }
 pub struct SystemReleaseSource;
 impl ReleaseSource for SystemReleaseSource {
+    fn check_desktop(&self, exe: &Path, cancel: &AtomicBool) -> Result<Release> {
+        v2::check(self, exe, cancel)
+    }
+
     fn get(
         &self,
         request: &HttpRequest,
@@ -280,7 +307,8 @@ fn fetch_with_progress(
     Err(err("too many release redirects"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Image {
     pub size: usize,
     pub hash: String,
@@ -336,7 +364,19 @@ pub struct Release {
     pub notes: String,
     pub image: Image,
     url: String,
+    verified: Option<v2::Verified>,
 }
+impl Release {
+    pub(crate) fn same_image(&self, other: &Self) -> bool {
+        match (&self.verified, &other.verified) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => self.version == other.version && self.image == other.image,
+            _ => false,
+        }
+    }
+}
+
+/// Frozen v1 compatibility parser. Never used as fallback by the desktop.
 pub fn check(source: &dyn ReleaseSource, current: &str, cancel: &AtomicBool) -> Result<Release> {
     let bytes = fetch(source, API, METADATA_LIMIT, cancel)?;
     let release = Json::parse_bytes(&bytes).map_err(|e| err(e.to_string()))?;
@@ -388,6 +428,7 @@ pub fn check(source: &dyn ReleaseSource, current: &str, cancel: &AtomicBool) -> 
         return Err(err("invalid release asset"));
     }
     Ok(Release {
+        verified: None,
         version: release_version.to_owned(),
         available,
         image,
@@ -417,6 +458,9 @@ pub(crate) fn download_with_progress(
 ) -> Result<Vec<u8>> {
     if !release.available {
         return Err(err("release is not newer"));
+    }
+    if let Some(v) = &release.verified {
+        return v2::download(&SystemReleaseSource, v, cancel, progress);
     }
     let bytes = fetch_with_progress(source, &release.url, release.image.size, cancel, progress)?;
     release.image.verify(&bytes)?;
@@ -473,13 +517,19 @@ impl Launch {
         }
         let image = Image::decode(manifest.get("image").unwrap_or(&Json::Null))?;
         image.load(&executable)?;
-        Ok(Self {
+        let launch = Self {
             executable,
             batch: batch.to_owned(),
             token: token.into(),
             version: product.into(),
             image,
-        })
+        };
+        // A v2 candidate is admitted only through Health::open. Never
+        // downgrade an extended launch plan into a normal v1 startup.
+        if launch.manifest() != manifest {
+            return Err(err("unexpected legacy launch fields"));
+        }
+        Ok(launch)
     }
 
     fn ack(&self, pid: u32) -> Json {
@@ -586,7 +636,7 @@ fn try_start(port: &mut impl ApplyPort, launch: &Launch) -> Result<bool> {
         let alive = child.alive()?;
         if launch.verify_ack(child.pid()).unwrap_or(false) {
             launch.image.load(&launch.executable)?;
-            return Ok(child.alive()? || child.exited_successfully()?);
+            return child.alive();
         }
         if !alive || Instant::now() >= deadline {
             return Ok(false);
@@ -625,7 +675,14 @@ pub struct Transaction {
     pub target: String,
 }
 impl Transaction {
-    fn validate(&self) -> Result<()> {
+    fn candidate(&self) -> Result<Vec<u8>> {
+        let path = safe(&self.batch.join("candidate.exe"))?;
+        #[cfg(windows)]
+        windows::security(&path)?;
+        self.new.load(&path)
+    }
+
+    fn validate(&self, envelope: Option<&[u8]>) -> Result<()> {
         let exe = install_image(&self.executable)?;
         let base = exe.parent().unwrap().join("_wip/update");
         let batch = safe(&self.batch)?;
@@ -634,20 +691,27 @@ impl Transaction {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(valid_token)
-            || version(&self.target)? <= version(&self.current)?
         {
             return Err(err("invalid update transaction"));
+        }
+        if let Some(raw) = envelope {
+            let bytes = self.candidate()?;
+            v2::revalidate(&exe, raw, &self.new, &self.target, &bytes)?;
+        } else if version(&self.target)? <= version(&self.current)? {
+            return Err(err("invalid legacy update transaction"));
         }
         Ok(())
     }
 
     pub fn apply(&self, port: &mut impl ApplyPort) -> Result<Outcome> {
-        self.validate()?;
+        self.apply_inner(port, None)
+    }
+    fn apply_inner(&self, port: &mut impl ApplyPort, envelope: Option<&[u8]>) -> Result<Outcome> {
+        self.validate(envelope)?;
         let previous = self.batch.join("previous.exe");
-        let staged = self.batch.join("candidate.exe");
         let failed = self.batch.join("failed.exe");
         let old = self.old.load(&self.executable)?;
-        let new = self.new.load(&staged)?;
+        let new = self.candidate()?;
         let marker = safe(&self.batch.join("applying"))?;
         OpenOptions::new()
             .write(true)
@@ -729,18 +793,42 @@ where
 {
     let exe = install_image(exe)?;
     release.image.verify(bytes)?;
-    if version(&release.version)? <= version(current)? {
+    let envelope = v2::plan_envelope(release)?;
+    let (name, build) = v2::revalidate(
+        &exe,
+        &v2::unpack(&envelope)?,
+        &release.image,
+        &release.version,
+        bytes,
+    )?;
+    if current != crate::PRODUCT_VERSION {
         return Err(err("release is not newer"));
     }
     let parent = Parent::current()?;
     let old = read(&exe, BINARY_LIMIT)?;
     let old_image = Image::measure(&old);
     old_image.verify(&old)?;
+    let identity = install::adopt(&exe, &old_image)?;
+    transaction::preflight(&exe, &identity, &name, &release.image)?;
     let (batch, token) =
         maintenance::helper_batch(&exe.parent().unwrap().join("_wip/update"), &old)?;
+    #[cfg(windows)]
+    {
+        let helper = batch.join("helper.exe");
+        old_image.load(&helper)?;
+        windows::security(&helper)?;
+    }
     write(&batch.join("candidate.exe"), bytes)?;
     let plan = Json::object([
-        ("schema", Json::Int(1)),
+        ("schema", Json::Int(2)),
+        (
+            "installation",
+            Json::from(serde_json::to_string(&identity)?),
+        ),
+        ("target_name", Json::from(name)),
+        ("build", Json::from(serde_json::to_string(&build)?)),
+        ("challenge", Json::from(random_token()?)),
+        ("envelope", Json::from(envelope)),
         ("token", Json::from(token)),
         ("parent", parent.encode()),
         ("executable", Json::from(exe.to_string_lossy().into_owned())),
@@ -756,7 +844,7 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
     let batch = maintenance::layout(batch, worker)?;
     let plan = maintenance::load_plan(&batch, digest)?;
     let token = text(&plan, "token")?;
-    if integer(&plan, "schema")? != 1 || batch.file_name().and_then(|n| n.to_str()) != Some(&token)
+    if integer(&plan, "schema")? != 2 || batch.file_name().and_then(|n| n.to_str()) != Some(&token)
     {
         return Err(err("invalid update plan"));
     }
@@ -768,7 +856,8 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
         current: text(&plan, "current")?,
         target: text(&plan, "target")?,
     };
-    transaction.validate()?;
+    let raw = v2::unpack(&text(&plan, "envelope")?)?;
+    transaction.validate(Some(&raw))?;
     if transaction.current != crate::assets::PRODUCT_VERSION {
         return Err(err("helper version mismatch"));
     }
@@ -777,12 +866,11 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
         .verify(&transaction.executable)?;
     transaction.old.load(worker)?;
     transaction.old.load(&transaction.executable)?;
-    transaction
-        .new
-        .load(&transaction.batch.join("candidate.exe"))?;
+    transaction.candidate()?;
+    let journal = transaction::verify_plan(&transaction, &plan, &raw)?;
     maintenance::await_commit(&transaction.batch, &token, &parent)?;
     if !parent.exited(EXIT_TIMEOUT)? {
         return Err(err("parent exit timed out"));
     }
-    transaction.apply(&mut SystemApply)
+    transaction::apply(&transaction, &raw, journal)
 }

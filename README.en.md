@@ -129,7 +129,7 @@ The Windows app now runs on Rust. This release restores progress text and smooth
 
 <br>
 
-Open **Remote** on your PC and choose a route. Scan the QR code or open the copied URL in your phone browser. Compare the codes on both screens and approve the connection on your PC. After a restart or update, use the same URL with the original browser and its pairing data intact.
+Open **Remote** on your PC and choose a route. Scan the QR code or open the copied URL in your phone browser. Check the device name on your PC and select **Allow pairing**. After a restart or update, use the same URL with the original browser and its pairing data intact.
 
 | Route | Best For | Transport &amp; Security |
 | :--- | :--- | :--- |
