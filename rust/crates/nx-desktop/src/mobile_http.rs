@@ -348,6 +348,10 @@ pub(crate) struct ChannelAuth {
 }
 
 impl ChannelAuth {
+    pub(crate) fn unavailable(&self, message: &Json) -> Json {
+        crate::remote_media_channel::rejected(message, if self.write { "disconnected" } else { "read_only" })
+    }
+
     pub(crate) fn trace_close(&self, code: u16, side: &'static str) {
         crate::remote_media_channel::trace_event(format_args!(
             "ws_close route={} side={side} code={code}", self.lease.route()
@@ -1003,12 +1007,13 @@ impl Channel {
                             (Some(message), Some(channel)) => match channel.reply(message) {
                                 Ok(reply) => reply,
                                 Err(error) if !control => return Err(error),
-                                Err(_) => Some(Json::object([("type", Json::from("rejected"))])),
+                                Err(error) => Some(channel.rejection(message, error)),
                             },
                             (Some(message), _) if message.str_at("type") == Some("ping") => {
                                 Some(Json::object([("type", Json::from("pong"))]))
                             }
-                            _ => Some(Json::object([("type", Json::from("rejected"))])),
+                            (Some(message), _) => Some(self.auth.unavailable(message)),
+                            _ => Some(crate::remote_media_channel::rejected(&Json::Null, "invalid_request")),
                         };
                         if let Some(reply) = reply {
                             send(

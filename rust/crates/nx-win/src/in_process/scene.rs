@@ -48,6 +48,7 @@ pub struct WindowScene {
     root: WindowId,
     // The keyboard owner for a display frame. It is not a pointer constraint.
     display_focus: isize,
+    monitor: isize,
     base: Layer,
     // Topmost first, in hit-test order.
     popups: Vec<Layer>,
@@ -98,6 +99,7 @@ impl WindowScene {
             return Ok(Self {
                 root,
                 display_focus: native::foreground(),
+                monitor: root.hwnd,
                 base: Layer { id: root, rect },
                 popups: Vec::new(),
             });
@@ -118,6 +120,7 @@ impl WindowScene {
             root,
             base,
             display_focus: 0,
+            monitor: super::input::monitor(id.hwnd),
             popups,
         };
         scene.bounds().size()?;
@@ -443,6 +446,7 @@ mod tests {
         let scene = WindowScene {
             root,
             display_focus: 0,
+            monitor: 0,
             base,
             popups: vec![list],
         };

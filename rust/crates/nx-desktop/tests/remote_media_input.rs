@@ -263,8 +263,11 @@ fn paired_websockets_share_only_fresh_frames_and_release_on_disconnect() {
             Event::Up(Held::Mouse(0)),
         ]
     );
-    control.send(r#"{"type":"text","text":"discard"}"#);
-    assert_eq!(control.packet().body, br#"{"type":"rejected"}"#);
+    control.send(r#"{"type":"text","text":"discard","claim_id":7}"#);
+    let denied = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(denied.str_at("type"), Some("rejected"));
+    assert_eq!(denied.str_at("error"), Some("disconnected"));
+    assert_eq!(denied.int_at("claim_id"), Some(7));
     assert_eq!(*events.0.lock().unwrap(), reports);
 }
 
@@ -806,7 +809,10 @@ fn ack_timeout_resumes_phone_frames_and_rejects_old_control() {
     control.send(&format!(
         r#"{{"type":"text","value":"stale","leaseId":"{lease}","seq":1,{binding}}}"#
     ));
-    assert_eq!(control.packet().body, br#"{"type":"rejected"}"#);
+    let denied = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(denied.str_at("type"), Some("rejected"));
+    assert_eq!(denied.str_at("error"), Some("lease_revoked"));
+    assert_eq!(denied.int_at("seq"), Some(1));
     assert!(events.0.lock().unwrap().is_empty());
 }
 
@@ -889,13 +895,19 @@ fn nx_proto_reattach_publishes_rotated_epoch_and_first_idr() {
         r#"{{"epoch":{},"targetRev":{},"frameSeq":{}}}"#,
         stale.session_epoch, stale.target_rev, stale.seq
     ));
-    assert_eq!(frames.packet().body, br#"{"type":"rejected"}"#);
+    let denied = Json::parse_bytes(&frames.packet().body).unwrap();
+    assert_eq!(denied.str_at("type"), Some("rejected"));
+    assert_eq!(denied.str_at("error"), Some("invalid_binding"));
+    assert_eq!(denied.int_at("epoch"), Some(stale.session_epoch as i64));
     frames.ack(fresh.proof);
     control.send(&format!(
         r#"{{"epoch":{},"targetRev":{},"frameSeq":{},"lease":{},"seq":2,"type":"text","text":"stale"}}"#,
         first.proof.session_epoch, first.proof.target_rev, first.proof.seq, first.proof.session_epoch
     ));
-    assert_eq!(control.packet().body, br#"{"type":"rejected"}"#);
+    let denied = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(denied.str_at("type"), Some("rejected"));
+    assert_eq!(denied.str_at("error"), Some("invalid_binding"));
+    assert_eq!(denied.int_at("seq"), Some(2));
     control.input(fresh.proof, 1, r#""type":"text","text":"fresh""#);
     assert_eq!(
         *events.0.lock().unwrap(),

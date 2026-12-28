@@ -61,7 +61,7 @@ function fixture(){
     catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
-    frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
+    stablePaint:()=>false,record(){},frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
     consumeStatus:()=>false,protectMedia(){}
   });
 }
@@ -130,6 +130,7 @@ function staticWindow(){
     ${cut('  const isRefinement=', '  function viewportChanged(')}
     ${cut('  let continuity=', '  const scope=')}
     continuity=true;
+    ${cut('  const stablePaint=', '  const canEdit=')}
     ${cut('  function releaseTargetInput(', '  let control,masked=')}
     ${cut('  let target,rendered,', '  function syncCapsules(')}
     ${cut('  function requestForeground(', "  const work=$(")}
@@ -146,7 +147,7 @@ function staticWindow(){
           presentedFrameId:frameId,inputPaused:paused,retryable});
       },
       paint(frameId,kind='jpeg'){
-        drawnAt=now;seenPaint=frame={...scope,frameId,frameBinding,image:{kind}};
+        drawnAt=now;frame={...scope,frameId,frameBinding,image:{kind}};
         painted(frame);
       },
       flush(){while(raf.length)raf.shift()()},
@@ -154,7 +155,7 @@ function staticWindow(){
       touch(){requestForeground({isTrusted:true,target:{closest:()=>null}})},
       grant(){lease='test';attempt=null;requested=false;activation=null}})
   `,{
-    sent,raf,timers,clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
+    sent,raf,timers,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
     takeMove(){},targetNotice(){},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
   });
 }
@@ -178,7 +179,7 @@ for(const order of ['early','late','not-ready','refinement','overtaken']){
 }
 test('no usable sample stays passive until a gesture and expires without replay',()=>{
   const f=staticWindow();f.status(false);f.paint(1,'png');f.flush();f.tick(60000);
-  assert.equal(f.sent.length,0);f.touch();f.tick(1600);
+  assert.equal(f.sent.length,0);f.touch();f.tick(5100);
   assert.deepEqual(f.sent.map(x=>x.type),['acquire','releaseTargetInput']);
 });
 
@@ -197,3 +198,24 @@ test('non-retryable input does not turn into a refresh when waiting expires',()=
   f.paint(1);f.flush();f.tick(60000);f.touch();
   assert.equal(f.sent.length,0);
 });
+
+for(const lag of [50,55,300,800,1600]){
+  test('motion: two RAFs and a lagging presented ID, delay '+lag,()=>{
+    const f=staticWindow();
+    f.status(false);
+    const timeline=[];
+    for(let i=1;i<=54;i++){
+      const at=(i-1)*70;
+      timeline.push([at,()=>f.paint(i)],[at+32,()=>f.flush()]);
+      if(i>1)timeline.push([at+lag,()=>f.status(true,i-1)]);
+    }
+    let elapsed=0;
+    for(const [at,action] of timeline.sort((a,b)=>a[0]-b[0])){
+      f.tick(at-elapsed);elapsed=at;action();
+      if(f.sent.length)break;
+    }
+    assert.deepEqual(f.sent.map(m=>[m.type,m.frameId]),[['acquire',1]]);
+    f.tick(lag);f.grant();f.tick(600000);
+    assert.equal(f.sent.length,1);
+  });
+}

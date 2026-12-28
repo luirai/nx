@@ -56,7 +56,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '637325145369994c749428c0de479035c1634a08dac823b0e8ef3564fbfbcb58' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'c07abab6b1384f58a94685dffe00c61efd18df4811364f39164eafa87a3d2a94' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')

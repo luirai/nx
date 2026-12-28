@@ -227,6 +227,14 @@ impl RemoteMedia {
     }
 
     pub fn input(&mut self, input: Input, event: Event, now: u64, paused: bool) -> io::Result<()> {
+        self.dispatch_input(input, event, now, paused, false)
+    }
+
+    pub(super) fn phone_input(&mut self, input: Input, event: Event, now: u64, verified: bool) -> io::Result<()> {
+        self.dispatch_input(input, event, now, false, verified)
+    }
+
+    fn dispatch_input(&mut self, input: Input, event: Event, now: u64, paused: bool, verified: bool) -> io::Result<()> {
         if paused {
             self.revoke();
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -235,7 +243,11 @@ impl RemoteMedia {
         if self.presented != Some(input.proof) {
             return Err(denied.into());
         }
-        if !matches!(
+        if verified {
+            if !self.session.accept_verified_paint(input, now, self.presented.unwrap()) {
+                return Err(denied.into());
+            }
+        } else if !matches!(
             self.lifecycle(Message::Input(input), now)?,
             Some(Message::Ack {
                 stage: Stage::InputExecuted,

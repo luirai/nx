@@ -130,6 +130,16 @@ impl Session {
     }
     /// Request IDs strictly increase within an epoch, including across target switches.
     pub fn accept_input(&mut self, i: Input, now: u64) -> Result<(), Denied> {
+        self.check_input(i, now, None)
+    }
+
+    /// The in-process host has verified this exact painted scene against the
+    /// current capture and foreground. No wire message can set this proof.
+    pub fn accept_verified_paint(&mut self, i: Input, now: u64, paint: Proof) -> Result<(), Denied> {
+        self.check_input(i, now, Some(paint))
+    }
+
+    fn check_input(&mut self, i: Input, now: u64, paint: Option<Proof>) -> Result<(), Denied> {
         let lease = self.check(i.proof, now)?;
         if lease.id != i.lease_id {
             return Err(Denied::InvalidLease);
@@ -140,7 +150,8 @@ impl Session {
         if !self
             .history
             .iter()
-            .any(|&(seq, time)| seq == i.proof.seq && self.recent(time, now))
+            .any(|&(seq, time)| seq == i.proof.seq && time <= now
+                && (paint == Some(i.proof) || self.recent(time, now)))
         {
             return Err(Denied::Stale);
         }

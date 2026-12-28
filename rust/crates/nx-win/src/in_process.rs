@@ -177,10 +177,29 @@ fn capture_device(device: &Com) -> io::Result<Closable> {
 }
 
 fn pool_factory() -> io::Result<Com> {
-    factory(
+    let pool = factory(
         "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
         guid(0x589b103f6bbc5df5a99102e28b3b66d5),
-    )
+    )?;
+    // On Windows 26100 a thread-pool callback can run in GraphicsCapture.dll
+    // after the final capture apartment has shut down. Keep only the already
+    // loaded module mapped. Sessions, textures and COM references still close.
+    static PINNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if PINNED.get().is_none() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut Raw) -> i32;
+        }
+        const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 1;
+        let name: Vec<u16> = "GraphicsCapture.dll\0".encode_utf16().collect();
+        let mut module = null_mut();
+        // SAFETY: NUL-terminated name and writable output. Other OS versions
+        // may implement this factory in a different module. Never load a DLL.
+        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name.as_ptr(), &mut module) } != 0 {
+            let _ = PINNED.set(());
+        }
+    }
+    Ok(pool)
 }
 
 fn item_factory() -> io::Result<Com> {

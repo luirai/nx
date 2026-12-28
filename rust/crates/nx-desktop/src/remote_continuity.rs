@@ -143,19 +143,6 @@ impl Continuity {
         *settings = next;
     }
 
-    #[cfg(windows)]
-    pub(crate) fn request_elevation(&self) -> bool {
-        let settings = self
-            .settings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !settings.elevated {
-            return false;
-        }
-        self.elevation.request();
-        self.elevation.status() == "ready"
-    }
-
     pub(crate) fn tray_catalogue(&self, backend: &dyn MediaBackend) -> Vec<Json> {
         let settings = self.settings();
         if !settings.tray {

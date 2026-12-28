@@ -241,6 +241,10 @@ fn peer(pid: u32, process: RawHandle) -> bool {
         && image(current).is_some_and(|path| image(process) == Some(path))
 }
 
+pub(super) fn ordinary_process(pid: u32) -> bool {
+    process(pid).is_ok_and(|p| !elevated(p.as_raw_handle()))
+}
+
 pub fn is_elevated_window(target: WindowId) -> bool {
     !target.is_display()
         && verify_window(target).is_ok()

@@ -169,6 +169,25 @@ pub fn heartbeat_focus(mut probe: impl FnMut() -> io::Result<()>) -> io::Result<
     result
 }
 
+// Foreground activation is the only path that may raise another process.
+// Recheck both the physical observer and the actual foreground queue, including
+// keys held before the observer started and menu/modal capture without buttons.
+fn can_raise(previous: isize) -> io::Result<()> {
+    if physical::blocked()
+        || (1..=254).any(|key| unsafe { GetAsyncKeyState(key) } < 0)
+    {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let gui = gui_thread().ok_or(io::ErrorKind::PermissionDenied)?;
+    if gui.active != previous || previous == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if gui.capture != 0 || gui.move_size != 0 || gui.menu != 0 || gui.flags & 0x1e != 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
+
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     if !window.is_display() && super::Desktop::window_visibility(window)? != "ready" {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -185,43 +204,54 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
         return Ok(());
     }
     verify_window(window)?;
-    // Do not interrupt a local drag. Match the original explicit selection
-    // path with a relative zero-distance move, never a click or keypress.
-    // SAFETY: these are the five Win32 mouse button virtual keys.
-    if [1, 2, 4, 5, 6]
-        .iter()
-        .any(|&key| unsafe { GetAsyncKeyState(key) } < 0)
+    // A disabled owner (for example a modal dialog) cannot be activated.
+    if unsafe { IsWindowEnabled(window.hwnd) } == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    // A relative zero-distance move gives Windows an input-queue event,
+    // without synthesizing a click, keystroke or changing the lock policy.
+    let previous = unsafe { GetForegroundWindow() };
+    can_raise(previous)?;
+    #[cfg(target_pointer_width = "64")]
     {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        let mut pid = 0;
+        // SAFETY: the foreground HWND may expire, in which case deny.
+        if unsafe { GetWindowThreadProcessId(previous, &mut pid) } == 0
+            || !elevation::ordinary_process(pid) || elevation::is_elevated_window(window)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
     send(&[mouse(0, 0, 1, 0)])?;
-    verify_window(window)?;
-    // SAFETY: the caller explicitly selected this verified HWND.
-    let previous = unsafe { GetForegroundWindow() };
-    let accepted = unsafe { SetForegroundWindow(window.hwnd) };
+    let raise = || -> io::Result<bool> {
+        can_raise(previous)?;
+        verify_window(window)?;
+        if super::Desktop::window_visibility(window)? != "ready"
+            || super::window_capture_protected(window)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(unsafe { SetForegroundWindow(window.hwnd) } != 0)
+    };
+    let accepted = raise()?;
     // A foreground transition across input queues can finish asynchronously.
     for tick in 0..20 {
         // The zero-distance event may still be queued at the first call.
         // Never retry over a new foreground owner or a local drag.
-        if tick == 2 && accepted == 0 {
-            verify_window(window)?;
-            // SAFETY: queries take scalar arguments and the HWND was revalidated.
-            unsafe {
-                if GetForegroundWindow() == previous
-                    && [1, 2, 4, 5, 6]
-                        .iter()
-                        .all(|&key| GetAsyncKeyState(key) >= 0)
-                {
-                    SetForegroundWindow(window.hwnd);
-                }
-            }
-        }
         if foreground(window).is_ok() {
             return Ok(());
+        }
+        if tick == 2 && !accepted {
+            raise()?;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     foreground(window)
+}
+
+pub(super) fn monitor(hwnd: isize) -> isize {
+    // SAFETY: The call validates the HWND and returns null if off-screen.
+    unsafe { MonitorFromWindow(hwnd, 0) }
 }
 
 fn gui_thread() -> Option<GuiThreadInfo> {

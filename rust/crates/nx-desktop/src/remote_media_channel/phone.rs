@@ -85,6 +85,7 @@ pub(super) fn bind_packet(
     fragmented: bool,
     overlay: bool,
     scene_depth: u8,
+    visual_only: bool,
     focus: Option<(u64, Option<[i64; 2]>)>,
 ) -> io::Result<Frame> {
     if media_epoch == 0 {
@@ -104,6 +105,9 @@ pub(super) fn bind_packet(
         .ok_or(ErrorKind::InvalidData)?;
     let mut meta = Json::parse_bytes(header).map_err(io::Error::other)?;
     meta.set("media_epoch", Json::Int(media_epoch as i64));
+    if visual_only {
+        meta.set("visual_only", true.into());
+    }
     // Only the nesting level crosses the wire. Keep HWNDs on the host.
     if scene_depth != 0 {
         meta.set("sceneDepth", Json::Int(scene_depth.into()));
@@ -515,14 +519,14 @@ mod tests {
         assert_eq!(first.bool_at("overlay"), Some(false));
         for overlay in [false, true] {
             let packet = phone_packet((frame(&jpeg), source)).unwrap();
-            let bound = metadata(bind_packet(packet, 1, true, overlay, 2, None).unwrap());
+            let bound = metadata(bind_packet(packet, 1, true, overlay, 2, false, None).unwrap());
             assert_eq!(bound.get("sceneDepth"), Some(&Json::Int(2)));
             assert_eq!(bound.bool_at("overlay"), Some(overlay));
         }
         for (fragmented, focus) in [(true, Some([393, 782])), (true, None), (false, None)] {
             let packet = phone_packet((frame(&jpeg), source)).unwrap();
             let bound =
-                metadata(bind_packet(packet, 1, fragmented, false, 0, Some((37, focus))).unwrap());
+                metadata(bind_packet(packet, 1, fragmented, false, 0, false, Some((37, focus))).unwrap());
             assert_eq!(bound.int_at("editFocusSeq"), fragmented.then_some(37));
             match (fragmented, focus) {
                 (true, Some([x, y])) => assert_eq!(

@@ -123,7 +123,7 @@ export function annexPlayer(ack,valid,draw,offer){
   return {push,reset,prepare};
 }
 
-export function windows(socket,command,note,requestWindows,reconnectControl,upload){
+export function windows(socket,command,note,requestWindows,reconnectControl,upload,route=()=>undefined){
   mountIcons();
   let activation,draftSession='',writable=false;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
@@ -157,12 +157,36 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
   let continuity=false,visibilitySeq=0,viewOnly=false,background=false,wirePaused=false,hostPaused=false,hostInputReady=true;
-  let resumePending,transportGeneration=0,inputFence=0,inputReason='',retryInputAt=0,seenPaint,proofFloor;
+  let resumePending,transportGeneration=0,inputFence=0,inputReason='',retryInputAt=0,proofFloor;
   let hostInstance,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
-  const focusPause=reason=>['focus_lost','occluded','local_input'].includes(reason);
+  const focusPause=reason=>['focus_lost','occluded','local_input','foreground_locked','activate_failed'].includes(reason);
   const refreshPause=reason=>['input_unavailable','stale_frame'].includes(reason);
-  let presentedFrameId,proofTimer,proofExpired=false;
-  let lastIntent,waitingForPaint;
+  let presentedFrameId,proofTimer,proofGrace=false,proofExpired=false;
+  let lastIntent,waitingForPaint,leaseClaim;
+  // Store only numeric fields and locally enumerated codes. Never retain a
+  // message, a binding string, a lease ID or application content.
+  const events=new Array(512),origin=performance.now();
+  let nextEvent=0,diagReset=0;
+  const codes=new Set(['ready','capture_wait','local_input','focus_lost','foreground_locked','activate_failed',
+    'elevated_window','protected','locked','occluded','minimized','hidden','destroyed','display_changed',
+    'view_only','read_only','media_paused','stale_frame','input_unavailable','disconnected','lease_revoked',
+    'claim_pending','stale_claim','invalid_binding','invalid_request','ack_failed','rejected','proof_wait',
+    'paint_wait','reply_wait','send_failed','acquired','focus','released','idr','jpeg','targetStatus','pong']);
+  const numeric=value=>Number.isSafeInteger(value)?value:undefined;
+  function record(stage,reason,m={},kind){
+    const lane=route();
+    events[nextEvent++%events.length]=Object.freeze({
+      ms:Math.floor(performance.now()-origin),stage,reason:codes.has(reason)?reason:undefined,
+      target:active?mediaEpoch:0,route:['direct','wifi','relay','tailscale','private'].includes(lane)?lane:undefined,
+      media_epoch:mediaEpoch,captureEpoch,capture_reset:diagReset,statusSeq:numeric(statusSeq),
+      claim_id:numeric(m.claim_id??attempt?.claimId??leaseClaim),frame:numeric(m.frameId??frame?.frameId),
+      presented:numeric(presentedFrameId),ack:numeric(m.ack),kind,inputReady:hostInputReady,
+      inputPaused:codes.has(inputReason)?inputReason:undefined,lease:!!lease});
+  }
+  Object.defineProperty(window,'__nxRemoteDiag',{value:Object.freeze({snapshot(){
+    const cutoff=performance.now()-origin-60000,start=nextEvent%events.length;
+    return Object.freeze(events.slice(start).concat(events.slice(0,start)).filter(e=>e.ms>=cutoff));
+  }})});
   const unavailable=()=>['destroyed','display_changed','minimized','hidden','protected'].includes(targetState);
   const scope=()=>({windowId:active,...mediaVersion(),generation:targetGeneration??(captureEpoch||undefined)});
   let shownNotice='',restoreRequest,pendingVisibility;
@@ -210,11 +234,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const text={destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
       viewOnly?'窗口已最小化':'窗口已最小化 · 点此恢复',
       hidden:'窗口暂不可见',protected:protectionText,
-      input_unavailable:'正在恢复窗口操控',retry_input:'操控恢复超时 · 点此重试',input_blocked:'窗口暂未就绪'}[state];
+      input_unavailable:'正在恢复窗口操控',proof_wait:'等待画面确认 · 点此重试',
+      paint_wait:'等待新画面 · 点此重试',reply_wait:'电脑未响应 · 点此重试',
+      send_failed:'连接中断 · 点此重试',rejected:'操控被拒 · 点此重试',
+      stale_frame:'画面未更新 · 点此重试',foreground_locked:'请在电脑将目标切到前台',
+      activate_failed:'请在电脑将目标切到前台',read_only:'当前仅可观看',input_blocked:'窗口暂未就绪'}[state];
     if(!text){clearPill('target');return}
     const onActivate=state==='minimized'&&canRestore()
       ?restoreWindow
-      :state==='retry_input'?requestForeground:gone?()=>$('#pick').click():undefined;
+      :['proof_wait','paint_wait','reply_wait','send_failed','rejected','stale_frame'].includes(state)?requestForeground:gone?()=>$('#pick').click():undefined;
     announcePill({text,kind:'connection',key:'target',persistent:true,
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
     $('#hint').hidden=true;
@@ -402,6 +430,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // The static page can outlive the host connection. Require proof on each new lease.
   let inputAck=false;
   const frameLifetime=2000;
+  // A continuity host verifies its scene on every input and revokes on
+  // boundary changes. Keep the legacy draw deadline for other carriers.
+  const stablePaint=()=>continuity&&versioned&&bound&&!target&&hostInputReady&&presentedFrameId!==undefined&&
+    !!frame&&frame.epoch===captureEpoch&&frame.media_epoch===mediaEpoch;
   const canEdit=()=>permitted&&inputAck;
   const canType=()=>canEdit()&&!!inputLease();
   // A still window may stop painting. Recheck at expiry, without creating a
@@ -410,7 +442,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function watchTyping(){
     if(typingTimer||!canEdit())return;
     keyboardUI.syncSubmit();
-    if(canType())typingTimer=setTimeout(()=>{
+    if(canType()&&!stablePaint())typingTimer=setTimeout(()=>{
       typingTimer=0;
       watchTyping();
     },Math.max(1,Math.ceil(frameLifetime-(performance.now()-drawnAt))));
@@ -418,7 +450,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let lastDraftRefresh=-Infinity;
   function requestDraftFrame(){
     const now=performance.now();
-    if(!versioned||!frames||!viewportReport||!canEdit()||!lease||!maySelect()||
+    if(stablePaint()||!versioned||!frames||!viewportReport||!canEdit()||!lease||!maySelect()||
        selection||!frame||!accepts(frame)||masked||hostPaused||wirePaused||
        now-drawnAt<frameLifetime||now-lastDraftRefresh<400)return;
     // Reassert the same geometry with a newer revision. The host schedules
@@ -486,6 +518,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const intent=id&&lastIntent?.claimId&&lastIntent.claimId===receipt?.claim_id?lastIntent:null;
     waitingForPaint=intent&&!(rendered?.epoch===receipt.epoch&&rendered.frameId>intent.frameId)?intent:null;
     if(id){
+      if(Number.isSafeInteger(receipt?.presentedFrameId)&&receipt.presentedFrameId>0)
+        presentedFrameId=receipt.presentedFrameId;
       clearProofWait();
       if(waitingForPaint)waitForProof();
       hostInputReady=true;
@@ -493,7 +527,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(inputReason){inputReason='';targetNotice('',undefined,undefined,false)}
     }
     inputAck=!!id&&receipt?.inputAck==='lease-v1';
-    lease=id;seq=moving=0;sampled=-1;lastMove=-Infinity;
+    lease=id;leaseClaim=id?receipt?.claim_id:undefined;
+    if(id)record('grant','acquired',receipt);
+    seq=moving=0;sampled=-1;lastMove=-Infinity;
     screenLease=null;
     if(id&&bound&&!target&&receipt?.state==='CONTROLLING'&&receipt.windowId===active&&
        receipt.epoch===frame?.epoch&&Number.isSafeInteger(receipt.generation)){
@@ -505,16 +541,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function releaseTargetInput(){
     if(!versioned||!active||!captureEpoch)return;
-    command({type:'releaseTargetInput',windowId:active,epoch:captureEpoch,...mediaVersion()});
+    command({type:'releaseTargetInput',claim_id:attempt?.claimId??leaseClaim,windowId:active,epoch:captureEpoch,...mediaVersion()});
   }
   function clearProofWait(){
-    clearTimeout(proofTimer);proofTimer=null;proofExpired=false;
+    clearTimeout(proofTimer);proofTimer=null;proofGrace=proofExpired=false;
   }
-  function retryProof(){
-    if(lease||attempt)releaseTargetInput();
-    invalidateInput();
+  function retryProof(reason){
+    record('failed',reason);
+    // A slow initial status has no claim to retire. Preserve its actual
+    // paint and pending RAF so that a late acknowledgement can still join.
+    if(lease||attempt){releaseTargetInput();invalidateInput()}
     inputReason='input_unavailable';proofExpired=true;
-    targetNotice('retry_input',undefined,undefined,false);
+    targetNotice(reason,undefined,undefined,false);
   }
   function canWaitForProof(){
     return continuity&&versioned&&active&&writable&&!viewOnly&&!background&&!selection&&!switcher.blocking&&
@@ -525,12 +563,20 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(proofTimer||proofExpired||!canWaitForProof())return;
     proofTimer=setTimeout(()=>{
       proofTimer=null;
-      if(!attempt&&(!lease||waitingForPaint)&&canWaitForProof())retryProof();
+      if(!attempt&&(!lease||waitingForPaint)&&canWaitForProof()){
+        // A live decoder may be a full RTT ahead of the status socket.
+        if(!waitingForPaint&&rendered&&performance.now()-renderedAt<250&&!hostInputReady&&!proofGrace){
+          proofGrace=true;waitForProof();return;
+        }
+        retryProof(waitingForPaint?'paint_wait':'proof_wait');
+      }
     },1500);
   }
   function invalidateInput(keepActivation=false){
     clearProofWait();presentedFrameId=undefined;
-    ++inputFence;proofFloor=seenPaint;
+    // Bytes merely queued for decoding have not crossed the paint fence.
+    ++inputFence;
+    if(frame)proofFloor={media_epoch:frame.media_epoch,epoch:frame.epoch,frameId:frame.frameId};
     if(!keepActivation||lease||attempt)activation=null;
     requested=false;attempt=null;rendered=null;
     if(control&&!masked&&control.state!=='TERMINATED')
@@ -549,8 +595,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const next=reason==='input_unavailable'&&!retryable?'input_blocked':reason;
     // The host may report VIEWING / stale_frame while waiting for its first
     // foreground sample. Only a matching denial may end that pending claim.
-    if(!denied&&(next===inputReason||attempt?.intent||proofExpired&&refreshPause(next)))return;
-    inputReason=next;
+    if(!denied&&(next===inputReason||attempt?.intent||proofExpired&&refreshPause(next)||
+        next==='focus_lost'&&['foreground_locked','activate_failed'].includes(inputReason)))return;
+    inputReason=next;record('pause',next);
     retryInputAt=0;
     if(denied||lease||next&&!refreshPause(next))invalidateInput(focusPause(next));
     if(refreshPause(next))waitForProof();
@@ -582,7 +629,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // Older hosts must see their original acquire/resume message shape.
   function frameReady(meta,identifyOnly=false){
     return meta&&meta===frame&&!switcher.blocking&&!background&&!resumePending&&!unavailable()&&!masked&&!page.hidden&&!document.hidden&&
-      (identifyOnly&&bound&&!target||performance.now()-drawnAt<frameLifetime)&&
+      (identifyOnly&&bound&&!target||!meta.visual_only&&(stablePaint()||performance.now()-drawnAt<frameLifetime))&&
       (!bound||(meta.frameBinding===frameBinding&&Number.isSafeInteger(meta.frameId)&&meta.frameId>0&&
         Number.isSafeInteger(meta.protection)&&meta.protection>=0&&(!control||control.protection===meta.protection)));
   }
@@ -607,18 +654,20 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // A gesture can request foreground once. It never becomes a deferred
   // click, wheel tick or keystroke when the new lease arrives.
   function requestForeground(event){
+    if(inputReason)record('gesture',inputReason);
     if(!event?.isTrusted||!continuity||!versioned||!(focusPause(inputReason)||refreshPause(inputReason))||
        !maySelect()||viewOnly||selection||!frames||!active||selected!==active||!frame||
        unavailable()||masked||wirePaused||hostPaused||resumePending||lease||attempt||
        control?.confirm||frame.confirm||control?.state==='TERMINATED')return;
     const now=performance.now();
     if(lastIntent?.mediaEpoch===mediaEpoch&&lastIntent.epoch===captureEpoch&&now-lastIntent.at<300)return;
-    clearProofWait();
+    clearProofWait();record('intent',inputReason);
     if(refreshPause(inputReason))targetNotice('input_unavailable',undefined,undefined,false);
     lastIntent={mediaEpoch,epoch:captureEpoch,at:now,
       openKeyboard:!!event.target.closest('#keyboard,#floatKeys,#openEditor')};
     activation={id:active,mediaEpoch,epoch:captureEpoch,until:now+1200,intent:true,painted:true};
     claimControl();
+    if(!attempt&&!lease)waitForProof();
   }
   const work=$('#work');
   const inputSurface='#pad,#trackpad';
@@ -652,11 +701,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const displayed=intent&&bound&&!target&&accepts(frame);
     if(!frameReady(frame,displayed))return;
     const proof=displayed?frame:target||versioned?rendered:frame;
-    if(!proof||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
+    if(!proof||!displayed&&proof.visual_only||(target&&(proof.targetId!==target.targetId||proof.epoch!==frame.epoch||
        proof.protection!==frame.protection||performance.now()-renderedAt>=2000)))return;
     if(versioned&&(proof.media_epoch!==mediaEpoch||proof.epoch!==frame.epoch||
-       !displayed&&performance.now()-renderedAt>=1000))return;
-    if(continuity&&!displayed&&presentedFrameId!==undefined&&proof.frameId!==presentedFrameId)return;
+       !displayed&&!stablePaint()&&performance.now()-renderedAt>=1000))return;
+    if(continuity&&!displayed&&presentedFrameId!==undefined&&proof.frameId<presentedFrameId)return;
     const m=control;
     if(m&&(m.epoch!==proof.epoch||m.protection!==proof.protection))return;
     if(target&&m&&proof.generation!==m.generation)return;
@@ -681,24 +730,29 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(continuity)clearProofWait();
     activation=null;
     const automatic=!explicit||!!refresh;
-    const evidence=target||bound?{protection:proof.protection,frameId:proof.frameId}:{};
+    // Pin the last desktop-confirmed paint. A newer draw need not wait for
+    // another round trip, and the host checks the exact ACK against its history.
+    const confirmed=continuity&&!target&&!displayed?presentedFrameId:undefined;
+    const evidence=target||bound?{protection:proof.protection,frameId:confirmed??proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,
       retry:false,retried:!!(previous&&attempt.retry),claimId:++claimSerial,automatic,refresh:!!refresh,intent:!!intent};
     if(intent)Object.assign(lastIntent,{claimId:attempt.claimId,frameId:proof.frameId});
-    requested=true;
+    requested=true;record(intent&&!refresh?'activate':refresh?'refresh':'acquire',undefined,evidence);
     const pending=attempt,socket=frames;
     setTimeout(()=>{
       if(socket===frames&&attempt===pending&&!lease&&active){
-        if(continuity&&(!intent||refresh))retryProof();
-        else if(continuity){releaseTargetInput();deferInput('focus_lost')}
+        if(continuity){
+          retryProof('reply_wait');
+          if(intent&&!refresh)inputReason='focus_lost';
+        }
         else endControl('未收到操控确认，请重新选择窗口');
       }
-    },continuity?intent&&!refresh?2500:1500:versioned||target?8000:2500);
+    },continuity?intent?5000:3500:versioned||target?8000:2500);
     const sent=player.send({type:resume?'resume':'acquire',windowId:active,epoch:proof.epoch,generation,
       ...(versioned||automatic?{automatic}:{}),...(refresh?{refresh:true}:intent?{activate:true}:{}),...evidence,...binding(proof),...mediaVersion(),
       ...(versioned?{claim_id:attempt.claimId}:{}),shown:proof.shown});
     if(sent===false){
-      if(continuity)deferInput(intent&&!refresh?'focus_lost':'input_unavailable');
+      if(continuity)retryProof('send_failed');
       else endControl('未能激活窗口，请重新选择');
     }
   }
@@ -722,9 +776,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     requestAnimationFrame(()=>requestAnimationFrame(()=>{
       if(ws!==frames||fence!==inputFence||!frame||masked||!accepts(m)||document.hidden||page.hidden)return;
       if(m.epoch!==frame.epoch||m.protection!==frame.protection)return;
-      if(m.image?.kind==='repeat'||isRefinement(m.image)||
+      if(m.visual_only||m.image?.kind==='repeat'||isRefinement(m.image)||
          (versioned&&proofFloor&&m.media_epoch===proofFloor.media_epoch&&m.epoch===proofFloor.epoch&&m.frameId<=proofFloor.frameId))return;
-      rendered=m;renderedAt=when;
+      if(rendered?.epoch===m.epoch&&rendered.media_epoch===m.media_epoch&&rendered.frameId>m.frameId)return;
+      rendered=m;renderedAt=when;record('raf',undefined,m);
       if(waitingForPaint&&m.frameId>waitingForPaint.frameId){
         const intent=waitingForPaint;
         waitingForPaint=null;clearProofWait();
@@ -1006,7 +1061,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!lease&&!attempt&&canWaitForProof()){
         waitForProof();
         if(activation?.id===active&&switcher.holding&&activation.firstPaintAt!==undefined&&
-           performance.now()-activation.firstPaintAt>=950&&(!hostInputReady||!rendered||performance.now()-renderedAt>=950)){
+           performance.now()-activation.firstPaintAt>=950&&!stablePaint()&&
+           (!rendered||performance.now()-renderedAt>=950)){
           inputReason='stale_frame';
           lastIntent={mediaEpoch,epoch:captureEpoch,at:performance.now()};
           activation={...activation,intent:true,until:performance.now()+1200};
@@ -1095,7 +1151,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const ackFrame=(ack,video,meta)=>{
       if(ws!==frames)return;
       if(versioned){
-        if(meta&&accepts(meta))command({type:'painted',windowId:active,epoch:meta.epoch,ack,video,...mediaVersion()});
+        if(meta&&accepts(meta)){
+          const sent=command({type:'painted',windowId:active,epoch:meta.epoch,ack,video,...mediaVersion()});
+          record('ack',sent===false?'ack_failed':video,{ack},meta.visual_only?'retained':
+            meta.image?.kind==='repeat'?'repeat':isRefinement(meta.image)?'still':'fresh');
+        }
         return;
       }
       if(orderedEpoch===undefined){ws.send(JSON.stringify({ack,video}));return}
@@ -1201,9 +1261,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
             if(!selection)expectFirstPaint();
             annex=decoder;
           }
-          if(accepts(meta)&&Number.isSafeInteger(meta.frameId)&&
-             (meta.media_epoch!==seenPaint?.media_epoch||meta.epoch!==seenPaint.epoch||meta.frameId>seenPaint.frameId))
-            seenPaint={media_epoch:meta.media_epoch,epoch:meta.epoch,frameId:meta.frameId};
         }
         if(relay&&meta.paintOrder==='control-v1')orderedEpoch=meta.epoch;
         if(valid(meta)){receivedFrame=meta;boundary(meta)}
@@ -1453,7 +1510,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const reason=m.inputReady!==true&&focusPause(m.inputPaused)&&['ready','capture_wait','input_unavailable'].includes(m.targetState)
         ?m.inputPaused:m.targetState;
       updateHostInput(m.inputReady,reason);
-      if(m.inputReady===true)presentedFrameId=m.presentedFrameId;
+      if(m.inputReady===false&&attempt?.intent&&m.claim_id===attempt.claimId&&
+         (focusPause(reason)||['minimized','hidden','protected','destroyed'].includes(reason)))deferInput(reason);
+      if(m.inputReady===true){
+        presentedFrameId=m.presentedFrameId;
+        if(proofExpired&&presentedFrameId&&(!proofFloor||proofFloor.epoch!==captureEpoch||
+            proofFloor.media_epoch!==mediaEpoch||presentedFrameId>proofFloor.frameId))clearProofWait();
+      }
+      diagReset=numeric(m.capture_reset)??diagReset;
+      record('status',m.inputPaused??reason,m);
       if(focusPause(reason)||reason==='input_unavailable'||reason!=='minimized'&&m.inputPaused==='stale_frame'){
         if(!viewOnly)inputStatus(focusPause(reason)?reason:m.inputPaused==='stale_frame'?'stale_frame':reason,m.retryable);
       }else if(reason==='ready'||unavailable()||['hidden','minimized','destroyed','display_changed'].includes(reason)){
@@ -1488,7 +1553,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const api={stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
     resetNotifications(){cancelTrayWake();clearPill('host')},
     get continuity(){return continuity},get needsResume(){return background||wirePaused||hostPaused},
-    get staleMedia(){return !!(active&&frames&&frame&&performance.now()-drawnAt>3500)},pauseMedia,resumeMedia,
+    get staleMedia(){return !!(!stablePaint()&&active&&frames&&frame&&performance.now()-drawnAt>3500)},pauseMedia,resumeMedia,
     interruptGesture(){view.cancel();takeMove()},
     hello:()=>({continuity:'v1',viewOnly,visibilitySeq,visible:!background}),
     heartbeat:()=>({type:'ping',visibilitySeq,visible:!background&&!document.hidden}),
@@ -1520,6 +1585,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!value)claimControl();
   },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
+    if(['acquired','focus','rejected','released'].includes(m.type))record('reply',m.error??m.type,m);
     if(m.type==='hostNotification'){hostNotification(m);return}
     if(m.type==='trayWakeResult'){trayWakeResult(m);return}
 
@@ -1610,7 +1676,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(versioned&&['acquired','released','focus','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
     if(versioned&&['acquired','focus'].includes(m.type)){
       if(!requested||!attempt||m.claim_id!==attempt.claimId)return;
-      if(!frameReady(frame,attempt.intent)||!hostInputReady&&attempt.automatic&&!attempt.refresh){
+      if(m.type==='acquired'&&(!frameReady(frame,attempt.intent)||!hostInputReady&&attempt.automatic&&!attempt.refresh)){
         if(continuity){
           if(m.type==='acquired'&&m.leaseId)
             command({type:'release',...scope(),epoch:m.epoch,leaseId:m.leaseId});
@@ -1631,20 +1697,33 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const legacy=m.windowId===undefined&&m.epoch===undefined&&m.generation===undefined;
       if(active&&!target&&!lease&&attempt&&!attempt.retry&&attempt.epoch===frame?.epoch&&
          (legacy||m.windowId===active&&sameAttempt(m))){
-        if(continuity&&['elevated_window','locked'].includes(m.error)){
+        if(continuity&&['view_only','read_only'].includes(m.error)){
+          deferInput('read_only');return;
+        }
+        if(continuity&&['minimized','hidden','destroyed','display_changed'].includes(m.error)){
+          invalidateInput();targetNotice(m.error);return;
+        }
+        if(continuity&&m.error==='disconnected'){retryProof('send_failed');return}
+        if(continuity&&['elevated_window','locked','protected'].includes(m.error)){
           protectMedia(m.error,m.elevationAvailable);
           return;
         }
+        if(continuity&&['foreground_locked','activate_failed'].includes(m.error)){
+          deferInput(m.error);return;
+        }
         if(continuity&&attempt.intent){
-          if(attempt.refresh&&m.error==='stale_frame')retryProof();
-          else deferInput(focusPause(m.error)?m.error:'focus_lost');
+          if(m.error==='stale_frame')retryProof('stale_frame');
+          else if(focusPause(m.error))deferInput(m.error);
+          else retryProof('rejected');
           return;
         }
         // A newer paint acknowledgement can overtake the original claim.
         // Retry once with a different fresh proof, never with foreground rights.
         if(versioned&&m.error==='stale_frame'&&!attempt.retried&&m.windowId===active&&sameAttempt(m)){
+          const denied=attempt;
           attempt.retry=true;
           claimControl();
+          if(continuity&&attempt===denied)retryProof('stale_frame');
           return;
         }
         if(continuity){
@@ -1686,16 +1765,20 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       return endControl('窗口已失去焦点，请重新选择');
     }
     if(m.type==='rejected'&&active&&!lease&&attempt&&requested&&
-       (!versioned||m.media_epoch===mediaEpoch)&&
+       (!versioned||m.media_epoch===undefined||m.media_epoch===mediaEpoch)&&
        (m.claim_id===undefined||m.claim_id===attempt.claimId)&&
        (m.windowId===undefined||m.windowId===active)&&
        (m.epoch===undefined||m.epoch===attempt.epoch)&&
        (m.protection===undefined||m.protection===frame?.protection)&&m.seq===undefined){
       if(!continuity)return endControl('未获操控权限，请重新选择窗口');
-      if(m.claim_id===attempt.claimId){
-        if(['elevated_window','locked'].includes(m.error))protectMedia(m.error,m.elevationAvailable);
-        else deferInput(focusPause(m.error)||m.error==='stale_frame'?m.error:'input_unavailable');
+      if(m.claim_id===undefined)retryProof('rejected');
+      else if(['elevated_window','locked','protected'].includes(m.error))protectMedia(m.error,m.elevationAvailable);
+      else if(focusPause(m.error))deferInput(m.error);
+      else if(['minimized','hidden','destroyed','display_changed'].includes(m.error)){
+        invalidateInput();targetNotice(m.error);
       }
+      else if(['view_only','read_only'].includes(m.error))deferInput('read_only');
+      else retryProof(m.error==='stale_frame'?'stale_frame':m.error==='disconnected'?'send_failed':'rejected');
       return;
     }
     if(['ack','rejected','obscured'].includes(m.type)&&receipts.has(m.seq)){

@@ -707,17 +707,14 @@ impl<C: Counters> Client<C> {
             match connection.reply(&message) {
                 Ok(reply) => reply,
                 Err(_) if !channel.control => return Err(Rejected),
-                Err(_) => Some(Json::object([("type", Json::from("rejected"))])),
+                Err(error) => Some(connection.rejection(&message, error)),
             }
         } else if channel.control {
-            Some(Json::object([(
-                "type",
-                Json::from(if message.str_at("type") == Some("ping") {
-                    "pong"
-                } else {
-                    "rejected"
-                }),
-            )]))
+            Some(if message.str_at("type") == Some("ping") {
+                Json::object([("type", Json::from("pong"))])
+            } else {
+                channel.auth.unavailable(&message)
+            })
         } else {
             return Err(Rejected);
         };

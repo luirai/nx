@@ -173,7 +173,7 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
   (body,signal,owner)=>{
     if(!online||!session?.write||session.csrf!==owner)throw Error('电脑连接已中断');
     return api('files/upload',body,signal);
-  });
+  },()=>directLabel()?'direct':session?.route);
 surface();
 scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);

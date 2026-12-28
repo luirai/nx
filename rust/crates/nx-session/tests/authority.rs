@@ -130,3 +130,15 @@ fn expired_display_retires_epoch() {
     assert!(!s.display_ready(100));
     assert_eq!(s.auth_epoch(), 5);
 }
+
+#[test]
+fn verified_paint_only_replaces_the_age_check_for_the_exact_recorded_proof() {
+    let mut s = live();
+    assert_eq!(s.accept_input(input(), 50), Err(Denied::Stale));
+    assert_eq!(s.accept_verified_paint(input(), 50, frame(2).proof), Err(Denied::Stale));
+    let missing = Input { proof: frame(2).proof, ..input() };
+    assert_eq!(s.accept_verified_paint(missing, 50, missing.proof), Err(Denied::Stale));
+    s.accept_verified_paint(input(), 50, input().proof).unwrap();
+    assert_eq!(s.accept_verified_paint(input(), 50, input().proof), Err(Denied::Replay));
+    assert_eq!(s.accept_verified_paint(input(), 100, input().proof), Err(Denied::Closed));
+}

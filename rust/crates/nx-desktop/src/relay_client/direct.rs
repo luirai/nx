@@ -370,14 +370,11 @@ impl Session {
                         crate::mobile_http::add_windows(&mut list, mobile.media().as_ref());
                         Some(list)
                     } else {
-                        self.control
-                            .connection
-                            .as_ref()
-                            .ok_or(())?
-                            .reply(data)
-                            .unwrap_or_else(|_| {
-                                Some(Json::object([("type", Json::from("rejected"))]))
-                            })
+                        match &self.control.connection {
+                            Some(connection) => connection.reply(data)
+                                .unwrap_or_else(|error| Some(connection.rejection(data, error))),
+                            None => Some(self.control.auth.unavailable(data)),
+                        }
                     };
                     if let Some(value) = reply {
                         self.peer.reply(value)?

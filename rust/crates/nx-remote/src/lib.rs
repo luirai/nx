@@ -79,6 +79,12 @@ impl<C: Default> Lifecycle<C> {
         }
     }
 
+    /// Only the local external-capture host owns painted-scene validation.
+    pub fn accept_verified_paint(&mut self, input: nx_proto::Input, now: u64, paint: Proof) -> bool {
+        self.external && !self.closed && self.session.as_mut().is_some_and(|session|
+            session.accept_verified_paint(input, now, paint).is_ok())
+    }
+
     pub fn record_external_frame(&mut self, frame: &Frame, now: u64) -> io::Result<()> {
         if !self.external || frame.payload.len() > self.caps.ok_or_else(invalid)?.max_frame as usize
         {
