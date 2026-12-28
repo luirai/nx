@@ -124,7 +124,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function bounds(a=padRect(),source=meta){
     const [w,h]=source?.size||[16,10];
     const k=Math.min(a.width/w,a.height/h);
-    return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
+    return {box:a,cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
   function geometry(){
     const box=padRect();
@@ -200,7 +200,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(transition)cancelAnimationFrame(transition.id);
     awaitingEdit=followed=transition=null;
   }
-  function animateFocus(target){
+  function animateFocus(target,springBack=false){
     if(transition)cancelAnimationFrame(transition.id);
     const b=bounds();
     if(!b.w||!b.h)return;
@@ -213,7 +213,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     function tick(now){
       if(transition!==anim)return;
       const t=reduceMotion.matches?1:clamp((now-anim.start)/(target?245:190),1);
-      const k=1-(1-t)**3,box=bounds();
+      const k=springBack&&t<1?1-(1+8*t)*Math.exp(-8*t):1-(1-t)**3,box=bounds();
       zoom=t===1?goal:fromZoom+(goal-fromZoom)*k;
       x=(fromX+(stopX-fromX)*k)*box.w;
       y=(fromY+(stopY-fromY)*k)*box.h;
@@ -339,18 +339,53 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
     cursor.toggleAttribute('hidden',!controlled||meta?.overlay!==true);
   }
-  function draw(){
-    const b=bounds();
+  let scrubbed=false,anchor,hideZoom,panFrame,exitZoom;
+  function stopPan(){
+    cancelAnimationFrame(panFrame);
+    panFrame=0;
+  }
+  const lens={
+    get ready(){return !!meta&&!aspectMotion&&!full},
+    get zoomed(){return zoom>1},
+    start(){
+      stopPan();cancelFollow();clearTimeout(hideZoom);
+      const b=bounds(),[u,v]=ratios({x:px,y:py});
+      anchor={b,u,v,x,y,zoom};
+      scrubbed=true;
+      return zoom;
+    },
+    set(value){
+      const a=anchor;
+      zoom=value;
+      x=a.x+(.5-a.u)*(zoom-a.zoom)*a.b.w;
+      y=a.y+(.5-a.v)*(zoom-a.zoom)*a.b.h;
+      const label=zoom.toFixed(1)+'×';
+      if(split.dataset.zoom!==label)split.dataset.zoom=label;
+      draw(a.b);
+    },
+    finish(){
+      anchor=null;
+      hideZoom=setTimeout(()=>delete split.dataset.zoom,450);
+      if(zoom<=1.06)this.restore();
+    },
+    restore(){
+      stopPan();cancelFollow();
+      scrubbed=false;
+      if(split.dataset.zoom)split.dataset.zoom='1.0×';
+      animateFocus(null,true);
+    }
+  };
+  function draw(b=bounds()){
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
     if(plane.style.width!==b.w+'px'||plane.style.height!==b.h+'px')
       Object.assign(plane.style,{width:b.w+'px',height:b.h+'px'});
     drawMedia(b);
-    if(changed)changed(geometry());
+    if(changed)changed(geometryAt(b.box,b,zoom,x,y));
   }
   function drawMedia(b=bounds()){
     const left=x+b.w*precisionOffset(anchorX,panX),top=y+b.h*precisionOffset(anchorY,panY);
-    plane.style.transform='translate(-50%,-50%) translate('+left+'px,'+top+'px) scale('+displayZoom()+')';
+    plane.style.transform='translate(-50%,-50%) translate3d('+left+'px,'+top+'px,0) scale('+displayZoom()+')';
     reticle.hidden=focusPill.hidden=precision<=1.05;
     reticle.style.setProperty('--focus-strength',Math.min(1,(precision-1)*1.7));
     if(meta)drawPointer(b,left,top);
@@ -376,13 +411,29 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       reticle.style.setProperty('--focus-y',clamp(cy-box.top,box.height)+'px');
     }
   }
-  // Only the part of a relative pointer move beyond the inset travels
-  // through the document. No momentum: reversing immediately moves the
-  // cursor away from the edge. Use the client inset, including title bars.
+  // Keep the tip visible even on a large jump, then ease into the inner 60%.
+  function followCursor(){
+    stopPan();
+    const b=bounds(),[u,v]=ratios({x:px,y:py});
+    function shift(offset,size,ratio){
+      const at=offset+(ratio-.5)*size*zoom;
+      const inset=limit=>Math.max(-limit,Math.min(limit,at));
+      const safe=inset(.48*size),goal=inset(.3*size);
+      return safe-at+(goal-safe)*(reduceMotion.matches?1:.24);
+    }
+    const oldX=x,oldY=y;
+    const dx=shift(x,b.w,u),dy=shift(y,b.h,v);
+    if(!dx&&!dy)return drawPointer();
+    x+=dx;y+=dy;
+    draw(b);
+    if(Math.max(Math.abs(x-oldX),Math.abs(y-oldY))>.1)panFrame=requestAnimationFrame(followCursor);
+  }
+  // Pinch and precision views retain the original edge-only pan.
   function trackPointer(next,travel=next){
     px=next.x;py=next.y;
     const shown=displayZoom();
     if(shown<=1||direct())return drawPointer();
+    if(scrubbed)return followCursor();
     const box=padRect(),b=bounds(box);
     const [sw,sh]=meta.size,[l,t,w,h]=meta.client||[0,0,sw,sh];
     // Non-client margins can be wider than the pointer inset. Continue
@@ -477,6 +528,16 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   const views=new Map();
   function remember(){
     if(!meta?.viewId)return;
+    stopPan();
+    if(work.classList.contains('split-dragging'))$('#bar').dispatchEvent(new Event('seamcancel'));
+    if(scrubbed){
+      const from=plane.style.transform;
+      scrubbed=false;zoom=1;x=y=0;
+      drawMedia();
+      if(!reduceMotion.matches)exitZoom=plane.animate([{transform:from},{transform:plane.style.transform}],
+        {duration:190,easing:'cubic-bezier(.22,.7,.18,1)'});
+      delete split.dataset.zoom;
+    }
     unfollow(false);
     cancel();
     const b=bounds();
@@ -486,6 +547,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function reset(clear=true){
     if(clear)views.clear();
+    stopPan();scrubbed=false;delete split.dataset.zoom;
     cancelFollow();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;
     stopAspectMotion();work.style.removeProperty('--frame-aspect');
@@ -582,6 +644,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function down(e){
     syncMode();
     hint.classList.remove('show');
+    stopPan();
     const pad=e.currentTarget===track&&!full;
     if(fingers.size>=2)return cancel();
     const secondary=e.button===2&&e.pointerType==='mouse';
@@ -805,6 +868,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   addEventListener('resize',()=>{stopAspectMotion();resizeView()});
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
+    if(scrubbed&&!anchor)return trackPointer({x:u,y:v});
     px=u;py=v;drawPointer();
   }
   function control(value){
@@ -815,10 +879,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     controlled=value;
     visibility();
   }
-  return {cancel,reset,remember,correct,control,geometry,preview,typing,frame(m,smooth=false){
+  return {lens,cancel,reset,remember,correct,control,geometry,preview,typing,frame(m,smooth=false){
     const [width,height]=m.size;
     const entering=m.viewId&&m.viewId!==meta?.viewId;
-    if(entering)remember();
+    if(entering){remember();exitZoom?.cancel();exitZoom=null}
     frameAspect(String(width/height),smooth);
     if(entering){
       const saved=views.get(m.viewId);

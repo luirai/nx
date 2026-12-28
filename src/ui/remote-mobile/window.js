@@ -1584,7 +1584,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     driveMedia();
     return true;
   }
-  const api={connection(waiting){
+  const api={lens:view.lens,connection(waiting){
     if(waiting&&active)actor.recovery('restored',true);
     actor.recovery('connection',waiting);
   },stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},

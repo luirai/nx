@@ -113,6 +113,7 @@ async function fetchApi(path,data,signal){
 }
 function status(s){
   win.suspend(switching||s.switching.active);
+  activity(s);
   last=s;
   $('#computerName').textContent=session.hostName||'电脑';
   showRoute();
@@ -176,7 +177,7 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
     if(!online||!session?.write||session.csrf!==owner)throw Error('电脑连接已中断');
     return api('files/upload',body,signal);
   },()=>directLabel()?'direct':session?.route);
-surface();
+const activity=surface(win.lens);
 scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);
 const accountRefresh=$('#accountRefresh');

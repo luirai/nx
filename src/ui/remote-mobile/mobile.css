@@ -340,6 +340,28 @@ small { font-size: 12px; }
 .split-dragging #seamMouth {
   transform: scaleX(calc(1.357143 + .642857 * var(--bar-stretch,0))) scaleY(calc(1.375 + .375 * var(--bar-stretch,0)));
 }
+#split[data-zoom] #seamMouth { transform: scaleX(2.5) scaleY(.75); }
+#screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-zoom]::before {
+  content: ""; position: absolute; inset: 50% auto auto 50%; translate: -50% -50%;
+  width: 72px; height: 7px; pointer-events: none;
+  background: repeating-linear-gradient(90deg, transparent 4px, var(--bar-ink) 4px 5px, transparent 5px 9px);
+}
+#split::after {
+  content: attr(data-zoom); position: absolute; top: 50%; left: 50%;
+  translate: -50% -50%; width: 34px; text-align: center; pointer-events: none;
+  background: var(--bar-ink); color: var(--bar-label); border-radius: 10px;
+  font: 600 11px/18px system-ui; font-variant-numeric: tabular-nums;
+  opacity: 0; contain: layout paint;
+}
+#screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-zoom]::after { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  #split::after { transition: opacity 140ms; }
+  #split[data-zoom] #seamMouth, #split:not(:active) #seamMouth { transition: transform 220ms var(--ease-spring); }
+  #screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-activity]:not([data-zoom],:active) #seamMouth {
+    animation: taskPulse 2.8s ease-in-out infinite;
+  }
+}
+@keyframes taskPulse { 50% { scale: 1.13 1.06; opacity: .68; } }
 #seamMouth path { fill: none; stroke: var(--bar-ink); stroke-width: 4; stroke-linecap: round; }
 
 #screen:is(.landing,:fullscreen,.immersive) #seamMouth,

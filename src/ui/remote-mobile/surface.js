@@ -550,7 +550,26 @@ export function segmentedChoice(group,onChange){
   return {get value(){return selected.dataset.value},set};
 }
 
-export function surface(){
+export function splitAxis(dx,dy){
+  const x=Math.abs(dx),y=Math.abs(dy);
+  if(Math.max(x,y)<=8)return null;
+  return x>1.3*y?'zoom':y>1.3*x?'resize':null;
+}
+
+export function scrubZoom(start,dx){
+  return Math.max(1,Math.min(3,start+2*Math.tanh(dx/125)));
+}
+
+export function taskActivity({switching,resume}){
+  if(switching?.active)return '正在切换账号';
+  for(const group of [resume?.latest,resume?.active]){
+    if(group?.phase==='resuming')return '正在接续任务';
+    if(group?.phase==='queued')return '任务接续排队中';
+  }
+  return '';
+}
+
+export function surface(lens){
   const $=id=>document.getElementById(id);
   const page=$('screen');
   const bar=$('bar');
@@ -590,6 +609,7 @@ export function surface(){
     actor.drop(paint);paint=0;actor.cancel(drag?.serial);
     for(const animation of rebound)animation.cancel();
     rebound=[];
+    if(drag?.axis==='zoom')lens.finish();
     drag=null;
     work.classList.remove('split-dragging');
     for(const key of ['--seam-pull','--split-preview-scale','--split-preview-offset'])work.style.removeProperty(key);
@@ -635,7 +655,11 @@ export function surface(){
       setScale(Number(getComputedStyle(work).getPropertyValue('--frame-scale'))||scale);
     const limit=Math.max(0,Math.min(72,work.clientHeight*.1,pad.clientHeight-96-length*(1/scale-1)));
     const start=limit?-limit*Math.log(Math.max(.001,1-carry/limit))/.38:0;
-    drag={id:event.pointerId,wide,length,limit,start,x:event.clientX,y:event.clientY,at:event.timeStamp,
+    const normal=!page.matches('.landing,:fullscreen,.immersive')&&!work.inert&&editor.inert&&
+      !editor.hasAttribute('data-folding')&&!$('island').matches('[data-kind],[data-folding]');
+    // A landscape divider already moves horizontally.
+    drag={normal,axis:normal&&!wide&&lens.ready?null:'resize',id:event.pointerId,wide,length,limit,start,
+      x:event.clientX,y:event.clientY,at:event.timeStamp,
       value:scale,pull:carry,offset:0,velocity:0,stretch:0};
     work.style.setProperty('--seam-pull',carry+'px');
     work.classList.add('split-dragging');
@@ -643,8 +667,21 @@ export function surface(){
   };
   function sample(event){
     const d=drag,dx=event.clientX-d.x,dy=event.clientY-d.y;
+    if(!d.axis){
+      d.axis=splitAxis(dx,dy);
+      if(!d.axis){
+        if(Math.hypot(dx,dy)>8)d.slop=true;
+        return;
+      }
+      if(d.axis==='zoom')d.initial=lens.start();
+    }
     if(!d.moved&&Math.hypot(dx,dy)<=4)return;
     d.moved=true;lastTap=null;
+    if(d.axis==='zoom'){
+      lens.set(scrubZoom(d.initial,dx));
+      if(!reducedMotion.matches&&['idle','gaze'].includes(actor.mode))actor.send({type:'gaze',value:Math.tanh(dx/150),vertical:0});
+      return;
+    }
     const travel=(d.wide?dx:dy)+d.start;
     d.value=clampScale(scale*(1+travel/Math.max(1,d.length)));
     d.stretch=Math.min(1,Math.abs(travel)/72);
@@ -670,15 +707,22 @@ export function surface(){
   split.onpointermove=event=>{
     if(drag?.id!==event.pointerId)return;
     sample(event);
-    if(drag.moved&&!paint)paint=actor.queue(preview);
+    if(drag.moved&&drag.axis==='resize'&&!paint)paint=actor.queue(preview);
   };
   split.onpointerup=split.onpointercancel=split.onlostpointercapture=event=>{
     if(drag?.id!==event.pointerId)return;
     if(event.type!=='pointerup'||drag.wide!==horizontal()){lastTap=null;reset();return}
     sample(event);
     const d=drag;
+    if(d.axis==='zoom'||(!d.moved&&d.slop)){lastTap=null;reset();return}
     if(d.moved)setScale(d.value);
     else if(event.timeStamp-d.at<=280){
+      if(d.normal&&(lens.zoomed||split.dataset.activity)){
+        lastTap=null;reset();
+        if(lens.zoomed)lens.restore();
+        else announcePill({key:'activity',text:split.dataset.activity});
+        return;
+      }
       const {clientX:x,clientY:y,timeStamp:at,pointerType:type}=event;
       if(lastTap&&type===lastTap.type&&at-lastTap.at<=320&&Math.hypot(x-lastTap.x,y-lastTap.y)<=16){
         lastTap=null;toggleScale();
@@ -710,6 +754,13 @@ export function surface(){
     const value={ArrowUp:scale-.05,ArrowDown:scale+.05,ArrowLeft:scale-.05,ArrowRight:scale+.05,Home:.55,End:1}[event.key];
     if(value===undefined)return;
     event.preventDefault();lastTap=null;setScale(value);
+  };
+  return status=>{
+    const text=taskActivity(status);
+    if(text===(split.dataset.activity||''))return;
+    clearPill('activity');
+    if(text)split.dataset.activity=text;
+    else delete split.dataset.activity;
   };
 }
 
