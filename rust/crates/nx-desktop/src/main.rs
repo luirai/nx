@@ -121,6 +121,69 @@ fn launch_redirect(target: &Path, args: &[String]) -> i32 {
     }
 }
 
+fn installed_service(root: &Path, exe: &Path) -> Result<Service, String> {
+    if exe.parent() == Some(root) {
+        nx_desktop::updater::enroll(exe).map_err(|e| e.to_string())?;
+    }
+    let service = desktop_service(root)?;
+    if nx_desktop::updater::installed_path(root).as_deref().ok() == Some(exe) {
+        return Ok(service.with_maintenance(
+            exe.to_owned(),
+            std::sync::Arc::new(nx_desktop::updater::SystemReleaseSource),
+        ));
+    }
+    Ok(service)
+}
+
+// This route precedes setup, redirects, legacy imports, crash reporting and all
+// persistent services. Accept only the exact arguments issued by our helper.
+fn maintenance_start(args: &[String]) -> std::io::Result<i32> {
+    use nx_desktop::updater::{recover, Health};
+    use std::io::Error;
+    let exe = std::env::current_exe()?;
+    if let [flag, id] = args {
+        if flag == "--nx-recover" {
+            recover(&exe, id)?;
+            return Ok(0);
+        }
+    }
+    let [flag, token, home, path, pid, created] = args else {
+        return Ok(2);
+    };
+    let root = Path::new(path);
+    if flag != "--health-only"
+        || home != "--home"
+        || !root.is_absolute()
+        || exe.parent() != Some(root)
+    {
+        return Ok(2);
+    }
+    let health = Health::open(
+        root,
+        token,
+        pid.parse().map_err(Error::other)?,
+        created.parse().map_err(Error::other)?,
+    )?;
+    lifecycle::set_app_user_model_id();
+    nx_desktop::shell::set_process_dpi_awareness();
+    let mut port = lifecycle::Win32SingleInstance::new();
+    let mut clock = lifecycle::SystemRetryClock::default();
+    let lifecycle::AcquireOutcome::Acquired { handle, .. } = lifecycle::acquire_single_instance(
+        &mut port,
+        &mut clock,
+        &lifecycle::CliOptions::default(),
+    )
+    .map_err(|_| Error::other("instance unavailable"))?
+    else {
+        return Ok(1);
+    };
+    let host = DynamicWebView2Host::new().with_profile(root.join("_wip/webview2"));
+    let mut runtime = WebViewRuntime::new(host, Service::new());
+    let result = runtime.start_health(health, || installed_service(root, &exe));
+    port.release(handle);
+    Ok(result.unwrap_or(1))
+}
+
 fn run(args: &[String]) -> i32 {
     let options = match lifecycle::parse_cli(args) {
         Ok(options) => options,
@@ -166,6 +229,20 @@ fn run(args: &[String]) -> i32 {
     let env = Environment::from_process();
     let root = lifecycle::resolve_root(&options, &env);
     let current_exe = std::env::current_exe().ok();
+    if let Some(exe) = current_exe.as_deref() {
+        if options.update_ack.is_none() {
+            match nx_desktop::updater::startup(exe) {
+                Ok(true) => {}
+                Ok(false) => return 0,
+                Err(_) => {
+                    eprintln!("nx 更新恢复未完成，请使用已验证的安装包修复。");
+                    return 1;
+                }
+            }
+        } else if exe.parent() != Some(root.as_path()) || options.once || options.uninstall {
+            return 2;
+        }
+    }
     lifecycle::set_app_user_model_id();
     nx_desktop::shell::set_process_dpi_awareness();
 
@@ -307,7 +384,11 @@ fn run(args: &[String]) -> i32 {
                 }
                 _ => None,
             };
-            let mut service = match desktop_service(&root) {
+            let Some(exe) = current_exe else {
+                port.release(handle);
+                return 1;
+            };
+            let service = match installed_service(&root, &exe) {
                 Ok(service) => service,
                 Err(error) => {
                     eprintln!("{error}");
@@ -315,18 +396,7 @@ fn run(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            if let Some(exe) = current_exe.filter(|exe| {
-                exe.parent() == Some(root.as_path())
-                    && exe
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case("ChatGPTnx.exe"))
-            }) {
-                service = service.with_maintenance(
-                    exe,
-                    std::sync::Arc::new(nx_desktop::updater::SystemReleaseSource),
-                );
-            }
+
             let host = DynamicWebView2Host::new().with_profile(root.join("_wip").join("webview2"));
             let mut runtime = WebViewRuntime::new(host, service);
             let config = WebViewConfig {
@@ -338,6 +408,8 @@ fn run(args: &[String]) -> i32 {
                 Some(move |host: &mut DynamicWebView2Host| {
                     if let Some(launch) = ack {
                         launch.acknowledge(host)?;
+                    } else if host.healthy_panel(None).is_some() {
+                        let _ = nx_desktop::updater::cold_ready(&exe);
                     }
                     #[cfg(windows)]
                     setup_ready::signal();
@@ -390,8 +462,14 @@ fn run(args: &[String]) -> i32 {
 }
 
 fn main() -> std::process::ExitCode {
-    crash_trace::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "--health-only" | "--nx-recover"))
+    {
+        return std::process::ExitCode::from(maintenance_start(&args).unwrap_or(1) as u8);
+    }
+    crash_trace::install();
     #[cfg(windows)]
     if args
         .first()

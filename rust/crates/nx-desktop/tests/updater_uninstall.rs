@@ -428,7 +428,7 @@ fn upgrade_verifies_started_and_keeps_previous() {
     let fixture = Fixture::new();
     let transaction = fixture.transaction();
     let mut port = Processes {
-        acks: [Ack::CleanExit].into(),
+        acks: [Ack::Good].into(),
         ..Default::default()
     };
     assert_eq!(transaction.apply(&mut port).unwrap(), Outcome::Installed);
@@ -456,7 +456,13 @@ fn failed_candidate_launch_restores_and_restarts_previous_image() {
 
 #[test]
 fn mismatched_or_dead_ack_and_timeout_trigger_fresh_recovery() {
-    for first in [Ack::WrongToken, Ack::WrongPid, Ack::Dead, Ack::Timeout] {
+    for first in [
+        Ack::WrongToken,
+        Ack::WrongPid,
+        Ack::Dead,
+        Ack::CleanExit,
+        Ack::Timeout,
+    ] {
         let fixture = Fixture::new();
         let transaction = fixture.transaction();
         let mut port = Processes {

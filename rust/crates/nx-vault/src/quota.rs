@@ -246,7 +246,7 @@ impl AccountQuota {
         {
             return false;
         }
-        if self.plan.trim().to_lowercase() == "prolite" && self.quota_window(FIVE_HOURS).is_none() {
+        if self.relay_plan() == "pro" && self.quota_window(FIVE_HOURS).is_none() {
             let weekly_used = self
                 .quota_window(WEEKLY)
                 .map_or(100.0, |window| window.used);
@@ -272,7 +272,7 @@ pub fn balance_target(
     if !origin.paid_target(now) || !target.paid_target(now) {
         return false;
     }
-    // Use the same bottleneck as relay selection, including weekly-only Lite.
+    // Use the same bottleneck as relay selection, including weekly-only Pro plans.
     // Keep the source hysteresis so small fluctuations cannot reverse a switch.
     let minimum_gap = if origin.relay_plan() == "pro" {
         10.0
@@ -422,7 +422,9 @@ fn rank_key(account: &AccountQuota) -> RankKey {
     let plan = relay_plan_type(account);
     let floor = match (five, week) {
         (Some(five), Some(week)) => five.min(week),
-        (None, Some(week)) if plan == "prolite" && account.windows.len() == 1 => week,
+        (None, Some(week)) if matches!(plan, "pro" | "prolite") && account.windows.len() == 1 => {
+            week
+        }
         _ => 0.0,
     };
     let tier = if floor >= 20.0 {

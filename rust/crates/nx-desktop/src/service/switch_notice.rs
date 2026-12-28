@@ -121,7 +121,6 @@ pub(super) fn failure_message(failure: &SwitchFailure) -> &'static str {
         }
         "lock_busy" => "账号正在使用，请稍后重试",
         "desktop_busy" => "桌面端仍有任务，稍后切换",
-        "handoff_unverified" => "检测到运行中任务暂未确认可接续，已保留桌面运行",
         "trigger_changed" | "auth_changed" | "quota_expired" => "状态已变化，切换已取消",
         "desktop_restart_failed" => "桌面端未能重启，切换未完成",
         "stop_failed" => "桌面端未能退出，切换未完成",

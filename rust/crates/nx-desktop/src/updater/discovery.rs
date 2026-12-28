@@ -213,7 +213,8 @@ pub(super) fn run(
     let b = backup
         .and_then(|(raw, _, id, tag)| verify(raw).filter(|v| v.repository == id && v.tag == tag));
     let v = choose(a, b)?;
-    let available = state.accept(&v)?;
+    let available = state.accept(&v)?
+        && !super::super::transaction::blocked(exe.parent().unwrap(), &v.artifact.sha256)?;
     state.latest = Some(v.mark.clone());
     state.save(exe)?;
     Ok(Release {

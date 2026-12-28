@@ -44,6 +44,41 @@ fn document(m: &Value) -> Vec<u8> {
     signed(m.to_string().as_bytes(), false)
 }
 
+pub(in crate::updater) fn signed_candidate(
+    name: &str,
+    build: &ReleaseIdentity,
+    fill: u8,
+) -> (Vec<u8>, impl Fn(&Path) -> Result<()>) {
+    let mut bytes = vec![fill; 1024];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+    bytes[128..134].copy_from_slice(b"PE\0\0\x64\x86");
+    let marker: Vec<_> = format!(
+        "nx.desktop.windows/{}/{}/{}\0",
+        build.display_version, build.release_epoch, build.build_number
+    )
+    .encode_utf16()
+    .flat_map(u16::to_le_bytes)
+    .collect();
+    bytes[256..256 + marker.len()].copy_from_slice(&marker);
+    let mut m = manifest();
+    m["display_version"] = json!(build.display_version);
+    m["release_epoch"] = json!(build.release_epoch);
+    m["build_number"] = json!(build.build_number);
+    m["manifest_seq"] = json!(build.build_number);
+    m["github"]["tag"] = json!(format!("v{}", build.display_version));
+    m["artifacts"][0]["target_name"] = json!(name);
+    m["artifacts"][0]["sha256"] = json!(sha256::digest_hex(&bytes));
+    let envelope = document(&m);
+    let verified = verify(envelope.clone()).unwrap();
+    verified.verify_pe(&bytes).unwrap();
+    (bytes, move |path| {
+        let checked = verify(envelope.clone())?;
+        require(verified.same(&checked))?;
+        checked.verify_pe(&read(path, BINARY_LIMIT)?)
+    })
+}
+
 #[test]
 fn strict_raw_bytes_roles_limits_and_fields() {
     let m = manifest();

@@ -219,7 +219,11 @@ impl Service {
         #[cfg(windows)]
         let mut previous = self.settings.bool_at("autostart").unwrap_or(false);
         #[cfg(windows)]
-        let exe = store.root().join("ChatGPTnx.exe");
+        let exe = if autostart.is_some() {
+            crate::updater::installed_path(store.root()).map_err(|_| "无法确认安装位置")?
+        } else {
+            std::path::PathBuf::new()
+        };
         #[cfg(windows)]
         if let Some(enable) = autostart {
             if self.updates.is_none() || std::env::current_exe().ok().as_ref() != Some(&exe) {

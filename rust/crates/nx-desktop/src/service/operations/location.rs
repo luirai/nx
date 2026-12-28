@@ -80,7 +80,7 @@ impl Service {
             if created {
                 fs::create_dir(destination).map_err(|_| "无法创建目录")?;
             }
-            let exe = destination.join("ChatGPTnx.exe");
+            let exe = destination.join(crate::updater::default_name());
             let confirmed = destination.join(LOCATION_MARKER);
             #[cfg(not(nx_static_webview))]
             let mut copied_loader = false;

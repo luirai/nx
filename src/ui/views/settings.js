@@ -154,7 +154,7 @@ window.NXViews.update = c => {
   const message=status==='error'?window.NXNotifications.failure(u,
     u.failure_stage==='check'?'检查更新失败，请重试':u.failure_stage==='download'?'下载更新失败，请重试':'更新失败'):
     {checking:'正在检查更新…',current:'已是最新版本',available:'有新版本',downloading:'',ready:'更新已准备好',installing:'正在重启并更新…'}[status]??'检查是否有新版本';
-  const versionLabel=`新版本 ${esc(u.version)}`,versionClass='control control--large update-version-entry';
+  const versionLabel=u.current==='2.4.6'?`ChatGPTnx 2.4.6 → nx ${esc(u.version)}`:`新版本 ${esc(u.version)}`,versionClass='control control--large update-version-entry';
   const versionEntry=hasNotes?`<button id="update-notes-toggle" class="${versionClass} update-notes-toggle" data-action="toggle-update-notes" aria-controls="update-notes-body" aria-expanded="${notesOpen}" aria-label="${notesOpen?'收起':'查看'}${versionLabel}的更新说明">${versionLabel}${icon('chevron')}</button>`:
     `<span class="${versionClass}">${versionLabel}</span>`;
   const contextMessage=status==='ready'?(blocked?'请完成登录、切号或任务接续后更新。':'已通过校验'):

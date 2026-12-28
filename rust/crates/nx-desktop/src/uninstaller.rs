@@ -60,13 +60,14 @@ impl UninstallFiles for SystemFiles {
     }
 }
 
-fn targets(exe: &Path, keep: bool) -> Vec<PathBuf> {
+fn targets(exe: &Path, keep: bool) -> Result<Vec<PathBuf>> {
     let root = exe.parent().unwrap();
     let mut targets = vec![
         root.join("_wip/runtime"),
         root.join("_wip/run"),
         root.join("_wip/update"),
     ];
+    targets.extend(updater::uninstall_files(exe)?);
     if !keep {
         targets.extend(
             ["snapshots", "_data", "accounts.txt", ".chatgptnx-location"]
@@ -74,11 +75,11 @@ fn targets(exe: &Path, keep: bool) -> Vec<PathBuf> {
         );
     }
     targets.push(exe.to_owned());
-    targets
+    Ok(targets)
 }
 
 fn validate(files: &impl UninstallFiles, exe: &Path, keep: bool) -> Result<()> {
-    for target in targets(exe, keep) {
+    for target in targets(exe, keep)? {
         files.validate_tree(&target)?;
     }
     Ok(())
@@ -186,11 +187,12 @@ pub fn apply_committed(
     registry
         .remove_install_registration(&exe)
         .map_err(|e| err(e.to_string()))?;
-    for path in targets(&exe, keep) {
+    for path in targets(&exe, keep)? {
         files.remove_tree(&path)?;
     }
     let root = exe.parent().unwrap();
     files.remove_empty(&root.join("_wip"))?;
+    files.remove_empty(&root.join(".nx-update"))?;
     if !keep {
         files.remove_empty(root)?;
     }

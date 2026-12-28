@@ -109,7 +109,15 @@ impl Updates {
             }
         }
         if scheduled && now >= self.next_check && self.status != "installing" {
-            let _ = self.start(true, None);
+            // The v1 helper holds this lock until the exact started.json ACK has
+            // been consumed. A bridge may discover on idle but never auto-install.
+            if self
+                .executable
+                .parent()
+                .is_none_or(|root| updater::lock(root).is_ok())
+            {
+                let _ = self.start(true, None);
+            }
         }
     }
     pub fn protect_check(&mut self, leases: &BlurLeases) -> bool {

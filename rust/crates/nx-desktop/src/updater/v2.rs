@@ -25,7 +25,7 @@ pub use discovery::check;
 pub(super) use discovery::download;
 #[cfg(test)]
 #[path = "v2_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 const LIMIT: usize = 256 * 1024;
 const OLD: u64 = 1390625230;
@@ -234,7 +234,7 @@ struct Sources {
     repository_id: u64,
     hosts: Vec<String>,
 }
-fn basename(s: &str) -> bool {
+pub(super) fn basename(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     let stem = lower.split('.').next().unwrap();
     (5..=96).contains(&s.len())
@@ -440,7 +440,7 @@ pub(super) fn revalidate(
     image: &Image,
     target: &str,
     bytes: &[u8],
-) -> Result<()> {
+) -> Result<(String, ReleaseIdentity)> {
     let at = now();
     let trust = Trust::embedded()?;
     let state = State::load(exe, &local_build(exe)?, at)?;
@@ -455,9 +455,8 @@ pub(super) fn revalidate(
             && image == &v.artifact.image()
             && target == v.mark.build.identity.display_version,
     )?;
-    // Cross-name installation requires the phase-two transaction. Never overwrite the old name.
-    require(exe.file_name().and_then(|n| n.to_str()) == Some(&v.artifact.target_name))?;
-    v.verify_pe(bytes)
+    v.verify_pe(bytes)?;
+    Ok((v.artifact.target_name, v.mark.build.identity))
 }
 pub(super) fn plan_envelope(release: &Release) -> Result<String> {
     Ok(B64.encode(

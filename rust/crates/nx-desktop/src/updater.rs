@@ -1,12 +1,21 @@
 //! Release validation and the single-binary update transaction.
+mod health;
+mod install;
+mod transaction;
 pub mod v2;
+#[cfg(windows)]
+pub(crate) mod windows;
 use crate::ports::{HttpPort, HttpRequest, HttpResponse};
+pub use health::Health;
+pub use install::{default_name, enroll, installed_path, InstallIdentity};
 use nx_vault::{atomic, json::Json, sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Error, Read, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+pub(crate) use transaction::uninstall_files;
+pub use transaction::{cold_ready, recover, startup};
 
 pub(crate) const REPO: &str = "luirai/nx";
 const LEGACY_REPO: &str = "luirai/ChatGPTnx";
@@ -31,9 +40,9 @@ pub(crate) fn safe(path: &Path) -> Result<PathBuf> {
 }
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(safe(path)?)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let file = File::open(safe(path)?)?;
+    atomic::checked_metadata(&file).map_err(|e| err(e.to_string()))?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(err("file exceeds size limit"));
     }
@@ -93,9 +102,22 @@ pub(crate) fn fresh_batch(base: &Path, token: &str) -> Result<PathBuf> {
     fs::create_dir(&batch)?;
     Ok(batch)
 }
-pub fn lock(install_root: &Path) -> Result<File> {
+pub struct InstallLock {
+    _legacy: File,
+    _identity: File,
+}
+pub fn lock(install_root: &Path) -> Result<InstallLock> {
     let root = safe(install_root)?;
     let key = sha256::digest_hex(root.to_string_lossy().to_lowercase().as_bytes());
+    // Keep the v1 lock for bridge startup. Aliases of the same directory also
+    // contend on a volume/file-ID lock during update, recovery and uninstall.
+    let [volume, index] = install::file_id(&root)?;
+    Ok(InstallLock {
+        _legacy: lock_file(&key)?,
+        _identity: lock_file(&format!("{volume:016x}-{index:016x}"))?,
+    })
+}
+fn lock_file(key: &str) -> Result<File> {
     let path = safe(&std::env::temp_dir().join(format!("chatgptnx-maintenance-{key}.lock")))?;
     let file = OpenOptions::new()
         .read(true)
@@ -109,12 +131,8 @@ pub fn lock(install_root: &Path) -> Result<File> {
 
 pub(crate) fn install_image(exe: &Path) -> Result<PathBuf> {
     let exe = safe(exe)?;
-    if !exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case(NAME))
-        || !exe.is_file()
-        || exe.parent().and_then(Path::parent).is_none()
+    if exe.parent().and_then(Path::parent).is_none()
+        || installed_path(exe.parent().unwrap())? != exe
     {
         return Err(err("not an installed application image"));
     }
@@ -289,7 +307,8 @@ fn fetch_with_progress(
     Err(err("too many release redirects"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Image {
     pub size: usize,
     pub hash: String,
@@ -498,13 +517,19 @@ impl Launch {
         }
         let image = Image::decode(manifest.get("image").unwrap_or(&Json::Null))?;
         image.load(&executable)?;
-        Ok(Self {
+        let launch = Self {
             executable,
             batch: batch.to_owned(),
             token: token.into(),
             version: product.into(),
             image,
-        })
+        };
+        // A v2 candidate is admitted only through Health::open. Never
+        // downgrade an extended launch plan into a normal v1 startup.
+        if launch.manifest() != manifest {
+            return Err(err("unexpected legacy launch fields"));
+        }
+        Ok(launch)
     }
 
     fn ack(&self, pid: u32) -> Json {
@@ -611,7 +636,7 @@ fn try_start(port: &mut impl ApplyPort, launch: &Launch) -> Result<bool> {
         let alive = child.alive()?;
         if launch.verify_ack(child.pid()).unwrap_or(false) {
             launch.image.load(&launch.executable)?;
-            return Ok(child.alive()? || child.exited_successfully()?);
+            return child.alive();
         }
         if !alive || Instant::now() >= deadline {
             return Ok(false);
@@ -763,7 +788,7 @@ where
     let exe = install_image(exe)?;
     release.image.verify(bytes)?;
     let envelope = v2::plan_envelope(release)?;
-    v2::revalidate(
+    let (name, build) = v2::revalidate(
         &exe,
         &v2::unpack(&envelope)?,
         &release.image,
@@ -777,11 +802,26 @@ where
     let old = read(&exe, BINARY_LIMIT)?;
     let old_image = Image::measure(&old);
     old_image.verify(&old)?;
+    let identity = install::adopt(&exe, &old_image)?;
+    transaction::preflight(&exe, &identity, &name, &release.image)?;
     let (batch, token) =
         maintenance::helper_batch(&exe.parent().unwrap().join("_wip/update"), &old)?;
+    #[cfg(windows)]
+    {
+        let helper = batch.join("helper.exe");
+        old_image.load(&helper)?;
+        windows::security(&helper)?;
+    }
     write(&batch.join("candidate.exe"), bytes)?;
     let plan = Json::object([
         ("schema", Json::Int(2)),
+        (
+            "installation",
+            Json::from(serde_json::to_string(&identity)?),
+        ),
+        ("target_name", Json::from(name)),
+        ("build", Json::from(serde_json::to_string(&build)?)),
+        ("challenge", Json::from(random_token()?)),
         ("envelope", Json::from(envelope)),
         ("token", Json::from(token)),
         ("parent", parent.encode()),
@@ -823,9 +863,10 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
     transaction
         .new
         .load(&transaction.batch.join("candidate.exe"))?;
+    let journal = transaction::verify_plan(&transaction, &plan, &raw)?;
     maintenance::await_commit(&transaction.batch, &token, &parent)?;
     if !parent.exited(EXIT_TIMEOUT)? {
         return Err(err("parent exit timed out"));
     }
-    transaction.apply_inner(&mut SystemApply, Some(&raw))
+    transaction::apply(&transaction, &raw, journal)
 }

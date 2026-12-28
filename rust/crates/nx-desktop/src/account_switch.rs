@@ -83,7 +83,6 @@ pub struct SwitchRequest {
     pub source_events: Option<Vec<Json>>,
     pub balance: bool,
     pub task_continuation: bool,
-    pub force_interrupt: bool,
     pub desktop_wait_ms: u64,
     pub continuation_dir: Option<PathBuf>,
     pub(crate) zero_turns: Vec<Json>,
@@ -97,7 +96,6 @@ impl SwitchRequest {
         cfg!(windows)
             && self.kind == SwitchKind::Auto
             && self.task_continuation
-            && !self.balance
             && self.automatic.is_some()
             && !self.zero_turns.is_empty()
     }
@@ -118,7 +116,6 @@ impl SwitchRequest {
             source_events: Some(Vec::new()),
             balance: false,
             task_continuation: true,
-            force_interrupt: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
@@ -156,7 +153,6 @@ impl SwitchRequest {
             source_events: Some(Vec::new()),
             balance: false,
             task_continuation: true,
-            force_interrupt: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
@@ -210,7 +206,6 @@ impl SwitchRequest {
             source_events: None,
             balance: false,
             task_continuation: false,
-            force_interrupt: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
@@ -218,6 +213,22 @@ impl SwitchRequest {
             zero_turns: Vec::new(),
             preflight_expiry: None,
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn balance_and_zero_require_the_same_live_handoff_preconditions() {
+    for balance in [false, true] {
+        let mut request = SwitchRequest::auto("from", "to", "source", "target", 100);
+        request.balance = balance;
+        assert!(!request.live_handoff());
+        request
+            .zero_turns
+            .push(Json::object([("turn_id", "active".into())]));
+        assert!(request.live_handoff());
+        request.task_continuation = false;
+        assert!(!request.live_handoff());
     }
 }
 
@@ -2467,7 +2478,7 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
             if desktop_was_running {
-                if request.kind.user_requested() && !request.force_interrupt {
+                if request.kind.user_requested() {
                     desktop_turns = crate::desktop_resume::manual_capture(
                         self.store,
                         self.process,
@@ -2476,12 +2487,7 @@ impl<'a> AccountSwitch<'a> {
                         request.task_continuation,
                         &mut capture_audit,
                     )
-                    .ok_or_else(|| {
-                        SwitchFailure::new(
-                            "handoff_unverified",
-                            "检测到运行中任务暂未确认可接续，已保留桌面运行",
-                        )
-                    })?;
+                    .unwrap_or_default();
                 }
                 let now = self.clock.now_unix();
                 if !request.kind.user_requested() {
@@ -2500,6 +2506,8 @@ impl<'a> AccountSwitch<'a> {
                         .is_some_and(|settings| {
                             settings.bool_at("task_continuation") != Some(false)
                                 && settings.bool_at("auto_relay") == Some(true)
+                                && (!request.balance
+                                    || settings.bool_at("balance_quota") == Some(true))
                                 && crate::desktop_resume::resumable_zero(
                                     self.store,
                                     now,
@@ -2511,9 +2519,10 @@ impl<'a> AccountSwitch<'a> {
                 let handoff = false;
                 if !request.kind.user_requested()
                     && !handoff
-                    && !self
-                        .process
-                        .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
+                    && (request.balance && request.live_handoff()
+                        || !self
+                            .process
+                            .can_stop_desktop(self.store.codex_home(), self.clock.now_unix()))
                 {
                     return Err(SwitchFailure::new(
                         "desktop_busy",

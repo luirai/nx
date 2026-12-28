@@ -949,9 +949,13 @@ impl Service {
 
     pub(crate) fn poll_updates(&self) {
         if let Some(updates) = &self.updates {
-            updates
-                .borrow_mut()
-                .tick(self.ports.clock.now_unix(), !self.quitting);
+            let idle = !self.quitting
+                && !self.switching
+                && self.desktop_login.is_none()
+                && self.login_flow.try_borrow().is_ok_and(|flow| flow.is_none())
+                && !self.recovery_needed
+                && self.active_operations() == 0;
+            updates.borrow_mut().tick(self.ports.clock.now_unix(), idle);
         }
     }
 
@@ -4395,12 +4399,7 @@ impl Service {
         let operation_id = accepted.str_at("operation_id").unwrap_or("").to_owned();
         let start_revision = self.revision();
         request.operation_id = Some(operation_id.clone());
-        request.task_continuation = !request.force_interrupt
-            && self
-                .settings
-                .get("task_continuation")
-                .and_then(Json::as_bool)
-                .unwrap_or(true);
+        request.task_continuation = self.settings.bool_at("task_continuation").unwrap_or(true);
         request.continuation_dir = Some(store.data_dir().to_path_buf());
         #[cfg(windows)]
         if let Some(watcher) = &self.auto_limit {
@@ -4455,9 +4454,7 @@ impl Service {
                 if outcome.committed {
                     #[cfg(windows)]
                     self.note_relay_switch();
-                    let notice = if request.force_interrupt {
-                        SwitchNotice::NoResume("已强制切换，未接续任务")
-                    } else if request.kind.is_automatic() {
+                    let notice = if request.kind.is_automatic() {
                         SwitchNotice::Switched
                     } else if !request.task_continuation {
                         SwitchNotice::NoResume("账号已切换，任务接续已关闭")
@@ -4587,24 +4584,6 @@ impl Service {
         }
     }
 
-    fn user_switch(&mut self, mut request: SwitchRequest, args: &[Json]) -> Json {
-        let source = request.kind.source();
-        if let Some(confirm) = args.get(1).and_then(Json::as_str) {
-            // Consent applies only to the immediately preceding blocked operation.
-            if !self.switch_result.as_ref().is_some_and(|previous| {
-                previous.str_at("code") == Some("handoff_unverified")
-                    && previous.str_at("id") == Some(confirm)
-                    && previous.str_at("source") == Some(source)
-                    && previous.str_at("target") == request.target.as_deref()
-                    && args.first().and_then(Json::as_str) == request.target.as_deref()
-            }) {
-                return error_result("切换确认已失效，请重新选择账号");
-            }
-            request.force_interrupt = true;
-        }
-        self.execute_switch_operation(request, source)
-    }
-
     pub fn switch_method(&mut self, args: &[Json]) -> Json {
         let Some(store) = self.store.as_ref() else {
             return Self::login_unavailable();
@@ -4632,7 +4611,8 @@ impl Service {
             ]);
         }
         let request = SwitchRequest::manual(&email);
-        self.user_switch(request, args)
+        let source = request.kind.source();
+        self.execute_switch_operation(request, source)
     }
 
     pub fn relay_method(&mut self, args: &[Json]) -> Json {
@@ -4678,7 +4658,8 @@ impl Service {
             ]);
         }
         let request = SwitchRequest::relay(&target);
-        self.user_switch(request, args)
+        let source = request.kind.source();
+        self.execute_switch_operation(request, source)
     }
 
     pub fn switch_automatic(

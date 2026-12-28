@@ -137,6 +137,7 @@ pub(super) struct Panel {
     pub ready: bool,
     delivered: bool,
     confirmed: Rc<Cell<bool>>,
+    pong: Rc<RefCell<String>>,
     visible: bool,
     _module: Loader,
     _sta: Apartment,
@@ -175,6 +176,7 @@ impl Panel {
             ready: false,
             delivered: false,
             confirmed: Rc::default(),
+            pong: Rc::default(),
             visible: false,
             _module: module,
             _sta: sta,
@@ -241,6 +243,7 @@ impl Panel {
             .listen(75, 0xefedc989_c396_41ca_83f7_07f845a55724, |a| set(a, 5, 1))?;
         let inbox = self.inbox.clone();
         let confirmed = self.confirmed.clone();
+        let pong = self.pong.clone();
         let browse = self.browse.clone();
         let hwnd = self.window.hwnd as isize;
         // CoreWebView2.WebMessageReceived is top-level only. No frame handlers.
@@ -251,6 +254,12 @@ impl Panel {
             let payload = string(args, 5)?.into_bytes();
             if let Some(data) = payload.strip_prefix(b"nx-panel-map:") {
                 *browse.borrow_mut() = Map::parse(hwnd, data);
+                return Ok(());
+            }
+            if let Some(value) = payload.strip_prefix(b"nx-health:") {
+                if value.len() == 32 {
+                    *pong.borrow_mut() = String::from_utf8_lossy(value).into_owned();
+                }
                 return Ok(());
             }
             if payload == b"nx-panel-ready" {
@@ -375,7 +384,9 @@ impl Panel {
         } else {
             None
         };
-        media.poll_panel(map, |script| { let _ = self.script(script); });
+        media.poll_panel(map, |script| {
+            let _ = self.script(script);
+        });
     }
     pub fn notify(&mut self, message: &str) -> bool {
         self.window.notify(message)
@@ -384,6 +395,24 @@ impl Panel {
         SWITCH_VIEW.with(|view| *view.borrow_mut() = Rc::downgrade(&self.view));
         std::sync::Arc::new(post_switch_notice)
     }
+    pub(super) fn health(&self, token: Option<&str>) -> Option<isize> {
+        (self.ready
+            && self.window.tray_added()
+            && token.is_none_or(|token| self.pong.borrow().as_str() == token))
+        .then_some(self.window.hwnd as isize)
+    }
+    #[cfg(all(test, nx_static_webview))]
+    pub(super) fn ping_received(&self, challenge: &str) -> bool {
+        self.ready && self.pong.borrow().as_str() == challenge
+    }
+    #[cfg(all(test, nx_static_webview))]
+    pub(super) fn register_fixture_icon(&mut self) {
+        self.window.register_fixture_icon();
+    }
+    pub(super) fn activate(&mut self, leases: BlurLeases) {
+        self.window.activate(leases);
+    }
+
     pub fn pump(&mut self) -> Result<bool> {
         if !self.window.update() {
             return Ok(false);
