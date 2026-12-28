@@ -65,6 +65,16 @@ def gallery(browser, folder, theme):
         expect(page.locator('#quickBar')).to_be_visible()
         assert page.locator('#quickBar').evaluate('e=>e.scrollWidth>e.clientWidth&&e.offsetHeight<=40')
         page.wait_for_timeout(380)
+        insets=page.evaluate("""()=>{
+          const inset=key=>{
+            const range=document.createRange();
+            range.selectNodeContents(key);
+            const text=range.getBoundingClientRect(), box=key.getBoundingClientRect();
+            return [text.left-box.left,box.right-text.right];
+          };
+          const esc=document.querySelector('#keys .quick-cap');
+          return [inset(selectAll),inset(esc),quickBar.getBoundingClientRect().right-esc.getBoundingClientRect().right];
+        }""")
         screen(page,folder,'09-shortcuts',theme)
         page.locator('#trackpad').tap()
         expect(page.locator('#quickBar')).to_be_hidden()
@@ -122,6 +132,16 @@ def gallery(browser, folder, theme):
         page.wait_for_function("()=>Number(attachments.querySelector('.received').style.strokeDashoffset)<90")
         page.wait_for_timeout(470)
         assert held and len(names)==1
+        gaps=page.locator('#attachments .thumb > .ico').evaluate_all("""icons=>icons.map(icon=>{
+          const card=icon.closest('.attachment');
+          const ring=card.querySelector('.cancel-upload svg:last-child').getBoundingClientRect();
+          const name=card.querySelector('.thumb span').getBoundingClientRect();
+          return [ring.left-icon.getBoundingClientRect().right,name.top-ring.bottom];
+        })""")
+        print(theme,'document clearances and shortcut insets',gaps,insets)
+        assert len(gaps)==2 and all(dx>=4 and dy>=2 for dx,dy in gaps),gaps
+        assert min(insets[0])>=9 and all(abs(a-b)<1 for a,b in zip(*insets[:2])),insets
+        assert insets[2]>=6,insets  # Keep Esc legible before the scroll rail fades.
         screen(page,folder,'03-composer-attach-ring',theme)
         expect(page.locator('#fileTotal,#composerStatus')).to_have_count(0)
         page.locator('#files').tap()
