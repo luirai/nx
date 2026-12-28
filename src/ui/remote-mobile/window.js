@@ -1568,6 +1568,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   const api={stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
     resetNotifications(){cancelTrayWake();clearPill('host')},
+    get watching(){return !!active&&(viewOnly||localTakeover||protectedMedia)},
     get continuity(){return continuity},get needsResume(){return background||wirePaused||hostPaused},
     get staleMedia(){return !!(!stablePaint()&&active&&frames&&frame&&performance.now()-drawnAt>3500)},pauseMedia,resumeMedia,
     interruptGesture(){view.cancel();takeMove()},

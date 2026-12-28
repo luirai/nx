@@ -358,7 +358,7 @@
   </section>
   <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="accountTitle">账号接力</h2><button class="icon-button" type="button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="accountTitle">账号接力</h2><button class="icon-button" type="button" id="accountRefresh" aria-label="刷新" title="刷新"><i data-icon="refresh"></i></button></header>
     <div class="sh-body sheet-content">
       <div id="panel"></div>
     </div>
@@ -402,7 +402,11 @@
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="connectionTitle">电脑与连接</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
-      <div class="connection-line"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><small id="permission" hidden></small></div>
+      <section class="computers" aria-labelledby="pairedTitle">
+        <h3 class="section-label" id="pairedTitle">配对设备</h3>
+        <div class="connection-line" id="currentComputer" aria-current="true"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><small id="permission" hidden></small><i data-icon="check"></i></div>
+        <div id="otherComputers"></div>
+      </section>
       <div class="connection-line"><i data-icon="network"></i>连接方式<span id="link"><span class="dot"></span><span>连接中</span></span></div>
       <div id="connectionControls"></div>
       <div id="recentScroll" class="card connection-line" hidden><span>最近滚动</span><span id="scrollRate"></span></div>

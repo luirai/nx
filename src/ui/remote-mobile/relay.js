@@ -43,7 +43,44 @@ const store = {
 const keyName = 'nx-key:' + base;
 const lastSlot = 'nx-last-slot';
 const validKey = value => /^[\w-]{43}$/.test(value);
-const desktopRoute = relay && 'nx-desktop:' + route[1];
+const desktopPrefix = 'nx-desktop:';
+const desktopRoute = relay && desktopPrefix + route[1];
+const hostLabel = id => 'nx-computer-name:' + id;
+const cleanName = name => typeof name === 'string'
+  ? name.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,'').trim().slice(0,80) : '';
+
+// Reuse the per-host index written after desktop approval. The directory
+// stores display names only. Never copy scan URLs, tickets or slot keys.
+export function computerPath(id) {
+  if (!/^[\w-]{22}$/.test(id) || id === route?.[1]) return null;
+  const path = store.get(desktopPrefix + id);
+  if (/^\/h\/[\w-]{22}\/[\w-]{22}\/$/.test(path) && path.split('/')[2] === id &&
+      validKey(store.get('nx-key:' + location.origin + path))) return path;
+  return null;
+}
+export function pairedComputers() {
+  const rows = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(desktopPrefix)) continue;
+      const id = key.slice(desktopPrefix.length);
+      if (computerPath(id)) rows.push({id, name:cleanName(store.get(hostLabel(id))) || '电脑 '+(rows.length+1)});
+    }
+  } catch { /* The current computer remains usable without local storage. */ }
+  return rows;
+}
+export function forgetComputer(id) {
+  const path = computerPath(id);
+  if (!path) return;
+  store.remove('nx-key:' + location.origin + path);
+  store.remove(desktopPrefix + id);
+  store.remove(hostLabel(id));
+  if (store.get(lastSlot) === path) {
+    if (relay && validKey(store.get(keyName))) store.set(lastSlot, location.pathname);
+    else store.remove(lastSlot);
+  }
+}
 export function savedRoute() {
   if (!relay || validKey(store.get(keyName))) return null;
   const previous = store.get(desktopRoute) || store.get(lastSlot);
@@ -54,11 +91,20 @@ export function savedRoute() {
 }
 const scanKey = new URLSearchParams(location.hash.slice(1)).get('k');
 function grant(path, key) {
-  return {path, base: location.origin + path, slot: path.split('/')[3], key};
+  const base = location.origin + path;
+  return {path, base, slot: path.split('/')[3], key, saved:store.get('nx-key:' + base) === key};
 }
 const scanGrant = validKey(scanKey) ? grant(location.pathname, scanKey) : null;
 const savedKey = store.get(keyName);
 let active = validKey(savedKey) ? grant(location.pathname, savedKey) : scanGrant;
+// Forgetting a computer in a sibling tab must also close its live connection.
+// A late session response must not recreate the removed grant.
+if (relay) addEventListener('storage', event => {
+  if ((event.key === keyName || event.key === null) && active?.saved && !store.get(keyName)) {
+    active.revoked = true;
+    location.reload();
+  }
+});
 export function authorizationError(value, path) {
   const state = value?.authorization;
   if (path === 'session' && state === 'missing')
@@ -72,6 +118,7 @@ function forgetGrant(credentials) {
   const name = 'nx-key:' + credentials.base;
   if (store.get(name) === credentials.key) {
     store.remove(name);
+    if (store.get(desktopRoute) === credentials.path) store.remove(hostLabel(route[1]));
     for (const index of [lastSlot, desktopRoute])
       if (store.get(index) === credentials.path) store.remove(index);
   }
@@ -246,9 +293,13 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
     }
     // Save after approval sets the session cookie, before the next request.
     if (path === 'session' || (path === 'pair' && value.ok === true)) {
+      if (credentials.revoked || (credentials.saved && store.get('nx-key:' + base) !== key))
+        throw authorizationError({authorization:'ended'}, path);
       store.set('nx-key:' + base, key);
+      credentials.saved = store.get('nx-key:' + base) === key;
       store.set(lastSlot, credentials.path);
       store.set(desktopRoute, credentials.path);
+      if (cleanName(value.hostName)) store.set(hostLabel(route[1]), cleanName(value.hostName));
     }
     return value;
   } finally {

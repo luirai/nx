@@ -1522,7 +1522,7 @@ def exercise(browser, output=None):
     if output:
         settings_shots.append(shoot(page))
     page.emulate_media(color_scheme='light')
-    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '[data-close]'),
+    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#accountRefresh'),
                         ('connectionSheet', '#scan'), ('aboutSheet', '[data-close]')):
         settings.locator(f'[data-open="{name}"]').tap()
         nested = page.locator('#' + name)
@@ -2369,7 +2369,7 @@ def check_draft_freshness(browser):
         expect(commit).to_have_attribute('aria-busy','false')
         expect(commit).to_be_disabled()
         expect(pill).to_have_text('等待画面刷新后再提交')
-        expect(attachment).to_have_count(0)
+        expect(attachment.locator('.remove-receipt')).to_be_visible()
         expect(field).to_have_value(draft)
         assert not page.evaluate("commands.some(m=>m.type==='text')")
         paint(5)
@@ -2388,7 +2388,7 @@ def check_draft_freshness(browser):
         assert text['value']==draft and text['frameId']==5
         page.evaluate("m=>deliver({...m,type:'ack'})", text)
         expect(field).to_have_value('')
-        expect(attachment).to_have_count(0)
+        expect(attachment.locator('.remove-receipt')).to_be_visible()
         assert uploads.count('finish')==1 and uploads.count('start')==1
         assert not errors, errors
         print('Picker and local input recovered in the same epoch. Expired paint retained the draft and uploaded file.')

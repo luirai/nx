@@ -1,9 +1,10 @@
 import {icon} from './icons.js?v=__NXV__';
 import './notifications.js?v=__NXV__';
 import {announcePill,clearPill,surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
-import {render} from './control.js?v=__NXV__';
+import {render,el,button} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
-import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError} from './relay.js?v=__NXV__';
+import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError,
+  pairedComputers,computerPath,forgetComputer} from './relay.js?v=__NXV__';
 const boot=window.NXBoot;
 let scan=readScan(),pairing=false;
 function readScan(){
@@ -115,13 +116,14 @@ function status(s){
   last=s;
   $('#computerName').textContent=session.hostName||'电脑';
   showRoute();
-  render(s,online&&session.write&&!writing,post,refreshStatus);
+  render(s,online&&session.write&&!writing,post);
   clearTimeout(billingTimer);
   if(online&&s.provider_accounts?.some(row=>row.refreshing))
     billingTimer=setTimeout(refreshStatus,1500);
 }
 function route(){return directLabel()||{relay:'云中继',tailscale:'私网',wifi:'局域网'}[session?.route]}
 function showRoute(){
+  $('#accountRefresh').disabled=!online||$('#accountRefresh').classList.contains('spin');
   const label=online?(route()||'已连接'):'离线';
   const badge=$('#routeBadge');
   $('#link span:last-child').textContent=label;
@@ -177,7 +179,66 @@ const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),
 surface();
 scanPairing();
 $('#accountSheet').addEventListener('sheetopen',refreshStatus);
-$('#connectionSheet').addEventListener('sheetopen',()=>{showRoute();refreshStatus()});
+const accountRefresh=$('#accountRefresh');
+accountRefresh.onclick=async()=>{
+  if(accountRefresh.disabled||!online)return;
+  accountRefresh.disabled=true;
+  accountRefresh.classList.add('spin');
+  try{await refreshStatus()}finally{
+    accountRefresh.disabled=!online;
+    accountRefresh.classList.remove('spin');
+  }
+};
+function listComputers(){
+  const list=$('#otherComputers');
+  list.replaceChildren();
+  for(const {id,name} of pairedComputers()){
+    const row=el('paired-row'),open=button('connection-line','',()=>{
+      // Revalidate after a rescan or a removal in another tab. Navigate to
+      // the approved slot without forwarding any of the current session.
+      const path=computerPath(id);
+      if(!path)return listComputers();
+      if(win.transferring&&!confirm('切换电脑将中断当前上传，继续吗？'))return;
+      // Closing the sheet would itself navigate through the sheet history
+      // and could cancel the host switch. Retire input at document exit.
+      addEventListener('pagehide',()=>{
+        sessionWanted=false;
+        ++generation;
+        win.stopFiles();
+        win.forgetDrafts();
+        ws?.close();
+        ws=null;
+        addEventListener('pageshow',()=>location.reload(),{once:true});
+      },{once:true});
+      location.assign(path);
+    });
+    open.setAttribute('aria-label','切换至 '+name);
+    open.append(icon('desktop'),el('',name,'strong'),el('','已配对','small'));
+    const remove=button('icon-button','',()=>{
+      if(!confirm('从此浏览器移除「'+name+'」？再次连接需要重新扫码。'))return;
+      forgetComputer(id);
+      listComputers();
+    });
+    remove.setAttribute('aria-label','移除 '+name);
+    remove.append(icon('close'));
+    row.append(open,remove);
+    list.append(row);
+  }
+}
+$('#connectionSheet').addEventListener('sheetopen',()=>{
+  showRoute();listComputers();showPermission();refreshStatus();
+});
+addEventListener('storage',event=>{
+  if($('#connectionSheet').classList.contains('is-shown')&&
+    (!event.key||event.key.startsWith('nx-desktop:')||event.key.startsWith('nx-computer-name:')))listComputers();
+});
+let controllable=false;
+function showPermission(){
+  const permission=$('#permission');
+  permission.hidden=false;
+  permission.textContent=!online?'离线':session?.write===false||win.watching?'只读':
+    controllable&&session?.write?'可控制':'暂不可控';
+}
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
 let busy=false,takeover=false,probe,probeSerial=0;
 const ownership=typeof BroadcastChannel==='function'?new BroadcastChannel('nx-mobile-control'):null;
@@ -256,7 +317,7 @@ function disconnect(s,again,preserve=again){
   ws=null;online=false;
   clearInterval(ping);clearTimeout(retry);
   s?.close();
-  $('#permission').hidden=true;
+  controllable=false;showPermission();
   showRoute();$('#link').classList.remove('live');
   if(last&&session)status(last);
   if(again&&!document.hidden){
@@ -308,7 +369,7 @@ function connect(){
       if(overflow&&now-lastErrorAt<5000&&!$('#refresh').hasAttribute('aria-busy'))return;
       lastErrorAt=now;
       if(!overflow&&!win.mediaSessions)win.leave(true);
-      $('#permission').hidden=true;
+      controllable=false;showPermission();
       overflow=true;
       const readOnly=session.write===false;
       if(online||$('#refresh').hasAttribute('aria-busy')){
@@ -366,7 +427,7 @@ function connect(){
       }
     }
     if(stopped){
-      $('#permission').hidden=true;
+      controllable=false;showPermission();
       if(m.type==='list'||m.stopped||m.note==='stopped')
         win.message({type:'list',windows:[],note:'stopped',stopped:true});
       return;
@@ -393,15 +454,15 @@ function connect(){
       else if(session.write!==true)m.note='error';
       else if(m.supported===false)m.note='console_only';
       checking=false;
-      $('#permission').hidden=true;
       win.message(m);
       if(allowed){win.transport?.(true);scheduleLifecycle()}
       if(allowed)ownership?.postMessage('controlling');
-      $('#permission').hidden=!allowed||!m.windows.length;
-      $('#permission').textContent=allowed&&m.windows.length?'可控制':'';
+      controllable=allowed&&m.windows.length>0&&!['locked','busy','error'].includes(m.note);
+      showPermission();
       return;
     }
     win.message(m);
+    if($('#connectionSheet').classList.contains('is-shown'))showPermission();
   };
   // Heartbeats alone do not prove that the initial desktop list arrived.
   const opened=Date.now();
@@ -521,7 +582,13 @@ function scheduleLifecycle(){
   }
 }
 addEventListener('pagehide',()=>{pageAway=true;scheduleLifecycle()});
-addEventListener('pageshow',()=>{pageAway=false;syncTheme();scheduleLifecycle()});
+addEventListener('pageshow',event=>{
+  // Fresh navigation (including a computer switch) already started a session.
+  // Only resume a page that was actually suspended.
+  const returning=pageAway||event.persisted;
+  pageAway=false;syncTheme();
+  if(returning)scheduleLifecycle();
+});
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden)syncTheme();
   scheduleLifecycle();

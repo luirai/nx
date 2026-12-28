@@ -227,7 +227,7 @@ function candidate(other,next,write,revision,pending,post){
   item.append(row,bar);
   return item;
 }
-export function render(s,write,post,refresh){
+export function render(s,write,post){
   const panel=$('#panel'),a=s.current;
   badge(a);
   $('#accountBadge').textContent=a?.name||'暂无主用账号';
@@ -253,13 +253,7 @@ export function render(s,write,post,refresh){
   if(a&&a.plan)tags.append(el('tag',a.plan));
   if(s.switching.active)tags.append(el('tag',s.switching.target?'正在切换至 '+s.switching.target:'切换中'));
   name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
-  const sync=button('btn-refresh','刷新',async()=>{
-    sync.disabled=true;sync.classList.add('spin');
-    try{await refresh()}finally{sync.disabled=false;sync.classList.remove('spin')}
-  });
-  const icon=$('#refresh svg');
-  if(icon)sync.prepend(icon.cloneNode(true));
-  top.append(name,sync);
+  top.append(name);
   const stack=el('q-stack');
   for(const w of a?.windows||[])stack.append(quota(w,false));
   if(!stack.childElementCount)stack.append(el('q-reset','额度暂不可用'));
@@ -272,7 +266,8 @@ export function render(s,write,post,refresh){
     else pool.append(item);
   }
   if(!next)hero.append(el('target-sub',others.length?'暂无推荐的下一棒':'暂无其他账号'));
-  const sections=[hero,relayOptions(s,write&&!s.switching.active,post)];
+  const accounts=el('account-group'),relay=el('account-group');
+  accounts.append(hero);
   const count=pool.childElementCount;
   if(s.usage){
     const body=el('relay-body');
@@ -281,8 +276,8 @@ export function render(s,write,post,refresh){
   }
   if(s.provider_accounts?.length)pool.append(providerAccounts(s.provider_accounts,write,post));
   if(s.provider_savings?.ok)pool.append(subscriptionCard(s.provider_savings));
-  if(pool.childElementCount)sections.push(detail('accounts',count?'更多账号（'+count+'）':s.provider_accounts?.length?'更多账号':'用量详情',pool));
-  sections.push(detail('resume','接续记录',activity(s)));
+  if(pool.childElementCount)accounts.append(detail('accounts',count?'更多账号（'+count+'）':s.provider_accounts?.length?'更多账号':'用量详情',pool));
+  relay.append(relayOptions(s,write&&!s.switching.active,post),detail('resume','接续记录',activity(s)));
   panel.dataset.revision=String(s.revision);
-  panel.replaceChildren(...sections);
+  panel.replaceChildren(accounts,relay);
 }

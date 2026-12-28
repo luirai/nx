@@ -135,6 +135,10 @@ def main():
         page.goto(ORIGIN + '/')
         expect(page.locator('#bootState')).to_have_text('等待电脑上线')
         expect(page.locator('#bootCode')).to_be_hidden()
+        # Allow the 70 ms lifecycle debounce to elapse. The first pageshow
+        # must not open another session ahead of the explicit retry.
+        page.wait_for_timeout(140)
+        assert len(calls) == 1 and not controls
         page.locator('#bootRetry').tap()
         expect(page.locator('#bootRetry')).to_be_disabled()
         expect(page.locator('#screen')).to_be_hidden()

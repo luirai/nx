@@ -19,6 +19,12 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     b.append(icon(glyph));b.onclick=fn;
     return b;
   }
+  function dismissReceipt(item){
+    item.dismissed=true;
+    item.awaiting=false;
+    pending=pending.filter(entry=>entry.attachment!==item);
+    renderAttachments();syncField();
+  }
   function progress(item){
     const b=action('取消 '+item.name,'close',()=>{
       attachments=attachments.filter(a=>a!==item);
@@ -47,14 +53,18 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     for(const item of attachments){
       item.rings=[];
       for(const parent of [tray,history]){
-        if(parent===tray&&item.reference)continue;
+        if(parent===tray&&item.reference&&(item.dismissed||item.target!==draftTarget))continue;
         const row=document.createElement('div'),thumb=document.createElement('div');
         row.className=parent===tray?'attachment':'file-entry';
         thumb.className='thumb';
         if(item.preview){
           const copy=item.preview.cloneNode();
           copy.getContext('2d').drawImage(item.preview,0,0);thumb.append(copy);
-        }else thumb.append(fileIcon(item.name));
+        }else{
+          const symbol=fileIcon(item.name);
+          thumb.dataset.kind=symbol.dataset.kind;
+          thumb.append(symbol);
+        }
         const name=document.createElement('span');
         name.textContent=name.title=item.name;
         if(parent===history)row.append(thumb,name);
@@ -62,16 +72,35 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           if(item.preview)name.className='sr-only';
           thumb.append(name);row.append(thumb);
         }
-        if(item.reference){
+        if(item.reference&&parent===tray){
+          row.classList.add('complete');
+          const remove=action('移除 '+item.name,'close',()=>dismissReceipt(item));
+          remove.className='remove-receipt';
+          row.append(remove);
+          if(item.trayRing&&!reduced.matches){
+            const ring=item.trayRing;
+            ring.disabled=true;
+            ring.inert=true;
+            row.append(ring);
+            ring.animate([{opacity:1},{opacity:0,transform:'scale(.8)'}],{duration:150,fill:'forwards'})
+              .onfinish=()=>ring.remove();
+          }
+          item.trayRing=null;
+        }else if(item.reference){
           row.append(action('复制路径 '+item.name,'copy',async()=>{
             try{await navigator.clipboard.writeText(item.reference)}
             catch{transfer.message('无法访问剪贴板',true)}
           }),action('输入路径 '+item.name,'insertText',()=>insert(item)));
         }else{
-          if(item.failed)row.append(action('重试 '+item.name,'refresh',()=>{
-            item.failed=false;transfer.message();renderAttachments();drain();
-          }));
-          row.append(progress(item));
+          if(item.failed){
+            row.classList.add('failed');
+            row.append(action('重试 '+item.name,'refresh',()=>{
+              item.failed=false;transfer.message();renderAttachments();drain();
+            }));
+          }
+          const ring=progress(item);
+          if(parent===tray)item.trayRing=ring;
+          row.append(ring);
         }
         parent.append(row);
       }
@@ -83,7 +112,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const text='"'+item.reference+'" ';
     if(!ready()||!canType()||!validText(text))return false;
     const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
-    return input('text',text,true,null,{operationId,segmentIndex:0});
+    return input('text',text,true,null,{operationId,segmentIndex:0},null,item);
   }
   async function drain(){
     if(sending)return;
@@ -160,13 +189,13 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const recent=attachments.filter(a=>a.reference).slice(-20);
     attachments=attachments.filter(a=>!a.reference||recent.includes(a));
     for(const file of picked){
-      const item={name:file.name,file,selection,percent:0};
+      const item={name:file.name,file,selection,target:draftTarget,percent:0};
       attachments.push(item);
       if(file.size<=6*1024*1024&&/^image\/(jpeg|png|webp)$/.test(file.type)&&window.createImageBitmap){
         createImageBitmap(file,{resizeWidth:164,resizeQuality:'medium'}).then(bitmap=>{
           const canvas=document.createElement('canvas');
           canvas.width=164;
-          canvas.height=120;
+          canvas.height=164;
           const scale=Math.max(canvas.width/bitmap.width,canvas.height/bitmap.height);
           const w=canvas.width/scale,h=canvas.height/scale;
           canvas.getContext('2d')?.drawImage(bitmap,(bitmap.width-w)/2,(bitmap.height-h)/2,w,h,0,0,canvas.width,canvas.height);
@@ -261,13 +290,13 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   const invalid=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u;
   const validText=value=>value&&!invalid.test(value)&&Array.from(value).length<=256;
-  function input(kind,value,shortcut=false,accepted,operation,repeatPress){
+  function input(kind,value,shortcut=false,accepted,operation,repeatPress,attachment){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(kind==='text'&&!validText(value)){
       note('这段文字无法输入');return false;
     }
     if(pending.length>=32){failed();return false}
-    pending.push({kind,value,accepted,operation,repeatPress,at:performance.now()});
+    pending.push({kind,value,accepted,operation,repeatPress,attachment,at:performance.now()});
     pump();
     return true;
   }

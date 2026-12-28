@@ -25,7 +25,7 @@ function fixture(){
   const $=name=>{
     if(!elements.has(name)){
       const attrs=new Set();
-      elements.set(name,{hidden:false,blur(){},classList:{add(){},remove(){},toggle(){}},
+      elements.set(name,{hidden:false,blur(){},classList:{add(){},remove(){},toggle(){},contains(){return false}},
         setAttribute:k=>attrs.add(k),hasAttribute:k=>attrs.has(k),removeAttribute:k=>attrs.delete(k)});
     }
     return elements.get(name);
@@ -58,7 +58,7 @@ function fixture(){
     cut(app,'function showRoute(){','async function refreshStatus'),
     cut(app,'function command(data)','const win=windows'),
     cut(ui,'  const reasons=','  // Keep pointer'),
-    cut(app,'let generation=','  const opened=')+'}',
+    cut(app,'let controllable=','  const opened=')+'}',
     cut(app,'let pageAway=', 'function currentProbe('),
     cut(app,'function scheduleLifecycle(){',"addEventListener('pagehide'"),
     'connect()'

@@ -6,6 +6,7 @@ import hmac
 import secrets
 import http.client
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -62,7 +63,7 @@ def wait(fn):
 
 @unittest.skipUnless(os.getenv('NX_RELAY_E2E'),'requires Node 22, npm ci and NX_BROWSER')
 class Loopback(unittest.TestCase):
-    def paired(self):
+    def paired(self, *, second=False):
         from playwright.sync_api import sync_playwright
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pin = cert(root)
@@ -84,7 +85,20 @@ class Loopback(unittest.TestCase):
         r.bridge.status.return_value = Demo.status(SimpleNamespace(now=int(time.time())))
         state = r.request('configure-relay',dict(relay_url=origin))
         self.assertFalse(state['error'])
-        (root/'hosts.json').write_text(state['registration'])
+        hosts = json.loads(state['registration'])
+        if second:
+            lab = root/'lab'
+            lab.mkdir()
+            self.lab = Remote(SimpleNamespace(data=lab, resources=public))
+            self.addCleanup(self.lab.close)
+            self.lab.enabled = True
+            self.lab.bridge = Mock()
+            self.lab.bridge.status.return_value = Demo.status(SimpleNamespace(now=int(time.time())))
+            other = self.lab.request('configure-relay', dict(relay_url=origin))
+            self.assertFalse(other['error'])
+            hosts.update(json.loads(other['registration']))
+            self.assertEqual(len(hosts), 2)
+        (root/'hosts.json').write_text(json.dumps(hosts))
         # Isolated TLS terminator. Pin only this ephemeral certificate in Chromium.
         script = """
         const tls=require('node:tls'),net=require('node:net'),fs=require('node:fs');
@@ -134,7 +148,7 @@ class Loopback(unittest.TestCase):
         browser = pw.chromium.launch(executable_path=os.environ['NX_BROWSER'],args=[
             '--ignore-certificate-errors-spki-list='+pin,'--no-proxy-server'])
         self.addCleanup(browser.close)
-        page = browser.new_page()
+        page = browser.new_context().new_page()
         page.set_default_timeout(10000)
         page.goto(card['url'])
         pending = wait(lambda:r.request()['pending'])
@@ -153,7 +167,8 @@ class Loopback(unittest.TestCase):
         page.click('#panel .btn-cfm-ok:visible')
         page.wait_for_selector('text=已受理切换')
         r.bridge.switch.assert_called_once()
-        page.locator('#accountSheet [data-close]').click()
+        page.locator('#accountSheet [data-back]').click()
+        page.locator('#overlaySheet [data-back]').click()
         cookie, = page.context.cookies()
         self.assertTrue(cookie['secure'] and cookie['httpOnly'] and cookie['sameSite']=='Strict')
         self.assertEqual(cookie['path'],'/')
@@ -172,6 +187,52 @@ class Loopback(unittest.TestCase):
             self.assertIn('turn:127.0.0.1:3478?transport=tcp',server['urls'])
         self.assertTrue(r.request()['devices'][0]['live'])
         return r,page,session,control,get,origin
+
+    def test_switch_and_forget_paired_computer(self):
+        from playwright.sync_api import expect
+        first, page, _, _, _, origin = self.paired(second=True)
+        home = page.evaluate('location.pathname')
+        self.lab.request('pair',dict(mode='relay'))
+        card = wait(lambda:self.lab.request()['pair'])
+        page.goto(card['url'])
+        pending = wait(lambda:self.lab.request()['pending'])
+        # The desktop's ordinary Allow action always grants a write session.
+        with self.lab.lock:
+            self.lab.auth.decide(pending[0]['id'], True, write=False)
+        page.wait_for_selector('#home.live')
+        lab = page.evaluate('location.pathname')
+        self.assertNotEqual(lab, home)
+        page.reload()
+        page.locator('#home.live').click()
+        expect(page.locator('#permission')).to_have_text('只读')
+        expect(page.locator('#otherComputers .paired-row')).to_have_count(1)
+        # Each navigation must use its own approved session and write permission.
+        for target in (home,lab,home):
+            page.locator('#otherComputers .connection-line').click()
+            page.wait_for_url(origin+target)
+            page.wait_for_selector('#home.live')
+            self.assertFalse(page.evaluate('location.hash || location.search'))
+            self.assertEqual(page.evaluate('localStorage.getItem("nx-last-slot")'),target)
+            page.locator('#home').click()
+            expect(page.locator('#otherComputers .paired-row')).to_have_count(1)
+            self.assertEqual(page.locator('#settingsResume').is_enabled(),target==home)
+        # A still-open tab must lose local access, even if it was the last
+        # route opened. Its closed session must not resurrect the pairing.
+        sibling = page.context.new_page()
+        sibling.goto(origin+lab)
+        sibling.wait_for_selector('#home.live')
+        page.once('dialog',lambda dialog:dialog.accept())
+        page.locator('#otherComputers .icon-button').click()
+        sibling.wait_for_selector('#home.live',state='detached',timeout=6000)
+        sibling.close()
+        expect(page.locator('#otherComputers .paired-row')).to_have_count(0)
+        self.assertTrue(page.evaluate("path=>!localStorage.getItem('nx-key:'+location.origin+path)",lab))
+        self.assertEqual(page.evaluate('localStorage.getItem("nx-last-slot")'),home)
+        page.reload()
+        page.locator('#home.live').click()
+        expect(page.locator('#otherComputers .paired-row')).to_have_count(0)
+        self.assertTrue(first.auth.sessions)
+        self.assertFalse(self.lab.bridge.switch.called)
 
     def test_saved_slot_reopens_and_revocation_forgets_it(self):
         remote,page,session,control,_,origin = self.paired()

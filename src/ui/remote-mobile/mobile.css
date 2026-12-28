@@ -534,24 +534,41 @@ small { font-size: 12px; }
 #commitText .ico { width: 24px; height: 24px; stroke-width: 2; }
 #attachments { display: flex; gap: 9px; flex: none; max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
 .attachment { flex: none; position: relative; }
+.thumb[data-kind] {
+  --file-tone: #64748b;
+  background: color-mix(in srgb,var(--file-tone) 12%,var(--paper));
+}
+.thumb[data-kind=pdf] { --file-tone: #e5484d; }
+.thumb[data-kind=table] { --file-tone: #16a34a; }
+.thumb[data-kind=document] { --file-tone: #2563eb; }
+.thumb[data-kind=slides] { --file-tone: #ea580c; }
+.thumb[data-kind=archive] { --file-tone: #d97706; }
+.thumb[data-kind=code] { --file-tone: #7c3aed; }
+.thumb > .ico { color: var(--file-tone); }
 .attachment .thumb {
-  display: grid; grid-template: 100% / 100%; place-items: center; width: clamp(88px,24vw,98px); height: 84px;
-  overflow: hidden; border-radius: 20px; background: var(--surface-inset);
+  display: grid; grid-template: 100% / 100%; place-items: center; width: 56px; height: 56px;
+  overflow: hidden; border-radius: 14px;
 }
-.attachment .thumb canvas { width: 100%; height: 100%; object-fit: cover; }
+.thumb canvas { width: 100%; height: 100%; object-fit: cover; display: block; }
 .attachment .thumb span:not(.sr-only) {
-  position: absolute; bottom: 5px; max-width: calc(100% - 12px); line-height: 15px;
-  font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  position: absolute; bottom: 4px; max-width: 48px; line-height: 12px;
+  font-size: 10.5px; font-weight: 520; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.attachment .thumb .ico { width: 42px; height: 42px; stroke-width: 1.3; opacity: .4; }
+.attachment .thumb .ico { width: 24px; height: 27px; translate: 0 -7px; }
 .attachment button {
   position: absolute; inset: 0; margin: auto; width: 44px; height: 44px; padding: 0;
   display: grid; place-items: center; color: white; border-radius: 50%;
 }
-/* On failure give retry and cancel separate, non-overlapping touch targets. */
-.attachment:has(button + button) button { margin-inline: 0 auto; }
-.attachment button + button { left: auto; }
-.attachment button .ico { padding: 3px; width: 19px; height: 19px; stroke-width: 2.2; background: #111b; border-radius: 50%; }
+.attachment button .ico { width: 16px; height: 16px; stroke-width: 2.6; }
+.attachment .remove-receipt {
+  inset: 0 0 auto auto; min-width: 0; min-height: 0; width: 26px; height: 26px;
+  padding: 3px 3px 0 0; place-items: start end;
+}
+.attachment .remove-receipt .ico { width: 12px; height: 12px; padding: 1px; background: #1119; border-radius: 50%; }
+.attachment .cancel-upload:disabled { pointer-events: none; }
+.attachment.failed button { margin-inline: 0 auto; min-width: 0; width: 28px; }
+.attachment.failed button + button { left: auto; }
+.attachment.failed button:first-of-type .ico { width: 23px; height: 23px; background: #111c; padding: 4px; border-radius: 50%; }
 @media (max-height: 630px) {
   .kbd-sheet { padding: 9px 12px max(10px,var(--safe-bottom)); }
   #systemBar { margin-top: 4px; }
@@ -839,12 +856,10 @@ small { font-size: 12px; }
 /* Shared actions, settings, connection and pairing. */
 .btn-brand, .btn-cfm-ok { background: var(--accent); color: var(--accent-ink); border-radius: var(--radius-pill); font-weight: 650; padding-inline: 16px; }
 .btn-brand:enabled:active, .btn-cfm-ok:enabled:active { background: var(--muted); color: var(--accent-ink); }
-.btn-soft, .btn-sw, .btn-refresh { background: var(--surface-inset); border-radius: var(--radius-pill); }
-.overlay-sheet :is(.btn-soft,.btn-sw,.btn-refresh) {
+.btn-soft, .btn-sw { background: var(--surface-inset); border-radius: var(--radius-pill); }
+.overlay-sheet :is(.btn-soft,.btn-sw) {
   flex: none; padding-inline: 13px; background: var(--sheet-recess); font-size: 14px; font-weight: 550;
 }
-.btn-refresh { display: flex; align-items: center; gap: 5px; }
-.btn-refresh .ico { width: 17px; height: 17px; }
 .settings-row > :is(.choice-seg,.settings-value) { margin-inline-start: auto; }
 .settings-value {
   display: inline-flex; align-items: center; gap: 4px; color: var(--muted); min-width: 0;
@@ -1111,12 +1126,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen #systemText { min-height: 32px; max-height: 32px; }
   #screen #systemBar { margin-top: 0; }
   #screen #quickBar { padding-block: 0; }
-}
-@container workspace (max-height: 260px) {
-  #screen .attachment .thumb { height: 56px; border-radius: 14px; }
-  #screen .attachment .thumb .ico { width: 30px; height: 30px; }
-  #screen .attachment .thumb span { bottom: 1px; line-height: 13px; }
-  #screen .attachment .cancel-upload svg:last-child { width: 22px; height: 22px; }
 }
 /* All remote dialogs replace the pad, including nested pages and the shortcut editor.
    Keep the whole dialog inside that region while its body scrolls independently. */
@@ -1417,16 +1426,15 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #transferList:not(:empty) { margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
 .file-entry { display: flex; align-items: center; gap: 8px; min-height: 58px; font-size: 14px; }
 .file-entry > span { min-width: 0; overflow-wrap: anywhere; flex: 1; }
-.file-entry .thumb { grid-template: 100% / 100%; width: 40px; height: 40px; border-radius: 10px; overflow: hidden; background: var(--sheet-recess); }
-.file-entry canvas { width: 100%; height: 100%; object-fit: cover; }
-.file-entry .thumb .ico { width: 26px; height: 26px; stroke-width: 1.55; }
+.file-entry .thumb { grid-template: 100% / 100%; width: 40px; height: 40px; border-radius: 10px; overflow: hidden; }
+.file-entry .thumb .ico { width: 23px; height: 26px; }
 .file-entry .thumb, .file-entry button { display: grid; place-items: center; flex: none; }
 .file-entry button { width: 38px; min-width: 0; position: relative; }
 .file-entry button .ico { width: 18px; height: 18px; }
 .cancel-upload svg { grid-area: 1/1; }
 .cancel-upload svg:last-child { width: 30px; height: 30px; fill: none; stroke: currentColor; stroke-width: 2; rotate: -90deg; }
-.attachment .cancel-upload svg:last-child { width: 32px; height: 32px; background: #000c; border-radius: 50%; }
-.attachment .cancel-upload .ico { z-index: 1; padding: 1px; background: none; }
+.attachment .cancel-upload svg:last-child { width: 24px; height: 24px; background: #000a; border-radius: 50%; }
+.attachment .cancel-upload .ico { z-index: 1; }
 .cancel-upload .base { opacity: .24; }
 .attachment .cancel-upload .base { opacity: .48; }
 .cancel-upload .received { stroke-dasharray: 100; stroke-linecap: round; transition: stroke-dashoffset 120ms linear; }
@@ -1448,28 +1456,41 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   border-bottom: 1px solid var(--border-subtle);
 }
 #connectionSheet :is(.connection-line,.settings-row) > .ico { width: 18px; height: 18px; }
-#connectionSheet #permission { margin-left: auto; }
+#connectionSheet .section-label { font-weight: 500; margin: 5px 0 0; }
+#connectionSheet .computers { margin-bottom: 10px; }
+#connectionSheet .computers .connection-line { min-height: 52px; flex-wrap: nowrap; }
+#connectionSheet .computers .ico { flex: none; }
+#connectionSheet #permission, .paired-row small { margin-left: auto; white-space: nowrap; font-size: 13px; color: var(--muted); }
+#connectionSheet #currentComputer > .ico:last-child { width: 17px; height: 17px; margin-right: -2px; stroke-width: 2.8; }
+#connectionSheet .paired-row { display: flex; align-items: center; border-bottom: 1px solid var(--border-subtle); }
+#connectionSheet .paired-row .connection-line { flex: 1; border: 0; border-radius: 0; min-width: 0; }
+#connectionSheet .paired-row strong { font-weight: 500; }
+#connectionSheet .paired-row .icon-button { margin: 0 -14px 0 -5px; color: var(--muted); }
+#connectionSheet .paired-row .icon-button .ico { width: 15px; height: 15px; stroke-width: 2.1; }
 #connectionSheet #reconnectStage { border: 0; }
-#panel { gap: 0; }
+#panel { gap: 14px; }
+#panel .account-group {
+  padding-inline: 14px; border: 1px solid color-mix(in srgb,var(--ink) 15%,transparent);
+  border-radius: 19px; min-width: 0;
+}
 #panel .card { border-top: 1px solid var(--border-subtle); border-radius: 0; padding: 12px 0; }
 #panel .acct-top > div, #panel .acct-tags { display: flex; align-items: center; gap: 8px; margin-top: 0; }
 #panel .pool-name .tag { margin-left: 8px; }
 #panel .tag { font-size: 11px; font-weight: 550; padding: 1px 6px; border-radius: var(--radius-pill); vertical-align: middle; }
-#panel :is(.btn-refresh,.btn-sw) {
+#panel .btn-sw {
   position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   min-height: 0; height: 31px; padding-inline: 13px; color: var(--ink); background: transparent;
   border: 1px solid color-mix(in srgb,currentColor 22%,transparent); border-radius: var(--radius-pill);
   font-size: 13px; font-weight: 510; flex: none;
 }
-#panel :is(.btn-refresh,.btn-sw)::after { content: ""; position: absolute; inset: -6px 0; }
-#panel .btn-refresh .ico { width: 14px; height: 14px; }
+#panel .btn-sw::after { content: ""; position: absolute; inset: -6px 0; }
 #panel .q-stack { gap: 22px; margin: 10px 0 0; }
 #panel :is(.q-track,.m-track) { height: 3px; }
 #panel .q-fill { background: var(--ink); }
 #panel .pool-bars { gap: 12px; margin-top: 6px; }
 #panel .m-bar { grid-template-columns: auto minmax(28px,44px) auto; }
 #panel article.card { border-top: none; }
-#panel .relay-options { padding: 0; }
+#panel .relay-options { padding: 0; border-top: none; }
 #panel .account-switch { padding: 0; min-height: 48px; }
 #panel .relay-detail { padding-block: 0; }
 #panel summary { display: flex; align-items: center; justify-content: space-between; list-style: none; }

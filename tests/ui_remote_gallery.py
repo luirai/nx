@@ -1,5 +1,6 @@
 """Chrome acceptance with an isolated peer and per-file upload receipts."""
 import base64
+import os
 from pathlib import Path
 import sys
 
@@ -47,6 +48,14 @@ def resume_states(browser):
         print('Resume summary: empty, 8 individual outcomes and mixed counts passed')
     finally:
         ctx.close()
+
+
+def gallery_photos():
+    # Test runners may supply two local JPEGs for the full-bleed photo previews.
+    paths=os.environ.get('NX_GALLERY_PHOTOS','').split(os.pathsep)
+    if len(paths)==2:
+        return ['data:image/jpeg;base64,'+base64.b64encode(Path(path).read_bytes()).decode() for path in paths]
+    return [fixture_icon('orca'),fixture_icon('flclash')]
 
 
 def gallery(browser, folder, theme):
@@ -165,15 +174,40 @@ def gallery(browser, folder, theme):
         page.wait_for_timeout(550)
         expect(page.locator('#accountTitle')).to_have_text('账号接力')
         expect(page.locator('#panel')).to_contain_text('日常工作')
-        expect(page.locator('#panel > details > summary')).to_have_text(['更多账号（1）','接续记录'])
+        expect(page.locator('#accountSheet [data-close],#panel .btn-refresh')).to_have_count(0)
+        with page.expect_response('**/v2/status'):
+            page.locator('#accountRefresh').tap()
+        expect(page.locator('#accountRefresh')).to_be_enabled()
+        groups=page.locator('#panel > .account-group')
+        expect(groups).to_have_count(2)
+        assert page.locator('#panel').evaluate("""panel=>[...panel.querySelectorAll(
+          '.acct-title,.relay-next,[data-section=accounts],#settingsAutoRelay,#settingsResume,[data-section=resume]'
+        )].map(e=>e.id||e.dataset.section||e.className)""")==[
+            'acct-title','pool-item relay-next','accounts','settingsAutoRelay','settingsResume','resume']
+        expect(page.locator('#panel .account-group > details > summary')).to_have_text(['更多账号（1）','接续记录'])
         expect(page.locator('#panel details[open],#accountSheet #scan,#accountSheet #permission')).to_have_count(0)
         screen(page,folder,'06-accounts',theme)
+        more=page.locator('#panel [data-section=accounts]')
+        more.locator('summary').tap()
+        more.locator('.btn-sw').tap()
+        expect(more.locator('.confirm-bar')).to_contain_text('备用账号')
+        more.locator('.btn-cfm-cancel').tap()
+        more.locator('summary').tap()
         page.locator('#panel [data-section=resume] summary').tap()
         expect(page.locator('#panel [data-section=resume] .relay-body')).to_be_visible()
         expect(page.locator('#panel [data-section=resume]')).to_contain_text('完成 2')
         check_options('#panel .relay-options',['自动接力','任务接续'])
         page.locator('#accountSheet [data-back]').tap()
         page.wait_for_timeout(420)
+        page.evaluate("""()=>{
+          const id='L'.repeat(22),path='/h/'+id+'/'+'B'.repeat(22)+'/';
+          localStorage.setItem('nx-desktop:'+id,path);
+          localStorage.setItem('nx-key:'+location.origin+path,'M'.repeat(43));
+          localStorage.setItem('nx-computer-name:'+id,'Lab Workstation');
+          localStorage.setItem('nx-desktop:'+'Q'.repeat(22),'//invalid.example/');
+          localStorage.setItem('nx-desktop:'+'R'.repeat(22),path);
+          localStorage.setItem('nx-desktop:'+'S'.repeat(22),path.replace(id,'S'.repeat(22)));
+        }""")
         page.locator('#overlaySheet [data-open=connectionSheet]').tap()
         page.wait_for_timeout(550)
         expect(page.locator('#connectionTitle')).to_have_text('电脑与连接')
@@ -181,9 +215,15 @@ def gallery(browser, folder, theme):
         expect(page.locator('#connectionSheet #permission')).to_be_visible()
         expect(page.locator('#connectionSheet #link')).to_have_text('局域网')
         expect(page.locator('#connectionSheet #scan')).to_be_visible()
-        assert page.locator('#connectionSheet .sh-body .ico').evaluate_all("""icons=>icons.length===4&&
-          new Set(icons.map(i=>i.getBoundingClientRect().left)).size===1""")
-        screen(page,folder,'10-pc-connection',theme)
+        expect(page.locator('#currentComputer[aria-current=true] #permission')).to_have_text('可控制')
+        expect(page.locator('#otherComputers .paired-row')).to_have_count(1)
+        expect(page.locator('#otherComputers strong')).to_have_text('Lab Workstation')
+        assert page.locator('#connectionSheet :is(.connection-line,.settings-row) > .ico:first-child').evaluate_all(
+            """icons=>icons.length===5&&new Set(icons.map(i=>i.getBoundingClientRect().left)).size===1""")
+        screen(page,folder,'10-device-connection',theme)
+        page.once('dialog',lambda dialog:dialog.dismiss())
+        page.locator('#otherComputers .icon-button').tap()
+        expect(page.locator('#otherComputers .paired-row')).to_have_count(1)
         check_options('#connectionControls',['电脑通知同步到手机'])
         for sheet in ('connectionSheet','overlaySheet'):
             page.locator('#'+sheet+' [data-back]').tap()
@@ -203,11 +243,14 @@ def gallery(browser, folder, theme):
         uploads,held,names=[],[],{}
         def receive(route):
             req=route.request.post_data_json
-            uploads.append(req)
             key=req['id']
+            uploads.append((key,req['action']))
             if req['action']=='start':
                 names[key]=req['name']
-            if req['action']=='chunk' and req['offset']>=49152:
+            if req['action']=='chunk' and req['offset']>=49152 and names[key]=='数据.csv':
+                held.append(route)
+                return
+            if req['action']=='finish' and names[key]=='湖畔.jpg':
                 held.append(route)
                 return
             chunk=base64.urlsafe_b64decode(req.get('bytes','')+'===')
@@ -216,76 +259,99 @@ def gallery(browser, folder, theme):
                 reply.update(name=names[key],reference='D:\\Inbox\\'+names[key])
             route.fulfill(json=reply,headers={'X-NX':'2'})
         page.route('**/v2/files/upload',receive)
-        page.evaluate("""async png=>{
+        page.evaluate("""photos=>{
           const dt=new DataTransfer();
-          const photo=Uint8Array.from(atob(png.split(',')[1]),c=>c.charCodeAt(0));
-          dt.items.add(new File([photo,new Uint8Array(85000)],'设计稿.png',{type:'image/png'}));
-          dt.items.add(new File([new Uint8Array(105000)],'研究报告.pdf',{type:'application/pdf'}));
-          dt.items.add(new File(['table'],'数据.csv',{type:'text/csv'}));
+          function photo(data,name){
+            const bytes=Uint8Array.from(atob(data.split(',')[1]),c=>c.charCodeAt(0));
+            return new File([bytes],name,{type:data.slice(5,data.indexOf(';'))});
+          }
+          dt.items.add(photo(photos[0],'山谷.jpg'));
+          dt.items.add(new File([new Uint8Array(12000)],'报告.pdf',{type:'application/pdf'}));
+          dt.items.add(new File([new Uint8Array(105000)],'数据.csv',{type:'text/csv'}));
+          dt.items.add(photo(photos[1],'湖畔.jpg'));
           systemText.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
-        }""",fixture_icon('orca'))
-        rings=page.locator('#attachments .cancel-upload')
-        expect(rings).to_have_count(3)
-        page.wait_for_function("()=>Number(attachments.querySelector('.received').style.strokeDashoffset)<90")
+        }""",gallery_photos())
+        for i,name in enumerate(['山谷.jpg','报告.pdf']):
+            payload=page.wait_for_function("i=>commands.filter(m=>m.type==='text')[i]",arg=i).json_value()
+            assert payload['value']=='"D:\\Inbox\\'+name+'" '
+            page.evaluate('m=>deliver({...m,type:"ack"})',payload)
+        rings=page.locator('#attachments .cancel-upload:not(:disabled)')
+        expect(page.locator('#attachments .complete .remove-receipt')).to_have_count(2)
+        expect(rings).to_have_count(2)
+        page.wait_for_function("()=>Number(attachments.querySelector('.attachment:not(.complete) .received').style.strokeDashoffset)<90")
         page.wait_for_timeout(470)
-        assert held and len(names)==1
+        assert held and len(names)==3
         metrics=page.locator('#attachments .attachment').evaluate_all("""cards=>cards.map(card=>{
           const thumb=card.querySelector('.thumb'),r=thumb.getBoundingClientRect();
           const center=el=>{
             const a=el.getBoundingClientRect();
             return Math.hypot(a.left+a.width/2-r.left-r.width/2,a.top+a.height/2-r.top-r.height/2);
           };
-          const ring=card.querySelector('.cancel-upload svg:last-child');
-          const icon=thumb.querySelector('.ico'),name=thumb.querySelector('span');
-          const offsets=[center(ring),center(card.querySelector('.cancel-upload .ico')),center(icon||thumb.firstChild)];
-          return {offset:Math.max(...offsets),ratio:parseFloat(getComputedStyle(thumb).borderRadius)/r.height,
-            gap:icon?name.getBoundingClientRect().top-ring.getBoundingClientRect().bottom:null,
-            legible:!icon||parseFloat(getComputedStyle(name).fontSize)>=12&&name.scrollWidth<=name.clientWidth};
+          const ring=card.querySelector('.cancel-upload svg:last-child'),remove=card.querySelector('.remove-receipt .ico');
+          const icon=thumb.querySelector('.ico'),name=thumb.querySelector('span'),photo=thumb.querySelector('canvas');
+          const rect=remove?.getBoundingClientRect(),label=name.getBoundingClientRect();
+          return {size:[r.width,r.height,parseFloat(getComputedStyle(thumb).borderRadius)],
+            photo:photo&&getComputedStyle(photo).objectFit==='cover'&&center(photo)<.1&&
+              photo.clientHeight===56&&photo.clientWidth===56&&photo.width===photo.height,
+            ready:!!remove&&!ring&&rect.top>=r.top&&rect.right<=r.right&&rect.left>=r.right-18&&
+              (!icon||icon.getBoundingClientRect().right<=rect.left),
+            ring:ring&&Math.max(center(ring),center(card.querySelector('.cancel-upload .ico'))),
+            legible:!icon||name.scrollWidth<=name.clientWidth&&label.bottom<=r.bottom&&
+              label.top>=(ring||icon).getBoundingClientRect().bottom};
         })""")
         print(theme,'attachment geometry and shortcut insets',metrics,insets)
-        assert len(metrics)==3 and all(m['offset']<=.5 and .22<=m['ratio']<=.26 and m['legible'] for m in metrics)
-        assert all(m['gap']>=3 for m in metrics[1:]),metrics
+        assert len(metrics)==4 and all(m['size']==[56,56,14] and m['legible'] for m in metrics)
+        assert metrics[0]['photo'] and metrics[3]['photo']
+        assert all(m['ready'] for m in metrics[:2]) and all(m['ring']<=.5 for m in metrics[2:])
         assert min(insets[0])>=9 and all(abs(a-b)<1 for a,b in zip(*insets[:2])),insets
-        assert insets[2]>=6,insets  # Keep Esc legible before the scroll rail fades.
+        assert insets[2]>=6,insets
         screen(page,folder,'03-composer-attach-ring',theme)
         expect(page.locator('#fileTotal,#composerStatus')).to_have_count(0)
         page.locator('#files').tap()
         page.wait_for_timeout(500)
-        expect(page.locator('#transferList .cancel-upload')).to_have_count(3)
-        assert page.locator('#transferList .thumb').evaluate_all("""a=>a.length===3&&a.every(e=>
+        expect(page.locator('#transferList .cancel-upload')).to_have_count(2)
+        assert page.locator('#transferList .thumb').evaluate_all("""a=>a.length===4&&a.every(e=>
           e.clientWidth===40&&e.clientHeight===40&&getComputedStyle(e).borderRadius==='10px'&&
           (e.firstChild.tagName!=='CANVAS'||getComputedStyle(e.firstChild).objectFit==='cover'))""")
         assert page.evaluate("""async build=>{
           const {fileIcon}=await import('/assets/'+build+'/icons.js?v='+build);
-          const svg=name=>fileIcon(name).innerHTML;
-          const types=['x.pdf','x.csv','x.md','x.ZIP','x.js','x.bin'].map(svg);
-          return new Set(types).size===6 && svg('x.XLSX')===types[1] && svg('x.doc')===types[2] &&
-            svg('x.7z')===types[3] && ['#attachments','#transferList'].every(sel=>
-              [...document.querySelectorAll(sel+' .thumb > .ico')].every((e,i)=>e.innerHTML===types[i]));
+          const names=['pdf','csv','md','pptx','ZIP','js','bin'];
+          const types=names.map(ext=>fileIcon('x.'+ext));
+          const tones=types.map(icon=>{
+            const e=document.createElement('div');e.className='thumb';e.dataset.kind=icon.dataset.kind;
+            e.append(icon);document.body.append(e);
+            const color=getComputedStyle(icon).color;
+            e.remove();return color;
+          });
+          return new Set(types.map(e=>e.innerHTML)).size===7 && new Set(tones).size===7 &&
+            fileIcon('x.XLSX').dataset.kind==='table' && fileIcon('x.doc').dataset.kind==='document' &&
+            fileIcon('x.7z').dataset.kind==='archive' && ['#attachments','#transferList'].every(sel=>
+              [...document.querySelectorAll(sel+' .thumb > .ico')].every((e,i)=>
+                e.innerHTML===types[i].innerHTML&&getComputedStyle(e).color===tones[i]));
         }""",BUILD)
         screen(page,folder,'08-attachment-list',theme)
         page.locator('#transferList .cancel-upload').first.tap()
-        expect(rings).to_have_count(2)
-        page.wait_for_function("()=>Number(attachments.querySelector('.received').style.strokeDashoffset)<90")
-        assert len(names)==2 and any(r['action']=='cancel' and r['id']==next(iter(names)) for r in uploads)
+        expect(rings).to_have_count(1)
+        page.wait_for_function("()=>Number(attachments.querySelector('.received').style.strokeDashoffset)===0")
+        page.wait_for_timeout(200)
+        assert len(held)==2 and len(names)==4 and (list(names)[2],'cancel') in uploads
         page.locator('#filesSheet [data-close]').evaluate('e=>e.click()')
         page.wait_for_timeout(400)
         expect(field).to_have_value(DRAFT)
         field.focus()
-        expect(rings.first).to_be_visible()
         rings.first.tap()
         expect(rings).to_have_count(0)
-        payload=page.wait_for_function("()=>commands.find(m=>m.type==='text')").json_value()
-        assert payload['value']=='"D:\\Inbox\\数据.csv" '
-        page.evaluate('m=>deliver({...m,type:"ack"})',payload)
-        for route in held:
-            route.abort()
-        assert [r['action'] for r in uploads].count('finish')==1
+        held[0].abort()
+        held[1].fulfill(json=dict(ok=True,name='湖畔.jpg',reference=r'D:\Inbox\湖畔.jpg'),headers={'X-NX':'2'})
+        page.locator('#attachments .remove-receipt').first.tap()
+        expect(page.locator('#attachments .attachment')).to_have_count(1)
+        expect(page.locator('#attachments .remove-receipt')).to_have_accessible_name('移除 报告.pdf')
         expect(field).to_have_value(DRAFT)
+        assert page.evaluate("commands.filter(m=>m.type==='text').length")==2
         page.locator('#trackpad').tap()
         page.wait_for_timeout(500)
         page.locator('#seamFiles').tap()
-        expect(page.locator('#transferList .file-entry')).to_have_count(1)
+        expect(page.locator('#transferList .file-entry')).to_have_count(2)
         page.locator('#filesSheet [data-close]').evaluate('e=>e.click()')
         page.wait_for_timeout(450)
         page.evaluate("""()=>deliver({type:'targetStatus',targetState:'local_input',windowId:'editor',
