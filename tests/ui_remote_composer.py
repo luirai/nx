@@ -3,7 +3,8 @@ import sys
 
 from playwright.sync_api import expect
 
-from ui_remote_item211 import browser_session, fixture_icon, touch_points
+from ui_remote_item211 import (assert_notice_handoff, browser_session, fixture_icon,
+                               hold_next_switch, touch_points)
 from ui_remote_item218 import PROBE
 from ui_remote_mobile_phase4 import CATALOG, setup, stage
 
@@ -173,7 +174,16 @@ def check_switch(browser):
         for target, epoch in [('browser', 12), ('editor', 13)]:
             notify(page, target)
             page.wait_for_timeout(450)
+            if epoch == 12:
+                expect(page.locator('#island[data-bubble]')).to_be_visible()
+                assert page.locator('#dynamicPill').bounding_box()['width'] == 40
+                icon = page.locator('#dynamicPill .pill-icon').bounding_box()
+                hold_next_switch(page)
             page.locator('#dynamicPill').tap()
+            if epoch == 12:
+                page.wait_for_function('()=>heldSwitch')
+                assert_notice_handoff(page, icon)
+                page.evaluate('heldSwitch.animations.forEach(a=>a.play())')
             selected = page.wait_for_function(
                 "id=>commands.find(m=>m.type==='selectTarget'&&m.windowId===id)", arg=target).json_value()
             expect(page.locator('#switchMotion')).to_be_visible()

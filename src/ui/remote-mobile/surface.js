@@ -1339,13 +1339,12 @@ export function windowSwitch(close,restoreTarget){
     const center=pupils.width?pupils.left+pupils.width/2-ox:box.width/2;
     const seam=pupils.width?pupils.bottom-oy:frame.bottom-oy;
     const iconX=app.left+app.width/2-ox,iconY=app.top+8-oy;
-    const notice=origin==='notification';
-    const side=iconX<center-1?-1:1;
-    const room=side<0?center:box.width-center;
-    const size=Math.min(36,room*.24);
-    const shoulder=center+side*52;
+    const handoff=origin==='notification'&&iconX>=center-1;
+    const airborne=!!dockIcon||handoff;
+    const size=Math.min(36,center*.24);
+    const shoulder=center-52;
     const art=hand.querySelector('#switchHandArt');
-    art.setAttribute('transform',side<0?'translate(100 0) scale(-1 1)':'translate(0 0)');
+    art.setAttribute('transform','translate(100 0) scale(-1 1)');
     if(!app.width||!frame.width||size<32||seam<=0||seam+size*1.6>box.height){
       release(s);return;
     }
@@ -1372,11 +1371,11 @@ export function windowSwitch(close,restoreTarget){
 
     const duration=600,options={duration,fill:'both'};
     const smooth='cubic-bezier(.37,0,.28,1)';
-    // The dock throws first. Hold the folded arm for 120ms, then use the
-    // same short reach and the original velocities from contact onward.
-    const lag=dockIcon?36:0,contact=180+lag;
-    const beat=ms=>!dockIcon||ms===duration?ms:ms<180?120+ms*96/180:ms+lag;
-    const track=knots=>!dockIcon?knots:[[0,knots[0][1]],...knots.map(([ms,...rest])=>[beat(ms),...rest])];
+    // Dock and right-side icons move first. Unfold after 120ms and catch
+    // at the same point, keeping the arm clear of the eyes.
+    const lag=airborne?36:0,contact=180+lag;
+    const beat=ms=>!airborne||ms===duration?ms:ms<180?120+ms*96/180:ms+lag;
+    const track=knots=>!airborne?knots:[[0,knots[0][1]],...knots.map(([ms,...rest])=>[beat(ms),...rest])];
     const at=ms=>beat(ms)/duration;
     function animate(node,frames){
       const animation=node.animate(frames,options);
@@ -1384,18 +1383,17 @@ export function windowSwitch(close,restoreTarget){
       return animation;
     }
     const key=(ms,transform,opacity=1,easing=smooth)=>({offset:ms/duration,transform,opacity,easing});
-    // A notification waits under its own icon. Only the wrist extends to
-    // compensate for different card widths. Dock icons rise from below.
-    const reachX=notice?iconX-shoulder:side*32;
-    const reachY=notice?iconY-seam-2:size;
+    // Left-side notifications keep their original in-place pickup.
+    const reachX=airborne?-32:iconX-shoulder;
+    const reachY=airborne?size:iconY-seam-2;
     const radius=Math.hypot(reachX,reachY);
     const angle=-Math.atan2(reachX,reachY)*180/Math.PI;
     // Each knot is [time, value, velocity per ms]. Matching the outgoing
     // and incoming tangents lets the wrist lead the quicker final tuck.
     const detach=beat(372),flight=132,tucked=372+126;
-    const full=radius+2,flick=side*18,rate=(flick-angle)/174;
+    const full=radius+2,flick=-18,rate=(flick-angle)/174;
     const turn=track([[0,angle*.78],[180,angle],[222,angle+21*rate,rate],
-      [354,flick-21*rate,rate],[396,flick],[tucked,side*9],[duration,side*9]]);
+      [354,flick-21*rate,rate],[396,flick],[tucked,-9],[duration,-9]]);
     const reach=track([[0,0],[180,radius],[216,full],[390,full*.49,-full*.00175],[tucked,0],[duration,0]]);
     const grip=track([[0,1],[180,1],[216,.95],[240,1.02],[300,1],[372,1],[444,.94],[duration,.94]]);
     const blend='cubic-bezier(.333333,0,.666667,1)';
@@ -1444,7 +1442,7 @@ export function windowSwitch(close,restoreTarget){
       return [shoulder-r*Math.sin(a),seam+r*Math.cos(a)];
     };
     const [catchX,catchY]=tip(contact),[startX,startY]=tip(detach);
-    const tilt=[[contact,side*2],[beat(216),side*7],[detach,-side*4]];
+    const tilt=[[contact,-2],[beat(216),-7],[detach,4]];
     const pose=(ms,x,y,angle,scale=1,opacity=1)=>key(ms,
       `translate(${x-shoulder}px,${y-seam}px) rotate(${angle}deg) scale(${scale})`,opacity,'linear');
     const toss=[];
@@ -1452,16 +1450,22 @@ export function windowSwitch(close,restoreTarget){
       const startY=iconY+.15*(app.height/2-8);
       for(let i=0;i<36;i++){
         const t=i/36,u=1-(1-t)**2.2,arc=4*u*(1-u);
-        toss.push(pose(t*contact,iconX+(catchX-iconX)*u+side*24*arc,
-          startY+(catchY-startY)*u,side*(2*u+6*arc),.85+.19*u));
+        toss.push(pose(t*contact,iconX+(catchX-iconX)*u-24*arc,
+          startY+(catchY-startY)*u,-2*u-6*arc,.85+.19*u));
       }
       // A longer incoming title can extend beneath the old launch point.
       animate($('#cTargetName'),[key(0,'none',0),key(100,'none'),key(duration,'none')]);
       animate($('#activeIcon'),[key(0,'scale(.85)',0),key(68,'scale(.85)',0),
         key(contact,'scale(1)'),key(duration,'scale(1)')]);
-    }else for(let i=0;i<18;i++){
-      const t=i/18,u=t*t*(3-2*t);
-      toss.push(pose(i*10,iconX+(catchX-iconX)*u,iconY+(catchY-iconY)*u-(notice?4:24)*u*(1-u),side*2*u));
+    }else{
+      // Ease into contact at zero speed, with enough clearance below the slit.
+      const lift=handoff?Math.max(0,Math.min(20,Math.min(iconY,catchY)-seam-12)):1;
+      const steps=handoff?36:18;
+      for(let i=0;i<steps;i++){
+        const t=i/steps,u=t*t*(3-2*t);
+        toss.push(pose(t*contact,iconX+(catchX-iconX)*u,
+          iconY+(catchY-iconY)*u-4*lift*u*(1-u),-2*u));
+      }
     }
     for(let ms=contact;ms<=detach;ms+=12){
       const scale=sample(grip,ms)+(dockIcon?.04*Math.max(0,1-(ms-contact)/36):0);
@@ -1474,7 +1478,7 @@ export function windowSwitch(close,restoreTarget){
       const t=i/16,u=1-t,k=t*t*(3-2*t);
       const x=startX+(startX-prevX)*flight*t*u*u+(landX-startX)*t*t*t*(4-3*t);
       const y=startY+(startY-prevY)*flight*t*u*u+(landY-startY)*k;
-      toss.push(pose(detach+flight*t,x,y,-side*4*(1-k),1-.44*k,Math.min(1,u*3)));
+      toss.push(pose(detach+flight*t,x,y,4*(1-k),1-.44*k,Math.min(1,u*3)));
     }
     toss.push(pose(duration,landX,landY,0,.56,0));
     animate(symbol,toss);

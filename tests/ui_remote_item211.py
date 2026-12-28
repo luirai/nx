@@ -64,7 +64,7 @@ def assert_eye_clearance(frames):
 def assert_swing(frames, notice=False):
     assert_eye_clearance(frames)
     center = frames[0]['eyeBox']['left'] + frames[0]['eyeBox']['width']/2
-    side = -1 if frames[0]['icon'][0] < center-1 else 1
+    side = -1
     for frame in frames:
         assert 580 <= frame['duration'] <= 620 and frame['delay'] == 0
         assert abs(frame['slitX']-center-side*52) < .1 and frame['slitX'] > 100, frame
@@ -100,6 +100,29 @@ def assert_swing(frames, notice=False):
     assert 18 <= frames[29]['lip'] <= 20 and frames[29]['bend'] < .1
     assert 18 <= peak['lip'] <= 20 and peak['bend'] > 2 and peak['smile'] != start['smile']
     assert frames[-1]['lip'] == 28 and frames[-1]['bend'] == 0
+
+
+def assert_notice_handoff(page, icon):
+    # Right-hand icons fly to the dock's short arm without moving its pivot.
+    center, shoulder = page.evaluate("""()=>{
+      const mid=el=>{const r=el.getBoundingClientRect();return r.x+r.width/2};
+      return [mid(seamEyes),mid(document.querySelector('.switch-seam'))];
+    }""")
+    assert abs(shoulder-(center-52)) < .1, (center, shoulder)
+    frames = sample_held_hand(page, dock=True)
+    assert_eye_clearance(frames)
+    assert all(abs(f['slitX']-(center-52)) < .1 and f['thumb'] > 0 for f in frames)
+    start, catch = frames[0], frames[18]
+    source = [icon['x']+icon['width']/2, icon['y']+icon['height']/2]
+    assert math.dist(start['icon'], source) < .1 and source[0] > center
+    assert all(a['icon'][0] > b['icon'][0] for a,b in zip(frames[:18],frames[1:19]))
+    assert min(f['icon'][1] for f in frames[:18]) < min(start['icon'][1],catch['icon'][1])-2
+    assert all(f['opacity']==0 for f in frames[:11]) and catch['opacity']==1
+    assert max(math.hypot(*f['tip']) for f in frames) < 51
+    assert max(math.dist(f['tip'],f['anchor']) for f in frames[18:35]) < .1
+    assert catch['icon'][0] < shoulder and abs(frames[36]['tilt']+18) < .1
+    assert math.dist(frames[45]['icon'],frames[45]['target']) < 2
+    print(f"Notification icon x={source[0]:.2f}, fixed shoulder x={shoulder:.2f}, center={center:.2f}")
 
 
 def assert_arm_continuity(page, dock=False):
@@ -1916,9 +1939,12 @@ def check_notice_reach(browser, width, height, text):
         icon = page.locator('#dynamicPill .pill-icon').bounding_box()
         page.locator('#dynamicPill').tap()
         page.wait_for_function('()=>heldSwitch')
-        frames = sample_held_hand(page)
-        assert abs(frames[0]['icon'][0]-icon['x']-icon['width']/2) < .1
-        assert_swing(frames, notice=True)
+        if width > height:
+            assert_notice_handoff(page, icon)
+        else:
+            frames = sample_held_hand(page)
+            assert abs(frames[0]['icon'][0]-icon['x']-icon['width']/2) < .1
+            assert_swing(frames, notice=True)
         assert not errors, errors
     finally:
         context.close()
@@ -2207,17 +2233,22 @@ def check_notification_island(browser, output=None):
             expect(page.locator('#plane canvas')).to_be_visible()
             expect(page.locator('#switchMotion')).to_be_hidden()
             expect(page.locator('#seamEyes')).to_have_class('is-visible')
+            claim = page.wait_for_function("""([selected, epoch])=>commands.find(m=>
+              m.type==='acquire'&&m.windowId===selected.windowId&&
+              m.media_epoch===selected.media_epoch&&m.epoch===epoch)""",
+              arg=[selected, epoch]).json_value()
+            grant(page, claim)
 
         finish_switch('browser', 12)
         pill.evaluate("el=>el.dir='rtl'")
         hold_next_switch(page)
         page.evaluate('deliver', {**notification, 'body': '任务已完成，点击查看结果', 'windowId': 'editor'})
         assert_app_icon(pill.locator('.pill-icon'), '10px')
+        settle(island)
+        icon = pill.locator('.pill-icon').bounding_box()
         pill.tap()
         page.wait_for_function('()=>heldSwitch')
-        right = sample_held_hand(page)
-        assert_swing(right, notice=True)
-        assert abs(notice[15]['slitX']-143) < .1 and abs(right[15]['slitX']-247) < .1
+        assert_notice_handoff(page, icon)
         page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
         finish_switch('editor', 13)
         pill.evaluate("el=>el.removeAttribute('dir')")
