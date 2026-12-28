@@ -73,11 +73,6 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         }
         if(item.reference&&parent===tray){
           row.classList.add('complete');
-          if(item.accepted&&!reduced.matches){
-            const elapsed=performance.now()-item.accepted;
-            row.animate([{opacity:1},{opacity:0,transform:'scale(.85)'}],
-              {delay:500-elapsed,duration:140,fill:'forwards'});
-          }
           const remove=action('移除 '+item.name,'close',()=>dismissReceipt(item));
           remove.className='remove-receipt';
           row.append(remove);
@@ -94,7 +89,12 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           row.append(action('复制路径 '+item.name,'copy',async()=>{
             try{await navigator.clipboard.writeText(item.reference);actor.react('wink');note('路径已复制')}
             catch{transfer.message('无法访问剪贴板',true)}
-          }),action('输入路径 '+item.name,'insertText',()=>insert(item)));
+          }),action('输入路径 '+item.name,'insertText',()=>{
+            if(item.dismissed&&!item.inserting){
+              item.accepted=false;item.operationId=null;
+            }
+            insert(item);
+          }));
         }else{
           if(item.failed){
             row.classList.add('failed');
@@ -115,20 +115,19 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function insert(item){
     const text='"'+item.reference+'" ';
     if(!ready()||!canType()||!validText(text))return false;
-    const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
-    // Upload completion only provides a path. Retire the thumbnail after
-    // the desktop acknowledges insertion, keeping the history entry intact.
-    return input('text',text,true,()=>{
-      if(item.dismissed||item.accepted||!attachments.includes(item))return;
-      item.accepted=performance.now();
-      renderAttachments();
-      setTimeout(()=>{
-        if(!item.dismissed&&attachments.includes(item)){
-          item.dismissed=true;
-          renderAttachments();syncField();
-        }
-      },640);
-    },{operationId,segmentIndex:0},null,item);
+    if(item.inserting||item.accepted)return true;
+    const same=attachments.find(a=>a!==item&&a.selection===item.selection&&
+      a.reference===item.reference&&!a.dismissed&&(a.accepted||a.inserting));
+    if(same){item.accepted=true;return true}
+    item.operationId??=crypto.getRandomValues(new Uint32Array(4)).join('-');
+    item.inserting=true;
+    const queued=input('text',text,true,()=>{
+      item.inserting=false;
+      item.accepted=true;
+      renderAttachments();syncField();
+    },{operationId:item.operationId,segmentIndex:0},null,item);
+    if(!queued)item.inserting=false;
+    return queued;
   }
   async function drain(){
     if(sending)return;
@@ -208,7 +207,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(reason){transfer.message(reason,true);return}
     transfer.message();
     const recent=attachments.filter(a=>a.reference).slice(-20);
-    attachments=attachments.filter(a=>!a.reference||recent.includes(a));
+    attachments=attachments.filter(a=>!a.dismissed||recent.includes(a));
     for(const file of picked){
       const item={name:file.name,file,selection,target:draftTarget,percent:0};
       attachments.push(item);
@@ -233,6 +232,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   function submitDraft(value){
     if(submitting||!ready()||!value)return;
+    if(attachments.some(a=>a.selection===selection&&!a.dismissed&&!a.failed&&!a.accepted))
+      return note('等待附件输入完成');
     if(!canType()){syncSubmit(true);requestDraftFrame();return}
     if(invalid.test(value))return note('文字中包含无法输入的控制字符');
     const target=draftTarget,session=draftSession,token={};
@@ -305,6 +306,9 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
       // No packet left the phone. Do not require an uncertain-input
       // acknowledgement or replay the pending tail on the next paint.
       if(available()&&!canType()){
+        for(const {attachment} of [item,...pending])if(attachment){
+          attachment.inserting=false;attachment.awaiting=!attachment.dismissed;
+        }
         flight=null;pending.length=0;submitting=false;syncField();
         if(!waitingForFrame)note(waitForFrame);
       }else failed();
@@ -532,6 +536,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     stopLocal();
     const interrupted=flight||pending.length;
     if(interrupted){
+      for(const packet of [flight,...pending])if(packet?.attachment)packet.attachment.inserting=false;
       pending.length=0;flight=null;
       uncertain=true;syncField();
     }
@@ -581,8 +586,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     }
     const box=sheet.getBoundingClientRect(),wide=split.getAttribute('aria-orientation')==='vertical';
     const dx=grip.left+grip.width/2-box.left-box.width/2;
-    const dy=wide?grip.top+grip.height/2-14-box.top:3;
-    const start=`translate(${dx}px,${dy}px) scale(${(wide?4:28)/box.width},${(wide?28:4)/box.height})`;
+    const dy=wide?grip.top+grip.height/2-11.5-box.top:3;
+    const start=`translate(${dx}px,${dy}px) scale(${(wide?5:23)/box.width},${(wide?23:5)/box.height})`;
     const timing={duration:open?330:260,fill:'both',direction:open?'normal':'reverse',
       easing:open?'cubic-bezier(.22,.76,.2,1)':'cubic-bezier(.32,0,.42,1)'};
     const transition=morph=sheet.animate([{transform:start},{transform:'none'}],timing);

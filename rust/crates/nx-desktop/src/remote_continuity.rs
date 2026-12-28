@@ -228,6 +228,14 @@ impl Continuity {
     }
 
     pub(crate) fn tray_catalogue(&self, backend: &dyn MediaBackend) -> Vec<Json> {
+        self.tray_catalogue_for(backend, None)
+    }
+
+    pub(crate) fn tray_catalogue_for(
+        &self,
+        backend: &dyn MediaBackend,
+        shown: Option<&[WindowId]>,
+    ) -> Vec<Json> {
         let settings = self.settings();
         if !settings.tray {
             return vec![];
@@ -237,7 +245,10 @@ impl Continuity {
             .iter()
             .filter_map(|name| key(name))
             .collect();
-        let windows = backend.windows().unwrap_or_default();
+        let mut windows = backend.windows().unwrap_or_default();
+        if let Some(shown) = shown {
+            windows.retain(|entry| shown.contains(&entry.id));
+        }
         let details = details(backend, &windows);
         let names: Vec<_> = interactive_tray_names(backend.tray_names())
             .into_iter()
@@ -816,6 +827,7 @@ mod tests {
         assert_eq!(shown.bool_at("ok"), Some(true));
         assert_eq!(shown.str_at("windowId"), Some(window_id(WINDOW).as_str()));
         assert!(runtime.tray_catalogue(&tray).is_empty());
+        assert_eq!(runtime.tray_catalogue_for(&tray, Some(&[])).len(), 1);
     }
 
     #[test]

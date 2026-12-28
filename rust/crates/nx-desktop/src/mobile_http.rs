@@ -427,15 +427,24 @@ fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<
         items.into_iter().partition(|item| item.id.is_display());
     let mut ids = Vec::new();
     let mut rows = Vec::new();
-    for entry in windows.into_iter().take(12) {
-        ids.push(entry.id);
+    // Reserve room for status, displays and tray metadata. Artwork has its
+    // own budget and must not determine which applications can be searched.
+    let mut room = 14 * 1024usize;
+    for entry in windows.into_iter().take(48) {
         let title: String = entry.title.chars().take(96).collect();
-        rows.push(Json::object([
+        let row = Json::object([
             ("id", Json::from(window_id(entry.id))),
             ("label", Json::from(title.as_str())),
             ("kind", Json::from("window")),
             ("title", Json::from(title)),
-        ]));
+        ]);
+        let cost = row.to_bytes().map_or(usize::MAX, |b| b.len() + 48);
+        if cost > room {
+            continue;
+        }
+        room -= cost;
+        ids.push(entry.id);
+        rows.push(row);
     }
     for entry in displays.into_iter().take(8) {
         let title: String = entry.title.chars().take(64).collect();
@@ -467,14 +476,16 @@ fn display_catalog_keeps_monitors_out_of_window_icons_and_preserves_window_slots
             },
         });
     }
+    entries[12].title = "ChatGPT".into();
     let (icons, rows) = catalog_rows(entries);
-    assert_eq!(icons.len(), 12);
+    assert_eq!(rows[12].str_at("title"), Some("ChatGPT"));
+    assert_eq!(icons.len(), 13);
     assert!(!icons.iter().any(|id| id.is_display()));
-    assert_eq!(rows.len(), 14);
-    assert_eq!(rows[12].str_at("kind"), Some("display"));
-    assert_eq!(rows[12].get("primary"), Some(&Json::Bool(true)));
-    assert_eq!(rows[13].get("primary"), Some(&Json::Bool(false)));
-    assert_ne!(rows[12].str_at("id"), rows[13].str_at("id"));
+    assert_eq!(rows.len(), 15);
+    assert_eq!(rows[13].str_at("kind"), Some("display"));
+    assert_eq!(rows[13].get("primary"), Some(&Json::Bool(true)));
+    assert_eq!(rows[14].get("primary"), Some(&Json::Bool(false)));
+    assert_ne!(rows[13].str_at("id"), rows[14].str_at("id"));
 }
 
 fn png_edge(png: &[u8]) -> Option<u32> {
@@ -549,7 +560,7 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
             let mut names = Vec::new();
             let mut large = Vec::new();
             let mut names_pending = false;
-            for details in nx_win::in_process::window_details(_ids) {
+            for details in nx_win::in_process::window_details(_ids.clone()) {
                 icons.push(details.png);
                 names.push(details.app);
                 names_pending |= details.label_pending;
@@ -564,13 +575,13 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
                 });
             list.set("iconsPending", Json::Bool(pending));
             if let Some(media) = media {
-                add_tray_details(list, media.tray_catalogue());
+                add_tray_details(list, media.tray_catalogue(&_ids));
             }
             art.publish(list, &large);
             add_window_details(list, icons, names, large);
         }
     } else if let Some(media) = media {
-        add_tray_details(list, media.tray_catalogue());
+        add_tray_details(list, media.tray_catalogue(&[]));
     }
 }
 
@@ -2457,6 +2468,7 @@ fn dispatch_authenticated(
                             "xButtons",
                             "horizontalWheel",
                             "fineWheel",
+                            "dragWheel",
                             "multiClick",
                         ]
                         .into_iter()

@@ -149,17 +149,23 @@ def appearance_and_account(browser):
           const box = n => n.getBoundingClientRect();
           const theme = [...document.querySelectorAll('#theme [role=radio]')];
           const modes = [...document.querySelectorAll('#ambience [role=radio]')];
-          const art = modes.map(m => box(m.querySelector('.ambience-art')));
+          const art = modes.map(m => box(m));
+          const centered = theme.every(t => {
+            const r=box(t), label=box(t.querySelector('span'));
+            return Math.abs(r.left+r.right-label.left-label.right)<1 &&
+              Math.abs(r.top+r.bottom-label.top-label.bottom)<1;
+          });
           const body = document.querySelector('#appearanceSheet .sh-body');
           return {
             theme: theme.map(t => box(t).toJSON()),
             modes: modes.map(m => ({box: box(m).toJSON(), value: m.dataset.value,
-              checked: m.getAttribute('aria-checked'), bg: getComputedStyle(m.querySelector('.ambience-art')).backgroundImage})),
-            art, scroll: [body.clientHeight, body.scrollHeight],
+              checked: m.getAttribute('aria-checked'), bg: getComputedStyle(m).backgroundImage})),
+            art, centered, scroll: [body.clientHeight, body.scrollHeight],
             sheet: box(appearanceSheet).toJSON(),
             back: box(appearanceSheet.querySelector('[data-back]')).toJSON(),
           };
         }''')
+        assert layout['centered'], layout
         theme = layout['theme']
         assert len(theme) == 3 and len({round(t['y']) for t in theme}) == 1, layout
         assert len({round(t['width']) for t in theme}) == 1, theme
@@ -168,8 +174,8 @@ def appearance_and_account(browser):
         assert len(art) == 7
         assert len({round(b['y']) for b in art[:4]}) == 1, art
         assert len({round(b['y']) for b in art[4:]}) == 1 and art[4]['y'] > art[0]['y'], art
-        assert all(b['width'] > 60 and 1.25 < b['width'] / b['height'] < 1.65 for b in art), art
-        assert all('gradient' in m['bg'] for m in layout['modes']), layout['modes']
+        assert all(b['width'] > 60 and b['height'] >= 44 for b in art), art
+        assert all(m['bg'] == 'none' for m in layout['modes']), layout['modes']
         assert layout['scroll'][1] <= layout['scroll'][0] + 1, layout['scroll']
         assert layout['back']['height'] == 44 and layout['back']['width'] == 44, layout
         assert layout['modes'][0]['checked'] == 'true'
@@ -318,6 +324,9 @@ def arc_slot_alignment(browser):
             page.locator('#homePair').tap()
             page.wait_for_timeout(650)
             slots.append(page.evaluate("() => { const b = document.querySelector('#pairSheet [data-back]').getBoundingClientRect(); return {cy: b.y+b.height/2, x: b.x, w: b.width, h: b.height}; }"))
+            pair = slots.pop()
+            assert abs(pair['cy'] - page.locator('#pairSheet').bounding_box()['y'] - 38) < 1, pair
+            assert abs(pair['x'] - slots[1]['x']) < 1 and pair['w'] == pair['h'] == 44, pair
             assert len({round(s['cy']) for s in slots}) == 1, slots
             assert all(s['w'] == 44 and s['h'] == 44 for s in slots), slots
             assert abs(account_slots['refresh']['cx'] - home['find']['cx']) < 1, (account_slots, home)
@@ -371,6 +380,9 @@ def picker_search_notice(browser):
         assert page.locator('.window-search-panel').count() == 0
         assert page.locator('#windowSearch').is_hidden()
         expect(page.locator('#filmstripTray .window-find')).to_be_visible()
+        assert page.evaluate("commands.some(m=>m.type==='windows')")
+        page.evaluate('deliver', CATALOG)
+        before = page.evaluate("commands.filter(m=>m.type==='windows').length")
         shot_normal = shot(page, '_picker-normal.png')
         page.locator('#filmstripTray .window-find').tap()
         page.wait_for_timeout(460)
@@ -382,6 +394,7 @@ def picker_search_notice(browser):
             findOpacity: getComputedStyle(document.querySelector('#filmstripTray .window-find')).opacity,
             island: island.className, aria: searchCapsule.getAttribute('aria-hidden')};
         }''')
+        assert page.evaluate("commands.filter(m=>m.type==='windows').length") > before
         assert state['focused'], state
         assert state['capsule']['height'] == 44 and state['capsule']['width'] > 250, state
         assert state['findOpacity'] == '0', state
@@ -435,6 +448,12 @@ def shortcut_rail(browser):
     try:
         stage(page)
         page.wait_for_timeout(480)
+        assert page.evaluate('''() => {
+          const path=seamMouth.querySelector('path'), stroke=parseFloat(getComputedStyle(path).strokeWidth);
+          const grip=getComputedStyle(pick,'::after');
+          return path.getBBox().width+stroke===23 && stroke===5 &&
+            grip.width==='23px' && grip.height==='5px';
+        }''')
         shot_closed = shot(page, '_rail-closed.png')
         page.wait_for_timeout(60)
         frames = page.evaluate('''() => {
@@ -466,7 +485,7 @@ def shortcut_rail(browser):
         assert abs(rail['rail']['y'] - rail['keys']['y']) < 1, rail
         assert 0 <= rail['keys']['x'] - (rail['rail']['x'] + rail['rail']['width']) <= 8, rail
         assert rail['rail']['width'] > 190, rail
-        assert rail['rail']['x'] <= 26, rail
+        assert abs(rail['rail']['x'] - rail['files']['x']) < .5, rail
         assert rail['filesOpacity'] == '0' and rail['mouthOpacity'] == '0', rail
         assert rail['seamExpanded'] == 'true', rail
         assert rail['keysCount'] >= 7 and rail['touchAction'] == 'pan-x', rail
@@ -765,7 +784,7 @@ def landscape_composer_notice(browser):
         assert host['peel'] and host['left'], host
         assert host['pill']['right'] <= host['stage']['right'] + .5, host
         assert not host['overlap'], host
-        assert host['pill']['y'] >= 0 and host['pill']['bottom'] <= 390, host
+        assert 0 <= host['pill']['y'] <= 20, host
         assert 'Orca' in host['text'], host
         host_shot = shot(page, '_landscape-host-notice.png')
 
@@ -912,7 +931,83 @@ def deadzone_follow(browser):
         context.close()
 
 
+def drag_glide(browser):
+    context, page, errors = setup(browser, 'dark')
+    try:
+        stage(page)
+        box = page.locator('#trackpad').bounding_box()
+        cx, cy = box['x'] + box['width']/2, box['y'] + box['height']/2
+        page.mouse.move(box['x'] + box['width'] - 45, cy)
+        page.mouse.down()
+        page.wait_for_timeout(500)
+        page.mouse.move(box['x'] + box['width'] - 4, cy, steps=12)
+        down = page.wait_for_function("()=>commands.find(m=>m.type==='mouse_down')").json_value()
+        assert down['button'] == 'left'
+        page.evaluate("m=>deliver({...m,type:'ack'})", down)
+        page.wait_for_timeout(180)
+        moves = page.evaluate("()=>commands.filter(m=>m.type==='move'&&m.gestureId)")
+        assert len(moves) >= 3 and moves[-1]['x'] > moves[0]['x'], moves
+        expect(page.locator('#edgeWheel')).to_have_css('visibility', 'hidden')
+        page.mouse.move(cx, cy)
+        expect(page.locator('#trackpad[data-glide]')).to_have_count(0)
+        page.wait_for_timeout(80)
+        count = page.evaluate("commands.filter(m=>m.type==='move').length")
+        page.wait_for_timeout(120)
+        assert page.evaluate("commands.filter(m=>m.type==='move').length") == count
+        page.mouse.up()
+        assert page.evaluate("commands.filter(m=>m.type==='mouse_up').length") == 1
+        assert not errors, errors
+    finally:
+        context.close()
+
+
+def attachment_receipts(browser):
+    context, page, errors = setup(browser, 'dark')
+    try:
+        stage(page)
+        page.locator('#keyboard').tap()
+        names = iter(['one.png', 'two.png', 'two.png'])
+        def upload(route):
+            data = route.request.post_data_json
+            reply = {'ok': True, 'received': 3}
+            if data['action'] == 'finish':
+                name = next(names)
+                reply.update(name=name, reference='D:\\fixture\\' + name)
+            route.fulfill(json=reply, headers={'X-NX': '2'})
+        page.route('**/v2/files/upload', upload)
+        page.evaluate("""() => {
+          const data=new DataTransfer();
+          for (const n of ['one','two','copy']) data.items.add(new File(['png'],n+'.png',{type:'image/png'}));
+          systemText.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+        }""")
+        rows = page.locator('#attachments .complete')
+        expect(rows).to_have_count(3)
+        def acknowledge(i, value):
+            sent = page.wait_for_function("i=>commands.filter(m=>m.type==='text')[i]", arg=i).json_value()
+            assert sent['value'] == value, sent
+            page.evaluate("m=>deliver({...m,type:'ack'})", sent)
+        acknowledge(0, '"D:\\fixture\\one.png" ')
+        acknowledge(1, '"D:\\fixture\\two.png" ')
+        page.wait_for_timeout(830)
+        expect(rows).to_have_count(3)
+        assert page.evaluate("commands.filter(m=>m.type==='text').length") == 2
+        rows.last.locator('.remove-receipt').tap()
+        expect(rows).to_have_count(2)
+        refresh_input(page)
+        page.locator('#systemText').fill('图片')
+        page.locator('#commitText').tap()
+        acknowledge(2, '图片')
+        expect(rows).to_have_count(0)
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 def run(browser):
+    drag_glide(browser)
+    print('drag edge glide and release passed', flush=True)
+    attachment_receipts(browser)
+    print('attachment lifetime and path deduplication passed', flush=True)
     scan_flow(browser)
     print('scan pairing live/fallback passed', flush=True)
     appearance_and_account(browser)

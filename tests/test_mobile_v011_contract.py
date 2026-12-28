@@ -58,10 +58,11 @@ class MobileV011Contracts(unittest.TestCase):
     def test_scan_pairing_defaults_to_camera_and_keeps_one_minimal_sheet(self):
         html = read('src/ui/remote-mobile/index.html')
         sheet = html.split('id="pairSheet"', 1)[1].split('</section>', 1)[0]
-        self.assertIn('id="pairCamera"', sheet)
-        self.assertIn('id="scanPreview"', sheet)
-        self.assertIn('id="startScan"', sheet)
-        self.assertIn('开启相机', sheet)
+        self.assertNotIn('id="pairCamera"', sheet)
+        camera = html.split('id="pairCamera"', 1)[1].split('<div class="workspace">', 1)[0]
+        self.assertIn('id="scanPreview"', camera)
+        self.assertIn('id="startScan"', camera)
+        self.assertIn('开启相机', camera)
         self.assertIn('id="pairLink"', sheet)
         self.assertIn('class="btn-brand" id="pairSubmit"', sheet)
         self.assertNotIn('扫描电脑端「远程连接」中的二维码', sheet)
@@ -113,7 +114,7 @@ class MobileV011Contracts(unittest.TestCase):
         css = read('src/ui/remote-mobile/mobile.css')
         window = read('src/ui/remote-mobile/window.js')
         self.assertIn('#bar #quickBar {', css)
-        self.assertIn("inset: var(--arc-top) calc(var(--arc-inline) + var(--arc-size) + 4px) auto max(14px, var(--sheet-start));", css)
+        self.assertIn("inset: var(--arc-top) calc(var(--arc-inline) + var(--arc-size) + 4px) auto var(--arc-inline);", css)
         self.assertIn('#bar[data-rail] #seamFiles', css)
         self.assertIn('#bar[data-rail] #seamMouth', css)
         self.assertIn("$('#bar').toggleAttribute('data-rail',barRail)", window)
@@ -124,7 +125,7 @@ class MobileV011Contracts(unittest.TestCase):
         css = read('src/ui/remote-mobile/mobile.css')
         surface = read('src/ui/remote-mobile/surface.js')
         self.assertIn('#island[data-peel-left] {', css)
-        self.assertIn('translate: -100% -50%;', css)
+        self.assertIn('translate: -100% 0;', css)
         self.assertIn('inset 0 0 0 1px color-mix(in srgb, var(--bar-label) 26%, transparent)', css)
         self.assertIn('const peelSide=writing&&isHorizontalSplit($(\'#work\'));', surface)
         self.assertIn("island.toggleAttribute('data-peel-left',peelSide);", surface)

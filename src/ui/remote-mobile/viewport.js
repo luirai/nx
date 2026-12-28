@@ -135,6 +135,11 @@ function padFeedback(){
   return {drawTicks,scrub};
 }
 
+export function edgeSpeed(position,extent){
+  const t=Math.min(1,Math.max(0,1-Math.min(position,extent-position)/24));
+  return (position<extent/2?-1:1)*t*t*(3-2*t);
+}
+
 export function viewport(send,discardMove,release,inputLease,changed,capabilities=()=>({})){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
   const split=$('#split');
@@ -609,6 +614,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     swipe=null;
   }
   function cancel(finished=false){
+    stopGlide();
     stopFollow();
     clearPrecision(false);mark.hidden=true;
     marker.hidden=true;
@@ -721,6 +727,43 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       s.glide={velocity:s.velocity*.75,gain:s.edge?wheelGain(s.velocity):5,time:now,until:now+760};
       if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
     }
+  }
+  let glideFrame=0,glide;
+  function stopGlide(){
+    cancelAnimationFrame(glideFrame);glideFrame=0;glide=null;
+    delete track.dataset.glide;
+  }
+  function edgeGlide(e){
+    const r=track.getBoundingClientRect();
+    const x=edgeSpeed(e.clientX-r.left,r.width),y=edgeSpeed(e.clientY-r.top,r.height);
+    if(!x&&!y)return stopGlide();
+    const now=performance.now();
+    if(!glide)glide={at:now};
+    if(Math.sign(y)!==Math.sign(glide.y)||Math.abs(y)<.7)glide.wheelAt=now+350;
+    Object.assign(glide,{x,y});
+    track.dataset.glide=Math.abs(x)>Math.abs(y)?'vertical':'horizontal';
+    track.style.setProperty('--glide-x',(x?x<0?0:r.width:e.clientX-r.left)+'px');
+    track.style.setProperty('--glide-y',(y?y<0?0:r.height:e.clientY-r.top)+'px');
+    if(!glideFrame)glideFrame=requestAnimationFrame(glideStep);
+  }
+  function glideStep(now){
+    glideFrame=0;
+    if(!glide||!held||origin!==track||!drag||fingers.size!==1)return stopGlide();
+    if(!authorized()||document.hidden)return cancel();
+    const dt=Math.max(0,Math.min(48,now-glide.at));
+    glide.at=now;
+    if(drag.ready){
+      const [,,w,h]=meta.client||[0,0,...meta.size];
+      const next={x:clamp(drag.next.x+glide.x*dt*.52/w,1),
+        y:clamp(drag.next.y+glide.y*dt*.52/h,1)};
+      if(next.x!==drag.next.x||next.y!==drag.next.y)dragTo(next);
+      if(glide&&capabilities().dragWheel&&Math.abs(glide.y)>=.7&&now>=glide.wheelAt&&
+          next.y===(glide.y<0?0:1)){
+        send('wheel',null,{...next,gestureId:drag.gestureId,wheelDelta:-Math.sign(glide.y)*24});
+        glide.wheelAt=now+130;
+      }
+    }
+    if(glide)glideFrame=requestAnimationFrame(glideStep);
   }
   function dragTo(next){
     if(!authorized()||!capabilities().sustainedMouse)return cancel();
@@ -904,7 +947,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const delta=pointerDelta(dx,dy,e.timeStamp-old.timeStamp,w,h,zoom,displayZoom());
       const travel={x:(drag?.next?.x??px)+delta.x,y:(drag?.next?.y??py)+delta.y};
       const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
-      if(held)return dragTo(next);
+      if(held){if(origin===track)edgeGlide(e);return dragTo(next)}
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel,e.timeStamp);
       aimPrecision(delta.distance,delta.velocity,e.timeStamp);

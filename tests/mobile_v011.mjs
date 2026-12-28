@@ -92,3 +92,24 @@ test('sheet drag keeps rounded corners during the gesture',()=>{
   assert.match(viewport,/if\(parent\|\|axis==='X'\)clipSheets/);
   assert.match(css,/\.overlay-sheet > \.sh-handle \{\s*position: absolute;/);
 });
+
+test('drag glide accelerates over 24px, stops at center and mirrors all edges',()=>{
+  const fn=viewport.slice(viewport.indexOf('export function edgeSpeed'),viewport.indexOf('export function viewport('));
+  const speed=Function(fn.replace('export ','')+';return edgeSpeed')();
+  for(const size of [164,390]){
+    for(let i=0;i<24;i++){
+      assert.equal(speed(i,size),-speed(size-i,size));
+      assert.ok(Math.abs(speed(i,size))>Math.abs(speed(i+1,size)));
+    }
+    assert.equal(speed(-2,size),-1);
+    assert.equal(speed(size+2,size),1);
+    assert.equal(Math.abs(speed(24,size)),0);
+    assert.equal(speed(size/2,size),0);
+  }
+});
+
+test('aurora world coordinates do not follow the moving sheet',()=>{
+  const beams=surface.slice(surface.indexOf('function curtain()'),surface.indexOf('// Preserve the darkness'));
+  assert.match(beams,/viewportWidth:w,viewportHeight:h/);
+  assert.doesNotMatch(beams,/box\.|narrow|clearAir/);
+});

@@ -41,7 +41,7 @@ test('picker locks its side at the splitter including equality and ±1px',()=>{
       assert.equal(sampleCharacter(state,916).hands[0].pinch,1);
       const joy=sampleCharacter(state,1120);
       assert.equal(joy.eyes.smile,1);
-      assert.equal(mouthCurve(joy.mouth),'M6.5 6 Q14 11 21.5 6');
+      assert.equal(mouthCurve(joy.mouth),'M8 6 Q14 11 20 6');
     }
   }
 });

@@ -261,7 +261,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
     $('#hint').hidden=true;
   }
-  const video=$('video'),catalog=directory(select,command,actor),receipts=new Map();
+  const video=$('video'),catalog=directory(select,command,actor,requestWindows),receipts=new Map();
   let trayApps=[],trayWake;
   const unresolved=new Map();
   function badge(){
@@ -466,7 +466,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
-  const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
+  const {close}=tools(()=>view.cancel(),()=>{catalog.film();requestWindows()},keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)},actor);
   const switcher=windowSwitch(close,restoreSwitchTarget,updateCatalog);
   const fn=$('#fnKey'),seamKeys=$('#seamKeys'),rail=$('#quickBar');

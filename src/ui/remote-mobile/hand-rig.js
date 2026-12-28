@@ -402,7 +402,7 @@ function directFlight(ms,{app,frame,center}){
 // Interpolate the resting grip and the smile in a 28 by 14 view box.
 export function mouthCurve(value){
   const t=clamp(value);
-  return 'M'+(2+4.5*t)+' '+(7-t)+' Q14 '+(7+4*t)+' '+(26-4.5*t)+' '+(7-t);
+  return 'M'+(5+3*t)+' '+(7-t)+' Q14 '+(7+4*t)+' '+(23-3*t)+' '+(7-t);
 }
 
 // Coordinates are CSS pixels relative to each pupil's resting centre.

@@ -485,6 +485,11 @@ fn phone_channels_use_jpeg_envelopes_and_bound_json_receipts() {
     assert_eq!(ack.str_at("gestureId"), Some("drag"));
     assert_eq!(ack.int_at("seq"), Some(1));
     control.send(&format!(
+        r#"{{"type":"wheel","gestureId":"drag","leaseId":"{lease}","seq":2,"x":0.5,"y":1,"wheelDelta":-24,{binding}}}"#
+    ));
+    let scroll = Json::parse_bytes(&control.packet().body).unwrap();
+    assert_eq!(scroll.str_at("type"), Some("ack"));
+    control.send(&format!(
         r#"{{"type":"mouse_up","gestureId":"drag","leaseId":"{lease}"}}"#
     ));
     let ack = Json::parse_bytes(&control.packet().body).unwrap();
@@ -494,6 +499,8 @@ fn phone_channels_use_jpeg_envelopes_and_bound_json_receipts() {
         [
             Event::Move { x: 32768, y: 16384 },
             Event::Down(Held::Mouse(0)),
+            Event::Move { x: 32768, y: 65535 },
+            Event::Wheel(-24),
             Event::Up(Held::Mouse(0))
         ]
     );

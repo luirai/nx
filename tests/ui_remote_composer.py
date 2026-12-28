@@ -47,7 +47,7 @@ def geometry(page, bubble=False, wide=False, right=12):
         overflow:[kbdSheet,systemText,systemBar,dynamicPill].filter(x=>x.scrollWidth>x.clientWidth+1).map(x=>x.id),failed};
     }""", wide)
     assert abs(data['inner'] - max(24, data['outer'] - 12)) < .02, data
-    for gap, target in zip(data['gaps'], [12, 44 if wide and bubble else 12, right]):
+    for gap, target in zip(data['gaps'], [12, 12, right]):
         assert abs(gap - target) < .04, data
     if wide:
         corners=page.evaluate('''()=>{
@@ -59,9 +59,10 @@ def geometry(page, bubble=False, wide=False, right=12):
         assert corners[:3]==['20px','20px','0px'] and min(corners[3:])>=8,corners
     if bubble:
         w,h,dy,dx,cx = data['bubble']
-        assert w > 40 and h >= 32 and dy <= 0, data
+        assert w > 40 and h >= 32 and (dx <= 0 if wide else dy <= 0), data
         assert page.evaluate('''()=>{
           const box=n=>n.getBoundingClientRect(),b=box(dynamicPill),e=box(kbdSheet);
+          if(b.right<=e.left)return b.top>=0&&b.top<=20&&b.right<=box(stage).right;
           return b.top>=0&&b.bottom<=e.top&&Math.abs(b.left+b.right-e.left-e.right)<1;
         }''')
         if not wide:
@@ -88,7 +89,7 @@ def sample_morph(page, opening):
     }""")
     if not opening:
         sizes.reverse()
-    assert abs(sizes[0][0] - 28) < .1 and abs(sizes[0][1] - 4) < .1, sizes[0]
+    assert abs(sizes[0][0] - 23) < .1 and abs(sizes[0][1] - 5) < .1, sizes[0]
     assert all(0 < b[0] - a[0] < 90 and b[1] > a[1] for a, b in zip(sizes, sizes[1:])), sizes
     page.wait_for_timeout(350)
 

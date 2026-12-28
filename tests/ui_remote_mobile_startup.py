@@ -143,6 +143,27 @@ def main():
         assert calls == [('session', '/v2/session')]
         context.close()
 
+        # Channel loss can race a restart. Only the authenticated session
+        # response decides whether a new QR code is required.
+        valid = (200, {'route': 'wifi', 'csrf': 'fixture', 'write': False})
+        context, page, calls = fixture(browser, mock_socket=False, replies=[
+            valid, (503, {}), valid, (403, {'authorization': 'ended'})])
+        controls = []
+        page.route_web_socket(re.compile('/v2/control'), lambda socket: controls.append(socket))
+        page.goto(ORIGIN + '/')
+        for i in range(2):
+            for _ in range(120):
+                if len(controls) > i:
+                    break
+                page.wait_for_timeout(30)
+            assert len(controls) == i + 1, calls
+            controls[i].send(ready)
+            expect(page.locator('#startup')).to_be_hidden()
+            controls[i].send(json.dumps({'type': 'revoked'}))
+        expect(page.locator('#startup[data-state=ended]')).to_be_visible()
+        assert len(calls) == 4
+        context.close()
+
         for camera in (False,True):
             pairing_entry(browser,ready,camera)
 

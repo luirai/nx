@@ -327,7 +327,7 @@ function dynamicPill(actor){
     island.toggleAttribute('data-peel-left',peelSide);
     if(peelSide&&!peelLeft&&current&&!reducedMotion.matches){
       peelMotion=island.animate([
-        {transform:'translateX(64px) scale(.84,.88)',opacity:0},
+        {transform:'translate(20px,-6px) scale(.09,.35)',opacity:0},
         {transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72},
         {transform:'none',opacity:1}
       ],{duration:300,easing:'cubic-bezier(.22,.78,.26,1)'});
@@ -336,12 +336,10 @@ function dynamicPill(actor){
     if(!writing)delete island.dataset.compact;
     if(writing){
       if(island.hasAttribute('data-peel-left')){
-        // In a split the composer's left arc faces the seam eyes. Notices peel
-        // left out of the typing surface and dock at the left window edge.
-        const stageRect=stageNode.getBoundingClientRect(),grip=split.getBoundingClientRect();
+        const stageRect=stageNode.getBoundingClientRect();
         const edge=stageRect.right-8;
         island.style.setProperty('--island-x',(edge-page.left)+'px');
-        island.style.setProperty('--island-y',(grip.top+grip.height/2-page.top)+'px');
+        island.style.setProperty('--island-y',(safeTop+10)+'px');
         island.style.setProperty('--island-max',Math.max(0,Math.min(292,Math.min(stageRect.width-32,320)))+'px');
         return;
       }
@@ -364,7 +362,7 @@ function dynamicPill(actor){
     island.style.setProperty('--island-y',top+'px');
     island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-(wide?88:56)))+'px');
   }
-  const rest={width:'28px',height:'4px',borderRadius:'999px'};
+  const rest={width:'23px',height:'5px',borderRadius:'999px'};
   const outline=(width,height,radius)=>({width:width+'px',height:height+'px',borderRadius:radius});
   function fold(initial,accepted){
     const body=pill.querySelector('.pill-body');
@@ -415,7 +413,7 @@ function dynamicPill(actor){
         if(accepted)pill.querySelector('.pill-icon')?.style.setProperty('visibility','hidden');
         pill.inert=true;
         const tuckedAway=island.hasAttribute('data-peel-left')
-          ?{transform:'translateX(54px) scale(.78,.84)',opacity:0}:tucked;
+          ?{transform:'translate(20px,-6px) scale(.09,.35)',opacity:0}:tucked;
         const exit=peelMotion=island.animate([afloat,tuckedAway],{duration:240,easing:'cubic-bezier(.5,0,.72,.25)',fill:'forwards'});
         exit.finished.then(()=>{
           if(exit!==peelMotion)return;
@@ -462,7 +460,7 @@ function dynamicPill(actor){
     if(!next.persistent)timer=setTimeout(dismiss,rich?5200:2750);
     if(!reducedMotion.matches&&composing()){
       const left=island.hasAttribute('data-peel-left');
-      const from=left?{transform:'translateX(64px) scale(.82,.86)',opacity:0}:tucked;
+      const from=left?{transform:'translate(20px,-6px) scale(.09,.35)',opacity:0}:tucked;
       peelMotion=island.animate([from,
         left?{transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72}
           :{transform:'translateY(-1px) scale(1.02,1.035)',opacity:1,offset:.72},afloat],
@@ -473,7 +471,7 @@ function dynamicPill(actor){
         const box=pill.getBoundingClientRect(),radius=getComputedStyle(pill).borderRadius;
         pill.style.removeProperty('opacity');
         if(current!==next||reducedMotion.matches||composing())return;
-        // The same top edge and solid ink persist from the 28 × 4 resting bar
+        // The same top edge and solid ink persist from the 23 × 5 resting bar
         // through expansion, slight overshoot, interruption and return.
         const frames=[
           {...initial,easing:'cubic-bezier(.4,0,.33,1)'},
@@ -837,7 +835,7 @@ export function surface(lens){
       bounce={drag:d,samples,animation:rebound[0]};
       rebound.push($('seamEyes').animate(samples.map(y=>({translate:'0 '+(-y/2)+'px'})),{duration:400}));
     }
-    const pose='scaleX('+(1.36+.64*d.stretch)+') scaleY('+(1.375+.375*d.stretch)+')';
+    const pose='scaleX('+((38+18*d.stretch)/23)+') scaleY('+(1.1+.3*d.stretch)+')';
     rebound.push(mouth.animate([{transform:pose},{transform:'none'}],{duration:230,easing:'cubic-bezier(.22,.7,.18,1)'}));
     const run=rebound;
     Promise.allSettled(run.map(a=>a.finished)).then(()=>requestAnimationFrame(()=>{
@@ -1115,7 +1113,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   // A vertical radiance profile per folded sheet. Both ends go to zero.
   // Draw a physical column at a time into a small, slowly refreshed buffer.
   function curtain() {
-    const layer=document.createElement('canvas'), {w,h}=box;
+    const layer=document.createElement('canvas'), {viewportWidth:w,viewportHeight:h}=layoutBox;
     layer.width=round(w*min(2,scale)); layer.height=h;
     const c=layer.getContext('2d');
     function beam(rgb) {
@@ -1139,9 +1137,6 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
         tick=floor(24*t);
         c.clearRect(0,0,layer.width,h); c.globalCompositeOperation='lighter';
         const a=.23*t, b=.39*t;
-        const narrow=max(box.l,w-box.right)<37;
-        const origin=narrow&&!box.wide ? box.bottom : 0;
-        const height=box.wide ? box.top : box.y-origin;
         for(let i=0;i<layer.width;i++) {
           const x=(i+.5)/layer.width, z=x*TAU, f=z*2.3+a;
           const ripple=sin(f*2.8+1.75*sin(f+1.2)-b);
@@ -1150,10 +1145,10 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
           const grain=.55+.24*sin(z*29+3*warp+b)+.14*sin(63*z+6*warp-a)+.07*sin(z*101+b);
           const base=.66+.134*warp+.063*cos(3*z-b);
           const power=(.65+.35*cos(z*3+.5*sin(f)-a))*(.63+.42*grain);
-          const mask=clearAir(x*w,box.cy);
+
           const glow=(band,level,span,alpha)=>{
-            c.globalAlpha=sat(alpha*(narrow?mask:.33+.67*mask));
-            c.drawImage(bands[band],i,origin+height*(level-.79*span),1,height*span);
+            c.globalAlpha=sat(alpha);
+            c.drawImage(bands[band],i,h*(level-.79*span),1,h*span);
           };
           glow(0,.54+.18*sin(z*1.54+.6*ripple-b),1.05,.32*(.5+.5*grain));
           glow(1,base,.71+.23*cos(f+a),.55*power);
@@ -1340,7 +1335,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     if(reset)stars=flies=tracks=veil=blue=gold=snowGlow=null;
     if(mode==='stars'||mode==='aurora'){
       stars??=sky();blue??=spark(scale,'139,191,255',4);
-      if(mode==='aurora')veil=curtain();
+      if(mode==='aurora')veil??=curtain();
     }else if(mode==='fireflies'){
       const rand=sequence(seed+21),w=layoutBox.viewportWidth,h=max(600,w);
       gold??=spark(scale,'255,179,74',5);
@@ -1374,7 +1369,8 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   function paintSeam(){
     frame=0;
     if(!box)return;
-    if(document.hidden||reducedMotion.matches||bar.closest('.landing'))return layout(null);
+    if(document.hidden||reducedMotion.matches)return layout(null);
+    if(layoutBox.landing)return draw();
     // The queued preview projects this frame from the pointer-down bounds.
     // Avoid drawing the previous frame or reading animated styles first.
     if(previewPending())return;
@@ -1419,7 +1415,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       ctx.setTransform(pw/w,0,0,ph/h,0,0);
     }
     canvas.hidden=false;
-    reset=reset||scale!==dpr||prev?.viewportWidth!==w;
+    reset=reset||scale!==dpr||prev?.viewportWidth!==w||prev?.viewportHeight!==h;
     scale=dpr;build(reset);
     draw();
   }
@@ -1475,6 +1471,8 @@ function seamEyes(actor,previewPending,reboundState){
       e={...e,dx:tracking.x+tracking.kick*Math.exp(-t)*Math.cos(t*2),dy:tracking.y};
     }
     const target=eyePair(name,name===flash?.name?now-flash.start:now,e,gap||24,wide);
+    if(wide&&!reduced&&$('#island').matches('[data-peel-left][data-kind]'))
+      for(const eye of target)eye.dy-=1.5;
     const snap=!current||reduced||e.opacity!=null||!visible;
     const alpha=snap?1:1-Math.exp(-Math.min(48,now-last)/(e.blink||flash||wide?22:53));
     last=now;
@@ -1546,6 +1544,7 @@ function seamEyes(actor,previewPending,reboundState){
       asleep=true;reflectExpression();
     },90000);
   }
+  for(const type of ['sheetopen','sheetclose'])$('#appearanceSheet').addEventListener(type,queueLayout);
   function stopShy(){clearTimeout(shyTimer);eyes.classList.remove('is-shy')}
   function measure(){
     if(screen.classList.contains('landing')){
@@ -1558,7 +1557,10 @@ function seamEyes(actor,previewPending,reboundState){
       const radius=parseFloat(getComputedStyle(landingPanel).borderTopLeftRadius)||0;
       actor.patch({wide:false,invalid:!visible,width:bounds.width,height:bounds.height,
         radius,center:paper.left+paper.width/2-bounds.left,seam:paper.top-bounds.top});
-      sky.layout(null);
+      sky.layout(visible&&$('#appearanceSheet').classList.contains('is-shown')?{
+        landing:true,wide:false,viewportWidth:innerWidth,viewportHeight:innerHeight,
+        top:paper.top,radius,centerX,centerY,videoTop:0,videoBottom:1,videoLeft:0,videoRight:1
+      }:null);
       reflectExpression();return;
     }
     const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=split.getBoundingClientRect();
@@ -1586,7 +1588,8 @@ function seamEyes(actor,previewPending,reboundState){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
-    sky.layout(available&&radius>0?{
+    sky.layout((available||(!$('#kbdSheet').inert&&gap>0&&!screen.hidden&&!document.hidden&&
+      !screen.matches(':fullscreen,.immersive')))&&radius>0?{
       videoTop:Math.max(video.top,picture.top),videoLeft:Math.max(video.left,picture.left),
         videoRight:Math.min(video.right,picture.right),paperTop:paper.top,videoBottom:Math.min(video.bottom,picture.bottom),
       wide,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
@@ -1972,7 +1975,7 @@ function createWheel(wheel,track,slides,initial,settle,actor){
     destroy(){events.abort();observer.disconnect();actor.drop(frame);release();track.style.transform=''}};
 }
 
-export function directory(select,command,actor){
+export function directory(select,command,actor,refreshCatalog=()=>{}){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
@@ -2018,6 +2021,7 @@ export function directory(select,command,actor){
   if(searchClose)searchClose.onclick=()=>showSearch(false);
   function showSearch(open,focus=true){
     if(searchOpen()===open)return;
+    if(open)refreshCatalog();
     searchSheet().classList.toggle('searching',open);
     if(!open){search.blur();search.value=''}
     syncSearchCapsule(open);
@@ -2347,7 +2351,12 @@ export function directory(select,command,actor){
     e.preventDefault();
     track.children[carousel.selectedScrollSnap()].focus({preventScroll:true});
   });
-  search.oninput=matches;
+  let searchRefresh;
+  search.oninput=()=>{
+    matches();
+    clearTimeout(searchRefresh);
+    searchRefresh=setTimeout(()=>{if(searchOpen())refreshCatalog()},200);
+  };
   tray.addEventListener('sheetclose',()=>{
     if(!landing)showSearch(false,false);
     const selected=rows.find(w=>w.id===current);
@@ -2471,9 +2480,13 @@ export function scanPairing(){
       const detector=new BarcodeDetector({formats:['qr_code']});
       const camera=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
       if(attempt!==sequence){camera.getTracks().forEach(track=>track.stop());return}
-      stream=camera;video.srcObject=camera;state('scanning');
+      stream=camera;video.srcObject=camera;
+      camera.getVideoTracks()[0]?.addEventListener('ended',()=>{
+        if(attempt===sequence){stop(false);state('fallback')}
+      },{once:true});
       await video.play();
       if(attempt!==sequence)return;
+      state('scanning');
       const scan=async()=>{
         if(attempt!==sequence)return;
         try{
@@ -2490,7 +2503,6 @@ export function scanPairing(){
     }catch{
       if(attempt!==sequence)return;
       stop(false);state('fallback');
-      if(canScan())report('相机不可用。请使用系统相机，或粘贴配对链接。');
     }
   }
   start.onclick=()=>{
@@ -2498,12 +2510,20 @@ export function scanPairing(){
     if(!canScan()){report('相机扫码不可用。请使用系统相机，或粘贴配对链接。');return}
     begin();
   };
+  const header=$('.c-top');
+  function placeCamera(){
+    const r=header.getBoundingClientRect(),page=$('#screen').getBoundingClientRect();
+    Object.assign(camera.style,{left:r.left-page.left+'px',top:r.top-page.top+'px',
+      width:r.width+'px',height:r.height+'px'});
+  }
+  const observer=window.ResizeObserver&&new ResizeObserver(placeCamera);
   sheet.addEventListener('sheetopen',()=>{
+    camera.hidden=false;observer?.observe(header);addEventListener('resize',placeCamera);placeCamera();
     if(!canScan())start.setAttribute('aria-disabled','true');
     else start.removeAttribute('aria-disabled');
     stop(false);state('starting');begin();
   });
-  sheet.addEventListener('sheetclose',()=>stop());
+  sheet.addEventListener('sheetclose',()=>{observer?.disconnect();removeEventListener('resize',placeCamera);camera.hidden=true;stop()});
   addEventListener('pagehide',()=>stop(false));
   document.addEventListener('visibilitychange',()=>{if(document.hidden)stop(false)});
 }
