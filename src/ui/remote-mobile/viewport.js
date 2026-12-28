@@ -1533,8 +1533,18 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       flight?.cancel();flight=null;
       measureDeck();
     };
-    if(reduced.matches||!isHorizontalSplit(deck)){
-      finish();return;
+    if(reduced.matches){finish();return}
+    const timing={duration:340,easing:'cubic-bezier(.22,.72,.18,1)',
+      direction:enter?'normal':'reverse',fill:'both'};
+    if(!isHorizontalSplit(deck)){
+      const stage=$('#stage'),style=getComputedStyle(stage);
+      const start={width:style.width,height:style.height,marginTop:'0px',borderRadius:style.borderRadius};
+      const end={width:deck.clientWidth+'px',height:deck.clientHeight+'px',
+        marginTop:'-'+getComputedStyle(deck).paddingTop,borderRadius:'0px'};
+      deck.setAttribute('data-flight','');
+      flight=stage.animate([start,end],timing);
+      flight.onfinish=finish;
+      return;
     }
     // Keep the right column at its natural width as it leaves the viewport.
     // The video is fitted by the same ResizeObserver as a live divider drag.
@@ -1544,8 +1554,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const end={gridTemplateColumns:deck.clientWidth+'px '+right+'px',paddingLeft:'0px',
       paddingRight:'0px',paddingTop:'0px'};
     deck.setAttribute('data-flight','');
-    flight=deck.animate([start,end],{duration:340,easing:'cubic-bezier(.22,.72,.18,1)',
-      direction:enter?'normal':'reverse',fill:'both'});
+    flight=deck.animate([start,end],timing);
     flight.onfinish=finish;
   }
   deck.addEventListener('expandview',e=>{
@@ -1553,7 +1562,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     transition(true);
   });
   $('#fullscreenEnter').onclick=()=>{
-    if(page.matches('.landing,:fullscreen,.immersive')||!isHorizontalSplit(deck))return;
+    if(page.matches('.landing,:fullscreen,.immersive')||flight)return;
     deck.dispatchEvent(new CustomEvent('expandview',{detail:()=>{}}));
   };
   $('#exitFull').onclick=()=>{

@@ -95,7 +95,14 @@ def scan_flow(browser):
         assert fallback['paragraphs'] == 0, fallback
         assert fallback['button'] == 'btn-brand', fallback
         assert fallback['camera']['height'] > 300, fallback
-        assert fallback['form']['top'] > fallback['camera']['bottom'], fallback
+        paper = page.locator('#windowHome').bounding_box()
+        assert fallback['camera']['bottom'] >= paper['y'] + 60, fallback
+        assert fallback['form']['top'] > paper['y'], fallback
+        assert page.evaluate('''() => {
+          const y=windowHome.getBoundingClientRect().top+8;
+          return windowHome.contains(document.elementFromPoint(innerWidth/2,y)) &&
+            pairCamera.contains(document.elementFromPoint(4,y));
+        }''')
         expect(page.locator('#startScan')).to_be_visible()
         expect(page.locator('#scanPreview')).to_have_css('opacity', '0')
         shot_fallback = shot(page, '_scan-fallback.png')
@@ -144,6 +151,16 @@ def appearance_and_account(browser):
         page.wait_for_timeout(360)
         page.locator('#overlaySheet [data-open="appearanceSheet"]').tap()
         page.wait_for_timeout(420)
+        expect(page.locator('#ambience [data-value=stars]')).to_have_attribute('aria-checked','true')
+        page.locator('#ambience [data-value=nebula]').tap()
+        page.wait_for_timeout(380)
+        expect(page.locator('#ambienceName')).to_have_text('星云')
+        assert page.evaluate('''() => {
+          const c=seamScenery, rgba=c.getContext('2d').getImageData(0,0,c.width,c.height/3).data;
+          let haze=0;
+          for(let i=0;i<rgba.length;i+=4)if(rgba[i+2]>rgba[i]&&rgba[i+3]>5)haze++;
+          return haze>2000;
+        }''')
         shot(page, '02-appearance-redesign.png')
         layout = page.evaluate('''() => {
           const box = n => n.getBoundingClientRect();
@@ -171,14 +188,17 @@ def appearance_and_account(browser):
         assert len({round(t['width']) for t in theme}) == 1, theme
         assert theme[0]['height'] <= 46, theme
         art = layout['art']
-        assert len(art) == 7
+        assert len(art) == 8
+        assert [m['value'] for m in layout['modes']] == [
+            'clean', 'stars', 'snow', 'rain', 'fireflies', 'aurora', 'petals', 'nebula']
+        assert all(abs(a['x'] - b['x']) < .5 for a,b in zip(art[:4],art[4:]))
         assert len({round(b['y']) for b in art[:4]}) == 1, art
         assert len({round(b['y']) for b in art[4:]}) == 1 and art[4]['y'] > art[0]['y'], art
         assert all(b['width'] > 60 and b['height'] >= 44 for b in art), art
         assert all(m['bg'] == 'none' for m in layout['modes']), layout['modes']
         assert layout['scroll'][1] <= layout['scroll'][0] + 1, layout['scroll']
         assert layout['back']['height'] == 44 and layout['back']['width'] == 44, layout
-        assert layout['modes'][0]['checked'] == 'true'
+        assert layout['modes'][7]['checked'] == 'true'
         page.locator('#theme [data-value="dark"]').tap()
         expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
         page.locator('#theme [data-value="system"]').tap()
@@ -266,9 +286,19 @@ def arc_slot_alignment(browser):
             }''')
 
         top = boxes()
-        for key in ('files', 'keys'):
+        assert 30 <= top['files']['x'] <= 36, top
+        assert abs(top['full']['cy'] - top['keys']['cy']) < .5, top
+        for key in ('files', 'keys', 'full'):
             assert top[key]['w'] == 44 and top[key]['h'] == 44, top
             assert top[key]['icon'] == [21, 21] and top[key]['stroke'] == '2px', top
+        page.locator('#fullscreenEnter').tap()
+        expect(page.locator('#screen.immersive')).to_have_count(1)
+        page.locator('#dockGrip').tap()
+        for control in ('#fullApps','#exitFull','#floatKeys'):
+            expect(page.locator(control)).to_be_visible()
+        page.locator('#exitFull').tap()
+        page.wait_for_timeout(480)
+        expect(page.locator('#screen.immersive')).to_have_count(0)
         assert abs(top['files']['cy'] - top['keys']['cy']) < .5, top
         assert abs((page.viewport_size['width'] - top['files']['cx']) - top['keys']['cx']) < 1, top
         page.locator('#pick').tap()
@@ -722,7 +752,10 @@ def landscape_hand_split(browser):
         assert action['mode'] == 'picker' and action['o']['wide'] is True, action
         pose = seek(page, 650)
         assert pose['hands'] and pose['hands'][0]['landscape'] is True, pose
-        assert pose['hands'][0]['side'] == 'right', pose
+        hand = pose['hands'][0]
+        assert hand['side'] == 'right' and hand['clip'] < 30, pose
+        assert hand['y'] > hand['clip'] and hand['x'] > action['o']['frame']['width'], pose
+        assert abs(hand['x'] - hand['rootX']) < hand['y'] - hand['clip'], pose
         page.wait_for_timeout(240)
         ink = page.evaluate('''() => {
           const c = characterHands, ctx = c.getContext('2d');
@@ -770,7 +803,19 @@ def landscape_composer_notice(browser):
         page.wait_for_timeout(320)
         page.locator('#keyboard').tap()
         page.wait_for_timeout(420)
-        page.evaluate("deliver({type:'hostNotification',id:'ls-2',app:'Orca',body:'任务已完成',windowId:'editor'})")
+        motion = page.evaluate('''() => {
+          deliver({type:'hostNotification',id:'ls-2',app:'Orca',body:'任务已完成',windowId:'editor'});
+          const mid = n => {const r=n.getBoundingClientRect();return r.left+r.width/2};
+          const anims=island.getAnimations(), flight=anims[0];
+          flight.pause();
+          const samples=[0,50,180,320].map(ms=>{flight.currentTime=ms;return mid(dynamicPill)});
+          flight.currentTime=0;
+          flight.play();
+          return {samples, count:anims.length, seam:mid(split), center:mid(stage)};
+        }''')
+        start, moving, settling, end = motion['samples']
+        assert motion['count'] == 1 and abs(start-motion['seam']) < .5, motion
+        assert start > moving > settling and abs(end-motion['center']) < .5, motion
         page.wait_for_timeout(480)
         host = page.evaluate('''() => {
           const r = s => document.querySelector(s).getBoundingClientRect();
@@ -782,7 +827,7 @@ def landscape_composer_notice(browser):
               pill.bottom <= sheet.top || pill.top >= sheet.bottom)};
         }''')
         assert host['peel'] and host['left'], host
-        assert host['pill']['right'] <= host['stage']['right'] + .5, host
+        assert abs(host['pill']['left'] + host['pill']['right'] - host['stage']['left'] - host['stage']['right']) < 1, host
         assert not host['overlap'], host
         assert 0 <= host['pill']['y'] <= 20, host
         assert 'Orca' in host['text'], host
@@ -800,11 +845,11 @@ def landscape_composer_notice(browser):
             left: island.hasAttribute('data-peel-left'),
             overlap: !(pill.right <= sheet.left || pill.left >= sheet.right ||
               pill.bottom <= sheet.top || pill.top >= sheet.bottom),
-            rim: style.boxShadow, rightEdge: stage.right - pill.right};
+            rim: style.boxShadow, offset: (pill.left + pill.right - stage.left - stage.right)/2};
         }''')
         assert local['left'] and '电脑正在操作' in local['text'], local
         assert not local['overlap'], local
-        assert 0 <= local['rightEdge'] <= 14, local
+        assert abs(local['offset']) < .5, local
         assert 'inset' in local['rim'], local
         local_shot = shot(page, '_landscape-local-notice.png')
         compose([host_shot, local_shot], OUTPUT / '07-landscape-composer-notice.png', vertical=True)

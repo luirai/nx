@@ -288,14 +288,18 @@ test('picker probes both ways with continuous velocity through each turn',()=>{
 });
 
 test('landscape split picker restores the hand while other tosses stay quiet',()=>{
-  const wide={width:390,height:844,center:188,seam:0,radius:62,wide:true};
-  const event={origin:'picker',app:{left:249.5,top:141,width:50,height:50},
-    frame:{left:0,top:-505,width:376,height:473}};
+  const wide={width:844,height:390,center:489,seam:14,radius:62,wide:true};
+  const event={origin:'picker',app:{left:646,top:90,width:50,height:50},
+    frame:{left:7,top:14,width:473,height:376}};
   const state=updateCharacter(createCharacter(0,wide),{type:'select',...event},0);
   assert.equal(state.action?.mode,'picker');
   const pose=sampleCharacter(state,650);
   assert.equal(pose.hands.length,1);
   assert.equal(pose.hands[0].landscape,true);
+  assert.equal(pose.hands[0].clip,14);
+  const grip=sampleCharacter(state,160+1120*.61);
+  assert.ok(Math.abs(grip.hands[0].x-671)<.1);
+  assert.ok(Math.abs(grip.hands[0].y-107.5)<.1);
   assert.equal(pose.hands[0].side,'right');
   assert.ok(pose.hands[0].y>pose.hands[0].clip);
   assert.ok(pose.hands[0].opacity===1);

@@ -1120,7 +1120,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }
   #inputBar { grid-area: 4/2; padding-block: 0 max(6px,var(--safe-bottom)); }
   #work:has(#kbdSheet:is(:not([inert]),[data-folding])) { padding-top: 0; }
-  #work[data-flight] { pointer-events: none; overflow: clip; }
   #work[data-flight] #splitControl { visibility: hidden; }
   #work.split-dragging :is(.stage,#bar,#trackpad) { transform: none; }
 }
@@ -1407,8 +1406,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   position: absolute; top: 16px; width: 42px; height: 42px; min-width: 0; min-height: 0;
   z-index: 2; border-radius: 50%; transition: opacity 160ms ease;
 }
-#seamFiles { left: clamp(48px,15%,76px); }
-#seamKeys { right: clamp(48px,15%,76px); }
 #bar .seam-tool .ico { width: 21px; height: 21px; stroke-width: 2; }
 #screen:has(#island:is([data-kind],[data-folding])) .seam-tool { opacity: 0; pointer-events: none; }
 #screen:is(.landing,:fullscreen,.immersive) .seam-tool,
@@ -1438,12 +1435,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen #quickBar .quick-track { width: max-content; touch-action: auto; }
 #screen #quickBar #keys .quick-cap { flex: none; max-width: 132px; padding-inline: 10px; }
 #screen #quickBar #manageShortcuts { width: 38px; }
-@media (min-aspect-ratio: 23/20) {
-  #bar .seam-tool { top: 12px; }
-  #bar #seamFiles { left: 20px; }
-  #bar #seamKeys { left: 72px; right: auto; }
-  #bar #quickBar { inset: 58px 16px auto 20px; width: auto; }
-}
 
 /* One ring per transfer, on the preview or beside its filename. */
 #filesSheet .sh-head { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
@@ -1559,7 +1550,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   --arc-size: 44px;
   --arc-icon: 21px;
   --arc-stroke: 2;
-  --arc-inline: clamp(48px, 15%, 76px);
+  --arc-inline: clamp(30px, 8.5%, 36px);
   --arc-gap: 6px;
 }
 
@@ -1577,7 +1568,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #bar #seamFiles { left: var(--arc-inline); }
 #bar #seamKeys { right: var(--arc-inline); }
 #bar #fullscreenEnter {
-  display: none;
+  display: inline-grid;
   right: calc(var(--arc-inline) + var(--arc-size) + var(--arc-gap));
 }
 #bar .seam-tool .ico {
@@ -1585,18 +1576,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   height: var(--arc-icon);
   stroke-width: var(--arc-stroke);
 }
-@media (min-aspect-ratio: 23/20) {
-  #bar .seam-tool { top: var(--arc-top); }
-  #bar #seamFiles { left: var(--arc-inline); right: auto; }
-  #bar #seamKeys { right: var(--arc-inline); left: auto; }
-  #bar #fullscreenEnter {
-    display: inline-grid;
-    right: calc(var(--arc-inline) + var(--arc-size) + var(--arc-gap));
-  }
-}
 #screen:is(.landing, :fullscreen, .immersive) #fullscreenEnter,
 #work:has(#kbdSheet:is(:not([inert]), [data-folding])) #fullscreenEnter { display: none !important; }
-#screen.landing #fullscreenEnter { display: none !important; }
+#work[data-flight] { pointer-events: none; overflow: clip; }
 
 /* Sheet headers share the same arc row as the normal remote tools. */
 .overlay-sheet > .sh-handle {
@@ -1836,7 +1818,15 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen.landing:has(#pairCamera:not([hidden])) .c-top { height: min(65cqh,calc(100cqh - 202px)); }
 }
 #pairCamera {
-  position: absolute; z-index: 25; overflow: hidden; background: #101114; color: #fff;
+  position: absolute; z-index: 21; overflow: hidden; background: #101114; color: #fff;
+  border-radius: 0 0 24px 24px;
+}
+#screen.landing:has(#pairCamera:not([hidden])) #windowHome { z-index: 22; }
+@media (max-aspect-ratio: 23/20) {
+  #pairCamera { padding-bottom: var(--arch); box-sizing: content-box; }
+  #pairCamera #scanPreview { height: calc(100% + var(--arch)); }
+  #pairCamera #scanFallback { padding-bottom: var(--arch); }
+  #pairCamera .scan-frame { bottom: calc(var(--arch) - 30px); }
 }
 #scanPreview {
   display: block;
@@ -2112,8 +2102,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 
 /* Anchor the capsule to the upper end of the seam. */
 #island[data-peel-left] {
-  translate: -100% 0;
-  transform-origin: 100% 0;
+  translate: -50% 0;
+  transform-origin: 50% 0;
 }
 #island[data-peel-left] #islandShape {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bar-label) 26%, transparent),

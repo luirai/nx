@@ -75,8 +75,7 @@ export function character(screen){
   }
   function drop(fn){jobs.delete(fn);reads.delete(fn)}
   function clear(){
-    if(regions==='all')ctx.clearRect(0,0,state.context.width,state.context.height);
-    else for(const box of regions)ctx.clearRect(...box);
+    for(const box of regions)ctx.clearRect(...box);
     regions=[];
   }
   function hide(){
@@ -94,17 +93,6 @@ export function character(screen){
     }else clear();
     canvas.hidden=false;
     const options={width,radius:transfer?.radius??radius,dark:theme};
-    if(pose.hands.some(hand=>hand.landscape)){
-      regions='all';
-      ctx.save();
-      // Rotate the paper-local rig so a split's left edge becomes the seam.
-      ctx.transform(0,-1,1,0,state.context.edgeX??0,height);
-      for(const hand of pose.hands)
-        if(hand.opacity>0&&hand.y>=hand.clip-4)
-          drawHand(ctx,hand,{...options,width:height});
-      ctx.restore();
-      return;
-    }
     for(const hand of pose.hands){
       if(hand.opacity<=0||hand.y<hand.clip-4)continue;
       // Cover the full bent forearm, its two joins and the shadow.
@@ -293,10 +281,11 @@ function dynamicPill(actor){
   const entries=new Map();
   const tucked={transform:'translateY(14px) scale(.72,.68)',opacity:0};
   const afloat={transform:'none',opacity:1};
+  const seamTip={transform:'translate(var(--seam-offset),-6px) scale(.09,.35)',opacity:0};
   let current,timer,press,morph,contentMotion,reveal,fit,peelMotion,peelLeft=false;
 
   function position(){actor.queue(place,true)}
-  function place(){
+  function place(entering=false){
     if(island.classList.contains('is-search')){
       const page=screen.getBoundingClientRect();
       const surface=tray.classList.contains('is-shown')?tray:home;
@@ -325,9 +314,9 @@ function dynamicPill(actor){
     island.toggleAttribute('data-peel',writing);
     const peelSide=writing&&isHorizontalSplit($('#work'));
     island.toggleAttribute('data-peel-left',peelSide);
-    if(peelSide&&!peelLeft&&current&&!reducedMotion.matches){
+    if(peelSide&&!peelLeft&&!entering&&current&&!reducedMotion.matches){
       peelMotion=island.animate([
-        {transform:'translate(20px,-6px) scale(.09,.35)',opacity:0},
+        seamTip,
         {transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72},
         {transform:'none',opacity:1}
       ],{duration:300,easing:'cubic-bezier(.22,.78,.26,1)'});
@@ -337,14 +326,14 @@ function dynamicPill(actor){
     if(writing){
       if(island.hasAttribute('data-peel-left')){
         const stageRect=stageNode.getBoundingClientRect();
-        const edge=stageRect.right-8;
-        island.style.setProperty('--island-x',(edge-page.left)+'px');
+        const center=stageRect.left+stageRect.width/2;
+        island.style.setProperty('--seam-offset',(grip.left+grip.width/2-center)+'px');
+        island.style.setProperty('--island-x',(center-page.left)+'px');
         island.style.setProperty('--island-y',(safeTop+10)+'px');
-        island.style.setProperty('--island-max',Math.max(0,Math.min(292,Math.min(stageRect.width-32,320)))+'px');
+        island.style.setProperty('--island-max',Math.max(0,Math.min(292,stageRect.width-32))+'px');
         return;
       }
       // Use the stationary layout edge, not the editor's animated scale.
-      // In a split the right pane reserves a compact lane above the editor.
       const rim=bar.getBoundingClientRect(),top=rim.top-page.top;
       const bottom=wide?top+40:top+6;
       island.toggleAttribute('data-compact',wide||bottom-safeTop<68);
@@ -413,7 +402,7 @@ function dynamicPill(actor){
         if(accepted)pill.querySelector('.pill-icon')?.style.setProperty('visibility','hidden');
         pill.inert=true;
         const tuckedAway=island.hasAttribute('data-peel-left')
-          ?{transform:'translate(20px,-6px) scale(.09,.35)',opacity:0}:tucked;
+          ?seamTip:tucked;
         const exit=peelMotion=island.animate([afloat,tuckedAway],{duration:240,easing:'cubic-bezier(.5,0,.72,.25)',fill:'forwards'});
         exit.finished.then(()=>{
           if(exit!==peelMotion)return;
@@ -434,7 +423,7 @@ function dynamicPill(actor){
     }
     contentMotion?.cancel();reveal?.cancel();fit?.cancel();
     actor.patch({pill:true});
-    place();
+    place(true);
     island.dataset.kind=next.kind;
     const rich=next.kind==='host';
     const copy=rich?el('pill-copy'):el('pill-label',next.text,'span');
@@ -460,7 +449,7 @@ function dynamicPill(actor){
     if(!next.persistent)timer=setTimeout(dismiss,rich?5200:2750);
     if(!reducedMotion.matches&&composing()){
       const left=island.hasAttribute('data-peel-left');
-      const from=left?{transform:'translate(20px,-6px) scale(.09,.35)',opacity:0}:tucked;
+      const from=left?seamTip:tucked;
       peelMotion=island.animate([from,
         left?{transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72}
           :{transform:'translateY(-1px) scale(1.02,1.035)',opacity:1,offset:.72},afloat],
@@ -1110,6 +1099,44 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     ctx.restore();
   }
 
+  // Cache two translucent dust fields. Their positions only depend on
+  // viewport coordinates and elapsed time, never on the divider or video.
+  function nebula(){
+    const {viewportWidth:w,viewportHeight:h}=layoutBox;
+    const rand=sequence(seed+73);
+    // Sample a continuous, warped dust lane once at low resolution.
+    const noise=Array.from({length:4096},rand);
+    function cloud(x,y){
+      const i=floor(x),j=floor(y),u=smooth(x-i),v=smooth(y-j);
+      const row=n=>noise[(i+n*64)&4095]*(1-u)+noise[(i+1+n*64)&4095]*u;
+      return row(j)*(1-v)+row(j+1)*v;
+    }
+    const layers=[[132,160,198],[153,136,190]].map((rgb,k)=>{
+      const layer=document.createElement('canvas');
+      const nx=layer.width=max(1,round(256*w/max(w,h)));
+      const ny=layer.height=max(1,round(256*h/max(w,h)));
+      const ink=layer.getContext('2d'),pixels=ink.createImageData(nx,ny);
+      for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
+        const x=i/nx,y=j/ny,u=i/40+11*k,v=j/40;
+        const swirl=cloud(u,v)-.5;
+        const lane=y-.39-.19*sin(5*x+1.25*k)-.17*swirl;
+        const dust=.62*cloud(u*2,v*2+swirl)+.26*cloud(u*5,v*5)+.12*cloud(u*13,v*13);
+        const a=65*Math.exp(-lane*lane*42)*dust*dust;
+        const pos=4*(j*nx+i);
+        pixels.data.set(rgb,pos);pixels.data[pos+3]=a;
+      }
+      ink.putImageData(pixels,0,0);
+      return layer;
+    });
+    return t=>{
+      for(const [k,layer] of layers.entries()){
+        ctx.globalAlpha=.53+.12*sin(.19*t+3*k);
+        ctx.drawImage(layer,w*(-.08+.05*sin(.056*t+3*k)),h*(-.08+.05*cos(.07*t+2*k)),w*1.16,h*1.16);
+      }
+      ctx.globalAlpha=1;
+    };
+  }
+
   // A vertical radiance profile per folded sheet. Both ends go to zero.
   // Draw a physical column at a time into a small, slowly refreshed buffer.
   function curtain() {
@@ -1333,9 +1360,10 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
 
   function build(reset){
     if(reset)stars=flies=tracks=veil=blue=gold=snowGlow=null;
-    if(mode==='stars'||mode==='aurora'){
+    if(mode==='stars'||mode==='aurora'||mode==='nebula'){
       stars??=sky();blue??=spark(scale,'139,191,255',4);
       if(mode==='aurora')veil??=curtain();
+      if(mode==='nebula')veil??=nebula();
     }else if(mode==='fireflies'){
       const rand=sequence(seed+21),w=layoutBox.viewportWidth,h=max(600,w);
       gold??=spark(scale,'255,179,74',5);
@@ -1498,7 +1526,6 @@ function seamEyes(actor,previewPending,reboundState){
     return visible&&!reduced&&(settling||!!flash||tracking&&(tracking.until!==Infinity||now-tracking.at<400)||name==='reconnecting_search');
   }
   function draw({eyes:e,mouth:value,mode}){
-    if(wide&&mode==='picker')e={...e,dx:e.dy,dy:-e.dx};
     const opacity=e.opacity==null?'':String(e.opacity);
     if(eyes.style.opacity!==opacity){
       eyes.style.opacity=opacity;
@@ -1581,7 +1608,7 @@ function seamEyes(actor,previewPending,reboundState){
       !document.hidden&&!screen.hidden&&!screen.matches('.landing,:fullscreen,.immersive');
     const inset=wide?0:archInset(paperStyle);
     actor.patch({wide,invalid:!available,width:bounds.width,height:bounds.height,
-      radius,edgeX:wide?paper.left-bounds.left:0,
+      radius,
       center:centerX-bounds.left,seam:paper.top+inset-bounds.top});
     const video=$('#plane').getBoundingClientRect();
     bar.toggleAttribute('data-seam-hidden',!available);
@@ -1775,21 +1802,14 @@ export function windowSwitch(close,restoreTarget,enter){
     const center=grip.left+grip.width/2-box.left;
     const seam=(home&&app?Math.min(edge.top,app.top-20):picker?edge.top:edge.bottom)-box.top;
     const local=r=>({left:r.left-box.left,top:r.top-box.top,width:r.width,height:r.height});
-    const edgeX=widePicker?edge.left-box.left:0;
-    const localRect=r=>({left:box.height-(r.top-box.top+r.height),top:r.left-box.left-edgeX,
-      width:r.height,height:r.width});
-    const eventApp=widePicker?localRect(app):local(app);
-    const eventFrame=widePicker?localRect(frame):local(frame);
-    const eventCenter=widePicker?box.height-(grip.top+grip.height/2-box.top):center;
-    const eventSeam=widePicker?0:seam;
     if(!home)freeze();
     const s=session={id,previous,released:false,ready:false,composing,home};
     if(!source||source.layoutKey!==actor.layoutKey||!app?.width||!grip.height||
         !home&&picker&&!tray.classList.contains('is-shown'))return release(s);
     const rest=actor.context;
-    actor.patch({center:eventCenter,seam:eventSeam,edgeX});
+    actor.patch({center,seam});
     s.visualSerial=actor.select({type:'select',origin,home,wide:widePicker,
-      app:eventApp,frame:eventFrame,composing},{
+      app:local(app),frame:local(frame),composing},{
       radius,
       render(pose){
         if(s!==session||s.visualSerial!==pose.serial)return;
@@ -1802,7 +1822,7 @@ export function windowSwitch(close,restoreTarget,enter){
             for(const button of tray.querySelectorAll('[data-artwork-key]'))
               if(button.dataset.artworkKey===tray.dataset.switchSource)button.classList.add('switch-source');
           }
-          const px=widePicker?edgeX+p.y:p.x,py=widePicker?box.height-p.x:p.y;
+          const {x:px,y:py}=p;
           symbol.style.transform='translate3d('+px+'px,'+py+'px,0) rotate('+p.angle+'deg) scale('+p.sx+','+p.sy+')';
           symbol.style.opacity=p.opacity;
         }else symbol.style.opacity=0;
@@ -1815,7 +1835,7 @@ export function windowSwitch(close,restoreTarget,enter){
         if(!s.interrupted)release(s,context.subpage||context.composer);
       }
     });
-    actor.patch({center:rest.center,seam:rest.seam,edgeX:rest.edgeX??0});
+    actor.patch({center:rest.center,seam:rest.seam});
     if(s.visualSerial==null)return release(s);
     if(home)$('#work').classList.add('preparing');
     s.sourceButton=picker?badge.parentElement:null;

@@ -325,8 +325,8 @@ function selection(c,event){
     origin==='notification'?'notify_toss':origin==='dock'?'dock_toss':null;
   if(!mode||!allowed(c,mode))return null;
   const wide=!!c.wide;
-  const o={width:wide?c.height:c.width,height:wide?c.width:c.height,
-    center:c.center??(wide?c.height:c.width)/2,seam:c.seam,wide,
+  const o={width:c.width,height:c.height,
+    center:c.center??c.width/2,seam:c.seam,wide,
     origin,app:box(app),frame:box(frame)};
   if(!Number.isFinite(o.center)||o.center<=0||o.center>o.width)return null;
   if(direct)return {mode,o,duration:360,releaseAt:360};

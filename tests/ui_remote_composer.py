@@ -62,7 +62,7 @@ def geometry(page, bubble=False, wide=False, right=12):
         assert w > 40 and h >= 32 and (dx <= 0 if wide else dy <= 0), data
         assert page.evaluate('''()=>{
           const box=n=>n.getBoundingClientRect(),b=box(dynamicPill),e=box(kbdSheet);
-          if(b.right<=e.left)return b.top>=0&&b.top<=20&&b.right<=box(stage).right;
+          if(b.right<=e.left)return b.top>=0&&b.top<=20&&Math.abs(b.left+b.right-box(stage).left-box(stage).right)<1;
           return b.top>=0&&b.bottom<=e.top&&Math.abs(b.left+b.right-e.left-e.right)<1;
         }''')
         if not wide:

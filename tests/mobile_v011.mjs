@@ -18,15 +18,15 @@ test('weather collisions keep visible mist and snow crystals below the eyes',()=
 });
 
 test('all top controls share one arc slot and the wide fullscreen action',()=>{
-  for(const token of ['--arc-top: 16px','--arc-size: 44px','--arc-icon: 21px','--arc-inline: clamp(48px, 15%, 76px)']){
+  for(const token of ['--arc-top: 16px','--arc-size: 44px','--arc-icon: 21px','--arc-inline: clamp(30px, 8.5%, 36px)']){
     assert.ok(css.includes(token),token);
   }
   assert.match(css,/#bar #seamFiles \{ left: var\(--arc-inline\); \}/);
   assert.match(css,/#bar #seamKeys \{ right: var\(--arc-inline\); \}/);
   assert.match(css,/\.window-find \{[^}]*top: var\(--arc-top\);[^}]*right: var\(--arc-inline\)/);
   assert.match(css,/\.overlay-sheet > \.sh-head:not\(\.sr-only\) > \.icon-button\[data-back\] \{[^}]*top: var\(--arc-top\);[^}]*left: var\(--arc-inline\)/);
-  assert.match(css,/#fullscreenEnter \{[^}]*display: none;/);
-  assert.match(css,/@media \(min-aspect-ratio: 23\/20\) \{\s*#bar \.seam-tool \{ top: var\(--arc-top\); \}[\s\S]*?#bar #fullscreenEnter \{\s*display: inline-grid;/);
+  assert.match(css,/#bar #fullscreenEnter \{\s*display: inline-grid;/);
+  assert.doesNotMatch(viewport,/immersive'\)\|\|!isHorizontalSplit\(deck\)/);
   assert.equal(html.match(/id="fullscreenEnter"/g)?.length,1);
 });
 
@@ -62,10 +62,9 @@ test('hover feedback is isolated to hover-capable desktops',()=>{
   assert.match(source,/#overlaySheet \.settings-row:enabled:hover/);
 });
 
-test('landscape hand transform uses the rotated matrix scale and clips cleanly',()=>{
-  assert.match(hand,/Math\.hypot\(transform\.a,transform\.b\)/);
-  assert.match(surface,/ctx\.transform\(0,-1,1,0,state\.context\.edgeX\?\?0,height\)/);
-  assert.match(surface,/if\(wide&&mode==='picker'\)e=\{\.\.\.e,dx:e\.dy,dy:-e\.dx\}/);
+test('landscape picker uses screen coordinates and the same vertical grip as portrait',()=>{
+  assert.match(surface,/app:local\(app\),frame:local\(frame\)/);
+  assert.doesNotMatch(surface,/ctx\.transform\(0,-1,1,0|dy:-e\.dx/);
   assert.match(hand,/wide&&mode!=='picker'/);
 });
 

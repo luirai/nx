@@ -93,7 +93,7 @@ class MobileV011Contracts(unittest.TestCase):
         css = read('src/ui/remote-mobile/mobile.css')
         html = read('src/ui/remote-mobile/index.html')
         for token in ('--arc-top: 16px', '--arc-size: 44px', '--arc-icon: 21px',
-                      '--arc-stroke: 2', '--arc-inline: clamp(48px, 15%, 76px)'):
+                      '--arc-stroke: 2', '--arc-inline: clamp(30px, 8.5%, 36px)'):
             self.assertIn(token, css)
         for selector in ('#bar #seamFiles', '#bar #seamKeys', '.window-find',
                          '> .icon-button[data-back]', '#bar #fullscreenEnter',
@@ -125,11 +125,11 @@ class MobileV011Contracts(unittest.TestCase):
         css = read('src/ui/remote-mobile/mobile.css')
         surface = read('src/ui/remote-mobile/surface.js')
         self.assertIn('#island[data-peel-left] {', css)
-        self.assertIn('translate: -100% 0;', css)
+        self.assertIn('translate: -50% 0;', css)
         self.assertIn('inset 0 0 0 1px color-mix(in srgb, var(--bar-label) 26%, transparent)', css)
         self.assertIn('const peelSide=writing&&isHorizontalSplit($(\'#work\'));', surface)
         self.assertIn("island.toggleAttribute('data-peel-left',peelSide);", surface)
-        self.assertIn('const edge=stageRect.right-8;', surface)
+        self.assertIn('const center=stageRect.left+stageRect.width/2;', surface)
 
     def test_landscape_hand_and_touch_split_and_fullscreen_controls_exist(self):
         css = read('src/ui/remote-mobile/mobile.css')
@@ -139,8 +139,8 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('(c.wide&&mode!==\'picker\')', hand)
         self.assertIn('landscape:!!wide', hand)
         self.assertIn('Math.hypot(transform.a,transform.b)', hand)
-        self.assertIn("ctx.transform(0,-1,1,0,state.context.edgeX??0,height)", surface)
-        self.assertIn("if(wide&&mode==='picker')e={...e,dx:e.dy,dy:-e.dx};", surface)
+        self.assertNotIn("ctx.transform(0,-1,1,0", surface)
+        self.assertIn("app:local(app),frame:local(frame)", surface)
         self.assertIn('#splitControl {\n    left: calc((var(--side-gap) + 44px) / -2);', css)
         self.assertIn("$('#fullscreenEnter').onclick", viewport)
 
