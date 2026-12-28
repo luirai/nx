@@ -83,7 +83,43 @@ impl crate::ports::Clock for RaceClock<'_> {
         self.clock.monotonic_ms()
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    Installed,
+    Conditional,
+}
+
+impl Schema {
+    fn catalog(self) -> Json {
+        // OpenAI.Codex 26.1218.6710.0 uses a strict object with these five
+        // allowed send arguments. No atomic target-turn check on this host.
+        let mut doc=Json::parse(r#"{"tools":[
+            {"namespace":"codex_app","name":"read_thread","inputSchema":{"properties":{"threadId":{"type":"string"}}}},
+            {"namespace":"codex_app","name":"send_message_to_thread",
+             "inputSchema":{"type":"object","additionalProperties":false,
+              "properties":{"threadId":{"type":"string"},"hostId":{"type":"string"},
+                            "prompt":{"type":"string"},"model":{},"thinking":{}},
+              "required":["threadId","prompt"]}}
+        ]}"#).unwrap();
+        if self == Self::Conditional {
+            send_properties(&mut doc)
+                .set("expectedTurnId", Json::object([("type", "string".into())]));
+        }
+        doc
+    }
+}
+
+fn send_properties(doc: &mut Json) -> &mut Json {
+    doc.get_mut("tools").unwrap().as_array_mut().unwrap()[1]
+        .get_mut("inputSchema")
+        .unwrap()
+        .get_mut("properties")
+        .unwrap()
+}
+
 struct Pipe<'a> {
+    schema: Schema,
+    calls: &'a std::sync::atomic::AtomicUsize,
     mode: &'a str,
     turn: &'static str,
     sends: usize,
@@ -91,12 +127,11 @@ struct Pipe<'a> {
 impl Bridge for Pipe<'_> {
     fn request(&mut self, method: &str, params: Json) -> Option<Json> {
         if method == "tools/list" {
-            let capability = if self.mode == "unsupported" {
-                ""
-            } else {
-                r#","expectedTurnId":{"type":"string"}"#
-            };
-            return Json::parse(&format!(r#"{{"tools":[{{"namespace":"codex_app","name":"send_message_to_thread","inputSchema":{{"properties":{{"threadId":{{}},"prompt":{{}}{capability}}}}}}}]}}"#)).ok();
+            let mut doc = self.schema.catalog();
+            if self.mode == "unsupported" {
+                send_properties(&mut doc).remove("prompt");
+            }
+            return Some(doc);
         }
         assert_eq!(params.str_at("threadId"), Some(SOURCE));
         assert_eq!(
@@ -105,18 +140,44 @@ impl Bridge for Pipe<'_> {
                 .and_then(Json::as_str),
             Some(ID)
         );
-        let doc=match params.str_at("tool")?{
-            "read_thread"=>Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"idle"}}}},"turns":[{{"id":"{}","status":"{}"}}]}}"#,self.turn,if self.turn==A{"inProgress"}else{"failed"})).unwrap(),
-            "send_message_to_thread"=>{
-                let expected=params.get_path(&["arguments","expectedTurnId"]).and_then(Json::as_str);
-                if self.mode=="host_cas" && expected==Some(B){
-                    // Latest turn changed inside the host after the last successful read.
-                    return Some(Json::object([("success",false.into())]))
-                }
-                self.sends+=1;
-                Json::object([("threadId",ID.into()),("turnId",if self.turn==A{B}else{C}.into())])
+        let doc = match params.str_at("tool")? {
+            "read_thread" => {
+                let status = if self.turn == A {
+                    "inProgress"
+                } else {
+                    "failed"
+                };
+                Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"idle"}}}},"turns":[{{"id":"{}","status":"{status}"}}]}}"#,self.turn)).unwrap()
             }
-            _=>panic!()
+            "send_message_to_thread" => {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let args = params.get("arguments").unwrap();
+                let mut catalog = self.schema.catalog();
+                let allowed = send_properties(&mut catalog);
+                assert!(args
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(k, _)| allowed.contains_key(k)));
+                assert_eq!(args.str_at("hostId"), Some("local"));
+                assert_eq!(args.str_at("prompt"), Some("继续"));
+                match self.schema {
+                    Schema::Installed => assert!(!args.contains_key("expectedTurnId")),
+                    Schema::Conditional => {
+                        assert_eq!(args.str_at("expectedTurnId"), Some(self.turn))
+                    }
+                }
+                if self.mode == "host_cas" {
+                    // Latest turn changed inside the host after the last successful read.
+                    return Some(Json::object([("success", false.into())]));
+                }
+                self.sends += 1;
+                Json::object([
+                    ("threadId", ID.into()),
+                    ("turnId", if self.turn == A { B } else { C }.into()),
+                ])
+            }
+            _ => panic!(),
         };
         Reply(Some(doc)).request(method, params)
     }
@@ -186,6 +247,10 @@ fn writer(home: &Path, turn: &str, at: i64, pid: u32) {
     );
 }
 fn replay(legacy: bool, mode: &str) {
+    replay_hosts(legacy, mode, Schema::Conditional, Schema::Conditional)
+}
+
+fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schema) {
     let f = Fixture::new(Host::ChatGptDesktop);
     let home = f.folder.join("home");
     fs::create_dir_all(&home).unwrap();
@@ -234,7 +299,10 @@ fn replay(legacy: bool, mode: &str) {
         fact: &first,
     };
     let old = open().work_rows().remove(0);
+    let first_calls = std::sync::atomic::AtomicUsize::new(0);
     let mut pipe = Pipe {
+        schema: first_host,
+        calls: &first_calls,
         mode: "await",
         turn: A,
         sends: 0,
@@ -275,6 +343,7 @@ fn replay(legacy: bool, mode: &str) {
         );
     }
     assert_eq!(pipe.sends, 1);
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     let attempt = || {
         open()
             .attempts()
@@ -396,7 +465,7 @@ fn replay(legacy: bool, mode: &str) {
         "after_begin_changed" => Some("turn_changed"),
         "after_begin_input" => Some("competing_input"),
         "host_cas" => Some("admission_unknown"),
-        "unsupported" => Some("conditional_send_unavailable"),
+        "unsupported" => Some("send_parameters_unavailable"),
         "other_call" => {
             log = log.replace(
                 r#""name":"send_message_to_thread""#,
@@ -523,10 +592,13 @@ fn replay(legacy: bool, mode: &str) {
         mode,
         fired: AtomicBool::new(false),
     };
+    let second_calls = std::sync::atomic::AtomicUsize::new(0);
     let dispatch = |barrier: Option<&std::sync::Barrier>| {
         let mut l = open();
         let row = l.work_rows().remove(0);
         let mut pipe = Pipe {
+            schema: second_host,
+            calls: &second_calls,
             mode,
             turn: B,
             sends: 0,
@@ -565,6 +637,8 @@ fn replay(legacy: bool, mode: &str) {
     };
     for _ in 0..2 {
         let mut retry = Pipe {
+            schema: second_host,
+            calls: &second_calls,
             mode,
             turn: B,
             sends: 0,
@@ -591,6 +665,11 @@ fn replay(legacy: bool, mode: &str) {
     };
     if let Some(reason) = reject {
         assert_eq!(sends, 0, "case={mode}");
+        assert_eq!(
+            second_calls.load(Ordering::SeqCst),
+            usize::from(mode == "host_cas"),
+            "case={mode}"
+        );
         assert!(
             decisions
                 .iter()
@@ -616,6 +695,7 @@ fn replay(legacy: bool, mode: &str) {
         return;
     }
     assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
     assert!(recorded("capture", "owner_verified"));
     assert!(recorded("bind", "verify_predecessor"));
     let old_state = if mode == "superseded" {
@@ -735,6 +815,24 @@ fn host_conditional_send_rejects_new_turn() {
     replay(false, "host_cas")
 }
 #[test]
+fn strict_object_first_resume_omits_turn_precondition() {
+    replay_hosts(false, "verify", Schema::Installed, Schema::Conditional);
+}
+#[test]
+fn strict_object_second_limit_sends_once_and_keeps_final_guards() {
+    // Start with a conditional sender so a failure of the first-send compatibility
+    // test cannot mask an independent B regression.
+    replay_hosts(false, "reconcile", Schema::Conditional, Schema::Installed);
+    for mode in [
+        "await",
+        "after_begin_changed",
+        "after_begin_expired",
+        "after_begin_input",
+    ] {
+        replay_hosts(false, mode, Schema::Installed, Schema::Installed);
+    }
+}
+#[test]
 fn unsupported_host_does_not_reserve() {
     replay(false, "unsupported")
 }
@@ -807,4 +905,22 @@ fn repeated_257_decisions_do_not_rewrite_projection() {
             .len(),
         256
     );
+}
+
+#[test]
+fn catalog_requires_send_arguments_but_not_a_turn_precondition() {
+    let mut doc = Schema::Installed.catalog();
+    assert_eq!(bridge_capability(&doc), (true, true));
+    assert_eq!(send_mode(&doc), Ok(SendMode::LocalChecks));
+    let mut enhanced = Schema::Conditional.catalog();
+    assert_eq!(bridge_capability(&enhanced), (true, true));
+    assert_eq!(send_mode(&enhanced), Ok(SendMode::ExpectedTurn));
+    send_properties(&mut enhanced).set("expectedTurnId", Json::object([("type", "number".into())]));
+    assert_eq!(send_mode(&enhanced), Ok(SendMode::LocalChecks));
+    send_properties(&mut doc).remove("threadId");
+    assert_eq!(bridge_capability(&doc), (true, false));
+    assert_eq!(send_mode(&doc), Err(skip("send_parameters_unavailable")));
+    doc.get_mut("tools").unwrap().as_array_mut().unwrap().pop();
+    assert_eq!(bridge_capability(&doc), (false, false));
+    assert_eq!(send_mode(&doc), Err(skip("send_tool_unavailable")));
 }

@@ -925,27 +925,40 @@ trait Bridge {
     fn request(&mut self, method: &str, params: Json) -> Option<Json>;
 }
 
-// A read followed by an unconditional write cannot exclude a concurrent
-// submission. Only use the target-turn precondition advertised on this pipe.
-fn conditional_send(doc: &Json) -> bool {
-    let Some(tools) = doc.get("tools").and_then(Json::as_array) else {
-        return false;
+// OpenAI.Codex 26.1218.6710.0 rejects undeclared properties. Both modes
+// run the same last local checks, but only ExpectedTurn gives the host an
+// atomic turn precondition. Choose once before reservation, never on retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendMode {
+    LocalChecks,
+    ExpectedTurn,
+}
+
+fn send_mode(catalog: &Json) -> Result<SendMode, Outcome> {
+    let mut matches = catalog
+        .get("tools")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter(|tool| {
+            tool.str_at("namespace") == Some("codex_app")
+                && tool.str_at("name") == Some("send_message_to_thread")
+        });
+    let Some(tool) = matches.next() else {
+        return Err(skip("send_tool_unavailable"));
     };
-    let mut send = tools.iter().filter(|t| {
-        t.str_at("namespace") == Some("codex_app")
-            && t.str_at("name") == Some("send_message_to_thread")
-    });
-    let Some(tool) = send.next() else {
-        return false;
-    };
-    send.next().is_none()
-        && tool
-            .get_path(&["inputSchema", "properties"])
-            .is_some_and(|fields| {
-                fields.contains_key("threadId")
-                    && fields.contains_key("prompt")
-                    && fields.get("expectedTurnId").and_then(|f| f.str_at("type")) == Some("string")
-            })
+    if matches.next().is_some() {
+        return Err(skip("ambiguous_send_tool"));
+    }
+    let fields = tool
+        .get_path(&["inputSchema", "properties"])
+        .filter(|p| p.contains_key("threadId") && p.contains_key("prompt"))
+        .ok_or(skip("send_parameters_unavailable"))?;
+    if fields.get("expectedTurnId").and_then(|v| v.str_at("type")) == Some("string") {
+        Ok(SendMode::ExpectedTurn)
+    } else {
+        Ok(SendMode::LocalChecks)
+    }
 }
 
 fn compatible(doc: &Json) -> bool {
@@ -968,8 +981,7 @@ fn bridge_capability(doc: &Json) -> (bool, bool) {
     };
     (
         has_tool("send_message_to_thread", &[]),
-        has_tool("read_thread", &["threadId"])
-            && has_tool("send_message_to_thread", &["threadId", "prompt"]),
+        has_tool("read_thread", &["threadId"]) && send_mode(doc).is_ok(),
     )
 }
 
@@ -996,7 +1008,7 @@ pub(crate) fn shadow_probe(
         });
     nx_continuation::machine::ChannelCapability {
         command,
-        parameters: parameters && conditional_send(&catalog),
+        parameters,
         reachable,
         preserves_context: reachable,
         // The bridge can return a successor ID, but does not publish a
@@ -1105,17 +1117,21 @@ fn send(
     turn: &str,
     message: &str,
     request: &str,
+    mode: SendMode,
 ) -> Option<String> {
+    let mut args = Json::object([
+        ("threadId", Json::from(id)),
+        ("hostId", Json::from("local")),
+        ("prompt", Json::from(message)),
+    ]);
+    if mode == SendMode::ExpectedTurn {
+        args.set("expectedTurnId", turn.into());
+    }
     let doc = call_with_id(
         pipe,
         source,
         "send_message_to_thread",
-        Json::object([
-            ("threadId", Json::from(id)),
-            ("hostId", Json::from("local")),
-            ("prompt", Json::from(message)),
-            ("expectedTurnId", Json::from(turn)),
-        ]),
+        args,
         &format!("nx-{request}"),
     )?;
     let next = doc.str_at("turnId")?;
@@ -1729,9 +1745,7 @@ impl Review<'_> {
                 Json::object([("threadStartKind", "all".into())]),
             )
             .ok_or(wait("catalog_unavailable"))?;
-        if !conditional_send(&catalog) {
-            return Err(skip("conditional_send_unavailable"));
-        }
+        let mode = send_mode(&catalog)?;
         let source = caller(home, settings, id, ledger).ok_or(wait("caller_unavailable"))?;
         let message = resume_text(
             row,
@@ -1995,7 +2009,7 @@ impl Review<'_> {
                 return Err(reason);
             }
         };
-        send_pending(ledger, &pending, pipe, &source, message, at)
+        send_pending(ledger, &pending, pipe, &source, message, at, mode)
             .map(|a| a.state())
             .ok_or(wait("admission_unavailable"))
     }
@@ -2013,7 +2027,15 @@ fn dispatch_reserved(
     let pending = exec::change(ledger, reserved, now, Attempt::begin)
         .ok()
         .flatten()?;
-    send_pending(ledger, &pending, pipe, source, message, now)
+    send_pending(
+        ledger,
+        &pending,
+        pipe,
+        source,
+        message,
+        now,
+        SendMode::ExpectedTurn,
+    )
 }
 
 fn send_pending(
@@ -2023,6 +2045,7 @@ fn send_pending(
     source: &str,
     message: &str,
     now: i64,
+    mode: SendMode,
 ) -> Option<Attempt> {
     let cut = &pending.action().cut;
     let ack = send(
@@ -2032,6 +2055,7 @@ fn send_pending(
         &cut.old_turn,
         message,
         &pending.request().request,
+        mode,
     );
     exec::admission(ledger, pending, now, ack.as_deref(), None, false)
         .ok()
@@ -2725,7 +2749,16 @@ pub(crate) mod tests {
                 ("turnId", Json::from(turn)),
             ])));
             assert_eq!(
-                send(&mut reply, "source", "target", "old", "continue", "request").is_some(),
+                send(
+                    &mut reply,
+                    "source",
+                    "target",
+                    "old",
+                    "continue",
+                    "request",
+                    SendMode::ExpectedTurn
+                )
+                .is_some(),
                 ok
             );
         }
@@ -2735,7 +2768,8 @@ pub(crate) mod tests {
             "target",
             "old",
             "continue",
-            "request"
+            "request",
+            SendMode::LocalChecks,
         )
         .is_none());
         assert_eq!(uncertain().bool_at("unresolved"), Some(true));
