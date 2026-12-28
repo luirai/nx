@@ -296,7 +296,7 @@ small { font-size: 12px; }
   from { clip-path: inset(var(--landing-arch-offset) 0 0 round var(--tray-radius) var(--tray-radius) 0 0); }
   to { clip-path: inset(0 round var(--tray-radius) var(--tray-radius) 0 0); }
 }
-#dockGrip, #floatKeys, #extras { display: none; }
+#dockGrip, #fullApps, #exitFull, #floatKeys, #extras { display: none; }
 #splitControl { position: relative; z-index: 1; width: 102px; height: 100%; }
 #split { width: 100%; height: 100%; cursor: ns-resize; }
 .sh-handle::before, #inputBar #pick::after {
@@ -605,15 +605,43 @@ small { font-size: 12px; }
 #screen:is(:fullscreen,.immersive) :is(.c-top,#trackpad,#splitControl,#inputBar) { display: none; }
 #screen:is(:fullscreen,.immersive) #work { display: block; padding: 0; --split-horizontal: 0; }
 #screen:is(:fullscreen,.immersive) .stage { width: 100%; height: 100%; border-radius: 0; background: #000; }
-#screen:is(:fullscreen,.immersive) #bar {
-  position: absolute; inset: max(8px, env(safe-area-inset-top)) var(--right) auto auto;
-  z-index: 8; margin: 0; padding: 3px 5px; height: 50px; display: flex; border-radius: var(--radius-pill);
-  background: var(--surface-card); border: 1px solid var(--border-subtle);
-}
-#screen:is(:fullscreen,.immersive) #bar :is(#floatKeys,#dockGrip,#extras) { display: grid; place-items: center; }
 #screen:is(:fullscreen,.immersive) .stage::after { content: none; }
-#dockGrip { cursor: move; color: var(--muted); }
-#screen:is(:fullscreen,.immersive) #bar #extras { order: 2; }
+#screen:is(:fullscreen,.immersive) #plane { border-radius: 0; }
+#screen:is(:fullscreen,.immersive) #dynamicPill[data-passive] { pointer-events: auto; }
+#screen:is(:fullscreen,.immersive) #bar {
+  position: absolute; inset: max(0px,var(--safe-top)) auto auto 50%; translate: -50% 0;
+  z-index: 8; margin: 0; display: flex; justify-content: center; height: 32px;
+  max-width: calc(100% - 2 * max(var(--left),var(--right))); color: white;
+}
+#screen:is(:fullscreen,.immersive) #dockGrip {
+  display: grid; place-items: center; width: 78px; height: 32px; padding: 0; background: transparent;
+}
+#dockGrip::before {
+  content: ""; width: 42px; height: 4px; border-radius: 4px; background: #ffffff9e;
+  box-shadow: 0 0 0 1px #0002,0 1px 5px #0006;
+}
+#screen:is(:fullscreen,.immersive) #bar[data-expanded] {
+  top: calc(var(--safe-top) + 8px); height: 54px; padding: 5px 7px; border-radius: 28px;
+  background: #101010f2; box-shadow: 0 3px 18px #0004,inset 0 0 0 1px #ffffff26;
+  touch-action: pan-x; transform-origin: center top;
+}
+@media(prefers-reduced-motion:no-preference) {
+  #bar[data-expanded] { animation: open-dock 220ms var(--ease-standard); }
+}
+@keyframes open-dock { from { opacity: .2; transform: translateY(-6px) scale(.76); } }
+#screen:is(:fullscreen,.immersive) #bar[data-expanded] #dockGrip,
+#screen:is(:fullscreen,.immersive):has(#island[data-kind]) #bar { visibility: hidden; position: absolute; }
+#bar[data-expanded] #fullApps {
+  display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; padding-right: 5px;
+  border-right: 1px solid #fff3; margin-right: 4px;
+}
+#bar[data-expanded] :is(.full-app,#floatKeys,#exitFull) {
+  display: grid; place-items: center; padding: 0; width: 43px; height: 43px; flex: none;
+  border-radius: 50%; color: white;
+}
+#bar[data-expanded] #exitFull { order: 2; }
+.full-app[aria-pressed=true] { background: #ffffff38; }
+#fullApps .win-icon { width: 28px; height: 28px; filter: grayscale(1); }
 #screen:is(:fullscreen,.immersive) #kbdSheet {
   border-radius: 20px;
   position: absolute; inset: auto auto 8px var(--left);
@@ -1054,7 +1082,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     --side-gap: 24px;
     display: grid; grid-template-columns: var(--pane) minmax(0,1fr);
     grid-template-rows: auto auto minmax(0,1fr) auto;
-    padding: 0 var(--right) 0 var(--left); column-gap: var(--side-gap);
+    padding: 14px var(--right) 0 var(--left); column-gap: var(--side-gap);
   }
   .stage {
     grid-area: 1/1/5/2; width: 100%; height: 100%; min-height: 0;
@@ -1075,15 +1103,17 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     top: calc(50cqh - 34px); width: 24px; height: 68px;
   }
   #split { cursor: ew-resize; --bar-ink: #cfcfcf; }
+  #screen:not(.landing,.immersive,:fullscreen):has(#island:is([data-kind],[data-folding])) #work:not([inert]) #split #seamMouth { visibility: visible; }
   #seamMouth { rotate: 90deg; --bar-ink: #cfcfcf; }
-  #island:not([data-kind],[data-folding]) #islandShape { width: 4px; height: 28px; margin-top: -12px; }
-  #dynamicPill { overflow: visible; }
+  #dynamicPill[data-passive] { pointer-events: auto; }
   #trackpad { grid-area: 3/2; margin-left: 0; }
   #resumeInput { grid-area: 1/1/5/2; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }
   #inputBar { grid-area: 4/2; padding-block: 0 max(6px,var(--safe-bottom)); }
-  .split-dragging .stage { transform-origin: left center; transform: scaleX(var(--split-preview-scale,1)); }
-  .split-dragging #bar, .split-dragging #trackpad, #screen #work.split-dragging::before { transform: translateX(var(--split-preview-offset,0px)); }
+  #work:has(#kbdSheet:is(:not([inert]),[data-folding])) { padding-top: 0; }
+  #work[data-flight] { pointer-events: none; overflow: clip; }
+  #work[data-flight] #splitControl { visibility: hidden; }
+  #work.split-dragging :is(.stage,#bar,#trackpad) { transform: none; }
 }
 /* The OS keyboard can shrink the visible viewport without changing orientation. */
 @media (max-width: 559px) and (max-height: 480px) {
@@ -1273,7 +1303,13 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
   #screen:not(:fullscreen,.immersive) #trackpad { background: none; }
   #screen:not(:fullscreen,.immersive) #inputBar {
-    background: none; margin: 0; padding-inline: 12px max(4px,var(--safe-end));
+    background: none; margin: 0; min-width: 0; padding-inline: 26px 8px;
+    grid-template-columns: 44px minmax(0,1fr) 44px;
+  }
+  #inputBar .icon-button { width: 44px; min-width: 0; }
+  #inputBar #pick { overflow: hidden; padding-inline: 5px; gap: 6px; }
+  #inputBar #pick .target-face { overflow: hidden; }
+  #inputBar #cTargetName { min-width: 0;
   }
   #screen:not(:fullscreen,.immersive) #kbdSheet {
     --composer-radius: max(24px,calc(var(--side-radius) - var(--composer-gap)));

@@ -38,6 +38,21 @@ test('picker locks its side at the splitter including equality and ±1px',()=>{
   }
 });
 
+test('forearms bow outwards between the fixed shoulder and wrist',()=>{
+  for(const anchor of [-100,0,100,251,400,550])for(const extension of [0,400,800,1600]){
+    for(const pinch of [0,.5,1]){
+      const options={anchor,extension,pinch};
+      const left=handPoints(options),right=handPoints({...options,side:'right'});
+      // Each edge has 24 cubic segments before the wrist transition.
+      const mid=(points,i)=>(points[i][0]+points.at(-1-i)[0])/2;
+      const bow=points=>mid(points,36)-(mid(points,0)+mid(points,72))/2;
+      assert.ok(Math.abs(mid(left,0)-anchor)<1e-8);
+      assert.ok(bow(left)<0&&bow(right)>0);
+      assert.ok(Math.abs(bow(left)+bow(right))<1e-8);
+    }
+  }
+});
+
 test('round mirrored fingertip contours contract by 11.9 percent',()=>{
   function width(pinch){
     const pts=handPoints({pinch}),right=handPoints({pinch,side:'right'});

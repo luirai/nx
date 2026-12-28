@@ -149,11 +149,9 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const box=area.getBoundingClientRect();
     const scale=Number(work.style.getPropertyValue('--split-preview-scale'));
     if(!scale||scale===1)return box;
-    // During split preview keep the media viewport at its committed geometry.
-    const horizontal=getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+    // Only the portrait elastic gesture has a transformed preview.
     const width=box.width/scale,height=box.height/scale;
-    const left=box.left+(horizontal?0:(box.width-width)/2);
-    const top=box.top+(horizontal?(box.height-height)/2:0);
+    const left=box.left+(box.width-width)/2,top=box.top;
     return {width,height,left,top,right:left+width,bottom:top+height};
   }
   function bounds(a=padRect(),source=meta){
@@ -1388,54 +1386,101 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     close();
     if(show){
       keyboard.toggle(true);
-      if(fullscreen()&&bar.style.top){
-        const keys=$('#kbdSheet').getBoundingClientRect(),dock=bar.getBoundingClientRect();
-        if(dock.left<keys.right&&dock.right>keys.left&&dock.bottom>keys.top)resetDock();
-      }
     }
   };
-  // Drag in offset-parent coordinates. On rotation or keyboard resize restore
-  // the CSS position, so the exit control cannot stay off screen.
-  let dock;
-  function resetDock(){
-    dock=null;
-    for(const side of ['left','top','right'])bar.style.removeProperty(side);
-  }
   const fullscreen=()=>page.matches(':fullscreen,.immersive');
+  let restoreScale,flight,press;
+  reduced.addEventListener('change',()=>{if(reduced.matches)flight?.finish()});
+  addEventListener('orientationchange',()=>flight?.finish());
+  function expand(open){
+    if(open===bar.hasAttribute('data-expanded'))return;
+    bar.toggleAttribute('data-expanded',open);
+    if(!open&&fullscreen()&&!reduced.matches){
+      grip.animate([{opacity:.3,transform:'scaleX(1.8)'},{opacity:1,transform:'none'}],
+        {duration:185,easing:'ease-out'});
+    }
+    grip.setAttribute('aria-expanded',String(open));
+  }
+  function transition(enter){
+    flight?.cancel();
+    if(!enter){
+      page.classList.remove('immersive');
+      restoreScale?.();restoreScale=null;
+    }
+    const finish=()=>{
+      if(enter&&!page.matches('.landing,[hidden]'))page.classList.add('immersive');
+      deck.removeAttribute('data-flight');
+      flight?.cancel();flight=null;
+      measureDeck();
+    };
+    if(reduced.matches||getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()!=='1'){
+      finish();return;
+    }
+    // Keep the right column at its natural width as it leaves the viewport.
+    // The video is fitted by the same ResizeObserver as a live divider drag.
+    const style=getComputedStyle(deck),right=bar.offsetWidth;
+    const start={gridTemplateColumns:style.gridTemplateColumns,paddingLeft:style.paddingLeft,
+      paddingTop:style.paddingTop,paddingRight:style.paddingRight};
+    const end={gridTemplateColumns:deck.clientWidth+'px '+right+'px',paddingLeft:'0px',
+      paddingRight:'0px',paddingTop:'0px'};
+    deck.setAttribute('data-flight','');
+    flight=deck.animate([start,end],{duration:340,easing:'cubic-bezier(.22,.72,.18,1)',
+      direction:enter?'normal':'reverse',fill:'both'});
+    flight.onfinish=finish;
+  }
+  deck.addEventListener('expandview',e=>{
+    restoreScale=e.detail;
+    transition(true);
+  });
+  $('#exitFull').onclick=()=>{
+    expand(false);
+    if(!editor.inert)keyboard.toggle(false);
+    if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+    else transition(false);
+  };
   let wasFull=fullscreen();
   function syncDock(){
-    const next=fullscreen();
-    if(next===wasFull)return;
-    wasFull=next;
-    resetDock();
+    if(page.matches('.landing,[hidden]')&&flight){
+      flight.cancel();flight=null;deck.removeAttribute('data-flight');
+      restoreScale?.();restoreScale=null;
+    }
+    if(wasFull===fullscreen())return;
+    wasFull=fullscreen();expand(false);
     if(!wasFull){
       unpin?.();unpin=null;
+      if(!editor.inert)keyboard.toggle(false);
+      if(restoreScale&&!flight)transition(false);
       measureDeck();
     }
-    if(!wasFull&&!$('#kbdSheet').inert)keyboard.toggle(false);
   }
   document.addEventListener('fullscreenchange',syncDock);
-  new MutationObserver(syncDock).observe(page,{attributeFilter:['class']});
-  addEventListener('resize',resetDock);
-  if(typeof ResizeObserver==='function')new ResizeObserver(resetDock).observe(deck);
-  grip.oncontextmenu=e=>e.preventDefault();
-  grip.onpointerdown=e=>{
+  new MutationObserver(syncDock).observe(page,{attributeFilter:['class','hidden']});
+  grip.onclick=()=>expand(!bar.hasAttribute('data-expanded'));
+  function suppress(evt){evt.stopImmediatePropagation()}
+  bar.addEventListener('pointerdown',e=>{
+    bar.removeEventListener('click',suppress,true);
     if(!fullscreen()||!e.isPrimary||e.button!==0)return;
-    const parent=bar.offsetParent;
-    if(!parent)return;
-    cancel();
-    grip.setPointerCapture(e.pointerId);
-    dock={id:e.pointerId,x:e.clientX-bar.offsetLeft,y:e.clientY-bar.offsetTop,
-      width:parent.clientWidth-bar.offsetWidth,height:parent.clientHeight-bar.offsetHeight};
-  };
-  grip.onpointermove=e=>{
-    if(dock?.id!==e.pointerId)return;
-    bar.style.right='auto';
-    bar.style.left=clamp(e.clientX-dock.x,dock.width)+'px';
-    bar.style.top=clamp(e.clientY-dock.y,dock.height)+'px';
-  };
-  grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=e=>{
-    if(dock?.id===e.pointerId)dock=null;
-  };
+    press={id:e.pointerId,y:e.clientY};
+    e.target.setPointerCapture(e.pointerId);
+  });
+  bar.addEventListener('pointerup',e=>{
+    if(press?.id!==e.pointerId)return;
+    const dy=e.clientY-press.y;
+    press=null;
+    if(Math.abs(dy)<9)return;
+    expand(dy>0);
+    bar.addEventListener('click',suppress,{capture:true,once:true});
+    setTimeout(()=>bar.removeEventListener('click',suppress,true),350);
+  });
+  bar.addEventListener('pointercancel',()=>press=null);
+  bar.addEventListener('click',e=>{
+    if(e.composedPath().includes($('#fullApps'))||e.target.closest('#floatKeys'))expand(false);
+  });
+  page.addEventListener('pointerdown',e=>{
+    if(!fullscreen()||!bar.hasAttribute('data-expanded')||bar.contains(e.target))return;
+    expand(false);
+    e.stopPropagation();
+  },true);
+  new MutationObserver(()=>expand(false)).observe($('#island'),{attributeFilter:['data-kind']});
   return {close};
 }

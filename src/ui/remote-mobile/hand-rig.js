@@ -92,17 +92,14 @@ function transition(q){
 function forearm(left,right,length,bow,anchor){
   const a=transition(left),b=transition(right);
   const radius=(b.x-a.x)/2;
-  const n=24,h=length/n;
+  const start=a.points.length-1,n=24,h=length/n;
   // A single centreline, with curvature eased in at the wrist and out
   // behind the seam. The two envelopes compensate for the projected width.
   const slope=Math.max(-.49,Math.min(.49,2*bow/length));
   const profile=Array.from({length:n+1},(_,i)=>smooth(Math.min(i,n-i)/5));
-  // Let the shoulder meet the fillet at its natural angle. Concentrating
-  // curvature near the wrist leaves a straight reach without an inflection.
-  const bendProfile=profile.map((v,i)=>v*(1-i/n)**3);
+  // In local coordinates the outside is always left. Interpolate the
+  // shoulder independently of the elbow, then mirror the whole silhouette.
   const offset=anchor==null?0:anchor-(a.x+b.x)/2;
-  const shift=offset/
-    (h*h*bendProfile.reduce((sum,v,i)=>sum+v*(n-i),0));
   const gain=slope/(h*profile.reduce((s,v)=>s+v,0));
   // The root is wider than the wrist. Spread the growth across the
   // visible length, keeping both derivatives continuous at the transition.
@@ -111,11 +108,20 @@ function forearm(left,right,length,bow,anchor){
   // The width bump and its first two derivatives vanish at both ends.
   const bulge=radius*Math.min(.94,Math.hypot(1,1.55*offset/length)-1);
   for(let i=1;i<=n;i++){
-    const bend=profile[i]*gain+bendProfile[i]*shift;
+    const bend=profile[i]*gain;
     const u=i/n;
     const widen=u*(1-u)*(width*60*(1-2*u)+bulge*384*(1-5*u*(1-u)))/(length*length);
     integrate(a,h,bend-widen);
     integrate(b,h,bend+widen);
+  }
+  if(anchor!=null){
+    const correction=anchor-(a.x+b.x)/2;
+    const arch=Math.min(length*.085,58+Math.abs(offset)*.25);
+    for(const edge of [a,b])edge.points.forEach((point,i)=>{
+      if(i<=start)return;
+      const u=(i-start)/(3*n);
+      point[0]+=correction*smooth(u)-arch*16*u*u*(1-u)*(1-u);
+    });
   }
   return [a.points.reverse(),b.points];
 }

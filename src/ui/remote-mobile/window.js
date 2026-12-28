@@ -875,7 +875,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     clearInterval(framePing);clearTimeout(selectionTimer);selection=lastSelection=null;
     activation=null;
     protectedMedia=restoring=false;
-    const keepPicker=keepVisual&&switcher.playing;
+    const keepPicker=keepVisual&&(switcher.playing||page.matches(':fullscreen,.immersive'));
     if(!keepVisual){switcher.cancel();close()}
     if(!switching)keyboardUI.toggle(false);
     view.remember();

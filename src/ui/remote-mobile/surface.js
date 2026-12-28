@@ -265,7 +265,7 @@ function dynamicPill(actor){
   const entries=new Map();
   const tucked={transform:'translateY(14px) scale(.72,.68)',opacity:0};
   const afloat={transform:'none',opacity:1};
-  let current,timer,press,morph,contentMotion,reveal,fit,sideBySide,peelMotion;
+  let current,timer,press,morph,contentMotion,reveal,fit,peelMotion;
 
   function position(){actor.queue(place,true)}
   function place(){
@@ -274,12 +274,11 @@ function dynamicPill(actor){
     if(bar.getAnimations().some(a=>a.playState==='running'))position();
     const page=screen.getBoundingClientRect(),grip=split.getBoundingClientRect();
     const landing=screen.classList.contains('landing');
-    const surface=landing?home:tray.classList.contains('is-shown')?tray:
-      isHorizontalSplit($('#work'))?pad:bar;
+    const surface=landing?home:isHorizontalSplit($('#work'))?pad:
+      tray.classList.contains('is-shown')?tray:bar;
     const bounds=screen.matches(':fullscreen,.immersive')?page:surface.getBoundingClientRect();
     const width=bounds.width||page.width;
-    // In landscape keep the badge within reach of the vertical divider.
-    sideBySide=surface===pad&&bounds!==page&&grip.height>0;
+    const wide=surface===pad&&bounds!==page;
     const writing=composing();
     const paper=writing?pad.getBoundingClientRect():null;
     const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
@@ -294,13 +293,13 @@ function dynamicPill(actor){
       island.style.setProperty('--island-max',Math.max(0,Math.min(292,paper.width-40))+'px');
       return;
     }
-    let center=bounds.width?bounds.left+(sideBySide?Math.min(width/2,174):width/2):page.left+width/2;
+    const center=bounds.width?bounds.left+width/2:page.left+width/2;
     // Keep status and recovery text clear of both the caret and the eyes.
-    let y=landing?bounds.top-82:grip.height&&(surface!==pad||sideBySide)?grip.top+grip.height/2-2:bounds.top+12;
+    const y=landing?bounds.top-82:grip.height&&!wide?grip.top+grip.height/2-2:bounds.top+(wide?8:12);
     island.style.setProperty('--island-x',center-page.left+'px');
     const top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
     island.style.setProperty('--island-y',top+'px');
-    island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-56))+'px');
+    island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-(wide?88:56)))+'px');
   }
   const rest={width:'28px',height:'4px',borderRadius:'999px'};
   const outline=(width,height,radius)=>({width:width+'px',height:height+'px',borderRadius:radius});
@@ -321,13 +320,10 @@ function dynamicPill(actor){
       {duration:90,easing:'ease-out',fill:'both'});
     fade.finished.then(()=>ghost.remove(),()=>ghost.remove());
     island.toggleAttribute('data-folding',true);
-    const grip=split.getBoundingClientRect();
-    const end=sideBySide?{...outline(4,28,'999px'),
-      transform:`translate(${grip.left+grip.width/2-bounds.left-bounds.width/2}px,-12px)`}:rest;
     const closing=morph=shape.animate([
       {...initial,easing:'cubic-bezier(.34,.04,.62,1)'},
       {...outline(49,8,'8px'),offset:.45,easing:'cubic-bezier(.22,1,.36,1)'},
-      end
+      rest
     ],{duration:260,fill:'both'});
     closing.finished.then(()=>{
       if(morph!==closing)return;
@@ -407,7 +403,6 @@ function dynamicPill(actor){
         if(current!==next||reducedMotion.matches||composing())return;
         // The same top edge and solid ink persist from the 28 × 4 resting bar
         // through expansion, slight overshoot, interruption and return.
-        if(sideBySide)initial.transform=`translate(${old.left+old.width/2-box.left-box.width/2}px,${old.top-box.top}px)`;
         const frames=[
           {...initial,easing:'cubic-bezier(.4,0,.33,1)'},
           {...outline(box.width*1.018,box.height*1.018,rich?'23px':radius),offset:.69,
@@ -483,7 +478,8 @@ function dynamicPill(actor){
   };
   pill.onpointermove=e=>{
     if(press?.id!==e.pointerId)return;
-    if(!current?.persistent&&(press.y-e.clientY>=24||Math.abs(press.x-e.clientX)>=24))dismiss();
+    if(press.y-e.clientY<24&&Math.abs(press.x-e.clientX)<24)return;
+    if(!current?.persistent||screen.matches(':fullscreen,.immersive')||isHorizontalSplit($('#work')))dismiss();
   };
   pill.onpointerup=e=>{
     if(press?.id===e.pointerId&&Math.hypot(e.clientX-press.x,e.clientY-press.y)<10)accept(e);
@@ -661,7 +657,7 @@ export function surface(lens){
     const normal=!page.matches('.landing,:fullscreen,.immersive')&&!work.inert&&editor.inert&&
       !editor.hasAttribute('data-folding')&&!$('island').matches('[data-kind],[data-folding]');
     // A landscape divider already moves horizontally.
-    drag={normal,axis:normal&&!wide&&lens.ready?null:'resize',id:event.pointerId,wide,length,limit,start,
+    drag={normal,axis:normal&&!wide&&lens.ready?null:'resize',id:event.pointerId,wide,length,limit,start,base:scale,
       x:event.clientX,y:event.clientY,at:event.timeStamp,
       value:scale,pull:carry,offset:0,velocity:0,stretch:0};
     work.style.setProperty('--seam-pull',carry+'px');
@@ -686,10 +682,11 @@ export function surface(lens){
       return;
     }
     const travel=(d.wide?dx:dy)+d.start;
-    d.value=clampScale(scale*(1+travel/Math.max(1,d.length)));
+    d.value=clampScale(d.base*(1+travel/Math.max(1,d.length)));
     d.stretch=Math.min(1,Math.abs(travel)/72);
-    d.offset=d.length*(d.value/scale-1);
+    d.offset=d.length*(d.value/d.base-1);
     const over=Math.max(0,travel-d.offset);
+    d.expand=d.wide&&over>=56;
     const pull=!d.wide&&d.limit&&!reducedMotion.matches?d.limit*(1-Math.exp(-.38*over/d.limit)):0;
     if(pull!==d.pull){
       d.velocity=(pull-d.pull)*1000/Math.max(1,event.timeStamp-(d.lastAt??d.at));
@@ -702,6 +699,10 @@ export function surface(lens){
     if(!drag)return;
     drag.serial=actor.send({type:'sheet_drag',value:(drag.offset+drag.pull)/72});
     split.style.setProperty('--bar-stretch',drag.stretch);
+    if(drag.wide){
+      setScale(drag.value);
+      return;
+    }
     work.style.setProperty('--seam-pull',drag.pull+'px');
     work.style.setProperty('--split-preview-scale',drag.value/scale);
     work.style.setProperty('--split-preview-offset',drag.offset+'px');
@@ -718,6 +719,11 @@ export function surface(lens){
     sample(event);
     const d=drag;
     if(d.axis==='zoom'||(!d.moved&&d.slop)){lastTap=null;reset();return}
+    if(d.moved&&d.expand){
+      reset();
+      work.dispatchEvent(new CustomEvent('expandview',{detail:()=>setScale(d.base)}));
+      return;
+    }
     if(d.moved)setScale(d.value);
     else if(event.timeStamp-d.at<=280){
       if(d.normal&&(lens.zoomed||split.dataset.activity)){
@@ -732,7 +738,7 @@ export function surface(lens){
       }else lastTap={x,y,at,type};
     }else lastTap=null;
     reset();
-    if(reducedMotion.matches||!d.pull&&!d.moved)return;
+    if(d.wide||reducedMotion.matches||!d.pull&&!d.moved)return;
     const speed=event.timeStamp-d.lastAt<70?Math.max(-26*d.pull,Math.min(800,d.velocity)):0;
     const samples=Array.from({length:49},(_,i)=>{
       const t=i/120;
@@ -894,7 +900,19 @@ function seamWorld(gaze,bar,measure,actor){
     const d=box.wide?Math.hypot((x-box.left+box.centerY)/39,dy/24):Math.hypot(dx/53,dy/31);
     return Math.max(0,Math.min(1,(d-1)/.43));
   }
+  // Landscape particles stay in viewport coordinates. Only the two
+  // exposed top edges collect impacts, never the vertical divider.
+  function roof(x){
+    if(x>=box.videoLeft+10&&x<=box.videoRight-10)return box.videoTop;
+    if(x>=box.top+box.radius)return box.paperTop;
+    return null;
+  }
   function spawn(initial){
+    if(box.wide){
+      const x=Math.random()*box.viewportWidth,v=Math.random(),rain=mode==='rain';
+      return {x,y:initial?Math.random()*(roof(x)??0):-2-12*Math.random(),v,
+        dx:rain?-17-14*v:-4+7*Math.random(),dy:rain?158+91*v:24+31*v,phase:Math.random()*6.28};
+    }
     const x=2+Math.random()*(arc.width-4),v=Math.random(),rain=mode==='rain';
     const y=initial?Math.random()*(box.top+arc.height(x)-1)-box.top:-box.top-2-12*Math.random();
     return {x,y,v,dx:rain?-17-14*v:-4+7*Math.random(),dy:rain?158+91*v:24+31*v,phase:Math.random()*6.28};
@@ -903,19 +921,26 @@ function seamWorld(gaze,bar,measure,actor){
     const rain=mode==='rain',lifetime=rain?350:470;
     // The stage is opaque above this canvas. Keep an even density behind it
     // so newly exposed sky has particles immediately after a resize.
-    const count=Math.min(460,Math.max(39,Math.ceil(arc.width*(box.top+.43*box.radius**2/arc.width)/(rain?550:430))));
+    const count=box.wide?Math.max(32,Math.ceil(box.videoTop*box.videoRight/680)):Math.min(460,Math.max(39,Math.ceil(arc.width*(box.top+.43*box.radius**2/arc.width)/(rain?550:430))));
     if(drops.length>count)drops.length=count;
     while(drops.length<count)drops.push(spawn(true));
     for(const [i,p] of drops.entries()){
       const dx=dt*(p.dx+(rain?0:8*Math.sin(now*.0019+p.phase))),dy=dt*p.dy+sweep;
-      const hit=arc.contact(p.x,p.y,dx,dy);
+      if(box.wide){
+        const y=roof(p.x+dx);
+        if(y===null||p.y+dy>=y){
+          if(y!==null&&p.y<=y)hits.push({s:p.x+dx,at:now});
+          drops[i]=spawn(false);continue;
+        }
+      }
+      const hit=box.wide?null:arc.contact(p.x,p.y,dx,dy);
       if(hit!==null){
         hits.push({s:arc.distance(hit),at:now});
         drops[i]=spawn(false);continue;
       }
       p.x+=dx;p.y+=dy;
-      if(p.x<0||p.x>arc.width||p.y<-box.top-28){drops[i]=spawn(false);continue}
-      const alpha=clearance(p.x,p.y);
+      if(p.x<0||p.x>(box.wide?box.viewportWidth:arc.width)||p.y<-box.top-28){drops[i]=spawn(false);continue}
+      const alpha=box.wide?1:clearance(p.x,p.y);
       if(!alpha)continue;
       if(rain){
         const length=5+6*p.v,tail=p.x-length*p.dx/p.dy;
@@ -929,8 +954,10 @@ function seamWorld(gaze,bar,measure,actor){
     hits=hits.filter(hit=>now-hit.at<lifetime);
     for(const hit of hits){
       const k=(now-hit.at)/lifetime;
-      const slide=rain?17*k*Math.sin(arc.point(hit.s).angle):0;
-      const {x,y,angle}=arc.point(hit.s+slide),alpha=clearance(x,y)*(1-k)**1.4;
+      const slide=rain&&!box.wide?17*k*Math.sin(arc.point(hit.s).angle):0;
+      const {x,y,angle}=box.wide?{x:hit.s,y:roof(hit.s),angle:0}:arc.point(hit.s+slide);
+      if(y===null)continue;
+      const alpha=(box.wide?1:clearance(x,y))*(1-k)**1.4;
       if(!alpha)continue;
       ctx.save();ctx.translate(x,y);ctx.rotate(angle);
       haze(0,0,6+6*k,(rain ? .28 : .42)*alpha);
@@ -976,6 +1003,10 @@ function seamWorld(gaze,bar,measure,actor){
     ctx.clearRect(0,0,worldWidth,box.viewportHeight);
     const viewport=mode==='stars'&&ctx.getTransform();
     ctx.save();
+    if(box.wide&&mode!=='stars'){
+      weather(now,dt,0);
+      ctx.restore();schedule();return;
+    }
     if(box.wide){ctx.translate(box.top,box.left);ctx.rotate(-Math.PI/2)}
     else ctx.translate(box.left,box.top);
     ctx.clip(arc.air);
@@ -1129,7 +1160,7 @@ function seamEyes(actor){
   }
   function stopShy(){clearTimeout(shyTimer);eyes.classList.remove('is-shy')}
   function measure(){
-    if(work.classList.contains('split-dragging')&&dragging)return;
+    if(!wide&&work.classList.contains('split-dragging')&&dragging)return;
     const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=split.getBoundingClientRect();
     const bounds=screen.getBoundingClientRect();
     const viewportWidth=innerWidth,viewportHeight=innerHeight;
@@ -1153,7 +1184,10 @@ function seamEyes(actor){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
+    const video=wide?$('#plane').getBoundingClientRect():null;
     sky.layout(available&&radius>0?{
+      ...(wide?{videoTop:Math.max(video.top,picture.top),videoLeft:Math.max(video.left,picture.left),
+        videoRight:Math.min(video.right,picture.right),paperTop:paper.top}:{}),
       wide,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
       left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top+inset
     }:null);
@@ -1169,7 +1203,7 @@ function seamEyes(actor){
   }
   function queueLayout(){actor.queue(measure,true)}
   const observer=window.ResizeObserver&&new ResizeObserver(queueLayout);
-  for(const node of [bar,stage,split,work,trackpad,screen])observer?.observe(node);
+  for(const node of [bar,stage,split,work,trackpad,screen,$('#plane')])observer?.observe(node);
   const layout=new MutationObserver(queueLayout);
   layout.observe(screen,{attributeFilter:['class','hidden']});
   layout.observe(work,{attributeFilter:['class']});
@@ -1894,6 +1928,17 @@ export function directory(select,command,actor){
     mount(!current);
     const target=rows.find(w=>w.id===selected);
     if(target&&(changed||!page.classList.contains('choosing')))focusedKey=groupKey(target);
+    if(!same){
+      const apps=$('#fullApps');
+      apps.replaceChildren(...rows.filter(w=>w.control!==false).map(w=>{
+        const item=button('full-app','',()=>select(w.id,item.firstElementChild,'fullscreen'));
+        item.dataset.target=w.id;
+        item.setAttribute('aria-label',title(w));
+        item.setAttribute('aria-pressed',String(w.id===current));
+        item.append(identity(w));
+        return item;
+      }));
+    }
     const mark=$('#activeIcon');
     if(!same)mark.replaceChildren(...(target?[identity(target)]:[]));
     $('#cTargetName').textContent=target?title(target):fallbackTitle||'选择窗口';
