@@ -47,9 +47,15 @@ def uncertain_accounts(rows, switches) -> set[str]:
     return uncertain
 
 
+def _display_state(row: dict) -> str:
+    if row['state'] == 'failed' and row.get('unresolved'):
+        return 'unresolved'
+    return row['state']
+
+
 def display_item(row: dict, info: dict, *, retry_ready, uncertain: bool = False) -> dict:
     """Project one persisted row into a read-only UI item dictionary."""
-    state = row['state']
+    state = _display_state(row)
     thread = row['thread_id']
     sub = info.get('kind') == 'subagent'
     route = row.get('channel') or row.get('route')
@@ -116,6 +122,7 @@ def build_groups(home, rows, switches, *, details: bool = False, retry_ready=Non
                 total=0,
                 done=0,
                 failed=0,
+                unresolved=0,
                 blocked=0,
                 delegated=0,
                 waiting=0,
@@ -124,7 +131,8 @@ def build_groups(home, rows, switches, *, details: bool = False, retry_ready=Non
             ),
         )
         group['total'] += 1
-        group['waiting' if row['state'] in ACTIVE else row['state']] += 1
+        state = _display_state(row)
+        group['waiting' if state in ACTIVE else state] += 1
         if details:
             item = display_item(
                 row,
@@ -137,6 +145,7 @@ def build_groups(home, rows, switches, *, details: bool = False, retry_ready=Non
         group['phase'] = (
             ('resuming' if group['target'] else 'queued')
             if group['waiting']
+            else 'unresolved' if group['unresolved']
             else ('failed' if group['failed'] or group['blocked'] else 'done')
         )
         if details and group['target']:

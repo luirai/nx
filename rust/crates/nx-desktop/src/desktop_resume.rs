@@ -1056,6 +1056,12 @@ fn send_mode(catalog: &Json) -> Result<SendMode, Outcome> {
         .ok_or(skip("send_parameters_unavailable"))?;
     if fields.get("expectedTurnId").and_then(|v| v.str_at("type")) == Some("string") {
         Ok(SendMode::ExpectedTurn)
+    } else if tool
+        .get_path(&["inputSchema", "required"])
+        .and_then(Json::as_array)
+        .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some("expectedTurnId")))
+    {
+        Err(skip("required_expected_turn_id_not_string"))
     } else {
         Ok(SendMode::LocalChecks)
     }

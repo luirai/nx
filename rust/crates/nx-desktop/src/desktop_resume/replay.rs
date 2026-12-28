@@ -109,6 +109,17 @@ impl Schema {
     }
 }
 
+fn require_turn(enhanced: &mut Json) {
+    enhanced.get_mut("tools").unwrap().as_array_mut().unwrap()[1]
+        .get_mut("inputSchema")
+        .unwrap()
+        .get_mut("required")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push("expectedTurnId".into());
+}
+
 fn send_properties(doc: &mut Json) -> &mut Json {
     doc.get_mut("tools").unwrap().as_array_mut().unwrap()[1]
         .get_mut("inputSchema")
@@ -130,6 +141,11 @@ impl Bridge for Pipe<'_> {
             let mut doc = self.schema.catalog();
             if self.mode == "unsupported" {
                 send_properties(&mut doc).remove("prompt");
+            }
+            if self.mode == "numeric_required" {
+                send_properties(&mut doc)
+                    .set("expectedTurnId", Json::object([("type", "number".into())]));
+                require_turn(&mut doc);
             }
             return Some(doc);
         }
@@ -481,6 +497,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         "after_begin_changed" => Some("turn_changed"),
         "after_begin_input" => Some("competing_input"),
         "host_cas" => Some("admission_unknown"),
+        "numeric_required" => Some("required_expected_turn_id_not_string"),
         "unsupported" => Some("send_parameters_unavailable"),
         "other_call" => {
             log = log.replace(
@@ -861,6 +878,11 @@ fn strict_object_second_limit_sends_once_and_keeps_final_guards() {
     }
 }
 #[test]
+fn required_numeric_turn_does_not_reserve() {
+    replay(false, "numeric_required")
+}
+
+#[test]
 fn unsupported_host_does_not_reserve() {
     replay(false, "unsupported")
 }
@@ -945,6 +967,12 @@ fn catalog_requires_send_arguments_but_not_a_turn_precondition() {
     assert_eq!(send_mode(&enhanced), Ok(SendMode::ExpectedTurn));
     send_properties(&mut enhanced).set("expectedTurnId", Json::object([("type", "number".into())]));
     assert_eq!(send_mode(&enhanced), Ok(SendMode::LocalChecks));
+    require_turn(&mut enhanced);
+    assert_eq!(
+        send_mode(&enhanced),
+        Err(skip("required_expected_turn_id_not_string"))
+    );
+    assert_eq!(bridge_capability(&enhanced), (true, false));
     send_properties(&mut doc).remove("threadId");
     assert_eq!(bridge_capability(&doc), (true, false));
     assert_eq!(send_mode(&doc), Err(skip("send_parameters_unavailable")));

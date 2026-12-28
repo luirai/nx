@@ -2,6 +2,8 @@
 //! Windows message loop. Headless checks never create the panel.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod crash_trace;
+use crash_trace::Failure;
 use nx_desktop::assets::PRODUCT_VERSION;
 use nx_desktop::bridge::{self, Bridge, BridgeCheck};
 use nx_desktop::lifecycle::{self, Environment, OnceStatus, SingleInstancePort, StartupRoute};
@@ -344,9 +346,15 @@ fn run(args: &[String]) -> i32 {
             ) {
                 Ok(exit_code) => {
                     port.release(handle);
+                    if exit_code != 0 {
+                        Failure::Shutdown.record();
+                    }
                     return exit_code;
                 }
-                Err(error) => error,
+                Err(error) => {
+                    Failure::runtime(error.code).record();
+                    error
+                }
             };
             let _ = print_json(&Json::object([
                 ("ok", Json::Bool(false)),
@@ -382,6 +390,7 @@ fn run(args: &[String]) -> i32 {
 }
 
 fn main() -> std::process::ExitCode {
+    crash_trace::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     if args
@@ -391,7 +400,11 @@ fn main() -> std::process::ExitCode {
         let result = nx_win::in_process::input::elevation::run_helper(&args[1..]);
         return std::process::ExitCode::from(u8::from(result.is_err()));
     }
-    std::process::ExitCode::from(run(&args) as u8)
+    let code = run(&args);
+    if code != 0 {
+        Failure::NonzeroExit.record();
+    }
+    std::process::ExitCode::from(code as u8)
 }
 
 // Commit the redirect only after the new panel completes its bridge handshake.
