@@ -1743,6 +1743,9 @@ def check_notice_reach(browser, width, height, text):
         hold_next_switch(page)
         page.evaluate('deliver', {'type':'hostNotification','id':'wide','app':'ChatGPT',
                                   'body':text,'windowId':'browser'})
+        # The first layout schedules the pill morph. Await its creation before
+        # collecting animations and measuring the icon's resting position.
+        page.evaluate('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))')
         settle(page.locator('#island'))
         icon = page.locator('#dynamicPill .pill-icon').bounding_box()
         page.locator('#dynamicPill').tap()
@@ -2417,7 +2420,7 @@ def check_scroll_rail(browser, output=None):
 
             for index, side in enumerate(('left', 'right')):
                 box = rails.nth(index).bounding_box()
-                x = box['x'] + (15 if not index else box['width']-15)
+                x = box['x'] + (22 if not index else box['width']-22)
                 mid = box['y'] + box['height']/2
                 gap = min(15, box['height']/13)
                 touch('Start', (x, mid-2*gap))

@@ -97,9 +97,9 @@ function forearm(left,right,length,bow,anchor){
   // behind the seam. The two envelopes compensate for the projected width.
   const slope=Math.max(-.49,Math.min(.49,2*bow/length));
   const profile=Array.from({length:n+1},(_,i)=>smooth(Math.min(i,n-i)/5));
-  // A symmetric pair of opposite curvature lobes integrates to zero
-  // final slope. Normalize by their first moment to hit the shoulder.
-  const bendProfile=profile.map((v,i)=>v*(1-2*i/n));
+  // Let the shoulder meet the fillet at its natural angle. Concentrating
+  // curvature near the wrist leaves a straight reach without an inflection.
+  const bendProfile=profile.map((v,i)=>v*(1-i/n)**3);
   const offset=anchor==null?0:anchor-(a.x+b.x)/2;
   const shift=offset/
     (h*h*bendProfile.reduce((sum,v,i)=>sum+v*(n-i),0));
@@ -181,7 +181,7 @@ export const handSide=(targetX,centerX)=>targetX<centerX?'left':'right';
 const palmSize=width=>Math.max(46,Math.min(50,width/8));
 function shoulder(c,width,x){
   const d=x<c?-1:1;
-  return c+d*Math.max(28,Math.min(72,width*.19,Math.abs(x-c)));
+  return Math.max(58,Math.min(width-58,c+d*Math.max(28,Math.abs(x-c))));
 }
 
 function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
@@ -241,7 +241,7 @@ function leftShoulder(ms,o){
   const {origin,center:c,seam,app,frame:f}=o;
   const dock=origin==='dock',ix=app.left+app.width/2,iy=app.top+8;
   const lifted=airborne(o),lag=lifted?36:0;
-  const reachSize=Math.min(36,c*.24),size=palmSize(o.width),shoulder=c-Math.min(52,o.width*.19);
+  const reachSize=Math.min(36,c*.24),size=palmSize(o.width),shoulder=Math.max(58,Math.min(c-28,ix));
   const beat=m=>!lifted||m===600?m:m<180?120+m*96/180:m+lag;
   const contact=beat(180),detach=beat(372),flight=132;
   const rx=lifted?-19:ix-shoulder,ry=lifted?reachSize+14:iy-seam-2;
@@ -433,6 +433,40 @@ function directFlight(ms,{app,frame,center}){
 export function mouthCurve(value){
   const t=clamp(value);
   return 'M'+(2+4.5*t)+' '+(7-t)+' Q14 '+(7+4*t)+' '+(26-4.5*t)+' '+(7-t);
+}
+
+// Coordinates are CSS pixels relative to each pupil's resting centre.
+export function eyePair(name,ms,{dx=0,dy=0,blink=0,smile=0,lid=1}={},gap=26,wide=false){
+  const search=name==='reconnecting_search',peek=name==='curious_peek';
+  if(search)dx=4*Math.sin(ms*Math.PI/1550);
+  if(peek)dx=6*(pulse(ms,610,880,1100,1480)-pulse(ms,0,280,550,850));
+  if(name==='blink'||name==='double_blink')
+    blink=Math.max(blink,pulse(ms,0,52,74,156),name==='double_blink'?pulse(ms,195,245,268,356):0);
+  const limit=wide?Math.min(2,Math.max(0,(gap-17)/2)):11.5;
+  dx=Math.max(-limit,Math.min(limit,dx));
+  return [-1,1].map(side=>{
+    const depth=side*dx/(peek?6:11);
+    const perspective=1+depth*(peek?.04:depth>0?.07:.05);
+    let scaleX=perspective,scaleY=perspective*lid,upperLid=0,lowerLid=0,arcSmile=smile,tilt=0;
+    let x=dx,y=dy;
+    switch(name){
+      case 'sleepy': upperLid=.49;tilt=-side*6;break;
+      case 'perk_up': scaleX=1.15;scaleY=1.23;y=-.7;break;
+      case 'focus_zoom': x=-side*1.45;upperLid=.25;lowerLid=.13;tilt=-side*9;break;
+      case 'wink': arcSmile=side<0?1:0;scaleY=side>0?.83:1;break;
+      case 'happy_arc': arcSmile=1;x=y=0;break;
+      case 'look_down': y=2;break;
+      case 'look_up_send': y=dy||-2.3;scaleX=.94;break;
+      case 'pc_busy_watch': y=-1.55;lowerLid=.09;break;
+      case 'confused': scaleX=scaleY=side<0?.72:1.2;tilt=side*13;y=-side*.8;break;
+      case 'reconnecting_search': upperLid=.12;y=-.6;break;
+      case 'locked_rest': scaleX=1.24;scaleY=.16;x=y=0;break;
+    }
+    scaleY=Math.max(.14,scaleY*(1-blink*(1-arcSmile)));
+    const halfHeight=wide?3.6:Math.min(5,gap*.25);
+    const room=Math.max(0,(wide?11:gap/2)-halfHeight*scaleY-4.8*Math.abs(Math.sin(tilt*deg))-.6);
+    return {dx:x,dy:Math.min(room,Math.max(-room,y)),scaleX,scaleY,upperLid,lowerLid,arcSmile,tilt};
+  });
 }
 
 // Sample before retiring an action. Handle release before done, even after a

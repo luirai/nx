@@ -237,7 +237,7 @@ small { font-size: 12px; }
 .stage:has(#hint:not([hidden]))::after { content: none; }
 #hint {
   position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
-  width: 48px; height: 18px; pointer-events: none;
+  width: 72px; height: 72px; pointer-events: none;
 }
 #bar {
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
@@ -258,11 +258,6 @@ small { font-size: 12px; }
 #screen:is(.landing,:fullscreen,.immersive) #seamEyes,
 #bar[data-seam-hidden] #seamEyes { display: none; }
 .seam-eyes-gaze { transform: translate(0,0); }
-#seamEyes:not(.directed):is([data-expression="waiting"],[data-expression="reconnecting"]) .seam-eyes-gaze { animation: seam-search 3.2s ease-in-out infinite; }
-@keyframes seam-search {
-  0%,100% { transform: translateX(calc(-1 * var(--eyes-search))); }
-  50% { transform: translateX(var(--eyes-search)); }
-}
 .seam-eyes-expression {
   transform: scale(var(--eyes-spread,1), var(--eyes-squeeze,1));
   transition: transform 140ms var(--ease-standard), opacity 170ms var(--ease-standard);
@@ -275,25 +270,20 @@ small { font-size: 12px; }
   display: flex; gap: clamp(7px, calc(var(--eyes-gap) * .5), 10px);
 }
 #seamEyes.directed .seam-eyes-expression { animation: none; transform: none; transition: none; }
-.seam-eyes-lids span::before {
-  content: ""; position: absolute; inset: 20% -18% 0; border-radius: 55% 55% 0 0;
-  border-top: 2px solid #fafafa; opacity: var(--smile,0);
-}
 .seam-eyes-lids span {
-  position: relative;
-  width: clamp(5px, calc(var(--eyes-gap) * .37), 7.5px);
-  height: min(10px, calc(var(--eyes-gap) * .50)); border-radius: 999px;
-  background: rgb(242 242 242 / calc(1 - var(--smile,0)));
-  box-shadow: 0 0 6px rgb(255 255 255 / calc(.18 + .21 * var(--light,0)));
+  position: relative; width: clamp(5px, calc(var(--eyes-gap) * .37), 7.5px);
+  height: min(10px, calc(var(--eyes-gap) * .50));
 }
 .seam-eyes-lids span::after {
-  content: ""; position: absolute; inset: 50% 0 auto; height: 4px; transform: translateY(-65%) rotate(-8deg);
-  border-bottom: 1.25px solid #f2f2f2; border-radius: 0 0 55% 55%; opacity: 0;
-  transition: opacity 280ms var(--ease-standard);
+  content: ""; position: absolute; inset: 0; border-radius: 999px;
+  background: white; opacity: calc(1 - var(--arc,0));
+  clip-path: inset(var(--upper,0%) 0 var(--lower,0%) round 2px);
 }
-.seam-eyes-lids span + span::after { transform: translateY(-65%) rotate(8deg); }
-#seamEyes:not(.directed)[data-expression="sleep"] .seam-eyes-lids span { background: transparent; box-shadow: none; }
-#seamEyes:not(.directed)[data-expression="sleep"] .seam-eyes-lids span::after { opacity: 1; }
+.seam-eyes-lids span::before {
+  content: ""; position: absolute; inset: 27% -18% 15%; border-radius: 55% 55% 0 0;
+  border-top: 2px solid white; opacity: var(--arc,0);
+}
+
 #screen:not(:fullscreen,.immersive) #bar::before {
   /* Stay behind unpositioned form controls, even after reveal drops its transform. */
   content: ""; position: absolute; z-index: -1; inset: 0 0 auto; height: 100cqh; background: var(--paper); pointer-events: none;
@@ -334,12 +324,15 @@ small { font-size: 12px; }
 .split-dragging #seamMouth {
   transform: scaleX(calc(1.357143 + .642857 * var(--bar-stretch,0))) scaleY(calc(1.375 + .375 * var(--bar-stretch,0)));
 }
-#split[data-zoom] #seamMouth { transform: scaleX(2.5) scaleY(.75); }
-#screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-zoom]::before {
-  content: ""; position: absolute; inset: 50% auto auto 50%; translate: -50% -50%;
-  width: 72px; height: 7px; pointer-events: none;
-  background: repeating-linear-gradient(90deg, transparent 4px, var(--bar-ink) 4px 5px, transparent 5px 9px);
+#split[data-zoom] #seamMouth { opacity: 0; }
+#zoomWave {
+  position: absolute; width: min(64vw,248px); height: 26px; pointer-events: none;
+  left: 50%; top: 50%; translate: -50% -50%; scale: .18 1; opacity: 0;
 }
+@media (prefers-reduced-motion: no-preference) {
+  #zoomWave { transition: scale 240ms var(--ease-spring), opacity 150ms; }
+}
+#screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-zoom] #zoomWave { scale: 1; opacity: 1; }
 #split::after {
   content: attr(data-zoom); position: absolute; top: 50%; left: 50%;
   translate: -50% -50%; width: 34px; text-align: center; pointer-events: none;
@@ -362,7 +355,7 @@ small { font-size: 12px; }
 #work[inert] #seamMouth,
 #screen:has(#island:is([data-kind],[data-folding])) #seamMouth { visibility: hidden; }
 #screen:has(#island:is([data-kind],[data-folding])) #filmstripTray .sh-handle::before { visibility: hidden; }
-#seamEyes[data-expression="locked"] .seam-eyes-expression { transform: translateY(1px) scaleY(.65); }
+
 #island {
   position: absolute; z-index: 25; left: var(--island-x,50%); top: var(--island-y,44px);
   translate: -50% 0; pointer-events: none; isolation: isolate;
@@ -455,11 +448,11 @@ small { font-size: 12px; }
 #trackpad[data-edge-scroll] .edge-wheel { opacity: .48; transition-duration: 80ms; }
 #trackpad[data-edge-scroll="left"] [data-side="left"],
 #trackpad[data-edge-scroll="right"] [data-side="right"] { opacity: .82; }
-.edge-wheel { opacity: 0; transition: opacity var(--dur-ui) var(--ease-standard); display: block;
-  position: absolute; pointer-events: none; top: 30%; height: 70%; width: 44px; }
+.edge-wheel { opacity: .12; transition: opacity var(--dur-ui) var(--ease-standard); display: block;
+  position: absolute; pointer-events: none; top: 30%; height: 70%; width: min(68px,19vw); }
 .edge-wheel[data-side="left"] { left: var(--safe-start); }
 .edge-wheel[data-side="right"] { right: var(--safe-end); }
-:root[data-appearance="dark"] .edge-wheel { filter: invert(1); }
+:root[data-appearance="dark"] :is(.edge-wheel,#zoomWave) { filter: invert(1); }
 #padRipple {
   position: absolute; inset: -14px auto auto -14px; width: 28px; height: 28px;
   border-radius: 50%; background: var(--ink); pointer-events: none; opacity: 0;

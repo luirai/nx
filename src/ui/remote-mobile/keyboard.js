@@ -88,7 +88,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           item.trayRing=null;
         }else if(item.reference){
           row.append(action('复制路径 '+item.name,'copy',async()=>{
-            try{await navigator.clipboard.writeText(item.reference)}
+            try{await navigator.clipboard.writeText(item.reference);actor.react('wink')}
             catch{transfer.message('无法访问剪贴板',true)}
           }),action('输入路径 '+item.name,'insertText',()=>insert(item)));
         }else{
@@ -125,6 +125,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     sending=null;
     if(current()){
       item.failed=!ok;
+      if(ok)actor.react('happy_arc');
       if(ok&&item.selection===selection&&!insert(item))item.awaiting=true;
       renderAttachments();syncField();
     }

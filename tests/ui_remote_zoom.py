@@ -39,6 +39,13 @@ def exercise(browser, theme, output):
         after = zoom_state(page)
         assert grip.get_attribute('aria-valuenow') == '100'
         assert grip.get_attribute('data-zoom') == '2.6×'
+        expect(page.locator('#seamEyes')).to_have_attribute('data-pose','focus_zoom')
+        assert grip.evaluate('''node=>{
+          const c=node.querySelector('#zoomWave'),ctx=c.getContext('2d');
+          return getComputedStyle(node,'::before').backgroundImage==='none' &&
+            getComputedStyle(c).opacity==='1' &&
+            ctx.getImageData(0,0,c.width,c.height).data.some((v,i)=>i%4===3&&v>90);
+        }''')
         assert 2.5 <= after['scale'] <= 3, after
         drift = max(abs(a-b) for a, b in zip(before['tip'], after['tip']))
         assert drift < 1, drift

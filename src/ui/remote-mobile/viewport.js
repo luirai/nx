@@ -4,6 +4,28 @@ import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV_
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 
+// Each axis uses the same optical radius, Gaussian crest and travel phase.
+function dotWave(ink,{center,gap,pairs,cross,sign,position,phase=0,scale=1,horizontal=false}){
+  for(let i=-pairs-1;i<=pairs+1;i++){
+    const u=i+phase%1;
+    if(Math.abs(u)>pairs+.45)continue;
+    const taper=Math.max(0,1-Math.abs(u)/pairs)**1.12;
+    const along=center+u*gap;
+    if(horizontal&&Math.abs(along-center)<24)continue;
+    const lift=position==null?0:Math.exp(-.5*((along-position)/(gap*1.24))**2);
+    const normal=cross+sign*lift*6*scale;
+    ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
+    ink.beginPath();
+    ink.arc(horizontal?along:normal,horizontal?normal:along,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
+    ink.fill();
+  }
+}
+
+export function wheelGain(speed){
+  const v=Math.min(3,Math.abs(speed));
+  return 2.4+6.6*v*v/(.65+v*v);
+}
+
 // Presentation only: never delay cursor packets on painting or a layout read.
 function padFeedback(){
   const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({
@@ -13,7 +35,15 @@ function padFeedback(){
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   let width=0,height=0,position=0,goal=0,side,frame=0,last=0;
   const work=$('#work');
-  let pairs=5;
+  let pairs=5,phase=0,contact=0;
+  const zoom=$('#zoomWave'),pen=zoom.getContext('2d');
+  let zoomWidth=0,zoomPosition=0,zoomGoal=0,zoomPhase=0;
+  function scrub(dx){
+    if(!zoomWidth)return;
+    zoomGoal=zoomWidth/2+Math.tanh(dx/(zoomWidth*.56))*zoomWidth*.4;
+    zoomPhase=dx/32;
+    if(!frame)frame=requestAnimationFrame(paint);
+  }
   function fitLeftRail(edge){
     const r=parseFloat(getComputedStyle(work,'::before').borderTopLeftRadius);
     if(!r||!height)return;
@@ -43,18 +73,17 @@ function padFeedback(){
       ink.clearRect(0,0,width,height);
       if(!gap)continue;
       const active=!reduced.matches&&name===side;
-      for(let i=-pairs;i<=pairs;i++){
-        const taper=(1-Math.abs(i)/pairs)**1.12;
-        const y=center+i*gap;
-        const distance=(y-position)/gap;
-        const lift=active?Math.exp(-.5*distance*distance):0;
-        ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
-        ink.beginPath();
-        ink.arc(x,y,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
-        ink.fill();
-      }
+      dotWave(ink,{center,gap,pairs,cross:x,scale,sign:name==='left'?1:-1,
+        position:active?position:null,phase:active?phase:0});
     }
-    if(position!==goal)frame=requestAnimationFrame(paint);
+    if(zoomWidth&&pen){
+      const diff=zoomGoal-zoomPosition;
+      zoomPosition+=reduced.matches||Math.abs(diff)<.1?diff:diff*(1-Math.exp(-dt/38));
+      pen.clearRect(0,0,zoomWidth,26);
+      dotWave(pen,{center:zoomWidth/2,gap:zoomWidth/22,pairs:10,cross:14,sign:-1,
+        position:reduced.matches?null:zoomPosition,phase:reduced.matches?0:zoomPhase,horizontal:true});
+    }
+    if(position!==goal||zoomPosition!==zoomGoal)frame=requestAnimationFrame(paint);
   }
   function drawTicks(edge,y=0){
     // The contact is measured from the canvas top, independent of where a
@@ -62,13 +91,19 @@ function padFeedback(){
     const {center,gap}=edges.find(e=>e.side===edge)||edges[0];
     const half=gap*pairs;
     goal=center+Math.max(-half,Math.min(half,y-center));
-    if(edge!==side||!edge)position=goal;
+    if(edge!==side||!edge){position=goal;phase=0}
+    else phase+=(y-contact)/36;
+    contact=y;
     side=edge;
     if(!frame)frame=requestAnimationFrame(paint);
   }
   reduced.addEventListener('change',()=>{if(!frame)frame=requestAnimationFrame(paint)});
   const observer=new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
+    zoomWidth=zoom.clientWidth;
+    zoom.width=Math.round(zoomWidth*dpr);zoom.height=Math.round(26*dpr);
+    pen?.setTransform(dpr,0,0,dpr,0,0);
+    zoomGoal=zoomPosition=zoomWidth/2;
     width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
     // The keyboard and shortcut row can leave just 24px for the rail.
     const compact=!$('#kbdSheet').inert&&height<78;
@@ -76,7 +111,7 @@ function padFeedback(){
     const gap=Math.min(15,height/(compact?2*pairs+2:13));
     for(const edge of edges){
       const {canvas,ink}=edge,left=edge.side==='left';
-      edge.x=left?15:width-15;edge.center=height/2;edge.gap=gap;
+      edge.x=left?22:width-22;edge.center=height/2;edge.gap=gap;
       if(left)fitLeftRail(edge);
       edge.scale=compact?Math.min(1,edge.gap/7):1;
       canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
@@ -86,7 +121,7 @@ function padFeedback(){
   });
   observer.observe(edges[0].canvas);
   observer.observe(work);
-  return {drawTicks};
+  return {drawTicks,scrub};
 }
 
 export function viewport(send,discardMove,release,inputLease,changed,capabilities=()=>({})){
@@ -354,7 +389,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       scrubbed=true;
       return zoom;
     },
-    set(value){
+    set(value,dx){
+      feedback?.scrub(dx);
       const a=anchor;
       zoom=value;
       x=a.x+(.5-a.u)*(zoom-a.zoom)*a.b.w;
@@ -371,6 +407,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     restore(){
       stopPan();cancelFollow();
       scrubbed=false;
+      if(zoom>1)track.dispatchEvent(new Event('zoomrestore'));
       if(split.dataset.zoom)split.dataset.zoom='1.0×';
       animateFocus(null,true);
     }
@@ -503,7 +540,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function endSwipe(){
-    if(swipe?.edge){
+    if(swipe?.edge&&!scrolling?.glide){
       delete track.dataset.edgeScroll;
       feedback?.drawTicks();
     }
@@ -565,6 +602,9 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
   }
   function stopScroll(){
+    if(scrolling?.edge){
+      delete track.dataset.edgeScroll;feedback?.drawTicks();
+    }
     cancelAnimationFrame(scrollFrame);scrollFrame=0;scrolling=null;
   }
   function flushScroll(now){
@@ -572,11 +612,17 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const s=scrolling;
     if(!s||!controlled||s.lease!==inputLease()||document.hidden)return stopScroll();
     if(s.glide){
-      const dt=Math.max(0,Math.min(34,now-s.glide.time));
-      const decay=Math.exp(-dt/130);
-      s.pending+=s.glide.velocity*130*(1-decay)*5;
+      if(now-s.glide.time>120||now>s.glide.until)return stopScroll();
+      const dt=Math.max(0,now-s.glide.time);
+      const decay=Math.exp(-dt/185);
+      const travel=s.glide.velocity*185*(1-decay);
+      s.pending=Math.max(-480,Math.min(480,s.pending+travel*s.glide.gain));
+      if(s.edge)feedback?.drawTicks(s.edge,s.y+=travel);
       s.glide.velocity*=decay;s.glide.time=now;
-      if(Math.abs(s.glide.velocity)<.045||now>=s.glide.until)s.glide=null;
+      if(Math.abs(s.glide.velocity)<.035){
+        s.glide=null;
+        if(s.edge){delete track.dataset.edgeScroll;feedback?.drawTicks()}
+      }
     }
     const unit=s.fine?1:120;
     const amount=Math.sign(s.pending)*Math.min(4*120/unit,Math.floor(Math.abs(s.pending)/unit));
@@ -591,14 +637,17 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function scrollMove(y,previous,time,axis){
     const d=y-previous;
     if(!d||!authorized())return;
-    const s=scrolling??={lease:gestureLease,fine:capabilities().fineWheel===true,axis,pending:0,velocity:0,at:time};
-    const elapsed=time-s.at;
-    const speed=Math.max(-1.65,Math.min(1.65,d/Math.max(12,elapsed)));
-    if(Math.sign(s.velocity)!==Math.sign(d)){
-      s.pending=0;s.velocity=speed;
-    }else s.velocity=elapsed>85?speed:.68*s.velocity+.32*speed;
+    const s=scrolling??={lease:gestureLease,fine:capabilities().fineWheel===true,axis,edge:swipe?.edge,pending:0,velocity:0,at:start.timeStamp,samples:[]};
+    const elapsed=Math.max(5,time-s.at);
+    if(Math.sign(s.velocity)!==Math.sign(d))s.pending=0;
+    if(Math.sign(s.velocity)!==Math.sign(d)||elapsed>100)s.samples.length=0;
+    s.samples.push({time,d,elapsed});
+    while(s.samples[0].time<time-85)s.samples.shift();
+    const speed=s.samples.reduce((total,p)=>total+p.d,0)/s.samples.reduce((total,p)=>total+p.elapsed,0);
+    s.velocity=Math.max(-2.5,Math.min(2.5,speed));
     s.at=time;
-    s.pending=Math.max(-480,Math.min(480,s.pending+d*5));
+    if(s.edge)s.y=y-swipe.edgeTop;
+    s.pending=Math.max(-480,Math.min(480,s.pending+d*(s.edge?wheelGain(speed):5)));
     if(!scrollFrame)flushScroll(performance.now());
   }
   function liftScroll(time){
@@ -606,7 +655,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!s)return;
     if(!reduceMotion.matches&&time-s.at<85&&Math.abs(s.velocity)>.23){
       const now=performance.now();
-      s.glide={velocity:s.velocity*.68,time:now,until:now+450};
+      s.glide={velocity:s.velocity*.75,gain:s.edge?wheelGain(s.velocity):5,time:now,until:now+760};
       if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
     }
   }
@@ -683,8 +732,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
       const right=$('#edgeWheel').getBoundingClientRect();
       edgeTop=left.top;
-      if(e.clientX<=left.right)edge='left';
-      else if(e.clientX>=right.left)edge='right';
+      if(e.clientX>=16&&e.clientX<=left.right)edge='left';
+      else if(e.clientX<=innerWidth-16&&e.clientX>=right.left)edge='right';
     }
     swipe={line:e.clientY,edge,edgeTop};
     gestureLease=controlled&&inputLease();
@@ -850,6 +899,14 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))cancel()};
   }
   addEventListener('blur',cancel);
+  addEventListener('pagehide',stopScroll);
+  document.addEventListener('visibilitychange',stopScroll);
+  document.addEventListener('pointercancel',stopScroll,true);
+  // Chrome emits a document leave immediately after lifting a non-hovering finger.
+  document.addEventListener('pointerleave',e=>{
+    if(e.pointerType!=='touch'||e.buttons)stopScroll();
+  });
+  reduceMotion.addEventListener('change',stopScroll);
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
     if(aspectMotion)return;

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createCharacter,updateCharacter,sampleCharacter,handPoints,handSide,mouthCurve}
+import {createCharacter,updateCharacter,sampleCharacter,handPoints,handSide,mouthCurve,eyePair}
   from '../src/ui/remote-mobile/hand-rig.js';
 
 const context={width:390,height:844,center:195,radius:74.1,seam:320};
@@ -80,7 +80,7 @@ test('one palm size and safe mirrored shoulder for every source',()=>{
           const p=sampleCharacter(s,ms),h=p.hands[0];
           sizes.add(h.size*h.sx);
           const offset=(h.rootX-center)*(x<center?-1:1);
-          assert.ok(offset>=28&&offset<=Math.min(72,width*.19)+1e-6);
+          assert.ok(offset>=28&&offset<=width/2-58+1e-6);
           if(origin==='picker'&&ms>=160&&ms<=1214)assert.equal(p.eyes.opacity,0);
         }
         if(origin==='picker'){
@@ -157,4 +157,39 @@ test('priority, identity, cancellation and late callbacks only affect their owne
   assert.equal(sampleCharacter(initial(),0).animate,false);
   assert.equal(sampleCharacter(initial({reduced:true}),0).wakeAt,Infinity);
   assert.equal(sampleCharacter(patch(a,{pill:true}),1326).mouth,0);
+});
+
+test('each eye pose is finite, distinct and stays inside the seam',()=>{
+  const names=['neutral','blink','double_blink','curious_peek','sleepy','perk_up','focus_zoom',
+    'wink','happy_arc','look_down','look_up_send','track_gaze','pc_busy_watch','confused',
+    'reconnecting_search','locked_rest'];
+  const signatures=new Set();
+  for(const name of names){
+    const gaze=name==='track_gaze'?{dx:11,dy:4.2}:{};
+    signatures.add(JSON.stringify([62,250,780].map(ms=>eyePair(name,ms,gaze))));
+    for(const gap of [14,18,24,28])for(let t=0;t<=3200;t+=17){
+      for(const p of eyePair(name,t,gaze,gap)){
+        assert.ok(Object.values(p).every(Number.isFinite));
+        const height=Math.min(5,gap/4)*p.scaleY+3.75*p.scaleX*Math.abs(Math.sin(p.tilt*Math.PI/180));
+        assert.ok(Math.abs(p.dy)+height<gap/2,name);
+        assert.ok(p.scaleX>0&&p.scaleY>0&&p.upperLid+p.lowerLid<1);
+      }
+    }
+  }
+  assert.equal(signatures.size,names.length);
+  const [far,near]=eyePair('track_gaze',0,{dx:11,dy:4.2});
+  assert.equal(far.scaleX,.95);assert.equal(near.scaleX,1.07);
+});
+
+test('the search reach stays above the row icon and mirrors the same palm',()=>{
+  const left=select(42,'picker',initial(),{app:{left:26,width:32,top:404,height:32}});
+  const right=select(348);
+  let sweep=0;
+  for(let t=160;t<=1214;t++){
+    const hand=sampleCharacter(left,t).hands[0];
+    assert.equal(hand.size,sampleCharacter(right,t).hands[0].size);
+    assert.equal(hand.rootX,58);
+    sweep=Math.max(sweep,Math.abs(hand.x-hand.rootX));
+  }
+  assert.ok(sweep<26,sweep);
 });

@@ -54,12 +54,20 @@ def picker(browser, folder, theme, search=False):
                 assert -1 < edge < 2, edge
                 root = page.evaluate('''()=>{
                   const c=characterHands,d=devicePixelRatio;
-                  const row=c.getContext('2d').getImageData(0,Math.ceil(rigFrame.hands[0].clip*d),c.width,1).data;
+                  const row=c.getContext('2d').getImageData(0,Math.ceil((rigFrame.hands[0].clip+8)*d),c.width,1).data;
                   const xs=Array.from({length:c.width},(_,i)=>i).filter(i=>row[4*i+3]>180);
                   return (xs[0]+xs.at(-1)+1)/(2*d);
                 }''')
-                assert abs(root-pose['hands'][0]['rootX']) < 2, root
-                assert 26 <= (center-root if search else root-center) <= 74, root
+                # The outer fillet is clipped by the round sheet. Measure the
+                # shaft below it as well as the geometric root and wrist.
+                hand = pose['hands'][0]
+                assert abs(root-hand['rootX']) < 10, root
+                target = app['left'] + app['width']/2
+                expected = max(58,min(center-28,target)) if search else min(332,max(center+28,target))
+                assert hand['rootX'] == expected
+                if search:
+                    assert abs(root-target) < 20
+                assert abs(root-pose['hands'][0]['x']) < 40, (root,target)
                 save(shoot(page), folder, '11-character-left-right', theme)
             if ms == 1214:
                 assert pose['release'] and pose['detached']
@@ -110,6 +118,7 @@ def waiting(browser, folder, theme):
         expect(page.locator('#stage')).to_have_text('')
         expect(page.locator('#stage #hint')).to_be_visible()
         expect(page.locator('#hint')).to_have_css('color','rgb(255, 255, 255)')
+        assert page.evaluate("document.querySelector('#hint path').getAttribute('d')===document.querySelector('#bootArt path').getAttribute('d')")
         assert page.evaluate("getComputedStyle(stage,'::after').content==='none'")
         assert page.locator('#stage circle').evaluate_all('''nodes=>nodes.map(n=>{
           const style=getComputedStyle(n);

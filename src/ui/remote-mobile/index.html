@@ -284,8 +284,9 @@
         <span id="cursorCue" aria-hidden="true" hidden></span>
         <span id="focusReticle" aria-hidden="true" hidden></span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
-        <span id="hint" role="status" aria-label="正在连接画面" hidden><svg viewBox="4 26.5 24 9" fill="currentColor">
-          <circle cx="9.5" cy="31" r="1.48"/><circle cx="16" cy="31" r="1.48"/><circle cx="22.5" cy="31" r="1.48"/>
+        <span id="hint" role="status" aria-label="正在连接画面" hidden><svg viewBox="0 3 32 32" fill="currentColor">
+        <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <g><circle cx="9.5" cy="31" r="1.48"/><circle cx="16" cy="31" r="1.48"/><circle cx="22.5" cy="31" r="1.48"/></g>
         </svg></span>
       </div>
       <nav id="bar" aria-label="画面工具" data-seam-hidden>
@@ -298,7 +299,7 @@
         <button class="icon-button seam-tool" type="button" id="seamFiles" data-open="filesSheet" aria-controls="filesSheet" aria-expanded="false" aria-label="附件"><i data-icon="fileAdd"></i></button>
         <button class="icon-button seam-tool" type="button" id="seamKeys" aria-controls="quickBar" aria-expanded="false" aria-label="快捷键"><i data-icon="shortcuts"></i></button>
         <div id="splitControl">
-          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7 Q14 7 26 7"/></svg></div>
+          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas><svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7 Q14 7 26 7"/></svg></div>
         </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">

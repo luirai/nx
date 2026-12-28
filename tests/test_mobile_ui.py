@@ -117,9 +117,9 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
         canvases = re.findall(r'<canvas\b[^>]*>', html)
-        self.assertEqual(len(canvases), 5)
+        self.assertEqual(len(canvases), 6)
         self.assertCountEqual(re.findall(r'\bid="([^"]+)"', ''.join(canvases)),
-                              ['videoCanvas', 'edgeWheelLeft', 'edgeWheel', 'seamScenery', 'characterHands'])
+                              ['videoCanvas', 'zoomWave', 'edgeWheelLeft', 'edgeWheel', 'seamScenery', 'characterHands'])
         self.assertIn('<div id="videoStage"><canvas id="videoCanvas" hidden>', html)
         self.assertIn('<canvas id="edgeWheelLeft" class="edge-wheel" data-side="left" aria-hidden="true">', html)
         self.assertIn('<canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true">', html)

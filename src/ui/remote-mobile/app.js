@@ -1,6 +1,6 @@
 import {icon} from './icons.js?v=__NXV__';
 import './notifications.js?v=__NXV__';
-import {announcePill,clearPill,surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
+import {character,announcePill,clearPill,surface,scanPairing,motion,segmentedChoice} from './surface.js?v=__NXV__';
 import {render,el,button} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError,
@@ -111,7 +111,11 @@ async function fetchApi(path,data,signal){
   if(!r.ok)throw Object.assign(Error('请求未完成'),{status:r.status});
   return r.json();
 }
+let requestedAccount;
 function status(s){
+  if(requestedAccount&&requestedAccount.epoch===generation&&s.current?.id===requestedAccount.id){
+    requestedAccount=null;character($('#screen')).react('wink');
+  }
   win.suspend(switching||s.switching.active);
   activity(s);
   last=s;
@@ -154,7 +158,10 @@ async function post(path,data){
     if(path==='providers/refresh'){
       if(!r.ok)note(failure(r,'刷新失败'));
     }else if(r.error||!r.ok)note(failure(r));
-    else if(data.id)note(r.alreadyCurrent?'已是当前账号':'已受理切换');
+    else if(data.id){
+      if(!r.alreadyCurrent)requestedAccount={id:data.id,epoch};
+      note(r.alreadyCurrent?'已是当前账号':'已受理切换');
+    }
   }catch(e){if(epoch===generation)note(failure(e,relay?'请确认操作结果':'操作失败'))}
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}

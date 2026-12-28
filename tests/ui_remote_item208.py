@@ -75,7 +75,7 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1, *, enter
                 draw.text((80, 219), 'Workspace overview', font=regular, fill=ink)
                 for i, line in enumerate(['Assets and source files', 'Preview is ready', 'Local connection available']):
                     draw.text((80, 297 + i * 60), line, font=small, fill='#3c526b')
-            for i in range(1, 1000):
+            for i in range(1, 3000):
                 ws.send(packet(image, dict(epoch=target, frameId=i, size=image.size,
                                            overlay=True, protection=0), 960))
                 assert json.loads(ws.recv(timeout=3)) == {'ack': i}
@@ -448,7 +448,7 @@ def check_seam_eyes(browser):
             b.left-a.right>=9 && b.left-a.right<=10 &&
             getComputedStyle(document.querySelector('#screen')).backgroundColor==='rgb(10, 10, 10)';
         }""")
-        expect(eyes.locator('span').first).to_have_css('background-color', 'rgb(242, 242, 242)')
+        assert eyes.locator('span').first.evaluate("e=>getComputedStyle(e,'::after').backgroundColor")== 'rgb(255, 255, 255)'
         scene=page.locator('#seamScenery')
         expect(scene).to_be_visible()
         expect(scene).to_have_css('position','fixed')
@@ -469,7 +469,8 @@ def check_seam_eyes(browser):
           return new DOMMatrix(getComputedStyle(eye).transform).m41;
         }"""
         page.wait_for_function(f'()=>({offset})()>2')
-        assert 2 < page.evaluate(offset) <= 4.51
+        page.wait_for_function(f'()=>({offset})()>=8')
+        assert 8 <= page.evaluate(offset) <= 11.51
         page.wait_for_function(f'()=>({offset})()===0', timeout=3000)
         page.wait_for_function('()=>rigFrame.eyes.blink>.1',timeout=7000)
 
@@ -488,7 +489,7 @@ def check_seam_eyes(browser):
         page.locator('#refresh').evaluate("e=>e.setAttribute('aria-busy','true')")
         expect(eyes).to_have_attribute('data-expression', 'waiting')
         gaze = eyes.locator('.seam-eyes-gaze')
-        expect(gaze).to_have_css('animation-name', 'seam-search')
+        expect(eyes).to_have_attribute('data-pose','reconnecting_search')
         page.wait_for_function(f'()=>({offset})()<-2', timeout=3500)
         page.wait_for_function(f'()=>({offset})()>2', timeout=3500)
         page.locator('#refresh').evaluate("e=>e.removeAttribute('aria-busy')")
@@ -538,7 +539,7 @@ def check_seam_eyes(browser):
         expect(eyes).to_have_css('opacity', '1')
         expect(page.locator('#seamScenery')).to_be_visible()
 
-        expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=27500)
+        expect(eyes).to_have_attribute('data-expression', 'sleep', timeout=96000)
         expect(eyes.locator('.seam-eyes-expression')).to_have_css('animation-name','seam-breathe')
         expect_grip_opacity(page,'1')
         page.wait_for_function("()=>getComputedStyle(document.querySelector('.seam-eyes-lids span'),'::after').opacity>.5")
@@ -667,7 +668,7 @@ def check_landscape_eyes(browser):
         event('End')
 
         tap_seam_eyes(page)
-        expect(eyes).to_have_attribute('data-expression','sleep',timeout=28000)
+        expect(eyes).to_have_attribute('data-expression','sleep',timeout=96000)
         expect_grip_opacity(page,'1')
         page.mouse.move(x+10,y+10)
         expect(eyes).to_have_attribute('data-expression','rest')
