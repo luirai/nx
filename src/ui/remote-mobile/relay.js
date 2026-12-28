@@ -126,12 +126,12 @@ function forgetGrant(credentials) {
 export function useScanGrant(key) {
   active = validKey(key) ? grant(location.pathname, key) : null;
 }
-export async function recoverSavedRoute() {
+export async function recoverSavedRoute(signal) {
   const path = savedRoute();
   if (!path) return null;
   const previous = grant(path, store.get('nx-key:' + location.origin + path));
   try {
-    await sessionRequest(previous, {replacement:route[2]});
+    await sessionRequest(previous, {replacement:route[2],signal});
     return path;
   } catch (error) {
     if (error.unpaired || error.terminal) return null;
@@ -264,6 +264,7 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
       headers,
       body: data ? body : undefined,
     });
+    signal?.throwIfAborted();
     if (r.status === 503) throw Object.assign(Error('电脑暂时离线'), { status: 503 });
     const authorization = r.headers.get('X-NX-Authorization');
     if (r.status === 403 && ['revoked', 'expired'].includes(authorization)) {
@@ -285,6 +286,7 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
       salt,
       credentials,
     );
+    signal?.throwIfAborted();
     const value = JSON.parse(text.decode(raw));
     if (r.status === 403) {
       const error=authorizationError(value, path);
@@ -323,11 +325,46 @@ export function directLabel(){
 function negotiate(control,csrf,retire,fail){
   const pending=new Map();
   let taking=false,peer,dc,timer,beat,closed=false,lane,frame,serial=0,parts=[];
-  let backup,probeTimer,changing=false,leaving;
+  let backup,probeTimer,changing=false,leaving,grace;
+  // Probe before take: the desktop moves the single lease on receipt of take.
+  // Both channels must stay open across two distinct ordered round trips.
+  const health=new WeakMap(),mediaChannels=new WeakMap();
+  function healthy(pc){
+    return pc&&health.get(pc)?.confirmed===2&&mediaChannels.get(pc)?.readyState==='open'&&
+      !['failed','disconnected','closed'].includes(pc.connectionState);
+  }
+  function qualify(pc,ch,media,ready,failed){
+    const state={confirmed:0};
+    health.set(pc,state);
+    function check(){
+      if(health.get(pc)!==state||state.pending||state.confirmed>=2||
+         ch.readyState!=='open'||media.readyState!=='open')return;
+      state.pending=++serial;
+      // DCEP opens can reach the answerer in the opposite order.
+      state.timer=setTimeout(()=>{
+        if(state.pending&&health.get(pc)===state){
+          state.pending=state.confirmed=0;check();
+        }
+      },1000);
+      try{ch.send(JSON.stringify({op:'beat',probe:state.pending}))}catch{failed()}
+    }
+    state.ack=m=>{
+      if(!state.pending||m.probe!==state.pending||media.readyState!=='open')return;
+      clearTimeout(state.timer);state.pending=0;
+      if(++state.confirmed===2){if(healthy(pc))ready();else failed()}
+      else state.timer=setTimeout(check,300);
+    };
+    ch.onopen=media.onopen=check;
+  }
+  function discard(pc){
+    if(!pc)return;
+    clearTimeout(health.get(pc)?.timer);health.delete(pc);mediaChannels.delete(pc);
+    pc.close();
+  }
   function clearBackup(){
     clearTimeout(probeTimer);
     const old=backup;backup=null;
-    if(old){clearInterval(old.beat);old.pc.close()}
+    if(old){clearInterval(old.beat);discard(old.pc)}
   }
   function later(){
     clearBackup();
@@ -335,27 +372,31 @@ function negotiate(control,csrf,retire,fail){
   }
   async function probe(){
     if(closed||live!==api||backup||changing)return;
+    clearTimeout(probeTimer);
     try{
       const pc=new RTCPeerConnection({iceServers:[]});
       const b=backup={pc,lane:lane==='wifi'?'private':'wifi',id:++serial};
       const ch=b.ch=pc.createDataChannel('nx-control-v2');
       b.media=wireMedia(pc);
       ch.binaryType='arraybuffer';
-      ch.onopen=()=>{
+      qualify(pc,ch,b.media,()=>{
         if(backup!==b)return;
         clearTimeout(probeTimer);
-        b.beat=setInterval(()=>{if(ch.readyState==='open')ch.send('{"op":"beat"}')},900);
-      };
+        b.beat=setInterval(()=>{
+          try{if(ch.readyState==='open')ch.send('{"op":"beat"}')}catch{if(backup===b)later()}
+        },900);
+      },()=>{if(backup===b)later()});
       ch.onclose=ch.onerror=()=>{if(backup===b)later()};
       ch.onmessage=e=>{
         if(backup!==b)return;
         const m=JSON.parse(text.decode(e.data));
+        if(m.op==='beat')return health.get(pc)?.ack(m);
         if(m.op==='switch'&&!changing)retry();
         if(m.op==='switched'&&changing){
           clearTimeout(timer);clearInterval(b.beat);clearInterval(beat);
           const old=peer;
           peer=pc;dc=ch;lane=b.lane;backup=null;changing=false;
-          old?.close();
+          discard(old);
           wire(pc,ch);
           beat=setInterval(()=>send({op:'beat'}),900);
           if(leaving)send({op:'control',body:leaving});
@@ -374,15 +415,18 @@ function negotiate(control,csrf,retire,fail){
   function stop(){
     clearBackup();
     clearTimeout(timer);clearInterval(beat);
-    const old=peer;peer=dc=null;old?.close();
+    clearTimeout(grace);grace=null;
+    const old=peer;peer=dc=null;discard(old);
     if(live===api)live=null;
     for(const item of pending.values())item.finish();
     pending.clear();
   }
   function retry(){
     if(closed||changing)return;
-    if(live===api&&backup?.ch.readyState==='open'&&backup.media.readyState==='open'){
+    clearTimeout(grace);grace=null;
+    if(live===api&&backup?.ch.readyState==='open'&&healthy(backup.pc)){
       changing=true;
+      control.onroutesuspend?.();
       clearInterval(beat);
       // Keep the frame facade until the replacement can acknowledge leave.
       // Discard incomplete bytes and never replay an input on the new route.
@@ -394,12 +438,12 @@ function negotiate(control,csrf,retire,fail){
       return;
     }
     if(live===api||taking){
-      retryAt=Date.now()+3000;nextLane=lane==='wifi'?'private':'wifi';
-      api.close();fail();return;
+      retryAt=Date.now()+30000;nextLane=lane==='wifi'?'private':'wifi';
+      api.close();fail('direct_control');return;
     }
     stop();
     control.send(JSON.stringify({type:'direct-stop'}));
-    timer=setTimeout(()=>start(lane==='wifi'?'private':'wifi'),lane==='wifi'?300:20000);
+    timer=setTimeout(()=>start(lane==='wifi'?'private':'wifi'),lane==='wifi'?300:30000);
   }
   function send(msg){
     if(changing)return false;
@@ -414,6 +458,7 @@ function negotiate(control,csrf,retire,fail){
   function receive(bytes){
     if(bytes[0]!==0){
       const data=text.decode(bytes),m=JSON.parse(data);
+      if(m.op==='beat')return health.get(peer)?.ack(m);
       if(m.op==='ready'){
         if(live||control.readyState!==1)return retry();
         clearTimeout(timer);
@@ -454,19 +499,49 @@ function negotiate(control,csrf,retire,fail){
   function wire(pc,ch){
       ch.onmessage=e=>{
         if(pc!==peer||changing)return;
-        try{receive(new Uint8Array(e.data))}catch{retry()}
+        const bytes=new Uint8Array(e.data);
+        try{receive(bytes)}catch{if(bytes[0]===0)loseFrame();else retry()}
       };
       ch.onclose=ch.onerror=()=>{if(pc===peer)retry()};
-      pc.onconnectionstatechange=()=>{if(pc===peer&&['failed','disconnected'].includes(pc.connectionState))retry()};
+      pc.onconnectionstatechange=()=>{
+        if(pc!==peer||changing)return;
+        if(pc.connectionState==='disconnected'){
+          if(grace)return;
+          grace=setTimeout(()=>{
+            grace=null;
+            if(pc===peer&&pc.connectionState==='disconnected')retry();
+          },1200);
+          if(live===api)send({op:'beat'});
+        }else{
+          clearTimeout(grace);grace=null;
+          if(['failed','closed'].includes(pc.connectionState))retry();
+        }
+      };
+  }
+  function loseFrame(){
+    parts=[];
+    frame?.close({reason:'direct_media'});
   }
   function wireMedia(pc){
     const media=pc.createDataChannel('nx-media-v1');
+    mediaChannels.set(pc,media);
     media.binaryType='arraybuffer';
     media.onmessage=e=>{
-      if(pc!==peer||changing)return;
-      try{receive(new Uint8Array(e.data))}catch{parts=[]}
+      if(pc!==peer||changing||mediaChannels.get(pc)!==media)return;
+      const bytes=new Uint8Array(e.data);
+      try{if(bytes[0]===0)receive(bytes)}catch{loseFrame()}
     };
-    media.onclose=media.onerror=()=>{if(pc===peer&&!changing)retry()};
+    media.onclose=media.onerror=()=>{
+      if(mediaChannels.get(pc)!==media)return;
+      mediaChannels.delete(pc);
+      try{media.close()}catch{}
+      if(pc===backup?.pc){if(!changing)later();return}
+      if(pc!==peer||changing)return;
+      if(live!==api&&!taking){retry();return}
+      // Existing desktops can also carry frames on the ordered channel.
+      // Recreate the dedicated channel once per new frame binding.
+      loseFrame();
+    };
     return media;
   }
   async function start(next){
@@ -478,11 +553,12 @@ function negotiate(control,csrf,retire,fail){
       const ch=dc=pc.createDataChannel('nx-control-v2');
       const media=wireMedia(pc);
       ch.binaryType='arraybuffer';
-      ch.onopen=media.onopen=()=>{
+      qualify(pc,ch,media,()=>{
         if(pc!==peer||taking||ch.readyState!=='open'||media.readyState!=='open')return;
+        if(document.hidden)return retry();
         taking=true;send({op:'take',csrf});
         if(pc===peer)beat=setInterval(()=>send({op:'beat'}),900);
-      };
+      },retry);
       wire(pc,ch);
       timer=setTimeout(retry,5500);
       const offer=await pc.createOffer();
@@ -492,9 +568,10 @@ function negotiate(control,csrf,retire,fail){
   }
   const api={
     get lane(){return lane},
+    prepare(){if(live===api&&!backup&&!changing)probe()},
     recover(){
       if(changing)return true;
-      if(backup?.ch.readyState!=='open'||backup?.media.readyState!=='open')return false;
+      if(backup?.ch.readyState!=='open'||!healthy(backup.pc))return false;
       retry();return true;
     },
     get taking(){return taking&&!closed},
@@ -525,6 +602,9 @@ function negotiate(control,csrf,retire,fail){
     },
     frames(){
       frame?.close();
+      if(peer&&!changing&&!mediaChannels.has(peer)){
+        try{wireMedia(peer)}catch{} // ordered fallback until the next attach
+      }
       let first=true;
       const id=++serial;
       const f=frame={id,readyState:0,routeGeneration:control.routeGeneration,
@@ -552,6 +632,9 @@ function negotiate(control,csrf,retire,fail){
   timer=setTimeout(()=>start(nextLane),Math.max(0,retryAt-Date.now()));
   return api;
 }
+// Separate cipher sequences. Yield between media decryptions when control
+// is queued, never reorder or skip a ciphertext within either sequence.
+let controlWork=0;
 export function channel(path) {
   if(path==='frames'&&live)return live.frames();
   const ws = new WebSocket(base.replace(/^https:/, 'wss:') + 'v2/' + path);
@@ -564,12 +647,13 @@ export function channel(path) {
     pending = 0,
     waiting = 0,
     waitingBytes = 0;
-  const fail = () => {
-    if(client.readyState===3)return;
+  const fail = reason => {
+    if(client.readyState===3||retired&&reason!=='direct_control')return;
+    if(!['direct_control','receive_overload','send_overload'].includes(reason))reason='transport';
     client.close();
-    client.onclose?.({code:1006,side:path,routeGeneration:client.routeGeneration,reason:'transport'});
+    client.onclose?.({code:1006,side:path,routeGeneration:client.routeGeneration,reason});
   };
-  let direct,csrf,retired=false,waitingLeave;
+  let direct,csrf,retired=false,closing=false,waitingLeave;
   const client = {
     readyState: 0,
     routeGeneration:0,
@@ -577,6 +661,7 @@ export function channel(path) {
       ++client.routeGeneration;
       client.onroutechange?.({routeGeneration:client.routeGeneration});
     },
+    prepareDirect(){direct?.prepare()},
     recoverDirect(){return retired&&direct?.recover()},
     close() {
       direct?.close();
@@ -584,7 +669,7 @@ export function channel(path) {
       ws.close();
     },
     send(value) {
-      if(client.readyState!==1)return false;
+      if(closing||client.readyState!==1)return false;
       if(retired)return direct.command(value);
       const body=JSON.parse(value),type=body.type;
       if(path==='control'&&type==='leave')waitingLeave=value;
@@ -592,7 +677,7 @@ export function channel(path) {
       if(path==='control'&&tx===0&&!csrf)csrf=body.csrf;
       if((lowPriority(type)||input(body))&&(pending>=4||ws.bufferedAmount>65536))return false;
       if(pending>=24&&!releases(type)&&!lifecycle(body))return false;
-      if(pending>=32||ws.bufferedAmount>1024*1024){fail();return false}
+      if(pending>=32||ws.bufferedAmount>1024*1024){fail('send_overload');return false}
       pending++;
       const at = Date.now();
       out = out
@@ -601,7 +686,7 @@ export function channel(path) {
             if(client.readyState!==1||retired)return;
             if(lowPriority(type)&&(Date.now()-at>1500||ws.bufferedAmount>65536))return;
             const b=await crypt('up|' + context, tx++, utf.encode(value), 'encrypt');
-            if(client.readyState===1&&!retired)ws.send(b);
+            if(client.readyState===1&&!retired&&!closing)ws.send(b);
           }finally{pending--}
         })
         .catch(fail);
@@ -611,25 +696,36 @@ export function channel(path) {
   ws.onclose = event => {
     if(client.readyState===3||retired||direct?.taking&&event.code!==4009)return;
     if(cloudFrames===client)cloudFrames=null;
+    closing=true;
     direct?.close();
-    client.readyState = 3;
-    client.onclose?.({code:event.code,reason:event.reason,wasClean:event.wasClean,side:path,routeGeneration:client.routeGeneration});
+    const finish=()=>{
+      if(client.readyState===3)return;
+      client.readyState=3;
+      client.onclose?.({code:event.code,reason:event.reason,wasClean:event.wasClean,side:path,routeGeneration:client.routeGeneration});
+    };
+    if(path!=='control'||event.code===4009)return finish();
+    // The last encrypted record may be a revocation. Fence input at once,
+    // then drain the ordered decryptions before deciding whether to reconnect.
+    client.onroutesuspend?.();
+    incoming.then(finish,finish);
   };
   ws.onmessage = (e) => {
-    if(retired)return;
+    if(closing||retired||client.readyState===3)return;
     waitingBytes+=e.data.byteLength;
-    if (++waiting > (path==='frames'?36:8)||waitingBytes>(path==='frames'?FRAME_BYTES+4096:262144))return fail();
+    if (++waiting > (path==='frames'?36:96)||waitingBytes>(path==='frames'?FRAME_BYTES+4096:524288))return fail('receive_overload');
+    if(path==='control')controlWork++;
     incoming = incoming
       .then(async () => {
         waiting--;
         waitingBytes-=e.data.byteLength;
-        if (client.readyState === 3) return;
+        if(path==='frames'&&controlWork)await new Promise(resolve=>setTimeout(resolve,0));
+        if (client.readyState === 3||retired) return;
         if (!context) {
           if (e.data.byteLength !== 16) return fail();
           context = '/v2/' + path + '|' + pack(new Uint8Array(e.data));
           client.readyState = 1;
           if(path==='frames')cloudFrames=client;
-          client.onopen?.();
+          if(!closing)client.onopen?.();
           return;
         }
         const data=e.data;
@@ -637,6 +733,11 @@ export function channel(path) {
         if(client.readyState!==1||retired)return;
         if(path==='control'){
           const m=JSON.parse(text.decode(b));
+          if(closing){
+            if(m.type==='busy'||m.type==='revoked'||m.stopped||m.note==='stopped'||m.mediaProtected)
+              client.onmessage?.({data:text.decode(b),routeGeneration:client.routeGeneration});
+            return;
+          }
           if(m.type==='released'&&m.left)waitingLeave=null;
           if(m.type==='direct-answer'){direct?.answer(m);return}
           if(m.directControl===false&&direct){direct.close();direct=null}
@@ -650,7 +751,8 @@ export function channel(path) {
         if (client.readyState === 1)
           client.onmessage?.({data:path==='frames'?b:text.decode(b),routeGeneration:client.routeGeneration});
       })
-      .catch(fail);
+      .catch(fail)
+      .finally(()=>{if(path==='control')controlWork--});
   };
   return client;
 }

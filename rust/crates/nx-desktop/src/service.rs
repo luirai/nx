@@ -2242,6 +2242,19 @@ impl Service {
             || self.panel_media().is_some_and(|media| media.scrolling())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn mobile_environment_changed(&mut self) {
+        if !self.mobile.as_ref().is_some_and(|mobile| mobile.enabled) {
+            return;
+        }
+        self.mobile_retry_at = Some(std::time::Instant::now());
+        self.relay_retry_at = None;
+        let now = self.mobile_now();
+        if let (Some(link), Some(mobile)) = (&mut self.relay_task, &self.mobile) {
+            link.probe_route(mobile, now);
+        }
+    }
+
     /// Drain the bounded listener queue and relay link on the service's
     /// owning thread. Safe to call from a background poll before any bridge
     /// dispatch has initialized the mobile state.
@@ -2305,7 +2318,7 @@ impl Service {
         self.poll_relay(&mut mobile, now, unlocked, identity_changed);
         #[cfg(not(windows))]
         if identity_changed {
-            mobile.revoke_control();
+            mobile.stop_control();
         }
         for _ in 0..4 {
             let Some((incoming, mode, origin)) =
@@ -2435,6 +2448,7 @@ impl Service {
         link.client.set_routes(routes);
         for _ in 0..8 {
             let Some(record) = link.receive() else { break };
+            link.observed_reply();
             let values = record.as_array().unwrap_or_default();
             let op = values.first().and_then(Json::as_str);
             if op == Some("ready") {
@@ -2477,7 +2491,7 @@ impl Service {
         if self.direct_session.is_none() {
             self.direct_session = link.client.promote();
         }
-        if link.poll_media() && link.sync_slots(mobile, now) {
+        if !link.probe_expired() && link.sync_slots(mobile, now) && link.poll_media() {
             self.relay_task = Some(link);
         } else {
             if self.direct_session.is_none() {
@@ -2501,7 +2515,7 @@ impl Service {
             return;
         }
         if let Some(mobile) = self.mobile.as_mut() {
-            mobile.revoke_control();
+            mobile.stop_control();
         }
     }
 
@@ -2703,7 +2717,7 @@ impl Service {
                     }
                     persist_state = true;
                 }
-                "stop" => mobile.revoke_control(),
+                "stop" => mobile.stop_control(),
                 "pair" => {
                     mobile.cancel();
                     self.mobile_pair = None;

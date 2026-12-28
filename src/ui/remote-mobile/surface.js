@@ -279,15 +279,16 @@ function dynamicPill(actor){
     // In landscape keep the badge within reach of the vertical divider.
     sideBySide=surface===pad&&bounds!==page&&grip.height>0;
     const writing=composing();
-    const paper=writing?(sideBySide?$('#stage'):bar).getBoundingClientRect():null;
+    const paper=writing?pad.getBoundingClientRect():null;
     const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
     island.toggleAttribute('data-peel',writing);
     if(!writing)delete island.dataset.compact;
     if(writing){
-      island.toggleAttribute('data-compact',!sideBySide&&page.height<300);
+      island.toggleAttribute('data-compact',paper.height<62);
 
       island.style.setProperty('--island-x',paper.left-page.left+paper.width/2+'px');
-      island.style.setProperty('--island-y',(sideBySide?paper.bottom-page.top-12:Math.min(paper.top-page.top+10,Math.max(page.height<300?34:57,paper.top-page.top-23)))+'px');
+      // Anchor inside the touchpad below the editor in either orientation.
+      island.style.setProperty('--island-y',Math.min(page.height,paper.top-page.top+Math.min(paper.height,68))+'px');
       island.style.setProperty('--island-max',Math.max(0,Math.min(292,paper.width-40))+'px');
       return;
     }
@@ -295,7 +296,7 @@ function dynamicPill(actor){
     // Keep status and recovery text clear of both the caret and the eyes.
     let y=landing?bounds.top-82:grip.height&&(surface!==pad||sideBySide)?grip.top+grip.height/2-2:bounds.top+12;
     island.style.setProperty('--island-x',center-page.left+'px');
-    const top=Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
+    const top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
     island.style.setProperty('--island-y',top+'px');
     island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-56))+'px');
   }
@@ -1025,7 +1026,7 @@ function seamEyes(actor){
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
   const mouth=$('#seamMouth path'),trayMouth=$('#filmstripTray .sh-handle path');
   const sky=seamWorld(gaze,bar,queueLayout,actor);
-  const card=$('#stateCard'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
+  const refresh=$('#refresh'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusZoom'),hint=$('#secondaryHint');
   let visible=false,dragging=false,wide,gap,centerX,centerY,tap,sleepTimer,shyTimer,asleep=false;
   let dx=0,dy=0,scale=1,smile=0,curve=0,light=0;
   function draw({eyes:e,mouth:value,mode}){
@@ -1056,7 +1057,7 @@ function seamEyes(actor){
     draw({mode:actor.mode,eyes:{dx:0,dy:0,lid:1,blink:0,smile:0,light:0},mouth:0});
   }
   function reflectExpression(){
-    const waiting=!card.hidden||!home.classList.contains('live');
+    const waiting=refresh.hasAttribute('aria-busy')||!home.classList.contains('live');
     const squint=hint.classList.contains('show')||trackpad.classList.contains('drag-on');
     const expression=!visible||reducedMotion.matches?'rest':
       bar.dataset.pillMood==='lock'?'locked':
@@ -1122,7 +1123,7 @@ function seamEyes(actor){
   bar.addEventListener('seamlayout',queueLayout);
   bar.addEventListener('seamoffset',e=>sky.offset(e.detail));
   const expressions=new MutationObserver(reflectExpression);
-  for(const node of [home,trackpad,focus,hint,card,bar])expressions.observe(node,{attributeFilter:['class','hidden','data-pill-mood']});
+  for(const node of [home,trackpad,focus,hint,refresh,bar])expressions.observe(node,{attributeFilter:['class','hidden','aria-busy','data-pill-mood']});
   document.addEventListener('fullscreenchange',queueLayout);
   const passive={passive:true,capture:true};
   function look(event){
@@ -1461,7 +1462,7 @@ export function directory(select,command,actor){
   // Keep the very same controls on the landing page and in the switcher.
   // This way selection, refresh, permissions and search always share a catalogue.
   const page=$('#screen'),home=$('#windowHome'),tray=$('#filmstripTray'),pick=$('#pick');
-  const refresh=$('#refresh'),state=$('#stateCard'),handle=tray.querySelector('.sh-handle');
+  const refresh=$('#refresh'),handle=tray.querySelector('.sh-handle');
   const controls=el('window-filters'),wheel=el('app-wheel'),track=el('app-track');
   const searchDock=el('window-search-dock'),searchPanel=el('window-search-panel');
   const caption=el('app-caption'),results=el('win-index');
@@ -1533,9 +1534,9 @@ export function directory(select,command,actor){
     if(landing){
       const apps=$('#appList');
       apps.before(searchDock);
-      apps.append(controls,state,list);
+      apps.append(controls,list);
     }else{
-      tray.append(searchDock,controls,state,list);
+      tray.append(searchDock,controls,list);
     }
     if(changing){
       if(sharedArch){

@@ -485,13 +485,13 @@ def check_seam_eyes(browser):
         event('End')
         expect(eyes).to_have_attribute('data-expression', 'rest')
 
-        page.locator('#stateCard').evaluate('card=>card.hidden=false')
+        page.locator('#refresh').evaluate("e=>e.setAttribute('aria-busy','true')")
         expect(eyes).to_have_attribute('data-expression', 'waiting')
         gaze = eyes.locator('.seam-eyes-gaze')
         expect(gaze).to_have_css('animation-name', 'seam-search')
         page.wait_for_function(f'()=>({offset})()<-2', timeout=3500)
         page.wait_for_function(f'()=>({offset})()>2', timeout=3500)
-        page.locator('#stateCard').evaluate('card=>card.hidden=true')
+        page.locator('#refresh').evaluate("e=>e.removeAttribute('aria-busy')")
         expect(eyes).to_have_attribute('data-expression', 'rest')
         expect(gaze).to_have_css('animation-name','none')
 

@@ -541,6 +541,9 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             {
                 let (power, opened) = window::quota_environment();
                 let changed = crate::service::take_network_change();
+                if power == Some(true) || changed && power != Some(false) {
+                    self.bridge.service_mut().mobile_environment_changed();
+                }
                 if power.is_some() || changed || opened {
                     self.bridge
                         .service_mut()

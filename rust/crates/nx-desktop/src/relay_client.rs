@@ -367,32 +367,36 @@ impl<C: Counters> Client<C> {
         ) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut closed = Vec::new();
+        // Per-channel cipher order is strict. Drain independent control
+        // replies before encrypting any potentially large video fragment.
         for (&id, channel) in &mut self.channels {
-            if channel.rx == 0 {
+            if channel.rx == 0 || !channel.control {
                 continue;
             }
-            if channel.control {
-                if let Some(status) = channel
-                    .connection
-                    .as_ref()
-                    .filter(|_| channel.auth.live())
-                    .and_then(|channel| {
-                        channel
-                            .pending_status()
-                            .or_else(|| channel.pending_notification())
-                    })
-                {
-                    let slot = self
-                        .slots
-                        .get(&channel.slot)
-                        .ok_or(io::ErrorKind::InvalidData)?;
-                    let bytes = status.to_bytes().map_err(io::Error::other)?;
-                    let boxed = channel
-                        .encrypt(slot, &bytes)
-                        .map_err(|_| io::ErrorKind::InvalidData)?;
-                    send(data_record(id, boxed), None)?;
-                    channel.tx += 1;
-                }
+            if let Some(status) = channel
+                .connection
+                .as_ref()
+                .filter(|_| channel.auth.live())
+                .and_then(|channel| {
+                    channel
+                        .pending_status()
+                        .or_else(|| channel.pending_notification())
+                })
+            {
+                let slot = self
+                    .slots
+                    .get(&channel.slot)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let bytes = status.to_bytes().map_err(io::Error::other)?;
+                let boxed = channel
+                    .encrypt(slot, &bytes)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                send(data_record(id, boxed), None)?;
+                channel.tx += 1;
+            }
+        }
+        for (&id, channel) in &mut self.channels {
+            if channel.rx == 0 || channel.control {
                 continue;
             }
             let Some(connection) = &channel.connection else {
@@ -476,7 +480,7 @@ impl<C: Counters> Client<C> {
                     } else {
                         channel
                             .auth
-                            .protected()
+                            .close_status()
                             .and_then(|status| status.to_bytes().ok())
                     };
                     if let Some(boxed) = status
@@ -1212,7 +1216,7 @@ impl<C: Counters> Client<C> {
 
     fn revoke(&mut self, mobile: &mut Mobile) {
         self.reset_carrier();
-        mobile.revoke_control();
+        mobile.stop_control();
     }
 
     fn reset_carrier(&mut self) {

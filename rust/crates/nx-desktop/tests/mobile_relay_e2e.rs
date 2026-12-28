@@ -467,6 +467,15 @@ mod service_regressions {
     }
 
     #[test]
+    fn duplicate_ready_cannot_reset_a_live_relay_epoch() {
+        let mut client = Client::new("https://relay.example.invalid".into(), encode(&[11; 16]), MemoryCounters);
+        let ready = Json::Array(vec![Json::from("ready"), Json::from(encode(&[9; 16]))]);
+        client.ready(&ready).unwrap();
+        assert!(client.ready(&ready).is_err());
+        assert!(client.is_ready());
+    }
+
+    #[test]
     fn identity_changed_revokes_active_relay_control() {
         const ORIGIN: &str = "https://relay.example.invalid";
         let host = encode(&[11; 16]);
@@ -552,6 +561,7 @@ mod service_regressions {
         let opened = wire.sent.last().unwrap().as_array().unwrap().to_vec();
         assert_eq!(opened.first().and_then(Json::as_str), Some("data"));
 
+        let sent_before = wire.sent.len();
         let epoch = state.epoch();
         client.identity_changed(&mut state);
         assert_ne!(state.epoch(), epoch);
@@ -560,6 +570,10 @@ mod service_regressions {
         assert!(client
             .service_one(&mut wire, &mut state, &mut desktop, 105)
             .unwrap());
+        assert_eq!(wire.sent.len(), sent_before + 2);
+        let terminal = wire.sent[sent_before].as_array().unwrap();
+        assert_eq!(terminal.first().and_then(Json::as_str), Some("data"));
+        assert_eq!(terminal.get(1).and_then(Json::as_i64), Some(3));
         let stale = wire.sent.last().unwrap().as_array().unwrap();
         assert_eq!(stale.first().and_then(Json::as_str), Some("close"));
         assert_eq!(stale.get(1).and_then(Json::as_i64), Some(3));

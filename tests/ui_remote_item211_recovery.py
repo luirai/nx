@@ -14,6 +14,49 @@ def sample(page):
     return shoot(page).resize((390, 844))
 
 
+def media_cycles(browser, rounds=30):
+    """Measure one fresh attach per isolated tab with the fixture peer on loopback."""
+    times = []
+    for index in range(rounds):
+        ctx, page, errors = setup(browser, 'light')
+        try:
+            stage(page)
+            code = [1001, 1006, 1011, 1013, 4009][index % 5]
+            page.evaluate("""code=>{
+              window.old=ctl;window.begin=performance.now();window.stale=media;
+              window.oldClaim=commands.find(m=>m.type==='acquire');
+              media.onclose({code,side:'frames'});
+              deliver({...oldClaim,type:'acquired',state:'CONTROLLING',leaseId:'retired'});
+              if(!keyboard.disabled||!videoCanvas.hidden||hint.hidden)throw Error('frame not fenced');
+            }""", code)
+            page.wait_for_function('()=>hello.media_epoch===2')
+            page.evaluate("""async()=>{
+              const chunks=await records({id:2,mediaEpoch:1});
+              for(const data of chunks)await stale.onmessage({data});
+              if(!keyboard.disabled||!videoCanvas.hidden)throw Error('retired picture or input');
+              await feed(await records({id:1,epoch:12}));
+              window.paint=performance.now()-begin;
+            }""")
+            page.wait_for_function("()=>commands.filter(m=>m.type==='acquire').length===2")
+            times.append(page.evaluate("""code=>{
+              const claim=commands.filter(m=>m.type==='acquire').at(-1);
+              if(!keyboard.disabled||claim.media_epoch!==2||claim.windowId!=='editor'||!claim.automatic)
+                throw Error('stale lease or wrong claim');
+              deliver({...claim,type:'acquired',state:'CONTROLLING',revision:2,leaseId:'fresh',inputAck:'lease-v1'});
+              if(ctl!==old||keyboard.disabled||videoCanvas.hidden||!hint.hidden||
+                 commands.some(m=>['text','key','tap','leave'].includes(m.type))||
+                 !__nxRemoteDiag.snapshot().some(e=>e.role==='frames'&&e.code===code))
+                throw Error('control recovery or duplicate input');
+              return [paint,performance.now()-begin];
+            }""",code))
+            assert not errors, errors
+        finally:
+            ctx.close()
+    p95 = [round(sorted(values)[math.ceil(rounds*.95)-1]) for values in zip(*times)]
+    print('Synthetic frames-only cycles', rounds, 'P95 ms to paint and control', p95)
+    assert p95[0] <= 3000 and p95[1] <= 5000
+
+
 def proof_timeout(browser):
     ctx, page, errors = setup(browser, 'light')
     try:
@@ -70,8 +113,8 @@ def composer(browser, output):
                         return Math.max(0,Math.min(a.right,v.right)-Math.max(a.left,v.left))*
                           Math.max(0,Math.min(a.bottom,v.bottom)-Math.max(a.top,v.top));
                       };
-                      return [v.width,b.width,Math.min(b.bottom-e.top,b.right-e.left),
-                        ...[hint,stateCard,inputUpdate,controlBusy,focusZoom].map(overlap)];
+                      return [v.width,b.width,Math.min(b.bottom-e.top,b.right-e.left,e.bottom-b.top),
+                        document.querySelectorAll("#stateCard,#controlBusy,#inputUpdate").length,...[hint,dynamicPill,focusZoom].map(overlap)];
                     }""")
                     assert stats[0] > 0 and stats[1] > 40 and stats[2] <= .1 and not any(stats[3:]), stats
                     if width == 390 and h == height:
@@ -228,3 +271,4 @@ if __name__ == '__main__':
         composer(chrome, folder)
         switching(chrome, folder)
         sheets(chrome, folder)
+        media_cycles(chrome)

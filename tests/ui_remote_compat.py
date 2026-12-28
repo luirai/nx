@@ -64,18 +64,19 @@ def check(browser, case, width=390, height=844):
             print(case,width,'blocked wire',wire(),flush=True)
             assert wire()==[]
             assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
-            assert p.is_hidden('#inputBar') and p.is_hidden('#systemText')
-            assert '更新' in p.inner_text('#inputUpdate') and not p.is_visible('#notice')
-            assert p.eval_on_selector('#inputUpdate','b=>b.scrollWidth<=b.clientWidth')
+            assert p.is_disabled('#openEditor') and p.is_hidden('#systemText')
+            assert '更新' in p.inner_text('#dynamicPill') and not p.is_visible('#notice')
+            assert p.eval_on_selector('#dynamicPill','b=>b.scrollWidth<=b.clientWidth')
             p.tap('#trackpad')
             p.wait_for_timeout(240)
             assert wire()==[('tap','left')],wire()
             start=len(host.messages)
             mode[0]='new'
             p.tap('#pick')
-            p.tap('.fs-card[data-target=second]')
+            p.tap('#choices .app-slide[aria-label*="个屏幕"]')
+            p.tap('#choices [data-target=second]')
             p.wait_for_selector('#keyboard:enabled')
-            assert not p.is_visible('#inputUpdate') and wire()==[]
+            assert not p.is_visible('#dynamicPill:has-text("直输停用")') and wire()==[]
             type_ab()
             p.wait_for_timeout(300)
             assert wire()==[('text','a'),('text','b')]
@@ -115,14 +116,15 @@ def check(browser, case, width=390, height=844):
                             if p.evaluate('ctl!==oldCtl&&ctl.readyState===1'):break
                             p.wait_for_timeout(100)
                         else:raise AssertionError('no new control socket')
-                        if not p.is_visible('#inputUpdate'):
+                        if not p.is_visible('#dynamicPill:has-text("直输停用")'):
                             if not p.is_visible('#choices'):
                                 p.tap('#pick')
                             p.tap('#choices [data-target=fixture]')
                     else:
                         p.tap('#pick')
-                        p.tap('.fs-card[data-target=second]')
-                    p.wait_for_selector('#inputUpdate:visible')
+                        p.tap('#choices .app-slide[aria-label*="个屏幕"]')
+                        p.tap('#choices [data-target=second]')
+                    p.wait_for_selector('#dynamicPill:visible:has-text("直输停用")')
                     assert p.is_disabled('#keyboard') and len(wire())==2
         p.close()
         print('PASS',case,width,height,flush=True)

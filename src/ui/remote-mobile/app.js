@@ -203,7 +203,7 @@ function listComputers(){
       // Closing the sheet would itself navigate through the sheet history
       // and could cancel the host switch. Retire input at document exit.
       addEventListener('pagehide',()=>{
-        sessionWanted=false;
+        sessionWanted=false;cancelRecovery();cancelProbe();
         ++generation;
         win.stopFiles();
         win.forgetDrafts();
@@ -243,22 +243,31 @@ function showPermission(){
 let generation=0,received=0,checking=false,stoppedSession,sessionWanted=false,retryCount=0;
 let busy=false,takeover=false,probe,probeSerial=0;
 const ownership=typeof BroadcastChannel==='function'?new BroadcastChannel('nx-mobile-control'):null;
-const busyCard=$('#controlBusy');
+let recovery;
+function cancelRecovery(){
+  clearTimeout(retry);
+  recovery?.abort();
+  recovery=null;
+}
 function setBusy(value){
   busy=value;
-  busyCard.hidden=!value;
-  if(!value)delete busyCard.dataset.peer;
+  if(!value){
+    clearPill('busy');delete $('#dynamicPill').dataset.peer;return;
+  }
+  takeover=false;
+  announcePill({kind:'connection',key:'busy',persistent:true,text:'已在另一页面控制 · 点击接管',
+    onActivate:event=>{
+      if(!busy||!event?.isTrusted||lifecycleHidden())return;
+      setBusy(false);takeover=true;recover();
+    }});
 }
 if(ownership)ownership.onmessage=({data})=>{
-  if(busy&&data==='controlling')busyCard.dataset.peer='true';
-};
-$('#takeover').onclick=()=>{
-  if(!busy)return;
-  setBusy(false);takeover=true;recover();
+  if(busy&&data==='controlling')$('#dynamicPill').dataset.peer='true';
 };
 function cancelProbe(){clearTimeout(probe?.timer);probe=null}
 function retryControl(){
-  if(busy||document.hidden||navigator.onLine===false)return;
+  clearTimeout(retry);
+  if(busy||!sessionWanted||lifecycleHidden())return;
   const delay=Math.min(8000,500*2**Math.min(retryCount++,4));
   retry=setTimeout(recover,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
 }
@@ -310,7 +319,7 @@ function disconnect(s,again,preserve=again){
   if(s!==ws)return;
   win.stopFiles();
   win.resetNotifications();
-  cancelProbe();
+  cancelProbe();cancelRecovery();
   ++generation;
   listRequests?.reset();
   if(online&&preserve)win.connection?.(true);
@@ -322,7 +331,7 @@ function disconnect(s,again,preserve=again){
   controllable=false;showPermission();
   showRoute();$('#link').classList.remove('live');
   if(last&&session)status(last);
-  if(again&&!document.hidden){
+  if(again&&!lifecycleHidden()){
     if($('#screen').hidden)boot.show('network');
     else note('正在重连电脑…',true);
     retryControl();
@@ -336,16 +345,18 @@ function connect(){
   const identity=session,epoch=generation;
   const current=()=>s===ws&&session===identity&&generation===epoch;
   listRequests=listRecovery(()=>current()&&!document.hidden&&stoppedSession!==identity.csrf);
-  let overflow=false,lastErrorAt=0,lastRoute=route();
+  let overflow=false,lastErrorAt=0,stableAt=0;
   received=Date.now();
+  s.onroutesuspend=()=>{
+    if(!current())return;
+    cancelProbe();
+    win.transport(false);
+  };
   s.onroutechange=event=>{
     if(!current()||event?.routeGeneration!==undefined&&event.routeGeneration!==s.routeGeneration)return;
     cancelProbe();
     received=Date.now();
     win.transport(false);win.transport(true);
-    const next=route();
-    if(online&&next!==lastRoute&&next==='局域网直连')announcePill({text:'已切回局域网',icon:'network'});
-    lastRoute=next;
     showRoute();
     scheduleLifecycle();
   };
@@ -353,14 +364,16 @@ function connect(){
     if(!current()||e.routeGeneration!==undefined&&e.routeGeneration!==s.routeGeneration)return;
     const m=JSON.parse(e.data);
     const isProbe=m.type==='pong'&&m.nonce!==undefined;
-    if(isProbe&&(!currentProbe(probe)||m.nonce!==probe.nonce))return;
-    received=Date.now();
-    if(isProbe){
+    if(isProbe&&(!currentProbe(probe)||!probe.nonces.includes(m.nonce)))return;
+    if(probe&&currentProbe(probe)&&m.type){
+      win.diagnose?.('control','response',generation,Date.now()-probe.at);
       cancelProbe();
-      win.message(m);
-      win.resumeMedia();
-      return;
+      // Apply protection/revocation before resuming any picture.
+      queueMicrotask(()=>{if(current()&&!busy&&!lifecycleHidden()&&sessionWanted)win.resumeMedia()});
     }
+    received=Date.now();
+    if(online&&stableAt&&received-stableAt>=5000)retryCount=0;
+    if(isProbe){win.message(m);return}
     if(document.hidden&&m.type==='list'&&!m.stopped&&!['stopped','readonly'].includes(m.note))return;
     // A failed catalog refresh does not change the active target.
     if(m.type==='list'&&m.note==='error'&&!m.status&&stoppedSession!==session.csrf){
@@ -382,23 +395,23 @@ function connect(){
     }
     if(m.status||m.stopped||m.note==='stopped')showWorkspace();
     if(m.stopped||m.note==='stopped'){
+      session.write=false;
       listRequests.reset();
       win.forgetDrafts();
-      stoppedSession=session.csrf;
+      stoppedSession=session.csrf;sessionWanted=false;takeover=false;
       checking=false;
       win.leave(true);
       clearPill('control');
       note('');
     }else if(m.type==='busy'){
       clearPill('control');
-      setBusy(true);disconnect(s,false,true);showWorkspace();return;
+      disconnect(s,false,true);showWorkspace();setBusy(true);return;
     }else if(m.type==='revoked'&&stoppedSession!==session.csrf){
       win.forgetDrafts();
-      // Retire this socket before rechecking /session so queued lists cannot rearm it.
-      checking=true;
-      disconnect(s,false);
-      note('操作中断，正在重新确认控制权限…',true);
-      recover();
+      sessionWanted=false;takeover=false;
+      disconnect(s,false);session=null;
+      clearPill('control');
+      connectionState({terminal:true});
       return;
     }
     const stopped=stoppedSession===session.csrf;
@@ -419,7 +432,7 @@ function connect(){
       win.connection?.(false);
       if(reconnected)announcePill({text:'连接已恢复',icon:'check',feel:'smile'});
       if(!stopped)clearPill('control');
-      retryCount=0;
+      stableAt||=received;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
       if(session.write&&m.status.accountsDeferred&&last?.revision===m.status.revision&&!last.accountsDeferred){
@@ -471,49 +484,54 @@ function connect(){
   const opened=Date.now();
   let sent=0,requested=false;
   ping=setInterval(()=>{
-    if(s!==ws||lifecycleHidden())return;
+    if(s!==ws||!sessionWanted||lifecycleHidden()||hideSince!==undefined||probe)return;
     const elapsed=Date.now()-opened;
-    if(online&&Date.now()-received>=3500&&s.recoverDirect?.()){received=Date.now();return}
-    if(Date.now()-received>=11000||(!online&&elapsed>=11000))return disconnect(s,true);
+    if(online&&Date.now()-received>=3500)return resumeLifecycle(true);
+    if(!online&&elapsed>=11000)return disconnect(s,true);
     if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
       requested=true;
       if(!$('#startup').hidden)boot.show('slow');
-      else note('正在重新读取电脑窗口…',true);
       requestWindows();
     }
     if(Date.now()-sent>=2000){sent=Date.now();command(win.heartbeat())}
   },250);
-  s.onerror=s.onclose=e=>{
+  // WebSocket error precedes close and carries no code. Wait for the real 4009.
+  s.onclose=e=>{
     if(s!==ws)return;
     if(e?.routeGeneration!==undefined&&e.routeGeneration!==s.routeGeneration)return;
-    if(e?.code===4009&&e.side!=='frames'){setBusy(true);disconnect(s,false,true);showWorkspace();return}
-    disconnect(s,true);
+    win.diagnose?.('control',e?.reason,generation,0,0,e?.code);
+    if(e?.code===4009&&e.side!=='frames'){disconnect(s,false,true);showWorkspace();setBusy(true);return}
+    disconnect(s,sessionWanted);
   };
 }
 async function recover(){
-  if(lifecycleHidden()||ws||pairing||!sessionWanted||busy)return;
+  if(lifecycleHidden()||ws||pairing||!sessionWanted||busy||recovery)return;
   clearTimeout(retry);
   const epoch=++generation,attempt=scan;
-  const current=()=>epoch===generation&&!lifecycleHidden()&&currentScan(attempt);
+  const controller=recovery=new AbortController();
+  // Includes time waiting for both the challenge lock and the wire lock.
+  retry=setTimeout(()=>controller.abort(),15000);
+  const current=()=>recovery===controller&&epoch===generation&&!lifecycleHidden()&&currentScan(attempt);
   try{
-    const previous=attempt.ticket&&await recoverSavedRoute();
+    const previous=attempt.ticket&&await recoverSavedRoute(controller.signal);
     if(!current())return;
     if(previous){
       clearScan(attempt);
       location.replace(previous);
       return;
     }
-    let timeout;
-    const next=await Promise.race([
-      api('session'),
-      new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('连接电脑超时，正在重试…')),15000)})
-    ]).finally(()=>clearTimeout(timeout));
+    const next=await api('session',undefined,controller.signal);
+    controller.signal.throwIfAborted();
     if(!current())return;
     clearScan(attempt);
     // Wait for the desktop response before revealing the window list.
+    if(session&&session.csrf!==next.csrf){
+      win.forgetDrafts();win.leave(true);takeover=false;
+    }
     session=next;connect();
   }catch(e){
     if(!current())return;
+    if(recovery===controller){clearTimeout(retry);recovery=null}
     if((e.unpaired||e.terminal) && attempt.ticket){
       sessionWanted=false;
       if(relay)useScanGrant(attempt.key);
@@ -528,16 +546,19 @@ async function recover(){
         session=null;sessionWanted=false;$('#link span:last-child').textContent='离线';
       }
     }
+  }finally{
+    if(recovery===controller){clearTimeout(retry);recovery=null}
   }
 }
 function retryConnection(){
-  clearTimeout(retry);
   const changed=updateScan();
+  if(changed){cancelRecovery();takeover=false}
+  if(recovery)return;
+  clearTimeout(retry);
   if(changed&&scan.ticket&&ws)disconnect(ws,false);
   if(changed||!pairing)sessionWanted=true;
   recover();
 }
-$('#retry').onclick=retryConnection;
 let pageAway=false,pickerOpen=false,lifecycleTimer,hideSince,lastProbe;
 function lifecycleHidden(){
   return pageAway||pickerOpen||document.hidden||navigator.onLine===false;
@@ -546,32 +567,42 @@ function currentProbe(request){
   return request&&probe===request&&request.socket===ws&&request.generation===generation&&
     request.routeGeneration===ws?.routeGeneration&&!lifecycleHidden();
 }
-function resumeLifecycle(){
+function resumeLifecycle(force=false){
   if(lifecycleHidden()||!sessionWanted||busy)return;
-  if(!ws){win.resumeMedia();recover();return}
+  if(!ws){if(!recovery){win.resumeMedia();recover()}return}
   if(!online||probe)return;
-  const recentlyProbed=lastProbe?.socket===ws&&lastProbe.generation===generation&&
-    lastProbe.routeGeneration===ws.routeGeneration&&Date.now()-lastProbe.at<3500;
-  if(win.continuity&&!recentlyProbed&&(Date.now()-received>=3500||win.staleMedia)){
-    const socket=ws,nonce=++probeSerial;
-    if(!command({...win.heartbeat(),nonce,transportGeneration:generation,routeGeneration:socket.routeGeneration??0})){
-      disconnect(socket,true);return;
+  const recent=lastProbe?.socket===ws&&lastProbe.generation===generation&&
+    lastProbe.routeGeneration===ws.routeGeneration&&Date.now()-lastProbe.at<1000;
+  if(!recent&&(force||Date.now()-received>=3500||win.staleMedia)){
+    const socket=ws,at=Date.now();
+    const request=probe=lastProbe={socket,nonces:[],generation,routeGeneration:socket.routeGeneration,at};
+    function verify(second){
+      const nonce=++probeSerial;
+      request.nonces.push(nonce);
+      const deadline=at+(second?3000:1100);
+      request.timer=setTimeout(()=>{
+        if(!currentProbe(request))return;
+        const now=Date.now();
+        if(received>at){probe=null;win.resumeMedia();return}
+        win.diagnose?.('control',second?'probe_timeout':'probe_retry',generation,0,now-deadline);
+        if(!second){socket.prepareDirect?.();verify(true);return}
+        probe=null;
+        if(socket.recoverDirect?.()){received=now;return}
+        disconnect(socket,true);
+      },Math.max(0,deadline-Date.now()));
+      command({...win.heartbeat(),nonce,transportGeneration:generation,routeGeneration:socket.routeGeneration??0});
     }
-    const request=probe=lastProbe={socket,nonce,generation,routeGeneration:socket.routeGeneration,at:Date.now()};
-    request.timer=setTimeout(()=>{
-      if(!currentProbe(request))return;
-      disconnect(socket,true);
-    },1100);
+    verify(false);
     return;
   }
   win.resumeMedia();
 }
-function scheduleLifecycle(){
+function scheduleLifecycle(event){
   clearTimeout(lifecycleTimer);
   if(lifecycleHidden()){
     if(hideSince===undefined){
       hideSince=performance.now();
-      cancelProbe();lastProbe=null;clearTimeout(retry);
+      cancelProbe();lastProbe=null;cancelRecovery();
       listRequests?.reset();
       $('#windowSearch').blur();
       win.pauseMedia();
@@ -580,8 +611,11 @@ function scheduleLifecycle(){
       if(lifecycleHidden())win.pauseMedia(true);
     },Math.max(0,260-(performance.now()-hideSince)));
   }else{
+    const returning=hideSince!==undefined;
     hideSince=undefined;
-    lifecycleTimer=setTimeout(resumeLifecycle,70);
+    if(busy){setBusy(true);return}
+    if(returning||event)resumeLifecycle(true);
+    else if(win.needsResume)resumeLifecycle();
   }
 }
 addEventListener('pagehide',()=>{pageAway=true;scheduleLifecycle()});
@@ -590,19 +624,20 @@ addEventListener('pageshow',event=>{
   // Only resume a page that was actually suspended.
   const returning=pageAway||event.persisted;
   pageAway=false;syncTheme();
-  if(returning)scheduleLifecycle();
+  if(returning)scheduleLifecycle(event);
 });
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden)syncTheme();
-  scheduleLifecycle();
+  scheduleLifecycle(true);
 });
 addEventListener('blur',()=>win.interruptGesture());
 addEventListener('focus',scheduleLifecycle);
 addEventListener('online',scheduleLifecycle);
+navigator.connection?.addEventListener?.('change',scheduleLifecycle);
 addEventListener('offline',()=>{
   scheduleLifecycle();
   if(ws)disconnect(ws,false,true);
-  note('正在重连电脑…',true);
+  if(sessionWanted&&!busy)note('正在重连电脑…',true);
 });
 document.addEventListener('nx-picker-pause',()=>{pickerOpen=true;scheduleLifecycle()});
 document.addEventListener('nx-picker-resume',()=>{pickerOpen=false;scheduleLifecycle()});

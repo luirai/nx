@@ -57,7 +57,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '830e1f84226fe6be234ecb079ff939d181ff7e7b3e838a59b4d300189fa057d0' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'a4bedf4f56865a4143efa970c43826acabe4464c2c25e7961931d38dfd0bb437' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -120,7 +120,7 @@ let allowed = registry();
 process.on('SIGHUP', () => {
   try {
     const next = registry();
-    for (const [id, h] of hosts) if (next.get(id) !== allowed.get(id)) h.ws.terminate();
+    for (const [id, h] of hosts) if (next.get(id) !== allowed.get(id)) terminate(h.ws, 'registry');
     allowed = next;
   } catch {
     /* keep last valid registry */
@@ -290,25 +290,42 @@ function reply(res, status = 503, data = offline, type = 'text/plain', extra = {
 
 // One full media unit plus framing. The separate control socket keeps its own budget.
 const mediaQueueBytes = 1536 * 1024 + 4096;
+// Process-local only. No user-supplied strings or identifiers in diagnostics.
+const events = [], counts = new Map();
+function observe(ws, action, reason, code, now = Date.now()) {
+  const role = ws.role;
+  const key = [role, action, reason].join('.');
+  counts.set(key, Math.min(Number.MAX_SAFE_INTEGER, (counts.get(key) || 0) + 1));
+  while (events.length && (events.length >= 256 || now - events[0].at > 60000)) events.shift();
+  events.push({ at:now, role, action, reason, code, lifetime:Math.max(0, now - ws.started),
+    rtt:ws.rtt, delay:Math.max(0, now - ws.alive - 10000) });
+}
+function terminate(ws, reason) {
+  if (ws.terminating) return;
+  ws.terminating = true;
+  observe(ws, 'terminate', reason);
+  ws.terminate();
+}
 function send(ws, body, media = false) {
   if (ws.readyState !== 1) {
-    ws.terminate();
+    terminate(ws, 'not_open');
     return;
   }
   if (ws.bufferedAmount + body.length + 10 > (media ? mediaQueueBytes : 262144 + 10)) {
-    ws.terminate();
+    terminate(ws, 'backpressure');
     return;
   }
-  const timer = setTimeout(() => ws.terminate(), 10000);
+  const timer = setTimeout(() => terminate(ws, 'send_timeout'), 10000);
   ws.send(body, { binary: true }, (e) => {
     clearTimeout(timer);
-    if (e) ws.terminate();
+    if (e) terminate(ws, 'write');
   });
 }
 const record = (ws, ...a) => send(ws, Buffer.from(JSON.stringify(a)));
 function finish(s, notify = true, reason) {
   if (!s.hst.streams.delete(s.id)) return;
   clearTimeout(s.timer);
+  observe(s.phone || s.hst.ws, 'finish', reason || (notify ? 'peer' : 'desktop'));
   if (s.res) {
     requests--;
     s.hst.http--;
@@ -318,7 +335,7 @@ function finish(s, notify = true, reason) {
       attachments.delete(s.token);
       videos--;
       s.hst.video = false;
-      s.frame?.terminate();
+      if (s.frame) terminate(s.frame, 'frame_end');
     } else controls--;
     s.phone.close(1013, reason);
   }
@@ -329,7 +346,7 @@ function stream(info, values, timeout) {
   check(hst.ws.readyState === 1 && hst.seq < 0xffffffff);
   const s = { ...info, ...values, id: ++hst.seq };
   hst.streams.set(s.id, s);
-  s.timer = setTimeout(() => finish(s), timeout);
+  s.timer = setTimeout(() => finish(s, true, 'open_timeout'), timeout);
   return s;
 }
 async function request(req, res) {
@@ -500,7 +517,7 @@ function forward(s, b) {
 }
 function authenticate(ws, req, key) {
   pending++;
-  const timer = setTimeout(() => ws.terminate(), 3000);
+  const timer = setTimeout(() => terminate(ws, 'auth_timeout'), 3000);
   let active = true;
   function done() {
     if (active) {
@@ -525,10 +542,10 @@ function authenticate(ws, req, key) {
             check(bin);
             forward(s, b);
           } catch {
-            finish(s);
+            finish(s, true, 'frame_invalid');
           }
         });
-        ws.once('close', () => finish(s));
+        ws.once('close', () => finish(s, true, 'frame_closed'));
         return;
       }
       check(op === 'auth');
@@ -546,7 +563,7 @@ function authenticate(ws, req, key) {
           check(bin);
           hostMessage(h, b);
         } catch {
-          ws.terminate();
+          terminate(ws, 'host_invalid');
         }
       });
       ws.once('close', () => {
@@ -588,8 +605,8 @@ function mobile(ws, info) {
       rate('control' + s.id + ':' + p, frames ? 60 : 96, frames ? 120 : 144);
       if (frames) send(s.frame, b);
       else record(hst.ws, 'data', s.id, b.toString('base64url'));
-    } catch {
-      finish(s);
+    } catch (error) {
+      finish(s, true, error instanceof RateLimit ? (frames ? 'rate_frames' : 'rate_control') : 'protocol');
     }
   });
   record(hst.ws, 'open', s.id, p, path, cookie, token);
@@ -613,15 +630,23 @@ server.on('upgrade', (req, socket, head) => {
       head,
       (ws) => {
         peers.add(ws);
-        ws.on('error', () => ws.terminate());
-        ws.once('close', () => peers.delete(ws));
-        ws.alive = Date.now();
-        ws.on('pong', () => (ws.alive = Date.now()));
+        ws.role = info.internal ? (req.url.endsWith('host') ? 'host' : 'desktop_frames') :
+          (info.path === 'v2/frames' ? 'frames' : 'control');
+        ws.alive = ws.started = Date.now();
+        ws.on('error', () => terminate(ws, 'socket'));
+        ws.once('close', code => {
+          peers.delete(ws);
+          observe(ws, 'close', 'socket', code);
+        });
+        ws.on('pong', data => {
+          ws.alive = Date.now();
+          if (data.length === 8 && data.readDoubleBE() === ws.pingAt) ws.rtt = ws.alive - ws.pingAt;
+        });
         try {
           if (info.internal) authenticate(ws, req, info.key);
           else mobile(ws, info);
         } catch {
-          ws.terminate();
+          terminate(ws, 'upgrade');
         }
       },
     );
@@ -634,8 +659,13 @@ setInterval(() => {
   for (const [key, r] of rates) if (now - r.time > 60000) rates.delete(key);
   for (const h of hosts.values()) for (const [p, end] of h.slots) if (now >= end) unbind(h, p);
   for (const ws of peers)
-    if (now - ws.alive > 5500) ws.terminate();
-    else if (ws.readyState === 1) ws.ping();
+    if (now - ws.alive >= 10000) terminate(ws, 'heartbeat');
+    else if (ws.readyState === 1) {
+      const stamp = Buffer.allocUnsafe(8);
+      stamp.writeDoubleBE(ws.pingAt = now);
+      ws.ping(stamp);
+    }
+  while (events.length && now - events[0].at > 60000) events.shift();
 }, 2000).unref();
 server.listen(Number(NX_PORT), NX_BIND, () => {
   const { address, port } = server.address();

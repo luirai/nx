@@ -185,6 +185,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       presented:numeric(presentedFrameId),ack:numeric(m.ack),kind,inputReady:hostInputReady,
       inputPaused:codes.has(inputReason)?inputReason:undefined,lease:!!lease});
   }
+  function diagnose(role,reason,generation,rtt=0,late=0,code){
+    const known=['direct_media','direct_control','transport','receive_overload','send_overload','response',
+      'probe_retry','probe_timeout','busy','host_reconnecting','rate_control','rate_frames','route_change'];
+    events[nextEvent++%events.length]=Object.freeze({ms:Math.floor(performance.now()-origin),
+      role,reason:known.includes(reason)?reason:'close',generation:numeric(generation),
+      rtt:numeric(Math.max(0,rtt)),late:numeric(Math.max(0,late)),code:numeric(code)});
+  }
   Object.defineProperty(window,'__nxRemoteDiag',{value:Object.freeze({snapshot(){
     const cutoff=performance.now()-origin-60000,start=nextEvent%events.length;
     return Object.freeze(events.slice(start).concat(events.slice(0,start)).filter(e=>e.ms>=cutoff));
@@ -243,7 +250,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       hidden:'窗口暂不可见',protected:protectionText,
       input_unavailable:'正在恢复窗口操控',proof_wait:'等待画面确认 · 点此重试',
       paint_wait:'等待新画面 · 点此重试',reply_wait:'电脑未响应 · 点此重试',
-      send_failed:'连接中断 · 点此重试',rejected:'操控被拒 · 点此重试',
+      send_failed:'操控未恢复 · 点此重试',rejected:'操控被拒 · 点此重试',
       stale_frame:'画面未更新 · 点此重试',foreground_locked:'请在电脑将目标切到前台',
       activate_failed:'请在电脑将目标切到前台',read_only:'当前仅可观看',input_blocked:'窗口暂未就绪'}[state];
     if(!text){clearPill('target');return}
@@ -289,19 +296,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     error:'读取窗口失败，点刷新重试',
     unknown:'正在读取电脑窗口…'};
   function listHint(text){
-    $('#stateText').textContent=text;
-    $('#retry').hidden=true;
     refresh.hidden=false;
-    $('#stateCard').hidden=!!(choices.length||trayApps.length)||!text||text==='请选择窗口'||text===reasons.locked;
-
     refresh.classList.toggle('spin',refresh.hasAttribute('aria-busy'));
+    if(text===reasons.unknown||!text||['请选择窗口',reasons.empty,reasons.locked].includes(text)){
+      clearPill('catalog');return;
+    }
+    const retry=text===reasons.error||text.includes('超时');
+    announcePill({kind:'status',key:'catalog',text,persistent:retry||text===reasons.stopped||text===reasons.readonly,
+      onActivate:retry?requestList:undefined});
   }
   function finishList(text){
     refresh.removeAttribute('aria-busy');
     refresh.setAttribute('aria-label','刷新窗口列表');
-    if(![reasons.empty,'请选择窗口',reasons.unknown].includes(text)){
-      if(text!==reasons.locked&&(choices.length||trayApps.length))note(text);
-    }
     listHint(text);
   }
   function requestList(){
@@ -489,7 +495,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     $('#seamFiles').disabled=!canEdit()||!fileUI.enabled();
     seamKeys.disabled=!canEdit();
     if(!canEdit()&&!$('#kbdSheet').inert&&!continuity&&!keyboardUI.keepingEditor&&!localTakeover)keyboardUI.toggle(false);
-    $('#inputUpdate').hidden=!enabled||inputAck;
+    if(enabled&&!inputAck)announcePill({key:'input-update',text:'直输停用，请更新电脑端',persistent:true});
+    else clearPill('input-update');
     if(!enabled)interruptReceipts();
     if(!enabled)keyboardUI.clear();
     else {keyboardUI.refreshGuard();watchTyping()}
@@ -983,7 +990,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     let tries=0;
     function retry(){
       if(selection!==request)return;
-      if(++tries>4)return endControl('未能连接所选窗口，请重新选择');
+      if(++tries>4){
+        // The receipt may have been lost. Reattach only the requested target.
+        switcher.cancel();retireMedia();open();return;
+      }
       command(request);
       selectionTimer=setTimeout(retry,Math.min(4000,500*2**(tries-1)));
     }
@@ -1011,17 +1021,28 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // across reattachments of the same stream, including repeated early closes.
   let firstPaint;
   function cancelFirstPaint(){
-    clearTimeout(firstPaint);
+    clearTimeout(firstPaint?.soft);clearTimeout(firstPaint?.deadline);
     firstPaint=undefined;
+    clearPill('media');
   }
   function expectFirstPaint(){
-    if(firstPaint!==undefined)return;
-    const id=selected;
-    firstPaint=setTimeout(()=>{
-      firstPaint=undefined;
-      if(id!==selected||selection||frame||protectedMedia||restoring||
-         suspended||background||resumePending||unavailable()||masked||document.hidden||page.hidden)return;
-      endControl('未收到窗口画面，请重新选择窗口');
+    if(firstPaint)return;
+    const id=selected,wait=firstPaint={};
+    const waiting=()=>firstPaint===wait&&id===selected&&!selection&&!frame&&!protectedMedia&&
+      !restoring&&!suspended&&!background&&!resumePending&&!unavailable()&&!masked&&!document.hidden&&!page.hidden;
+    // Keep one deadline even if the same target needs another attachment.
+    wait.soft=setTimeout(()=>{
+      if(!waiting())return;
+      fragments?.clear();annex?.reset('idr');
+      retireMedia();open();
+    },3500);
+    wait.deadline=setTimeout(()=>{
+      if(!waiting())return;
+      announcePill({kind:'connection',key:'media',persistent:true,text:'画面未更新 · 点此重试',
+        onActivate:()=>{
+          if(!waiting())return;
+          cancelFirstPaint();retireMedia();open();
+        }});
     },8000);
   }
   function updateCatalog(){
@@ -1070,7 +1091,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!switcher.blocking)rememberTarget(active);
       if(!selection&&(failures||page.classList.contains('media-reconnecting'))){
         page.classList.remove('media-reconnecting');
-        announcePill({text:'连接已恢复',icon:'check',feel:'smile'});
         clearPill('media');
       }
       if(attempt&&attempt.epoch!==meta.epoch)attempt=null;
@@ -1147,6 +1167,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     ws.binaryType='arraybuffer';
     const lost=event=>{
       if(ws!==frames||event?.reason==='route_change')return;
+      diagnose('frames',event?.reason,mediaEpoch,0,0,event?.code);
       if(versioned){
         const switching=selection;
         retireMedia();
@@ -1465,6 +1486,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         releaseTargetInput();
       }
       invalidateInput();
+      clearCanvas();video.hidden=true;frame=null;
     }
     if(sendPause&&!wirePaused&&visibilityCommand('mediaPause',visibilitySeq+1)){
       ++visibilitySeq;
@@ -1584,11 +1606,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     driveMedia();
     return true;
   }
-  const api={lens:view.lens,connection(waiting){
+  const api={lens:view.lens,diagnose,connection(waiting){
     if(waiting&&active)actor.recovery('restored',true);
     actor.recovery('connection',waiting);
   },stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
-    resetNotifications(){cancelTrayWake();clearPill('host')},
+    resetNotifications(){cancelTrayWake();clearPill('host');clearPill('catalog')},
     get watching(){return !!active&&(viewOnly||localTakeover||protectedMedia)},
     get continuity(){return continuity},get needsResume(){return background||wirePaused||hostPaused},
     get staleMedia(){return !!(!stablePaint()&&active&&frames&&frame&&performance.now()-drawnAt>3500)},pauseMedia,resumeMedia,
@@ -1616,7 +1638,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   },suspend(value){
     const wasSuspended=suspended;
     suspended=value;syncCharacter();
-    if(value){activation=null;stopRecovery();cancelFirstPaint();switcher.cancel();view.cancel();}
+    if(value&&!wasSuspended){
+      activation=null;stopRecovery();cancelFirstPaint();switcher.cancel();view.cancel();
+      if(versioned&&active)retireMedia();
+      else if(active)leave(true);
+      $('#hint').hidden=true;
+    }
     enableInput(!!lease&&!masked&&!screenLease?.paused);
     if(wasSuspended&&!value&&versioned&&selected&&!frames&&!document.hidden)open();
     if(wasSuspended&&!value&&versioned&&selected&&frames&&!selection&&!frame)expectFirstPaint();
@@ -1697,7 +1724,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(m.type==='targetSelected'){
       if(m.error==='target_pending'){
-        note('暂时未找到所选窗口，正在重试…');
         return;
       }
       // A failed switch can include an earlier committed target. Retire the
@@ -1885,7 +1911,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         seen.add(row.id);
         return [{id:row.id,label,app:label,kind:'tray',iconDataUrl:row.iconDataUrl}];
       }):[];
-      if(m.note==='locked')targetNotice('protected');
+      if(m.note==='locked'){
+        if(versioned)protectMedia();
+        else {if(active)leave(true);targetNotice('protected')}
+      }
       else if(!protectedMedia&&targetState==='protected')targetNotice('');
       refreshArtwork(m.iconsPending&&m.supported);
       if(active&&(!writable||m.note==='readonly'||m.supported===false))
@@ -1911,10 +1940,5 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(m.cursor)correct(m);
     if(m.type==='obscured')note('此处被其他窗口遮挡，请移动光标');
   }};
-  new MutationObserver(()=>{
-    if(page.classList.contains('media-reconnecting'))
-      announcePill({text:'正在重连电脑…',kind:'connection',key:'media',persistent:true,feel:'search',icon:'network'});
-    else clearPill('media');
-  }).observe(page,{attributeFilter:['class']});
   return api;
 }

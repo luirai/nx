@@ -114,8 +114,14 @@ def exercise(browser, theme, output):
         status['switching'] = dict(active=True)
         page.evaluate('deliver', dict(CATALOG, status=status))
         expect(grip).to_have_attribute('data-activity', '正在切换账号')
+        expect(page.locator('#videoCanvas')).to_be_hidden()
+        expect(page.locator('#keyboard')).to_be_disabled()
         page.evaluate('deliver', CATALOG)
         expect(grip).not_to_have_attribute('data-activity', '正在切换账号')
+        # A switch invalidates the old picture. Zoom resumes on the new binding.
+        page.wait_for_function('()=>hello.media_epoch>1')
+        page.evaluate('async()=>feed(await records({id:1,overlay:true}))')
+        expect(page.locator('#videoCanvas')).to_be_visible()
         stroke(140)
         assert zoom_state(page)['scale'] > 2
         page.locator('#pick').click()

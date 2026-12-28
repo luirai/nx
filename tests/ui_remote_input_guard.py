@@ -45,9 +45,9 @@ def run(browser,case):
                 try:
                     p.goto(remote.url)
                     p.tap('#screen.landing #choices [data-target=fixture]')
-                    p.wait_for_selector('#inputUpdate:visible',timeout=4000)
+                    p.wait_for_selector('#dynamicPill:visible:has-text("直输停用")',timeout=4000)
                     assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
-                    assert p.is_disabled('#stagePaste') and p.is_hidden('#systemText')
+                    assert p.is_disabled('#openEditor') and p.is_hidden('#systemText')
                     p.evaluate("document.querySelectorAll('#keys button').forEach(b=>b.click())")
                     p.tap('#trackpad')
                     p.wait_for_timeout(260)

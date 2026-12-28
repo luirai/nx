@@ -47,7 +47,7 @@ function fixture(){
     }};
   const env={$,socket,showWorkspace(){},boot:{show(){}},ws:null,online:false,session:{csrf:'view-1',write:true},last:null,
     document:{hidden:false},navigator:{onLine:true},performance:{now:()=>now},win:view,route:()=>'',directLabel:()=>'',
-    status(){},note(){},clearPill(){},resumeLifecycle(){},clearInterval(){},ping:null,retry:null,
+    status(){},note(){},announcePill(){},clearPill(){},resumeLifecycle(){},clearInterval(){},ping:null,retry:null,
     page:$('#screen'),refresh:$('#refresh'),choices:[],trayApps:[],Date:{now:()=>now},
     clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){
       if(fn===env.resumeLifecycle)return; // Visible media resumes are outside the list scheduler.
@@ -60,8 +60,8 @@ function fixture(){
     cut(ui,'  const reasons=','  // Keep pointer'),
     cut(app,'let controllable=','  const opened=')+'}',
     cut(app,'let pageAway=', 'function currentProbe('),
-    cut(app,'function scheduleLifecycle(){',"addEventListener('pagehide'"),
-    'connect()'
+    cut(app,'function scheduleLifecycle(',"addEventListener('pagehide'"),
+    'sessionWanted=true;connect()'
   ].join('\n'),env,{timeout:500});
   function advance(ms){
     const end=now+ms;
@@ -165,4 +165,72 @@ test('a late reply from a retired session cannot cancel a new recovery',()=>{
   const f=fixture();const old=f.active();f.emit(error);f.advance(3000);f.reconnect();
   f.emit(error);f.emit(full,old);f.emit(stop,old);f.reply(full);f.advance(3001);
   assert.equal(f.sent.length,2);assert.equal(f.state.rows,1);assert.equal(f.jobs.size,0);
+});
+
+test('resume probes tolerate jitter and disconnect once only for sustained silence',()=>{
+  for(const jitter of [500,1200,1500,3000,6000,12000]){
+    const jobs=[],sent=[],closed=[];
+    let now=12000;
+    const env={ws:{routeGeneration:1},generation:7,online:true,sessionWanted:true,busy:false,received:0,
+      win:{continuity:true,staleMedia:true,heartbeat:()=>({type:'ping'}),resumeMedia(){}},
+      command:m=>sent.push(m),probe:null,lastProbe:null,probeSerial:0,lifecycleHidden:()=>false,
+      disconnect:s=>closed.push(s),Date:{now:()=>now},clearTimeout:t=>{if(t)t.off=true},
+      setTimeout(fn,ms){const t={at:now+ms,fn};jobs.push(t);return t}};
+    runInNewContext(cut(app,'function currentProbe(','function scheduleLifecycle(')+'resumeLifecycle();resumeLifecycle()',env);
+    for(const t of jobs){
+      if(t.off)continue;
+      if(12000+jitter<t.at)env.received=12000+jitter;
+      now=t.at;t.fn();
+      assert.ok(jobs.length<=2);
+    }
+    assert.equal(closed.length,jitter<3000?0:1);
+    assert.equal(sent.length,jitter<1100?1:2);
+  }
+});
+
+test('one abortable session covers lock wait, repeated focus and obsolete results',async()=>{
+  const calls=[],jobs=[],connected=[];
+  const env={AbortController,scan:{},generation:0,recovery:null,retry:null,
+    busy:false,pairing:false,ws:null,sessionWanted:true,session:null,
+    lifecycleHidden:()=>false,currentScan:()=>true,clearScan(){},connect(){connected.push(env.session)},
+    api(path,data,signal){return new Promise(resolve=>calls.push({path,signal,resolve}))},
+    $:()=>({hidden:false}),note(){},retryControl(){},clearTimeout(t){if(t)t.off=true},
+    setTimeout(fn,delay){const t={fn,delay};jobs.push(t);return t}};
+  runInNewContext(cut(app,'function cancelRecovery()', 'function setBusy(')+
+    cut(app,'async function recover()', 'function retryConnection('),env);
+  const first=env.recover();
+  for(let i=0;i<30;i++)await env.recover();
+  assert.equal(calls.length,1);
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].delay,15000);
+  jobs[0].fn();
+  assert.ok(calls[0].signal.aborted);
+  calls[0].resolve({csrf:'old'});
+  await first;
+  assert.equal(connected.length,0);
+  const second=env.recover();
+  env.cancelRecovery();
+  assert.ok(calls[1].signal.aborted);
+  const third=env.recover();
+  calls[1].resolve({csrf:'obsolete'});
+  calls[2].resolve({csrf:'current'});
+  await Promise.all([second,third]);
+  assert.deepEqual(connected,[{csrf:'current'}]);
+  assert.ok(jobs.every(t=>t.off));
+});
+
+test('status and upload timeouts keep an authenticated controller and never resend',async()=>{
+  const paths=[],closed=[],notes=[];
+  const env={generation:4,online:true,session:{write:true,csrf:'fixture'},ws:{},sessionWanted:true,
+    fetchApi:async path=>{paths.push(path);throw Error('timeout')},
+    disconnect:()=>closed.push(true),failure:e=>e.message,note:m=>notes.push(m)};
+  runInNewContext(cut(app,'async function api(', 'async function fetchApi(')+
+    cut(app,'async function refreshStatus()', 'async function post(')+
+    'this.upload='+cut(app,'(body,signal,owner)=>{',',()=>directLabel()'),env);
+  await env.refreshStatus();
+  await assert.rejects(env.upload({},undefined,'fixture'),/timeout/);
+  assert.deepEqual(paths,['status','files/upload']);
+  assert.deepEqual(notes,['timeout']);
+  assert.deepEqual(closed,[]);
+  assert.ok(env.online&&env.sessionWanted);
 });

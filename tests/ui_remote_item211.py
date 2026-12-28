@@ -448,8 +448,8 @@ def check_minimized_restore(browser):
               window.centralPrompts=[];
               new MutationObserver(()=>{
                 const card=document.querySelector('#stateCard');
-                if(!card.hidden||document.querySelector('#stage :is([role=dialog],button:not([hidden],.hidden))'))
-                  centralPrompts.push(card.textContent);
+                if(card||document.querySelector('#stage :is([role=dialog],button:not([hidden],.hidden))'))
+                  centralPrompts.push('unexpected prompt');
               }).observe(document.querySelector('#work'),{subtree:true,childList:true,attributes:true});
             }""")
             if entry == 'landing':
@@ -643,14 +643,15 @@ def check_dock_catch(browser, output=None):
             expect(page.locator('#plane canvas')).to_be_visible()
 
         def flick(destination):
-            before = page.evaluate("commands.filter(m=>m.type==='selectTarget').length")
+            before = page.evaluate("[...new Set(commands.filter(m=>m.type==='selectTarget').map(m=>m.request_id))]")
             box = page.locator('#pick').bounding_box()
             x, y = box['x']+box['width']-10, box['y']+box['height']/2
             touch('Start', (x,y))
             touch('Move', (x-40,y))
             touch('End')
             sent = page.evaluate("commands.filter(m=>m.type==='selectTarget')")
-            assert len(sent)==before+1 and sent[-1]['windowId']==destination, sent
+            # Retries of the preceding request may race the gesture.
+            assert len({m['request_id'] for m in sent}-set(before))==1 and sent[-1]['windowId']==destination, sent
             icon = page.locator('.switch-symbol .win-icon')
             expect(icon).to_have_attribute('data-source', destination)
             assert_app_icon(icon)
@@ -1591,11 +1592,11 @@ def exercise(browser, output=None):
     expect(page.locator('#screen')).to_have_class('landing')
 
     page.evaluate('deliver', {'type': 'busy', 'reason': 'taken_over'})
-    expect(page.locator('#controlBusy')).to_be_visible()
+    expect(page.locator('#dynamicPill')).to_have_text('已在另一页面控制 · 点击接管')
     count = len(page.evaluate("commands.filter(m=>m.csrf)"))
     page.wait_for_timeout(950)
     assert len(page.evaluate("commands.filter(m=>m.csrf)")) == count
-    page.locator('#takeover').tap()
+    page.locator('#dynamicPill').tap()
     page.wait_for_function("()=>commands.some(m=>m.csrf&&m.takeover===true)")
     assert not errors, errors
     print(f'Search stayed inside both arches with 24px gutters and settings baselines '
@@ -2519,7 +2520,7 @@ def check_same_epoch_lifecycle(browser):
         page.wait_for_timeout(330)
         assert count('mediaPause') == count('mediaResume') == 0
         assert count('releaseTargetInput') == 1
-        expect(canvas).to_be_visible()
+        expect(canvas).to_be_hidden()
         packet(1)  # The pre-hide frame can neither re-grant input nor replace the proof.
         page.wait_for_timeout(100)
         assert count('acquire') == 1
@@ -2636,7 +2637,7 @@ def check_same_epoch_lifecycle(browser):
           dispatchEvent(new Event('blur'));
           for(let i=0;i<4;i++)dispatchEvent(new Event('focus'));
         }""")
-        probe = page.wait_for_function("()=>commands.find(m=>m.type==='ping'&&m.nonce)").json_value()
+        probe = page.wait_for_function("()=>commands.find(m=>m.type==='ping'&&m.nonce&&m.routeGeneration===1)").json_value()
         assert probe['routeGeneration'] == 1 and isinstance(probe['transportGeneration'], int)
         page.evaluate("""nonce=>ctl.onmessage({routeGeneration:0,data:JSON.stringify({
           type:'pong',nonce,statusSeq:1000,targetState:'protected',mediaProtected:true
@@ -2649,7 +2650,7 @@ def check_same_epoch_lifecycle(browser):
         page.wait_for_timeout(1150)
         expect(canvas).to_be_visible()
         expect(keyboard).to_be_enabled()
-        assert page.evaluate("commands.filter(m=>m.type==='ping'&&m.nonce).length") == 1
+        assert page.evaluate("commands.filter(m=>m.type==='ping'&&m.nonce&&m.routeGeneration===1).length") == 1
         assert page.evaluate('opens') == 2
 
         carriers = page.evaluate("""async build=>{

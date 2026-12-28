@@ -239,12 +239,6 @@ small { font-size: 12px; }
   position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
   width: 48px; height: 18px; pointer-events: none;
 }
-#stateCard { position: absolute; border-radius: 14px; padding: 8px 12px; }
-#stateCard {
-  inset: 12px 24px auto; z-index: 3; text-align: center; background: var(--compact-sheet);
-  border: 1px solid var(--border-subtle); color: var(--ink);
-}
-#stateText > * { display: block; }
 #bar {
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
   margin: var(--grip-gap) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
@@ -607,8 +601,6 @@ small { font-size: 12px; }
 #manageShortcuts .ico { width: 22px; height: 22px; stroke-width: 2.3; }
 .quick-cap:enabled:active, #manageShortcuts:enabled:active { background: transparent; }
 .quick-cap:enabled:active::before, #manageShortcuts:enabled:active::before { background: var(--accent-soft); }
-#filmstripTray #stateCard { position: static; transform: none; margin-inline: auto; }
-#inputUpdate { color: var(--muted); font-size: 12px; position: absolute; inset: 4px auto auto 8px; }
 #resumeInput {
   position: absolute; z-index: 10; inset: 25% auto auto 50%; transform: translateX(-50%);
   background: var(--surface-card); color: var(--ink); border: 1px solid var(--border-subtle);
@@ -683,10 +675,6 @@ small { font-size: 12px; }
   flex: none; display: flex; align-items: center; justify-content: center; gap: 4px; margin: 10px 5% 6px;
 }
 .window-filters #refresh .ico { width: 20px; height: 20px; stroke-width: 2.4; }
-#windowHome #stateCard {
-  position: static; margin: 0; padding: 14px 8px; border: 0; background: none; color: var(--muted);
-}
-#windowHome #stateCard:not([hidden]) ~ #choices .empty-windows { display: none; }
 #screen #choices { container: catalogue / size; --window-action-size: 23px; }
 /* Only transparent, nearly monochrome artwork can disappear into the paper. */
 :root[data-appearance="light"] .win-icon.pale > canvas,
@@ -1359,8 +1347,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen { overscroll-behavior-y: none; }
 #cursorCue { --cursor-cue: 210ms; position: absolute; z-index: 3; width: 19px; height: 19px;
   translate: -50% -50%; border: 1px solid white; border-radius: 50%; opacity: 0; pointer-events: none; }
-#controlBusy { position: absolute; z-index: 29; inset: auto 10px max(12px,var(--safe-bottom)) calc(var(--pad-left,0px) + 10px);
-  width: fit-content; margin-inline: auto; padding: 4px 10px; border-radius: 18px; background: var(--paper); }
 #pick { touch-action: pan-y; }
 .overlay-sheet[data-dragging] ~ .sheet-backdrop, #screen:has(.overlay-sheet[data-dragging]) .sheet-backdrop { transition: none; }
 @media(prefers-reduced-motion: reduce) {

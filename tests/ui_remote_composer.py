@@ -40,7 +40,7 @@ def geometry(page, bubble=False, wide=False, right=12):
       return {outer,inner:parseFloat(style.borderTopLeftRadius),ink:style.backgroundColor,
         gaps:[sheet.left-host.left,sheet.top-host.top,pad.right-sheet.right],
         center:ball.top+ball.height/2-host.top,
-        width:sheet.width,height:sheet.height,bubble:[ball.width,ball.height,ball.bottom-sheet.top,ball.right-sheet.left,ball.x+ball.width/2],
+        width:sheet.width,height:sheet.height,bubble:[ball.width,ball.height,Math.min(ball.bottom-sheet.top,sheet.bottom-ball.top),ball.right-sheet.left,ball.x+ball.width/2],
         space:pad.height,rails:[...document.querySelectorAll('.edge-wheel')].filter(x=>
           rect(x).top>=sheet.bottom&&rect(x).bottom<=visualViewport.height+.1&&rect(x).height>0).length,
         eyes:!eyes.width||(wide?eyes.right<=sheet.left:eyes.bottom<=sheet.top),

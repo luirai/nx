@@ -30,7 +30,7 @@ pub(crate) struct ChannelLease {
     live: Mutex<bool>,
     revoking: AtomicBool,
     taken_over: AtomicBool,
-    protected: OnceLock<Json>,
+    close_status: OnceLock<Json>,
     route: OnceLock<&'static str>,
     media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
@@ -41,7 +41,7 @@ impl ChannelLease {
             live: Mutex::new(true),
             revoking: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
-            protected: OnceLock::new(),
+            close_status: OnceLock::new(),
             route: OnceLock::new(),
             media_slot: Mutex::default(),
         }
@@ -60,8 +60,12 @@ impl ChannelLease {
         self.taken_over.load(Ordering::Acquire)
     }
 
-    pub(crate) fn protected(&self) -> Option<&Json> {
-        self.protected.get()
+    pub(crate) fn mark_stopped(&self) {
+        let _ = self.close_status.set(response("revoked"));
+    }
+
+    pub(crate) fn close_status(&self) -> Option<&Json> {
+        self.close_status.get()
     }
 
     pub(crate) fn set_route(&self, route: &'static str) {
@@ -2670,7 +2674,7 @@ impl MediaChannels {
         state.target_status(&mut status, true, now);
         status.set("mediaProtected", Json::Bool(true));
         if let Some((_, control)) = &state.control {
-            let _ = control.protected.set(status);
+            let _ = control.close_status.set(status);
         }
         state.revoke_channels(true);
         state.release_capture("desktop_protected");
@@ -5053,6 +5057,16 @@ mod tests {
     }
 
     #[test]
+    fn dropping_frames_keeps_control_but_fences_queued_pixels() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = hub.test_hold(&[]);
+        drop(frames);
+        assert!(control.lease.live());
+        assert!(permit.write(|| panic!("retired frame reached carrier")).is_err());
+        assert!(control.lease.live());
+    }
+
+    #[test]
     fn visibility_sequences_fence_old_frames_and_expire_without_renewal() {
         let hub = MediaChannels::new(Fixture, Fixture);
         let (control, frames, permit) = hub.test_hold(&[]);
@@ -5221,7 +5235,7 @@ mod tests {
         let (control, frames, permit) = hub.test_hold(&[]);
         paint_for_input(&hub);
         hub.protect();
-        let status = control.lease.protected().unwrap();
+        let status = control.lease.close_status().unwrap();
         assert_eq!(status.str_at("targetState"), Some("protected"));
         assert_eq!(status.bool_at("mediaProtected"), Some(true));
         assert_eq!(status.str_at("windowId"), Some(window_id(WINDOW).as_str()));

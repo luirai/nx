@@ -370,8 +370,8 @@ impl ChannelAuth {
         self.lease.taken_over()
     }
 
-    pub(crate) fn protected(&self) -> Option<&Json> {
-        self.lease.protected()
+    pub(crate) fn close_status(&self) -> Option<&Json> {
+        self.lease.close_status()
     }
 
     pub(crate) fn connect(
@@ -1146,7 +1146,7 @@ impl Channel {
             }
         }
         drop(connection);
-        if let Some(status) = self.auth.protected() {
+        if let Some(status) = self.auth.close_status() {
             send(
                 stream,
                 1,
@@ -1388,6 +1388,20 @@ impl Mobile {
             media.revoke_expired()
         }
     }
+    // Explicit stop and identity changes are terminal. Route refreshes and
+    // transport loss must still permit the phone to revalidate its session.
+    pub(crate) fn stop_control(&mut self) {
+        for session in self.sessions.values() {
+            for lease in session.channels.get("control").into_iter()
+                .chain([&session.competing_control])
+                .filter_map(Weak::upgrade)
+            {
+                lease.mark_stopped();
+            }
+        }
+        self.revoke_control();
+    }
+
     pub fn revoke_control(&mut self) {
         self.uploads.clear();
         self.interrupt_channels();
@@ -1440,7 +1454,7 @@ impl Mobile {
             .as_ref()
             .is_some_and(|previous| previous != &identity)
         {
-            self.revoke_control();
+            self.stop_control();
         }
         self.current = Some(identity);
     }
@@ -2531,7 +2545,7 @@ fn dispatch_authenticated(
                 return Response::error(403);
             };
             let email = row.str_at("email").unwrap();
-            mobile.revoke_control();
+            mobile.stop_control();
             let outcome = desktop.switch(email);
             let accepted = outcome.bool_at("accepted") == Some(true);
             let body = if outcome.bool_at("ok") == Some(true) {
