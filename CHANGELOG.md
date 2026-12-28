@@ -1,6 +1,6 @@
 # 更新记录
 
-公开版本以 [GitHub Releases](https://github.com/luirai/ChatGPTnx/releases) 为准。日期为本地时间（UTC+8）。
+公开版本以 [GitHub Releases](https://github.com/luirai/nx/releases) 为准。日期为本地时间（UTC+8）。
 
 ## 2.4.5（2026-12-25）
 

@@ -14,19 +14,19 @@
 
 <h1>nx</h1>
 
-<p><strong>Track quotas, switch accounts, resume tasks from the system tray, and control your PC from a phone.</strong></p>
+<p><strong>AI account pool · quota relay · automatic continuation · phone remote control</strong></p>
+
+<p>A single-file app that lives in your system tray: every account's quota at a glance, automatic account switching with task continuation when a quota runs out, and full control of your PC from your phone browser when you are away.</p>
 
 <p>
   <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/luirai/nx/releases/latest">Release Notes &amp; Offline Demo</a>
+  <a href="ChatGPTnx-v0.1.0.html">Offline demo (no install)</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">User Guide (Chinese)</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
-
-<p>If an older version rejects the release URL, quit from the system tray and replace only ChatGPTnx.exe in the original folder. Keep all other files.</p>
 
 <p>
   <img src="docs/images/badges/platform.svg" alt="Supported operating systems" height="20">
@@ -36,155 +36,147 @@
 
 <br>
 
-<img src="docs/images/home-dark.png" width="236" alt="Dark frosted-glass home panel showing active account, 5h and weekly quotas, and next handoff">
+<img src="docs/images/home-dark.png" width="236" alt="Dark frosted-glass home panel: active account, 5h and weekly quotas, next handoff">
 &nbsp;&nbsp;&nbsp;
-<img src="docs/images/home-light.png" width="236" alt="Light frosted-glass home panel showing real-time quotas across accounts">
+<img src="docs/images/home-light.png" width="236" alt="Light frosted-glass home panel: real-time quotas across all accounts">
+&nbsp;&nbsp;&nbsp;
+<img src="docs/images/remote-pairing.png" width="236" alt="Remote panel: cloud relay, Tailscale, and Wi-Fi pairing routes">
 
 </div>
 
-<br>
-
-## Video Introduction
-
-Chinese narration and subtitles.
-
-https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
-
-## What’s new in 2.4.5
-
-The update page now shows the available version and release notes together, and lets you track or cancel downloads. You can also open the GitHub project from the offline demo.
-
-## What’s new in 2.4.4
-
-Mobile remote control has a simpler interface and remembers your quality preference, while the desktop app redesigns the quota overview and add-account flow. Outbound connections support system and environment proxies, manual refresh rechecks accounts paused after HTTP 403, and Settings can export a redacted diagnostic report in one click.
-
-## What’s new in 2.4.3
-
-The desktop settings pages now share a consistent layout and appearance across frosted and solid themes. The redesigned mobile interface has a standalone launch screen, reuses pairing on the same device, and stays connected and in sync with the desktop during repeated window switches. HD streaming splits large frames, refreshes zoomed regions at device pixel density, and sharpens still images with PNG. You can also upload files securely to the desktop and customize key combinations and quick phrases.
-
-## What’s new in 2.4.2
-
-Unified light and dark styling across desktop and mobile, redesigned remote connection and private network settings, and improved back navigation. Accounts default to a 30-day expiry and accept otpauth:// links, card portal links, and Base32 keys for 2FA. Codex CLI sign-in checks availability on the first screen and deduplicates prompts. This update also improves self-updates and focus handling, adds a native file picker for vault backups, and switches accounts immediately at 0% quota with better attribution for resumed tasks.
-
-## What’s new in 2.4.1
-
-Fixed display and copying of 2FA codes in account details and on the sign-in-again page.
-
-## What’s new in 2.4.0
-
-The Windows app now runs on Rust. This release restores progress text and smooth frosted window corners, and improves identification of interrupted tasks in Orca and the desktop app after account changes. To upgrade from 2.3.2 or earlier, quit the app from the tray and replace only ChatGPTnx.exe in its original folder.
-
-## Key Capabilities
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Real-Time Multi-Account Quotas &amp; Relay</h3>
-      <p>Monitor 5-hour and weekly remaining quotas with reset countdowns directly from the system tray. Pin the next account, enable automatic handoff when limits are reached, schedule recovery switches, warm up standby timers, and track cross-platform token usage.</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>Isolated Sign-In Without Interrupting Work</h3>
-      <p>Add new accounts or sign back in to existing ones inside a dedicated window that captures credentials and refreshes quotas while your active session keeps running. Choose to switch immediately or stay on your current account.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Resume Tasks After Switching Accounts</h3>
-      <p>After verifying the new account, nx can resume tasks in supported desktop and command-line sessions. In a collaboration window, it sends a prompt only when it can identify a single eligible idle conversation.</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>Control Your PC from a Phone Browser</h3>
-      <p>Approve pairing on your PC to check quotas, switch accounts, and control a window or an entire display from your phone. The touchpad and shortcuts work in portrait and landscape. Local mouse and keyboard input takes priority.</p>
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" valign="top">
-      <h3>Local DPAPI Encryption &amp; Portable Backups</h3>
-      <p>Credentials, saved passwords, TOTP 2FA secrets, and paired device keys are encrypted locally using DPAPI. Generate live 6-digit 2FA codes, import authenticator QR codes, export single-account credentials, or migrate with password-protected <code>.nxbackup</code> archives.</p>
-    </td>
-  </tr>
-</table>
+> The desktop interface, mobile remote, and offline demo are presented in Chinese.
 
 ---
 
-## Interface Gallery
+## Why nx
 
-> The desktop interface and offline demo are presented in Chinese.
+Working across multiple AI accounts means repeating three chores every day:
 
-| Confirm Account Handoff | Review Continuation History | Compare All Quotas |
-| :---: | :---: | :---: |
-| <img src="docs/images/handoff-confirm.png" width="210" alt="Confirm active and next accounts before handoff"> | <img src="docs/images/continue-history.png" width="210" alt="Task continuation results, timestamps, and retry actions"> | <img src="docs/images/quota-overview.png" width="210" alt="Quotas and reset times across all accounts"> |
+1. **Watching quotas** — logging in account by account to see what is left and when it resets;
+2. **Switching accounts** — a task dies mid-run at the quota limit, and you manually swap accounts, reopen the conversation, and type "continue";
+3. **Being away from the PC** — a task is stuck or needs a switch, and all you can do is wait until you are back at your desk.
 
-| Usage Trends &amp; Analytics | Passwords &amp; 2FA Vault | In-App Updates |
-| :---: | :---: | :---: |
-| <img src="docs/images/personal-usage.png" width="210" alt="Date ranges, token totals, and usage trends"> | <img src="docs/images/account-security.png" width="210" alt="Saved password, authenticator, and live 2FA code"> | <img src="docs/images/version-update.png" width="210" alt="Current version, update check, and release notes"> |
+nx folds all three into one tray panel, plus your phone.
 
 ---
 
-## Remote Connection & Screen Control
+## 1. Account Pool & Quota Relay
+
+- **Whole pool at a glance**: 5-hour and weekly remaining quota, reset countdowns, and membership expiry for every account; the quota overview sorts by quota, reset time, or relay order.
+- **Next account**: pin the next handoff target — the panel, manual switching, and automatic relay all read the same choice. Unpinned, nx ranks by quota.
+- **Automatic relay**: when a quota runs out (including hitting 0%), nx verifies the target's sign-in and quota, then switches. If the first choice fails verification, it checks exactly one fallback in the same round and commits at most one switch.
+- **Recovery relay**: reserve an exhausted account to switch back automatically once its quota recovers and verifies; combinable with a pinned next account.
+- **Warm-up**: while a desktop task runs, nx sends one short request on a standby Plus account to start its 5-hour window early, so the window is already ticking when its turn comes.
+- **Model-aware selection**: if the current account cannot use the selected model, nx tries an available Pro first, then Plus; rejections are remembered for 24 hours, with at most two such switches per conversation in 10 minutes.
+- **Yields to other tools**: if another tool is selecting accounts itself, nx goes read-only and says so, then resumes silently when the conflict clears.
+- **Isolated sign-in**: adding or re-signing-in accounts happens in a dedicated window that captures credentials and refreshes quota while your active session keeps running.
+- **Cross-platform usage**: beyond ChatGPT / Codex — Antigravity, Claude Code, Gemini CLI, GitHub Copilot, OpenCode, ZCode, DSH, and DeepSeek / Moonshot API balances are aggregated with per-model breakdowns and daily trends; subscription statements can be imported for API-equivalent cost comparison.
+
+## 2. Tasks Continue After the Switch
+
+Switching credentials is the easy half; resuming the interrupted task is the work. After verifying the new account, nx:
+
+- uses the desktop app's native **Continue**, or sends your configured continuation prompt;
+- resumes **Codex terminal** sessions with the native resume command and full local history — terminals reading the standard `~/.codex/auth.json` follow the relay with zero configuration;
+- in **Orca** collaboration windows, sends exactly one continuation prompt only when it can identify a single eligible idle conversation, skipping orchestration tasks and external bot sessions;
+- records every continuation with progress, result, and retry, and opens the original task on click.
+
+## 3. Phone Remote: Real Control, Not Screen Mirroring
+
+Scan to pair, and your phone browser becomes the remote — **no app to install**.
 
 <div align="center">
-  <img src="docs/images/remote-pairing.png" width="220" alt="nx Remote panel with cloud relay, private network, and Wi-Fi pairing">
+<img src="docs/images/remote-pairing.png" width="220" alt="Remote connection: three routes, QR countdown, paired devices">
 </div>
 
-<br>
+### What you control
 
-Open **Remote** on your PC and choose a route. Scan the QR code or open the copied URL in your phone browser. Check the device name on your PC and select **Allow pairing**. After a restart or update, use the same URL with the original browser and its pairing data intact.
+- **Single window or full display**: control one application window, or a whole monitor with multi-display switching; repeated window switches stay connected and in sync with the desktop.
+- **System file picker following**: during single-window control, file pickers opened by the target window appear on your phone automatically; confirming or canceling returns to the original window with zoom and control mode intact — a step most remote tools cannot do.
+- **Account management from the phone**: check pool quotas, switch accounts, and toggle post-switch continuation without opening the screen stream first.
 
-| Route | Best For | Transport &amp; Security |
-| :--- | :--- | :--- |
-| **Cloud Relay (Self-Hosted)** | Access across public, campus, or cellular networks | HTTPS with end-to-end encrypted payloads ([setup guide](tools/nx-relay/README.md)) |
-| **Private network** | Both devices on the same supported virtual private network | Cloud pairing supports encrypted direct connections. Use manual HTTP endpoints only on trusted networks. |
-| **Wi-Fi** | Low-latency access on a trusted LAN | Plaintext local HTTP (port 8767), intended for trusted local networks only |
+### How you control it
 
-- **Single-Window & Full-Display Control**: Switch between individual application windows or full monitors in the **window list** on your phone.
-- **System File Picker Following**: During single-window control, system file pickers opened by the target window appear automatically on your phone; confirming or canceling returns smoothly to the original window with your zoom and control mode intact.
-- **Desktop-First Input**: Moving your PC mouse or typing immediately yields control back to the desktop. After roughly two seconds of desktop idle time, the phone offers **Resume control**. See the [Remote section in the User Guide](USAGE.md#远程连接).
+- **Dedicated touchpad**: one finger moves the cursor, tap to click, long-press or two-finger tap to right-click, two-finger swipe to scroll; tap and pinch directly on the picture. Portrait stacks picture over touchpad; landscape splits side by side.
+- **Real text input**: compose with your phone IME in a local draft — candidate selection and backspace never touch the PC — then send the finished text into the focused window in one go. Voice input lands in the same editable draft first.
+- **Shortcuts and phrases**: an Fn layer with customizable key combinations and quick phrases, including terminal keys like Ctrl+C and Enter.
+- **File upload** from phone to PC.
+- **Desktop-first input**: touching the PC mouse or keyboard instantly pauses phone control; after about two seconds of desktop idle, the connected phone resumes automatically.
 
----
+### Quality and routes
 
-## Resume Tasks After Switching Accounts
+- **HD streaming**: large frames are split for transport, zoomed regions refresh at device pixel density, still frames are PNG-sharpened, and your quality choice is remembered.
+- **Three routes with automatic failover**:
+  | Route | Best for | Mechanism |
+  | :--- | :--- | :--- |
+  | Self-hosted cloud relay | Public, campus, or cellular networks | HTTPS with end-to-end encrypted payloads; [deploy it yourself](tools/nx-relay/README.md), the cloud only sees ciphertext |
+  | Tailscale private network | Both devices on the same virtual network | WebRTC encrypted direct connection after cloud pairing; keeps working if the relay drops |
+  | Wi-Fi | Trusted LAN | Low-latency local connection (plaintext HTTP, trusted networks only) |
+- After cloud pairing, the phone prefers LAN, then private-network direct connections; if the main route drops while a backup is ready, it fails over without replaying unconfirmed keys or clicks.
+- **Pair once, reconnect anytime**: QR codes live for two minutes and pairing is approved on the PC; after restarts or updates, reopening the same URL in the same browser reconnects. Removing a device revokes it immediately; pairing keys are DPAPI-encrypted on the PC.
 
-Enable **Automatic handoff** and **Task continuation** under **Settings → Handoff and continuation**:
+## 4. Interface Design
 
-- **Desktop and command line** The desktop app uses its built-in continuation action or sends your configured prompt. Supported command-line sessions use the default credentials file and resume from local history with the native resume command.
-- **Collaboration windows** Use system credentials and disable automatic account selection and server sharing. After a quota limit triggers a manual or automatic switch, nx verifies the new account and sends one prompt if it can identify a single eligible idle conversation. It skips orchestration tasks and external bot sessions.
+nx is built on a design system, not a utilitarian skin — desktop and mobile share one token set:
+
+- **Liquid frosted glass or solid** materials, each in light and dark; panel corners adapt to Windows display scaling with complete frosted-window corner clipping.
+- **312×458 tray panel** tuned for a glance: active account, both quotas, and the next handoff are all on the first screen — no scrolling, no drilling in.
+- **One token source** (`src/ui/tokens.css`) for color, type scale, spacing, shadow, and radius: 16px card radius, rows and controls always at height × 3/8, four surface layers (card / nested / field / floating) separated by 1px inner edges, shadows reserved for floating surfaces.
+- **Measured motion**: 120ms press, 220ms UI, 300ms sheets, one spring curve, honoring reduced-motion settings.
+- **No layout jumps**: toasts, countdowns, and QR-expiry overlays render in place without changing scroll range; returning to a page restores expansion state, scroll position, and focus.
+- **Demo equals product**: the [offline demo](ChatGPTnx-v0.1.0.html) shares the desktop panel's components, so you can try the full interface in light and dark without installing.
+
+<div align="center">
+
+| Confirm handoff | Continuation history | Quota overview |
+| :---: | :---: | :---: |
+| <img src="docs/images/handoff-confirm.png" width="210" alt="Confirm active and next accounts"> | <img src="docs/images/continue-history.png" width="210" alt="Continuation times, results, retry"> | <img src="docs/images/quota-overview.png" width="210" alt="Quotas and reset times across accounts"> |
+
+| Usage analytics | Passwords & 2FA | Updates |
+| :---: | :---: | :---: |
+| <img src="docs/images/personal-usage.png" width="210" alt="Usage ranges, totals, trends"> | <img src="docs/images/account-security.png" width="210" alt="Password, authenticator, live code"> | <img src="docs/images/version-update.png" width="210" alt="Current version and release notes"> |
+
+</div>
+
+## 5. Security & Migration
+
+- **Local DPAPI encryption**: login credentials, saved passwords, 2FA secrets, and paired-device keys are encrypted by Windows DPAPI and never leave the machine.
+- **Password & 2FA vault**: live TOTP codes (30-second refresh, turning red near expiry), authenticator binding by QR image or screenshot, bulk import from Google Authenticator transfer codes, and email-matched bulk credential completion; the re-sign-in page carries that account's own vault card.
+- **Whole-vault migration**: password-encrypted `.nxbackup` archives (AES-256-GCM, PBKDF2-HMAC-SHA256 with 600,000 iterations) move accounts, nicknames, membership, usage, and settings to a new PC; single-account credentials import/export separately.
+- **Smooth upgrades**: first launch discovers the previous installation and copies accounts, settings, usage, and continuation history, leaving the old folder untouched.
+- **Redacted diagnostics**: one-click export of a sanitized diagnostic report for bug reports.
 
 ---
 
 ## Quick Start
 
-### Requirements
-
 | Component | Requirement |
 | :--- | :--- |
-| Operating System | Windows 10 / 11 (64-bit) |
+| Operating system | Windows 10 / 11 (64-bit) |
 | Desktop client | A supported desktop app with at least one signed-in account |
-| Runtimes | WebView2 Runtime |
+| Runtime | WebView2 Runtime |
 
-### Setup
+1. **Download and run**: [ChatGPTnx.exe](https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe); pick a program folder on first launch, then open nx from the system tray.
+2. **Add accounts**: sign in inside the isolated window, then choose **Done** or **Switch to this account**.
+3. **Enable relay**: switch manually via **Next account**, or turn on automatic relay and task continuation in Settings.
+4. **Pair your phone**: open **Remote**, pick a route, scan the QR code, approve on the PC.
+5. **Stay updated**: check and install releases under **Settings → About → Version update**; accounts, usage, and settings are preserved.
 
-1. **Launch**: Run `ChatGPTnx.exe` and select a program folder. Open nx anytime from the system tray.
-2. **Add Accounts**: Click **Add account** to sign in and refresh quotas in an isolated window, then select **Done** or **Switch to this account**.
-3. **Configure Relay**: Click **Next account** on the home panel for manual handoff, or turn on **Automatic handoff** and **Task continuation** in Settings.
-4. **Stay Updated**: Check for and install releases under **Settings → About → Version update** while preserving accounts, usage history, and settings.
+> Upgrading from 2.3.2 or earlier, or if an old version rejects the release URL: quit from the tray, then replace only `ChatGPTnx.exe` in the original folder and keep all other files.
 
----
+See the [User Guide](USAGE.md) (Chinese) for details and the [Changelog](CHANGELOG.md) for version history.
 
-## Security & Building from Source
-
-- **Local Protection**: Login credentials, passwords, 2FA secrets, and paired device sessions are protected locally with DPAPI. Create password-encrypted `.nxbackup` archives under **Settings → Accounts and data → Import and export**, or import/export a single account's credentials from its detail header.
-- **Build from Source**:
+## Building from Source
 
 ```cmd
 cd rust
 cargo build --locked --release -p nx-desktop
 ```
 
-[Single-file build instructions](rust/README.md)
+See [rust/README.md](rust/README.md) for single-file build instructions and [docs/DESIGN.md](docs/DESIGN.md) for the design system.
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/nx/releases/latest) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Offline Demo](ChatGPTnx-v2.4.5.html) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/nx/releases/latest) · [Offline Demo](ChatGPTnx-v0.1.0.html) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
 </div>
