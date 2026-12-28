@@ -113,8 +113,8 @@ def composer(browser, output):
                         return Math.max(0,Math.min(a.right,v.right)-Math.max(a.left,v.left))*
                           Math.max(0,Math.min(a.bottom,v.bottom)-Math.max(a.top,v.top));
                       };
-                      return [v.width,b.width,Math.min(b.bottom-e.top,b.right-e.left,e.bottom-b.top),
-                        document.querySelectorAll("#stateCard,#controlBusy,#inputUpdate").length,...[hint,dynamicPill,focusZoom].map(overlap)];
+                      return [v.width,b.width,b.bottom-e.top,
+                        document.querySelectorAll("#stateCard,#controlBusy,#inputUpdate").length,overlap(hint),document.querySelectorAll("#trackpad :is(#focusZoom,#secondaryHint,#resumeInput)").length,Math.max(0,-b.top),Math.abs(b.x+b.width/2-e.x-e.width/2)>.6];
                     }""")
                     assert stats[0] > 0 and stats[1] > 40 and stats[2] <= .1 and not any(stats[3:]), stats
                     if width == 390 and h == height:
@@ -126,7 +126,7 @@ def composer(browser, output):
                 assert not errors, errors
             finally:
                 ctx.close()
-    montage(photos, output / '01-composer-no-video-overlap.png')
+    montage(photos, output / '01-composer-above-editor.png')
     print('12 portrait/landscape/IME combinations, floating pill clears the editor')
 
 
@@ -147,14 +147,14 @@ def switching(browser, output):
         '''
         ctx, page, errors = setup(browser, 'light', reduced_motion='no-preference', probe=True, window_art=art)
         try:
-            hold_next_switch(page)
             if picker:
-                _, request = pending_switch(page)
+                _, request = pending_switch(page, hold=True)
                 phases = (.14, .34, .54, .61)
             else:
                 stage(page)
                 page.wait_for_timeout(450)
                 widths.append(sample(page))
+                hold_next_switch(page)
                 notify(page)
                 page.wait_for_timeout(440)
                 page.locator('#dynamicPill').tap()
@@ -163,7 +163,7 @@ def switching(browser, output):
             page.wait_for_function('()=>heldSwitch')
             assert page.locator('#switchMotion').get_attribute('data-origin') == ('picker' if picker else 'notification')
             for t in phases:
-                seek(page,160+1360*t if picker else 600*t)
+                seek(page,160+1120*t if picker else 600*t)
                 photos.append(sample(page))
             if not picker:
                 page.evaluate('deliver', dict(request, type='targetSelected', epoch=12))

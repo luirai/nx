@@ -58,8 +58,8 @@ def check(browser, theme, folder):
         print(theme, initial, moved, jump)
         assert jump<1 and abs(width()-moved)<1
         page.evaluate("""()=>{window.hits=[];
-          const ctx=seamScenery.getContext('2d'), ellipse=ctx.ellipse.bind(ctx);
-          ctx.ellipse=(...args)=>{const m=ctx.getTransform();hits.push([m.e/2,m.f/2]);ellipse(...args)};
+          const ctx=seamScenery.getContext('2d'),translate=ctx.translate.bind(ctx);
+          ctx.translate=(x,y)=>{hits.push([x,y]);translate(x,y)};
           document.querySelector('#ambience [data-value=rain]').click()}""")
         rect = loc('#plane').bounding_box()
         page.wait_for_function('y=>hits.some(p=>Math.abs(p[1]-y)<1)',arg=rect['y'])
@@ -67,8 +67,6 @@ def check(browser, theme, folder):
                    for x,y in page.evaluate('hits')), (rect,page.evaluate('hits.slice(0,4)'))
         if theme=='dark':
             page.evaluate("""()=>{hits.length=0;
-              const ctx=seamScenery.getContext('2d'),arc=ctx.arc.bind(ctx);
-              ctx.arc=(...args)=>{const m=ctx.getTransform();if(args[2]===1.25)hits.push([m.e/2,m.f/2]);arc(...args)};
               document.querySelector('#ambience [data-value=snow]').click()}""")
             page.wait_for_function('y=>hits.some(p=>Math.abs(p[1]-y)<1)',arg=rect['y'])
         host.control_socket.send(json.dumps(dict(type='hostNotification', id='edge', app='Orca',

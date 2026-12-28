@@ -78,6 +78,43 @@ def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=Tr
     return context, page, calls
 
 
+def pairing_entry(browser, ready, camera):
+    # Route every request to the local fixture. Simulate the camera API only.
+    init = """
+        window.BarcodeDetector=class {
+          async detect(video){
+            if(video.readyState<2)return [];
+            return [{rawValue:location.origin+'/#pair='+'A'.repeat(43)}];
+          }
+        };
+        navigator.mediaDevices.getUserMedia=async()=>{
+          const canvas=document.createElement('canvas');
+          const stream=canvas.captureStream(10);
+          window.track=stream.getVideoTracks()[0];
+          canvas.getContext('2d').fillRect(0,0,10,10);
+          return stream;
+        };
+    """ if camera else ''
+    context,page,calls=fixture(browser,init=init,mock_socket=False,replies=[
+        (200, {'route':'wifi','csrf':'fixture','write':False}), (403, {'authorization':'ended'})])
+    try:
+        page.route_web_socket(re.compile('/v2/control'),lambda socket:socket.send(ready))
+        page.goto(ORIGIN+'/')
+        page.locator('#homePair').tap()
+        expect(page.locator('#pairLink')).to_be_visible()
+        with page.expect_response('**/v2/pair',timeout=5000):
+            if camera:
+                page.locator('#startScan').tap()
+            else:
+                page.locator('#pairLink').fill(ORIGIN+'/#pair='+KEY)
+                page.locator('#scanForm button').tap()
+        if camera:
+            assert page.evaluate("track.readyState==='ended'")
+        assert [name for name,_ in calls]==['session','session','pair']
+    finally:
+        context.close()
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
@@ -95,7 +132,7 @@ def main():
         expect(page.locator('#screen')).to_be_hidden()
         expect(page.locator('#bootRetry')).to_be_hidden()
         ready = json.dumps({'type': 'list', 'windows': [], 'supported': True,
-                            'status': {'switching': {'active': False}, 'accounts': []}})
+                            'status': {'switching': {'active': False}, 'resume': {'enabled': False}, 'accounts': []}})
         expect(page.locator('#startup')).to_have_attribute('data-state', 'slow', timeout=5500)
         assert len(controls) == 1
         controls[0].send(ready)
@@ -104,6 +141,9 @@ def main():
         assert page.url == ORIGIN + '/'
         assert calls == [('session', '/v2/session')]
         context.close()
+
+        for camera in (False,True):
+            pairing_entry(browser,ready,camera)
 
         for fault in ('conflict', 'missing', 'sri'):
             context, page, calls = fixture(browser, fault=fault)
@@ -170,6 +210,16 @@ def main():
         assert not calls
         context.close()
 
+        context, page, calls = fixture(browser, replies=[(403, {'authorization':'ended'})])
+        page.route('**/v2/pair',lambda route: route.fulfill(
+            status=202,headers={'X-NX':'2'},json={'id':'123456','proof':'fixture'}))
+        page.goto(ORIGIN + '/#pair=fixture')
+        expect(page.locator('#startup[data-state=pairing]')).to_be_visible()
+        expect(page.locator('#bootState')).to_have_text('请在电脑端点击允许配对')
+        expect(page.locator('#bootPair,.pair-code')).to_have_count(0)
+        assert '123' not in page.inner_text('#startup')
+        context.close()
+
         context, page, calls = fixture(browser, fault='timeout')
         page.goto(ORIGIN + '/', wait_until='commit')
         expect(page.locator('#bootCode')).to_have_text(BUILD + ' / assets / timeout', timeout=6000)
@@ -177,7 +227,7 @@ def main():
         assert not calls
         context.close()
         browser.close()
-    print('Chrome startup regression: 10/10')
+    print('Chrome startup and pairing regressions passed')
 
 
 if __name__ == '__main__':

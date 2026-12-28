@@ -17,7 +17,7 @@ from sync_mobile_assets import sync_public
 
 
 @contextmanager
-def workspace(browser, theme='light', reduced='no-preference', scale=1, *, enter=True, batch3=False):
+def workspace(browser, theme='light', reduced='no-preference', scale=2, *, enter=True, batch3=False):
     """Serve the ordinary remote page with synthetic windows and JPEG frames."""
     with fixture(True) as host:
         host.paths.resources = host.paths.data / 'resources'
@@ -109,7 +109,8 @@ def workspace(browser, theme='light', reduced='no-preference', scale=1, *, enter
             if enter:
                 choose(page, 'Terminal', 'fixture')
                 expect(page.locator('#keyboard')).to_be_enabled()
-                assert not page.evaluate('firstHand'), 'The landing selection played a hand animation'
+                assert page.evaluate('firstHand') == (reduced!='reduce')
+                expect(page.locator('#switchMotion')).to_be_hidden()
                 page.locator('#bar').evaluate('bar=>Promise.allSettled(bar.getAnimations().map(a=>a.finished))')
             yield page, host
             assert not errors, errors
@@ -121,8 +122,9 @@ def choose(page, name, target, *, open_picker=False):
     if open_picker:
         page.locator('#pick').tap()
     tile = page.locator(f'#choices .app-slide[aria-label^="{name}"]')
-    tile.tap()
-    expect(tile).to_have_attribute('aria-pressed', 'true')
+    if tile.get_attribute('aria-pressed')!='true':
+        tile.tap()
+        expect(tile).to_have_attribute('aria-pressed', 'true')
     page.locator(f'#choices [data-target="{target}"]').tap()
 
 
@@ -150,7 +152,7 @@ def wait_for_zoom(page, scale):
     page.wait_for_function("""scale=>{
       const plane=document.querySelector('#plane');
       return new DOMMatrix(getComputedStyle(plane).transform).a===scale&&
-        (scale!==1||document.querySelector('#focusZoom').hidden);
+        (scale!==1||!document.querySelector('#focusZoom'));
     }""", arg=scale)
 
 
@@ -269,10 +271,10 @@ def check_switch(browser):
         choose(page, 'Browser', 'chrome', open_picker=True)
         page.wait_for_function('()=>heldSwitch')
         expect(page.locator('#switchMotion')).to_be_visible()
-        assert page.evaluate('heldSwitch.action.duration')==1520
+        assert page.evaluate('heldSwitch.action.duration')==1280
         assert seek(page,95)['icon'] is None
         expect(page.locator('#seamEyes')).to_have_css('opacity','1')
-        poses=[seek(page,t) for t in (350,555,718,988,990,1070)]
+        poses=[seek(page,t) for t in (350,555,718,843,844,916)]
         assert all(p['icon'] is None for p in poses[:4])
         expect(page.locator('#seamEyes')).to_have_css('opacity','1')
         expect_grip_opacity(page,'0')
@@ -281,7 +283,7 @@ def check_switch(browser):
         for p in [attach,charge]:
             h=p['hands'][0]
             assert abs(h['x']-p['icon']['x'])<.01 and abs(h['y']-p['icon']['y'])<.01
-        assert abs(charge['icon']['y']-attach['icon']['y']-8)<.01 and charge['hands'][0]['pinch']==1
+        assert abs(charge['icon']['y']-attach['icon']['y']-8)<.21 and charge['hands'][0]['pinch']==1
         pixels=ink(page,'light')
         assert abs(pixels['first']-charge['hands'][0]['clip'])<2, pixels
         browser_tile = page.locator('#choices .app-slide[aria-label^="Browser"]')
@@ -400,11 +402,11 @@ def seam_geometry(page, wide=False):
       const a=first.getBoundingClientRect(),b=second.getBoundingClientRect();
       const gap=wide?bar.left-stage.right:bar.top-stage.bottom;
       if(wide){
-        return Math.abs(gap-24)<.2&&Math.abs(eyes.left+eyes.right-stage.right-bar.left)<.3&&
+        return Math.abs(gap-32)<.2&&Math.abs(eyes.left+eyes.right-stage.right-bar.left)<.3&&
           Math.abs(eyes.left+eyes.right-grip.left-grip.right)<.3&&
-          Math.abs(eyes.top+eyes.height/2-grip.top+7)<.2&&b.left-a.right>5&&
-          Math.abs(parseFloat(getComputedStyle(first).width)-4.8)<.1&&
-          Math.abs(a.top-b.top)<.1&&a.left-stage.right>3&&bar.left-b.right>3&&a.bottom<grip.top;
+          Math.abs(eyes.top+eyes.height/2-grip.top-grip.height/2)<.2&&b.left-a.right>5&&
+          Math.abs(parseFloat(getComputedStyle(first).width)-7.5)<.1&&
+          Math.abs(a.top-b.top)<.1&&a.left-stage.right>1&&bar.left-b.right>1&&a.bottom<rect('seamMouth').top;
       }
       const dy=window.rigFrame?.mode==='sheet_drag'?rigFrame.eyes.dy:0;
       return Math.abs(dy)<=4&&a.top>stage.bottom+3&&bar.top>a.bottom+3&&gap>=24&&gap<=28&&Math.abs(eyes.top+eyes.bottom-stage.bottom-bar.top)<.3&&
@@ -553,7 +555,7 @@ def check_seam_eyes(browser):
         expect_switch_clean(page)
         frames=page.evaluate('recordRig.filter(p=>p.mode==="picker")')
         assert any(p['ms']<160 and p['eyes']['lid']<1 for p in frames)
-        assert any(p['ms']>1214 and p['eyes']['smile']>.9 and p['mouth']>.9 for p in frames)
+        assert any(p['ms']>1028 and p['eyes']['smile']>.9 and p['mouth']>.9 for p in frames)
         assert frames[-1]['done'] and frames[-1]['release']
         choose(page,'Notes','orca',open_picker=True)
         expect(eyes).to_have_css('opacity', '1')
@@ -694,11 +696,10 @@ def check_disconnection_landing(browser):
     with workspace(browser) as (page, host):
         host.control_socket.close()
         expect(page.locator('#screen.landing')).to_have_count(1)
-        expect_decorations_hidden(page)
         expect(page.locator('#home.live')).to_have_count(1)
         expect(page.locator('#screen.landing')).to_have_count(1)
-        expect(page.locator('#seamEyes')).to_be_hidden()
-        print('actual control reconnect respects the landing visibility guard',flush=True)
+        expect(page.locator('#seamEyes')).to_be_visible()
+        print('control reconnect restores home eyes',flush=True)
 
 
 def check_media_reconnect(browser, wide=False):

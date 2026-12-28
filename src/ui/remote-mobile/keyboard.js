@@ -1,6 +1,5 @@
-import {clearPill} from './surface.js?v=__NXV__';
+import {announcePill,clearPill} from './surface.js?v=__NXV__';
 import {fileIcon,icon} from './icons.js?v=__NXV__';
-import {button} from './control.js?v=__NXV__';
 
 export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame,actor){
   const $=id=>document.getElementById(id);
@@ -74,6 +73,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         }
         if(item.reference&&parent===tray){
           row.classList.add('complete');
+          if(item.accepted&&!reduced.matches){
+            const elapsed=performance.now()-item.accepted;
+            row.animate([{opacity:1},{opacity:0,transform:'scale(.85)'}],
+              {delay:500-elapsed,duration:140,fill:'forwards'});
+          }
           const remove=action('移除 '+item.name,'close',()=>dismissReceipt(item));
           remove.className='remove-receipt';
           row.append(remove);
@@ -88,7 +92,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           item.trayRing=null;
         }else if(item.reference){
           row.append(action('复制路径 '+item.name,'copy',async()=>{
-            try{await navigator.clipboard.writeText(item.reference);actor.react('wink')}
+            try{await navigator.clipboard.writeText(item.reference);actor.react('wink');note('路径已复制')}
             catch{transfer.message('无法访问剪贴板',true)}
           }),action('输入路径 '+item.name,'insertText',()=>insert(item)));
         }else{
@@ -112,7 +116,19 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const text='"'+item.reference+'" ';
     if(!ready()||!canType()||!validText(text))return false;
     const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
-    return input('text',text,true,null,{operationId,segmentIndex:0},null,item);
+    // Upload completion only provides a path. Retire the thumbnail after
+    // the desktop acknowledges insertion, keeping the history entry intact.
+    return input('text',text,true,()=>{
+      if(item.dismissed||item.accepted||!attachments.includes(item))return;
+      item.accepted=performance.now();
+      renderAttachments();
+      setTimeout(()=>{
+        if(!item.dismissed&&attachments.includes(item)){
+          item.dismissed=true;
+          renderAttachments();syncField();
+        }
+      },640);
+    },{operationId,segmentIndex:0},null,item);
   }
   async function drain(){
     if(sending)return;
@@ -125,7 +141,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     sending=null;
     if(current()){
       item.failed=!ok;
-      if(ok)actor.react('happy_arc');
+      if(ok){
+        actor.react('happy_arc');
+        // A late upload receipt must not replace the draft's recovery action.
+        if(!waitingForFrame)note('文件已上传');
+      }
       if(ok&&item.selection===selection&&!insert(item))item.awaiting=true;
       renderAttachments();syncField();
     }
@@ -185,7 +205,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function enqueue(picked){
     if(!picked.length)return;
     const reason=transfer.validate(picked,attachments.filter(a=>!a.reference).length);
-    if(reason){transfer.message(reason,true);if(!sheet.inert)note(reason);return}
+    if(reason){transfer.message(reason,true);return}
     transfer.message();
     const recent=attachments.filter(a=>a.reference).slice(-20);
     attachments=attachments.filter(a=>!a.reference||recent.includes(a));
@@ -239,7 +259,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         if(!current())return;
         if(field.value!==remaining)return stop();
         remaining=remaining.slice(segment.length);
-        if(!remaining&&!composing)actor.send({type:'composer_send'});
+        if(!remaining&&!composing){
+          actor.send({type:'composer_send'});
+          for(const item of attachments)if(item.target===target&&item.accepted)item.dismissed=true;
+          renderAttachments();
+        }
         field.value=remaining;
         remember();
         fitField();
@@ -263,7 +287,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   const available=()=>can()&&!document.hidden&&navigator.onLine!==false;
   const enabled=()=>available()&&!uncertain&&!sheet.inert;
   // This local guard never grants control or sends a pointer command.
-  let uncertain=false,confirmButton;
+  let uncertain=false;
   let pending=[];
   let flight;
   function pump(){
@@ -313,43 +337,59 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function stopLocal(){
     if(press)blocked=true;
     revision++;clearTimeout(holdGuard);press=null;
-    stopArrow();
+    stopRepeat();
   }
-  let arrow,arrowClick;
-  function stopArrow(){
-    const hold=arrow;
+  let heldKey,suppressClick;
+  function stopRepeat(){
+    const hold=heldKey;
     if(!hold)return;
-    arrow=null;
+    heldKey=null;
     clearTimeout(hold.timer);
     pending=pending.filter(item=>item.repeatPress!==hold);
-    if(hold.repeating)arrowClick={key:hold.key,until:performance.now()+350};
   }
-  const arrows=$('arrowKeys');
-  arrows.addEventListener('pointerdown',e=>{
-    const key=e.target.closest('button[data-key^="Arrow"]');
-    if(!key||key.disabled||!e.isPrimary||e.button!==0||!available()||uncertain||submitting||composing)return;
-    stopArrow();
-    if(arrowClick?.key===key)arrowClick=null;
+  const repeatable=/^(?:[A-Z0-9]|Backspace|Delete|Tab|Space|Enter|Shift\+Tab|Ctrl\+(?:Z|Y|Backspace|Delete)|(?:Ctrl\+)?(?:Shift\+)?(?:Arrow(?:Up|Down|Left|Right)|PageUp|PageDown))$/;
+  const quick=$('quickBar');
+  quick.addEventListener('pointerdown',e=>{
+    const key=e.target.closest('button[data-key]');
+    if(!key||key.disabled||!e.isPrimary||e.button!==0)return;
+    suppressClick=null;
+    const value=key.dataset.key;
+    if(!repeatable.test(value)||!available()||uncertain||submitting||composing)return;
+    const fixed=key.closest('#arrowKeys');
+    if(field.value&&!fixed)return;
+    stopRepeat();
     key.setPointerCapture(e.pointerId);
-    const hold=arrow={key,id:e.pointerId};
-    function repeat(){
-      if(arrow!==hold)return;
-      if(!available()||submitting||composing||key.disabled){stopArrow();return}
+    suppressClick=key;
+    const hold=heldKey={id:e.pointerId,x:e.clientX,y:e.clientY,fire};
+    function fire(tap=false){
+      if(heldKey!==hold)return;
+      if(!available()||submitting||composing||key.disabled||!key.getClientRects().length||
+          key.closest('[inert]')||field.value&&!fixed)return stopRepeat();
+      // A tap survives a pending ACK. A released repeat must never do so.
+      if(tap){stopRepeat();input('key',value,true);return}
       hold.repeating=true;
-      if(!input('key',key.dataset.key,true,()=>{
-        if(arrow===hold)hold.timer=setTimeout(repeat,45);
-      },false,hold))stopArrow();
+      const due=performance.now()+80;
+      if(!input('key',value,true,()=>{
+        if(heldKey===hold)hold.timer=setTimeout(fire,Math.max(0,due-performance.now()));
+      },null,hold))stopRepeat();
     }
-    hold.timer=setTimeout(repeat,400);
+    hold.timer=setTimeout(fire,370);
   });
-  for(const type of ['pointerup','pointercancel','lostpointercapture'])arrows.addEventListener(type,e=>{
-    if(arrow?.id===e.pointerId)stopArrow();
+  for(const type of ['pointermove','pointerup'])quick.addEventListener(type,e=>{
+    const hold=heldKey;
+    if(hold?.id!==e.pointerId)return;
+    const moved=p=>Math.hypot(p.clientX-hold.x,p.clientY-hold.y)>8;
+    if(moved(e)||e.getCoalescedEvents?.().some(moved)||
+        !suppressClick.contains(document.elementFromPoint(e.clientX,e.clientY)))return stopRepeat();
+    if(type==='pointerup')hold.repeating?stopRepeat():hold.fire(true);
   });
-  arrows.addEventListener('click',e=>{
-    if(!e.detail||!arrowClick?.key.contains(e.target)||performance.now()>=arrowClick.until)return;
-    arrowClick=null;
-    e.preventDefault();
-    e.stopImmediatePropagation();
+  for(const type of ['pointercancel','lostpointercapture'])quick.addEventListener(type,e=>{
+    if(heldKey?.id===e.pointerId)stopRepeat();
+  });
+  quick.addEventListener('click',e=>{
+    if(!e.detail||!suppressClick?.contains(e.target))return;
+    suppressClick=null;
+    e.preventDefault();e.stopImmediatePropagation();
   },true);
   let composing=false,draftTarget='',draftSession='',submitting=false;
   const drafts=new Map();
@@ -460,7 +500,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   // Reflow when rotation changes the usable text width.
   if(window.ResizeObserver)new ResizeObserver(()=>{
-    if(!sheet.inert&&field.clientWidth!==fieldWidth)fitField(true);
+    if(!sheet.inert&&field.clientWidth!==fieldWidth)fitField();
   }).observe(field);
   field.oninput=()=>{remember();fitField(true);syncField()};
   field.onkeydown=e=>{
@@ -500,19 +540,13 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   const continued='已输入「继续」，未提交。可点 Enter 提交';
   function refreshGuard(){
     syncField();
-    confirmButton?.remove();
-    confirmButton=null;
-    if(!uncertain||!available())return;
-    const local=confirmButton=button('current','输入中断 · 核对后恢复',e=>{
-      if(local!==confirmButton||!available()||flight||pending.length||blocked&&e.detail)return;
-      uncertain=false;
-      clearWarning();syncField();
-      refreshGuard();
-    });
-    local.id='resumeInput';
-    // The Fn rail lives inside the inert keyboard when collapsed.
-    // Recovery must remain operable even while direct input is suspended.
-    bar.before(local);
+    if(!uncertain||!available()){clearPill('input-review');return}
+    announcePill({kind:'connection',key:'input-review',persistent:true,text:'输入中断 · 核对后恢复',
+      onActivate(event){
+        if(!uncertain||!available()||flight||pending.length||blocked&&event.detail)return;
+        uncertain=false;
+        clearWarning();refreshGuard();
+      }});
   }
   function clearWarning(){
     clearPill('status',continued);
@@ -552,7 +586,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const timing={duration:open?330:260,fill:'both',direction:open?'normal':'reverse',
       easing:open?'cubic-bezier(.22,.76,.2,1)':'cubic-bezier(.32,0,.42,1)'};
     const transition=morph=sheet.animate([{transform:start},{transform:'none'}],timing);
-    content=[field,tray.parentElement,$('systemBar'),$('quickBar')].map(child=>
+    content=[field,tray.parentElement,$('systemBar')].map(child=>
       child.animate([{opacity:0},{opacity:0,offset:.42},{opacity:1}],timing));
     transition.finished.then(()=>{
       if(morph!==transition)return;
@@ -563,6 +597,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   // Only dismiss after an observed IME occlusion returns to full height.
   // Ignore browser chrome, rotation, and the temporary blur of a file picker.
   window.visualViewport?.addEventListener('resize',()=>{
+    growth?.cancel();
     clearTimeout(imeTimer);
     if(sheet.inert||!docked()||picking||document.hidden||visualViewport.scale!==1)return;
     const covered=innerHeight-visualViewport.height;

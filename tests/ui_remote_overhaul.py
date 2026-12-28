@@ -70,25 +70,75 @@ def rebound(browser):
         y = box['y']+box['height']/2
         page.mouse.move(195,y)
         page.mouse.down()
-        page.mouse.move(195,y+175,steps=8)
-        page.wait_for_timeout(85)
         page.evaluate("""()=>{
           window.samples=[];
           function sample(){
             const mid=el=>{const r=el.getBoundingClientRect();return r.top+r.height/2};
-            samples.push([mid(split),mid(seamMouth)]);
+            const eye=seamEyes.getBoundingClientRect();
+            samples.push([mid(split),mid(seamMouth),eye.top,eye.bottom,
+              stage.getBoundingClientRect().bottom,bar.getBoundingClientRect().top]);
             if(samples.length<90)requestAnimationFrame(sample);
           }
           sample();
         }""")
+        assert page.evaluate('devicePixelRatio') == 2
+        page.mouse.move(195,y+175,steps=10)
+        page.wait_for_timeout(85)
+        release=page.evaluate('samples.length')
         page.mouse.up()
         page.wait_for_timeout(600)
         samples = page.evaluate('samples')
+        centers = [(a+b)/2 for _,_,a,b,_,_ in samples]
+        error = max(abs(c-(s[4]+s[5])/2) for c,s in zip(centers,samples))
+        jump = max(abs(a-b) for a,b in zip(centers,centers[1:]))
+        print('Eye frames, max midpoint error, step',len(samples),error,jump)
+        assert all(a>=top-1 and b<=bottom+1 for _,_,a,b,top,bottom in samples)
+        assert error<1 and jump<10
+        samples=[s[:2] for s in samples[release-1:]]
         assert all(abs(g-m)<.01 and round(g*2)==round(m*2) for g,m in samples)
         print('Rebound', len(samples), 'frames, max anchor delta', max(abs(g-m) for g,m in samples))
         assert abs(samples[-1][0]-y)<=1 and samples[0][0]-y>25
         assert max(a[0]-b[0] for a,b in zip(samples,samples[1:]))<20, samples
         assert not errors, errors
+    finally:
+        ctx.close()
+
+
+def touch_carousel(browser):
+    ctx,page,errors=setup(browser,'dark',reduced_motion='no-preference')
+    try:
+        cdp=ctx.new_cdp_session(page)
+        for home in (True,False):
+            if not home:
+                page.locator('#pick').tap()
+            wheel=page.locator(('#windowHome' if home else '#filmstripTray')+' .app-wheel')
+            expect(wheel).to_be_visible()
+            wheel.evaluate("el=>Promise.all(el.closest('#windowHome,#filmstripTray').getAnimations().map(a=>a.finished))")
+            slide=wheel.locator('.app-slide[aria-pressed=true]')
+            box=slide.bounding_box()
+            x,y=box['x']+box['width']/2,box['y']+box['height']/2
+            for direction,target in [(-1,'browser'),(1,'editor')]:
+                for i in range(9):
+                    point=dict(x=x+direction*box['width']*i/8,y=y+i*.5)
+                    cdp.send('Input.dispatchTouchEvent',dict(type='touchMove' if i else 'touchStart',touchPoints=[point]))
+                page.wait_for_timeout(90)
+                assert abs(slide.bounding_box()['x']-box['x']-direction*box['width'])<3
+                cdp.send('Input.dispatchTouchEvent',dict(type='touchEnd',touchPoints=[]))
+                expect(page.locator(f'#choices [data-target="{target}"]')).to_be_visible(timeout=1000)
+                expect(wheel).to_be_visible()
+                assert not page.evaluate("commands.some(m=>m.type==='selectTarget')")
+                if home:
+                    assert not page.evaluate('!!window.hello')
+            if home:
+                slide.tap()
+                page.wait_for_function('()=>!!window.hello')
+                page.evaluate('async()=>feed(await records({id:1}))')
+                from ui_remote_mobile_phase4 import grant
+                claim=page.wait_for_function("()=>commands.find(m=>m.type==='acquire')",timeout=1500).json_value()
+                assert claim['windowId']=='editor' and not claim['automatic']
+                grant(page,claim)
+        cdp.detach()
+        assert not errors,errors
     finally:
         ctx.close()
 
@@ -128,6 +178,7 @@ if __name__ == '__main__':
         artwork(browser)
         rebound(browser)
         carousel(browser)
+        touch_carousel(browser)
         ctx, page, errors = session(browser)
         try:
             takeover(page)

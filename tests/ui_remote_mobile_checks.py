@@ -61,14 +61,15 @@ def pairing_card(browser,theme):
     with fixture(False) as remote:
         page=browser.new_page(viewport=dict(width=320,height=640),color_scheme=theme)
         try:
-            page.route('**/v2/pair',lambda route: route.fulfill(
-                status=202,headers={'X-NX':'2'},json={'id':'NX1234ABCDE','proof':'fixture'}))
             page.goto(remote.url)
-            code=page.locator('.pair-code')
-            code.wait_for(timeout=4000)
-            assert code.inner_text()=='NX1234 ABCDE'
-            assert page.is_hidden('#home')
-            assert code.evaluate('(el)=>el.scrollWidth<=el.clientWidth && el.parentElement.scrollWidth<=el.parentElement.clientWidth')
+            page.wait_for_selector('#startup[data-state=pairing]',timeout=4000)
+            assert page.inner_text('#bootState')=='请在电脑端点击允许配对'
+            assert not page.locator('.pair-code,#bootPair').count()
+            with remote.lock:
+                ticket=next(iter(remote.auth.pending))
+                assert ticket[:6] not in page.inner_text('#startup')
+                remote.auth.decide(ticket,True,True)
+            page.wait_for_selector('#choices button',timeout=5000)
             assert not page.evaluate('location.hash')
         finally:
             page.close()

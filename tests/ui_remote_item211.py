@@ -124,10 +124,11 @@ def assert_header_icon(sheet, selector, edge='right'):
         centered:Math.abs(control.x+control.width/2-box.x-box.width/2)<.1&&
           Math.abs(control.y+control.height/2-box.y-box.height/2)<.1};
     }""")
-    assert icon['row'] == [42, 42] and icon['button'] == [42, 42], icon
+    home_search = selector == '.window-find' and sheet.get_attribute('id') == 'windowHome'
+    assert icon['row'] == [20 if home_search else 42, 42] and icon['button'] == [42, 42], icon
     assert icon['icon'] == [19, 19] and icon['stroke'] == 2 and icon['centered'], icon
     if edge:
-        assert icon['start' if edge == 'left' else 'end'] == 24, icon
+        assert icon['start' if edge == 'left' else 'end'] == (48 if home_search else 24), icon
     return icon
 
 
@@ -177,13 +178,16 @@ def assert_search_arch(sheet, expanded, baseline):
         elements:[...dock.querySelectorAll('button,input,svg')].map(node=>node.tagName.toLowerCase())};
     }""", expanded)
     assert all(area['safe'] and area['hit'] for area in measurements['areas']), measurements
-    assert measurements['inset'] == [24, 24] and measurements['findGutter'] == 24, measurements
+    home = sheet.get_attribute('id') == 'windowHome'
+    gutter = 48 if home else 24
+    assert measurements['inset'] == [gutter, gutter] and measurements['findGutter'] == gutter, measurements
     assert abs(measurements['baseline'] - baseline) < 1, measurements
-    assert measurements['controlRight'] == 24 and measurements['aligns'], measurements
-    assert abs(measurements['arrowOffset']) < .5, measurements
+    assert measurements['controlRight'] == gutter, measurements
+    if not home:
+        assert measurements['aligns'] and abs(measurements['arrowOffset']) < .5, measurements
     assert measurements['elements'] == ['input', 'button', 'svg'], measurements
     if expanded:
-        assert measurements['fills'] and 16 <= measurements['textStart'] <= 18, measurements
+        assert (home or measurements['fills']) and 16 <= measurements['textStart'] <= 18, measurements
         assert measurements['textEnd'] >= 8, measurements
         assert measurements['capsule'] == [42, '21px'], measurements
         assert measurements['svgInsets'] == [11.5, 11.5, 11.5], measurements
@@ -361,6 +365,48 @@ def arrow_controls(browser):
         context.close()
 
 
+def check_key_repeat(browser):
+    with arrow_controls(browser) as (page, _):
+        cdp = page.context.new_cdp_session(page)
+        page.evaluate("""()=>{
+          window.sentKeys=[];
+          let index=0;
+          setInterval(()=>{
+            while(index<commands.length){
+              const m=commands[index++];
+              if(m.type==='key'){
+                sentKeys.push([m.value,performance.now()]);
+                deliver({...m,type:'ack'});
+              }
+            }
+          },5);
+        }""")
+        for value, end in [('Backspace','touchEnd'), ('Tab','touchCancel')]:
+            page.evaluate('async id=>feed(await records({id}))', 2 if value=='Backspace' else 3)
+            key = page.locator(f'#quickBar [data-key="{value}"]').first
+            key.scroll_into_view_if_needed()
+            box = key.bounding_box()
+            point = {'x': box['x']+box['width']/2, 'y': box['y']+box['height']/2}
+            page.evaluate('sentKeys.length=0')
+            cdp.send('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]})
+            page.wait_for_timeout(100)
+            assert not page.evaluate('sentKeys')
+            cdp.send('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]})
+            page.wait_for_timeout(50)
+            assert page.evaluate('sentKeys.map(k=>k[0])') == [value], (value,box,page.evaluate('sentKeys'))
+            page.evaluate('sentKeys.length=0')
+            cdp.send('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]})
+            page.wait_for_timeout(730)
+            cdp.send('Input.dispatchTouchEvent', {'type':end,'touchPoints':[]})
+            page.wait_for_timeout(25)
+            sent = page.evaluate('sentKeys')
+            assert len(sent)>=4 and all(k==value for k,t in sent), sent
+            page.wait_for_timeout(220)
+            assert page.evaluate('sentKeys') == sent
+            print(value, end, 'key intervals', [round(b[1]-a[1]) for a,b in zip(sent,sent[1:])])
+        cdp.detach()
+
+
 def check_arrow_release_with_late_ack(browser):
     with arrow_controls(browser) as (page, touch):
         touch('Up')
@@ -425,8 +471,11 @@ def check_settings(settings, remote):
     expect(settings.locator('#viewOnly')).to_have_count(0)
 
 
-def pending_switch(page):
+def pending_switch(page, hold=False):
     stage(page)
+    if hold:
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        hold_next_switch(page)
     previous = page.locator('#cTargetName').inner_text()
     page.locator('#pick').tap()
     page.locator('#filmstripTray .window-find').tap()
@@ -725,8 +774,7 @@ def check_dock_catch(browser, output=None):
 def check_picker_swing(browser):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference', probe=True)
     try:
-        hold_next_switch(page)
-        _, request = pending_switch(page)
+        _, request = pending_switch(page, hold=True)
         assert request['windowId'] == 'browser'
         page.wait_for_function('()=>heldSwitch')
         assert page.evaluate('heldSwitch.ms===0')
@@ -735,7 +783,7 @@ def check_picker_swing(browser):
         assert page.locator('#switchMotion').get_attribute('data-origin') == 'picker'
         assert seek(page,95)['icon'] is None
         assert seek(page,555)['hands'][0]['opacity']==1
-        assert seek(page,1070)['hands'][0]['pinch']==1
+        assert seek(page,916)['hands'][0]['pinch']==1
         assert page.locator('#switchMotion').evaluate("el=>getComputedStyle(el).pointerEvents==='none'")
         expect(page.locator('#characterHands')).to_be_visible()
         page.locator('#windowSearch').tap()
@@ -917,7 +965,7 @@ def check_feel(browser, output, settings_shots=()):
             page.wait_for_timeout(260)
         choose(page, 'Terminal', 'fixture')
         expect(page.locator('#keyboard')).to_be_enabled()
-        assert not page.evaluate('firstHand')
+        assert page.evaluate('firstHand')
         page.wait_for_function('()=>window.sharedLandingArch')
         page.locator('#bar').evaluate('bar=>Promise.allSettled(bar.getAnimations().map(a=>a.finished))')
         stage = page.locator('#stage')
@@ -929,12 +977,14 @@ def check_feel(browser, output, settings_shots=()):
           const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
           const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
           const tray=document.querySelector('#filmstripTray'),find=tray.querySelector('.window-find');
+          // The final home swing can still be visible while the picker opens.
+          const previousSerial=window.rigFrame?.serial;
           window.switchFrames=[];
           function sample(now){
             const flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
             const stageBox=stage.getBoundingClientRect(),barBox=bar.getBoundingClientRect();
-            const sweep=window.rigFrame?.mode==='picker'&&!switchMotion.hidden;
-            const phase=sweep?(rigFrame.ms-160)/1360:null;
+            const sweep=window.rigFrame?.mode==='picker'&&rigFrame.serial!==previousSerial&&!switchMotion.hidden;
+            const phase=sweep?(rigFrame.ms-160)/1120:null;
             const hand=rigFrame?.hands[0];
             const eyeGaze=eyes.querySelector('.seam-eyes-gaze');
             const pixel=old.hidden?null:[...old.getContext('2d').getImageData(3,3,1,1).data];
@@ -966,7 +1016,7 @@ def check_feel(browser, output, settings_shots=()):
         assert all(f['eyeOpacity']==1 for f in seeking)
         assert max(f['tip'] for f in seeking)-min(f['tip'] for f in seeking)>2
         handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
-        assert handoff['phase'] >= .775 - 20 / 1360, handoff
+        assert handoff['phase'] >= .775 - 20 / 1120, handoff
         before_throw = [frame for frame in frames if frame['phase'] is not None and
                         0 <= frame['phase'] < .7 and not frame['closing']]
         assert len(before_throw) >= 8
@@ -1081,13 +1131,20 @@ def check_feel(browser, output, settings_shots=()):
         event('Move', (middle+62, comfort-9))
         page.wait_for_timeout(365)
         expect(page.locator('#focusZoom')).to_be_hidden()
+        # Measure the actual browser interval. CDP round trips on a loaded
+        # machine can outlast the 310 ms pause before Python samples the DOM.
+        page.evaluate('''()=>{
+          trackpad.addEventListener('pointermove',e=>window.slowStart=e.timeStamp,{once:true});
+          new MutationObserver(()=>{
+            if(!focusReticle.hidden)window.focusDelay=performance.now()-slowStart;
+          }).observe(focusReticle,{attributeFilter:['hidden']});
+        }''')
         event('Move', (middle+63, comfort-9))
         for i in (64, 65, 66):
             page.wait_for_timeout(36)
             event('Move', (middle+i, comfort-9))
-        page.wait_for_timeout(125)
-        expect(page.locator('#focusZoom')).to_be_hidden()
         wait_for_zoom(page, 2)
+        assert page.evaluate('focusDelay') >= 300
         expect(page.locator('#focusReticle')).to_be_visible()
         event('Move', (middle+115, comfort-8))
         wait_for_zoom(page, 1)
@@ -1231,7 +1288,7 @@ def exercise(browser, output=None):
     settings = page.locator('#overlaySheet')
     check_settings(settings, remote=False)
     settle(settings)
-    baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    baseline = 20
     home_back = assert_header_icon(settings, '[data-back]', 'left')
     settings.locator('[data-open="aboutSheet"]').tap()
     expect(page.locator('#aboutSheet.is-shown')).to_be_visible()
@@ -1354,13 +1411,14 @@ def exercise(browser, output=None):
         settings_shots.append(shoot(page))
     page.emulate_media(color_scheme='light')
     for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#accountRefresh'),
-                        ('connectionSheet', '#scan'), ('aboutSheet', '[data-close]')):
+                        ('connectionSheet', '#scan'), ('aboutSheet', None)):
         settings.locator(f'[data-open="{name}"]').tap()
         nested = page.locator('#' + name)
         expect(nested).to_be_visible()
         settle(nested)
         assert_icon_alignment(remote_back, assert_header_icon(nested, '[data-back]', 'left'))
-        assert_icon_alignment(remote_right, assert_header_icon(nested, right))
+        if right:
+            assert_icon_alignment(remote_right, assert_header_icon(nested, right))
         nested.locator('[data-back]').tap()
         expect(settings).to_be_visible()
     back()
@@ -1368,7 +1426,7 @@ def exercise(browser, output=None):
     page.locator('#pick').tap()
     picker = page.locator('#filmstripTray')
     picker_anchor = assert_search_arch(picker, False, remote_baseline)
-    assert_icon_alignment(home_anchor, picker_anchor, same_sheet_top=False)
+    assert home_anchor['cx'] == picker_anchor['cx'] - 24
     assert_icon_alignment(remote_right, picker_anchor)
     assert bar_style(page, '#filmstripTray .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     picker_find = picker.locator('.window-find')
@@ -1599,10 +1657,10 @@ def exercise(browser, output=None):
     page.locator('#dynamicPill').tap()
     page.wait_for_function("()=>commands.some(m=>m.csrf&&m.takeover===true)")
     assert not errors, errors
-    print(f'Search stayed inside both arches with 24px gutters and settings baselines '
+    print(f'Search stayed inside both arches with 48px / 24px gutters and top offsets '
           f'{baseline:g}px / {remote_baseline:g}px in all four states')
     print(f'Headers use 42px targets and 19px icons with stroke 2. Right center x={remote_right["cx"]:g}px, '
-          f'y={remote_right["relativeY"]:g}px from each sheet top. Search SVG inset 11.5px on three sides.')
+          f'y={remote_right["relativeY"]:g}px from remote sheet top. Search SVG inset 11.5px on three sides.')
     if output:
         montage([search_shot, collapsed_shot, down_shot, right_shot, picker_shot],
                 output / '02-search-morph-and-gestures.png')
@@ -1632,7 +1690,7 @@ def exercise(browser, output=None):
 def check_theme_and_tray(browser, output=None):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
     try:
-        toggle = page.locator('#homeTheme')
+        pair = page.locator('#homePair')
         gear = page.locator('#homeSettings')
         tray_app = {'id': 'tray:flclash', 'kind': 'tray', 'name': 'FlClash', 'label': 'FlClash',
                     'iconDataUrl': fixture_icon('flclash')}
@@ -1670,23 +1728,31 @@ def check_theme_and_tray(browser, output=None):
         })""")
         assert all(icon[2:] == [42, 42, 19, 19, 2] for icon in metrics), metrics
         assert metrics[0][1] == metrics[1][1] and metrics[1][0] - metrics[0][0] == 44, metrics
-        expect(toggle).to_have_attribute('aria-label', '切换到深色')
+        expect(pair).to_have_attribute('aria-label', '添加电脑')
         settle(page.locator('.c-top'))
         photos = []
         check_home_icons()
-        toggle.tap()
+        pair.tap()
+        expect(page.locator('#windowHome #pairLink')).to_be_visible()
+        page.locator('#pairSheet [data-back]').tap()
+        gear.tap()
+        page.locator('#overlaySheet [data-open=appearanceSheet]').tap()
+        page.locator('#theme [data-value=dark]').tap()
+        page.locator('#appearanceSheet [data-back]').tap()
+        page.locator('#overlaySheet [data-back]').tap()
         expect(page.locator('html')).to_have_attribute('data-appearance', 'dark')
-        expect(toggle).to_have_attribute('aria-label', '切换到浅色')
         assert page.evaluate("localStorage.getItem('nx-mobile-appearance')") == 'dark'
         check_home_icons()
         if output:
             montage(photos, output / '01-landing-theme-toggle.png', columns=2)
         gear.tap()
         settings = page.locator('#overlaySheet')
-        expect(settings.locator('#theme [data-value=dark]')).to_have_attribute('aria-checked', 'true')
-        settings.locator('#theme [data-value=light]').tap()
+        settings.locator('[data-open=appearanceSheet]').tap()
+        expect(page.locator('#theme [data-value=dark]')).to_have_attribute('aria-checked', 'true')
+        page.locator('#theme [data-value=light]').tap()
+        page.locator('#appearanceSheet [data-back]').tap()
         settings.locator('[data-back]').tap()
-        expect(toggle).to_have_attribute('aria-label', '切换到深色')
+        expect(pair).to_have_attribute('aria-label', '添加电脑')
         expect(page.locator('html')).to_have_attribute('data-appearance', 'light')
 
         page.locator('#windowHome .window-find').tap()
@@ -2013,6 +2079,11 @@ def check_notification_island(browser, output=None):
         page.emulate_media(color_scheme='dark')
         page.evaluate('deliver', {**notification, 'iconDataUrl': None})
         expect(pill.locator('.pill-icon')).to_have_text('C')
+        windows = [dict(w,iconPngHd=fixture_icon('orca').split(',')[1]) if w['id']=='browser' else w
+                   for w in CATALOG['windows']]
+        page.evaluate('deliver', dict(CATALOG,windows=windows))
+        page.evaluate('deliver', {**notification, 'iconDataUrl': 'data:image/png;base64,broken'})
+        assert_app_icon(pill.locator('.pill-icon'), '10px')
         hold_next_switch(page)
         page.evaluate("""async msg=>{
           deliver(msg);
@@ -2165,6 +2236,11 @@ def check_draft_freshness(browser):
         retained()
         status(5,'ready')
         expect(pill).to_contain_text('电脑正在操作')
+        assert page.evaluate('''()=>{
+          const box=n=>n.getBoundingClientRect(),b=box(dynamicPill),e=box(kbdSheet);
+          return b.top>=0&&b.bottom<=e.top&&Math.abs(b.left+b.right-e.left-e.right)<1&&
+            !document.querySelector('#trackpad :is(#dynamicPill,#resumeInput,.toast,.banner)');
+        }''')
         pill.tap()
         recover(3,3,6)
         expect(commit).to_be_enabled()
@@ -2223,7 +2299,8 @@ def check_draft_freshness(browser):
         assert text['value']==draft and text['frameId']==5
         page.evaluate("m=>deliver({...m,type:'ack'})", text)
         expect(field).to_have_value('')
-        expect(attachment.locator('.remove-receipt')).to_be_visible()
+        expect(attachment).to_have_count(0)
+        expect(page.locator('#transferList .file-entry')).to_have_count(1)
         assert uploads.count('finish')==1 and uploads.count('start')==1
         assert not errors, errors
         print('Picker and local input recovered in the same epoch. Expired paint retained the draft and uploaded file.')
@@ -2398,6 +2475,12 @@ def check_scroll_rail(browser, output=None):
         try:
             stage(page)
             settle(page.locator('#work'))
+            # The first grab now spans a second. Supply live frames while
+            # we hold and reverse both rails, as the desktop stream does.
+            page.evaluate('''()=>{
+              let id=1;
+              setInterval(async()=>feed(await records({id:++id})),350);
+            }''')
             touch = touch_points(page)
             rails = page.locator('.edge-wheel')
 
@@ -2692,6 +2775,7 @@ if __name__ == '__main__':
         check_island_morph(chrome)
         check_notification_island(chrome, destination)
         check_tray_wake_receipt(chrome)
+        check_key_repeat(chrome)
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')

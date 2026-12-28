@@ -131,7 +131,7 @@ def check_workspace(browser, theme):
         settings = full_settings_sheet('overlaySheet')
         expect(settings.locator('#full')).to_have_count(0)
         expect(settings.locator('#control')).to_be_visible()
-        expect(settings.locator('#theme')).to_be_visible()
+        expect(settings.locator('[data-open=appearanceSheet]')).to_be_visible()
         for child in ('shortcutSheet', 'accountSheet', 'connectionSheet', 'aboutSheet'):
             entry = settings.locator(f'[data-open="{child}"]')
             entry.click()

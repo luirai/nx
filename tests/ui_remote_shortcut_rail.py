@@ -6,9 +6,15 @@ from ui_remote_mobile_phase4 import close_keyboard, fn_bar, setup, stage
 
 
 def swipe(context, page):
-    touch = context.new_cdp_session(page)
-    box = page.locator('#keys').get_by_role('button', name='Esc', exact=True).bounding_box()
+    key = page.locator('#quickBar [data-key=Backspace]')
+    # The inline rail has a layout box before its reveal clip admits touches.
+    key.evaluate("el=>el.scrollIntoView({inline:'center',block:'nearest'})")
+    key.tap(trial=True)
+    box = key.bounding_box()
     x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    assert key.evaluate('(el,[x,y])=>el.contains(document.elementFromPoint(x,y))', [x, y])
+    before = page.locator('#quickBar').evaluate('el=>el.scrollLeft')
+    touch = context.new_cdp_session(page)
     try:
         for i in range(11):
             touch.send('Input.dispatchTouchEvent', {
@@ -18,27 +24,21 @@ def swipe(context, page):
         touch.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
     finally:
         touch.detach()
+    page.wait_for_function('start=>quickBar.scrollLeft>start+40', arg=before)
 
 
-def check_rail(browser, motion):
-    context, page, errors = setup(browser, 'dark', width=320, height=720, reduced_motion=motion)
+def check_rail(browser, motion, width, height):
+    context, page, errors = setup(browser, 'dark', width=width, height=height, reduced_motion=motion)
     try:
         stage(page)
         fn_bar(page)
-        rail = page.locator('#keys')
-        track = rail.locator('.quick-track')
-        caps = rail.locator('button')
-        expect(rail).to_have_attribute('data-after', '')
-        assert rail.evaluate("el => !el.hasAttribute('data-before') && getComputedStyle(el).maskImage !== 'none'")
+        rail = page.locator('#quickBar')
+        caps = rail.locator('#keys button')
+        expect(rail).to_have_css('touch-action', 'pan-x')
+        assert rail.evaluate('el=>el.scrollWidth>el.clientWidth')
         swipe(context, page)
-        page.wait_for_function("""() => {
-            const rail = document.querySelector('#keys');
-            const last = rail.querySelector('button:last-child').getBoundingClientRect();
-            return Math.abs(last.right - rail.getBoundingClientRect().right) < 1
-                && rail.hasAttribute('data-before') && !rail.hasAttribute('data-after');
-        }""", timeout=500 if motion == 'reduce' else 3000)
+        page.wait_for_timeout(420)
         assert page.evaluate("commands.every(m => !['key','text'].includes(m.type))")
-
         # A touch drag need not produce a click. Its suppression must never eat Enter.
         page.evaluate('async () => feed(await records({id:2}))')
         caps.last.focus()
@@ -63,26 +63,24 @@ def check_rail(browser, motion):
         assert page.evaluate("commands.filter(m => ['text','key'].includes(m.type)).length") == 2
 
         page.locator('#fnKey').tap()
-        expect(track).to_have_css('transform', 'none')
-        fn_bar(page)
-        expect(rail).to_have_attribute('data-before', '')
-        close_keyboard(page)
-        expect(track).to_have_css('transform', 'none')
-        fn_bar(page)
-        page.set_viewport_size({'width': 520, 'height': 840})
-        expect(rail).to_have_css('mask-image', 'none')
-        expect(track).to_have_css('transform', 'none')
-        expect(rail).to_have_css('touch-action', 'auto')
-        page.set_viewport_size({'width': 320, 'height': 720})
-        expect(rail).to_have_attribute('data-before', '')
+        expect(rail).to_be_hidden()
+        page.wait_for_timeout(350)
+        if page.locator('#keyboard').get_attribute('aria-expanded')=='true':
+            close_keyboard(page)
+        page.evaluate('async()=>feed(await records({id:3}))')
+        page.locator('#seamKeys').tap()
+        expect(rail).to_be_visible()
+        for width in (520,320):
+            page.set_viewport_size({'width': width, 'height': 720})
+            expect(rail).to_have_css('overflow-x', 'auto')
+            assert rail.evaluate('el=>el.scrollWidth>el.clientWidth')
         page.locator('#manageShortcuts').tap()
         for label in ['Enter', 'Ctrl+Z', 'Esc']:
+            page.get_by_role('button', name='更多 ' + label, exact=True).tap()
             page.get_by_role('button', name='删除 ' + label, exact=True).tap()
-        page.locator('#dismiss').tap()
-        fn_bar(page)
-        expect(caps).to_have_count(3)
-        expect(rail).to_have_css('mask-image', 'none')
-        expect(track).to_have_css('transform', 'none')
+        page.locator('#shortcutSheet [data-back]').tap()
+        expect(caps).to_have_count(4)
+        expect(rail).to_have_css('touch-action', 'pan-x')
         assert not errors, errors
     finally:
         context.close()
@@ -93,6 +91,8 @@ if __name__ == '__main__':
         executable = os.getenv('NX_BROWSER')
         browser = engine.chromium.launch(channel=None if executable else 'chrome', executable_path=executable)
         for preference in ['reduce', 'no-preference']:
-            check_rail(browser, preference)
+            for width, height in [(320, 720), (390, 844)]:
+                check_rail(browser, preference, width, height)
+                print(width, height, preference, 'passed')
         browser.close()
     print('Fn rail passed touch, mouse, keyboard, reduced motion, resize, collapse and removal checks')

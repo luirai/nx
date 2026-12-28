@@ -75,8 +75,9 @@ def gallery(browser, folder, theme):
           }
         }""",mode)
         page.locator('#homeSettings').tap()
-        page.locator('#ambienceToggle').tap()
+        page.locator('[data-open=appearanceSheet]').tap()
         page.locator(f'#ambience [data-value={mode}]').tap()
+        page.locator('#appearanceSheet [data-back]').tap()
         page.locator('#overlaySheet [data-back]').tap()
         expect(page.locator('#overlaySheet')).to_be_hidden()
         current,other = CATALOG['status']['accounts']
@@ -282,7 +283,7 @@ def gallery(browser, folder, theme):
         expect(page.locator('#attachments .complete .remove-receipt')).to_have_count(2)
         expect(rings).to_have_count(2)
         page.wait_for_function("()=>Number(attachments.querySelector('.attachment:not(.complete) .received').style.strokeDashoffset)<90")
-        page.wait_for_timeout(470)
+        page.wait_for_timeout(200)
         assert held and len(names)==3
         metrics=page.locator('#attachments .attachment').evaluate_all("""cards=>cards.map(card=>{
           const thumb=card.querySelector('.thumb'),r=thumb.getBoundingClientRect();
@@ -330,7 +331,7 @@ def gallery(browser, folder, theme):
             fileIcon('x.XLSX').dataset.kind==='table' && fileIcon('x.doc').dataset.kind==='document' &&
             fileIcon('x.7z').dataset.kind==='archive' && ['#attachments','#transferList'].every(sel=>
               [...document.querySelectorAll(sel+' .thumb > .ico')].every((e,i)=>
-                e.innerHTML===types[i].innerHTML&&getComputedStyle(e).color===tones[i]));
+                e.innerHTML===types[sel==='#attachments'?i+1:i].innerHTML&&getComputedStyle(e).color===tones[sel==='#attachments'?i+1:i]));
         }""",BUILD)
         screen(page,folder,'08-attachment-list',theme)
         page.locator('#transferList .cancel-upload').first.tap()
@@ -346,9 +347,8 @@ def gallery(browser, folder, theme):
         expect(rings).to_have_count(0)
         held[0].abort()
         held[1].fulfill(json=dict(ok=True,name='湖畔.jpg',reference=r'D:\Inbox\湖畔.jpg'),headers={'X-NX':'2'})
-        page.locator('#attachments .remove-receipt').first.tap()
-        expect(page.locator('#attachments .attachment')).to_have_count(1)
-        expect(page.locator('#attachments .remove-receipt')).to_have_accessible_name('移除 报告.pdf')
+        expect(page.locator('#attachments .attachment')).to_have_count(0)
+        expect(page.locator('#transferList .file-entry')).to_have_count(2)
         expect(field).to_have_value(DRAFT)
         assert page.evaluate("commands.filter(m=>m.type==='text').length")==2
         page.locator('#trackpad').tap()

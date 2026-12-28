@@ -125,7 +125,7 @@ class MobileAssetTests(unittest.TestCase):
         self.assertIn('<canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true">', html)
         self.assertIn('<canvas id="seamScenery" aria-hidden="true" hidden>', html)
         self.assertNotIn('id="aim"', html)
-        self.assertIn('id="focusZoom" aria-hidden="true" hidden>2.0×', html)
+        self.assertNotIn('id="focusZoom"', html)
         self.assertNotIn('voiceWave', html)
         self.assertNotIn('id="nxCloud" aria-hidden="true"', html)
         settings = html.split('id="overlaySheet"', 1)[1].split('id="connectionSheet"', 1)[0]

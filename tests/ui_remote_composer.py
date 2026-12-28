@@ -47,11 +47,23 @@ def geometry(page, bubble=False, wide=False, right=12):
         overflow:[kbdSheet,systemText,systemBar,dynamicPill].filter(x=>x.scrollWidth>x.clientWidth+1).map(x=>x.id),failed};
     }""", wide)
     assert abs(data['inner'] - max(24, data['outer'] - 12)) < .02, data
-    for gap, target in zip(data['gaps'], [12, 12, right]):
+    for gap, target in zip(data['gaps'], [12, 44 if wide and bubble else 12, right]):
         assert abs(gap - target) < .04, data
+    if wide:
+        corners=page.evaluate('''()=>{
+          const style=getComputedStyle(kbdSheet),edge=getComputedStyle(work,'::before');
+          const box=kbdSheet.getBoundingClientRect(),clip=files.querySelector('svg').getBoundingClientRect();
+          return [style.borderBottomLeftRadius,style.borderBottomRightRadius,edge.borderBottomLeftRadius,
+            clip.left-box.left,box.bottom-clip.bottom];
+        }''')
+        assert corners[:3]==['20px','20px','0px'] and min(corners[3:])>=8,corners
     if bubble:
         w,h,dy,dx,cx = data['bubble']
-        assert w > 40 and h >= 32 and (dy <= 0 or (wide and dx <= 0)), data
+        assert w > 40 and h >= 32 and dy <= 0, data
+        assert page.evaluate('''()=>{
+          const box=n=>n.getBoundingClientRect(),b=box(dynamicPill),e=box(kbdSheet);
+          return b.top>=0&&b.bottom<=e.top&&Math.abs(b.left+b.right-e.left-e.right)<1;
+        }''')
         if not wide:
             assert abs(cx - data['width']/2 - 12) < .1, data
         expect(page.locator('#dynamicPill canvas')).to_be_visible()
@@ -112,7 +124,16 @@ def check_editor(browser, theme):
         expect(field).to_have_css('height', '46px')
         page.locator('#fnKey').tap()
         expect(page.locator('#manageShortcuts')).to_be_visible()
+        page.evaluate('()=>Promise.all(quickBar.getAnimations().map(a=>a.finished))')
+        assert page.locator('#kbdSheet').bounding_box()['height']==initial['height']
+        assert page.evaluate('''()=>{
+          const [fn,rail,send]=[fnKey,quickBar,commitText].map(n=>n.getBoundingClientRect());
+          return rail.left>=fn.right&&rail.right<=send.left-4&&rail.width>80&&
+            Math.abs(rail.top+rail.bottom-fn.top-fn.bottom)<1&&
+            Math.abs(rail.top+rail.bottom-send.top-send.bottom)<1;
+        }''')
         page.locator('#fnKey').tap()
+        expect(page.locator('#quickBar')).to_be_hidden()
         notify(page)
         steps = page.evaluate("""()=>{
           const pop=island.getAnimations()[0], samples=[];
@@ -257,7 +278,7 @@ def check_short(browser, width, height, ime, *, theme='dark', bubble=True):
             elif state == 'shortcuts':
                 page.locator('#fnKey').tap()
             page.evaluate('()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
-            shape = geometry(page, bubble, width > height)
+            shape = geometry(page, bubble, width*20 >= height*23)
             # CSS scales every radius down if any opposing pair exceeds its edge.
             # A computed top-left radius on its own does not catch this.
             data = page.evaluate("""()=>{
@@ -290,7 +311,7 @@ def check_short(browser, width, height, ime, *, theme='dark', bubble=True):
                   return groups;
                 })""")
                 assert dots[0] == dots[1] and dots[0] >= 5, dots
-                if width > height:
+                if width*20 >= height*23:
                     # Check the outermost corner of every painted pixel against
                     # the two left quarter circles, including antialiasing.
                     leak = page.locator('#edgeWheelLeft').evaluate("""c=>{
@@ -337,8 +358,9 @@ def check_ambience(browser, mode):
     try:
         if mode != 'stars':
             page.locator('#homeSettings').tap()
-            page.locator('#ambienceToggle').tap()
+            page.locator('[data-open=appearanceSheet]').tap()
             page.locator(f'#ambience [data-value={mode}]').tap()
+            page.locator('#appearanceSheet [data-back]').tap()
             page.locator('#overlaySheet [data-back]').tap()
             expect(page.locator('#overlaySheet')).to_be_hidden()
         canvas = page.locator('canvas#seamScenery')
@@ -352,7 +374,7 @@ def check_ambience(browser, mode):
         page.locator('#keyboard').tap()
         page.wait_for_timeout(380)
         if mode == 'stars':
-            page.wait_for_function('()=>skyStats.stars.length===26')
+            page.wait_for_function('()=>skyStats.stars.length>=140')
             stars = page.evaluate('skyStats.stars')
         viewport(page, 574)
         page.locator('#systemText').fill(DRAFT)
@@ -397,17 +419,17 @@ def check_integration(browser):
 
 
 def check_sizes(browser):
-    for width, height, ime in [(320, 568, 300), (390, 844, 220), (430, 932, 550), (568, 320, 180), (844, 390, 210)]:
+    for width, height, ime in [(320, 568, 300), (390, 844, 220), (430, 932, 550), (568, 320, 180), (844, 390, 210), (1280, 760, 380)]:
         context, page, errors = setup(browser, 'light', width, height)
         try:
             stage(page)
             page.locator('#keyboard').tap()
             viewport(page, ime)
             page.locator('#systemText').fill(DRAFT)
-            geometry(page, False, width > height)
+            geometry(page, False, width*20 >= height*23)
             notify(page)
-            geometry(page, True, width > height)
-            if width > height:
+            geometry(page, True, width*20 >= height*23)
+            if width*20 >= height*23:
                 # Both variables are derived from safe-area-inset-right on devices.
                 page.locator('#screen').evaluate("""e=>{
                   e.style.setProperty('--safe-end','34px');

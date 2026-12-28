@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {announcePill,clearPill,directory,motion,windowSwitch,character} from './surface.js?v=__NXV__';
+import {announcePill,clearPill,directory,motion,windowSwitch,character,viewportOrientation} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -468,15 +468,31 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let previousTarget='';
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)},actor);
-  const switcher=windowSwitch(close,restoreSwitchTarget);
+  const switcher=windowSwitch(close,restoreSwitchTarget,updateCatalog);
   const fn=$('#fnKey'),seamKeys=$('#seamKeys'),rail=$('#quickBar');
+  let railMotion;
   function keys(open,inEditor){
-    rail.hidden=!open;
-    if(open)(inEditor?$('#kbdSheet'):$('#bar')).append(rail);
+    railMotion?.cancel();railMotion=null;
     fn.setAttribute('aria-expanded',String(open&&inEditor));
     seamKeys.setAttribute('aria-expanded',String(open&&!inEditor));
+    if(open){
+      if(inEditor)fn.after(rail);
+      else $('#bar').append(rail);
+    }
+    rail.inert=!open;
+    if(!inEditor||!rail.animate||matchMedia('(prefers-reduced-motion: reduce)').matches){
+      rail.hidden=!open;return;
+    }
+    rail.hidden=false;
+    const animation=railMotion=rail.animate([{clipPath:'inset(0 100% 0 0)'},{clipPath:'inset(0)'}],
+      {duration:open?230:170,direction:open?'normal':'reverse',easing:'cubic-bezier(.22,.76,.2,1)'});
+    animation.finished.then(()=>{
+      if(railMotion!==animation)return;
+      railMotion=null;
+      if(!open)rail.hidden=true;
+    },()=>{});
   }
-  fn.onclick=()=>keys(rail.hidden,true);
+  fn.onclick=()=>keys(fn.getAttribute('aria-expanded')!=='true',true);
   seamKeys.onclick=()=>keys(rail.hidden,false);
   document.addEventListener('pointerdown',e=>{
     if(rail.hidden||e.target.closest('#quickBar,#fnKey,#seamKeys'))return;
@@ -1048,6 +1064,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function updateCatalog(){
     // Retain the previous target's caret until its frozen picture is replaced.
     if(!switcher.blocking||!keyboardUI.keepingEditor)keyboardUI.targetDraft(selected,draftSession);
+    if(switcher.entering)return;
     catalog.update([...choices,...trayApps],selected,selected===active?activeTitle:undefined);
     syncCapsules();
   }
@@ -1160,7 +1177,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     viewportChanged(view.geometry());
     // A hidden or just-mounted stage can have a zero layout until the next paint.
     const initialViewport=viewportReport??{cssWidth:Math.max(1,innerWidth),cssHeight:Math.max(1,innerHeight),
-      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:innerWidth>innerHeight?'landscape':'portrait',preset:'auto',stillJpeg:true,revision:++viewportRevision};
+      dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:viewportOrientation(),preset:'auto',stillJpeg:true,revision:++viewportRevision};
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay||versioned?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
       ...(versioned?{mediaFragments:fragmentsProtocol,paintWindow:'ordered-v1',viewport:initialViewport}:{})});
@@ -1392,7 +1409,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const app=[m.app,m.title].find(text=>typeof text==='string'&&text.trim())?.trim()||'电脑应用';
     const text=[m.body,m.title].find(text=>typeof text==='string'&&text.trim())?.trim()||app;
     const owner=draftSession,details={app,label:app};
-    announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,onActivate:badge=>{
+    announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,artwork:()=>catalog.notificationArt(m,app),onActivate:badge=>{
       if(owner!==draftSession)return;
       if(typeof m.windowId==='string'&&m.windowId.trim())selectAnnounced(m.windowId,badge,details);
       else wakeTray(m.trayAppId,badge,details);
@@ -1411,7 +1428,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(id===active&&frames&&!selection&&(!versioned||frame)){if(origin!=='notification')close();return}
     cancelFirstPaint();
     targetNotice('');targetGeneration=undefined;
-    const switching=!!selected&&!page.classList.contains('landing')&&!!badge;
+    const switching=!!badge&&(!!selected||page.classList.contains('landing'));
     // Capture the chosen icon before the catalogue can replace it. Starting
     // the animation is synchronous and never waits before requesting media.
     if(switching){

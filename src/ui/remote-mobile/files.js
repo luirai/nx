@@ -1,3 +1,5 @@
+import {announcePill,clearPill} from './surface.js?v=__NXV__';
+
 const CHUNK = 24 * 1024;
 const MAX_FILE = 25 * 1024 * 1024;
 const MAX_BATCH = 10;
@@ -36,6 +38,8 @@ export function files(request) {
       throw new DOMException('Aborted','AbortError');
   }
   function message(text = '', error = false) {
+    if(text)announcePill({key:'transfer',text});
+    else clearPill('transfer');
     status.textContent = text;
     status.hidden = !text;
     status.classList.toggle('inline-error', error);
