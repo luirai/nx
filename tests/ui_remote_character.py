@@ -25,7 +25,8 @@ def picker(browser, folder, theme, search=False):
         if search:
             page.locator('#pick').tap()
             page.locator('#filmstripTray .window-find').tap()
-            page.locator('#windowSearch').fill('Browser')
+            # Keep the bottom result in place for a full-length reach.
+            page.locator('#windowSearch').fill('e')
             page.locator('#choices [data-target="chrome"]').tap()
         else:
             choose(page, 'Browser', 'chrome', open_picker=True)
@@ -34,17 +35,28 @@ def picker(browser, folder, theme, search=False):
         center, app = action['center'], action['app']
         side = 'left' if app['left']+app['width']/2 < center else 'right'
         assert side == ('left' if search else 'right'), action
+        glance = seek(page, 95)
+        assert glance['eyes']['dy'] > 1 and glance['icon'] is None
         frames = []
         cdp = page.context.new_cdp_session(page)
         cdp.send('Animation.enable')
-        for ms in (95, 350, 555, 718, 990, 1085, 1214, 1326):
+        # Sample the three measured silhouette lengths on the real approach.
+        reaches = page.evaluate('''()=>[378,521,686].map(height=>{
+          for(let ms=350;ms<=990;ms++){
+            const h=heldSwitch.sample(ms).hands[0];
+            if((h.y-h.clip)*172.6/h.size>=height)return ms;
+          }
+          return null;
+        })''') if search else []
+        if search:
+            assert None not in reaches and len(set(reaches)) == 3, reaches
+            print('Reference reach times (ms)', reaches)
+        for ms in (350, *reaches, 1085, 1140, 1214, 1326):
             # Photograph the exact handoff, before the separate video fade advances.
             if ms == 1214:
                 cdp.send('Animation.setPlaybackRate', {'playbackRate': 0})
             pose = seek(page, ms)
             assert pose['hands'][0]['side'] == side
-            if ms == 95:
-                assert pose['eyes']['dy'] > 1 and pose['icon'] is None
             if 350 <= ms <= 1214:
                 for selector in ('#seamEyes','#seamMouth','#filmstripTray .sh-handle svg'):
                     expect(page.locator(selector)).to_have_css('opacity','0')
@@ -66,6 +78,17 @@ def picker(browser, folder, theme, search=False):
                 expected = max(42,min(action["width"]-42,target))
                 assert hand['rootX'] == expected
                 assert abs(root-target) < 12, (root,target)
+                # Check the actual antialiased separators over the icon.
+                cuts = page.evaluate("""()=>{
+                  const h=rigFrame.hands[0],d=devicePixelRatio,s=h.size/172.6;
+                  const ctx=characterHands.getContext('2d');
+                  return [[-36,-44],[1,-40],[44,-83]].map(([x,y])=>{
+                    const u=h.x+(h.side==='left'?x:-x)*s;
+                    const row=ctx.getImageData(Math.round(u*d)-3,Math.round((h.y+y*s)*d),7,1).data;
+                    return Math.max(...Array.from({length:7},(_,i)=>row[i*4]*row[i*4+3]/255));
+                  });
+                }""")
+                assert min(cuts) >= (140 if search else 220), cuts
                 save(shoot(page), folder, '11-character-left-right', theme)
             if ms == 1214:
                 assert pose['release'] and pose['detached']
@@ -79,7 +102,7 @@ def picker(browser, folder, theme, search=False):
                   const top=stage.getBoundingClientRect().bottom,bottom=bar.getBoundingClientRect().top;
                   return eye.top>top && eye.bottom<bottom && Math.abs(eye.top+eye.bottom-top-bottom)<1;
                 }''')
-            if not search:
+            if search:
                 frames.append(shoot(page))
             if ms == 1214:
                 cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})

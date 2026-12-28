@@ -1,38 +1,4 @@
 // Screen-local CSS pixels. All pose samplers use elapsed milliseconds.
-const contour=[
-  [156.457,0],
-  [149.277,67.646], [149.085,134.872], [149.109,140.5],
-  [149.603,253.761], [159.121,325.216], [163.47,366.3],
-  [161.831,369.499], [138.01,395.881], [122.5,446.293],
-  [115.131,470.245], [109.046,503.644], [108.94,544.5],
-  [100.928,574.599], [92.36,607.485], [92.596,637.5],
-  [92.664,646.056], [93.113,665.78], [102.5,680.853],
-  [112.374,696.706], [126.6,698.819], [133.5,698.822],
-  [154.983,698.83], [162.046,681.518], [163.108,679.5],
-  [171.299,663.934], [168.4,643.675], [179.2,621],
-  [177.077,647.884], [177.959,671.404], [178.099,673.5],
-  [179.182,689.663], [181.853,719.75], [194.231,738.5],
-  [198.6,745.119], [210.031,758.689], [230.5,758.998],
-  [245.857,759.229], [258.48,751.722], [265.447,740.5],
-  [275.077,724.987], [274.09,705.9], [274.121,702.5],
-  [274.281,684.881], [270.87,663.211], [277.95,626.45],
-  [281.272,635.586], [284.609,677.125], [299.959,709.5],
-  [307.938,726.331], [320.586,739.786], [340.5,739.42],
-  [352.384,739.201], [369.649,733.865], [377.955,713.5],
-  [385.134,695.896], [381.995,674.623], [381.024,665.5],
-  [379.73,653.334], [373.318,619.652], [372.859,591.5],
-  [372.477,568.084], [377.337,557.894], [377.72,555],
-  [384.939,562.151], [408.265,594.15], [442.5,594.916],
-  [453.057,595.153], [467.258,591.786], [478.129,580.5],
-  [483.888,574.522], [489.658,565.468], [489.276,553.5],
-  [488.873,540.888], [483.087,533.463], [473.211,523.5],
-  [448.085,498.153], [441.738,479.119], [436.5,463.964],
-  [426.466,434.936], [416.561,420.214], [408.093,408.5],
-  [389.933,383.38], [367.406,363.796], [364.92,363.65],
-  [364.707,356.323], [360.035,325.568], [362.004,261.5],
-  [363.493,213.047], [368.403,169.442], [374.087,129.5],
-  [381.852,74.939], [393.065,28.546], [398.991,0]
-];
 const clamp=x=>Math.max(0,Math.min(1,x));
 const mix=(a,b,t)=>a+(b-a)*t;
 const smooth=t=>(t=clamp(t),t*t*(3-2*t));
@@ -41,100 +7,80 @@ const pulse=(t,a,b,c,d)=>step(t,a,b)*(1-step(t,c,d));
 const deg=Math.PI/180;
 export const timings=Object.freeze({picker:1520,notification:600,dock:600});
 
-// Joint offsets in the 1024-unit view box. Both control handles move
-// with their knot, preserving the tangent and fingertip roundness.
-const joints=contour.map(([x,y],i)=>{
-  const [u,v] = contour[3*Math.round(i/3)];
-  const curl = step(v,435,675);
-  // Rotate the thumb pad and its tangent handles together about the basal joint.
-  const thumb = i>=62&&i<=79;
-  return [x,y,.105*(255-u)*curl,curl*(5-17*Math.exp(-(((u-241)/70)**2))),thumb];
-});
-// Cut only the two wrist transition cubics at y = 380 using de Casteljau.
-// Preserve the palm and every fingertip below the cut.
-const wristY=380;
-function cut(q){
-  const layer=(p,t)=>p.slice(1).map(([x,y],i)=>[mix(p[i][0],x,t),mix(p[i][1],y,t)]);
-  let t=.4,a,b,c;
-  for(let i=0;i<9;i++){
-    a=layer(q,t);b=layer(a,t);c=layer(b,t)[0];
-    if(Math.abs(c[1]-wristY)<1e-11)break;
-    t=clamp(t-(c[1]-wristY)/(3*(b[1][1]-b[0][1])));
-  }
-  return [c,b[1],a[2],q[3]];
+// Reference pixels, relative to the shaft axis and the lowest fingertip.
+// Half widths at eighths of the distance from the seam to the wrist.
+const profiles=[
+  [26.5,25.5,24.5,25.5,26.5,29.5,33.5,39,47.5],
+  [28.5,25.5,24,23.7,24.5,27.5,31.5,38.5,50.5],
+  [28.5,25,23,22.5,23.5,26.5,32,40.5,57]
+];
+const palmWidth=172.6,unit=396.68/palmWidth;
+function fingerCurl(pinch){
+  // A common deformation field keeps opposing sides of each slit together.
+  // Translate the thumb pad rigidly and gather the outer two fingers inward.
+  return ([x,y])=>{
+    const k=pinch*step(y,-178,-112);
+    return [x+k*mix(10.75,-10,step(x,-76,50)),y-k*(4+5*(1-step(Math.abs(x+5),0,52)))];
+  };
+}
+function shape(depth,pinch){
+  const medium=clamp((depth-378)/143),long=clamp((depth-521)/165);
+  const radii=profiles[0].map((r,i)=>mix(mix(r,profiles[1][i],medium),profiles[2][i],long));
+  const curl=fingerCurl(pinch);
+  const r=radii[8],h=(Math.min(depth,686)-180)/8;
+  const slope=mix(mix(.46,.43,medium),.31,long);
+  const palm=[
+    [-r,-180],
+    [-r-16*slope,-164],[-76.5,-130],[-76.5,-80],
+    [-76.5,-36],[-60,-19],[-40.5,-23],
+    [-44,-34],[-45,-53],[-42.5,-65.5],
+    [-42,-68.5],[-37.5,-68],[-38,-65],
+    [-42,-36],[-35,0],[-7,0],
+    [4,0],[10,-5],[12.8,-13],
+    [5,-25],[1.5,-45],[2,-60],
+    [2,-63],[6.6,-63],[6.6,-60],
+    [6,-35],[15,-5],[35,-5],
+    [53,-5],[59,-20],[56,-39],
+    [53,-58],[48,-76],[53,-97],
+    [53.7,-100],[58.2,-99],[57.5,-96],
+    [56.5,-91],[55.5,-85],[55.5,-80],
+    [69,-52],[96.1,-63],[96.1,-85],
+    [96.1,-97],[90,-105],[85,-120],
+    [79-3*long,-138],[74-3*long,-148],[62+4*long,-161],
+    [56+5*long,-168],[r+6*slope,-174],[r,-180]
+  ].map(curl);
+  return {palm,radii,h,slope};
 }
 
-// The parameter z is height above the wrist. Derivatives of x(z) come
-// directly from the retained palm edge, independent of its Bézier speed.
-function boundary([[x,y],[u,v],[a,b]]){
-  const dx=3*(u-x),dy=3*(v-y);
-  return {x,y,m:-dx/dy,k:6*((x-2*u+a)*dy-(y-2*v+b)*dx)/(dy**3)};
-}
-
-// On each interval x'' varies linearly. Its two integrals give an exact
-// cubic. Carry position, slope and second derivative to the next interval.
-// There are no line segments or independently rotated pieces at the wrist.
-function integrate(edge,h,next){
-  const {x,y,m,k,points}=edge;
-  const v=m+h*(k+next)/2;
-  const u=x+m*h+h*h*(2*k+next)/6;
-  points.push([x+h*m/3,y-h/3],[u-h*v/3,y-2*h/3],[u,y-h]);
-  edge.x=u;edge.y=y-h;edge.m=v;edge.k=next;
-}
-function transition(q,slope=0){
-  const edge={...boundary(q),points:[q[0]]};
-  const h=15.5;
-  // Smoothly relax the two unequal palm slopes to a common tangent.
-  const k=-((edge.m-slope)/h+edge.k/2)/1.85;
-  for(const weight of [1,.6,.25,0])integrate(edge,h,k*weight);
-  return edge;
-}
-function forearm(left,right,length,bow,anchor){
-  // Start along the chord minus the outward tangent of a shallow arch.
-  const chord=anchor==null?0:anchor-(transition(left).x+transition(right).x)/2;
-  const tangent=anchor==null?0:chord/length-.16;
-  const a=transition(left,tangent),b=transition(right,tangent);
-  const radius=(b.x-a.x)/2;
-  const n=24,h=length/n;
-  // A single centreline, with curvature eased in at the wrist and out
-  // behind the seam. The two envelopes compensate for the projected width.
-  const slope=Math.max(-.49,Math.min(.49,2*bow/length));
-  const profile=Array.from({length:n+1},(_,i)=>smooth(Math.min(i,n-i)/5));
-  // In local coordinates the outside is always left. Interpolate the
-  // shoulder independently of the elbow, then mirror the whole silhouette.
-  const offset=anchor==null?0:anchor-(a.x+b.x)/2;
-  // Symmetric curvature contributes half the total slope change to
-  // the mean slope. Solve for the anchor without reversing curvature.
-  const turn=anchor==null?slope:2*(offset/length-tangent);
-  const gain=turn/(h*profile.reduce((s,v)=>s+v,0));
-  // The root is wider than the wrist. Spread the growth across the
-  // visible length, keeping both derivatives continuous at the transition.
-  const width=radius*(1.32*Math.sqrt(1+slope*slope)-1);
-  // Compensate for foreshortening at the steepest part of the reach.
-  // The width bump and its first two derivatives vanish at both ends.
-  const bulge=radius*Math.min(.94,Math.hypot(1,1.55*offset/length)-1);
-  for(let i=1;i<=n;i++){
-    const bend=profile[i]*gain;
-    const u=i/n;
-    const widen=u*(1-u)*(width*60*(1-2*u)+bulge*384*(1-5*u*(1-u)))/(length*length);
-    integrate(a,h,bend-widen);
-    integrate(b,h,bend+widen);
-  }
-  return [a.points.reverse(),b.points];
-}
-
-// Use trace for a fixed arm. Extension and bow use view box units.
-export function handPoints({side='left',pinch=0,extension=0,bow=0,anchor,trace=false}={}){
-  const k=clamp(pinch),a=k*13*deg,ca=Math.cos(a),sa=Math.sin(a);
-  let pts=joints.map(([x,y,dx,dy,thumb])=>thumb
-    ?[391+ca*(x-391)-sa*(y-421),421+sa*(x-391)+ca*(y-421)]
-    :[x+k*dx,y+k*dy]);
-  if(!trace){
-    const left=cut(pts.slice(6,10)),right=cut(pts.slice(81,85).reverse());
-    const [outer,inner]=forearm(left,right,wristY-62+Math.max(0,extension),bow,anchor);
-    pts=[...outer,...left.slice(1),...pts.slice(10,81),...right.slice(1).reverse(),...inner];
-  }
-  return side==='right'?pts.map(([x,y])=>[1024-x,y]):pts;
+// Use a straight centre line. Hermite tangents match both palm edges and
+// flatten at the waist. Extra reach stretches only the slender shaft.
+export function handPoints({side='left',pinch=0,extension=0,anchor=251}={}){
+  const depth=378+Math.max(0,extension)/unit;
+  const {palm,radii,h,slope}=shape(depth,clamp(pinch));
+  const shift=(anchor-251)/unit;
+  const extra=Math.max(0,depth-686);
+  const skew=shift/(depth-180);
+  // Carry the chord tangent into the first control point on each side.
+  palm[1][0]-=16*skew;
+  palm[palm.length-2][0]-=6*skew;
+  const edge=sign=>{
+    const points=[];
+    for(let i=0;i<=8;i++){
+      const y=-depth+i*h+extra*clamp((i-2)/2);
+      const r=radii[i],x=(-180-y)*skew+sign*r;
+      const dr=i===8?h*slope:i===0?radii[1]-r:
+        (r-radii[i-1])*(radii[i+1]-r)<=0?0:(radii[i+1]-radii[i-1])/2;
+      const before=h+(i===3||i===4?extra/2:0);
+      const after=h+(i===2||i===3?extra/2:0);
+      const dx=sign*dr/Math.max(before,after)-skew;
+      if(i)points.push([x-dx*before/3,y-before/3]);
+      points.push([x,y]);
+      if(i<8)points.push([x+dx*after/3,y+after/3]);
+    }
+    return points;
+  };
+  const points=[...edge(-1),...palm.slice(1,-1),...edge(1).reverse()];
+  return points.map(([x,y])=>[side==='right'?773-x*unit:251+x*unit,750+y*unit]);
 }
 export function handPath(options){
   const points=handPoints(options);
@@ -261,7 +207,7 @@ function leftShoulder(ms,o){
   const [x,y]=tip(ms),[cx,cy]=tip(contact),[sx,sy]=tip(detach);
   const scale=hermite(grip,ms),pinch=pulse(ms,beat(147),beat(216),beat(318),detach);
   const hand={x,y,angle:hermite(turn,ms),sx:1,sy:1,side:'left',size,pinch,rootX:shoulder,
-    bow:18*pinch-30,clip:seam,opacity:pulse(ms,beat(26),beat(80),beat(414),beat(498))};
+    clip:seam,opacity:pulse(ms,beat(26),beat(80),beat(414),beat(498))};
   let icon;
   if(ms<contact){
     const q=clamp(ms/contact),u=dock?1-(1-q)**2.2:smooth(q),arc=4*u*(1-u);
@@ -585,11 +531,11 @@ export function joinedPath(h,{width=Infinity,radius=58}={}){
   const ca=Math.cos(h.angle*deg),sa=Math.sin(h.angle*deg);
   const edge=x=>rim(x,width,h.clip,Math.min(radius,width/2));
   const depth=h.y-edge(h.x).y;
-  const margin=(Math.abs(sa)*(155+Math.abs(h.bow||0))*scale+4);
-  const extension=Math.max(0,(depth+margin)/(scale*h.sy*Math.max(.22,ca))-735);
+  const margin=Math.abs(sa)*155*scale+1;
+  const extension=Math.max(0,(depth+margin)/(scale*h.sy*Math.max(.22,ca))-378*unit);
   const anchor=h.rootX==null?undefined:251+((h.rootX-h.x)*ca-depth*sa)/(scale*mirror);
   const points=handPoints({...h,side:'left',extension,anchor}).map(([x,y])=>{
-    const u=(x-251)*scale*mirror*h.sx,v=(y-750+10*h.pinch)*scale*h.sy;
+    const u=(x-251)*scale*mirror*h.sx,v=(y-750+9*unit*h.pinch)*scale*h.sy;
     return [h.x+ca*u-sa*v,h.y+sa*u+ca*v];
   });
   if(mirror<0)points.reverse();
@@ -645,6 +591,26 @@ export function drawHand(ctx,h,{dark=false,width=ctx.canvas.width/Math.abs(ctx.g
     ctx.strokeStyle='rgba(146,146,158,.30)';ctx.lineJoin='round';
     ctx.lineWidth=.72;ctx.stroke(path);
   }
+  // The icon can be directly behind the gaps. Give each cut its paper
+  // colour even over a coloured icon, without outlining the fingertips.
+  const scale=h.size/palmWidth;
+  ctx.translate(h.x,h.y);
+  ctx.rotate(h.angle*deg);
+  ctx.scale((h.side==='right'?-1:1)*scale*h.sx,scale*h.sy);
+  ctx.translate(0,9*h.pinch);
+  const curl=fingerCurl(h.pinch);
+  ctx.lineCap='round';ctx.lineWidth=4.5;
+  ctx.strokeStyle=dark?'#aaaab3':'#fff';
+  ctx.beginPath();
+  for(const gap of [
+    [[-40.2,-65],[-42.5,-51],[-41.5,-36],[-38,-23]],
+    [[4.3,-60],[4,-42],[8,-25],[15,-14]],
+    [[55.2,-96],[54,-91],[53,-85],[53,-80]]
+  ]){
+    const [a,b,c,d]=gap.map(curl);
+    ctx.moveTo(...a);ctx.bezierCurveTo(...b,...c,...d);
+  }
+  ctx.stroke();
   ctx.restore();
 }
 

@@ -38,25 +38,38 @@ test('picker locks its side at the splitter including equality and ±1px',()=>{
   }
 });
 
-test('forearms bow outwards between the fixed shoulder and wrist',()=>{
-  for(const anchor of [-100,0,100,251,400,550])for(const extension of [0,400,800,1600]){
+const unit=396.68/172.6;
+test('the entire shaft follows its chord without reverse bends at any reach',()=>{
+  for(const anchor of [-100,0,100,251,400,550])for(const extension of [0,400,800,1600,4500]){
     for(const pinch of [0,.5,1]){
       const options={anchor,extension,pinch};
       const left=handPoints(options),right=handPoints({...options,side:'right'});
-      // Each edge has 24 cubic segments before the wrist transition.
-      const mid=(points,i)=>(points[i][0]+points.at(-1-i)[0])/2;
-      const bow=points=>mid(points,36)-(mid(points,0)+mid(points,72))/2;
-      assert.ok(Math.abs(mid(left,0)-anchor)<1e-8);
-      // Uniform y spacing makes x'' linear on each cubic. Its endpoint
-      // signs therefore certify the whole segment, including the joins.
-      for(let i=0;i<=72;i++){
-        assert.ok(Math.abs(mid(left,i)+mid(right,i)-1024)<1e-8);
-        if(i>=71||i%3===2)continue;
-        const second=p=>mid(p,i)-2*mid(p,i+1)+mid(p,i+2);
-        assert.ok(second(left)>=-1e-9&&second(right)<=1e-9);
+      // Every pair of cubic handles is symmetric about the chord, so
+      // the full centreline is straight, including between samples.
+      for(let i=0;i<=24;i++){
+        const [x,y]=left[i],[u,v]=left.at(-1-i);
+        const t=(y-left[0][1])/(left[24][1]-left[0][1]);
+        assert.equal(y,v);
+        assert.ok(Math.abs((x+u)/2-anchor-(251-anchor)*t)<1e-8);
+        assert.ok(Math.abs(x+right[i][0]-1024)<1e-8);
       }
-      assert.ok(bow(left)<0&&bow(right)>0);
-      assert.ok(Math.abs(bow(left)+bow(right))<1e-8);
+    }
+  }
+});
+
+test('reference shaft widths, inward thumb and three open fingertip gaps',()=>{
+  for(const [height,root,waist,wrist] of [[378,53,49,95],[521,57,47.4,101],[686,57,45,114]]){
+    for(const pinch of [0,.5,1]){
+      const p=handPoints({extension:(height-378)*unit,pinch});
+      const width=i=>(p.at(-1-i)[0]-p[i][0])/unit;
+      const widths=Array.from({length:9},(_,i)=>width(i*3));
+      for(const [a,b] of [[widths[0],root],[Math.min(...widths),waist],[widths[8],wrist]])
+        assert.ok(Math.abs(a-b)<.01);
+      assert.ok(p[66][0]>p[51][0]&&p[66][1]<p[51][1]);
+      for(const i of [33,45,57]){
+        const gap=(p[i+3][0]-p[i][0])/unit;
+        assert.ok(gap>3&&gap<5,gap);
+      }
     }
   }
 });
@@ -83,12 +96,29 @@ test('round mirrored fingertip contours contract by 11.9 percent',()=>{
 });
 
 test('thumb pad and its Bézier handles stay rigid throughout the pinch',()=>{
-  const rest=handPoints({trace:true});
+  const rest=handPoints();
   for(const pinch of [.25,.5,.75,1]){
-    const curled=handPoints({trace:true,pinch});
-    for(let i=62;i<=79;i++)for(let j=i+1;j<=79;j++){
+    const curled=handPoints({pinch});
+    for(let i=57;i<=68;i++)for(let j=i+1;j<=68;j++){
       const distance=p=>Math.hypot(p[i][0]-p[j][0],p[i][1]-p[j][1]);
       assert.ok(Math.abs(distance(rest)-distance(curled))<1e-9);
+    }
+  }
+});
+
+test('picker, notification and dock mirror both shoulders and wrists throughout',()=>{
+  for(const origin of ['picker','notification','dock'])for(const x of [24,42,95,177,194]){
+    const left=select(x,origin),right=select(context.width-x,origin);
+    for(let ms=0;ms<left.action.duration;ms++){
+      const a=sampleCharacter(left,ms).hands[0],b=sampleCharacter(right,ms).hands[0];
+      assert.equal(a.side,'left');
+      assert.equal(b.side,'right');
+      assert.ok(Math.abs(a.x+b.x-context.width)<.01);
+      assert.ok(Math.abs(a.rootX+b.rootX-context.width)<.01);
+      assert.ok(Math.abs(a.y-b.y)<.01);
+      assert.ok(Math.abs(a.angle+b.angle)<1e-9);
+      assert.equal(a.pinch,b.pinch);
+      assert.equal(a.size,b.size);
     }
   }
 });
