@@ -163,7 +163,7 @@ def switching(browser, output):
             page.wait_for_function('()=>heldSwitch')
             assert page.locator('#switchMotion').get_attribute('data-origin') == ('picker' if picker else 'notification')
             for t in phases:
-                seek(page,160+1360*t if picker else 600*t)
+                seek(page,160+1120*t if picker else 600*t)
                 photos.append(sample(page))
             if not picker:
                 page.evaluate('deliver', dict(request, type='targetSelected', epoch=12))

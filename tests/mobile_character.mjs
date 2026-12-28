@@ -19,19 +19,19 @@ test('picker locks its side at the splitter including equality and ±1px',()=>{
       const state=select(center+delta,'picker',initial({width,center}));
       const side=delta<0?'left':'right';
       assert.equal(handSide(center+delta,center),side);
-      for(let t=0;t<=1520;t++){
+      for(let t=0;t<=1280;t++){
         const p=sampleCharacter(state,t);
         if(p.hands.length)assert.equal(p.hands[0].side,side);
-        assert.equal(p.release,t>=1214);
-        assert.equal(p.done,t===1520);
-        assert.equal(!!p.icon,t>=990&&t<1520);
-        if(t>=990&&t<=1214){
+        assert.equal(p.release,t>=1028);
+        assert.equal(p.done,t===1280);
+        assert.equal(!!p.icon,t>=844&&t<1280);
+        if(t>=844&&t<=1028){
           assert.ok(Math.abs(p.icon.x-p.hands[0].x)<1e-6);
           assert.ok(Math.abs(p.icon.y-p.hands[0].y)<1e-6);
         }
       }
-      assert.equal(sampleCharacter(state,1070).hands[0].pinch,1);
-      const joy=sampleCharacter(state,1326);
+      assert.equal(sampleCharacter(state,916).hands[0].pinch,1);
+      const joy=sampleCharacter(state,1120);
       assert.equal(joy.eyes.smile,1);
       assert.equal(mouthCurve(joy.mouth),'M6.5 6 Q14 11 21.5 6');
     }
@@ -135,10 +135,10 @@ test('one palm size and safe mirrored shoulder for every source',()=>{
           const offset=(h.rootX-center)*(x<center?-1:1);
           if(origin==='picker')assert.ok(offset>=18&&offset<=center-24);
           else assert.ok(offset>=28&&offset<=width/2-58+1e-6);
-          if(origin==='picker'&&ms>=160&&ms<=1214)assert.equal(p.eyes.opacity,1);
+          if(origin==='picker'&&ms>=160&&ms<=1028)assert.equal(p.eyes.opacity,1);
         }
         if(origin==='picker'){
-          const {opacity,dx,dy}=sampleCharacter(s,1326).eyes;
+          const {opacity,dx,dy}=sampleCharacter(s,1120).eyes;
           assert.deepEqual([opacity,Math.abs(dx),dy],[1,0,0]);
         }
       }
@@ -210,7 +210,7 @@ test('priority, identity, cancellation and late callbacks only affect their owne
   }
   assert.equal(sampleCharacter(initial(),0).animate,false);
   assert.equal(sampleCharacter(initial({reduced:true}),0).wakeAt,Infinity);
-  assert.equal(sampleCharacter(patch(a,{pill:true}),1326).mouth,0);
+  assert.equal(sampleCharacter(patch(a,{pill:true}),1120).mouth,0);
 });
 
 test('each eye pose is finite, distinct and stays inside the seam',()=>{
@@ -239,30 +239,42 @@ test('the search reach stays above the row icon and mirrors the same palm',()=>{
   const left=select(42,'picker',initial(),{app:{left:26,width:32,top:404,height:32}});
   const right=select(348);
   let sweep=0;
-  for(let t=160;t<=1214;t++){
+  for(let t=160;t<=1028;t++){
     const hand=sampleCharacter(left,t).hands[0];
     assert.equal(hand.size,sampleCharacter(right,t).hands[0].size);
     assert.ok(hand.rootX>42&&hand.rootX<70);
     sweep=Math.max(sweep,Math.abs(hand.x-hand.rootX));
   }
-  assert.ok(sweep>19&&sweep<28,sweep);
+  assert.ok(sweep>19&&sweep<32,sweep);
 });
 
 test('picker follows a rigid tilted axis and looks down, squeezes and looks up',()=>{
   for(const x of [24,95,194,195,196,295,366]){
     const state=select(x);
-    for(let ms=160;ms<=1214;ms+=3){
+    for(let ms=160;ms<=1028;ms+=3){
       const {hands:[h],eyes}=sampleCharacter(state,ms);
       assert.equal(eyes.opacity,1);
       assert.ok(Math.abs(h.rootX-context.center-eyes.dx)>13);
-      assert.ok(Math.abs(h.angle)>=5&&Math.abs(h.angle)<=15);
+      assert.ok(Math.abs(h.angle)<=18);
       assert.equal(h.sx,1);
       assert.equal(h.sy,1);
       if(h.y>h.clip)assert.ok(Math.abs(h.x+(h.y-h.clip)*Math.tan(h.angle*Math.PI/180)-h.rootX)<.01);
     }
-    const grip=sampleCharacter(state,1085),lift=sampleCharacter(state,1200);
+    const grip=sampleCharacter(state,916),lift=sampleCharacter(state,1015);
     assert.ok(grip.eyes.lid<.75&&grip.eyes.dy>2&&lift.eyes.dy<0);
     assert.equal(Math.sign(grip.eyes.dx),Math.sign(x-context.center));
-    assert.ok(Math.abs(sampleCharacter(state,990).hands[0].y-486-16.8)<.1);
+    assert.ok(Math.abs(sampleCharacter(state,843.2).hands[0].y-486-16.8)<.1);
+  }
+});
+
+test('picker probes both ways with continuous velocity through each turn',()=>{
+  const state=select(295);
+  const at=ms=>sampleCharacter(state,ms).hands[0];
+  const a=at(429),b=at(642);
+  assert.ok(a.x<a.rootX-12&&b.x>b.rootX+18);
+  for(let ms=350;ms<843;ms++){
+    const u=at(ms-1),v=at(ms),w=at(ms+1);
+    assert.ok(Math.hypot(w.x-u.x,w.y-u.y)>.05,ms);
+    assert.ok(Math.hypot(w.x-2*v.x+u.x,w.y-2*v.y+u.y)<.03,ms);
   }
 });

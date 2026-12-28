@@ -267,6 +267,7 @@
       </button>
     </header>
     <section id="windowHome" aria-labelledby="appsTitle">
+      <div id="homeGrip" aria-hidden="true"><svg viewBox="0 0 28 14"><path d="M2 7 Q14 7 26 7"/></svg></div>
       <div id="appList">
         <div class="list-head">
           <h2 id="appsTitle">应用窗口</h2>
@@ -376,27 +377,33 @@
     </header>
     <div class="sh-body sheet-content">
       <div class="settings-list">
-        <div class="settings-row settings-choice-row">
-          <i data-icon="theme"></i><span id="themeTitle">外观</span>
-          <button id="ambienceToggle" type="button" aria-expanded="false" aria-controls="ambience">
-            <span>星穹</span><i data-icon="down"></i>
-          </button>
-          <div id="ambience" class="choice-seg" role="radiogroup" aria-label="间隙氛围" hidden>
-            <button type="button" role="radio" data-value="stars" aria-checked="true">星穹</button>
-            <button type="button" role="radio" data-value="snow" aria-checked="false" tabindex="-1">微雪</button>
-            <button type="button" role="radio" data-value="rain" aria-checked="false" tabindex="-1">微雨</button>
-            <button type="button" role="radio" data-value="clean" aria-checked="false" tabindex="-1">纯净</button>
-          </div>
-          <div id="theme" class="choice-seg" role="radiogroup" aria-labelledby="themeTitle">
-            <button type="button" role="radio" data-value="light" aria-checked="false" tabindex="-1"><span>浅色</span></button>
-            <button type="button" role="radio" data-value="dark" aria-checked="false" tabindex="-1"><span>深色</span></button>
-            <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
-          </div>
-        </div>
+        <button class="settings-row" data-open="appearanceSheet" aria-controls="appearanceSheet" aria-expanded="false"><i data-icon="theme"></i><span>外观</span><span class="settings-value"><span><span id="themeName"></span> · <span id="ambienceName"></span></span><i data-icon="next"></i></span></button>
         <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="account"></i><span>账号接力</span><span class="settings-value"><span id="accountBadge"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="aboutSheet" aria-controls="aboutSheet" aria-expanded="false"><i data-icon="info"></i><span>关于</span><span class="settings-value"><i data-icon="next"></i></span></button>
+      </div>
+    </div>
+  </section>
+  <section class="overlay-sheet" id="appearanceSheet" role="dialog" aria-modal="true" aria-labelledby="appearanceTitle" hidden>
+    <div class="sh-handle"></div>
+    <header class="sh-head"><h2 id="appearanceTitle">外观</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
+    <div class="sh-body sheet-content">
+      <div class="section-label" id="themeTitle">色彩模式</div>
+      <div id="theme" role="radiogroup" aria-labelledby="themeTitle">
+        <button type="button" role="radio" data-value="system" aria-checked="true"><span>跟随系统</span></button>
+        <button type="button" role="radio" data-value="light" aria-checked="false" tabindex="-1"><span>浅色</span></button>
+        <button type="button" role="radio" data-value="dark" aria-checked="false" tabindex="-1"><span>深色</span></button>
+      </div>
+      <div class="section-label">间隙氛围</div>
+      <div id="ambience" role="radiogroup" aria-label="间隙氛围">
+        <button type="button" role="radio" data-value="stars" aria-checked="true">星穹</button>
+        <button type="button" role="radio" data-value="snow" aria-checked="false" tabindex="-1">微雪</button>
+        <button type="button" role="radio" data-value="rain" aria-checked="false" tabindex="-1">微雨</button>
+        <button type="button" role="radio" data-value="fireflies" aria-checked="false" tabindex="-1">流萤</button>
+        <button type="button" role="radio" data-value="aurora" aria-checked="false" tabindex="-1">极光</button>
+        <button type="button" role="radio" data-value="petals" aria-checked="false" tabindex="-1">轻瓣</button>
+        <button type="button" role="radio" data-value="clean" aria-checked="false" tabindex="-1">纯净</button>
       </div>
     </div>
   </section>
@@ -417,10 +424,15 @@
   </section>
   <section class="overlay-sheet" id="aboutSheet" role="dialog" aria-modal="true" aria-labelledby="aboutTitle" hidden>
     <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="aboutTitle">关于</h2><button class="icon-button" type="button" data-close aria-label="关闭"><i data-icon="close"></i></button></header>
+    <header class="sh-head"><h2 id="aboutTitle">关于</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content">
-      <div class="card connection-line"><img src="/assets/__NXV__/nx-icon-32.png" width="32" height="32" alt=""><strong>ChatGPTnx 远控</strong></div>
-      <div class="card connection-line"><span>网页版本</span><strong id="mobileVersion">2.4.5</strong></div>
+      <div class="about-brand">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>
+        <strong>nx</strong>
+        <span>网页版本 <span id="mobileVersion">2.4.5</span></span>
+      </div>
+      <a class="settings-row" href="https://github.com/luirai/nx/releases" target="_blank" rel="noopener noreferrer">版本与更新<span class="settings-value">发布记录 ↗</span></a>
+      <a class="settings-row" href="https://github.com/luirai/nx" target="_blank" rel="noopener noreferrer">项目主页<span class="settings-value">GitHub ↗</span></a>
     </div>
   </section>
   <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>

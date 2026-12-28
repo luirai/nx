@@ -442,12 +442,14 @@ def narrow(browser):
         layout(page, 'light')
         page.keyboard.press('Escape')
     settings(page)
+    page.locator('[data-open=appearanceSheet]').tap()
     assert page.locator('#theme').evaluate('''el => {
       const track = el.getBoundingClientRect(), row = el.parentElement;
       const last = el.lastElementChild.firstElementChild.getBoundingClientRect();
       return last.right <= track.right &&
         track.right <= row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight);
     }''')
+    page.locator('#appearanceSheet [data-back]').tap()
     page.locator('#shortcuts').tap()
     expect(page.locator('#shortcutSheet')).to_be_visible()
     layout(page, 'light')
@@ -572,11 +574,13 @@ def shortcuts_and_quality(browser):
     expect(page.locator('#connectionSheet')).to_be_visible()
     page.get_by_role('button', name='返回设置').tap()
     assert page.evaluate('hello.viewport.preset') == 'auto'
+    page.locator('[data-open=appearanceSheet]').tap()
     system = page.locator('#theme [data-value="system"]')
     system.focus()
     page.keyboard.press('ArrowLeft')
     expect(page.get_by_role('radio', name='深色', checked=True)).to_be_focused()
     expect(system).to_have_attribute('tabindex', '-1')
+    page.locator('#appearanceSheet [data-back]').tap()
     page.keyboard.press('Escape')
     fn_bar(page)
     page.locator('#manageShortcuts').tap()

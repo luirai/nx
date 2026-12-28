@@ -52,6 +52,7 @@ function applyTheme(choice){
   syncTheme();
 }
 function syncTheme(){
+  $('#themeName').textContent=$('#theme [aria-checked=true]').textContent;
   const root=document.documentElement;
   const next=themeChoice.value==='system'?(theme.matches?'dark':'light'):themeChoice.value;
   if(themeButton.dataset.appearance!==next){

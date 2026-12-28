@@ -1,5 +1,5 @@
 {
-  "name": "ChatGPTnx",
+  "name": "nx",
   "short_name": "nx",
   "display": "standalone",
   "start_url": "__NX_ENTRY__",

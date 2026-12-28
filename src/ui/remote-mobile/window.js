@@ -468,7 +468,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let previousTarget='';
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)},actor);
-  const switcher=windowSwitch(close,restoreSwitchTarget);
+  const switcher=windowSwitch(close,restoreSwitchTarget,updateCatalog);
   const fn=$('#fnKey'),seamKeys=$('#seamKeys'),rail=$('#quickBar');
   function keys(open,inEditor){
     rail.hidden=!open;
@@ -1048,6 +1048,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function updateCatalog(){
     // Retain the previous target's caret until its frozen picture is replaced.
     if(!switcher.blocking||!keyboardUI.keepingEditor)keyboardUI.targetDraft(selected,draftSession);
+    if(switcher.entering)return;
     catalog.update([...choices,...trayApps],selected,selected===active?activeTitle:undefined);
     syncCapsules();
   }
@@ -1392,7 +1393,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const app=[m.app,m.title].find(text=>typeof text==='string'&&text.trim())?.trim()||'电脑应用';
     const text=[m.body,m.title].find(text=>typeof text==='string'&&text.trim())?.trim()||app;
     const owner=draftSession,details={app,label:app};
-    announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,onActivate:badge=>{
+    announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,artwork:()=>catalog.notificationArt(m,app),onActivate:badge=>{
       if(owner!==draftSession)return;
       if(typeof m.windowId==='string'&&m.windowId.trim())selectAnnounced(m.windowId,badge,details);
       else wakeTray(m.trayAppId,badge,details);
@@ -1411,7 +1412,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(id===active&&frames&&!selection&&(!versioned||frame)){if(origin!=='notification')close();return}
     cancelFirstPaint();
     targetNotice('');targetGeneration=undefined;
-    const switching=!!selected&&!page.classList.contains('landing')&&!!badge;
+    const switching=!!badge&&(!!selected||page.classList.contains('landing'));
     // Capture the chosen icon before the catalogue can replace it. Starting
     // the animation is synchronous and never waits before requesting media.
     if(switching){

@@ -74,6 +74,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         }
         if(item.reference&&parent===tray){
           row.classList.add('complete');
+          if(item.accepted&&!reduced.matches){
+            const elapsed=performance.now()-item.accepted;
+            row.animate([{opacity:1},{opacity:0,transform:'scale(.85)'}],
+              {delay:500-elapsed,duration:140,fill:'forwards'});
+          }
           const remove=action('移除 '+item.name,'close',()=>dismissReceipt(item));
           remove.className='remove-receipt';
           row.append(remove);
@@ -112,7 +117,19 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const text='"'+item.reference+'" ';
     if(!ready()||!canType()||!validText(text))return false;
     const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
-    return input('text',text,true,null,{operationId,segmentIndex:0},null,item);
+    // Upload completion only provides a path. Retire the thumbnail after
+    // the desktop acknowledges insertion, keeping the history entry intact.
+    return input('text',text,true,()=>{
+      if(item.dismissed||item.accepted||!attachments.includes(item))return;
+      item.accepted=performance.now();
+      renderAttachments();
+      setTimeout(()=>{
+        if(!item.dismissed&&attachments.includes(item)){
+          item.dismissed=true;
+          renderAttachments();syncField();
+        }
+      },640);
+    },{operationId,segmentIndex:0},null,item);
   }
   async function drain(){
     if(sending)return;
@@ -239,7 +256,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         if(!current())return;
         if(field.value!==remaining)return stop();
         remaining=remaining.slice(segment.length);
-        if(!remaining&&!composing)actor.send({type:'composer_send'});
+        if(!remaining&&!composing){
+          actor.send({type:'composer_send'});
+          for(const item of attachments)if(item.target===target&&item.accepted)item.dismissed=true;
+          renderAttachments();
+        }
         field.value=remaining;
         remember();
         fitField();
@@ -313,43 +334,55 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function stopLocal(){
     if(press)blocked=true;
     revision++;clearTimeout(holdGuard);press=null;
-    stopArrow();
+    stopRepeat();
   }
-  let arrow,arrowClick;
-  function stopArrow(){
-    const hold=arrow;
+  let heldKey,suppressClick;
+  function stopRepeat(tap=false){
+    const hold=heldKey;
     if(!hold)return;
-    arrow=null;
+    heldKey=null;
     clearTimeout(hold.timer);
-    pending=pending.filter(item=>item.repeatPress!==hold);
-    if(hold.repeating)arrowClick={key:hold.key,until:performance.now()+350};
+    // Retain a short tap queued behind a previous receipt, never a repeat.
+    if(!tap||performance.now()-hold.start>=380)
+      pending=pending.filter(item=>item.repeatPress!==hold);
   }
-  const arrows=$('arrowKeys');
-  arrows.addEventListener('pointerdown',e=>{
-    const key=e.target.closest('button[data-key^="Arrow"]');
-    if(!key||key.disabled||!e.isPrimary||e.button!==0||!available()||uncertain||submitting||composing)return;
-    stopArrow();
-    if(arrowClick?.key===key)arrowClick=null;
+  const repeatable=/^(?:[A-Z0-9]|Backspace|Delete|Tab|Space|Enter|Shift\+Tab|Ctrl\+(?:Z|Y|Backspace|Delete)|(?:Ctrl\+)?(?:Shift\+)?(?:Arrow(?:Up|Down|Left|Right)|PageUp|PageDown))$/;
+  const quick=$('quickBar');
+  quick.addEventListener('pointerdown',e=>{
+    const key=e.target.closest('button[data-key]');
+    if(!key||key.disabled||!e.isPrimary||e.button!==0)return;
+    suppressClick=null;
+    const value=key.dataset.key;
+    if(!repeatable.test(value)||!available()||uncertain||submitting||composing)return;
+    const fixed=key.closest('#arrowKeys');
+    if(field.value&&!fixed)return;
+    stopRepeat();
     key.setPointerCapture(e.pointerId);
-    const hold=arrow={key,id:e.pointerId};
-    function repeat(){
-      if(arrow!==hold)return;
-      if(!available()||submitting||composing||key.disabled){stopArrow();return}
-      hold.repeating=true;
-      if(!input('key',key.dataset.key,true,()=>{
-        if(arrow===hold)hold.timer=setTimeout(repeat,45);
-      },false,hold))stopArrow();
+    suppressClick=key;
+    const hold=heldKey={id:e.pointerId,x:e.clientX,y:e.clientY,start:performance.now()};
+    function fire(first=false){
+      if(heldKey!==hold)return;
+      if(!available()||submitting||composing||key.disabled||!key.getClientRects().length||
+          key.closest('[inert]')||field.value&&!fixed)return stopRepeat();
+      const due=performance.now()+(first?380:80);
+      if(!input('key',value,true,()=>{
+        if(heldKey===hold)hold.timer=setTimeout(fire,Math.max(0,due-performance.now()));
+      },null,hold))stopRepeat();
     }
-    hold.timer=setTimeout(repeat,400);
+    fire(true);
   });
-  for(const type of ['pointerup','pointercancel','lostpointercapture'])arrows.addEventListener(type,e=>{
-    if(arrow?.id===e.pointerId)stopArrow();
+  quick.addEventListener('pointermove',e=>{
+    if(heldKey?.id!==e.pointerId)return;
+    if(Math.hypot(e.clientX-heldKey.x,e.clientY-heldKey.y)>12||
+        !suppressClick.contains(document.elementFromPoint(e.clientX,e.clientY)))stopRepeat();
   });
-  arrows.addEventListener('click',e=>{
-    if(!e.detail||!arrowClick?.key.contains(e.target)||performance.now()>=arrowClick.until)return;
-    arrowClick=null;
-    e.preventDefault();
-    e.stopImmediatePropagation();
+  for(const type of ['pointerup','pointercancel','lostpointercapture'])quick.addEventListener(type,e=>{
+    if(heldKey?.id===e.pointerId)stopRepeat(type==='pointerup');
+  });
+  quick.addEventListener('click',e=>{
+    if(!e.detail||!suppressClick?.contains(e.target))return;
+    suppressClick=null;
+    e.preventDefault();e.stopImmediatePropagation();
   },true);
   let composing=false,draftTarget='',draftSession='',submitting=false;
   const drafts=new Map();

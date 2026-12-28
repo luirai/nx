@@ -5,7 +5,7 @@ const smooth=t=>(t=clamp(t),t*t*(3-2*t));
 const step=(t,a,b)=>smooth((t-a)/(b-a));
 const pulse=(t,a,b,c,d)=>step(t,a,b)*(1-step(t,c,d));
 const deg=Math.PI/180;
-export const timings=Object.freeze({picker:1520,notification:600,dock:600});
+export const timings=Object.freeze({picker:1280,notification:600,dock:600});
 
 // Reference pixels, relative to the shaft axis and the lowest fingertip.
 // Half widths at eighths of the distance from the seam to the wrist.
@@ -131,7 +131,7 @@ const palmSize=width=>Math.max(46,Math.min(50,width/8));
 export const pickerGrip=height=>Math.min(18,height*.35);
 
 function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
-  const t=clamp((ms-delay)/1360);
+  const t=clamp((ms-delay)/1120);
   const grip=pickerGrip(app.height),x=app.left+app.width/2,y=app.top+grip;
   const side=handSide(x,c),d=side==='left'?-1:1,size=palmSize(width);
   const span=Math.abs(x-c),depth=y-seam;
@@ -148,25 +148,33 @@ function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
   const hold=pose(.61,x,y,3*d);
   const charge=at=>pose(at,x,y+8,d*10,1,1.035,.975);
   const cross=pose(.775,tx,ty,-6*d,1,.99,1.02);
-  const hand=keyPose([pose(0,rootX,seam-8,d*3),pose(.14,rootX,seam+29,d*4),
-    pose(.29,rootX,feel-13,d*9),pose(.41,rootX,feel+4,-d*3),
-    pose(.49,rootX,feel+2,-d*2),hold,charge(.663),charge(.68),cross,
-    pose(.85,tx,seam-34,-7*d,0),pose(1,x,seam-8,0,0)],t);
+  // Quintic Hermite spans share velocity and zero acceleration at knots.
+  // Depth keeps advancing through both angular reversals.
+  function curve(track){
+    const i=track.findIndex(([end])=>t<=end);
+    if(i<=0)return track[i===0?0:track.length-1][1];
+    const [a,u,v=0]=track[i-1],[b,z,w=0]=track[i],q=(t-a)/(b-a),r=1-q;
+    return mix(u,z,q**3*(10-15*q+6*q*q))+
+      (b-a)*(v*q*r**3*(1+3*q)-w*r*q**3*(1+3*r));
+  }
+  const reach=feel-seam,drive=depth-reach;
+  const h=curve([[0,-8],[.24,reach*.72,reach*1.6],[.43,reach,reach*1.2],
+    [.61,depth,Math.min(270,drive*4)],[.675,depth+8],[.775,ty-seam,-260],[.85,-34]]);
+  const slope=(x-rootX)/depth;
+  const swing=curve([[0,0],[.24,-d*.32],[.43,d*.32],[.61,slope],[.675,(x-rootX)/(depth+8)],[.775,0]]);
+  const hand={x:rootX+h*swing,y:seam+h,angle:-Math.atan(swing)/deg,opacity:1-step(t,.775,.85)};
   const icon=keyPose([pose(0,x,y),pose(.59,x,y),hold,charge(.663),charge(.68),cross,
     pose(.835,(tx+lx)/2+13*d,(ty+ly)/2-20,-7*d,1,.94,1.08),
     pose(.90,lx,ly,0,1,1.07,1.04),pose(1,lx,ly,0,0,1.78,1.64)],t);
   const pinch=pulse(t,.605,.663,.691,.75);
-  // Follow a single ray through contact. During compression keep the
-  // fingertip fixed horizontally and rotate the whole silhouette with it.
-  const along=clamp((hand.y-seam)/depth);
-  const angle=Math.atan2(rootX-x,Math.max(depth,hand.y-seam))/deg;
-  Object.assign(hand,{picker:true,size,side,pinch,rootX,clip:seam,sx:1,sy:1,
-    x:mix(rootX,x,along),angle});
-  if(t>=.61&&t<=.775)icon.x=hand.x;
+  const along=clamp(h/depth);
+  Object.assign(hand,{picker:true,size,side,pinch,rootX,clip:seam,sx:1,sy:1});
+  if(t>=.61&&t<=.775)Object.assign(icon,{x:hand.x,y:hand.y});
   const target=mix(x,hand.x,step(t,0,.14));
+  const tracking=(hand.x-rootX)*.095*(1-step(t,.43,.61));
   const smile=pulse(t,.775,.845,.90,1),lift=step(t,.68,.775);
-  const eyes={opacity:1,mouthOpacity:1-pulse(ms,95,delay,delay+1360*.775,delay+1360*.845),
-    dx:aim(target,c)*step(ms,0,95)*(1-step(t,.775,.845)),
+  const eyes={opacity:1,mouthOpacity:1-pulse(ms,95,delay,delay+1120*.775,delay+1120*.845),
+    dx:(aim(target,c)+tracking)*step(ms,0,95)*(1-step(t,.775,.845)),
     dy:mix(mix(1.5+1.6*along,-2,lift)*step(ms,0,95),0,step(t,.775,.845)),
     lid:1-.18*pulse(ms,45,122,delay+15,delay+150)-.32*pinch,smile,
     light:smile,blink:0};
@@ -320,7 +328,7 @@ function selection(c,event){
   if(!Number.isFinite(o.center)||o.center<=0||o.center>=o.width)return null;
   if(direct)return {mode,o,duration:360,releaseAt:360};
   if(!Number.isFinite(o.seam)||o.seam<=0||sampleRig(0,o).done)return null;
-  if(mode==='picker')return {mode,o,duration:timings.picker,releaseAt:160+1360*.775};
+  if(mode==='picker')return {mode,o,duration:timings.picker,releaseAt:160+1120*.775};
   const lag=airborne(o)?36:0;
   return {mode,o,duration:timings[origin],releaseAt:420+lag};
 }
@@ -432,7 +440,7 @@ export function sampleCharacter(state,now){
   let pose=neutral(),continuous=false,wakeAt=Infinity;
   if(moving&&action&&transfer(mode)){
     pose=mode==='notify_tap_composer'?directFlight(ms,action.o):sampleRig(ms,action.o);
-    if(mode==='picker'&&ms<160+1360*.61)pose.icon=null;
+    if(mode==='picker'&&ms<160+1120*.61)pose.icon=null;
     if(pose.done){pose.icon=null;pose.hands=[]}
   }else if(moving){
     const e=pose.eyes;

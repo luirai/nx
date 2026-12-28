@@ -280,6 +280,7 @@ export function shortcuts(execute) {
     rail.track.replaceChildren();
     for (const item of items) {
       const cap = button('quick-cap', title(item), e => attempt(item, e));
+      if (item.kind === 'keys') cap.dataset.key = item.value;
       cap.disabled = !enabled || !supported(item);
       cap.title = title(item);
       rail.track.append(cap);

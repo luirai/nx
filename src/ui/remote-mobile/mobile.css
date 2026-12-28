@@ -247,15 +247,17 @@ small { font-size: 12px; }
 #seamScenery {
   position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none;
 }
+/* Keep the eye box bounded by the stage and paper on the same timeline. */
+@property --seam-pull { syntax: "<length>"; inherits: true; initial-value: 0px; }
 #seamEyes {
   position: absolute; bottom: 100%; left: var(--eyes-center,50%); transform: translateX(-50%);
-  width: 58px; height: var(--eyes-gap,0px); display: grid; place-items: center; overflow: hidden;
+  width: 58px; height: calc(var(--grip-gap) + var(--seam-pull,0px)); display: grid; place-items: center; overflow: hidden;
   pointer-events: none; opacity: 0; visibility: hidden;
   transition: opacity 90ms var(--ease-standard), visibility 0s 90ms;
 }
 #seamEyes.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; transition-duration: 145ms, 0s; }
 #seamEyes.is-shy { opacity: 0; }
-#screen:is(.landing,:fullscreen,.immersive) #seamEyes,
+#screen:is(:fullscreen,.immersive) #seamEyes,
 #bar[data-seam-hidden] #seamEyes { display: none; }
 .seam-eyes-gaze { transform: translate(0,0); }
 .seam-eyes-expression {
@@ -1163,25 +1165,21 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #screen .settings-list .settings-row { border: none; padding-inline: 8px; font-size: 15px; font-weight: 510; }
 #screen #overlaySheet .settings-row { min-height: 48px; border-bottom: 1px solid var(--border-subtle); }
-#screen #overlaySheet .settings-choice-row { display: flex; flex-wrap: nowrap; padding-block: 0; column-gap: 8px; }
-#screen #overlaySheet .settings-choice-row > .choice-seg { margin-inline-start: auto; }
-#ambienceToggle {
-  display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex: none;
-  font-size: 13px; color: var(--muted); padding-inline: 4px;
+#overlaySheet [data-open="appearanceSheet"] { white-space: nowrap; flex-wrap: nowrap; }
+#appearanceSheet .sh-body, #aboutSheet .sh-body { display: block; }
+#appearanceSheet #ambience { display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; }
+:is(#appearanceSheet,#aboutSheet) .sh-head h2 { font-weight: 500; }
+#aboutSheet .about-brand { display: grid; justify-items: center; gap: 5px; padding: 24px 0 32px; color: var(--muted); font-size: 13px; }
+#aboutSheet .about-brand svg { width: 68px; height: 68px; background: #111; border-radius: 31.25%; box-shadow: 0 0 0 1px #ffffff30; }
+#aboutSheet .about-brand strong { font-size: 22px; font-weight: 500; color: var(--ink); }
+#aboutSheet a.settings-row { color: var(--ink); text-decoration: none; min-height: 50px; font-size: 15px; font-weight: 400; border-bottom: 1px solid var(--border-subtle); }
+#appearanceSheet .section-label { margin: 12px 8px 4px; font-weight: 500; }
+#appearanceSheet [role=radio] {
+  display: flex; align-items: center; justify-content: space-between; width: 100%;
+  min-height: 46px; padding-inline: 8px; font-size: 15px; font-weight: 400;
+  border-radius: 0; border-bottom: 1px solid var(--border-subtle);
 }
-#ambienceToggle .ico { width: 12px; height: 12px; }
-#ambienceToggle[aria-expanded=true] .ico { transform: rotate(180deg); }
-#screen #overlaySheet .choice-seg button { padding-inline: 7px; }
-#overlaySheet .settings-list { container-type: inline-size; }
-@container (max-width: 320px) {
-  #screen #overlaySheet .settings-choice-row { column-gap: 4px; padding-inline: 0; }
-  #screen #overlaySheet .choice-seg button { padding-inline: 4px; }
-}
-@container (max-width: 302px) {
-  #screen #overlaySheet .settings-choice-row { column-gap: 2px; }
-  #screen #overlaySheet .choice-seg button { min-width: 35px; padding-inline: 2px; }
-  #ambienceToggle { padding: 0; }
-}
+#appearanceSheet [aria-checked=true]::after { content: "✓"; font-weight: 500; }
 #overlaySheet .settings-row > .ico { width: 18px; height: 18px; }
 #overlaySheet .settings-actions { display: flex; align-items: center; gap: 2px; }
 .settings-switch {
@@ -1510,3 +1508,16 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #island[data-compact] .pill-icon { width: 22px; height: 22px; }
 #island[data-compact] .pill-copy { display: flex; gap: 6px; align-items: center; }
 #island[data-compact] .pill-summary { display: block; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Home and the remote share the eyes, island and transfer canvas. */
+#screen.landing .c-top { position: relative; }
+#screen.landing .c-top #seamEyes {
+  left: 50%; bottom: var(--home-eye-offset, 0px); top: auto;
+  width: 58px; height: 24px; --eyes-gap: 24px; transform: translateX(-50%);
+}
+#screen.landing #work.preparing { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; }
+#homeGrip { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); }
+#homeGrip svg { display: block; width: 28px; height: 14px; stroke: var(--bar-ink); stroke-width: 4; stroke-linecap: round; fill: none; }
+#screen:has(#island:is([data-kind],[data-folding])) #homeGrip { visibility: hidden; }
+#screen.landing:has(#island[data-kind=host]) #windowHome .window-search-dock { margin-top: 74px; }
+#screen.landing:has(#island[data-kind]:not([data-kind=host])) #windowHome .window-search-dock { margin-top: 54px; }

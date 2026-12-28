@@ -337,8 +337,9 @@ def check_ambience(browser, mode):
     try:
         if mode != 'stars':
             page.locator('#homeSettings').tap()
-            page.locator('#ambienceToggle').tap()
+            page.locator('[data-open=appearanceSheet]').tap()
             page.locator(f'#ambience [data-value={mode}]').tap()
+            page.locator('#appearanceSheet [data-back]').tap()
             page.locator('#overlaySheet [data-back]').tap()
             expect(page.locator('#overlaySheet')).to_be_hidden()
         canvas = page.locator('canvas#seamScenery')
@@ -352,7 +353,7 @@ def check_ambience(browser, mode):
         page.locator('#keyboard').tap()
         page.wait_for_timeout(380)
         if mode == 'stars':
-            page.wait_for_function('()=>skyStats.stars.length===26')
+            page.wait_for_function('()=>skyStats.stars.length>=140')
             stars = page.evaluate('skyStats.stars')
         viewport(page, 574)
         page.locator('#systemText').fill(DRAFT)

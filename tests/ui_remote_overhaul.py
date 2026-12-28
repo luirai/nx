@@ -70,20 +70,31 @@ def rebound(browser):
         y = box['y']+box['height']/2
         page.mouse.move(195,y)
         page.mouse.down()
-        page.mouse.move(195,y+175,steps=8)
-        page.wait_for_timeout(85)
         page.evaluate("""()=>{
           window.samples=[];
           function sample(){
             const mid=el=>{const r=el.getBoundingClientRect();return r.top+r.height/2};
-            samples.push([mid(split),mid(seamMouth)]);
+            const eye=seamEyes.getBoundingClientRect();
+            samples.push([mid(split),mid(seamMouth),eye.top,eye.bottom,
+              stage.getBoundingClientRect().bottom,bar.getBoundingClientRect().top]);
             if(samples.length<90)requestAnimationFrame(sample);
           }
           sample();
         }""")
+        assert page.evaluate('devicePixelRatio') == 2
+        page.mouse.move(195,y+175,steps=10)
+        page.wait_for_timeout(85)
+        release=page.evaluate('samples.length')
         page.mouse.up()
         page.wait_for_timeout(600)
         samples = page.evaluate('samples')
+        centers = [(a+b)/2 for _,_,a,b,_,_ in samples]
+        error = max(abs(c-(s[4]+s[5])/2) for c,s in zip(centers,samples))
+        jump = max(abs(a-b) for a,b in zip(centers,centers[1:]))
+        print('Eye frames, max midpoint error, step',len(samples),error,jump)
+        assert all(a>=top-1 and b<=bottom+1 for _,_,a,b,top,bottom in samples)
+        assert error<1 and jump<10
+        samples=[s[:2] for s in samples[release-1:]]
         assert all(abs(g-m)<.01 and round(g*2)==round(m*2) for g,m in samples)
         print('Rebound', len(samples), 'frames, max anchor delta', max(abs(g-m) for g,m in samples))
         assert abs(samples[-1][0]-y)<=1 and samples[0][0]-y>25

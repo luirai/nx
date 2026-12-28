@@ -42,7 +42,7 @@ def picker(browser, folder, theme, search=False):
         cdp.send('Animation.enable')
         # Sample the three measured silhouette lengths on the real approach.
         reaches = page.evaluate('''()=>[378,521,686].map(height=>{
-          for(let ms=350;ms<=990;ms++){
+          for(let ms=350;ms<=844;ms++){
             const h=heldSwitch.sample(ms).hands[0];
             if((h.y-h.clip)*172.6/h.size>=height)return ms;
           }
@@ -51,17 +51,17 @@ def picker(browser, folder, theme, search=False):
         if search:
             assert None not in reaches and len(set(reaches)) == 3, reaches
             print('Reference reach times (ms)', reaches)
-        for ms in (350, *reaches, 1085, 1140, 1214, 1326):
+        for ms in (350, 429, 642, 844, 916, 974, 1028, 1120):
             # Photograph the exact handoff, before the separate video fade advances.
-            if ms == 1214:
+            if ms == 1028:
                 cdp.send('Animation.setPlaybackRate', {'playbackRate': 0})
             pose = seek(page, ms)
             assert pose['hands'][0]['side'] == side
-            if 350 <= ms <= 1214:
+            if 350 <= ms <= 1028:
                 expect(page.locator('#seamEyes')).to_have_css('opacity','1')
                 for selector in ('#seamMouth','#filmstripTray .sh-handle svg'):
                     expect(page.locator(selector)).to_have_css('opacity','0')
-            if ms == 1085:
+            if ms == 916:
                 assert pose['hands'][0]['pinch'] == 1
                 edge = ink(page, theme)['first']-action['seam']
                 assert -1 < edge < 2, edge
@@ -99,9 +99,9 @@ def picker(browser, folder, theme, search=False):
                 }""")
                 assert min(cuts) >= (140 if search else 220), cuts
                 save(shoot(page), folder, '11-character-left-right', theme)
-            if ms == 1214:
+            if ms == 1028:
                 assert pose['release'] and pose['detached']
-            if ms == 1326:
+            if ms == 1120:
                 assert min(pose['mouth'], pose['eyes']['smile']) > .9
                 assert page.locator('#seamMouth path').get_attribute('d') != 'M2 7 Q14 7 26 7'
                 page.wait_for_timeout(380)
@@ -113,18 +113,18 @@ def picker(browser, folder, theme, search=False):
                 }''')
             if search:
                 frames.append(shoot(page))
-            if ms == 1214:
+            if ms == 1028:
                 cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
         cdp.detach()
         if folder and frames:
             montage(frames, folder / '13-character-picker-frames.png', columns=4)
-        page.evaluate('heldSwitch.ms=1520')
-        page.wait_for_function('()=>recordRig.some(p=>p.mode==="picker"&&p.done&&p.ms===1520&&!p.hands.length&&!p.icon)')
+        page.evaluate('heldSwitch.ms=1280')
+        page.wait_for_function('()=>recordRig.some(p=>p.mode==="picker"&&p.done&&p.ms===1280&&!p.hands.length&&!p.icon)')
         expect(page.locator('#switchMotion')).to_be_hidden()
         expect(page.locator('#characterHands')).to_be_hidden()
         expect(page.locator('#seamMouth path')).to_have_attribute('d', 'M2 7 Q14 7 26 7')
         expect(page.locator('#cTargetName')).to_have_text('Browser')
-        print(theme, side, 'picker glance, reach, pinch, lift, release, smile and cleanup at 1520 ms')
+        print(theme, side, 'picker glance, reach, pinch, lift, release, smile and cleanup at 1280 ms')
 
 
 def live(browser, theme, probe=True):

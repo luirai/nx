@@ -220,6 +220,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
         {translate:'0px 0px',scale:'1',transformOrigin:'0 0'}
       ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
     }).filter(Boolean);
+    // The aspect FLIP fits the stage uniformly. Its initial rendered height
+    // can therefore differ from the old height even at the same width.
+    if(last[1].top>=last[0].bottom&&last[0].width&&last[0].height){
+      const startHeight=Math.min(first[0].height,first[0].width*last[0].height/last[0].width);
+      const gap=first[1].top-first[0].top-startHeight;
+      running.animations.push($('#seamEyes').animate([
+        {height:Math.max(0,gap)+'px'},{height:Math.max(0,last[1].top-last[0].bottom)+'px'}
+      ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'}));
+    }
     $('#bar').dispatchEvent(new Event('seamlayout'));
     Promise.allSettled(running.animations.map(animation=>animation.finished)).then(()=>{
       if(aspectMotion===running){stopAspectMotion();resizeView()}
@@ -378,6 +387,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     panFrame=0;
   }
   const lens={
+    resizeView,
     get ready(){return !!meta&&!aspectMotion&&!full},
     get zoomed(){return zoom>1},
     start(){

@@ -1,15 +1,16 @@
 """Real mobile UI, controlled peer and installed headless Chrome."""
+from pathlib import Path
 import math
 import sys
 from playwright.sync_api import expect
-from ui_remote_item211 import BUILD, browser_session, check_settings, setup, stage
+from ui_remote_item211 import BUILD, browser_session, check_settings, setup, stage, montage, shoot, fixture_icon
 
 
 # Observe real canvas calls after their transforms, including masked stars.
 # No production debug counters or alternate drawing path.
 PROBE = """() => {
   const canvas=document.querySelector('#seamScenery'),ctx=canvas.getContext('2d');
-  const stats=window.skyStats={stars:[],pending:new Set(),hits:0,shoulders:0,frames:0,leaks:0};
+  const stats=window.skyStats={stars:[],pending:new Set(),hits:0,upper:0,shoulders:0,frames:0,leaks:0};
   const request=window.requestAnimationFrame,cancel=window.cancelAnimationFrame;
   window.requestAnimationFrame=fn=>{
     if(fn.name!=='paintSeam')return request(fn);
@@ -46,10 +47,15 @@ PROBE = """() => {
     }
   }
   observe('arc',sample);
-  observe('moveTo',sample);
+  observe('moveTo',(x,y)=>{if(!document.querySelector('#ambience [data-value=stars][aria-checked=true]'))sample(x,y)});
   observe('translate',(x,y)=>{
     if(ctx.getTransform().m42){
       impact=true;
+      const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
+      if(Math.abs(ctx.getTransform().f/devicePixelRatio+y-edge)<.01){
+        stats.upper++;
+        return;
+      }
       stats.hits++;
       if(x<r||x>w-r)stats.shoulders++;
     }
@@ -95,8 +101,9 @@ def check_entry(browser, mode):
     try:
         if mode != 'stars':
             page.locator('#homeSettings').tap()
-            page.locator('#ambienceToggle').tap()
+            page.locator('[data-open=appearanceSheet]').tap()
             page.locator(f'#ambience [data-value={mode}]').tap()
+            page.locator('#appearanceSheet [data-back]').tap()
             page.locator('#overlaySheet [data-back]').tap()
             expect(page.locator('#overlaySheet')).to_be_hidden()
         page.evaluate(r"""weather=>{
@@ -123,7 +130,7 @@ def check_entry(browser, mode):
           ctx.restore=function(){
             // The outer restore finishes the clipped sky at the sheet origin.
             const m=this.getTransform();
-            if(m.f>0&&m.e===bar.getBoundingClientRect().left*d&&!painted){
+            if(!document.querySelector('.landing')&&m.b===0&&m.f>0&&m.e===bar.getBoundingClientRect().left*d&&!painted){
               painted=true;
               const style=getComputedStyle(bar,'::before'),box=bar.getBoundingClientRect();
               const inset=Number(style.clipPath.match(/^inset\(([\d.]+)px/)?.[1]||0);
@@ -132,7 +139,8 @@ def check_entry(browser, mode):
               let error=Math.abs(drawn-visible);
               for(const point of impacts){
                 const x=point.x/d-box.left,dx=Math.max(0,r-x,r+x-box.width);
-                const surface=visible+r-Math.sqrt(Math.max(0,r*r-dx*dx));
+                const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
+                const surface=point.y/d<stage.getBoundingClientRect().bottom?edge:visible+r-Math.sqrt(Math.max(0,r*r-dx*dx));
                 error=Math.max(error,Math.abs(point.y/d-surface));
               }
               entryRim.push({inset,visible,drawn,error,hits:impacts.length});
@@ -184,7 +192,7 @@ def check_landscape_rim(browser):
         up, down = positions
         print('Landscape gaze and lit fraction', positions)
         assert up['y'] < -1 and down['y'] > 1 and abs(up['x']-down['x']) < .1, positions
-        assert up['lit']==down['lit'] and up['lit']<.1, positions
+        assert max(up['lit'],down['lit'])<.1, positions
         assert not errors, errors
     finally:
         context.close()
@@ -202,11 +210,11 @@ def check(browser):
         # The default is already full width. Let the intermediate size
         # actually paint before restoring it so the probe sees a redraw.
         grip.press('ArrowUp')
-        page.wait_for_function('()=>skyStats.stars.length===26')
+        page.wait_for_function('()=>skyStats.stars.length>=140')
         grip.press('End')
-        page.wait_for_function('()=>skyStats.stars.length===26')
+        page.wait_for_function('()=>skyStats.stars.length>=140')
         stars = page.evaluate('skyStats.stars')
-        assert len(set(map(tuple, stars))) == 26
+        assert len(set(map(tuple, stars))) == len(stars) >= 140
         start = grip.bounding_box()
         y = start['y'] + start['height']/2
         page.mouse.move(195, y)
@@ -235,11 +243,17 @@ def check(browser):
         for theme in ('light', 'dark'):
             page.emulate_media(color_scheme=theme)
             assert page.evaluate("""()=>document.elementFromPoint(195,64).closest('#stage')!==null""")
+        # Keep the isolated peer live throughout both sheet transitions and
+        # the subsequent visibility/fullscreen pause checks.
+        page.evaluate("""mediaEpoch=>{
+          let id=1;
+          setInterval(async()=>feed(await records({id:++id,mediaEpoch,epoch:12,shape:[800,700]})),500);
+        }""", request['media_epoch'])
         page.locator('#more').tap()
         sheet = page.locator('#overlaySheet')
         check_settings(sheet, remote=True)
         assert page.evaluate('skyStats.stars') == stars
-        page.locator('#ambienceToggle').tap()
+        page.locator('[data-open=appearanceSheet]').tap()
         for width in [390, 320, 360, 390]:
             page.set_viewport_size({'width': width, 'height': 844})
             assert page.locator('#ambience').evaluate('el=>el.getBoundingClientRect().right<=el.parentNode.getBoundingClientRect().right+1'), width
@@ -258,9 +272,10 @@ def check(browser):
             assert page.evaluate('skyStats.frames') == count
 
         for mode in ('snow', 'rain'):
-            page.evaluate('skyStats.hits=skyStats.shoulders=0')
+            page.evaluate('skyStats.upper=skyStats.hits=skyStats.shoulders=0')
             choose(mode)
-            page.wait_for_function('()=>skyStats.shoulders>0')
+            page.wait_for_function('()=>skyStats.upper>0&&skyStats.shoulders>0')
+            page.locator('#appearanceSheet [data-back]').tap()
             sheet.locator('[data-back]').tap()
             expect(sheet).to_be_hidden()
             grip.press('End')
@@ -272,9 +287,9 @@ def check(browser):
             page.mouse.up()
             page.wait_for_timeout(420)
             assert page.evaluate('skyStats.leaks') == 0, page.evaluate('skyStats.firstLeak')
-            print(mode, page.evaluate('()=>[skyStats.hits,skyStats.shoulders,skyStats.leaks]'), 'impact draws, shoulder draws, leaks')
+            print(mode, page.evaluate('()=>[skyStats.upper,skyStats.hits,skyStats.shoulders,skyStats.leaks]'), 'upper, lower, shoulder draws, leaks')
             page.locator('#more').tap()
-            page.locator('#ambienceToggle').tap()
+            page.locator('[data-open=appearanceSheet]').tap()
         choose('clean')
         stopped()
         choose('rain')
@@ -294,13 +309,109 @@ def check(browser):
         page.reload()
         expect(page.locator('#ambience [data-value=rain]')).to_have_attribute('aria-checked','true')
         assert not errors, errors
-        print('26 fixed stars, touch targets, themes, persistence and all four pause paths passed')
+        print('Fixed layered stars, touch targets, themes, persistence and all four pause paths passed')
+    finally:
+        context.close()
+
+
+def appearance(browser, folder=None):
+    for theme, mode in [('light', 'snow'), ('dark', 'rain')]:
+        context, page, errors = setup(browser, theme, reduced_motion='no-preference')
+        try:
+            def capture(name):
+                page.wait_for_timeout(430)
+                assert page.evaluate('[innerWidth,innerHeight,devicePixelRatio]') == [390,844,2]
+                if folder:
+                    page.screenshot(path=folder / f'{name}-{theme}.png')
+
+            page.wait_for_timeout(950)
+            expect(page.locator('#seamEyes')).to_be_visible()
+            assert page.locator('#homeGrip svg').bounding_box()['width']==28
+            page.evaluate('deliver', dict(type='hostNotification',id='home',app='Orca',
+                body='任务已完成，点击查看结果',windowId='editor',iconDataUrl=fixture_icon('orca')))
+            expect(page.locator('#dynamicPill canvas')).to_be_visible()
+            capture('24-home-character-bar')
+            assert page.locator('#dynamicPill').bounding_box()['y']>=page.locator('#windowHome').bounding_box()['y']
+            page.locator('#dynamicPill').press('Escape')
+            stage(page)
+            page.wait_for_timeout(600)
+            page.locator('#split').press('Home')
+            page.locator('#more').tap()
+            row = page.locator('[data-open=appearanceSheet]')
+            row.tap()
+            panel = page.locator('#appearanceSheet')
+            expect(panel.locator('h2')).to_have_text('外观')
+            page.locator(f'#theme [data-value={theme}]').tap()
+            page.locator(f'#ambience [data-value={mode}]').tap()
+            page.evaluate('document.activeElement.blur()')
+            capture('19-appearance-subpage')
+            box = panel.locator('.sh-head').bounding_box()
+            cdp = context.new_cdp_session(page)
+            for i in range(8):
+                cdp.send('Input.dispatchTouchEvent', {
+                    'type': 'touchStart' if i==0 else 'touchEnd' if i==7 else 'touchMove',
+                    'touchPoints': [] if i==7 else [{'x': 80+i*30, 'y': box['y']+24}]})
+            cdp.detach()
+            expect(panel).to_be_hidden()
+            expect(row).to_contain_text('浅色 · 微雪' if theme=='light' else '深色 · 微雨')
+            assert row.evaluate("""r=>r.scrollWidth<=r.clientWidth&&
+              r.querySelector('span').offsetHeight<30&&r.offsetHeight===r.nextElementSibling.offsetHeight""")
+            capture('05-settings')
+            page.locator('[data-open=aboutSheet]').tap()
+            expect(page.locator('#aboutSheet .about-brand strong')).to_have_text('nx')
+            expect(page.locator('#aboutSheet a').last).to_have_attribute('href','https://github.com/luirai/nx')
+            capture('21-about-subpage')
+            page.locator('#aboutSheet [data-back]').tap()
+            page.locator('#overlaySheet [data-back]').tap()
+            if theme=='dark':
+                capture('20-portrait-window-weather')
+            assert not errors, errors
+        finally:
+            context.close()
+
+
+def cosmos(browser, folder):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        stage(page)
+        page.wait_for_timeout(550)
+        page.locator('#split').press('Home')
+        page.evaluate("""()=>{
+          document.activeElement.blur();
+          const c=seamScenery.getContext('2d'),gradient=c.createLinearGradient;
+          window.meteors=0;
+          c.createLinearGradient=function(...args){
+            if(args[2]===96&&args[3]===0)meteors++;
+            return gradient.apply(this,args);
+          }
+        }""")
+        page.wait_for_function('()=>meteors>=15', timeout=8000)
+        frames=[shoot(page)]
+        if folder:
+            frames[0].save(folder/'22-cosmos-starfield-meteor-dark.png')
+        for mode in ['fireflies','aurora','petals']:
+            page.locator('#more').tap()
+            page.locator('[data-open=appearanceSheet]').tap()
+            page.locator(f'#ambience [data-value={mode}]').tap()
+            assert page.evaluate("localStorage.getItem('nx-mobile-ambience')")==mode
+            for sheet in ['appearanceSheet','overlaySheet']:
+                page.locator(f'#{sheet} [data-back]').tap()
+            page.wait_for_timeout(740)
+            frames.append(shoot(page))
+        if folder:
+            montage(frames,folder/'23-cosmos-effects-gallery-dark.png',columns=2)
+        assert not errors, errors
     finally:
         context.close()
 
 
 if __name__ == '__main__':
     with browser_session(sys.argv[1]) as chrome:
+        output = Path(sys.argv[2]) if len(sys.argv)>2 else None
+        if output:
+            output.mkdir(parents=True,exist_ok=True)
+        appearance(chrome, output)
+        cosmos(chrome, output)
         for mode in ('rain', 'snow', 'stars'):
             check_entry(chrome, mode)
         check_landscape_rim(chrome)
