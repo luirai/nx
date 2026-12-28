@@ -281,7 +281,31 @@ impl WebViewHost for UnixWebViewHost {
             .with_navigation_handler(|url| url == "about:blank" || is_panel_url(&url))
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
             .with_permission_handler(|_kind| PermissionResponse::Deny)
-            .with_download_started_handler(|_url, _path| false)
+            .with_download_started_handler(|_url, _path| false);
+        // Linux: build inside the GTK window. A hidden tao window has no
+        // X11 handle yet, so wry's handle-based build fails before the
+        // panel can ever be shown; build_gtk also covers Wayland.
+        #[cfg(target_os = "linux")]
+        let webview = {
+            use gtk::prelude::*;
+            use tao::platform::unix::WindowExtUnix;
+            use wry::WebViewBuilderExtUnix;
+            // tao's GTK window already holds a GtkBox; the webview goes
+            // into that box (GtkBin windows take only one child).
+            let gtk_window = window.gtk_window();
+            let container = gtk_window
+                .children()
+                .into_iter()
+                .next()
+                .and_then(|child| child.downcast::<gtk::Box>().ok());
+            match container {
+                Some(container) => webview.build_gtk(&container),
+                None => webview.build_gtk(gtk_window),
+            }
+            .map_err(|error| host_error(format!("panel webview unavailable: {error}")))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let webview = webview
             .build(&window)
             .map_err(|error| host_error(format!("panel webview unavailable: {error}")))?;
 

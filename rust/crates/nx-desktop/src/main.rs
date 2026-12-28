@@ -377,6 +377,9 @@ fn run(args: &[String]) -> i32 {
                         Err(_) => 1,
                     };
                 }
+                if let Err(error) = &result {
+                    eprintln!("nx setup panel failed: {error}");
+                }
                 return result.unwrap_or(1);
             }
             let ack = match &mode {

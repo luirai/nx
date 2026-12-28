@@ -53,6 +53,7 @@ nx-relay = { path = '../nx-relay' }
 nx-providers = { path = "../nx-providers", features = ["test-loopback"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19.0", features = ["v3_24"] }
 x11rb = { version = "0.13", features = ["xtest"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
