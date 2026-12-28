@@ -71,9 +71,10 @@ impl Updates {
             match result {
                 Ok(Completed::Checked(release)) => {
                     self.next_check = now.saturating_add(6 * 60 * 60);
-                    let same_image = self.release.as_ref().is_some_and(|old| {
-                        old.version == release.version && old.image == release.image
-                    });
+                    let same_image = self
+                        .release
+                        .as_ref()
+                        .is_some_and(|old| old.same_image(&release));
                     if !same_image || !release.available {
                         self.download = None;
                     }
@@ -96,7 +97,10 @@ impl Updates {
                     self.failure_stage = Some(if checking { "check" } else { "download" });
                     self.status = "error";
                     self.detail = if checking {
-                        "release check failed"
+                        // A conflicting or stale response must also block the cached install.
+                        self.release = None;
+                        self.download = None;
+                        "暂时无法验证更新"
                     } else {
                         "release download failed"
                     }
@@ -135,6 +139,7 @@ impl Updates {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let source = self.source.clone();
+        let executable = self.executable.clone();
         let blur = leases.map(|leases| leases.acquire(BlurReason::Update));
         let progress = Arc::new(Progress::default());
         let worker_progress = progress.clone();
@@ -154,7 +159,8 @@ impl Updates {
                         },
                     )
                     .map(Completed::Downloaded),
-                    None => updater::check(source.as_ref(), crate::assets::PRODUCT_VERSION, &flag)
+                    None => source
+                        .check_desktop(&executable, &flag)
                         .map(Completed::Checked),
                 };
                 let _ = sender.send(result);

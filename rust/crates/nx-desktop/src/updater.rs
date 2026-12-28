@@ -1,4 +1,5 @@
 //! Release validation and the single-binary update transaction.
+pub mod v2;
 use crate::ports::{HttpPort, HttpRequest, HttpResponse};
 use nx_vault::{atomic, json::Json, sha256};
 use std::fs::{self, File, OpenOptions};
@@ -157,6 +158,10 @@ pub(crate) fn allow_url(url: &str) -> bool {
 pub type DownloadProgress<'a> = &'a (dyn Fn(usize, Option<usize>) + Sync);
 
 pub trait ReleaseSource: Send + Sync {
+    fn check_desktop(&self, _exe: &Path, _cancel: &AtomicBool) -> Result<Release> {
+        Err(err("signed desktop update transport unavailable"))
+    }
+
     fn get(&self, request: &HttpRequest, limit: usize, cancel: &AtomicBool)
         -> Result<HttpResponse>;
 
@@ -176,6 +181,10 @@ pub trait ReleaseSource: Send + Sync {
 }
 pub struct SystemReleaseSource;
 impl ReleaseSource for SystemReleaseSource {
+    fn check_desktop(&self, exe: &Path, cancel: &AtomicBool) -> Result<Release> {
+        v2::check(self, exe, cancel)
+    }
+
     fn get(
         &self,
         request: &HttpRequest,
@@ -336,7 +345,19 @@ pub struct Release {
     pub notes: String,
     pub image: Image,
     url: String,
+    verified: Option<v2::Verified>,
 }
+impl Release {
+    pub(crate) fn same_image(&self, other: &Self) -> bool {
+        match (&self.verified, &other.verified) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => self.version == other.version && self.image == other.image,
+            _ => false,
+        }
+    }
+}
+
+/// Frozen v1 compatibility parser. Never used as fallback by the desktop.
 pub fn check(source: &dyn ReleaseSource, current: &str, cancel: &AtomicBool) -> Result<Release> {
     let bytes = fetch(source, API, METADATA_LIMIT, cancel)?;
     let release = Json::parse_bytes(&bytes).map_err(|e| err(e.to_string()))?;
@@ -388,6 +409,7 @@ pub fn check(source: &dyn ReleaseSource, current: &str, cancel: &AtomicBool) -> 
         return Err(err("invalid release asset"));
     }
     Ok(Release {
+        verified: None,
         version: release_version.to_owned(),
         available,
         image,
@@ -417,6 +439,9 @@ pub(crate) fn download_with_progress(
 ) -> Result<Vec<u8>> {
     if !release.available {
         return Err(err("release is not newer"));
+    }
+    if let Some(v) = &release.verified {
+        return v2::download(&SystemReleaseSource, v, cancel, progress);
     }
     let bytes = fetch_with_progress(source, &release.url, release.image.size, cancel, progress)?;
     release.image.verify(&bytes)?;
@@ -625,7 +650,7 @@ pub struct Transaction {
     pub target: String,
 }
 impl Transaction {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, envelope: Option<&[u8]>) -> Result<()> {
         let exe = install_image(&self.executable)?;
         let base = exe.parent().unwrap().join("_wip/update");
         let batch = safe(&self.batch)?;
@@ -634,15 +659,23 @@ impl Transaction {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(valid_token)
-            || version(&self.target)? <= version(&self.current)?
         {
             return Err(err("invalid update transaction"));
+        }
+        if let Some(raw) = envelope {
+            let bytes = self.new.load(&self.batch.join("candidate.exe"))?;
+            v2::revalidate(&exe, raw, &self.new, &self.target, &bytes)?;
+        } else if version(&self.target)? <= version(&self.current)? {
+            return Err(err("invalid legacy update transaction"));
         }
         Ok(())
     }
 
     pub fn apply(&self, port: &mut impl ApplyPort) -> Result<Outcome> {
-        self.validate()?;
+        self.apply_inner(port, None)
+    }
+    fn apply_inner(&self, port: &mut impl ApplyPort, envelope: Option<&[u8]>) -> Result<Outcome> {
+        self.validate(envelope)?;
         let previous = self.batch.join("previous.exe");
         let staged = self.batch.join("candidate.exe");
         let failed = self.batch.join("failed.exe");
@@ -729,7 +762,15 @@ where
 {
     let exe = install_image(exe)?;
     release.image.verify(bytes)?;
-    if version(&release.version)? <= version(current)? {
+    let envelope = v2::plan_envelope(release)?;
+    v2::revalidate(
+        &exe,
+        &v2::unpack(&envelope)?,
+        &release.image,
+        &release.version,
+        bytes,
+    )?;
+    if current != crate::PRODUCT_VERSION {
         return Err(err("release is not newer"));
     }
     let parent = Parent::current()?;
@@ -740,7 +781,8 @@ where
         maintenance::helper_batch(&exe.parent().unwrap().join("_wip/update"), &old)?;
     write(&batch.join("candidate.exe"), bytes)?;
     let plan = Json::object([
-        ("schema", Json::Int(1)),
+        ("schema", Json::Int(2)),
+        ("envelope", Json::from(envelope)),
         ("token", Json::from(token)),
         ("parent", parent.encode()),
         ("executable", Json::from(exe.to_string_lossy().into_owned())),
@@ -756,7 +798,7 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
     let batch = maintenance::layout(batch, worker)?;
     let plan = maintenance::load_plan(&batch, digest)?;
     let token = text(&plan, "token")?;
-    if integer(&plan, "schema")? != 1 || batch.file_name().and_then(|n| n.to_str()) != Some(&token)
+    if integer(&plan, "schema")? != 2 || batch.file_name().and_then(|n| n.to_str()) != Some(&token)
     {
         return Err(err("invalid update plan"));
     }
@@ -768,7 +810,8 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
         current: text(&plan, "current")?,
         target: text(&plan, "target")?,
     };
-    transaction.validate()?;
+    let raw = v2::unpack(&text(&plan, "envelope")?)?;
+    transaction.validate(Some(&raw))?;
     if transaction.current != crate::assets::PRODUCT_VERSION {
         return Err(err("helper version mismatch"));
     }
@@ -784,5 +827,5 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
     if !parent.exited(EXIT_TIMEOUT)? {
         return Err(err("parent exit timed out"));
     }
-    transaction.apply(&mut SystemApply)
+    transaction.apply_inner(&mut SystemApply, Some(&raw))
 }

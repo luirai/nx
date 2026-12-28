@@ -1597,8 +1597,19 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
 #[test]
 fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let root = repo_root();
-    assert_eq!(PRODUCT_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_ne!(PRODUCT_VERSION, "0.1.0");
+    let record = (
+        PRODUCT_VERSION,
+        env!("NX_RELEASE_EPOCH"),
+        env!("NX_BUILD_NUMBER"),
+    );
+    assert_eq!(
+        record,
+        if option_env!("NX_BRIDGE").is_some() {
+            ("2.4.6", "1", "246")
+        } else {
+            ("0.1.0", "2", "1")
+        }
+    );
 
     let build_source = fs::read_to_string(root.join("tools/build.py")).expect("tools/build.py");
     let styles = parse_python_tuple(&build_source, "STYLES");

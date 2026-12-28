@@ -290,7 +290,7 @@ fn escape_inline_json(text: &str) -> String {
     output
 }
 
-fn desktop_resources(root: &Path, out: &Path, version: &str) {
+fn desktop_resources(root: &Path, out: &Path, version: &str, epoch: u64, build: u64) {
     if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc") {
         return;
     }
@@ -332,6 +332,7 @@ BEGIN
    VALUE "OriginalFilename", "ChatGPTnx.exe"
    VALUE "FileVersion", "{version}"
    VALUE "ProductVersion", "{version}"
+   VALUE "NxRelease", "nx.desktop.windows/{version}/{epoch}/{build}"
   END
  END
  BLOCK "VarFileInfo"
@@ -401,11 +402,16 @@ fn main() {
     let design_source = read_text(&design_py, "panel design");
     let account_meta_source = read_text(&account_meta_py, "account metadata");
 
-    let version = env::var("CARGO_PKG_VERSION").expect("desktop package version");
-    desktop_resources(&root, &out_dir, &version);
-    if version.is_empty() || version == "0.1.0" {
-        fail(format!("refusing product version {version:?}"));
-    }
+    println!("cargo:rerun-if-env-changed=NX_BRIDGE");
+    println!("cargo:rerun-if-env-changed=NX_UPDATE_TRUST");
+    let (version, epoch, build) = match env::var("NX_BRIDGE").as_deref() {
+        Ok("1") => ("2.4.6".to_owned(), 1, 246),
+        Err(env::VarError::NotPresent) => (env::var("CARGO_PKG_VERSION").unwrap(), 2, 1),
+        _ => panic!("NX_BRIDGE must be unset or 1"),
+    };
+    println!("cargo:rustc-env=NX_RELEASE_EPOCH={epoch}");
+    println!("cargo:rustc-env=NX_BUILD_NUMBER={build}");
+    desktop_resources(&root, &out_dir, &version, epoch, build);
     let alias_limit = parse_int_constant(&account_meta_source, "ALIAS_LIMIT", &account_meta_py);
 
     let styles: Vec<String> = parse_python_tuple(&build_source, "STYLES", &build_py)
