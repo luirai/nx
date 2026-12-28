@@ -130,7 +130,7 @@ export const handSide=(targetX,centerX)=>targetX<centerX?'left':'right';
 const palmSize=width=>Math.max(46,Math.min(50,width/8));
 export const pickerGrip=height=>Math.min(18,height*.35);
 
-function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
+function picker(ms,{width,center:c,seam,frame:f,app,wide=false,delay=160}){
   const t=clamp((ms-delay)/1120);
   const grip=pickerGrip(app.height),x=app.left+app.width/2,y=app.top+grip;
   const side=handSide(x,c),d=side==='left'?-1:1,size=palmSize(width);
@@ -162,7 +162,8 @@ function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
     [.61,depth,Math.min(270,drive*4)],[.675,depth+8],[.775,ty-seam,-260],[.85,-34]]);
   const slope=(x-rootX)/depth;
   const swing=curve([[0,0],[.24,-d*.32],[.43,d*.32],[.61,slope],[.675,(x-rootX)/(depth+8)],[.775,0]]);
-  const hand={x:rootX+h*swing,y:seam+h,angle:-Math.atan(swing)/deg,opacity:1-step(t,.775,.85)};
+  const hand={x:rootX+h*swing,y:seam+h,angle:-Math.atan(swing)/deg,opacity:1-step(t,.775,.85),
+    landscape:!!wide};
   const icon=keyPose([pose(0,x,y),pose(.59,x,y),hold,charge(.663),charge(.68),cross,
     pose(.835,(tx+lx)/2+13*d,(ty+ly)/2-20,-7*d,1,.94,1.08),
     pose(.90,lx,ly,0,1,1.07,1.04),pose(1,lx,ly,0,0,1.78,1.64)],t);
@@ -272,7 +273,7 @@ export function sampleRig(ms,options){
   if(o.reducedMotion)return {...neutral(),done:true,detached:true};
   if(!['picker','notification','dock'].includes(o.origin))throw new RangeError('Unknown origin');
   if(!o.app?.width||!o.frame?.width||o.width<200||
-     (o.origin==='picker'?o.app.top-o.seam<20:o.center*.24<32||o.seam<=0||o.seam+Math.min(36,o.center*.24)*1.6>(o.height??Infinity))){
+     (o.origin==='picker'?o.app.top-o.seam<(o.wide?0:20):o.center*.24<32||o.seam<0||o.seam+Math.min(36,o.center*.24)*1.6>(o.height??Infinity))){
     return {...neutral(),done:true,detached:true};
   }
   if(o.origin==='dock'&&o.toDock)return returnToDock(Math.max(0,ms),o);
@@ -307,7 +308,7 @@ function baseMode(c){
 function allowed(c,mode){
   if(c.reduced||priority[baseMode(c)]>priority[mode])return false;
   if((mode==='composer_send'&&!c.composer)||(c.composer&&drag(mode)))return false;
-  if(transfer(mode)&&mode!=='notify_tap_composer'&&(c.composer||c.wide))return false;
+  if(transfer(mode)&&mode!=='notify_tap_composer'&&(c.composer||(c.wide&&mode!=='picker')))return false;
   return true;
 }
 
@@ -323,11 +324,13 @@ function selection(c,event){
   const mode=direct?'notify_tap_composer':origin==='picker'?'picker':
     origin==='notification'?'notify_toss':origin==='dock'?'dock_toss':null;
   if(!mode||!allowed(c,mode))return null;
-  const o={width:c.width,height:c.height,center:c.center??c.width/2,seam:c.seam,
+  const wide=!!c.wide;
+  const o={width:wide?c.height:c.width,height:wide?c.width:c.height,
+    center:c.center??(wide?c.height:c.width)/2,seam:c.seam,wide,
     origin,app:box(app),frame:box(frame)};
-  if(!Number.isFinite(o.center)||o.center<=0||o.center>=o.width)return null;
+  if(!Number.isFinite(o.center)||o.center<=0||o.center>o.width)return null;
   if(direct)return {mode,o,duration:360,releaseAt:360};
-  if(!Number.isFinite(o.seam)||o.seam<=0||sampleRig(0,o).done)return null;
+  if(!Number.isFinite(o.seam)||o.seam<0||sampleRig(0,o).done)return null;
   if(mode==='picker'){
     // Reveal home at 771 ms, leaving room for paint and the first frame's
     // one-second proof. Keep the full gesture and the in-session timing.
@@ -590,24 +593,25 @@ export function joinedPath(h,{width=Infinity,radius=58}={}){
 export function drawHand(ctx,h,{dark=false,width=ctx.canvas.width/Math.abs(ctx.getTransform().a),radius=58}={}){
   if(h.opacity<=0||h.y<h.clip-4)return;
   const path=joinedPath(h,{width,radius});
+  const transform=ctx.getTransform(),unitScale=Math.hypot(transform.a,transform.b)||1;
   ctx.save();
   // Overlap the paper's antialiased edge by one device pixel. Using two
   // coincident masks otherwise leaves a pale hairline across the knuckles.
-  const pad=1.4/Math.abs(ctx.getTransform().a);
+  const pad=1.4/unitScale;
   ctx.beginPath();
-  ctx.roundRect(-pad,h.clip-pad,width+2*pad,10000,[radius+pad,radius+pad,0,0]);
+  ctx.roundRect(-pad,h.clip-pad,width+2*pad,1200,[radius+pad,radius+pad,0,0]);
   ctx.clip();
   ctx.globalAlpha*=h.opacity;
   ctx.fillStyle=dark?'#050507':'#000000';
   if(dark){
-    const dpr=Math.abs(ctx.getTransform().a);
+    const dpr=unitScale;
     ctx.shadowColor='rgba(0,0,0,.38)';ctx.shadowBlur=2*dpr;ctx.shadowOffsetY=1.3*dpr;
   }
   ctx.fill(path);
   if(dark){
     ctx.shadowColor='transparent';
     // Keep the closing segments and shadow outside the lit edge.
-    ctx.beginPath();ctx.roundRect(0,h.clip,width,10000,[radius,radius,0,0]);ctx.clip();
+    ctx.beginPath();ctx.roundRect(0,h.clip,width,1200,[radius,radius,0,0]);ctx.clip();
     ctx.strokeStyle='rgba(146,146,158,.30)';ctx.lineJoin='round';
     ctx.lineWidth=.72;ctx.stroke(path);
   }

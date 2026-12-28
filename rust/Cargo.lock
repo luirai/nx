@@ -1044,14 +1044,14 @@ dependencies = [
 
 [[package]]
 name = "nx-continuation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx-vault",
 ]
 
 [[package]]
 name = "nx-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "curl",
@@ -1079,18 +1079,18 @@ dependencies = [
 
 [[package]]
 name = "nx-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx-proto",
 ]
 
 [[package]]
 name = "nx-proto"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nx-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "curl",
  "curl-sys",
@@ -1099,11 +1099,11 @@ dependencies = [
 
 [[package]]
 name = "nx-relay"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nx-remote"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx-media",
  "nx-proto",
@@ -1113,14 +1113,14 @@ dependencies = [
 
 [[package]]
 name = "nx-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx-proto",
 ]
 
 [[package]]
 name = "nx-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx-media",
  "nx-proto",
@@ -1128,11 +1128,11 @@ dependencies = [
 
 [[package]]
 name = "nx-vault"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nx-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx-proto",
 ]

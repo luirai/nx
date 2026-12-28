@@ -25,7 +25,7 @@ class SigningTests(unittest.TestCase):
             image[:2] = b"MZ"
             image[60] = 128
             image[128:134] = b"PE\0\0\x64\x86"
-            marker = "nx.desktop.windows/0.1.0/2/1\0".encode("utf-16le")
+            marker = "nx.desktop.windows/0.1.1/2/2\0".encode("utf-16le")
             image[256:256+len(marker)] = marker
             exe.write_bytes(image)
             secret = os.urandom(32)
@@ -39,7 +39,7 @@ class SigningTests(unittest.TestCase):
                          release={"daily": public["daily"]})
             base = ["--out", folder, "--seq", "1", "--repo", "123"]
             for command, args in [
-                ("update", ["--key", "daily.pem", "--tag", "v0.1.0", "--exe", str(exe)]),
+                ("update", ["--key", "daily.pem", "--tag", "v0.1.1", "--exe", str(exe)]),
                 ("discovery", ["--key", "root1.pem", "--key", "root2.pem"]),
             ]:
                 with patch.object(sys, "argv", ["sign", command, *base, *args]), \

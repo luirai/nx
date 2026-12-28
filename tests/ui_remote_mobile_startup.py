@@ -100,12 +100,13 @@ def pairing_entry(browser, ready, camera):
     try:
         page.route_web_socket(re.compile('/v2/control'),lambda socket:socket.send(ready))
         page.goto(ORIGIN+'/')
-        page.locator('#homePair').tap()
-        expect(page.locator('#pairLink')).to_be_visible()
-        with page.expect_response('**/v2/pair',timeout=5000):
-            if camera:
-                page.locator('#startScan').tap()
-            else:
+        if camera:
+            with page.expect_response('**/v2/pair',timeout=5000):
+                page.locator('#homePair').tap()
+        else:
+            page.locator('#homePair').tap()
+            expect(page.locator('#pairLink')).to_be_visible()
+            with page.expect_response('**/v2/pair',timeout=5000):
                 page.locator('#pairLink').fill(ORIGIN+'/#pair='+KEY)
                 page.locator('#scanForm button').tap()
         if camera:
