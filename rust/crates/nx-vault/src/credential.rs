@@ -13,10 +13,7 @@ use std::time::UNIX_EPOCH;
 
 pub const FORMAT_KEY: &str = "chatgptnx_credential";
 const FORMAT_VERSION: i64 = 1;
-#[cfg(windows)]
 const PROTECTION: &str = "dpapi-current-user";
-#[cfg(not(windows))]
-const PROTECTION: &str = "aesgcm-keyring-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialFacts {

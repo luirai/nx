@@ -1984,7 +1984,7 @@ impl Service {
             let key = crate::relay_client::entropy::<32>().ok()?;
             let mut mobile = crate::mobile_http::Mobile::new(key);
             mobile.enforce_screen_gate();
-            #[cfg(any(windows, unix))]
+            #[cfg(windows)]
             mobile.set_media(crate::remote_media_channel::MediaChannels::native(
                 self.pauses.remote_input.clone(),
                 self.remote_continuity.clone(),
@@ -5071,11 +5071,7 @@ impl Service {
                         ("windows", Json::Array(Vec::new())),
                         ("plan", Json::from("unknown")),
                     ]);
-                    #[cfg(windows)]
-                    let quota_pending = self.quota_pending(email);
-                    #[cfg(not(windows))]
-                    let quota_pending = false;
-                    if quota_pending {
+                    if self.quota_pending(email) {
                         row.set("quota_pending", true.into());
                     }
                     if let Some(source) = source {

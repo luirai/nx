@@ -28,10 +28,6 @@ mod material;
 mod native;
 #[cfg(windows)]
 mod window;
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-pub use unix::UnixWebViewHost;
 
 #[cfg(windows)]
 pub(crate) fn wait_for_desktop(interval: std::time::Duration) {

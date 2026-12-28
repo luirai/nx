@@ -52,13 +52,6 @@ pub fn assert_safe_path(path: &Path) -> Result<PathBuf> {
                 "Credential path contains a link or reparse point",
             ));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.is_file() && metadata.nlink() > 1 {
-                return Err(Error::credential("Credential path has multiple hard links"));
-            }
-        }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;

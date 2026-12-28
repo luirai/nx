@@ -11,36 +11,9 @@ use nx_desktop::ports::Ports;
 use nx_desktop::service::Service;
 use nx_desktop::shell::Win32TraySignal;
 use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewRuntime};
-#[cfg(unix)]
-use nx_desktop::webview_host::UnixWebViewHost;
-
 use nx_vault::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// Panel host for this platform: WebView2 on Windows, wry on Unix.
-#[cfg(windows)]
-type PanelHost = DynamicWebView2Host;
-#[cfg(unix)]
-type PanelHost = UnixWebViewHost;
-
-#[cfg(windows)]
-type SingleInstance = lifecycle::Win32SingleInstance;
-#[cfg(unix)]
-type SingleInstance = lifecycle::UnixSingleInstance;
-
-fn panel_host(root: &Path) -> PanelHost {
-    #[cfg(windows)]
-    {
-        DynamicWebView2Host::new().with_profile(root.join("_wip").join("webview2"))
-    }
-    #[cfg(unix)]
-    {
-        // wry WebContext data directory under the app root (portable
-        // layout, same as Windows); created 0700 by the host.
-        UnixWebViewHost::new().with_profile(root.join("_wip").join("webview"))
-    }
-}
 
 fn print_json(value: &Json) -> std::io::Result<()> {
     let text = value.to_compact().map_err(std::io::Error::other)?;
@@ -54,7 +27,6 @@ fn codex_home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".codex")
@@ -194,7 +166,7 @@ fn maintenance_start(args: &[String]) -> std::io::Result<i32> {
     )?;
     lifecycle::set_app_user_model_id();
     nx_desktop::shell::set_process_dpi_awareness();
-    let mut port = SingleInstance::new();
+    let mut port = lifecycle::Win32SingleInstance::new();
     let mut clock = lifecycle::SystemRetryClock::default();
     let lifecycle::AcquireOutcome::Acquired { handle, .. } = lifecycle::acquire_single_instance(
         &mut port,
@@ -275,7 +247,7 @@ fn run(args: &[String]) -> i32 {
     nx_desktop::shell::set_process_dpi_awareness();
 
     if options.once {
-        let mut port = SingleInstance::new();
+        let mut port = lifecycle::Win32SingleInstance::new();
         let mut clock = lifecycle::SystemRetryClock::default();
         let identity = lifecycle::SystemFileIdentity;
         let outcome = lifecycle::run_once(
@@ -307,7 +279,7 @@ fn run(args: &[String]) -> i32 {
         StartupRoute::Redirect { executable } => return launch_redirect(executable, args),
         StartupRoute::SetupRequired { mode, .. } | StartupRoute::Launch { mode } => mode.clone(),
     };
-    let mut port = SingleInstance::new();
+    let mut port = lifecycle::Win32SingleInstance::new();
     let mut clock = lifecycle::SystemRetryClock::default();
     match lifecycle::acquire_single_instance(&mut port, &mut clock, &options) {
         Ok(lifecycle::AcquireOutcome::Busy { .. }) => {
@@ -359,14 +331,14 @@ fn run(args: &[String]) -> i32 {
                     port.release(handle);
                     return 1;
                 };
-                let host = panel_host(&root);
+                let host = DynamicWebView2Host::new().with_profile(root.join("_wip/webview2"));
                 let mut runtime = WebViewRuntime::new(host, Service::for_setup(root.clone(), exe));
                 let result = runtime.start_for_cli(
                     &WebViewConfig {
                         hidden: false,
                         ..Default::default()
                     },
-                    None::<fn(&mut PanelHost) -> std::io::Result<()>>,
+                    None::<fn(&mut DynamicWebView2Host) -> std::io::Result<()>>,
                 );
                 let restart = runtime.restart_path();
                 drop(runtime);
@@ -376,9 +348,6 @@ fn run(args: &[String]) -> i32 {
                         Ok(()) => 0,
                         Err(_) => 1,
                     };
-                }
-                if let Err(error) = &result {
-                    eprintln!("nx setup panel failed: {error}");
                 }
                 return result.unwrap_or(1);
             }
@@ -428,7 +397,7 @@ fn run(args: &[String]) -> i32 {
                 }
             };
 
-            let host = panel_host(&root);
+            let host = DynamicWebView2Host::new().with_profile(root.join("_wip").join("webview2"));
             let mut runtime = WebViewRuntime::new(host, service);
             let config = WebViewConfig {
                 hidden: !matches!(mode, lifecycle::StartupMode::Desktop { show: true }),
@@ -436,7 +405,7 @@ fn run(args: &[String]) -> i32 {
             };
             let error = match runtime.start_for_cli(
                 &config,
-                Some(move |host: &mut PanelHost| {
+                Some(move |host: &mut DynamicWebView2Host| {
                     if let Some(launch) = ack {
                         launch.acknowledge(host)?;
                     } else if host.healthy_panel(None).is_some() {

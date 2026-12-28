@@ -1,3 +1,4 @@
+#[cfg(not(windows))]
 use crate::Status;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,105 +20,8 @@ pub(crate) struct Response {
 pub(crate) use windows::get;
 
 #[cfg(not(windows))]
-pub(crate) fn get(route: &Route, token: &str) -> Result<Response, Status> {
-    use crate::proxy;
-    const MAX_BODY: usize = 4 * 1024 * 1024;
-    let detected = proxy::detect("https", route.host, 443);
-    proxy::send(detected, Duration::from_secs(30), |proxy_route, budget| {
-        let mut builder = ureq::Agent::config_builder()
-            .timeout_global(Some(budget))
-            .http_status_as_error(false)
-            .max_redirects(0);
-        if let Some(endpoint) = proxy_route.endpoint() {
-            if let Ok(proxy) = ureq::Proxy::new(endpoint) {
-                builder = builder.proxy(Some(proxy));
-            }
-        }
-        let agent: ureq::Agent = builder.build().into();
-        let mut request = agent
-            .get(&format!("https://{}{}", route.host, route.path))
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("User-Agent", "ChatGPTnx");
-        request = if route.github {
-            request
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2026-03-10")
-        } else {
-            request.header("Accept", "application/json")
-        };
-        let mut response = request
-            .call()
-            .map_err(|_| (Status::Network, proxy_route.proxied()))?;
-        let status = u32::from(response.status().as_u16());
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        };
-        let possible_limit = matches!(status, 403 | 429);
-        let retry_after = possible_limit.then(|| header("retry-after")).flatten();
-        let remaining = possible_limit
-            .then(|| header("x-ratelimit-remaining"))
-            .flatten();
-        let reset = possible_limit
-            .then(|| header("x-ratelimit-reset"))
-            .flatten();
-        let body = if status == 200 {
-            response
-                .body_mut()
-                .with_config()
-                .limit(MAX_BODY as u64)
-                .read_to_vec()
-                .map_err(|_| (Status::InvalidResponse, false))?
-        } else {
-            Vec::new()
-        };
-        Ok(classify(
-            route,
-            status,
-            retry_after,
-            remaining.as_deref(),
-            reset.as_deref(),
-            &body,
-        ))
-    })
-}
-
-/// Shared response classification for the Windows and Unix transports.
-pub(crate) fn classify(
-    route: &Route,
-    status: u32,
-    retry_after: Option<String>,
-    remaining: Option<&str>,
-    reset: Option<&str>,
-    body: &[u8],
-) -> Response {
-    let primary = route.github
-        && matches!(status, 403 | 429)
-        && remaining.is_some_and(|value| value.trim().parse::<u64>() == Ok(0));
-    let secondary = route.github
-        && status == 403
-        && retry_after.is_none()
-        && !primary
-        && nx_vault::json::parse_bytes(body).ok().is_some_and(|doc| {
-            doc.str_at("message")
-                .is_some_and(|value| value.to_ascii_lowercase().contains("secondary rate limit"))
-        });
-    Response {
-        status,
-        retry_after: matches!(status, 403 | 429).then_some(retry_after).flatten(),
-        github_rate_limited: primary || secondary,
-        github_reset: reset
-            .filter(|_| primary)
-            .and_then(|value| value.trim().parse().ok()),
-        body: if status == 200 {
-            body.to_vec()
-        } else {
-            Vec::new()
-        },
-    }
+pub(crate) fn get(_: &Route, _: &str) -> Result<Response, Status> {
+    Err(Status::UnsupportedPlatform)
 }
 
 impl Response {
@@ -150,55 +54,12 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<SystemTime> {
     #[cfg(windows)]
     return windows::http_date(value).map(|date| date.max(now));
     #[cfg(not(windows))]
-    http_date(value).map(|date| date.max(now))
-}
-
-/// Parse an IMF-fixdate ("Wed, 21 Oct 2015 07:28:00 GMT") without a date
-/// crate. Other HTTP-date forms are rare enough to fall back to the
-/// caller's default delay.
-#[cfg(not(windows))]
-fn http_date(value: &str) -> Option<SystemTime> {
-    let mut parts = value.split_whitespace();
-    let _weekday = parts.next()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts.next()?.parse().ok()?;
-    let mut time = parts.next()?.split(':');
-    let hour: u64 = time.next()?.parse().ok()?;
-    let minute: u64 = time.next()?.parse().ok()?;
-    let second: u64 = time.next()?.parse().ok()?;
-    if parts.next()? != "GMT" || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let seconds = u64::try_from(days).ok()? * 86_400 + hour * 3600 + minute * 60 + second;
-    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+    None
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{classify, Response, Route};
+    use super::{Response, Route};
     use crate::proxy;
     use crate::Status;
     use std::ffi::c_void;
@@ -562,6 +423,41 @@ mod windows {
                 reset.as_deref(),
                 &body,
             ))
+        }
+    }
+
+    fn classify(
+        route: &Route,
+        status: u32,
+        retry_after: Option<String>,
+        remaining: Option<&str>,
+        reset: Option<&str>,
+        body: &[u8],
+    ) -> Response {
+        let primary = route.github
+            && matches!(status, 403 | 429)
+            && remaining.is_some_and(|value| value.trim().parse::<u64>() == Ok(0));
+        let secondary = route.github
+            && status == 403
+            && retry_after.is_none()
+            && !primary
+            && nx_vault::json::parse_bytes(body).ok().is_some_and(|doc| {
+                doc.str_at("message").is_some_and(|value| {
+                    value.to_ascii_lowercase().contains("secondary rate limit")
+                })
+            });
+        Response {
+            status,
+            retry_after: matches!(status, 403 | 429).then_some(retry_after).flatten(),
+            github_rate_limited: primary || secondary,
+            github_reset: reset
+                .filter(|_| primary)
+                .and_then(|value| value.trim().parse().ok()),
+            body: if status == 200 {
+                body.to_vec()
+            } else {
+                Vec::new()
+            },
         }
     }
 }

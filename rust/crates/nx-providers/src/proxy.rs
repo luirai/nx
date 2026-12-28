@@ -54,10 +54,6 @@ impl Route {
         matches!(self.mode, Mode::Env | Mode::System | Mode::Auto)
     }
 
-    pub fn endpoint(&self) -> Option<&str> {
-        self.endpoint.as_deref()
-    }
-
     pub fn curl_proxy(&self) -> Option<&str> {
         self.endpoint
             .as_deref()
