@@ -233,8 +233,44 @@ def recovery(browser, scenario):
         ctx.close()
 
 
+def late_picture(browser):
+    ctx, page, errors = setup(browser, 'light')
+    try:
+        page.locator('#choices [data-target=editor]').tap()
+        page.wait_for_function('()=>!!window.hello')
+        page.evaluate("""()=>{
+          window.first=ctl;window.historyPills=[];
+          new MutationObserver(()=>historyPills.push(dynamicPill.textContent)).observe(dynamicPill,
+            {childList:true,subtree:true,characterData:true});
+          media.onclose({code:4009,side:'frames'});
+        }""")
+        page.wait_for_function('()=>opens===2')
+        assert page.evaluate("""()=>!hint.hidden&&!stage.textContent.trim()&&
+          !document.querySelector('#stateCard,#controlBusy,#inputUpdate')&&
+          !commands.some(m=>m.type==='acquire')""")
+        page.wait_for_function("()=>dynamicPill.textContent.includes('画面未更新')",timeout=9000)
+        assert page.evaluate('dynamicPill.tabIndex===0&&keyboard.disabled&&hello.windowId==="editor"&&opens===3')
+        page.wait_for_timeout(500)
+        page.evaluate('async()=>feed(await records({id:1}))')
+        claim=page.wait_for_function("()=>commands.find(m=>m.type==='acquire')").json_value()
+        assert claim['windowId']=='editor' and claim['media_epoch']==3
+        assert page.evaluate("""()=>ctl===first&&hint.hidden&&keyboard.disabled&&
+          !historyPills.some(t=>/重连电脑|连接已恢复|另一页面/.test(t))&&
+          !commands.some(m=>['tap','key','text','leave'].includes(m.type))""")
+        page.evaluate("""claim=>deliver({...claim,type:'acquired',state:'CONTROLLING',
+          revision:1,leaseId:'fixture'})""",claim)
+        page.wait_for_function("()=>dynamicPill.textContent.includes('直输停用')&&keyboard.disabled")
+        page.evaluate("deliver({type:'pong',targetGone:hello.media_epoch})")
+        page.wait_for_function("()=>document.querySelector('#screen.landing')&&videoCanvas.hidden")
+        assert not errors, errors
+        print('4009 frames only, 8.5s first paint, update pill, target gone and zero replay passed')
+    finally:
+        ctx.close()
+
+
 if __name__ == "__main__":
     with browser_session(sys.argv[1]) as chrome:
+        late_picture(chrome)
         for case in ("late-rejection", "ordinary-local", "elevation", "pending-scope"):
             claim_receipts(chrome, case)
         for delay in [55, 50, 300, 800, 1600]:

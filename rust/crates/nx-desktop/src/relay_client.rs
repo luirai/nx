@@ -367,32 +367,36 @@ impl<C: Counters> Client<C> {
         ) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut closed = Vec::new();
+        // Per-channel cipher order is strict. Drain independent control
+        // replies before encrypting any potentially large video fragment.
         for (&id, channel) in &mut self.channels {
-            if channel.rx == 0 {
+            if channel.rx == 0 || !channel.control {
                 continue;
             }
-            if channel.control {
-                if let Some(status) = channel
-                    .connection
-                    .as_ref()
-                    .filter(|_| channel.auth.live())
-                    .and_then(|channel| {
-                        channel
-                            .pending_status()
-                            .or_else(|| channel.pending_notification())
-                    })
-                {
-                    let slot = self
-                        .slots
-                        .get(&channel.slot)
-                        .ok_or(io::ErrorKind::InvalidData)?;
-                    let bytes = status.to_bytes().map_err(io::Error::other)?;
-                    let boxed = channel
-                        .encrypt(slot, &bytes)
-                        .map_err(|_| io::ErrorKind::InvalidData)?;
-                    send(data_record(id, boxed), None)?;
-                    channel.tx += 1;
-                }
+            if let Some(status) = channel
+                .connection
+                .as_ref()
+                .filter(|_| channel.auth.live())
+                .and_then(|channel| {
+                    channel
+                        .pending_status()
+                        .or_else(|| channel.pending_notification())
+                })
+            {
+                let slot = self
+                    .slots
+                    .get(&channel.slot)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let bytes = status.to_bytes().map_err(io::Error::other)?;
+                let boxed = channel
+                    .encrypt(slot, &bytes)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                send(data_record(id, boxed), None)?;
+                channel.tx += 1;
+            }
+        }
+        for (&id, channel) in &mut self.channels {
+            if channel.rx == 0 || channel.control {
                 continue;
             }
             let Some(connection) = &channel.connection else {
@@ -476,7 +480,7 @@ impl<C: Counters> Client<C> {
                     } else {
                         channel
                             .auth
-                            .protected()
+                            .close_status()
                             .and_then(|status| status.to_bytes().ok())
                     };
                     if let Some(boxed) = status
@@ -568,6 +572,7 @@ impl<C: Counters> Client<C> {
         self.channels.insert(
             id,
             RelayChannel {
+                art: Default::default(),
                 auth,
                 connection: None,
                 slot: name.into(),
@@ -650,9 +655,9 @@ impl<C: Counters> Client<C> {
                 if let Some(connection) = &channel.connection {
                     connection.viewer_hello(&message);
                 }
-                let mut list = control_list(mobile, desktop, now);
+                let mut list = control_list(mobile, desktop, now, &channel.auth);
                 if channel.connection.is_some() {
-                    crate::mobile_http::add_windows(&mut list, media.as_ref());
+                    crate::mobile_http::add_windows(&mut list, media.as_ref(), &mut channel.art);
                 }
                 Some(list)
             } else {
@@ -667,11 +672,13 @@ impl<C: Counters> Client<C> {
                 }
                 None
             }
+        } else if channel.control && channel.connection.is_some() && message.str_at("type") == Some("art") {
+            channel.art.chunk(&message)
         } else if channel.control && message.str_at("type") == Some("windows") {
-            let mut list = control_list(mobile, desktop, now);
+            let mut list = control_list(mobile, desktop, now, &channel.auth);
             let media = mobile.media();
             if channel.connection.is_some() {
-                crate::mobile_http::add_windows(&mut list, media.as_ref());
+                crate::mobile_http::add_windows(&mut list, media.as_ref(), &mut channel.art);
             }
             Some(list)
         } else if channel.control && message.str_at("type") == Some("direct-offer") {
@@ -743,6 +750,7 @@ fn data_record(id: i64, payload: String) -> Json {
 }
 
 struct RelayChannel {
+    art: crate::mobile_http::ArtCache,
     frame_write: Option<crate::remote_media_channel::FrameWrite>,
     auth: ChannelAuth,
     connection: Option<crate::remote_media_channel::Connection>,
@@ -1208,7 +1216,7 @@ impl<C: Counters> Client<C> {
 
     fn revoke(&mut self, mobile: &mut Mobile) {
         self.reset_carrier();
-        mobile.revoke_control();
+        mobile.stop_control();
     }
 
     fn reset_carrier(&mut self) {
@@ -1248,6 +1256,8 @@ impl<C: Counters> Client<C> {
                 | crate::service::mobile_ledger::PATH
                 | "/v2/accounts/switch"
                 | "/v2/resume/toggle"
+                | "/v2/auto-relay/toggle"
+                | "/v2/notifications/toggle"
                 | "/v2/providers/refresh"
                 | crate::mobile_http::upload::PATH
         );

@@ -103,18 +103,18 @@ def check_workspace(browser, theme):
             entry = page.locator(f'#overlaySheet [data-open="{child}"]')
             entry.click()
             below_picture('#' + child)
-            if child == 'accountSheet':
+            if child == 'connectionSheet':
                 page.locator('#scan').click()
                 below_picture('#pairSheet')
                 page.locator('#pairSheet [data-back]').click()
-                below_picture('#accountSheet')
+                below_picture('#connectionSheet')
             page.locator(f'#{child} [data-back]').click()
             expect(entry).to_be_focused()
         page.locator('#overlaySheet [data-back]').click()
         expect(page.locator('#overlaySheet')).to_be_hidden()
         expect(page.locator('#more')).to_be_focused()
-        page.locator('#more').click()
-        page.locator('#full').click()
+        expect(page.locator('#full')).to_have_count(0)
+        page.locator('#screen').evaluate('e=>e.requestFullscreen()')
         page.locator('#extras').click()
         settings_button = page.locator('#fullscreenSettings')
         settings_button.click()
@@ -129,8 +129,7 @@ def check_workspace(browser, theme):
             return sheet
 
         settings = full_settings_sheet('overlaySheet')
-        expect(settings.locator('#full')).to_have_attribute('aria-label', '退出全屏')
-        expect(settings.locator('#full')).to_have_attribute('aria-pressed', 'true')
+        expect(settings.locator('#full')).to_have_count(0)
         expect(settings.locator('#control')).to_be_visible()
         expect(settings.locator('#theme')).to_be_visible()
         for child in ('shortcutSheet', 'accountSheet', 'connectionSheet', 'aboutSheet'):
@@ -145,10 +144,8 @@ def check_workspace(browser, theme):
         expect(settings_button).to_be_focused()
         page.locator('#actionsSheet [data-back]').click()
         expect(page.locator('#extras')).to_be_focused()
-        expect(page.locator('#bar #full')).to_be_visible()
-        page.locator('#extras').click()
-        settings_button.click()
-        settings.locator('#full').click()
+        expect(page.locator('#bar #full')).to_have_count(0)
+        page.evaluate('document.exitFullscreen()')
         expect(page.locator('#screen:is(:fullscreen,.immersive)')).to_have_count(0)
         assert not errors, errors
         page.close()

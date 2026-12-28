@@ -73,6 +73,7 @@
   phrases('桌面端未能重启，切换未完成');
   phrases('桌面端未能退出，切换未完成');
   phrases('接续设置失败', 'resume_readback_mismatch');
+  phrases('桌面设置未保存', 'auto_relay_readback_mismatch', 'notifications_readback_mismatch');
   phrases('剪贴板为空', '剪贴板里没有文字', '没有可复制的内容');
   phrases('文件选择失败', 'file_dialog_unavailable');
   phrases('未找到 Codex CLI', 'codex_missing');

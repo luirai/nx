@@ -18,11 +18,14 @@ const paths = {
   list: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 15h10"/>',
   clipboard: '<rect x="8" y="2.5" width="8" height="5" rx="2"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8 12h8m-8 4h5"/>',
   window: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/>',
+  bell: '<path d="M5.5 10a6.5 6.5 0 0 1 13 0c0 3 1 4.5 2 6a.7.7 0 0 1-.6 1H4.1a.7.7 0 0 1-.6-1c1-1.5 2-3 2-6Zm4.5 10a2.8 2.8 0 0 0 4 0M12 2v1"/>',
+  account: '<circle cx="12" cy="7.5" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/>',
   desktop: '<rect x="3" y="4" width="18" height="13" rx="3"/><path d="M8 21h8m-4-4v4"/>',
   updown: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
   scan: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3m2-4h14"/><path d="M8 8h2m4 0h2m-8 8h2m4 0h2"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="m10 3-.6 2.4-2 .9-2.2-1.2-2 3.4 1.8 1.7v2.5l-1.8 1.7 2 3.4 2.2-1.2 2 .9.6 2.5h4l.6-2.5 2-.9 2.2 1.2 2-3.4-1.8-1.7v-2.5l1.8-1.7-2-3.4-2.2 1.2-2-.9L14 3Z"/>',
   search: '<circle cx="10.25" cy="10.25" r="6.9"/><path d="m15.5 15.5 4.6 4.6"/>',
+  copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/>',
   fileAdd: '<path d="m20.5 11.5-8.9 8.9a6 6 0 0 1-8.5-8.5l9.2-9.1a4 4 0 0 1 5.6 5.6L8.6 17.7a2 2 0 0 1-2.8-2.8l8.6-8.6"/>',
   shrink: '<path d="M3 9h4a2 2 0 0 0 2-2V3m6 0v4a2 2 0 0 0 2 2h4M3 15h4a2 2 0 0 1 2 2v4m6 0v-4a2 2 0 0 1 2-2h4"/>',
   moon: '<path d="M20.8 14.7A9 9 0 0 1 9.3 3.2a9 9 0 1 0 11.5 11.5Z"/>',
@@ -34,7 +37,6 @@ const paths = {
   file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Z"/><path d="M13 3v7h7m-12 5h8"/>',
   more: '<g stroke="none" fill="currentColor"><circle cx="5" cy="12" r="2.35"/><circle cx="12" cy="12" r="2.35"/><circle cx="19" cy="12" r="2.35"/></g>',
   refresh: '<g class="sync-action"><path d="M20.4 9a8.8 8.8 0 1 0 .2 5.2M20.4 3v6h-6"/></g><path class="sync-loading" d="M20 12a8 8 0 1 1-8-8"/>',
-  privacy: '<path d="m3 3 18 18M9 5.5A10 10 0 0 1 12 5c4 0 7.5 2.7 9 7a11 11 0 0 1-2.2 3.5M5.3 8A12 12 0 0 0 3 12c1.5 4.3 5 7 9 7 1.5 0 3-.4 4.1-1"/>',
   view: '<path d="M3 12s3-7 9-7 9 7 9 7-3 7-9 7-9-7-9-7Z"/><circle cx="12" cy="12" r="2.5"/>',
   full: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/>',
   launch: '<path d="M6 18 18 6M7 6h11v11"/>',
@@ -55,6 +57,27 @@ export function icon(name) {
   node.setAttribute('stroke-linecap', 'round');
   node.setAttribute('stroke-linejoin', 'round');
   node.innerHTML = paths[name];
+  return node;
+}
+
+// Shared folded-page silhouettes. Only these fixed marks enter the SVG.
+const fileKinds = [
+  ['pdf', ['pdf'], '<path stroke-width="1.8" d="M6.5 26v-8h2.2a2.4 2.4 0 0 1 0 4.8H6.5M14 26v-8h1.1a4 4 0 0 1 0 8ZM22 26v-8h4m-4 4h3"/>'],
+  ['table', ['csv','tsv','xls','xlsx','ods'], '<rect x="8" y="15" width="16" height="13" rx="1.5"/><path d="M8 19.5h16M8 24h16m-10-8v11"/>'],
+  ['document', ['doc','docx','txt','md','rtf','odt'], '<path d="M8 16h16M8 21.5h16M8 27h10"/>'],
+  ['slides', ['ppt','pptx','odp'], '<rect x="7.5" y="14.5" width="17" height="11" rx="1.5"/><path d="m12 30 4-4 4 4m-8-9 3-3 3 3 3-3"/>'],
+  ['archive', ['zip','7z','rar','tar','gz','bz2','xz'], '<path d="M12 1v3h3v3h-3v3h3v3h-3v3h3v3"/><rect x="11" y="19" width="7" height="9" rx="2"/><path d="M14 25h1"/>'],
+  ['code', ['js','jsx','ts','tsx','py','rs','java','c','cpp','h','go','html','css','json','xml','sh','sql'], '<path d="m10.5 17-4 4.5 4 4.5m11-9 4 4.5-4 4.5M14 28l4-13"/>'],
+];
+export function fileIcon(name) {
+  const suffix = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  const [kind,,symbol] = fileKinds.find(([,types]) => types.includes(suffix)) || ['file',[], '<path d="M10 21h12m-12 5h8"/>'];
+  const node = icon('file');
+  node.dataset.kind = kind;
+  node.setAttribute('viewBox','0 0 32 36');
+  node.innerHTML = '<path fill="currentColor" stroke="none" d="M6 0h13l11 11v21a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V4a4 4 0 0 1 4-4Z"/>'+
+    '<path fill="#fff" opacity=".48" stroke="none" d="M19 0v8a3 3 0 0 0 3 3h8Z"/>'+
+    '<g stroke="#fff" stroke-width="2">'+symbol+'</g>';
   return node;
 }
 

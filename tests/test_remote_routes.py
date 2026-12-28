@@ -195,7 +195,7 @@ class AssetTests(unittest.TestCase):
             self.assertIn((name+'?v='+version).encode()+b'" integrity="sha256-'+digest+b'"',body)
         self.assertNotIn(b'__SRI_',body)
         self.assertEqual(self.get('/index.html')[2],body)
-        for asset in ('app.js','surface.js','vendor.js','mobile.css','tokens.css'):
+        for asset in ('app.js','surface.js','hand-rig.js','vendor.js','mobile.css','tokens.css'):
             self.assertEqual(self.get('/'+asset+'?v='+version)[0],200)
             for suffix in ('','?v=0123456789ab','?v=stale'):
                 code,headers,data = self.get('/'+asset+suffix)

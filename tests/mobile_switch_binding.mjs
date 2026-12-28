@@ -61,7 +61,7 @@ function fixture(){
     catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
-    stablePaint:()=>false,record(){},frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
+    clearPill(){},stablePaint:()=>false,record(){},frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
     consumeStatus:()=>false,protectMedia(){}
   });
 }
@@ -219,3 +219,55 @@ for(const lag of [50,55,300,800,1600]){
     assert.equal(f.sent.length,1);
   });
 }
+
+test('first paint escalates once without dropping the target or enabling input',()=>{
+  let now=0;
+  const jobs=[],notices=[],exits=[],opens=[];
+  const f=runInNewContext(`
+    let selected='a',selection,frame,protectedMedia,restoring,suspended,background,resumePending,masked;
+    const unavailable=()=>false,page={},document={},fragments={clear(){}},annex={reset(){}};
+    const endControl=m=>exits.push(m),retireMedia=()=>{},open=()=>opens.push(selected);
+    ${cut('  let firstPaint','  function updateCatalog(')}
+    ({expectFirstPaint,cancelFirstPaint})
+  `,{jobs,exits,opens,announcePill:n=>notices.push(n),clearPill(){},clearTimeout(t){if(t)t.cancelled=true},
+    setTimeout(fn,delay){const t={fn,at:now+delay};jobs.push(t);return t}});
+  f.expectFirstPaint();f.expectFirstPaint();
+  while(jobs.length){
+    const t=jobs.sort((a,b)=>a.at-b.at).shift();
+    if(t.cancelled)continue;
+    now=t.at;if(now>8500)break;t.fn();
+  }
+  assert.deepEqual(exits,[]);
+  assert.equal(notices.length,1);
+  assert.deepEqual(opens,['a']);
+  notices[0].onActivate();
+  assert.deepEqual(opens,['a','a']);
+});
+
+test('resume and selection receipt deadlines reattach only the intended target',()=>{
+  const jobs=[],sent=[],opened=[];
+  const env={crypto:{randomUUID:()=>'only-request'},document:{},$:()=>({}),nextMediaEpoch:0,
+    active:'old',selected:'next',mediaEpoch:3,transportGeneration:4,visibilitySeq:5,
+    frames:{},selectionTimer:null,selection:null,activation:null,pendingVisibility:null,
+    background:false,wirePaused:true,resumePending:null,unavailable:()=>false,
+    visibilityCommand:()=>true,cancelFirstPaint(){},invalidateInput(){},switcher:{cancel(){}},
+    command:m=>sent.push(m),retireMedia(){env.frames=null},open:()=>opened.push(env.selected),
+    setTimeout(fn,ms){jobs.push({fn,ms})},clearTimeout(){}};
+  runInNewContext(cut('  function selectVersioned(', '  function restoreSwitchTarget(')+
+    cut('  function cancelResume()', '  function resumeMedia()')+
+    cut('  function requestResume()', '  function consumeStatus('),env);
+  env.selectVersioned('next');
+  for(let i=0;i<4;i++)jobs.shift().fn();
+  assert.equal(sent.length,4);
+  assert.ok(sent.every(m=>m===sent[0]&&m.type==='selectTarget'&&m.windowId==='next'));
+  assert.deepEqual(opened,['next']);
+  env.active='next';env.frames={};
+  env.requestResume();
+  const late=jobs.shift();
+  env.frames={};late.fn();
+  assert.deepEqual(opened,['next']);
+  env.requestResume();
+  jobs.shift().fn();
+  assert.deepEqual(opened,['next','next']);
+  assert.equal(sent.length,4);
+});

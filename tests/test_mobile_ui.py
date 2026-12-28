@@ -96,10 +96,13 @@ class MobileAssetTests(unittest.TestCase):
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
                         'windowHome', 'activeIcon', 'deviceIntro', 'openEditor', 'draftPreview', 'inputBar', 'link', 'bar', 'pick', 'scan', 'split',
-                        'shortcuts', 'keyboard', 'floatKeys', 'full', 'choices', 'dynamicPill', 'panel',
+                        'shortcuts', 'keyboard', 'floatKeys', 'seamFiles', 'seamKeys', 'choices', 'dynamicPill', 'panel',
                         'windowSearch', 'addShortcut', 'fileInput', 'arrowKeys', 'attachments', 'systemText', 'commitText',
                         'fnKey', 'quickBar'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
+        self.assertIn('id="characterHands"', html)
+        self.assertNotIn('switch-wrist', html)
+        self.assertIn("from './hand-rig.js?v=__NXV__'", (Path(__file__).resolve().parents[1] / 'src/ui/remote-mobile/surface.js').read_text('utf-8'))
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
         order = ['home', 'pick', 'work', 'stage', 'bar', 'trackpad', 'edgeWheel', 'inputBar', 'keyboard', 'quickBar', 'filmstripTray']
@@ -114,9 +117,9 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
         canvases = re.findall(r'<canvas\b[^>]*>', html)
-        self.assertEqual(len(canvases), 4)
+        self.assertEqual(len(canvases), 6)
         self.assertCountEqual(re.findall(r'\bid="([^"]+)"', ''.join(canvases)),
-                              ['videoCanvas', 'edgeWheelLeft', 'edgeWheel', 'seamScenery'])
+                              ['videoCanvas', 'zoomWave', 'edgeWheelLeft', 'edgeWheel', 'seamScenery', 'characterHands'])
         self.assertIn('<div id="videoStage"><canvas id="videoCanvas" hidden>', html)
         self.assertIn('<canvas id="edgeWheelLeft" class="edge-wheel" data-side="left" aria-hidden="true">', html)
         self.assertIn('<canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true">', html)
@@ -129,8 +132,9 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotIn('data-open="filmstripTray"', settings)
         for removed in ('live-actions', 'zoomPill', '刷新画面', 'reconnectStage', 'actionsSheet'):
             self.assertNotIn(removed, settings)
-        self.assertEqual(settings.count('role="switch"'), 1)
-        self.assertRegex(settings, r'id="privacyMode"[^>]*role="switch"')
+        self.assertNotIn('role="switch"', settings)
+        self.assertNotIn('privacyMode', html)
+        self.assertNotIn('privacyCurtain', html)
         self.assertIn('id="reconnectStage"', html.split('id="connectionSheet"', 1)[1].split('id="aboutSheet"', 1)[0])
         for action in ('accountSheet', 'connectionSheet', 'shortcutSheet', 'aboutSheet'):
             self.assertIn(f'data-open="{action}"', settings)

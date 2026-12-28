@@ -720,12 +720,16 @@ impl crate::mobile_http::Desktop for Service {
             ..
         } = self.relay_projection(self.read_account_rows(), false);
         let current = current.map_or(Json::Null, Json::from);
+        let resume = self.ports.orca.resume_summary();
         let provider_accounts = self.billing_accounts();
         let provider_savings = current
             .as_str()
             .map(|account| self.billing_savings(account))
             .unwrap_or(Json::Null);
         Json::object([
+            ("syncNotifications", self.remote_continuity.settings().notifications.into()),
+            ("resumeUnavailable", resume.is_err().into()),
+            ("resume", resume.ok().flatten().unwrap_or(Json::Null)),
             ("accounts", accounts),
             ("next", next),
             ("autoNext", auto),
@@ -761,19 +765,37 @@ impl crate::mobile_http::Desktop for Service {
     }
 
     fn set_resume(&mut self, enabled: bool) -> Option<bool> {
+        self.set_mobile_preference("task_continuation", enabled)
+    }
+
+    fn set_auto_relay(&mut self, enabled: bool) -> Option<bool> {
+        self.set_mobile_preference("auto_relay", enabled)
+    }
+
+    fn set_notifications(&mut self, enabled: bool) -> Option<bool> {
         if self.remote_input_gate().is_err() || self.quitting {
             return None;
         }
-        self.save_preferences(
-            "set_preferences",
-            &[Json::object([("task_continuation", Json::Bool(enabled))])],
-        )
-        .ok()?;
-        self.settings.bool_at("task_continuation")
+        // The phone cannot change app lists, tray access or elevation.
+        let mut settings = self.remote_continuity.settings();
+        settings.notifications = enabled;
+        if !settings.save(self.store.as_ref()?) {
+            return None;
+        }
+        self.remote_continuity.replace(settings);
+        Some(self.remote_continuity.settings().notifications)
     }
 }
 
 impl Service {
+    fn set_mobile_preference(&mut self, name: &'static str, enabled: bool) -> Option<bool> {
+        if self.remote_input_gate().is_err() || self.quitting {
+            return None;
+        }
+        self.save_preferences("set_preferences", &[Json::object([(name, enabled.into())])]).ok()?;
+        self.settings.bool_at(name)
+    }
+
     /// Headless service with unavailable external ports and no live I/O.
     pub fn new() -> Self {
         Self::with_ports(Ports::headless())
@@ -2220,6 +2242,19 @@ impl Service {
             || self.panel_media().is_some_and(|media| media.scrolling())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn mobile_environment_changed(&mut self) {
+        if !self.mobile.as_ref().is_some_and(|mobile| mobile.enabled) {
+            return;
+        }
+        self.mobile_retry_at = Some(std::time::Instant::now());
+        self.relay_retry_at = None;
+        let now = self.mobile_now();
+        if let (Some(link), Some(mobile)) = (&mut self.relay_task, &self.mobile) {
+            link.probe_route(mobile, now);
+        }
+    }
+
     /// Drain the bounded listener queue and relay link on the service's
     /// owning thread. Safe to call from a background poll before any bridge
     /// dispatch has initialized the mobile state.
@@ -2283,7 +2318,7 @@ impl Service {
         self.poll_relay(&mut mobile, now, unlocked, identity_changed);
         #[cfg(not(windows))]
         if identity_changed {
-            mobile.revoke_control();
+            mobile.stop_control();
         }
         for _ in 0..4 {
             let Some((incoming, mode, origin)) =
@@ -2413,6 +2448,7 @@ impl Service {
         link.client.set_routes(routes);
         for _ in 0..8 {
             let Some(record) = link.receive() else { break };
+            link.observed_reply();
             let values = record.as_array().unwrap_or_default();
             let op = values.first().and_then(Json::as_str);
             if op == Some("ready") {
@@ -2455,7 +2491,7 @@ impl Service {
         if self.direct_session.is_none() {
             self.direct_session = link.client.promote();
         }
-        if link.poll_media() && link.sync_slots(mobile, now) {
+        if !link.probe_expired() && link.sync_slots(mobile, now) && link.poll_media() {
             self.relay_task = Some(link);
         } else {
             if self.direct_session.is_none() {
@@ -2479,7 +2515,7 @@ impl Service {
             return;
         }
         if let Some(mobile) = self.mobile.as_mut() {
-            mobile.revoke_control();
+            mobile.stop_control();
         }
     }
 
@@ -2630,16 +2666,7 @@ impl Service {
                 "configure-continuity" => {
                     if let Some(settings) = data.and_then(crate::remote_continuity::Settings::parse)
                     {
-                        let saved = self.store.as_ref().is_some_and(|store| {
-                            settings.json().to_bytes().is_ok_and(|bytes| {
-                                store
-                                    .write_raw_private(
-                                        &store.data_dir().join("remote-continuity.json"),
-                                        &bytes,
-                                    )
-                                    .is_ok()
-                            })
-                        });
+                        let saved = self.store.as_ref().is_some_and(|store| settings.save(store));
                         if saved {
                             self.remote_continuity.replace(settings);
                         } else {
@@ -2690,7 +2717,7 @@ impl Service {
                     }
                     persist_state = true;
                 }
-                "stop" => mobile.revoke_control(),
+                "stop" => mobile.stop_control(),
                 "pair" => {
                     mobile.cancel();
                     self.mobile_pair = None;

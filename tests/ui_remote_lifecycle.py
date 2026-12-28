@@ -69,7 +69,15 @@ def run(c,host):
         for kind,dx in [('touchStart',0),('touchMove',32)]:
             c('Input.dispatchTouchEvent',s,type=kind,touchPoints=[dict(x=x+dx,y=y,id=1)])
         wait("parseFloat(document.querySelector('#pointer').style.left)>50")
-        js('window.oldControl=ctl;true')
+        # The leading pointer sample is synchronous. Only the samples after
+        # this boundary would be stale input on a replacement transport.
+        wait("!!document.querySelector('#keyboard:enabled')")
+        js("window.oldControl=ctl;true")
+        for _ in range(50):
+            if sum(m['type']=='move' for m in host.messages)>=n:break
+            time.sleep(.01)
+        before=sum(m['type']=='move' for m in host.messages)
+        assert before==n
         if reason=='hidden':
             c('Target.activateTarget',targetId=b)
             wait("document.hidden&&oldControl.readyState===3")
@@ -81,13 +89,70 @@ def run(c,host):
         wait("oldControl!==ctl&&oldControl.readyState===3&&ctl.readyState===1&&!!document.querySelector('#link.live')")
         c('Input.dispatchTouchEvent',s,type='touchEnd',touchPoints=[])
         time.sleep(1.1)
-        assert js("""document.querySelector('#consoleShell').classList.contains('hidden') && document.querySelector('#keyboard').disabled
-            && document.querySelector('canvas').hidden && !document.querySelector('#pointer:not([hidden])')""")
+        assert js("""document.querySelector('#screen').classList.contains('landing') && document.querySelector('#keyboard').disabled
+            && document.querySelector('#videoCanvas').hidden && !document.querySelector('#pointer:not([hidden])')""")
         kinds=[m['type'] for m in host.messages]
-        assert kinds.count('acquire')==n and not set(kinds)&{'move','tap','resume'},kinds
+        assert kinds.count('acquire')==n and kinds.count('move')==before and not set(kinds)&{'tap','resume','key','text'},kinds
         print(reason,'reconnected without acquiring or sending input')
 
 
+def jitter(exe):
+    from ui_remote_item211 import browser_session, setup, CATALOG, stage
+    with browser_session(exe) as chrome:
+        ctx, page, errors = setup(chrome, 'light')
+        try:
+            page.evaluate('deliver', dict(CATALOG, continuity='v1'))
+            stage(page)
+            page.evaluate("""()=>{
+              window.first=ctl;window.probes=[];
+              const send=ctl.send.bind(ctl);
+              ctl.send=raw=>{
+                const m=JSON.parse(raw);
+                if(m.type==='ping'){if(m.nonce)probes.push(m);return}
+                send(raw);
+              };
+              window.wake=age=>{
+                const now=Date.now.bind(Date);
+                dispatchEvent(new Event('pagehide'));
+                if(!videoCanvas.hidden||!keyboard.disabled)throw Error('background picture or input');
+                Date.now=()=>now()+age;
+                dispatchEvent(new Event('pageshow'));
+                for(let i=0;i<4;i++)dispatchEvent(new Event('focus'));
+              };
+              wake(120000);
+            }""")
+            page.wait_for_timeout(1450)
+            assert page.evaluate('first===ctl&&ctl.readyState===1&&probes.length===2')
+            page.evaluate("deliver({type:'pong',nonce:probes[0].nonce})")
+            page.wait_for_timeout(1650)
+            assert page.evaluate('first===ctl&&ctl.readyState===1')
+            for age in [200,5000,30000,120000]:
+                page.evaluate('age=>{wake(age);deliver({type:"ack"})}',age)
+                page.wait_for_timeout(30)
+            assert page.evaluate("first===ctl&&probes.length===6")
+            page.evaluate("""()=>{
+              const real=Date.now;
+              Date.now=()=>real()+4000;
+              navigator.connection.dispatchEvent(new Event('change'));
+              dispatchEvent(new Event('focus'));
+            }""")
+            page.wait_for_function('()=>ctl!==first',timeout=4600)
+            assert page.evaluate("probes.length===8&&commands.filter(m=>m.csrf).length===2")
+            page.evaluate("()=>{window.second=ctl;ctl.onclose({code:4009});dispatchEvent(new Event('online'))}")
+            page.wait_for_timeout(1100)
+            assert page.evaluate("ctl===second&&dynamicPill.textContent.includes('点击接管')&&dynamicPill.tabIndex===0")
+            page.locator('#dynamicPill').press('Enter')
+            page.wait_for_function('()=>commands.some(m=>m.takeover)')
+            page.evaluate("()=>{window.last=ctl;deliver({type:'revoked'});dispatchEvent(new Event('focus'))}")
+            page.wait_for_timeout(1100)
+            assert page.evaluate("ctl===last&&ctl.readyState===3&&commands.filter(m=>m.takeover).length===1")
+            assert not errors, errors
+            print('Late first nonce, authenticated traffic, 3s silence, 4009, trusted takeover and revocation passed')
+        finally:
+            ctx.close()
+
+
 if __name__=='__main__':
+    jitter(sys.argv[1])
     with fixture(True) as host, browser(sys.argv[1]) as call:
         run(call,host)

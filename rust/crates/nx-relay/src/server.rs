@@ -1232,6 +1232,8 @@ fn handle_http(
                 | "v2/ledger/query"
                 | "v2/accounts/switch"
                 | "v2/resume/toggle"
+                | "v2/auto-relay/toggle"
+                | "v2/notifications/toggle"
                 | "v2/providers/refresh"
                 | "v2/files/upload"
         )

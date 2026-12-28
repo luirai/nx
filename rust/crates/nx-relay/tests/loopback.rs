@@ -1,3 +1,4 @@
+use nx_relay::assets::NAMES as ASSET_FILES;
 use nx_relay::crypto;
 use nx_relay::json::Json;
 use nx_relay::{Config, Relay, Running};
@@ -12,7 +13,6 @@ use std::time::Duration;
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const ORIGIN: &str = "https://relay.example.com";
 const ORIGIN_HOST: &str = "relay.example.com";
-const ASSET_FILES: [&str; 22] = nx_relay::assets::NAMES;
 
 struct TempDir(PathBuf);
 
@@ -729,6 +729,7 @@ fn healthz_and_asset_digest_verification_fail_closed() {
 
     for damage in [
         ("tamper", "viewport.js"),
+        ("tamper", "hand-rig.js"),
         ("missing", "index.html"),
         ("missing", "vendor.js"),
         ("tamper", "vendor.js"),

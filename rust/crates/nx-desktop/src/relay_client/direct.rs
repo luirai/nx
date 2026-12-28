@@ -82,7 +82,9 @@ impl Peer {
                 Ok(Output::Event(Event::ChannelClose(id))) if self.media_channel == Some(id) => {
                     self.media_channel = None;
                 }
-                Ok(Output::Event(Event::ChannelClose(_))) | Err(_) => return false,
+                // A replacement media channel can open before the old close arrives.
+                Ok(Output::Event(Event::ChannelClose(id))) if self.channel == Some(id) => return false,
+                Err(_) => return false,
                 Ok(Output::Event(Event::ChannelData(data))) => {
                     if Some(data.id) != self.channel
                         || data.data.len() > 8192
@@ -95,6 +97,16 @@ impl Peer {
                     };
                     if message.str_at("op") == Some("beat") {
                         self.until = Instant::now() + Duration::from_secs(11);
+                        if let Some(n) = message.int_at("probe").filter(|n| *n > 0) {
+                            if self.media_channel.is_some()
+                                && self.reply(Json::object([
+                                    ("op", Json::from("beat")),
+                                    ("probe", Json::Int(n)),
+                                ])).is_err()
+                            {
+                                return false;
+                            }
+                        }
                     } else {
                         self.inbox.push_back(message)
                     }
@@ -245,7 +257,7 @@ impl Session {
     }
 
     pub(crate) fn revoke(&mut self) {
-        if let Some(status) = self.control.auth.protected().cloned() {
+        if let Some(status) = self.control.auth.close_status().cloned() {
             let _ = self.peer.reply(status);
         } else if self.control.auth.taken_over() {
             let _ = self.peer.write(br#"{"type":"busy","reason":"taken_over"}"#);
@@ -365,9 +377,11 @@ impl Session {
                 Some("bye") => return Err(()),
                 Some("control") => {
                     let data = body.ok_or(())?;
-                    let reply = if data.str_at("type") == Some("windows") {
-                        let mut list = control_list(mobile, desktop, now);
-                        crate::mobile_http::add_windows(&mut list, mobile.media().as_ref());
+                    let reply = if data.str_at("type") == Some("art") && self.control.connection.is_some() {
+                        self.control.art.chunk(data)
+                    } else if data.str_at("type") == Some("windows") {
+                        let mut list = control_list(mobile, desktop, now, &self.control.auth);
+                        crate::mobile_http::add_windows(&mut list, mobile.media().as_ref(), &mut self.control.art);
                         Some(list)
                     } else {
                         match &self.control.connection {

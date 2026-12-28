@@ -9,7 +9,8 @@ import sys
 from PIL import Image
 from playwright.sync_api import Error, expect
 
-from ui_remote_item208 import choose, hold_next_switch, touch as touch_points, wait_for_zoom, workspace
+from character_probe import hold_next_switch, seek
+from ui_remote_item208 import choose, touch as touch_points, wait_for_zoom, workspace
 from ui_remote_mobile_hd import SOCKETS
 from ui_remote_mobile_phase4 import CATALOG, SESSION, WINDOW_ART, fn_bar, grant, select_editor, setup, stage
 from ui_remote_mobile_startup import BUILD, ORIGIN, fixture
@@ -42,185 +43,46 @@ def assert_app_icon(badge, radius='25%'):
     }""")
 
 
-def assert_eye_clearance(frames):
-    live = [frame for frame in frames if frame['opacity'] > .02]
-    assert any(frame['phase'] < .3 for frame in live)
-    assert any(frame['phase'] > .72 for frame in live)
-    slit = [frame['slitX'] for frame in live]
-    assert max(slit) - min(slit) < .01, (min(slit),max(slit))
-    for frame in live:
-        hand, eyes = frame['hand'], frame['eyeBox']
-        assert frame['eyeOpacity'] > .94 and eyes['width'] > 0, frame
-        center = (eyes['left']+eyes['right'])/2
-        assert abs(frame['slitX']-center) >= eyes['width']/2 + 14, frame
-        # During an aspect-ratio change the eye band itself can cross the fixed
-        # slit. Measure the two visible pupils even then, including their gaze.
-        ink = frame['pupils']
-        assert (frame['seam'] >= ink['bottom'] or hand['bottom'] <= ink['top'] or
-                max(hand['left']-ink['right'], ink['left']-hand['right']) >= 14), frame
-    assert any(abs(frame['gaze']) > 1 for frame in live)
-
-
-def assert_swing(frames, notice=False):
-    assert_eye_clearance(frames)
-    center = frames[0]['eyeBox']['left'] + frames[0]['eyeBox']['width']/2
-    side = -1
-    for frame in frames:
-        assert 580 <= frame['duration'] <= 620 and frame['delay'] == 0
-        assert abs(frame['slitX']-center-side*52) < .1 and frame['slitX'] > 100, frame
-        assert frame['thumb']*side < 0 and 0 < frame['hand']['left'] < frame['hand']['right'] < frame['width'], frame
-        assert frame['seam'] >= frame['eyeBox']['bottom']-.1
-    if notice:
-        assert max(abs(f['icon'][0]-frames[0]['icon'][0]) for f in frames[:16]) < 1
-        assert 0 < frames[0]['icon'][1]-frames[15]['icon'][1] < 4
-        assert frames[15]['gaze']*side > 1
-    slit = [frame['slitY'] for frame in frames]
-    assert max(slit) - min(slit) < .01
-    # A shortening radius must still describe an arc around the same slit.
-    arc = [f for f in frames if .36 <= f['phase'] <= .7]
-    radii = [math.hypot(*f['tip']) for f in arc]
-    assert radii[0] > 30 and .2 < radii[-1]/radii[0] < .45, radii
-    a,b = arc[0]['tip'],arc[-1]['tip']
-    assert (a[0]-b[0])*side > 24 and a[1]-b[1] > 5, (a,b)
-    sag = max(abs((x-a[0])*(b[1]-a[1])-(y-a[1])*(b[0]-a[0]))/math.dist(a,b) for x,y in (f['tip'] for f in arc))
-    assert sag > 3.4, sag
-    start, grip, pinch, lift, peak = (frames[i] for i in (0,15,18,20,35))
-    assert (grip['icon'][0]-center)*side > 35 and grip['icon'][1] < start['icon'][1], grip
-    assert abs(grip['angle']-side*2)<1 and .94<pinch['scale']<.96 and 1.01<lift['scale']<1.03
-    assert pinch['span'] < grip['span']-3 and peak['span'] > pinch['span']+3
-    assert grip['lookY']>1 and peak['lookY']<-1 and abs(frames[-1]['lookY'])<.1
-    landing = frames[42]
-    assert math.dist(landing['icon'],landing['target']) < 2, landing
-    release, flick = frames[31], frames[33]
-    assert 14 <= release['tilt']*side <= 18 and 17.9 <= flick['tilt']*side <= 18.1
-    assert release['span'] > frames[0]['span']+8 and release['span'] > pinch['span']+20
-    assert release['span'] > flick['span'] > peak['span']
-    assert frames[39]['feather'] >= 9
-    # A flat, narrow lip precedes the smile and returns to a full-size grip.
-    assert 18 <= frames[29]['lip'] <= 20 and frames[29]['bend'] < .1
-    assert 18 <= peak['lip'] <= 20 and peak['bend'] > 2 and peak['smile'] != start['smile']
-    assert frames[-1]['lip'] == 28 and frames[-1]['bend'] == 0
-
-
-def assert_notice_handoff(page, icon):
-    # Right-hand icons fly to the dock's short arm without moving its pivot.
-    center, shoulder = page.evaluate("""()=>{
-      const mid=el=>{const r=el.getBoundingClientRect();return r.x+r.width/2};
-      return [mid(seamEyes),mid(document.querySelector('.switch-seam'))];
+def check_toss(page, icon=None, dock=False):
+    # Sample the selected, immutable geometry. Also inspect the rendered tip
+    # and symbol before release so a stale media receipt can still race it.
+    action = page.evaluate('heldSwitch.action')
+    o = action['o']
+    delay = action['releaseAt'] - 420
+    assert delay in (0, 36) and action['duration'] == 600
+    assert not dock or delay == 36
+    x = o['app']['left'] + o['app']['width']/2
+    side = 'right' if x >= o['center'] else 'left'
+    frames = page.evaluate('Array.from({length:601},(_,t)=>heldSwitch.sample(t))')
+    contact, detach = 180 + delay, 372 + delay
+    assert all(p['hands'][0]['side']==side for p in frames[:-1])
+    assert all(p['detached']==(i>=detach) and p['release']==(i>=420+delay) for i,p in enumerate(frames))
+    assert frames[-1]['done'] and not frames[-1]['hands']
+    if icon:
+        start = frames[0]['icon']
+        assert abs(start['x']-icon['x']-icon['width']/2)<.1
+        assert abs(start['y']+start['sy']*(icon['height']/2-8)-icon['y']-icon['height']/2)<.1
+    if dock:
+        assert frames[0]['icon']['y']-frames[contact]['icon']['y']>300
+        assert frames[0]['icon']['sx']==.85 and abs(frames[contact]['icon']['sx']-1.04)<.01
+        assert all(a['icon']['y']>b['icon']['y'] for a,b in zip(frames[:contact],frames[1:contact+1]))
+    hand=lambda i: frames[i]['hands'][0]
+    assert max(abs(hand(i)['angle']-hand(i-1)['angle']) for i in range(1,599))<1
+    assert hand(216+delay)['pinch']==1 and hand(detach)['pinch']==0
+    assert max(p['eyes']['dy'] for p in frames)>1 and min(p['eyes']['dy'] for p in frames)<-1
+    assert max(p['eyes']['blink'] for p in frames)==1
+    for t in range(contact,detach+1):
+        assert all(abs(hand(t)[k]-frames[t]['icon'][k])<.001 for k in ('x','y'))
+    at=seek(page,216+delay)
+    assert at['hands'][0]['opacity']==1
+    assert page.evaluate("""()=>{
+      const hand=rigFrame.hands[0],c=characterHands,ctx=c.getContext('2d');
+      const m=new DOMMatrix(getComputedStyle(document.querySelector('.switch-symbol')).transform);
+      const eyes=document.querySelector('.seam-eyes-lids').getBoundingClientRect();
+      const alpha=ctx.getImageData(Math.round(hand.x*devicePixelRatio),Math.round((hand.y-5)*devicePixelRatio),1,1).data[3];
+      return alpha>180&&Math.hypot(hand.x-m.m41,hand.y-m.m42)<.05&&hand.clip>=eyes.bottom-1;
     }""")
-    assert abs(shoulder-(center-52)) < .1, (center, shoulder)
-    frames = sample_held_hand(page, dock=True)
-    assert_eye_clearance(frames)
-    assert all(abs(f['slitX']-(center-52)) < .1 and f['thumb'] > 0 for f in frames)
-    start, catch = frames[0], frames[18]
-    source = [icon['x']+icon['width']/2, icon['y']+icon['height']/2]
-    assert math.dist(start['icon'], source) < .1 and source[0] > center
-    assert all(a['icon'][0] > b['icon'][0] for a,b in zip(frames[:18],frames[1:19]))
-    assert min(f['icon'][1] for f in frames[:18]) < min(start['icon'][1],catch['icon'][1])-2
-    assert all(f['opacity']==0 for f in frames[:11]) and catch['opacity']==1
-    assert max(math.hypot(*f['tip']) for f in frames) < 51
-    assert max(math.dist(f['tip'],f['anchor']) for f in frames[18:35]) < .1
-    assert catch['icon'][0] < shoulder and abs(frames[36]['tilt']+18) < .1
-    assert math.dist(frames[45]['icon'],frames[45]['target']) < 2
-    print(f"Notification icon x={source[0]:.2f}, fixed shoulder x={shoulder:.2f}, center={center:.2f}")
-
-
-def assert_arm_continuity(page, dock=False):
-    # Seek the rendered transform every 1/60 s. Compare overlapping frame
-    # pairs so a jump between two 30 fps captures cannot escape detection.
-    samples, joins = page.locator('.switch-hand').evaluate("""hand=>{
-      const [sweep,...extra]=hand.getAnimations();
-      if(extra.length)throw Error('Competing arm transforms');
-      const saved=sweep.currentTime,{duration}=sweep.effect.getTiming();
-      const pose=ms=>{
-        sweep.currentTime=ms;
-        const css=getComputedStyle(hand),m=new DOMMatrix(css.transform);
-        return {ms,angle:Math.atan2(m.b,m.a)*180/Math.PI,
-          reach:Math.hypot(m.m41,m.m42),scale:Math.hypot(m.a,m.b),opacity:+css.opacity};
-      };
-      try{
-        const samples=Array.from({length:37},(_,i)=>pose(duration*i/36));
-        const joins=sweep.effect.getKeyframes().slice(1,-1).map(k=>{
-          const ms=k.computedOffset*duration;
-          return [pose(ms-.25),pose(ms),pose(ms+.25)];
-        });
-        return [samples,joins];
-      }finally{sweep.currentTime=saved}
-    }""")
-    # Compare one-sided velocities at every keyframe, including scale and fade.
-    for a,b,c in joins:
-        for attr,tol in [('angle',.01), ('reach',.01), ('scale',.001), ('opacity',.001)]:
-            assert abs((b[attr]-a[attr])-(c[attr]-b[attr]))/.25 < tol, (attr,a,b,c)
-    assert 16 <= samples[1]['ms'] <= 20
-    assert samples[0]['reach'] == samples[-1]['reach'] == 0
-    assert samples[0]['opacity'] == samples[-1]['opacity'] == 0
-    assert all(.939 < s['scale'] < 1.03 for s in samples)
-    assert all(abs(a['angle']-b['angle']) <= 9 for a,b in zip(samples,samples[1:]))
-    delta = max(abs(a['angle']-b['angle']) for a,b in zip(samples,samples[2:]))
-    assert delta <= 16, (delta,samples)
-    peak = max(range(len(samples)), key=lambda i:samples[i]['reach'])
-    lag = 36 if dock else 0
-    assert 180+lag <= samples[peak]['ms'] <= 230+lag
-    tail = samples[peak:]
-    rebound = max(b['reach']-a['reach'] for i,a in enumerate(tail) for b in tail[i:])
-    assert rebound == 0, (rebound,tail)
-    assert all(a['reach']-b['reach'] > .1 for a,b in zip(tail,tail[1:]) if a['reach'] > .2)
-    assert .28 < samples[27 if dock else 25]['reach']/tail[0]['reach'] < .43
-    released = [s for s in tail if s['ms'] >= 372+lag]
-    hidden = next(s for s in released if s['reach'] < .1 and s['opacity'] < .01)
-    assert 115 <= hidden['ms']-372-lag <= 135, hidden
-    assert .939 <= min(s['scale'] for s in released) <= .941
-    assert all(s['opacity'] < .35 for s in released if s['ms'] >= 466+lag)
-    assert all(s['angle']*tail[0]['angle'] < 0 for s in released), released
-    for i in range(len(samples)-2):
-        triple = samples[i:i+3]
-        assert not all(abs(s['angle']) < 2 and s['opacity'] > .1 for s in triple), triple
-    print(f"Arm 60 Hz, {tail[0]['angle']:+.2f}° at grip, max Δ33ms {delta:.6f}°, "
-          f"re-extension {rebound:.4f}px, hidden at {hidden['ms']:.1f}ms")
-
-
-def sample_held_hand(page, dock=False):
-    assert_arm_continuity(page, dock)
-    return page.evaluate("""async() => {
-      const hand=document.querySelector('.switch-hand'),eyes=document.querySelector('#seamEyes');
-      const slit=document.querySelector('.switch-seam');
-      const art=document.querySelector('#switchHandArt path'),icon=document.querySelector('.switch-symbol');
-      const seam=parseFloat(getComputedStyle(document.querySelector('.switch-wrist')).clipPath.match(/[0-9.]+/)[0]);
-      const stage=document.querySelector('#stage').getBoundingClientRect();
-      const mouth=document.querySelector('#seamMouth path');
-      const [sweep]=hand.getAnimations(), {duration}=sweep.effect.getTiming();
-      const cue=document.querySelector('#switchMotion').getAnimations()[0];
-      const {animations}=heldSwitch, times=animations.map(a=>a.currentTime), frames=[];
-      for(let step=0;step<=50;step++){
-        const phase=step/50;
-        for(const animation of animations){
-          if(animation!==cue)animation.currentTime=animation.effect.getTiming().delay+phase*duration;
-        }
-        await new Promise(resolve=>requestAnimationFrame(resolve));
-        const h=hand.getBoundingClientRect(), eyeBox=eyes.getBoundingClientRect();
-        const m=new DOMMatrix(getComputedStyle(hand).transform),slitBox=slit.getBoundingClientRect();
-        const symbol=new DOMMatrix(getComputedStyle(icon).transform);
-        frames.push({phase,anchor:[symbol.m41,symbol.m42],iconScale:Math.hypot(symbol.a,symbol.b),hand:h.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,
-          tilt:Math.atan2(m.b,m.a)*180/Math.PI,pupils:eyes.querySelector('.seam-eyes-lids').getBoundingClientRect().toJSON(),
-          duration,delay:sweep.effect.getTiming().delay,width:innerWidth,
-          seam,thumb:new DOMPoint(5,61).matrixTransform(art.getScreenCTM()).x-
-            new DOMPoint(50,61).matrixTransform(art.getScreenCTM()).x,
-          span:art.getBBox().width,tip:[m.m41,m.m42],scale:Math.hypot(m.a,m.b),
-          slitY:slitBox.top+slitBox.height/2,
-          target:[stage.x+stage.width/2,stage.y+stage.height/2],
-          icon:[icon.getBoundingClientRect().x+icon.getBoundingClientRect().width/2,
-                icon.getBoundingClientRect().y+icon.getBoundingClientRect().height/2],
-          angle:Math.atan2(new DOMMatrix(getComputedStyle(icon).transform).b,
-            new DOMMatrix(getComputedStyle(icon).transform).a)*180/Math.PI,
-          lookY:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m42,
-          smile:getComputedStyle(mouth).d,lip:mouth.getBBox().width+4,bend:mouth.getBBox().height,
-          feather:parseFloat(getComputedStyle(hand.parentElement).getPropertyValue('--wrist-fade')),
-          eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
-          gaze:new DOMMatrix(getComputedStyle(eyes.querySelector('.seam-eyes-gaze')).transform).m41});
-      }
-      animations.forEach((animation,i)=>{animation.currentTime=times[i]});
-      return frames;
-    }""")
+    print(f'{action["mode"]} {side} contact {contact} detach {detach} release {420+delay}')
 
 
 def shoot(page):
@@ -369,6 +231,10 @@ def assert_search_closed(page, sheet):
 
 
 BAR_STYLE = """(node, pseudo) => {
+  if(node.id==='split'){
+    const lip=node.querySelector('#seamMouth'),path=lip.querySelector('path'),r=lip.getBoundingClientRect();
+    return [r.width,r.height*4/14,'999px',getComputedStyle(path).stroke,getComputedStyle(lip).opacity];
+  }
   const s=getComputedStyle(node,pseudo);
   return [parseFloat(s.width),parseFloat(s.height),s.borderRadius,s.backgroundColor,s.opacity];
 }"""
@@ -380,6 +246,10 @@ def bar_style(page, selector, pseudo='::before'):
 
 def wait_bar(page, selector, width, height, *, minimum=False):
     return page.wait_for_function("""([selector, width, height, minimum])=>{
+      if(selector==='#split'){
+        const r=document.querySelector('#split #seamMouth').getBoundingClientRect();
+        return !seamMouth.getAnimations().length&&Math.abs(r.width-width)<.05&&Math.abs(r.height*4/14-height)<.05;
+      }
       const s=getComputedStyle(document.querySelector(selector),'::before');
       const w=parseFloat(s.width),h=parseFloat(s.height);
       return minimum?w>=width&&h>=height:Math.abs(w-width)<.01&&Math.abs(h-height)<.01;
@@ -393,7 +263,7 @@ def check_bar_morph(page, take_shots):
     expect(page.locator('#plane canvas')).to_be_visible()
     settle(page.locator('#bar'))
     wait_bar(page, '#split', 28, 4)
-    assert page.locator('#islandShape #seamMouth path').evaluate("""path=>{
+    assert page.locator('#split #seamMouth path').evaluate("""path=>{
       const ink=path.getBBox(),stroke=parseFloat(getComputedStyle(path).strokeWidth);
       return ink.width+stroke===28&&ink.height+stroke===4&&getComputedStyle(path).strokeLinecap==='round';
     }""")
@@ -415,23 +285,14 @@ def check_bar_morph(page, take_shots):
     wait_bar(page, '#split', 28, 4)
     assert bar_style(page, '#split') == base
 
-    # Capture both animations in the seam reaction, before a busy driver
-    # can miss the whole pulse between dblclick and the next evaluation.
+    # The local grip pulse stays anchored to the separator.
     for value in ('84', '100'):
-        split.evaluate("""split=>{
-          split.reaction=null;
-          document.querySelector('#bar').addEventListener('seamreact',()=>{
-            const pulse=split.getAnimations().some(a=>{
-              const values=a.effect.getKeyframes().map(frame=>Number(frame['--bar-pulse']));
-              return Math.min(...values)<1&&Math.max(...values)>1;
-            });
-            const lids=document.querySelector('.seam-eyes-lids');
-            split.reaction={pulse,blink:lids.getAnimations().some(a=>a.effect.getTiming().duration===336)};
-          },{once:true});
-        }""")
         split.dblclick()
         expect(split).to_have_attribute('aria-valuenow', value)
-        assert split.evaluate('split=>split.reaction')=={'pulse':True,'blink':True}
+        assert split.evaluate("""split=>split.getAnimations().some(a=>{
+          const values=a.effect.getKeyframes().map(frame=>Number(frame['--bar-pulse']));
+          return Math.min(...values)<1&&Math.max(...values)>1;
+        })""")
         settle(page.locator('#work'))
 
     page.evaluate("""async build=>{
@@ -459,7 +320,7 @@ def check_bar_morph(page, take_shots):
 
     assert page.evaluate("showTestPill('项目文档有新通知','window', true)")
     expect(page.locator('#seamEyes')).to_have_class('is-visible')
-    assert lids.evaluate('lids=>lids.getAnimations().some(a=>a.effect.getTiming().duration===160)')
+    assert lids.evaluate('lids=>!lids.getAnimations().length')
     settle(page.locator('#island'))
     if take_shots:
         photos.append(shoot(page))
@@ -543,13 +404,14 @@ def check_settings(settings, remote):
     expect(settings.locator('.live-actions, .card, [data-open="actionsSheet"], #zoomPill, #reconnectStage')).to_have_count(0)
     expect(settings.get_by_text('刷新画面')).to_have_count(0)
     rows = settings.locator('.settings-list > .settings-row:visible')
-    labels = ['外观', '快捷键与短语', '电脑与账号接力', '连接', '关于']
-    if remote:
-        labels[1:1] = ['隐私遮罩']
+    labels = ['外观', '快捷键与短语', '电脑与连接', '账号接力', '关于']
+    expect(settings.locator('#privacyMode')).to_have_count(0)
     assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
-    assert rows.evaluate_all('rows=>new Set(rows.map(row=>row.offsetHeight)).size') == 1
+    assert rows.evaluate_all('rows=>new Set(rows.slice(1).map(row=>row.offsetHeight)).size') == 1
+    assert rows.first.evaluate('e=>e.offsetHeight>=e.nextElementSibling.offsetHeight')
     assert rows.evaluate_all("rows=>rows.every(row=>row.querySelector('.ico').getBoundingClientRect().width===18)")
-    for css, label in (('#full', '全屏'), ('#control', '退出远控')):
+    expect(settings.locator('#full')).to_have_count(0)
+    for css, label in (('#control', '退出远控'),):
         button = settings.locator('.sh-head ' + css)
         expect(button).to_have_text('')
         expect(button).to_have_attribute('aria-label', label)
@@ -559,35 +421,8 @@ def check_settings(settings, remote):
             assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
         else:
             expect(button).to_be_hidden()
-    expect(settings.locator('[role="switch"]:visible')).to_have_count(1 if remote else 0)
+    expect(settings.locator('[role="switch"]:visible')).to_have_count(0)
     expect(settings.locator('#viewOnly')).to_have_count(0)
-
-
-def check_private_media(browser):
-    context, page, errors = setup(browser, 'light')
-    try:
-        stage(page)
-        page.locator('#more').tap()
-        privacy = page.locator('#privacyMode')
-        canvas = page.locator('#plane canvas')
-        shutter = page.locator('#privacyCurtain')
-        epoch = page.evaluate('hello.media_epoch')
-        privacy.tap()
-        assert page.evaluate('epoch=>commands.some(c=>c.type==="leave"&&c.media_epoch===epoch)', epoch)
-        expect(privacy).to_have_attribute('aria-checked', 'true')
-        expect(shutter).to_be_visible()
-        expect(canvas).to_be_hidden()
-        expect(page.locator('#keyboard')).to_be_disabled()
-        privacy.tap()
-        expect(privacy).to_have_attribute('aria-checked', 'false')
-        expect(shutter).to_be_hidden()
-        page.wait_for_function('epoch=>hello.media_epoch>epoch', arg=epoch)
-        await_frame = 'async () => feed(await records({id:1,epoch:12}))'
-        page.evaluate(await_frame)
-        expect(canvas).to_be_visible()
-        assert not errors, errors
-    finally:
-        context.close()
 
 
 def pending_switch(page):
@@ -613,8 +448,8 @@ def check_minimized_restore(browser):
               window.centralPrompts=[];
               new MutationObserver(()=>{
                 const card=document.querySelector('#stateCard');
-                if(!card.hidden||document.querySelector('#stage :is([role=dialog],button:not([hidden],.hidden))'))
-                  centralPrompts.push(card.textContent);
+                if(card||document.querySelector('#stage :is([role=dialog],button:not([hidden],.hidden))'))
+                  centralPrompts.push('unexpected prompt');
               }).observe(document.querySelector('#work'),{subtree:true,childList:true,attributes:true});
             }""")
             if entry == 'landing':
@@ -763,7 +598,8 @@ def check_landscape_sheets(browser, output=None):
             assert settings.locator('.sh-body').evaluate('e=>e.scrollHeight===e.clientHeight')
             for row in settings.locator('.settings-row:visible').all():
                 box = row.bounding_box()
-                assert box['height']==48 and box['y']+box['height']<=390-16, box
+                height = 58 if row.evaluate("e=>e.classList.contains('settings-choice-row')") else 48
+                assert box['height']==height and box['y']+box['height']<=390-16, box
             page.locator('#shortcuts').tap()
             slide(page.locator('#shortcutSheet'))
             cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
@@ -784,7 +620,7 @@ def check_landscape_sheets(browser, output=None):
             context.close()
     if output:
         montage(photos, output/'06-landscape-settings-clip.png', columns=2)
-    print('Landscape sheet stack clips both 62px arcs during vertical entry, nesting and dismissal. Six rows fit.')
+    print('Landscape sheet stack clips both 62px arcs during vertical entry, nesting and dismissal. All five settings rows fit.')
 
 
 def check_dock_catch(browser, output=None):
@@ -792,7 +628,7 @@ def check_dock_catch(browser, output=None):
     art = WINDOW_ART.replace("'远程协作方案'", "epoch===14?'项目文档':'远程协作方案'").replace(
         "'#272a31'", "epoch===14?'#384357':'#272a31'").replace(
         "'一、目标与范围'", "epoch===14?'一、目录与版本':'一、目标与范围'")
-    context, page, errors = setup(browser, 'light', reduced_motion='no-preference', window_art=art)
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference', probe=True, window_art=art)
     try:
         windows = [{**row, 'app': app, 'label': title, 'iconPngHd': fixture_icon(app.lower()).split(',')[1]}
                    for row, app, title in zip(CATALOG['windows'], ('ChatGPT', 'Orca'), ('远程协作方案', '项目文档'))]
@@ -807,14 +643,15 @@ def check_dock_catch(browser, output=None):
             expect(page.locator('#plane canvas')).to_be_visible()
 
         def flick(destination):
-            before = page.evaluate("commands.filter(m=>m.type==='selectTarget').length")
+            before = page.evaluate("[...new Set(commands.filter(m=>m.type==='selectTarget').map(m=>m.request_id))]")
             box = page.locator('#pick').bounding_box()
             x, y = box['x']+box['width']-10, box['y']+box['height']/2
             touch('Start', (x,y))
             touch('Move', (x-40,y))
             touch('End')
             sent = page.evaluate("commands.filter(m=>m.type==='selectTarget')")
-            assert len(sent)==before+1 and sent[-1]['windowId']==destination, sent
+            # Retries of the preceding request may race the gesture.
+            assert len({m['request_id'] for m in sent}-set(before))==1 and sent[-1]['windowId']==destination, sent
             icon = page.locator('.switch-symbol .win-icon')
             expect(icon).to_have_attribute('data-source', destination)
             assert_app_icon(icon)
@@ -828,37 +665,26 @@ def check_dock_catch(browser, output=None):
         hold_next_switch(page)
         first = flick('editor')
         page.wait_for_function('()=>heldSwitch')
-        frames = sample_held_hand(page, dock=True)
-        assert_eye_clearance(frames)
-        start, contact, pinch, release, flicked, landed = (frames[i] for i in (0,18,21,34,36,45))
-        assert math.dist(start['icon'], [dock['x']+dock['width']/2, dock['y']+dock['height']/2]) < .1
-        assert all(a['icon'][1]>b['icon'][1] for a,b in zip(frames[:18],frames[1:19]))
-        assert .84 < start['iconScale'] < .86 and 1.03 < contact['iconScale'] < 1.05
-        assert start['icon'][1]-contact['icon'][1]>350
-        x0,y0 = start['icon']
-        x1,y1 = contact['icon']
-        sag = max(abs((x-x0)*(y1-y0)-(y-y0)*(x1-x0)) / math.dist(start['icon'],contact['icon'])
-                  for x,y in (f['icon'] for f in frames[:18]))
-        assert 22 < sag < 26, sag
-        assert max(math.hypot(*f['tip']) for f in frames) < 51
-        errors_px = [math.dist(f['tip'], f['anchor']) for f in frames[18:35]]
-        assert max(errors_px)<.1, errors_px
-        assert all(f['opacity']==0 for f in frames[:11]) and contact['opacity']==1
-        assert pinch['span'] < contact['span'] and release['span'] > pinch['span']+20
-        assert abs(flicked['tilt']+18)<.1 and frames[45]['opacity']==0
-        assert frames[5]['lookY']>2 and frames[41]['lookY']<-1 and abs(frames[-1]['lookY'])<.1
-        assert 18<=frames[37]['lip']<=20 and frames[37]['bend']>2 and frames[-1]['lip']==28
-        assert math.dist(landed['icon'], landed['target'])<2
+        check_toss(page,dock,dock=True)
+        page.evaluate('window.firstSerial=heldSwitch.serial')
         # Replace the pending selection before even its first reply, and
         # prove that a late receipt cannot take the new artwork or target.
-        page.evaluate('()=>heldSwitch.animations.forEach(a=>a.currentTime=225)')
+        seek(page,260)
         second = flick('browser')
         page.evaluate('deliver', dict(first, type='targetSelected', epoch=13))
         expect(page.locator('#cTargetName')).to_have_text('项目文档')
         expect(page.locator('.switch-symbol .win-icon')).to_have_attribute('data-source', 'browser')
-        assert page.evaluate('heldSwitch.artwork.every(a=>a.playState==="idle")')
+        page.wait_for_function('()=>rigFrame.serial>firstSerial')
         present(second, 14)
         expect(page.locator('#switchMotion')).to_be_hidden()
+        page.wait_for_timeout(480)
+        seam_error=page.evaluate('''()=>{
+          const mid=e=>{const r=e.getBoundingClientRect();return r.y+r.height/2};
+          return Math.max(Math.abs(mid(split)-mid(seamMouth)),Math.abs(mid(bar)-mid(seamMouth)),
+            Math.abs(parseFloat(document.querySelector('#screen').style.getPropertyValue('--pad-top'))-
+              bar.getBoundingClientRect().top+document.querySelector('#screen').getBoundingClientRect().top));
+        }''')
+        assert seam_error <= 1,seam_error
         expect(page.locator('#switchStill')).to_be_hidden()
         if output:
             # Seek the actual animations so screenshot latency never drops a frame.
@@ -891,29 +717,27 @@ def check_dock_catch(browser, output=None):
                 cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
                 cdp.detach()
         assert not errors, errors
-        print(f'Dock: {start["icon"][1]:.1f} to {contact["icon"][1]:.1f}px, '
-              f'max grasp error {max(errors_px):.5f}px, pending retarget passed')
+        print('Dock catch and pending retarget passed')
     finally:
         context.close()
 
 
 def check_picker_swing(browser):
-    context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference', probe=True)
     try:
         hold_next_switch(page)
         _, request = pending_switch(page)
         assert request['windowId'] == 'browser'
         page.wait_for_function('()=>heldSwitch')
-        assert page.evaluate('heldSwitch.artwork.every(a=>a.currentTime===0)')
+        assert page.evaluate('heldSwitch.ms===0')
+        expect(page.locator('#stage #hint')).to_be_visible()
+        expect(page.locator('#stage')).to_have_text('')
         assert page.locator('#switchMotion').get_attribute('data-origin') == 'picker'
-        assert page.locator('.switch-hand').evaluate("""hand=>{
-          const animation=hand.getAnimations()[0], frames=animation.effect.getKeyframes();
-          return animation.effect.getTiming().duration===1360 &&
-            [.14,.34,.54,.61,.775].every(t=>frames.some(f=>f.offset===t)) &&
-            getComputedStyle(hand.parentNode).maskImage==='none';
-        }""")
+        assert seek(page,95)['icon'] is None
+        assert seek(page,555)['hands'][0]['opacity']==1
+        assert seek(page,1070)['hands'][0]['pinch']==1
         assert page.locator('#switchMotion').evaluate("el=>getComputedStyle(el).pointerEvents==='none'")
-        page.evaluate('()=>heldSwitch.animations.forEach(a=>a.currentTime=195)')
+        expect(page.locator('#characterHands')).to_be_visible()
         page.locator('#windowSearch').tap()
         expect(page.locator('#switchMotion')).to_be_hidden()
         expect(page.locator('#windowSearch')).to_be_focused()
@@ -950,6 +774,8 @@ def check_protected_switch(browser):
             expect(page.locator('#switchStill')).to_be_hidden(timeout=800)
             assert page.locator('#switchStill').evaluate('c=>c.width===0&&c.height===0')
             expect(page.locator('#plane canvas')).to_be_hidden()
+            expect(page.locator('#stage')).to_have_text('')
+            expect(page.locator('#hint')).to_be_hidden()
             expect(page.locator('#dynamicPill')).to_contain_text('电脑已锁定')
             expect(page.locator('#keyboard')).to_be_disabled()
             assert not errors, errors
@@ -1099,26 +925,22 @@ def check_feel(browser, output, settings_shots=()):
 
         page.evaluate("""()=>{
           const stage=document.querySelector('#stage'),bar=document.querySelector('#bar');
-          const hand=document.querySelector('.switch-hand'),plane=document.querySelector('#plane');
-          const slit=document.querySelector('.switch-seam');
+          const plane=document.querySelector('#plane');
           const old=document.querySelector('#switchStill'),next=plane.querySelector('canvas');
           const eyes=document.querySelector('#seamEyes'),split=document.querySelector('#split');
           const tray=document.querySelector('#filmstripTray'),find=tray.querySelector('.window-find');
           window.switchFrames=[];
           function sample(now){
-            const sweep=hand.getAnimations()[0],flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
+            const flip=stage.getAnimations()[0],reveal=plane.getAnimations()[0];
             const stageBox=stage.getBoundingClientRect(),barBox=bar.getBoundingClientRect();
-            const timing=sweep?.effect.getTiming();
-            const phase=timing?(sweep.currentTime-timing.delay)/timing.duration:null;
-            const handBox=hand.getBoundingClientRect(),eyeBox=eyes.getBoundingClientRect();
-            const slitBox=slit.getBoundingClientRect(),m=new DOMMatrix(getComputedStyle(hand).transform);
+            const sweep=window.rigFrame?.mode==='picker'&&!switchMotion.hidden;
+            const phase=sweep?(rigFrame.ms-160)/1360:null;
+            const hand=rigFrame?.hands[0];
             const eyeGaze=eyes.querySelector('.seam-eyes-gaze');
             const pixel=old.hidden?null:[...old.getContext('2d').getImageData(3,3,1,1).data];
             switchFrames.push({wall:(performance.timeOrigin+now)/1000,phase,pixel,concealed:plane.classList.contains('switch-concealed'),
               next:!next.hidden,h:stageBox.height,bar:barBox.top,stageBottom:stageBox.bottom,
-              hand:handBox.toJSON(),eyeBox:eyeBox.toJSON(),slitX:slitBox.x+slitBox.width/2,seam:slitBox.y+slitBox.height/2,
-              tilt:Math.atan2(m.b,m.a)*180/Math.PI,pupils:eyes.querySelector('.seam-eyes-lids').getBoundingClientRect().toJSON(),
-              eyeOpacity:Number(getComputedStyle(eyes).opacity),opacity:Number(getComputedStyle(hand).opacity),
+              side:hand?.side,tip:hand?.x,eyeOpacity:Number(getComputedStyle(eyes).opacity),
               gaze:new DOMMatrix(getComputedStyle(eyeGaze).transform).m41,
               eyes:eyes.getBoundingClientRect().top,split:split.getBoundingClientRect().top,
               flip:flip?.effect.getTiming().duration??null,reveal:reveal?.effect.getTiming().duration??null,
@@ -1140,9 +962,9 @@ def check_feel(browser, output, settings_shots=()):
         }""", timeout=1000)
         frames = page.evaluate('switchFrames')
         seeking = [f for f in frames if f['phase'] is not None and .14 <= f['phase'] < .61]
-        assert max(f['slitX'] for f in seeking)-min(f['slitX'] for f in seeking) > 145
-        assert all(f['eyeOpacity'] < .01 for f in seeking)
-        # The release cue and the sweep are sampled on separate compositor clocks.
+        assert len({f['side'] for f in seeking})==1
+        assert all(f['eyeOpacity']==1 for f in seeking)
+        assert max(f['tip'] for f in seeking)-min(f['tip'] for f in seeking)>2
         handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
         assert handoff['phase'] >= .775 - 20 / 1360, handoff
         before_throw = [frame for frame in frames if frame['phase'] is not None and
@@ -1300,20 +1122,8 @@ def check_feel(browser, output, settings_shots=()):
         assert stage.bounding_box()['height'] == expected_height
         assert stage.evaluate('el=>el.getAnimations().length') == 0
         page.locator('#more').tap()
-        privacy = settings.locator('#privacyMode')
-        privacy.tap()
-        expect(privacy).to_have_attribute('aria-checked', 'true')
-        expect(page.locator('#privacyCurtain')).to_be_visible()
-        expect(page.locator('#keyboard')).to_be_disabled()
-        privacy.tap()
-        expect(privacy).to_have_attribute('aria-checked', 'false')
+        expect(page.locator('#privacyMode,#privacyCurtain')).to_have_count(0)
         expect(page.locator('#keyboard')).to_be_enabled()
-        privacy.tap()
-        settings.locator('[data-back]').tap()
-        page.locator('#privacyCurtain').tap()
-        expect(page.locator('#privacyCurtain')).to_be_hidden()
-        page.locator('#more').tap()
-        expect(privacy).to_have_attribute('aria-checked', 'false')
         settings.locator('[data-open="connectionSheet"]').tap()
         connection = page.locator('#connectionSheet')
         expect(connection.locator('#reconnectStage')).to_be_visible()
@@ -1530,8 +1340,7 @@ def exercise(browser, output=None):
     remote_baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
     remote_back = assert_header_icon(settings, '[data-back]', 'left')
     remote_right = assert_header_icon(settings, '#control')
-    full = assert_header_icon(settings, '#full', edge=None)
-    assert full['cy'] == remote_right['cy']
+    expect(settings.locator('#full')).to_have_count(0)
     assert_icon_alignment(home_back, remote_back, same_sheet_top=False)
     assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     settings_shots = []
@@ -1544,8 +1353,8 @@ def exercise(browser, output=None):
     if output:
         settings_shots.append(shoot(page))
     page.emulate_media(color_scheme='light')
-    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#scan'),
-                        ('connectionSheet', '[data-close]'), ('aboutSheet', '[data-close]')):
+    for name, right in (('shortcutSheet', '#newShortcut'), ('accountSheet', '#accountRefresh'),
+                        ('connectionSheet', '#scan'), ('aboutSheet', '[data-close]')):
         settings.locator(f'[data-open="{name}"]').tap()
         nested = page.locator('#' + name)
         expect(nested).to_be_visible()
@@ -1674,21 +1483,20 @@ def exercise(browser, output=None):
             reply.update(name='计划.txt', reference='D:\\Inbox\\计划.txt')
         route.fulfill(json=reply, headers={'X-NX': '2'})
     page.route('**/v2/files/upload', save)
+    page.locator('#files').tap()
     with page.expect_file_chooser() as chooser:
-        page.locator('#files').tap()
+        page.locator('#chooseFile').tap()
     command('mediaPause')
     chooser.value.set_files({'name': '计划.txt', 'mimeType': 'text/plain', 'buffer': b'plan'})
     picker_resume = command('mediaResume')
     status('ready', kind='mediaResume', epoch=13, visibilitySeq=picker_resume['visibilitySeq'], mediaPaused=False)
     page.evaluate('async () => feed(await records({id:6,epoch:13}))')
     grant(page, command('acquire', 3))
-    page.locator('#commitText').tap()
     path_input = command('text', 2)
-    expect(page.locator('#fileStatus')).to_have_text('已存到电脑 · 手机收件箱')
-    expect(page.locator('#composerStatus')).to_have_text('文件已发送')
+    expect(page.locator('#composerStatus,#fileTotal')).to_have_count(0)
     assert path_input['value'].startswith('"D:\\Inbox\\')
     page.evaluate('m=>deliver({...m,type:"rejected",error:"focus_denied"})', path_input)
-    expect(page.locator('#attachments .attachment')).to_have_count(1)
+    expect(page.locator('#transferList .file-entry')).to_have_count(1)
     expect(page.locator('#systemText')).to_have_value('草稿保持')
     assert uploads.count('finish') == 1
 
@@ -1784,11 +1592,11 @@ def exercise(browser, output=None):
     expect(page.locator('#screen')).to_have_class('landing')
 
     page.evaluate('deliver', {'type': 'busy', 'reason': 'taken_over'})
-    expect(page.locator('#controlBusy')).to_be_visible()
+    expect(page.locator('#dynamicPill')).to_have_text('已在另一页面控制 · 点击接管')
     count = len(page.evaluate("commands.filter(m=>m.csrf)"))
     page.wait_for_timeout(950)
     assert len(page.evaluate("commands.filter(m=>m.csrf)")) == count
-    page.locator('#takeover').tap()
+    page.locator('#dynamicPill').tap()
     page.wait_for_function("()=>commands.some(m=>m.csrf&&m.takeover===true)")
     assert not errors, errors
     print(f'Search stayed inside both arches with 24px gutters and settings baselines '
@@ -1927,7 +1735,7 @@ def check_long_notice(browser):
 
 
 def check_notice_reach(browser, width, height, text):
-    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference', probe=True)
     try:
         stage(page)
         page.set_viewport_size({'width': width, 'height': height})
@@ -1935,16 +1743,19 @@ def check_notice_reach(browser, width, height, text):
         hold_next_switch(page)
         page.evaluate('deliver', {'type':'hostNotification','id':'wide','app':'ChatGPT',
                                   'body':text,'windowId':'browser'})
+        # The first layout schedules the pill morph. Await its creation before
+        # collecting animations and measuring the icon's resting position.
+        page.evaluate('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))')
         settle(page.locator('#island'))
         icon = page.locator('#dynamicPill .pill-icon').bounding_box()
         page.locator('#dynamicPill').tap()
-        page.wait_for_function('()=>heldSwitch')
         if width > height:
-            assert_notice_handoff(page, icon)
+            expect(page.locator('#characterHands')).to_be_hidden()
+            expect(page.locator('#switchMotion')).to_be_hidden()
+            assert page.evaluate("commands.some(m=>m.type==='selectTarget')")
         else:
-            frames = sample_held_hand(page)
-            assert abs(frames[0]['icon'][0]-icon['x']-icon['width']/2) < .1
-            assert_swing(frames, notice=True)
+            page.wait_for_function('()=>heldSwitch')
+            check_toss(page,icon)
         assert not errors, errors
     finally:
         context.close()
@@ -1964,8 +1775,9 @@ def check_island_morph(browser):
             for opening in (True, False):
                 if not opening:
                     page.locator('#dynamicPill').press('Escape')
+                page.wait_for_function('()=>islandShape.getAnimations().length>0')
                 samples = island.evaluate("""(el,opening)=>{
-                  const surface=el.querySelector('#islandShape'),lip=el.querySelector('#seamMouth');
+                  const surface=el.querySelector('#islandShape'),lip=document.querySelector('#split #seamMouth');
                   const button=el.querySelector('#dynamicPill');
                   const icon=button.querySelector('.pill-icon');
                   const animations=el.getAnimations({subtree:true});
@@ -1976,7 +1788,7 @@ def check_island_morph(browser):
                     for(const a of animations)a.currentTime=ms;
                     const box=surface.getBoundingClientRect(),style=getComputedStyle(surface);
                     samples.push({ms,w:box.width,h:box.height,x:box.x+box.width/2,y:box.y,
-                      ink:style.backgroundColor,opacity:style.opacity,second:lip.getClientRects().length,
+                      ink:style.backgroundColor,opacity:style.opacity,second:getComputedStyle(lip).visibility==='visible',
                       inset:opening?icon.getBoundingClientRect().left-box.left:0,
                       content:getComputedStyle(button).opacity});
                   }
@@ -2051,7 +1863,7 @@ def record_notice(page, notification, output):
 
 
 def check_notification_island(browser, output=None):
-    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference', probe=True)
     try:
         listing = {**CATALOG, 'continuity': 'v1'}
         page.evaluate('deliver', listing)
@@ -2202,8 +2014,9 @@ def check_notification_island(browser, output=None):
         page.evaluate('deliver', {**notification, 'iconDataUrl': None})
         expect(pill.locator('.pill-icon')).to_have_text('C')
         hold_next_switch(page)
-        page.evaluate("""msg=>{
+        page.evaluate("""async msg=>{
           deliver(msg);
+          await new Promise(requestAnimationFrame);
           for(const el of document.querySelectorAll('#islandShape,#dynamicPill'))
             for(const anim of el.getAnimations()){anim.pause();anim.currentTime=1}
         }""", {**notification, 'body': '任务已完成，点击查看结果'})
@@ -2220,9 +2033,8 @@ def check_notification_island(browser, output=None):
         expect(page.locator('#switchMotion')).to_be_visible()
         page.wait_for_function('()=>heldSwitch')
         assert_app_icon(page.locator('.switch-symbol .pill-icon'), '10px')
-        notice = sample_held_hand(page)
-        assert_swing(notice, notice=True)
-        page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
+        check_toss(page)
+        page.evaluate('heldSwitch.play()')
 
         def finish_switch(window_id, epoch):
             selected = page.wait_for_function(
@@ -2248,19 +2060,19 @@ def check_notification_island(browser, output=None):
         icon = pill.locator('.pill-icon').bounding_box()
         pill.tap()
         page.wait_for_function('()=>heldSwitch')
-        assert_notice_handoff(page, icon)
-        page.evaluate('()=>heldSwitch.animations.forEach(animation=>animation.play())')
+        check_toss(page,icon)
+        page.evaluate('heldSwitch.play()')
         finish_switch('editor', 13)
         pill.evaluate("el=>el.removeAttribute('dir')")
         if output:
             record_notice(page, {**notification, 'body': '任务已完成，点击查看结果', 'windowId': 'terminal'}, output)
         page.evaluate("()=>{window.oldControl=ctl;ctl.onclose({code:1006})}")
         expect(pill).to_have_text('正在重连电脑…')
-        assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().iterations===Infinity)")
+        page.wait_for_function('()=>rigFrame.mode==="reconnecting"')
         page.wait_for_function("()=>ctl!==oldControl")
         page.evaluate('deliver', listing)
         expect(pill).to_have_text('连接已恢复')
-        assert path.evaluate("el=>el.getAnimations().some(a=>a.effect.getTiming().duration===380)")
+        assert path.evaluate('el=>!el.getAnimations().length')
         lock()
         expect(pill).to_have_text('电脑已锁定')
         assert not errors, errors
@@ -2292,7 +2104,7 @@ def check_draft_freshness(browser):
         media = page.wait_for_function('()=>window.hello?.media_epoch').json_value()
         field, commit = page.locator('#systemText'), page.locator('#commitText')
         attachment = page.locator('#attachments .attachment')
-        pill = page.locator('#composerStatus')
+        pill = page.locator('#dynamicPill')
         draft = '保留图片和草稿'
         uploads, finishes = [], []
 
@@ -2318,10 +2130,11 @@ def check_draft_freshness(browser):
                 media_epoch=media, protection=1, targetState=reason, inputReady=reason=='ready') | extra)
 
         def recover(n, frame, revision):
-            paint(frame)
+            if n!=3: paint(frame)
             claim = command('acquire', n)
-            assert (claim['epoch'],claim['media_epoch'],claim['frameId'])==(1,media,frame)
-            assert claim['automatic']==(n>1) and not claim.get('activate')
+            if n==3: paint(frame)
+            assert (claim['epoch'],claim['media_epoch'],claim['frameId'])==(1,media,frame-1 if n==3 else frame)
+            assert claim['automatic']==(n==2) and bool(claim.get('activate'))==(n==3)
             page.evaluate("""([claim,revision])=>deliver({...claim,type:'acquired',state:'CONTROLLING',
                 inputAck:'lease-v1',leaseId:'type-'+revision,revision})""", [claim,revision])
             expect(page.locator('#keyboard')).to_be_enabled()
@@ -2336,8 +2149,9 @@ def check_draft_freshness(browser):
         page.locator('#keyboard').tap()
         field.fill(draft)
         page.route('**/v2/files/upload', save)
+        page.locator('#files').tap()
         with page.expect_file_chooser() as chooser:
-            page.locator('#files').tap()
+            page.locator('#chooseFile').tap()
         command('mediaPause')
         image = base64.b64decode(fixture_icon('chatgpt').split(',')[1])+bytes(65536)
         chooser.value.set_files({'name':'图片.png', 'mimeType':'image/png', 'buffer':image})
@@ -2350,10 +2164,12 @@ def check_draft_freshness(browser):
         expect(commit).to_be_disabled()
         retained()
         status(5,'ready')
+        expect(pill).to_contain_text('电脑正在操作')
+        pill.tap()
         recover(3,3,6)
         expect(commit).to_be_enabled()
         assert page.evaluate('opens')==1
-        # Expiry must disable submission before an input or upload is sent.
+        # The transfer starts on selection. The text draft still needs fresh proof.
         expect(commit).to_be_disabled(timeout=4000)
         expect(pill).to_have_text('等待画面刷新后再提交')
         box = commit.bounding_box()
@@ -2373,17 +2189,14 @@ def check_draft_freshness(browser):
         assert refresh['media_epoch']==media and refresh['viewport']['revision']>last['revision']
         assert refresh['viewport']==dict(last, revision=refresh['viewport']['revision'])
         retained()
-        assert not uploads
+        assert uploads.count('start')==1
         # A fresh paint during the second press must not turn it into a send.
         paint(4)
         expect(commit).to_be_enabled()
         press('End')
         assert page.evaluate("opens===1 && commands.filter(m=>m.type==='acquire').length===3")
         retained()
-        assert not uploads
-        commit.tap()
-        # Let the same lease age out during a real multipart upload.
-        page.wait_for_function("()=>fileTotal.value===fileTotal.max&&fileTotal.value>0")
+        assert uploads.count('start')==1
         page.wait_for_timeout(2110)
         assert uploads.count('chunk')>=3 and len(finishes)==1, uploads
         reference = r'D:\Inbox\图片.png'
@@ -2391,19 +2204,26 @@ def check_draft_freshness(browser):
         expect(commit).to_have_attribute('aria-busy','false')
         expect(commit).to_be_disabled()
         expect(pill).to_have_text('等待画面刷新后再提交')
-        retained()
+        expect(attachment.locator('.remove-receipt')).to_be_visible()
+        expect(field).to_have_value(draft)
+        assert not page.evaluate("commands.some(m=>m.type==='text')")
         paint(5)
         expect(commit).to_be_enabled()
-        retained()
-        commit.tap()
+        # The desktop took over mid-upload. Never replay this path without
+        # deliberate intent, even when the same target gets a new lease.
+        assert not page.evaluate("commands.some(m=>m.type==='text')")
+        page.locator('#files').tap()
+        page.locator('#transferList .file-entry button').last.tap()
+        page.locator('#filesSheet [data-close]').evaluate('e=>e.click()')
         path = command('text')
         assert path['value']==f'"{reference}" ' and path['leaseId']=='type-6'
         page.evaluate("m=>deliver({...m,type:'ack'})", path)
+        commit.tap()
         text = command('text',2)
         assert text['value']==draft and text['frameId']==5
         page.evaluate("m=>deliver({...m,type:'ack'})", text)
         expect(field).to_have_value('')
-        expect(attachment).to_have_count(0)
+        expect(attachment.locator('.remove-receipt')).to_be_visible()
         assert uploads.count('finish')==1 and uploads.count('start')==1
         assert not errors, errors
         print('Picker and local input recovered in the same epoch. Expired paint retained the draft and uploaded file.')
@@ -2600,7 +2420,7 @@ def check_scroll_rail(browser, output=None):
 
             for index, side in enumerate(('left', 'right')):
                 box = rails.nth(index).bounding_box()
-                x = box['x'] + (15 if not index else box['width']-15)
+                x = box['x'] + (22 if not index else box['width']-22)
                 mid = box['y'] + box['height']/2
                 gap = min(15, box['height']/13)
                 touch('Start', (x, mid-2*gap))
@@ -2652,7 +2472,7 @@ def check_same_epoch_lifecycle(browser):
         epoch, media_epoch = first['epoch'], first['media_epoch']
         keyboard = page.locator('#keyboard')
         canvas = page.locator('#plane canvas')
-        pill = page.locator('#dynamicPill:visible, #composerStatus:visible')
+        pill = page.locator('#dynamicPill:visible')
         status_seq = 0
 
         def count(kind):
@@ -2703,7 +2523,7 @@ def check_same_epoch_lifecycle(browser):
         page.wait_for_timeout(330)
         assert count('mediaPause') == count('mediaResume') == 0
         assert count('releaseTargetInput') == 1
-        expect(canvas).to_be_visible()
+        expect(canvas).to_be_hidden()
         packet(1)  # The pre-hide frame can neither re-grant input nor replace the proof.
         page.wait_for_timeout(100)
         assert count('acquire') == 1
@@ -2739,15 +2559,18 @@ def check_same_epoch_lifecycle(browser):
         expect(page.locator('#systemText')).to_have_value('恢复前保留的草稿')
 
         status('local_input')
-        expect(pill).to_have_text('电脑正在操作')
+        expect(pill).to_have_text('电脑正在操作 · 点击恢复')
         expect(keyboard).to_be_disabled()
         expect(canvas).to_be_visible()
         packet(4)
         assert count('acquire') == 3
         status('ready')
         packet(5)
+        assert count('acquire') == 3
+        pill.tap()
         fourth = command('acquire', 4)
-        assert fourth['automatic']
+        assert fourth['activate'] and not fourth['automatic']
+        packet(6)
         grant_claim(fourth, 4)
 
         status('focus_lost')
@@ -2755,7 +2578,7 @@ def check_same_epoch_lifecycle(browser):
         expect(keyboard).to_be_disabled()
         expect(canvas).to_be_visible()
         status('ready')
-        packet(6)
+        packet(7)
         grant_claim(command('acquire', 5), 5)
 
         status('minimized')
@@ -2769,7 +2592,7 @@ def check_same_epoch_lifecycle(browser):
         status('ready', mediaPaused=True)
         resumed = command('mediaResume', 2)
         status('ready', type='mediaResume', visibilitySeq=resumed['visibilitySeq'], mediaPaused=False)
-        packet(7)
+        packet(8)
         fifth = command('acquire', 6)
         assert fifth['automatic'] and fifth['epoch'] == epoch
         grant_claim(fifth, 6)
@@ -2817,7 +2640,7 @@ def check_same_epoch_lifecycle(browser):
           dispatchEvent(new Event('blur'));
           for(let i=0;i<4;i++)dispatchEvent(new Event('focus'));
         }""")
-        probe = page.wait_for_function("()=>commands.find(m=>m.type==='ping'&&m.nonce)").json_value()
+        probe = page.wait_for_function("()=>commands.find(m=>m.type==='ping'&&m.nonce&&m.routeGeneration===1)").json_value()
         assert probe['routeGeneration'] == 1 and isinstance(probe['transportGeneration'], int)
         page.evaluate("""nonce=>ctl.onmessage({routeGeneration:0,data:JSON.stringify({
           type:'pong',nonce,statusSeq:1000,targetState:'protected',mediaProtected:true
@@ -2830,7 +2653,7 @@ def check_same_epoch_lifecycle(browser):
         page.wait_for_timeout(1150)
         expect(canvas).to_be_visible()
         expect(keyboard).to_be_enabled()
-        assert page.evaluate("commands.filter(m=>m.type==='ping'&&m.nonce).length") == 1
+        assert page.evaluate("commands.filter(m=>m.type==='ping'&&m.nonce&&m.routeGeneration===1).length") == 1
         assert page.evaluate('opens') == 2
 
         carriers = page.evaluate("""async build=>{
@@ -2848,7 +2671,7 @@ def check_same_epoch_lifecycle(browser):
         }""", BUILD)
         assert carriers == [['route', 1], ['frames', 4009, 0], ['control', 1013, 1]], carriers
         assert not errors, errors
-        print('Same capture epoch recovers automatic input after lifecycle, local input, focus and minimize')
+        print('Same epoch requires explicit input after PC takeover and recovers across lifecycle changes')
         print('Late resume and probe receipts cannot affect the new route, close code retains its channel')
     finally:
         context.close()
@@ -2872,7 +2695,6 @@ if __name__ == '__main__':
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
-        check_private_media(chrome)
         check_minimized_restore(chrome)
         check_landscape_sheets(chrome, destination)
         check_dock_catch(chrome, destination)

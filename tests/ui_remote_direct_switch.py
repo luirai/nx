@@ -14,6 +14,7 @@ with sync_playwright() as pw:
    return r.fulfill(body=re.sub(r'<script.*?</script>| integrity="[^"]+"','',html),content_type='text/html')
   p=(u if name=='tokens.css' else root)/name
   if p.parent not in [u,root] or not p.is_file():return r.abort()
+  if name.endswith('.png'):return r.fulfill(path=p)
   s=p.read_text(encoding='utf8')
   if name=='relay.js':s+='\nexport {negotiate};'
   r.fulfill(body=s,content_type='text/javascript' if name.endswith('.js') else 'text/css')
@@ -24,15 +25,15 @@ with sync_playwright() as pw:
  const {windows}=await import('./window.js?v=__NXV__');
  const {channel,negotiate,directLabel}=await import('./relay.js?v=__NXV__');
  document.querySelector('#screen').hidden=false;
- window.report=[];window.dirs=[];window.transportPairs=[];window.label=directLabel;window.attachments=[];
+ window.peers=[];window.report=[];window.dirs=[];window.transportPairs=[];window.label=directLabel;window.attachments=[];
  const list={type:'list',supported:true,mediaSessions:true,windows:[{id:'test',title:'test',label:'test',kind:'window'}]};
  const deliver=(ch,m)=>queueMicrotask(()=>ch.onmessage({data:new TextEncoder().encode(JSON.stringify(m)).buffer}));
  window.RTCPeerConnection=class{
-   constructor(){this.channels={};transportPairs.push(this.channels)}
+   constructor(){peers.push(this);this.channels={};transportPairs.push(this.channels)}
    createDataChannel(name){
     const ch=this.channels[name]={readyState:'connecting',bufferedAmount:0,send(s){
      const m=JSON.parse(s);
-     if(m.op==='beat')return;
+     if(m.op==='beat'){if(m.probe)deliver(ch,m);return}
      report.push(m.op==='control'?m.body.type:m.op);
      if(m.op==='open')attachments.push(m.body);
      if(m.op==='take')deliver(ch,{op:ch===dirs[0]?'ready':'switched'});
@@ -61,14 +62,23 @@ with sync_playwright() as pw:
  win.bind({hostName:'test',csrf:'fixture',write:true,capabilities:{}});
  const api=negotiate({readyState:1,send:s=>api.answer({lane:JSON.parse(s).lane,sdp:'ok'}),
    onmessage:e=>win.message(JSON.parse(e.data)),
-   onroutechange:()=>{win.transport(false);win.transport(true)}
+   routeGeneration:0,routeChanged(){this.onroutechange()},onroutechange:()=>{report.push('route');win.transport(false);win.transport(true)}
  },'fixture',()=>{},()=>report.push('fail'));
  }""")
  page.wait_for_function('dirs.length===2 && document.querySelector("[data-target=test]")',timeout=3500)
  page.evaluate("document.querySelector('[data-target=test]').click()")
  page.wait_for_function('attachments.length===1 && transportPairs.length===2 && transportPairs[1]["nx-media-v1"].readyState==="open"')
+ page.evaluate('''()=>{const pc=peers[0];pc.connectionState="disconnected";pc.onconnectionstatechange();
+ setTimeout(()=>{pc.connectionState="connected";pc.onconnectionstatechange()},500)}''')
+ page.wait_for_timeout(1400)
+ assert page.evaluate("report.filter(x=>x==='route').length===1 && label()==='局域网直连'")
  page.evaluate('transportPairs[0]["nx-media-v1"].onclose()')
  page.wait_for_function('attachments.length===2',timeout=4200)
+ page.evaluate('transportPairs[0]["nx-media-v1"].onerror()')
+ page.wait_for_function('attachments.length===3',timeout=5000)
+ assert page.evaluate("!report.includes('fail') && label()==='局域网直连' && report.filter(x=>x==='route').length===1")
+ page.evaluate('dirs[0].onclose()')
+ page.wait_for_function("label()==='私网直连'")
  print(page.evaluate('[report,label()]'))
  assert page.evaluate("""attachments.every(m=>m.windowId==='test') &&
    attachments[1].media_epoch>attachments[0].media_epoch &&

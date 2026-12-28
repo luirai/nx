@@ -30,7 +30,7 @@ pub(crate) struct ChannelLease {
     live: Mutex<bool>,
     revoking: AtomicBool,
     taken_over: AtomicBool,
-    protected: OnceLock<Json>,
+    close_status: OnceLock<Json>,
     route: OnceLock<&'static str>,
     media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
@@ -41,7 +41,7 @@ impl ChannelLease {
             live: Mutex::new(true),
             revoking: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
-            protected: OnceLock::new(),
+            close_status: OnceLock::new(),
             route: OnceLock::new(),
             media_slot: Mutex::default(),
         }
@@ -60,8 +60,12 @@ impl ChannelLease {
         self.taken_over.load(Ordering::Acquire)
     }
 
-    pub(crate) fn protected(&self) -> Option<&Json> {
-        self.protected.get()
+    pub(crate) fn mark_stopped(&self) {
+        let _ = self.close_status.set(response("revoked"));
+    }
+
+    pub(crate) fn close_status(&self) -> Option<&Json> {
+        self.close_status.get()
     }
 
     pub(crate) fn set_route(&self, route: &'static str) {
@@ -505,6 +509,8 @@ struct Active {
     media_epoch: u64,
     discarded_through: u64,
     input_paused: Option<&'static str>,
+    // A new paint satisfies capture readiness, never user intent.
+    local_takeover: bool,
     input_resume_after: Option<u64>,
     blocked_through: u64,
     viewport: Option<Viewport>,
@@ -554,6 +560,7 @@ impl Active {
 
     fn mark_input_paused(&mut self, reason: &'static str) {
         self.activation = None;
+        self.local_takeover |= self.phone && reason == "local_input";
         self.input_paused = Some(reason);
         self.recent_paints.clear();
         self.blocked_through = self.proof.seq.saturating_sub(1)
@@ -598,6 +605,7 @@ impl Active {
         receipt.set("capture_reset", Json::Int(self.capture_reset as i64));
         self.last_claim = self.owner_claim;
         self.next_lease += 1;
+        self.local_takeover = false;
         self.input_paused = None;
         let lease = format!("{}-{}", self.proof.session_epoch, self.next_lease);
         receipt.set("leaseId", lease.as_str().into());
@@ -930,6 +938,7 @@ impl State {
             gesture: None,
             discarded_through: 0,
             input_paused: None,
+            local_takeover: false,
             input_resume_after: None,
             blocked_through: 0,
             viewport,
@@ -1285,7 +1294,7 @@ impl State {
                     "media_paused"
                 } else if self.viewer.view_only {
                     "input_unavailable"
-                } else if self.backend.physical_input() {
+                } else if active.local_takeover || self.backend.physical_input() {
                     "local_input"
                 } else if self.backend.target_focus(active.window) == Some(false) {
                     "focus_lost"
@@ -1647,6 +1656,9 @@ impl State {
         if let Some(reason) = self.activation_block(window) {
             return Ok(Some(self.reject_activation(receipt, reason)));
         }
+        if active.local_takeover && message.bool_at("activate") != Some(true) {
+            return Ok(Some(self.reject_activation(receipt, "local_input")));
+        }
         if let Some(pending) = &active.activation {
             if pending.receipt.int_at("claim_id") != receipt.int_at("claim_id") {
                 return Err(ErrorKind::WouldBlock.into());
@@ -1884,6 +1896,12 @@ impl State {
                 }
                 if active.media_epoch != 0 {
                     receipt.set("claim_id", Json::Int(number(message, "claim_id")? as i64));
+                }
+                if active.local_takeover && message.bool_at("activate") != Some(true) {
+                    receipt.set("type", "focus".into());
+                    receipt.set("state", "VIEWING".into());
+                    receipt.set("error", "local_input".into());
+                    return Ok(receipt);
                 }
                 if let Some(reason @ ("local_input" | "focus_lost")) = active.input_paused {
                     receipt.set("type", "focus".into());
@@ -2656,7 +2674,7 @@ impl MediaChannels {
         state.target_status(&mut status, true, now);
         status.set("mediaProtected", Json::Bool(true));
         if let Some((_, control)) = &state.control {
-            let _ = control.protected.set(status);
+            let _ = control.close_status.set(status);
         }
         state.revoke_channels(true);
         state.release_capture("desktop_protected");
@@ -5039,6 +5057,16 @@ mod tests {
     }
 
     #[test]
+    fn dropping_frames_keeps_control_but_fences_queued_pixels() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, permit) = hub.test_hold(&[]);
+        drop(frames);
+        assert!(control.lease.live());
+        assert!(permit.write(|| panic!("retired frame reached carrier")).is_err());
+        assert!(control.lease.live());
+    }
+
+    #[test]
     fn visibility_sequences_fence_old_frames_and_expire_without_renewal() {
         let hub = MediaChannels::new(Fixture, Fixture);
         let (control, frames, permit) = hub.test_hold(&[]);
@@ -5207,7 +5235,7 @@ mod tests {
         let (control, frames, permit) = hub.test_hold(&[]);
         paint_for_input(&hub);
         hub.protect();
-        let status = control.lease.protected().unwrap();
+        let status = control.lease.close_status().unwrap();
         assert_eq!(status.str_at("targetState"), Some("protected"));
         assert_eq!(status.bool_at("mediaProtected"), Some(true));
         assert_eq!(status.str_at("windowId"), Some(window_id(WINDOW).as_str()));
@@ -5444,10 +5472,13 @@ mod tests {
         paint_sample(2_000_000, 2_000_000);
         let state = control.reply(&response("ping")).unwrap().unwrap();
         assert_eq!(state.str_at("state"), Some("VIEWING"));
-        assert!(state.get("inputPaused").is_none());
-        assert_eq!(state.bool_at("inputReady"), Some(true));
+        assert_eq!(state.str_at("inputPaused"), Some("local_input"));
+        assert_eq!(state.bool_at("inputReady"), Some(false));
+        assert_eq!(control.reply(&recovered_claim()).unwrap().unwrap().str_at("error"), Some("local_input"));
+        let mut deliberate = recovered_claim();
+        deliberate.set("activate", true.into());
         assert_eq!(
-            control.reply(&recovered_claim()).unwrap().unwrap().str_at("type"),
+            control.reply(&deliberate).unwrap().unwrap().str_at("type"),
             Some("acquired")
         );
         backend.state.store(4, Ordering::Release);

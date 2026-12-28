@@ -78,7 +78,17 @@ fn registered_relay_live() {
     std::thread::sleep(Duration::from_millis(200));
 }
 
+// Only the service thread enqueues. Holding a ticket until dequeue caps
+// media independently while retaining FIFO order with attach/close records.
+fn video_ticket(video: &Arc<()>) -> io::Result<Arc<()>> {
+    if Arc::strong_count(video) > VIDEO_CAPACITY {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(video.clone())
+}
+
 struct Outbound {
+    _video: Option<Arc<()>>,
     record: Json,
     permit: Option<DeliveryPermit>,
 }
@@ -100,6 +110,34 @@ impl Drop for FrameRoute {
 }
 
 const QUEUE_CAPACITY: usize = 16;
+const CONTROL_RESERVE: usize = 48;
+const VIDEO_CAPACITY: usize = 4;
+
+#[derive(Default)]
+struct LinkHealth {
+    probing: Option<std::time::Instant>,
+    events: std::collections::VecDeque<(std::time::Instant, &'static str, u64)>,
+}
+
+impl LinkHealth {
+    fn record(&mut self, reason: &'static str, ms: u64) {
+        while self.events.len() >= 128
+            || self
+                .events
+                .front()
+                .is_some_and(|e| e.0.elapsed() > Duration::from_secs(60))
+        {
+            self.events.pop_front();
+        }
+        self.events
+            .push_back((std::time::Instant::now(), reason, ms));
+    }
+}
+
+fn renew_due(now: u64, bound: u64, ttl: u64) -> bool {
+    bound.saturating_sub(now) <= (ttl / 2).min(600) && now.saturating_add(ttl) > bound
+}
+
 const WRITER_STOP_POLL: Duration = Duration::from_millis(50);
 const BACKPRESSURE_SLEEP_MS: u64 = 10;
 
@@ -109,6 +147,8 @@ pub(crate) struct RelayTask {
     host: String,
     inbox: std::sync::mpsc::Receiver<Json>,
     outbox: std::sync::mpsc::SyncSender<Outbound>,
+    video: Arc<()>,
+    health: LinkHealth,
     alive: Arc<ChannelLease>,
     pub pair_ack: Option<(String, Json)>,
     renewals: std::collections::BTreeMap<String, u64>,
@@ -127,7 +167,7 @@ impl RelayTask {
         use crate::relay_client::{Client, FileCounters};
 
         let (inbound, inbox) = mpsc::sync_channel(QUEUE_CAPACITY);
-        let (outbox, outbound) = mpsc::sync_channel::<Outbound>(QUEUE_CAPACITY);
+        let (outbox, outbound) = mpsc::sync_channel::<Outbound>(QUEUE_CAPACITY + CONTROL_RESERVE);
         let link = Self {
             client: Client::new(origin.into(), host.into(), FileCounters(Default::default())),
             origin: origin.into(),
@@ -137,6 +177,8 @@ impl RelayTask {
             alive: Arc::new(ChannelLease::new()),
             pair_ack: None,
             renewals: BTreeMap::new(),
+            video: Arc::default(),
+            health: LinkHealth::default(),
         };
         (link, inbound, move |timeout| {
             let message = outbound
@@ -156,7 +198,7 @@ impl RelayTask {
         use std::sync::mpsc;
         let client = Client::new(origin.clone(), host.clone(), FileCounters(counters));
         let auth = client.auth(&encode(&credential));
-        let (to_worker, outbound) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (to_worker, outbound) = mpsc::sync_channel(QUEUE_CAPACITY + CONTROL_RESERVE);
         let (inbound, to_service) = mpsc::sync_channel(QUEUE_CAPACITY);
         let alive = Arc::new(ChannelLease::new());
         let worker_alive = alive.clone();
@@ -175,7 +217,9 @@ impl RelayTask {
             outbox: to_worker,
             alive,
             pair_ack: None,
-            renewals: std::collections::BTreeMap::new(),
+            renewals: BTreeMap::new(),
+            video: Arc::default(),
+            health: LinkHealth::default(),
         })
     }
 
@@ -190,16 +234,76 @@ impl RelayTask {
             .try_send(Outbound {
                 record,
                 permit: None,
+                _video: None,
             })
             .is_ok()
     }
 
+    // Use an already-authorized binding as a round-trip probe, never extend
+    // its lifetime. This works with older relays and never renews input.
+    pub fn probe_route(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) {
+        if self.health.probing.is_some() || !self.client.is_ready() {
+            return;
+        }
+        for (slot, bound) in &self.renewals {
+            let Some(end) = mobile.relay_deadline(slot) else {
+                continue;
+            };
+            let ttl = end.min(*bound).saturating_sub(now).min(28800);
+            if ttl > 0
+                && self.send(Json::Array(vec![
+                    Json::from("bind"),
+                    Json::from(slot.as_str()),
+                    Json::Int(ttl as i64),
+                ]))
+            {
+                self.health.probing = Some(std::time::Instant::now());
+                self.health.record("route_probe", 0);
+                break;
+            }
+        }
+    }
+
+    pub fn observed_reply(&mut self) {
+        if let Some(at) = self.health.probing.take() {
+            self.health
+                .record("host_reply", at.elapsed().as_millis() as u64);
+        }
+    }
+
+    pub fn probe_expired(&mut self) -> bool {
+        if self
+            .health
+            .probing
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
+        {
+            self.health.record("host_timeout", 10000);
+            self.health.probing = None;
+            return true;
+        }
+        false
+    }
+
     pub fn poll_media(&mut self) -> bool {
         let outbox = &self.outbox;
+        let video = &self.video;
+        let health = &mut self.health;
         self.client
             .poll_media(|record, permit| {
+                let ticket = if permit.is_some() {
+                    Some(
+                        video_ticket(video)
+                            .inspect_err(|_| health.record("frames_backpressure", 0))?,
+                    )
+                } else {
+                    None
+                };
                 outbox
-                    .try_send(Outbound { record, permit })
+                    .try_send(Outbound {
+                        record,
+                        permit,
+                        _video: ticket,
+                    })
                     .map_err(|_| io::ErrorKind::WouldBlock.into())
             })
             .is_ok()
@@ -266,7 +370,7 @@ impl RelayTask {
                 return false;
             };
             let ttl = end.saturating_sub(now).min(28800);
-            if bound.saturating_sub(now) <= (ttl / 2).min(600) && now.saturating_add(ttl) > *bound {
+            if renew_due(now, *bound, ttl) {
                 *bound = now.saturating_add(ttl);
                 outbound.push(Json::Array(vec![
                     Json::from("bind"),
@@ -376,7 +480,7 @@ fn write_outbound(
     mut send: impl FnMut(&Json) -> io::Result<()>,
 ) -> io::Result<()> {
     while alive.live() {
-        let Outbound { record, permit } = match outbound.recv_timeout(WRITER_STOP_POLL) {
+        let Outbound { record, permit, .. } = match outbound.recv_timeout(WRITER_STOP_POLL) {
             Ok(record) if alive.live() => record,
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1198,6 +1302,7 @@ mod tests {
             .send(Outbound {
                 record: frame.clone(),
                 permit: None,
+                _video: None,
             })
             .ok()
             .unwrap();
@@ -1207,4 +1312,55 @@ mod tests {
         writer_stopped.try_recv().unwrap();
         assert_eq!(delivered.expect("outbox stalled during receive"), frame);
     }
+}
+
+#[test]
+fn video_saturation_reserves_ordered_control_capacity() {
+    let (link, _, receive) = RelayTask::test_link("fixture", "host");
+    for _ in 0..VIDEO_CAPACITY {
+        assert!(link
+            .outbox
+            .try_send(Outbound {
+                record: Json::from("video"),
+                _video: Some(video_ticket(&link.video).unwrap()),
+                permit: None,
+            })
+            .is_ok());
+    }
+    assert_eq!(
+        video_ticket(&link.video).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    for _ in 0..QUEUE_CAPACITY {
+        assert!(link.send(Json::from("queued")));
+    }
+    assert!(link.send(Json::from("control")));
+    for _ in 0..VIDEO_CAPACITY {
+        assert_eq!(receive(Duration::ZERO).0.as_str(), Some("video"));
+    }
+    assert!(video_ticket(&link.video).is_ok());
+    for _ in 0..QUEUE_CAPACITY {
+        assert_eq!(receive(Duration::ZERO).0.as_str(), Some("queued"));
+    }
+    assert_eq!(receive(Duration::ZERO).0.as_str(), Some("control"));
+}
+
+#[test]
+fn route_probe_is_single_shot_and_does_not_extend_slots() {
+    let (mut link, _, _) = RelayTask::test_link("fixture", "host");
+    link.health.probing = Some(std::time::Instant::now() - Duration::from_secs(6));
+    assert!(!link.probe_expired());
+    link.observed_reply();
+    assert!(link.health.probing.is_none());
+    link.health.probing = Some(std::time::Instant::now() - Duration::from_secs(10));
+    assert!(link.probe_expired());
+    assert!(!link.probe_expired());
+    assert!(!renew_due(100, 701, 28800));
+    assert!(renew_due(100, 700, 28800));
+    assert!(renew_due(100, 110, 20));
+    assert!(!renew_due(100, 120, 20));
+    for _ in 0..200 {
+        link.health.record("host_reply", 1);
+    }
+    assert_eq!(link.health.events.len(), 128);
 }

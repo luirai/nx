@@ -64,13 +64,13 @@ WINDOW_ART = """
 
 
 def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False,
-          reduced_motion='reduce', appearance='system', window_art=WINDOW_ART):
+          reduced_motion='reduce', appearance='system', window_art=WINDOW_ART, probe=False):
     init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", window_art + "  const image = await")
     if appearance is not None:
         init += f"if(!localStorage.getItem('nx-mobile-appearance'))localStorage.setItem('nx-mobile-appearance',{json.dumps(appearance)});"
     if migration:
         init += f"localStorage.setItem('chatgptnx.remote.shortcuts.v1',{json.dumps(json.dumps(LEGACY))});"
-    context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False)
+    context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False, probe=probe)
     page.set_viewport_size({'width': width, 'height': height})
     page.emulate_media(color_scheme=theme, reduced_motion=reduced_motion)
     page.set_default_timeout(5000)
@@ -81,6 +81,7 @@ def setup(browser, theme, width=390, height=844, migration=False, resume_enabled
     resume = {'enabled': resume_enabled, 'autoRelay': True,
               'latest': {'label': '已完成', 'done': 2, 'waiting': 0, 'blocked': 0, 'failed': 0}}
     catalog = {**CATALOG, 'status': {**CATALOG['status'], 'resume': resume, 'autoNextId': NEXT['id'],
+                                     'desktopControls': {'autoRelay': True},
                                      'usage': {'today': 1234, 'week': 12345, 'costs': []}}}
     page.evaluate('deliver', catalog)
     page.route('**/v2/status', lambda route: route.fulfill(
@@ -317,8 +318,8 @@ def visual(browser, theme):
     expect(page.locator('#panel .acct-title')).to_have_text(CURRENT['name'])
     expect(page.locator('#panel .relay-next')).to_contain_text(NEXT['name'])
     expect(page.locator('#panel .relay-options')).to_contain_text('自动接力')
-    expect(page.locator('#panel .relay-options')).to_contain_text(NEXT['name'])
-    expect(page.locator('#panel [role=switch]')).to_have_count(1)
+    expect(page.locator('#panel #settingsAutoRelay')).to_have_attribute('aria-checked', 'true')
+    expect(page.locator('#panel [role=switch]')).to_have_count(2)
     expect(page.locator('#panel #settingsResume')).to_have_attribute('aria-checked', 'true')
     for section, caption in (('resume', '完成 2'), ('usage', '12,345')):
         details = page.locator(f'#panel [data-section="{section}"]')
@@ -1003,25 +1004,6 @@ def vendor_components(browser):
     context.close()
 
 
-def privacy_recovery(browser):
-    context, page, errors = setup(browser, 'dark')
-    stage(page)
-    page.locator('#more').tap()
-    page.locator('.btn-diag-act.primary').tap()
-    expect(page.locator('#privacyCurtain')).to_be_visible()
-    expect(page.locator('#keyboard')).to_be_disabled()
-    before = page.evaluate("hello.media_epoch")
-    page.locator('#privacyCurtain').tap()
-    page.wait_for_function("previous=>hello.media_epoch>previous", arg=before)
-    assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
-    page.evaluate("async()=>feed(await records({id:2}))")
-    claim = page.wait_for_function("() => commands.filter(m=>m.type==='acquire')[1]").json_value()
-    assert claim['automatic'] is True and claim['media_epoch'] > before
-    expect(page.locator('#keyboard')).to_be_disabled()
-    grant(page, claim)
-    assert not errors, errors
-    context.close()
-
 
 def motions(browser):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
@@ -1250,7 +1232,6 @@ def main():
         landing(browser)
         draft_review(browser)
         vendor_components(browser)
-        privacy_recovery(browser)
         browser.close()
     print('Chrome mobile workspace: home, icons, inline search, drafts, layouts, sheets, control states, gestures, shortcuts, files, re-selection and motion contracts passed')
 

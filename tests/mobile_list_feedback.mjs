@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 // Evaluate only the list event handler, with local view spies. No startup,
 // transport, credentials, browser, real timers or application actions.
 const source=readFileSync(new URL('../src/ui/remote-mobile/app.js',import.meta.url),'utf8').replaceAll('\r\n','\n');
+const permission=source.slice(source.indexOf('let controllable='),source.indexOf('let generation='));
 const start=source.indexOf('  let overflow='),end=source.indexOf('  const opened=',start);
 assert.ok(start>0&&end>start);
 console.log('app.js LF SHA-256',createHash('sha256').update(source).digest('hex'));
@@ -18,19 +19,26 @@ function view(write=true){
   const state={renders:0,opens:0,rows:0,hint:'',clears:0};
   const elements=new Map();
   const $=name=>{
-    if(!elements.has(name))elements.set(name,{hidden:false,classList:{add(){}},hasAttribute:key=>key==='aria-busy'&&state.refreshing});
+    if(!elements.has(name))elements.set(name,{hidden:false,classList:{add(){},contains(){return false}},hasAttribute:key=>key==='aria-busy'&&state.refreshing});
     return elements.get(name);
   };
   const s={};
-  const env={s,ws:s,$,showWorkspace(){},clearPill(){},scheduleLifecycle(){},current:()=>true,listRequests:{failed(){},reset(){}},document:{hidden:false},ownership:null,Date:{now:()=>now},received:0,online:false,last:null,checking:false,
+  const env={s,ws:s,probe:null,$,showWorkspace(){},clearPill(){},scheduleLifecycle(){},current:()=>true,listRequests:{failed(){},reset(){}},document:{hidden:false},ownership:null,Date:{now:()=>now},received:0,online:false,last:null,checking:false,
     stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(){},
     note(text){if(text){state.hint=text;state.renders++}},
     win:{forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
          message(m){state.renders++;state.hint=m.note||'';state.rows=m.windows.length}}};
-  runInNewContext(source.slice(start,end),env,{timeout:500});
+  runInNewContext(permission+source.slice(start,end),env,{timeout:500});
   return {state,emit:m=>s.onmessage({data:JSON.stringify(m)}),advance:ms=>now+=ms,
-    disabled:()=>$('#permission').hidden&&state.rows===0};
+    access:()=>$('#permission').textContent,
+    disabled:()=>$('#permission').textContent!=='可控制'&&state.rows===0};
 }
+test('device permission follows the approved session and available windows',()=>{
+  for(const [write,label] of [[true,'可控制'],[false,'只读'],[null,'暂不可控']]){
+    const v=view(write);v.emit(ready);assert.equal(v.access(),label);
+    v.emit(large);assert.notEqual(v.access(),'可控制');
+  }
+});
 test('first overflow recovers when a normal list arrives at the same revision',()=>{
   const v=view();v.emit(large);assert.ok(v.disabled());
   v.emit({...ready,status:undefined});assert.ok(v.disabled());

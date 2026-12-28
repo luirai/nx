@@ -4,6 +4,28 @@ import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV_
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 
+// Each axis uses the same optical radius, Gaussian crest and travel phase.
+function dotWave(ink,{center,gap,pairs,cross,sign,position,phase=0,scale=1,horizontal=false}){
+  for(let i=-pairs-1;i<=pairs+1;i++){
+    const u=i+phase%1;
+    if(Math.abs(u)>pairs+.45)continue;
+    const taper=Math.max(0,1-Math.abs(u)/pairs)**1.12;
+    const along=center+u*gap;
+    if(horizontal&&Math.abs(along-center)<24)continue;
+    const lift=position==null?0:Math.exp(-.5*((along-position)/(gap*1.24))**2);
+    const normal=cross+sign*lift*6*scale;
+    ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
+    ink.beginPath();
+    ink.arc(horizontal?along:normal,horizontal?normal:along,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
+    ink.fill();
+  }
+}
+
+export function wheelGain(speed){
+  const v=Math.min(3,Math.abs(speed));
+  return 2.4+6.6*v*v/(.65+v*v);
+}
+
 // Presentation only: never delay cursor packets on painting or a layout read.
 function padFeedback(){
   const edges=[...document.querySelectorAll('.edge-wheel')].map(canvas=>({
@@ -13,7 +35,15 @@ function padFeedback(){
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   let width=0,height=0,position=0,goal=0,side,frame=0,last=0;
   const work=$('#work');
-  let pairs=5;
+  let pairs=5,phase=0,contact=0;
+  const zoom=$('#zoomWave'),pen=zoom.getContext('2d');
+  let zoomWidth=0,zoomPosition=0,zoomGoal=0,zoomPhase=0;
+  function scrub(dx){
+    if(!zoomWidth)return;
+    zoomGoal=zoomWidth/2+Math.tanh(dx/(zoomWidth*.56))*zoomWidth*.4;
+    zoomPhase=dx/32;
+    if(!frame)frame=requestAnimationFrame(paint);
+  }
   function fitLeftRail(edge){
     const r=parseFloat(getComputedStyle(work,'::before').borderTopLeftRadius);
     if(!r||!height)return;
@@ -43,18 +73,17 @@ function padFeedback(){
       ink.clearRect(0,0,width,height);
       if(!gap)continue;
       const active=!reduced.matches&&name===side;
-      for(let i=-pairs;i<=pairs;i++){
-        const taper=(1-Math.abs(i)/pairs)**1.12;
-        const y=center+i*gap;
-        const distance=(y-position)/gap;
-        const lift=active?Math.exp(-.5*distance*distance):0;
-        ink.fillStyle='rgba(24,24,24,'+(.13+.48*taper+.26*lift)+')';
-        ink.beginPath();
-        ink.arc(x,y,scale*(1.4+4.1*taper)*(1+.22*lift)/2,0,2*Math.PI);
-        ink.fill();
-      }
+      dotWave(ink,{center,gap,pairs,cross:x,scale,sign:name==='left'?1:-1,
+        position:active?position:null,phase:active?phase:0});
     }
-    if(position!==goal)frame=requestAnimationFrame(paint);
+    if(zoomWidth&&pen){
+      const diff=zoomGoal-zoomPosition;
+      zoomPosition+=reduced.matches||Math.abs(diff)<.1?diff:diff*(1-Math.exp(-dt/38));
+      pen.clearRect(0,0,zoomWidth,26);
+      dotWave(pen,{center:zoomWidth/2,gap:zoomWidth/22,pairs:10,cross:14,sign:-1,
+        position:reduced.matches?null:zoomPosition,phase:reduced.matches?0:zoomPhase,horizontal:true});
+    }
+    if(position!==goal||zoomPosition!==zoomGoal)frame=requestAnimationFrame(paint);
   }
   function drawTicks(edge,y=0){
     // The contact is measured from the canvas top, independent of where a
@@ -62,13 +91,19 @@ function padFeedback(){
     const {center,gap}=edges.find(e=>e.side===edge)||edges[0];
     const half=gap*pairs;
     goal=center+Math.max(-half,Math.min(half,y-center));
-    if(edge!==side||!edge)position=goal;
+    if(edge!==side||!edge){position=goal;phase=0}
+    else phase+=(y-contact)/36;
+    contact=y;
     side=edge;
     if(!frame)frame=requestAnimationFrame(paint);
   }
   reduced.addEventListener('change',()=>{if(!frame)frame=requestAnimationFrame(paint)});
   const observer=new ResizeObserver(()=>{
     const dpr=Math.min(3,devicePixelRatio||1);
+    zoomWidth=zoom.clientWidth;
+    zoom.width=Math.round(zoomWidth*dpr);zoom.height=Math.round(26*dpr);
+    pen?.setTransform(dpr,0,0,dpr,0,0);
+    zoomGoal=zoomPosition=zoomWidth/2;
     width=edges[0].canvas.clientWidth;height=edges[0].canvas.clientHeight;
     // The keyboard and shortcut row can leave just 24px for the rail.
     const compact=!$('#kbdSheet').inert&&height<78;
@@ -76,7 +111,7 @@ function padFeedback(){
     const gap=Math.min(15,height/(compact?2*pairs+2:13));
     for(const edge of edges){
       const {canvas,ink}=edge,left=edge.side==='left';
-      edge.x=left?15:width-15;edge.center=height/2;edge.gap=gap;
+      edge.x=left?22:width-22;edge.center=height/2;edge.gap=gap;
       if(left)fitLeftRail(edge);
       edge.scale=compact?Math.min(1,edge.gap/7):1;
       canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
@@ -86,7 +121,7 @@ function padFeedback(){
   });
   observer.observe(edges[0].canvas);
   observer.observe(work);
-  return {drawTicks};
+  return {drawTicks,scrub};
 }
 
 export function viewport(send,discardMove,release,inputLease,changed,capabilities=()=>({})){
@@ -114,17 +149,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const box=area.getBoundingClientRect();
     const scale=Number(work.style.getPropertyValue('--split-preview-scale'));
     if(!scale||scale===1)return box;
-    // During split preview keep the media viewport at its committed geometry.
-    const horizontal=getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+    // Only the portrait elastic gesture has a transformed preview.
     const width=box.width/scale,height=box.height/scale;
-    const left=box.left+(horizontal?0:(box.width-width)/2);
-    const top=box.top+(horizontal?(box.height-height)/2:0);
+    const left=box.left+(box.width-width)/2,top=box.top;
     return {width,height,left,top,right:left+width,bottom:top+height};
   }
   function bounds(a=padRect(),source=meta){
     const [w,h]=source?.size||[16,10];
     const k=Math.min(a.width/w,a.height/h);
-    return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
+    return {box:a,cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
   function geometry(){
     const box=padRect();
@@ -165,14 +198,16 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const running=aspectMotion;
     aspectMotion=null;
     for(const animation of running?.animations||[])animation.cancel();
+    if(running)$('#bar').dispatchEvent(new Event('seamlayout'));
   }
   function frameAspect(ratio,smooth){
     if(work.style.getPropertyValue('--frame-aspect')===ratio)return;
+    $('#bar').dispatchEvent(new Event('seamcancel'));
     const flip=smooth&&!reduceMotion.matches&&!full;
     const first=flip&&aspectSurfaces.map(node=>node.getBoundingClientRect());
     stopAspectMotion();
     work.style.setProperty('--frame-aspect',ratio);
-    if(!first)return;
+    if(!first){$('#bar').dispatchEvent(new Event('seamlayout'));return}
     const running=aspectMotion={pad:area.getBoundingClientRect()};
     const last=aspectSurfaces.map(node=>node.getBoundingClientRect());
     running.animations=aspectSurfaces.map((node,i)=>{
@@ -185,10 +220,12 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
         {translate:'0px 0px',scale:'1',transformOrigin:'0 0'}
       ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
     }).filter(Boolean);
+    $('#bar').dispatchEvent(new Event('seamlayout'));
     Promise.allSettled(running.animations.map(animation=>animation.finished)).then(()=>{
-      if(aspectMotion===running){aspectMotion=null;resizeView()}
+      if(aspectMotion===running){stopAspectMotion();resizeView()}
     });
   }
+  for(const name of ['blur','orientationchange','resize'])addEventListener(name,stopAspectMotion);
   reduceMotion.addEventListener('change',()=>{if(reduceMotion.matches&&aspectMotion){stopAspectMotion();draw()}});
   let awaitingEdit,followed,transition,focusTimer;
   function cancelFollow(){
@@ -196,7 +233,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(transition)cancelAnimationFrame(transition.id);
     awaitingEdit=followed=transition=null;
   }
-  function animateFocus(target){
+  function animateFocus(target,springBack=false){
     if(transition)cancelAnimationFrame(transition.id);
     const b=bounds();
     if(!b.w||!b.h)return;
@@ -209,7 +246,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     function tick(now){
       if(transition!==anim)return;
       const t=reduceMotion.matches?1:clamp((now-anim.start)/(target?245:190),1);
-      const k=1-(1-t)**3,box=bounds();
+      const k=springBack&&t<1?1-(1+8*t)*Math.exp(-8*t):1-(1-t)**3,box=bounds();
       zoom=t===1?goal:fromZoom+(goal-fromZoom)*k;
       x=(fromX+(stopX-fromX)*k)*box.w;
       y=(fromY+(stopY-fromY)*k)*box.h;
@@ -335,18 +372,55 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
     cursor.toggleAttribute('hidden',!controlled||meta?.overlay!==true);
   }
-  function draw(){
-    const b=bounds();
+  let scrubbed=false,anchor,hideZoom,panFrame,exitZoom;
+  function stopPan(){
+    cancelAnimationFrame(panFrame);
+    panFrame=0;
+  }
+  const lens={
+    get ready(){return !!meta&&!aspectMotion&&!full},
+    get zoomed(){return zoom>1},
+    start(){
+      stopPan();cancelFollow();clearTimeout(hideZoom);
+      const b=bounds(),[u,v]=ratios({x:px,y:py});
+      anchor={b,u,v,x,y,zoom};
+      scrubbed=true;
+      return zoom;
+    },
+    set(value,dx){
+      feedback?.scrub(dx);
+      const a=anchor;
+      zoom=value;
+      x=a.x+(.5-a.u)*(zoom-a.zoom)*a.b.w;
+      y=a.y+(.5-a.v)*(zoom-a.zoom)*a.b.h;
+      const label=zoom.toFixed(1)+'×';
+      if(split.dataset.zoom!==label)split.dataset.zoom=label;
+      draw(a.b);
+    },
+    finish(){
+      anchor=null;
+      hideZoom=setTimeout(()=>delete split.dataset.zoom,450);
+      if(zoom<=1.06)this.restore();
+    },
+    restore(){
+      stopPan();cancelFollow();
+      scrubbed=false;
+      if(zoom>1)track.dispatchEvent(new Event('zoomrestore'));
+      if(split.dataset.zoom)split.dataset.zoom='1.0×';
+      animateFocus(null,true);
+    }
+  };
+  function draw(b=bounds()){
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
     if(plane.style.width!==b.w+'px'||plane.style.height!==b.h+'px')
       Object.assign(plane.style,{width:b.w+'px',height:b.h+'px'});
     drawMedia(b);
-    if(changed)changed(geometry());
+    if(changed)changed(geometryAt(b.box,b,zoom,x,y));
   }
   function drawMedia(b=bounds()){
     const left=x+b.w*precisionOffset(anchorX,panX),top=y+b.h*precisionOffset(anchorY,panY);
-    plane.style.transform='translate(-50%,-50%) translate('+left+'px,'+top+'px) scale('+displayZoom()+')';
+    plane.style.transform='translate(-50%,-50%) translate3d('+left+'px,'+top+'px,0) scale('+displayZoom()+')';
     reticle.hidden=focusPill.hidden=precision<=1.05;
     reticle.style.setProperty('--focus-strength',Math.min(1,(precision-1)*1.7));
     if(meta)drawPointer(b,left,top);
@@ -372,13 +446,29 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       reticle.style.setProperty('--focus-y',clamp(cy-box.top,box.height)+'px');
     }
   }
-  // Only the part of a relative pointer move beyond the inset travels
-  // through the document. No momentum: reversing immediately moves the
-  // cursor away from the edge. Use the client inset, including title bars.
+  // Keep the tip visible even on a large jump, then ease into the inner 60%.
+  function followCursor(){
+    stopPan();
+    const b=bounds(),[u,v]=ratios({x:px,y:py});
+    function shift(offset,size,ratio){
+      const at=offset+(ratio-.5)*size*zoom;
+      const inset=limit=>Math.max(-limit,Math.min(limit,at));
+      const safe=inset(.48*size),goal=inset(.3*size);
+      return safe-at+(goal-safe)*(reduceMotion.matches?1:.24);
+    }
+    const oldX=x,oldY=y;
+    const dx=shift(x,b.w,u),dy=shift(y,b.h,v);
+    if(!dx&&!dy)return drawPointer();
+    x+=dx;y+=dy;
+    draw(b);
+    if(Math.max(Math.abs(x-oldX),Math.abs(y-oldY))>.1)panFrame=requestAnimationFrame(followCursor);
+  }
+  // Pinch and precision views retain the original edge-only pan.
   function trackPointer(next,travel=next){
     px=next.x;py=next.y;
     const shown=displayZoom();
     if(shown<=1||direct())return drawPointer();
+    if(scrubbed)return followCursor();
     const box=padRect(),b=bounds(box);
     const [sw,sh]=meta.size,[l,t,w,h]=meta.client||[0,0,sw,sh];
     // Non-client margins can be wider than the pointer inset. Continue
@@ -448,7 +538,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function endSwipe(){
-    if(swipe?.edge){
+    if(swipe?.edge&&!scrolling?.glide){
       delete track.dataset.edgeScroll;
       feedback?.drawTicks();
     }
@@ -473,6 +563,16 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   const views=new Map();
   function remember(){
     if(!meta?.viewId)return;
+    stopPan();
+    if(work.classList.contains('split-dragging'))$('#bar').dispatchEvent(new Event('seamcancel'));
+    if(scrubbed){
+      const from=plane.style.transform;
+      scrubbed=false;zoom=1;x=y=0;
+      drawMedia();
+      if(!reduceMotion.matches)exitZoom=plane.animate([{transform:from},{transform:plane.style.transform}],
+        {duration:190,easing:'cubic-bezier(.22,.7,.18,1)'});
+      delete split.dataset.zoom;
+    }
     unfollow(false);
     cancel();
     const b=bounds();
@@ -482,6 +582,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function reset(clear=true){
     if(clear)views.clear();
+    stopPan();scrubbed=false;delete split.dataset.zoom;
     cancelFollow();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;
     stopAspectMotion();work.style.removeProperty('--frame-aspect');
@@ -499,6 +600,9 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
   }
   function stopScroll(){
+    if(scrolling?.edge){
+      delete track.dataset.edgeScroll;feedback?.drawTicks();
+    }
     cancelAnimationFrame(scrollFrame);scrollFrame=0;scrolling=null;
   }
   function flushScroll(now){
@@ -506,11 +610,17 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const s=scrolling;
     if(!s||!controlled||s.lease!==inputLease()||document.hidden)return stopScroll();
     if(s.glide){
-      const dt=Math.max(0,Math.min(34,now-s.glide.time));
-      const decay=Math.exp(-dt/130);
-      s.pending+=s.glide.velocity*130*(1-decay)*5;
+      if(now-s.glide.time>120||now>s.glide.until)return stopScroll();
+      const dt=Math.max(0,now-s.glide.time);
+      const decay=Math.exp(-dt/185);
+      const travel=s.glide.velocity*185*(1-decay);
+      s.pending=Math.max(-480,Math.min(480,s.pending+travel*s.glide.gain));
+      if(s.edge)feedback?.drawTicks(s.edge,s.y+=travel);
       s.glide.velocity*=decay;s.glide.time=now;
-      if(Math.abs(s.glide.velocity)<.045||now>=s.glide.until)s.glide=null;
+      if(Math.abs(s.glide.velocity)<.035){
+        s.glide=null;
+        if(s.edge){delete track.dataset.edgeScroll;feedback?.drawTicks()}
+      }
     }
     const unit=s.fine?1:120;
     const amount=Math.sign(s.pending)*Math.min(4*120/unit,Math.floor(Math.abs(s.pending)/unit));
@@ -525,14 +635,17 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function scrollMove(y,previous,time,axis){
     const d=y-previous;
     if(!d||!authorized())return;
-    const s=scrolling??={lease:gestureLease,fine:capabilities().fineWheel===true,axis,pending:0,velocity:0,at:time};
-    const elapsed=time-s.at;
-    const speed=Math.max(-1.65,Math.min(1.65,d/Math.max(12,elapsed)));
-    if(Math.sign(s.velocity)!==Math.sign(d)){
-      s.pending=0;s.velocity=speed;
-    }else s.velocity=elapsed>85?speed:.68*s.velocity+.32*speed;
+    const s=scrolling??={lease:gestureLease,fine:capabilities().fineWheel===true,axis,edge:swipe?.edge,pending:0,velocity:0,at:start.timeStamp,samples:[]};
+    const elapsed=Math.max(5,time-s.at);
+    if(Math.sign(s.velocity)!==Math.sign(d))s.pending=0;
+    if(Math.sign(s.velocity)!==Math.sign(d)||elapsed>100)s.samples.length=0;
+    s.samples.push({time,d,elapsed});
+    while(s.samples[0].time<time-85)s.samples.shift();
+    const speed=s.samples.reduce((total,p)=>total+p.d,0)/s.samples.reduce((total,p)=>total+p.elapsed,0);
+    s.velocity=Math.max(-2.5,Math.min(2.5,speed));
     s.at=time;
-    s.pending=Math.max(-480,Math.min(480,s.pending+d*5));
+    if(s.edge)s.y=y-swipe.edgeTop;
+    s.pending=Math.max(-480,Math.min(480,s.pending+d*(s.edge?wheelGain(speed):5)));
     if(!scrollFrame)flushScroll(performance.now());
   }
   function liftScroll(time){
@@ -540,7 +653,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!s)return;
     if(!reduceMotion.matches&&time-s.at<85&&Math.abs(s.velocity)>.23){
       const now=performance.now();
-      s.glide={velocity:s.velocity*.68,time:now,until:now+450};
+      s.glide={velocity:s.velocity*.75,gain:s.edge?wheelGain(s.velocity):5,time:now,until:now+760};
       if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
     }
   }
@@ -578,6 +691,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function down(e){
     syncMode();
     hint.classList.remove('show');
+    stopPan();
     const pad=e.currentTarget===track&&!full;
     if(fingers.size>=2)return cancel();
     const secondary=e.button===2&&e.pointerType==='mouse';
@@ -616,8 +730,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
       const right=$('#edgeWheel').getBoundingClientRect();
       edgeTop=left.top;
-      if(e.clientX<=left.right)edge='left';
-      else if(e.clientX>=right.left)edge='right';
+      if(e.clientX>=16&&e.clientX<=left.right)edge='left';
+      else if(e.clientX<=innerWidth-16&&e.clientX>=right.left)edge='right';
     }
     swipe={line:e.clientY,edge,edgeTop};
     gestureLease=controlled&&inputLease();
@@ -783,6 +897,14 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     target.onpointercancel=target.onlostpointercapture=e=>{if(fingers.has(e.pointerId))cancel()};
   }
   addEventListener('blur',cancel);
+  addEventListener('pagehide',stopScroll);
+  document.addEventListener('visibilitychange',stopScroll);
+  document.addEventListener('pointercancel',stopScroll,true);
+  // Chrome emits a document leave immediately after lifting a non-hovering finger.
+  document.addEventListener('pointerleave',e=>{
+    if(e.pointerType!=='touch'||e.buttons)stopScroll();
+  });
+  reduceMotion.addEventListener('change',stopScroll);
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
     if(aspectMotion)return;
@@ -801,6 +923,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   addEventListener('resize',()=>{stopAspectMotion();resizeView()});
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
+    if(scrubbed&&!anchor)return trackPointer({x:u,y:v});
     px=u;py=v;drawPointer();
   }
   function control(value){
@@ -811,10 +934,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     controlled=value;
     visibility();
   }
-  return {cancel,reset,remember,correct,control,geometry,preview,typing,frame(m,smooth=false){
+  return {lens,cancel,reset,remember,correct,control,geometry,preview,typing,frame(m,smooth=false){
     const [width,height]=m.size;
     const entering=m.viewId&&m.viewId!==meta?.viewId;
-    if(entering)remember();
+    if(entering){remember();exitZoom?.cancel();exitZoom=null}
     frameAspect(String(width/height),smooth);
     if(entering){
       const saved=views.get(m.viewId);
@@ -866,7 +989,7 @@ function anchorActions(trigger,menu){
   return ()=>{revision++;stop()};
 }
 
-export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
+export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,actor){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
   const sheetStack=$('#sheetStack');
   const selector=$('#pick'),dockRow=$('#inputBar');
@@ -877,7 +1000,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   new MutationObserver(placeControls).observe(page,{attributeFilter:['class']});
   // All sheets share the same divider. Measure after the keyboard closes,
   // even if the editor or a nested dialog was the original entry point.
+  $('#bar').addEventListener('seamlayout',()=>requestAnimationFrame(measureDeck));
   function measureDeck(){
+    if(deck.classList.contains('split-dragging')||$('#bar').getAnimations().some(a=>!a.effect.pseudoElement&&a.playState==='running'))return;
     const row=$('#bar').getBoundingClientRect(),bounds=page.getBoundingClientRect();
     if(!row.width||page.classList.contains('landing')||fullscreen())return;
     const wide=getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()==='1';
@@ -930,6 +1055,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       node.hidden=!node.classList.contains('is-shown');
     }
     sheetStack.style.removeProperty('--sheet-clip');
+    queueMicrotask(()=>{
+      if(!activeMotion)actor.patch({subpage:!!dialog&&dialog.id!=='filmstripTray'});
+    });
   }
   reduced.addEventListener('change',finishMotion);
   function slide(child,parent,exiting,gesture){
@@ -1065,6 +1193,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       while(parents.length>ancestor)goBack();
       return;
     }
+    if(id!=='filmstripTray')actor.patch({subpage:true});
     const outgoing=dialog,root=workspaceOpener||from,nested=!!outgoing;
     if(nested&&!back)parents.push({id:dialog.id,from:opener,returnFocus:from});
     if(nested&&dialog)dialog.dataset.exit=back?'right':'left';
@@ -1165,11 +1294,13 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     d.travel=Math.max(0,d.axis==='x'?dx:dy);
     d.samples.push([time,x,y]);
     d.samples=d.samples.filter(([at])=>time-at<=85);
-    if(!d.paint)d.paint=requestAnimationFrame(()=>{
+    if(!d.paint)d.paint=actor.queue(()=>{
+      if(d!==drag)return;
       d.paint=0;
       const L=Math.min(168,.45*d.height);
       const distance=d.axis==='x'?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
       d.progress=clamp(distance/Math.max(1,d.axis==='x'?d.width:d.height),1);
+      if(d.sheet.id==='filmstripTray'&&d.axis==='y')d.owner=actor.send({type:'sheet_drag',value:d.progress});
       d.sheet.style.transform=childPose(d.progress,d.axis.toUpperCase());
       if(d.axis==='y')d.sheet.style.setProperty('--bar-stretch',Math.min(1,d.travel/72));
       if(d.parent){
@@ -1181,7 +1312,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   function endDrag(commit=false){
     if(!drag)return;
     const d=drag;drag=null;
-    cancelAnimationFrame(d.paint);
+    actor.drop(d.paint);actor.cancel(d.owner);
     if(!d.axis)return;
     d.progress??=0;
     delete d.sheet.dataset.dragging;
@@ -1207,6 +1338,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const speed=(horizontal?x-px:y-py)/Math.max(1,time-at);
     const threshold=horizontal?.30*d.width:Math.min(128,.32*d.height);
     const L=Math.min(168,.45*d.height);
+    d.travel=Math.max(0,travel);
+    const distance=horizontal?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
+    d.progress=clamp(distance/Math.max(1,horizontal?d.width:d.height),1);
     const slope=horizontal?1:L?.68*Math.exp(-d.travel/L):0;
     d.velocity=time-at>100?0:Math.max(-5,Math.min(5,speed*1000*slope/(horizontal?d.width:d.height)));
     suppressClick=d.sheet;
@@ -1252,61 +1386,101 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     close();
     if(show){
       keyboard.toggle(true);
-      if(fullscreen()&&bar.style.top){
-        const keys=$('#kbdSheet').getBoundingClientRect(),dock=bar.getBoundingClientRect();
-        if(dock.left<keys.right&&dock.right>keys.left&&dock.bottom>keys.top)resetDock();
-      }
     }
   };
-  // Drag in offset-parent coordinates. On rotation or keyboard resize restore
-  // the CSS position, so the exit control cannot stay off screen.
-  let dock;
-  function resetDock(){
-    dock=null;
-    for(const side of ['left','top','right'])bar.style.removeProperty(side);
-  }
   const fullscreen=()=>page.matches(':fullscreen,.immersive');
+  let restoreScale,flight,press;
+  reduced.addEventListener('change',()=>{if(reduced.matches)flight?.finish()});
+  addEventListener('orientationchange',()=>flight?.finish());
+  function expand(open){
+    if(open===bar.hasAttribute('data-expanded'))return;
+    bar.toggleAttribute('data-expanded',open);
+    if(!open&&fullscreen()&&!reduced.matches){
+      grip.animate([{opacity:.3,transform:'scaleX(1.8)'},{opacity:1,transform:'none'}],
+        {duration:185,easing:'ease-out'});
+    }
+    grip.setAttribute('aria-expanded',String(open));
+  }
+  function transition(enter){
+    flight?.cancel();
+    if(!enter){
+      page.classList.remove('immersive');
+      restoreScale?.();restoreScale=null;
+    }
+    const finish=()=>{
+      if(enter&&!page.matches('.landing,[hidden]'))page.classList.add('immersive');
+      deck.removeAttribute('data-flight');
+      flight?.cancel();flight=null;
+      measureDeck();
+    };
+    if(reduced.matches||getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()!=='1'){
+      finish();return;
+    }
+    // Keep the right column at its natural width as it leaves the viewport.
+    // The video is fitted by the same ResizeObserver as a live divider drag.
+    const style=getComputedStyle(deck),right=bar.offsetWidth;
+    const start={gridTemplateColumns:style.gridTemplateColumns,paddingLeft:style.paddingLeft,
+      paddingTop:style.paddingTop,paddingRight:style.paddingRight};
+    const end={gridTemplateColumns:deck.clientWidth+'px '+right+'px',paddingLeft:'0px',
+      paddingRight:'0px',paddingTop:'0px'};
+    deck.setAttribute('data-flight','');
+    flight=deck.animate([start,end],{duration:340,easing:'cubic-bezier(.22,.72,.18,1)',
+      direction:enter?'normal':'reverse',fill:'both'});
+    flight.onfinish=finish;
+  }
+  deck.addEventListener('expandview',e=>{
+    restoreScale=e.detail;
+    transition(true);
+  });
+  $('#exitFull').onclick=()=>{
+    expand(false);
+    if(!editor.inert)keyboard.toggle(false);
+    if(document.fullscreenElement===page)document.exitFullscreen().catch(()=>{});
+    else transition(false);
+  };
   let wasFull=fullscreen();
   function syncDock(){
-    const next=fullscreen();
-    if(next===wasFull)return;
-    wasFull=next;
-    resetDock();
+    if(page.matches('.landing,[hidden]')&&flight){
+      flight.cancel();flight=null;deck.removeAttribute('data-flight');
+      restoreScale?.();restoreScale=null;
+    }
+    if(wasFull===fullscreen())return;
+    wasFull=fullscreen();expand(false);
     if(!wasFull){
       unpin?.();unpin=null;
+      if(!editor.inert)keyboard.toggle(false);
+      if(restoreScale&&!flight)transition(false);
       measureDeck();
     }
-    if(!wasFull&&!$('#kbdSheet').inert)keyboard.toggle(false);
   }
   document.addEventListener('fullscreenchange',syncDock);
-  new MutationObserver(syncDock).observe(page,{attributeFilter:['class']});
-  addEventListener('resize',resetDock);
-  if(typeof ResizeObserver==='function')new ResizeObserver(resetDock).observe(deck);
-  grip.oncontextmenu=e=>e.preventDefault();
-  grip.onpointerdown=e=>{
+  new MutationObserver(syncDock).observe(page,{attributeFilter:['class','hidden']});
+  grip.onclick=()=>expand(!bar.hasAttribute('data-expanded'));
+  function suppress(evt){evt.stopImmediatePropagation()}
+  bar.addEventListener('pointerdown',e=>{
+    bar.removeEventListener('click',suppress,true);
     if(!fullscreen()||!e.isPrimary||e.button!==0)return;
-    const parent=bar.offsetParent;
-    if(!parent)return;
-    cancel();
-    grip.setPointerCapture(e.pointerId);
-    dock={id:e.pointerId,x:e.clientX-bar.offsetLeft,y:e.clientY-bar.offsetTop,
-      width:parent.clientWidth-bar.offsetWidth,height:parent.clientHeight-bar.offsetHeight};
-  };
-  grip.onpointermove=e=>{
-    if(dock?.id!==e.pointerId)return;
-    bar.style.right='auto';
-    bar.style.left=clamp(e.clientX-dock.x,dock.width)+'px';
-    bar.style.top=clamp(e.clientY-dock.y,dock.height)+'px';
-  };
-  grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=e=>{
-    if(dock?.id===e.pointerId)dock=null;
-  };
-  $('#full').onclick=async()=>{
-    close(true);
-    if(document.fullscreenElement){await document.exitFullscreen();return}
-    if(page.classList.contains('immersive')){page.classList.remove('immersive');return}
-    try{await page.requestFullscreen()}
-    catch{page.classList.add('immersive')}
-  };
+    press={id:e.pointerId,y:e.clientY};
+    e.target.setPointerCapture(e.pointerId);
+  });
+  bar.addEventListener('pointerup',e=>{
+    if(press?.id!==e.pointerId)return;
+    const dy=e.clientY-press.y;
+    press=null;
+    if(Math.abs(dy)<9)return;
+    expand(dy>0);
+    bar.addEventListener('click',suppress,{capture:true,once:true});
+    setTimeout(()=>bar.removeEventListener('click',suppress,true),350);
+  });
+  bar.addEventListener('pointercancel',()=>press=null);
+  bar.addEventListener('click',e=>{
+    if(e.composedPath().includes($('#fullApps'))||e.target.closest('#floatKeys'))expand(false);
+  });
+  page.addEventListener('pointerdown',e=>{
+    if(!fullscreen()||!bar.hasAttribute('data-expanded')||bar.contains(e.target))return;
+    expand(false);
+    e.stopPropagation();
+  },true);
+  new MutationObserver(()=>expand(false)).observe($('#island'),{attributeFilter:['data-kind']});
   return {close};
 }

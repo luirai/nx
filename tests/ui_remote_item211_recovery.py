@@ -3,14 +3,58 @@ import math
 import sys
 from pathlib import Path
 
+from character_probe import hold_next_switch, seek
 from ui_remote_composer import notify, viewport
 from ui_remote_mobile_phase4 import WINDOW_ART
-from ui_remote_item211 import (BUILD, CATALOG, browser_session, expect, hold_next_switch,
+from ui_remote_item211 import (BUILD, CATALOG, browser_session, expect,
                                montage, pending_switch, setup, shoot, stage)
 
 
 def sample(page):
     return shoot(page).resize((390, 844))
+
+
+def media_cycles(browser, rounds=30):
+    """Measure one fresh attach per isolated tab with the fixture peer on loopback."""
+    times = []
+    for index in range(rounds):
+        ctx, page, errors = setup(browser, 'light')
+        try:
+            stage(page)
+            code = [1001, 1006, 1011, 1013, 4009][index % 5]
+            page.evaluate("""code=>{
+              window.old=ctl;window.begin=performance.now();window.stale=media;
+              window.oldClaim=commands.find(m=>m.type==='acquire');
+              media.onclose({code,side:'frames'});
+              deliver({...oldClaim,type:'acquired',state:'CONTROLLING',leaseId:'retired'});
+              if(!keyboard.disabled||!videoCanvas.hidden||hint.hidden)throw Error('frame not fenced');
+            }""", code)
+            page.wait_for_function('()=>hello.media_epoch===2')
+            page.evaluate("""async()=>{
+              const chunks=await records({id:2,mediaEpoch:1});
+              for(const data of chunks)await stale.onmessage({data});
+              if(!keyboard.disabled||!videoCanvas.hidden)throw Error('retired picture or input');
+              await feed(await records({id:1,epoch:12}));
+              window.paint=performance.now()-begin;
+            }""")
+            page.wait_for_function("()=>commands.filter(m=>m.type==='acquire').length===2")
+            times.append(page.evaluate("""code=>{
+              const claim=commands.filter(m=>m.type==='acquire').at(-1);
+              if(!keyboard.disabled||claim.media_epoch!==2||claim.windowId!=='editor'||!claim.automatic)
+                throw Error('stale lease or wrong claim');
+              deliver({...claim,type:'acquired',state:'CONTROLLING',revision:2,leaseId:'fresh',inputAck:'lease-v1'});
+              if(ctl!==old||keyboard.disabled||videoCanvas.hidden||!hint.hidden||
+                 commands.some(m=>['text','key','tap','leave'].includes(m.type))||
+                 !__nxRemoteDiag.snapshot().some(e=>e.role==='frames'&&e.code===code))
+                throw Error('control recovery or duplicate input');
+              return [paint,performance.now()-begin];
+            }""",code))
+            assert not errors, errors
+        finally:
+            ctx.close()
+    p95 = [round(sorted(values)[math.ceil(rounds*.95)-1]) for values in zip(*times)]
+    print('Synthetic frames-only cycles', rounds, 'P95 ms to paint and control', p95)
+    assert p95[0] <= 3000 and p95[1] <= 5000
 
 
 def proof_timeout(browser):
@@ -56,8 +100,8 @@ def composer(browser, output):
                   const {announcePill}=await import(`/assets/${build}/surface.js?v=${build}`);
                   announcePill({kind:'connection',key:'target',text:'正在恢复窗口操控',persistent:true});
                 }""", BUILD)
-                expect(page.locator('#composerStatus')).to_have_text('正在恢复窗口操控')
-                expect(page.locator('#island[data-bubble]')).to_be_visible()
+                expect(page.locator('#dynamicPill')).to_have_text('正在恢复窗口操控')
+                expect(page.locator('#island[data-peel]')).to_be_visible()
                 for h in (height, ime):
                     viewport(page, h)
                     page.wait_for_timeout(100)
@@ -69,10 +113,10 @@ def composer(browser, output):
                         return Math.max(0,Math.min(a.right,v.right)-Math.max(a.left,v.left))*
                           Math.max(0,Math.min(a.bottom,v.bottom)-Math.max(a.top,v.top));
                       };
-                      return [v.width,b.width,b.left-e.right,
-                        ...[dynamicPill,composerStatus,hint,stateCard,inputUpdate,controlBusy,focusZoom].map(overlap)];
+                      return [v.width,b.width,Math.min(b.bottom-e.top,b.right-e.left,e.bottom-b.top),
+                        document.querySelectorAll("#stateCard,#controlBusy,#inputUpdate").length,...[hint,dynamicPill,focusZoom].map(overlap)];
                     }""")
-                    assert stats[0] > 0 and stats[1] == 40 and abs(stats[2]-8) < .1 and not any(stats[3:]), stats
+                    assert stats[0] > 0 and stats[1] > 40 and stats[2] <= .1 and not any(stats[3:]), stats
                     if width == 390 and h == height:
                         photos.append(sample(page))
                     page.evaluate("""async build=>{
@@ -83,7 +127,7 @@ def composer(browser, output):
             finally:
                 ctx.close()
     montage(photos, output / '01-composer-no-video-overlap.png')
-    print('12 portrait/landscape/IME combinations, zero video intersection')
+    print('12 portrait/landscape/IME combinations, floating pill clears the editor')
 
 
 def switching(browser, output):
@@ -101,7 +145,7 @@ def switching(browser, output):
           ctx.font='26px Segoe UI';ctx.fillText('已完成  72%',60,1000);
         }
         '''
-        ctx, page, errors = setup(browser, 'light', reduced_motion='no-preference', window_art=art)
+        ctx, page, errors = setup(browser, 'light', reduced_motion='no-preference', probe=True, window_art=art)
         try:
             hold_next_switch(page)
             if picker:
@@ -119,20 +163,13 @@ def switching(browser, output):
             page.wait_for_function('()=>heldSwitch')
             assert page.locator('#switchMotion').get_attribute('data-origin') == ('picker' if picker else 'notification')
             for t in phases:
-                page.evaluate("""t=>{
-                  const cue=switchMotion.getAnimations()[0];
-                  for(const a of heldSwitch.animations){
-                    const {delay,duration}=a.effect.getTiming();
-                    if(a!==cue)a.currentTime=delay+duration*t;
-                  }
-                  return new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-                }""", t)
+                seek(page,160+1360*t if picker else 600*t)
                 photos.append(sample(page))
             if not picker:
                 page.evaluate('deliver', dict(request, type='targetSelected', epoch=12))
                 page.evaluate("""async mediaEpoch=>feed(await records({
                   id:1,epoch:12,mediaEpoch,shape:[1200,1400],color:'#305378'}))""", request['media_epoch'])
-                page.evaluate('heldSwitch.artwork.forEach(a=>a.finish())')
+                page.evaluate('heldSwitch.play()')
                 expect(page.locator('#switchStill')).to_be_hidden()
                 page.wait_for_timeout(400)
                 fit = page.evaluate("""()=>{
@@ -162,6 +199,7 @@ def sheets(browser, output):
         page.mouse.down()
         for d in (30, 100, 200):
             page.mouse.move(x, y+d)
+            page.evaluate("()=>new Promise(requestAnimationFrame)")
             displacement = page.locator('#split').bounding_box()['y']-grip['y']
             assert abs(displacement-72*(1-math.exp(-.38*d/72))) < 1, displacement
         page.mouse.up()
@@ -233,3 +271,4 @@ if __name__ == '__main__':
         composer(chrome, folder)
         switching(chrome, folder)
         sheets(chrome, folder)
+        media_cycles(chrome)

@@ -1,58 +1,138 @@
 import {clearPill} from './surface.js?v=__NXV__';
-import {icon} from './icons.js?v=__NXV__';
+import {fileIcon,icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame){
+export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame,actor){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
   const screen=$('screen'),reduced=matchMedia('(prefers-reduced-motion: reduce)');
   const docked=()=>!screen.matches(':fullscreen,.immersive,.landing');
   const ready=()=>available()&&!uncertain&&!!draftSession&&!!draftTarget;
-  // Attachments are per-window, local draft state. The host resolves the actual
-  // filename after collision handling. Never derive a path from a phone filename.
-  const tray=$('attachments');
-  let attachments=[];
-  function renderAttachments(){
-    tray.replaceChildren();
-    tray.hidden=!attachments.length;
-    for(const item of attachments){
-      const row=document.createElement('div');
-      row.className='attachment';
-      const name=document.createElement('span');
-      name.textContent=item.name;
-      name.title=item.name;
-      const remove=document.createElement('button');
-      remove.disabled=!!submitting;
-      remove.type='button';
-      remove.setAttribute('aria-label','移除附件 '+item.name);
-      remove.append(icon('close'));
-      remove.onclick=()=>{
-        if(submitting)return;
-        const hadFocus=document.activeElement===remove;
-        const index=attachments.indexOf(item);
-        transfer.remove(item);
-        transfer.message();
-        attachments=attachments.filter(a=>a!==item);
-        renderAttachments();
-        syncField();
-        if(hadFocus)(tray.children[Math.min(index,attachments.length-1)]?.querySelector('button')||clipButton)
-          .focus({preventScroll:true});
-      };
-      const thumb=document.createElement('div');
-      thumb.className='thumb';
-      thumb.title=item.name;
-      if(item.preview){
-        thumb.append(item.preview);
-        name.className='sr-only';
-      }else thumb.append(icon('file'));
-      thumb.append(name);
-      row.append(thumb,remove);
-      tray.append(row);
+  const tray=$('attachments'),history=$('transferList'),filesSheet=$('filesSheet');
+  // Keep live transfers visible across window changes. An upload receipt can
+  // only auto-insert once, into the same uninterrupted target selection.
+  let attachments=[],sending,preserveFocus=false,selection=0;
+  function action(label,glyph,fn){
+    const b=document.createElement('button');
+    b.type='button';b.setAttribute('aria-label',label);
+    b.append(icon(glyph));b.onclick=fn;
+    return b;
+  }
+  function dismissReceipt(item){
+    item.dismissed=true;
+    item.awaiting=false;
+    pending=pending.filter(entry=>entry.attachment!==item);
+    renderAttachments();syncField();
+  }
+  function progress(item){
+    const b=action('取消 '+item.name,'close',()=>{
+      attachments=attachments.filter(a=>a!==item);
+      transfer.remove(item);
+      renderAttachments();syncField();drain();
+    });
+    b.className='cancel-upload';
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox','0 0 32 32');
+    svg.setAttribute('aria-hidden','true');
+    for(const part of ['base','received']){
+      const ring=document.createElementNS(ns,'circle');
+      for(const [name,value] of Object.entries({cx:16,cy:16,r:14,pathLength:100,class:part}))
+        ring.setAttribute(name,value);
+      svg.append(ring);
     }
+    b.append(svg);item.rings.push(svg.lastChild);
+    return b;
+  }
+  function update(item){
+    for(const ring of item.rings)ring.style.strokeDashoffset=100-Math.max(3,item.percent);
+  }
+  function renderAttachments(){
+    tray.replaceChildren();history.replaceChildren();
+    for(const item of attachments){
+      item.rings=[];
+      for(const parent of [tray,history]){
+        if(parent===tray&&item.reference&&(item.dismissed||item.target!==draftTarget))continue;
+        const row=document.createElement('div'),thumb=document.createElement('div');
+        row.className=parent===tray?'attachment':'file-entry';
+        thumb.className='thumb';
+        if(item.preview){
+          const copy=item.preview.cloneNode();
+          copy.getContext('2d').drawImage(item.preview,0,0);thumb.append(copy);
+        }else{
+          const symbol=fileIcon(item.name);
+          thumb.dataset.kind=symbol.dataset.kind;
+          thumb.append(symbol);
+        }
+        const name=document.createElement('span');
+        name.textContent=name.title=item.name;
+        if(parent===history)row.append(thumb,name);
+        else{
+          if(item.preview)name.className='sr-only';
+          thumb.append(name);row.append(thumb);
+        }
+        if(item.reference&&parent===tray){
+          row.classList.add('complete');
+          const remove=action('移除 '+item.name,'close',()=>dismissReceipt(item));
+          remove.className='remove-receipt';
+          row.append(remove);
+          if(item.trayRing&&!reduced.matches){
+            const ring=item.trayRing;
+            ring.disabled=true;
+            ring.inert=true;
+            row.append(ring);
+            ring.animate([{opacity:1},{opacity:0,transform:'scale(.8)'}],{duration:150,fill:'forwards'})
+              .onfinish=()=>ring.remove();
+          }
+          item.trayRing=null;
+        }else if(item.reference){
+          row.append(action('复制路径 '+item.name,'copy',async()=>{
+            try{await navigator.clipboard.writeText(item.reference);actor.react('wink')}
+            catch{transfer.message('无法访问剪贴板',true)}
+          }),action('输入路径 '+item.name,'insertText',()=>insert(item)));
+        }else{
+          if(item.failed){
+            row.classList.add('failed');
+            row.append(action('重试 '+item.name,'refresh',()=>{
+              item.failed=false;transfer.message();renderAttachments();drain();
+            }));
+          }
+          const ring=progress(item);
+          if(parent===tray)item.trayRing=ring;
+          row.append(ring);
+        }
+        parent.append(row);
+      }
+      update(item);
+    }
+    tray.hidden=!tray.childElementCount;
+  }
+  function insert(item){
+    const text='"'+item.reference+'" ';
+    if(!ready()||!canType()||!validText(text))return false;
+    const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
+    return input('text',text,true,null,{operationId,segmentIndex:0},null,item);
+  }
+  async function drain(){
+    if(sending)return;
+    const item=attachments.find(a=>!a.reference&&!a.failed);
+    if(!item||!transfer.enabled())return;
+    sending=item;
+    const size=item.file.size||1;
+    const current=()=>attachments.includes(item);
+    const ok=await transfer.send(item,current,n=>{item.percent=100*n/size;update(item)});
+    sending=null;
+    if(current()){
+      item.failed=!ok;
+      if(ok)actor.react('happy_arc');
+      if(ok&&item.selection===selection&&!insert(item))item.awaiting=true;
+      renderAttachments();syncField();
+    }
+    drain();
   }
   const picker=$('fileInput'),clipButton=$('files');
-  let picking,reopenDraft=false;
+  let picking;
   function pickerReturned(){
     const token=picking;
     if(!token)return;
@@ -63,11 +143,14 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   addEventListener('focus',pickerReturned);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)pickerReturned()});
-  clipButton.onclick=()=>{
+  $('choosePhoto').onclick=()=>choose('image/*');
+  $('chooseFile').onclick=()=>choose('');
+  function choose(accept){
+    picker.accept=accept;
     if(!ready()||submitting)return;
     if(!transfer.enabled())return transfer.message('当前连接无法发送附件',true);
     // This call must stay synchronous with the trusted tap on mobile browsers.
-    picking={target:draftTarget,session:draftSession,list:attachments};
+    picking={target:draftTarget,session:draftSession};
     // Blur after the tap lands. Blurring on pointerdown can move the button
     // as the visual viewport expands, and keeping focus can reopen the IME.
     field.blur();
@@ -76,16 +159,14 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     picker.click();
   };
   function restoreDraft(){
-    reopenDraft=true;
-    if(sheet.inert&&ready()){toggle(true,false);reopenDraft=false}
-    else if(!sheet.inert)reopenDraft=false;
+    if(sheet.inert)return;
+    filesSheet.querySelector('[data-close]').click();
   }
   function finishPicking(){
     const pending=picking;
     picking=null;
     document.dispatchEvent(new Event('nx-picker-resume'));
-    return pending&&pending.target===draftTarget&&pending.session===draftSession&&
-      pending.list===attachments&&!submitting;
+    return pending&&pending.target===draftTarget&&pending.session===draftSession;
   }
   picker.oncancel=()=>{if(finishPicking())restoreDraft()};
   picker.onchange=()=>{
@@ -94,46 +175,45 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     picker.value='';
     if(!current)return;
     restoreDraft();
+    enqueue(picked);
+  };
+  document.addEventListener('paste',e=>{
+    const picked=Array.from(e.clipboardData?.files||[]);
+    if(!picked.length||!ready()||sheet.inert&&!filesSheet.classList.contains('is-shown'))return;
+    e.preventDefault();enqueue(picked);
+  });
+  function enqueue(picked){
     if(!picked.length)return;
-    const list=attachments;
-    const reason=transfer.validate(picked,list.length);
-    if(reason)return transfer.message(reason,true);
+    const reason=transfer.validate(picked,attachments.filter(a=>!a.reference).length);
+    if(reason){transfer.message(reason,true);if(!sheet.inert)note(reason);return}
     transfer.message();
+    const recent=attachments.filter(a=>a.reference).slice(-20);
+    attachments=attachments.filter(a=>!a.reference||recent.includes(a));
     for(const file of picked){
-      const item={name:file.name,file};
-      list.push(item);
+      const item={name:file.name,file,selection,target:draftTarget,percent:0};
+      attachments.push(item);
       if(file.size<=6*1024*1024&&/^image\/(jpeg|png|webp)$/.test(file.type)&&window.createImageBitmap){
         createImageBitmap(file,{resizeWidth:164,resizeQuality:'medium'}).then(bitmap=>{
           const canvas=document.createElement('canvas');
           canvas.width=164;
-          canvas.height=120;
+          canvas.height=164;
           const scale=Math.max(canvas.width/bitmap.width,canvas.height/bitmap.height);
           const w=canvas.width/scale,h=canvas.height/scale;
           canvas.getContext('2d')?.drawImage(bitmap,(bitmap.width-w)/2,(bitmap.height-h)/2,w,h,0,0,canvas.width,canvas.height);
           bitmap.close();
           item.preview=canvas;
-          if(list===attachments){
-            const thumb=tray.children[list.indexOf(item)]?.querySelector('.thumb');
-            if(thumb){
-              thumb.firstElementChild.replaceWith(canvas);
-              thumb.lastElementChild.className='sr-only';
-            }
-          }
+          if(attachments.includes(item))renderAttachments();
         }).catch(()=>{});
       }
     }
     renderAttachments();
     syncField();
     tray.scrollLeft=tray.scrollWidth;
-  };
-  // Each path is one ordinary, checked text input. Await the host receipt
-  // before advancing, and retain every unacknowledged item on interruption.
-  async function submitDraft(value){
-    if(submitting||!ready()||(!value&&!attachments.length))return;
+    drain();
+  }
+  function submitDraft(value){
+    if(submitting||!ready()||!value)return;
     if(!canType()){syncSubmit(true);requestDraftFrame();return}
-    // A confirmed text draft may follow a shortcut on the same ordered
-    // channel. Keep multi-part file batches separate from queued commands.
-    if(attachments.length&&(flight||pending.length))return note('请等待上一条输入确认');
     if(invalid.test(value))return note('文字中包含无法输入的控制字符');
     const target=draftTarget,session=draftSession,token={};
     const operationId=crypto.getRandomValues(new Uint32Array(4)).join('-');
@@ -142,48 +222,27 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const current=()=>submitting===token&&target===draftTarget&&session===draftSession;
     const stop=()=>{if(current()){submitting=false;syncField()}};
     syncField();
-    if(attachments.length){
-      // A frame expiry must not discard a successful upload receipt. Keep
-      // its reference and check freshness separately before inserting text.
-      const sent=await transfer.send(attachments,()=>current()&&enabled());
-      if(!sent||!current()||!enabled()){stop();return}
-      transfer.message('已存到电脑 · 手机收件箱');
-    }
-    const queue=attachments.map(item=>({item,text:'"'+item.reference+'" '}));
-    if(queue.some(part=>!validText(part.text))){
-      stop();
-      return transfer.message('附件路径过长，请缩短文件名后重试。',true);
-    }
     // Keep transport limits out of the editor. One acknowledged packet at
     // a time preserves order, including a line break at a packet boundary.
     let remaining=value;
     function next(){
       if(!current())return;
       if(!canType())return stop();
-      const part=queue.shift();
-      if(!part&&!remaining)return stop();
-      let segment=part?.text;
-      if(!part){
-        let end=0,count=0;
-        for(const ch of remaining){
-          end+=ch.length;
-          if(++count===256)break;
-        }
-        segment=remaining.slice(0,end);
+      if(!remaining)return stop();
+      let end=0,count=0;
+      for(const ch of remaining){
+        end+=ch.length;
+        if(++count===256)break;
       }
+      const segment=remaining.slice(0,end);
       if(!input('text',segment,false,()=>{
         if(!current())return;
-        if(part){
-          attachments=attachments.filter(item=>item!==part.item);
-          renderAttachments();
-          if(!queue.length)transfer.message('路径已输入窗口');
-        }else{
-          if(field.value!==remaining)return stop();
-          remaining=remaining.slice(segment.length);
-          field.value=remaining;
-          remember();
-          fitField();
-        }
+        if(field.value!==remaining)return stop();
+        remaining=remaining.slice(segment.length);
+        if(!remaining&&!composing)actor.send({type:'composer_send'});
+        field.value=remaining;
+        remember();
+        fitField();
         syncField();
         next();
       },{operationId,segmentIndex:segmentIndex++}))stop();
@@ -229,19 +288,17 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   function failed(){
     // Dropping the overflowing key alone would let the tail start another command.
-    if(submitting&&attachments.some(item=>item.reference))
-      transfer.message('已存到电脑 · 手机收件箱。请核对窗口中的路径。',true);
     interrupt();
   }
   const invalid=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\ud800-\udfff]/u;
   const validText=value=>value&&!invalid.test(value)&&Array.from(value).length<=256;
-  function input(kind,value,shortcut=false,accepted,operation,repeatPress){
+  function input(kind,value,shortcut=false,accepted,operation,repeatPress,attachment){
     if(uncertain||!(shortcut?available():enabled()))return false;
     if(kind==='text'&&!validText(value)){
       note('这段文字无法输入');return false;
     }
     if(pending.length>=32){failed();return false}
-    pending.push({kind,value,accepted,operation,repeatPress,at:performance.now()});
+    pending.push({kind,value,accepted,operation,repeatPress,attachment,at:performance.now()});
     pump();
     return true;
   }
@@ -331,28 +388,37 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   function targetDraft(target,session=draftSession,next=session?scope:''){
     if(target===draftTarget&&session===draftSession&&scope===next)return;
-    transfer.stop();transfer.message();picking=null;reopenDraft=false;
+    selection++;
+    picking=null;
+    if(session!==draftSession||scope!==next){
+      transfer.stop();transfer.message();attachments=[];preserveFocus=false;
+    }
     if(session!==draftSession||scope!==next){drafts.clear();restore(next)}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
-      drafts.set(draftTarget,{value:field.value,attachments});
+      drafts.set(draftTarget,{value:field.value,start:field.selectionStart,end:field.selectionEnd,
+        direction:field.selectionDirection});
     }
     draftSession=session;
     draftTarget=target;
-    field.blur();
+    if(!preserveFocus)field.blur();
     composing=false;
     submitting=false;
     const saved=drafts.get(target);
     field.value=saved?.value??texts.get(target)??'';
-    attachments=saved?.attachments||[];
+    if(saved)field.setSelectionRange(saved.start,saved.end,saved.direction);
     renderAttachments();
-    fitField();
+    if(!preserveFocus)fitField();
     syncField();
   }
   const waitForFrame='等待画面刷新后再提交';
   let waitingForFrame=false;
   function syncSubmit(remind=false){
-    const draft=!submitting&&!composing&&!!(field.value||attachments.length)&&enabled();
+    if(ready()&&canType())for(const item of attachments){
+      if(!item.awaiting||item.selection!==selection)continue;
+      item.awaiting=false;insert(item);
+    }
+    const draft=!submitting&&!composing&&!!field.value&&enabled();
     const stalled=draft&&!canType();
     commit.disabled=!draft||stalled;
     commit.setAttribute('aria-label',submitting?'正在发送':stalled?waitForFrame:'输入到电脑');
@@ -367,9 +433,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     clipButton.disabled=!!submitting||!ready();
     syncSubmit();
     commit.setAttribute('aria-busy',String(!!submitting));
-    for(const remove of tray.querySelectorAll('button'))remove.disabled=!!submitting;
     openEditor.disabled=!ready()||submitting;
-    const files=attachments.length ? attachments.length+' 个附件' : '';
+    const files=tray.childElementCount ? tray.childElementCount+' 个附件' : '';
     const summary=[files,field.value].filter(Boolean).join(' · ');
     openEditor.classList.toggle('has-draft',!!summary);
     const label=summary||'输入文字…';
@@ -393,7 +458,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     }
     field.scrollTop=scroll;
   }
-  // A new line can also wrap when a notification takes the rightmost 48px.
+  // Reflow when rotation changes the usable text width.
   if(window.ResizeObserver)new ResizeObserver(()=>{
     if(!sheet.inert&&field.clientWidth!==fieldWidth)fitField(true);
   }).observe(field);
@@ -420,9 +485,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   };
   let interrupting=false;
   function interrupt(){
-    if(submitting)transfer.stop();
     interrupting=true;
-    field.blur();
+    if(!preserveFocus)field.blur();
     interrupting=false;
     composing=false;submitting=false;syncField();
     stopLocal();
@@ -435,7 +499,6 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   const continued='已输入「继续」，未提交。可点 Enter 提交';
   function refreshGuard(){
-    if(reopenDraft&&ready())restoreDraft();
     syncField();
     confirmButton?.remove();
     confirmButton=null;
@@ -463,10 +526,19 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   // The actual editor is the moving surface. Keep it inert during its return
   // so a second tap cannot submit or reach the remote window.
   let morph,content=[],imeVisible=false,imeTimer;
+  function finishFolding(){
+    sheet.removeAttribute('data-folding');
+    actor.patch({composer:!sheet.inert});
+  }
+  reduced.addEventListener('change',()=>{
+    if(!reduced.matches)return;
+    for(const a of [morph,...content])a?.cancel();
+    morph=null;finishFolding();
+  });
   function morphEditor(open){
     const split=$('split'),grip=split.getBoundingClientRect();
     if(!docked()||reduced.matches||!grip.height||!sheet.offsetWidth){
-      sheet.removeAttribute('data-folding');
+      finishFolding();
       return;
     }
     if(morph?.playState==='running'){
@@ -484,7 +556,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
       child.animate([{opacity:0},{opacity:0,offset:.42},{opacity:1}],timing));
     transition.finished.then(()=>{
       if(morph!==transition)return;
-      sheet.removeAttribute('data-folding');
+      finishFolding();
       for(const a of [morph,...content])a.cancel();
     },()=>{});
   }
@@ -508,11 +580,13 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(changed){
       clearTimeout(imeTimer);
       imeVisible=false;
+      actor.patch({composer:true});
       sheet.toggleAttribute('data-folding',!open&&docked()&&!reduced.matches);
     }
     sheet.inert=!open;
     syncField();
     if(!open){
+      preserveFocus=false;
       if(submitting)interrupt();
       field.blur();
       composing=false;
@@ -539,7 +613,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     // An explicit tap outside is handled synchronously below. For an
     // unassigned focus change, let the next paint restore the input first.
     const check=()=>{
-      if(!picking&&!sheet.contains(document.activeElement)&&document.hasFocus()&&!submitting)dismiss();
+      if(!filesSheet.classList.contains('is-shown')&&!picking&&!sheet.contains(document.activeElement)&&document.hasFocus()&&!submitting)dismiss();
     };
     if(e.relatedTarget)queueMicrotask(check);
     else requestAnimationFrame(()=>requestAnimationFrame(check));
@@ -547,7 +621,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   let consumed;
   document.addEventListener('pointerdown',e=>{
     if(e.isPrimary)consumed=undefined;
-    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput,#island[data-bubble],#composerStatus'))return;
+    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput,#island[data-peel],#filesSheet'))return;
     if(e.target.closest('#work')&&!e.target.closest('button,[data-open]')){
       consumed=e.pointerId;
       e.preventDefault();
@@ -562,7 +636,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   },true);
   // Keep the IME in place until the tap is committed. Otherwise the visual
   // viewport can resize between pointerdown and click, moving the gear away.
-  for(const id of ['fnKey','manageShortcuts','files','quickBar','attachments','cancelFiles'])
+  for(const id of ['fnKey','manageShortcuts','files','quickBar','attachments'])
     $(id).addEventListener('pointerdown',e=>{if(e.isPrimary)e.preventDefault()});
   // Pointer guards keep the active element in place. Hide any button ring
   // left by keyboard navigation until a new key press restores it.
@@ -575,9 +649,9 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
-    if(bar.contains(e.target)||e.target.closest('#island[data-bubble],#composerStatus'))return;
+    if(bar.contains(e.target)||e.target.closest('#island[data-peel],#filesSheet'))return;
     const shortcut=e.target.closest('#keys button,#arrowKeys button,#selectAll,#resumeInput');
-    if(e.target.closest('#shortcutSheet,[data-open],#files,#cancelFiles'))return;
+    if(e.target.closest('#shortcutSheet,[data-open],#files,#attachments'))return;
     if(!sheet.contains(e.target)&&!shortcut){
       if(e.target.closest('#keyboard,#floatKeys,#keys,#arrowKeys'))return;
       interrupt();
@@ -604,7 +678,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   sheet.oncontextmenu=e=>{if(e.target!==field)e.preventDefault()};
   sheet.addEventListener('click',e=>{
     // A previous swipe can suppress remote input, never local navigation.
-    if(e.target.closest('[data-open],#files,#cancelFiles'))return;
+    if(e.target.closest('[data-open],#files,#attachments'))return;
     if(e.target===field)return;
     if(!enabled()||blocked&&e.detail){e.stopImmediatePropagation();return}
     revision++;
@@ -613,5 +687,9 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   addEventListener('offline',interrupt);
   addEventListener('pagehide',clear);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt();else refreshGuard()});
-  return {toggle,refreshGuard,syncSubmit,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
+  function localPause(){
+    selection++;
+    preserveFocus=!sheet.inert;
+  }
+  return {localPause,keepEditor(){preserveFocus=true},get keepingEditor(){return preserveFocus},toggle,refreshGuard,syncSubmit,clear,runShortcut,targetDraft,forgetDrafts,get choosingFile(){return !!picking}};
 }

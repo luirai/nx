@@ -296,6 +296,13 @@ class Relay(unittest.TestCase):
             attempt(3,self.session['csrf'])
         self.assertEqual(attempt(4,self.session['csrf']),403)
         self.r.bridge.resume.assert_called_once()
+        path = '/v2/auto-relay/toggle'
+        self.r.bridge.auto_relay.return_value = {'ok':True}
+        self.r.bridge.status.return_value = {'resume':{'autoRelay':True}}
+        self.assertEqual(attempt(5,self.session['csrf']),403)
+        self.slot.challenge = 'challenge',time.monotonic()+10,self.link
+        self.assertEqual(attempt(6,self.session['csrf']),200)
+        self.r.bridge.auto_relay.assert_called_once_with({'enabled':True})
 
     def test_noise_is_reencoded_below_wire_limit(self):
         image = Image.effect_noise((1280,1280),128).convert('RGB')

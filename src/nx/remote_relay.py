@@ -431,9 +431,9 @@ class Task:
 
     def dispatch(self,data=None,csrf=None,ua=''):
         path = self.request.path
-        require(path in ('/v2/pair','/v2/session','/v2/status','/v2/resume/toggle',
+        require(path in ('/v2/pair','/v2/session','/v2/status','/v2/resume/toggle','/v2/auto-relay/toggle',
                          '/v2/accounts/switch','/v2/control','/v2/frames'))
-        post = path in ('/v2/pair','/v2/accounts/switch','/v2/resume/toggle')
+        post = path in ('/v2/pair','/v2/accounts/switch','/v2/resume/toggle','/v2/auto-relay/toggle')
         secret = None
         if path!='/v2/pair' and self.cookie:
             try:
@@ -468,7 +468,7 @@ class Task:
             with self.owner.lock:
                 require(not self.owner.changes)
                 desktop_ready = True
-                if path in ('/v2/accounts/switch','/v2/resume/toggle'):
+                if path in ('/v2/accounts/switch','/v2/resume/toggle','/v2/auto-relay/toggle'):
                     expected,end,link = slot.challenge
                     slot.challenge = None
                     self.expires = end

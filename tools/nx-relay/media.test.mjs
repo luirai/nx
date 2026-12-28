@@ -106,3 +106,86 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   assert.equal(offlineCode, 1013);
   assert.equal(offlineReason.toString(), 'host_offline');
 });
+
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+const serverSource = readFileSync(new URL('./server.mjs', import.meta.url), 'utf8');
+test('protocol pong tolerates six seconds, expires silent peers and classifies limits', () => {
+  let now = 0, tick, terminated = 0;
+  const ws = { role:'control', alive:0, started:0, readyState:1, ping(){}, terminate(){terminated++} };
+  const env = { Buffer, peers:[ws], rates:new Map(), hosts:new Map(), Date:{now:()=>now},
+    setInterval(fn,ms){assert.equal(ms,2000);tick=fn;return {unref(){}}} };
+  const slice = (a,b) => serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));
+  runInNewContext(slice('class RateLimit','const slotEntry')+slice('const mediaQueueBytes','function send(')+
+    slice('setInterval(() => {','server.listen(')+'this.rate=rate;',env);
+  for(let i=0;i<144;i++)env.rate('test',96,144);
+  assert.throws(()=>env.rate('test',96,144));
+  for(now=2000;now<=8000;now+=2000)tick();
+  assert.equal(terminated,0);
+  ws.alive=8000;
+  for(;now<=18000;now+=2000)tick();
+  assert.equal(terminated,1);
+  assert.equal(runInNewContext("events.at(-1).reason",env),'heartbeat');
+});
+
+test('delayed legal control burst decrypts in order and excess fails explicitly', async () => {
+  const source = readFileSync(new URL('../../src/ui/remote-mobile/relay.js', import.meta.url), 'utf8');
+  let wire;
+  const env = { crypto, atob, btoa, TextEncoder, TextDecoder, URLSearchParams,
+    location:{origin:'https://fixture.invalid',pathname:'/h/'+'a'.repeat(22)+'/'+'b'.repeat(22)+'/',hash:'#k='+'c'.repeat(43)},
+    WebSocket:class {constructor(){wire=this} close(){}},addEventListener(){},setTimeout,clearTimeout };
+  runInNewContext(source.replace(/^import .*$/m,'').replaceAll('export ','')+
+    '\nthis.make=i=>crypt("down|/v2/control|"+pack(new Uint8Array(16)),i,utf.encode(JSON.stringify({i})),"encrypt");',env);
+  const channel = env.channel('control'), received=[], closes=[];
+  const payloads=await Promise.all(Array.from({length:32},(_,i)=>env.make(i)));
+  channel.onmessage=e=>received.push(JSON.parse(e.data).i);
+  channel.onclose=e=>closes.push(e.reason);
+  const burst=()=>wire.onmessage({data:new ArrayBuffer(16)});
+  burst();
+  for(const data of payloads)wire.onmessage({data});
+  for(let i=0;i<100 && received.length<32 && !closes.length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(closes,[]);
+  assert.deepEqual(received,Array.from({length:32},(_,i)=>i));
+  for(let i=0;i<200;i++)burst();
+  assert.deepEqual(closes,['receive_overload']);
+
+  const next=env.channel('control'), terminal=[];
+  next.onmessage=e=>terminal.push(JSON.parse(e.data).type);
+  next.onclose=()=>terminal.push('close');
+  const final=await env.make(0);
+  runInNewContext('this.revocation=crypt("down|/v2/control|"+pack(new Uint8Array(16)),1,utf.encode(JSON.stringify({type:"revoked"})),"encrypt")',env);
+  const revocation=await env.revocation;
+  burst();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  wire.onmessage({data:final});
+  wire.onmessage({data:revocation});
+  wire.onclose({code:1013});
+  for(let i=0;i<100&&!terminal.includes('close');i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(terminal,['revoked','close']);
+});
+
+test('isolated control and frame rate failures preserve the host and classify closes',()=>{
+  for(const frames of [false,true]){
+    const sent=[],closed=[],events=[];
+    const host={ws:{readyState:1},seq:0,streams:new Map(),video:false};
+    if(frames)host.streams.set(0,{p:'test',phone:{},ready:true});
+    const handlers={};
+    const ws={once(){},on(k,fn){handlers[k]=fn},close:(...args)=>closed.push(args)};
+    const env={Date:{now:()=>10},rates:new Map(),videos:0,controls:0,attachments:new Map(),
+      check(ok){assert.ok(ok)},send(){},observe:(ws,action,reason)=>events.push([action,reason]),
+      record:(ws,...args)=>sent.push(args),setTimeout(){},clearTimeout(){},random:()=>1};
+    const part=(a,b)=>serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));
+    runInNewContext(part('class RateLimit','const slotEntry')+part('function finish(','async function request(')+
+      part('function mobile(','const server ='),env);
+    env.mobile(ws,{hst:host,p:'test',path:frames?'v2/frames':'v2/control',cookie:true});
+    host.streams.get(1).ready=true;
+    for(let i=0;i<(frames?120:144);i++)handlers.message(Buffer.alloc(1),true);
+    assert.equal(closed.length,0);
+    handlers.message(Buffer.alloc(1),true);
+    const reason=frames?'rate_frames':'rate_control';
+    assert.deepEqual(closed,[[1013,reason]]);
+    assert.deepEqual(events,[['finish',reason]]);
+    assert.equal(host.ws.readyState,1);
+    assert.equal(host.streams.size,frames?1:0);
+  }
+});

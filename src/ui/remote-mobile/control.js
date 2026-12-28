@@ -1,4 +1,5 @@
 import './vendor.js?v=__NXV__';
+import {icon as glyph} from './icons.js?v=__NXV__';
 
 export function el(cls,text='',tag='div'){
   const node=document.createElement(tag);
@@ -33,14 +34,14 @@ export function showPercent(node,value,reset=false){
 function quota(w,mini){
   const track=el(mini?'m-track':'q-track'),fill=el(mini?'m-fill':'q-fill');
   fill.style.width=Number.isFinite(w.remaining)?percent(w):'0';
-  if(Number.isFinite(w.remaining)&&w.remaining<=15)fill.style.background='var(--danger)';
+
   track.append(fill);
   if(mini){
     const line=el('m-bar',w.label);
     line.append(track,percent(w));return line;
   }
   const head=el('q-head'),box=el('');
-  head.append(el('q-lbl',({'5h':'5 小时','周':'本周'}[w.label]||w.label)+' 剩余'),el('q-pct',percent(w)));
+  head.append(el('q-lbl',w.label),el('q-pct',percent(w)));
   box.append(head,track);
   const reset=stamp(w.resetsAt);
   if(reset)box.append(el('q-reset',reset+' 重置'));
@@ -151,25 +152,31 @@ function description(title,hint){
   if(hint)box.append(el('target-sub',hint));
   return box;
 }
-function relayOptions({resume:r,autoNextId},others,write,post){
-  const section=el('card relay-options'),relay=el('pool-main'),resume=el('pool-main');
-  const auto=others.find(o=>o.id===autoNextId);
-  const hint=!r.autoRelay?'可在电脑端设置':auto?'额度用尽后切换至 '+auto.name:
-    autoNextId===''?'当前没有自动接力目标':'额度用尽时自动切换账号';
-  const state=typeof r.autoRelay!=='boolean'?'状态未知':r.autoRelay?'已开启':'已关闭';
-  relay.append(description('自动接力',hint),el('settings-value',state+' · 电脑端','span'));
-  const toggle=button('toggle'+(r.enabled?' on':''),'',()=>{
-    if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
-    post('resume/toggle',{enabled:!r.enabled});
-  });
-  toggle.id='settingsResume';
-  toggle.disabled=!write;
-  toggle.setAttribute('role','switch');
-  toggle.setAttribute('aria-label','任务接续');
-  toggle.setAttribute('aria-checked',String(!!r.enabled));
-  toggle.append(el('toggle-knob'));
-  resume.append(description('任务接续','切号后继续未完成的任务'),toggle);
-  section.append(relay,resume);
+function relayOptions({resume,desktopControls},write,post){
+  const section=el('card relay-options','','section'),connection=$('#connectionControls');
+  connection.replaceChildren();
+  function option(parent,id,title,path,enabled,symbol){
+    // Older hosts can report automatic selection without accepting writes.
+    if(typeof enabled!=='boolean')return;
+    const row=button('settings-row account-switch',title,()=>{
+      if(path==='resume/toggle'&&enabled&&(resume.active||resume.latest?.waiting)
+        &&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
+      post(path,{enabled:!enabled});
+    });
+    if(symbol)row.prepend(glyph(symbol));
+    row.id=id;
+    row.disabled=!write;
+    row.setAttribute('role','switch');
+    row.setAttribute('aria-label',title);
+    row.setAttribute('aria-checked',String(enabled));
+    const knob=el('settings-switch','','span');
+    knob.setAttribute('aria-hidden','true');
+    row.append(knob);
+    parent.append(row);
+  }
+  option(section,'settingsAutoRelay','自动接力','auto-relay/toggle',desktopControls?.autoRelay);
+  option(section,'settingsResume','任务接续','resume/toggle',resume.enabled);
+  option(connection,'settingsNotifications','电脑通知同步到手机','notifications/toggle',desktopControls?.notifications,'bell');
   return section;
 }
 function activity(s){
@@ -182,8 +189,10 @@ function activity(s){
   const r=s.resume;
   for(const [title,group] of [['最近接续',r.latest],['此前待接续',r.active]]){
     if(!group)continue;
-    const summary=[['done','完成'],['waiting','等待'],['blocked','受阻'],['failed','失败']]
-      .filter(([key])=>group[key]>0).map(([key,label])=>label+' '+group[key]);
+    const summary=[['unresolved','待核实'],['waiting','等待'],['failed','失败'],['blocked','未发送'],
+      ['done','完成'],['skipped','跳过'],['superseded','被取代'],['delegated','已委派']]
+      .filter(([key])=>Number.isSafeInteger(group[key])&&group[key]>0)
+      .map(([key,label])=>label+' '+group[key]);
     body.append(description(title+' · '+group.label,[stamp(group.updatedAt),...summary].filter(Boolean).join(' · ')));
   }
   if(r.unavailable||!body.childElementCount)body.append(el('target-sub',r.unavailable?'暂时无法读取接续状态':'暂无接续记录'));
@@ -192,7 +201,7 @@ function activity(s){
 function candidate(other,next,write,revision,pending,post){
   const item=el(next?'pool-item relay-next':'pool-item'),row=el('pool-main'),bars=el('pool-bars');
   const box=description((next?'下一棒 · ':'')+other.name);
-  if(other.plan&&!next)box.append(el('tag',other.plan));
+  if(other.plan)box.firstElementChild.append(el('tag',other.plan,'span'));
   for(const w of other.windows||[])bars.append(quota(w,true));
   if(!bars.childElementCount)bars.textContent='额度暂不可用';
   box.append(bars);
@@ -218,9 +227,10 @@ function candidate(other,next,write,revision,pending,post){
   item.append(row,bar);
   return item;
 }
-export function render(s,write,post,refresh){
+export function render(s,write,post){
   const panel=$('#panel'),a=s.current;
   badge(a);
+  $('#accountBadge').textContent=a?.name||'暂无主用账号';
   if(panel.dataset.revision===undefined)$('#accountSheet').addEventListener('sheetclose',()=>{
     for(const bar of panel.querySelectorAll('.confirm-bar'))bar.hidden=true;
   });
@@ -230,24 +240,20 @@ export function render(s,write,post,refresh){
   const pending=canSwitch&&panel.dataset.revision===String(s.revision)
     &&panel.querySelector('.confirm-bar:not([hidden])')?.dataset.account;
   const previous=new Map(Array.from(panel.querySelectorAll('details[data-section]'),d=>[d.dataset.section,d.open]));
-  function detail(key,label,body,startOpen=false){
+  function detail(key,label,body){
     const box=el('card relay-detail','','details');
     box.dataset.section=key;
-    box.open=previous.get(key)??startOpen;
-    box.append(el('',label,'summary'),body);
+    box.open=previous.get(key)??false;
+    const summary=el('',label,'summary');
+    summary.append(glyph('next'));
+    box.append(summary,body);
     return box;
   }
   const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
   if(a&&a.plan)tags.append(el('tag',a.plan));
   if(s.switching.active)tags.append(el('tag',s.switching.target?'正在切换至 '+s.switching.target:'切换中'));
   name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
-  const sync=button('btn-refresh','刷新',async()=>{
-    sync.disabled=true;sync.classList.add('spin');
-    try{await refresh()}finally{sync.disabled=false;sync.classList.remove('spin')}
-  });
-  const icon=$('#refresh svg');
-  if(icon)sync.prepend(icon.cloneNode(true));
-  top.append(name,sync);
+  top.append(name);
   const stack=el('q-stack');
   for(const w of a?.windows||[])stack.append(quota(w,false));
   if(!stack.childElementCount)stack.append(el('q-reset','额度暂不可用'));
@@ -260,16 +266,18 @@ export function render(s,write,post,refresh){
     else pool.append(item);
   }
   if(!next)hero.append(el('target-sub',others.length?'暂无推荐的下一棒':'暂无其他账号'));
-  const sections=[hero,relayOptions(s,others,write,post)];
-  if(pool.childElementCount)sections.push(detail('accounts','更多账号（'+pool.childElementCount+'）',pool,!next));
-  sections.push(detail('resume','接续记录',activity(s)));
+  const accounts=el('account-group'),relay=el('account-group');
+  accounts.append(hero);
+  const count=pool.childElementCount;
   if(s.usage){
     const body=el('relay-body');
     body.append(el('target-sub','电脑端各工具合计'),usageCard(s.usage));
-    sections.push(detail('usage','用量详情',body));
+    pool.append(count||s.provider_accounts?.length?detail('usage','用量详情',body):body);
   }
-  if(s.provider_accounts?.length)sections.push(providerAccounts(s.provider_accounts,write,post));
-  if(s.provider_savings?.ok)sections.push(subscriptionCard(s.provider_savings));
+  if(s.provider_accounts?.length)pool.append(providerAccounts(s.provider_accounts,write,post));
+  if(s.provider_savings?.ok)pool.append(subscriptionCard(s.provider_savings));
+  if(pool.childElementCount)accounts.append(detail('accounts',count?'更多账号（'+count+'）':s.provider_accounts?.length?'更多账号':'用量详情',pool));
+  relay.append(relayOptions(s,write&&!s.switching.active,post),detail('resume','接续记录',activity(s)));
   panel.dataset.revision=String(s.revision);
-  panel.replaceChildren(...sections);
+  panel.replaceChildren(accounts,relay);
 }

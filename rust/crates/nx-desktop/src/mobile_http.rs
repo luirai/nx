@@ -370,8 +370,8 @@ impl ChannelAuth {
         self.lease.taken_over()
     }
 
-    pub(crate) fn protected(&self) -> Option<&Json> {
-        self.lease.protected()
+    pub(crate) fn close_status(&self) -> Option<&Json> {
+        self.lease.close_status()
     }
 
     pub(crate) fn connect(
@@ -396,8 +396,31 @@ impl ChannelAuth {
     }
 }
 
-pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64) -> Json {
-    let status = snapshot(mobile, &desktop.snapshot(), now);
+fn visible_status(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, write: bool) -> Json {
+    let mut status = snapshot(mobile, &desktop.snapshot(), now);
+    // A read-only pairing grants quota access without free-form nicknames.
+    // Apply this projection after computing the shared switch revision.
+    if !write {
+        let mut current = None;
+        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+            for (index, row) in rows.iter_mut().enumerate() {
+                let name = format!("{} 号", index + 1);
+                row.set("name", name.as_str().into());
+                if row.bool_at("current") == Some(true) { current = Some(name); }
+            }
+        }
+        if let (Some(row), Some(name)) = (status.get_mut("current"), current) {
+            row.set("name", name.into());
+        }
+    }
+    status
+}
+
+pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, auth: &ChannelAuth) -> Json {
+    let mut status = visible_status(mobile, desktop, now, auth.write);
+    // The account sheet fetches /v2/status when opened. Reserve enough room
+    // here for the actual window titles, tray and initial low-res icons.
+    compact_list_status(&mut status);
     Json::object([
         ("type", Json::from("list")),
         ("windows", Json::Array(Vec::new())),
@@ -467,7 +490,58 @@ fn display_catalog_keeps_monitors_out_of_window_icons_and_preserves_window_slots
     assert_ne!(rows[12].str_at("id"), rows[13].str_at("id"));
 }
 
-pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
+fn png_edge(png: &[u8]) -> Option<u32> {
+    if png.len() < 33 || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    (width == height && (24..=256).contains(&width)).then_some(width)
+}
+
+// Only the current authenticated control channel's last approved catalogue.
+// A pull returns exactly one chunk, so input never queues behind an image.
+#[derive(Default)]
+pub(crate) struct ArtCache(Vec<(String, String, Vec<u8>)>);
+
+impl ArtCache {
+    #[cfg(any(windows, test))]
+    fn publish(&mut self, list: &mut Json, large: &[Vec<Vec<u8>>]) {
+        let mut room = 32_720usize.saturating_sub(list.to_bytes().map_or(usize::MAX, |v| v.len()));
+        let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else { return };
+        for (row, icons) in rows.iter_mut().zip(large).take(12) {
+            let Some(id) = row.str_at("id") else { continue };
+            let Some(png) = icons.iter().find(|v| v.len() <= 320 * 1024 && matches!(png_edge(v), Some(256 | 192))) else { continue };
+            let key = hex(&sha256(id.as_bytes())[..12]);
+            let revision = hex(&sha256(png)[..12]);
+            if room < 82 { break }
+            room -= 82;
+            row.set("artId", key.as_str().into());
+            row.set("artRevision", revision.as_str().into());
+            self.0.push((key, revision, png.clone()));
+        }
+    }
+
+    pub(crate) fn chunk(&self, msg: &Json) -> Option<Json> {
+        let key = msg.str_at("artId")?;
+        let rev = msg.str_at("revision")?;
+        let (_, _, data) = self.0.iter().find(|(k,r,_)| k == key && r == rev)?;
+        let offset = usize::try_from(msg.int_at("offset")?).ok()?;
+        const CHUNK: usize = 12 * 1024;
+        if offset >= data.len() || offset % CHUNK != 0 { return None; }
+        Some(Json::object([
+            ("type", "art".into()),
+            ("artId", key.into()),
+            ("revision", rev.into()),
+            ("offset", Json::Int(offset as i64)),
+            ("total", Json::Int(data.len() as i64)),
+            ("data", base64::encode(&data[offset..data.len().min(offset + CHUNK)]).into()),
+        ]))
+    }
+}
+
+pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &mut ArtCache) {
+    art.0.clear();
     list.set("mediaSessions", Json::Bool(media.is_some()));
     if media.is_some() {
         list.set("continuity", Json::from("v1"));
@@ -499,12 +573,13 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>) {
                 || large.iter().any(|pictures| {
                     !pictures
                         .iter()
-                        .any(|png| png.get(19).is_some_and(|edge| *edge >= 64))
+                        .any(|png| png_edge(png).is_some_and(|edge| edge >= 64))
                 });
             list.set("iconsPending", Json::Bool(pending));
             if let Some(media) = media {
                 add_tray_details(list, media.tray_catalogue());
             }
+            art.publish(list, &large);
             add_window_details(list, icons, names, large);
         }
     } else if let Some(media) = media {
@@ -620,9 +695,9 @@ fn add_large_icons(rows: &mut [Json], large: &[Vec<Vec<u8>>], mut remaining: usi
         for png in images {
             // These PNGs come only from the native encoder. Read the width
             // from IHDR; exact base64 expansion includes final padding.
-            if (24..=12 * 1024).contains(&png.len()) {
+            if let Some(edge) = png_edge(png).filter(|n| *n <= 128 && png.len() <= 12 * 1024) {
                 let size = br#","iconPngHd":"""#.len() + png.len().div_ceil(3) * 4;
-                candidates.push((size, first, png[19], png));
+                candidates.push((size, first, edge, png));
             }
         }
     }
@@ -728,20 +803,54 @@ fn asynchronously_revised_app_labels_and_icons_keep_catalog_keys_and_order() {
     assert!(!rows[1].contains_key("app"));
 }
 
+#[cfg(test)]
+fn sample_png(edge: u32, size: usize) -> Vec<u8> {
+    let mut png = vec![0; size];
+    png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+    png[16..20].copy_from_slice(&edge.to_be_bytes());
+    png[20..24].copy_from_slice(&edge.to_be_bytes());
+    png
+}
+
+#[test]
+fn native_art_is_scoped_chunked_and_not_inline() {
+    let mut png = sample_png(256, 20000);
+    assert_eq!(png_edge(&png), Some(256));
+    let mut cache = ArtCache::default();
+    let mut list = Json::object([("windows", Json::Array(vec![Json::object([("id","app".into())])]))]);
+    cache.publish(&mut list, &[vec![png.clone()]]);
+    assert!(list.to_bytes().unwrap().len() < 200);
+    let (key, revision, _) = &cache.0[0];
+    let mut req = Json::object([("artId", key.as_str().into()), ("revision", revision.as_str().into()), ("offset", Json::Int(0))]);
+    let mut bytes = vec![];
+    for offset in [0, 12288] {
+        req.set("offset", Json::Int(offset));
+        let chunk = cache.chunk(&req).unwrap();
+        bytes.extend(base64::decode(chunk.str_at("data").unwrap()).unwrap());
+    }
+    assert!(bytes == png);
+    req.set("revision", "old".into());
+    assert!(cache.chunk(&req).is_none());
+    png[23] = 1;
+    assert_eq!(png_edge(&png), None);
+    png[0] = 0;
+    assert_eq!(png_edge(&png), None);
+}
+
 #[test]
 fn icons_keep_intermediate_detail_under_a_tight_budget() {
     let large = vec![vec![
-        vec![128; 6000],
-        vec![96; 3000],
-        vec![64; 1500],
-        vec![48; 900],
-        vec![32; 600],
+        sample_png(128, 6000),
+        sample_png(96, 3000),
+        sample_png(64, 1500),
+        sample_png(48, 900),
+        sample_png(32, 600),
     ]];
     for (budget, expected) in [(1220, 48), (4020, 96)] {
         let mut rows = [Json::object([("app", Json::from("A"))])];
         add_large_icons(&mut rows, &large, budget);
         let png = base64::decode(rows[0].str_at("iconPngHd").unwrap()).unwrap();
-        assert_eq!(png[19], expected);
+        assert_eq!(png_edge(&png), Some(expected));
     }
 }
 
@@ -755,7 +864,7 @@ fn icons_upgrade_each_application_once_within_relay_budget() {
     let names = ["A", "A", "B", "C", "D", "E"]
         .map(|s| Some(s.to_owned()))
         .to_vec();
-    let mut large = vec![vec![vec![128; 9001], vec![64; 2101], vec![32; 800]]; 6];
+    let mut large = vec![vec![sample_png(128, 9001), sample_png(64, 2101), sample_png(32, 800)]; 6];
     large[0].clear();
     add_window_details(&mut list, vec![Some(vec![42; 1400]); 6], names, large);
     list.set("directControl", Json::Bool(false));
@@ -765,7 +874,7 @@ fn icons_upgrade_each_application_once_within_relay_budget() {
     assert!(!rows[1].contains_key("iconPngHd"));
     for index in [0, 2, 3, 4, 5] {
         let png = base64::decode(rows[index].str_at("iconPngHd").unwrap()).unwrap();
-        assert_eq!(png[19], 64);
+        assert_eq!(png_edge(&png), Some(64));
     }
 }
 
@@ -809,7 +918,7 @@ fn upgrade(
     let Some(auth) = mobile.reserve_channel(route.mode, scope, secret, name, now) else {
         return Response::error(403);
     };
-    let initial = (name == "control").then(|| control_list(mobile, desktop, now));
+    let initial = (name == "control").then(|| control_list(mobile, desktop, now, &auth));
     let mut response = Response::error(101);
     response.upgrade = Some(Channel {
         auth,
@@ -906,9 +1015,10 @@ impl Channel {
             }
             stream.set_write_timeout(Some(Duration::from_millis(50)))?;
         }
+        let mut art = ArtCache::default();
         let mut initial = self.initial;
         if let Some(initial) = initial.as_mut() {
-            add_windows(initial, self.media.as_ref().filter(|_| self.auth.write));
+            add_windows(initial, self.media.as_ref().filter(|_| self.auth.write), &mut art);
             send(
                 stream,
                 1,
@@ -995,11 +1105,13 @@ impl Channel {
                     1 => {
                         let message = Json::parse_bytes(&packet.body).ok();
                         let reply = match (message.as_ref(), connection.as_ref()) {
+                            (Some(message), _) if control && self.auth.write && message.str_at("type") == Some("art") => art.chunk(message),
                             (Some(message), _) if message.str_at("type") == Some("windows") => {
                                 if let Some(list) = initial.as_mut() {
                                     add_windows(
                                         list,
                                         self.media.as_ref().filter(|_| self.auth.write),
+                                        &mut art,
                                     );
                                 }
                                 initial.clone()
@@ -1034,7 +1146,7 @@ impl Channel {
             }
         }
         drop(connection);
-        if let Some(status) = self.auth.protected() {
+        if let Some(status) = self.auth.close_status() {
             send(
                 stream,
                 1,
@@ -1064,6 +1176,12 @@ pub trait Desktop {
     }
     fn switch(&mut self, email: &str) -> Json;
     fn set_resume(&mut self, enabled: bool) -> Option<bool>;
+    fn set_auto_relay(&mut self, _enabled: bool) -> Option<bool> {
+        None
+    }
+    fn set_notifications(&mut self, _enabled: bool) -> Option<bool> {
+        None
+    }
 }
 pub struct Mobile {
     ledger: ledger::History,
@@ -1270,6 +1388,20 @@ impl Mobile {
             media.revoke_expired()
         }
     }
+    // Explicit stop and identity changes are terminal. Route refreshes and
+    // transport loss must still permit the phone to revalidate its session.
+    pub(crate) fn stop_control(&mut self) {
+        for session in self.sessions.values() {
+            for lease in session.channels.get("control").into_iter()
+                .chain([&session.competing_control])
+                .filter_map(Weak::upgrade)
+            {
+                lease.mark_stopped();
+            }
+        }
+        self.revoke_control();
+    }
+
     pub fn revoke_control(&mut self) {
         self.uploads.clear();
         self.interrupt_channels();
@@ -1322,7 +1454,7 @@ impl Mobile {
             .as_ref()
             .is_some_and(|previous| previous != &identity)
         {
-            self.revoke_control();
+            self.stop_control();
         }
         self.current = Some(identity);
     }
@@ -1712,6 +1844,8 @@ fn endpoint(path: &str) -> Option<bool> {
         | ledger::PATH
         | "/v2/accounts/switch"
         | "/v2/resume/toggle"
+        | "/v2/auto-relay/toggle"
+        | "/v2/notifications/toggle"
         | "/v2/providers/refresh"
         | upload::PATH => Some(true),
         "/v2/session" | "/v2/status" | "/v2/control" | "/v2/frames" => Some(false),
@@ -1731,15 +1865,73 @@ fn compact_revision(value: &mut Json) {
         }
     }
 }
-// Use the same anonymous label in the account list, current account and
-// switch confirmation. The full keyed ID remains the action target.
-fn display_name(id: &str) -> String {
-    format!("账号 {:.8}", id)
+// Never derive the display label from the action id, email or a path.
+fn display_name(account: &Json, index: usize) -> String {
+    let alias = account.str_at("alias").unwrap_or_default().trim();
+    if !alias.is_empty() && alias.chars().all(|c| c.is_alphanumeric()
+        || " ._-·()（）".contains(c)) && !alias.to_ascii_lowercase().starts_with("bearer ")
+        && alias.chars().count() <= 24
+    {
+        alias.to_owned()
+    } else {
+        format!("{} 号", index + 1)
+    }
+}
+
+fn mobile_resume(source: &Json) -> Json {
+    let Some(row) = source.get("resume") else { return Json::Null };
+    // The presenter folds skipped, superseded and delegated rows into the
+    // settled "done" phase. Only the counters describe what actually happened.
+    let outcomes = [
+        ("done", "已完成"),
+        ("waiting", "等待"),
+        ("blocked", "未发送"),
+        ("failed", "接续失败"),
+        ("unresolved", "待核实"),
+        ("skipped", "已跳过"),
+        ("superseded", "已被新输入取代"),
+        ("delegated", "已交由 Orca 接力"),
+    ];
+    let mut latest = Json::object([(
+        "updatedAt",
+        Json::Int(row.number_at("updated_at").unwrap_or_default() as i64),
+    )]);
+    let mut result_label = None;
+    for (key, label) in outcomes {
+        let count = row.int_at(key).unwrap_or_default().max(0);
+        latest.set(key, Json::Int(count));
+        if count > 0 {
+            result_label = Some(if result_label.is_some() { "多种状态" } else { label });
+        }
+    }
+    let label = match row.str_at("phase") {
+        Some("queued") => "排队中",
+        Some("waiting_account") => "等待账号",
+        Some("resuming") => "正在接续",
+        Some("done" | "failed" | "blocked" | "unresolved") => {
+            let Some(label) = result_label else { return Json::Null };
+            label
+        }
+        _ => return Json::Null,
+    };
+    latest.set("label", label.into());
+    latest
 }
 
 // M2 derives the key and kind from durationMins and inherits capturedAt
 // from account.updatedAt. Both clients use remaining and resetsAt directly.
 // Keep the expanded fields for small pools and reserve room for capabilities.
+fn compact_list_status(status: &mut Json) {
+    if status.to_bytes().is_ok_and(|bytes| bytes.len() <= 16 * 1024) {
+        return;
+    }
+    let next = status.str_at("nextId").map(str::to_owned);
+    if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        rows.retain(|row| row.bool_at("current") == Some(true) || row.str_at("id") == next.as_deref());
+    }
+    status.set("accountsDeferred", true.into());
+}
+
 fn compact_large_status(status: &mut Json) {
     if status
         .to_bytes()
@@ -1788,16 +1980,13 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
     }
 
     // Web renders current directly and needs a name and labelled windows
-    // on every candidate. Keep the same eight-character anonymous prefix.
+    // on every candidate. Preserve the display label used for confirmation.
     let captured = status.int_at("capturedAt");
     let compact = |account: &mut Json| {
         account.remove("plan");
         // Projection inherits capturedAt only for an identical sample.
         if account.int_at("updatedAt") == captured {
             account.remove("updatedAt");
-        }
-        if let Some(id) = account.str_at("id") {
-            account.set("name", format!("{id:.8}").into());
         }
         // Json::Float serializes a full window as 100.0 rather than 100.
         if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
@@ -1851,6 +2040,22 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
             }
         }
     }
+    if web && status.to_bytes().is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT) {
+        // Only the native ledger consumes accountRef. The Web candidate
+        // bars need percentages but only the current card shows reset times.
+        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+            for row in rows {
+                row.remove("accountRef");
+                if row.bool_at("current") != Some(true) {
+                    if let Some(windows) = row.get_mut("windows").and_then(Json::as_array_mut) {
+                        for window in windows {
+                            window.remove("resetsAt");
+                        }
+                    }
+                }
+            }
+        }
+    }
     let response = Response::json(200, status);
     if response.body.len() >= RELAY_STATUS_LIMIT {
         return Response::json(
@@ -1884,7 +2089,8 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
         .and_then(Json::as_array)
         .unwrap_or_default()
         .iter()
-        .filter_map(|account| {
+        .enumerate()
+        .filter_map(|(index, account)| {
             let email = account.str_at("email")?;
             let windows: Vec<_> = account
                 .get("windows")
@@ -1938,7 +2144,7 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
                     "accountRef",
                     ledger::account_ref(&mobile.key, account, email).into(),
                 ),
-                ("name", Json::from(display_name(&id))),
+                ("name", Json::from(display_name(account, index))),
                 (
                     "plan",
                     Json::from(plan_label(account.str_at("plan").unwrap_or_default())),
@@ -1995,12 +2201,17 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
             Json::object([
                 ("enabled", Json::Bool(setting("task_continuation"))),
                 ("autoRelay", Json::Bool(setting("auto_relay"))),
-                ("latest", Json::Null),
+                ("latest", mobile_resume(source)),
                 ("active", Json::Null),
-                ("unavailable", Json::Bool(true)),
+                ("unavailable", Json::Bool(source.bool_at("resumeUnavailable").unwrap_or(false))),
             ]),
         ),
     ]);
+    let mut controls = Json::object([("autoRelay", setting("auto_relay").into())]);
+    if let Some(enabled) = source.bool_at("syncNotifications") {
+        controls.set("notifications", enabled.into());
+    }
+    result.set("desktopControls", controls);
     ledger::preview(&mut result, source, now, |email| mobile.id(email));
     result.set("sourceRef", ledger::source(&mobile.key).into());
     result.set("dataset", ledger::DATASET.into());
@@ -2139,6 +2350,8 @@ pub(crate) fn direct_request(
     let path = match msg.str_at("path") {
         Some("status") => "/v2/status",
         Some("resume/toggle") => "/v2/resume/toggle",
+        Some("auto-relay/toggle") => "/v2/auto-relay/toggle",
+        Some("notifications/toggle") => "/v2/notifications/toggle",
         Some("providers/refresh") => "/v2/providers/refresh",
         _ => return Response::error(404),
     };
@@ -2251,7 +2464,8 @@ fn dispatch_authenticated(
         ),
         "/v2/status" => {
             let granted = session.ledger;
-            let mut status = snapshot(mobile, &desktop.snapshot(), now);
+            let write = session.write;
+            let mut status = visible_status(mobile, desktop, now, write);
             status.set(
                 "capabilities",
                 Json::object([
@@ -2271,7 +2485,7 @@ fn dispatch_authenticated(
             };
             Response::json(200, desktop.refresh_provider(id))
         }
-        "/v2/resume/toggle" => {
+        "/v2/resume/toggle" | "/v2/auto-relay/toggle" | "/v2/notifications/toggle" => {
             let Some(enabled) = input
                 .data
                 .bool_at("enabled")
@@ -2279,12 +2493,17 @@ fn dispatch_authenticated(
             else {
                 return Response::error(400);
             };
-            if desktop.set_resume(enabled) != Some(enabled) {
+            let (saved, error) = match input.path {
+                "/v2/auto-relay/toggle" => (desktop.set_auto_relay(enabled), "auto_relay_readback_mismatch"),
+                "/v2/notifications/toggle" => (desktop.set_notifications(enabled), "notifications_readback_mismatch"),
+                _ => (desktop.set_resume(enabled), "resume_readback_mismatch"),
+            };
+            if saved != Some(enabled) {
                 return Response::json(
                     409,
                     Json::object([
                         ("ok", Json::Bool(false)),
-                        ("error", Json::from("resume_readback_mismatch")),
+                        ("error", Json::from(error)),
                     ]),
                 );
             }
@@ -2315,17 +2534,18 @@ fn dispatch_authenticated(
             if snapshot(mobile, &source, now).int_at("revision") != Some(revision) {
                 return Response::error(409);
             }
-            let Some(email) = source
+            let Some((index, row)) = source
                 .get("accounts")
                 .and_then(Json::as_array)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|row| row.str_at("email"))
-                .find(|email| mobile.id(email) == id)
+                .enumerate()
+                .find(|(_, row)| row.str_at("email").is_some_and(|email| mobile.id(email) == id))
             else {
                 return Response::error(403);
             };
-            mobile.revoke_control();
+            let email = row.str_at("email").unwrap();
+            mobile.stop_control();
             let outcome = desktop.switch(email);
             let accepted = outcome.bool_at("accepted") == Some(true);
             let body = if outcome.bool_at("ok") == Some(true) {
@@ -2336,7 +2556,7 @@ fn dispatch_authenticated(
                         "alreadyCurrent",
                         Json::Bool(outcome.bool_at("already_current") == Some(true)),
                     ),
-                    ("target", Json::from(display_name(id))),
+                    ("target", Json::from(display_name(row, index))),
                     (
                         "switching",
                         Json::object([
@@ -2345,7 +2565,7 @@ fn dispatch_authenticated(
                             (
                                 "target",
                                 if accepted {
-                                    Json::from(display_name(id))
+                                    Json::from(display_name(row, index))
                                 } else {
                                     Json::Null
                                 },
@@ -2618,7 +2838,10 @@ fn direct_calls_require_the_original_live_write_lease() {
     };
     assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 200);
     assert_eq!(request(&mut mobile, "other", "fixture", "status"), 403);
-    assert_eq!(request(&mut mobile, "slot", "bad", "resume/toggle"), 403);
+    for path in ["resume/toggle", "auto-relay/toggle", "notifications/toggle"] {
+        assert_eq!(request(&mut mobile, "slot", "bad", path), 403);
+        assert_eq!(request(&mut mobile, "slot", "fixture", path), 400);
+    }
     assert_eq!(request(&mut mobile, "slot", "fixture", "pair"), 404);
     assert!(mobile.direct_frames(&control, "other", 100).is_none());
     let frame = mobile.direct_frames(&control, "slot", 100).unwrap();
@@ -2634,4 +2857,103 @@ fn direct_calls_require_the_original_live_write_lease() {
         .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
         .unwrap();
     assert!(mobile.direct_frames(&read, "slot", 100).is_none());
+}
+
+#[test]
+fn mobile_resume_projects_presenter_outcomes_without_misreporting_completion() {
+    use nx_continuation::presenter::{build_groups, build_summary, PresenterOptions};
+    let states = [
+        ("unresolved", "待核实"),
+        ("skipped", "已跳过"),
+        ("superseded", "已被新输入取代"),
+        ("delegated", "已交由 Orca 接力"),
+        ("done", "已完成"),
+        ("failed", "接续失败"),
+        ("blocked", "未发送"),
+        ("waiting", "等待账号"),
+    ];
+    let project = |keys: &[&str]| {
+        let rows: Vec<_> = keys.iter().map(|&key| {
+            Json::object([
+                ("state", Json::from(if key == "waiting" { "queued" } else { key })),
+                ("operation_id", "private-id".into()),
+                ("origin", "private@example.org".into()),
+                ("note", "private-message".into()),
+                ("updated_at", Json::Int(123)),
+            ])
+        }).collect();
+        let groups = build_groups(&rows, &[], 130.0, &PresenterOptions::default());
+        let summary = build_summary(&groups, None, 130.0).unwrap();
+        let source = Json::object([("resume", summary)]);
+        let result = snapshot(&mut Mobile::new([12; 32]), &source, 130);
+        let latest = result.get_path(&["resume", "latest"]).unwrap();
+        assert!(!latest.to_compact().unwrap().contains("private"));
+        assert_eq!(latest.int_at("updatedAt"), Some(123), "{keys:?}");
+        for (key, _) in states {
+            let expected = keys.iter().filter(|&&k| k == key).count() as i64;
+            assert_eq!(latest.int_at(key), Some(expected), "{keys:?} / {key}");
+        }
+        latest.str_at("label").unwrap().to_owned()
+    };
+    for (key, label) in states {
+        assert_eq!(project(&[key]), label, "{key}");
+    }
+    let mut mixed = states.map(|(key, _)| key).to_vec();
+    mixed.push("unresolved");
+    assert_eq!(project(&mixed), "等待账号");
+    assert_eq!(project(&mixed[..7]), "多种状态");
+    assert_eq!(project(&["skipped", "delegated"]), "多种状态");
+}
+
+#[test]
+fn mobile_alias_and_resume_are_projected() {
+    let source = Json::parse_bytes(br#"{"accounts":[{"email":"one@host","alias":"Main"},{"email":"two@host","alias":"Cookie=secret"}],"current":"one@host","resume":{"phase":"resuming","done":2,"total":3,"updated_at":123,"title":"secret"}}"#).unwrap();
+    let result = snapshot(&mut Mobile::new([12;32]), &source, 250);
+    assert_eq!(result.get_path(&["current","name"]).and_then(Json::as_str),Some("Main"));
+    let latest = result.get_path(&["resume","latest"]).unwrap();
+    assert_eq!(latest.int_at("done"),Some(2));
+    assert_eq!(latest.int_at("updatedAt"),Some(123));
+    assert!(!result.to_compact().unwrap().contains("secret"));
+}
+
+#[test]
+fn web_aliases_fit_large_pools_without_changing_switch_ids() {
+    for count in [109, 128] {
+        let accounts = (0..count).map(|index| Json::object([
+            ("email",format!("u{index}@test.invalid").into()),
+            ("alias",format!("手机工作账号第{index}组日常科研与论文校阅").into()),
+            ("plan","pro".into()),
+            ("fetched_at", Json::Int(1_798_042_200-index)),
+            ("windows", Json::Array([300,10080].map(|minutes| Json::object([
+                ("duration_mins",Json::Int(minutes)),
+                ("used",Json::Float(12.3)),
+                ("resets_at",Json::Int(1_798_042_200+minutes*60)),
+            ])).into())),
+        ])).collect();
+        let source = Json::object([
+            ("current","u0@test.invalid".into()),
+            ("accounts",Json::Array(accounts)),
+        ]);
+        let mut mobile = Mobile::new([7;32]);
+        let status = snapshot(&mut mobile,&source,1_798_042_200);
+        let input = Dispatch {
+            mode:Mode::Relay, origin:"", path:"/v2/status", post:false, data:&Json::Null,
+            secret:None, csrf:Some("fixture"), peer:"", ua:"",
+        };
+        let mut inline = status.clone();
+        compact_list_status(&mut inline);
+        assert!(inline.to_bytes().unwrap().len() < 16 * 1024);
+        assert_eq!(inline.bool_at("accountsDeferred"),Some(true));
+        let result = status_response(&input,status.clone());
+        assert_eq!(result.code,200);
+        let body = Json::parse_bytes(&result.body).unwrap();
+        assert_eq!(body.int_at("revision"),status.int_at("revision"));
+        let rows = body.get("accounts").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(),count as usize);
+        for (index,row) in rows.iter().enumerate() {
+            assert_eq!(row.str_at("id"),Some(mobile.id(&format!("u{index}@test.invalid")).as_str()));
+            assert_eq!(row.str_at("name"),Some(format!("手机工作账号第{index}组日常科研与论文校阅").as_str()));
+            assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(),2);
+        }
+    }
 }
