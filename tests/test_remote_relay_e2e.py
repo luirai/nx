@@ -299,7 +299,6 @@ class Loopback(unittest.TestCase):
         frame = lambda:(Image.new('RGB',(400,300),'navy'),1)
         with patch('nx.remote_stream.geometry',return_value=bounds), patch(
                 'nx.remote_stream.capture',return_value=nullcontext(frame)):
-            page.click('#pick')
             page.click('#refresh')
             page.wait_for_selector('#choices [data-target=fixture]')
             self.assertNotIn('正在读取', page.inner_text('#screen'))
@@ -392,7 +391,6 @@ class Loopback(unittest.TestCase):
                 return value;
             };
         }""")
-        page.click('#pick')
         page.click('#refresh')
         page.wait_for_selector('#choices [data-target=synthetic]',state='attached')
         page.evaluate('window.begin=performance.now()')

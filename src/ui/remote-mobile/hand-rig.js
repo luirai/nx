@@ -81,18 +81,21 @@ function integrate(edge,h,next){
   points.push([x+h*m/3,y-h/3],[u-h*v/3,y-2*h/3],[u,y-h]);
   edge.x=u;edge.y=y-h;edge.m=v;edge.k=next;
 }
-function transition(q){
+function transition(q,slope=0){
   const edge={...boundary(q),points:[q[0]]};
   const h=15.5;
-  // Smoothly relax the two unequal palm slopes to a common vertical tangent.
-  const k=-(edge.m/h+edge.k/2)/1.85;
+  // Smoothly relax the two unequal palm slopes to a common tangent.
+  const k=-((edge.m-slope)/h+edge.k/2)/1.85;
   for(const weight of [1,.6,.25,0])integrate(edge,h,k*weight);
   return edge;
 }
 function forearm(left,right,length,bow,anchor){
-  const a=transition(left),b=transition(right);
+  // Start along the chord minus the outward tangent of a shallow arch.
+  const chord=anchor==null?0:anchor-(transition(left).x+transition(right).x)/2;
+  const tangent=anchor==null?0:chord/length-.16;
+  const a=transition(left,tangent),b=transition(right,tangent);
   const radius=(b.x-a.x)/2;
-  const start=a.points.length-1,n=24,h=length/n;
+  const n=24,h=length/n;
   // A single centreline, with curvature eased in at the wrist and out
   // behind the seam. The two envelopes compensate for the projected width.
   const slope=Math.max(-.49,Math.min(.49,2*bow/length));
@@ -100,7 +103,10 @@ function forearm(left,right,length,bow,anchor){
   // In local coordinates the outside is always left. Interpolate the
   // shoulder independently of the elbow, then mirror the whole silhouette.
   const offset=anchor==null?0:anchor-(a.x+b.x)/2;
-  const gain=slope/(h*profile.reduce((s,v)=>s+v,0));
+  // Symmetric curvature contributes half the total slope change to
+  // the mean slope. Solve for the anchor without reversing curvature.
+  const turn=anchor==null?slope:2*(offset/length-tangent);
+  const gain=turn/(h*profile.reduce((s,v)=>s+v,0));
   // The root is wider than the wrist. Spread the growth across the
   // visible length, keeping both derivatives continuous at the transition.
   const width=radius*(1.32*Math.sqrt(1+slope*slope)-1);
@@ -113,15 +119,6 @@ function forearm(left,right,length,bow,anchor){
     const widen=u*(1-u)*(width*60*(1-2*u)+bulge*384*(1-5*u*(1-u)))/(length*length);
     integrate(a,h,bend-widen);
     integrate(b,h,bend+widen);
-  }
-  if(anchor!=null){
-    const correction=anchor-(a.x+b.x)/2;
-    const arch=Math.min(length*.085,58+Math.abs(offset)*.25);
-    for(const edge of [a,b])edge.points.forEach((point,i)=>{
-      if(i<=start)return;
-      const u=(i-start)/(3*n);
-      point[0]+=correction*smooth(u)-arch*16*u*u*(1-u)*(1-u);
-    });
   }
   return [a.points.reverse(),b.points];
 }
@@ -185,16 +182,15 @@ const aim=(x,c)=>Math.max(-4.5,Math.min(4.5,(x-c)/28));
 export const handSide=(targetX,centerX)=>targetX<centerX?'left':'right';
 
 const palmSize=width=>Math.max(46,Math.min(50,width/8));
-function shoulder(c,width,x){
-  const d=x<c?-1:1;
-  return Math.max(58,Math.min(width-58,c+d*Math.max(28,Math.abs(x-c))));
+function shoulder(width,x){
+  return Math.max(42,Math.min(width-42,x));
 }
 
 function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
   const t=clamp((ms-delay)/1360);
   const x=app.left+app.width/2,y=app.top+8,side=handSide(x,c);
   const d=side==='left'?-1:1;
-  const size=palmSize(width),rootX=shoulder(c,width,x);
+  const size=palmSize(width),rootX=shoulder(width,x);
   // Choose the hand once, before the glance. The search stays on its side.
   const locate=delta=>c+d*Math.min(width/2-size*.43,Math.max(0,Math.abs(x-c)+delta));
   const feel=Math.min(app.top-6,seam+size*1.48);

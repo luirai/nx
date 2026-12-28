@@ -47,6 +47,14 @@ test('forearms bow outwards between the fixed shoulder and wrist',()=>{
       const mid=(points,i)=>(points[i][0]+points.at(-1-i)[0])/2;
       const bow=points=>mid(points,36)-(mid(points,0)+mid(points,72))/2;
       assert.ok(Math.abs(mid(left,0)-anchor)<1e-8);
+      // Uniform y spacing makes x'' linear on each cubic. Its endpoint
+      // signs therefore certify the whole segment, including the joins.
+      for(let i=0;i<=72;i++){
+        assert.ok(Math.abs(mid(left,i)+mid(right,i)-1024)<1e-8);
+        if(i>=71||i%3===2)continue;
+        const second=p=>mid(p,i)-2*mid(p,i+1)+mid(p,i+2);
+        assert.ok(second(left)>=-1e-9&&second(right)<=1e-9);
+      }
       assert.ok(bow(left)<0&&bow(right)>0);
       assert.ok(Math.abs(bow(left)+bow(right))<1e-8);
     }
@@ -95,7 +103,8 @@ test('one palm size and safe mirrored shoulder for every source',()=>{
           const p=sampleCharacter(s,ms),h=p.hands[0];
           sizes.add(h.size*h.sx);
           const offset=(h.rootX-center)*(x<center?-1:1);
-          assert.ok(offset>=28&&offset<=width/2-58+1e-6);
+          if(origin==='picker')assert.equal(offset,Math.min(Math.abs(x-center),center-42));
+          else assert.ok(offset>=28&&offset<=width/2-58+1e-6);
           if(origin==='picker'&&ms>=160&&ms<=1214)assert.equal(p.eyes.opacity,0);
         }
         if(origin==='picker'){
@@ -203,7 +212,7 @@ test('the search reach stays above the row icon and mirrors the same palm',()=>{
   for(let t=160;t<=1214;t++){
     const hand=sampleCharacter(left,t).hands[0];
     assert.equal(hand.size,sampleCharacter(right,t).hands[0].size);
-    assert.equal(hand.rootX,58);
+    assert.equal(hand.rootX,42);
     sweep=Math.max(sweep,Math.abs(hand.x-hand.rootX));
   }
   assert.ok(sweep<26,sweep);

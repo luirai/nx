@@ -63,11 +63,9 @@ def picker(browser, folder, theme, search=False):
                 hand = pose['hands'][0]
                 assert abs(root-hand['rootX']) < 10, root
                 target = app['left'] + app['width']/2
-                expected = max(58,min(center-28,target)) if search else min(332,max(center+28,target))
+                expected = max(42,min(action["width"]-42,target))
                 assert hand['rootX'] == expected
-                if search:
-                    assert abs(root-target) < 20
-                assert abs(root-pose['hands'][0]['x']) < 40, (root,target)
+                assert abs(root-target) < 12, (root,target)
                 save(shoot(page), folder, '11-character-left-right', theme)
             if ms == 1214:
                 assert pose['release'] and pose['detached']
