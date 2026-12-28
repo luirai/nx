@@ -369,6 +369,10 @@ def assert_search_closed(page, sheet):
 
 
 BAR_STYLE = """(node, pseudo) => {
+  if(node.id==='split'){
+    const lip=node.querySelector('#seamMouth'),path=lip.querySelector('path'),r=lip.getBoundingClientRect();
+    return [r.width,r.height*4/14,'999px',getComputedStyle(path).stroke,getComputedStyle(lip).opacity];
+  }
   const s=getComputedStyle(node,pseudo);
   return [parseFloat(s.width),parseFloat(s.height),s.borderRadius,s.backgroundColor,s.opacity];
 }"""
@@ -380,6 +384,10 @@ def bar_style(page, selector, pseudo='::before'):
 
 def wait_bar(page, selector, width, height, *, minimum=False):
     return page.wait_for_function("""([selector, width, height, minimum])=>{
+      if(selector==='#split'){
+        const r=document.querySelector('#split #seamMouth').getBoundingClientRect();
+        return Math.abs(r.width-width)<.05&&Math.abs(r.height*4/14-height)<.05;
+      }
       const s=getComputedStyle(document.querySelector(selector),'::before');
       const w=parseFloat(s.width),h=parseFloat(s.height);
       return minimum?w>=width&&h>=height:Math.abs(w-width)<.01&&Math.abs(h-height)<.01;
@@ -393,7 +401,7 @@ def check_bar_morph(page, take_shots):
     expect(page.locator('#plane canvas')).to_be_visible()
     settle(page.locator('#bar'))
     wait_bar(page, '#split', 28, 4)
-    assert page.locator('#islandShape #seamMouth path').evaluate("""path=>{
+    assert page.locator('#split #seamMouth path').evaluate("""path=>{
       const ink=path.getBBox(),stroke=parseFloat(getComputedStyle(path).strokeWidth);
       return ink.width+stroke===28&&ink.height+stroke===4&&getComputedStyle(path).strokeLinecap==='round';
     }""")
@@ -1965,7 +1973,7 @@ def check_island_morph(browser):
                 if not opening:
                     page.locator('#dynamicPill').press('Escape')
                 samples = island.evaluate("""(el,opening)=>{
-                  const surface=el.querySelector('#islandShape'),lip=el.querySelector('#seamMouth');
+                  const surface=el.querySelector('#islandShape'),lip=document.querySelector('#split #seamMouth');
                   const button=el.querySelector('#dynamicPill');
                   const icon=button.querySelector('.pill-icon');
                   const animations=el.getAnimations({subtree:true});
@@ -1976,7 +1984,7 @@ def check_island_morph(browser):
                     for(const a of animations)a.currentTime=ms;
                     const box=surface.getBoundingClientRect(),style=getComputedStyle(surface);
                     samples.push({ms,w:box.width,h:box.height,x:box.x+box.width/2,y:box.y,
-                      ink:style.backgroundColor,opacity:style.opacity,second:lip.getClientRects().length,
+                      ink:style.backgroundColor,opacity:style.opacity,second:getComputedStyle(lip).visibility==='visible',
                       inset:opening?icon.getBoundingClientRect().left-box.left:0,
                       content:getComputedStyle(button).opacity});
                   }
@@ -2739,16 +2747,19 @@ def check_same_epoch_lifecycle(browser):
         expect(page.locator('#systemText')).to_have_value('恢复前保留的草稿')
 
         status('local_input')
-        expect(pill).to_have_text('电脑正在操作')
+        expect(pill).to_have_text('电脑正在操作 · 点击恢复')
         expect(keyboard).to_be_disabled()
         expect(canvas).to_be_visible()
         packet(4)
         assert count('acquire') == 3
         status('ready')
         packet(5)
+        assert count('acquire') == 3
+        pill.tap()
         fourth = command('acquire', 4)
-        assert fourth['automatic']
+        assert fourth['activate'] and not fourth['automatic']
         grant_claim(fourth, 4)
+        packet(6)
 
         status('focus_lost')
         expect(page.locator('#dynamicPill')).not_to_contain_text('等待窗口回到电脑前台')
@@ -2848,7 +2859,7 @@ def check_same_epoch_lifecycle(browser):
         }""", BUILD)
         assert carriers == [['route', 1], ['frames', 4009, 0], ['control', 1013, 1]], carriers
         assert not errors, errors
-        print('Same capture epoch recovers automatic input after lifecycle, local input, focus and minimize')
+        print('Same epoch requires explicit input after PC takeover and recovers across lifecycle changes')
         print('Late resume and probe receipts cannot affect the new route, close code retains its channel')
     finally:
         context.close()

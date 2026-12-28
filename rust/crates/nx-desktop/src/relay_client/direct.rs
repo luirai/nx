@@ -365,9 +365,11 @@ impl Session {
                 Some("bye") => return Err(()),
                 Some("control") => {
                     let data = body.ok_or(())?;
-                    let reply = if data.str_at("type") == Some("windows") {
-                        let mut list = control_list(mobile, desktop, now);
-                        crate::mobile_http::add_windows(&mut list, mobile.media().as_ref());
+                    let reply = if data.str_at("type") == Some("art") && self.control.connection.is_some() {
+                        self.control.art.chunk(data)
+                    } else if data.str_at("type") == Some("windows") {
+                        let mut list = control_list(mobile, desktop, now, &self.control.auth);
+                        crate::mobile_http::add_windows(&mut list, mobile.media().as_ref(), &mut self.control.art);
                         Some(list)
                     } else {
                         match &self.control.connection {

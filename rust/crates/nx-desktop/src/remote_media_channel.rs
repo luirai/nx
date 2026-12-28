@@ -505,6 +505,8 @@ struct Active {
     media_epoch: u64,
     discarded_through: u64,
     input_paused: Option<&'static str>,
+    // A new paint satisfies capture readiness, never user intent.
+    local_takeover: bool,
     input_resume_after: Option<u64>,
     blocked_through: u64,
     viewport: Option<Viewport>,
@@ -554,6 +556,7 @@ impl Active {
 
     fn mark_input_paused(&mut self, reason: &'static str) {
         self.activation = None;
+        self.local_takeover |= self.phone && reason == "local_input";
         self.input_paused = Some(reason);
         self.recent_paints.clear();
         self.blocked_through = self.proof.seq.saturating_sub(1)
@@ -598,6 +601,7 @@ impl Active {
         receipt.set("capture_reset", Json::Int(self.capture_reset as i64));
         self.last_claim = self.owner_claim;
         self.next_lease += 1;
+        self.local_takeover = false;
         self.input_paused = None;
         let lease = format!("{}-{}", self.proof.session_epoch, self.next_lease);
         receipt.set("leaseId", lease.as_str().into());
@@ -930,6 +934,7 @@ impl State {
             gesture: None,
             discarded_through: 0,
             input_paused: None,
+            local_takeover: false,
             input_resume_after: None,
             blocked_through: 0,
             viewport,
@@ -1285,7 +1290,7 @@ impl State {
                     "media_paused"
                 } else if self.viewer.view_only {
                     "input_unavailable"
-                } else if self.backend.physical_input() {
+                } else if active.local_takeover || self.backend.physical_input() {
                     "local_input"
                 } else if self.backend.target_focus(active.window) == Some(false) {
                     "focus_lost"
@@ -1647,6 +1652,9 @@ impl State {
         if let Some(reason) = self.activation_block(window) {
             return Ok(Some(self.reject_activation(receipt, reason)));
         }
+        if active.local_takeover && message.bool_at("activate") != Some(true) {
+            return Ok(Some(self.reject_activation(receipt, "local_input")));
+        }
         if let Some(pending) = &active.activation {
             if pending.receipt.int_at("claim_id") != receipt.int_at("claim_id") {
                 return Err(ErrorKind::WouldBlock.into());
@@ -1884,6 +1892,12 @@ impl State {
                 }
                 if active.media_epoch != 0 {
                     receipt.set("claim_id", Json::Int(number(message, "claim_id")? as i64));
+                }
+                if active.local_takeover && message.bool_at("activate") != Some(true) {
+                    receipt.set("type", "focus".into());
+                    receipt.set("state", "VIEWING".into());
+                    receipt.set("error", "local_input".into());
+                    return Ok(receipt);
                 }
                 if let Some(reason @ ("local_input" | "focus_lost")) = active.input_paused {
                     receipt.set("type", "focus".into());
@@ -5444,10 +5458,13 @@ mod tests {
         paint_sample(2_000_000, 2_000_000);
         let state = control.reply(&response("ping")).unwrap().unwrap();
         assert_eq!(state.str_at("state"), Some("VIEWING"));
-        assert!(state.get("inputPaused").is_none());
-        assert_eq!(state.bool_at("inputReady"), Some(true));
+        assert_eq!(state.str_at("inputPaused"), Some("local_input"));
+        assert_eq!(state.bool_at("inputReady"), Some(false));
+        assert_eq!(control.reply(&recovered_claim()).unwrap().unwrap().str_at("error"), Some("local_input"));
+        let mut deliberate = recovered_claim();
+        deliberate.set("activate", true.into());
         assert_eq!(
-            control.reply(&recovered_claim()).unwrap().unwrap().str_at("type"),
+            control.reply(&deliberate).unwrap().unwrap().str_at("type"),
             Some("acquired")
         );
         backend.state.store(4, Ordering::Release);

@@ -348,21 +348,20 @@ small { font-size: 12px; }
 #dockGrip, #floatKeys, #extras { display: none; }
 #splitControl { position: relative; z-index: 1; width: 102px; height: 100%; }
 #split { width: 100%; height: 100%; cursor: ns-resize; }
-:is(#split,.sh-handle)::before, #inputBar #pick::after {
+.sh-handle::before, #inputBar #pick::after {
   content: ""; width: var(--bar-length-current,var(--bar-length)); height: var(--bar-thickness-current,var(--bar-thickness));
   border-radius: var(--radius-pill); background: var(--bar-ink); pointer-events: none;
 }
-:is(#split,.sh-handle)::before {
+.sh-handle::before {
   transition: width var(--bar-time,260ms) var(--bar-ease,var(--ease-spring)),
     height var(--bar-time,260ms) var(--bar-ease,var(--ease-spring)),
     transform 145ms var(--ease-spring), opacity 145ms var(--ease-standard);
 }
-#split::before, #seamMouth {
+#seamMouth {
   position: absolute; inset: 50% auto auto 50%; translate: -50% -50%;
 }
 @property --bar-pulse { syntax: '<number>'; inherits: true; initial-value: 1; }
-#split::before { scale: var(--bar-pulse); }
-.split-dragging #split, .sh-handle:active, .overlay-sheet[data-pulling] .sh-handle {
+.sh-handle:active, .overlay-sheet[data-pulling] .sh-handle {
   --bar-length-current: calc(38px + 18px * var(--bar-stretch,0));
   --bar-thickness-current: calc(5.5px + 1.5px * var(--bar-stretch,0));
   --bar-time: 105ms;
@@ -371,14 +370,15 @@ small { font-size: 12px; }
 #seamMouth {
   width: 28px; height: 14px; overflow: visible; pointer-events: none; scale: var(--bar-pulse);
 }
-#island:is([data-kind],[data-folding]) #seamMouth { display: none; }
+.split-dragging #seamMouth {
+  transform: scaleX(calc(1.357143 + .642857 * var(--bar-stretch,0))) scaleY(calc(1.375 + .375 * var(--bar-stretch,0)));
+}
 #seamMouth path { fill: none; stroke: var(--bar-ink); stroke-width: 4; stroke-linecap: round; }
 
-/* Retain the resize grip geometry while the painted mouth rests independently. */
-#work:not(.split-dragging) #split:not(:active)::before { clip-path: inset(100%); }
 #screen:is(.landing,:fullscreen,.immersive) #seamMouth,
-#screen:has(#work:is(.split-dragging,[inert]),#split:active) #seamMouth { visibility: hidden; }
-#screen:has(#island:is([data-kind],[data-folding])) :is(#split,#filmstripTray .sh-handle)::before { visibility: hidden; }
+#work[inert] #seamMouth,
+#screen:has(#island:is([data-kind],[data-folding])) #seamMouth { visibility: hidden; }
+#screen:has(#island:is([data-kind],[data-folding])) #filmstripTray .sh-handle::before { visibility: hidden; }
 #seamEyes[data-expression="locked"] .seam-eyes-expression { transform: translateY(1px) scaleY(.65); }
 #island {
   position: absolute; z-index: 25; left: var(--island-x,50%); top: var(--island-y,44px);
@@ -394,9 +394,6 @@ small { font-size: 12px; }
 #island[data-kind] #islandShape { width: 100%; height: 100%; }
 #island:is([data-kind],[data-folding]) #islandShape {
   background: var(--bar-ink); box-shadow: var(--island-shadow, none); overflow: hidden;
-}
-#island:not([data-kind],[data-folding]) #islandShape {
-  left: var(--grip-x,50%); top: var(--grip-y,0px);
 }
 #island .pill-body {
   display: flex; align-items: center; justify-content: center; gap: 6px;
@@ -440,7 +437,7 @@ small { font-size: 12px; }
   font-size: 12px; line-height: 1.35; font-weight: 400; color: var(--bar-secondary);
 }
 .tray-label { width: fit-content; color: var(--muted); }
-#work[inert] #split::before, #split.switch-retreat::before,
+#split.switch-retreat #seamMouth,
 #screen:has(#split.switch-retreat) #filmstripTray .sh-handle::before {
   opacity: 0; transform: scale(.82); transition-duration: 85ms;
 }
@@ -1110,9 +1107,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     top: calc(50cqh - 34px); width: 24px; height: 68px;
   }
   #split { cursor: ew-resize; --bar-ink: #cfcfcf; }
-  #split::before {
-    width: var(--bar-thickness-current,var(--bar-thickness)); height: var(--bar-length-current,var(--bar-length));
-  }
   #seamMouth { rotate: 90deg; --bar-ink: #cfcfcf; }
   #island:not([data-kind],[data-folding]) #islandShape { width: 4px; height: 28px; margin-top: -12px; }
   #dynamicPill { overflow: visible; }

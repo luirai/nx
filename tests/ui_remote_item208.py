@@ -332,6 +332,10 @@ def grip_style(page, theme):
     color='rgb(242, 242, 245)' if theme=='dark' else 'rgb(22, 22, 24)'
     assert grip.evaluate("""(grip,color)=>{
       return [grip,document.querySelector('#filmstripTray .sh-handle')].every(node=>{
+        if(node===grip){
+          const path=getComputedStyle(node.querySelector('#seamMouth path'));
+          return path.stroke===color&&path.strokeWidth==='4px'&&path.strokeLinecap==='round';
+        }
         const s=getComputedStyle(node,'::before');
         return s.width==='28px'&&s.height==='4px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
       });
@@ -340,7 +344,7 @@ def grip_style(page, theme):
 
 
 def expect_grip_opacity(page,value):
-    page.wait_for_function("value=>getComputedStyle(document.querySelector('#split'),'::before').opacity===value",arg=value)
+    page.wait_for_function("value=>getComputedStyle(document.querySelector('#seamMouth')).opacity===value",arg=value)
 
 
 def check_switch(browser):
@@ -626,7 +630,7 @@ def check_seam_eyes(browser):
         page.mouse.move(gx,gy-45,steps=4)
         expect(eyes).to_have_attribute('data-expression', 'squeeze')
         page.wait_for_function("""()=>new DOMMatrix(getComputedStyle(
-          document.querySelector('.seam-eyes-expression')).transform).m22<.88""")
+          document.querySelector('.seam-eyes-expression')).transform).m22>=.91""")
         page.mouse.up()
         assert int(page.locator('#split').get_attribute('aria-valuenow'))<100
         page.locator('#split').press('End')
@@ -777,8 +781,8 @@ def check_landscape_eyes(browser):
         seam_geometry(page,wide=True)
         page.wait_for_function("""()=>{
           const grip=document.querySelector('#split');
-          const style=getComputedStyle(grip,'::before');
-          return style.width==='4px'&&style.height==='28px'&&style.backgroundColor==='rgb(207, 207, 207)';
+          const lip=grip.querySelector('#seamMouth');
+          return getComputedStyle(lip).rotate==='90deg'&&getComputedStyle(lip.firstChild).stroke==='rgb(207, 207, 207)';
         }""")
         start=eyes.bounding_box()['x']
         grip.dblclick()

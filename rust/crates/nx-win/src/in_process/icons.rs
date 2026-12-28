@@ -11,8 +11,7 @@ use std::{
 
 const EDGE: usize = 24;
 const MAX_EDGE: usize = 128;
-// Render the actual artwork before resizing. The phone still receives at
-// most 128px; asking USER32 for 128 directly may discard 256px icon detail.
+// List and tray budgets remain independent of the native artwork.
 const SOURCE_EDGE: usize = 256;
 const BYTES: usize = EDGE * EDGE * 4;
 
@@ -130,6 +129,8 @@ unsafe extern "system" {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
+    fn SHGetFileInfoW(path: *const u16, attributes: u32, info: *mut ShellInfo, size: u32, flags: u32) -> usize;
+    fn SHGetImageList(size: i32, iid: *const Guid, out: *mut Raw) -> Hr;
     fn SHCreateItemFromParsingName(
         name: *const u16,
         context: Raw,
@@ -356,11 +357,7 @@ struct Artwork {
 }
 
 impl Artwork {
-    fn raster(edge: usize, mut pixels: Vec<u8>) -> Self {
-        if edge > MAX_EDGE {
-            pixels = downsample(&pixels, edge, MAX_EDGE);
-        }
-        let size = edge.min(MAX_EDGE);
+    fn raster(size: usize, pixels: Vec<u8>) -> Self {
         Self {
             small: downsample(&pixels, size, EDGE),
             large: Some((size, pixels)),
@@ -400,7 +397,7 @@ fn artwork(icon: usize) -> Option<Artwork> {
 // premultiplied colour and alpha together, including at fractional scales
 // such as 32 -> 24. Integer weights sum to edge² (at most 256²).
 fn downsample(data: &[u8], edge: usize, target: usize) -> Vec<u8> {
-    debug_assert!(target > 0 && target <= edge && edge <= SOURCE_EDGE);
+    debug_assert!(target > 0 && target <= edge && edge <= SOURCE_EDGE * 2);
     debug_assert_eq!(data.len(), edge * edge * 4);
     let weights = |i: usize| {
         let start = i * edge;
@@ -428,7 +425,7 @@ fn downsample(data: &[u8], edge: usize, target: usize) -> Vec<u8> {
 }
 
 fn resource_edge(header: &[u8; 24]) -> Option<usize> {
-    let (width, height) = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+    let (width, height) = if header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         (
             u32::from_be_bytes(header[16..20].try_into().ok()?),
             u32::from_be_bytes(header[20..24].try_into().ok()?),
@@ -471,6 +468,56 @@ fn source_edge(path: &[u16], id: u32) -> Option<usize> {
         }
         FreeLibrary(module);
         edge
+    }
+}
+
+#[repr(C)]
+struct ShellInfo {
+    icon: usize,
+    index: i32,
+    attrs: u32,
+    display: [u16; 260],
+    kind: [u16; 80],
+}
+
+fn usable_extent(pixels: &[u8], edge: usize) -> bool {
+    let (mut left, mut top, mut right, mut bottom) = (edge, edge, 0, 0);
+    let (mut weight, mut sx, mut sy) = (0u64, 0u64, 0u64);
+    for (i, p) in pixels.chunks_exact(4).enumerate().filter(|(_, p)| p[3] >= 24) {
+        let (x, y) = (i % edge, i / edge);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+        weight += p[3] as u64;
+        sx += (x * p[3] as usize) as u64;
+        sy += (y * p[3] as usize) as u64;
+    }
+    if weight == 0 { return false; }
+    let centered = |sum: u64| (10 * sum).abs_diff(5 * edge as u64 * weight) <= 2 * edge as u64 * weight;
+    (right - left).max(bottom - top) * 100 >= edge * 45 || centered(sx) && centered(sy)
+}
+
+fn jumbo(path: &[u16]) -> Option<Artwork> {
+    // SAFETY: the path is a local, NUL-terminated EXE. IImageList::GetIcon
+    // (slot 10) returns a private HICON, unlike WM_GETICON.
+    unsafe {
+        let mut info: ShellInfo = std::mem::zeroed();
+        if SHGetFileInfoW(path.as_ptr(), 0, &mut info, std::mem::size_of::<ShellInfo>() as u32, 0x4000) == 0 {
+            return None;
+        }
+        let mut out = null_mut();
+        if SHGetImageList(4, &guid(0x46eb592e582e40179fdfE8998DAA0950), &mut out) < 0 {
+            return None;
+        }
+        let list = Com::take(out).ok()?;
+        let mut icon = 0;
+        if com!(list.raw(), 10, (i32, u32, *mut usize) -> Hr, info.index, 1, &mut icon) < 0 || icon == 0 {
+            return None;
+        }
+        let image = artwork(icon);
+        DestroyIcon(icon);
+        image.filter(|a| a.large.as_ref().is_some_and(|(edge, p)| usable_extent(p, *edge)))
     }
 }
 
@@ -605,7 +652,7 @@ fn shell_bitmap(bitmap: isize) -> Option<Artwork> {
     unsafe {
         if GetObjectW(bitmap, std::mem::size_of::<BitmapInfo>() as i32, &mut info) == 0
             || info.width != info.height
-            || !(32..=SOURCE_EDGE as i32).contains(&info.width)
+            || !(32..=512).contains(&info.width)
         {
             return None;
         }
@@ -641,7 +688,12 @@ fn shell_bitmap(bitmap: isize) -> Option<Artwork> {
         if rows != info.height || !normalize_icon(&mut pixels) {
             return None;
         }
-        Some(Artwork::raster(edge, pixels))
+        if !usable_extent(&pixels, edge) { return None; }
+        Some(if edge > SOURCE_EDGE {
+            Artwork::raster(SOURCE_EDGE, downsample(&pixels, edge, SOURCE_EDGE))
+        } else {
+            Artwork::raster(edge, pixels)
+        })
     }
 }
 
@@ -691,12 +743,12 @@ fn package_icon(name: &[u16]) -> Option<Artwork> {
 
 fn shell_item_icon(factory: &Com) -> Option<Artwork> {
     let size = Size {
-        width: MAX_EDGE as i32,
-        height: MAX_EDGE as i32,
+        width: SOURCE_EDGE as i32,
+        height: SOURCE_EDGE as i32,
     };
     unsafe {
         let mut bitmap = 0;
-        if com!(factory.raw(), 3, (Size, i32, *mut isize) -> Hr, size, 4, &mut bitmap) < 0
+        if com!(factory.raw(), 3, (Size, i32, *mut isize) -> Hr, size, 5, &mut bitmap) < 0
             || bitmap == 0
         {
             return None;
@@ -962,23 +1014,10 @@ fn upgrade(
                         }
                         let items = job.items.each_ref().map(Option::as_deref);
                         let app = app_label(items, job.fallback, shell_name);
-                        let image = if job
-                            .reference
-                            .as_ref()
-                            .is_some_and(|(edge, _)| *edge >= MAX_EDGE)
-                        {
-                            None
-                        } else {
-                            items
-                                .into_iter()
-                                .flatten()
-                                .find_map(package_icon)
-                                .filter(|next| {
-                                    job.reference.as_ref().is_none_or(|(edge, small)| {
-                                        next.edge() > *edge && same_icon(small, &next.small)
-                                    })
-                                })
-                        };
+                        let image = items.into_iter().flatten().filter_map(package_icon)
+                            .find(|next| job.reference.as_ref().is_none_or(|(edge, small)| {
+                                next.edge() >= *edge && (*edge < 96 || same_icon(small, &next.small))
+                            }));
                         if Desktop::identity(job.window.hwnd).ok() == Some(job.window) {
                             let _ = job.result.send(encoded(image, app, &encoder));
                         }
@@ -1069,10 +1108,19 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
     }
     let path = local_image(window.pid);
     let mut image = pixels(window);
-    if image.as_ref().is_none_or(|art| art.edge() < MAX_EDGE) {
-        if let Some(exe) = path.as_deref().and_then(executable_icon) {
+    if let Some(path) = path.as_deref() {
+        // Index zero selects the default PE group. source_edge checks that
+        // exact RT_ICON before we accept the 256px rendering.
+        let mut exe = executable_icon(path);
+        if exe.as_ref().is_none_or(|a| a.edge() < SOURCE_EDGE) {
+            if let Some(shell) = jumbo(path).filter(|j| exe.as_ref().is_none_or(|a|
+                j.edge() > a.edge() && same_icon(&j.small, &a.small))) {
+                exe = Some(shell);
+            }
+        }
+        if let Some(exe) = exe {
             if let Some(w) = &mut image {
-                if exe.edge() > w.edge() && same_icon(&w.small, &exe.small) {
+                if exe.edge() >= w.edge() && same_icon(&w.small, &exe.small) {
                     w.large = exe.large;
                 }
             } else {
@@ -1119,6 +1167,16 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
 // budget often accommodates 96px but not 128px, or 48px but not 64px.
 fn variants(encoder: &JpegEncoder, mut edge: usize, mut data: Vec<u8>) -> Vec<Vec<u8>> {
     let mut result = Vec::new();
+    if edge > MAX_EDGE {
+        if edge >= 192 {
+            result.extend(encoder.native_icon_png(&mut data, edge));
+        }
+        if edge > 192 {
+            result.extend(encoder.native_icon_png(&mut downsample(&data, edge, 192), 192));
+        }
+        data = downsample(&data, edge, MAX_EDGE);
+        edge = MAX_EDGE;
+    }
     let mut add = |data: &mut [u8], edge: usize| {
         let original = encoder.large_icon_png(data, edge).ok();
         let mut bytes = original.as_ref().map_or(usize::MAX, Vec::len);
@@ -1923,7 +1981,7 @@ mod tests {
         dib[8] = 64;
         assert_eq!(resource_edge(&dib), Some(32));
         let mut png = [0; 24];
-        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
         png[18] = 1;
         png[22] = 1;
         assert_eq!(resource_edge(&png), Some(256));
@@ -1949,6 +2007,23 @@ mod tests {
         let reduced = downsample(&odd, 3, 2);
         assert_eq!(&reduced[..12], &[0; 12]);
         assert_eq!(&reduced[12..], &[0, 0, 113, 113]);
+    }
+
+    #[test]
+    fn native_variants_filter_corner_placeholders_without_rejecting_padding() {
+        let mut data = vec![0u8; 256 * 256 * 4];
+        for start in [0, 108] {
+            data.fill(0);
+            for y in start..start+40 {
+                data[(y*256+start)*4..(y*256+start+40)*4].fill(255);
+            }
+            assert_eq!(usable_extent(&data, 256), start == 108);
+        }
+        let images = variants(&JpegEncoder::new().unwrap(), 256, data);
+        for (png, edge) in images.iter().zip([256u32, 192, 128]) {
+            assert_eq!(png[16..20], edge.to_be_bytes());
+        }
+        assert!(images.len() >= 3);
     }
 
     #[test]

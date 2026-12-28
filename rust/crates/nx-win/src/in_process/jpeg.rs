@@ -162,6 +162,10 @@ impl JpegEncoder {
         self.encode_pixels(pixels, 24, 24, 2400, None, true)
     }
 
+    pub(super) fn native_icon_png(&self, pixels: &mut [u8], edge: usize) -> io::Result<Vec<u8>> {
+        self.encode_pixels(pixels, edge, edge, 320 * 1024, None, true)
+    }
+
     pub(super) fn large_icon_png(&self, pixels: &mut [u8], edge: usize) -> io::Result<Vec<u8>> {
         self.encode_pixels(pixels, edge, edge, 12 * 1024, None, true)
     }

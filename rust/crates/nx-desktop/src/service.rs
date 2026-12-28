@@ -720,12 +720,15 @@ impl crate::mobile_http::Desktop for Service {
             ..
         } = self.relay_projection(self.read_account_rows(), false);
         let current = current.map_or(Json::Null, Json::from);
+        let resume = self.ports.orca.resume_summary();
         let provider_accounts = self.billing_accounts();
         let provider_savings = current
             .as_str()
             .map(|account| self.billing_savings(account))
             .unwrap_or(Json::Null);
         Json::object([
+            ("resumeUnavailable", resume.is_err().into()),
+            ("resume", resume.ok().flatten().unwrap_or(Json::Null)),
             ("accounts", accounts),
             ("next", next),
             ("autoNext", auto),

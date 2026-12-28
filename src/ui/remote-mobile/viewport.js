@@ -165,14 +165,16 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const running=aspectMotion;
     aspectMotion=null;
     for(const animation of running?.animations||[])animation.cancel();
+    if(running)$('#bar').dispatchEvent(new Event('seamlayout'));
   }
   function frameAspect(ratio,smooth){
     if(work.style.getPropertyValue('--frame-aspect')===ratio)return;
+    $('#bar').dispatchEvent(new Event('seamcancel'));
     const flip=smooth&&!reduceMotion.matches&&!full;
     const first=flip&&aspectSurfaces.map(node=>node.getBoundingClientRect());
     stopAspectMotion();
     work.style.setProperty('--frame-aspect',ratio);
-    if(!first)return;
+    if(!first){$('#bar').dispatchEvent(new Event('seamlayout'));return}
     const running=aspectMotion={pad:area.getBoundingClientRect()};
     const last=aspectSurfaces.map(node=>node.getBoundingClientRect());
     running.animations=aspectSurfaces.map((node,i)=>{
@@ -185,10 +187,12 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
         {translate:'0px 0px',scale:'1',transformOrigin:'0 0'}
       ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
     }).filter(Boolean);
+    $('#bar').dispatchEvent(new Event('seamlayout'));
     Promise.allSettled(running.animations.map(animation=>animation.finished)).then(()=>{
-      if(aspectMotion===running){aspectMotion=null;resizeView()}
+      if(aspectMotion===running){stopAspectMotion();resizeView()}
     });
   }
+  for(const name of ['blur','orientationchange','resize'])addEventListener(name,stopAspectMotion);
   reduceMotion.addEventListener('change',()=>{if(reduceMotion.matches&&aspectMotion){stopAspectMotion();draw()}});
   let awaitingEdit,followed,transition,focusTimer;
   function cancelFollow(){
@@ -877,7 +881,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   new MutationObserver(placeControls).observe(page,{attributeFilter:['class']});
   // All sheets share the same divider. Measure after the keyboard closes,
   // even if the editor or a nested dialog was the original entry point.
+  $('#bar').addEventListener('seamlayout',()=>requestAnimationFrame(measureDeck));
   function measureDeck(){
+    if(deck.classList.contains('split-dragging')||$('#bar').getAnimations().some(a=>!a.effect.pseudoElement&&a.playState==='running'))return;
     const row=$('#bar').getBoundingClientRect(),bounds=page.getBoundingClientRect();
     if(!row.width||page.classList.contains('landing')||fullscreen())return;
     const wide=getComputedStyle(deck).getPropertyValue('--split-horizontal').trim()==='1';
@@ -1207,6 +1213,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const speed=(horizontal?x-px:y-py)/Math.max(1,time-at);
     const threshold=horizontal?.30*d.width:Math.min(128,.32*d.height);
     const L=Math.min(168,.45*d.height);
+    d.travel=Math.max(0,travel);
+    const distance=horizontal?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
+    d.progress=clamp(distance/Math.max(1,horizontal?d.width:d.height),1);
     const slope=horizontal?1:L?.68*Math.exp(-d.travel/L):0;
     d.velocity=time-at>100?0:Math.max(-5,Math.min(5,speed*1000*slope/(horizontal?d.width:d.height)));
     suppressClick=d.sheet;

@@ -568,6 +568,7 @@ impl<C: Counters> Client<C> {
         self.channels.insert(
             id,
             RelayChannel {
+                art: Default::default(),
                 auth,
                 connection: None,
                 slot: name.into(),
@@ -650,9 +651,9 @@ impl<C: Counters> Client<C> {
                 if let Some(connection) = &channel.connection {
                     connection.viewer_hello(&message);
                 }
-                let mut list = control_list(mobile, desktop, now);
+                let mut list = control_list(mobile, desktop, now, &channel.auth);
                 if channel.connection.is_some() {
-                    crate::mobile_http::add_windows(&mut list, media.as_ref());
+                    crate::mobile_http::add_windows(&mut list, media.as_ref(), &mut channel.art);
                 }
                 Some(list)
             } else {
@@ -667,11 +668,13 @@ impl<C: Counters> Client<C> {
                 }
                 None
             }
+        } else if channel.control && channel.connection.is_some() && message.str_at("type") == Some("art") {
+            channel.art.chunk(&message)
         } else if channel.control && message.str_at("type") == Some("windows") {
-            let mut list = control_list(mobile, desktop, now);
+            let mut list = control_list(mobile, desktop, now, &channel.auth);
             let media = mobile.media();
             if channel.connection.is_some() {
-                crate::mobile_http::add_windows(&mut list, media.as_ref());
+                crate::mobile_http::add_windows(&mut list, media.as_ref(), &mut channel.art);
             }
             Some(list)
         } else if channel.control && message.str_at("type") == Some("direct-offer") {
@@ -743,6 +746,7 @@ fn data_record(id: i64, payload: String) -> Json {
 }
 
 struct RelayChannel {
+    art: crate::mobile_http::ArtCache,
     frame_write: Option<crate::remote_media_channel::FrameWrite>,
     auth: ChannelAuth,
     connection: Option<crate::remote_media_channel::Connection>,
