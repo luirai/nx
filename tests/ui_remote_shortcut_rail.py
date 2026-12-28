@@ -6,11 +6,15 @@ from ui_remote_mobile_phase4 import close_keyboard, fn_bar, setup, stage
 
 
 def swipe(context, page):
-    touch = context.new_cdp_session(page)
     key = page.locator('#quickBar [data-key=Backspace]')
+    # The inline rail has a layout box before its reveal clip admits touches.
     key.evaluate("el=>el.scrollIntoView({inline:'center',block:'nearest'})")
+    key.tap(trial=True)
     box = key.bounding_box()
     x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    assert key.evaluate('(el,[x,y])=>el.contains(document.elementFromPoint(x,y))', [x, y])
+    before = page.locator('#quickBar').evaluate('el=>el.scrollLeft')
+    touch = context.new_cdp_session(page)
     try:
         for i in range(11):
             touch.send('Input.dispatchTouchEvent', {
@@ -20,10 +24,11 @@ def swipe(context, page):
         touch.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
     finally:
         touch.detach()
+    page.wait_for_function('start=>quickBar.scrollLeft>start+40', arg=before)
 
 
-def check_rail(browser, motion):
-    context, page, errors = setup(browser, 'dark', width=320, height=720, reduced_motion=motion)
+def check_rail(browser, motion, width, height):
+    context, page, errors = setup(browser, 'dark', width=width, height=height, reduced_motion=motion)
     try:
         stage(page)
         fn_bar(page)
@@ -32,7 +37,6 @@ def check_rail(browser, motion):
         expect(rail).to_have_css('touch-action', 'pan-x')
         assert rail.evaluate('el=>el.scrollWidth>el.clientWidth')
         swipe(context, page)
-        page.wait_for_function('()=>quickBar.scrollLeft>40')
         page.wait_for_timeout(420)
         assert page.evaluate("commands.every(m => !['key','text'].includes(m.type))")
         # A touch drag need not produce a click. Its suppression must never eat Enter.
@@ -87,6 +91,8 @@ if __name__ == '__main__':
         executable = os.getenv('NX_BROWSER')
         browser = engine.chromium.launch(channel=None if executable else 'chrome', executable_path=executable)
         for preference in ['reduce', 'no-preference']:
-            check_rail(browser, preference)
+            for width, height in [(320, 720), (390, 844)]:
+                check_rail(browser, preference, width, height)
+                print(width, height, preference, 'passed')
         browser.close()
     print('Fn rail passed touch, mouse, keyboard, reduced motion, resize, collapse and removal checks')
