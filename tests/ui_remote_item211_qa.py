@@ -189,7 +189,7 @@ def check_landscape_keyboard_arch(browser):
     print('Landscape select-all key fits inside the bottom-left corner in both themes')
 
 
-def check_host_input_readiness(browser):
+def check_host_input_readiness(browser, proof_id=6):
     context, page, errors = setup(browser, 'light')
     try:
         page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
@@ -212,7 +212,8 @@ def check_host_input_readiness(browser):
                   'protection': 1, 'hostInstanceId': 'desktop', 'state': 'VIEWING'}
 
         def ready(sequence, reason, allowed):
-            page.evaluate('deliver', {**status, 'statusSeq': sequence, 'revision': sequence,
+            proof = {'presentedFrameId': proof_id} if allowed else {}
+            page.evaluate('deliver', {**status, **proof, 'statusSeq': sequence, 'revision': sequence,
                                       'targetState': reason, 'inputReady': allowed})
 
         # The explicit selection can request activation. Its later recovery cannot.
@@ -233,10 +234,18 @@ def check_host_input_readiness(browser):
 
         ready(6, 'ready', False)
         feed(6)
+        # Settle the first eligible paint before the snapshot. A snapshot
+        # naming it must immediately converge without needing another frame.
+        page.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===6&&!m.video)")
+        page.evaluate('()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
         ready(7, 'ready', True)
-        assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
-        feed(7)
+        if proof_id == 7:
+            assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
+            feed(7)
         recovered = claim(2)
+        assert recovered['frameId'] == proof_id
+        if proof_id == 6:
+            feed(7)
         assert recovered['automatic'] and recovered['epoch'] == first['epoch']
         ready(5, 'minimized', False)  # Late pre-recovery state cannot revoke the claim.
         feed(8)
@@ -246,7 +255,7 @@ def check_host_input_readiness(browser):
         assert not errors, errors
     finally:
         context.close()
-    print('Host readiness gates automatic acquisition until a new authorized paint')
+    print(f'Host readiness and paint {proof_id} converge into exactly one automatic acquisition')
 
 
 if __name__ == '__main__':
@@ -256,4 +265,5 @@ if __name__ == '__main__':
         check_composing_escape(chrome)
         check_last_combination_keys(chrome)
         check_landscape_keyboard_arch(chrome)
-        check_host_input_readiness(chrome)
+        for proof_id in (6, 7):
+            check_host_input_readiness(chrome, proof_id)
