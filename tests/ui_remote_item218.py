@@ -1,4 +1,5 @@
 """Real mobile UI, controlled peer and installed headless Chrome."""
+import math
 import sys
 from playwright.sync_api import expect
 from ui_remote_item211 import BUILD, browser_session, check_settings, setup, stage
@@ -190,6 +191,10 @@ def check(browser):
         page.evaluate(PROBE)
         canvas = page.locator('#seamScenery')
         grip = page.locator('#split')
+        # The default is already full width. Let the intermediate size
+        # actually paint before restoring it so the probe sees a redraw.
+        grip.press('ArrowUp')
+        page.wait_for_function('()=>skyStats.stars.length===26')
         grip.press('End')
         page.wait_for_function('()=>skyStats.stars.length===26')
         stars = page.evaluate('skyStats.stars')
@@ -203,7 +208,7 @@ def check(browser):
             page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))')
             assert page.evaluate('skyStats.stars') == stars, delta
             if delta == 190:
-                assert grip.bounding_box()['y'] > start['y'] + 120
+                assert abs(grip.bounding_box()['y']-start['y']-72*(1-math.exp(-.38*delta/72))) < 1
         page.mouse.up()
         page.locator('#pick').tap()
         expect(page.locator('#filmstripTray')).to_be_visible()

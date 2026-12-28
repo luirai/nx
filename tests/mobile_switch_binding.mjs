@@ -22,8 +22,10 @@ function fixture(){
       continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection,
       pendingVisibility,hostInputReady=true,inputReason='',retryInputAt=0,protectedMedia=false,
       staleRebindUsed=false,focusRebindUsed=false;
+    let proofExpired=false,viewportKey,viewportTimer;
+    function invalidateInput(){attempt=rendered=null}
     const trayApps=[],switcher={playing:false},updateHostInput=()=>{};
-    ${cut('  const focusPause=', '  let lastIntent,')}
+    ${cut('  const focusPause=', '  let presentedFrameId,')}
     const unavailable=()=>false,targetNotice=()=>{},rememberTarget=()=>{};
     const bound=true,performance={now:()=>now},player={send:m=>sent.push(m)};
     const mediaVersion=()=>({media_epoch:mediaEpoch});
@@ -112,4 +114,86 @@ test('an empty authoritative binding clears the stale target so it can be opened
   assert.deepEqual(f.prompts,[]);
   f.select('a');
   assert.deepEqual(f.opened,['a']);
+});
+
+// Run the production status and render callbacks with independently ordered RAFs.
+function staticWindow(){
+  const sent=[],raf=[],timers=[];
+  return runInNewContext(`
+    const active='a',selected=active,mediaEpoch=1,captureEpoch=1,versioned=true,
+      player={send:m=>sent.push(m)},frames={},frameBinding=1,frameLifetime=2000,
+      performance={now:()=>now},page={},document={},switcher={},writable=true,
+      maySelect=()=>true,command=player.send;
+    let now=0,claimSerial=0,activation,privateMode=false,suspended=false,
+      lease,selection,frame,masked=false,control,protectedMedia,fragments,annex,
+      pendingVisibility,abandonedMediaEpoch=0,restoring=false;
+    ${cut('  const isRefinement=', '  function viewportChanged(')}
+    ${cut('  let continuity=', '  const scope=')}
+    continuity=true;
+    ${cut('  function releaseTargetInput(', '  let control,masked=')}
+    ${cut('  let target,rendered,', '  function syncCapsules(')}
+    ${cut('  function requestForeground(', "  const work=$(")}
+    ${cut('  function claimControl(', '  function boundary(')}
+    ${cut('  function painted(', '  function authority(')}
+    ${cut('  function driveMedia(', '  function requestResume(')}
+    ${cut('  function consumeStatus(', '  const api=')}
+    function setLease(id){lease=id}
+    function setTimeout(cb,ms){const t={cb,at:now+ms};timers.push(t);return t}
+    const scope={windowId:'a',epoch:1,media_epoch:1,generation:1,protection:1};
+    bound=true;
+    ({sent,status(ready,frameId,paused,targetState='ready',retryable=true){
+        consumeStatus({...scope,statusSeq:++now,targetState,inputReady:ready,
+          presentedFrameId:frameId,inputPaused:paused,retryable});
+      },
+      paint(frameId,kind='jpeg'){
+        drawnAt=now;seenPaint=frame={...scope,frameId,frameBinding,image:{kind}};
+        painted(frame);
+      },
+      flush(){while(raf.length)raf.shift()()},
+      tick(ms){now+=ms;for(const t of timers)if(!t.done&&t.at<=now){t.done=true;t.cb()}},
+      touch(){requestForeground({isTrusted:true,target:{closest:()=>null}})},
+      grant(){lease='test';attempt=null;requested=false;activation=null}})
+  `,{
+    sent,raf,timers,clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
+    takeMove(){},targetNotice(){},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
+  });
+}
+
+for(const order of ['early','late','not-ready','refinement','overtaken']){
+  test('first static paint joins ready once: '+order,()=>{
+    const f=staticWindow();
+    f.status(false,undefined,undefined,'capture_wait');
+    if(order==='not-ready')f.status(false);
+    f.paint(1);
+    if(order==='late')f.flush();
+    if(order==='refinement')f.paint(2,'png');
+    if(order==='overtaken')f.paint(2);
+    const id=order==='overtaken'?2:1;
+    f.status(true,id);f.flush();f.status(true,id);
+    assert.deepEqual(f.sent.map(x=>[x.type,x.frameId]),[['acquire',id]]);
+    f.grant();f.tick(1250);f.status(false,undefined,'stale_frame');f.tick(60000);
+    f.touch();f.touch();
+    assert.deepEqual(f.sent.slice(1).map(x=>[x.type,x.refresh,x.activate]),[['acquire',true,undefined]]);
+  });
+}
+test('no usable sample stays passive until a gesture and expires without replay',()=>{
+  const f=staticWindow();f.status(false);f.paint(1,'png');f.flush();f.tick(60000);
+  assert.equal(f.sent.length,0);f.touch();f.tick(1600);
+  assert.deepEqual(f.sent.map(x=>x.type),['acquire','releaseTargetInput']);
+});
+
+test('legacy readiness joins the first paint, but cannot reuse a revoked proof',()=>{
+  const f=staticWindow();
+  f.status(false);f.paint(1);f.flush();f.status(true);f.grant();
+  f.status(false,undefined,'stale_frame');f.status(true,1);
+  f.paint(1);f.flush();
+  assert.equal(f.sent.length,1);
+  f.status(true,2);f.paint(2);f.flush();
+  assert.deepEqual(f.sent.map(m=>m.frameId),[1,2]);
+});
+test('non-retryable input does not turn into a refresh when waiting expires',()=>{
+  const f=staticWindow();
+  f.status(false,undefined,undefined,'input_unavailable',false);
+  f.paint(1);f.flush();f.tick(60000);f.touch();
+  assert.equal(f.sent.length,0);
 });

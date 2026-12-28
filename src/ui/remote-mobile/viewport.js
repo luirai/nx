@@ -1,4 +1,4 @@
-import {motion,presence} from './surface.js?v=__NXV__';
+import {motion,presence,spring} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
@@ -100,7 +100,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   let aspectMotion;
   let full=stage.matches(':fullscreen,.immersive');
   const direct=()=>origin===area&&!full;
-  const authorized=()=>controlled&&gestureLease&&gestureLease===inputLease();
+  const authorized=()=>!aspectMotion&&controlled&&gestureLease&&gestureLease===inputLease();
   function syncMode(){
     const next=stage.matches(':fullscreen,.immersive');
     if(next===full)return;
@@ -121,13 +121,29 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const top=box.top+(horizontal?(box.height-height)/2:0);
     return {width,height,left,top,right:left+width,bottom:top+height};
   }
-  function bounds(a=padRect()){
-    const [w,h]=meta?.size||[16,10];
+  function bounds(a=padRect(),source=meta){
+    const [w,h]=source?.size||[16,10];
     const k=Math.min(a.width/w,a.height/h);
     return {cx:a.left+a.width/2,cy:a.top+a.height/2,w:w*k,h:h*k};
   }
   function geometry(){
-    const box=padRect(),b=bounds(box);
+    const box=padRect();
+    return geometryAt(box,bounds(box),zoom,x,y);
+  }
+  function preview(source){
+    // Measure the CSS container constraints once without resizing the
+    // visible stage or changing pointer coordinates before the reveal.
+    const probe=document.createElement('div');
+    probe.className='stage';
+    probe.style.cssText='position:absolute;visibility:hidden;pointer-events:none';
+    probe.style.setProperty('--frame-aspect',String(source.size[0]/source.size[1]));
+    work.append(probe);
+    const box=probe.getBoundingClientRect();
+    probe.remove();
+    const b=bounds(box,source),saved=views.get(source.viewId);
+    return geometryAt(box,b,saved?.zoom??1,(saved?.x??0)*b.w,(saved?.y??0)*b.h);
+  }
+  function geometryAt(box,b,zoom,x,y){
     const w=b.w*zoom,h=b.h*zoom;
     const left=b.cx+x-w/2,top=b.cy+y-h/2;
     const rect=[clamp((box.left-left)/w,1),clamp((box.top-top)/h,1),
@@ -162,13 +178,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     running.animations=aspectSurfaces.map((node,i)=>{
       const a=first[i],b=last[i];
       if(!a.width||!a.height||!b.width||!b.height)return null;
+      const scale=i===0?Math.min(a.width/b.width,a.height/b.height):1;
+      const dx=a.left-b.left+(a.width-b.width*scale)/2;
       return node.animate([
-        {translate:`${a.left-b.left}px ${a.top-b.top}px`,scale:`${a.width/b.width} ${a.height/b.height}`,transformOrigin:'0 0'},
-        {translate:'0px 0px',scale:'1 1',transformOrigin:'0 0'}
+        {translate:`${dx}px ${a.top-b.top}px`,scale:String(scale),transformOrigin:'0 0'},
+        {translate:'0px 0px',scale:'1',transformOrigin:'0 0'}
       ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
     }).filter(Boolean);
     Promise.allSettled(running.animations.map(animation=>animation.finished)).then(()=>{
-      if(aspectMotion===running){aspectMotion=null;draw()}
+      if(aspectMotion===running){aspectMotion=null;resizeView()}
     });
   }
   reduceMotion.addEventListener('change',()=>{if(reduceMotion.matches&&aspectMotion){stopAspectMotion();draw()}});
@@ -321,7 +339,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const b=bounds();
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
-    Object.assign(plane.style,{width:b.w+'px',height:b.h+'px'});
+    if(plane.style.width!==b.w+'px'||plane.style.height!==b.h+'px')
+      Object.assign(plane.style,{width:b.w+'px',height:b.h+'px'});
     drawMedia(b);
     if(changed)changed(geometry());
   }
@@ -766,6 +785,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   addEventListener('blur',cancel);
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
+    if(aspectMotion)return;
     if(fingers.size||drag)cancel();
     if(followed&&!transition){
       const b=bounds();
@@ -791,7 +811,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     controlled=value;
     visibility();
   }
-  return {cancel,reset,remember,correct,control,geometry,typing,frame(m,smooth=false){
+  return {cancel,reset,remember,correct,control,geometry,preview,typing,frame(m,smooth=false){
     const [width,height]=m.size;
     const entering=m.viewId&&m.viewId!==meta?.viewId;
     if(entering)remember();
@@ -879,7 +899,6 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     for(const region of [deck,$('#stage'),$('#bar'),dockRow])sizes.observe(region);
   }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
-  let clipRevision=0;
   function clipSheets(...sheets){
     const shown=sheets.filter(sheet=>!sheet.hidden);
     // Use layout offsets so the silhouette stays fixed while both sheets slide.
@@ -888,16 +907,54 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     const right=sheetStack.clientWidth-Math.max(...shown.map(sheet=>sheet.offsetLeft+sheet.offsetWidth));
     const bottom=sheetStack.clientHeight-Math.max(...shown.map(sheet=>sheet.offsetTop+sheet.offsetHeight));
     sheetStack.style.setProperty('--sheet-clip',`inset(${top}px ${right}px ${bottom}px ${left}px round var(--sheet-corners))`);
-    return ++clipRevision;
   }
-  function settleClip(...sheets){
-    const revision=clipSheets(...sheets);
-    requestAnimationFrame(async()=>{
-      if(revision!==clipRevision)return;
-      const animations=sheets.flatMap(sheet=>sheet.getAnimations());
-      await Promise.allSettled(animations.map(animation=>animation.finished));
-      if(revision===clipRevision)sheetStack.style.removeProperty('--sheet-clip');
-    });
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  let activeMotion,releaseGesture;
+  const childPose=(p,axis)=>`translate${axis}(${100*p}%)`;
+  const parentPose=p=>`translateX(${-28*(1-p)}%) scale(${.975+.025*p})`;
+  function shadeOf(sheet){
+    let shade=sheet.querySelector('.sheet-shade');
+    if(!shade){
+      shade=document.createElement('div');
+      shade.className='sheet-shade';shade.ariaHidden='true';sheet.append(shade);
+    }
+    return shade;
+  }
+  function finishMotion(){
+    if(!activeMotion)return;
+    const {animations,child,parent}=activeMotion;
+    activeMotion=null;
+    for(const animation of animations)animation.cancel();
+    for(const node of [child,parent])if(node){
+      node.style.removeProperty('z-index');
+      node.hidden=!node.classList.contains('is-shown');
+    }
+    sheetStack.style.removeProperty('--sheet-clip');
+  }
+  reduced.addEventListener('change',finishMotion);
+  function slide(child,parent,exiting,gesture){
+    finishMotion();
+    child.hidden=false;
+    if(parent)parent.hidden=false;
+    const axis=parent?'X':'Y';
+    const start=gesture?.progress??(exiting?0:1),end=exiting?1:0;
+    const duration=gesture?Math.max(160,Math.round(300*Math.sqrt(Math.abs(end-start))))
+      :parent?exiting?290:340:exiting?260:330;
+    const animations=[];
+    const run=activeMotion={child,parent,animations};
+    if(reduced.matches||!child.animate){finishMotion();return}
+    clipSheets(...(parent?[parent,child]:[child]));
+    child.style.zIndex='23';
+    const pull=gesture?.axis==='y';
+    const samples=spring(start,end,gesture?.velocity||0,duration,pull?520:420,pull?42:38);
+    const animate=(node,pose)=>animations.push(node.animate(samples.map(p=>pose(clamp(p,1))),
+      {duration,fill:'both'}));
+    animate(child,p=>({transform:childPose(p,axis)}));
+    if(parent){
+      animate(parent,p=>({transform:parentPose(p)}));
+      animate(shadeOf(parent),p=>({opacity:.12*(1-p)}));
+    }
+    Promise.allSettled(animations.map(a=>a.finished)).then(()=>{if(activeMotion===run)finishMotion()});
   }
   const parents=[];
   const editor=$('#kbdSheet');
@@ -980,7 +1037,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     if(dialog){
       endDrag();
       unpin?.();unpin=null;
-      presence(dialog,false);
+      finishMotion();
+      dialog.classList.remove('is-shown');dialog.inert=true;
+      if(!replacing)slide(dialog,null,true,releaseGesture);
       dialog.dispatchEvent(new Event('sheetclose'));
       opener?.setAttribute('aria-expanded','false');
       dialog=null;
@@ -1017,8 +1076,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     else delete dialog.dataset.step;
     measureDeck();
     presence(backdrop,true);
-    presence(dialog,true);
-    if(nested)settleClip(outgoing,dialog);
+    dialog.hidden=false;dialog.inert=false;dialog.classList.add('is-shown');
+    if(nested&&back)slide(outgoing,dialog,true,releaseGesture);
+    else slide(dialog,outgoing,false);
     if(id==='actionsSheet'&&fullscreen())unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=$('#windowHome').inert=true;
@@ -1092,12 +1152,13 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       else if(dy>Math.abs(dx)*1.35&&d.atTop)d.axis='y';
       else if(Math.abs(dx)>Math.abs(dy)*1.35||Math.abs(dy)>Math.abs(dx)*1.35){endDrag();return}
       else return;
+      finishMotion();
       d.sheet.dataset.dragging='';
       if(d.axis==='y')d.sheet.dataset.pulling='';
       if(d.axis==='x'){
         d.parent=$('#'+parents.at(-1).id);
         d.parent.hidden=false;d.parent.inert=true;d.parent.dataset.preview='';
-        clipSheets(d.parent,d.sheet);
+        clipSheets(d.parent,d.sheet);d.sheet.style.zIndex='23';
       }
     }
     if(event.cancelable)event.preventDefault();
@@ -1106,48 +1167,50 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     d.samples=d.samples.filter(([at])=>time-at<=85);
     if(!d.paint)d.paint=requestAnimationFrame(()=>{
       d.paint=0;
-      const ratio=Math.min(1,d.travel/(d.axis==='x'?d.width:d.height));
-      d.sheet.style.setProperty('--sheet-'+d.axis,(d.travel*(d.axis==='y'?.82:1))+'px');
+      const L=Math.min(168,.45*d.height);
+      const distance=d.axis==='x'?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
+      d.progress=clamp(distance/Math.max(1,d.axis==='x'?d.width:d.height),1);
+      d.sheet.style.transform=childPose(d.progress,d.axis.toUpperCase());
       if(d.axis==='y')d.sheet.style.setProperty('--bar-stretch',Math.min(1,d.travel/72));
-      if(d.parent)d.parent.style.setProperty('--parent-x',(-.22*(1-ratio)*d.width)+'px');
-      else backdrop.style.opacity=String(1-ratio);
+      if(d.parent){
+        d.parent.style.transform=parentPose(d.progress);
+        shadeOf(d.parent).style.opacity=.12*(1-d.progress);
+      }else backdrop.style.opacity=String(1-d.progress);
     });
   }
   function endDrag(commit=false){
     if(!drag)return;
     const d=drag;drag=null;
     cancelAnimationFrame(d.paint);
-    const transform=getComputedStyle(d.sheet).transform;
-    const parentTransform=d.parent&&getComputedStyle(d.parent).transform;
+    if(!d.axis)return;
+    d.progress??=0;
     delete d.sheet.dataset.dragging;
     delete d.sheet.dataset.pulling;
     d.sheet.style.removeProperty('--bar-stretch');
-    d.sheet.style.removeProperty('--sheet-x');
-    d.sheet.style.removeProperty('--sheet-y');
+    d.sheet.style.removeProperty('transform');
     backdrop.style.removeProperty('opacity');
     if(d.parent){
-      d.parent.style.removeProperty('--parent-x');
+      d.parent.style.removeProperty('transform');
+      shadeOf(d.parent).style.removeProperty('opacity');
       delete d.parent.dataset.preview;
-      if(!commit)d.parent.hidden=true;
     }
-    if(!d.axis)return;
-    if(commit){
-      if(d.axis==='x')goBack();
-      else close(true);
-    }
-    const end=commit?(d.axis==='x'?`translateX(${innerWidth}px)`:`translateY(${innerHeight}px)`):'none';
-    motion(d.sheet,[{transform,opacity:1},{transform:end,opacity:1}],'--dur-ui');
-    if(commit&&d.parent)motion(d.parent,[{transform:parentTransform},{transform:'none'}],'--dur-ui');
-    if(d.parent)settleClip(d.parent,d.sheet);
+    if(!commit)return slide(d.sheet,d.parent,false,d);
+    releaseGesture=d;
+    if(d.axis==='x')goBack();
+    else close(true);
+    releaseGesture=null;
   }
   function releaseDrag(x,y,time){
     if(!drag?.axis){endDrag();return}
     const d=drag,[at,px,py]=d.samples[0],horizontal=d.axis==='x';
     const travel=horizontal?x-d.x:y-d.y;
     const speed=(horizontal?x-px:y-py)/Math.max(1,time-at);
-    const threshold=horizontal?.30*d.width:Math.min(112,.27*d.height);
+    const threshold=horizontal?.30*d.width:Math.min(128,.32*d.height);
+    const L=Math.min(168,.45*d.height);
+    const slope=horizontal?1:L?.68*Math.exp(-d.travel/L):0;
+    d.velocity=time-at>100?0:Math.max(-5,Math.min(5,speed*1000*slope/(horizontal?d.width:d.height)));
     suppressClick=d.sheet;
-    endDrag(travel>=threshold||(travel>=24&&time-at<=100&&speed>=.55));
+    endDrag(travel>=threshold||(travel>=(horizontal?24:36)&&time-at<=100&&speed>=(horizontal?.55:.75)));
     setTimeout(()=>{if(suppressClick===d.sheet)suppressClick=null},350);
   }
   page.addEventListener('click',e=>{

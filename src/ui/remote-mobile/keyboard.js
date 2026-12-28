@@ -547,7 +547,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   let consumed;
   document.addEventListener('pointerdown',e=>{
     if(e.isPrimary)consumed=undefined;
-    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput,#island[data-bubble]'))return;
+    if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput,#island[data-bubble],#composerStatus'))return;
     if(e.target.closest('#work')&&!e.target.closest('button,[data-open]')){
       consumed=e.pointerId;
       e.preventDefault();
@@ -575,7 +575,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(press&&press.id!==e.pointerId){
       blocked=true;interrupt();e.preventDefault();e.stopPropagation();return;
     }
-    if(bar.contains(e.target)||e.target.closest('#island[data-bubble]'))return;
+    if(bar.contains(e.target)||e.target.closest('#island[data-bubble],#composerStatus'))return;
     const shortcut=e.target.closest('#keys button,#arrowKeys button,#selectAll,#resumeInput');
     if(e.target.closest('#shortcutSheet,[data-open],#files,#cancelFiles'))return;
     if(!sheet.contains(e.target)&&!shortcut){

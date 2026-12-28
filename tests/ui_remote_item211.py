@@ -394,7 +394,7 @@ def check_bar_morph(page, take_shots):
 
     # Capture both animations in the seam reaction, before a busy driver
     # can miss the whole pulse between dblclick and the next evaluation.
-    for value in ('100', '84'):
+    for value in ('84', '100'):
         split.evaluate("""split=>{
           split.reaction=null;
           document.querySelector('#bar').addEventListener('seamreact',()=>{
@@ -646,7 +646,12 @@ def check_minimized_restore(browser):
             page.evaluate('async args=>feed(await records(args))', dict(id=1, mediaEpoch=media, epoch=epoch))
             claim = page.wait_for_function("media=>commands.find(m=>m.type==='acquire'&&m.media_epoch===media)",
                                            arg=media).json_value()
-            assert not claim['automatic'], entry
+            if claim.get('refresh'):
+                # The long picker animation can outlive the first proof.
+                assert entry in ('search', 'picker') and claim['automatic'] and not claim.get('activate')
+                page.evaluate('async args=>feed(await records(args))', dict(id=2, mediaEpoch=media, epoch=epoch))
+            else:
+                assert not claim['automatic'], entry
             grant(page, claim)
             expect(pill).to_be_hidden()
             count = len(restores())
@@ -700,11 +705,11 @@ def check_landscape_sheets(browser, output=None):
 
             def slide(sheet, save=False):
                 page.wait_for_function("""id=>document.getElementById(id).getAnimations()
-                  .some(a=>a.transitionProperty==='transform')""", arg=sheet.get_attribute('id'))
+                  .some(a=>a.effect.getKeyframes().some(k=>k.transform))""", arg=sheet.get_attribute('id'))
                 poses = sheet.evaluate("""el=>{
                   const animations=el.getAnimations(), box=el.parentElement.getBoundingClientRect();
                   for(const a of animations)a.pause();
-                  const poses=[0,.08,.18,.32,.55,.9,.999].map(t=>{
+                  const poses=[0,.08,.18,.32,.55,.9,1].map(t=>{
                     for(const a of animations)a.currentTime=a.effect.getTiming().duration*t;
                     const b=el.getBoundingClientRect();
                     return [b.x-box.x,b.top-box.top,b.width-box.width,b.height-box.height];
@@ -712,11 +717,13 @@ def check_landscape_sheets(browser, output=None):
                   for(const a of animations)a.currentTime=a.effect.getTiming().duration*.26;
                   return poses;
                 }""")
-                assert all(abs(x)+abs(w)+abs(h)<.1 for x,y,w,h in poses), poses
-                assert poses[0][1]>=389 and poses[-1][1]<.01, poses
-                assert all(a[1]>=b[1] for a,b in zip(poses, poses[1:])), poses
+                axis = 1 if sheet is settings else 0
+                extent = stack.bounding_box()['height' if axis else 'width']
+                assert all(abs(p[1-axis])+abs(p[2])+abs(p[3])<.1 for p in poses), poses
+                assert poses[0][axis]>=extent-1 and poses[-1][axis]<.01, poses
+                assert all(a[axis]>=b[axis] for a,b in zip(poses, poses[1:])), poses
                 check_boundary(sheet)
-                assert 45 < sheet.bounding_box()['y'] < 345
+                assert .1*extent < poses[3][axis] < .9*extent
                 if save and output:
                     photos.append(shoot(page))
                 page.evaluate("""()=>document.querySelector('#sheetStack').getAnimations({subtree:true})
@@ -875,8 +882,13 @@ def check_picker_swing(browser):
         assert request['windowId'] == 'browser'
         page.wait_for_function('()=>heldSwitch')
         assert page.evaluate('heldSwitch.artwork.every(a=>a.currentTime===0)')
-        frames = sample_held_hand(page)
-        assert_swing(frames)
+        assert page.locator('#switchMotion').get_attribute('data-origin') == 'picker'
+        assert page.locator('.switch-hand').evaluate("""hand=>{
+          const animation=hand.getAnimations()[0], frames=animation.effect.getKeyframes();
+          return animation.effect.getTiming().duration===1360 &&
+            [.14,.34,.54,.61,.775].every(t=>frames.some(f=>f.offset===t)) &&
+            getComputedStyle(hand.parentNode).maskImage==='none';
+        }""")
         assert page.locator('#switchMotion').evaluate("el=>getComputedStyle(el).pointerEvents==='none'")
         page.evaluate('()=>heldSwitch.animations.forEach(a=>a.currentTime=195)')
         page.locator('#windowSearch').tap()
@@ -1104,10 +1116,12 @@ def check_feel(browser, output, settings_shots=()):
           return Math.abs(grip.top+grip.height/2-mouth.top-mouth.height/2)<1;
         }""", timeout=1000)
         frames = page.evaluate('switchFrames')
-        assert_eye_clearance([frame for frame in frames if frame['phase'] is not None])
+        seeking = [f for f in frames if f['phase'] is not None and .14 <= f['phase'] < .61]
+        assert max(f['slitX'] for f in seeking)-min(f['slitX'] for f in seeking) > 145
+        assert all(f['eyeOpacity'] < .01 for f in seeking)
         # The release cue and the sweep are sampled on separate compositor clocks.
         handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
-        assert handoff['phase'] >= .7 - 20 / 600, handoff
+        assert handoff['phase'] >= .775 - 20 / 1360, handoff
         before_throw = [frame for frame in frames if frame['phase'] is not None and
                         0 <= frame['phase'] < .7 and not frame['closing']]
         assert len(before_throw) >= 8
@@ -1118,7 +1132,7 @@ def check_feel(browser, output, settings_shots=()):
         during_flip = [frame for frame in frames if frame['flip']]
         assert len({round(frame['h']) for frame in during_flip}) >= 6
         assert all(frame['flip'] == 280 for frame in during_flip)
-        assert any(frame['reveal'] == 205 and frame['pixel'][3] == 255 for frame in during_flip)
+        assert any(frame['reveal'] == 280 and frame['pixel'][3] == 255 for frame in during_flip)
         assert all(frame['next'] and not frame['concealed'] for frame in during_flip)
         closing = [frame['find'] for frame in during_flip if frame['closing']]
         assert closing and closing[-1] == 0 and closing == sorted(closing, reverse=True), closing
@@ -1453,24 +1467,16 @@ def exercise(browser, output=None):
     settings.evaluate('el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))')
     sheet_top = settings.bounding_box()['y']
     child = page.locator('#aboutSheet')
-    page.evaluate("""() => {
-      const sheets = [document.querySelector('#overlaySheet'), document.querySelector('#aboutSheet')];
-      const seen=new Map();
-      sheets.forEach(sheet=>sheet.addEventListener('transitionrun',event=>{
-        if(event.target!==sheet||event.propertyName!=='transform')return;
-        if(seen.has(sheet))return;
-        const transitions=sheet.getAnimations().filter(a=>['transform','opacity'].includes(a.transitionProperty));
-        for(const transition of transitions){
-          transition.pause();
-          transition.currentTime=transition.effect.getTiming().duration*.35;
-        }
-        seen.set(sheet,transitions);
-        if(seen.size===sheets.length) window.sheetTransitions=[...seen.values()].flat();
-      }));
-    }""")
-    settings.locator('[data-open="aboutSheet"]').tap()
+    page.evaluate('''()=>{
+      overlaySheet.querySelector('[data-open="aboutSheet"]').click();
+      window.sheetTransitions=[...aboutSheet.getAnimations(),...overlaySheet.getAnimations({subtree:true})];
+      for(const animation of sheetTransitions){
+        animation.pause();
+        animation.currentTime=animation.effect.getTiming().duration*.35;
+      }
+    }''')
     expect(child).to_have_class('overlay-sheet is-shown')
-    page.wait_for_function("()=>window.sheetTransitions?.filter(a=>a.transitionProperty==='transform').length===2")
+    assert page.evaluate("sheetTransitions.filter(a=>a.effect.getKeyframes().some(k=>k.transform)).length") == 2
     paused = page.evaluate("""()=>['#overlaySheet','#aboutSheet'].map(id=>
       new DOMMatrix(getComputedStyle(document.querySelector(id)).transform).m41)""")
     assert paused[0] < 0 < paused[1]
@@ -1656,7 +1662,7 @@ def exercise(browser, output=None):
     page.locator('#commitText').tap()
     path_input = command('text', 2)
     expect(page.locator('#fileStatus')).to_have_text('已存到电脑 · 手机收件箱')
-    expect(page.locator('#dynamicPill')).to_have_text('文件已发送')
+    expect(page.locator('#composerStatus')).to_have_text('文件已发送')
     assert path_input['value'].startswith('"D:\\Inbox\\')
     page.evaluate('m=>deliver({...m,type:"rejected",error:"focus_denied"})', path_input)
     expect(page.locator('#attachments .attachment')).to_have_count(1)
@@ -2255,7 +2261,7 @@ def check_draft_freshness(browser):
         media = page.wait_for_function('()=>window.hello?.media_epoch').json_value()
         field, commit = page.locator('#systemText'), page.locator('#commitText')
         attachment = page.locator('#attachments .attachment')
-        pill = page.locator('#dynamicPill')
+        pill = page.locator('#composerStatus')
         draft = '保留图片和草稿'
         uploads, finishes = [], []
 
@@ -2615,7 +2621,7 @@ def check_same_epoch_lifecycle(browser):
         epoch, media_epoch = first['epoch'], first['media_epoch']
         keyboard = page.locator('#keyboard')
         canvas = page.locator('#plane canvas')
-        pill = page.locator('#dynamicPill')
+        pill = page.locator('#dynamicPill:visible, #composerStatus:visible')
         status_seq = 0
 
         def count(kind):
@@ -2714,7 +2720,7 @@ def check_same_epoch_lifecycle(browser):
         grant_claim(fourth, 4)
 
         status('focus_lost')
-        expect(pill).not_to_contain_text('等待窗口回到电脑前台')
+        expect(page.locator('#dynamicPill')).not_to_contain_text('等待窗口回到电脑前台')
         expect(keyboard).to_be_disabled()
         expect(canvas).to_be_visible()
         status('ready')
