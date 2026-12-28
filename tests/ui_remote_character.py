@@ -45,10 +45,21 @@ def picker(browser, folder, theme, search=False):
             assert pose['hands'][0]['side'] == side
             if ms == 95:
                 assert pose['eyes']['dy'] > 1 and pose['icon'] is None
+            if 350 <= ms <= 1214:
+                for selector in ('#seamEyes','#seamMouth','#filmstripTray .sh-handle svg'):
+                    expect(page.locator(selector)).to_have_css('opacity','0')
             if ms == 1085:
                 assert pose['hands'][0]['pinch'] == 1
                 edge = ink(page, theme)['first']-action['seam']
-                assert -1 < edge < (32 if search else 2), edge
+                assert -1 < edge < 2, edge
+                root = page.evaluate('''()=>{
+                  const c=characterHands,d=devicePixelRatio;
+                  const row=c.getContext('2d').getImageData(0,Math.ceil(rigFrame.hands[0].clip*d),c.width,1).data;
+                  const xs=Array.from({length:c.width},(_,i)=>i).filter(i=>row[4*i+3]>180);
+                  return (xs[0]+xs.at(-1)+1)/(2*d);
+                }''')
+                assert abs(root-pose['hands'][0]['rootX']) < 2, root
+                assert 26 <= (center-root if search else root-center) <= 74, root
                 save(shoot(page), folder, '11-character-left-right', theme)
             if ms == 1214:
                 assert pose['release'] and pose['detached']
@@ -56,6 +67,12 @@ def picker(browser, folder, theme, search=False):
                 assert min(pose['mouth'], pose['eyes']['smile']) > .9
                 assert page.locator('#seamMouth path').get_attribute('d') != 'M2 7 Q14 7 26 7'
                 page.wait_for_timeout(380)
+                expect(page.locator('#seamEyes')).to_have_css('opacity','1')
+                assert page.evaluate('''()=>{
+                  const eye=seamEyes.querySelector('span').getBoundingClientRect();
+                  const top=stage.getBoundingClientRect().bottom,bottom=bar.getBoundingClientRect().top;
+                  return eye.top>top && eye.bottom<bottom && Math.abs(eye.top+eye.bottom-top-bottom)<1;
+                }''')
             if not search:
                 frames.append(shoot(page))
             if ms == 1214:
@@ -84,7 +101,29 @@ def live(browser, theme, probe=True):
     return ctx, page, errors
 
 
-def perch(browser, folder, theme):
+def waiting(browser, folder, theme):
+    ctx, page, errors = setup(browser, theme, reduced_motion='no-preference', appearance=theme)
+    try:
+        page.locator('#screen.landing #choices [data-target=editor]').tap()
+        page.wait_for_function('()=>!!window.hello')
+        page.wait_for_timeout(550)
+        expect(page.locator('#stage')).to_have_text('')
+        expect(page.locator('#stage #hint')).to_be_visible()
+        expect(page.locator('#hint')).to_have_css('color','rgb(255, 255, 255)')
+        assert page.evaluate("getComputedStyle(stage,'::after').content==='none'")
+        assert page.locator('#stage circle').evaluate_all('''nodes=>nodes.map(n=>{
+          const style=getComputedStyle(n);
+          return [style.animationName,style.animationDuration,style.animationDelay];
+        })''') == [['nxLink','1.28s',delay] for delay in ('0s','0.14s','0.28s')]
+        save(shoot(page), folder, '14-stage-three-dots', theme)
+        page.evaluate('async()=>feed(await records({id:1}))')
+        expect(page.locator('#hint')).to_be_hidden()
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+
+def local_input(browser, theme):
     ctx, page, errors = live(browser, theme)
     try:
         page.evaluate("""()=>deliver({type:'targetStatus',targetState:'local_input',windowId:'editor',
@@ -92,12 +131,12 @@ def perch(browser, folder, theme):
           inputReady:false,inputPaused:'local_input',statusSeq:2})""")
         pill = page.locator('#dynamicPill')
         expect(pill).to_contain_text('电脑正在操作')
-        page.wait_for_function("()=>rigFrame.mode==='pc_busy_perch'&&rigFrame.ms>680")
-        a, b = page.evaluate('rigFrame.hands')
-        assert a['side'] == 'left' and b['side'] == 'right'
-        assert abs(a['x']+b['x']-390) < .01 and a['y'] == b['y']
-        assert abs(ink(page, theme)['x']-195) < 1
-        save(shoot(page), folder, '12-character-pc-busy-perch', theme)
+        page.wait_for_function("()=>rigFrame.mode==='local_input'")
+        assert not page.evaluate('rigFrame.hands.length')
+        expect(page.locator('#stage')).to_have_text('')
+        expect(page.locator('#hint')).to_be_hidden()
+        expect(pill).to_contain_text('点击恢复')
+        expect(page.locator('#seamEyes')).to_have_css('opacity', '1')
         page.wait_for_function('()=>rigFrame.eyes.blink>.5', timeout=6500)
         assert 3500 <= page.evaluate('rigFrame.ms') < 6300
         assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
@@ -106,16 +145,16 @@ def perch(browser, folder, theme):
         expect(hands).to_be_hidden()
         assert page.evaluate('rigFrame.hidden')
         page.keyboard.press('Escape')
-        expect(hands).to_be_visible()
+        expect(hands).to_be_hidden()
         page.set_viewport_size({'width': 844, 'height': 390})
         expect(hands).to_be_hidden()
         page.set_viewport_size({'width': 390, 'height': 844})
-        expect(hands).to_be_visible()
+        expect(hands).to_be_hidden()
         page.emulate_media(reduced_motion='reduce')
         expect(hands).to_be_hidden()
         expect(pill).to_contain_text('电脑正在操作')
         page.emulate_media(reduced_motion='no-preference')
-        expect(hands).to_be_visible()
+        expect(hands).to_be_hidden()
         page.evaluate('window.recordRig=[]')
         pill.tap()
         expect(hands).to_be_hidden()
@@ -123,7 +162,7 @@ def perch(browser, folder, theme):
         assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 2
         assert not page.evaluate("commands.some(m=>m.type==='tap')")
         assert not errors, errors
-        print(theme, 'perch, blink, sheet, orientation, reduced motion and trusted resume')
+        print(theme, 'local input, blink, sheet, orientation, reduced motion and trusted resume')
     finally:
         ctx.close()
 
@@ -254,6 +293,7 @@ if __name__ == '__main__':
         picker(chrome, output, 'light')
         picker(chrome, output, 'dark', search=True)
         for appearance in ('light', 'dark'):
-            perch(chrome, output, appearance)
+            waiting(chrome, output, appearance)
+            local_input(chrome, appearance)
         editor(chrome)
         realtime(chrome)

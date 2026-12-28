@@ -59,6 +59,40 @@ test('round mirrored fingertip contours contract by 11.9 percent',()=>{
   assert.ok(Math.abs(contraction-.119)<.001,contraction);
 });
 
+test('thumb pad and its Bézier handles stay rigid throughout the pinch',()=>{
+  const rest=handPoints({trace:true});
+  for(const pinch of [.25,.5,.75,1]){
+    const curled=handPoints({trace:true,pinch});
+    for(let i=62;i<=79;i++)for(let j=i+1;j<=79;j++){
+      const distance=p=>Math.hypot(p[i][0]-p[j][0],p[i][1]-p[j][1]);
+      assert.ok(Math.abs(distance(rest)-distance(curled))<1e-9);
+    }
+  }
+});
+
+test('one palm size and safe mirrored shoulder for every source',()=>{
+  for(const width of [304,390,430]){
+    const center=width/2,sizes=new Set();
+    for(const origin of ['picker','notification','dock'])for(const x of [24,center-1,center,width-24]){
+      for(const size of [24,48,80]){
+        const s=select(x,origin,initial({width,center}),{app:{width:size,height:size,left:x-size/2,top:486}});
+        for(let ms=0;ms<s.action.duration;ms+=13){
+          const p=sampleCharacter(s,ms),h=p.hands[0];
+          sizes.add(h.size*h.sx);
+          const offset=(h.rootX-center)*(x<center?-1:1);
+          assert.ok(offset>=28&&offset<=Math.min(72,width*.19)+1e-6);
+          if(origin==='picker'&&ms>=160&&ms<=1214)assert.equal(p.eyes.opacity,0);
+        }
+        if(origin==='picker'){
+          const {opacity,dx,dy}=sampleCharacter(s,1326).eyes;
+          assert.deepEqual([opacity,Math.abs(dx),dy],[1,0,0]);
+        }
+      }
+    }
+    assert.equal(sizes.size,1);
+  }
+});
+
 test('short toss detaches before release and the 36ms offset is symmetric',()=>{
   for(const origin of ['dock','notification'])for(const x of [92,175,195,215,298]){
     const s=select(x,origin),lag=origin==='dock'||Math.abs(x-195)<=35?36:0;
@@ -90,13 +124,10 @@ test('active and captured editing both bypass the hand even after folding',()=>{
   assert.equal(sampleCharacter(sent,452).eyes.blink,1);
 });
 
-test('local takeover has symmetric shoulders, 10 irregular blinks and no automatic release',()=>{
+test('local takeover has no hands, 10 irregular blinks and no automatic release',()=>{
   for(const radius of [58,74.1,80]){
     let s=initial({localInput:true,radius});
-    for(let t=0;t<=8400;t+=2){
-      const [l,r]=sampleCharacter(s,t).hands;
-      assert.ok(Math.abs(l.x+r.x-390)<.01&&Math.abs(l.angle+r.angle)<.01&&Math.abs(l.y-r.y)<.01);
-    }
+    assert.deepEqual(sampleCharacter(s,680).hands,[]);
     let last=0;
     for(let i=0;i<10;i++){
       const at=s.blinkAt;
@@ -104,7 +135,7 @@ test('local takeover has symmetric shoulders, 10 irregular blinks and no automat
       assert.equal(sampleCharacter(s,at+65).eyes.blink,1);
       last=at;s=updateCharacter(s,{type:'tick'},at+170,i/9);
     }
-    assert.equal(sampleCharacter(s,60000).mode,'pc_busy_perch');
+    assert.equal(sampleCharacter(s,60000).mode,'local_input');
     for(const flag of ['resuming','composer','hidden','subpage','wide','invalid','reduced','reconnecting'])
       assert.deepEqual(sampleCharacter(patch(s,{[flag]:true}),300).hands,[]);
   }

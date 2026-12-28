@@ -101,10 +101,11 @@ def check_entry(browser, mode):
             expect(page.locator('#overlaySheet')).to_be_hidden()
         page.evaluate(r"""weather=>{
           const ctx=document.querySelector('#seamScenery').getContext('2d');
-          const bar=document.querySelector('#bar'),stroke=ctx.stroke;
+          const bar=document.querySelector('#bar'),stroke=ctx.stroke,restore=ctx.restore;
           const clear=ctx.clearRect,glow=ctx.createRadialGradient;
           const d=devicePixelRatio;
           let impacts,painted;
+          window.rimStrokes=0;
           window.entryRim=[];
           ctx.clearRect=function(){
             impacts=[];painted=false;
@@ -116,7 +117,13 @@ def check_entry(browser, mode):
             return glow.apply(this,arguments);
           };
           ctx.stroke=function(path){
-            if(path instanceof Path2D&&!painted){
+            if(path instanceof Path2D)rimStrokes++;
+            return stroke.apply(this,arguments);
+          };
+          ctx.restore=function(){
+            // The outer restore finishes the clipped sky at the sheet origin.
+            const m=this.getTransform();
+            if(m.f>0&&m.e===bar.getBoundingClientRect().left*d&&!painted){
               painted=true;
               const style=getComputedStyle(bar,'::before'),box=bar.getBoundingClientRect();
               const inset=Number(style.clipPath.match(/^inset\(([\d.]+)px/)?.[1]||0);
@@ -130,13 +137,14 @@ def check_entry(browser, mode):
               }
               entryRim.push({inset,visible,drawn,error,hits:impacts.length});
             }
-            return stroke.apply(this,arguments);
+            return restore.apply(this,arguments);
           };
         }""", mode != 'stars')
         stage(page)
         page.wait_for_function("""()=>entryRim.length&&
           getComputedStyle(document.querySelector('#bar'),'::before').clipPath==='none'""")
         page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))')
+        assert page.evaluate('rimStrokes') == 0
         samples = page.evaluate('entryRim')
         moving = [s for s in samples if s['inset'] > 0]
         assert moving and moving[0]['inset'] > 25, samples[:2]
@@ -170,13 +178,13 @@ def check_landscape_rim(browser):
               const d=devicePixelRatio,x=Math.floor(bar.left*d)-2,h=Math.floor(innerHeight*d);
               const rgba=ctx.getImageData(x,0,1,h).data;
               const blue=Array.from({length:h},(_,i)=>rgba[i*4+2]*rgba[i*4+3]);
-              const peak=blue.indexOf(Math.max(...blue))/h;
-              return {x:eyes.m41,y:eyes.m42,peak};
+              const lit=blue.filter(v=>v>0).length/h;
+              return {x:eyes.m41,y:eyes.m42,lit};
             }"""))
         up, down = positions
-        print('Landscape gaze and rim peak', positions)
+        print('Landscape gaze and lit fraction', positions)
         assert up['y'] < -1 and down['y'] > 1 and abs(up['x']-down['x']) < .1, positions
-        assert up['peak'] < .4 and down['peak'] > .6, positions
+        assert up['lit']==down['lit'] and up['lit']<.1, positions
         assert not errors, errors
     finally:
         context.close()

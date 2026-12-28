@@ -234,11 +234,12 @@ small { font-size: 12px; }
   opacity: var(--switch-source-opacity,0);
 }
 #pad, #trackpad, #split, #dockGrip, .sh-handle { touch-action: none; }
-#hint, #stateCard { position: absolute; border-radius: 14px; padding: 8px 12px; }
-#hint { pointer-events: none; background: var(--surface-card); color: var(--ink); }
-#hint { inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: 90%; text-align: center; }
-#work:has(#stateCard:not([hidden])) #hint { visibility: hidden; }
-#screen.choosing:has(#switchMotion:not([hidden])) #hint { visibility: hidden; }
+.stage:has(#hint:not([hidden]))::after { content: none; }
+#hint {
+  position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%);
+  width: 48px; height: 18px; pointer-events: none;
+}
+#stateCard { position: absolute; border-radius: 14px; padding: 8px 12px; }
 #stateCard {
   inset: 12px 24px auto; z-index: 3; text-align: center; background: var(--compact-sheet);
   border: 1px solid var(--border-subtle); color: var(--ink);
@@ -403,8 +404,7 @@ small { font-size: 12px; }
   font-size: 12px; line-height: 1.35; font-weight: 400; color: var(--bar-secondary);
 }
 .tray-label { width: fit-content; color: var(--muted); }
-#filmstripTray .sh-handle svg { display: none; transition: opacity 70ms linear; }
-#filmstripTray[data-cover-grip] .sh-handle svg,
+#filmstripTray .sh-handle svg { display: none; }
 #filmstripTray:not(.is-shown) .sh-handle svg { opacity: 0; }
 #screen:has(#switchMotion[data-origin="picker"]) #filmstripTray .sh-handle::before { display: none; }
 #screen:has(#switchMotion[data-origin="picker"]):not(:has(#island:is([data-kind],[data-folding]))) #filmstripTray .sh-handle svg {
@@ -585,7 +585,6 @@ small { font-size: 12px; }
 #manageShortcuts .ico { width: 22px; height: 22px; stroke-width: 2.3; }
 .quick-cap:enabled:active, #manageShortcuts:enabled:active { background: transparent; }
 .quick-cap:enabled:active::before, #manageShortcuts:enabled:active::before { background: var(--accent-soft); }
-#stage:has(#switchStill:not([hidden]),#plane :is(canvas,video):not([hidden])) #hint { display: none; }
 #filmstripTray #stateCard { position: static; transform: none; margin-inline: auto; }
 #inputUpdate { color: var(--muted); font-size: 12px; position: absolute; inset: 4px auto auto 8px; }
 #resumeInput {

@@ -729,6 +729,8 @@ def check_picker_swing(browser):
         assert request['windowId'] == 'browser'
         page.wait_for_function('()=>heldSwitch')
         assert page.evaluate('heldSwitch.ms===0')
+        expect(page.locator('#stage #hint')).to_be_visible()
+        expect(page.locator('#stage')).to_have_text('')
         assert page.locator('#switchMotion').get_attribute('data-origin') == 'picker'
         assert seek(page,95)['icon'] is None
         assert seek(page,555)['hands'][0]['opacity']==1
@@ -771,6 +773,8 @@ def check_protected_switch(browser):
             expect(page.locator('#switchStill')).to_be_hidden(timeout=800)
             assert page.locator('#switchStill').evaluate('c=>c.width===0&&c.height===0')
             expect(page.locator('#plane canvas')).to_be_hidden()
+            expect(page.locator('#stage')).to_have_text('')
+            expect(page.locator('#hint')).to_be_hidden()
             expect(page.locator('#dynamicPill')).to_contain_text('电脑已锁定')
             expect(page.locator('#keyboard')).to_be_disabled()
             assert not errors, errors
@@ -958,7 +962,7 @@ def check_feel(browser, output, settings_shots=()):
         frames = page.evaluate('switchFrames')
         seeking = [f for f in frames if f['phase'] is not None and .14 <= f['phase'] < .61]
         assert len({f['side'] for f in seeking})==1
-        assert all(f['eyeOpacity']>.95 for f in seeking)
+        assert all(f['eyeOpacity']==0 for f in seeking)
         assert max(f['tip'] for f in seeking)-min(f['tip'] for f in seeking)>2
         handoff = next(frame for frame in frames if frame['phase'] is not None and frame['closing'])
         assert handoff['phase'] >= .775 - 20 / 1360, handoff

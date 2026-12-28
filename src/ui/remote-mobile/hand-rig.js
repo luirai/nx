@@ -39,18 +39,16 @@ const smooth=t=>(t=clamp(t),t*t*(3-2*t));
 const step=(t,a,b)=>smooth((t-a)/(b-a));
 const pulse=(t,a,b,c,d)=>step(t,a,b)*(1-step(t,c,d));
 const deg=Math.PI/180;
-export const timings=Object.freeze({picker:1520,notification:600,dock:600,pc_busy:8400});
+export const timings=Object.freeze({picker:1520,notification:600,dock:600});
 
 // Joint offsets in the 1024-unit view box. Both control handles move
 // with their knot, preserving the tangent and fingertip roundness.
 const joints=contour.map(([x,y],i)=>{
   const [u,v] = contour[3*Math.round(i/3)];
   const curl = step(v,435,675);
-  const thumb = step(u,370,440);
-  const dx = .105*(255-u)*curl - 20*thumb*step(v,410,570);
-  const dy = curl*(5-17*Math.exp(-(((u-241)/70)**2))) + 21*thumb*step(v,435,540);
-  const rest = step(v,395,630);
-  return [x,y,dx,dy,(260-u)*.032*rest,thumb*27*step(v,415,550)-rest*6];
+  // Rotate the thumb pad and its tangent handles together about the basal joint.
+  const thumb = i>=62&&i<=79;
+  return [x,y,.105*(255-u)*curl,curl*(5-17*Math.exp(-(((u-241)/70)**2))),thumb];
 });
 // Cut only the two wrist transition cubics at y = 380 using de Casteljau.
 // Preserve the palm and every fingertip below the cut.
@@ -91,7 +89,7 @@ function transition(q){
   for(const weight of [1,.6,.25,0])integrate(edge,h,k*weight);
   return edge;
 }
-function forearm(left,right,length,bow){
+function forearm(left,right,length,bow,anchor){
   const a=transition(left),b=transition(right);
   const radius=(b.x-a.x)/2;
   const n=24,h=length/n;
@@ -99,14 +97,23 @@ function forearm(left,right,length,bow){
   // behind the seam. The two envelopes compensate for the projected width.
   const slope=Math.max(-.49,Math.min(.49,2*bow/length));
   const profile=Array.from({length:n+1},(_,i)=>smooth(Math.min(i,n-i)/5));
+  // A symmetric pair of opposite curvature lobes integrates to zero
+  // final slope. Normalize by their first moment to hit the shoulder.
+  const bendProfile=profile.map((v,i)=>v*(1-2*i/n));
+  const offset=anchor==null?0:anchor-(a.x+b.x)/2;
+  const shift=offset/
+    (h*h*bendProfile.reduce((sum,v,i)=>sum+v*(n-i),0));
   const gain=slope/(h*profile.reduce((s,v)=>s+v,0));
   // The root is wider than the wrist. Spread the growth across the
   // visible length, keeping both derivatives continuous at the transition.
   const width=radius*(1.32*Math.sqrt(1+slope*slope)-1);
+  // Compensate for foreshortening at the steepest part of the reach.
+  // The width bump and its first two derivatives vanish at both ends.
+  const bulge=radius*Math.min(.94,Math.hypot(1,1.55*offset/length)-1);
   for(let i=1;i<=n;i++){
-    const bend=profile[i]*gain;
+    const bend=profile[i]*gain+bendProfile[i]*shift;
     const u=i/n;
-    const widen=width*60*u*(1-u)*(1-2*u)/(length*length);
+    const widen=u*(1-u)*(width*60*(1-2*u)+bulge*384*(1-5*u*(1-u)))/(length*length);
     integrate(a,h,bend-widen);
     integrate(b,h,bend+widen);
   }
@@ -114,12 +121,14 @@ function forearm(left,right,length,bow){
 }
 
 // Use trace for a fixed arm. Extension and bow use view box units.
-export function handPoints({side='left',pinch=0,perch=0,extension=0,bow=0,trace=false}={}){
-  const k=clamp(pinch),p=clamp(perch)*(1-k);
-  let pts=joints.map(([x,y,dx,dy,rx,ry])=>[x+k*dx+p*rx,y+k*dy+p*ry]);
+export function handPoints({side='left',pinch=0,extension=0,bow=0,anchor,trace=false}={}){
+  const k=clamp(pinch),a=k*13*deg,ca=Math.cos(a),sa=Math.sin(a);
+  let pts=joints.map(([x,y,dx,dy,thumb])=>thumb
+    ?[391+ca*(x-391)-sa*(y-421),421+sa*(x-391)+ca*(y-421)]
+    :[x+k*dx,y+k*dy]);
   if(!trace){
     const left=cut(pts.slice(6,10)),right=cut(pts.slice(81,85).reverse());
-    const [outer,inner]=forearm(left,right,wristY-62+Math.max(0,extension),bow);
+    const [outer,inner]=forearm(left,right,wristY-62+Math.max(0,extension),bow,anchor);
     pts=[...outer,...left.slice(1),...pts.slice(10,81),...right.slice(1).reverse(),...inner];
   }
   return side==='right'?pts.map(([x,y])=>[1024-x,y]):pts;
@@ -169,15 +178,21 @@ const aim=(x,c)=>Math.max(-4.5,Math.min(4.5,(x-c)/28));
 
 export const handSide=(targetX,centerX)=>targetX<centerX?'left':'right';
 
+const palmSize=width=>Math.max(46,Math.min(50,width/8));
+function shoulder(c,width,x){
+  const d=x<c?-1:1;
+  return c+d*Math.max(28,Math.min(72,width*.19,Math.abs(x-c)));
+}
+
 function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
   const t=clamp((ms-delay)/1360);
   const x=app.left+app.width/2,y=app.top+8,side=handSide(x,c);
   const d=side==='left'?-1:1;
-  const size=.97*app.width;
+  const size=palmSize(width),rootX=shoulder(c,width,x);
   // Choose the hand once, before the glance. The search stays on its side.
   const locate=delta=>c+d*Math.min(width/2-size*.43,Math.max(0,Math.abs(x-c)+delta));
   const feel=Math.min(app.top-6,seam+size*1.48);
-  const tx=locate(Math.min(13,app.width*.24)),ty=Math.min(seam-11,f.top+f.height-5);
+  const tx=rootX,ty=Math.min(seam-11,f.top+f.height-5);
   const lx=f.left+f.width*.53,ly=f.top+f.height*.5-app.height/2+8;
   const hold=pose(.61,x,y,3*d);
   const charge=at=>pose(at,x,y+8,d*10,1,1.035,.975);
@@ -190,11 +205,15 @@ function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
     pose(.835,(tx+lx)/2+13*d,(ty+ly)/2-20,-7*d,1,.94,1.08),
     pose(.90,lx,ly,0,1,1.07,1.04),pose(1,lx,ly,0,0,1.78,1.64)],t);
   const pinch=pulse(t,.605,.663,.691,.75);
-  Object.assign(hand,{size,side,pinch,perch:0,bow:70+41*pinch,clip:seam});
+  // Unfold from the shoulder before reaching sideways. Reverse on lift.
+  const reach=step(hand.y-seam,Math.min(size*1.08,(y-seam)*.5),Math.min(size*2.1,y-seam));
+  Object.assign(hand,{size,side,pinch,rootX,clip:seam,sx:1,sy:1,
+    x:mix(rootX,hand.x,reach),angle:0});
+  if(t>=.61&&t<=.775)icon.x=hand.x;
   const target=mix(x,hand.x,step(t,.14,.23));
-  const smile=pulse(t,.76,.84,.90,1);
-  const eyes={dx:aim(mix(target,icon.x,step(t,.67,.77)),c)*step(ms,0,95)*(1-step(t,.88,1)),
-    dy:2*pulse(ms,0,95,delay+900,delay+1055)-2*pulse(t,.70,.80,.89,1),
+  const smile=pulse(t,.775,.845,.90,1),release=delay+1360*.775;
+  const eyes={opacity:1-pulse(ms,95,delay,release,release+96),dx:aim(target,c)*step(ms,0,95)*(1-step(t,.65,.775)),
+    dy:2*pulse(ms,0,95,delay+850,release),
     lid:1-.41*pulse(ms,45,122,delay+15,delay+150)-.17*pinch,smile,
     light:smile,blink:0};
   return {hands:[hand],icon,eyes,mouth:smile,detached:t>=.775,done:t===1};
@@ -211,7 +230,7 @@ function shortArm(ms,o){
   const mirror=r=>({...r,left:2*c-r.left-r.width});
   const state=leftShoulder(ms,{...o,app:mirror(app),frame:mirror(frame)});
   const hand=state.hands[0];
-  hand.side='right';
+  hand.side='right';hand.rootX=2*c-hand.rootX;
   for(const node of [hand,state.icon]){
     node.x=2*c-node.x;node.angle=-node.angle;
   }
@@ -222,7 +241,7 @@ function leftShoulder(ms,o){
   const {origin,center:c,seam,app,frame:f}=o;
   const dock=origin==='dock',ix=app.left+app.width/2,iy=app.top+8;
   const lifted=airborne(o),lag=lifted?36:0;
-  const reachSize=Math.min(36,c*.24),size=reachSize*.91,shoulder=c-52;
+  const reachSize=Math.min(36,c*.24),size=palmSize(o.width),shoulder=c-Math.min(52,o.width*.19);
   const beat=m=>!lifted||m===600?m:m<180?120+m*96/180:m+lag;
   const contact=beat(180),detach=beat(372),flight=132;
   const rx=lifted?-19:ix-shoulder,ry=lifted?reachSize+14:iy-seam-2;
@@ -239,8 +258,8 @@ function leftShoulder(ms,o){
   };
   const [x,y]=tip(ms),[cx,cy]=tip(contact),[sx,sy]=tip(detach);
   const scale=hermite(grip,ms),pinch=pulse(ms,beat(147),beat(216),beat(318),detach);
-  const hand={x,y,angle:hermite(turn,ms),sx:scale,sy:scale,side:'left',size,pinch,
-    perch:0,bow:18*pinch-30,clip:seam,opacity:pulse(ms,beat(26),beat(80),beat(414),beat(498))};
+  const hand={x,y,angle:hermite(turn,ms),sx:1,sy:1,side:'left',size,pinch,rootX:shoulder,
+    bow:18*pinch-30,clip:seam,opacity:pulse(ms,beat(26),beat(80),beat(414),beat(498))};
   let icon;
   if(ms<contact){
     const q=clamp(ms/contact),u=dock?1-(1-q)**2.2:smooth(q),arc=4*u*(1-u);
@@ -266,26 +285,6 @@ function leftShoulder(ms,o){
   return {hands:[hand],icon,eyes,mouth:smile,detached:ms>=detach,done:ms>=600};
 }
 
-function perch(ms,{width,seam,radius=58}){
-  const t=ms%timings.pc_busy;
-  const breath=Math.sin(t*Math.PI/2100);
-  const enter=step(ms,0,440);
-  const r=Math.min(radius,width/2),tilt=20*deg;
-  const hands=['left','right'].map((side,i)=>{
-    const d=i?1:-1;
-    // A point on each quarter circle and its inward unit normal.
-    const x=i?width-r+r*Math.sin(tilt):r-r*Math.sin(tilt);
-    const y=seam+r*(1-Math.cos(tilt));
-    const depth=enter*(29+1.05*breath);
-    return {side,x:x-d*depth*Math.sin(tilt),y:y+depth*Math.cos(tilt),
-      angle:d*(20+.8*breath),size:40,opacity:enter,clip:seam,sx:1,sy:1,perch:1,pinch:0,bow:0};
-  });
-  const eyes={dx:hermite([[0,0],[1450,-4.25],[2360,-4.25],[4480,4.3],[5670,4.3],[7280,-1],[8400,0]],t),
-    dy:-1.55-.65*breath,lid:1+.045*breath,smile:0,light:.25,
-    blink:0};
-  return {hands,eyes,icon:null,mouth:0,detached:false,done:false,status:'电脑正在操作 · 点击恢复'};
-}
-
 // Reuse the same polar contact track for a return to the dock, with a
 // soft landing in the last 64 ms. The default dock action still opens a window.
 function returnToDock(ms,o){
@@ -309,7 +308,6 @@ function returnToDock(ms,o){
 export function sampleRig(ms,options){
   const o={center:options.width/2,...options};
   if(o.reducedMotion)return {...neutral(),done:true,detached:true};
-  if(o.origin==='pc_busy')return perch(Math.max(0,ms),o);
   if(!['picker','notification','dock'].includes(o.origin))throw new RangeError('Unknown origin');
   if(!o.app?.width||!o.frame?.width||o.width<200||
      (o.origin==='picker'?o.app.top-o.seam<20:o.center*.24<32||o.seam<=0||o.seam+Math.min(36,o.center*.24)*1.6>(o.height??Infinity))){
@@ -322,7 +320,7 @@ export function sampleRig(ms,options){
 // The host supplies monotonic milliseconds, a uniform random draw when scheduling
 // a blink, and a snapshot of the visible surface. No browser clock is read here.
 const priority={
-  subpage_hidden:100,reconnecting:90,pc_busy_perch:80,resuming:80,
+  subpage_hidden:100,reconnecting:90,local_input:80,resuming:80,
   notify_tap_composer:75,picker:70,notify_toss:70,dock_toss:70,
   sheet_drag:60,carousel_drag:55,composer_send:50,notify_peel:45,
   composer_focus:40,recovered:30,gaze:20,idle:0
@@ -340,7 +338,7 @@ const box=({left,top,width,height})=>({left,top,width,height});
 function baseMode(c){
   if(c.hidden||c.subpage||c.invalid)return 'subpage_hidden';
   if(c.reconnecting)return 'reconnecting';
-  if(c.localInput)return c.resuming?'resuming':'pc_busy_perch';
+  if(c.localInput)return c.resuming?'resuming':'local_input';
   return c.composer?'composer_focus':'idle';
 }
 
@@ -448,9 +446,6 @@ export function sampleCharacter(state,now){
     pose=mode==='notify_tap_composer'?directFlight(ms,action.o):sampleRig(ms,action.o);
     if(mode==='picker'&&ms<160+1360*.61)pose.icon=null;
     if(pose.done){pose.icon=null;pose.hands=[]}
-  }else if(moving&&mode==='pc_busy_perch'&&!c.composer&&!c.wide&&c.width>=200&&c.seam>0){
-    pose=perch(ms,c);
-    continuous=true;
   }else if(moving){
     const e=pose.eyes;
     if(mode==='composer_focus')e.dy=1.8*step(ms,0,180);
@@ -556,7 +551,8 @@ export function joinedPath(h,{width=Infinity,radius=58}={}){
   const depth=h.y-edge(h.x).y;
   const margin=(Math.abs(sa)*(155+Math.abs(h.bow||0))*scale+4);
   const extension=Math.max(0,(depth+margin)/(scale*h.sy*Math.max(.22,ca))-735);
-  const points=handPoints({...h,side:'left',extension}).map(([x,y])=>{
+  const anchor=h.rootX==null?undefined:251+((h.rootX-h.x)*ca-depth*sa)/(scale*mirror);
+  const points=handPoints({...h,side:'left',extension,anchor}).map(([x,y])=>{
     const u=(x-251)*scale*mirror*h.sx,v=(y-750+10*h.pinch)*scale*h.sy;
     return [h.x+ca*u-sa*v,h.y+sa*u+ca*v];
   });
@@ -565,7 +561,7 @@ export function joinedPath(h,{width=Infinity,radius=58}={}){
   for(let i=0;i<points.length-1;i+=3)curves.push(points.slice(i,i+4));
   // The first sliver of finger needs a smaller join than the full shoulder.
   const fillet=step(depth,-1.5,h.size*.7)*h.size*
-    (h.perch ? .135 : .13+.16*step(depth,h.size*1.13,h.size*1.82));
+    (.13+.16*step(depth,h.size*1.13,h.size*1.82));
   const reverse=curves.slice().reverse().map(q=>q.slice().reverse());
   let a,b;
   for(let r=fillet;r>.05;r*=.45){
@@ -622,6 +618,7 @@ export function drawFace(ctx,state,{width,center=width/2,seam,gap=32,dark=false,
   const w=Math.max(5,Math.min(7.5,gap*.37)),h=Math.min(10,gap*.50);
   const spacing=w+Math.max(7,Math.min(gap*.5,10));
   ctx.save();
+  ctx.globalAlpha*=e.opacity??1;
   ctx.lineCap='round';
   ctx.fillStyle=ctx.strokeStyle='#fafafa';
   ctx.shadowColor='rgba(255,255,255,'+(.18+.21*e.light)+')';
@@ -641,7 +638,7 @@ export function drawFace(ctx,state,{width,center=width/2,seam,gap=32,dark=false,
   }
   ctx.restore();
   if(!state.status){
-    ctx.save();ctx.beginPath();ctx.strokeStyle=dark?'#dadada':'#242424';ctx.lineCap='round';ctx.lineWidth=4;
+    ctx.save();ctx.globalAlpha*=e.opacity??1;ctx.beginPath();ctx.strokeStyle=dark?'#dadada':'#242424';ctx.lineCap='round';ctx.lineWidth=4;
     ctx.moveTo(center-12,barY-state.mouth);ctx.quadraticCurveTo(center,barY+5*state.mouth,center+12,barY-state.mouth);
     ctx.stroke();ctx.restore();
   }

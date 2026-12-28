@@ -75,11 +75,11 @@
 @keyframes nxReveal { from { opacity: 0; transform: translateY(9px); } to { opacity: 1; transform: translateY(0); } }
 @media (prefers-reduced-motion: no-preference) {
   #startup[data-state='boot'] #bootDots circle, #startup[data-state="waiting"] #bootDots circle,
-  #startup[data-state="slow"] #bootDots circle {
+  #startup[data-state="slow"] #bootDots circle, #hint circle {
     animation: nxLink 1.28s cubic-bezier(.36,0,.36,1) infinite;
   }
-  #startup #bootDots circle:nth-child(2) { animation-delay: .14s; }
-  #startup #bootDots circle:nth-child(3) { animation-delay: .28s; }
+  #startup #bootDots circle:nth-child(2), #hint circle:nth-child(2) { animation-delay: .14s; }
+  #startup #bootDots circle:nth-child(3), #hint circle:nth-child(3) { animation-delay: .28s; }
   #startup[data-state='boot'] #bootPanel { animation: nxRise .36s var(--settle); }
   #bootPanel [role="status"] { animation: nxReveal .36s cubic-bezier(.22,.77,.19,1); }
   #bootRetry { transition: transform .35s var(--settle),opacity .18s ease-out; }
@@ -284,7 +284,9 @@
         <span id="cursorCue" aria-hidden="true" hidden></span>
         <span id="focusReticle" aria-hidden="true" hidden></span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
-        <small id="hint" role="status">请选择窗口</small>
+        <span id="hint" role="status" aria-label="正在连接画面" hidden><svg viewBox="4 26.5 24 9" fill="currentColor">
+          <circle cx="9.5" cy="31" r="1.48"/><circle cx="16" cy="31" r="1.48"/><circle cx="22.5" cy="31" r="1.48"/>
+        </svg></span>
       </div>
       <div id="stateCard" role="status" hidden><span id="stateText"></span><button id="retry" class="btn-soft" hidden>重试</button></div>
       <nav id="bar" aria-label="画面工具" data-seam-hidden>

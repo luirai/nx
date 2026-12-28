@@ -89,7 +89,7 @@ export function character(screen){
     for(const hand of pose.hands){
       if(hand.opacity<=0||hand.y<hand.clip-4)continue;
       // Cover the full bent forearm, its two joins and the shadow.
-      const extent=Math.ceil(hand.size*1.5+Math.abs(hand.y-hand.clip)*Math.abs(Math.tan(hand.angle*Math.PI/180))+12);
+      const extent=Math.ceil(Math.abs(hand.rootX-hand.x)+hand.size*1.5+Math.abs(hand.y-hand.clip)*Math.abs(Math.tan(hand.angle*Math.PI/180))+12);
       regions.push([Math.floor(hand.x)-extent,Math.floor(hand.clip)-4,extent*2+2,
         Math.ceil(hand.y-hand.clip+hand.size+18)]);
       drawHand(ctx,hand,options);
@@ -751,13 +751,12 @@ export function seamArc(width,r){
     }
     return null;
   }
-  const edge=new Path2D();
-  edge.arc(r,r,r,Math.PI,1.5*Math.PI);
-  edge.lineTo(width-r,0);
-  edge.arc(width-r,r,r,-Math.PI/2,0);
-  const air=new Path2D(edge);
+  const air=new Path2D();
+  air.arc(r,r,r,Math.PI,1.5*Math.PI);
+  air.lineTo(width-r,0);
+  air.arc(width-r,r,r,-Math.PI/2,0);
   air.lineTo(width,-10000);air.lineTo(0,-10000);air.closePath();
-  return {width,length,height,distance,point,contact,edge,air};
+  return {width,length,height,distance,point,contact,air};
 }
 
 // The entering sheet is clipped below its layout box. Read the animated
@@ -771,7 +770,7 @@ function seamWorld(gaze,bar,measure,actor){
   const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
   const toggle=$('#ambienceToggle'),modes=$('#ambience'),theme=$('#theme');
   const key='nx-mobile-ambience';
-  let mode='stars',box,arc,frame=0,last=0,wave=-Infinity,lookX=0,lookY=0;
+  let mode='stars',box,arc,frame=0,last=0;
   let drops=[],hits=[],stars=[],worldWidth=0;
   const choices=segmentedChoice(modes,value=>{
     mode=value;
@@ -840,23 +839,6 @@ function seamWorld(gaze,bar,measure,actor){
     const dx=x+box.left-box.centerX,dy=box.wide?y+box.gap/2:y+box.top-box.centerY;
     const d=box.wide?Math.hypot((x-box.left+box.centerY)/39,dy/24):Math.hypot(dx/53,dy/31);
     return Math.max(0,Math.min(1,(d-1)/.43));
-  }
-  function rim(now){
-    const look=Math.max(-1,Math.min(1,box.wide?-lookY/2:lookX/4.5));
-    const phase=Math.min(1,(now-wave)/1230);
-    const focus=arc.length*(.5+.335*look);
-    const light=ctx.createLinearGradient(0,0,arc.width,0);
-    for(let i=0;i<=64;i++){
-      const s=arc.length*i/64;
-      const base=.09+.67*Math.exp(-.5*((s-focus)/70)**2);
-      const pulse=.74*Math.sin(Math.PI*phase)*Math.exp(-.5*((s+50-(arc.length+100)*phase)/33)**2);
-      light.addColorStop(arc.point(s).x/arc.width,'rgba(184,214,255,'+Math.min(.98,base+pulse)+')');
-    }
-    ctx.strokeStyle=light;
-    for(const [width,opacity] of [[18,.05],[10,.09],[5,.16],[3,.29],[1.6,1]]){
-      ctx.lineWidth=width;ctx.globalAlpha=opacity;ctx.stroke(arc.edge);
-    }
-    ctx.globalAlpha=1;
   }
   function spawn(initial){
     const x=2+Math.random()*(arc.width-4),v=Math.random(),rain=mode==='rain';
@@ -929,7 +911,7 @@ function seamWorld(gaze,bar,measure,actor){
   function render(sweep=0){
     if(!box||!ctx||mode==='clean'||document.hidden||reducedMotion.matches){
       actor.drop(frame);frame=last=0;
-      wave=-Infinity;drops=[];hits=[];
+      drops=[];hits=[];
       if(!canvas.hidden){canvas.hidden=true;canvas.width=0}
       return;
     }
@@ -956,9 +938,8 @@ function seamWorld(gaze,bar,measure,actor){
       }
       ctx.restore();
     }else weather(now,dt,sweep);
-    rim(now);
     ctx.restore();
-    if(mode!=='stars'||now-wave<1230)schedule();
+    if(mode!=='stars')schedule();
   }
   gaze.addEventListener('transitionstart',schedule);
   gaze.addEventListener('animationstart',schedule);
@@ -984,14 +965,6 @@ function seamWorld(gaze,bar,measure,actor){
       }else if(next)sweep=box.top-next.top;
       box=next;
       render(sweep);
-    },
-    wave(){
-      const now=performance.now();
-      if(!canvas.hidden&&now-wave>=1230){wave=now;schedule()}
-    },
-    look(x,y){
-      lookX=x;lookY=y;
-      if(actor.mode==='gaze'&&!canvas.hidden)schedule();
     }
   };
 }
@@ -1005,11 +978,15 @@ function seamEyes(actor){
   let visible=false,dragging=false,wide,gap,centerX,centerY,tap,sleepTimer,shyTimer,asleep=false;
   let dx=0,dy=0,scale=1,smile=0,curve=0,light=0;
   function draw({eyes:e,mouth:value,mode}){
+    const opacity=e.opacity==null?'':String(e.opacity);
+    if(eyes.style.opacity!==opacity){
+      eyes.style.opacity=mouth.parentNode.style.opacity=trayMouth.parentNode.style.opacity=opacity;
+      eyes.style.transition=opacity?'none':'';
+    }
     const x=wide?Math.min(2,Math.max(-2,e.dx)):e.dx;
     if(x!==dx||e.dy!==dy){
       dx=x;dy=e.dy;
       gaze.style.transform='translate('+dx+'px,'+dy+'px)';
-      sky.look(dx,dy);
     }
     const height=Math.max(.12,e.lid*(1-e.blink));
     if(height!==scale){scale=height;lids.style.transform='scaleY('+scale+')'}
@@ -1035,7 +1012,7 @@ function seamEyes(actor){
       bar.dataset.pillMood==='search'||screen.classList.contains('media-reconnecting')?'reconnecting':
       waiting?'waiting':dragging?'squeeze':squint?'squint':!focus.hidden?'focus':asleep?'sleep':'rest';
     if(eyes.dataset.expression===expression)return;
-    if(['waiting','reconnecting'].includes(eyes.dataset.expression)&&visible&&!waiting)sky.wave();
+
     eyes.dataset.expression=expression;
   }
   function activity(){
@@ -1146,7 +1123,6 @@ export function windowSwitch(close,restoreTarget){
     symbol.removeAttribute('style');
     symbol.replaceChildren();
     delete tray.dataset.switchSource;
-    tray.removeAttribute('data-cover-grip');
     s?.sourceButton?.classList.remove('switch-source');
     for(const button of tray.querySelectorAll('.switch-source'))button.classList.remove('switch-source');
   }
@@ -1243,9 +1219,6 @@ export function windowSwitch(close,restoreTarget){
       radius,
       render(pose){
         if(s!==session||s.visualSerial!==pose.serial)return;
-        const hand=pose.hands[0];
-        if(picker)tray.toggleAttribute('data-cover-grip',!!hand&&Math.abs(hand.x-center)<hand.size*.5+14&&
-          hand.y>hand.clip+6);
         const p=pose.icon;
         if(p){
           if(picker&&!s.caught){

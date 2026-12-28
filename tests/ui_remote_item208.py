@@ -274,6 +274,8 @@ def check_switch(browser):
         expect(page.locator('#seamEyes')).to_have_css('opacity','1')
         poses=[seek(page,t) for t in (350,555,718,988,990,1070)]
         assert all(p['icon'] is None for p in poses[:4])
+        expect(page.locator('#seamEyes')).to_have_css('opacity','0')
+        expect_grip_opacity(page,'0')
         assert len({p['hands'][0]['side'] for p in poses})==1
         attach,charge=poses[-2:]
         for p in [attach,charge]:
@@ -556,7 +558,7 @@ def check_seam_eyes(browser):
         expect(eyes).to_have_css('opacity', '1')
         page.keyboard.press('Escape')
         expect_switch_clean(page)
-        print('eye expressions, clipped stars and rim, easter egg, split response and switch sequence passed',flush=True)
+        print('eye expressions, clipped stars, easter egg, split response and switch sequence passed',flush=True)
 
 
 def check_split_toggle(browser):
