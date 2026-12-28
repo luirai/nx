@@ -359,7 +359,12 @@ function connect(){
       retryCount=0;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
-      status(m.status);
+      if(session.write&&m.status.accountsDeferred&&last?.revision===m.status.revision&&!last.accountsDeferred){
+        status({...m.status,accounts:last.accounts,accountsDeferred:false});
+      }else{
+        status(m.status);
+        if(m.status.accountsDeferred&&$('#accountSheet').classList.contains('is-shown'))refreshStatus();
+      }
     }
     if(stopped){
       $('#permission').hidden=true;

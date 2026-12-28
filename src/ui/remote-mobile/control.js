@@ -1,4 +1,5 @@
 import './vendor.js?v=__NXV__';
+import {icon as glyph} from './icons.js?v=__NXV__';
 
 export function el(cls,text='',tag='div'){
   const node=document.createElement(tag);
@@ -33,14 +34,14 @@ export function showPercent(node,value,reset=false){
 function quota(w,mini){
   const track=el(mini?'m-track':'q-track'),fill=el(mini?'m-fill':'q-fill');
   fill.style.width=Number.isFinite(w.remaining)?percent(w):'0';
-  if(Number.isFinite(w.remaining)&&w.remaining<=15)fill.style.background='var(--danger)';
+
   track.append(fill);
   if(mini){
     const line=el('m-bar',w.label);
     line.append(track,percent(w));return line;
   }
   const head=el('q-head'),box=el('');
-  head.append(el('q-lbl',({'5h':'5 小时','周':'本周'}[w.label]||w.label)+' 剩余'),el('q-pct',percent(w)));
+  head.append(el('q-lbl',w.label),el('q-pct',percent(w)));
   box.append(head,track);
   const reset=stamp(w.resetsAt);
   if(reset)box.append(el('q-reset',reset+' 重置'));
@@ -158,7 +159,7 @@ function relayOptions({resume:r,autoNextId},others,write,post){
     autoNextId===''?'当前没有自动接力目标':'额度用尽时自动切换账号';
   const state=typeof r.autoRelay!=='boolean'?'状态未知':r.autoRelay?'已开启':'已关闭';
   relay.append(description('自动接力',hint),el('settings-value',state+' · 电脑端','span'));
-  const toggle=button('toggle'+(r.enabled?' on':''),'',()=>{
+  const toggle=button('account-switch','',()=>{
     if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
     post('resume/toggle',{enabled:!r.enabled});
   });
@@ -167,7 +168,7 @@ function relayOptions({resume:r,autoNextId},others,write,post){
   toggle.setAttribute('role','switch');
   toggle.setAttribute('aria-label','任务接续');
   toggle.setAttribute('aria-checked',String(!!r.enabled));
-  toggle.append(el('toggle-knob'));
+  toggle.append(el('settings-switch'));
   resume.append(description('任务接续','切号后继续未完成的任务'),toggle);
   section.append(relay,resume);
   return section;
@@ -192,7 +193,7 @@ function activity(s){
 function candidate(other,next,write,revision,pending,post){
   const item=el(next?'pool-item relay-next':'pool-item'),row=el('pool-main'),bars=el('pool-bars');
   const box=description((next?'下一棒 · ':'')+other.name);
-  if(other.plan&&!next)box.append(el('tag',other.plan));
+  if(other.plan)box.firstElementChild.append(el('tag',other.plan,'span'));
   for(const w of other.windows||[])bars.append(quota(w,true));
   if(!bars.childElementCount)bars.textContent='额度暂不可用';
   box.append(bars);
@@ -234,7 +235,9 @@ export function render(s,write,post,refresh){
     const box=el('card relay-detail','','details');
     box.dataset.section=key;
     box.open=previous.get(key)??startOpen;
-    box.append(el('',label,'summary'),body);
+    const summary=el('',label,'summary');
+    summary.append(glyph('next'));
+    box.append(summary,body);
     return box;
   }
   const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
@@ -262,7 +265,7 @@ export function render(s,write,post,refresh){
   if(!next)hero.append(el('target-sub',others.length?'暂无推荐的下一棒':'暂无其他账号'));
   const sections=[hero,relayOptions(s,others,write,post)];
   if(pool.childElementCount)sections.push(detail('accounts','更多账号（'+pool.childElementCount+'）',pool,!next));
-  sections.push(detail('resume','接续记录',activity(s)));
+  sections.push(detail('resume','接续记录',activity(s),!!(s.resume.latest||s.resume.active)));
   if(s.usage){
     const body=el('relay-body');
     body.append(el('target-sub','电脑端各工具合计'),usageCard(s.usage));

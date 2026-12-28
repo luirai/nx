@@ -92,10 +92,41 @@ def rebound(browser):
         ctx.close()
 
 
+def carousel(browser):
+    ctx,page,errors=setup(browser,'dark',reduced_motion='no-preference')
+    try:
+        def listing(count):
+            return dict(CATALOG,windows=[dict(CATALOG['windows'][0],app=f'工具{i}',id=f'window{i}')
+                                         for i in range(count)])
+        page.evaluate('deliver',listing(12))
+        slides=page.locator('.app-slide')
+        expect(slides).to_have_count(12)
+        page.wait_for_timeout(420)
+        box=page.locator('.app-wheel').bounding_box()
+        x,y=box['x']+box['width']/2,box['y']+box['height']/2
+        page.mouse.move(x,y)
+        page.mouse.down()
+        page.mouse.move(x-65,y,steps=5)
+        page.evaluate("window.originalSlide=document.querySelector('.app-slide')")
+        for count in (10,9,11):
+            page.evaluate('deliver',listing(count))
+        assert page.evaluate("originalSlide.isConnected")
+        expect(slides).to_have_count(12)
+        assert slides.evaluate_all("a=>a.filter(e=>getComputedStyle(e).visibility==='visible').length")==5
+        page.mouse.move(x-42,y,steps=4)
+        page.mouse.up()
+        expect(slides).to_have_count(11)
+        expect(page.locator('.app-slide[aria-pressed=true]')).to_have_count(1)
+        assert not errors,errors
+    finally:
+        ctx.close()
+
+
 if __name__ == '__main__':
     with browser_session(sys.argv[1]) as browser:
         artwork(browser)
         rebound(browser)
+        carousel(browser)
         ctx, page, errors = session(browser)
         try:
             takeover(page)

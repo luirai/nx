@@ -1310,12 +1310,5 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=e=>{
     if(dock?.id===e.pointerId)dock=null;
   };
-  $('#full').onclick=async()=>{
-    close(true);
-    if(document.fullscreenElement){await document.exitFullscreen();return}
-    if(page.classList.contains('immersive')){page.classList.remove('immersive');return}
-    try{await page.requestFullscreen()}
-    catch{page.classList.add('immersive')}
-  };
   return {close};
 }

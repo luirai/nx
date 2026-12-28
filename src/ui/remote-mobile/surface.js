@@ -139,24 +139,10 @@ function dynamicPill(){
   const tray=$('#filmstripTray'),home=$('#windowHome'),pad=$('#trackpad');
   const editor=$('#kbdSheet');
   const composing=()=>editor.matches(':not([inert]),[data-folding]')&&!screen.matches('.landing,:fullscreen,.immersive');
-  const entries=new Map(),slot=$('#composerStatus');
-  let compact,slotTimer;
-  function showStatus(entry){
-    if(entry===compact)return;
-    clearTimeout(slotTimer);
-    compact=entry;slot.hidden=!entry;
-    slot.textContent=slot.title=entry?.text||'';
-    slot.disabled=!!entry?.persistent&&!entry.onActivate;
-    if(entry&&!entry.persistent)slotTimer=setTimeout(()=>{
-      if(entries.get(entry.key)===entry){entries.delete(entry.key);present()}
-    },2750);
-  }
-  slot.onclick=e=>{
-    const entry=compact;
-    entry?.onActivate?.(e);
-    if(entry&&!entry.persistent){entries.delete(entry.key);present()}
-  };
-  let current,timer,press,morph,expression,contentMotion,reveal,fit,followFrame,sideBySide,bubbleMotion;
+  const entries=new Map();
+  const tucked={transform:'translateY(14px) scale(.72,.68)',opacity:0};
+  const afloat={transform:'none',opacity:1};
+  let current,timer,press,morph,expression,contentMotion,reveal,fit,followFrame,sideBySide,peelMotion;
 
   function position(){
     // The aspect-ratio transition translates the bar without a resize event.
@@ -172,15 +158,15 @@ function dynamicPill(){
     const width=bounds.width||page.width;
     // In landscape keep the badge within reach of the vertical divider.
     sideBySide=surface===pad&&bounds!==page&&grip.height>0;
-    const writing=composing(),bubble=writing&&current?.kind==='host';
-    island.toggleAttribute('data-bubble',bubble);
-    if(bubble){
-      const paper=bar.getBoundingClientRect();
-      const edge=sideBySide?$('#work'):bar;
-      const radius=parseFloat(getComputedStyle(edge,'::before').borderTopLeftRadius);
-      const inset=sideBySide?Math.max(12,parseFloat(getComputedStyle(screen).getPropertyValue('--safe-end'))||0):12;
-      island.style.setProperty('--island-x',bounds.right-page.left-inset-20+'px');
-      island.style.setProperty('--island-y',paper.top-page.top+radius-20+'px');
+    const writing=composing();
+    island.toggleAttribute('data-peel',writing);
+    if(!writing)delete island.dataset.compact;
+    if(writing){
+      island.toggleAttribute('data-compact',!sideBySide&&page.height<300);
+      const paper=(sideBySide?$('#stage'):bar).getBoundingClientRect();
+      island.style.setProperty('--island-x',paper.left-page.left+paper.width/2+'px');
+      island.style.setProperty('--island-y',(sideBySide?paper.bottom-page.top-12:Math.min(paper.top-page.top+10,Math.max(page.height<300?34:57,paper.top-page.top-23)))+'px');
+      island.style.setProperty('--island-max',Math.max(0,Math.min(292,paper.width-40))+'px');
       return;
     }
     let center=bounds.width?bounds.left+(sideBySide?Math.min(width/2,174):width/2):page.left+width/2;
@@ -238,9 +224,8 @@ function dynamicPill(){
     const writing=composing(),all=[...entries.values()];
     const highest=items=>items.reduce((top,entry)=>
       !top||islandPriorities[entry.kind]>=islandPriorities[top.kind]?entry:top,null);
-    showStatus(writing?highest(all.filter(entry=>entry.kind!=='host')):null);
-    const next=highest(writing?all.filter(entry=>entry.kind==='host'):all);
-    status.textContent=[compact?.text,next?.text].filter(Boolean).join('，');
+    const next=highest(all);
+    status.textContent=next?.text||'';
     if(next===current)return;
     const old=shape.getBoundingClientRect(),previous=current;
     const initial=outline(old.width,old.height,getComputedStyle(shape).borderRadius);
@@ -248,13 +233,24 @@ function dynamicPill(){
     clearTimeout(timer);
     shape.querySelector('.pill-body')?.remove();
     island.removeAttribute('data-folding');
-    morph?.cancel();expression?.cancel();bubbleMotion?.cancel();
+    morph?.cancel();expression?.cancel();peelMotion?.cancel();
     if(!next){
-      island.removeAttribute('data-bubble');
+      if(writing&&previous&&!reducedMotion.matches&&!document.hidden){
+        if(accepted)pill.querySelector('.pill-icon')?.style.setProperty('visibility','hidden');
+        pill.inert=true;
+        const exit=peelMotion=island.animate([afloat,tucked],{duration:240,easing:'cubic-bezier(.5,0,.72,.25)',fill:'forwards'});
+        exit.finished.then(()=>{
+          if(exit!==peelMotion)return;
+          pill.hidden=true;exit.cancel();
+          delete island.dataset.peel;delete island.dataset.kind;delete bar.dataset.pillMood;
+        },()=>{});
+        return;
+      }
+      delete island.dataset.peel;
       if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
       if(previous&&!composing()&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
       contentMotion?.cancel();reveal?.cancel();fit?.cancel();
-      status.textContent=compact?.text||'';
+      status.textContent='';
       pill.hidden=true;
       delete island.dataset.kind;delete bar.dataset.pillMood;
       return;
@@ -271,7 +267,8 @@ function dynamicPill(){
     mask.append(body);
     pill.replaceChildren(mask);
     pill.setAttribute('aria-label',rich?`${next.app}，${next.text}`:next.text);
-    status.textContent=[compact?.text,pill.getAttribute('aria-label')].filter(Boolean).join('，');
+    status.textContent=pill.getAttribute('aria-label');
+    pill.inert=false;
     pill.hidden=false;
     updateHitArea(next);
     const box=pill.getBoundingClientRect(),radius=getComputedStyle(pill).borderRadius;
@@ -281,8 +278,9 @@ function dynamicPill(){
     animateMouth(mood);
     bar.dispatchEvent(new CustomEvent('seamreact',{detail:{mood}}));
     if(!reducedMotion.matches&&composing()){
-      if(rich&&previous?.kind!=='host')bubbleMotion=island.animate([{scale:0,opacity:0},{scale:1,opacity:1}],
-        {duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
+      peelMotion=island.animate([tucked,
+        {transform:'translateY(-1px) scale(1.02,1.035)',opacity:1,offset:.72},afloat],
+        {duration:320,easing:'cubic-bezier(.22,.78,.26,1)'});
     }else if(!reducedMotion.matches){
       // The same top edge and solid ink persist from the 28 × 4 resting bar
       // through expansion, slight overshoot, interruption and return.
@@ -307,11 +305,7 @@ function dynamicPill(){
         {transform:'none',filter:'blur(0)'}
       ],timing);
     }
-    if(!next.persistent)timer=setTimeout(()=>{
-      if(!island.hasAttribute('data-bubble')||reducedMotion.matches)return dismiss();
-      bubbleMotion=island.animate([{scale:1,opacity:1},{scale:.6,opacity:0}],{duration:145,easing:'ease-out'});
-      bubbleMotion.finished.then(()=>{if(current===next)dismiss()},()=>{});
-    },rich?5200:2750);
+    if(!next.persistent)timer=setTimeout(dismiss,rich?5200:2750);
   }
   function updateHitArea(entry){
     const passive=entry.persistent===true&&!entry.onActivate;
@@ -351,9 +345,10 @@ function dynamicPill(){
     }
   }
   pill.onclick=e=>{if(e.detail===0)accept(e)};
+  pill.onmousedown=e=>{if(composing())e.preventDefault()};
   pill.onpointerdown=e=>{
     if(e.isPrimary&&e.button===0){
-      if(island.hasAttribute('data-bubble'))e.preventDefault();
+      if(composing())e.preventDefault();
       for(const animation of [morph,contentMotion,reveal,fit]){
         if(!animation||!['running','paused'].includes(animation.playState))continue;
         animation.updatePlaybackRate(3);
@@ -405,7 +400,7 @@ function dynamicPill(){
   new MutationObserver(position).observe(tray,{attributeFilter:['class']});
   document.addEventListener('fullscreenchange',position);
   document.addEventListener('visibilitychange',()=>{
-    if(document.hidden){entries.clear();present()}
+    if(document.hidden){for(const [key,entry] of entries)if(!entry.persistent)entries.delete(key);present()}
   });
 }
 
@@ -440,27 +435,7 @@ export function segmentedChoice(group,onChange){
 export function surface(){
   const $=id=>document.getElementById(id);
   const page=$('screen');
-  const settings=$('overlaySheet'),full=$('full'),slot=$('fullSlot'),bar=$('bar');
-  const fullscreen=()=>document.fullscreenElement===page||page.classList.contains('immersive');
-  let fullMode;
-  function syncFullscreen(){
-    const next=fullscreen();
-    // In fullscreen the same button is available on the floating bar and in settings.
-    if(next&&!settings.classList.contains('is-shown')){
-      if(full.parentNode!==bar)bar.append(full);
-    }else if(full.parentNode!==slot)slot.prepend(full);
-    if(fullMode===next)return;
-    if(fullMode!==undefined)
-      motion(next?$('bar'):document.querySelector('.c-top'),[{opacity:.65},{opacity:1}],'--dur-ui','--ease-spring');
-    fullMode=next;
-    full.title=next?'退出全屏':'全屏';
-    full.setAttribute('aria-label',full.title);
-    full.setAttribute('aria-pressed',String(next));
-    full.replaceChildren(icon(next?'shrink':'full'));
-  }
-  document.addEventListener('fullscreenchange',syncFullscreen);
-  new MutationObserver(syncFullscreen).observe(page,{attributeFilter:['class']});
-  new MutationObserver(syncFullscreen).observe(settings,{attributeFilter:['class']});
+  const bar=$('bar');
   let measure;
   function resize(){
     if(measure)return;
@@ -478,7 +453,6 @@ export function surface(){
   addEventListener('resize',resize);
   document.addEventListener('fullscreenchange',resize);
   resize();
-  syncFullscreen();
 
   const split=$('split'),work=$('work'),picture=$('stage'),editor=$('kbdSheet');
   dynamicPill();
@@ -1221,7 +1195,7 @@ export function windowSwitch(close,restoreTarget){
     if(session!==s||s.released)return;
     s.released=true;
     s.cue?.cancel();
-    close();
+    if(!s.composing)close();
     if(s.ready){s.layout?.();s.layout=s.preview=null}
     showPicture(s);
   }
@@ -1374,12 +1348,30 @@ export function windowSwitch(close,restoreTarget){
     const previousWindow=session&&!session.released?session.previous:previousTarget;
     cancel(true);
     freeze();
-    const s=session={id,previous:previousWindow,animations:[],released:false,ready:false};
+    const composing=origin==='notification'&&!$('#kbdSheet').inert;
+    const s=session={id,previous:previousWindow,animations:[],released:false,ready:false,composing};
     if(reducedMotion.matches||!badge||!app?.width||(picker&&!tray.classList.contains('is-shown'))){
       release(s);
       return;
     }
     const box=$('#screen').getBoundingClientRect(),frame=stage.getBoundingClientRect();
+    if(composing){
+      const copy=badge.cloneNode(true),pixels=badge.querySelector('canvas');
+      if(pixels)copy.querySelector('canvas').getContext('2d').drawImage(pixels,0,0);
+      symbol.replaceChildren(copy);
+      Object.assign(symbol.style,{left:app.left-box.left+'px',top:app.top-box.top+'px',
+        width:app.width+'px',height:app.height+'px'});
+      layer.dataset.origin='composer';
+      layer.hidden=false;
+      const dx=frame.left+frame.width/2-app.left-app.width/2;
+      const dy=frame.top+frame.height*.42-app.top-app.height/2;
+      const pose=(p,scale,opacity)=>({transform:'translate3d('+dx*p+'px,'+dy*p+'px,0) scale('+scale+')',opacity});
+      const flight=s.cue=symbol.animate([pose(0,1,1),{...pose(.64,1.08,1),offset:.57},pose(1,.62,0)],
+        {duration:360,easing:'cubic-bezier(.34,.04,.24,1)',fill:'both'});
+      s.animations.push(flight);
+      flight.finished.then(()=>{if(session===s){removeArtwork(s);release(s)}},()=>{});
+      return;
+    }
     layer.dataset.origin=origin;
     for(const node of [hand,shadowHand])node.setAttribute('viewBox',picker?'0 0 152 148':'0 0 100 100');
     shadowHand.querySelector('use').setAttribute('href',picker?'#pickerHandArt':'#switchHandArt');
@@ -1676,8 +1668,8 @@ function createWheel(wheel,track,slides,initial,settle){
   for(const event of ['blur','orientationchange'])window.addEventListener(event,cancel,{signal});
   document.addEventListener('visibilitychange',cancel,{signal});
   const observer=new ResizeObserver(()=>{
-    const width=slides[0].getBoundingClientRect().width;
-    if(width&&width!==step){step=width;center=(wheel.clientWidth-step)/2;cancel();draw()}
+    const width=slides[0].getBoundingClientRect().width,mid=(wheel.clientWidth-width)/2;
+    if(width&&(width!==step||center!==mid)){step=width;center=mid;cancel();draw()}
   });
   observer.observe(wheel);
   slides.forEach(s=>s.style.visibility='hidden');draw();
@@ -2024,7 +2016,7 @@ export function directory(select,command){
   function update(items,selected,fallbackTitle=''){
     if(pull&&!items.some(w=>artKey(w)===pull.key))cancelArt();
     if(carousel?.busy){
-      if(selected===current&&rows.every(r=>items.some(w=>w.id===r.id&&w.control!==false))){
+      if(selected===current&&items.length&&(!current||items.some(w=>w.id===current&&w.control!==false))){
         queued=[items,selected,fallbackTitle];return;
       }
       queued=null;carousel.destroy();carousel=null;

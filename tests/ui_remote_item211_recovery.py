@@ -56,8 +56,8 @@ def composer(browser, output):
                   const {announcePill}=await import(`/assets/${build}/surface.js?v=${build}`);
                   announcePill({kind:'connection',key:'target',text:'正在恢复窗口操控',persistent:true});
                 }""", BUILD)
-                expect(page.locator('#composerStatus')).to_have_text('正在恢复窗口操控')
-                expect(page.locator('#island[data-bubble]')).to_be_visible()
+                expect(page.locator('#dynamicPill')).to_have_text('正在恢复窗口操控')
+                expect(page.locator('#island[data-peel]')).to_be_visible()
                 for h in (height, ime):
                     viewport(page, h)
                     page.wait_for_timeout(100)
@@ -69,10 +69,10 @@ def composer(browser, output):
                         return Math.max(0,Math.min(a.right,v.right)-Math.max(a.left,v.left))*
                           Math.max(0,Math.min(a.bottom,v.bottom)-Math.max(a.top,v.top));
                       };
-                      return [v.width,b.width,b.left-e.right,
-                        ...[dynamicPill,composerStatus,hint,stateCard,inputUpdate,controlBusy,focusZoom].map(overlap)];
+                      return [v.width,b.width,Math.min(b.bottom-e.top,b.right-e.left),
+                        ...[hint,stateCard,inputUpdate,controlBusy,focusZoom].map(overlap)];
                     }""")
-                    assert stats[0] > 0 and stats[1] == 40 and abs(stats[2]-8) < .1 and not any(stats[3:]), stats
+                    assert stats[0] > 0 and stats[1] > 40 and stats[2] <= .1 and not any(stats[3:]), stats
                     if width == 390 and h == height:
                         photos.append(sample(page))
                     page.evaluate("""async build=>{
@@ -83,7 +83,7 @@ def composer(browser, output):
             finally:
                 ctx.close()
     montage(photos, output / '01-composer-no-video-overlap.png')
-    print('12 portrait/landscape/IME combinations, zero video intersection')
+    print('12 portrait/landscape/IME combinations, floating pill clears the editor')
 
 
 def switching(browser, output):
@@ -162,6 +162,7 @@ def sheets(browser, output):
         page.mouse.down()
         for d in (30, 100, 200):
             page.mouse.move(x, y+d)
+            page.evaluate("()=>new Promise(requestAnimationFrame)")
             displacement = page.locator('#split').bounding_box()['y']-grip['y']
             assert abs(displacement-72*(1-math.exp(-.38*d/72))) < 1, displacement
         page.mouse.up()

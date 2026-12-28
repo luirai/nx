@@ -3,8 +3,8 @@ import sys
 
 from playwright.sync_api import expect
 
-from ui_remote_item211 import (assert_notice_handoff, browser_session, fixture_icon,
-                               hold_next_switch, touch_points)
+from ui_remote_item211 import (browser_session, fixture_icon,
+                               touch_points)
 from ui_remote_item218 import PROBE
 from ui_remote_mobile_phase4 import CATALOG, setup, stage
 
@@ -31,7 +31,7 @@ def geometry(page, bubble=False, wide=False, right=12):
       const host=rect(bar), ball=rect(dynamicPill), eyes=rect(seamEyes);
       const outer=parseFloat(getComputedStyle(wide?work:bar,'::before').borderTopLeftRadius);
       const style=getComputedStyle(kbdSheet);
-      const controls=[systemText,files,fnKey,commitText,...(island.hasAttribute('data-bubble')?[dynamicPill]:[])];
+      const controls=[systemText,files,fnKey,commitText,...(island.hasAttribute('data-peel')?[dynamicPill]:[])];
       const failed=controls.filter(x=>{
         const r=rect(x);
         return r.bottom>visualViewport.height||r.top<0||r.right>innerWidth||r.left<0||
@@ -40,18 +40,20 @@ def geometry(page, bubble=False, wide=False, right=12):
       return {outer,inner:parseFloat(style.borderTopLeftRadius),ink:style.backgroundColor,
         gaps:[sheet.left-host.left,sheet.top-host.top,pad.right-sheet.right],
         center:ball.top+ball.height/2-host.top,
-        width:sheet.width,height:sheet.height,bubble:[ball.width,ball.height,ball.left-sheet.right,pad.right-ball.right],
+        width:sheet.width,height:sheet.height,bubble:[ball.width,ball.height,ball.bottom-sheet.top,ball.right-sheet.left,ball.x+ball.width/2],
         space:pad.height,rails:[...document.querySelectorAll('.edge-wheel')].filter(x=>
           rect(x).top>=sheet.bottom&&rect(x).bottom<=visualViewport.height+.1&&rect(x).height>0).length,
         eyes:!eyes.width||(wide?eyes.right<=sheet.left:eyes.bottom<=sheet.top),
         overflow:[kbdSheet,systemText,systemBar,dynamicPill].filter(x=>x.scrollWidth>x.clientWidth+1).map(x=>x.id),failed};
     }""", wide)
     assert abs(data['inner'] - max(24, data['outer'] - 12)) < .02, data
-    for gap, target in zip(data['gaps'], [12, 12, right + (48 if bubble else 0)]):
+    for gap, target in zip(data['gaps'], [12, 12, right]):
         assert abs(gap - target) < .04, data
     if bubble:
-        assert all(abs(v - n) < .04 for v, n in zip(data['bubble'], [40, 40, 8, right])), data
-        assert abs(data['center'] - data['outer']) < .04, data
+        w,h,dy,dx,cx = data['bubble']
+        assert w > 40 and h >= 32 and (dy <= 0 or (wide and dx <= 0)), data
+        if not wide:
+            assert abs(cx - data['width']/2 - 12) < .1, data
         expect(page.locator('#dynamicPill canvas')).to_be_visible()
     assert not data['overflow'] and not data['failed'], data
     assert data['space'] >= 26 and data['rails'] == 2 and data['eyes'], data
@@ -112,26 +114,23 @@ def check_editor(browser, theme):
         expect(page.locator('#manageShortcuts')).to_be_visible()
         page.locator('#fnKey').tap()
         notify(page)
-        # Sample both animations on the same clock to catch transient overlap.
         steps = page.evaluate("""()=>{
-          const slide=kbdSheet.getAnimations().find(a=>a.transitionProperty==='margin-right');
           const pop=island.getAnimations()[0], samples=[];
-          for(const a of [slide,pop])a.pause();
-          for(let ms=0;ms<=280;ms+=20){
-            slide.currentTime=pop.currentTime=ms;
+          pop.pause();
+          for(let ms=0;ms<=320;ms+=20){
+            pop.currentTime=ms;
             const sheet=kbdSheet.getBoundingClientRect(),ball=dynamicPill.getBoundingClientRect();
-            samples.push([sheet.width,ball.left-sheet.right]);
+            samples.push([sheet.width,ball.width,ball.bottom]);
           }
-          slide.finish();pop.finish();
+          pop.finish();
           return samples;
         }""")
-        assert all(a[0] > b[0] and b[1] >= -.05 for a, b in zip(steps, steps[1:])), steps
-        page.wait_for_timeout(100)
-        split = geometry(page, True)
-        assert initial['width'] - split['width'] == 48
+        assert all(a[0]==initial['width'] for a in steps) and steps[0][1]<steps[-1][1], steps
+        assert abs(steps[0][2]-steps[-1][2]-14)<.1, steps
+        assert initial['width'] == geometry(page, True)['width']
         expect(field).to_be_focused()
         expect(field).to_have_value(DRAFT)
-        expect(page.locator('#island[data-bubble]')).to_have_count(0, timeout=6500)
+        expect(page.locator('#island[data-peel]')).to_have_count(0, timeout=6500)
         page.wait_for_timeout(350)
         assert geometry(page)['width'] == initial['width']
         page.locator('#trackpad').tap()
@@ -152,8 +151,9 @@ def check_editor(browser, theme):
         expect(field).to_have_value(DRAFT)
         key.tap()
         page.wait_for_timeout(380)
+        page.locator('#files').tap()
         with page.expect_file_chooser() as picker:
-            page.locator('#files').tap()
+            page.locator('#chooseFile').tap()
         picker.value.set_files([])
         field.focus()
         expect(field).to_have_value(DRAFT)
@@ -171,28 +171,45 @@ def check_switch(browser):
         field = page.locator('#systemText')
         field.fill(DRAFT)
         viewport(page, 574)
+        held=[]
+        page.route('**/v2/files/upload',lambda route:held.append(route))
+        page.evaluate("""()=>{
+          const dt=new DataTransfer();
+          dt.items.add(new File(['notes'],'资料.txt',{type:'text/plain'}));
+          systemText.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));
+        }""")
+        expect(page.locator('#attachments .cancel-upload')).to_be_visible()
         for target, epoch in [('browser', 12), ('editor', 13)]:
             notify(page, target)
             page.wait_for_timeout(450)
-            if epoch == 12:
-                expect(page.locator('#island[data-bubble]')).to_be_visible()
-                assert page.locator('#dynamicPill').bounding_box()['width'] == 40
-                icon = page.locator('#dynamicPill .pill-icon').bounding_box()
-                hold_next_switch(page)
+            expect(page.locator('#island[data-peel]')).to_be_visible()
+            expect(field).to_be_focused()
+            page.evaluate("()=>{window.lostFocus=false;systemText.onblur=()=>window.lostFocus=true}")
+            start = page.locator('#kbdSheet').bounding_box()
+            icon = page.locator('#dynamicPill .pill-icon').bounding_box()
             page.locator('#dynamicPill').tap()
-            if epoch == 12:
-                page.wait_for_function('()=>heldSwitch')
-                assert_notice_handoff(page, icon)
-                page.evaluate('heldSwitch.animations.forEach(a=>a.play())')
+            expect(page.locator('#switchMotion[data-origin=composer]')).to_be_visible()
+            expect(page.locator('#switchMotion .switch-hand')).to_be_hidden()
+            page.wait_for_timeout(95)
+            flying = page.locator('.switch-symbol').bounding_box()
+            assert flying['y'] < icon['y'] and not page.evaluate('lostFocus')
+            expect(field).to_be_focused()
+            assert page.locator('#kbdSheet').bounding_box() == start
+            expect(page.locator('#attachments .cancel-upload')).to_be_visible()
             selected = page.wait_for_function(
                 "id=>commands.find(m=>m.type==='selectTarget'&&m.windowId===id)", arg=target).json_value()
             expect(page.locator('#switchMotion')).to_be_visible()
-            assert page.locator('#kbdSheet').evaluate('e=>e.inert')
-            viewport(page, 844)
+            expect(field).to_be_focused()
             page.evaluate('deliver', dict(selected, type='targetSelected', epoch=epoch))
             page.evaluate('async a=>feed(await records(a))', dict(id=1, mediaEpoch=selected['media_epoch'], epoch=epoch))
             expect(page.locator('#switchMotion')).to_be_hidden()
+            expect(field).to_be_focused()
+            assert not page.evaluate("lostFocus||commands.some(m=>m.type==='text')")
+            assert page.evaluate("()=>{const mid=e=>e.getBoundingClientRect().top+e.getBoundingClientRect().height/2;return Math.abs(mid(split)-mid(seamMouth))<=1||!split.offsetHeight}")
             expect(field).to_have_value(DRAFT if target == 'editor' else '')
+            expect(page.locator('#attachments .cancel-upload')).to_be_visible()
+            assert len(held)==1 and held[0].request.post_data_json['action']=='start'
+        held[0].abort()
         assert not errors, errors
     finally:
         context.close()
@@ -376,7 +393,7 @@ def check_integration(browser):
     print('Manual submit after fresh paint, unscaled corners and compact shortcut scroll passed')
     for mode in ('stars', 'rain', 'snow', 'clean'):
         check_ambience(browser, mode)
-        print(mode, 'with the composer and notification bubble passed')
+        print(mode, 'with the composer and floating notification passed')
 
 
 def check_sizes(browser):

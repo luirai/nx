@@ -24,10 +24,9 @@ function localFile({reference,name}) {
     && !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(part));
 }
 
-// Picking a file is local. Nothing leaves the phone until the composer submits.
-export function files(request, onSent) {
-  const $ = id => document.getElementById(id);
-  const status = $('fileStatus'), total = $('fileTotal'), cancel = $('cancelFiles');
+// The host stages one file per owner. Each request retains its own id and offset.
+export function files(request) {
+  const status = document.getElementById('fileStatus');
   let session, run, paused, removal, nextRelay = 0;
   const belongs = upload => upload && upload.owner === session?.csrf &&
     upload.scope === session?.draftScope && upload.route === session?.route;
@@ -127,7 +126,6 @@ export function files(request, onSent) {
       } else {
         action = 'finish';
         upload.finishing = true;
-        cancel.disabled = true;
       }
       let value;
       try {
@@ -136,11 +134,10 @@ export function files(request, onSent) {
         check(active);
         if (error?.terminal || (error?.status && error.status < 500 &&
             ![408,429].includes(error.status))) throw error;
-        if (!resumable || retries >= 3) throw Error('传输中断，附件已保留，点发送重试。');
+        if (!resumable || retries >= 3) throw Error('传输中断，附件已保留，点附件重试。');
         // Query before retrying any write. In particular, a lost finish
         // response may already refer to a collision-renamed desktop file.
         probe = true;
-        message('正在确认接收进度…');
         await delay(active.controller.signal, 300 * 2 ** retries++);
         continue;
       }
@@ -175,71 +172,37 @@ export function files(request, onSent) {
       }
     }
   }
-  async function send(items, current) {
-    if (run || !current()) return false;
-    const batch = items.filter(item => !item.reference);
-    if (!batch.length) return true;
-    const reason = validate(batch.map(item => item.file));
-    if (reason) { message(reason, true); return false; }
+  async function send(item, current, progress) {
+    if (run || !current() || !enabled()) return false;
     const active = run = {controller:new AbortController(), owner:session.csrf,
-      scope:session.draftScope, route:session.route, current};
-    const size = batch.reduce((sum, item) => sum + item.file.size, 0);
-    total.max = size || 1;
-    total.value = 0;
-    cancel.hidden = total.hidden = false;
-    cancel.disabled = false;
-    let completed = 0;
+      scope:session.draftScope, route:session.route, current, item};
     try {
       if (removal) await removal;
-      for (const [index,item] of batch.entries()) {
-        check(active);
-        const {file} = item;
-        const progress = n => {
-          total.value = completed + n;
-          message('发送附件 ' + (index + 1) + '/' + batch.length + ' · ' +
-            Math.floor(total.value / total.max * 100) + '%');
-        };
-        await sendFile(active,item,progress);
-        check(active);
-        completed += file.size;
-        cancel.disabled = false;
-      }
       check(active);
-      message();
-      onSent();
+      await sendFile(active,item,progress);
+      check(active);
       return true;
     } catch (error) {
-      if (owns(active)) {
-        if (active.cancelled) await removal;
-        else if (active.item?.upload) paused = active.item.upload;
-        if (owns(active) && current()) message(active.cancelled ? '发送已取消，附件仍在草稿中' :
-          error?.message || '文件发送失败，请重试。', !active.cancelled);
+      if (owns(active) && current()) {
+        if (item.upload) paused = item.upload;
+        message(error?.message || '文件发送失败，请重试。', true);
       }
       return false;
     } finally {
-      if (owns(active)) {
-        run = undefined;
-        total.hidden = cancel.hidden = true;
-      }
+      if (owns(active)) run = undefined;
     }
   }
   function stop() {
     if (!run) return;
-    if (run.item?.upload && !run.cancelled) paused = run.item.upload;
+    if (run.item?.upload) paused = run.item.upload;
     run.controller.abort();
     run = undefined;
-    total.hidden = cancel.hidden = true;
-    if (paused) message('传输已暂停，点发送继续。');
   }
-  cancel.onclick = () => {
-    if (!run || cancel.disabled) return;
-    cancel.disabled = true;
-    run.cancelled = true;
-    run.controller.abort();
-    removal = remove(run.item);
-  };
   return {stop, send, message, validate, enabled,
-    remove(item) { if (item.upload) removal = remove(item); },
+    remove(item) {
+      if (run?.item === item) stop();
+      if (item.upload) removal = remove(item);
+    },
     get transferring() { return !!run || !!paused; },
     bind(next) {
       if (session?.csrf !== next.csrf || session?.draftScope !== next.draftScope || session?.route !== next.route) {

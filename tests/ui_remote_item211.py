@@ -386,7 +386,7 @@ def wait_bar(page, selector, width, height, *, minimum=False):
     return page.wait_for_function("""([selector, width, height, minimum])=>{
       if(selector==='#split'){
         const r=document.querySelector('#split #seamMouth').getBoundingClientRect();
-        return Math.abs(r.width-width)<.05&&Math.abs(r.height*4/14-height)<.05;
+        return !seamMouth.getAnimations().length&&Math.abs(r.width-width)<.05&&Math.abs(r.height*4/14-height)<.05;
       }
       const s=getComputedStyle(document.querySelector(selector),'::before');
       const w=parseFloat(s.width),h=parseFloat(s.height);
@@ -555,9 +555,11 @@ def check_settings(settings, remote):
     if remote:
         labels[1:1] = ['隐私遮罩']
     assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
-    assert rows.evaluate_all('rows=>new Set(rows.map(row=>row.offsetHeight)).size') == 1
+    assert rows.evaluate_all('rows=>new Set(rows.slice(1).map(row=>row.offsetHeight)).size') == 1
+    assert rows.first.evaluate('e=>e.offsetHeight>=e.nextElementSibling.offsetHeight')
     assert rows.evaluate_all("rows=>rows.every(row=>row.querySelector('.ico').getBoundingClientRect().width===18)")
-    for css, label in (('#full', '全屏'), ('#control', '退出远控')):
+    expect(settings.locator('#full')).to_have_count(0)
+    for css, label in (('#control', '退出远控'),):
         button = settings.locator('.sh-head ' + css)
         expect(button).to_have_text('')
         expect(button).to_have_attribute('aria-label', label)
@@ -771,7 +773,8 @@ def check_landscape_sheets(browser, output=None):
             assert settings.locator('.sh-body').evaluate('e=>e.scrollHeight===e.clientHeight')
             for row in settings.locator('.settings-row:visible').all():
                 box = row.bounding_box()
-                assert box['height']==48 and box['y']+box['height']<=390-16, box
+                height = 58 if row.evaluate("e=>e.classList.contains('settings-choice-row')") else 48
+                assert box['height']==height and box['y']+box['height']<=390-16, box
             page.locator('#shortcuts').tap()
             slide(page.locator('#shortcutSheet'))
             cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
@@ -867,6 +870,14 @@ def check_dock_catch(browser, output=None):
         assert page.evaluate('heldSwitch.artwork.every(a=>a.playState==="idle")')
         present(second, 14)
         expect(page.locator('#switchMotion')).to_be_hidden()
+        page.wait_for_timeout(480)
+        seam_error=page.evaluate('''()=>{
+          const mid=e=>{const r=e.getBoundingClientRect();return r.y+r.height/2};
+          return Math.max(Math.abs(mid(split)-mid(seamMouth)),Math.abs(mid(bar)-mid(seamMouth)),
+            Math.abs(parseFloat(document.querySelector('#screen').style.getPropertyValue('--pad-top'))-
+              bar.getBoundingClientRect().top+document.querySelector('#screen').getBoundingClientRect().top));
+        }''')
+        assert seam_error <= 1,seam_error
         expect(page.locator('#switchStill')).to_be_hidden()
         if output:
             # Seek the actual animations so screenshot latency never drops a frame.
@@ -1538,8 +1549,7 @@ def exercise(browser, output=None):
     remote_baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
     remote_back = assert_header_icon(settings, '[data-back]', 'left')
     remote_right = assert_header_icon(settings, '#control')
-    full = assert_header_icon(settings, '#full', edge=None)
-    assert full['cy'] == remote_right['cy']
+    expect(settings.locator('#full')).to_have_count(0)
     assert_icon_alignment(home_back, remote_back, same_sheet_top=False)
     assert bar_style(page, '#overlaySheet .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     settings_shots = []
@@ -1682,21 +1692,20 @@ def exercise(browser, output=None):
             reply.update(name='计划.txt', reference='D:\\Inbox\\计划.txt')
         route.fulfill(json=reply, headers={'X-NX': '2'})
     page.route('**/v2/files/upload', save)
+    page.locator('#files').tap()
     with page.expect_file_chooser() as chooser:
-        page.locator('#files').tap()
+        page.locator('#chooseFile').tap()
     command('mediaPause')
     chooser.value.set_files({'name': '计划.txt', 'mimeType': 'text/plain', 'buffer': b'plan'})
     picker_resume = command('mediaResume')
     status('ready', kind='mediaResume', epoch=13, visibilitySeq=picker_resume['visibilitySeq'], mediaPaused=False)
     page.evaluate('async () => feed(await records({id:6,epoch:13}))')
     grant(page, command('acquire', 3))
-    page.locator('#commitText').tap()
     path_input = command('text', 2)
-    expect(page.locator('#fileStatus')).to_have_text('已存到电脑 · 手机收件箱')
-    expect(page.locator('#composerStatus')).to_have_text('文件已发送')
+    expect(page.locator('#composerStatus,#fileTotal')).to_have_count(0)
     assert path_input['value'].startswith('"D:\\Inbox\\')
     page.evaluate('m=>deliver({...m,type:"rejected",error:"focus_denied"})', path_input)
-    expect(page.locator('#attachments .attachment')).to_have_count(1)
+    expect(page.locator('#transferList .file-entry')).to_have_count(1)
     expect(page.locator('#systemText')).to_have_value('草稿保持')
     assert uploads.count('finish') == 1
 
@@ -2300,7 +2309,7 @@ def check_draft_freshness(browser):
         media = page.wait_for_function('()=>window.hello?.media_epoch').json_value()
         field, commit = page.locator('#systemText'), page.locator('#commitText')
         attachment = page.locator('#attachments .attachment')
-        pill = page.locator('#composerStatus')
+        pill = page.locator('#dynamicPill')
         draft = '保留图片和草稿'
         uploads, finishes = [], []
 
@@ -2326,10 +2335,11 @@ def check_draft_freshness(browser):
                 media_epoch=media, protection=1, targetState=reason, inputReady=reason=='ready') | extra)
 
         def recover(n, frame, revision):
-            paint(frame)
+            if n!=3: paint(frame)
             claim = command('acquire', n)
-            assert (claim['epoch'],claim['media_epoch'],claim['frameId'])==(1,media,frame)
-            assert claim['automatic']==(n>1) and not claim.get('activate')
+            if n==3: paint(frame)
+            assert (claim['epoch'],claim['media_epoch'],claim['frameId'])==(1,media,frame-1 if n==3 else frame)
+            assert claim['automatic']==(n==2) and bool(claim.get('activate'))==(n==3)
             page.evaluate("""([claim,revision])=>deliver({...claim,type:'acquired',state:'CONTROLLING',
                 inputAck:'lease-v1',leaseId:'type-'+revision,revision})""", [claim,revision])
             expect(page.locator('#keyboard')).to_be_enabled()
@@ -2344,8 +2354,9 @@ def check_draft_freshness(browser):
         page.locator('#keyboard').tap()
         field.fill(draft)
         page.route('**/v2/files/upload', save)
+        page.locator('#files').tap()
         with page.expect_file_chooser() as chooser:
-            page.locator('#files').tap()
+            page.locator('#chooseFile').tap()
         command('mediaPause')
         image = base64.b64decode(fixture_icon('chatgpt').split(',')[1])+bytes(65536)
         chooser.value.set_files({'name':'图片.png', 'mimeType':'image/png', 'buffer':image})
@@ -2358,10 +2369,12 @@ def check_draft_freshness(browser):
         expect(commit).to_be_disabled()
         retained()
         status(5,'ready')
+        expect(pill).to_contain_text('电脑正在操作')
+        pill.tap()
         recover(3,3,6)
         expect(commit).to_be_enabled()
         assert page.evaluate('opens')==1
-        # Expiry must disable submission before an input or upload is sent.
+        # The transfer starts on selection. The text draft still needs fresh proof.
         expect(commit).to_be_disabled(timeout=4000)
         expect(pill).to_have_text('等待画面刷新后再提交')
         box = commit.bounding_box()
@@ -2381,17 +2394,14 @@ def check_draft_freshness(browser):
         assert refresh['media_epoch']==media and refresh['viewport']['revision']>last['revision']
         assert refresh['viewport']==dict(last, revision=refresh['viewport']['revision'])
         retained()
-        assert not uploads
+        assert uploads.count('start')==1
         # A fresh paint during the second press must not turn it into a send.
         paint(4)
         expect(commit).to_be_enabled()
         press('End')
         assert page.evaluate("opens===1 && commands.filter(m=>m.type==='acquire').length===3")
         retained()
-        assert not uploads
-        commit.tap()
-        # Let the same lease age out during a real multipart upload.
-        page.wait_for_function("()=>fileTotal.value===fileTotal.max&&fileTotal.value>0")
+        assert uploads.count('start')==1
         page.wait_for_timeout(2110)
         assert uploads.count('chunk')>=3 and len(finishes)==1, uploads
         reference = r'D:\Inbox\图片.png'
@@ -2399,14 +2409,21 @@ def check_draft_freshness(browser):
         expect(commit).to_have_attribute('aria-busy','false')
         expect(commit).to_be_disabled()
         expect(pill).to_have_text('等待画面刷新后再提交')
-        retained()
+        expect(attachment).to_have_count(0)
+        expect(field).to_have_value(draft)
+        assert not page.evaluate("commands.some(m=>m.type==='text')")
         paint(5)
         expect(commit).to_be_enabled()
-        retained()
-        commit.tap()
+        # The desktop took over mid-upload. Never replay this path without
+        # deliberate intent, even when the same target gets a new lease.
+        assert not page.evaluate("commands.some(m=>m.type==='text')")
+        page.locator('#files').tap()
+        page.locator('#transferList .file-entry button').last.tap()
+        page.locator('#filesSheet [data-close]').evaluate('e=>e.click()')
         path = command('text')
         assert path['value']==f'"{reference}" ' and path['leaseId']=='type-6'
         page.evaluate("m=>deliver({...m,type:'ack'})", path)
+        commit.tap()
         text = command('text',2)
         assert text['value']==draft and text['frameId']==5
         page.evaluate("m=>deliver({...m,type:'ack'})", text)
@@ -2660,7 +2677,7 @@ def check_same_epoch_lifecycle(browser):
         epoch, media_epoch = first['epoch'], first['media_epoch']
         keyboard = page.locator('#keyboard')
         canvas = page.locator('#plane canvas')
-        pill = page.locator('#dynamicPill:visible, #composerStatus:visible')
+        pill = page.locator('#dynamicPill:visible')
         status_seq = 0
 
         def count(kind):
@@ -2758,15 +2775,15 @@ def check_same_epoch_lifecycle(browser):
         pill.tap()
         fourth = command('acquire', 4)
         assert fourth['activate'] and not fourth['automatic']
-        grant_claim(fourth, 4)
         packet(6)
+        grant_claim(fourth, 4)
 
         status('focus_lost')
         expect(page.locator('#dynamicPill')).not_to_contain_text('等待窗口回到电脑前台')
         expect(keyboard).to_be_disabled()
         expect(canvas).to_be_visible()
         status('ready')
-        packet(6)
+        packet(7)
         grant_claim(command('acquire', 5), 5)
 
         status('minimized')
@@ -2780,7 +2797,7 @@ def check_same_epoch_lifecycle(browser):
         status('ready', mediaPaused=True)
         resumed = command('mediaResume', 2)
         status('ready', type='mediaResume', visibilitySeq=resumed['visibilitySeq'], mediaPaused=False)
-        packet(7)
+        packet(8)
         fifth = command('acquire', 6)
         assert fifth['automatic'] and fifth['epoch'] == epoch
         grant_claim(fifth, 6)

@@ -156,7 +156,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     page.classList.remove('media-reconnecting');
   }
   let suspended=false,selected='',caps={},privateMode=false,permitted=false;
-  let continuity=false,visibilitySeq=0,viewOnly=false,background=false,wirePaused=false,hostPaused=false,hostInputReady=true;
+  let continuity=false,localTakeover=false,visibilitySeq=0,viewOnly=false,background=false,wirePaused=false,hostPaused=false,hostInputReady=true;
   let resumePending,transportGeneration=0,inputFence=0,inputReason='',retryInputAt=0,proofFloor;
   let hostInstance,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
   const focusPause=reason=>['focus_lost','occluded','local_input','foreground_locked','activate_failed'].includes(reason);
@@ -189,7 +189,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }})});
   const unavailable=()=>['destroyed','display_changed','minimized','hidden','protected'].includes(targetState);
   const scope=()=>({windowId:active,...mediaVersion(),generation:targetGeneration??(captureEpoch||undefined)});
-  let localTakeover=false,shownNotice='',restoreRequest,pendingVisibility;
+  let shownNotice='',restoreRequest,pendingVisibility;
   function clearRestore(){
     clearTimeout(restoreRequest?.timer);
     restoreRequest=null;
@@ -463,7 +463,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     shortcutUI.capabilities(caps,canEdit());
   }
   let screenLease;
-  const fileUI=files(upload,()=>announcePill({text:'文件已发送',icon:'file',feel:'smile'}));
+  const fileUI=files(upload);
   const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType,requestDraftFrame);
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
@@ -471,17 +471,32 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)});
   const switcher=windowSwitch(close,restoreSwitchTarget);
-  const fn=$('#fnKey'),rail=$('#quickBar');
-  fn.onclick=()=>{
-    rail.hidden=!rail.hidden;
-    fn.setAttribute('aria-expanded',String(!rail.hidden));
-  };
+  const fn=$('#fnKey'),seamKeys=$('#seamKeys'),rail=$('#quickBar');
+  function keys(open,inEditor){
+    rail.hidden=!open;
+    if(open)(inEditor?$('#kbdSheet'):$('#bar')).append(rail);
+    fn.setAttribute('aria-expanded',String(open&&inEditor));
+    seamKeys.setAttribute('aria-expanded',String(open&&!inEditor));
+  }
+  fn.onclick=()=>keys(rail.hidden,true);
+  seamKeys.onclick=()=>keys(rail.hidden,false);
+  document.addEventListener('pointerdown',e=>{
+    if(rail.hidden||e.target.closest('#quickBar,#fnKey,#seamKeys'))return;
+    const outside=rail.parentElement===$('#bar')&&e.target.closest('#trackpad,#pad');
+    keys(false,false);
+    if(outside){e.preventDefault();e.stopImmediatePropagation()}
+  },true);
+  new MutationObserver(()=>{
+    if(rail.parentNode===$('#bar'))keys(false,false);
+  }).observe($('#kbdSheet'),{attributeFilter:['inert']});
   $('#reconnectStage').onclick=()=>{close(true);reconnectControl()};
   function enableInput(enabled){
     permitted=enabled=enabled&&!waitingForPaint&&!selection&&!privateMode&&!suspended&&!viewOnly&&hostInputReady&&!resumePending&&!inputReason&&!unavailable();
     view.control(enabled);badge();capabilities();
     $('#keyboard').disabled=$('#floatKeys').disabled=!canEdit();
-    if(!canEdit()&&!$('#kbdSheet').inert&&!continuity)keyboardUI.toggle(false);
+    $('#seamFiles').disabled=!canEdit()||!fileUI.enabled();
+    seamKeys.disabled=!canEdit();
+    if(!canEdit()&&!$('#kbdSheet').inert&&!continuity&&!keyboardUI.keepingEditor&&!localTakeover)keyboardUI.toggle(false);
     $('#inputUpdate').hidden=!enabled||inputAck;
     if(!enabled)interruptReceipts();
     if(!enabled)keyboardUI.clear();
@@ -593,7 +608,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function inputStatus(reason,retryable=true,denied=false){
     if(reason==='local_input'){
-      if(!localTakeover)activation=null;
+      if(!localTakeover){activation=null;keyboardUI.localPause()}
       localTakeover=true;
     }else if(localTakeover&&!denied)return;
     const next=reason==='input_unavailable'&&!retryable?'input_blocked':reason;
@@ -655,7 +670,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     privacySwitch.setAttribute('aria-checked',String(privateMode));
     $('#privacyCurtain').classList.toggle('hidden',!privateMode);
     $('#extras').disabled=!active;
-    $('#full').disabled=!active&&!page.classList.contains('immersive')&&!document.fullscreenElement;
   }
   function endControl(reason){
     catalog.clear();
@@ -812,6 +826,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!accepts(m))return;
     if(!Number.isSafeInteger(m.statusSeq)){
       const pause=focusPause(m.inputPaused)?m.inputPaused:m.targetState;
+      if(pause==='local_input'&&continuity&&!viewOnly&&!localTakeover)inputStatus(pause);
       updateHostInput(m.inputReady,pause);
       if(continuity&&m.inputReady===false&&focusPause(pause)&&!viewOnly&&!unavailable())inputStatus(pause);
       else if(m.inputReady===false&&!inputReason&&!viewOnly&&!unavailable())inputStatus('input_unavailable');
@@ -1363,8 +1378,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(owner!==draftSession)return;
       if(typeof m.windowId==='string'&&m.windowId.trim())selectAnnounced(m.windowId,badge,details);
       else wakeTray(m.trayAppId,badge,details);
-      // Let the hand capture the live icon at its original position first.
-      if(!$('#kbdSheet').inert)keyboardUI.toggle(false);
+
     }});
   }
   function select(id,badge,origin='picker',rect=badge?.getBoundingClientRect()){
@@ -1375,13 +1389,14 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!choice)return;
     stopRecovery();
     if(id===selected&&switcher.playing)return;
-    if(id===active&&frames&&!selection&&(!versioned||frame)){close();return}
+    if(id===active&&frames&&!selection&&(!versioned||frame)){if(origin!=='notification')close();return}
     cancelFirstPaint();
     targetNotice('');targetGeneration=undefined;
     const switching=!!selected&&!page.classList.contains('landing')&&!!badge;
     // Capture the chosen icon before the catalogue can replace it. Starting
     // the animation is synchronous and never waits before requesting media.
     if(switching){
+      if(origin==='notification'&&!$('#kbdSheet').inert)keyboardUI.keepEditor();
       if(versioned&&(selection||switcher.playing))abandonedMediaEpoch=nextMediaEpoch;
       // A dock flick supplies the launch position, not the destination artwork.
       switcher.play(id,badge,active||selected,origin==='dock'?catalog.identity(choice):null,origin,rect);
@@ -1529,6 +1544,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const before=targetState;
       const reason=m.inputReady!==true&&focusPause(m.inputPaused)&&['ready','capture_wait','input_unavailable'].includes(m.targetState)
         ?m.inputPaused:m.targetState;
+      if(reason==='local_input'&&!viewOnly&&!localTakeover)inputStatus(reason);
       updateHostInput(m.inputReady,reason);
       if(m.inputReady===false&&attempt?.intent&&m.claim_id===attempt.claimId&&
          (focusPause(reason)||['minimized','hidden','protected','destroyed'].includes(reason)))deferInput(reason);

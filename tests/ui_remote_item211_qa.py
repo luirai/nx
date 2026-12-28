@@ -216,7 +216,8 @@ def check_host_input_readiness(browser, proof_id=6):
             page.evaluate('deliver', {**status, **proof, 'statusSeq': sequence, 'revision': sequence,
                                       'targetState': reason, 'inputReady': allowed})
 
-        # The explicit selection can request activation. Its later recovery cannot.
+        # This sequence exercises automatic recovery after occlusion.
+        # Physical input is latched separately in ui_remote_overhaul.
         ready(1, 'focus_lost', False)
         feed(1)
         first = claim(1)
@@ -225,7 +226,7 @@ def check_host_input_readiness(browser, proof_id=6):
         expect(page.locator('#keyboard')).to_be_enabled()
         view = page.locator('#plane canvas')
 
-        for sequence, reason in ((2, 'local_input'), (3, 'focus_lost'), (4, 'ready'), (5, 'minimized')):
+        for sequence, reason in ((2, 'occluded'), (3, 'focus_lost'), (4, 'ready'), (5, 'minimized')):
             ready(sequence, reason, False)
             feed(sequence)
             expect(page.locator('#keyboard')).to_be_disabled()

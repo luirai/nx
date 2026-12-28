@@ -96,7 +96,7 @@ class MobileAssetTests(unittest.TestCase):
         for control in ('refresh', 'control', 'home', 'work', 'stage', 'pad', 'pointer', 'hint',
                         'trackpad', 'kbdSheet', 'overlaySheet', 'filmstripTray', 'accountSheet',
                         'windowHome', 'activeIcon', 'deviceIntro', 'openEditor', 'draftPreview', 'inputBar', 'link', 'bar', 'pick', 'scan', 'split',
-                        'shortcuts', 'keyboard', 'floatKeys', 'full', 'choices', 'dynamicPill', 'panel',
+                        'shortcuts', 'keyboard', 'floatKeys', 'seamFiles', 'seamKeys', 'choices', 'dynamicPill', 'panel',
                         'windowSearch', 'addShortcut', 'fileInput', 'arrowKeys', 'attachments', 'systemText', 'commitText',
                         'fnKey', 'quickBar'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)

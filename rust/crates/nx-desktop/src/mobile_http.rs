@@ -417,7 +417,10 @@ fn visible_status(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, wri
 }
 
 pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, auth: &ChannelAuth) -> Json {
-    let status = visible_status(mobile, desktop, now, auth.write);
+    let mut status = visible_status(mobile, desktop, now, auth.write);
+    // The account sheet fetches /v2/status when opened. Reserve enough room
+    // here for the actual window titles, tray and initial low-res icons.
+    compact_list_status(&mut status);
     Json::object([
         ("type", Json::from("list")),
         ("windows", Json::Array(Vec::new())),
@@ -1845,7 +1848,7 @@ fn display_name(account: &Json, index: usize) -> String {
     let alias = account.str_at("alias").unwrap_or_default().trim();
     if !alias.is_empty() && alias.chars().all(|c| c.is_alphanumeric()
         || " ._-·()（）".contains(c)) && !alias.to_ascii_lowercase().starts_with("bearer ")
-        && alias.chars().count() <= 16
+        && alias.chars().count() <= 24
     {
         alias.to_owned()
     } else {
@@ -1879,6 +1882,17 @@ fn mobile_resume(source: &Json) -> Json {
 // M2 derives the key and kind from durationMins and inherits capturedAt
 // from account.updatedAt. Both clients use remaining and resetsAt directly.
 // Keep the expanded fields for small pools and reserve room for capabilities.
+fn compact_list_status(status: &mut Json) {
+    if status.to_bytes().is_ok_and(|bytes| bytes.len() <= 16 * 1024) {
+        return;
+    }
+    let next = status.str_at("nextId").map(str::to_owned);
+    if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        rows.retain(|row| row.bool_at("current") == Some(true) || row.str_at("id") == next.as_deref());
+    }
+    status.set("accountsDeferred", true.into());
+}
+
 fn compact_large_status(status: &mut Json) {
     if status
         .to_bytes()
@@ -1982,6 +1996,22 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
                         window.remove("label");
                     } else if matches!(window.int_at("durationMins"), Some(300 | 10080)) {
                         window.remove("durationMins");
+                    }
+                }
+            }
+        }
+    }
+    if web && status.to_bytes().is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT) {
+        // Only the native ledger consumes accountRef. The Web candidate
+        // bars need percentages but only the current card shows reset times.
+        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+            for row in rows {
+                row.remove("accountRef");
+                if row.bool_at("current") != Some(true) {
+                    if let Some(windows) = row.get_mut("windows").and_then(Json::as_array_mut) {
+                        for window in windows {
+                            window.remove("resetsAt");
+                        }
                     }
                 }
             }
@@ -2784,4 +2814,46 @@ fn mobile_alias_and_resume_are_projected() {
     assert_eq!(latest.int_at("done"),Some(2));
     assert_eq!(latest.int_at("updatedAt"),Some(123));
     assert!(!result.to_compact().unwrap().contains("secret"));
+}
+
+#[test]
+fn web_aliases_fit_large_pools_without_changing_switch_ids() {
+    for count in [109, 128] {
+        let accounts = (0..count).map(|index| Json::object([
+            ("email",format!("u{index}@test.invalid").into()),
+            ("alias",format!("手机工作账号第{index}组日常科研与论文校阅").into()),
+            ("plan","pro".into()),
+            ("fetched_at", Json::Int(1_798_042_200-index)),
+            ("windows", Json::Array([300,10080].map(|minutes| Json::object([
+                ("duration_mins",Json::Int(minutes)),
+                ("used",Json::Float(12.3)),
+                ("resets_at",Json::Int(1_798_042_200+minutes*60)),
+            ])).into())),
+        ])).collect();
+        let source = Json::object([
+            ("current","u0@test.invalid".into()),
+            ("accounts",Json::Array(accounts)),
+        ]);
+        let mut mobile = Mobile::new([7;32]);
+        let status = snapshot(&mut mobile,&source,1_798_042_200);
+        let input = Dispatch {
+            mode:Mode::Relay, origin:"", path:"/v2/status", post:false, data:&Json::Null,
+            secret:None, csrf:Some("fixture"), peer:"", ua:"",
+        };
+        let mut inline = status.clone();
+        compact_list_status(&mut inline);
+        assert!(inline.to_bytes().unwrap().len() < 16 * 1024);
+        assert_eq!(inline.bool_at("accountsDeferred"),Some(true));
+        let result = status_response(&input,status.clone());
+        assert_eq!(result.code,200);
+        let body = Json::parse_bytes(&result.body).unwrap();
+        assert_eq!(body.int_at("revision"),status.int_at("revision"));
+        let rows = body.get("accounts").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(),count as usize);
+        for (index,row) in rows.iter().enumerate() {
+            assert_eq!(row.str_at("id"),Some(mobile.id(&format!("u{index}@test.invalid")).as_str()));
+            assert_eq!(row.str_at("name"),Some(format!("手机工作账号第{index}组日常科研与论文校阅").as_str()));
+            assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(),2);
+        }
+    }
 }

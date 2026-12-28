@@ -295,6 +295,8 @@
         <button id="dockGrip" aria-label="移动工具栏"><i data-icon="grip"></i></button>
         <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
+        <button class="icon-button seam-tool" type="button" id="seamFiles" data-open="filesSheet" aria-controls="filesSheet" aria-expanded="false" aria-label="附件"><i data-icon="fileAdd"></i></button>
+        <button class="icon-button seam-tool" type="button" id="seamKeys" aria-controls="quickBar" aria-expanded="false" aria-label="快捷键"><i data-icon="shortcuts"></i></button>
         <div id="splitControl">
           <div id="split" role="separator" tabindex="0" aria-label="调整画面与触控板大小，双击切换比例" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7 Q14 7 26 7"/></svg></div>
         </div>
@@ -313,20 +315,14 @@
         <button id="keyboard" class="icon-button" aria-label="键盘" aria-expanded="false" aria-controls="kbdSheet"><i data-icon="keyboard"></i></button>
       </div>
       <div id="kbdSheet" class="kbd-sheet" inert>
-        <button type="button" id="composerStatus" hidden></button>
         <div class="draft-row">
           <div class="draft-files">
-            <div id="attachments" role="group" aria-label="待发送附件" hidden></div>
-            <div class="transfer">
-              <span id="fileStatus" role="status" hidden></span>
-              <progress id="fileTotal" aria-label="附件发送进度" value="0" hidden></progress>
-              <button id="cancelFiles" type="button" hidden>取消</button>
-            </div>
+            <div id="attachments" role="group" aria-label="附件" hidden></div>
           </div>
           <textarea id="systemText" rows="1" inputmode="text" lang="zh-CN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" aria-label="系统键盘输入" placeholder="输入文字…"></textarea>
         </div>
         <div id="systemBar">
-          <button class="icon-button" id="files" type="button" aria-label="添加附件" aria-controls="fileInput"><i data-icon="fileAdd"></i></button>
+          <button class="icon-button" id="files" type="button" aria-label="添加附件" data-open="filesSheet" aria-expanded="false" aria-controls="filesSheet"><i data-icon="fileAdd"></i></button>
           <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i></button>
           <button class="icon-button" id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
@@ -351,6 +347,16 @@
     <div class="sh-body" id="choices"></div>
     <input id="windowSearch" type="text" role="searchbox" inputmode="search" enterkeyhint="search" autocomplete="off" aria-label="搜索窗口" placeholder="搜窗口…">
   </section>
+  <section class="overlay-sheet" id="filesSheet" role="dialog" aria-modal="true" aria-label="附件" hidden>
+    <div class="sh-handle"></div>
+    <header class="sh-head sr-only"><button data-close class="sheet-dismiss">关闭</button></header>
+    <div class="sh-body">
+      <button id="choosePhoto" type="button">照片<i data-icon="launch"></i></button>
+      <button id="chooseFile" type="button">文件<i data-icon="launch"></i></button>
+      <div id="fileStatus" role="status" hidden></div>
+      <div id="transferList"></div>
+    </div>
+  </section>
   <section class="overlay-sheet" id="accountSheet" role="dialog" aria-modal="true" aria-labelledby="accountTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="accountTitle">电脑与账号接力</h2><button id="scan" class="icon-button" data-open="pairSheet" aria-label="扫码重连或配对" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
@@ -364,7 +370,6 @@
     <header class="sh-head">
       <h2 id="settingsTitle">设置</h2>
       <div class="settings-actions" id="fullSlot" hidden>
-        <button class="icon-button" id="full" type="button" aria-label="全屏" title="全屏" aria-pressed="false"><i data-icon="full"></i></button>
         <button class="icon-button" id="control" type="button" aria-label="退出远控" title="退出远控"><i data-icon="leave"></i></button>
       </div>
       <button class="sheet-dismiss" data-close aria-label="关闭">关闭</button>
