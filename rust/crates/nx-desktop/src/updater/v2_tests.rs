@@ -8,6 +8,27 @@ use std::{
     time::Instant,
 };
 
+#[test]
+fn production_trust_has_distinct_keys_and_the_primary_repository() {
+    let config: Trust = parse(include_bytes!("public-trust.json")).unwrap();
+    assert_eq!(config.repository_id, Some(1515462547));
+    assert_eq!((config.threshold, config.roots.len()), (2, 3));
+    assert_eq!(config.release.len(), 1);
+    let mut seen = BTreeSet::new();
+    for (kid, value) in config.roots.iter().chain(&config.release) {
+        let bytes: [u8; 32] = decode(value).unwrap().try_into().unwrap();
+        assert!(!kid.is_empty() && seen.insert(bytes));
+        assert!(!VerifyingKey::from_bytes(&bytes).unwrap().is_weak());
+    }
+    if option_env!("NX_UPDATE_TRUST").is_none() {
+        let embedded = Trust::embedded().unwrap();
+        assert_eq!(embedded.repository_id, config.repository_id);
+        assert_eq!(embedded.threshold, config.threshold);
+        assert_eq!(embedded.roots, config.roots);
+        assert_eq!(embedded.release, config.release);
+    }
+}
+
 fn key(root: bool) -> SigningKey {
     // Test fixtures only, never embedded in the release.
     SigningKey::from_bytes(&[if root { 11 } else { 12 }; 32])

@@ -1,0 +1,12 @@
+{
+  "release": {
+    "nx-release-1": "1F3QCxY3ZntjrWXMIs5MLLEtxoKMuSm0uw7uIC1k-jk"
+  },
+  "repository_id": 1515462547,
+  "roots": {
+    "nx-root-1": "ha3GjVvodkoeFZ3W4VCj8muL9U_VK0pgNgujZ091eR4",
+    "nx-root-2": "biOBnXOJbBjgflqYbpo5-iLGbmVIECJfSPqp29H81l4",
+    "nx-root-3": "HiO87yfZg8b2iTCLNDqxQjdVp5xg6HPBLQp9JvOrDj0"
+  },
+  "threshold": 2
+}

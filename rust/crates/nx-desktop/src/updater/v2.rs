@@ -111,8 +111,7 @@ struct Trust {
 }
 impl Trust {
     fn embedded() -> Result<Self> {
-        let config = option_env!("NX_UPDATE_TRUST")
-            .ok_or_else(|| err("nx update public keys not configured"))?;
+        let config = option_env!("NX_UPDATE_TRUST").unwrap_or(include_str!("public-trust.json"));
         parse(config.as_bytes())
     }
     fn verify(&self, raw: &[u8], root: bool) -> Result<Vec<u8>> {
