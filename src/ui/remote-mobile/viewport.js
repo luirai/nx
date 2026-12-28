@@ -870,7 +870,7 @@ function anchorActions(trigger,menu){
   return ()=>{revision++;stop()};
 }
 
-export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
+export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,actor){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
   const sheetStack=$('#sheetStack');
   const selector=$('#pick'),dockRow=$('#inputBar');
@@ -936,6 +936,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       node.hidden=!node.classList.contains('is-shown');
     }
     sheetStack.style.removeProperty('--sheet-clip');
+    queueMicrotask(()=>{
+      if(!activeMotion)actor.patch({subpage:!!dialog&&dialog.id!=='filmstripTray'});
+    });
   }
   reduced.addEventListener('change',finishMotion);
   function slide(child,parent,exiting,gesture){
@@ -1071,6 +1074,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
       while(parents.length>ancestor)goBack();
       return;
     }
+    if(id!=='filmstripTray')actor.patch({subpage:true});
     const outgoing=dialog,root=workspaceOpener||from,nested=!!outgoing;
     if(nested&&!back)parents.push({id:dialog.id,from:opener,returnFocus:from});
     if(nested&&dialog)dialog.dataset.exit=back?'right':'left';
@@ -1171,11 +1175,13 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
     d.travel=Math.max(0,d.axis==='x'?dx:dy);
     d.samples.push([time,x,y]);
     d.samples=d.samples.filter(([at])=>time-at<=85);
-    if(!d.paint)d.paint=requestAnimationFrame(()=>{
+    if(!d.paint)d.paint=actor.queue(()=>{
+      if(d!==drag)return;
       d.paint=0;
       const L=Math.min(168,.45*d.height);
       const distance=d.axis==='x'?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
       d.progress=clamp(distance/Math.max(1,d.axis==='x'?d.width:d.height),1);
+      if(d.sheet.id==='filmstripTray'&&d.axis==='y')d.owner=actor.send({type:'sheet_drag',value:d.progress});
       d.sheet.style.transform=childPose(d.progress,d.axis.toUpperCase());
       if(d.axis==='y')d.sheet.style.setProperty('--bar-stretch',Math.min(1,d.travel/72));
       if(d.parent){
@@ -1187,7 +1193,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote){
   function endDrag(commit=false){
     if(!drag)return;
     const d=drag;drag=null;
-    cancelAnimationFrame(d.paint);
+    actor.drop(d.paint);actor.cancel(d.owner);
     if(!d.axis)return;
     d.progress??=0;
     delete d.sheet.dataset.dragging;

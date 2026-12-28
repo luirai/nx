@@ -36,6 +36,7 @@ function loadAssets(folder, reviewed, pin) {
       'rtc.js',
       'viewport.js',
       'surface.js',
+      'hand-rig.js',
       'mobile.css',
       ...installAssets,
     ].map((n) => {
@@ -56,7 +57,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '6bb787474e37cea710b4632ebd1ed9fde9f7e98e3f67d89621c93557050e8e47' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '757d244d8565807f7d9f77622c197e1202f717b19da7237f97ca1a44336f9d35' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')

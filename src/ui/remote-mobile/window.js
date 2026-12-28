@@ -1,7 +1,7 @@
 import {mountIcons} from './icons.js?v=__NXV__';
 import {shortcuts} from './shortcuts.js?v=__NXV__';
 import {files} from './files.js?v=__NXV__';
-import {announcePill,clearPill,directory,motion,windowSwitch} from './surface.js?v=__NXV__';
+import {announcePill,clearPill,directory,motion,windowSwitch,character} from './surface.js?v=__NXV__';
 import {keyboard} from './keyboard.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 import {viewport,tools} from './viewport.js?v=__NXV__';
@@ -127,6 +127,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   mountIcons();
   let activation,draftSession='',writable=false;
   const page=$('#screen'),canvas=$('#plane canvas'),stop=$('#control'),refresh=$('#refresh');
+  const actor=character(page);
   const picture=physicalPicture(canvas);
   let viewportRevision=0,viewportKey,viewportReport,viewportTimer,fragments,hdPicture=false;
   const isRefinement=image=>image?.kind==='png'||(image?.kind==='jpeg'&&image.still===true);
@@ -154,6 +155,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function stopRecovery(){
     clearTimeout(reconnectTimer);recoverTarget='';failures=0;stableSince=0;
     page.classList.remove('media-reconnecting');
+    actor.recovery('media',false,false);
   }
   let suspended=false,selected='',caps={},permitted=false;
   let continuity=false,localTakeover=false,visibilitySeq=0,viewOnly=false,background=false,wirePaused=false,hostPaused=false,hostInputReady=true;
@@ -211,11 +213,17 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     request.timer=setTimeout(()=>{if(restoreRequest===request)restoreFailed()},3000);
     if(!command({type:'restoreWindow',...binding}))restoreFailed();
   }
+  function syncCharacter(){
+    const localInput=!!(localTakeover&&active&&selected===active&&!selection&&writable&&!viewOnly&&
+      !protectedMedia&&!masked&&!suspended&&!restoring&&!background&&!unavailable()&&frames);
+    actor.patch({localInput,resuming:localInput&&!!attempt?.intent});
+  }
   function targetNotice(state,elevation,pending,record=true){
     if(localTakeover&&active&&['','ready','capture_wait','focus_lost'].includes(state))state='local_input';
     const before=shownNotice;
     shownNotice=state;
     if(record)targetState=state;
+    syncCharacter();
     if(record&&state!=='minimized')clearRestore();
     if(state==='minimized'){
       $('#hint').hidden=true;
@@ -246,7 +254,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
     $('#hint').hidden=true;
   }
-  const video=$('video'),catalog=directory(select,command),receipts=new Map();
+  const video=$('video'),catalog=directory(select,command,actor),receipts=new Map();
   let trayApps=[],trayWake;
   const unresolved=new Map();
   function badge(){
@@ -449,12 +457,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   let screenLease;
   const fileUI=files(upload);
-  const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType,requestDraftFrame);
+  const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType,requestDraftFrame,actor);
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
   const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
-    ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)});
+    ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)},actor);
   const switcher=windowSwitch(close,restoreSwitchTarget);
   const fn=$('#fnKey'),seamKeys=$('#seamKeys'),rail=$('#quickBar');
   function keys(open,inEditor){
@@ -517,6 +525,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const intent=id&&lastIntent?.claimId&&lastIntent.claimId===receipt?.claim_id?lastIntent:null;
     waitingForPaint=intent&&!(rendered?.epoch===receipt.epoch&&rendered.frameId>intent.frameId)?intent:null;
     if(id){
+      keyboardUI.targetDraft(selected,draftSession);
       localTakeover=false;
       if(Number.isSafeInteger(receipt?.presentedFrameId)&&receipt.presentedFrameId>0)
         presentedFrameId=receipt.presentedFrameId;
@@ -537,6 +546,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       syncScreenLease();
     }
     enableInput(!!lease&&!masked&&!screenLease?.paused);
+    syncCharacter();
     if(!waitingForPaint)resumeForeground(intent);
   }
   function releaseTargetInput(){
@@ -748,6 +758,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const evidence=target||bound?{protection:proof.protection,frameId:confirmed??proof.frameId}:{};
     attempt={epoch:proof.epoch,targetId:proof.targetId,generation,frameId:proof.frameId,
       retry:false,retried:!!(previous&&attempt.retry),claimId:++claimSerial,automatic,refresh:!!refresh,intent:!!intent};
+    if(intent&&localTakeover)syncCharacter();
     if(intent)Object.assign(lastIntent,{claimId:attempt.claimId,frameId:proof.frameId});
     requested=true;record(intent&&!refresh?'activate':refresh?'refresh':'acquire',undefined,evidence);
     const pending=attempt,socket=frames;
@@ -862,7 +873,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!keepVisual){switcher.cancel();close()}
     if(!switching)keyboardUI.toggle(false);
     view.remember();
-    if(!switching)selected='';
+    if(!switching){selected='';actor.recovery('restored',false,false)}
     if(disconnected){
       refreshArtwork(false);
       catalog.clear();choices=[];keyboardUI.targetDraft('','');
@@ -879,6 +890,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       command({type:'hideWindows'});
     }
     if(disconnected)localTakeover=false;
+    syncCharacter();
     if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];catalog.clear()}
     if(page.hidden||disconnected)finishList('请选择窗口');
     clearTimeout(watch);
@@ -941,6 +953,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
     if(!selected||restoring||protectedMedia||suspended||background||unavailable()||document.hidden||page.hidden)return;
+    actor.recovery('media',true);
     page.classList.add('media-reconnecting');
     const delay=Math.min(8000,500*2**Math.min(failures++,4));
     reconnectTimer=setTimeout(open,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
@@ -1013,7 +1026,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     },8000);
   }
   function updateCatalog(){
-    keyboardUI.targetDraft(selected,draftSession);
+    // Retain the previous target's caret until its frozen picture is replaced.
+    if(!switcher.blocking||!keyboardUI.keepingEditor)keyboardUI.targetDraft(selected,draftSession);
     catalog.update([...choices,...trayApps],selected,selected===active?activeTitle:undefined);
     syncCapsules();
   }
@@ -1052,6 +1066,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const continuing=screenLease&&screenLease.ws===frames&&screenLease.epoch===meta.epoch;
     const first=!continuing&&(!frame||frame.epoch!==meta.epoch);
     if(first){
+      if(!selection){actor.recovery('media',false);actor.recovery('restored',false)}
       if(!switcher.blocking)rememberTarget(active);
       if(!selection&&(failures||page.classList.contains('media-reconnecting'))){
         page.classList.remove('media-reconnecting');
@@ -1071,6 +1086,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     syncScreenLease();
     if(!meta.fragmented||rtc)layoutFrame({...meta,viewId:meta.depth?meta.viewId:active,depth:meta.depth||0});
     if(!selection)switcher.present(active,()=>{
+      keyboardUI.targetDraft(selected,draftSession);
       rememberTarget(active);
       if(!lease&&!attempt&&canWaitForProof()){
         waitForProof();
@@ -1144,6 +1160,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       selected='';catalog.clear();leave();
       if(!retry){note(hadFrame?'画面连接已断开，请重新选择窗口':'未收到画面，请检查电脑端窗口和捕获权限');return}
       failures=count;
+      actor.recovery('media',true);
       page.classList.add('media-reconnecting');
       reconnectTimer=setTimeout(()=>{
         if(selected||active||document.hidden||page.hidden||suspended)return;
@@ -1317,7 +1334,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     cancelTrayWake();
     const app=trayApps.find(item=>item.id===id)||details;
     if(!app)return;
-    const wake={id,app,badge,origin,rect,existing:new Set(choices.map(w=>w.id))};
+    const wake={id,app,badge,origin,rect,capture:switcher.snapshot(badge),existing:new Set(choices.map(w=>w.id))};
     trayWake=wake;
     if(!command({type:'wakeTrayApp',id})){cancelTrayWake();note('无法唤醒托盘应用');return}
     wake.timer=setTimeout(()=>{
@@ -1325,17 +1342,17 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       cancelTrayWake();note('等待托盘应用窗口超时');
     },6500);
   }
-  function selectAnnounced(id,badge,details,origin='notification',rect){
+  function selectAnnounced(id,badge,details,origin='notification',rect,capture){
     if(!maySelect()||typeof id!=='string'||!id.trim()||trayApps.some(w=>w.id===id))return;
     if(!choices.some(w=>w.id===id))choices=[...choices,{id,kind:'window',label:details.label,app:details.app}];
-    select(id,badge,origin,rect);
+    select(id,badge,origin,rect,capture);
   }
   function trayWakeResult(m){
     if(trayWake?.id!==m.id)return;
     if(m.ok===true&&!m.windowId){requestWindows();return}
     const wake=trayWake;
     cancelTrayWake();
-    if(m.ok===true)selectAnnounced(m.windowId,wake.badge,wake.app,wake.origin,wake.rect);
+    if(m.ok===true)selectAnnounced(m.windowId,wake.badge,wake.app,wake.origin,wake.rect,wake.capture);
     else note(typeof m.reason==='string'&&m.reason.trim()?m.reason:'无法唤醒托盘应用');
   }
   function finishTrayWakeFromList(){
@@ -1347,7 +1364,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       (w.trayAppId===wake.id||[w.app,w.name,w.label,w.title].some(name=>names.includes(normalize(name)))));
     if(matches.length!==1)return;
     cancelTrayWake();
-    select(matches[0].id,wake.badge,wake.origin,wake.rect);
+    select(matches[0].id,wake.badge,wake.origin,wake.rect,wake.capture);
   }
   function hostNotification(m){
     if(!writable||document.hidden)return;
@@ -1361,12 +1378,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
 
     }});
   }
-  function select(id,badge,origin='picker',rect=badge?.getBoundingClientRect()){
+  function select(id,badge,origin='picker',rect=badge?.getBoundingClientRect(),capture){
     if(!maySelect())return;
-    if(id!==selected)localTakeover=false;
+
     if(trayApps.some(w=>w.id===id)){wakeTray(id,badge,null,origin,rect);return}
     const choice=choices.find(w=>w.id===id&&w.control!==false);
     if(!choice)return;
+    if(id!==selected)localTakeover=false;
     stopRecovery();
     if(id===selected&&switcher.playing)return;
     if(id===active&&frames&&!selection&&(!versioned||frame)){if(origin!=='notification')close();return}
@@ -1379,7 +1397,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(origin==='notification'&&!$('#kbdSheet').inert)keyboardUI.keepEditor();
       if(versioned&&(selection||switcher.playing))abandonedMediaEpoch=nextMediaEpoch;
       // A dock flick supplies the launch position, not the destination artwork.
-      switcher.play(id,badge,active||selected,origin==='dock'?catalog.identity(choice):null,origin,rect);
+      switcher.play(id,badge,active||selected,origin==='dock'?catalog.identity(choice):null,origin,rect,capture);
     }
     else close();
     if(!versioned&&active)leave(false,true,switching);
@@ -1459,7 +1477,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function resumeMedia(){
     const returning=background;
-    background=false;
+    background=false;syncCharacter();
     if(returning&&!continuity&&versioned&&frames){retireMedia();open();return}
     driveMedia();
   }
@@ -1566,7 +1584,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     driveMedia();
     return true;
   }
-  const api={stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
+  const api={connection(waiting){
+    if(waiting&&active)actor.recovery('restored',true);
+    actor.recovery('connection',waiting);
+  },stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
     resetNotifications(){cancelTrayWake();clearPill('host')},
     get watching(){return !!active&&(viewOnly||localTakeover||protectedMedia)},
     get continuity(){return continuity},get needsResume(){return background||wirePaused||hostPaused},
@@ -1577,7 +1598,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     get transferring(){return fileUI.transferring},get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
     if(!versioned){if(!ready)leave(true);return}
     if(restoring===!ready)return;
-    restoring=!ready;badge();
+    restoring=!ready;syncCharacter();badge();
     if(!ready){
       ++transportGeneration;statusSeq=-1;wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
       if(!protectedMedia)targetNotice('');
@@ -1586,7 +1607,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     driveMedia();
   },bind(session){
     if(session.csrf!==draftSession){unresolved.clear();recent=[];trayApps=[];api.resetNotifications()}
-    writable=session.write===true;
+    writable=session.write===true;syncCharacter();
     if(!writable||session.csrf!==draftSession)activation=null;
     catalog.bind(session);fileUI.bind(session);
     draftSession=session.csrf;
@@ -1594,7 +1615,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     caps=session.capabilities||{};capabilities();badge();
   },suspend(value){
     const wasSuspended=suspended;
-    suspended=value;
+    suspended=value;syncCharacter();
     if(value){activation=null;stopRecovery();cancelFirstPaint();switcher.cancel();view.cancel();}
     enableInput(!!lease&&!masked&&!screenLease?.paused);
     if(wasSuspended&&!value&&versioned&&selected&&!frames&&!document.hidden)open();

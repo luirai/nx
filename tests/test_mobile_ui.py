@@ -100,6 +100,9 @@ class MobileAssetTests(unittest.TestCase):
                         'windowSearch', 'addShortcut', 'fileInput', 'arrowKeys', 'attachments', 'systemText', 'commitText',
                         'fnKey', 'quickBar'):
             self.assertEqual(html.count(f'id="{control}"'), 1, control)
+        self.assertIn('id="characterHands"', html)
+        self.assertNotIn('switch-wrist', html)
+        self.assertIn("from './hand-rig.js?v=__NXV__'", (Path(__file__).resolve().parents[1] / 'src/ui/remote-mobile/surface.js').read_text('utf-8'))
         for token in ('__NXV__', '__SRI_tokens.css__', '__SRI_mobile.css__', '__SRI_app.js__'):
             self.assertIn(token, html)
         order = ['home', 'pick', 'work', 'stage', 'bar', 'trackpad', 'edgeWheel', 'inputBar', 'keyboard', 'quickBar', 'filmstripTray']
@@ -114,9 +117,9 @@ class MobileAssetTests(unittest.TestCase):
         for removed in ('talkReview', 'talkDraft', 'talkSend', 'talkDiscard'):
             self.assertNotIn(f'id="{removed}"', html)
         canvases = re.findall(r'<canvas\b[^>]*>', html)
-        self.assertEqual(len(canvases), 4)
+        self.assertEqual(len(canvases), 5)
         self.assertCountEqual(re.findall(r'\bid="([^"]+)"', ''.join(canvases)),
-                              ['videoCanvas', 'edgeWheelLeft', 'edgeWheel', 'seamScenery'])
+                              ['videoCanvas', 'edgeWheelLeft', 'edgeWheel', 'seamScenery', 'characterHands'])
         self.assertIn('<div id="videoStage"><canvas id="videoCanvas" hidden>', html)
         self.assertIn('<canvas id="edgeWheelLeft" class="edge-wheel" data-side="left" aria-hidden="true">', html)
         self.assertIn('<canvas class="edge-wheel" id="edgeWheel" data-side="right" aria-hidden="true">', html)

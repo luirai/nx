@@ -2,7 +2,7 @@ import {clearPill} from './surface.js?v=__NXV__';
 import {fileIcon,icon} from './icons.js?v=__NXV__';
 import {button} from './control.js?v=__NXV__';
 
-export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame){
+export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame,actor){
   const $=id=>document.getElementById(id);
   const bar=$('inputBar'),openEditor=$('openEditor'),preview=$('draftPreview');
   const sheet=$('kbdSheet'),field=$('systemText'),commit=$('commitText');
@@ -238,6 +238,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         if(!current())return;
         if(field.value!==remaining)return stop();
         remaining=remaining.slice(segment.length);
+        if(!remaining&&!composing)actor.send({type:'composer_send'});
         field.value=remaining;
         remember();
         fitField();
@@ -394,7 +395,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(session!==draftSession||scope!==next){drafts.clear();restore(next)}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
-      drafts.set(draftTarget,{value:field.value});
+      drafts.set(draftTarget,{value:field.value,start:field.selectionStart,end:field.selectionEnd,
+        direction:field.selectionDirection});
     }
     draftSession=session;
     draftTarget=target;
@@ -403,6 +405,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     submitting=false;
     const saved=drafts.get(target);
     field.value=saved?.value??texts.get(target)??'';
+    if(saved)field.setSelectionRange(saved.start,saved.end,saved.direction);
     renderAttachments();
     if(!preserveFocus)fitField();
     syncField();
@@ -522,10 +525,19 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   // The actual editor is the moving surface. Keep it inert during its return
   // so a second tap cannot submit or reach the remote window.
   let morph,content=[],imeVisible=false,imeTimer;
+  function finishFolding(){
+    sheet.removeAttribute('data-folding');
+    actor.patch({composer:!sheet.inert});
+  }
+  reduced.addEventListener('change',()=>{
+    if(!reduced.matches)return;
+    for(const a of [morph,...content])a?.cancel();
+    morph=null;finishFolding();
+  });
   function morphEditor(open){
     const split=$('split'),grip=split.getBoundingClientRect();
     if(!docked()||reduced.matches||!grip.height||!sheet.offsetWidth){
-      sheet.removeAttribute('data-folding');
+      finishFolding();
       return;
     }
     if(morph?.playState==='running'){
@@ -543,7 +555,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
       child.animate([{opacity:0},{opacity:0,offset:.42},{opacity:1}],timing));
     transition.finished.then(()=>{
       if(morph!==transition)return;
-      sheet.removeAttribute('data-folding');
+      finishFolding();
       for(const a of [morph,...content])a.cancel();
     },()=>{});
   }
@@ -567,6 +579,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(changed){
       clearTimeout(imeTimer);
       imeVisible=false;
+      actor.patch({composer:true});
       sheet.toggleAttribute('data-folding',!open&&docked()&&!reduced.matches);
     }
     sheet.inert=!open;

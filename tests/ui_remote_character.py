@@ -1,0 +1,259 @@
+"""Full-page Chrome tests of the mobile character with isolated peer fixtures."""
+from pathlib import Path
+import math
+import statistics
+import sys
+
+from playwright.sync_api import expect
+
+from character_probe import hold_next_switch, ink, seek
+from ui_remote_composer import notify, viewport
+from ui_remote_item208 import choose, workspace
+from ui_remote_item211 import CATALOG, browser_session, montage, setup, shoot, stage
+
+
+def save(image, folder, name, theme):
+    assert image.size == (780, 1688)
+    if folder:
+        image.save(folder / f'{name}-{theme}.png')
+
+
+def picker(browser, folder, theme, search=False):
+    with workspace(browser, theme, scale=2) as (page, host):
+        page.evaluate('window.recordRig=[]')
+        hold_next_switch(page)
+        if search:
+            page.locator('#pick').tap()
+            page.locator('#filmstripTray .window-find').tap()
+            page.locator('#windowSearch').fill('Browser')
+            page.locator('#choices [data-target="chrome"]').tap()
+        else:
+            choose(page, 'Browser', 'chrome', open_picker=True)
+        page.wait_for_function('()=>window.heldSwitch')
+        action = page.evaluate('heldSwitch.action.o')
+        center, app = action['center'], action['app']
+        side = 'left' if app['left']+app['width']/2 < center else 'right'
+        assert side == ('left' if search else 'right'), action
+        frames = []
+        cdp = page.context.new_cdp_session(page)
+        cdp.send('Animation.enable')
+        for ms in (95, 350, 555, 718, 990, 1085, 1214, 1326):
+            # Photograph the exact handoff, before the separate video fade advances.
+            if ms == 1214:
+                cdp.send('Animation.setPlaybackRate', {'playbackRate': 0})
+            pose = seek(page, ms)
+            assert pose['hands'][0]['side'] == side
+            if ms == 95:
+                assert pose['eyes']['dy'] > 1 and pose['icon'] is None
+            if ms == 1085:
+                assert pose['hands'][0]['pinch'] == 1
+                edge = ink(page, theme)['first']-action['seam']
+                assert -1 < edge < (32 if search else 2), edge
+                save(shoot(page), folder, '11-character-left-right', theme)
+            if ms == 1214:
+                assert pose['release'] and pose['detached']
+            if ms == 1326:
+                assert min(pose['mouth'], pose['eyes']['smile']) > .9
+                assert page.locator('#seamMouth path').get_attribute('d') != 'M2 7 Q14 7 26 7'
+                page.wait_for_timeout(380)
+            if not search:
+                frames.append(shoot(page))
+            if ms == 1214:
+                cdp.send('Animation.setPlaybackRate', {'playbackRate': 1})
+        cdp.detach()
+        if folder and frames:
+            montage(frames, folder / '13-character-picker-frames.png', columns=4)
+        page.evaluate('heldSwitch.ms=1520')
+        page.wait_for_function('()=>recordRig.some(p=>p.mode==="picker"&&p.done&&p.ms===1520&&!p.hands.length&&!p.icon)')
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        expect(page.locator('#characterHands')).to_be_hidden()
+        expect(page.locator('#seamMouth path')).to_have_attribute('d', 'M2 7 Q14 7 26 7')
+        expect(page.locator('#cTargetName')).to_have_text('Browser')
+        print(theme, side, 'picker glance, reach, pinch, lift, release, smile and cleanup at 1520 ms')
+
+
+def live(browser, theme, probe=True):
+    ctx, page, errors = setup(browser, theme, reduced_motion='no-preference', appearance=theme, probe=probe)
+    page.evaluate('deliver', dict(CATALOG, continuity='v1'))
+    stage(page)
+    page.evaluate("""()=>{
+      let id=1;
+      setInterval(async()=>feed(await records({id:++id})),600);
+    }""")
+    page.wait_for_timeout(550)
+    return ctx, page, errors
+
+
+def perch(browser, folder, theme):
+    ctx, page, errors = live(browser, theme)
+    try:
+        page.evaluate("""()=>deliver({type:'targetStatus',targetState:'local_input',windowId:'editor',
+          media_epoch:hello.media_epoch,epoch:11,generation:11,protection:11,hostInstanceId:'desktop',
+          inputReady:false,inputPaused:'local_input',statusSeq:2})""")
+        pill = page.locator('#dynamicPill')
+        expect(pill).to_contain_text('电脑正在操作')
+        page.wait_for_function("()=>rigFrame.mode==='pc_busy_perch'&&rigFrame.ms>680")
+        a, b = page.evaluate('rigFrame.hands')
+        assert a['side'] == 'left' and b['side'] == 'right'
+        assert abs(a['x']+b['x']-390) < .01 and a['y'] == b['y']
+        assert abs(ink(page, theme)['x']-195) < 1
+        save(shoot(page), folder, '12-character-pc-busy-perch', theme)
+        page.wait_for_function('()=>rigFrame.eyes.blink>.5', timeout=6500)
+        assert 3500 <= page.evaluate('rigFrame.ms') < 6300
+        assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 1
+        hands = page.locator('#characterHands')
+        page.locator('#more').tap()
+        expect(hands).to_be_hidden()
+        assert page.evaluate('rigFrame.hidden')
+        page.keyboard.press('Escape')
+        expect(hands).to_be_visible()
+        page.set_viewport_size({'width': 844, 'height': 390})
+        expect(hands).to_be_hidden()
+        page.set_viewport_size({'width': 390, 'height': 844})
+        expect(hands).to_be_visible()
+        page.emulate_media(reduced_motion='reduce')
+        expect(hands).to_be_hidden()
+        expect(pill).to_contain_text('电脑正在操作')
+        page.emulate_media(reduced_motion='no-preference')
+        expect(hands).to_be_visible()
+        page.evaluate('window.recordRig=[]')
+        pill.tap()
+        expect(hands).to_be_hidden()
+        page.wait_for_function("()=>recordRig.some(p=>p.mode==='resuming'&&p.eyes.light>0)")
+        assert page.evaluate("commands.filter(m=>m.type==='acquire').length") == 2
+        assert not page.evaluate("commands.some(m=>m.type==='tap')")
+        assert not errors, errors
+        print(theme, 'perch, blink, sheet, orientation, reduced motion and trusted resume')
+    finally:
+        ctx.close()
+
+
+def editor(browser):
+    ctx, page, errors = live(browser, 'dark')
+    try:
+        page.locator('#keyboard').tap()
+        viewport(page, 574)
+        field = page.locator('#systemText')
+        page.wait_for_function('()=>rigFrame.mode==="composer_focus"&&rigFrame.eyes.dy>1.75')
+        page.evaluate('window.recordRig=[]')
+        field.fill('测'*257)
+        field.dispatch_event('compositionstart')
+        expect(page.locator('#commitText')).to_be_disabled()
+        field.dispatch_event('compositionend')
+        page.locator('#commitText').tap()
+        for i in range(2):
+            packet = page.wait_for_function("i=>commands.filter(m=>m.type==='text')[i]", arg=i).json_value()
+            assert len(packet['value']) == (256 if i == 0 else 1)
+            assert not page.evaluate("recordRig.some(p=>p.mode==='composer_send')")
+            page.evaluate("m=>deliver({...m,type:'ack'})", packet)
+        page.wait_for_function("()=>recordRig.some(p=>p.mode==='composer_send'&&p.eyes.blink>.4)")
+        assert page.evaluate("""()=>{const sent=recordRig.filter(p=>p.mode==='composer_send');
+          return new Set(sent.map(p=>p.serial)).size===1&&sent.some(p=>p.eyes.dy<0)}""")
+        field.fill('保留草稿与选区')
+        field.evaluate('e=>e.setSelectionRange(1,4)')
+        notify(page)
+        page.wait_for_timeout(450)
+        hold_next_switch(page)
+        snapshot = """()=>[document.activeElement===systemText,systemText.value,systemText.selectionStart,
+          systemText.selectionEnd,visualViewport.height,visualViewport.offsetTop,kbdSheet.getBoundingClientRect().top]"""
+        before = page.evaluate(snapshot)
+        assert before[:4] == [True, '保留草稿与选区', 1, 4]
+        page.locator('#dynamicPill').tap()
+        page.wait_for_function('()=>window.heldSwitch')
+        for ms in (0, 180, 359):
+            p = seek(page, ms)
+            assert p['mode'] == 'notify_tap_composer' and not p['hands'] and p['icon']
+            assert page.evaluate(snapshot) == before
+        page.evaluate('heldSwitch.ms=360')
+        expect(page.locator('#switchMotion')).to_be_hidden()
+        assert not page.evaluate("recordRig.some(p=>p.hands.length)")
+        assert not errors, errors
+        print('IME, single final acknowledgement, editor selection, focus and handless transfer')
+    finally:
+        ctx.close()
+
+
+def p95(values):
+    return round(sorted(values)[math.ceil(len(values)*.95)-1], 3)
+
+
+def realtime(browser):
+    """Trace the unmodified production frame function, without the sampler clock."""
+    import time
+    ctx, page, errors = live(browser, 'light', probe=False)
+    try:
+        cdp = ctx.new_cdp_session(page)
+        data = []
+        cdp.on('Tracing.dataCollected', lambda msg: data.extend(msg['value']))
+        print('Chrome', browser.version, page.evaluate('[innerWidth,innerHeight,devicePixelRatio]'))
+        cases = [('split', '#split'), ('carousel', '#choices .app-wheel'),
+                 ('picker', '#choices [data-target="browser"]')]
+        for kind, selector in cases:
+            if kind == 'carousel':
+                page.locator('#pick').tap()
+                page.wait_for_timeout(550)
+            if kind == 'picker':
+                page.locator('#filmstripTray .window-find').tap()
+                page.locator('#windowSearch').fill('项目文档')
+                page.wait_for_timeout(350)
+            box = page.locator(selector).bounding_box()
+            x, y = box['x']+box['width']/2, box['y']+box['height']/2
+            page.mouse.move(x, y)
+            data.clear()
+            cdp.send('Tracing.start', {'categories': 'devtools.timeline', 'transferMode': 'ReportEvents'})
+            page.evaluate("""()=>{window.times=[];window.running=true;
+              requestAnimationFrame(function observe(t){times.push(t);if(running)requestAnimationFrame(observe)})
+            }""")
+            if kind == 'picker':
+                page.locator(selector).tap()
+                expect(page.locator('#characterHands')).to_be_visible()
+                expect(page.locator('#switchMotion')).to_be_hidden()
+            else:
+                page.mouse.down()
+                start = time.monotonic()
+                while (elapsed := time.monotonic()-start) < 5.1:
+                    u = math.sin(elapsed*5)
+                    if kind == 'split':
+                        page.mouse.move(x, y+95+75*u)
+                    else:
+                        page.mouse.move(x-96*u, y)
+                page.mouse.up()
+                page.wait_for_timeout(530)
+            times = page.evaluate('()=>{running=false;return times}')
+            done = []
+            cdp.once('Tracing.tracingComplete', lambda _: done.append(True))
+            cdp.send('Tracing.end')
+            for _ in range(100):
+                if done:
+                    break
+                page.wait_for_timeout(40)
+            assert done
+            frames = [e for e in data if e['name']=='FunctionCall' and 'dur' in e
+                      and e['args']['data'].get('functionName') == 'frame'
+                      and '/surface.js' in e['args']['data'].get('url', '')]
+            costs = [e['dur']/1000 for e in frames]
+            assert len(costs) >= (40 if kind == "picker" else 100), len(costs)
+            layouts = [e for e in data if e['name']=='Layout' and 'dur' in e]
+            forced = sum(any(a['tid']==e['tid'] and a['ts'] <= e['ts'] < a['ts']+a['dur']
+                             for a in frames) for e in layouts)
+            intervals = [b-a for a,b in zip(times,times[1:])]
+            typical = statistics.median(intervals)
+            print(kind, len(intervals), 'RAF mean', round(statistics.mean(intervals), 3),
+                  'P95', p95(intervals), 'gaps >1.5x', sum(t>1.5*typical for t in intervals),
+                  'actor calls', len(costs), 'P95 ms', p95(costs), 'nested layouts', forced)
+            assert p95(costs) <= 2, (kind, p95(costs))
+        assert not errors, errors
+    finally:
+        ctx.close()
+
+if __name__ == '__main__':
+    output = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    if output:
+        output.mkdir(exist_ok=True, parents=True)
+    with browser_session(sys.argv[1]) as chrome:
+        picker(chrome, output, 'light')
+        picker(chrome, output, 'dark', search=True)
+        for appearance in ('light', 'dark'):
+            perch(chrome, output, appearance)
+        editor(chrome)
+        realtime(chrome)

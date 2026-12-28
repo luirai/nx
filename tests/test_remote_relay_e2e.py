@@ -134,6 +134,7 @@ class Loopback(unittest.TestCase):
         self.assertEqual(get(base),200)
         version = hashlib.sha256(b''.join((public/n).read_bytes() for n in sorted(FILES))).hexdigest()[:12]
         self.assertEqual(get(base+'surface.js?v='+version),200)
+        self.assertEqual(get(base+'hand-rig.js?v='+version),200)
         self.assertEqual(get(base+'vendor.js?v='+version),200)
         self.assertEqual(get(f'/assets/{version}/vendor.js?v={version}'),200)
         for asset in ('app.js','vendor.js','mobile.css'):

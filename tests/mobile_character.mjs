@@ -1,0 +1,129 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createCharacter,updateCharacter,sampleCharacter,handPoints,handSide,mouthCurve}
+  from '../src/ui/remote-mobile/hand-rig.js';
+
+const context={width:390,height:844,center:195,radius:74.1,seam:320};
+const frame={left:12,top:12,width:366,height:284};
+const initial=patch=>createCharacter(0,{...context,...patch});
+function select(x,origin='picker',state=initial(),extra={}){
+  const app={left:x-24,top:origin==='picker'?486:345,width:48,height:48};
+  return updateCharacter(state,{type:'select',origin,frame,app,...extra},0);
+}
+const patch=(state,patch,t=1)=>updateCharacter(state,{type:'context',patch},t);
+
+test('picker locks its side at the splitter including equality and ±1px',()=>{
+  for(const width of [304,390,430]){
+    const center=width/2;
+    for(const delta of [-100,-1,0,1,100]){
+      const state=select(center+delta,'picker',initial({width,center}));
+      const side=delta<0?'left':'right';
+      assert.equal(handSide(center+delta,center),side);
+      for(let t=0;t<=1520;t++){
+        const p=sampleCharacter(state,t);
+        if(p.hands.length)assert.equal(p.hands[0].side,side);
+        assert.equal(p.release,t>=1214);
+        assert.equal(p.done,t===1520);
+        assert.equal(!!p.icon,t>=990&&t<1520);
+        if(t>=990&&t<=1214){
+          assert.ok(Math.abs(p.icon.x-p.hands[0].x)<1e-6);
+          assert.ok(Math.abs(p.icon.y-p.hands[0].y)<1e-6);
+        }
+      }
+      assert.equal(sampleCharacter(state,1070).hands[0].pinch,1);
+      const joy=sampleCharacter(state,1326);
+      assert.equal(joy.eyes.smile,1);
+      assert.equal(mouthCurve(joy.mouth),'M6.5 6 Q14 11 21.5 6');
+    }
+  }
+});
+
+test('round mirrored fingertip contours contract by 11.9 percent',()=>{
+  function width(pinch){
+    const pts=handPoints({pinch}),right=handPoints({pinch,side:'right'});
+    let min=Infinity,max=-Infinity;
+    for(let i=0;i<pts.length;i++){
+      assert.equal(right[i][0]+pts[i][0],1024);
+      assert.equal(right[i][1],pts[i][1]);
+    }
+    for(let i=0;i+3<pts.length;i+=3){
+      const [a,b,c,d]=pts.slice(i,i+4).map(q=>q[0]);
+      for(let n=0;n<=4096;n++){
+        const t=n/4096,u=1-t,x=a*u**3+3*b*t*u*u+3*c*t*t*u+d*t**3;
+        min=Math.min(min,x);max=Math.max(max,x);
+      }
+    }
+    return max-min;
+  }
+  const contraction=1-width(1)/width(0);
+  assert.ok(Math.abs(contraction-.119)<.001,contraction);
+});
+
+test('short toss detaches before release and the 36ms offset is symmetric',()=>{
+  for(const origin of ['dock','notification'])for(const x of [92,175,195,215,298]){
+    const s=select(x,origin),lag=origin==='dock'||Math.abs(x-195)<=35?36:0;
+    for(let t=0;t<=600;t++){
+      const p=sampleCharacter(s,t);
+      assert.equal(p.detached,t>=372+lag);
+      assert.equal(p.release,t>=420+lag);
+      assert.equal(p.done,t===600);
+      if(!p.done)assert.equal(p.hands[0].side,x<195?'left':'right');
+    }
+  }
+});
+
+test('active and captured editing both bypass the hand even after folding',()=>{
+  for(const composer of [false,true]){
+    const s=select(70,'notification',initial({composer}),{composing:true});
+    for(let t=0;t<=360;t++){
+      const p=sampleCharacter(s,t);
+      assert.equal(p.mode,'notify_tap_composer');
+      assert.equal(p.hands.length,0);
+      assert.equal(p.release,t===360);
+    }
+  }
+  const writing=initial({composer:true});
+  for(const type of ['sheet_drag','carousel_drag'])assert.equal(updateCharacter(writing,{type},0),writing);
+  assert.equal(select(200,'picker',writing),writing);
+  const sent=updateCharacter(writing,{type:'composer_send'},200);
+  assert.ok(sampleCharacter(sent,360).eyes.dy<0);
+  assert.equal(sampleCharacter(sent,452).eyes.blink,1);
+});
+
+test('local takeover has symmetric shoulders, 10 irregular blinks and no automatic release',()=>{
+  for(const radius of [58,74.1,80]){
+    let s=initial({localInput:true,radius});
+    for(let t=0;t<=8400;t+=2){
+      const [l,r]=sampleCharacter(s,t).hands;
+      assert.ok(Math.abs(l.x+r.x-390)<.01&&Math.abs(l.angle+r.angle)<.01&&Math.abs(l.y-r.y)<.01);
+    }
+    let last=0;
+    for(let i=0;i<10;i++){
+      const at=s.blinkAt;
+      assert.ok(at-last>=3500&&at-last<=6000);
+      assert.equal(sampleCharacter(s,at+65).eyes.blink,1);
+      last=at;s=updateCharacter(s,{type:'tick'},at+170,i/9);
+    }
+    assert.equal(sampleCharacter(s,60000).mode,'pc_busy_perch');
+    for(const flag of ['resuming','composer','hidden','subpage','wide','invalid','reduced','reconnecting'])
+      assert.deepEqual(sampleCharacter(patch(s,{[flag]:true}),300).hands,[]);
+  }
+});
+
+test('priority, identity, cancellation and late callbacks only affect their owner',()=>{
+  const drag=updateCharacter(initial(),{type:'carousel_drag',value:.4},10);
+  assert.equal(updateCharacter(drag,{type:'carousel_drag',value:-.8},12).serial,drag.serial);
+  const pull=updateCharacter(drag,{type:'sheet_drag',value:.5},20);
+  assert.equal(updateCharacter(pull,{type:'cancel',serial:drag.serial},21),pull);
+  const a=select(94,'picker',pull),b=select(243,'notification',a);
+  assert.equal(updateCharacter(b,{type:'cancel',serial:a.serial},100),b);
+  assert.ok(sampleCharacter(b,2200).done&&sampleCharacter(b,2200).release);
+  for(const fact of ['invalid','composer','hidden','reduced','wide','subpage','localInput','reconnecting','layoutKey']){
+    const stop=patch(a,{[fact]:true});
+    assert.equal(stop.action,null);
+    assert.equal(patch(stop,{[fact]:false}).action,null);
+  }
+  assert.equal(sampleCharacter(initial(),0).animate,false);
+  assert.equal(sampleCharacter(initial({reduced:true}),0).wakeAt,Infinity);
+  assert.equal(sampleCharacter(patch(a,{pill:true}),1326).mouth,0);
+});

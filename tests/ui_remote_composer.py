@@ -189,7 +189,7 @@ def check_switch(browser):
             icon = page.locator('#dynamicPill .pill-icon').bounding_box()
             page.locator('#dynamicPill').tap()
             expect(page.locator('#switchMotion[data-origin=composer]')).to_be_visible()
-            expect(page.locator('#switchMotion .switch-hand')).to_be_hidden()
+            expect(page.locator('#characterHands')).to_be_hidden()
             page.wait_for_timeout(95)
             flying = page.locator('.switch-symbol').bounding_box()
             assert flying['y'] < icon['y'] and not page.evaluate('lostFocus')

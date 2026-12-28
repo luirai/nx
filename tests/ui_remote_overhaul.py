@@ -84,7 +84,8 @@ def rebound(browser):
         page.mouse.up()
         page.wait_for_timeout(600)
         samples = page.evaluate('samples')
-        assert all(abs(g-m)<=1 for g,m in samples)
+        assert all(abs(g-m)<.01 and round(g*2)==round(m*2) for g,m in samples)
+        print('Rebound', len(samples), 'frames, max anchor delta', max(abs(g-m) for g,m in samples))
         assert abs(samples[-1][0]-y)<=1 and samples[0][0]-y>25
         assert max(a[0]-b[0] for a,b in zip(samples,samples[1:]))<20, samples
         assert not errors, errors

@@ -43,14 +43,14 @@
     }
   };
   function ready(channel){
-    const c=document.querySelector('canvas');
+    const c=el('videoCanvas');
     return c&&!c.hidden&&c.width&&!el('keyboard').disabled&&
       c.getContext('2d').getImageData(20,20,1,1).data[channel]>190;
   }
   function pointer(t,id,dx){
     const pad=el('pad'),r=pad.getBoundingClientRect();
     pad.setPointerCapture=()=>{};
-    pad.dispatchEvent(new PointerEvent('pointer'+t,{pointerId:id,pointerType:'touch',
+    pad.dispatchEvent(new PointerEvent('pointer'+t,{pointerId:id,pointerType:'touch',isPrimary:id===1,button:0,
       clientX:r.left+r.width/2+dx,clientY:r.top+r.height/2}));
   }
   async function tap(offset=0){
@@ -59,13 +59,13 @@
     await wait(()=>acks===next);
   }
   (async()=>{
-    await wait(()=>el('windows').querySelector('option[value=app]'));
-    el('windows').value='app';el('windows').dispatchEvent(new Event('change'));
+    const row=()=>document.querySelector('#choices [data-target="app"]');
+    await wait(row);
+    row().click();
     await wait(()=>ready(0));
-    el('mode').click();
     pointer('down',1,-40);pointer('down',2,40);pointer('move',2,105);
     pointer('up',1,-40);pointer('up',2,105);
-    const view=()=>el('plane').style.transform+'|'+el('mode').textContent;
+    const view=()=>el('plane').style.transform;
     const original=view();
     if(original.includes('scale(1)'))throw Error();
     let i=0;
@@ -74,7 +74,10 @@
       if(scenario==='hidden'){
         Object.defineProperty(document,'hidden',{value:true});
         document.dispatchEvent(new Event('visibilitychange'));
-        await wait(()=>sockets.length===2&&sockets.every(s=>s.readyState===3));
+        await wait(()=>el('keyboard').disabled&&el('characterHands').hidden);
+        pointer('down',1,0);pointer('up',1,0);
+        await new Promise(resolve=>setTimeout(resolve,450));
+        if(acks!==1||!el('keyboard').disabled)throw Error();
         return;
       }
       if(['drop','late'].includes(scenario)){block=true;await wait(()=>!block)}

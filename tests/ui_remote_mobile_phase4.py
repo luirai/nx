@@ -64,13 +64,13 @@ WINDOW_ART = """
 
 
 def setup(browser, theme, width=390, height=844, migration=False, resume_enabled=False,
-          reduced_motion='reduce', appearance='system', window_art=WINDOW_ART):
+          reduced_motion='reduce', appearance='system', window_art=WINDOW_ART, probe=False):
     init = SOCKETS.replace("[1920, 1080]", "[1920, 1200]").replace("  const image = await", window_art + "  const image = await")
     if appearance is not None:
         init += f"if(!localStorage.getItem('nx-mobile-appearance'))localStorage.setItem('nx-mobile-appearance',{json.dumps(appearance)});"
     if migration:
         init += f"localStorage.setItem('chatgptnx.remote.shortcuts.v1',{json.dumps(json.dumps(LEGACY))});"
-    context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False)
+    context, page, _ = fixture(browser, init=init, replies=[(200, SESSION)], mock_socket=False, probe=probe)
     page.set_viewport_size({'width': width, 'height': height})
     page.emulate_media(color_scheme=theme, reduced_motion=reduced_motion)
     page.set_default_timeout(5000)

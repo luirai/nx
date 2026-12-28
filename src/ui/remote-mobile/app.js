@@ -312,6 +312,7 @@ function disconnect(s,again,preserve=again){
   cancelProbe();
   ++generation;
   listRequests?.reset();
+  if(online&&preserve)win.connection?.(true);
   if(preserve&&win.transport)win.transport(false);
   else win.leave(true);
   ws=null;online=false;
@@ -414,6 +415,7 @@ function connect(){
       const reconnected=!online&&last&&!checking&&!stopped;
       if(!online&&!stopped&&!$('#screen').hidden&&m.note==='unknown')win.refresh();
       online=true;
+      win.connection?.(false);
       if(reconnected)announcePill({text:'连接已恢复',icon:'check',feel:'smile'});
       if(!stopped)clearPill('control');
       retryCount=0;

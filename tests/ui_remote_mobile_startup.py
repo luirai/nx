@@ -22,7 +22,7 @@ def sha(content):
     return base64.b64encode(hashlib.sha256(content).digest()).decode()
 
 
-def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=True):
+def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=True, probe=False):
     context = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True,
                                   device_scale_factor=dpr, has_touch=True, color_scheme='dark')
     context.add_init_script(init)
@@ -36,6 +36,9 @@ def fixture(browser, *, fault=None, init='', replies=None, dpr=2, mock_socket=Tr
         if file.suffix in asset_types:
             data = file.read_bytes()
             assets[file.name] = data if file.suffix == '.png' else data.replace(b'__NXV__', BUILD.encode())
+    if probe:
+        from character_probe import instrument
+        assets['surface.js'] = instrument(assets['surface.js'].decode()).encode()
     assets['tokens.css'] = (UI / 'tokens.css').read_bytes()
     html = assets['index.html'].decode()
     for name in ('app.js', 'tokens.css', 'mobile.css'):

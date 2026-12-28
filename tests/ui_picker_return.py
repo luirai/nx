@@ -145,10 +145,10 @@ def run(launch, mode):
                     data=data.replace(b'win.message(m);',b"win.message(m);if(m.type==='ack')fixtureAck();")
                     data+=b'\n'+Path(__file__).with_suffix('.js').read_bytes().replace(b'__CASE__',mode.encode())
                 if name=='window.js':
-                    for needle,event,var in [('if(valid(meta))boundary(meta);','rx','meta'),
+                    for needle,event,var in [('receivedFrame=meta;boundary(meta)','rx','meta'),
                                              ('rendered=m;renderedAt=when;','shown','m'),
-                                             ('function claim(type,m,generation){','claim','m'),
-                                             ('try{paint(meta,image)','paint','meta')]:
+                                             ("requested=true;record(intent&&!refresh?'activate':refresh?'refresh':'acquire',undefined,evidence);",'claim','evidence'),
+                                             ('paint(meta,image);','paint','meta')]:
                         assert needle.encode() in data
                         data=data.replace(needle.encode(),(needle+';diag("'+event+'",'+var+'.frameId);').encode())
                 (dest/name).write_bytes(data)
@@ -159,8 +159,8 @@ def run(launch, mode):
                 assert done.wait(24), 'host timeout'
                 assert any(row[1]=='passed' for row in events)
                 if mode=='hidden':
-                    time.sleep(.4)
-                    assert not remote.grant and any(row[1]=='hidden' for row in events)
+                    assert any(row[1]=='hidden' for row in events)
+                    assert actions==[ROOT] and len(claims)==2
                 else:
                     if mode in ('drop','late'):
                         assert sum(row[1]=='held' for row in events)==4
@@ -169,6 +169,14 @@ def run(launch, mode):
                     assert len({v for h,v,l in claims if h==ROOT})==1
                     assert len({l for h,v,l in claims})==9
                     assert not any(row[1].endswith('Exit') for row in events)
+            if mode=='hidden':
+                # Current sessions pause on visibility loss. Disposing the page
+                # must also close both sockets and retire the desktop grant.
+                for _ in range(40):
+                    if not remote.grant and {'controlExit','framesExit'} <= {row[1] for row in events}:
+                        break
+                    time.sleep(.025)
+                assert not remote.grant and {'controlExit','framesExit'} <= {row[1] for row in events}
     finally:
         sim.doCleanups()
 

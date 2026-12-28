@@ -3,9 +3,10 @@ import math
 import sys
 from pathlib import Path
 
+from character_probe import hold_next_switch, seek
 from ui_remote_composer import notify, viewport
 from ui_remote_mobile_phase4 import WINDOW_ART
-from ui_remote_item211 import (BUILD, CATALOG, browser_session, expect, hold_next_switch,
+from ui_remote_item211 import (BUILD, CATALOG, browser_session, expect,
                                montage, pending_switch, setup, shoot, stage)
 
 
@@ -101,7 +102,7 @@ def switching(browser, output):
           ctx.font='26px Segoe UI';ctx.fillText('已完成  72%',60,1000);
         }
         '''
-        ctx, page, errors = setup(browser, 'light', reduced_motion='no-preference', window_art=art)
+        ctx, page, errors = setup(browser, 'light', reduced_motion='no-preference', probe=True, window_art=art)
         try:
             hold_next_switch(page)
             if picker:
@@ -119,20 +120,13 @@ def switching(browser, output):
             page.wait_for_function('()=>heldSwitch')
             assert page.locator('#switchMotion').get_attribute('data-origin') == ('picker' if picker else 'notification')
             for t in phases:
-                page.evaluate("""t=>{
-                  const cue=switchMotion.getAnimations()[0];
-                  for(const a of heldSwitch.animations){
-                    const {delay,duration}=a.effect.getTiming();
-                    if(a!==cue)a.currentTime=delay+duration*t;
-                  }
-                  return new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
-                }""", t)
+                seek(page,160+1360*t if picker else 600*t)
                 photos.append(sample(page))
             if not picker:
                 page.evaluate('deliver', dict(request, type='targetSelected', epoch=12))
                 page.evaluate("""async mediaEpoch=>feed(await records({
                   id:1,epoch:12,mediaEpoch,shape:[1200,1400],color:'#305378'}))""", request['media_epoch'])
-                page.evaluate('heldSwitch.artwork.forEach(a=>a.finish())')
+                page.evaluate('heldSwitch.play()')
                 expect(page.locator('#switchStill')).to_be_hidden()
                 page.wait_for_timeout(400)
                 fit = page.evaluate("""()=>{

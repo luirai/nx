@@ -160,7 +160,7 @@ def check_landscape_rim(browser):
         positions = []
         for y in (60, 310):
             page.mouse.move(100, y)
-            page.wait_for_timeout(320)
+            page.wait_for_timeout(118)
             positions.append(page.evaluate("""()=>{
               const gaze=document.querySelector('.seam-eyes-gaze');
               const eyes=new DOMMatrixReadOnly(getComputedStyle(gaze).transform);

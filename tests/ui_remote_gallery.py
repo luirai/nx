@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from playwright.sync_api import expect
+from character_probe import hold_next_switch, seek
 from ui_remote_composer import DRAFT, notify
 from ui_remote_item211 import BUILD, CATALOG, browser_session, fixture_icon, montage, setup, shoot, stage
 
@@ -180,6 +181,8 @@ def gallery(browser, folder, theme):
         expect(page.locator('#accountRefresh')).to_be_enabled()
         groups=page.locator('#panel > .account-group')
         expect(groups).to_have_count(2)
+        assert groups.evaluate_all('nodes=>nodes.every(e=>getComputedStyle(e).borderLeftWidth==="0px")')
+        assert page.locator('#panel summary').evaluate_all('nodes=>nodes.every(e=>+getComputedStyle(e).fontWeight<=500)')
         assert page.locator('#panel').evaluate("""panel=>[...panel.querySelectorAll(
           '.acct-title,.relay-next,[data-section=accounts],#settingsAutoRelay,#settingsResume,[data-section=resume]'
         )].map(e=>e.id||e.dataset.section||e.className)""")==[
@@ -366,7 +369,7 @@ def gallery(browser, folder, theme):
 
 
 def peel(browser,folder):
-    ctx,page,errors=setup(browser,'dark',reduced_motion='no-preference')
+    ctx,page,errors=setup(browser,'dark',reduced_motion='no-preference',probe=True)
     try:
         page.evaluate('deliver',dict(CATALOG,continuity='v1'))
         stage(page)
@@ -378,7 +381,7 @@ def peel(browser,folder):
           const animate=Element.prototype.animate;
           Element.prototype.animate=function(...args){
             const a=animate.apply(this,args);
-            if(this===island||this.classList.contains('switch-symbol')){
+            if(this===island){
               a.pause();framesToSample.push(a);
             }
             return a;
@@ -389,14 +392,18 @@ def peel(browser,folder):
         def capture(t):
             page.evaluate('t=>framesToSample.forEach(a=>a.currentTime=t)',t)
             expect(page.locator('#systemText')).to_be_focused()
-            expect(page.locator('.switch-hand')).to_be_hidden()
+            expect(page.locator('#characterHands')).to_be_hidden()
             images.append(shoot(page).crop((0,0,780,950)))
         for t in (0,40,100,210,319):
             capture(t)
         page.evaluate('framesToSample.splice(0).forEach(a=>a.finish())')
+        hold_next_switch(page)
         page.locator('#dynamicPill').tap()
-        assert page.evaluate('framesToSample.length')==2
+        page.wait_for_function('()=>heldSwitch')
+        assert page.evaluate('framesToSample.length')==1
         for t in (0,68,142,220,334):
+            pose=seek(page,t)
+            assert pose['mode']=='notify_tap_composer' and not pose['hands']
             capture(t)
         if folder:
             montage(images,folder/'07-composer-pill-peel-frames.png',5)
