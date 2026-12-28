@@ -3,7 +3,23 @@ from pathlib import Path
 import math
 import sys
 from playwright.sync_api import expect
-from ui_remote_item211 import BUILD, browser_session, check_settings, setup, stage, montage, shoot, fixture_icon
+from ui_remote_item211 import BUILD, browser_session, check_settings, setup, montage, shoot, fixture_icon
+
+
+def stage(page):
+    # Keep the isolated peer streaming through the entrance animation.
+    from ui_remote_mobile_phase4 import grant
+    page.locator('#screen.landing #choices [data-target=editor]').tap()
+    page.wait_for_function('()=>!!window.hello')
+    page.evaluate("""async()=>{
+      for(let id=1;id<=4&&!commands.some(m=>m.type==='acquire');id++){
+        await feed(await records({id}));
+        await new Promise(resolve=>setTimeout(resolve,150));
+      }
+    }""")
+    claim=page.wait_for_function("()=>commands.find(m=>m.type==='acquire')").json_value()
+    assert claim['windowId']=='editor' and claim['automatic'] is False
+    grant(page,claim)
 
 
 # Observe real canvas calls after their transforms, including masked stars.
@@ -23,42 +39,32 @@ PROBE = """() => {
     const orig=ctx[name];
     ctx[name]=function(...args){sample(...args);return orig.apply(this,args)};
   };
-  let top,r,w,impact;
+  let top,r,w,meteor;
   observe('clearRect',()=>{
     const bar=document.querySelector('#bar');
     top=bar.getBoundingClientRect().top;
-    impact=false;
+    meteor=false;
     w=bar.offsetWidth;
     r=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
     stats.frames++;
     stats.stars=[];
   });
-  function sample(x,y){
-    const point=new DOMPoint(x,y).matrixTransform(ctx.getTransform());
-    const px=point.x/devicePixelRatio,py=point.y/devicePixelRatio;
-    if(document.querySelector('#ambience [aria-checked=true]').dataset.value==='stars'){
-      stats.stars.push([px,py]);
-    }else if(!impact){
-      const d=Math.max(0,r-px,px-w+r);
-      if(py>top+r-Math.sqrt(Math.max(0,r*r-d*d))+.01){
-        stats.leaks++;
-        stats.firstLeak??={x,y,px,py,top,r,w,paintTop:ctx.getTransform().m42/devicePixelRatio};
-      }
-    }
-  }
-  observe('arc',sample);
-  observe('moveTo',(x,y)=>{if(!document.querySelector('#ambience [data-value=stars][aria-checked=true]'))sample(x,y)});
+  observe('quadraticCurveTo',()=>meteor=true);
+  observe('arc',(x,y)=>{
+    if(!meteor&&document.querySelector('#ambience [aria-checked=true]').dataset.value==='stars')
+      stats.stars.push([x,y]);
+  });
   observe('translate',(x,y)=>{
-    if(ctx.getTransform().m42){
-      impact=true;
-      const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
-      if(Math.abs(ctx.getTransform().f/devicePixelRatio+y-edge)<.01){
-        stats.upper++;
-        return;
-      }
-      stats.hits++;
-      if(x<r||x>w-r)stats.shoulders++;
+    if(!document.querySelector('#ambience :is([data-value=rain],[data-value=snow])[aria-checked=true]'))return;
+    const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
+    if(Math.abs(y-edge)<.01){stats.upper++;return}
+    const dx=Math.max(0,r-x,x-w+r),roof=top+r-Math.sqrt(Math.max(0,r*r-dx*dx));
+    if(Math.abs(y-roof)>.02){
+      stats.leaks++;
+      stats.firstLeak??={x,y,roof,top,r,w,edge,plane:plane.getBoundingClientRect().toJSON(),stage:stage.getBoundingClientRect().toJSON(),mode:document.querySelector("#ambience [aria-checked=true]").dataset.value};
     }
+    stats.hits++;
+    if(x<r||x>w-r)stats.shoulders++;
   });
 }"""
 
@@ -108,44 +114,35 @@ def check_entry(browser, mode):
             expect(page.locator('#overlaySheet')).to_be_hidden()
         page.evaluate(r"""weather=>{
           const ctx=document.querySelector('#seamScenery').getContext('2d');
-          const bar=document.querySelector('#bar'),stroke=ctx.stroke,restore=ctx.restore;
-          const clear=ctx.clearRect,glow=ctx.createRadialGradient;
-          const d=devicePixelRatio;
-          let impacts,painted;
+          const bar=document.querySelector('#bar'),stroke=ctx.stroke,clip=ctx.clip,translate=ctx.translate;
           window.rimStrokes=0;
           window.entryRim=[];
-          ctx.clearRect=function(){
-            impacts=[];painted=false;
-            return clear.apply(this,arguments);
-          };
-          ctx.createRadialGradient=function(x,y){
-            // Weather halos are centred on the actual hit or sliding remnant.
-            if(weather)impacts.push(new DOMPoint(x,y).matrixTransform(this.getTransform()));
-            return glow.apply(this,arguments);
-          };
           ctx.stroke=function(path){
             if(path instanceof Path2D)rimStrokes++;
             return stroke.apply(this,arguments);
           };
-          ctx.restore=function(){
-            // The outer restore finishes the clipped sky at the sheet origin.
-            const m=this.getTransform();
-            if(!document.querySelector('.landing')&&m.b===0&&m.f>0&&m.e===bar.getBoundingClientRect().left*d&&!painted){
-              painted=true;
-              const style=getComputedStyle(bar,'::before'),box=bar.getBoundingClientRect();
-              const inset=Number(style.clipPath.match(/^inset\(([\d.]+)px/)?.[1]||0);
-              const visible=box.top+inset,r=parseFloat(style.borderTopLeftRadius);
-              const drawn=this.getTransform().f/d;
-              let error=Math.abs(drawn-visible);
-              for(const point of impacts){
-                const x=point.x/d-box.left,dx=Math.max(0,r-x,r+x-box.width);
-                const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
-                const surface=point.y/d<stage.getBoundingClientRect().bottom?edge:visible+r-Math.sqrt(Math.max(0,r*r-dx*dx));
-                error=Math.max(error,Math.abs(point.y/d-surface));
-              }
-              entryRim.push({inset,visible,drawn,error,hits:impacts.length});
+          ctx.clip=function(path,rule){
+            const style=getComputedStyle(bar,'::before'),box=bar.getBoundingClientRect();
+            const inset=Number(style.clipPath.match(/^inset\(([\d.]+)px/)?.[1]||0);
+            const visible=box.top+inset,d=devicePixelRatio;
+            let lo=visible-2,hi=visible+2;
+            for(let i=0;i<14;i++){
+              const mid=(lo+hi)/2;
+              if(this.isPointInPath(path,innerWidth*d/2,mid*d,rule))lo=mid;else hi=mid;
             }
-            return restore.apply(this,arguments);
+            entryRim.push({inset,visible,drawn:lo,error:Math.abs(lo-visible),hits:0});
+            return clip.apply(this,arguments);
+          };
+          ctx.translate=function(x,y){
+            if(weather){
+              const sample=entryRim.at(-1),r=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
+              const dx=Math.max(0,r-x,r+x-innerWidth);
+              const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
+              const surface=y<stage.getBoundingClientRect().bottom?edge:sample.visible+r-Math.sqrt(Math.max(0,r*r-dx*dx));
+              sample.error=Math.max(sample.error,Math.abs(y-surface));
+              sample.hits++;
+            }
+            return translate.apply(this,arguments);
           };
         }""", mode != 'stars')
         stage(page)
@@ -388,6 +385,54 @@ def appearance(browser, folder=None):
             context.close()
 
 
+def optical_masks(browser):
+    for width,height in [(390,844),(844,390)]:
+        context,page,errors=setup(browser,'dark',width=width,height=height,reduced_motion='no-preference')
+        try:
+            home="""()=>seamScenery.hidden&&seamScenery.width===0&&
+                getComputedStyle(document.querySelector('#screen')).backgroundColor==='rgb(0, 0, 0)'"""
+            page.wait_for_function(home)
+            stage(page)
+            page.wait_for_timeout(650)
+            page.locator('#split').press('Home')
+            page.wait_for_timeout(400)
+            assert page.evaluate('devicePixelRatio')==2
+            for mode in ('stars','aurora','fireflies','petals','snow','rain'):
+                sample=page.evaluate("""async mode=>{
+                  document.querySelector('#ambience [data-value='+mode+']').click();
+                  const canvas=seamScenery,c=canvas.getContext('2d'),times=[];
+                  const frame=()=>new Promise(requestAnimationFrame);
+                  let t=await frame();
+                  for(let i=0;i<18;i++){
+                    const next=await frame();times.push(next-t);t=next;
+                  }
+                  const {width:w,height:h}=canvas,rgba=c.getImageData(0,0,w,h).data;
+                  const bar=document.querySelector('#bar'),paper=bar.getBoundingClientRect();
+                  const r=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
+                  const video=plane.getBoundingClientRect(),wide=innerWidth>innerHeight;
+                  let leaks=0,lit=0;
+                  for(let i=3;i<rgba.length;i+=4){
+                    if(!rgba[i])continue;
+                    lit++;
+                    const x=((i>>2)%w+.5)/2,y=(Math.floor((i>>2)/w)+.5)/2;
+                    const dx=Math.max(0,r-x,x-innerWidth+r);
+                    // Compare normal distance so antialiasing at a vertical tangent
+                    // has the same half-pixel tolerance as a horizontal edge.
+                    const inside=wide?x>paper.left+.5:Math.hypot(dx,Math.max(0,paper.top+r-y))<r-.5;
+                    if(inside||x>video.left+10&&x<video.right-10&&y>video.top+1&&y<video.bottom-1)leaks++;
+                  }
+                  return {lit,leaks,medianMs:times.sort((a,b)=>a-b)[9]};
+                }""",mode)
+                print(width,mode,sample)
+                assert sample['lit']>10 and not sample['leaks'] and sample['medianMs']<50,sample
+            page.locator('#more').tap()
+            page.locator('#control').tap()
+            page.wait_for_function(home)
+            assert not errors,errors
+        finally:
+            context.close()
+
+
 def cosmos(browser, folder):
     context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
@@ -396,18 +441,18 @@ def cosmos(browser, folder):
         page.locator('#split').press('Home')
         page.evaluate("""()=>{
           document.activeElement.blur();
-          const c=seamScenery.getContext('2d'),gradient=c.createLinearGradient;
+          const c=seamScenery.getContext('2d'),curve=c.quadraticCurveTo;
           window.meteors=0;
-          c.createLinearGradient=function(...args){
-            if(args[2]===96&&args[3]===0)meteors++;
-            return gradient.apply(this,args);
+          c.quadraticCurveTo=function(...args){
+            meteors++;
+            return curve.apply(this,args);
           }
         }""")
-        page.wait_for_function('()=>meteors>=15', timeout=8000)
+        page.wait_for_function('()=>meteors>=8', timeout=12000)
         frames=[shoot(page)]
         if folder:
             frames[0].save(folder/'22-cosmos-starfield-meteor-dark.png')
-        for mode in ['fireflies','aurora','petals']:
+        for mode in ['aurora','fireflies','petals','snow','rain']:
             page.locator('#more').tap()
             page.locator('[data-open=appearanceSheet]').tap()
             page.locator(f'#ambience [data-value={mode}]').tap()
@@ -417,7 +462,7 @@ def cosmos(browser, folder):
             page.wait_for_timeout(740)
             frames.append(shoot(page))
         if folder:
-            montage(frames,folder/'23-cosmos-effects-gallery-dark.png',columns=2)
+            montage(frames,folder/'23-cosmos-effects-gallery-dark.png',columns=3)
         assert not errors, errors
     finally:
         context.close()
@@ -432,5 +477,6 @@ if __name__ == '__main__':
         cosmos(chrome, output)
         for mode in ('rain', 'snow', 'stars'):
             check_entry(chrome, mode)
+        optical_masks(chrome)
         check_landscape_rim(chrome)
         check(chrome)
