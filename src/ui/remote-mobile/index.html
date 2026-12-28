@@ -44,12 +44,14 @@
   padding-inline: max(20px,env(safe-area-inset-left)) max(20px,env(safe-area-inset-right));
   padding-bottom: calc(28px + env(safe-area-inset-bottom));
 }
-#bootPanel::before {
-  content: ""; position: absolute; left: 50%; top: 17px; transform: translateX(-50%);
-  width: 52px; height: 6px; background: var(--grip); border-radius: 6px;
+#bootGrip {
+  position:absolute;top:12px;left:50%;translate:-50% 0;touch-action:none;
+  max-width:calc(100% - 76px);width:max-content;box-sizing:border-box;
+  padding:10px 20px;color:var(--paper);background:var(--label);border-radius:23px;
 }
-#bootState { margin: 0; font-size: clamp(22px,6.7vw,28px); font-weight: 650; line-height: 1.35; }
-#bootHint { max-width: 23em; margin: 14px auto 0; color: var(--secondary); font-size: clamp(15px,4.3vw,18px); text-wrap: balance; }
+#bootState { margin:0;font-size:15px;font-weight:600;line-height:1.45 }
+#bootHint { max-width:23em;margin:4px auto 0;font-size:13px;opacity:.76;text-wrap:balance }
+#bootPanel:has(#bootHint:not(:empty)) {padding-top:108px}
 #startup form { margin: 0; padding: 0; }
 #bootRetry {
   display: inline-flex; align-items: center; justify-content: center; gap: 11px; margin-top: clamp(22px,6vh,48px);
@@ -86,8 +88,7 @@
   #bootBrand { min-height: 96px; }
   #bootArt { width: 74px; }
   #bootPanel { padding-top: 44px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
-  #bootState { font-size: 22px; }
-  #bootHint { margin-top: 8px; font-size: 15px; }
+
   #bootRetry { margin-top: 12px; }
 }
 @media (min-aspect-ratio: 23/20) {
@@ -98,7 +99,7 @@
     padding-top: calc(20px + env(safe-area-inset-top)); padding-left: 32px;
     padding-right: calc(28px + env(safe-area-inset-right)); border-radius: min(19vh,80px) 0 0 min(19vh,80px);
   }
-  #bootPanel::before { width: 6px; height: 52px; left: 14px; top: 50%; transform: translateY(-50%); }
+  #bootGrip {top:calc(10px + env(safe-area-inset-top))}
 }
 </style>
 <div id="startup" data-build="__NXV__" data-state="boot">
@@ -112,7 +113,7 @@
       </svg>
     </div>
     <div id="bootPanel">
-      <div role="status" aria-live="polite" aria-atomic="true">
+      <div id="bootGrip" role="status" aria-live="polite" aria-atomic="true">
         <h1 id="bootState">正在连接电脑</h1>
         <p id="bootHint"></p>
         <small hidden id="bootCode"></small>
@@ -123,6 +124,36 @@
 </div>
 <script id="nx-bootstrap">(function(){
   var shell=document.getElementById('startup'), retry=document.getElementById('bootRetry');
+  window.nxPullPanel=function(grip,panel,brand,blocked,tap){
+    var pull,animations=[];
+    grip.onpointerdown=function(e){
+      if(!e.isPrimary||blocked())return;
+      animations.forEach(function(a){a.cancel()});
+      grip.setPointerCapture(e.pointerId);
+      pull={y:e.clientY,id:e.pointerId,dist:0};
+    };
+    grip.onpointermove=function(e){
+      if(!pull||pull.id!==e.pointerId)return;
+      pull.dist=96*(1-Math.exp(-Math.max(0,e.clientY-pull.y)/145));
+      panel.style.translate='0 '+pull.dist+'px';
+      brand.style.scale=1+pull.dist/360;
+    };
+    grip.onlostpointercapture=grip.onpointercancel=grip.onpointerup=function(e){
+      if(!pull||pull.id!==e.pointerId)return;
+      if(pull.dist<4&&e.type==='pointerup')tap();
+      animations=[];
+      [[panel,'translate','0 0'],[brand,'scale','1']].forEach(function(row){
+        var node=row[0],key=row[1],from={},to={};
+        from[key]=node.style[key];to[key]=row[2];
+        if(node.animate&&node.style[key]&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
+          animations.push(node.animate([from,to],{duration:380,easing:'cubic-bezier(.2,.9,.3,1.2)'}));
+        node.style[key]='';
+      });
+      pull=null;
+    };
+  };
+  window.nxPullPanel(document.getElementById('bootGrip'),document.getElementById('bootPanel'),
+    document.getElementById('bootArt'),function(){return false},function(){});
   var states={
     boot:['正在连接电脑',''],
     retrying:['正在重新连接','', '正在重试'],
@@ -245,7 +276,7 @@
         <div class="scan-fallback" id="scanFallback">
           <button id="startScan" type="button"><i data-icon="scan"></i><span>开启相机</span></button>
         </div>
-        <p id="scanMessage" class="sr-only" hidden></p>
+        <p id="scanMessage" aria-hidden="true" class="sr-only" hidden></p>
       </div>
   <div class="workspace">
     <header class="c-top">
@@ -280,11 +311,12 @@
           <div id="videoStage"><canvas id="videoCanvas" hidden></canvas><video playsinline muted autoplay hidden></video></div>
           <svg id="pointer" hidden width="13" height="16" viewBox="0 0 21 26" aria-hidden="true"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#101114" stroke-width="2" stroke-linejoin="round"/></svg>
         </div>
+        <button id="resizeArc" aria-label="调整窗口大小" hidden></button><output id="resizePreview" hidden></output>
         <span id="tapMark" aria-hidden="true" hidden></span>
         <span id="cursorCue" aria-hidden="true" hidden></span>
         <span id="focusReticle" aria-hidden="true" hidden></span>
         <div id="pad" aria-label="点按画面，双指缩放"></div>
-        <span id="hint" role="status" aria-label="正在连接画面" hidden><svg viewBox="0 3 32 32" fill="currentColor">
+        <span id="hint" aria-hidden="true" hidden><svg viewBox="0 3 32 32" fill="currentColor">
         <path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
           <g><circle cx="9.5" cy="31" r="1.48"/><circle cx="16" cy="31" r="1.48"/><circle cx="22.5" cy="31" r="1.48"/></g>
         </svg></span>
@@ -325,6 +357,7 @@
         <div id="systemBar">
           <button class="icon-button" id="files" type="button" aria-label="添加附件" data-open="filesSheet" aria-expanded="false" aria-controls="filesSheet"><i data-icon="fileAdd"></i></button>
           <button class="icon-button" id="fnKey" type="button" aria-label="快捷键" aria-expanded="false" aria-controls="quickBar"><i data-icon="shortcuts"></i></button>
+          <button type="button" class="icon-button" id="pasteComputer" aria-label="粘贴到电脑"><i data-icon="copy"></i></button>
           <button class="icon-button" id="commitText" aria-label="输入到电脑" disabled><i data-icon="insertText"></i></button>
         </div>
         <div id="quickBar" hidden>
@@ -352,7 +385,7 @@
     <div class="sh-body">
       <button id="choosePhoto" type="button">照片<i data-icon="launch"></i></button>
       <button id="chooseFile" type="button">文件<i data-icon="launch"></i></button>
-      <div id="fileStatus" class="sr-only" hidden></div>
+      <div id="fileStatus" aria-hidden="true" class="sr-only" hidden></div>
       <div id="transferList"></div>
     </div>
   </section>
@@ -375,7 +408,8 @@
     <div class="sh-body sheet-content">
       <div class="settings-list">
         <button class="settings-row" data-open="appearanceSheet" aria-controls="appearanceSheet" aria-expanded="false"><i data-icon="theme"></i><span>外观</span><span class="settings-value"><span><span id="themeName"></span> · <span id="ambienceName"></span></span><i data-icon="next"></i></span></button>
-        <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
+        <button class="settings-row" role="switch" aria-checked="false" id="systemNotify"><i data-icon="info"></i><span>系统通知</span><span class="settings-value">关</span></button>
+      <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="account"></i><span>账号接力</span><span class="settings-value"><span id="accountBadge"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="aboutSheet" aria-controls="aboutSheet" aria-expanded="false"><i data-icon="info"></i><span>关于</span><span class="settings-value"><i data-icon="next"></i></span></button>
@@ -427,7 +461,7 @@
       <div class="about-brand">
         <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>
         <strong>nx</strong>
-        <span id="mobileVersion">v0.1.1</span>
+        <span id="mobileVersion">v0.1.2</span>
       </div>
       <a class="settings-row" href="https://github.com/luirai/nx/releases" target="_blank" rel="noopener noreferrer">版本与更新<span class="settings-value">发布记录 ↗</span></a>
       <a class="settings-row" href="https://github.com/luirai/nx" target="_blank" rel="noopener noreferrer">项目主页<span class="settings-value">GitHub ↗</span></a>
@@ -477,7 +511,7 @@
           </div>
           <div class="form-actions"><output id="shortcutPreview" aria-label="预览"></output><button type="button" id="clearShortcut">取消</button><button class="btn-brand" id="saveShortcut"><span>添加</span></button></div>
         </form>
-        <p class="sr-only" id="shortcutStatus" hidden></p>
+        <p class="sr-only" aria-hidden="true" id="shortcutStatus" hidden></p>
         <div id="items" class="shortcut-list"></div>
         <button id="restore">恢复默认</button>
       </div>

@@ -3,6 +3,7 @@ import {icon} from './icons.js?v=__NXV__';
 import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
+const bound=(v,max)=>Math.max(-max,Math.min(max,v));
 
 // Each axis uses the same optical radius, Gaussian crest and travel phase.
 function dotWave(ink,{center,gap,pairs,cross,sign,position,phase=0,scale=1,horizontal=false}){
@@ -450,6 +451,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(changed)changed(geometryAt(b.box,b,zoom,x,y));
   }
   function drawMedia(b=bounds()){
+    $('#stage').toggleAttribute('data-magnified',displayZoom()>1);
     const left=x+b.w*precisionOffset(anchorX,panX),top=y+b.h*precisionOffset(anchorY,panY);
     plane.style.transform='translate(-50%,-50%) translate3d('+left+'px,'+top+'px,0) scale('+displayZoom()+')';
     if(reticle.hidden!==(precision<=1.05)){
@@ -480,14 +482,14 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       reticle.style.setProperty('--focus-y',clamp(cy-box.top,box.height)+'px');
     }
   }
-  // Keep the tip visible even on a large jump, then ease into the inner 60%.
+  // Keep the tip visible even on a large jump, then ease into the inner 45%.
   function followCursor(){
     stopPan();
     const b=bounds(),[u,v]=ratios({x:px,y:py});
     function shift(offset,size,ratio){
       const at=offset+(ratio-.5)*size*zoom;
       const inset=limit=>Math.max(-limit,Math.min(limit,at));
-      const safe=inset(.48*size),goal=inset(.3*size);
+      const safe=inset(.46*size),goal=inset(.225*size);
       return safe-at+(goal-safe)*(reduceMotion.matches?1:.24);
     }
     const oldX=x,oldY=y;
@@ -532,7 +534,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const excessX=posX-Math.max(-safeX,Math.min(safeX,posX));
     const excessY=posY-Math.max(-safeY,Math.min(safeY,posY));
     if(!excessX&&!excessY){
-      followSample=null;
+      stopFollow();
       return drawPointer();
     }
     // Light velocity lookahead keeps the view ahead of a fast long stroke.
@@ -541,11 +543,11 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     let vx=0,vy=0;
     if(last&&sampleTime>last.at&&sampleTime-last.at<120){
       const dt=sampleTime-last.at;
-      vx=(posX-last.x)/dt;vy=(posY-last.y)/dt;
+      vx=(posX-x-last.x)/dt;vy=(posY-y-last.y)/dt;
       last.vx=last.vx*.55+vx*.45;last.vy=last.vy*.55+vy*.45;
       vx=last.vx;vy=last.vy;
     }
-    followSample={x:posX,y:posY,at:sampleTime,vx,vy};
+    followSample={x:posX-x,y:posY-y,at:sampleTime,vx,vy};
     const leadX=excessX&&Math.sign(vx)===Math.sign(excessX)&&Math.abs(vx)>.28
       ?Math.max(-box.width*.16,Math.min(box.width*.16,vx*78)):0;
     const leadY=excessY&&Math.sign(vy)===Math.sign(excessY)&&Math.abs(vy)>.28
@@ -563,7 +565,11 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       cancelFollow();
     }
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
-    smoothFollow(clamp(x-dx,-maxX,maxX),clamp(y-dy,-maxY,maxY),sampleTime);
+    const gx=bound(x-dx,maxX),gy=bound(y-dy,maxY);
+    x=bound(x+bound(posX,box.width*.46)-posX,maxX);
+    y=bound(y+bound(posY,box.height*.46)-posY,maxY);
+    draw(b);
+    smoothFollow(gx,gy,sampleTime);
   }
   function point(e){
     if(!meta)return;
@@ -581,12 +587,12 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     clearTimeout(hideHint);
     clearPill('secondary');
   }
-  function secondaryFeedback(holding){
+  function secondaryFeedback(){
     if(origin!==track)return;
     track.classList.add('secondary');
     clearTimeout(hideHint);
-    announcePill({key:'secondary',text:holding?'松开右键':'右键',persistent:true});
-    if(!holding)hideHint=setTimeout(clearSecondary,480);
+    announcePill({key:'secondary',text:'右键',persistent:true});
+    hideHint=setTimeout(clearSecondary,480);
   }
   function tap(button){
     if(!authorized())return;
@@ -595,7 +601,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const seq=pos&&send('tap',button,{...pos,receipt:ok=>{if(ok)acceptedTap(pos,binding)}});
     if(!seq)return;
     if(button==='left')expectEdit(seq);
-    else {unfollow();secondaryFeedback(false)}
+    else {unfollow();secondaryFeedback()}
     if(direct()){px=pos.x;py=pos.y;drawPointer()}
     if(origin!==track)return;
     const rect=track.getBoundingClientRect(),ripple=$('#padRipple');
@@ -735,7 +741,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function edgeGlide(e){
     const r=track.getBoundingClientRect();
-    const x=edgeSpeed(e.clientX-r.left,r.width),y=edgeSpeed(e.clientY-r.top,r.height);
+    const rail=swipe.edge&&track.querySelector('[data-side="'+swipe.edge+'"]').getBoundingClientRect();
+    const x=rail?0:edgeSpeed(e.clientX-r.left,r.width),y=rail?edgeSpeed(e.clientY-rail.top,rail.height):edgeSpeed(e.clientY-r.top,r.height);
     if(!x&&!y)return stopGlide();
     const now=performance.now();
     if(!glide)glide={at:now};
@@ -748,11 +755,18 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function glideStep(now){
     glideFrame=0;
-    if(!glide||!held||origin!==track||!drag||fingers.size!==1)return stopGlide();
+    if(!glide||origin!==track||fingers.size!==1)return stopGlide();
     if(!authorized()||document.hidden)return cancel();
     const dt=Math.max(0,Math.min(48,now-glide.at));
     glide.at=now;
-    if(drag.ready){
+    if(swipe.edge){
+      const line=fingers.values().next().value.clientY;
+      scrollMove(line,line+glide.y*dt*.48,now);
+    }else if(!drag){
+      const [,,w,h]=meta.client||[0,0,...meta.size];
+      const next={x:clamp(px+glide.x*dt*.52/w,1),y:clamp(py+glide.y*dt*.52/h,1)};
+      if(send('move',null,next,[px,py]))trackPointer(next);
+    }else if(drag.ready){
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const next={x:clamp(drag.next.x+glide.x*dt*.52/w,1),
         y:clamp(drag.next.y+glide.y*dt*.52/h,1)};
@@ -799,7 +813,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function down(e){
     syncMode();
     clearSecondary();
-    stopPan();
+    stopPan();stopFollow();
     const pad=e.currentTarget===track&&!full;
     if(fingers.size>=2)return cancel();
     const secondary=e.button===2&&e.pointerType==='mouse';
@@ -819,7 +833,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(fingers.size>1){
       clearPrecision(false);
       delete track.dataset.edgeScroll;feedback?.drawTicks();swipe.edge=null;
-      held=false;multi=true;track.classList.remove('drag-on');
+      stopGlide();held=false;multi=true;track.classList.remove('drag-on');
       const [cx,cy,gap]=pair();
       two={cx,cy,gap,initial:[...fingers.values()],time:start.timeStamp,tap:!moved};
       const gesture=two;
@@ -860,11 +874,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
     if(gestureLease&&!secondary)hold=setTimeout(()=>{
       if(!authorized()||moved||multi)return;
-      secondaryFeedback(true);
       if(!capabilities().sustainedMouse)return;
       held=true;
       if(origin===track)track.classList.add('drag-on');
-    },450);
+    },300);
   }
   function move(e){
     if(!fingers.has(e.pointerId))return;
@@ -879,6 +892,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const previous=moved?prev.clientY:start.clientY;
       moved=true;
       feedback?.drawTicks(swipe.edge,e.clientY-swipe.edgeTop);
+      edgeGlide(e);
       return scrollMove(e.clientY,previous,e.timeStamp);
     }
     if(two?.tap){
@@ -947,7 +961,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const delta=pointerDelta(dx,dy,e.timeStamp-old.timeStamp,w,h,zoom,displayZoom());
       const travel={x:(drag?.next?.x??px)+delta.x,y:(drag?.next?.y??py)+delta.y};
       const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
-      if(held){if(origin===track)edgeGlide(e);return dragTo(next)}
+      if(origin===track)edgeGlide(e);
+      if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel,e.timeStamp);
       aimPrecision(delta.distance,delta.velocity,e.timeStamp);
@@ -959,9 +974,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function up(e){
     if(!fingers.delete(e.pointerId))return;
+    const sustained=!!glide;stopGlide();
     clearTimeout(hold);
     if(swipe.edge){
-      liftScroll(e.timeStamp);
+      if(sustained)stopScroll();else liftScroll(e.timeStamp);
       endSwipe();
       gestureLease=origin=start=null;
       return;
@@ -983,7 +999,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       if(two.tap&&!moved&&e.timeStamp-two.time<420)tap('right');
     }else if(!moved){
       const duration=e.timeStamp-start.timeStamp;
-      tap(start.button===2||held||duration>=450?'right':'left');
+      if(start.button===2)tap('right');else if(!held&&duration<300)tap('left');
     }
     endSwipe();
     two=gestureLease=origin=start=null;
@@ -1027,7 +1043,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   addEventListener('resize',()=>{stopAspectMotion();resizeView()});
   function correct(u,v){
     if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
-    if(scrubbed&&!anchor)return trackPointer({x:u,y:v});
+    if(displayZoom()>1&&!anchor&&(u!==px||v!==py))return trackPointer({x:u,y:v});
     px=u;py=v;drawPointer();
   }
   function control(value){

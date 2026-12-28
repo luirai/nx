@@ -1,3 +1,4 @@
+import {localFile} from './files.js?v=__NXV__';
 import {announcePill,clearPill} from './surface.js?v=__NXV__';
 import {fileIcon,icon} from './icons.js?v=__NXV__';
 
@@ -47,11 +48,26 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function update(item){
     for(const ring of item.rings)ring.style.strokeDashoffset=100-Math.max(3,item.percent);
   }
+  const historyKey=()=> 'nx.history.'+scope;
+  function pruneHistory(){
+    const now=Date.now();
+    for(const a of attachments)if(a.reference&&!a.uploaded)a.uploaded=now;
+    const keep=attachments.filter(a=>a.reference&&!a.forgotten&&now>=a.uploaded&&now-a.uploaded<259200000).slice(-5);
+    attachments=attachments.filter(a=>!a.reference||keep.includes(a)||!a.dismissed);
+    if(scope)try{
+      localStorage.setItem(historyKey(),JSON.stringify(keep.map(({name,reference,uploaded})=>({name,reference,uploaded}))));
+    }catch{}
+    return keep;
+  }
+  new MutationObserver(()=>{if(!filesSheet.hidden)renderAttachments()})
+    .observe(filesSheet,{attributes:true,attributeFilter:['hidden']});
   function renderAttachments(){
+    const recent=pruneHistory();
     tray.replaceChildren();history.replaceChildren();
     for(const item of attachments){
       item.rings=[];
       for(const parent of [tray,history]){
+        if(parent===history&&item.reference&&!recent.includes(item))continue;
         if(parent===tray&&item.reference&&(item.dismissed||item.target!==draftTarget))continue;
         const row=document.createElement('div'),thumb=document.createElement('div');
         row.className=parent===tray?'attachment':'file-entry';
@@ -65,7 +81,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           thumb.append(symbol);
         }
         const name=document.createElement('span');
-        name.textContent=name.title=item.name;
+        name.title=item.name;
+        name.textContent=item.name.length>35?item.name.slice(0,19)+'…'+item.name.slice(-15):item.name;
         if(parent===history)row.append(thumb,name);
         else{
           if(item.preview)name.className='sr-only';
@@ -86,14 +103,16 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           }
           item.trayRing=null;
         }else if(item.reference){
-          row.append(action('复制路径 '+item.name,'copy',async()=>{
-            try{await navigator.clipboard.writeText(item.reference);actor.react('wink');note('路径已复制')}
-            catch{transfer.message('无法访问剪贴板',true)}
-          }),action('输入路径 '+item.name,'insertText',()=>{
-            if(item.dismissed&&!item.inserting){
-              item.accepted=false;item.operationId=null;
-            }
-            insert(item);
+          name.setAttribute('role','button');name.tabIndex=0;
+          name.onclick=()=>{
+            if(item.inserting)return;
+            item.accepted=false;item.operationId=null;
+            if(insert(item))actor.react('wink');
+            else note('请先选择可输入的窗口');
+          };
+          name.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();name.click()}};
+          row.append(action('删除 '+item.name,'close',()=>{
+            item.forgotten=true;renderAttachments();
           }));
         }else{
           if(item.failed){
@@ -106,7 +125,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
           if(parent===tray)item.trayRing=ring;
           row.append(ring);
         }
-        parent.append(row);
+        if(parent===history&&item.reference)parent.prepend(row);else parent.append(row);
       }
       update(item);
     }
@@ -353,6 +372,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   const repeatable=/^(?:[A-Z0-9]|Backspace|Delete|Tab|Space|Enter|Shift\+Tab|Ctrl\+(?:Z|Y|Backspace|Delete)|(?:Ctrl\+)?(?:Shift\+)?(?:Arrow(?:Up|Down|Left|Right)|PageUp|PageDown))$/;
   const quick=$('quickBar');
+  for(const button of [quick,$('fnKey')]){
+    button.addEventListener('pointerdown',event=>{
+      if(!sheet.inert&&event.target.closest('button'))event.preventDefault();
+    });
+  }
   quick.addEventListener('pointerdown',e=>{
     const key=e.target.closest('button[data-key]');
     if(!key||key.disabled||!e.isPrimary||e.button!==0)return;
@@ -437,7 +461,12 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     if(session!==draftSession||scope!==next){
       transfer.stop();transfer.message();attachments=[];preserveFocus=false;
     }
-    if(session!==draftSession||scope!==next){drafts.clear();restore(next)}
+    if(session!==draftSession||scope!==next){drafts.clear();restore(next);
+      if(scope)try{
+        const saved=JSON.parse(localStorage.getItem(historyKey())||'[]');
+        attachments=saved.filter(a=>a&&typeof a.name==='string'&&localFile(a)&&Number.isFinite(a.uploaded)&&a.uploaded>0)
+          .map(a=>({name:a.name,reference:a.reference,uploaded:a.uploaded,dismissed:true}));
+      }catch{}}
     else if(draftTarget){
       if(drafts.size>=16)drafts.delete(drafts.keys().next().value);
       drafts.set(draftTarget,{value:field.value,start:field.selectionStart,end:field.selectionEnd,

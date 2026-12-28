@@ -261,7 +261,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
     $('#hint').hidden=true;
   }
-  const video=$('video'),catalog=directory(select,command,actor,requestWindows),receipts=new Map();
+  const video=$('#videoStage video'),catalog=directory(select,command,actor,requestWindows),receipts=new Map();
   let trayApps=[],trayWake;
   const unresolved=new Map();
   function badge(){
@@ -499,6 +499,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(!open){rail.hidden=true;$('#bar').removeAttribute('data-rail')}
     },()=>{});
   }
+  $('#island').addEventListener('pillannounce',()=>{
+    if($('#bar').hasAttribute('data-rail'))keys(false,false);
+  });
   fn.onclick=()=>keys(fn.getAttribute('aria-expanded')!=='true',true);
   seamKeys.onclick=()=>keys(seamKeys.getAttribute('aria-expanded')!=='true',false);
   document.addEventListener('pointerdown',e=>{
@@ -565,6 +568,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(inputReason){inputReason='';targetNotice('',undefined,undefined,false)}
     }
     inputAck=!!id&&receipt?.inputAck==='lease-v1';
+    $('#resizeArc').hidden=!(id&&receipt?.resizeWidth&&receipt.resizeHeight);
+    resizeSize=[receipt?.resizeWidth,receipt?.resizeHeight];
+    clipboardSequence=clipboardRequest=undefined;
     lease=id;leaseClaim=id?receipt?.claim_id:undefined;
     if(id)record('grant','acquired',receipt);
     seq=moving=0;sampled=-1;lastMove=-Infinity;
@@ -1411,11 +1417,75 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     cancelTrayWake();
     select(matches[0].id,wake.badge,wake.origin,wake.rect,wake.capture);
   }
+  let resizeSize,clipboardSequence,resizeDrag,clipboardRequest;
+  const arc=$('#resizeArc'),outline=$('#resizePreview');
+  arc.onpointerdown=e=>{
+    if(!e.isPrimary||view.lens.zoomed||!inputLease())return;
+    arc.setPointerCapture(e.pointerId);
+    const box=$('#stage').getBoundingClientRect();
+    resizeDrag={id:e.pointerId,x:e.clientX,y:e.clientY,box,lease};
+  };
+  arc.onpointermove=e=>{
+    const d=resizeDrag;
+    if(d?.id!==e.pointerId)return;
+    const [w,h]=resizeSize,b=d.box,ratio=innerWidth/innerHeight;
+    const width=Math.round(Math.max(100,w*(1+(e.clientX-d.x)/b.width)));
+    let height=Math.round(Math.max(80,h*(1+(e.clientY-d.y)/b.height)));
+    if(Math.abs(width/height/ratio-1)<.055)height=Math.round(width/ratio);
+    d.size={width,height};
+    const k=Math.min(b.width/width,b.height/height);
+    outline.hidden=false;outline.style.width=width*k+'px';outline.style.height=height*k+'px';
+    outline.textContent=(width/height).toFixed(2)+' ∶ 1';
+  };
+  arc.onpointerup=arc.onpointercancel=arc.onlostpointercapture=e=>{
+    const d=resizeDrag;
+    if(d?.id!==e.pointerId)return;
+    resizeDrag=null;outline.hidden=true;
+    if(d.size&&e.type==='pointerup'&&lease===d.lease&&!view.lens.zoomed)
+      send('resize_window',null,d.size);
+  };
+  $('#pasteComputer').onclick=async()=>{
+    const owner=inputLease();
+    if(!owner)return;
+    try{
+      const text=await navigator.clipboard.readText();
+      if(owner!==inputLease()||!text)return;
+      if(new TextEncoder().encode(text).length>1024)return note('文字过长');
+      send('text',text);
+    }catch{note('无法访问剪贴板')}
+  };
+  const notifyButton=$('#systemNotify');
+  function notifyEnabled(){
+    try{return window.Notification?.permission==='granted'&&localStorage.getItem('nx.notify')==='1'}catch{return false}
+  }
+  function showNotify(){
+    notifyButton.setAttribute('aria-checked',String(notifyEnabled()));
+    notifyButton.lastElementChild.textContent=notifyEnabled()?'开':'关';
+  }
+  showNotify();
+  notifyButton.onclick=async()=>{
+    try{
+      const on=!notifyEnabled()&&await Notification.requestPermission()==='granted';
+      localStorage.setItem('nx.notify',on?'1':'0');
+    }catch{}
+    showNotify();
+  };
   function hostNotification(m){
-    if(!writable||document.hidden)return;
+    if(!writable)return;
     const app=[m.app,m.title].find(text=>typeof text==='string'&&text.trim())?.trim()||'电脑应用';
     const text=[m.body,m.title].find(text=>typeof text==='string'&&text.trim())?.trim()||app;
     const owner=draftSession,details={app,label:app};
+    if((document.hidden||!document.hasFocus())&&notifyEnabled()){
+      try{
+        const popup=new Notification(app,{body:text,tag:app});
+        popup.onclick=()=>{
+          popup.close();window.focus();
+          if(owner!==draftSession||!writable)return;
+          if(m.windowId)selectAnnounced(m.windowId,null,details);
+          else wakeTray(m.trayAppId,null,details);
+        };
+      }catch{}
+    }
     announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,artwork:()=>catalog.notificationArt(m,app),onActivate:badge=>{
       if(owner!==draftSession)return;
       if(typeof m.windowId==='string'&&m.windowId.trim())selectAnnounced(m.windowId,badge,details);
@@ -1510,7 +1580,14 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         releaseTargetInput();
       }
       invalidateInput();
-      clearCanvas();video.hidden=true;frame=null;
+      if(masked||protectedMedia)clearCanvas();
+      else if(!video.hidden&&video.readyState>=2){
+        try{
+          canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+          canvas.getContext('2d').drawImage(video,0,0);canvas.hidden=false;
+        }catch{}
+      }
+      video.hidden=true;frame=null;
     }
     if(sendPause&&!wirePaused&&visibilityCommand('mediaPause',visibilitySeq+1)){
       ++visibilitySeq;
@@ -1652,7 +1729,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     driveMedia();
   },bind(session){
-    if(session.csrf!==draftSession){unresolved.clear();recent=[];trayApps=[];api.resetNotifications()}
+    if(session.csrf!==draftSession){unresolved.clear();recent=[];trayApps=[];api.resetNotifications();$('#island').dispatchEvent(new Event('forget-host'))}
     writable=session.write===true;syncCharacter();
     if(!writable||session.csrf!==draftSession)activation=null;
     catalog.bind(session);fileUI.bind(session);
@@ -1691,6 +1768,24 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
     }
     if(['acquired','focus','rejected','released'].includes(m.type))record('reply',m.error??m.type,m);
+    if(lease&&m.windowId===active&&Number.isSafeInteger(m.resizeWidth)&&Number.isSafeInteger(m.resizeHeight)){
+      resizeSize=[m.resizeWidth,m.resizeHeight];
+      arc.hidden=!(m.resizeWidth>0&&m.resizeHeight>0);
+    }
+    if(lease&&Number.isSafeInteger(m.clipboardSequence)){
+      const previous=clipboardSequence,owner=lease;
+      clipboardSequence=m.clipboardSequence;
+      if(previous!==undefined&&clipboardSequence&&previous!==clipboardSequence)
+        announcePill({key:'clipboard',text:'复制到手机',onActivate:()=>{
+          if(owner===lease&&clipboardSequence===m.clipboardSequence&&send('clipboard_read',null,{clipboardSequence}))
+            clipboardRequest={seq,owner,until:performance.now()+3000};
+        }});
+    }
+    if(m.type==='ack'&&lease&&m.leaseId===lease&&m.windowId===active&&clipboardRequest?.owner===lease&&
+       clipboardRequest.seq===m.seq&&performance.now()<clipboardRequest.until&&typeof m.clipboardText==='string'&&m.clipboardText.length<=16384){
+      clipboardRequest=null;
+      navigator.clipboard?.writeText(m.clipboardText).catch(()=>note('无法访问剪贴板'));
+    }
     if(m.type==='hostNotification'){hostNotification(m);return}
     if(m.type==='trayWakeResult'){trayWakeResult(m);return}
 

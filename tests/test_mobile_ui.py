@@ -132,7 +132,8 @@ class MobileAssetTests(unittest.TestCase):
         self.assertNotIn('data-open="filmstripTray"', settings)
         for removed in ('live-actions', 'zoomPill', '刷新画面', 'reconnectStage', 'actionsSheet'):
             self.assertNotIn(removed, settings)
-        self.assertNotIn('role="switch"', settings)
+        self.assertEqual(settings.count('role="switch"'), 1)
+        self.assertIn('id="systemNotify"', settings)
         self.assertNotIn('privacyMode', html)
         self.assertNotIn('privacyCurtain', html)
         self.assertIn('id="reconnectStage"', html.split('id="connectionSheet"', 1)[1].split('id="aboutSheet"', 1)[0])

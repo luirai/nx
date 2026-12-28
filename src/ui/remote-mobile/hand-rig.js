@@ -133,7 +133,7 @@ export const pickerGrip=height=>Math.min(18,height*.35);
 function picker(ms,{width,center:c,seam,frame:f,app,wide=false,delay=160}){
   const t=clamp((ms-delay)/1120);
   const grip=pickerGrip(app.height),x=app.left+app.width/2,y=app.top+grip;
-  const side=handSide(x,c),d=side==='left'?-1:1,size=palmSize(width);
+  const side=handSide(x,wide?width/2:c),d=side==='left'?-1:1,size=palmSize(width);
   const span=Math.abs(x-c),depth=y-seam;
   // Keep the shoulder outside the gaze. For central targets reach inward
   // from the same side, instead of running the shaft through the eyes.

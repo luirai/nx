@@ -597,6 +597,11 @@ impl Active {
     }
 
     fn grant_input(&mut self, backend: &dyn MediaBackend, mut receipt: Json) -> Json {
+        #[cfg(windows)]
+        if let Some([w, h]) = nx_win::in_process::controls::dimensions(self.window) {
+            receipt.set("resizeWidth", Json::Int(w.into()));
+            receipt.set("resizeHeight", Json::Int(h.into()));
+        }
         backend.clear_focus();
         self.owner_claim = receipt.int_at("claim_id").map(|id| id as u64);
         if let Some((paint, _)) = self.presented {
@@ -1279,6 +1284,16 @@ impl State {
     }
 
     fn target_status(&mut self, reply: &mut Json, protected: bool, now: u64) {
+        #[cfg(windows)]
+        if !protected && !self.viewer.paused {
+            if let Some(active) = self.active.as_ref().filter(|a| a.lease.is_some()) {
+                use nx_win::in_process::controls;
+                reply.set("clipboardSequence", Json::Int(controls::clipboard_sequence().into()));
+                let [w, h] = controls::dimensions(active.window).unwrap_or_default();
+                reply.set("resizeWidth", Json::Int(w.into()));
+                reply.set("resizeHeight", Json::Int(h.into()));
+            }
+        }
         let mut status = match &self.active {
             Some(active) => TargetStatus {
                 window: Some(active.window),
@@ -1973,6 +1988,27 @@ impl State {
                 seq,
                 ..active.proof
             };
+            #[cfg(windows)]
+            if matches!(kind, "resize_window" | "clipboard_read") && active.gesture.is_none() {
+                use nx_win::in_process::controls;
+                let ok = if kind == "resize_window" {
+                    controls::resize(
+                        active.window,
+                        message.int_at("width").unwrap_or_default(),
+                        message.int_at("height").unwrap_or_default(),
+                    )
+                } else if let Some(text) = controls::clipboard_text(
+                    message.int_at("clipboardSequence").unwrap_or_default(),
+                ) {
+                    receipt.set("clipboardText", text.into());
+                    true
+                } else {
+                    false
+                };
+                receipt.set("seq", Json::Int(request as i64));
+                receipt.set("type", Json::from(if ok { "ack" } else { "rejected" }));
+                return Ok(receipt);
+            }
             if kind == "mouse_down" {
                 let token = message
                     .str_at("gestureId")
@@ -6234,6 +6270,29 @@ mod tests {
         active.media_epoch = 1;
         active.presented = active.delivered;
         active.proof.session_epoch as i64
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_controls_reject_wrong_lease_and_invalid_dimensions() {
+        let hub = MediaChannels::new(
+            Fixture,
+            CountedInput {
+                log: Arc::new(Mutex::new(Vec::new())),
+                gate: Arc::new(AtomicBool::new(true)),
+                interrupt_on_enter: false,
+            },
+        );
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let acquired = control.reply(&submit("acquire", generation, "")).unwrap().unwrap();
+        for kind in ["resize_window", "clipboard_read"] {
+            assert!(control.reply(&submit(kind, generation, "wrong")).is_err());
+        }
+        let mut resize = submit("resize_window", generation, acquired.str_at("leaseId").unwrap());
+        resize.set("width", Json::Int(-1));
+        resize.set("height", Json::Int(640));
+        assert_eq!(control.reply(&resize).unwrap().unwrap().str_at("type"), Some("rejected"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-"""Static contracts for the nx v0.1.1 phone remote release."""
+"""Static contracts for the nx v0.1.2 phone remote release."""
 from pathlib import Path
 import re
 import sys
@@ -17,23 +17,23 @@ class MobileV011Contracts(unittest.TestCase):
     def test_release_identity_is_synchronized_everywhere(self):
         from nx.version import APP_VERSION
         from desktop_version import DESKTOP_VERSION
-        self.assertEqual(APP_VERSION, '0.1.1')
-        self.assertEqual(DESKTOP_VERSION, '0.1.1')
+        self.assertEqual(APP_VERSION, '0.1.2')
+        self.assertEqual(DESKTOP_VERSION, '0.1.2')
         cargo = read('rust/crates/nx-desktop/Cargo.toml')
-        self.assertIn('version = "0.1.1"', cargo)
+        self.assertIn('version = "0.1.2"', cargo)
         workspace = read('rust/Cargo.toml')
-        self.assertIn('version = "0.1.1"', workspace)
+        self.assertIn('version = "0.1.2"', workspace)
         build = read('rust/crates/nx-desktop/build.rs')
         self.assertIn('Ok("1") => ("2.4.6".to_owned(), 1, 246)', build)
-        self.assertIn('(env::var("CARGO_PKG_VERSION").unwrap(), 2, 2)', build)
-        self.assertIn('<span id="mobileVersion">v0.1.1</span>', read('src/ui/remote-mobile/index.html'))
-        self.assertIn('return "0.1.1"', read('src/ui/demo.js'))
-        self.assertIn('## 0.1.1', read('CHANGELOG.md'))
-        self.assertTrue((ROOT / 'ChatGPTnx-v0.1.1.html').is_file())
-        self.assertFalse((ROOT / 'ChatGPTnx-v0.1.0.html').exists())
-        self.assertIn('ChatGPTnx-v0.1.1.html', read('preview.cmd'))
+        self.assertIn('(env::var("CARGO_PKG_VERSION").unwrap(), 2, 3)', build)
+        self.assertIn('<span id="mobileVersion">v0.1.2</span>', read('src/ui/remote-mobile/index.html'))
+        self.assertIn('return "0.1.2"', read('src/ui/demo.js'))
+        self.assertIn('## 0.1.2', read('CHANGELOG.md'))
+        self.assertTrue((ROOT / 'ChatGPTnx-v0.1.2.html').is_file())
+        self.assertFalse((ROOT / 'ChatGPTnx-v0.1.1.html').exists())
+        self.assertIn('ChatGPTnx-v0.1.2.html', read('preview.cmd'))
         contract = read('rust/crates/nx-desktop/tests/bridge_contract.rs')
-        self.assertIn('("0.1.1", "2", "2")', contract)
+        self.assertIn('("0.1.2", "2", "3")', contract)
 
     def test_mobile_asset_pins_match_all_three_implementations(self):
         import sync_mobile_assets as sync
@@ -50,9 +50,9 @@ class MobileV011Contracts(unittest.TestCase):
 
     def test_offline_explorer_matches_current_version_and_digest(self):
         from build import ui_source_digest
-        html = read('ChatGPTnx-v0.1.1.html')
+        html = read('ChatGPTnx-v0.1.2.html')
         self.assertIn('const sourceDigest="' + ui_source_digest() + '"', html)
-        self.assertIn('0.1.1', html)
+        self.assertIn('0.1.2', html)
         self.assertIn('请刷新后重新扫码', html)
 
     def test_scan_pairing_defaults_to_camera_and_keeps_one_minimal_sheet(self):
@@ -82,7 +82,7 @@ class MobileV011Contracts(unittest.TestCase):
         surface = read('src/ui/remote-mobile/surface.js')
         self.assertIn('const dx=(x-cx)/10,dy=(z-cy)/3.5;', surface)
         self.assertIn('smooth((dx*dx+dy*dy-.72)*1.35)', surface)
-        self.assertIn('const duration=(end-start)/v, fade=rain ? .25:petal ? .74 : .35;', surface)
+        self.assertIn('const duration=(end-start)/v, fade=rain ? .84:petal ? .74 : 2.4;', surface)
         self.assertIn('const main=(1.6+.8*depth)*(1-.14*u);', surface)
         self.assertIn('const core=(2.2+.8*depth)*(1-.12*u);', surface)
         self.assertIn("point(0,-.35*(1-u),main,'#eaf5ff',.96*a);", surface)

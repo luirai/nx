@@ -1,10 +1,10 @@
 //! The Explorer tray is queried through UI Automation on one bounded worker.
-use super::{Apartment, Com, Guid, Hr, Raw, guid};
+use super::{guid, Apartment, Com, Guid, Hr, Raw};
 use std::{
     collections::BTreeMap,
     io::{self, ErrorKind},
     ptr::null_mut,
-    sync::{OnceLock, mpsc},
+    sync::{mpsc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -99,9 +99,17 @@ fn queue(request: Request) -> io::Result<()> {
 
 pub fn names() -> io::Result<Vec<String>> {
     let (reply, rx) = mpsc::channel();
-    queue(Request::List(reply))?;
-    rx.recv_timeout(Duration::from_millis(300))
-        .map_err(|_| ErrorKind::TimedOut.into())
+    let mut names = if queue(Request::List(reply)).is_ok() {
+        rx.recv_timeout(Duration::from_millis(300)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    names.extend(
+        crate::Desktop::hidden_apps()
+            .into_iter()
+            .map(|(name, _)| name),
+    );
+    Ok(names)
 }
 
 pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<Vec<u8>>>> {
@@ -136,6 +144,15 @@ pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<Vec<u8>>>> {
 
 pub fn invoke(name: String, allowed: impl Fn() -> bool + Send + 'static) -> io::Result<()> {
     let (reply, rx) = mpsc::channel();
+    if let Some((_, id)) = crate::Desktop::hidden_apps()
+        .into_iter()
+        .find(|(label, _)| label == &name)
+    {
+        if !allowed() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        return crate::Desktop::show_hidden(id);
+    }
     let budget = Duration::from_millis(650);
     queue(Request::Invoke {
         name,
@@ -186,12 +203,12 @@ fn buttons() -> Option<Scan> {
     let ui = Com::take(raw).ok()?;
     let walker = object(|out| unsafe { com!(ui.raw(),16,(*mut Raw)->Hr,out) })?;
     let mut entries = Vec::new();
-    let mut remaining = 450;
     for class in [
         "Shell_TrayWnd",
         "NotifyIconOverflowWindow",
         "TopLevelWindowForOverflowXamlIsland",
     ] {
+        let mut remaining = 450;
         let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
         let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
         if process(hwnd) != pid {
@@ -228,7 +245,7 @@ fn visit(
     if int(20) == Some(pid as i32)
         && int(21) == Some(50000)
         && int(28) == Some(1)
-        && int(38) == Some(0)
+        // Collapsed overflow items are offscreen but remain invokable.
         && string(&element, 29).as_deref() == Some("NotifyItemIcon")
         && invoke_pattern(&element).is_some()
     {

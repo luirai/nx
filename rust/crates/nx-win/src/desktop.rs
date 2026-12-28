@@ -25,7 +25,6 @@ extern "system" {
 extern "system" {
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
     fn GetShellWindow() -> isize;
-    #[cfg(test)]
     fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetDesktopWindow() -> isize;
     fn IsIconic(hwnd: isize) -> i32;
@@ -133,6 +132,62 @@ impl Desktop {
             return Self::window_visibility(window);
         }
         Ok(status)
+    }
+
+    pub(crate) fn hidden_apps() -> Vec<(String, WindowId)> {
+        unsafe extern "system" fn hidden(hwnd: isize, data: isize) -> i32 {
+            // SAFETY: EnumWindows calls synchronously with a live vector.
+            unsafe {
+                if IsWindowVisible(hwnd) != 0
+                    || GetAncestor(hwnd, 3) != hwnd
+                    || GetWindowLongW(hwnd, -20) & 0x80 != 0
+                {
+                    return 1;
+                }
+                let mut rect = Rect::default();
+                if GetWindowRect(hwnd, &mut rect) == 0
+                    || rect.right - rect.left < 280
+                    || rect.bottom - rect.top < 180
+                {
+                    return 1;
+                }
+                let mut title = [0u16; 128];
+                let n = GetWindowTextW(hwnd, title.as_mut_ptr(), 128);
+                if n <= 0 {
+                    return 1;
+                }
+                let label = String::from_utf16_lossy(&title[..n as usize]);
+                if let Ok((id, Some(path))) = Desktop::inspect(hwnd, true) {
+                    let exe = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+                    if matches!(
+                        (exe.as_str(), label.as_str()),
+                        ("wechat.exe" | "weixin.exe", "微信" | "WeChat" | "Weixin")
+                            | ("qq.exe", "QQ")
+                            | ("chatgpt.exe", "ChatGPT")
+                    ) {
+                        (*(data as *mut Vec<(String, WindowId)>)).push((label, id));
+                    }
+                }
+            }
+            1
+        }
+        let mut apps = Vec::<(String, WindowId)>::new();
+        // SAFETY: callback does not retain the vector.
+        unsafe {
+            EnumWindows(hidden, &mut apps as *mut _ as isize);
+        }
+        apps
+    }
+
+    pub(crate) fn show_hidden(id: WindowId) -> io::Result<()> {
+        if Self::identity(id.hwnd)? != id {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // SAFETY: SW_SHOW only on the freshly matched process window.
+        if unsafe { ShowWindowAsync(id.hwnd, 5) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub(crate) fn identity(hwnd: isize) -> io::Result<WindowId> {
@@ -271,8 +326,16 @@ fn catalogue_rejects_hidden_cloaked_small_and_non_interactive_windows() {
     assert!(visible_application(true, 0x40080, false, normal));
     assert!(!visible_application(true, 0x40080, true, normal));
     assert!(!visible_application(true, 0x0804_0080, false, normal));
-    for class in ["Chrome_WidgetWin_1", "ApplicationFrameWindow", "Windows.UI.Core.CoreWindow"] {
-        assert!(!shell_overlay(class, "ChatGPT", Some(r"C:\WindowsApps\OpenAI.ChatGPT\ChatGPT.exe")));
+    for class in [
+        "Chrome_WidgetWin_1",
+        "ApplicationFrameWindow",
+        "Windows.UI.Core.CoreWindow",
+    ] {
+        assert!(!shell_overlay(
+            class,
+            "ChatGPT",
+            Some(r"C:\WindowsApps\OpenAI.ChatGPT\ChatGPT.exe")
+        ));
     }
     assert!(!visible_application(true, 0x0800_0000, false, normal));
     assert!(!visible_application(true, 0, false, [0; 4]));

@@ -2222,24 +2222,17 @@
   window.addEventListener('focus',refreshVerifierCountdown);
   window.nxRequestSwitch=target=>requestSwitch(target);
 
-  // The desktop host never injects Windows input into its own panel. Publish
-  // only the visible navigation hit boxes, without labels or account data.
+  // Resolve each remote tap against the current panel and its revision.
   let resetBrowse=()=>{};
   if(window.chrome?.webview?.postMessage){
-    const safePages=new Set([null,'quota-overview','usage']);
     let revision=0,snapshot='',scheduled=false;
     function canBrowse(){
-      return panelVisible&&!document.hidden&&!busy()&&!data.adding&&!data.login&&!data.reauth&&
-        !panelConfirm.open&&!browserDialogs.size&&!focusFlags.some(Boolean)&&
-        safePages.has(ui.page)&&!ui.history.length&&(ui.page!=='usage'||ui.scope==='all');
+      return panelVisible&&!document.hidden&&!busy()&&!panelConfirm.open&&!browserDialogs.size;
     }
     function destination(button){
       if(!button||button.disabled||button.closest('[hidden],[inert]'))return;
-      const action=button.dataset.action;
-      if(!ui.page&&home.contains(button)){
-        if(action==='quota-overview')return ()=>show('quota-overview');
-        if(action==='usage-all')return ()=>openUsage('all');
-      }else if(ui.page&&sheet.contains(button)&&action==='back')return ()=>closeSheet();
+      if(['quit','remote-stop','remote-toggle'].includes(button.dataset.action))return;
+      return ()=>button.click();
     }
     function publish(){
       scheduled=false;

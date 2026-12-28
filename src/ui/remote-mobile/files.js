@@ -18,7 +18,7 @@ const pack = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
 
 // Use the final desktop name, including any suffix added to avoid a collision.
 // A display location, network share or multiline string is not a file reference.
-function localFile({reference,name}) {
+export function localFile({reference,name}) {
   if (typeof reference !== 'string' || !/^[A-Za-z]:\\/.test(reference)) return false;
   const parts = reference.slice(3).split('\\');
   return parts.at(-1) === name && parts.every(part => part && !/[ .]$/.test(part)

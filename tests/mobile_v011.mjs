@@ -9,7 +9,7 @@ const html=read('index.html'),hand=read('hand-rig.js');
 
 test('weather collisions keep visible mist and snow crystals below the eyes',()=>{
   assert.match(surface,/const dx=\(x-cx\)\/10,dy=\(z-cy\)\/3\.5/);
-  assert.match(surface,/fade=rain \? \.25:petal \? \.74 : \.35/);
+  assert.match(surface,/fade=rain \? \.84:petal \? \.74 : 2\.4/);
   assert.match(surface,/const main=\(1\.6\+\.8\*depth\)/);
   assert.match(surface,/const core=\(2\.2\+\.8\*depth\)/);
   assert.match(surface,/\.96\*a/);
@@ -73,7 +73,7 @@ test('zoomed viewport keeps a central deadzone with smooth lead and damping',()=
   assert.match(viewport,/const leadX=excessX&&Math\.sign\(vx\)===Math\.sign\(excessX\)/);
   assert.match(viewport,/function followStep\(now\)/);
   assert.match(viewport,/const k=1-Math\.exp\(-dt\/52\)/);
-  assert.match(viewport,/if\(!excessX&&!excessY\)\{\s*followSample=null;\s*return drawPointer\(\);/);
+  assert.match(viewport,/if\(!excessX&&!excessY\)\{\s*stopFollow\(\);\s*return drawPointer\(\);/);
 });
 
 test('pairing starts the camera automatically and has a visible retry',()=>{

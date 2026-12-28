@@ -251,7 +251,6 @@ export function render(s,write,post){
   }
   const hero=el('card','','article'),top=el('acct-top'),name=el(''),tags=el('acct-tags');
   if(a&&a.plan)tags.append(el('tag',a.plan));
-  if(s.switching.active)tags.append(el('tag',s.switching.target?'正在切换至 '+s.switching.target:'切换中'));
   name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
   top.append(name);
   const stack=el('q-stack');
