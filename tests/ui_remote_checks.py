@@ -489,7 +489,14 @@ CASES = [
       if(phase!=='paired'||sizes.size!==1)throw Error([...sizes].join(','));
       phase='sharing';await wait(1250);
       if(document.querySelector('.remote-qr-card')?.offsetWidth!==176)return false;
-      document.querySelector('[data-sharing=true] [data-action="remote-stop"]').click();await wait(250);
+      for(const action of ['toggle','stop']){
+        document.querySelector('[data-action="remote-'+action+'"]').click();await wait(100);
+        if(!document.querySelector('.panel-confirm[open]'))return false;
+        document.querySelector('.panel-confirm [value=cancel]').click();await wait(100);
+        if(phase!=='sharing'||!document.querySelector('[data-sharing=true]'))return false;
+      }
+      document.querySelector('[data-sharing=true] [data-action="remote-stop"]').click();await wait(100);
+      document.querySelector('.panel-confirm [value=confirm]').click();await wait(250);
       return phase==='stopped'&&!document.querySelector('[data-sharing=true]');
     }'''),
     ('remote/no-per-app-approval', 'open=remote', r'''async () => {

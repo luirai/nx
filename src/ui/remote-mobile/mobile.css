@@ -1255,7 +1255,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:not(:fullscreen,.immersive) #systemText::placeholder { color: currentColor; opacity: .58; }
 /* Include the send button's 44px touch target in this row's bounds. */
 #screen:not(:fullscreen,.immersive) #systemBar { flex: none; margin: -2px -4px; padding: 2px 4px; gap: 4px; }
-#screen:not(:fullscreen,.immersive) #systemBar :is(#files,#fnKey) {
+#screen:not(:fullscreen,.immersive) #systemBar :is(#files,#fnKey,#pasteComputer) {
   margin: 0; width: 40px; height: 40px; min-width: 40px; min-height: 40px; color: inherit;
 }
 #screen:not(:fullscreen,.immersive) #systemBar :is(#files,#fnKey) .ico { width: 22px; height: 22px; stroke-width: 1.85; }
@@ -1368,9 +1368,10 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(:fullscreen,.immersive) #kbdSheet #systemText {
     line-height: 20px; min-height: 20px; max-height: 40px;
   }
-  #screen:not(:fullscreen,.immersive) #kbdSheet #systemBar :is(#files,#fnKey) {
-    min-height: 36px; height: 36px;
+  #screen:not(:fullscreen,.immersive) #kbdSheet #systemBar :is(#files,#fnKey,#pasteComputer) {
+    min-height: 36px; height: 36px; min-width: 36px; width: 36px;
   }
+  #screen:not(:fullscreen,.immersive) #kbdSheet #systemBar:has(#quickBar:not([hidden])) { gap: 1px; }
   /* One native horizontal scroller owns the fixed and custom keys. Give
      the inner track its full width so its normal carousel goes idle. */
   #screen:not(:fullscreen,.immersive) #kbdSheet #quickBar {
@@ -2150,12 +2151,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #split[data-unread="2"]::before,#homeGrip[data-unread="2"]::after {box-shadow:7px 0 var(--bar-ink)}
 .deck-page { font-size:11px;opacity:.62;white-space:nowrap }
 #resizeArc {position:absolute;right:0;bottom:0;width:38px;height:38px;z-index:9;background:transparent}
-#resizeArc::before {content:"";position:absolute;right:5px;bottom:5px;width:16px;height:16px;border:solid #fffd;border-width:0 1.6px 1.6px 0;border-bottom-right-radius:100%}
+#resizeArc svg {position:absolute;right:0;bottom:0;width:20px;height:20px;pointer-events:none}
 #stage[data-magnified] #resizeArc {display:none}
 #resizePreview {position:absolute;inset:0;margin:auto;z-index:8;pointer-events:none;border:1px solid #fffc;border-radius:10px;color:white;text-shadow:0 1px 3px #000;font-size:12px}
 #resizePreview:not([hidden]) {display:grid;place-items:center}
 .file-entry > span {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
-.file-entry:has(button[aria-label^="删除"]) {border-top:1px solid color-mix(in srgb,currentColor 9%,transparent)}
+.file-entry + .file-entry:has(button[aria-label^="删除"]) {border-top:1px solid color-mix(in srgb,currentColor 9%,transparent)}
 .file-entry:has(button[aria-label^="删除"]) .thumb {display:none}
 .pin-app {padding:8px;font-size:18px}
 #shortcutSheet .card,#appearanceSheet .card,#shortcutSheet .shortcut-list>* {background:transparent;box-shadow:none;border:0}

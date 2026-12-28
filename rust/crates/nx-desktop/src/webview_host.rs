@@ -195,6 +195,10 @@ pub trait WebViewHost {
     fn pump(&mut self) -> Result<bool, WebViewError> {
         Ok(false)
     }
+
+    fn pump_with_remote(&mut self, _connected: bool) -> Result<bool, WebViewError> {
+        self.pump()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,7 +494,10 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                     .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
             }
             self.poll_background();
-            while self.host.pump()? {
+            while self
+                .host
+                .pump_with_remote(self.bridge.service().remote_connected())?
+            {
                 self.deliver()?;
                 if self.bridge.service().is_quitting() {
                     break;
@@ -949,8 +956,12 @@ impl WebViewHost for DynamicWebView2Host {
     }
     #[cfg(windows)]
     fn pump(&mut self) -> Result<bool, WebViewError> {
+        self.pump_with_remote(false)
+    }
+    #[cfg(windows)]
+    fn pump_with_remote(&mut self, connected: bool) -> Result<bool, WebViewError> {
         match &mut self.panel {
-            Some(p) => p.pump(),
+            Some(p) => p.pump(connected),
             None => Ok(false),
         }
     }
@@ -1127,7 +1138,10 @@ impl WebViewRuntime<DynamicWebView2Host> {
             panel.activate(service.blur_leases().clone())
         }
         *self.bridge.service_mut() = service;
-        while self.host.pump()? {
+        while self
+            .host
+            .pump_with_remote(self.bridge.service().remote_connected())?
+        {
             self.deliver()?;
             if self.bridge.service().is_quitting() {
                 break;

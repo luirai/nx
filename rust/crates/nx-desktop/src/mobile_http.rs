@@ -304,6 +304,14 @@ struct Session {
     receipt: Option<PairReceipt>,
 }
 impl Session {
+    fn connected(&self) -> bool {
+        self.channels
+            .values()
+            .chain([&self.competing_control, &self.competing_frames])
+            .filter_map(Weak::upgrade)
+            .any(|lease| lease.live())
+    }
+
     fn owns_control(&self, lease: &Arc<ChannelLease>) -> bool {
         self.channels
             .get("control")
@@ -1207,6 +1215,13 @@ impl Drop for Mobile {
     }
 }
 impl Mobile {
+    pub(crate) fn connected(&self, now: u64) -> bool {
+        self.enabled
+            && self.sessions.values().any(|row| {
+                row.end > now && now.saturating_sub(row.seen) < IDLE && row.connected()
+            })
+    }
+
     pub(crate) fn media(&self) -> Option<MediaChannels> {
         self.media.clone()
     }
@@ -1521,14 +1536,7 @@ impl Mobile {
                         ("mode", Json::from(row.mode.name())),
                         ("write", Json::Bool(row.write)),
                         ("ledger", Json::Bool(row.ledger)),
-                        (
-                            "live",
-                            Json::Bool(
-                                row.channels
-                                    .values()
-                                    .any(|c| c.upgrade().is_some_and(|lease| lease.live())),
-                            ),
-                        ),
+                        ("live", Json::Bool(row.connected())),
                         ("retry", Json::Bool(false)),
                     ])
                 })
@@ -2846,9 +2854,12 @@ fn direct_calls_require_the_original_live_write_lease() {
             receipt: None,
         },
     );
+    assert!(!mobile.connected(100));
     let control = mobile
         .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
         .unwrap();
+    assert!(mobile.connected(100));
+    assert!(!mobile.connected(200));
     let request = |m: &mut Mobile, slot: &str, csrf: &str, path: &str| {
         direct_request(
             m,
@@ -2874,6 +2885,7 @@ fn direct_calls_require_the_original_live_write_lease() {
     assert!(control.live() && frame.live());
     mobile.revoke_control();
     assert!(!frame.live());
+    assert!(!mobile.connected(100));
     assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 403);
     assert!(mobile.direct_frames(&control, "slot", 100).is_none());
     mobile.sessions.get_mut(&sha256(b"test")).unwrap().write = false;
@@ -2881,6 +2893,9 @@ fn direct_calls_require_the_original_live_write_lease() {
         .reserve_channel(Mode::Relay, "slot", "test", "control", 100)
         .unwrap();
     assert!(mobile.direct_frames(&read, "slot", 100).is_none());
+    assert!(mobile.connected(100));
+    drop(read);
+    assert!(!mobile.connected(100));
 }
 
 #[test]

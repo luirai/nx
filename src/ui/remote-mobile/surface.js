@@ -279,7 +279,7 @@ function dynamicPill(actor){
   const editor=$('#kbdSheet'),stageNode=$('#stage');
   const composing=()=>editor.matches(':not([inert]),[data-folding]')&&!screen.matches('.landing,:fullscreen,.immersive');
   const entries=new Map();
-  const tucked={transform:'translateY(18px) scale(.18,.42)',opacity:0};
+  const tucked={transform:'translateY(14px) scale(.18,.42)',opacity:0};
   const afloat={transform:'none',opacity:1};
   const seamTip={transform:'translate(var(--seam-offset),-6px) scale(.09,.35)',opacity:0};
   let current,timer,press,morph,contentMotion,reveal,fit,peelMotion,peelLeft=false;
@@ -336,7 +336,7 @@ function dynamicPill(actor){
       }
       // Use the stationary layout edge, not the editor's animated scale.
       const rim=bar.getBoundingClientRect(),top=rim.top-page.top;
-      const bottom=wide?top+40:top-18;
+      const bottom=wide?top+40:top-14;
       island.toggleAttribute('data-compact',wide||bottom-safeTop<68);
       const center=editor.offsetParent.getBoundingClientRect().left+editor.offsetLeft+editor.offsetWidth/2;
       island.style.setProperty('--island-x',center-page.left+'px');
@@ -433,6 +433,7 @@ function dynamicPill(actor){
     actor.patch({pill:true});
     place(true);
     island.dataset.kind=next.kind;
+    bar.dispatchEvent(new Event('seamcancel'));
     const rich=next.kind==='host';
     const copy=rich?el('pill-copy'):el('pill-label',next.text,'span');
     if(rich)copy.append(el('pill-app',next.app,'strong'),el('pill-summary',next.text,'span'));
@@ -467,7 +468,7 @@ function dynamicPill(actor){
           :{transform:'translateY(7px) scale(.52,1.25)',opacity:.88,offset:.32},
         left?{transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72}
           :{transform:'translateY(-1px) scale(1.02,1.035)',opacity:1,offset:.72},afloat],
-        {duration:390,easing:'cubic-bezier(.22,.78,.26,1)'});
+        {duration:left?390:320,easing:'cubic-bezier(.22,.78,.26,1)'});
     }else if(!reducedMotion.matches){
       pill.style.opacity='0';
       actor.queue(()=>{
@@ -527,7 +528,7 @@ function dynamicPill(actor){
     present();
   }
   screen.addEventListener('pointerdown',event=>{
-    if(current?.kind!=='host'||island.contains(event.target)||!event.isPrimary)return;
+    if(current?.kind!=='host'||island.contains(event.target)||editor.contains(event.target)||!event.isPrimary)return;
     if(event.target.closest('#split,#homeGrip,#trackpad,#pad')){
       event.preventDefault();event.stopPropagation();
     }
@@ -537,7 +538,7 @@ function dynamicPill(actor){
     const {kind='status',key=kind}=detail;
     if(kind==='host'){
       deck=[detail,...deck.filter(e=>e.app!==detail.app)].slice(0,5);badge();
-      if(document.hidden)return;
+      if(document.hidden||split.closest('.split-dragging'))return;
     }
     const last=entries.get(key);
     if(detail.persistent&&last?.text===detail.text&&last.feel===detail.feel){
@@ -740,7 +741,10 @@ export function surface(lens){
   for(const name of ['blur','orientationchange','resize'])addEventListener(name,interrupt);
   document.addEventListener('visibilitychange',interrupt);
   reducedMotion.addEventListener('change',interrupt);
-  bar.addEventListener('seamcancel',interrupt);
+  const locked=()=>$('island').matches('.is-search,[data-kind]');
+  function cancelSplit(){lastTap=null;interrupt()}
+  bar.addEventListener('seamcancel',cancelSplit);
+  $('island').addEventListener('searchchange',cancelSplit);
   const horizontal=()=>isHorizontalSplit(work);
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');
   if(window.ResizeObserver)new ResizeObserver(orient).observe(work);
@@ -764,7 +768,7 @@ export function surface(lens){
     ()=>$('island').dispatchEvent(new Event('reopen')));
   split.oncontextmenu=event=>event.preventDefault();
   split.onpointerdown=event=>{
-    if(drag||!event.isPrimary||event.button!==0||$('island').matches('.is-search,[data-kind="host"]'))return;
+    if(drag||!event.isPrimary||event.button!==0||locked())return;
     if(event.pointerType==='touch'){
       // Touch adjustment can target the grip from inside the eyes' seam.
       const box=split.getBoundingClientRect();
@@ -839,11 +843,13 @@ export function surface(lens){
   }
   split.onpointermove=event=>{
     if(drag?.id!==event.pointerId)return;
+    if(locked())return cancelSplit();
     sample(event);
     if(drag.moved&&drag.axis==='resize'&&!paint)paint=actor.queue(preview);
   };
   split.onpointerup=split.onpointercancel=split.onlostpointercapture=event=>{
     if(drag?.id!==event.pointerId)return;
+    if(locked())return cancelSplit();
     if(event.type!=='pointerup'||drag.wide!==horizontal()){lastTap=null;reset();return}
     sample(event);
     const d=drag;
@@ -889,6 +895,10 @@ export function surface(lens){
     stable();
   };
   split.onkeydown=event=>{
+    if(locked()||drag){
+      if(['Enter',' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End'].includes(event.key))event.preventDefault();
+      return;
+    }
     if(event.key==='Enter'||event.key===' '){
       event.preventDefault();
       if(!event.repeat){lastTap=null;toggleScale()}
@@ -1347,13 +1357,15 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     if(ex<0 || ex>box.w || (!p.upper&&box.wide)) return;
     ctx.save();ctx.translate(ex,end);
     if (mode==='rain') {
+      let drift=0,drop=0;
       if(!p.upper&&angle){
         const x=max(0,min(box.w,ex+Math.sign(angle)*u*u*box.r));
-        ctx.translate(x-ex,box.roof(x)-end+(x===0||x===box.w?u*u*14:0));
+        drift=x-ex;
+        drop=box.roof(x)-end+(x===0||x===box.w?u*u*14:0);
       }
       const main=(1.6+.8*depth)*(1-.14*u);
-      point(0,-.35*(1-u),main*1.7,'#a9c9ef',.24*a*(1-u));
-      point(0,-.35*(1-u),main,'#eaf5ff',.96*a);
+      point(drift,drop-.35*(1-u),main*1.7,'#a9c9ef',.24*a*(1-u));
+      point(drift,drop-.35*(1-u),main,'#eaf5ff',.96*a);
       const n=depth>.58?3:2;
       for(let k=0;k<n;k++) {
         const side=k===0?-1:k===1?1 : .16;
@@ -1361,8 +1373,8 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
         const dy=-.52-(k===0?11:k===1?7:14)*u*(1-.72*u);
         const x=cos(angle)*dx-sin(angle)*dy,y=sin(angle)*dx+cos(angle)*dy;
         const bead=(.82+.34*depth)*(1-.26*u);
-        point(x*1.28,y+.35,bead*.72,'#b7d3f2',.38*a*(1-u));
-        point(x,y,bead,'#d7eaff',.86*a*(1-.3*u));
+        point(drift+x*1.28,drop+y+.35,bead*.72,'#b7d3f2',.38*a*(1-u));
+        point(drift+x,drop+y,bead,'#d7eaff',.86*a*(1-.3*u));
       }
     } else if(mode==='snow') {
       const core=(2.2+.8*depth)*(1-.12*u);

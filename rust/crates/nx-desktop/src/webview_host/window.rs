@@ -40,6 +40,7 @@ struct Msg {
 #[link(name = "user32")]
 extern "system" {
     fn CreatePopupMenu() -> Ptr;
+    fn MessageBoxW(owner: Ptr, text: *const u16, title: *const u16, flags: u32) -> i32;
     fn AppendMenuW(menu: Ptr, flags: u32, id: usize, label: *const u16) -> i32;
     fn TrackPopupMenu(
         menu: Ptr,
@@ -148,6 +149,17 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     };
     ACTION.set(ACTION.get() | action);
     0
+}
+
+fn allow_exit(connected: bool, confirm: impl FnOnce() -> bool) -> bool {
+    !connected || confirm()
+}
+
+#[test]
+fn remote_exit_requires_explicit_consent_only_when_connected() {
+    assert!(allow_exit(false, || panic!("idle exit prompted")));
+    assert!(!allow_exit(true, || false));
+    assert!(allow_exit(true, || true));
 }
 
 #[test]
@@ -356,13 +368,9 @@ impl Window {
         self.visible = true;
     }
     fn tray_menu(&self) -> u32 {
-        let pinned = [
-            BlurReason::AddAccount,
-            BlurReason::Credentials,
-            BlurReason::Remote,
-        ]
-        .into_iter()
-        .any(|reason| self.blur_leases.holds(reason));
+        let pinned = [BlurReason::AddAccount, BlurReason::Credentials]
+            .into_iter()
+            .any(|reason| self.blur_leases.holds(reason));
         let Some(point) = shell::win32::cursor_pos() else {
             return OPEN;
         };
@@ -415,7 +423,7 @@ impl Window {
         self.show();
     }
 
-    pub fn update(&mut self) -> bool {
+    pub fn update(&mut self, connected: bool) -> bool {
         if !messages() {
             return false;
         }
@@ -424,7 +432,20 @@ impl Window {
             actions |= self.tray_menu();
         }
         self.restyle |= actions & RESTYLE != 0;
-        if actions & STOP != 0 {
+        if actions & STOP != 0
+            && allow_exit(connected, || {
+                let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
+                // MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND. Only IDYES exits.
+                unsafe {
+                    MessageBoxW(
+                        self.hwnd,
+                        wide("手机正在连接，退出将断开远控。确认退出 nx？").as_ptr(),
+                        wide("退出 nx").as_ptr(),
+                        0x10104,
+                    ) == 6
+                }
+            })
+        {
             return false;
         }
         if cfg!(test) {

@@ -2528,6 +2528,12 @@ impl Service {
         }
     }
 
+    pub(crate) fn remote_connected(&self) -> bool {
+        self.mobile
+            .as_ref()
+            .is_some_and(|m| m.connected(self.mobile_now()))
+    }
+
     fn mobile_now(&self) -> u64 {
         u64::try_from(self.ports.clock.now_unix()).unwrap_or_default()
     }
@@ -2644,6 +2650,13 @@ impl Service {
             });
         }
         let now = self.mobile_now();
+        // A phone may connect between the panel's last poll and this command.
+        if matches!(action, "stop" | "toggle")
+            && data.and_then(|row| row.bool_at("confirmedDisconnect")) != Some(true)
+            && self.mobile.as_ref().is_some_and(|mobile| mobile.connected(now))
+        {
+            return Json::object([("confirmDisconnect", Json::Bool(true))]);
+        }
         if action == "pair"
             && text("mode") == "relay"
             && self.mobile.as_ref().is_some_and(|mobile| mobile.enabled)

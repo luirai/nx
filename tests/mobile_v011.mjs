@@ -1,11 +1,40 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
 
 const root=new URL('../src/ui/remote-mobile/',import.meta.url);
 const read=name=>readFileSync(new URL(name,root),'utf8').replaceAll('\r\n','\n');
 const css=read('mobile.css'),surface=read('surface.js'),viewport=read('viewport.js');
 const html=read('index.html'),hand=read('hand-rig.js');
+
+test('desktop pause and stop guard live devices, including a connection after polling',async()=>{
+  for(const action of ['toggle','stop']){
+    for(const live of ['idle','connected','late']){
+      for(const consent of [false,true]){
+        const window={NXComponents:{}};
+        runInNewContext(read('../views/remote.js'),{window,clearTimeout,setTimeout});
+        const remote=window.NXRemote;
+        let prompts=0,changes=0;
+        const ctx={
+          active:()=>true,render(){},
+          confirm:async()=>{prompts++;return consent},
+          api:async(method,op,payload)=>{
+            if(op===action){
+              if(live!=='idle'&&!payload?.confirmedDisconnect)return {confirmDisconnect:true};
+              changes++;
+            }
+            return {enabled:true,devices:[{id:'phone',live:live==='connected'}]};
+          }
+        };
+        await remote.enter(ctx);
+        await remote.handle({dataset:{action:'remote-'+action}},ctx);
+        assert.equal(prompts,live==='idle'?0:1);
+        assert.equal(changes,live==='idle'||consent?1:0);
+      }
+    }
+  }
+});
 
 test('weather collisions keep visible mist and snow crystals below the eyes',()=>{
   assert.match(surface,/const dx=\(x-cx\)\/10,dy=\(z-cy\)\/3\.5/);

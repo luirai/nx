@@ -459,6 +459,11 @@ window.NXRemote = (() => {
     }
   }
 
+  function confirmDisconnect(ctx,action){
+    const verb=action==='stop'?'停止共享':'暂停远程连接';
+    return ctx.confirm('手机已连接，'+verb+'将断开远控。','取消',verb);
+  }
+
   async function handle(button, ctx, root) {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
@@ -506,11 +511,17 @@ window.NXRemote = (() => {
     }
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
     if(action==='registration')return ctx.copy(button,state.registration);
-    if (action==='toggle') {
-
-      expiredPair=null;
-      waitingForRoute=!state.enabled;
-      return perform(ctx,'toggle');
+    if (action==='stop'||action==='toggle') {
+      const connected=state.enabled&&(state.sharing||state.devices.some(device=>device.live));
+      if(connected){
+        const epoch=generation;
+        if(!await confirmDisconnect(ctx,action)||epoch!==generation||!ctx.active()||running||!state.enabled)return;
+      }
+      if(action==='toggle'){
+        expiredPair=null;
+        waitingForRoute=!state.enabled;
+      }
+      return perform(ctx,action,connected?{confirmedDisconnect:true}:null);
     }
     if (action==='mode') {
       const nextMode = button.dataset.value;
@@ -573,8 +584,16 @@ window.NXRemote = (() => {
     if (action==='pair') waitingForRoute=false;
     ctx.render();
     try {
-      const result = await request;
+      let result = await request;
       if (epoch!==generation || !ctx.active()) return;
+      if(result?.confirmDisconnect && (action==='toggle'||action==='stop')){
+        if(!await confirmDisconnect(ctx,action)||epoch!==generation||!ctx.active()){
+          if(epoch===generation&&ctx.active()){running=null;ctx.render()}
+          return;
+        }
+        result=await ctx.api('remote_connection',action,{confirmedDisconnect:true});
+        if(epoch!==generation||!ctx.active())return;
+      }
       const {error:message,...next} = result;
       if(typeof next.enabled!=='boolean')throw Error(message);
       if(action==='configure-relay'||(action==='deny'&&!next.pair))waitingForRoute=true;

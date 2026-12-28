@@ -218,7 +218,7 @@ impl Panel {
         self.bounds().unwrap();
         self.window.reveal();
         self.window.check_layers(true);
-        self.pump().unwrap();
+        self.pump(false).unwrap();
         self.window.hide();
         self.window.check_layers(false);
         self.notify_visibility(false).unwrap();
@@ -413,8 +413,8 @@ impl Panel {
         self.window.activate(leases);
     }
 
-    pub fn pump(&mut self) -> Result<bool> {
-        if !self.window.update() {
+    pub fn pump(&mut self, connected: bool) -> Result<bool> {
+        if !self.window.update(connected) {
             return Ok(false);
         }
         self.ready = self.delivered && self.confirmed.get();

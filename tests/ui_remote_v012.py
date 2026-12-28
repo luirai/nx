@@ -28,6 +28,40 @@ def settings(browser):
             context.close()
 
 
+def split_interruption(browser):
+    for axis in ('zoom','resize'):
+        context,page,errors=setup(browser,'light')
+        try:
+            stage(page)
+            page.wait_for_timeout(500)
+            grip=page.locator('#split')
+            box=grip.bounding_box()
+            x,y=box['x']+box['width']/2,box['y']+box['height']/2
+            page.mouse.move(x,y)
+            page.mouse.down()
+            dx,dy=(45,0) if axis=='zoom' else (0,-35)
+            page.mouse.move(x+dx,y+dy)
+            expect(page.locator('#work.split-dragging')).to_have_count(1)
+            if axis=='zoom':
+                assert grip.get_attribute('data-zoom') not in (None,'1.0×')
+            page.evaluate("deliver({type:'hostNotification',app:'Orca',id:'pending',body:'新消息',windowId:'editor'})")
+            expect(grip).to_have_attribute('data-unread','1')
+            expect(page.locator('#dynamicPill')).to_be_hidden()
+            page.evaluate("""island.dispatchEvent(new CustomEvent('pillannounce',
+              {detail:{kind:'connection',text:'连接中',persistent:true}}))""")
+            expect(page.locator('#work.split-dragging')).to_have_count(0)
+            before=grip.get_attribute('data-zoom')
+            page.mouse.move(x+130,y-90)
+            page.mouse.up()
+            for key in ['Enter','Home','ArrowUp']:
+                grip.dispatch_event('keydown',{'key':key})
+            assert grip.get_attribute('data-zoom')==before
+            expect(grip).to_have_attribute('aria-valuenow','100')
+            assert not errors,errors
+        finally:
+            context.close()
+
+
 def controls(browser):
     context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
@@ -36,6 +70,10 @@ def controls(browser):
         page.wait_for_timeout(480)
         arc=page.locator('#resizeArc')
         expect(arc).to_be_visible()
+        path=arc.locator('path')
+        expect(path).to_have_css('stroke-linecap','round')
+        assert 3.2<=path.evaluate('p=>parseFloat(getComputedStyle(p).strokeWidth)')<=3.5
+        assert 14<=path.evaluate('p=>p.getTotalLength()')<=16
         shot(page,'04-zoom-corner-arc.png')
         box=arc.bounding_box()
         page.mouse.move(box['x']+25,box['y']+25)
@@ -105,6 +143,8 @@ def history(browser):
         page.locator('#files').tap()
         page.wait_for_timeout(450)
         expect(page.locator('#transferList .file-entry')).to_have_count(3)
+        expect(page.locator('#transferList')).to_have_css('border-top-width','1px')
+        expect(page.locator('#transferList .file-entry').first).to_have_css('border-top-width','0px')
         page.wait_for_timeout(2600)
         shot(page,'08-attachments-history.png')
         assert page.locator('#transferList .file-entry > span').last.evaluate(
@@ -170,6 +210,7 @@ def touches(browser):
 
 if __name__=='__main__':
     with browser_session(CHROME) as browser:
+        split_interruption(browser)
         touches(browser)
         settings(browser)
         controls(browser)

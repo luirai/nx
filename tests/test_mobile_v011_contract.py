@@ -85,7 +85,7 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('const duration=(end-start)/v, fade=rain ? .84:petal ? .74 : 2.4;', surface)
         self.assertIn('const main=(1.6+.8*depth)*(1-.14*u);', surface)
         self.assertIn('const core=(2.2+.8*depth)*(1-.12*u);', surface)
-        self.assertIn("point(0,-.35*(1-u),main,'#eaf5ff',.96*a);", surface)
+        self.assertIn("point(drift,drop-.35*(1-u),main,'#eaf5ff',.96*a);", surface)
         self.assertIn("point(x,y,core,'#f2fbff',.95*a);", surface)
         self.assertIn('const n=depth>.58?3:2;', surface)
 
