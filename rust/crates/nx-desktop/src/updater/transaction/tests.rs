@@ -406,22 +406,41 @@ fn shortcut_retry_preserves_concurrent_edit() {
         .share_mode(3)
         .open(&path)
         .unwrap();
-    let (send, recv) = std::sync::mpsc::channel();
-    let writer = std::thread::spawn(move || {
-        recv.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        (&lock).write_all(b"useredit").unwrap();
-    });
+    let mut writer = Some(lock);
+    let mut checks = 0;
     let result = atomic::atomic_replace_guarded(&path, b"replacement", || {
+        checks += 1;
         if fs::read(&path)? != b"original" {
             return Err(nx_vault::Error::Io(err("shortcut changed")));
         }
-        let _ = send.send(());
+        // Finish the edit and release the handle after the first read but
+        // before rename. A stale check must never authorize that attempt.
+        if let Some(mut file) = writer.take() {
+            std::thread::spawn(move || file.write_all(b"useredit"))
+                .join()
+                .unwrap()?;
+        }
         Ok(())
     });
-    writer.join().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"useredit");
-    assert!(result.is_err());
+    assert_eq!(checks, 2);
+    assert_eq!(result.unwrap_err().to_string(), "shortcut changed");
+}
+
+#[cfg(windows)]
+#[test]
+fn shortcut_guard_excludes_new_writers_until_replace() {
+    let f = Fixture::new();
+    let path = f.root.join("test.lnk");
+    fs::write(&path, b"original").unwrap();
+    atomic::atomic_replace_guarded(&path, b"replacement", || {
+        assert_eq!(fs::read(&path)?, b"original");
+        let denied = OpenOptions::new().write(true).open(&path).unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
 }
 
 #[test]
