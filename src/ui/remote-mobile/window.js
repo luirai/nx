@@ -211,7 +211,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     request.timer=setTimeout(()=>{if(restoreRequest===request)restoreFailed()},3000);
     if(!command({type:'restoreWindow',...binding}))restoreFailed();
   }
-  function targetNotice(state,elevation,available,record=true){
+  function targetNotice(state,elevation,pending,record=true){
     const before=shownNotice;
     shownNotice=state;
     if(record)targetState=state;
@@ -230,7 +230,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(state==='local_input'&&before!==state)announcePill({text:'电脑正在操作',icon:'desktop'});
     const gone=state==='destroyed'||state==='display_changed'||state==='hidden';
     const elevated=elevation==='elevated_window';
-    const protectionText=elevated?(available?'电脑正在等待管理员确认':'需管理员权限 · 可在电脑远控设置开启'):'电脑已锁定';
+    const protectionText=elevated?(pending===true?'电脑正在等待管理员确认':'需管理员权限 · 可在电脑远控设置开启'):'电脑已锁定';
     const text={destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
       viewOnly?'窗口已最小化':'窗口已最小化 · 点此恢复',
       hidden:'窗口暂不可见',protected:protectionText,
@@ -625,6 +625,16 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     return attempt&&attempt.epoch===m.epoch&&attempt.targetId===m.targetId&&
       (attempt.generation===undefined||attempt.generation===m.generation);
   }
+  // Status pushes can carry the current owner's claim_id. Only replies to
+  // an acquire belong to the pending attempt, never to an established lease.
+  function acceptsClaimReply(m){
+    if(!requested||!attempt||lease||m.claim_id!==attempt.claimId||!active||
+       m.media_epoch!==mediaEpoch||m.epoch!==captureEpoch||m.epoch!==attempt.epoch||
+       m.generation!==attempt.generation||!accepts(m))return false;
+    if(m.windowId!==undefined&&m.windowId!==active)return false;
+    return m.protection===frame?.protection||
+      m.type!=='acquired'&&['locked','elevated_window'].includes(m.protection);
+  }
   // Only a rendered frame can opt a non-picker stream into the new contract.
   // Older hosts must see their original acquire/resume message shape.
   function frameReady(meta,identifyOnly=false){
@@ -917,12 +927,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     fragments=undefined;
     if(previous){previous.onerror=previous.onclose=null;previous.close()}
   }
-  function protectMedia(elevation,available){
+  function protectMedia(elevation,pending){
     if(!protectedMedia){
       protectedMedia=true;cancelResume();wirePaused=hostPaused=false;
       switcher.cancel();cancelFirstPaint();player.mask(true);retireMedia();
     }
-    targetNotice('protected',elevation,available);$('#hint').hidden=true;
+    targetNotice('protected',elevation,pending);$('#hint').hidden=true;
   }
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
@@ -1492,7 +1502,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(typeof m.viewOnly==='boolean'&&viewOnly!==m.viewOnly){
       viewOnly=m.viewOnly;invalidateInput();
     }
-    if(protection){protectMedia(m.protection,m.elevationAvailable);return true}
+    if(protection){protectMedia(m.protection,m.elevationPending);return true}
     if(!background&&m.type==='pong')checkInterrupted(m);
     if(Number.isSafeInteger(m.generation)&&m.windowId===active)
       targetGeneration=Math.max(m.generation,targetGeneration??0);
@@ -1585,6 +1595,21 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!value)claimControl();
   },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
+    // Fence late replies before even interpreting attached protection/status
+    // fields. Independent host revocations and input ACKs use their own scope.
+    if(versioned){
+      const failure=m.type==='rejected'||m.type==='error';
+      if(m.type==='acquired'||m.type==='focus'||failure&&m.claim_id!==undefined){
+        if(!acceptsClaimReply(m))return;
+        if(m.type==='error')m={...m,type:'rejected'};
+      }else if(failure&&m.seq===undefined&&!m.leaseId&&!m.operationId&&
+               !m.targetState&&!m.inputPaused&&!m.mediaProtected){
+        // A legacy bare denial can finish a wait, but carries no authority.
+        if(continuity&&attempt&&requested&&!lease&&m.type==='rejected'&&
+           Object.keys(m).length===1)retryProof('rejected');
+        return;
+      }
+    }
     if(['acquired','focus','rejected','released'].includes(m.type))record('reply',m.error??m.type,m);
     if(m.type==='hostNotification'){hostNotification(m);return}
     if(m.type==='trayWakeResult'){trayWakeResult(m);return}
@@ -1638,7 +1663,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const status=consumeStatus(m,protection);
     if(!status&&Number.isSafeInteger(m.statusSeq)&&['targetStatus','pong','mediaResume','mediaPause'].includes(m.type))return;
     if(versioned&&protection){
-      if(!status&&!Object.hasOwn(m,'statusSeq'))protectMedia(m.protection,m.elevationAvailable);
+      if(!status&&!Object.hasOwn(m,'statusSeq'))protectMedia(m.protection,m.elevationPending);
       return;
     }
     if(m.type==='targetSelected'){
@@ -1673,17 +1698,14 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       return endControl(m.inputPaused==='focus_lost'?'窗口已失去焦点，请重新选择':'操控已中断，请重新选择窗口');
     }
-    if(versioned&&['acquired','released','focus','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
-    if(versioned&&['acquired','focus'].includes(m.type)){
-      if(!requested||!attempt||m.claim_id!==attempt.claimId)return;
-      if(m.type==='acquired'&&(!frameReady(frame,attempt.intent)||!hostInputReady&&attempt.automatic&&!attempt.refresh)){
-        if(continuity){
-          if(m.type==='acquired'&&m.leaseId)
-            command({type:'release',...scope(),epoch:m.epoch,leaseId:m.leaseId});
-          deferInput('stale_frame');
-        }
-        return;
+    if(versioned&&['released','rtc-v1'].includes(m.type)&&m.media_epoch===undefined)return;
+    if(versioned&&m.type==='acquired'&&(!attempt||!frameReady(frame,attempt.intent)||
+       !hostInputReady&&attempt.automatic&&!attempt.refresh)){
+      if(continuity){
+        if(m.leaseId)command({type:'release',...scope(),epoch:m.epoch,leaseId:m.leaseId});
+        deferInput('stale_frame');
       }
+      return;
     }
     if(m.type==='rtc-v1'){
       if(active&&m.windowId===active){
@@ -1705,7 +1727,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         }
         if(continuity&&m.error==='disconnected'){retryProof('send_failed');return}
         if(continuity&&['elevated_window','locked','protected'].includes(m.error)){
-          protectMedia(m.error,m.elevationAvailable);
+          protectMedia(m.error,m.elevationPending);
           return;
         }
         if(continuity&&['foreground_locked','activate_failed'].includes(m.error)){
@@ -1727,7 +1749,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           return;
         }
         if(continuity){
-          deferInput(m.error==='stale_frame'?'stale_frame':'focus_lost');return;
+          deferInput(m.error==='stale_frame'||focusPause(m.error)?m.error:'focus_lost');return;
         }
         return endControl(m.error==='stale_frame'?'画面已过期，请重新选择窗口':'未能激活窗口，请重新选择');
       }
@@ -1766,13 +1788,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(m.type==='rejected'&&active&&!lease&&attempt&&requested&&
        (!versioned||m.media_epoch===undefined||m.media_epoch===mediaEpoch)&&
-       (m.claim_id===undefined||m.claim_id===attempt.claimId)&&
        (m.windowId===undefined||m.windowId===active)&&
        (m.epoch===undefined||m.epoch===attempt.epoch)&&
        (m.protection===undefined||m.protection===frame?.protection)&&m.seq===undefined){
       if(!continuity)return endControl('未获操控权限，请重新选择窗口');
       if(m.claim_id===undefined)retryProof('rejected');
-      else if(['elevated_window','locked','protected'].includes(m.error))protectMedia(m.error,m.elevationAvailable);
+      else if(['elevated_window','locked','protected'].includes(m.error))protectMedia(m.error,m.elevationPending);
       else if(focusPause(m.error))deferInput(m.error);
       else if(['minimized','hidden','destroyed','display_changed'].includes(m.error)){
         invalidateInput();targetNotice(m.error);

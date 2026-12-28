@@ -677,6 +677,7 @@ mod audit_capture {
             instance: isize,
             parameter: Raw,
         ) -> isize;
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         fn DestroyWindow(window: isize) -> i32;
         fn UpdateWindow(window: isize) -> i32;
         fn MoveWindow(window: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
@@ -749,9 +750,21 @@ mod audit_capture {
     #[test]
     #[ignore = "opt-in test on an interactive Windows capture host"]
     fn encodes_an_isolated_wgc_window() {
+        // Keep fixture dimensions in physical pixels, including on scaled desktops.
+        struct ThreadDpi(isize);
+        impl Drop for ThreadDpi {
+            fn drop(&mut self) {
+                // SAFETY: restore the context returned for this same test thread.
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+        // SAFETY: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is a pseudo-handle.
+        let previous = unsafe { SetThreadDpiAwarenessContext(-4) };
+        assert_ne!(previous, 0, "{}", io::Error::last_os_error());
+        let _dpi = ThreadDpi(previous);
         let class: Vec<_> = "STATIC\0".encode_utf16().collect();
         let name: Vec<_> = "NX audit capture fixture\0".encode_utf16().collect();
-        // SAFETY: create one offscreen, non-activating test window. The built-in
+        // SAFETY: create one non-activating test window on the display. The built-in
         // class and UTF-16 title outlive CreateWindowExW.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -759,8 +772,8 @@ mod audit_capture {
                 class.as_ptr(),
                 name.as_ptr(),
                 0x90000000,
-                -30000,
-                -30000,
+                32,
+                32,
                 320,
                 240,
                 0,
@@ -771,7 +784,9 @@ mod audit_capture {
         };
         assert_ne!(hwnd, 0, "{}", io::Error::last_os_error());
         let window = Window(hwnd);
-        let target = Desktop::entry(window.0).unwrap().id;
+        // WS_EX_NOACTIVATE excludes this HWND from the production picker.
+        assert!(Desktop::entry(window.0).is_none());
+        let target = Desktop::identity(window.0).unwrap();
         assert_eq!(target.pid, std::process::id());
         assert_eq!(input::cursor_position(target), None);
         let default_source = WgcSource::open(target).unwrap();
@@ -812,6 +827,7 @@ mod audit_capture {
             .unwrap();
         }
         let (width, height, sampled) = (surface.width, surface.height, surface.sample_us);
+        assert_eq!((width, height), (320, 240));
         let proof = Proof {
             session_epoch: 1,
             target_rev: 1,
@@ -826,9 +842,9 @@ mod audit_capture {
             jpeg.len(),
             frame.payload.len()
         );
-        // SAFETY: resize only the offscreen fixture owned by this thread.
+        // SAFETY: resize only the non-activating fixture owned by this thread.
         assert_ne!(
-            unsafe { MoveWindow(window.0, -30000, -30000, 480, 320, 1) },
+            unsafe { MoveWindow(window.0, 32, 32, 480, 320, 1) },
             0
         );
         let deadline = Instant::now() + Duration::from_secs(3);

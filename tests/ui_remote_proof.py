@@ -45,6 +45,87 @@ def motion(browser, rtt):
         ctx.close()
 
 
+def claim_receipts(browser, scenario):
+    ctx, page, errors = session(browser)
+    try:
+        page.set_default_timeout(5000)
+        page.evaluate("draw(1)")
+        page.evaluate("statusAt(2,1)")
+        page.wait_for_function("()=>claims().length===1")
+        keyboard = page.locator("#keyboard")
+        pill = page.locator("#dynamicPill")
+        if scenario == "late-rejection":
+            page.evaluate("""()=>{
+              window.denial={...base,type:'rejected',claim_id:claims()[0].claim_id,
+                state:'VIEWING',error:'media_paused',masked:false};
+              deliver(denial);
+            }""")
+            page.wait_for_function("()=>dynamicPill.textContent.includes('点此重试')")
+            pill.tap()
+            page.wait_for_function("()=>claims().length===2")
+            assert page.evaluate("claims()[1].refresh && claims()[1].claim_id>claims()[0].claim_id")
+            page.evaluate("draw(2)")
+            page.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===2)")
+            page.evaluate("grant(claims()[1])")
+            page.wait_for_function("()=>!keyboard.disabled")
+            page.evaluate("""()=>{
+              deliver(denial);
+              statusAt(3,2,{type:'pong',state:'CONTROLLING',claim_id:claims()[1].claim_id});
+            }""")
+            page.wait_for_timeout(1800)
+            assert keyboard.is_enabled(), "duplicate claim 1 rejection revoked claim 2"
+            page.evaluate("""()=>{
+              deliver({...denial,claim_id:undefined});
+              for(const type of ['rejected','focus','acquired','error']){
+                deliver({...denial,type,mediaProtected:true,statusSeq:90,targetState:'protected'});
+              }
+            }""")
+            assert keyboard.is_enabled()
+            page.locator("#trackpad").tap()
+            page.wait_for_function("()=>commands.some(m=>m.type==='tap')")
+            page.evaluate("""()=>{
+              const tap=commands.find(m=>m.type==='tap');
+              if(tap.leaseId!=='test')throw Error('wrong lease');
+              deliver({...base,type:'ack',leaseId:tap.leaseId,seq:tap.seq});
+            }""")
+            assert keyboard.is_enabled()
+            page.evaluate("statusAt(4,undefined,{state:'VIEWING',inputPaused:'local_input'})")
+            assert keyboard.is_disabled()
+        elif scenario == "ordinary-local":
+            assert not page.evaluate("claims()[0].activate||claims()[0].refresh")
+            page.evaluate("""deliver({...base,type:'focus',claim_id:claims()[0].claim_id,
+                state:'VIEWING',error:'local_input'})""")
+            reason = page.evaluate("__nxRemoteDiag.snapshot().filter(e=>e.stage==='pause').at(-1)?.reason")
+            assert reason == "local_input", reason
+            assert keyboard.is_disabled()
+        elif scenario == "elevation":
+            for seq, pending in enumerate([False, True, None, "true"], 3):
+                extra = {} if pending is None else dict(elevationPending=pending)
+                page.evaluate("extra=>statusAt(extra.statusSeq,undefined,extra)",
+                              dict(statusSeq=seq, protection="elevated_window",
+                                   targetState="protected", elevationAvailable=True, **extra))
+                message = pill.text_content()
+                assert ("正在等待管理员确认" in message if pending is True else "需管理员权限" in message), message
+                assert keyboard.is_disabled()
+        else:
+            # Same serial on a retired stream must be ignored before status or protection.
+            page.evaluate("""()=>{
+              for(const patch of [{media_epoch:2},{epoch:2},{generation:2},{windowId:'old'},
+                                  {protection:2},{claim_id:99}]){
+                deliver({...base,type:'rejected',state:'VIEWING',error:'media_paused',
+                  claim_id:claims()[0].claim_id,mediaProtected:true,statusSeq:90,...patch});
+              }
+              grant(claims()[0]);
+            }""")
+            assert keyboard.is_enabled(), "wrong-scope reply retired pending claim"
+            page.evaluate("statusAt(3,undefined,{targetState:'protected',protection:'locked'})")
+            assert keyboard.is_disabled()
+        assert not errors, errors
+        print("receipt", scenario, "passed")
+    finally:
+        ctx.close()
+
+
 def recovery(browser, scenario):
     ctx, page, errors = session(browser)
     try:
@@ -154,6 +235,8 @@ def recovery(browser, scenario):
 
 if __name__ == "__main__":
     with browser_session(sys.argv[1]) as chrome:
+        for case in ("late-rejection", "ordinary-local", "elevation", "pending-scope"):
+            claim_receipts(chrome, case)
         for delay in [55, 50, 300, 800, 1600]:
             motion(chrome, delay)
         for case in ("static-retry", "late-ready", "late-same-paint", "bare", "late-grant", "correlated",
