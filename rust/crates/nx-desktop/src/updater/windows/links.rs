@@ -159,7 +159,7 @@ pub(super) fn replace(path: &Path, before: &Value, after: &Value) -> Result<()> 
         .decode(&after.data)
         .map_err(|_| err("invalid link backup"))?;
     require(after.kind == 0 && raw.len() <= METADATA_LIMIT)?;
-    atomic::atomic_replace_with(path, &raw, false, None, |_| {
+    atomic::atomic_replace_guarded(path, &raw, || {
         if bytes(path).ok().as_ref() != Some(before) {
             return Err(nx_vault::Error::Io(err("shortcut changed")));
         }

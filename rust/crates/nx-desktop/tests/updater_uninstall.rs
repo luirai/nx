@@ -207,7 +207,8 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let home = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        // Candidate files must not inherit a low-integrity build cache label.
+        let home = std::env::temp_dir()
             .join("nx-maintenance")
             .join(nx_vault::random_hex(16));
         let install = home.join("installed");

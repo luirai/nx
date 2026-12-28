@@ -675,6 +675,13 @@ pub struct Transaction {
     pub target: String,
 }
 impl Transaction {
+    fn candidate(&self) -> Result<Vec<u8>> {
+        let path = safe(&self.batch.join("candidate.exe"))?;
+        #[cfg(windows)]
+        windows::security(&path)?;
+        self.new.load(&path)
+    }
+
     fn validate(&self, envelope: Option<&[u8]>) -> Result<()> {
         let exe = install_image(&self.executable)?;
         let base = exe.parent().unwrap().join("_wip/update");
@@ -688,7 +695,7 @@ impl Transaction {
             return Err(err("invalid update transaction"));
         }
         if let Some(raw) = envelope {
-            let bytes = self.new.load(&self.batch.join("candidate.exe"))?;
+            let bytes = self.candidate()?;
             v2::revalidate(&exe, raw, &self.new, &self.target, &bytes)?;
         } else if version(&self.target)? <= version(&self.current)? {
             return Err(err("invalid legacy update transaction"));
@@ -702,10 +709,9 @@ impl Transaction {
     fn apply_inner(&self, port: &mut impl ApplyPort, envelope: Option<&[u8]>) -> Result<Outcome> {
         self.validate(envelope)?;
         let previous = self.batch.join("previous.exe");
-        let staged = self.batch.join("candidate.exe");
         let failed = self.batch.join("failed.exe");
         let old = self.old.load(&self.executable)?;
-        let new = self.new.load(&staged)?;
+        let new = self.candidate()?;
         let marker = safe(&self.batch.join("applying"))?;
         OpenOptions::new()
             .write(true)
@@ -860,9 +866,7 @@ pub fn apply_helper(batch: &Path, digest: &str, worker: &Path) -> Result<Outcome
         .verify(&transaction.executable)?;
     transaction.old.load(worker)?;
     transaction.old.load(&transaction.executable)?;
-    transaction
-        .new
-        .load(&transaction.batch.join("candidate.exe"))?;
+    transaction.candidate()?;
     let journal = transaction::verify_plan(&transaction, &plan, &raw)?;
     maintenance::await_commit(&transaction.batch, &token, &parent)?;
     if !parent.exited(EXIT_TIMEOUT)? {

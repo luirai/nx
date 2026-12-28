@@ -8,6 +8,12 @@ use std::io::Write;
 pub(super) enum Entry {
     Run(String),
     Uninstall(String),
+    OwnedField {
+        name: String,
+        location: Value,
+        command: Value,
+        updated: Value,
+    },
     Link(PathBuf),
     Once(String),
 }
@@ -205,7 +211,7 @@ pub(super) fn verify_plan(t: &Transaction, plan: &Json, raw: &[u8]) -> Result<Jo
     require(
         old == active(root)? && old.build == v2::ReleaseIdentity::local() && old.image == t.old,
     )?;
-    let bytes = t.new.load(&t.batch.join("candidate.exe"))?;
+    let bytes = t.candidate()?;
     let (name, build) = v2::revalidate(&t.executable, raw, &t.new, &t.target, &bytes)?;
     let challenge = text(plan, "challenge")?;
     require(
@@ -355,16 +361,18 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
         j.step(root, Phase::Restore)?;
         let bytes = j.old.image.load(&backup)?;
         if old != new && safe(&new)?.try_exists()? && Some(file_id(&new)?) == j.staged {
-            remove_verified(&new, &j.next.image)?;
+            fs::remove_file(&new)?;
         }
         if j.old.verify(root).is_err() {
             let exists = safe(&old)?.try_exists()?;
             if exists {
                 require(old == new && Some(file_id(&old)?) == j.staged)?;
-                j.next.image.load(&old)?;
             }
             let temp = root.join(format!(".nx-restore-{}.tmp", j.next.transaction));
-            remove_verified(&temp, &j.old.image)?;
+            // A crash can leave a short write at either token-scoped scratch path.
+            if safe(&temp)?.try_exists()? {
+                fs::remove_file(&temp)?;
+            }
             create(&temp, &bytes, &j.old.image)?;
             d.check_security(&temp)?;
             publish(&temp, &old, exists)?;
@@ -372,7 +380,7 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
         j.old.verify(root)?;
         let temp = j.temp(root);
         if safe(&temp)?.try_exists()? && j.staged.is_none_or(|id| file_id(&temp).ok() == Some(id)) {
-            remove_verified(&temp, &j.next.image)?;
+            fs::remove_file(&temp)?;
         }
         j.step(root, Phase::Restored)?;
         require(!j.undo_failed)?;
@@ -408,7 +416,7 @@ pub(super) fn apply(t: &Transaction, raw: &[u8], mut j: Journal) -> Result<Outco
     let mut d = windows::System::default();
     let result = (|| {
         preflight(&t.executable, &j.old, &j.next.name, &j.next.image)?;
-        let bytes = t.new.load(&t.batch.join("candidate.exe"))?;
+        let bytes = t.candidate()?;
         j.entries = windows::changes(root, &j.old, &j.next)?;
         require(j.entries.len() <= 512)?;
         let backup = j.rescue(root);

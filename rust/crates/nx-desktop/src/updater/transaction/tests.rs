@@ -83,13 +83,22 @@ fn image(n: u8) -> Vec<u8> {
 fn cache_zone_never_reaches_the_new_file_or_replacement() {
     let fixture = Fixture::new();
     let root = &fixture.root;
-    let cached = root.join("cached.tmp");
+    let cached = root.join("candidate.exe");
     let stream = format!("{}:Zone.Identifier", cached.display());
     let payload = image(2);
     let descriptor = Image::measure(&payload);
     fs::write(&cached, &payload).unwrap();
     fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
     assert!(windows::no_zone(&cached).is_err());
+    let transaction = Transaction {
+        executable: root.join(NAME),
+        batch: root.clone(),
+        old: Image::measure(&image(1)),
+        new: descriptor.clone(),
+        current: "0.0.1".into(),
+        target: "0.1.0".into(),
+    };
+    assert!(transaction.candidate().is_err());
     let destination = root.join("nx.exe");
     for overwrite in [false, true] {
         let staged = root.join("staged.tmp");
@@ -382,5 +391,71 @@ fn v245_legacy_helper_to_v246_then_signed_nx_010_and_011() {
         assert_eq!(fs::read(&active_exe).unwrap(), bytes);
         cold_ready(&active_exe).unwrap();
         assert!(!root.join(JOURNAL).exists() && !j.rescue(root).exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn shortcut_retry_preserves_concurrent_edit() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new();
+    let path = f.root.join("test.lnk");
+    fs::write(&path, b"original").unwrap();
+    let lock = OpenOptions::new()
+        .write(true)
+        .share_mode(3)
+        .open(&path)
+        .unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        recv.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        (&lock).write_all(b"useredit").unwrap();
+    });
+    let result = atomic::atomic_replace_guarded(&path, b"replacement", || {
+        if fs::read(&path)? != b"original" {
+            return Err(nx_vault::Error::Io(err("shortcut changed")));
+        }
+        let _ = send.send(());
+        Ok(())
+    });
+    writer.join().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"useredit");
+    assert!(result.is_err());
+}
+
+#[test]
+fn partial_writes_recover_once() {
+    for name in [NAME, "nx.exe"] {
+        for published in [false, true] {
+            let f = Fixture::new();
+            let root = &f.root;
+            let (mut j, mut d) = f.prepare(name, identity("0.1.0", 2, 1), 2);
+            let temp = j.temp(root);
+            fs::write(&temp, &image(2)[..512]).unwrap();
+            j.step(root, Phase::Stage).unwrap();
+            if published {
+                j.staged = Some(file_id(&temp).unwrap());
+                j.step(root, Phase::Publish).unwrap();
+                publish(&temp, &root.join(name), name == NAME).unwrap();
+                if name == NAME {
+                    fs::write(
+                        root.join(format!(".nx-restore-{}.tmp", j.next.transaction)),
+                        b"MZ",
+                    )
+                    .unwrap();
+                }
+            }
+            for _ in 0..2 {
+                let mut recovered = Journal::read(root).unwrap();
+                assert_eq!(
+                    finish(root, &mut recovered, &mut d).unwrap(),
+                    Outcome::RolledBack
+                );
+            }
+            assert!(!temp.exists());
+            assert_eq!(d.restarts, 1);
+            f.verify(&d, &j);
+        }
     }
 }

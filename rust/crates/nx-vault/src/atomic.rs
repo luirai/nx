@@ -104,7 +104,25 @@ where
         data,
         private,
         preserve_times_ns,
-        verify,
+        (verify, || Ok(())),
+        true,
+        win32::secure_path,
+    )
+}
+
+/// Check the current destination immediately before every rename, including
+/// retries after a sharing violation. A rejected check never gets retried.
+pub fn atomic_replace_guarded(
+    path: &Path,
+    data: &[u8],
+    guard: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    atomic_replace_with_parent_hardener(
+        path,
+        data,
+        false,
+        None,
+        (|_| Ok(()), guard),
         true,
         win32::secure_path,
     )
@@ -122,17 +140,18 @@ fn committed_acl_error(error: Error) -> Error {
     }
 }
 
-fn atomic_replace_with_parent_hardener<F, H>(
+fn atomic_replace_with_parent_hardener<F, G, H>(
     path: &Path,
     data: &[u8],
     private: bool,
     preserve_times_ns: Option<(u64, u64)>,
-    verify: F,
+    (verify, mut check_destination): (F, G),
     secure_parent: bool,
     harden_parent: H,
 ) -> Result<()>
 where
     F: FnOnce(&Path) -> Result<()>,
+    G: FnMut() -> Result<()>,
     H: FnOnce(&Path) -> Result<()>,
 {
     let path = assert_safe_path(path)?;
@@ -186,6 +205,7 @@ where
             std::thread::sleep(Duration::from_millis(*delay_ms));
         }
         assert_safe_path(&path)?;
+        check_destination()?;
         match fs::rename(&temp, &path) {
             Ok(()) => {
                 guard.armed = false;
@@ -226,7 +246,7 @@ pub fn atomic_export(path: &Path, data: &[u8]) -> Result<()> {
         data,
         true,
         None,
-        |_| Ok(()),
+        (|_| Ok(()), || Ok(())),
         false,
         win32::secure_path,
     )
@@ -318,7 +338,7 @@ mod tests {
             b"replacement",
             true,
             None,
-            |_| Ok(()),
+            (|_| Ok(()), || Ok(())),
             true,
             |parent| {
                 assert_eq!(parent, assert_safe_path(&folder).unwrap().as_path());

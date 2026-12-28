@@ -54,7 +54,10 @@ pub(super) fn space(root: &Path, needed: u64) -> Result<()> {
 
 pub(super) fn security(path: &Path) -> Result<()> {
     no_zone(path)?;
-    require(integrity(path)? >= 8192)
+    require_integrity(integrity(path)?)
+}
+fn require_integrity(level: u32) -> Result<()> {
+    require(level >= 8192)
 }
 
 pub(super) fn no_zone(path: &Path) -> Result<()> {
@@ -220,7 +223,7 @@ fn key_name(item: &Entry) -> Result<(&str, &str)> {
     let (key, name) = match item {
         Entry::Run(name) => (RUN, name),
         Entry::Once(name) if name.strip_prefix("!nx-").is_some_and(valid_token) => (ONCE, name),
-        Entry::Uninstall(name)
+        Entry::Uninstall(name) | Entry::OwnedField { name, .. }
             if matches!(
                 name.as_str(),
                 "DisplayName"
@@ -283,10 +286,45 @@ fn query(k: &Key, name: &str) -> Result<Option<Value>> {
         data: String::from_utf16(&buf).map_err(|_| err("invalid registry text"))?,
     }))
 }
+// UninstallString is written last and undone first. Other fields can only
+// be mutated while the original command still owns this registration.
+fn owner_matches(
+    item: &Entry,
+    location: Option<&Value>,
+    command: Option<&Value>,
+    writing: bool,
+) -> bool {
+    let Entry::OwnedField {
+        name,
+        location: expected,
+        command: original,
+        updated,
+    } = item
+    else {
+        return false;
+    };
+    location == Some(expected)
+        && (command == Some(original)
+            || ((!writing || name == "UninstallString") && command == Some(updated)))
+}
+
+fn check_owner(key: &Key, item: &Entry, writing: bool) -> Result<bool> {
+    if !matches!(item, Entry::OwnedField { .. }) {
+        return Ok(!writing || !matches!(item, Entry::Uninstall(_)));
+    }
+    Ok(owner_matches(
+        item,
+        query(key, "InstallLocation")?.as_ref(),
+        query(key, "UninstallString")?.as_ref(),
+        writing,
+    ))
+}
+
 fn reg(item: &Entry) -> Result<Option<Value>> {
     let (path, name) = key_name(item)?;
     match open(path)? {
-        Some(k) => query(&k, name),
+        Some(k) if check_owner(&k, item, false)? => query(&k, name),
+        Some(_) => Ok(None),
         None => Ok(None),
     }
 }
@@ -328,7 +366,7 @@ fn set(item: &Entry, before: Option<&Value>, after: Option<&Value>) -> Result<()
             ))?;
         }
         let key = Key(h);
-        require(query(&key, name)?.as_ref() == before)?;
+        require(check_owner(&key, item, true)? && query(&key, name)?.as_ref() == before)?;
         if let Some(v) = after {
             require(matches!(v.kind, REG_SZ | REG_EXPAND_SZ) && !v.data.contains('\0'))?;
             let raw = wide(&v.data);
@@ -483,7 +521,15 @@ pub(super) fn changes(
         }
         list.extend(links::collect(&exe, Some(&target))?);
     }
-    if owned_uninstall(&exe)? {
+    let location = reg(&Entry::Uninstall("InstallLocation".into()))?;
+    let command = reg(&Entry::Uninstall("UninstallString".into()))?;
+    if owns(&exe, location.clone(), command.clone()) {
+        let location = location.unwrap();
+        let command = command.unwrap();
+        let updated = Value {
+            kind: command.kind,
+            data: format!("{quoted} --uninstall"),
+        };
         for (name, data) in [
             ("DisplayName", "nx".into()),
             ("DisplayVersion", next.build.display_version.clone()),
@@ -491,7 +537,12 @@ pub(super) fn changes(
             ("QuietUninstallString", format!("{quoted} --uninstall")),
             ("UninstallString", format!("{quoted} --uninstall")),
         ] {
-            let key = Entry::Uninstall(name.into());
+            let key = Entry::OwnedField {
+                name: name.into(),
+                location: location.clone(),
+                command: command.clone(),
+                updated: updated.clone(),
+            };
             let before = reg(&key)?;
             if before.is_none() {
                 continue;
@@ -539,6 +590,8 @@ pub(crate) fn remove_owned(exe: &Path) -> Result<()> {
 fn rejects_zone_and_low_integrity_and_leaves_zone_intact() {
     let path = std::env::temp_dir().join(format!("{}.tmp", random_token().unwrap()));
     fs::write(&path, b"test").unwrap();
+    assert!(require_integrity(4096).is_err());
+    assert!(require_integrity(8192).is_ok());
     let level = integrity(&path).unwrap();
     assert_eq!(security(&path).is_ok(), level >= 8192);
     let stream = format!("{}:Zone.Identifier", path.display());
@@ -578,5 +631,44 @@ fn exact_autostart_and_uninstall_command_ownership() {
             kind: REG_SZ,
             data: format!("{quoted} --uninstall")
         })
+    ));
+}
+
+#[test]
+fn concurrent_uninstall_takeover_blocks_write_and_undo() {
+    let value = |s: &str| Value {
+        kind: REG_SZ,
+        data: s.into(),
+    };
+    let location = value("original root");
+    let command = value("original command");
+    let updated = value("new command");
+    let other = value("foreign");
+    let field = Entry::OwnedField {
+        name: "DisplayVersion".into(),
+        location: location.clone(),
+        command: command.clone(),
+        updated: updated.clone(),
+    };
+    assert!(owner_matches(&field, Some(&location), Some(&command), true));
+    for writing in [false, true] {
+        assert!(!owner_matches(
+            &field,
+            Some(&other),
+            Some(&command),
+            writing
+        ));
+        assert!(!owner_matches(
+            &field,
+            Some(&location),
+            Some(&other),
+            writing
+        ));
+    }
+    assert!(!owner_matches(
+        &field,
+        Some(&location),
+        Some(&updated),
+        true
     ));
 }
