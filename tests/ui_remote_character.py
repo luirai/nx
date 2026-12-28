@@ -58,7 +58,8 @@ def picker(browser, folder, theme, search=False):
             pose = seek(page, ms)
             assert pose['hands'][0]['side'] == side
             if 350 <= ms <= 1214:
-                for selector in ('#seamEyes','#seamMouth','#filmstripTray .sh-handle svg'):
+                expect(page.locator('#seamEyes')).to_have_css('opacity','1')
+                for selector in ('#seamMouth','#filmstripTray .sh-handle svg'):
                     expect(page.locator(selector)).to_have_css('opacity','0')
             if ms == 1085:
                 assert pose['hands'][0]['pinch'] == 1
@@ -75,16 +76,24 @@ def picker(browser, folder, theme, search=False):
                 hand = pose['hands'][0]
                 assert abs(root-hand['rootX']) < 10, root
                 target = app['left'] + app['width']/2
-                expected = max(42,min(action["width"]-42,target))
-                assert hand['rootX'] == expected
-                assert abs(root-target) < 12, (root,target)
+                assert abs(hand['rootX']-center) >= 18
+                assert abs(hand['x']-target) < .01
+                assert abs(hand['rootX']-target-(hand['y']-hand['clip'])*math.tan(math.radians(hand['angle']))) < .01
+                grip = page.locator('#switchMotion').evaluate('''layer=>{
+                  const icon=layer.querySelector('[style*="transform-origin"]');
+                  return parseFloat(getComputedStyle(icon).transformOrigin.split(' ')[1]);
+                }''')
+                assert .25 <= grip/app['height'] <= .35
+                assert (10 if search else 5) <= abs(hand['angle']) <= (15 if search else 8)
+                print(theme, 'angle, root, target, icon height, grip', hand['angle'], hand['rootX'], target, app['height'], grip)
                 # Check the actual antialiased separators over the icon.
                 cuts = page.evaluate("""()=>{
                   const h=rigFrame.hands[0],d=devicePixelRatio,s=h.size/172.6;
                   const ctx=characterHands.getContext('2d');
                   return [[-36,-44],[1,-40],[44,-83]].map(([x,y])=>{
-                    const u=h.x+(h.side==='left'?x:-x)*s;
-                    const row=ctx.getImageData(Math.round(u*d)-3,Math.round((h.y+y*s)*d),7,1).data;
+                    const a=h.angle*Math.PI/180,dx=(h.side==='left'?x:-x)*s;
+                    const u=h.x+dx*Math.cos(a)-y*s*Math.sin(a),v=h.y+dx*Math.sin(a)+y*s*Math.cos(a);
+                    const row=ctx.getImageData(Math.round(u*d)-3,Math.round(v*d),7,1).data;
                     return Math.max(...Array.from({length:7},(_,i)=>row[i*4]*row[i*4+3]/255));
                   });
                 }""")

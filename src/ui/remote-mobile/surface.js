@@ -1,4 +1,4 @@
-import {createCharacter,updateCharacter,sampleCharacter,drawHand,mouthCurve,eyePair} from './hand-rig.js?v=__NXV__';
+import {createCharacter,updateCharacter,sampleCharacter,drawHand,mouthCurve,eyePair,pickerGrip} from './hand-rig.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {el,button} from './control.js?v=__NXV__';
 
@@ -1117,9 +1117,11 @@ function seamEyes(actor){
   function draw({eyes:e,mouth:value,mode}){
     const opacity=e.opacity==null?'':String(e.opacity);
     if(eyes.style.opacity!==opacity){
-      eyes.style.opacity=mouth.parentNode.style.opacity=trayMouth.parentNode.style.opacity=opacity;
+      eyes.style.opacity=opacity;
       eyes.style.transition=opacity?'none':'';
     }
+    const mouthOpacity=e.mouthOpacity==null?opacity:String(e.mouthOpacity);
+    if(mouth.parentNode.style.opacity!==mouthOpacity)mouth.parentNode.style.opacity=trayMouth.parentNode.style.opacity=mouthOpacity;
     if(value!==curve){
       curve=value;
       const d=mouthCurve(curve);
@@ -1397,7 +1399,8 @@ export function windowSwitch(close,restoreTarget){
     if(s.visualSerial==null)return release(s);
     s.sourceButton=picker?badge.parentElement:null;
     symbol.replaceChildren(dockIcon||source.copy);
-    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:'-8px',opacity:0});
+    const pivot=picker?pickerGrip(app.height):8;
+    Object.assign(symbol.style,{width:app.width+'px',height:app.height+'px',left:-app.width/2+'px',top:-pivot+'px',transformOrigin:'50% '+pivot+'px',opacity:0});
     layer.dataset.origin=composing?'composer':origin;
     layer.hidden=false;
   }

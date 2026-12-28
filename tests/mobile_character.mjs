@@ -133,9 +133,9 @@ test('one palm size and safe mirrored shoulder for every source',()=>{
           const p=sampleCharacter(s,ms),h=p.hands[0];
           sizes.add(h.size*h.sx);
           const offset=(h.rootX-center)*(x<center?-1:1);
-          if(origin==='picker')assert.equal(offset,Math.min(Math.abs(x-center),center-42));
+          if(origin==='picker')assert.ok(offset>=18&&offset<=center-24);
           else assert.ok(offset>=28&&offset<=width/2-58+1e-6);
-          if(origin==='picker'&&ms>=160&&ms<=1214)assert.equal(p.eyes.opacity,0);
+          if(origin==='picker'&&ms>=160&&ms<=1214)assert.equal(p.eyes.opacity,1);
         }
         if(origin==='picker'){
           const {opacity,dx,dy}=sampleCharacter(s,1326).eyes;
@@ -242,8 +242,27 @@ test('the search reach stays above the row icon and mirrors the same palm',()=>{
   for(let t=160;t<=1214;t++){
     const hand=sampleCharacter(left,t).hands[0];
     assert.equal(hand.size,sampleCharacter(right,t).hands[0].size);
-    assert.equal(hand.rootX,42);
+    assert.ok(hand.rootX>42&&hand.rootX<70);
     sweep=Math.max(sweep,Math.abs(hand.x-hand.rootX));
   }
-  assert.ok(sweep<26,sweep);
+  assert.ok(sweep>19&&sweep<28,sweep);
+});
+
+test('picker follows a rigid tilted axis and looks down, squeezes and looks up',()=>{
+  for(const x of [24,95,194,195,196,295,366]){
+    const state=select(x);
+    for(let ms=160;ms<=1214;ms+=3){
+      const {hands:[h],eyes}=sampleCharacter(state,ms);
+      assert.equal(eyes.opacity,1);
+      assert.ok(Math.abs(h.rootX-context.center-eyes.dx)>13);
+      assert.ok(Math.abs(h.angle)>=5&&Math.abs(h.angle)<=15);
+      assert.equal(h.sx,1);
+      assert.equal(h.sy,1);
+      if(h.y>h.clip)assert.ok(Math.abs(h.x+(h.y-h.clip)*Math.tan(h.angle*Math.PI/180)-h.rootX)<.01);
+    }
+    const grip=sampleCharacter(state,1085),lift=sampleCharacter(state,1200);
+    assert.ok(grip.eyes.lid<.75&&grip.eyes.dy>2&&lift.eyes.dy<0);
+    assert.equal(Math.sign(grip.eyes.dx),Math.sign(x-context.center));
+    assert.ok(Math.abs(sampleCharacter(state,990).hands[0].y-486-16.8)<.1);
+  }
 });

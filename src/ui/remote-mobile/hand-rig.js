@@ -128,41 +128,47 @@ const aim=(x,c)=>Math.max(-4.5,Math.min(4.5,(x-c)/28));
 export const handSide=(targetX,centerX)=>targetX<centerX?'left':'right';
 
 const palmSize=width=>Math.max(46,Math.min(50,width/8));
-function shoulder(width,x){
-  return Math.max(42,Math.min(width-42,x));
-}
+export const pickerGrip=height=>Math.min(18,height*.35);
 
 function picker(ms,{width,center:c,seam,frame:f,app,delay=160}){
   const t=clamp((ms-delay)/1360);
-  const x=app.left+app.width/2,y=app.top+8,side=handSide(x,c);
-  const d=side==='left'?-1:1;
-  const size=palmSize(width),rootX=shoulder(width,x);
-  // Choose the hand once, before the glance. The search stays on its side.
-  const locate=delta=>c+d*Math.min(width/2-size*.43,Math.max(0,Math.abs(x-c)+delta));
+  const grip=pickerGrip(app.height),x=app.left+app.width/2,y=app.top+grip;
+  const side=handSide(x,c),d=side==='left'?-1:1,size=palmSize(width);
+  const span=Math.abs(x-c),depth=y-seam;
+  // Keep the shoulder outside the gaze. For central targets reach inward
+  // from the same side, instead of running the shaft through the eyes.
+  const tilt=(6+8*step(span,32,width*.42))*deg;
+  const run=depth*Math.tan(tilt);
+  const clearance=Math.min(18,span+depth*Math.tan(15*deg));
+  const offset=span-run>=clearance?span-run:Math.max(clearance,span+run);
+  const rootX=c+d*Math.min(width/2-24,offset);
   const feel=Math.min(app.top-6,seam+size*1.48);
   const tx=rootX,ty=Math.min(seam-11,f.top+f.height-5);
-  const lx=f.left+f.width*.53,ly=f.top+f.height*.5-app.height/2+8;
+  const lx=f.left+f.width*.53,ly=f.top+f.height*.5-app.height/2+grip;
   const hold=pose(.61,x,y,3*d);
   const charge=at=>pose(at,x,y+8,d*10,1,1.035,.975);
   const cross=pose(.775,tx,ty,-6*d,1,.99,1.02);
-  const hand=keyPose([pose(0,locate(-10),seam-8,d*3),pose(.14,locate(-10),seam+29,d*4),
-    pose(.29,locate(-7),feel-13,d*9),pose(.41,locate(6),feel+4,-d*3),
-    pose(.49,locate(4),feel+2,-d*2),hold,charge(.663),charge(.68),cross,
+  const hand=keyPose([pose(0,rootX,seam-8,d*3),pose(.14,rootX,seam+29,d*4),
+    pose(.29,rootX,feel-13,d*9),pose(.41,rootX,feel+4,-d*3),
+    pose(.49,rootX,feel+2,-d*2),hold,charge(.663),charge(.68),cross,
     pose(.85,tx,seam-34,-7*d,0),pose(1,x,seam-8,0,0)],t);
   const icon=keyPose([pose(0,x,y),pose(.59,x,y),hold,charge(.663),charge(.68),cross,
     pose(.835,(tx+lx)/2+13*d,(ty+ly)/2-20,-7*d,1,.94,1.08),
     pose(.90,lx,ly,0,1,1.07,1.04),pose(1,lx,ly,0,0,1.78,1.64)],t);
   const pinch=pulse(t,.605,.663,.691,.75);
-  // Unfold from the shoulder before reaching sideways. Reverse on lift.
-  const reach=step(hand.y-seam,Math.min(size*1.08,(y-seam)*.5),Math.min(size*2.1,y-seam));
-  Object.assign(hand,{size,side,pinch,rootX,clip:seam,sx:1,sy:1,
-    x:mix(rootX,hand.x,reach),angle:0});
+  // Follow a single ray through contact. During compression keep the
+  // fingertip fixed horizontally and rotate the whole silhouette with it.
+  const along=clamp((hand.y-seam)/depth);
+  const angle=Math.atan2(rootX-x,Math.max(depth,hand.y-seam))/deg;
+  Object.assign(hand,{picker:true,size,side,pinch,rootX,clip:seam,sx:1,sy:1,
+    x:mix(rootX,x,along),angle});
   if(t>=.61&&t<=.775)icon.x=hand.x;
-  const target=mix(x,hand.x,step(t,.14,.23));
-  const smile=pulse(t,.775,.845,.90,1),release=delay+1360*.775;
-  const eyes={opacity:1-pulse(ms,95,delay,release,release+96),dx:aim(target,c)*step(ms,0,95)*(1-step(t,.65,.775)),
-    dy:2*pulse(ms,0,95,delay+850,release),
-    lid:1-.41*pulse(ms,45,122,delay+15,delay+150)-.17*pinch,smile,
+  const target=mix(x,hand.x,step(t,0,.14));
+  const smile=pulse(t,.775,.845,.90,1),lift=step(t,.68,.775);
+  const eyes={opacity:1,mouthOpacity:1-pulse(ms,95,delay,delay+1360*.775,delay+1360*.845),
+    dx:aim(target,c)*step(ms,0,95)*(1-step(t,.775,.845)),
+    dy:mix(mix(1.5+1.6*along,-2,lift)*step(ms,0,95),0,step(t,.775,.845)),
+    lid:1-.18*pulse(ms,45,122,delay+15,delay+150)-.32*pinch,smile,
     light:smile,blink:0};
   return {hands:[hand],icon,eyes,mouth:smile,detached:t>=.775,done:t===1};
 }
@@ -252,7 +258,7 @@ function returnToDock(ms,o){
   return state;
 }
 
-// The icon pivot is its horizontal center, 8 CSS pixels below its top.
+// Short tosses pivot 8px below the top. Picker uses the deeper grip.
 export function sampleRig(ms,options){
   const o={center:options.width/2,...options};
   if(o.reducedMotion)return {...neutral(),done:true,detached:true};
@@ -533,7 +539,7 @@ export function joinedPath(h,{width=Infinity,radius=58}={}){
   const depth=h.y-edge(h.x).y;
   const margin=Math.abs(sa)*155*scale+1;
   const extension=Math.max(0,(depth+margin)/(scale*h.sy*Math.max(.22,ca))-378*unit);
-  const anchor=h.rootX==null?undefined:251+((h.rootX-h.x)*ca-depth*sa)/(scale*mirror);
+  const anchor=h.picker||h.rootX==null?undefined:251+((h.rootX-h.x)*ca-depth*sa)/(scale*mirror);
   const points=handPoints({...h,side:'left',extension,anchor}).map(([x,y])=>{
     const u=(x-251)*scale*mirror*h.sx,v=(y-750+9*unit*h.pinch)*scale*h.sy;
     return [h.x+ca*u-sa*v,h.y+sa*u+ca*v];
