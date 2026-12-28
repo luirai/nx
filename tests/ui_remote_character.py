@@ -103,7 +103,7 @@ def picker(browser, folder, theme, search=False):
                 assert pose['release'] and pose['detached']
             if ms == 1120:
                 assert min(pose['mouth'], pose['eyes']['smile']) > .9
-                assert page.locator('#seamMouth path').get_attribute('d') != 'M2 7 Q14 7 26 7'
+                assert page.locator('#seamMouth path').get_attribute('d') != 'M5 7 Q14 7 23 7'
                 page.wait_for_timeout(380)
                 expect(page.locator('#seamEyes')).to_have_css('opacity','1')
                 assert page.evaluate('''()=>{
@@ -122,7 +122,7 @@ def picker(browser, folder, theme, search=False):
         page.wait_for_function('()=>recordRig.some(p=>p.mode==="picker"&&p.done&&p.ms===1280&&!p.hands.length&&!p.icon)')
         expect(page.locator('#switchMotion')).to_be_hidden()
         expect(page.locator('#characterHands')).to_be_hidden()
-        expect(page.locator('#seamMouth path')).to_have_attribute('d', 'M2 7 Q14 7 26 7')
+        expect(page.locator('#seamMouth path')).to_have_attribute('d', 'M5 7 Q14 7 23 7')
         expect(page.locator('#cTargetName')).to_have_text('Browser')
         print(theme, side, 'picker glance, reach, pinch, lift, release, smile and cleanup at 1280 ms')
 

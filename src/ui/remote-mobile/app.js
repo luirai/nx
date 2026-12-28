@@ -403,11 +403,10 @@ function connect(){
       clearPill('control');
       disconnect(s,false,true);showWorkspace();setBusy(true);return;
     }else if(m.type==='revoked'&&stoppedSession!==session.csrf){
-      win.forgetDrafts();
-      sessionWanted=false;takeover=false;
-      disconnect(s,false);session=null;
-      clearPill('control');
-      connectionState({terminal:true});
+      // A closed channel can signal revocation during desktop reconnection.
+      // Stop input immediately and let /session verify the durable grant.
+      takeover=false;
+      disconnect(s,true);
       return;
     }
     const stopped=stoppedSession===session.csrf;
@@ -538,6 +537,7 @@ async function recover(){
       if(!e.terminal&&!e.unpaired)retryControl();
       else {
         if(e.terminal)clearScan(attempt);
+        win.forgetDrafts();
         win.leave(true);
         session=null;sessionWanted=false;$('#link span:last-child').textContent='离线';
       }

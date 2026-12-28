@@ -1,0 +1,114 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+
+const root=new URL('../src/ui/remote-mobile/',import.meta.url);
+const read=name=>readFileSync(new URL(name,root),'utf8').replaceAll('\r\n','\n');
+const css=read('mobile.css'),surface=read('surface.js'),viewport=read('viewport.js');
+const html=read('index.html'),hand=read('hand-rig.js');
+
+test('weather collisions keep visible mist and snow crystals below the eyes',()=>{
+  assert.match(surface,/const dx=\(x-cx\)\/10,dy=\(z-cy\)\/3\.5/);
+  assert.match(surface,/fade=rain \? \.25:petal \? \.74 : \.35/);
+  assert.match(surface,/const main=\(1\.6\+\.8\*depth\)/);
+  assert.match(surface,/const core=\(2\.2\+\.8\*depth\)/);
+  assert.match(surface,/\.96\*a/);
+  assert.match(surface,/\.95\*a/);
+  assert.match(surface,/const n=depth>\.58\?3:2/);
+});
+
+test('all top controls share one arc slot and the wide fullscreen action',()=>{
+  for(const token of ['--arc-top: 16px','--arc-size: 44px','--arc-icon: 21px','--arc-inline: clamp(30px, 8.5%, 36px)']){
+    assert.ok(css.includes(token),token);
+  }
+  assert.match(css,/#bar #seamFiles \{ left: var\(--arc-inline\); \}/);
+  assert.match(css,/#bar #seamKeys \{ right: var\(--arc-inline\); \}/);
+  assert.match(css,/\.window-find \{[^}]*top: var\(--arc-top\);[^}]*right: var\(--arc-inline\)/);
+  assert.match(css,/\.overlay-sheet > \.sh-head:not\(\.sr-only\) > \.icon-button\[data-back\] \{[^}]*top: var\(--arc-top\);[^}]*left: var\(--arc-inline\)/);
+  assert.match(css,/#bar #fullscreenEnter \{\s*display: inline-grid;/);
+  assert.doesNotMatch(viewport,/immersive'\)\|\|!isHorizontalSplit\(deck\)/);
+  assert.equal(html.match(/id="fullscreenEnter"/g)?.length,1);
+});
+
+test('search lives in the island and never competes with a notification',()=>{
+  const island=html.slice(html.indexOf('<div id="island">'),html.indexOf('</div>',html.indexOf('<div id="islandShape"')));
+  assert.ok(island.includes('id="searchCapsule"')&&island.includes('id="windowSearch"'),island);
+  assert.equal(html.match(/id="windowSearch"/g)?.length,1);
+  assert.match(css,/#island\.is-search #searchCapsule \{/);
+  assert.match(css,/#island\.is-search #islandShape,\s*#island\.is-search #dynamicPill \{/);
+  assert.match(surface,/island\.classList\.toggle\('is-search',open\)/);
+  assert.match(surface,/island\.addEventListener\('searchchange',position\)/);
+  assert.ok(!surface.includes('searchPanel.inert'));
+});
+
+test('hover feedback is isolated to hover-capable desktops',()=>{
+  const source=css.slice(css.indexOf('/* ===== nx v0.1.1'));
+  let stack=[],i=0;
+  while(i<source.length){
+    const open=source.indexOf('{',i),close=source.indexOf('}',i);
+    if(open<0&&close<0)break;
+    if(open>=0&&(close<0||open<close)){
+      const prelude=source.slice(i,open).replace(/\/\*[\s\S]*?\*\//g,'').trim();
+      stack.push(prelude.startsWith('@media')?prelude:null);
+      if(prelude.includes(':hover')){
+        assert.ok(stack.some(v=>v?.includes('(hover: hover)')),'hover outside media: '+prelude);
+      }
+      i=open+1;
+    }else{
+      stack.pop();i=close+1;
+    }
+  }
+  assert.match(source,/@media \(hover: hover\) \{/);
+  assert.match(source,/#overlaySheet \.settings-row:enabled:hover/);
+});
+
+test('landscape picker uses screen coordinates and the same vertical grip as portrait',()=>{
+  assert.match(surface,/app:local\(app\),frame:local\(frame\)/);
+  assert.doesNotMatch(surface,/ctx\.transform\(0,-1,1,0|dy:-e\.dx/);
+  assert.match(hand,/wide&&mode!=='picker'/);
+});
+
+test('zoomed viewport keeps a central deadzone with smooth lead and damping',()=>{
+  assert.match(viewport,/const safeX=box\.width\*\.225,safeY=box\.height\*\.225/);
+  assert.match(viewport,/const leadX=excessX&&Math\.sign\(vx\)===Math\.sign\(excessX\)/);
+  assert.match(viewport,/function followStep\(now\)/);
+  assert.match(viewport,/const k=1-Math\.exp\(-dt\/52\)/);
+  assert.match(viewport,/if\(!excessX&&!excessY\)\{\s*followSample=null;\s*return drawPointer\(\);/);
+});
+
+test('pairing starts the camera automatically and has a visible retry',()=>{
+  assert.match(surface,/sheet\.addEventListener\('sheetopen',\(\)=>\{/);
+  assert.match(surface,/state\('scanning'\)/);
+  assert.match(surface,/state\('fallback'\)/);
+  assert.ok(!/扫描电脑端「远程连接」中的二维码，或粘贴配对链接。/.test(html));
+  assert.match(css,/#scanFallback \{[^}]*place-items: center/);
+  assert.match(css,/\.scan-form \.btn-brand \{[^}]*background: var\(--accent\)/);
+  assert.ok(!html.includes('pair-code')&&!html.includes('pairPin'));
+});
+
+test('sheet drag keeps rounded corners during the gesture',()=>{
+  assert.ok(!css.includes('#sheetStack:has([data-dragging]) .overlay-sheet'));
+  assert.match(viewport,/if\(parent\|\|axis==='X'\)clipSheets/);
+  assert.match(css,/\.overlay-sheet > \.sh-handle \{\s*position: absolute;/);
+});
+
+test('drag glide accelerates over 24px, stops at center and mirrors all edges',()=>{
+  const fn=viewport.slice(viewport.indexOf('export function edgeSpeed'),viewport.indexOf('export function viewport('));
+  const speed=Function(fn.replace('export ','')+';return edgeSpeed')();
+  for(const size of [164,390]){
+    for(let i=0;i<24;i++){
+      assert.equal(speed(i,size),-speed(size-i,size));
+      assert.ok(Math.abs(speed(i,size))>Math.abs(speed(i+1,size)));
+    }
+    assert.equal(speed(-2,size),-1);
+    assert.equal(speed(size+2,size),1);
+    assert.equal(Math.abs(speed(24,size)),0);
+    assert.equal(speed(size/2,size),0);
+  }
+});
+
+test('aurora world coordinates do not follow the moving sheet',()=>{
+  const beams=surface.slice(surface.indexOf('function curtain()'),surface.indexOf('// Preserve the darkness'));
+  assert.match(beams,/viewportWidth:w,viewportHeight:h/);
+  assert.doesNotMatch(beams,/box\.|narrow|clearAir/);
+});

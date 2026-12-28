@@ -114,12 +114,90 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
     entries.into_values().flatten().collect()
 }
 
+/// System tray slots include many headless Windows helpers (volume, network,
+/// Bluetooth, drivers, input indicators). Only real applications belong in
+/// the phone picker, so drop known shell/OS helpers by their accessible label.
+fn system_tray_noise(name: &str) -> bool {
+    let lowered = name.trim().to_lowercase();
+    if lowered.is_empty() {
+        return true;
+    }
+    const GENERIC: &[&str] = &[
+        "volume",
+        "speaker",
+        "sound",
+        "network",
+        "wifi",
+        "wi-fi",
+        "bluetooth",
+        "battery",
+        "power",
+        "safely remove hardware",
+        "windows security",
+        "windows defender",
+        "microphone",
+        "camera",
+        "location",
+        "clock",
+        "language",
+        "language bar",
+        "input indicator",
+        "touch keyboard",
+        "action center",
+        "task view",
+        "show desktop",
+        "windows update",
+    ];
+    if GENERIC.contains(&lowered.as_str()) {
+        return true;
+    }
+    const CONTAINS: &[&str] = &[
+        "音量",
+        "扬声器",
+        "声音",
+        "网络",
+        "蓝牙",
+        "电源",
+        "电池",
+        "安全删除硬件",
+        "安全中心",
+        "防火墙",
+        "麦克风",
+        "摄像头",
+        "输入法",
+        "语言栏",
+        "触摸键盘",
+        "任务视图",
+        "显示桌面",
+        "realtek",
+        "nvidia",
+        "geforce",
+        "radeon",
+        "intel(r)",
+        "intel graphics",
+        "sound blaster",
+        "audio console",
+        "synaptics",
+        "conexant",
+        "驱动",
+        "windows defender",
+    ];
+    CONTAINS.iter().any(|token| lowered.contains(token))
+}
+
+fn interactive_tray_names(names: Vec<String>) -> Vec<String> {
+    unique_names(names)
+        .into_iter()
+        .filter(|name| !system_tray_noise(name))
+        .collect()
+}
+
 pub(crate) fn tray_names() -> Vec<String> {
     #[cfg(windows)]
     let names = nx_win::in_process::tray::names().unwrap_or_default();
     #[cfg(not(windows))]
     let names = Vec::new();
-    unique_names(names)
+    interactive_tray_names(names)
 }
 
 #[derive(Default)]
@@ -150,6 +228,14 @@ impl Continuity {
     }
 
     pub(crate) fn tray_catalogue(&self, backend: &dyn MediaBackend) -> Vec<Json> {
+        self.tray_catalogue_for(backend, None)
+    }
+
+    pub(crate) fn tray_catalogue_for(
+        &self,
+        backend: &dyn MediaBackend,
+        shown: Option<&[WindowId]>,
+    ) -> Vec<Json> {
         let settings = self.settings();
         if !settings.tray {
             return vec![];
@@ -159,9 +245,12 @@ impl Continuity {
             .iter()
             .filter_map(|name| key(name))
             .collect();
-        let windows = backend.windows().unwrap_or_default();
+        let mut windows = backend.windows().unwrap_or_default();
+        if let Some(shown) = shown {
+            windows.retain(|entry| shown.contains(&entry.id));
+        }
         let details = details(backend, &windows);
-        let names: Vec<_> = unique_names(backend.tray_names())
+        let names: Vec<_> = interactive_tray_names(backend.tray_names())
             .into_iter()
             .filter(|name| {
                 key(name).is_some_and(|normalized| allowed.contains(&normalized))
@@ -206,7 +295,7 @@ impl Continuity {
             if !active() || !permitted(&self.settings()) {
                 return Err("not_allowed");
             }
-            let name = unique_names(backend.tray_names())
+            let name = interactive_tray_names(backend.tray_names())
                 .into_iter()
                 .find(|name| tray_id(name).as_deref() == Some(id))
                 .ok_or("tray_unavailable")?;
@@ -738,6 +827,38 @@ mod tests {
         assert_eq!(shown.bool_at("ok"), Some(true));
         assert_eq!(shown.str_at("windowId"), Some(window_id(WINDOW).as_str()));
         assert!(runtime.tray_catalogue(&tray).is_empty());
+        assert_eq!(runtime.tray_catalogue_for(&tray, Some(&[])).len(), 1);
+    }
+
+    #[test]
+    fn tray_filter_keeps_interactive_apps_and_drops_system_helpers() {
+        let names: Vec<String> = [
+            "微信",
+            "QQ",
+            "FlClash",
+            "华为云盘",
+            "音量",
+            "网络",
+            "蓝牙",
+            "Realtek Audio Console",
+            "NVIDIA GeForce Experience",
+            "安全删除硬件并弹出媒体",
+            "Windows Defender",
+            "Volume",
+            "Wi-Fi",
+            "Bluetooth",
+            "Intel(R) Graphics Command Center",
+            "实时保护",
+            "  ",
+            "WeChat",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            interactive_tray_names(names),
+            ["FlClash", "QQ", "WeChat", "华为云盘", "实时保护", "微信"]
+        );
     }
 
     #[test]

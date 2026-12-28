@@ -261,7 +261,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
     $('#hint').hidden=true;
   }
-  const video=$('video'),catalog=directory(select,command,actor),receipts=new Map();
+  const video=$('video'),catalog=directory(select,command,actor,requestWindows),receipts=new Map();
   let trayApps=[],trayWake;
   const unresolved=new Map();
   function badge(){
@@ -466,13 +466,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
   const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
-  const {close}=tools(()=>view.cancel(),catalog.film,keyboardUI,catalog.showSearch,
+  const {close}=tools(()=>view.cancel(),()=>{catalog.film();requestWindows()},keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)},actor);
   const switcher=windowSwitch(close,restoreSwitchTarget,updateCatalog);
   const fn=$('#fnKey'),seamKeys=$('#seamKeys'),rail=$('#quickBar');
   let railMotion;
   function keys(open,inEditor){
     railMotion?.cancel();railMotion=null;
+    const barRail=open&&!inEditor;
+    if(open)$('#bar').toggleAttribute('data-rail',barRail);
     fn.setAttribute('aria-expanded',String(open&&inEditor));
     seamKeys.setAttribute('aria-expanded',String(open&&!inEditor));
     if(open){
@@ -480,22 +482,27 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       else $('#bar').append(rail);
     }
     rail.inert=!open;
-    if(!inEditor||!rail.animate||matchMedia('(prefers-reduced-motion: reduce)').matches){
-      rail.hidden=!open;return;
+    if(!open&&rail.hidden){$('#bar').removeAttribute('data-rail');return}
+    if(!rail.animate||matchMedia('(prefers-reduced-motion: reduce)').matches){
+      rail.hidden=!open;if(!open)$('#bar').removeAttribute('data-rail');return;
     }
     rail.hidden=false;
-    const animation=railMotion=rail.animate([{clipPath:'inset(0 100% 0 0)'},{clipPath:'inset(0)'}],
-      {duration:open?230:170,direction:open?'normal':'reverse',easing:'cubic-bezier(.22,.76,.2,1)'});
+    const frames=inEditor
+      ?[{clipPath:'inset(0 100% 0 0)'},{clipPath:'inset(0)'}]
+      :[{clipPath:'inset(0 0 0 100%)',transform:'translateX(18px)'},{clipPath:'inset(0)',transform:'none'}];
+    const animation=railMotion=rail.animate(frames,
+      {duration:open?(inEditor?230:250):(inEditor?170:190),direction:open?'normal':'reverse',
+       easing:'cubic-bezier(.22,.76,.2,1)'});
     animation.finished.then(()=>{
       if(railMotion!==animation)return;
       railMotion=null;
-      if(!open)rail.hidden=true;
+      if(!open){rail.hidden=true;$('#bar').removeAttribute('data-rail')}
     },()=>{});
   }
   fn.onclick=()=>keys(fn.getAttribute('aria-expanded')!=='true',true);
-  seamKeys.onclick=()=>keys(rail.hidden,false);
+  seamKeys.onclick=()=>keys(seamKeys.getAttribute('aria-expanded')!=='true',false);
   document.addEventListener('pointerdown',e=>{
-    if(rail.hidden||e.target.closest('#quickBar,#fnKey,#seamKeys'))return;
+    if(rail.hidden||rail.inert||e.target.closest('#quickBar,#fnKey,#seamKeys,#fullscreenEnter'))return;
     const outside=rail.parentElement===$('#bar')&&e.target.closest('#trackpad,#pad');
     keys(false,false);
     if(outside){e.preventDefault();e.stopImmediatePropagation()}

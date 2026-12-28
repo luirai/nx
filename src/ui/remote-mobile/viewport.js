@@ -135,6 +135,11 @@ function padFeedback(){
   return {drawTicks,scrub};
 }
 
+export function edgeSpeed(position,extent){
+  const t=Math.min(1,Math.max(0,1-Math.min(position,extent-position)/24));
+  return (position<extent/2?-1:1)*t*t*(3-2*t);
+}
+
 export function viewport(send,discardMove,release,inputLease,changed,capabilities=()=>({})){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
   const split=$('#split');
@@ -393,16 +398,21 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     cursor.toggleAttribute('hidden',!controlled||meta?.overlay!==true);
   }
   let scrubbed=false,anchor,hideZoom,panFrame,exitZoom;
+  let followRaf=0,followGoalX=0,followGoalY=0,followAt=0,followSample=null;
   function stopPan(){
     cancelAnimationFrame(panFrame);
     panFrame=0;
+  }
+  function stopFollow(){
+    cancelAnimationFrame(followRaf);
+    followRaf=0;followSample=null;
   }
   const lens={
     resizeView,
     get ready(){return !!meta&&!aspectMotion&&!full},
     get zoomed(){return zoom>1},
     start(){
-      stopPan();cancelFollow();clearTimeout(hideZoom);
+      stopPan();stopFollow();cancelFollow();clearTimeout(hideZoom);
       const b=bounds(),[u,v]=ratios({x:px,y:py});
       anchor={b,u,v,x,y,zoom};
       scrubbed=true;
@@ -424,7 +434,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       if(zoom<=1.06)this.restore();
     },
     restore(){
-      stopPan();cancelFollow();
+      stopPan();stopFollow();cancelFollow();
       scrubbed=false;
       if(zoom>1)track.dispatchEvent(new Event('zoomrestore'));
       if(split.dataset.zoom)split.dataset.zoom='1.0×';
@@ -487,28 +497,62 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     draw(b);
     if(Math.max(Math.abs(x-oldX),Math.abs(y-oldY))>.1)panFrame=requestAnimationFrame(followCursor);
   }
+  function followStep(now){
+    followRaf=0;
+    const dt=Math.max(1,Math.min(40,now-followAt));
+    followAt=now;
+    if(reduceMotion.matches){
+      x=followGoalX;y=followGoalY;
+    }else{
+      const k=1-Math.exp(-dt/52);
+      x+=(followGoalX-x)*k;y+=(followGoalY-y)*k;
+      if(Math.abs(followGoalX-x)<.12)x=followGoalX;
+      if(Math.abs(followGoalY-y)<.12)y=followGoalY;
+    }
+    draw();
+    if(x!==followGoalX||y!==followGoalY)followRaf=requestAnimationFrame(followStep);
+  }
+  function smoothFollow(goalX,goalY,now){
+    followGoalX=goalX;followGoalY=goalY;
+    if(reduceMotion.matches){x=goalX;y=goalY;draw();return}
+    if(!followRaf){followAt=now;followRaf=requestAnimationFrame(followStep)}
+  }
   // Pinch and precision views retain the original edge-only pan.
-  function trackPointer(next,travel=next){
+  function trackPointer(next,travel=next,time=performance.now()){
     px=next.x;py=next.y;
     const shown=displayZoom();
     if(shown<=1||direct())return drawPointer();
     if(scrubbed)return followCursor();
     const box=padRect(),b=bounds(box);
     const [sw,sh]=meta.size,[l,t,w,h]=meta.client||[0,0,sw,sh];
-    // Non-client margins can be wider than the pointer inset. Continue
-    // through them using the residual movement after clamping the cursor.
-    // Only the clamped position is sent to the PC.
-    function overflow(offset,size,limit,ratio,residual){
-      const edge=Math.max(0,limit/2-Math.min(16,limit*.08));
-      const position=offset+(ratio-.5)*size*shown;
-      const excess=position-Math.max(-edge,Math.min(edge,position));
-      return excess+residual*size*shown;
-    }
     const left=precisionOffset(anchorX,panX),top=precisionOffset(anchorY,panY);
-    const dx=overflow(x+b.w*left,b.w,box.width,(l+px*w)/sw,(travel.x-px)*w/sw);
-    const dy=overflow(y+b.h*top,b.h,box.height,(t+py*h)/sh,(travel.y-py)*h/sh);
-    if(!dx&&!dy)return drawPointer();
+    const posX=x+b.w*left+((l+px*w)/sw-.5)*b.w*shown;
+    const posY=y+b.h*top+((t+py*h)/sh-.5)*b.h*shown;
+    const safeX=box.width*.225,safeY=box.height*.225;
+    const excessX=posX-Math.max(-safeX,Math.min(safeX,posX));
+    const excessY=posY-Math.max(-safeY,Math.min(safeY,posY));
+    if(!excessX&&!excessY){
+      followSample=null;
+      return drawPointer();
+    }
+    // Light velocity lookahead keeps the view ahead of a fast long stroke.
+    const sampleTime=Number.isFinite(time)?time:performance.now();
+    const last=followSample;
+    let vx=0,vy=0;
+    if(last&&sampleTime>last.at&&sampleTime-last.at<120){
+      const dt=sampleTime-last.at;
+      vx=(posX-last.x)/dt;vy=(posY-last.y)/dt;
+      last.vx=last.vx*.55+vx*.45;last.vy=last.vy*.55+vy*.45;
+      vx=last.vx;vy=last.vy;
+    }
+    followSample={x:posX,y:posY,at:sampleTime,vx,vy};
+    const leadX=excessX&&Math.sign(vx)===Math.sign(excessX)&&Math.abs(vx)>.28
+      ?Math.max(-box.width*.16,Math.min(box.width*.16,vx*78)):0;
+    const leadY=excessY&&Math.sign(vy)===Math.sign(excessY)&&Math.abs(vy)>.28
+      ?Math.max(-box.height*.16,Math.min(box.height*.16,vy*78)):0;
+    const dx=excessX+leadX,dy=excessY+leadY;
     if(precision>1){
+      if(followed)cancelFollow();
       const limit=(precision-1)/2;
       panX=clamp((left-dx/b.w)/limit+1,2)-1-2*anchorX;
       panY=clamp((top-dy/b.h)/limit+1,2)-1-2*anchorY;
@@ -518,8 +562,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       // A deliberate motion past the temporary focus region takes over panning.
       cancelFollow();
     }
-    x-=dx;y-=dy;
-    draw();
+    const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
+    smoothFollow(clamp(x-dx,-maxX,maxX),clamp(y-dy,-maxY,maxY),sampleTime);
   }
   function point(e){
     if(!meta)return;
@@ -570,6 +614,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     swipe=null;
   }
   function cancel(finished=false){
+    stopGlide();
+    stopFollow();
     clearPrecision(false);mark.hidden=true;
     marker.hidden=true;
     clearSecondary();
@@ -588,7 +634,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   const views=new Map();
   function remember(){
     if(!meta?.viewId)return;
-    stopPan();
+    stopPan();stopFollow();
     if(work.classList.contains('split-dragging'))$('#bar').dispatchEvent(new Event('seamcancel'));
     if(scrubbed){
       const from=plane.style.transform;
@@ -607,7 +653,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function reset(clear=true){
     if(clear)views.clear();
-    stopPan();scrubbed=false;delete split.dataset.zoom;
+    stopPan();stopFollow();scrubbed=false;delete split.dataset.zoom;
     cancelFollow();
     cancel();zoom=1;x=y=0;meta=null;px=py=.5;
     stopAspectMotion();work.style.removeProperty('--frame-aspect');
@@ -681,6 +727,43 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       s.glide={velocity:s.velocity*.75,gain:s.edge?wheelGain(s.velocity):5,time:now,until:now+760};
       if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
     }
+  }
+  let glideFrame=0,glide;
+  function stopGlide(){
+    cancelAnimationFrame(glideFrame);glideFrame=0;glide=null;
+    delete track.dataset.glide;
+  }
+  function edgeGlide(e){
+    const r=track.getBoundingClientRect();
+    const x=edgeSpeed(e.clientX-r.left,r.width),y=edgeSpeed(e.clientY-r.top,r.height);
+    if(!x&&!y)return stopGlide();
+    const now=performance.now();
+    if(!glide)glide={at:now};
+    if(Math.sign(y)!==Math.sign(glide.y)||Math.abs(y)<.7)glide.wheelAt=now+350;
+    Object.assign(glide,{x,y});
+    track.dataset.glide=Math.abs(x)>Math.abs(y)?'vertical':'horizontal';
+    track.style.setProperty('--glide-x',(x?x<0?0:r.width:e.clientX-r.left)+'px');
+    track.style.setProperty('--glide-y',(y?y<0?0:r.height:e.clientY-r.top)+'px');
+    if(!glideFrame)glideFrame=requestAnimationFrame(glideStep);
+  }
+  function glideStep(now){
+    glideFrame=0;
+    if(!glide||!held||origin!==track||!drag||fingers.size!==1)return stopGlide();
+    if(!authorized()||document.hidden)return cancel();
+    const dt=Math.max(0,Math.min(48,now-glide.at));
+    glide.at=now;
+    if(drag.ready){
+      const [,,w,h]=meta.client||[0,0,...meta.size];
+      const next={x:clamp(drag.next.x+glide.x*dt*.52/w,1),
+        y:clamp(drag.next.y+glide.y*dt*.52/h,1)};
+      if(next.x!==drag.next.x||next.y!==drag.next.y)dragTo(next);
+      if(glide&&capabilities().dragWheel&&Math.abs(glide.y)>=.7&&now>=glide.wheelAt&&
+          next.y===(glide.y<0?0:1)){
+        send('wheel',null,{...next,gestureId:drag.gestureId,wheelDelta:-Math.sign(glide.y)*24});
+        glide.wheelAt=now+130;
+      }
+    }
+    if(glide)glideFrame=requestAnimationFrame(glideStep);
   }
   function dragTo(next){
     if(!authorized()||!capabilities().sustainedMouse)return cancel();
@@ -864,9 +947,9 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const delta=pointerDelta(dx,dy,e.timeStamp-old.timeStamp,w,h,zoom,displayZoom());
       const travel={x:(drag?.next?.x??px)+delta.x,y:(drag?.next?.y??py)+delta.y};
       const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
-      if(held)return dragTo(next);
+      if(held){if(origin===track)edgeGlide(e);return dragTo(next)}
       if(!send('move',null,next,[px,py]))return;
-      trackPointer(next,travel);
+      trackPointer(next,travel,e.timeStamp);
       aimPrecision(delta.distance,delta.velocity,e.timeStamp);
       if(!meta.overlay){
         marker.hidden=false;clearTimeout(fade);
@@ -927,6 +1010,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   reduceMotion.addEventListener('change',stopScroll);
   split.addEventListener('pointerdown',e=>{if(e.isPrimary&&e.button===0)cancel()});
   function resizeView(){
+    stopFollow();
     if(aspectMotion)return;
     if(fingers.size||drag)cancel();
     if(followed&&!transition){
@@ -1035,7 +1119,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const row=$('#bar').getBoundingClientRect(),bounds=page.getBoundingClientRect();
     if(!row.width||page.classList.contains('landing')||fullscreen())return;
     const wide=isHorizontalSplit(deck);
-    const top=wide?deck.getBoundingClientRect().top:row.top;
+    const top=row.top;
     // If the app rail and a window row cannot both fit above the dock,
     // let the picker use the full control area instead of clipping the row.
     const dockHeight=dockRow.offsetHeight;
@@ -1103,7 +1187,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const animations=[];
     const run=activeMotion={child,parent,animations};
     if(reduced.matches||!child.animate){finishMotion();return}
-    clipSheets(...(parent?[parent,child]:[child]));
+    // A single vertical sheet keeps its own rounded silhouette while moving.
+    // Stack clipping is only needed for nested/horizontal choreography.
+    if(parent||axis==='X')clipSheets(...(parent?[parent,child]:[child]));
     child.style.zIndex='23';
     const pull=gesture?.axis==='y';
     const samples=spring(start,end,gesture?.velocity||0,duration,pull?520:420,pull?42:38);
@@ -1447,8 +1533,18 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       flight?.cancel();flight=null;
       measureDeck();
     };
-    if(reduced.matches||!isHorizontalSplit(deck)){
-      finish();return;
+    if(reduced.matches){finish();return}
+    const timing={duration:340,easing:'cubic-bezier(.22,.72,.18,1)',
+      direction:enter?'normal':'reverse',fill:'both'};
+    if(!isHorizontalSplit(deck)){
+      const stage=$('#stage'),style=getComputedStyle(stage);
+      const start={width:style.width,height:style.height,marginTop:'0px',borderRadius:style.borderRadius};
+      const end={width:deck.clientWidth+'px',height:deck.clientHeight+'px',
+        marginTop:'-'+getComputedStyle(deck).paddingTop,borderRadius:'0px'};
+      deck.setAttribute('data-flight','');
+      flight=stage.animate([start,end],timing);
+      flight.onfinish=finish;
+      return;
     }
     // Keep the right column at its natural width as it leaves the viewport.
     // The video is fitted by the same ResizeObserver as a live divider drag.
@@ -1458,14 +1554,17 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const end={gridTemplateColumns:deck.clientWidth+'px '+right+'px',paddingLeft:'0px',
       paddingRight:'0px',paddingTop:'0px'};
     deck.setAttribute('data-flight','');
-    flight=deck.animate([start,end],{duration:340,easing:'cubic-bezier(.22,.72,.18,1)',
-      direction:enter?'normal':'reverse',fill:'both'});
+    flight=deck.animate([start,end],timing);
     flight.onfinish=finish;
   }
   deck.addEventListener('expandview',e=>{
     restoreScale=e.detail;
     transition(true);
   });
+  $('#fullscreenEnter').onclick=()=>{
+    if(page.matches('.landing,:fullscreen,.immersive')||flight)return;
+    deck.dispatchEvent(new CustomEvent('expandview',{detail:()=>{}}));
+  };
   $('#exitFull').onclick=()=>{
     expand(false);
     if(!editor.inert)keyboard.toggle(false);

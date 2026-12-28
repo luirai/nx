@@ -239,6 +239,14 @@
 <link rel="stylesheet" href="./tokens.css?v=__NXV__" integrity="sha256-__SRI_tokens.css__"><link rel="stylesheet" href="./mobile.css?v=__NXV__" integrity="sha256-__SRI_mobile.css__">
 <main id="screen" class="landing" hidden>
   <canvas id="seamScenery" aria-hidden="true" hidden></canvas>
+      <div class="pair-camera" id="pairCamera" hidden>
+        <video id="scanPreview" playsinline muted></video>
+        <div class="scan-frame" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <div class="scan-fallback" id="scanFallback">
+          <button id="startScan" type="button"><i data-icon="scan"></i><span>开启相机</span></button>
+        </div>
+        <p id="scanMessage" class="sr-only" hidden></p>
+      </div>
   <div class="workspace">
     <header class="c-top">
       <button id="home" data-open="connectionSheet" aria-label="电脑与连接" aria-expanded="false" aria-controls="connectionSheet"><svg id="nx-brand" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">
@@ -258,7 +266,7 @@
       </button>
     </header>
     <section id="windowHome" aria-labelledby="appsTitle">
-      <div id="homeGrip" aria-hidden="true"><svg viewBox="0 0 28 14"><path d="M2 7 Q14 7 26 7"/></svg></div>
+      <div id="homeGrip" aria-hidden="true"><svg viewBox="0 0 28 14"><path d="M5 7 Q14 7 23 7"/></svg></div>
       <div id="appList">
         <div class="list-head">
           <h2 id="appsTitle">应用窗口</h2>
@@ -292,8 +300,9 @@
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
         <button class="icon-button seam-tool" type="button" id="seamFiles" data-open="filesSheet" aria-controls="filesSheet" aria-expanded="false" aria-label="附件"><i data-icon="fileAdd"></i></button>
         <button class="icon-button seam-tool" type="button" id="seamKeys" aria-controls="quickBar" aria-expanded="false" aria-label="快捷键"><i data-icon="shortcuts"></i></button>
+        <button class="icon-button seam-tool" type="button" id="fullscreenEnter" aria-label="全屏"><i data-icon="full"></i></button>
         <div id="splitControl">
-          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas><svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M2 7 Q14 7 26 7"/></svg></div>
+          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas><svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M5 7 Q14 7 23 7"/></svg></div>
         </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
@@ -329,14 +338,13 @@
   <div class="sheet-backdrop" hidden></div>
   <div id="sheetStack">
   <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowTitle" hidden>
-    <div class="sh-handle"><svg aria-hidden="true" viewBox="0 0 28 14"><path d="M2 7 Q14 7 26 7"/></svg></div>
+    <div class="sh-handle"><svg aria-hidden="true" viewBox="0 0 28 14"><path d="M5 7 Q14 7 23 7"/></svg></div>
     <header class="sh-head window-actions">
       <h2 id="windowTitle">选择窗口</h2>
       <button class="icon-button" id="refresh" aria-label="刷新窗口列表"><i data-icon="refresh"></i></button>
       <button class="sheet-dismiss" data-close aria-label="关闭">关闭</button>
     </header>
     <div class="sh-body" id="choices"></div>
-    <input id="windowSearch" type="text" role="searchbox" inputmode="search" enterkeyhint="search" autocomplete="off" aria-label="搜索窗口" placeholder="搜窗口…">
   </section>
   <section class="overlay-sheet" id="filesSheet" role="dialog" aria-modal="true" aria-label="附件" hidden>
     <div class="sh-handle"></div>
@@ -386,13 +394,14 @@
       </div>
       <div class="section-label">间隙氛围</div>
       <div id="ambience" role="radiogroup" aria-label="间隙氛围">
-        <button type="button" role="radio" data-value="stars" aria-checked="true">星穹</button>
-        <button type="button" role="radio" data-value="snow" aria-checked="false" tabindex="-1">微雪</button>
-        <button type="button" role="radio" data-value="rain" aria-checked="false" tabindex="-1">微雨</button>
-        <button type="button" role="radio" data-value="fireflies" aria-checked="false" tabindex="-1">流萤</button>
-        <button type="button" role="radio" data-value="aurora" aria-checked="false" tabindex="-1">极光</button>
-        <button type="button" role="radio" data-value="petals" aria-checked="false" tabindex="-1">轻瓣</button>
-        <button type="button" role="radio" data-value="clean" aria-checked="false" tabindex="-1">纯净</button>
+        <button type="button" role="radio" data-value="clean" aria-checked="false" tabindex="-1"><span class="ambience-name">纯净</span></button>
+        <button type="button" role="radio" data-value="stars" aria-checked="true"><span class="ambience-name">星穹</span></button>
+        <button type="button" role="radio" data-value="snow" aria-checked="false" tabindex="-1"><span class="ambience-name">微雪</span></button>
+        <button type="button" role="radio" data-value="rain" aria-checked="false" tabindex="-1"><span class="ambience-name">微雨</span></button>
+        <button type="button" role="radio" data-value="fireflies" aria-checked="false" tabindex="-1"><span class="ambience-name">流萤</span></button>
+        <button type="button" role="radio" data-value="aurora" aria-checked="false" tabindex="-1"><span class="ambience-name">极光</span></button>
+        <button type="button" role="radio" data-value="petals" aria-checked="false" tabindex="-1"><span class="ambience-name">轻瓣</span></button>
+        <button type="button" role="radio" data-value="nebula" aria-checked="false" tabindex="-1"><span class="ambience-name">星云</span></button>
       </div>
     </div>
   </section>
@@ -418,7 +427,7 @@
       <div class="about-brand">
         <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6.5 22V14.2a4.8 4.8 0 0 1 9.6 0V22M20 13.6l6.4 6.4m0-6.4L20 20" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round"/></svg>
         <strong>nx</strong>
-        <span id="mobileVersion">v0.1.0</span>
+        <span id="mobileVersion">v0.1.1</span>
       </div>
       <a class="settings-row" href="https://github.com/luirai/nx/releases" target="_blank" rel="noopener noreferrer">版本与更新<span class="settings-value">发布记录 ↗</span></a>
       <a class="settings-row" href="https://github.com/luirai/nx" target="_blank" rel="noopener noreferrer">项目主页<span class="settings-value">GitHub ↗</span></a>
@@ -437,15 +446,11 @@
   <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="pairTitle">添加电脑</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
-    <div class="sh-body sheet-content">
-      <p>扫描电脑端「远程连接」中的二维码，或粘贴配对链接。</p>
-      <video id="scanPreview" playsinline muted hidden></video>
-      <button class="btn-brand" id="startScan" hidden><span>打开相机</span></button>
+    <div class="sh-body sheet-content pair-sheet-body">
       <form class="scan-form" id="scanForm">
         <input id="pairLink" type="url" aria-label="配对链接" placeholder="粘贴配对链接" autocomplete="off" required>
-        <button class="btn-soft">配对</button>
+        <button class="btn-brand" id="pairSubmit" type="submit"><span>配对</span></button>
       </form>
-      <p id="scanMessage" class="sr-only" hidden></p>
     </div>
   </section>
     <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
@@ -484,6 +489,11 @@
   </div>
   <input id="fileInput" type="file" multiple hidden>
   <div id="island">
+    <div id="searchCapsule" aria-hidden="true">
+      <i data-icon="search"></i>
+      <input id="windowSearch" type="text" role="searchbox" inputmode="search" enterkeyhint="search" autocomplete="off" aria-label="搜索窗口" placeholder="搜窗口…">
+      <button id="searchClose" type="button" aria-label="关闭搜索"><i data-icon="close"></i></button>
+    </div>
     <div id="islandShape" aria-hidden="true">
     </div>
     <button id="dynamicPill" type="button" hidden></button>

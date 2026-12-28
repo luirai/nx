@@ -1985,7 +1985,10 @@ impl State {
                 active.gesture = Some(token.into());
                 receipt.set("gestureId", Json::from(token));
             } else if let Some(token) = &active.gesture {
-                if kind != "move" || message.str_at("gestureId") != Some(token) {
+                let edge_scroll = kind == "wheel"
+                    && message.int_at("wheelDelta").is_some_and(|v| matches!(v, -24 | 24))
+                    && message.get("axis").is_none();
+                if (kind != "move" && !edge_scroll) || message.str_at("gestureId") != Some(token) {
                     return Err(denied.into());
                 }
             }
@@ -2625,9 +2628,9 @@ impl MediaChannels {
         channels
     }
 
-    pub(crate) fn tray_catalogue(&self) -> Vec<Json> {
+    pub(crate) fn tray_catalogue(&self, shown: &[WindowId]) -> Vec<Json> {
         let backend = self.lock().backend.clone();
-        self.continuity.tray_catalogue(backend.as_ref())
+        self.continuity.tray_catalogue_for(backend.as_ref(), Some(shown))
     }
 
     /// Local, read-only hook for an attached desktop debugger. Never exposed

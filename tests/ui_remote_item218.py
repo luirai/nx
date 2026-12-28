@@ -452,7 +452,7 @@ def appearance(browser, folder=None):
             page.locator('[data-open=aboutSheet]').tap()
             expect(page.locator('#aboutSheet .about-brand strong')).to_have_text('nx')
             expect(page.locator('#aboutSheet a').last).to_have_attribute('href','https://github.com/luirai/nx')
-            expect(page.locator('#aboutSheet #mobileVersion')).to_have_text('v0.1.0')
+            expect(page.locator('#aboutSheet #mobileVersion')).to_have_text('v0.1.1')
             capture('21-about-subpage')
             page.locator('#aboutSheet [data-back]').tap()
             page.locator('#overlaySheet [data-back]').tap()

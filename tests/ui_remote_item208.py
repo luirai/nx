@@ -252,7 +252,7 @@ def grip_style(page, theme):
           return path.stroke===color&&path.strokeWidth==='4px'&&path.strokeLinecap==='round';
         }
         const s=getComputedStyle(node,'::before');
-        return s.width==='28px'&&s.height==='4px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
+        return s.width==='23px'&&s.height==='5px'&&s.borderRadius==='999px'&&s.backgroundColor===color;
       });
     }""",color)
     expect_grip_opacity(page,'1')

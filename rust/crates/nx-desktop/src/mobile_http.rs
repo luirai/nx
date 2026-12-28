@@ -397,23 +397,10 @@ impl ChannelAuth {
 }
 
 fn visible_status(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, write: bool) -> Json {
-    let mut status = snapshot(mobile, &desktop.snapshot(), now);
     // A read-only pairing grants quota access without free-form nicknames.
-    // Apply this projection after computing the shared switch revision.
-    if !write {
-        let mut current = None;
-        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-            for (index, row) in rows.iter_mut().enumerate() {
-                let name = format!("{} 号", index + 1);
-                row.set("name", name.as_str().into());
-                if row.bool_at("current") == Some(true) { current = Some(name); }
-            }
-        }
-        if let (Some(row), Some(name)) = (status.get_mut("current"), current) {
-            row.set("name", name.into());
-        }
-    }
-    status
+    // Its projection still uses a readable, domain-free email prefix so the
+    // phone can tell accounts apart without exposing a mailbox or alias.
+    snapshot_with(mobile, &desktop.snapshot(), now, write)
 }
 
 pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, auth: &ChannelAuth) -> Json {
@@ -440,15 +427,24 @@ fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<
         items.into_iter().partition(|item| item.id.is_display());
     let mut ids = Vec::new();
     let mut rows = Vec::new();
-    for entry in windows.into_iter().take(12) {
-        ids.push(entry.id);
+    // Reserve room for status, displays and tray metadata. Artwork has its
+    // own budget and must not determine which applications can be searched.
+    let mut room = 14 * 1024usize;
+    for entry in windows.into_iter().take(48) {
         let title: String = entry.title.chars().take(96).collect();
-        rows.push(Json::object([
+        let row = Json::object([
             ("id", Json::from(window_id(entry.id))),
             ("label", Json::from(title.as_str())),
             ("kind", Json::from("window")),
             ("title", Json::from(title)),
-        ]));
+        ]);
+        let cost = row.to_bytes().map_or(usize::MAX, |b| b.len() + 48);
+        if cost > room {
+            continue;
+        }
+        room -= cost;
+        ids.push(entry.id);
+        rows.push(row);
     }
     for entry in displays.into_iter().take(8) {
         let title: String = entry.title.chars().take(64).collect();
@@ -480,14 +476,16 @@ fn display_catalog_keeps_monitors_out_of_window_icons_and_preserves_window_slots
             },
         });
     }
+    entries[12].title = "ChatGPT".into();
     let (icons, rows) = catalog_rows(entries);
-    assert_eq!(icons.len(), 12);
+    assert_eq!(rows[12].str_at("title"), Some("ChatGPT"));
+    assert_eq!(icons.len(), 13);
     assert!(!icons.iter().any(|id| id.is_display()));
-    assert_eq!(rows.len(), 14);
-    assert_eq!(rows[12].str_at("kind"), Some("display"));
-    assert_eq!(rows[12].get("primary"), Some(&Json::Bool(true)));
-    assert_eq!(rows[13].get("primary"), Some(&Json::Bool(false)));
-    assert_ne!(rows[12].str_at("id"), rows[13].str_at("id"));
+    assert_eq!(rows.len(), 15);
+    assert_eq!(rows[13].str_at("kind"), Some("display"));
+    assert_eq!(rows[13].get("primary"), Some(&Json::Bool(true)));
+    assert_eq!(rows[14].get("primary"), Some(&Json::Bool(false)));
+    assert_ne!(rows[13].str_at("id"), rows[14].str_at("id"));
 }
 
 fn png_edge(png: &[u8]) -> Option<u32> {
@@ -562,7 +560,7 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
             let mut names = Vec::new();
             let mut large = Vec::new();
             let mut names_pending = false;
-            for details in nx_win::in_process::window_details(_ids) {
+            for details in nx_win::in_process::window_details(_ids.clone()) {
                 icons.push(details.png);
                 names.push(details.app);
                 names_pending |= details.label_pending;
@@ -577,13 +575,13 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
                 });
             list.set("iconsPending", Json::Bool(pending));
             if let Some(media) = media {
-                add_tray_details(list, media.tray_catalogue());
+                add_tray_details(list, media.tray_catalogue(&_ids));
             }
             art.publish(list, &large);
             add_window_details(list, icons, names, large);
         }
     } else if let Some(media) = media {
-        add_tray_details(list, media.tray_catalogue());
+        add_tray_details(list, media.tray_catalogue(&[]));
     }
 }
 
@@ -1865,16 +1863,38 @@ fn compact_revision(value: &mut Json) {
         }
     }
 }
-// Never derive the display label from the action id, email or a path.
-fn display_name(account: &Json, index: usize) -> String {
+// A readable, domain-free account label. Custom aliases win when they are
+// safe; otherwise the email local part is shortened to a readable prefix and
+// never includes the domain or a reversible hash.
+fn masked_email_name(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or_default().trim();
+    let mut prefix: String = local
+        .chars()
+        .filter(|c| c.is_alphanumeric() || "._-+".contains(*c))
+        .take(12)
+        .collect();
+    while prefix.ends_with(['.', '_', '-', '+']) {
+        prefix.pop();
+    }
+    if prefix.is_empty() {
+        return "账号".into();
+    }
+    format!("{prefix}...")
+}
+
+// Never derive the display label from the action id, a path or an unsafe
+// free-form alias. Read-only channels skip aliases altogether.
+fn display_name(account: &Json, allow_alias: bool) -> String {
     let alias = account.str_at("alias").unwrap_or_default().trim();
-    if !alias.is_empty() && alias.chars().all(|c| c.is_alphanumeric()
+    if allow_alias
+        && !alias.is_empty()
+        && alias.chars().all(|c| c.is_alphanumeric()
         || " ._-·()（）".contains(c)) && !alias.to_ascii_lowercase().starts_with("bearer ")
         && alias.chars().count() <= 24
     {
         alias.to_owned()
     } else {
-        format!("{} 号", index + 1)
+        masked_email_name(account.str_at("email").unwrap_or_default())
     }
 }
 
@@ -2082,6 +2102,10 @@ fn plan_label(plan: &str) -> &'static str {
 }
 
 pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
+    snapshot_with(mobile, source, now, true)
+}
+
+fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool) -> Json {
     let current_email = source.str_at("current").unwrap_or("");
     let current_id = mobile.id(current_email);
     let accounts: Vec<_> = source
@@ -2089,8 +2113,7 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
         .and_then(Json::as_array)
         .unwrap_or_default()
         .iter()
-        .enumerate()
-        .filter_map(|(index, account)| {
+        .filter_map(|account| {
             let email = account.str_at("email")?;
             let windows: Vec<_> = account
                 .get("windows")
@@ -2144,7 +2167,7 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
                     "accountRef",
                     ledger::account_ref(&mobile.key, account, email).into(),
                 ),
-                ("name", Json::from(display_name(account, index))),
+                ("name", Json::from(display_name(account, allow_alias))),
                 (
                     "plan",
                     Json::from(plan_label(account.str_at("plan").unwrap_or_default())),
@@ -2445,6 +2468,7 @@ fn dispatch_authenticated(
                             "xButtons",
                             "horizontalWheel",
                             "fineWheel",
+                            "dragWheel",
                             "multiClick",
                         ]
                         .into_iter()
@@ -2534,7 +2558,7 @@ fn dispatch_authenticated(
             if snapshot(mobile, &source, now).int_at("revision") != Some(revision) {
                 return Response::error(409);
             }
-            let Some((index, row)) = source
+            let Some((_index, row)) = source
                 .get("accounts")
                 .and_then(Json::as_array)
                 .unwrap_or_default()
@@ -2556,7 +2580,7 @@ fn dispatch_authenticated(
                         "alreadyCurrent",
                         Json::Bool(outcome.bool_at("already_current") == Some(true)),
                     ),
-                    ("target", Json::from(display_name(row, index))),
+                    ("target", Json::from(display_name(row, true))),
                     (
                         "switching",
                         Json::object([
@@ -2565,7 +2589,7 @@ fn dispatch_authenticated(
                             (
                                 "target",
                                 if accepted {
-                                    Json::from(display_name(row, index))
+                                    Json::from(display_name(row, true))
                                 } else {
                                     Json::Null
                                 },
@@ -2914,6 +2938,44 @@ fn mobile_alias_and_resume_are_projected() {
     assert_eq!(latest.int_at("done"),Some(2));
     assert_eq!(latest.int_at("updatedAt"),Some(123));
     assert!(!result.to_compact().unwrap().contains("secret"));
+}
+
+#[test]
+fn account_names_use_readable_masked_email_prefixes() {
+    let source = Json::parse_bytes(
+        br#"{"accounts":[{"email":"burners.put@example.invalid"},{"email":"amazlulu@example.invalid","alias":"amazlulu"},{"email":"alpha@example.invalid","alias":"private@example.invalid"}],"current":"burners.put@example.invalid"}"#,
+    )
+    .unwrap();
+    let result = snapshot(&mut Mobile::new([12; 32]), &source, 250);
+    let names: Vec<_> = result
+        .get("accounts")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.str_at("name").unwrap())
+        .collect();
+    assert_eq!(names, ["burners.put...", "amazlulu", "alpha..."]);
+    let text = result.to_compact().unwrap();
+    assert!(!text.contains("example.invalid"));
+    assert!(!text.contains(" 号"));
+
+    let read_only = snapshot_with(&mut Mobile::new([12; 32]), &source, 250, false);
+    let readonly_names: Vec<_> = read_only
+        .get("accounts")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.str_at("name").unwrap())
+        .collect();
+    assert_eq!(
+        readonly_names,
+        ["burners.put...", "amazlulu...", "alpha..."]
+    );
+    let text = read_only.to_compact().unwrap();
+    assert!(!text.contains("example.invalid"));
+    assert!(!text.contains("private"));
 }
 
 #[test]

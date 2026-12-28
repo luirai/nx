@@ -47,7 +47,10 @@ const NON_INTERACTIVE_STYLES: i32 = 0x80 /* WS_EX_TOOLWINDOW */ | 0x0800_0000 /*
 
 fn visible_application(visible: bool, style: i32, cloaked: bool, bounds: [i32; 4]) -> bool {
     let [left, top, right, bottom] = bounds;
-    visible && style & NON_INTERACTIVE_STYLES == 0 && !cloaked && right > left && bottom > top
+    const WS_EX_APPWINDOW: i32 = 0x0004_0000;
+    let interactive = style & NON_INTERACTIVE_STYLES == 0
+        || (style & WS_EX_APPWINDOW != 0 && style & 0x0800_0000 == 0);
+    visible && interactive && !cloaked && right > left && bottom > top
 }
 
 fn shell_overlay(class: &str, title: &str, image: Option<&str>) -> bool {
@@ -265,6 +268,12 @@ fn catalogue_rejects_hidden_cloaked_small_and_non_interactive_windows() {
     assert!(!visible_application(false, 0, false, normal));
     assert!(!visible_application(true, 0, true, normal));
     assert!(!visible_application(true, 0x80, false, normal));
+    assert!(visible_application(true, 0x40080, false, normal));
+    assert!(!visible_application(true, 0x40080, true, normal));
+    assert!(!visible_application(true, 0x0804_0080, false, normal));
+    for class in ["Chrome_WidgetWin_1", "ApplicationFrameWindow", "Windows.UI.Core.CoreWindow"] {
+        assert!(!shell_overlay(class, "ChatGPT", Some(r"C:\WindowsApps\OpenAI.ChatGPT\ChatGPT.exe")));
+    }
     assert!(!visible_application(true, 0x0800_0000, false, normal));
     assert!(!visible_application(true, 0, false, [0; 4]));
 }

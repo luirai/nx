@@ -237,7 +237,7 @@ def assert_search_closed(page, sheet):
 BAR_STYLE = """(node, pseudo) => {
   if(node.id==='split'){
     const lip=node.querySelector('#seamMouth'),path=lip.querySelector('path'),r=lip.getBoundingClientRect();
-    return [r.width,r.height*4/14,'999px',getComputedStyle(path).stroke,getComputedStyle(lip).opacity];
+    return [r.width*23/28,r.height*5/14,'999px',getComputedStyle(path).stroke,getComputedStyle(lip).opacity];
   }
   const s=getComputedStyle(node,pseudo);
   return [parseFloat(s.width),parseFloat(s.height),s.borderRadius,s.backgroundColor,s.opacity];
@@ -252,7 +252,7 @@ def wait_bar(page, selector, width, height, *, minimum=False):
     return page.wait_for_function("""([selector, width, height, minimum])=>{
       if(selector==='#split'){
         const r=document.querySelector('#split #seamMouth').getBoundingClientRect();
-        return !seamMouth.getAnimations().length&&Math.abs(r.width-width)<.05&&Math.abs(r.height*4/14-height)<.05;
+        return !seamMouth.getAnimations().length&&Math.abs(r.width*23/28-width)<.05&&Math.abs(r.height*5/14-height)<.05;
       }
       const s=getComputedStyle(document.querySelector(selector),'::before');
       const w=parseFloat(s.width),h=parseFloat(s.height);
@@ -266,13 +266,13 @@ def check_bar_morph(page, take_shots):
     lids = page.locator('.seam-eyes-lids')
     expect(page.locator('#plane canvas')).to_be_visible()
     settle(page.locator('#bar'))
-    wait_bar(page, '#split', 28, 4)
+    wait_bar(page, '#split', 23, 5)
     assert page.locator('#split #seamMouth path').evaluate("""path=>{
       const ink=path.getBBox(),stroke=parseFloat(getComputedStyle(path).strokeWidth);
-      return ink.width+stroke===28&&ink.height+stroke===4&&getComputedStyle(path).strokeLinecap==='round';
+      return ink.width+stroke===23&&ink.height+stroke===5&&getComputedStyle(path).strokeLinecap==='round';
     }""")
     base = bar_style(page, '#inputBar #pick', '::after')
-    assert base[:3] == [28, 4, '999px'] and bar_style(page, '#split') == base
+    assert base[:3] == [23, 5, '999px'] and bar_style(page, '#split') == base
     photos = [shoot(page)] if take_shots else []
     touch = touch_points(page)
     box = split.bounding_box()
@@ -286,7 +286,7 @@ def check_bar_morph(page, take_shots):
         photos.append(shoot(page))
     touch('Move', (x, y))
     touch('End')
-    wait_bar(page, '#split', 28, 4)
+    wait_bar(page, '#split', 23, 5)
     assert bar_style(page, '#split') == base
 
     # The local grip pulse stays anchored to the separator.
@@ -320,7 +320,7 @@ def check_bar_morph(page, take_shots):
 
     expect(pill).to_be_hidden()
     settle(shape)
-    wait_bar(page, '#split', 28, 4)
+    wait_bar(page, '#split', 23, 5)
 
     assert page.evaluate("showTestPill('项目文档有新通知','window', true)")
     expect(page.locator('#seamEyes')).to_have_class('is-visible')
@@ -339,9 +339,9 @@ def check_bar_morph(page, take_shots):
     pill.tap()
     assert page.evaluate('window.pillActivations') == 1
     expect(pill).to_be_hidden()
-    wait_bar(page, '#split', 28, 4)
+    wait_bar(page, '#split', 23, 5)
     assert bar_style(page, '#split') == base
-    print('Bar rest 28x4, press 38x5.5, drag 56x7, adaptive pill; expiry, swipe and tap verified')
+    print('Bar rest 23x5, press 38x5.5, drag 56x7, adaptive pill; expiry, swipe and tap verified')
     return photos
 
 
@@ -1866,12 +1866,12 @@ def check_island_morph(browser):
                     assert sample['ink'] == ink and sample['opacity'] == '1' and not sample['second'], sample
                     assert abs(sample['x']-195)<.1 and abs(sample['y']-samples[0]['y'])<.1, sample
                 if opening:
-                    assert samples[0]['w'] == 28 and samples[0]['h'] == 4
+                    assert samples[0]['w'] == 23 and samples[0]['h'] == 5
                     assert all(s['inset']>0 for s in samples[9:])
                     assert 0 < float(samples[10]['content']) < float(samples[15]['content']) < 1
                     assert 1.014 < max(s['w'] for s in samples)/samples[-1]['w'] < 1.021
                 else:
-                    assert samples[-1]['w'] < 28.2 and samples[-1]['h'] < 4.2
+                    assert samples[-1]['w'] < 23.2 and samples[-1]['h'] < 5.2
                     expect(page.locator('#seamMouth')).to_be_visible()
                 settle(island)
         assert not errors, errors
@@ -1939,7 +1939,7 @@ def check_notification_island(browser, output=None):
         island = page.locator('#island')
         shape = page.locator('#islandShape')
         path = page.locator('#seamMouth path')
-        wait_bar(page, '#split', 28, 4)
+        wait_bar(page, '#split', 23, 5)
         expect(pill).to_be_hidden()
         photos = {'light': [], 'dark': []}
 

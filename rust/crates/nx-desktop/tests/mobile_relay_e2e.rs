@@ -1005,7 +1005,7 @@ fn http_rejection_matrix_and_assets() {
     manifest.write(&mut wire, Mode::Private).unwrap();
     assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json"));
     let manifest = Json::parse_bytes(&manifest.body).unwrap();
-    assert_eq!(manifest.str_at("name"), Some("ChatGPTnx"));
+    assert_eq!(manifest.str_at("name"), Some("nx"));
     assert_eq!(manifest.str_at("short_name"), Some("nx"));
     assert_eq!(manifest.str_at("display"), Some("standalone"));
     assert_eq!(manifest.str_at("start_url"), Some("/"));
@@ -1597,7 +1597,7 @@ mod relay {
                     let windows = row.get("windows").unwrap().as_array().unwrap();
                     assert_eq!(windows.len(), 2);
                     if csrf.is_some() {
-                        assert_eq!(row.str_at("name"), expected.str_at("name"));
+                        assert_eq!(row.str_at("name"), Some(format!("person{i}...").as_str()));
                     }
                     for (w, minutes) in windows.iter().zip([300, 10080]) {
                         assert_eq!(w.number_at("remaining"), Some(87.7));
@@ -1756,13 +1756,17 @@ mod relay {
             assert_eq!(current.str_at("id"), rows[0].str_at("id"));
             assert_eq!(current.str_at("name"), rows[0].str_at("name"));
             assert_eq!(current.get("windows"), rows[0].get("windows"));
-            for field in ["id", "accountRef", "name"] {
+            for field in ["id", "accountRef"] {
                 let values: std::collections::HashSet<_> =
                     rows.iter().filter_map(|row| row.str_at(field)).collect();
                 assert_eq!(values.len(), pool);
                 assert!(!values.contains(""));
             }
-            for row in rows {
+            // Native ledger responses omit candidate labels under the relay cap.
+            for (i, row) in rows.iter().enumerate() {
+                let compact = pool == 128 && i != 0;
+                let name = format!("person{i}...");
+                assert_eq!(row.str_at("name"), (!compact).then_some(name.as_str()));
                 assert_eq!(
                     row.int_at("updatedAt").or(status.int_at("capturedAt")),
                     Some(1_798_042_200)
@@ -1774,7 +1778,7 @@ mod relay {
                     assert_eq!(w.int_at("durationMins"), Some(duration));
                     assert_eq!(
                         w.str_at("label"),
-                        Some(if duration == 300 { "5h" } else { "周" })
+                        (!compact).then_some(if duration == 300 { "5h" } else { "周" })
                     );
                     assert_eq!(w.number_at("remaining"), Some(87.7));
                     assert_eq!(w.int_at("resetsAt"), Some(1_798_042_200 + duration * 60));
