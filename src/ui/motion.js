@@ -530,7 +530,7 @@
     if (!frameId) frameId = requestAnimationFrame(frame);
   };
   window.NXMotion = {
-    begin,paint,stop,settlePage:finish,curve:trajectory,enabled:()=>enabled && !preference.matches,
+    begin,paint,stop,settlePage:finish,pageMoving:()=>page!==null,curve:trajectory,enabled:()=>enabled && !preference.matches,
     setEnabled(value) { enabled=!!value; stop(); paintPreference(); }
   };
   preference.addEventListener('change',()=>{ stop(); paintPreference(); });

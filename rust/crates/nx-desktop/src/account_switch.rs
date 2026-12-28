@@ -1497,6 +1497,7 @@ impl StoreSwitchIo {
 
 #[derive(Debug, Clone)]
 struct CrashJournal {
+    first_failure: Json,
     stage: String,
     recovery_needed: bool,
     hashes: BTreeMap<String, String>,
@@ -1506,6 +1507,7 @@ struct CrashJournal {
 impl CrashJournal {
     fn new() -> Self {
         Self {
+            first_failure: Json::Null,
             stage: "preparing".to_owned(),
             recovery_needed: false,
             hashes: BTreeMap::new(),
@@ -1552,6 +1554,7 @@ impl CrashJournal {
         Ok(Self {
             stage,
             recovery_needed,
+            first_failure: document.get("first_failure").cloned().unwrap_or(Json::Null),
             hashes,
             history,
         })
@@ -1560,6 +1563,7 @@ impl CrashJournal {
     fn to_json(&self) -> Json {
         Json::object([
             ("version", Json::Int(JOURNAL_VERSION)),
+            ("first_failure", self.first_failure.clone()),
             ("stage", Json::from(self.stage.clone())),
             ("recovery_needed", Json::Bool(self.recovery_needed)),
             ("hashes", map_json(&self.hashes)),
@@ -1586,6 +1590,17 @@ impl CrashJournal {
             None => "missing".to_owned(),
         };
         self.hashes.insert(key.to_owned(), value);
+    }
+
+    fn remember(&mut self, code: &'static str) {
+        if self.first_failure == Json::Null {
+            let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            self.first_failure = Json::object([
+                ("stage", Json::from(self.stage.clone())),
+                ("category", Json::from(code)),
+                ("at", Json::Int(at as i64)),
+            ]);
+        }
     }
 
     fn record(&mut self, stage: &str, recovery_needed: bool) -> Json {
@@ -1762,8 +1777,10 @@ fn update_journal(
     stage: &str,
     recovery_needed: bool,
 ) -> Result<(), String> {
-    let document = journal.record(stage, recovery_needed);
-    io.write_journal(store, &document)
+    let mut next = journal.clone();
+    io.write_journal(store, &next.record(stage, recovery_needed))?;
+    *journal = next;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2536,6 +2553,12 @@ impl<'a> AccountSwitch<'a> {
                         }
                     }
                 }
+                if request.task_continuation {
+                    crate::desktop_resume::pending_turn::save(
+                        &self.store.data_dir().join("pending-desktop-turns.json"),
+                        &desktop_turns, now,
+                    ).map_err(|_| SwitchFailure::new("continuation_store_failed", "pending turns unavailable"))?;
+                }
                 self.report(SwitchStage::StoppingDesktop);
                 request.mark_timing("desktop_stop_started");
                 if let Err(error) = self.process.stop_desktop() {
@@ -3064,6 +3087,12 @@ impl<'a> AccountSwitch<'a> {
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
                 let events = request.events.as_deref().unwrap_or(&[]);
                 let source_events = request.source_events.as_deref();
+                let pending = self.store.data_dir().join("pending-desktop-turns.json");
+                if desktop_restarted && request.task_continuation {
+                    crate::desktop_resume::pending_turn::recover(
+                        &pending, self.store.codex_home(), &mut desktop_turns, &baseline_sha, now as i64,
+                    );
+                }
                 let before_sha = baseline_sha.clone();
                 let commit = store.transaction(now, |store| {
                     let legacy = store
@@ -3129,7 +3158,10 @@ impl<'a> AccountSwitch<'a> {
                     result
                 });
                 let fact = match commit {
-                    Ok(fact) => fact,
+                    Ok(fact) => {
+                        let _ = std::fs::remove_file(&pending);
+                        fact
+                    },
                     Err(error) => {
                         return Err(SwitchFailure::new("commit_failed", error.to_string()))
                     }
@@ -3160,7 +3192,13 @@ impl<'a> AccountSwitch<'a> {
 
         let mut failure = match outcome {
             Ok(outcome) => return Ok(outcome),
-            Err(failure) if failure.recovery_needed => return Err(failure),
+            Err(failure) if failure.recovery_needed => {
+                journal.remember(failure.code);
+                // Recovery uses commit_pending to require the durable ledger fact.
+                journal.recovery_needed = true;
+                let _ = self.io.write_journal(self.store, &journal.to_json());
+                return Err(failure);
+            },
             Err(failure) => {
                 if failure.code == "concurrent_mutation" {
                     recovery_needed = true;
@@ -3171,6 +3209,7 @@ impl<'a> AccountSwitch<'a> {
 
         // Any failure after a side effect must roll back in reverse order:
         // confirm writers stopped, workspace, live, prior desktop state.
+        journal.remember(failure.code);
         let mut rollback_failed = false;
         let touched = app_stopped || auth_changed || workspace_changed || launch_attempted;
         if touched {
@@ -3643,6 +3682,7 @@ pub fn restore_projects(
         Ok(())
     })();
     if let Err(mut error) = result {
+        journal.remember(error.code);
         if app_stopped || workspace_changed {
             let mut writers_confirmed = true;
             match owner_switch.desktop_running() {
@@ -3803,4 +3843,18 @@ pub fn migrate_workspace_document(
 pub fn identity_fingerprint(raw: &[u8]) -> Option<(String, String, String)> {
     let identity = credential_identity(raw).ok()?;
     Some((identity.email, identity.account_id, identity.account_key))
+}
+
+#[test]
+fn recovery_retry_keeps_original_category_and_stage() {
+    let mut j = CrashJournal::new();
+    j.record("writers_stopped", false);
+    j.remember("snapshot_failed");
+    let saved = j.record("recovery_needed", true);
+    let mut retry = CrashJournal::from_json(&saved).unwrap();
+    retry.remember("stop_failed");
+    assert_eq!(retry.record("recovery_cleared", false).get("first_failure"), saved.get("first_failure"));
+    assert_eq!(retry.first_failure.str_at("stage"), Some("writers_stopped"));
+    assert_eq!(retry.first_failure.str_at("category"), Some("snapshot_failed"));
+    assert!(retry.first_failure.int_at("at").unwrap()>0);
 }

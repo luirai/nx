@@ -909,6 +909,9 @@ fn pending_switch_recovery_requires_its_durable_fact() {
     assert!(error.recovery_needed);
     let journal = read_journal(&fixture.store).unwrap();
     assert_eq!(journal.str_at("stage"), Some("commit_pending"));
+    let cause = journal.get("first_failure").unwrap().clone();
+    assert_eq!(cause.str_at("category"), Some("journal_failed"));
+    assert_eq!(cause.str_at("stage"), Some("commit_pending"));
     let ledger = fixture.store.data_dir().join("continuation.json");
     let parked = ledger.with_extension("fixture");
     fs::rename(&ledger, &parked).unwrap();
@@ -922,6 +925,7 @@ fn pending_switch_recovery_requires_its_durable_fact() {
     );
     assert!(service.remote_input_paused());
     assert_eq!(read_journal(&fixture.store), Some(journal));
+    assert_eq!(read_journal(&fixture.store).unwrap().get("first_failure"), Some(&cause));
     fs::rename(parked, ledger).unwrap();
     assert_eq!(
         service

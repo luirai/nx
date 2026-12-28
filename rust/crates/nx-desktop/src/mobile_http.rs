@@ -2042,7 +2042,7 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
     }
     // The Web status GET includes csrf and renders the supplied labels.
     // Native ledger reads omit it and derive labels from durationMins and
-    // names from account order. This selects presentation only, not access.
+    // use shortened display names. This selects presentation only, not access.
     let web = input.csrf.is_some();
     for field in ["usage", "lastSwitch", "provider_savings"] {
         if status.get(field) == Some(&Json::Null) {
@@ -2055,7 +2055,14 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
                 continue;
             }
             if !web {
-                account.remove("name");
+                if let Some(name) = account.str_at("name") {
+                    let mut short = String::new();
+                    for c in name.chars() {
+                        if short.len() + c.len_utf8() > 12 { break; }
+                        short.push(c);
+                    }
+                    account.set("name", short.into());
+                }
             }
             if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
                 for window in windows {
@@ -2064,6 +2071,31 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
                     } else if matches!(window.int_at("durationMins"), Some(300 | 10080)) {
                         window.remove("durationMins");
                     }
+                }
+            }
+        }
+    }
+    if !web && status.to_bytes().is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT) {
+        // Preserve distinguishing suffixes when provider snapshots share the frame.
+        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+            for row in rows.iter_mut().filter(|r| r.bool_at("current") != Some(true)) {
+                if let Some(name) = row.str_at("name") {
+                    let short = name.strip_suffix("...").unwrap_or(name);
+                    let label = if short.len() > 8 {
+                        let head: String = short.chars().take(2).collect();
+                        let tail: String = short.chars().rev().take(3).collect();
+                        let suffix: String = tail.chars().rev().collect();
+                        if suffix.bytes().all(|c| c.is_ascii_digit()) {
+                            format!("{head}…{suffix}")
+                        } else if short.is_ascii() {
+                            short[..8].to_owned()
+                        } else {
+                            head
+                        }
+                    } else {
+                        short.to_owned()
+                    };
+                    row.set("name",label.into());
                 }
             }
         }
@@ -3021,6 +3053,13 @@ fn web_aliases_fit_large_pools_without_changing_switch_ids() {
         compact_list_status(&mut inline);
         assert!(inline.to_bytes().unwrap().len() < 16 * 1024);
         assert_eq!(inline.bool_at("accountsDeferred"),Some(true));
+        let native = status_response(&Dispatch {csrf:None, ..input},status.clone());
+        assert_eq!(native.code,200);
+        assert!(native.body.len()<RELAY_STATUS_LIMIT);
+        let native = Json::parse_bytes(&native.body).unwrap();
+        for row in native.get("accounts").unwrap().as_array().unwrap() {
+            assert!(row.str_at("name").unwrap().starts_with("手机工作"));
+        }
         let result = status_response(&input,status.clone());
         assert_eq!(result.code,200);
         let body = Json::parse_bytes(&result.body).unwrap();

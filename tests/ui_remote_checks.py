@@ -467,7 +467,12 @@ CASES = [
         if(!done)requestAnimationFrame(sample);
       }
       // Start at a stationary QR, after the initial page slide has finished.
-      await wait(500);
+      const deadline=performance.now()+3000;
+      do {
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+        if(performance.now()>deadline)throw Error('Remote page entrance did not settle');
+      } while(NXMotion.pageMoving() || document.querySelector('.remote-body').getAnimations()
+          .some(a=>a.playState==='running'&&Number.isFinite(a.effect.getComputedTiming().endTime)));
       sample();
       NXDemo.call=async(method,action,payload)=>{
         const result=await real(method,action,payload);

@@ -521,9 +521,10 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const before=field.offsetHeight,scroll=field.scrollTop;
     growth?.cancel();
     field.style.height='auto';
-    field.style.height=Math.min(92,field.scrollHeight)+'px';
-    const height=field.offsetHeight;
+    const natural=Math.min(92,field.scrollHeight),style=getComputedStyle(field);
+    const height=Math.max(parseFloat(style.minHeight)||0,Math.min(natural,parseFloat(style.maxHeight)||Infinity));
     fieldWidth=field.clientWidth;
+    field.style.height=natural+'px';
     if(animate&&docked()&&before!==height&&!reduced.matches){
       growth=field.animate([{height:before+'px'},{height:height+'px'}],{
         duration:180,easing:'cubic-bezier(.22,.7,.18,1)'

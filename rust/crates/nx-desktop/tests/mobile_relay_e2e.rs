@@ -1596,8 +1596,10 @@ mod relay {
                     }
                     let windows = row.get("windows").unwrap().as_array().unwrap();
                     assert_eq!(windows.len(), 2);
+                    let name = row.str_at("name").unwrap();
+                    assert!(name.starts_with("pe") && name.trim_end_matches("...").ends_with(&i.to_string()), "{name}");
                     if csrf.is_some() {
-                        assert_eq!(row.str_at("name"), Some(format!("person{i}...").as_str()));
+                        assert_eq!(name, format!("person{i}..."));
                     }
                     for (w, minutes) in windows.iter().zip([300, 10080]) {
                         assert_eq!(w.number_at("remaining"), Some(87.7));
@@ -1762,11 +1764,11 @@ mod relay {
                 assert_eq!(values.len(), pool);
                 assert!(!values.contains(""));
             }
-            // Native ledger responses omit candidate labels under the relay cap.
+            // Only redundant window labels are omitted under the relay cap.
             for (i, row) in rows.iter().enumerate() {
                 let compact = pool == 128 && i != 0;
                 let name = format!("person{i}...");
-                assert_eq!(row.str_at("name"), (!compact).then_some(name.as_str()));
+                assert_eq!(row.str_at("name"), Some(name.as_str()));
                 assert_eq!(
                     row.int_at("updatedAt").or(status.int_at("capturedAt")),
                     Some(1_798_042_200)

@@ -303,6 +303,18 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     let mut rows = capture_audited(true, &store, &Desktop, BASE - 8, &origin.digest, &mut audit);
     before_stop(&home, &mut rows, BASE - 2);
     assert_eq!(rows.len(), 1);
+    if matches!(mode,"pending_recovery"|"pending_long") {
+        let path = store.data_dir().join("pending-desktop-turns.json");
+        let delay = if mode == "pending_long" { 400 } else { 10 };
+        rows[0].set("detected_at",Json::Int(BASE-delay-8));
+        rows[0].set("stop_at",Json::Int(BASE-delay-2));
+        pending_turn::save(&path,&rows,BASE-delay-2).unwrap();
+        rows.clear();
+        sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='interrupted', completed_at={}",BASE-delay));
+        pending_turn::recover(&path,&home,&mut rows,&origin.digest,BASE);
+        pending_turn::recover(&path,&home,&mut rows,&origin.digest,BASE);
+        assert_eq!(rows.len(),1);
+    }
     let first = commit(&store, &origin, &rows, BASE, "relay", &audit);
     let cancelled = AtomicBool::new(false);
     let clock = crate::ports::FakeClock::new(BASE + 37);
@@ -375,6 +387,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         );
     }
     assert_eq!(pipe.sends, 1);
+    if mode.starts_with("pending_") {
+        let _ = ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 38);
+        assert_eq!(pipe.sends, 1);
+        return;
+    }
     assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     let attempt = || {
         open()
@@ -980,3 +997,8 @@ fn catalog_requires_send_arguments_but_not_a_turn_precondition() {
     assert_eq!(bridge_capability(&doc), (false, false));
     assert_eq!(send_mode(&doc), Err(skip("send_tool_unavailable")));
 }
+
+#[test]
+fn pending_turn_after_recovery() { replay(false,"pending_recovery"); }
+#[test]
+fn pending_turn_after_300_seconds() { replay(false,"pending_long"); }

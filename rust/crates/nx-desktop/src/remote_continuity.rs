@@ -278,7 +278,22 @@ impl Continuity {
             .collect()
     }
 
-    pub(crate) fn wake(
+    pub(crate) fn wake_request(
+        self: &Arc<Self>,
+        backend: &dyn MediaBackend,
+        id: &str,
+        message: &Json,
+        active: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Json, ()> {
+        let request = wake_request_id(message)?;
+        let mut reply = self.wake(backend, id, active);
+        if let Some(value) = request {
+            reply.set("requestId", Json::from(value));
+        }
+        Ok(reply)
+    }
+
+    fn wake(
         self: &Arc<Self>,
         backend: &dyn MediaBackend,
         id: &str,
@@ -794,7 +809,10 @@ mod tests {
         let runtime = Arc::new(Continuity::default());
         let tray = Tray::default();
         let id = tray_id("FlClash").unwrap();
-        let denied = runtime.wake(&tray, &id, || true);
+        let msg = Json::object([("requestId", "hm:9".into())]);
+        let denied = runtime.wake_request(&tray, &id, &msg, || true).unwrap();
+        assert_eq!(denied.str_at("requestId"), Some("hm:9"));
+        assert!(runtime.wake_request(&tray, &id, &Json::Null, || true).unwrap().get("requestId").is_none());
         assert_eq!(denied.str_at("type"), Some("trayWakeResult"));
         assert_eq!(denied.str_at("reason"), Some("not_allowed"));
         runtime.replace(Settings {
@@ -823,7 +841,8 @@ mod tests {
             Some("tray_unavailable")
         );
         assert!(!ambiguous.invoked.load(Ordering::Acquire));
-        let shown = runtime.wake(&tray, &id, || true);
+        let shown = runtime.wake_request(&tray, &id, &msg, || true).unwrap();
+        assert_eq!(shown.str_at("requestId"), Some("hm:9"));
         assert_eq!(shown.bool_at("ok"), Some(true));
         assert_eq!(shown.str_at("windowId"), Some(window_id(WINDOW).as_str()));
         assert!(runtime.tray_catalogue(&tray).is_empty());
@@ -944,4 +963,21 @@ mod tests {
         assert!(unresolved.get("iconDataUrl").unwrap().is_null());
         assert_eq!(unresolved.str_at("trayAppId"), Some("tray:orca"));
     }
+}
+
+fn wake_request_id(message: &Json) -> Result<Option<&str>, ()> {
+    let Some(value) = message.get("requestId") else { return Ok(None) };
+    value.as_str().filter(|v| (1..=64).contains(&v.len()) &&
+        v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
+        .map(Some).ok_or(())
+}
+
+#[test]
+fn wake_request_id_is_optional_and_bounded() {
+    assert_eq!(wake_request_id(&Json::Null), Ok(None));
+    for id in ["", "bad\n", "a@b", &"x".repeat(65)] {
+        assert!(wake_request_id(&Json::object([("requestId", id.into())])).is_err());
+    }
+    let msg = Json::object([("requestId", "hm:1-A_b.4".into())]);
+    assert_eq!(wake_request_id(&msg), Ok(Some("hm:1-A_b.4")));
 }

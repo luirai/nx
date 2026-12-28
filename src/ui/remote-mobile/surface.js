@@ -788,10 +788,8 @@ export function surface(lens){
     drag={normal,axis:normal&&!wide&&lens.ready?null:'resize',id:event.pointerId,wide,length,limit,start,base:scale,
       x:event.clientX,y:event.clientY,at:event.timeStamp,
       value:scale,pull:carry,offset:0,velocity:0,stretch:0};
-    if(!wide){
-      const video=$('plane').getBoundingClientRect();
-      drag.origin={picture:rect,video,top:bar.getBoundingClientRect().top};
-    }
+    const video=$('plane').getBoundingClientRect(),paper=bar.getBoundingClientRect();
+    drag.origin={picture:rect,video,top:paper.top,left:paper.left};
     work.style.setProperty('--seam-pull',carry+'px');
     work.classList.add('split-dragging');
     stable();
@@ -831,11 +829,6 @@ export function surface(lens){
     if(!drag)return;
     drag.serial=actor.send({type:'sheet_drag',value:(drag.offset+drag.pull)/72});
     split.style.setProperty('--bar-stretch',drag.stretch);
-    if(drag.wide){
-      setScale(drag.value);
-      lens.resizeView();
-      return;
-    }
     work.style.setProperty('--seam-pull',drag.pull+'px');
     work.style.setProperty('--split-preview-scale',drag.value/scale);
     work.style.setProperty('--split-preview-offset',drag.offset+'px');
@@ -978,7 +971,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
   const stage=$('#stage'),plane=$('#plane');
   const modes=$('#ambience'),key='nx-mobile-ambience',seed=619;
-  let mode='stars',layoutBox,box,frame,last=0,time=0,scale,stars,flies,tracks,blue,gold,snowGlow,veil;
+  let mode='stars',layoutBox,box,frame,last=0,time=0,scale,stars,flies,tracks,blue,gold,snowGlow,rainTails,veil;
   const choices=segmentedChoice(modes,value=>{
     mode=value;
     try{localStorage.setItem(key,value)}catch{}
@@ -1287,10 +1280,22 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
 
   // Solve each trajectory once. Particles born behind the video are a
   // separate stream, so a roof strike cannot fall through its edge.
+  // Cache depth bands once per pixel ratio, keeping the gradient off the drag path.
+  function rainTail(depth) {
+    const c=document.createElement('canvas');
+    c.width=Math.ceil(6*scale);c.height=Math.ceil(16*scale);
+    const pen=c.getContext('2d'),length=7+7*depth,dx=length*(.174+.027*depth);
+    pen.scale(scale,scale);
+    const g=pen.createLinearGradient(1,15,1+dx,15-length);
+    g.addColorStop(0,'#dae9ffcf');g.addColorStop(.36,'#c1d4eb74');g.addColorStop(1,'#9cb6d000');
+    pen.strokeStyle=g;pen.lineWidth=.6+.3*depth;
+    pen.beginPath();pen.moveTo(1,15);pen.lineTo(1+dx,15-length);pen.stroke();
+    return c;
+  }
   function weatherPaths() {
     const rain=mode==='rain', petal=mode==='petals';
     const {y,top,l,right,roof,wide}=box;
-    const paths=[], density=rain?520:petal?1610:490;
+    const paths=[], density=rain?1080:petal?1610:490;
 
     const rand=sequence(seed+mode.length*191);
     function add(lower) {
@@ -1354,7 +1359,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   function impact(p,u,t) {
     const {ex,end,angle,depth}=p,fade=(1-u)**1.75;
     const a=clearAir(ex,end)*fade;
-    if(ex<0 || ex>box.w || (!p.upper&&box.wide)) return;
+    if(a<.006 || ex<0 || ex>box.w || (!p.upper&&box.wide)) return;
     ctx.save();ctx.translate(ex,end);
     if (mode==='rain') {
       let drift=0,drop=0;
@@ -1410,12 +1415,8 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       const a=clearAir(x,y)*(.5+.5*p.depth);
       if(!a) continue;
       if(mode==='rain') {
-        const ty=y-7-7*p.depth,tx=p.px(ty);
-        const g=ctx.createLinearGradient(x,y,tx,ty);
-        g.addColorStop(0,'#dae9ffcf');g.addColorStop(.36,'#c1d4eb74');
-        g.addColorStop(1,'#9cb6d000');
-        ctx.globalAlpha=.86*a;ctx.strokeStyle=g;ctx.lineWidth=p.diam;
-        ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(tx,ty);ctx.stroke();
+        ctx.globalAlpha=.86*a;
+        ctx.drawImage(rainTails[round(p.depth*15)],x-1,y-15,6,16);
       } else if(mode==='snow') {
         if(snowGlow)halo(snowGlow,x,y,a*.42,p.diam*2);
         point(x,y,p.diam,'#eef6ff',a*(.56+.14*sin(p.phase+t*1.83)));
@@ -1435,7 +1436,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
 
 
   function build(reset){
-    if(reset)stars=flies=tracks=veil=blue=gold=snowGlow=null;
+    if(reset)stars=flies=tracks=veil=blue=gold=snowGlow=rainTails=null;
     if(mode==='stars'||mode==='aurora'||mode==='nebula'){
       stars??=sky();blue??=spark(scale,'139,191,255',4);
       if(mode==='aurora')veil??=curtain();
@@ -1451,6 +1452,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       });
     }else {
       tracks=weatherPaths();
+      if(mode==='rain')rainTails??=Array.from({length:16},(_,i)=>rainTail(i/15));
       if(mode==='snow')snowGlow??=spark(scale,'220,242,255',4);
     }
   }
@@ -1507,7 +1509,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     box=active?geometry(next):null;
     if(!box){
       actor.drop(frame);frame=last=time=0;
-      stars=flies=tracks=veil=blue=gold=snowGlow=null;
+      stars=flies=tracks=veil=blue=gold=snowGlow=rainTails=null;
       canvas.hidden=true;
       if(canvas.width)canvas.width=0;
       return;
@@ -1523,11 +1525,20 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     scale=dpr;build(reset);
     draw();
   }
-  // Preview transforms scale about the stage's top center. Project the
-  // clipped video and lip together without forcing layout after CSS writes.
+  // Project from the stage origin (top center or left center) to keep the
+  // clipped video and lip together without layout reads after CSS writes.
   function preview({origin,value,base,offset,pull}){
-    if(!box||box.wide||!origin)return;
-    const {picture:p,video:v,top}=origin,k=value/base,cx=p.left+p.width/2;
+    if(!box||!origin)return;
+    const {picture:p,video:v,top,left}=origin,k=value/base,cx=p.left+p.width/2;
+    if(box.wide){
+      const cy=p.top+p.height/2,edge=left+offset;
+      layout({...layoutBox,top:edge,centerX:edge-layoutBox.gap/2,
+        videoLeft:p.left+(max(v.left,p.left)-p.left)*k,
+        videoRight:p.left+(min(v.right,p.right)-p.left)*k,
+        videoTop:cy+(max(v.top,p.top)-cy)*k,videoBottom:cy+(min(v.bottom,p.bottom)-cy)*k});
+      if(box&&!frame)draw();
+      return;
+    }
     const paperTop=top+offset+pull,bottom=p.top+p.height*k;
     layout({...layoutBox,paperTop,top:paperTop+layoutBox.inset,
       centerY:(bottom+paperTop)/2,gap:paperTop-bottom+layoutBox.inset,

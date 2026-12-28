@@ -71,7 +71,7 @@ test('search lives in the island and never competes with a notification',()=>{
 });
 
 test('hover feedback is isolated to hover-capable desktops',()=>{
-  const source=css.slice(css.indexOf('/* ===== nx v0.1.1'));
+  const source=css;
   let stack=[],i=0;
   while(i<source.length){
     const open=source.indexOf('{',i),close=source.indexOf('}',i);
@@ -80,14 +80,14 @@ test('hover feedback is isolated to hover-capable desktops',()=>{
       const prelude=source.slice(i,open).replace(/\/\*[\s\S]*?\*\//g,'').trim();
       stack.push(prelude.startsWith('@media')?prelude:null);
       if(prelude.includes(':hover')){
-        assert.ok(stack.some(v=>v?.includes('(hover: hover)')),'hover outside media: '+prelude);
+        assert.ok(stack.some(v=>v?.includes('(hover: hover) and (pointer: fine)')),'hover outside media: '+prelude);
       }
       i=open+1;
     }else{
       stack.pop();i=close+1;
     }
   }
-  assert.match(source,/@media \(hover: hover\) \{/);
+  assert.match(source,/@media \(hover: hover\) and \(pointer: fine\) *\{/);
   assert.match(source,/#overlaySheet \.settings-row:enabled:hover/);
 });
 

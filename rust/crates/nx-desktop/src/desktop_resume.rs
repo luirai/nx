@@ -53,6 +53,7 @@ pub(crate) mod decision;
 mod predecessor;
 use decision::{skip, wait, Outcome};
 const WINDOW: i64 = exec::LOCAL_WINDOW;
+pub(crate) mod pending_turn;
 
 pub(crate) fn database(home: &Path, prefix: &str) -> Option<PathBuf> {
     let mut versions = Vec::new();

@@ -3455,7 +3455,10 @@ impl Connection {
                         .deadline
                         .is_none_or(|deadline| state.now() < deadline)
             };
-            return Ok(Some(self.hub.continuity.wake(backend.as_ref(), id, active)));
+            let reply = self.hub.continuity
+                .wake_request(backend.as_ref(), id, message, active)
+                .map_err(|_| ErrorKind::InvalidData)?;
+            return Ok(Some(reply));
         }
         if self.control && kind == "selectTarget" {
             return self.select_target(message);
