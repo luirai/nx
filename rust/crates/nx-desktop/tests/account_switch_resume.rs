@@ -2405,22 +2405,11 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             case,
             "missing_6s" | "conflict_15s" | "manual_disabled" | "newer_turn" | "stale_running"
         ) {
-            assert_eq!(process.inner().stop_calls(), 0, "{case}");
-            assert_eq!(result.unwrap_err().code, "handoff_unverified");
+            assert!(result.as_ref().unwrap().committed, "{case}");
+            assert_eq!(process.inner().stop_calls(), 1, "{case}");
             if case == "missing_6s" {
                 assert_eq!(clock.monotonic_ms(), 2000);
-                request.force_interrupt = true;
-                let switched = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
-                    .execute(&request)
-                    .unwrap();
-                assert!(switched.committed);
-                assert_eq!(process.inner().stop_calls(), 1);
-                let ledger =
-                    ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64)
-                        .unwrap();
-                assert!(ledger.data.get_path(&["work", ID]).is_none());
             }
-            continue;
         }
         let result = result.unwrap();
         if case.starts_with("late_") || case == "finished_during_probe" {
@@ -2510,7 +2499,7 @@ fn resume_display_names_are_live_and_do_not_expose_prompts() {
 }
 
 #[test]
-fn forced_switch_requires_the_last_blocked_operation_and_target() {
+fn manual_switch_commits_without_confirmation_when_capture_is_missing() {
     let fixture = build_fixture("consent", true, false);
     let mut process = ScriptedProcess::new(true);
     process.busy = true;
@@ -2520,24 +2509,8 @@ fn forced_switch_requires_the_last_blocked_operation_and_target() {
         ..Ports::headless()
     })
     .with_store(fixture.store.clone());
-    let blocked = service.switch_method(&["b@example.com".into()]);
-    assert_eq!(blocked.str_at("code"), Some("handoff_unverified"));
-    let id = blocked.get("operation_id").unwrap().clone();
-    for args in [
-        ["a@example.com".into(), id.clone()],
-        ["b@example.com".into(), "unrelated".into()],
-    ] {
-        assert_eq!(service.switch_method(&args).bool_at("ok"), Some(false));
-    }
-    assert_eq!(process.inner().stop_calls(), 0);
-    let args = ["b@example.com".into(), id];
-    let switched = service.switch_method(&args);
+    let switched = service.switch_method(&["b@example.com".into()]);
     assert_eq!(switched.bool_at("committed"), Some(true));
-    assert!(switched
-        .str_at("resume_message")
-        .unwrap()
-        .contains("未接续"));
-    assert_eq!(service.switch_method(&args).bool_at("ok"), Some(false));
     assert_eq!(process.inner().stop_calls(), 1);
 }
 
@@ -2547,17 +2520,21 @@ fn automatic_switch_still_respects_busy_desktop() {
     let mut process = ScriptedProcess::new(true);
     process.busy = true;
     let clock = FakeClock::new(1_735_690_000);
-    let request = SwitchRequest::auto(
-        "a@example.com",
-        "b@example.com",
-        &fixture.source_sha,
-        &fixture.target_file_sha,
-        clock.now_unix() + 60,
-    );
-    let err = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
-        .execute(&request)
-        .unwrap_err();
-    assert_eq!(err.code, "desktop_busy");
+    for balance in [false, true] {
+        let mut request = SwitchRequest::auto(
+            "a@example.com",
+            "b@example.com",
+            &fixture.source_sha,
+            &fixture.target_file_sha,
+            clock.now_unix() + 60,
+        );
+        request.balance = balance;
+        request.task_continuation = true;
+        let err = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+            .execute(&request)
+            .unwrap_err();
+        assert_eq!(err.code, "desktop_busy");
+    }
     assert_eq!(process.inner().stop_calls(), 0);
     fixture.assert_original_intact();
 }
