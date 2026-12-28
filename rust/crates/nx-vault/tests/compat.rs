@@ -177,7 +177,10 @@ fn dpapi_envelope_roundtrip_and_tamper_rejection() {
     assert_eq!(decode_credential_bytes(&envelope).unwrap(), raw);
     let document = Json::parse_bytes(&envelope).unwrap();
     assert_eq!(document.int_at("chatgptnx_credential"), Some(1));
+    #[cfg(windows)]
     assert_eq!(document.str_at("protection"), Some("dpapi-current-user"));
+    #[cfg(not(windows))]
+    assert_eq!(document.str_at("protection"), Some("aesgcm-keyring-v1"));
     // Re-encryption uses fresh randomness.
     assert_ne!(encode_credential_bytes(&raw).unwrap(), envelope);
 

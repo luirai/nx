@@ -404,7 +404,8 @@ mod platform {
         let information = file_information(file)?;
         Ok(FileIdentity {
             volume_serial: information.volume,
-            file_index: (u64::from(information.index_high) << 32) | u64::from(information.index_low),
+            file_index: (u64::from(information.index_high) << 32)
+                | u64::from(information.index_low),
             creation_time: (u64::from(information.creation.high) << 32)
                 | u64::from(information.creation.low),
         })
@@ -440,34 +441,199 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    pub fn dpapi_protect(_data: &[u8]) -> Result<Vec<u8>> {
-        Err(Error::Unsupported(
-            "Windows credential protection is required",
-        ))
+    /// Unix credential protection: AES-256-GCM under a random master key
+    /// held by the OS keyring (macOS Keychain / Linux Secret Service).
+    /// Output is nonce (12 bytes) || ciphertext+tag, AAD-bound to the same
+    /// entropy string the Windows DPAPI envelope uses.
+    pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        let cipher = aes_gcm::Aes256Gcm::new(&master_key()?.into());
+        let mut nonce = [0u8; 12];
+        random_bytes(&mut nonce)?;
+        let ciphertext = cipher
+            .encrypt(
+                &nonce.into(),
+                Payload {
+                    msg: data,
+                    aad: b"ChatGPTnx credentials v1",
+                },
+            )
+            .map_err(|_| Error::credential("Credential encryption failed"))?;
+        let mut out = Vec::with_capacity(nonce.len() + ciphertext.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
     }
 
-    pub fn dpapi_unprotect(_data: &[u8]) -> Result<Vec<u8>> {
-        Err(Error::Unsupported(
-            "Windows credential protection is required",
-        ))
+    pub fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        if data.len() < 12 + 16 {
+            return Err(Error::credential("Invalid protected credential"));
+        }
+        let (nonce, ciphertext) = data.split_at(12);
+        let cipher = aes_gcm::Aes256Gcm::new(&master_key()?.into());
+        cipher
+            .decrypt(
+                &nonce.try_into().expect("12-byte nonce"),
+                Payload {
+                    msg: ciphertext,
+                    aad: b"ChatGPTnx credentials v1",
+                },
+            )
+            .map_err(|_| Error::credential("Credential decryption failed"))
     }
 
-    pub fn secure_path(_path: &Path) -> Result<()> {
+    fn master_key() -> Result<[u8; 32]> {
+        use std::sync::OnceLock;
+        static KEY: OnceLock<std::result::Result<[u8; 32], String>> = OnceLock::new();
+        KEY.get_or_init(load_or_create_master_key)
+            .clone()
+            .map_err(|_| Error::credential("Credential key is unavailable"))
+    }
+
+    fn load_or_create_master_key() -> std::result::Result<[u8; 32], String> {
+        // Explicit key file wins: tests, CI and headless installs.
+        if let Some(path) = std::env::var_os("NX_VAULT_KEY_FILE") {
+            return key_file(std::path::Path::new(&path));
+        }
+        if let Ok(entry) = keyring::Entry::new("nx", "vault-master-key-v1") {
+            if let Ok(secret) = entry.get_secret() {
+                if let Ok(key) = <[u8; 32]>::try_from(secret.as_slice()) {
+                    return Ok(key);
+                }
+            }
+            let mut key = [0u8; 32];
+            if random_bytes(&mut key).is_ok() && entry.set_secret(&key).is_ok() {
+                return Ok(key);
+            }
+        }
+        // No keyring (headless Linux, locked Secret Service): fall back to
+        // a 0600 key file in the per-user config directory.
+        key_file(&fallback_key_path())
+    }
+
+    fn fallback_key_path() -> std::path::PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME").unwrap_or_default();
+            std::path::Path::new(&home).join("Library/Application Support/nx/vault.key")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+                return std::path::Path::new(&config).join("nx/vault.key");
+            }
+            let home = std::env::var_os("HOME").unwrap_or_default();
+            std::path::Path::new(&home).join(".config/nx/vault.key")
+        }
+    }
+
+    fn key_file(path: &Path) -> std::result::Result<[u8; 32], String> {
+        if let Ok(bytes) = std::fs::read(path) {
+            return <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| "invalid vault key file".to_owned());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let _ = secure_path(parent);
+        }
+        let mut key = [0u8; 32];
+        random_bytes(&mut key).map_err(|_| "random unavailable".to_owned())?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        use std::io::Write;
+        let mut file = options.open(path).map_err(|e| e.to_string())?;
+        file.write_all(&key).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(key)
+    }
+
+    /// Unix equivalent of the private DACL: directories 0700, files 0600.
+    /// Symlinks are refused so a planted link cannot redirect the chmod.
+    pub fn secure_path(path: &Path) -> Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(Error::credential(
+                "Credential path contains a link or reparse point",
+            ));
+        }
+        let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
         Ok(())
     }
 
-    pub struct FileLock;
+    /// Exclusive advisory lock via flock(2). The lock is held by the open
+    /// file description and released when the handle closes, matching the
+    /// Windows share-none handle semantics callers rely on.
+    pub struct FileLock {
+        _file: File,
+    }
+
     impl FileLock {
-        pub fn acquire(_path: &Path) -> Result<Self> {
-            Ok(Self)
+        pub fn acquire(path: &Path) -> Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc_o_nofollow())
+                .open(path)
+                .map_err(|_| {
+                    Error::credential(
+                        "Credential store is busy; retry after the current operation finishes",
+                    )
+                })?;
+            let metadata = crate::atomic::checked_metadata(&file)?;
+            if !metadata.is_file() {
+                return Err(Error::credential("Credential lock is not a file"));
+            }
+            // SAFETY: fd is live for the call; LOCK_EX|LOCK_NB is the
+            // documented non-blocking exclusive request.
+            let status = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if status != 0 {
+                return Err(Error::credential(
+                    "Credential store is busy; retry after the current operation finishes",
+                ));
+            }
+            Ok(Self { _file: file })
+        }
+    }
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    fn libc_o_nofollow() -> i32 {
+        // O_NOFOLLOW: Linux 0o400000, macOS 0x0100.
+        #[cfg(target_os = "macos")]
+        {
+            0x0100
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0o400000
         }
     }
 
     pub fn random_bytes(buffer: &mut [u8]) -> Result<()> {
-        fallback_seed(buffer);
-        Ok(())
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let mut source = File::open("/dev/urandom")
+            .map_err(|_| Error::credential("Cannot generate random bytes"))?;
+        source
+            .read_exact(buffer)
+            .map_err(|_| Error::credential("Cannot generate random bytes"))
     }
 
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -38,9 +38,23 @@ str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[target."cfg(unix)".dependencies]
+jpeg-encoder = "0.6"
+png = "0.18.1"
+tao = "0.38.0"
+tray-icon = { version = "0.29.0", default-features = false, features = ["ksni"] }
+wry = "0.58.2"
+
 [build-dependencies]
 nx-vault = { workspace = true }
 
 [dev-dependencies]
 nx-relay = { path = '../nx-relay' }
 nx-providers = { path = "../nx-providers", features = ["test-loopback"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.24", features = ["highsierra"] }
+screencapturekit = "1"

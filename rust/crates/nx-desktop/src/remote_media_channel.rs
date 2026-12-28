@@ -15,6 +15,8 @@ use crate::remote_media::{RemoteMedia, WindowId};
 
 #[cfg(windows)]
 pub(crate) mod panel;
+#[cfg(unix)]
+mod unix;
 mod diagnostics;
 mod phone;
 mod quality;
@@ -2602,6 +2604,23 @@ impl MediaChannels {
             delivery_generation,
             continuity,
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn native(
+        pause: Arc<AtomicBool>,
+        continuity: Arc<crate::remote_continuity::Continuity>,
+    ) -> Self {
+        let mut channels = Self::with_gate(
+            unix::UnixBackend,
+            InputGuard::new(unix::UnixInput),
+            pause,
+            crate::mobile_ws::interactive_desktop,
+            false,
+        );
+        channels.lock().continuity = continuity.clone();
+        channels.continuity = continuity;
+        channels
     }
 
     #[cfg(windows)]

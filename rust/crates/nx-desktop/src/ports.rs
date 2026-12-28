@@ -974,7 +974,9 @@ impl ProcessPort for NativeProcess {
         crate::desktop_resume::idle(home, now)
     }
     fn usage_home(&self) -> Option<std::path::PathBuf> {
-        std::env::var_os("USERPROFILE").map(Into::into)
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(Into::into)
     }
     #[cfg(windows)]
     fn choose_paths(&self, kind: &str, name: &str) -> Result<Vec<std::path::PathBuf>, PortError> {
@@ -1611,6 +1613,25 @@ fn open_default_browser_url(url: &str) -> Result<(), PortError> {
         return Err(PortError::Io("无法打开登录窗口，请重试".to_owned()));
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_default_browser_url(url: &str) -> Result<(), PortError> {
+    if !url.starts_with("https://") || url.contains(['"', '\r', '\n', '\0']) {
+        return Err(PortError::Unavailable);
+    }
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| PortError::Io("无法打开浏览器，请重试".to_owned()))
 }
 
 struct NativeAppServer {
