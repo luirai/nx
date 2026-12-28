@@ -153,10 +153,6 @@
     const part=node&&capturePart(node,surface);
     return part?{node,...part,r:parseFloat(getComputedStyle(node).borderRadius)||0}:null;
   };
-  const sharedMedia = surface => {
-    const node=surface?.querySelector('.support-code img, .support-full-code'),part=node&&capturePart(node,surface);
-    return part?{node,...part}:null;
-  };
   const surfaceTone = node => {
     let color=node&&getComputedStyle(node).backgroundColor;
     if(!color||color==='transparent'||/rgba\([^)]*,\s*0\)$/.test(color))color=getComputedStyle(scene.app).backgroundColor;
@@ -253,7 +249,7 @@
     const changed = model.navigation !== page || Object.keys(goal).some(property => Math.abs(model.goal[property]-goal[property]) > .01);
     if (model.live !== live || model.navigation !== page) {
       release(model); model.live = live; model.base = goal;
-      live.__nxMotionRole=kind==='reveal'?'reveal':key==='navigation-entry'?'entry':key==='primary-action'?'primary':key==='support-media'?'media':kind==='surface'?'surface':['region','label'].includes(kind)?'identity':'avatar';
+      live.__nxMotionRole=kind==='reveal'?'reveal':key==='navigation-entry'?'entry':key==='primary-action'?'primary':kind==='surface'?'surface':['region','label'].includes(kind)?'identity':'avatar';
       if(kind==='surface'){
         model.target=extra.target;model.color=extra.color;
         live.__nxMotionPlaceholder=true;live.setAttribute('aria-hidden','true');live.inert=true;live.className='motion-surface';
@@ -348,19 +344,13 @@
       }
     }
     if(!page.linkedIdentity||chosen!=='control')clearIdentityPlate();
-    const media=page.media&&sharedMedia(surface);
-    page.linkedMedia=!!media;
-    if(media){
-      const prior=models.get('support-media'),goal=rect(prior?.live===media.node&&prior.slot?prior.slot:media.node);
-      if(goal)upsert('support-media','fixed',page.media.box,goal,media.node);
-    }
     const anchored=['primary-action','context-surface',source?.identity+':avatar'].some(key=>page.active.has(key));
     // Navigation controls keep their own continuity even when a card or
     // account identity is also shared. Neither motion should suppress the other.
     const homeNavigation=page.route.from==='home'||page.route.to==='home';
     const homePage=page.route.from==='home'?page.route.to:page.route.from;
     const commonEntry=homeNavigation&&['settings','usage','remote'].includes(homePage);
-    page.entryActive=!!(page.entry&&(homeNavigation||!anchored&&!report&&!media));
+    page.entryActive=!!(page.entry&&(homeNavigation||!anchored&&!report));
     if(page.entryActive){
       const target=entryControl(surface,page.route),prior=models.get('navigation-entry');
       const goal=target&&rect(prior?.live===target.node&&prior.slot?prior.slot:target.node);
@@ -370,7 +360,7 @@
         style(target.node,'pointer-events','auto');
       }
     }
-    if(page.entryActive&&!media&&(commonEntry||!anchored&&!report)){
+    if(page.entryActive&&(commonEntry||!anchored&&!report)){
       // Reveal real sections in place. One clock survives interrupted return
       // and passive rendering; there is no outgoing page copy or lateral slide.
       // Keep this content motion even while a shared card follows its own path.
@@ -480,14 +470,13 @@
       const source = {identity:anchor?.identity||null,avatar:anchor?.avatar?capturePart(anchor.avatar,surface):null,label:anchor?.label?capturePart(anchor.label,surface):null,tone:page?.plate?.color||surfaceTone(anchor?.root),plateAlpha:page?.plate?.color?.[3]||0,control:primaryControl(surface),surface:anchor?.root.matches('.current-card')?contextSurface(surface):null,card:!!anchor?.root.matches('.current-card'),box:anchor?rect(anchor.root):null};
       const backdrop=contextSurface(surface);
       const entry=route.from&&route.to&&route.from!==route.to?entryControl(surface,route):null;
-      const media=['purchase','support-qr'].includes(route.from)&&['purchase','support-qr'].includes(route.to)&&route.from!==route.to?sharedMedia(surface):null;
       const filterNode = surface.querySelector('.usage-filter'), filter = visible(filterNode,surface) ? rect(filterNode) : null;
       window.NXLocalMotion?.stop();
       cancelAnimations();
       clearIdentityPlate();
       for (const model of models.values()) release(model);
       restore();
-      page = {start:now,direction,identity,source,filter,usage,report,entry,media,route,backdropSource:backdrop,accountLink:route.from==='detail'||route.to==='detail'||route.from==='quota-overview'||route.to==='quota-overview',reportNodes:new Set(),contentDelay:0,endElapsed:duration,active:new Set(),completed:new Set(),animated:new WeakSet(),sharedPath:new Set(),sharedCard:null};
+      page = {start:now,direction,identity,source,filter,usage,report,entry,route,backdropSource:backdrop,accountLink:route.from==='detail'||route.to==='detail'||route.from==='quota-overview'||route.to==='quota-overview',reportNodes:new Set(),contentDelay:0,endElapsed:duration,active:new Set(),completed:new Set(),animated:new WeakSet(),sharedPath:new Set(),sharedCard:null};
     } catch { stop(); }
   };
   const paint = surface => {
@@ -525,7 +514,7 @@
       if (bounds.bottom<=clip.top || bounds.top>=clip.bottom || bounds.right<=clip.left || bounds.left>=clip.right) return;
       // Leave the travel corridor clear. Secondary actions and quota text
       // appear as the identity and black surface reach their resting places.
-      const waitForHero=page.linkedIdentity||page.linkedMedia||models.has('primary-action')&&node.matches('.secondary');
+      const waitForHero=page.linkedIdentity||models.has('primary-action')&&node.matches('.secondary');
       const delay = waitForHero?220:Math.min(section++*stagger,maxStagger),length=waitForHero?80:duration;
       page.endElapsed = Math.max(page.endElapsed,length+delay);
       const fits = distance>0 ? bounds.bottom+distance<=clip.bottom : bounds.top+distance>=clip.top;

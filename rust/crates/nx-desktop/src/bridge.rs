@@ -341,6 +341,10 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[],
     },
     MethodSpec {
+        name: "open_x",
+        params: &[],
+    },
+    MethodSpec {
         name: "download_update",
         params: &[],
     },

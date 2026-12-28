@@ -26,9 +26,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in ('remote-qr-meta', 'remote-qr-timer', 'remote-qr-overlay', 'remote-power',
                        'remote-glass-panel', 'remote-devices', '暂无已配对设备',
-                       'remote-device-list', 'remote-pin-code', 'remote-sharing-stop', 'remote-confirmation', 'aria-describedby="remote-permissions"'):
+                       'remote-device-list', '允许配对', 'remote-sharing-stop', 'remote-confirmation', 'aria-describedby="remote-permissions"'):
             self.assertIn(marker, source)
-        for marker in ('remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
+        for marker in ('remote-pin-code', 'remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)
 
     def test_single_pair_copy_keeps_ticket_out_of_display(self):

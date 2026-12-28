@@ -97,6 +97,7 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "copy_text",
     "launch_chatgpt",
     "open_github",
+    "open_x",
     "set_preferences",
     "set_auto_relay_account",
     "set_early_anchor_account",
@@ -1880,6 +1881,10 @@ impl Service {
                 Err(_) => error_result("无法打开 ChatGPT 桌面端"),
             }),
             "open_github" => Ok(match self.ports.process.open_repository() {
+                Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                Err(_) => error_result("未能打开浏览器，请稍后重试"),
+            }),
+            "open_x" => Ok(match self.ports.process.open_x() {
                 Ok(()) => Json::object([("ok", Json::Bool(true))]),
                 Err(_) => error_result("未能打开浏览器，请稍后重试"),
             }),

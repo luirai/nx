@@ -487,13 +487,6 @@ check('list-to-detail identity includes its real text even when no black source 
   assert(e.test.models.has('b:avatar'));assert(e.test.models.has('b:label'));assert(!e.test.models.has('primary-action'));
   assert.equal(next.profile.name.style.fontSize,'');assert.equal(next.profile.name.style.opacity,'');e.tick(400);clean(e);
 });
-check('a media zoom reverses the actual image without creating a second copy',()=>{
-  const e=setup(),old=e.surface('purchase','a'),button=e.el('button','support-code',210,325,86,86),small=e.el('img','',218,333,70,70);button.append(small);old.body.append(button);e.mount(old.node);
-  e.motion.begin(old.node,1,null,{from:'purchase',to:'support-qr'});const next=e.surface('support-qr','a'),large=e.el('img','support-full-code',46,105,235,235);next.body.append(large);e.mount(next.node);e.motion.paint(next.node);e.tick(75);
-  const m=e.test.models.get('support-media'),pose={...m.pose},velocity={...m.velocity};assert.equal(m.live,large);
-  e.motion.begin(next.node,-1,null,{from:'support-qr',to:'purchase'});const back=e.surface('purchase','a'),target=e.el('button','support-code',210,325,86,86),image=e.el('img','',218,333,70,70);target.append(image);back.body.append(target);e.mount(back.node);e.motion.paint(back.node);
-  assert.equal(e.test.models.get('support-media'),m);assert.equal(m.live,image);assert.deepEqual({...m.pose},pose);assert.deepEqual({...m.velocity},velocity);e.tick(400);clean(e);
-});
 check('usage scope changes translate the shared report without fading or scaling it',()=>{
   const e=setup(),old=e.surface('usage','all',true);old.node.dataset.page='usage';contextFixture(old,72);
   const original=e.el('section','usage-summary',14,180,299,148);old.body.append(original);e.mount(old.node);e.motion.begin(old.node,1,'b');

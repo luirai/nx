@@ -498,27 +498,14 @@ fn main() {
     }
 
     let brand_svg_path = root.join("src/assets/nx-mark.svg");
-    let support_png_path = root.join("src/assets/support-alipay.png");
     println!("cargo:rerun-if-changed={}", brand_svg_path.display());
-    println!("cargo:rerun-if-changed={}", support_png_path.display());
     let brand_svg = read_text(&brand_svg_path, "brand mark").trim().to_owned();
-    let support_png = read_bytes(&support_png_path, "support QR image");
-    let support_uri = format!(
-        "data:image/png;base64,{}",
-        nx_vault::base64::encode(&support_png)
-    );
     let brand_mark_json = escape_inline_json(
         &Json::Str(brand_svg)
             .to_compact()
             .unwrap_or_else(|error| fail(format!("failed to encode brand mark: {error}"))),
     );
-    let support_json = escape_inline_json(
-        &Json::Str(support_uri)
-            .to_compact()
-            .unwrap_or_else(|error| fail(format!("failed to encode support QR: {error}"))),
-    );
-    let brand_block =
-        format!("window.NX_BRAND_MARK={brand_mark_json};\nwindow.NX_SUPPORT_QR={support_json};\n");
+    let brand_block = format!("window.NX_BRAND_MARK={brand_mark_json};\n");
 
     let html = format!(
         "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>nx</title><style>{css}</style></head>\n<body class=\"live\"><div id=\"app\"></div><script>window.NX_CONFIG=Object.freeze({config_json});\n{brand_block}{js}</script></body></html>"

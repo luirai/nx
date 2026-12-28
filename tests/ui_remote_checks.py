@@ -442,8 +442,8 @@ CASES = [
         if((phase==='sharing'||phase==='idle') && (!$('.remote-power[data-enabled="true"] .icon-halo')
           || $('.remote-power').title!=='远程连接已开启，点击暂停'))return false;
         if(phase==='pending'){
-          const pin=$('.remote-qr-card .remote-pin-code');
-          if(image!==$('.remote-qr-image')||!pin||pin.textContent!=='1234 5678'||pin.scrollWidth>148||$('.remote-body').inert||
+          const request=$('.remote-qr-card .remote-confirmation');
+          if(image!==$('.remote-qr-image')||!request||!request.textContent.includes('手机')||/1234\s*5678/.test(request.textContent)||$('.remote-body').inert||
              $('.remote-scrim')||getComputedStyle($('.remote-qr-slot')).filter!=='blur(6px)')return false;
         }
         if(phase==='idle' && $('.remote-confirmation,[data-sharing]'))return false;
@@ -483,7 +483,7 @@ CASES = [
         return result;
       };
       await wait(1250);
-      if(!document.querySelector('.remote-bar')||document.querySelector('.remote-pin-code')?.textContent!=='a23c 957b')return false;
+      if(!document.querySelector('.remote-bar')||document.querySelector('#remote-confirm-title')?.textContent!=='iPhone')return false;
       document.querySelector('[data-action="remote-allow"]').click();await wait(400);
       done=true;
       if(phase!=='paired'||sizes.size!==1)throw Error([...sizes].join(','));
@@ -1233,16 +1233,14 @@ def main(browser_path: Path, output: Path) -> int:
                 }""")
                 page.wait_for_selector('[data-action="remote-allow"]',timeout=4000)
                 assert page.locator('[data-action="remote-deny"]').is_visible()
-                assert '云中继 · 鸿蒙手机' in page.locator('.remote-pin-source').inner_text()
+                assert '鸿蒙手机' in page.locator('#remote-confirm-title').inner_text()
                 assert not page.locator('.remote-body input[type=checkbox]').count()
                 assert before==bounds(),(before,bounds())
                 page.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/f'desktop-pending-inplace-{palette}.png')
-                assert page.locator('.remote-pin-code').inner_text() == '482 910'
+                assert '482910' not in ''.join(page.locator('.remote-confirmation').inner_text().split())
                 assert page.evaluate('document.activeElement.dataset.action') == 'remote-toggle'
                 assert page.locator('.remote-decisions').evaluate('el => el.scrollWidth <= el.clientWidth')
                 page.focus('[data-action=remote-deny]')
-                page.keyboard.press('Tab')
-                assert page.evaluate('document.activeElement.dataset.action') == 'remote-readonly'
                 page.keyboard.press('Tab')
                 assert page.evaluate('document.activeElement.dataset.action') == 'remote-allow'
                 page.keyboard.press('Tab')

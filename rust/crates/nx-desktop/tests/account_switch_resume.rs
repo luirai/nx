@@ -2952,7 +2952,7 @@ fn shell_actions_use_only_injected_process() {
         process: Box::new(process.clone()),
         ..Ports::headless()
     });
-    for method in ["open_github", "launch_chatgpt"] {
+    for method in ["open_github", "open_x", "launch_chatgpt"] {
         assert_eq!(
             service.dispatch(method, &[]).unwrap().bool_at("ok"),
             Some(true)

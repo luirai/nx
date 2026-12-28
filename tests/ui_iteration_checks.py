@@ -125,6 +125,8 @@ def main(browser,output,explorer=None):
    page.locator('[data-theme="dark"]').click();frame.locator('html[data-appearance="dark"]').wait_for(timeout=5000)
    results.append({'name':'explorer/navigation-and-live-theme','passed':frame.locator('[data-collection=relay] .relay-account-row').count()==5,'errors':list(errors)})
    results.append({'name':'explorer/no-network-requests','passed':not requests,'errors':requests})
+   profile='https://x.com/CaolaseX'
+   context.route(profile,lambda route:route.fulfill(content_type='text/html',body='<title>X</title>'))
    repository='https://github.com/luirai/nx'
    context.route(repository,lambda route:route.fulfill(content_type='text/html',body='<title>nx</title>'))
    page.locator('#search').fill('版本更新');page.locator('[data-case="version-update-available"]').click()
@@ -141,6 +143,14 @@ def main(browser,output,explorer=None):
     opened.append(focused and popup.url==repository and popup.evaluate('window.opener === null'))
     popup.close()
    results.append({'name':'explorer/github-repository-opens-with-click-and-keyboard','passed':all(opened) and not errors,'errors':list(errors)})
+   x=frame.locator('[data-action=open-x]')
+   assert x.inner_text()=='@CaolaseX' and x.locator('svg').count()==2
+   with context.expect_page(timeout=5000) as new_page:
+    x.click()
+   popup=new_page.value
+   popup.wait_for_url(profile,wait_until='domcontentloaded',timeout=5000)
+   results.append({'name':'explorer/x-profile','passed':popup.evaluate('window.opener === null') and not errors,'errors':list(errors)})
+   popup.close()
   except Exception as e:results.append({'name':'explorer/runtime','passed':False,'errors':errors+[str(e)]})
   context.close()
  output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(results,ensure_ascii=False,indent=2))

@@ -183,6 +183,12 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.user.SetWindowRgn.calls, [])
         self.host.service.log.warning.assert_called_once()
 
+    def test_x_button_opens_only_the_fixed_profile_url(self):
+        bridge = desktop.Bridge(SimpleNamespace(), self.host)
+        with patch.object(desktop.os, 'startfile', create=True) as open_url:
+            self.assertTrue(bridge.open_x()['ok'])
+        open_url.assert_called_once_with('https://x.com/CaolaseX')
+
     def test_github_button_opens_only_the_fixed_project_url(self):
         bridge = desktop.Bridge(SimpleNamespace(), self.host)
         with patch.object(desktop.os, 'startfile', create=True) as open_url:

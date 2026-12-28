@@ -596,6 +596,9 @@ window.NXDemo = (() => {
         if(state.demo_save_error)return {ok:false,error:'保存失败，文件暂时被占用'};
         if(state.demo_hold_save)return new Promise(()=>{});
         const a=state.accounts.find(a=>a.email===email);if(a){a.alias=args[1];memberDate(a,args[2]);}return {ok:true};}
+      case 'open_x':
+        window.open('https://x.com/CaolaseX','_blank','noopener,noreferrer');
+        return {ok:true};
       case 'open_github':
         window.open('https://github.com/luirai/nx','_blank','noopener,noreferrer');
         return {ok:true};
@@ -627,7 +630,7 @@ window.NXDemo = (() => {
         'update-error':{status:'error',message:'连接 GitHub 失败或下载中断，请检查网络后重试。'},
         'update-blocked':{status:'ready',available:true,version:nextVersion(),progress:100,message:'下载已校验，点击重启并更新'},
         'update-source':{status:'available',available:true,version:nextVersion(),installable:false,message:'发现新版本'},
-        'update-notes':{status:'available',available:true,version:nextVersion(),notes:'改善登录完成提示。\n统一联系与支持排版。\n支持内置版本更新。\n'.repeat(8),message:'发现新版本'}
+        'update-notes':{status:'available',available:true,version:nextVersion(),notes:'改善登录完成提示。\n优化版本更新页排版。\n支持内置版本更新。\n'.repeat(8),message:'发现新版本'}
       };
       if(updates[which])Object.assign(state.update,updates[which]);
       if(which==='update-blocked')state.reauth={email:state.accounts[4].email,previous:state.current,phase:'login'};

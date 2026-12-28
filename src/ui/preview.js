@@ -147,13 +147,13 @@
       const css=getComputedStyle(button),height=parseFloat(css.height),border=parseFloat(css.borderTopWidth);
       const radius=parseFloat(css.borderTopLeftRadius),floor=4;
       const label=button.getAttribute('aria-label')||button.dataset.action||button.textContent.trim();
-      const family=button.matches('.control')?'action':button.matches('.switch')?'switch':button.matches('.control--embedded')?'joined':button.matches('.support-code')?'media':button.matches('.status-bar')?'notification':'row';
+      const family=button.matches('.control')?'action':button.matches('.switch')?'switch':button.matches('.control--embedded')?'joined':button.matches('.status-bar')?'notification':'row';
       const proportionalRow=button.closest('.detail-compact')||button.matches('.settings-disclosure > summary,.settings-list > .link-row,.settings-list > .toggle-line,.settings-list > .setting-choice,.row,#home .current-card > .current-identity');
       const notification=button.closest('.status-notification');
       const innerRadius=button.matches('.remote-config-link')?
         parseFloat(getComputedStyle(button.closest('article')).borderTopLeftRadius)-parseFloat(css.getPropertyValue('--connection-inset')):null;
       const expected=innerRadius??(button.matches('.update-notes-toggle')?height/2:button.matches('.remote-refresh-btn,.remote-address,.remote-qr-overlay-btn,.remote-decisions button')?
-        height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='media'?12:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16);
+        height*.375:family==='action'||family==='switch'?height*.375:family==='joined'?0:family==='notification'?parseFloat(getComputedStyle(notification||button).height)*.375:button.matches('.section-link')?12:proportionalRow?height*.375:16);
       if(Math.abs(radius-expected)>.1)problems.push('控件圆角比例不一致：'+label);
       if(family==='action') {
         const icon=button.querySelector('.icon'),contentHeight=icon?parseFloat(getComputedStyle(icon).height):parseFloat(css.lineHeight);
@@ -321,7 +321,6 @@
         if(!frames.some(f=>f.reveals.length))problems.push('后续页面没有使用分组展开');
         if(frames.some(f=>f.bodyMotion||f.reveals.some(n=>n.opacity!==1)))problems.push('后续页面退回整页淡入或移动');
       }
-      if(step.media&&!frames.some(f=>f.moving.some(n=>n.role==='media')))problems.push('图片没有从原图连续放大或缩回');
       if(step.identityLink&&!frames.some(f=>f.moving.some(n=>n.role==='avatar')))problems.push('列表身份没有接续到详情');
       if(step.disclosure&&!frames.some(f=>f.disclosures.length))problems.push('展开项没有平滑过渡');
       if(step.cardBackdrop){
