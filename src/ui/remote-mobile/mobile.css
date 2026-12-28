@@ -1,7 +1,7 @@
 :root {
   --nx-mobile-version: __NXV__;
   /* The paper and labels are shared with the inline connection shell. */
-  --arch: min(19vw,80px);
+  --arch: clamp(64px, 19vw, 74px);
   --sheet-gutter: 24px;
   --sheet-header-top: 42px;
   --sheet-header-gap: 8px;
@@ -1307,7 +1307,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen .settings-choice-row .choice-seg button { padding-inline: 6px; }
 }
 @media (min-aspect-ratio: 23/20) {
-  #screen { --arch: min(17vh,62px); --side-radius: var(--arch); }
+  #screen { --arch: 64px; --side-radius: var(--arch); }
   #screen:not(:fullscreen,.immersive) #bar::before, .stage::after { display: none; }
   #screen:not(:fullscreen,.immersive) #work::before {
     content: ""; grid-area: 1/2/5/3; background: var(--paper);

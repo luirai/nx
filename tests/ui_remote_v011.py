@@ -1048,7 +1048,21 @@ def attachment_receipts(browser):
         context.close()
 
 
+def window_corner_floor(browser):
+    for width, height in [(320, 720), (390, 844), (844, 390)]:
+        context, page, errors = setup(browser, 'dark', width=width, height=height)
+        try:
+            radius = page.locator('#windowHome').evaluate(
+                'el => parseFloat(getComputedStyle(el).borderTopLeftRadius)')
+            print(f'{width}x{height} window radius {radius}px', flush=True)
+            assert radius >= 64 and (width != 390 or radius == 74), radius
+            assert not errors, errors
+        finally:
+            context.close()
+
+
 def run(browser):
+    window_corner_floor(browser)
     drag_glide(browser)
     print('drag edge glide and release passed', flush=True)
     attachment_receipts(browser)

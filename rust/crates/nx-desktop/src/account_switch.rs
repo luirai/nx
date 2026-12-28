@@ -2553,10 +2553,10 @@ impl<'a> AccountSwitch<'a> {
                         }
                     }
                 }
-                if request.task_continuation {
+                if let Some(identity) = target_identity.as_ref().filter(|_| request.task_continuation) {
                     crate::desktop_resume::pending_turn::save(
                         &self.store.data_dir().join("pending-desktop-turns.json"),
-                        &desktop_turns, now,
+                        &desktop_turns, &switch_identity_hash(identity), now,
                     ).map_err(|_| SwitchFailure::new("continuation_store_failed", "pending turns unavailable"))?;
                 }
                 self.report(SwitchStage::StoppingDesktop);
@@ -3090,7 +3090,8 @@ impl<'a> AccountSwitch<'a> {
                 let pending = self.store.data_dir().join("pending-desktop-turns.json");
                 if desktop_restarted && request.task_continuation {
                     crate::desktop_resume::pending_turn::recover(
-                        &pending, self.store.codex_home(), &mut desktop_turns, &baseline_sha, now as i64,
+                        &pending, self.store.codex_home(), &mut desktop_turns, &baseline_sha,
+                        &switch_identity_hash(&target.identity), now as i64,
                     );
                 }
                 let before_sha = baseline_sha.clone();

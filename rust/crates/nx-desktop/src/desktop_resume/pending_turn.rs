@@ -51,14 +51,18 @@ fn merge(rows: &mut Vec<Json>, old: Vec<Json>) {
     }
 }
 
-pub(crate) fn save(path: &Path, rows: &[Json], now: i64) -> Result<(), ()> {
+pub(crate) fn save(path: &Path, rows: &[Json], target_sha: &str, now: i64) -> Result<(), ()> {
     if rows.is_empty() {
         return Ok(());
     }
-    if rows.len() > MAX {
+    if rows.len() > MAX || super::digest(target_sha).is_none() {
         return Err(());
     }
     let mut combined = rows.to_vec();
+    // Only bind fresh captures. Previously sealed rows retain their original recipient.
+    for row in &mut combined {
+        row.set("target_identity_sha", target_sha.into());
+    }
     merge(&mut combined, load(path, now));
     let bytes = Json::Array(combined).to_bytes().map_err(|_| ())?;
     let sealed = encode_credential_bytes(&bytes).map_err(|_| ())?;
@@ -68,10 +72,22 @@ pub(crate) fn save(path: &Path, rows: &[Json], now: i64) -> Result<(), ()> {
     atomic_replace(path, &sealed, true).map_err(|_| ())
 }
 
-pub(crate) fn recover(path: &Path, home: &Path, rows: &mut Vec<Json>, origin: &str, now: i64) {
+pub(crate) fn recover(
+    path: &Path,
+    home: &Path,
+    rows: &mut Vec<Json>,
+    origin: &str,
+    target_sha: &str,
+    now: i64,
+) {
+    if super::digest(target_sha).is_none() {
+        return;
+    }
     let mut saved = load(path, now);
     saved.retain_mut(|row| {
-        if row.str_at("origin_auth_sha") != Some(origin) {
+        if row.str_at("origin_auth_sha") != Some(origin)
+            || row.str_at("target_identity_sha") != Some(target_sha)
+        {
             return false;
         }
         row.set("commit_fence", Json::Int(now.saturating_mul(1000)));
@@ -100,7 +116,12 @@ fn pending_turn_survives_recovery_and_long_delay_once() {
         ("thread_id", "synthetic-thread".into()),
         ("detected_at", Json::Int(100)),
     ]);
-    save(&path, &[row.clone()], 100).unwrap();
+    assert!(save(&path, std::slice::from_ref(&row), "two@example.invalid", 100).is_err());
+    assert!(!path.exists());
+    let target = nx_vault::sha256::digest_hex(b"two");
+    save(&path, std::slice::from_ref(&row), &target, 100).unwrap();
+    let mut row = row;
+    row.set("target_identity_sha", target.into());
     assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("synthetic-thread"));
     for at in [110, 401] {
         let mut rows = load(&path, at);

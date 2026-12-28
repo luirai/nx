@@ -218,9 +218,10 @@ fn commit(
     rows: &[Json],
     at: i64,
     source: &str,
+    recipient: &str,
     audit: &CaptureAudit,
 ) -> SwitchFact {
-    let live = auth(store, if source == "relay" { "two" } else { "one" }, at);
+    let live = auth(store, recipient, at);
     let now = (at + 4) as f64;
     let mut l = ContinuationStore::open(store.data_dir(), now).unwrap();
     l.transaction(now, |l| {
@@ -303,19 +304,24 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     let mut rows = capture_audited(true, &store, &Desktop, BASE - 8, &origin.digest, &mut audit);
     before_stop(&home, &mut rows, BASE - 2);
     assert_eq!(rows.len(), 1);
-    if matches!(mode,"pending_recovery"|"pending_long") {
+    let cross_target = mode.starts_with("pending_cross");
+    let recipient = if cross_target { "three" } else { "two" };
+    if mode.starts_with("pending_") {
         let path = store.data_dir().join("pending-desktop-turns.json");
-        let delay = if mode == "pending_long" { 400 } else { 10 };
-        rows[0].set("detected_at",Json::Int(BASE-delay-8));
-        rows[0].set("stop_at",Json::Int(BASE-delay-2));
-        pending_turn::save(&path,&rows,BASE-delay-2).unwrap();
+        let delay = if mode.ends_with("_long") { 400 } else { 10 };
+        rows[0].set("detected_at", Json::Int(BASE - delay - 8));
+        rows[0].set("stop_at", Json::Int(BASE - delay - 2));
+        let expected = nx_vault::sha256::digest_hex(b"two");
+        let actual = nx_vault::sha256::digest_hex(recipient.as_bytes());
+        pending_turn::save(&path, &rows, &expected, BASE - delay - 2).unwrap();
         rows.clear();
-        sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='interrupted', completed_at={}",BASE-delay));
-        pending_turn::recover(&path,&home,&mut rows,&origin.digest,BASE);
-        pending_turn::recover(&path,&home,&mut rows,&origin.digest,BASE);
-        assert_eq!(rows.len(),1);
+        sql(&home, HISTORY, &format!("UPDATE thread_turns SET status='interrupted', completed_at={}", BASE - delay));
+        for _ in 0..2 {
+            pending_turn::recover(&path, &home, &mut rows, &origin.digest, &actual, BASE);
+        }
+        assert_eq!(rows.len(), usize::from(!cross_target));
     }
-    let first = commit(&store, &origin, &rows, BASE, "relay", &audit);
+    let first = commit(&store, &origin, &rows, BASE, "relay", recipient, &audit);
     let cancelled = AtomicBool::new(false);
     let clock = crate::ports::FakeClock::new(BASE + 37);
     let ctx = Review {
@@ -326,7 +332,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         cancelled: &cancelled,
         fact: &first,
     };
-    let old = open().work_rows().remove(0);
     let first_calls = std::sync::atomic::AtomicUsize::new(0);
     let mut pipe = Pipe {
         schema: first_host,
@@ -335,6 +340,15 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         turn: A,
         sends: 0,
     };
+    if cross_target {
+        for row in open().work_rows() {
+            let _ = ctx.dispatch(&mut open(), &row, &mut pipe, "runtime", BASE + 37);
+        }
+        assert_eq!(pipe.sends, 0);
+        assert!(open().work_rows().is_empty());
+        return;
+    }
+    let old = open().work_rows().remove(0);
     if matches!(
         mode,
         "late_writer_conflict" | "manual_user_input" | "manual_finished" | "manual_stopped"
@@ -501,7 +515,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     if mode == "generation" {
         captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1))
     }
-    let second = commit(&store, &prior, &captured, END + 4, "auto-limit", &audit);
+    let second = commit(&store, &prior, &captured, END + 4, "auto-limit", "one", &audit);
     let human = format!(
         r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{C}"}}}}
 {{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"other"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{C}","content_item_kinds":["user.text"]}}}}}}
@@ -1002,3 +1016,13 @@ fn catalog_requires_send_arguments_but_not_a_turn_precondition() {
 fn pending_turn_after_recovery() { replay(false,"pending_recovery"); }
 #[test]
 fn pending_turn_after_300_seconds() { replay(false,"pending_long"); }
+
+#[test]
+fn pending_turn_rejects_different_recipient() {
+    replay(false, "pending_cross");
+}
+
+#[test]
+fn pending_turn_rejects_different_recipient_after_300_seconds() {
+    replay(false, "pending_cross_long");
+}

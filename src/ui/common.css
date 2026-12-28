@@ -34,7 +34,9 @@ input, select, .field, .detail-line, .quota-failure, .mark { border-radius: var(
 .icon--status-ok { color:var(--ok); }
 .icon--status-danger { color:var(--danger); }
 .icon-halo { opacity:.22; }
-.control--icon:hover:not(:disabled) .icon-halo { opacity:.36; }
+@media (hover: hover) and (pointer: fine) {
+  .control--icon:hover:not(:disabled) .icon-halo { opacity:.36; }
+}
 #app { width: var(--panel-width); height: var(--panel-height); position: relative; overflow: hidden; background: var(--bg); border-radius: var(--window-r);
   box-shadow: var(--shadow-window); isolation: isolate; contain: paint; }
 body:not(.demo) #app {
@@ -84,7 +86,9 @@ button { overflow:hidden; }
   content:''; position:absolute; inset:0; border-radius:inherit; pointer-events:none;
   background:var(--interaction-ink); opacity:0; transition:opacity 160ms var(--ease);
 }
-:is(button,summary):hover:not(:disabled)::after { opacity:var(--interaction-opacity); }
+@media (hover: hover) and (pointer: fine) {
+  :is(button,summary):hover:not(:disabled)::after { opacity:var(--interaction-opacity); }
+}
 :is(button.primary,button.relay) {
   --interaction-ink:var(--action-ink);
   --interaction-opacity:var(--primary-hover-overlay);
@@ -160,7 +164,9 @@ button:disabled:not(.surface-card,.card,.control-container) { box-shadow:none; }
 .switch[aria-checked="true"] i { transform:translate(calc(var(--switch-width) - var(--knob) - 2 * var(--inset)),-50%); background:var(--action-ink); }
 /* A flat record has one full-width hover owner, even when it contains actions. */
 .interaction-row { transition:background 160ms var(--ease); }
-.interaction-row:hover { position:relative; z-index:1; background:var(--surface-hover); }
+@media (hover: hover) and (pointer: fine) {
+  .interaction-row:hover { position:relative; z-index:1; background:var(--surface-hover); }
+}
 button.control--embedded { border-radius:0; border:0; }
 button.control--embedded::after { display:none; }
 button.control--embedded:hover:not(:disabled) { background:transparent; box-shadow:none; }
