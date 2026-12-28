@@ -162,7 +162,7 @@ window.NXViews.update = c => {
   const currentVersion=esc(data.version||window.NX_CONFIG.version);
   return {title:'版本更新',cls:'update-body',
     body:`<div class="update-main"><section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">nx</h3>
-      <button class="control update-github" data-action="open-github" title="github.com/luirai/nx" aria-label="打开 nx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>luirai/nx · v${currentVersion}</span>${icon('external')}</button></section>
+      <button class="control update-github" data-action="open-github" title="GitHub" aria-label="打开 nx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>GitHub · v${currentVersion}</span>${icon('external')}</button></section>
       <section class="update-state update-release" data-disclosure="update-notes" aria-live="polite">
       <div class="update-summary">
       <div id="update-description" class="update-description${showVersion?'':' update-message'}" ${showVersion||message?'':'hidden'}>${showVersion?versionEntry:esc(message)}</div>

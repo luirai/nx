@@ -30,7 +30,7 @@ CASES = [
  for(let attempt=0;attempt<10&&!document.querySelector('[data-action="finish-add-view"]');attempt++){await new Promise(r=>setTimeout(r,150));await NXPreview.refresh();}const done=document.querySelector('[data-action="finish-add-view"]');if(!done||document.querySelector('[data-action="start-add"]')||NXDemo.state().accounts.length!==6)return false;done.click();return NXPreview.info().page==='home';}'''),
 ('update/project-link-and-single-release-capsule', 'open=update&scenario=update-available', r'''()=>{
  const github=document.querySelector('.update-identity [data-action="open-github"]'),state=document.querySelector('.update-state'),style=getComputedStyle(state),link=getComputedStyle(github);
- return github?.textContent.trim()===`luirai/nx · v${NX_CONFIG.version}`&&github.querySelectorAll('svg').length===2&&
+ return github?.textContent.trim()===`GitHub · v${NX_CONFIG.version}`&&github.title==='GitHub'&&github.querySelectorAll('svg').length===2&&
   github.getAttribute('aria-label').includes('GitHub')&&link.backgroundColor==='rgba(0, 0, 0, 0)'&&link.borderColor==='rgba(0, 0, 0, 0)'&&
   style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.boxShadow==='none'&&
   !state.querySelector('.update-message')&&state.querySelector('#update-notes-toggle').textContent.trim()===`新版本 ${NXDemo.state().update.version}`;
