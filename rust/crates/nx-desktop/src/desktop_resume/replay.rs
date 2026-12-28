@@ -1,0 +1,926 @@
+//! Synthetic, offline dual-switch regression. No native process or pipe.
+use super::tests::{sql, Reply};
+use super::*;
+use crate::{continuation_exec::tests::Fixture, ports::PortError};
+use nx_continuation::switch::{apply_commit, CommitInput};
+use nx_vault::credential::CredentialFacts;
+use std::{
+    fs,
+    time::{Duration, UNIX_EPOCH},
+};
+
+const ID: &str = "abcdefff-1234-4567-8abc-000000000000";
+const A: &str = "aaaa0001-1234-4567-8abc-000000000001";
+const B: &str = "bbbb0002-1234-4567-8abc-000000000002";
+const C: &str = "cccc0003-1234-4567-8abc-000000000003";
+const SOURCE: &str = "dddd0004-1234-4567-8abc-000000000004";
+const HISTORY: &str = "thread_history_1.sqlite";
+const LOGS: &str = "logs_2.sqlite";
+const BASE: i64 = 2_000_000_000;
+const START: i64 = BASE + 41;
+const END: i64 = START + 1836;
+struct Desktop;
+impl ProcessPort for Desktop {
+    fn desktop_turn_owner(&self, pid: u32, _: i64, id: &str, _: &str) -> bool {
+        pid == 42 && id == ID
+    }
+    fn desktop_turn_active(&self, id: &str, turn: &str) -> bool {
+        id == ID && turn == A
+    }
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        Ok(true)
+    }
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        Ok(vec![])
+    }
+}
+// Fire only after the real Dispatching revision is visible on disk.
+struct RaceClock<'a> {
+    clock: &'a crate::ports::FakeClock,
+    folder: &'a Path,
+    home: &'a Path,
+    rollout: &'a Path,
+    human: &'a str,
+    mode: &'a str,
+    fired: AtomicBool,
+}
+impl crate::ports::Clock for RaceClock<'_> {
+    fn now_unix(&self) -> i64 {
+        if self.mode.starts_with("after_begin_") && !self.fired.load(Ordering::SeqCst) {
+            let bytes = fs::read(self.folder.join("continuation.json")).unwrap();
+            let data = Json::parse_bytes(&bytes).unwrap();
+            if data
+                .get("attempts")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .iter()
+                .any(|(_, a)| {
+                    a.str_at("old_turn") == Some(B) && a.str_at("state") == Some("Dispatching")
+                })
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                if self.mode == "after_begin_expired" {
+                    self.clock.set(END + 4 + 301);
+                } else {
+                    use std::io::Write;
+                    File::options()
+                        .append(true)
+                        .open(self.rollout)
+                        .unwrap()
+                        .write_all(self.human.as_bytes())
+                        .unwrap();
+                    if self.mode == "after_begin_changed" {
+                        sql(self.home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',4052,{},NULL,'{C}','inProgress',NULL,NULL)",END+9));
+                        writer(self.home, C, END + 9, 42);
+                    }
+                }
+            }
+        }
+        self.clock.now_unix()
+    }
+    fn monotonic_ms(&self) -> u64 {
+        self.clock.monotonic_ms()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    Installed,
+    Conditional,
+}
+
+impl Schema {
+    fn catalog(self) -> Json {
+        // OpenAI.Codex 26.1218.6710.0 uses a strict object with these five
+        // allowed send arguments. No atomic target-turn check on this host.
+        let mut doc=Json::parse(r#"{"tools":[
+            {"namespace":"codex_app","name":"read_thread","inputSchema":{"properties":{"threadId":{"type":"string"}}}},
+            {"namespace":"codex_app","name":"send_message_to_thread",
+             "inputSchema":{"type":"object","additionalProperties":false,
+              "properties":{"threadId":{"type":"string"},"hostId":{"type":"string"},
+                            "prompt":{"type":"string"},"model":{},"thinking":{}},
+              "required":["threadId","prompt"]}}
+        ]}"#).unwrap();
+        if self == Self::Conditional {
+            send_properties(&mut doc)
+                .set("expectedTurnId", Json::object([("type", "string".into())]));
+        }
+        doc
+    }
+}
+
+fn send_properties(doc: &mut Json) -> &mut Json {
+    doc.get_mut("tools").unwrap().as_array_mut().unwrap()[1]
+        .get_mut("inputSchema")
+        .unwrap()
+        .get_mut("properties")
+        .unwrap()
+}
+
+struct Pipe<'a> {
+    schema: Schema,
+    calls: &'a std::sync::atomic::AtomicUsize,
+    mode: &'a str,
+    turn: &'static str,
+    sends: usize,
+}
+impl Bridge for Pipe<'_> {
+    fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+        if method == "tools/list" {
+            let mut doc = self.schema.catalog();
+            if self.mode == "unsupported" {
+                send_properties(&mut doc).remove("prompt");
+            }
+            return Some(doc);
+        }
+        assert_eq!(params.str_at("threadId"), Some(SOURCE));
+        assert_eq!(
+            params
+                .get_path(&["arguments", "threadId"])
+                .and_then(Json::as_str),
+            Some(ID)
+        );
+        let doc = match params.str_at("tool")? {
+            "read_thread" => {
+                let status = if self.turn == A {
+                    "inProgress"
+                } else {
+                    "failed"
+                };
+                Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"idle"}}}},"turns":[{{"id":"{}","status":"{status}"}}]}}"#,self.turn)).unwrap()
+            }
+            "send_message_to_thread" => {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let args = params.get("arguments").unwrap();
+                let mut catalog = self.schema.catalog();
+                let allowed = send_properties(&mut catalog);
+                assert!(args
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(k, _)| allowed.contains_key(k)));
+                assert_eq!(args.str_at("hostId"), Some("local"));
+                assert_eq!(args.str_at("prompt"), Some("继续"));
+                match self.schema {
+                    Schema::Installed => assert!(!args.contains_key("expectedTurnId")),
+                    Schema::Conditional => {
+                        assert_eq!(args.str_at("expectedTurnId"), Some(self.turn))
+                    }
+                }
+                if self.mode == "host_cas" {
+                    // Latest turn changed inside the host after the last successful read.
+                    return Some(Json::object([("success", false.into())]));
+                }
+                self.sends += 1;
+                Json::object([
+                    ("threadId", ID.into()),
+                    ("turnId", if self.turn == A { B } else { C }.into()),
+                ])
+            }
+            _ => panic!(),
+        };
+        Reply(Some(doc)).request(method, params)
+    }
+}
+
+fn auth(store: &Store, key: &str, at: i64) -> CredentialFacts {
+    let claims = nx_vault::base64::encode_url_nopad(
+        format!(r#"{{"email":"{key}@example.invalid","sub":"{key}"}}"#).as_bytes(),
+    );
+    store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{key}","access_token":"fixture"}}}}"#).as_bytes()).unwrap();
+    File::options()
+        .write(true)
+        .open(store.auth_path())
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(at as u64))
+        .unwrap();
+    credential_facts(store.auth_path()).unwrap()
+}
+fn commit(
+    store: &Store,
+    prior: &CredentialFacts,
+    rows: &[Json],
+    at: i64,
+    source: &str,
+    audit: &CaptureAudit,
+) -> SwitchFact {
+    let live = auth(store, if source == "relay" { "two" } else { "one" }, at);
+    let now = (at + 4) as f64;
+    let mut l = ContinuationStore::open(store.data_dir(), now).unwrap();
+    l.transaction(now, |l| {
+        let mut data = l.data.clone();
+        let fact = apply_commit(
+            &mut data,
+            &CommitInput {
+                origin: prior.email.as_deref().unwrap(),
+                target: live.email.as_deref().unwrap(),
+                source,
+                before_auth_sha: &prior.digest,
+                expected_content_sha: Some(&live.content),
+                live: Some(&live),
+                wanted_account_key: live.account_key.as_deref(),
+                events: Some(&[]),
+                source_events: None,
+                balance: false,
+                switch_started_at: Some((at - 3) as f64),
+                enabled: true,
+                operation_id: source,
+                now,
+                consumed: &|row| l.consumed(row),
+            },
+        )?
+        .fact;
+        audit.commit(&mut data, rows, &fact, now, true);
+        bind(&mut data, rows, &fact, now, l);
+        l.data = data;
+        Ok(fact)
+    })
+    .unwrap()
+}
+fn writer(home: &Path, turn: &str, at: i64, pid: u32) {
+    sql(
+        home,
+        LOGS,
+        &format!(
+            r#"INSERT INTO logs VALUES('{ID}',{at},'codex_core::session::turn','submission.id="{turn}"','pid:{pid}:{SOURCE}')"#
+        ),
+    );
+}
+fn replay(legacy: bool, mode: &str) {
+    replay_hosts(legacy, mode, Schema::Conditional, Schema::Conditional)
+}
+
+fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schema) {
+    let f = Fixture::new(Host::ChatGptDesktop);
+    let home = f.folder.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let store = Store::new(&f.folder, &home).unwrap();
+    store.ensure_layout().unwrap();
+    let open = || ContinuationStore::open(store.data_dir(), BASE as f64).unwrap();
+    open()
+        .transaction(BASE as f64, |l| {
+            l.data.set("work", Json::Object(vec![]));
+            l.data.set("switches", Json::Array(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let reader = OrcaRead::with_root(f.folder.join("orca"));
+    fs::write(store.state_path(),format!(r#"{{"settings":{{"task_continuation":true,"resume_source_thread_id":"{SOURCE}","resume_message":"继续"}}}}"#)).unwrap();
+    let settings = crate::service::bot_resume::read_settings(&store).unwrap();
+    let path = home.join("rollout.jsonl");
+    let filler = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"padding\"}}\n";
+    let mut log=filler.repeat(2730)+&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{A}\"}}}}\n")+&filler.repeat(1251);
+    assert_eq!(log.lines().count(), 3982);
+    fs::write(&path, &log).unwrap();
+    sql(&home,"state_5.sqlite",&format!("CREATE TABLE threads(id,cwd,rollout_path,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
+        INSERT INTO threads VALUES('{ID}','{}','{}',0,NULL,NULL,NULL,'user','vscode'),('{SOURCE}','','',0,NULL,NULL,NULL,'user','vscode')",home.display(),path.display()));
+    sql(
+        &home,
+        LOGS,
+        "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+    );
+    sql(&home,HISTORY,&format!("CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status,error_json,duration_ms);
+        INSERT INTO thread_turns VALUES('{ID}','{A}',2730,{},NULL,'{A}','inProgress',NULL,NULL)",BASE-3699));
+    writer(&home, A, BASE - 3699, 42);
+    let origin = auth(&store, "one", BASE - 4000);
+    let mut audit = CaptureAudit::default();
+    let mut rows = capture_audited(true, &store, &Desktop, BASE - 8, &origin.digest, &mut audit);
+    before_stop(&home, &mut rows, BASE - 2);
+    assert_eq!(rows.len(), 1);
+    let first = commit(&store, &origin, &rows, BASE, "relay", &audit);
+    let cancelled = AtomicBool::new(false);
+    let clock = crate::ports::FakeClock::new(BASE + 37);
+    let ctx = Review {
+        clock: &clock,
+        store: &store,
+        reader: &reader,
+        settings: &settings,
+        cancelled: &cancelled,
+        fact: &first,
+    };
+    let old = open().work_rows().remove(0);
+    let first_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut pipe = Pipe {
+        schema: first_host,
+        calls: &first_calls,
+        mode: "await",
+        turn: A,
+        sends: 0,
+    };
+    if legacy {
+        let cut = Cut {
+            target: Target {
+                host: Host::ChatGptDesktop,
+                execution_host: "local".into(),
+                profile: home.canonicalize().unwrap().to_str().unwrap().into(),
+                session: ID.into(),
+                provider_thread: ID.into(),
+                epoch: path.to_str().unwrap().into(),
+                workspace: home.to_str().unwrap().into(),
+            },
+            old_turn: A.into(),
+            host_item: None,
+        };
+        let mut l = open();
+        let reserved = exec::reserve(
+            &mut l,
+            &old,
+            cut,
+            TurnCondition::SwitchInterrupted,
+            "runtime",
+            &format!("2730:{}:{}", log.len(), message_sha("继续")),
+            &first.expected_account_key,
+            "runtime",
+            BASE + 37,
+        )
+        .unwrap()
+        .unwrap();
+        dispatch_reserved(&mut l, &reserved, &mut pipe, SOURCE, "继续", BASE + 37).unwrap();
+    } else {
+        assert_eq!(
+            ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37),
+            ("consumed", "accepted")
+        );
+    }
+    assert_eq!(pipe.sends, 1);
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    let attempt = || {
+        open()
+            .attempts()
+            .find(|a| a.action().cut.old_turn == A)
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        matches!(attempt().admission(),Some(Admission::Accepted{operation,..}) if operation==B)
+    );
+    sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{B}',3983,{START},NULL,'{B}','inProgress',NULL,NULL)"));
+    assert_eq!(
+        exec::single_successor(&home, &attempt().action().cut, 2730),
+        Some(exec::Successor::Only(B.into()))
+    );
+    log+=&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_settings_applied\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{B}\"}}}}\n");
+    log += &filler.repeat(4);
+    log += r#"{"type":"response_item","payload":{"role":"user","internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}}}"#;
+    log += "\n";
+    log += filler;
+    let output=format!("<codex_delegation><source_thread_id>{SOURCE}</source_thread_id><input>继续</input></codex_delegation>");
+    log += &format!(
+        r#"{{"type":"response_item","payload":{{"type":"function_call_output","name":"send_message_to_thread","namespace":"codex_app","output":"{output}","internal_chat_message_metadata_passthrough":{{"turn_id":"{B}"}}}}}}
+{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"FunctionCallOutput","output":"{output}"}}}}}}
+"#
+    );
+    assert_eq!(log.lines().count(), 3992);
+    fs::write(&path, &log).unwrap();
+    let review = |at| {
+        review_attempt(
+            &mut open(),
+            &attempt(),
+            &store,
+            &reader,
+            std::slice::from_ref(&first),
+            at,
+            |pid, _, _, _| pid == 42,
+        )
+    };
+    review(START + 12);
+    assert_eq!(attempt().state(), State::AwaitingStart);
+    writer(&home, B, START + 20, 42);
+    if matches!(mode, "verify" | "started") {
+        review(START + 23);
+        assert_eq!(attempt().successor(), (!legacy).then_some(B));
+    }
+    if mode == "reconcile" {
+        review(BASE + 301);
+        assert_eq!(attempt().state(), State::Reconciling);
+    }
+    log += &filler.repeat(58);
+    log += r#"{"type":"event_msg","payload":{"type":"task_complete","duration_ms":1835530,"error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
+    log += "\n";
+    fs::write(&path, &log).unwrap();
+    sql(
+        &home,
+        HISTORY,
+        &format!(
+            r#"UPDATE thread_turns SET completed_at={END},duration_ms=1835530,status='failed',error_json='{{"codexErrorInfo":"usageLimitExceeded"}}' WHERE turn_id='{B}'"#
+        ),
+    );
+    if mode == "verify" {
+        review(END + 1);
+    }
+    let prior = credential_facts(store.auth_path()).unwrap();
+    if mode == "capture_conflict" {
+        writer(&home, B, START + 21, 43);
+    }
+    let mut audit = CaptureAudit::default();
+    let mut captured = capture_audited(false, &store, &Desktop, END + 1, &prior.digest, &mut audit);
+    if mode != "capture_conflict" {
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].str_at("turn_id"), Some(B));
+    } else {
+        assert!(captured.is_empty())
+    }
+    let pre = attempt();
+    if matches!(mode, "occupied" | "superseded") {
+        exec::change(&mut open(), &pre, END + 1, |a| a.close_shared(B))
+            .unwrap()
+            .unwrap();
+    }
+    if mode == "occupied" {
+        let mut claim = captured[0].clone();
+        assert!(open()
+            .append(
+                &mut claim,
+                nx_continuation::store::AppendMode::Claim,
+                (END + 1) as f64
+            )
+            .unwrap());
+    }
+    if matches!(mode, "hidden" | "paused") {
+        open()
+            .transaction((END + 2) as f64, |l| {
+                l.data
+                    .get_mut("work")
+                    .unwrap()
+                    .get_mut(ID)
+                    .unwrap()
+                    .set(mode, true.into());
+                Ok(())
+            })
+            .unwrap();
+    }
+    if mode == "generation" {
+        captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1))
+    }
+    let second = commit(&store, &prior, &captured, END + 4, "auto-limit", &audit);
+    let human = format!(
+        r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{C}"}}}}
+{{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"other"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{C}","content_item_kinds":["user.text"]}}}}}}
+{{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{C}","item":{{"type":"UserMessage"}}}}}}
+"#
+    );
+    let mut at = END + 9;
+    let reject = match mode {
+        "after_begin_expired" => Some("expired"),
+        "after_begin_changed" => Some("turn_changed"),
+        "after_begin_input" => Some("competing_input"),
+        "host_cas" => Some("admission_unknown"),
+        "unsupported" => Some("send_parameters_unavailable"),
+        "other_call" => {
+            log = log.replace(
+                r#""name":"send_message_to_thread""#,
+                r#""name":"send_message_to_thread","call_id":"delegated""#,
+            );
+            log = log.replace(
+                r#""type":"FunctionCallOutput""#,
+                r#""type":"FunctionCallOutput","call_id":"delegated""#,
+            );
+            log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"other"}}"#;
+            log += "\n";
+            Some("ordinary_tool_call")
+        }
+        "echo_id" => {
+            log = log
+                .replace(
+                    r#""name":"send_message_to_thread""#,
+                    r#""name":"send_message_to_thread","call_id":"delegated""#,
+                )
+                .replace(
+                    r#""type":"FunctionCallOutput""#,
+                    r#""type":"FunctionCallOutput","call_id":"other""#,
+                );
+            Some("echo_id_mismatch")
+        }
+        "echo_source" => {
+            let index = log.find("FunctionCallOutput").unwrap();
+            log = log[..index].to_owned() + &log[index..].replace(SOURCE, C);
+            Some("echo_output_mismatch")
+        }
+        "echo_role" => {
+            log = log.replace(
+                r#""type":"FunctionCallOutput""#,
+                r#""type":"FunctionCallOutput","role":"user""#,
+            );
+            Some("invalid_delegation_role")
+        }
+        "output_role" => {
+            log = log.replace(
+                r#""type":"function_call_output""#,
+                r#""type":"function_call_output","role":"user""#,
+            );
+            Some("invalid_delegation_role")
+        }
+        "input" => {
+            log += &human;
+            Some("competing_input")
+        }
+        "echo" => {
+            log += human.lines().last().unwrap();
+            log += "\n";
+            Some("competing_input")
+        }
+        "tool" => {
+            log = log.replace(
+                r#""name":"send_message_to_thread""#,
+                r#""name":"send_message_to_thread","call_id":"ordinary""#,
+            );
+            log = log.replace(
+                r#""type":"FunctionCallOutput""#,
+                r#""type":"FunctionCallOutput","call_id":"ordinary""#,
+            );
+            log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"ordinary"}}"#;
+            log += "\n";
+            Some("ordinary_tool_call")
+        }
+        "duplicate" => {
+            let line = log.lines().nth(3990).unwrap().to_owned();
+            log += &line;
+            log += "\n";
+            Some("duplicate_output")
+        }
+        "forged" => {
+            log = log.replace(SOURCE, C);
+            Some("source_mismatch")
+        }
+        "wrong_tool" => {
+            log = log.replace("codex_app", "other");
+            Some("invalid_tool")
+        }
+        "multiple" => {
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',3100,{START},NULL,'{C}','inProgress',NULL,NULL)"));
+            Some("successor_conflict")
+        }
+        "writer" => {
+            writer(&home, B, START + 22, 43);
+            Some("writer_conflict")
+        }
+        "capture_conflict" => Some("writer_conflict"),
+        "generation" => Some("generation_changed"),
+        "hidden" | "paused" => Some("restricted"),
+        "occupied" => Some("turn_claimed"),
+        "changed" | "cold" => {
+            if mode == "cold" {
+                // 03:12:44 -> 11:19:17 cold start, followed by 13:04:48 manual input.
+                assert_eq!(
+                    exec::expire_local(store.data_dir(), END + 29193).unwrap(),
+                    0
+                );
+                at = END + 35524;
+            }
+            log += &human;
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',4052,{at},NULL,'{C}','inProgress',NULL,NULL)"));
+            Some(if mode == "cold" {
+                "expired"
+            } else {
+                "turn_changed"
+            })
+        }
+        "expired" => {
+            at = END + 304;
+            Some("expired")
+        }
+        "await" | "reconcile" | "verify" | "superseded" | "started" => None,
+        _ => panic!("unexpected case"),
+    };
+    fs::write(&path, log).unwrap();
+    let race = RaceClock {
+        clock: &clock,
+        folder: store.data_dir(),
+        home: &home,
+        rollout: &path,
+        human: &human,
+        mode,
+        fired: AtomicBool::new(false),
+    };
+    let second_calls = std::sync::atomic::AtomicUsize::new(0);
+    let dispatch = |barrier: Option<&std::sync::Barrier>| {
+        let mut l = open();
+        let row = l.work_rows().remove(0);
+        let mut pipe = Pipe {
+            schema: second_host,
+            calls: &second_calls,
+            mode,
+            turn: B,
+            sends: 0,
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait();
+        }
+        if matches_switch(&row, &second) {
+            let local_reader = OrcaRead::with_root(f.folder.join("orca"));
+            let outcome = Review {
+                clock: &race,
+                store: &store,
+                reader: &local_reader,
+                settings: &settings,
+                cancelled: &cancelled,
+                fact: &second,
+            }
+            .dispatch(&mut l, &row, &mut pipe, "new", at);
+            let mut batch = decision::Batch::new(&l.data);
+            batch.push(&row, at, outcome);
+            batch.flush(&mut l, at);
+        }
+        pipe.sends
+    };
+    clock.set(at);
+    let barrier = std::sync::Barrier::new(2);
+    let mut sends = if mode.starts_with("after_begin_") {
+        let count = dispatch(None);
+        assert!(race.fired.load(Ordering::SeqCst));
+        count
+    } else {
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| dispatch(Some(&barrier)));
+            dispatch(Some(&barrier)) + peer.join().unwrap()
+        })
+    };
+    for _ in 0..2 {
+        let mut retry = Pipe {
+            schema: second_host,
+            calls: &second_calls,
+            mode,
+            turn: B,
+            sends: 0,
+        };
+        poll_with(
+            &store,
+            &reader,
+            &settings,
+            &cancelled,
+            &clock,
+            |pid, _, _, _| pid == 42,
+            |ctx, l, row, at| ctx.dispatch(l, row, &mut retry, "new", at),
+        );
+        sends += retry.sends;
+    }
+    let l = open();
+    let decisions = l.data.get("local_decisions").unwrap().as_array().unwrap();
+    let recorded = |phase: &str, reason: &str| {
+        decisions.iter().any(|e| {
+            e.str_at("turn") == Some(&B[..13])
+                && e.str_at("phase") == Some(phase)
+                && e.str_at("reason") == Some(reason)
+        })
+    };
+    if let Some(reason) = reject {
+        assert_eq!(sends, 0, "case={mode}");
+        assert_eq!(
+            second_calls.load(Ordering::SeqCst),
+            usize::from(mode == "host_cas"),
+            "case={mode}"
+        );
+        assert!(
+            decisions
+                .iter()
+                .any(|e| e.str_at("turn") == Some(&B[..13]) && e.str_at("reason") == Some(reason)),
+            "missing {reason} for {mode}"
+        );
+        assert!(l.consumed(&old));
+        if mode.starts_with("after_begin_") || mode == "host_cas" {
+            assert_eq!(l.attempts().count(), 2);
+            assert!(l.consumed(&captured[0]));
+            if mode.starts_with("after_begin_") {
+                assert_eq!(
+                    l.attempts()
+                        .find(|a| a.action().cut.old_turn == B)
+                        .unwrap()
+                        .state(),
+                    State::Cancelled
+                );
+            }
+        } else {
+            assert_eq!(l.attempts().count(), 1);
+        }
+        return;
+    }
+    assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    assert!(recorded("capture", "owner_verified"));
+    assert!(recorded("bind", "verify_predecessor"));
+    let old_state = if mode == "superseded" {
+        State::Superseded
+    } else {
+        pre.state()
+    };
+    assert!(decisions.iter().any(|e| e.str_at("turn") == Some(&B[..13])
+        && e.str_at("phase") == Some("bind")
+        && e.str_at("old_state") == Some(old_state.name())
+        && e.str_at("result") == Some("queued")));
+    assert!(recorded("dispatch", "accepted"));
+    assert!(recorded("dispatch", "turn_claimed"));
+    assert_eq!(open().attempts().count(), 2);
+    assert!(open().consumed(&old) && open().consumed(&captured[0]));
+    assert_eq!(
+        attempt().successor(),
+        (!legacy && matches!(mode, "verify" | "started")).then_some(B)
+    );
+}
+#[test]
+fn awaiting_start_does_not_swallow_next_limit() {
+    replay(false, "await")
+}
+#[test]
+fn reconciling_does_not_swallow_next_limit() {
+    replay(false, "reconcile")
+}
+#[test]
+fn legacy_double_switch() {
+    replay(true, "verify")
+}
+#[test]
+fn sourced_double_switch() {
+    replay(false, "verify");
+    replay(false, "started")
+}
+
+#[test]
+fn legacy_superseded_keeps_claim() {
+    replay(true, "superseded")
+}
+#[test]
+fn independent_failure_rejects_conflicting_inputs() {
+    for case in [
+        "input",
+        "echo",
+        "tool",
+        "forged",
+        "wrong_tool",
+        "duplicate",
+        "multiple",
+        "changed",
+    ] {
+        replay(false, case);
+    }
+    replay(true, "forged");
+}
+#[test]
+fn independent_failure_rejects_stale_or_occupied_targets() {
+    for case in [
+        "writer",
+        "capture_conflict",
+        "generation",
+        "hidden",
+        "paused",
+        "occupied",
+        "expired",
+        "cold",
+    ] {
+        replay(false, case);
+    }
+}
+#[test]
+fn diagnostics_are_bounded_and_do_not_copy_sensitive_fields() {
+    let mut data = Json::Object(vec![]);
+    let secret = "private.example.invalid";
+    let row = Json::object([
+        ("thread_id", ID.into()),
+        ("turn_id", secret.into()),
+        ("state", secret.into()),
+        ("title", secret.into()),
+        ("token", secret.into()),
+    ]);
+    for at in 0..310 {
+        decision::record(
+            &mut data,
+            &row,
+            secret,
+            at,
+            "bind",
+            decision::state(&row),
+            skip("invalid_turn"),
+        );
+    }
+    let events = data.get("local_decisions").unwrap().as_array().unwrap();
+    assert_eq!(events.len(), 256);
+    assert_eq!(events[0].int_at("at"), Some(54));
+    let encoded = data.to_compact().unwrap();
+    assert!(!encoded.contains(secret) && !encoded.contains(ID));
+}
+
+#[test]
+fn dispatching_rechecks_expiry() {
+    replay(false, "after_begin_expired")
+}
+#[test]
+fn dispatching_rechecks_new_turn() {
+    replay(false, "after_begin_changed")
+}
+#[test]
+fn dispatching_rechecks_rollout_before_history() {
+    replay(false, "after_begin_input")
+}
+#[test]
+fn host_conditional_send_rejects_new_turn() {
+    replay(false, "host_cas")
+}
+#[test]
+fn strict_object_first_resume_omits_turn_precondition() {
+    replay_hosts(false, "verify", Schema::Installed, Schema::Conditional);
+}
+#[test]
+fn strict_object_second_limit_sends_once_and_keeps_final_guards() {
+    // Start with a conditional sender so a failure of the first-send compatibility
+    // test cannot mask an independent B regression.
+    replay_hosts(false, "reconcile", Schema::Conditional, Schema::Installed);
+    for mode in [
+        "await",
+        "after_begin_changed",
+        "after_begin_expired",
+        "after_begin_input",
+    ] {
+        replay_hosts(false, mode, Schema::Installed, Schema::Installed);
+    }
+}
+#[test]
+fn unsupported_host_does_not_reserve() {
+    replay(false, "unsupported")
+}
+#[test]
+fn conflicting_tool_with_different_id() {
+    replay(false, "other_call")
+}
+#[test]
+fn echo_id_must_match() {
+    replay(false, "echo_id")
+}
+#[test]
+fn echo_source_must_match() {
+    replay(false, "echo_source")
+}
+#[test]
+fn echo_role_must_be_absent() {
+    replay(false, "echo_role")
+}
+#[test]
+fn invalid_role_is_explained() {
+    replay(false, "output_role")
+}
+
+#[test]
+fn repeated_257_decisions_do_not_rewrite_projection() {
+    let f = Fixture::new(Host::ChatGptDesktop);
+    let mut l = f.open();
+    let rows = (0..257)
+        .map(|i| {
+            Json::object([
+                (
+                    "thread_id",
+                    format!("{i:08x}-1234-4567-8abc-000000000000").into(),
+                ),
+                ("turn_id", B.into()),
+                ("state", "queued".into()),
+                ("operation_id", "op".into()),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let mut scan = |at, changed| {
+        let mut batch = decision::Batch::new(&l.data);
+        let mut writes = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let before = fs::read(&l.path).unwrap();
+            let outcome = if Some(i) == changed {
+                skip("turn_changed")
+            } else {
+                wait("guard_changed")
+            };
+            batch.push(row, at, outcome);
+            writes += usize::from(before != fs::read(&l.path).unwrap());
+        }
+        let before = fs::read(&l.path).unwrap();
+        batch.flush(&mut l, at);
+        writes + usize::from(before != fs::read(&l.path).unwrap())
+    };
+    assert_eq!((scan(10, None), scan(11, None)), (1, 0));
+    // A changed outcome must not start a one-eviction-per-poll cascade.
+    assert_eq!((scan(12, Some(100)), scan(13, Some(100))), (1, 0));
+    assert_eq!((scan(14, Some(0)), scan(15, Some(0))), (1, 0));
+    let disk = f.open();
+    assert_eq!(
+        disk.data
+            .get("local_decisions")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        256
+    );
+}
+
+#[test]
+fn catalog_requires_send_arguments_but_not_a_turn_precondition() {
+    let mut doc = Schema::Installed.catalog();
+    assert_eq!(bridge_capability(&doc), (true, true));
+    assert_eq!(send_mode(&doc), Ok(SendMode::LocalChecks));
+    let mut enhanced = Schema::Conditional.catalog();
+    assert_eq!(bridge_capability(&enhanced), (true, true));
+    assert_eq!(send_mode(&enhanced), Ok(SendMode::ExpectedTurn));
+    send_properties(&mut enhanced).set("expectedTurnId", Json::object([("type", "number".into())]));
+    assert_eq!(send_mode(&enhanced), Ok(SendMode::LocalChecks));
+    send_properties(&mut doc).remove("threadId");
+    assert_eq!(bridge_capability(&doc), (true, false));
+    assert_eq!(send_mode(&doc), Err(skip("send_parameters_unavailable")));
+    doc.get_mut("tools").unwrap().as_array_mut().unwrap().pop();
+    assert_eq!(bridge_capability(&doc), (false, false));
+    assert_eq!(send_mode(&doc), Err(skip("send_tool_unavailable")));
+}

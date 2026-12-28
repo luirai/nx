@@ -2388,16 +2388,18 @@ impl<'a> AccountSwitch<'a> {
             let desktop_trigger =
                 limit_trigger.is_some_and(|row| row.str_at("route") == Some("desktop"));
             let cli_trigger = limit_trigger.is_some_and(|row| row.str_at("route") == Some("cli"));
+            let mut capture_audit = crate::desktop_resume::CaptureAudit::default();
             let mut desktop_turns = if desktop_was_running
                 && (request.task_continuation || desktop_trigger)
                 && request.kind != SwitchKind::Park
             {
-                crate::desktop_resume::capture_for_switch(
+                crate::desktop_resume::capture_audited(
                     request.kind.user_requested() || request.live_handoff(),
                     self.store,
                     self.process,
                     self.clock.now_unix(),
                     &baseline_sha,
+                    &mut capture_audit,
                 )
             } else {
                 Vec::new()
@@ -3071,6 +3073,13 @@ impl<'a> AccountSwitch<'a> {
                                 &result.fact,
                                 now,
                                 store,
+                            );
+                            capture_audit.commit(
+                                &mut data,
+                                &desktop_turns,
+                                &result.fact,
+                                now,
+                                desktop_restarted,
                             );
                             if desktop_restarted {
                                 crate::desktop_resume::bind(
