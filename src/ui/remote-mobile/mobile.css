@@ -274,10 +274,6 @@ small { font-size: 12px; }
   border: 1px solid var(--border-subtle); color: var(--ink);
 }
 #stateText > * { display: block; }
-.privacy-curtain {
-  position: absolute; inset: 0; width: 100%; display: grid; align-content: center;
-  justify-items: center; gap: 8px; background: var(--back); color: #fff;
-}
 #bar {
   position: relative; flex: none; height: var(--grip-height); display: grid; place-items: center;
   margin: var(--grip-gap) calc(-1 * var(--right)) 0 calc(-1 * var(--left));
@@ -888,10 +884,10 @@ small { font-size: 12px; }
 .q-reset, .target-sub { margin-top: 4px; }
 .m-bar { display: grid; grid-template-columns: auto 28px auto; gap: 4px; align-items: center; }
 .pool-main > div, .acct-top > div { min-width: 0; }
-.pool-item + .pool-item, #panel .relay-next, .relay-options > .pool-main + .pool-main {
+.pool-item + .pool-item, #panel .relay-next {
   border-top: 1px solid var(--border-subtle); padding-top: 10px;
 }
-#panel .relay-next, .relay-options > .pool-main + .pool-main { margin-top: 10px; }
+#panel .relay-next { margin-top: 10px; }
 #panel .relay-detail { padding-block: 3px; }
 .relay-detail summary { min-height: 44px; padding: 12px 0; cursor: pointer; font-weight: 550; }
 .relay-detail summary::marker { color: var(--muted); font-size: 12px; }
@@ -1374,7 +1370,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 
 /* Local tools share the moving paper with the grip. */
 #bar .seam-tool {
-  position: absolute; top: -4px; width: 42px; height: 42px; min-width: 0; min-height: 0;
+  position: absolute; top: 16px; width: 42px; height: 42px; min-width: 0; min-height: 0;
   z-index: 2; border-radius: 50%; transition: opacity 160ms ease;
 }
 #seamFiles { left: clamp(48px,15%,76px); }
@@ -1383,7 +1379,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:has(#island:is([data-kind],[data-folding])) .seam-tool { opacity: 0; pointer-events: none; }
 #screen:is(.landing,:fullscreen,.immersive) .seam-tool,
 #work:has(#kbdSheet:is(:not([inert]),[data-folding])) .seam-tool { display: none; }
-#bar #quickBar { position: absolute; inset: 47px 8% auto; z-index: 4; }
+#bar #quickBar { position: absolute; inset: 67px 8% auto; z-index: 4; }
 #screen #seamKeys[aria-expanded=true] {
   background: radial-gradient(circle,var(--ink) 54%,transparent 56%); color: var(--paper);
 }
@@ -1466,7 +1462,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #panel .q-fill { background: var(--ink); }
 #panel .pool-bars { gap: 12px; margin-top: 6px; }
 #panel .m-bar { grid-template-columns: auto minmax(28px,44px) auto; }
-#panel .account-switch { display: grid; align-items: center; padding: 0; }
+#panel .relay-options { padding: 12px 0 0; }
+#panel .relay-options .section-label { margin: 0 0 2px; }
+#panel .account-switch { padding: 0; min-height: 48px; }
 #panel .relay-detail { padding-block: 0; }
 #panel summary { display: flex; align-items: center; justify-content: space-between; list-style: none; }
 #panel summary::-webkit-details-marker { display: none; }

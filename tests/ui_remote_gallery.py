@@ -38,8 +38,21 @@ def gallery(browser, folder, theme):
         current = dict(current, name='日常工作',plan='Pro')
         others = [dict(other,name='科研项目'),dict(other,id='3',name='备用账号')]
         state = dict(CATALOG['status'],current=current,accounts=[current,*others],autoNextId=other['id'],
+                     desktopControls=dict(autoRelay=True,notifications=True),
                      resume=dict(enabled=True,autoRelay=True,latest=dict(label='已完成',done=2,waiting=0,blocked=0,failed=0)))
         page.route('**/v2/status', lambda route: route.fulfill(json=state,headers={'X-NX':'2'}))
+        def toggle(route):
+            request=route.request
+            assert request.method=='POST' and request.headers.get('x-nx-csrf')
+            value=request.post_data_json
+            assert set(value)=={'enabled'} and type(value['enabled']) is bool
+            key={'auto-relay':'autoRelay','notifications':'notifications','resume':'enabled'}[request.url.split('/')[-2]]
+            if key!='enabled':
+                state['desktopControls'][key]=value['enabled']
+            if key!='notifications':
+                state['resume'][key]=value['enabled']
+            route.fulfill(json=dict(ok=True,**value),headers={'X-NX':'2'})
+        page.route('**/v2/*/toggle',toggle)
         catalog = dict(CATALOG,hostName='MateBook GT14',continuity='v1',status=state)
         catalog['windows']=[dict(CATALOG['windows'][0],iconPngHd=fixture_icon('orca').split(',')[1]),*CATALOG['windows'][1:]]
         page.evaluate('deliver',catalog)
@@ -75,19 +88,39 @@ def gallery(browser, folder, theme):
           const esc=document.querySelector('#keys .quick-cap');
           return [inset(selectAll),inset(esc),quickBar.getBoundingClientRect().right-esc.getBoundingClientRect().right];
         }""")
+        gap=page.evaluate("""()=>{
+          const center=el=>{const r=el.getBoundingClientRect();return r.top+r.height/2};
+          return [center(seamKeys)-center(seamMouth),center(seamFiles)-center(seamMouth),
+                  quickBar.getBoundingClientRect().top-seamKeys.getBoundingClientRect().bottom];
+        }""")
+        print(theme,'tool offsets and shortcut clearance',gap)
+        assert all(18<=v<=22 for v in gap[:2]) and 6<=gap[2]<=12,gap
         screen(page,folder,'09-shortcuts',theme)
         page.locator('#trackpad').tap()
         expect(page.locator('#quickBar')).to_be_hidden()
         assert not page.evaluate("commands.some(m=>m.type==='tap')")
         page.locator('#more').tap()
         page.wait_for_timeout(450)
-        expect(page.locator('#full')).to_have_count(0)
+        expect(page.locator('#full,#privacyMode,#privacyCurtain')).to_have_count(0)
         screen(page,folder,'05-settings',theme)
         page.locator('#overlaySheet [data-open=accountSheet]').tap()
         page.wait_for_timeout(550)
         expect(page.locator('#panel')).to_contain_text('日常工作')
         expect(page.locator('#panel')).to_contain_text('完成 2')
+        options=page.locator('#panel .relay-options')
+        rows=options.get_by_role('switch')
+        expect(rows).to_have_text(['自动接力','任务接续','电脑通知同步到手机'])
+        expect(options.locator('.target-sub,.settings-value')).to_have_count(0)
+        assert rows.evaluate_all("""a=>a.every(r=>r.offsetHeight===48)&&new Set(a.map(r=>
+          r.querySelector('.settings-switch').getBoundingClientRect().right)).size===1""")
         screen(page,folder,'06-accounts',theme)
+        for n in range(3):
+            row=rows.nth(n)
+            for after in ('false','true'):
+                with page.expect_response('**/v2/status'):
+                    row.tap()
+                expect(row).to_have_attribute('aria-checked',after)
+                expect(row).to_be_enabled()
         for sheet in ('accountSheet','overlaySheet'):
             page.locator('#'+sheet+' [data-back]').tap()
             page.wait_for_timeout(420)

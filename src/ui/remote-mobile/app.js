@@ -94,7 +94,7 @@ async function api(path,data,signal){
 async function fetchApi(path,data,signal){
   if(relay){
     const epoch=generation, bound=session;
-    if(bound&&online&&['status','resume/toggle'].includes(path)){
+    if(bound&&online&&['status','resume/toggle','auto-relay/toggle','notifications/toggle'].includes(path)){
       const local=directRequest(path,data,bound.csrf);
       if(local)return local;
     }
@@ -151,7 +151,8 @@ async function post(path,data){
     if(epoch!==generation)throw Error('操作结果待核实');
     if(path==='providers/refresh'){
       if(!r.ok)note(failure(r,'刷新失败'));
-    }else note(r.error||!r.ok?failure(r):data.id?r.alreadyCurrent?'已是当前账号':'已受理切换':'接续设置已更新');
+    }else if(r.error||!r.ok)note(failure(r));
+    else if(data.id)note(r.alreadyCurrent?'已是当前账号':'已受理切换');
   }catch(e){if(epoch===generation)note(failure(e,relay?'请确认操作结果':'操作失败'))}
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}

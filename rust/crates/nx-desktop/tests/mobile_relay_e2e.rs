@@ -15,6 +15,8 @@ struct FixtureDesktop {
     staggered_providers: Option<Json>,
     writes: usize,
     resume: bool,
+    auto_relay: bool,
+    notifications: bool,
     mismatch: bool,
     provider_refreshes: usize,
     inbox: Option<std::path::PathBuf>,
@@ -73,8 +75,8 @@ impl Desktop for FixtureDesktop {
             ]);
         }
         Json::parse(&format!(
-            r#"{{"current":"alpha@example.invalid","accounts":[{{"email":"alpha@example.invalid","alias":"private@example.invalid","plan":"plus","windows":[{{"duration_mins":300,"used":20,"resets_at":1000}}]}},{{"email":"beta@example.invalid"}}],"settings":{{"task_continuation":{}}}}}"#,
-            self.resume
+            r#"{{"current":"alpha@example.invalid","accounts":[{{"email":"alpha@example.invalid","alias":"private@example.invalid","plan":"plus","windows":[{{"duration_mins":300,"used":20,"resets_at":1000}}]}},{{"email":"beta@example.invalid"}}],"settings":{{"task_continuation":{},"auto_relay":{}}},"syncNotifications":{}}}"#,
+            self.resume, self.auto_relay, self.notifications
         )).unwrap()
     }
     fn switch(&mut self, email: &str) -> Json {
@@ -92,6 +94,18 @@ impl Desktop for FixtureDesktop {
             self.resume = enabled;
         }
         Some(self.resume)
+    }
+    fn set_auto_relay(&mut self, enabled: bool) -> Option<bool> {
+        if !self.mismatch {
+            self.auto_relay = enabled;
+        }
+        Some(self.auto_relay)
+    }
+    fn set_notifications(&mut self, enabled: bool) -> Option<bool> {
+        if !self.mismatch {
+            self.notifications = enabled;
+        }
+        Some(self.notifications)
     }
 }
 
@@ -146,6 +160,27 @@ mod service_regressions {
         service
             .dispatch("remote_connection", &[Json::from(action), payload])
             .unwrap()
+    }
+
+    #[test]
+    fn desktop_toggles_survive_restart_without_changing_app_permissions() {
+        let dir = TestDir::new("desktop-controls");
+        let store = Store::new(dir.path().join("root"), dir.path().join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let path = store.data_dir().join("remote-continuity.json");
+        let mut settings = Json::parse(r#"{"notifications":false,"notificationApps":["Example"],"tray":true,"trayApps":["Editor"],"elevated":false,"elevationConfirmed":false}"#).unwrap();
+        fs::write(&path, settings.to_bytes().unwrap()).unwrap();
+        for enabled in [true, false] {
+            let service = || Service::with_ports(fake_ports(FakeHttp::new())).with_store(store.clone());
+            let mut host = service();
+            assert_eq!(host.set_auto_relay(enabled), Some(enabled));
+            assert_eq!(host.set_notifications(enabled), Some(enabled));
+            settings.set("notifications", enabled.into());
+            assert_eq!(Json::parse_bytes(&fs::read(&path).unwrap()).unwrap(), settings);
+            let status = service().snapshot();
+            assert_eq!(status.get("settings").unwrap().bool_at("auto_relay"), Some(enabled));
+            assert_eq!(status.bool_at("syncNotifications"), Some(enabled));
+        }
     }
 
     #[test]
@@ -758,7 +793,11 @@ fn http_pair_status_revision_and_write_routes() {
     let printable = std::str::from_utf8(&first.body).unwrap();
     assert!(!printable.contains("example.invalid"));
     let status = data(&first);
-    assert_eq!(status.as_object().unwrap().len(), 21);
+    assert_eq!(status.as_object().unwrap().len(), 22);
+    assert_eq!(
+        status.get("desktopControls"),
+        Some(&Json::object([("autoRelay", false.into()), ("notifications", false.into())]))
+    );
     assert_eq!(status.get("provider_accounts"), Some(&Json::Array(vec![])));
     assert_eq!(status.get("provider_savings"), Some(&Json::Null));
     let revision = status.int_at("revision").unwrap();
@@ -830,6 +869,46 @@ fn http_pair_status_revision_and_write_routes() {
     desktop.mismatch = true;
     let toggle = post("/v2/resume/toggle", &auth, r#"{"enabled":false}"#);
     assert_eq!(request(&mut state, &mut desktop, &toggle, 115).code, 409);
+}
+
+#[test]
+fn desktop_toggles_require_live_write_session_csrf_and_exact_boolean() {
+    for path in ["/v2/auto-relay/toggle", "/v2/notifications/toggle"] {
+        for write in [false, true] {
+            let mut state = appliance();
+            let mut desktop = FixtureDesktop::default();
+            let (cookie, csrf) = pair_with_permission(&mut state, &mut desktop, write);
+            let auth = format!("{cookie}X-NX-CSRF: {csrf}\r\n");
+            let mut call = |raw: String| request(&mut state, &mut desktop, &raw, 106);
+            let on = r#"{"enabled":true}"#;
+            for headers in ["", &cookie, &format!("{cookie}X-NX-CSRF: wrong\r\n")] {
+                assert_eq!(call(post(path, headers, on)).code, 403);
+            }
+            assert_eq!(call(get(path, &cookie)).code, 405);
+            assert_eq!(call(post(path, &auth, on).replace(ORIGIN, "https://invalid.test")).code, 403);
+            if !write {
+                assert_eq!(call(post(path, &auth, on)).code, 403);
+                continue;
+            }
+            for bad in ["{}", r#"{"enabled":1}"#, r#"{"enabled":true,"elevated":true}"#] {
+                assert_eq!(call(post(path, &auth, bad)).code, 400);
+            }
+            let auto = path == "/v2/auto-relay/toggle";
+            for enabled in [true, false] {
+                let result = call(post(path, &auth, &format!(r#"{{"enabled":{enabled}}}"#)));
+                assert_eq!(result.code, 200);
+                assert_eq!(data(&result).bool_at("enabled"), Some(enabled));
+                let status = data(&call(get("/v2/status", &cookie)));
+                let options = status.get("desktopControls").unwrap();
+                assert_eq!(options.bool_at("autoRelay"), Some(enabled && auto));
+                assert_eq!(options.bool_at("notifications"), Some(enabled && !auto));
+                assert_eq!(status.get("resume").unwrap().bool_at("autoRelay"), Some(enabled && auto));
+                assert_eq!(status.get("resume").unwrap().bool_at("enabled"), Some(false));
+            }
+            desktop.mismatch = true;
+            assert_eq!(request(&mut state, &mut desktop, &post(path, &auth, on), 107).code, 409);
+        }
+    }
 }
 
 #[test]
@@ -1057,6 +1136,8 @@ mod relay {
                     | "/v2/pair"
                     | "/v2/accounts/switch"
                     | "/v2/resume/toggle"
+                    | "/v2/auto-relay/toggle"
+                    | "/v2/notifications/toggle"
                     | "/v2/files/upload"
             );
             let mut extra = String::new();
@@ -1859,6 +1940,17 @@ mod relay {
                     .0,
                 200
             );
+            if !restart {
+                let on = || payload(
+                    Json::object([("enabled", true.into())]),
+                    renewed.str_at("csrf"),
+                    renewed.str_at("challenge"),
+                );
+                assert_eq!(carrier.call(&mut phone, "/v2/auto-relay/toggle", seq + 3, on()).0, 200);
+                assert!(carrier.desktop.auto_relay);
+                assert_eq!(carrier.call(&mut phone, "/v2/notifications/toggle", seq + 4, on()).0, 403);
+                assert!(!carrier.desktop.notifications);
+            }
             if restart {
                 let content = [0xa5; 24 * 1024];
                 carrier.upload(&mut phone, seq + 3, &content);

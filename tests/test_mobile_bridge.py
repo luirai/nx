@@ -298,6 +298,14 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(result['reason'], 'refused')
         self.assertNotIn('backup@example.com', json.dumps(result, ensure_ascii=False))
 
+    def test_auto_relay_toggle_only_writes_the_named_boolean(self):
+        for payload in ({'enabled': 1}, {'enabled': False, 'extra': True}, {}, None):
+            self.assertFalse(self.bridge.auto_relay(payload)['ok'])
+        self.assertTrue(self.bridge.auto_relay({'enabled': True})['ok'])
+        self.service.set_preferences.assert_called_once_with({'auto_relay': True})
+        self.assertTrue(self.bridge.auto_relay({'enabled': False})['ok'])
+        self.assertEqual(self.service.set_preferences.call_args[0][0], {'auto_relay': False})
+
     def test_resume_toggle_requires_a_boolean(self):
         self.assertTrue(self.bridge.resume({'enabled': True})['ok'])
         self.service.set_preferences.assert_called_once_with({'task_continuation': True})

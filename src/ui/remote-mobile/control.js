@@ -152,25 +152,33 @@ function description(title,hint){
   if(hint)box.append(el('target-sub',hint));
   return box;
 }
-function relayOptions({resume:r,autoNextId},others,write,post){
-  const section=el('card relay-options'),relay=el('pool-main'),resume=el('pool-main');
-  const auto=others.find(o=>o.id===autoNextId);
-  const hint=!r.autoRelay?'可在电脑端设置':auto?'额度用尽后切换至 '+auto.name:
-    autoNextId===''?'当前没有自动接力目标':'额度用尽时自动切换账号';
-  const state=typeof r.autoRelay!=='boolean'?'状态未知':r.autoRelay?'已开启':'已关闭';
-  relay.append(description('自动接力',hint),el('settings-value',state+' · 电脑端','span'));
-  const toggle=button('account-switch','',()=>{
-    if(r.enabled&&(r.active||r.latest?.waiting)&&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
-    post('resume/toggle',{enabled:!r.enabled});
-  });
-  toggle.id='settingsResume';
-  toggle.disabled=!write;
-  toggle.setAttribute('role','switch');
-  toggle.setAttribute('aria-label','任务接续');
-  toggle.setAttribute('aria-checked',String(!!r.enabled));
-  toggle.append(el('settings-switch'));
-  resume.append(description('任务接续','切号后继续未完成的任务'),toggle);
-  section.append(relay,resume);
+function relayOptions({resume,desktopControls},write,post){
+  const section=el('card relay-options','','section');
+  const heading=el('section-label','桌面控制');
+  heading.id='desktopControlTitle';
+  section.setAttribute('aria-labelledby',heading.id);
+  section.append(heading);
+  function option(id,title,path,enabled){
+    // Older hosts can report automatic selection without accepting writes.
+    if(typeof enabled!=='boolean')return;
+    const row=button('settings-row account-switch',title,()=>{
+      if(path==='resume/toggle'&&enabled&&(resume.active||resume.latest?.waiting)
+        &&!confirm('关闭将取消等待中的接续，确定关闭？'))return;
+      post(path,{enabled:!enabled});
+    });
+    row.id=id;
+    row.disabled=!write;
+    row.setAttribute('role','switch');
+    row.setAttribute('aria-label',title);
+    row.setAttribute('aria-checked',String(enabled));
+    const knob=el('settings-switch','','span');
+    knob.setAttribute('aria-hidden','true');
+    row.append(knob);
+    section.append(row);
+  }
+  option('settingsAutoRelay','自动接力','auto-relay/toggle',desktopControls?.autoRelay);
+  option('settingsResume','任务接续','resume/toggle',resume.enabled);
+  option('settingsNotifications','电脑通知同步到手机','notifications/toggle',desktopControls?.notifications);
   return section;
 }
 function activity(s){
@@ -263,7 +271,7 @@ export function render(s,write,post,refresh){
     else pool.append(item);
   }
   if(!next)hero.append(el('target-sub',others.length?'暂无推荐的下一棒':'暂无其他账号'));
-  const sections=[hero,relayOptions(s,others,write,post)];
+  const sections=[hero,relayOptions(s,write&&!s.switching.active,post)];
   if(pool.childElementCount)sections.push(detail('accounts','更多账号（'+pool.childElementCount+'）',pool,!next));
   sections.push(detail('resume','接续记录',activity(s),!!(s.resume.latest||s.resume.active)));
   if(s.usage){

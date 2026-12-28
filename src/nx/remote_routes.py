@@ -451,6 +451,6 @@ def dispatch(owner, mode, origin, path, post, data, secret, csrf, ip, ua, *, slo
             return 200,dict(csrf=session['csrf'],write=session['write'],autoEnter=session['autoEnter'],**session_fields(mode)),None
     if path=='/v2/status' and not post:
         return 200,owner.bridge.status(),None
-    if post and path in ('/v2/accounts/switch','/v2/resume/toggle'):
+    if post and path in ('/v2/accounts/switch','/v2/resume/toggle','/v2/auto-relay/toggle'):
         return (*owner.write(session,path,data,current),None)
     return 404,{},None

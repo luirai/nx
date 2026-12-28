@@ -9,7 +9,7 @@ use std::{
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    notifications: bool,
+    pub(crate) notifications: bool,
     notification_apps: Vec<String>,
     tray: bool,
     tray_apps: Vec<String>,
@@ -63,6 +63,12 @@ impl Settings {
             tray_apps: names(value, "trayApps")?,
             elevated: value.bool_at("elevated")?
                 && value.bool_at("elevationConfirmed") == Some(true),
+        })
+    }
+
+    pub(crate) fn save(&self, store: &crate::vault_store::Store) -> bool {
+        self.json().to_bytes().is_ok_and(|bytes| {
+            store.write_raw_private(&store.data_dir().join("remote-continuity.json"), &bytes).is_ok()
         })
     }
 

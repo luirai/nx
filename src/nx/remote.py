@@ -680,10 +680,12 @@ class Remote(Streams):
                 self.live(s)
                 require(s['write'] and (not current or current()))
                 s['seen'] = time.time()
-            if path.endswith('/toggle'):
+            if path in ('/v2/resume/toggle','/v2/auto-relay/toggle'):
                 require(set(data)=={'enabled'})
-                result = self.bridge.resume(data)
-                if result.get('ok') and self.bridge.status()['resume']['enabled']!=data['enabled']:
+                auto = path == '/v2/auto-relay/toggle'
+                result = self.bridge.auto_relay(data) if auto else self.bridge.resume(data)
+                key = 'autoRelay' if auto else 'enabled'
+                if result.get('ok') and self.bridge.status()['resume'][key]!=data['enabled']:
                     return 409,{}
                 return 200,result
             require(set(data)=={'id','revision','requestId'})

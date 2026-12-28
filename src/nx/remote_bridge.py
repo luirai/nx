@@ -253,6 +253,7 @@ class MobileBridge:
                 'switching': {'active': switching, 'phase': '正在切号',
                               'target': target} if switching else {'active': False, 'phase': '', 'target': None},
                 'wifiListening': self._listening(),
+                'desktopControls': {'autoRelay': settings.get('auto_relay') is True},
                 'resume': {'enabled': settings.get('task_continuation') is True,
                            'autoRelay': settings.get('auto_relay') is True,
                            'latest': groups[0] if groups else None, 'unavailable': failed,
@@ -282,6 +283,14 @@ class MobileBridge:
         return {'ok': True, 'accepted': result.get('accepted') is not False,
                 'alreadyCurrent': result.get('already_current') is True,
                 'target': masked_name(email), 'switching': self.status()['switching']}
+
+    def auto_relay(self, payload):
+        if not isinstance(payload, dict) or set(payload) != {'enabled'} or type(payload['enabled']) is not bool:
+            return {'ok': False, 'error': '自动接力状态格式不合法'}
+        result = self.service.set_preferences({'auto_relay': payload['enabled']})
+        if not isinstance(result, dict) or result.get('ok') is not True:
+            return {'ok': False, 'error': '自动接力未保存'}
+        return {'ok': True, 'enabled': payload['enabled']}
 
     def resume(self, payload):
         if not isinstance(payload, dict) or type(payload.get('enabled')) is not bool:

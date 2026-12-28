@@ -1252,6 +1252,8 @@ impl<C: Counters> Client<C> {
                 | crate::service::mobile_ledger::PATH
                 | "/v2/accounts/switch"
                 | "/v2/resume/toggle"
+                | "/v2/auto-relay/toggle"
+                | "/v2/notifications/toggle"
                 | "/v2/providers/refresh"
                 | crate::mobile_http::upload::PATH
         );

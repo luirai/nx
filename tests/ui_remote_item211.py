@@ -552,8 +552,7 @@ def check_settings(settings, remote):
     expect(settings.get_by_text('刷新画面')).to_have_count(0)
     rows = settings.locator('.settings-list > .settings-row:visible')
     labels = ['外观', '快捷键与短语', '电脑与账号接力', '连接', '关于']
-    if remote:
-        labels[1:1] = ['隐私遮罩']
+    expect(settings.locator('#privacyMode')).to_have_count(0)
     assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
     assert rows.evaluate_all('rows=>new Set(rows.slice(1).map(row=>row.offsetHeight)).size') == 1
     assert rows.first.evaluate('e=>e.offsetHeight>=e.nextElementSibling.offsetHeight')
@@ -569,35 +568,8 @@ def check_settings(settings, remote):
             assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
         else:
             expect(button).to_be_hidden()
-    expect(settings.locator('[role="switch"]:visible')).to_have_count(1 if remote else 0)
+    expect(settings.locator('[role="switch"]:visible')).to_have_count(0)
     expect(settings.locator('#viewOnly')).to_have_count(0)
-
-
-def check_private_media(browser):
-    context, page, errors = setup(browser, 'light')
-    try:
-        stage(page)
-        page.locator('#more').tap()
-        privacy = page.locator('#privacyMode')
-        canvas = page.locator('#plane canvas')
-        shutter = page.locator('#privacyCurtain')
-        epoch = page.evaluate('hello.media_epoch')
-        privacy.tap()
-        assert page.evaluate('epoch=>commands.some(c=>c.type==="leave"&&c.media_epoch===epoch)', epoch)
-        expect(privacy).to_have_attribute('aria-checked', 'true')
-        expect(shutter).to_be_visible()
-        expect(canvas).to_be_hidden()
-        expect(page.locator('#keyboard')).to_be_disabled()
-        privacy.tap()
-        expect(privacy).to_have_attribute('aria-checked', 'false')
-        expect(shutter).to_be_hidden()
-        page.wait_for_function('epoch=>hello.media_epoch>epoch', arg=epoch)
-        await_frame = 'async () => feed(await records({id:1,epoch:12}))'
-        page.evaluate(await_frame)
-        expect(canvas).to_be_visible()
-        assert not errors, errors
-    finally:
-        context.close()
 
 
 def pending_switch(page):
@@ -795,7 +767,7 @@ def check_landscape_sheets(browser, output=None):
             context.close()
     if output:
         montage(photos, output/'06-landscape-settings-clip.png', columns=2)
-    print('Landscape sheet stack clips both 62px arcs during vertical entry, nesting and dismissal. Six rows fit.')
+    print('Landscape sheet stack clips both 62px arcs during vertical entry, nesting and dismissal. All five settings rows fit.')
 
 
 def check_dock_catch(browser, output=None):
@@ -1319,20 +1291,8 @@ def check_feel(browser, output, settings_shots=()):
         assert stage.bounding_box()['height'] == expected_height
         assert stage.evaluate('el=>el.getAnimations().length') == 0
         page.locator('#more').tap()
-        privacy = settings.locator('#privacyMode')
-        privacy.tap()
-        expect(privacy).to_have_attribute('aria-checked', 'true')
-        expect(page.locator('#privacyCurtain')).to_be_visible()
-        expect(page.locator('#keyboard')).to_be_disabled()
-        privacy.tap()
-        expect(privacy).to_have_attribute('aria-checked', 'false')
+        expect(page.locator('#privacyMode,#privacyCurtain')).to_have_count(0)
         expect(page.locator('#keyboard')).to_be_enabled()
-        privacy.tap()
-        settings.locator('[data-back]').tap()
-        page.locator('#privacyCurtain').tap()
-        expect(page.locator('#privacyCurtain')).to_be_hidden()
-        page.locator('#more').tap()
-        expect(privacy).to_have_attribute('aria-checked', 'false')
         settings.locator('[data-open="connectionSheet"]').tap()
         connection = page.locator('#connectionSheet')
         expect(connection.locator('#reconnectStage')).to_be_visible()
@@ -2900,7 +2860,6 @@ if __name__ == '__main__':
         check_arrow_release_with_late_ack(chrome)
         check_arrow_tap_after_other_hold(chrome)
         print('Arrow repeats stop on release and the next direction tap sends once')
-        check_private_media(chrome)
         check_minimized_restore(chrome)
         check_landscape_sheets(chrome, destination)
         check_dock_catch(chrome, destination)

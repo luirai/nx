@@ -1176,6 +1176,12 @@ pub trait Desktop {
     }
     fn switch(&mut self, email: &str) -> Json;
     fn set_resume(&mut self, enabled: bool) -> Option<bool>;
+    fn set_auto_relay(&mut self, _enabled: bool) -> Option<bool> {
+        None
+    }
+    fn set_notifications(&mut self, _enabled: bool) -> Option<bool> {
+        None
+    }
 }
 pub struct Mobile {
     ledger: ledger::History,
@@ -1824,6 +1830,8 @@ fn endpoint(path: &str) -> Option<bool> {
         | ledger::PATH
         | "/v2/accounts/switch"
         | "/v2/resume/toggle"
+        | "/v2/auto-relay/toggle"
+        | "/v2/notifications/toggle"
         | "/v2/providers/refresh"
         | upload::PATH => Some(true),
         "/v2/session" | "/v2/status" | "/v2/control" | "/v2/frames" => Some(false),
@@ -2168,6 +2176,11 @@ pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
             ]),
         ),
     ]);
+    let mut controls = Json::object([("autoRelay", setting("auto_relay").into())]);
+    if let Some(enabled) = source.bool_at("syncNotifications") {
+        controls.set("notifications", enabled.into());
+    }
+    result.set("desktopControls", controls);
     ledger::preview(&mut result, source, now, |email| mobile.id(email));
     result.set("sourceRef", ledger::source(&mobile.key).into());
     result.set("dataset", ledger::DATASET.into());
@@ -2306,6 +2319,8 @@ pub(crate) fn direct_request(
     let path = match msg.str_at("path") {
         Some("status") => "/v2/status",
         Some("resume/toggle") => "/v2/resume/toggle",
+        Some("auto-relay/toggle") => "/v2/auto-relay/toggle",
+        Some("notifications/toggle") => "/v2/notifications/toggle",
         Some("providers/refresh") => "/v2/providers/refresh",
         _ => return Response::error(404),
     };
@@ -2439,7 +2454,7 @@ fn dispatch_authenticated(
             };
             Response::json(200, desktop.refresh_provider(id))
         }
-        "/v2/resume/toggle" => {
+        "/v2/resume/toggle" | "/v2/auto-relay/toggle" | "/v2/notifications/toggle" => {
             let Some(enabled) = input
                 .data
                 .bool_at("enabled")
@@ -2447,12 +2462,17 @@ fn dispatch_authenticated(
             else {
                 return Response::error(400);
             };
-            if desktop.set_resume(enabled) != Some(enabled) {
+            let (saved, error) = match input.path {
+                "/v2/auto-relay/toggle" => (desktop.set_auto_relay(enabled), "auto_relay_readback_mismatch"),
+                "/v2/notifications/toggle" => (desktop.set_notifications(enabled), "notifications_readback_mismatch"),
+                _ => (desktop.set_resume(enabled), "resume_readback_mismatch"),
+            };
+            if saved != Some(enabled) {
                 return Response::json(
                     409,
                     Json::object([
                         ("ok", Json::Bool(false)),
-                        ("error", Json::from("resume_readback_mismatch")),
+                        ("error", Json::from(error)),
                     ]),
                 );
             }
@@ -2787,7 +2807,10 @@ fn direct_calls_require_the_original_live_write_lease() {
     };
     assert_eq!(request(&mut mobile, "slot", "fixture", "status"), 200);
     assert_eq!(request(&mut mobile, "other", "fixture", "status"), 403);
-    assert_eq!(request(&mut mobile, "slot", "bad", "resume/toggle"), 403);
+    for path in ["resume/toggle", "auto-relay/toggle", "notifications/toggle"] {
+        assert_eq!(request(&mut mobile, "slot", "bad", path), 403);
+        assert_eq!(request(&mut mobile, "slot", "fixture", path), 400);
+    }
     assert_eq!(request(&mut mobile, "slot", "fixture", "pair"), 404);
     assert!(mobile.direct_frames(&control, "other", 100).is_none());
     let frame = mobile.direct_frames(&control, "slot", 100).unwrap();

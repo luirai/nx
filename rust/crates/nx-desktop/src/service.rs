@@ -727,6 +727,7 @@ impl crate::mobile_http::Desktop for Service {
             .map(|account| self.billing_savings(account))
             .unwrap_or(Json::Null);
         Json::object([
+            ("syncNotifications", self.remote_continuity.settings().notifications.into()),
             ("resumeUnavailable", resume.is_err().into()),
             ("resume", resume.ok().flatten().unwrap_or(Json::Null)),
             ("accounts", accounts),
@@ -764,19 +765,37 @@ impl crate::mobile_http::Desktop for Service {
     }
 
     fn set_resume(&mut self, enabled: bool) -> Option<bool> {
+        self.set_mobile_preference("task_continuation", enabled)
+    }
+
+    fn set_auto_relay(&mut self, enabled: bool) -> Option<bool> {
+        self.set_mobile_preference("auto_relay", enabled)
+    }
+
+    fn set_notifications(&mut self, enabled: bool) -> Option<bool> {
         if self.remote_input_gate().is_err() || self.quitting {
             return None;
         }
-        self.save_preferences(
-            "set_preferences",
-            &[Json::object([("task_continuation", Json::Bool(enabled))])],
-        )
-        .ok()?;
-        self.settings.bool_at("task_continuation")
+        // The phone cannot change app lists, tray access or elevation.
+        let mut settings = self.remote_continuity.settings();
+        settings.notifications = enabled;
+        if !settings.save(self.store.as_ref()?) {
+            return None;
+        }
+        self.remote_continuity.replace(settings);
+        Some(self.remote_continuity.settings().notifications)
     }
 }
 
 impl Service {
+    fn set_mobile_preference(&mut self, name: &'static str, enabled: bool) -> Option<bool> {
+        if self.remote_input_gate().is_err() || self.quitting {
+            return None;
+        }
+        self.save_preferences("set_preferences", &[Json::object([(name, enabled.into())])]).ok()?;
+        self.settings.bool_at(name)
+    }
+
     /// Headless service with unavailable external ports and no live I/O.
     pub fn new() -> Self {
         Self::with_ports(Ports::headless())
@@ -2633,16 +2652,7 @@ impl Service {
                 "configure-continuity" => {
                     if let Some(settings) = data.and_then(crate::remote_continuity::Settings::parse)
                     {
-                        let saved = self.store.as_ref().is_some_and(|store| {
-                            settings.json().to_bytes().is_ok_and(|bytes| {
-                                store
-                                    .write_raw_private(
-                                        &store.data_dir().join("remote-continuity.json"),
-                                        &bytes,
-                                    )
-                                    .is_ok()
-                            })
-                        });
+                        let saved = self.store.as_ref().is_some_and(|store| settings.save(store));
                         if saved {
                             self.remote_continuity.replace(settings);
                         } else {
