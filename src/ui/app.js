@@ -433,6 +433,9 @@
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
     const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
     if(data.last_error){
+      const id=data.last_error.id;
+      if(id&&[data.last_result,...(data.recent_results||[])].some(result=>
+        result?.id===id&&result.code==='handoff_unverified'))return null;
       const error=data.last_error, isCodex=data.codex_download_result?.id===error.id;
       return entry('error:'+(error.id||error.error_code||'operation'),statusBar({
         text:isCodex?codexFailure(error):failure(error),tone:'error',action:isCodex?error.kind:undefined,
@@ -1233,7 +1236,7 @@
         if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(failure(error,'保存失败'));
         else if(switchingAccount&&error?.operation_id){
           dismiss('error:'+error.operation_id);
-          if(error.code==='handoff_unverified')return error;
+          if(error.code==='handoff_unverified')return null;
           presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning');
         }else if(isRefresh(method))notifyRefreshResult(error??{ok:false});
         else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
@@ -1364,7 +1367,7 @@
         }
         else if(!done.ok){
           dismiss('error:'+done.id);
-          presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning');
+          if(done.code!=='handoff_unverified')presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning');
         }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
@@ -1596,12 +1599,7 @@
     if(ui.page!=='confirm'&&ui.page!=='add')show('confirm',target);
     ui.submittedEpoch=navigation.ticket();
     const method=ui.switchKind==='relay'?'relay':'switch';
-    let r=await actionFrom(source,method,target);
-    if(r?.code==='handoff_unverified'&&r.operation_id&&navigation.current(ui.submittedEpoch)){
-      const force=await confirmInPanel('检测到运行中任务暂未确认可接续。强制切换可能中断当前任务，且不会自动接续。可等任务结束后再试。','暂不切换','仍强制切换');
-      if(!force||!navigation.current(ui.submittedEpoch)||busy())return;
-      r=await actionFrom(source,method,target,r.operation_id);
-    }
+    const r=await actionFrom(source,method,target);
     if(r?.already_current||r?.committed){
       clearSwitchProgress();
       if(navigation.current(ui.submittedEpoch))closeSheet();
