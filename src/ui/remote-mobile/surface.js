@@ -311,7 +311,7 @@ function dynamicPill(actor){
     }
     const center=bounds.width?bounds.left+width/2:page.left+width/2;
     // Keep status and recovery text clear of both the caret and the eyes.
-    const y=landing?bounds.top+10:grip.height&&!wide?grip.top+grip.height/2-2:bounds.top+(wide?8:12);
+    const y=landing?$('#homeGrip').getBoundingClientRect().top+7:grip.height&&!wide?grip.top+grip.height/2-2:bounds.top+(wide?8:12);
     island.style.setProperty('--island-x',center-page.left+'px');
     const top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
     island.style.setProperty('--island-y',top+'px');
@@ -1250,20 +1250,16 @@ function seamEyes(actor){
   function stopShy(){clearTimeout(shyTimer);eyes.classList.remove('is-shy')}
   function measure(){
     if(screen.classList.contains('landing')){
-      const paper=landingPanel.getBoundingClientRect(),logo=home.getBoundingClientRect();
+      const paper=landingPanel.getBoundingClientRect();
       const bounds=screen.getBoundingClientRect(),head=header.getBoundingClientRect();
-      const offset=Math.max(0,(head.height-logo.height)/4-12);
-      header.style.setProperty('--home-eye-offset',offset+'px');
       wide=dragging=false;gap=24;
-      centerX=head.left+head.width/2;centerY=head.bottom-offset-12;
+      centerX=head.left+head.width/2;centerY=head.bottom-14;
       visible=!screen.hidden&&!document.hidden&&head.height>=60&&paper.width>0;
       eyes.classList.toggle('is-visible',visible);
       const radius=parseFloat(getComputedStyle(landingPanel).borderTopLeftRadius)||0;
       actor.patch({wide:false,invalid:!visible,width:bounds.width,height:bounds.height,
         radius,center:paper.left+paper.width/2-bounds.left,seam:paper.top-bounds.top});
-      sky.layout(visible&&paper.top>0?{landing:true,wide:false,viewportWidth:innerWidth,viewportHeight:innerHeight,
-        width:paper.width,radius,inset:0,gap,centerX,centerY,left:paper.left,top:paper.top,
-        videoLeft:0,videoRight:0,videoTop:0,videoBottom:0}:null);
+      sky.layout(null);
       reflectExpression();return;
     }
     if(!wide&&work.classList.contains('split-dragging')&&dragging)return;

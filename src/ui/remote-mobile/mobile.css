@@ -672,7 +672,10 @@ small { font-size: 12px; }
   display: grid; grid-template-columns: minmax(0,1fr) var(--sheet-header-size);
   margin-inline: var(--sheet-start) var(--sheet-end);
 }
-#windowHome .window-search-dock { margin-top: var(--sheet-header-top); }
+#windowHome .window-search-dock {
+  margin: 20px max(48px,var(--safe-end)) 0 max(48px,var(--safe-start));
+  transition: opacity 170ms var(--ease-standard);
+}
 #filmstripTray .window-search-dock { margin-top: var(--sheet-header-gap); }
 .window-find {
   grid-column: 2; z-index: 1; pointer-events: auto; transition: opacity 170ms var(--ease-standard);
@@ -1510,14 +1513,21 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #island[data-compact] .pill-summary { display: block; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Home and the remote share the eyes, island and transfer canvas. */
+#screen.landing { background: #000; }
+#screen.landing #seamScenery { display: none; }
 #screen.landing .c-top { position: relative; }
 #screen.landing .c-top #seamEyes {
-  left: 50%; bottom: var(--home-eye-offset, 0px); top: auto;
+  left: 50%; bottom: 2px; top: auto;
   width: 58px; height: 24px; --eyes-gap: 24px; transform: translateX(-50%);
 }
 #screen.landing #work.preparing { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; }
-#homeGrip { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); }
+#homeGrip { position: absolute; left: 50%; top: 34px; transform: translateX(-50%); }
 #homeGrip svg { display: block; width: 28px; height: 14px; stroke: var(--bar-ink); stroke-width: 4; stroke-linecap: round; fill: none; }
 #screen:has(#island:is([data-kind],[data-folding])) #homeGrip { visibility: hidden; }
-#screen.landing:has(#island[data-kind=host]) #windowHome .window-search-dock { margin-top: 74px; }
-#screen.landing:has(#island[data-kind]:not([data-kind=host])) #windowHome .window-search-dock { margin-top: 54px; }
+#screen.landing:has(#island:is([data-kind],[data-folding])) #windowHome .window-search-dock {
+  opacity: 0; visibility: hidden; transition: opacity 170ms var(--ease-standard), visibility 0s 170ms;
+}
+#screen.landing #island { translate: -50% -50%; }
+#screen.landing #islandShape { top: 50%; translate: -50% -50%; }
+#screen.landing .pill-mask { transform-origin: center; }
+#windowHome.searching #homeGrip { visibility: hidden; }

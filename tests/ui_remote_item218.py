@@ -327,12 +327,29 @@ def appearance(browser, folder=None):
             page.wait_for_timeout(950)
             expect(page.locator('#seamEyes')).to_be_visible()
             assert page.locator('#homeGrip svg').bounding_box()['width']==28
+            expect(page.locator('#seamScenery')).to_be_hidden()
+            dock = page.locator('#windowHome .window-search-dock')
+            wheel = page.locator('#windowHome .app-wheel')
+            def center(selector):
+                rect = page.locator(selector).bounding_box()
+                return rect['y'] + rect['height']/2
+            assert 12 <= page.locator('#windowHome').bounding_box()['y'] - center('#seamEyes') <= 16
+            assert abs(center('#homeGrip') - center('#windowHome .window-find')) < 1
+            def positions():
+                return [el.evaluate('n=>n.getBoundingClientRect().toJSON()') for el in (dock, wheel)]
+            capture('24-home-character-bar')
+            before = positions()
             page.evaluate('deliver', dict(type='hostNotification',id='home',app='Orca',
                 body='任务已完成，点击查看结果',windowId='editor',iconDataUrl=fixture_icon('orca')))
             expect(page.locator('#dynamicPill canvas')).to_be_visible()
-            capture('24-home-character-bar')
+            expect(dock).to_have_css('opacity','0')
+            capture('24-home-notification')
+            assert abs(center('#islandShape') - center('#homeGrip')) < 1
+            assert before == positions(), (before, positions())
             assert page.locator('#dynamicPill').bounding_box()['y']>=page.locator('#windowHome').bounding_box()['y']
             page.locator('#dynamicPill').press('Escape')
+            expect(dock).to_have_css('opacity','1')
+            assert before == positions(), (before, positions())
             stage(page)
             page.wait_for_timeout(600)
             page.locator('#split').press('Home')
@@ -360,6 +377,7 @@ def appearance(browser, folder=None):
             page.locator('[data-open=aboutSheet]').tap()
             expect(page.locator('#aboutSheet .about-brand strong')).to_have_text('nx')
             expect(page.locator('#aboutSheet a').last).to_have_attribute('href','https://github.com/luirai/nx')
+            expect(page.locator('#aboutSheet #mobileVersion')).to_have_text('v2.4.5')
             capture('21-about-subpage')
             page.locator('#aboutSheet [data-back]').tap()
             page.locator('#overlaySheet [data-back]').tap()

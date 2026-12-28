@@ -124,10 +124,11 @@ def assert_header_icon(sheet, selector, edge='right'):
         centered:Math.abs(control.x+control.width/2-box.x-box.width/2)<.1&&
           Math.abs(control.y+control.height/2-box.y-box.height/2)<.1};
     }""")
-    assert icon['row'] == [42, 42] and icon['button'] == [42, 42], icon
+    home_search = selector == '.window-find' and sheet.get_attribute('id') == 'windowHome'
+    assert icon['row'] == [20 if home_search else 42, 42] and icon['button'] == [42, 42], icon
     assert icon['icon'] == [19, 19] and icon['stroke'] == 2 and icon['centered'], icon
     if edge:
-        assert icon['start' if edge == 'left' else 'end'] == 24, icon
+        assert icon['start' if edge == 'left' else 'end'] == (48 if home_search else 24), icon
     return icon
 
 
@@ -177,13 +178,16 @@ def assert_search_arch(sheet, expanded, baseline):
         elements:[...dock.querySelectorAll('button,input,svg')].map(node=>node.tagName.toLowerCase())};
     }""", expanded)
     assert all(area['safe'] and area['hit'] for area in measurements['areas']), measurements
-    assert measurements['inset'] == [24, 24] and measurements['findGutter'] == 24, measurements
+    home = sheet.get_attribute('id') == 'windowHome'
+    gutter = 48 if home else 24
+    assert measurements['inset'] == [gutter, gutter] and measurements['findGutter'] == gutter, measurements
     assert abs(measurements['baseline'] - baseline) < 1, measurements
-    assert measurements['controlRight'] == 24 and measurements['aligns'], measurements
-    assert abs(measurements['arrowOffset']) < .5, measurements
+    assert measurements['controlRight'] == gutter, measurements
+    if not home:
+        assert measurements['aligns'] and abs(measurements['arrowOffset']) < .5, measurements
     assert measurements['elements'] == ['input', 'button', 'svg'], measurements
     if expanded:
-        assert measurements['fills'] and 16 <= measurements['textStart'] <= 18, measurements
+        assert (home or measurements['fills']) and 16 <= measurements['textStart'] <= 18, measurements
         assert measurements['textEnd'] >= 8, measurements
         assert measurements['capsule'] == [42, '21px'], measurements
         assert measurements['svgInsets'] == [11.5, 11.5, 11.5], measurements
@@ -1269,7 +1273,7 @@ def exercise(browser, output=None):
     settings = page.locator('#overlaySheet')
     check_settings(settings, remote=False)
     settle(settings)
-    baseline = settings.locator('.sh-head').bounding_box()['y'] - settings.bounding_box()['y']
+    baseline = 20
     home_back = assert_header_icon(settings, '[data-back]', 'left')
     settings.locator('[data-open="aboutSheet"]').tap()
     expect(page.locator('#aboutSheet.is-shown')).to_be_visible()
@@ -1407,7 +1411,7 @@ def exercise(browser, output=None):
     page.locator('#pick').tap()
     picker = page.locator('#filmstripTray')
     picker_anchor = assert_search_arch(picker, False, remote_baseline)
-    assert_icon_alignment(home_anchor, picker_anchor, same_sheet_top=False)
+    assert home_anchor['cx'] == picker_anchor['cx'] - 24
     assert_icon_alignment(remote_right, picker_anchor)
     assert bar_style(page, '#filmstripTray .sh-handle') == bar_style(page, '#inputBar #pick', '::after')
     picker_find = picker.locator('.window-find')
@@ -1638,10 +1642,10 @@ def exercise(browser, output=None):
     page.locator('#dynamicPill').tap()
     page.wait_for_function("()=>commands.some(m=>m.csrf&&m.takeover===true)")
     assert not errors, errors
-    print(f'Search stayed inside both arches with 24px gutters and settings baselines '
+    print(f'Search stayed inside both arches with 48px / 24px gutters and top offsets '
           f'{baseline:g}px / {remote_baseline:g}px in all four states')
     print(f'Headers use 42px targets and 19px icons with stroke 2. Right center x={remote_right["cx"]:g}px, '
-          f'y={remote_right["relativeY"]:g}px from each sheet top. Search SVG inset 11.5px on three sides.')
+          f'y={remote_right["relativeY"]:g}px from remote sheet top. Search SVG inset 11.5px on three sides.')
     if output:
         montage([search_shot, collapsed_shot, down_shot, right_shot, picker_shot],
                 output / '02-search-morph-and-gestures.png')
