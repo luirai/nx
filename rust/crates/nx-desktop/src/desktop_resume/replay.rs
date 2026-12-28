@@ -1,0 +1,559 @@
+//! Synthetic, offline dual-switch regression. No native process or pipe.
+use super::tests::{sql, Reply};
+use super::*;
+use crate::{continuation_exec::tests::Fixture, ports::PortError};
+use nx_continuation::switch::{apply_commit, CommitInput};
+use nx_vault::credential::CredentialFacts;
+use std::{
+    fs,
+    time::{Duration, UNIX_EPOCH},
+};
+
+const ID: &str = "abcdefff-1234-4567-8abc-000000000000";
+const A: &str = "aaaa0001-1234-4567-8abc-000000000001";
+const B: &str = "bbbb0002-1234-4567-8abc-000000000002";
+const C: &str = "cccc0003-1234-4567-8abc-000000000003";
+const SOURCE: &str = "dddd0004-1234-4567-8abc-000000000004";
+const HISTORY: &str = "thread_history_1.sqlite";
+const LOGS: &str = "logs_2.sqlite";
+const BASE: i64 = 2_000_000_000;
+const START: i64 = BASE + 41;
+const END: i64 = START + 1836;
+struct Desktop;
+impl ProcessPort for Desktop {
+    fn desktop_turn_owner(&self, pid: u32, _: i64, id: &str, _: &str) -> bool {
+        pid == 42 && id == ID
+    }
+    fn desktop_turn_active(&self, id: &str, turn: &str) -> bool {
+        id == ID && turn == A
+    }
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        Ok(true)
+    }
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        Ok(vec![])
+    }
+}
+struct Pipe {
+    turn: &'static str,
+    sends: usize,
+}
+impl Bridge for Pipe {
+    fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+        assert_eq!(params.str_at("threadId"), Some(SOURCE));
+        assert_eq!(
+            params
+                .get_path(&["arguments", "threadId"])
+                .and_then(Json::as_str),
+            Some(ID)
+        );
+        let doc=match params.str_at("tool")?{
+            "read_thread"=>Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"idle"}}}},"turns":[{{"id":"{}","status":"{}"}}]}}"#,self.turn,if self.turn==A{"inProgress"}else{"failed"})).unwrap(),
+            "send_message_to_thread"=>{
+                self.sends+=1;
+                Json::object([("threadId",ID.into()),("turnId",if self.turn==A{B}else{C}.into())])
+            }
+            _=>panic!()
+        };
+        Reply(Some(doc)).request(method, params)
+    }
+}
+
+fn auth(store: &Store, key: &str, at: i64) -> CredentialFacts {
+    let claims = nx_vault::base64::encode_url_nopad(
+        format!(r#"{{"email":"{key}@example.invalid","sub":"{key}"}}"#).as_bytes(),
+    );
+    store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{key}","access_token":"fixture"}}}}"#).as_bytes()).unwrap();
+    File::options()
+        .write(true)
+        .open(store.auth_path())
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(at as u64))
+        .unwrap();
+    credential_facts(store.auth_path()).unwrap()
+}
+fn commit(
+    store: &Store,
+    prior: &CredentialFacts,
+    rows: &[Json],
+    at: i64,
+    source: &str,
+    audit: &CaptureAudit,
+) -> SwitchFact {
+    let live = auth(store, if source == "relay" { "two" } else { "one" }, at);
+    let now = (at + 4) as f64;
+    let mut l = ContinuationStore::open(store.data_dir(), now).unwrap();
+    l.transaction(now, |l| {
+        let mut data = l.data.clone();
+        let fact = apply_commit(
+            &mut data,
+            &CommitInput {
+                origin: prior.email.as_deref().unwrap(),
+                target: live.email.as_deref().unwrap(),
+                source,
+                before_auth_sha: &prior.digest,
+                expected_content_sha: Some(&live.content),
+                live: Some(&live),
+                wanted_account_key: live.account_key.as_deref(),
+                events: Some(&[]),
+                source_events: None,
+                balance: false,
+                switch_started_at: Some((at - 3) as f64),
+                enabled: true,
+                operation_id: source,
+                now,
+                consumed: &|row| l.consumed(row),
+            },
+        )?
+        .fact;
+        audit.commit(&mut data, rows, &fact, now, true);
+        bind(&mut data, rows, &fact, now, l);
+        l.data = data;
+        Ok(fact)
+    })
+    .unwrap()
+}
+fn writer(home: &Path, turn: &str, at: i64, pid: u32) {
+    sql(
+        home,
+        LOGS,
+        &format!(
+            r#"INSERT INTO logs VALUES('{ID}',{at},'codex_core::session::turn','submission.id="{turn}"','pid:{pid}:{SOURCE}')"#
+        ),
+    );
+}
+fn replay(legacy: bool, mode: &str) {
+    let f = Fixture::new(Host::ChatGptDesktop);
+    let home = f.folder.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let store = Store::new(&f.folder, &home).unwrap();
+    store.ensure_layout().unwrap();
+    let open = || ContinuationStore::open(store.data_dir(), BASE as f64).unwrap();
+    open()
+        .transaction(BASE as f64, |l| {
+            l.data.set("work", Json::Object(vec![]));
+            l.data.set("switches", Json::Array(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let reader = OrcaRead::with_root(f.folder.join("orca"));
+    fs::write(store.state_path(),format!(r#"{{"settings":{{"task_continuation":true,"resume_source_thread_id":"{SOURCE}","resume_message":"继续"}}}}"#)).unwrap();
+    let settings = crate::service::bot_resume::read_settings(&store).unwrap();
+    let path = home.join("rollout.jsonl");
+    let filler = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"padding\"}}\n";
+    let mut log=filler.repeat(2730)+&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{A}\"}}}}\n")+&filler.repeat(1251);
+    assert_eq!(log.lines().count(), 3982);
+    fs::write(&path, &log).unwrap();
+    sql(&home,"state_5.sqlite",&format!("CREATE TABLE threads(id,cwd,rollout_path,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
+        INSERT INTO threads VALUES('{ID}','{}','{}',0,NULL,NULL,NULL,'user','vscode'),('{SOURCE}','','',0,NULL,NULL,NULL,'user','vscode')",home.display(),path.display()));
+    sql(
+        &home,
+        LOGS,
+        "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+    );
+    sql(&home,HISTORY,&format!("CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status,error_json,duration_ms);
+        INSERT INTO thread_turns VALUES('{ID}','{A}',2730,{},NULL,'{A}','inProgress',NULL,NULL)",BASE-3699));
+    writer(&home, A, BASE - 3699, 42);
+    let origin = auth(&store, "one", BASE - 4000);
+    let mut audit = CaptureAudit::default();
+    let mut rows = capture_audited(true, &store, &Desktop, BASE - 8, &origin.digest, &mut audit);
+    before_stop(&home, &mut rows, BASE - 2);
+    assert_eq!(rows.len(), 1);
+    let first = commit(&store, &origin, &rows, BASE, "relay", &audit);
+    let cancelled = AtomicBool::new(false);
+    let clock = crate::ports::FakeClock::new(BASE + 37);
+    let ctx = Review {
+        clock: &clock,
+        store: &store,
+        reader: &reader,
+        settings: &settings,
+        cancelled: &cancelled,
+        fact: &first,
+    };
+    let old = open().work_rows().remove(0);
+    let mut pipe = Pipe { turn: A, sends: 0 };
+    if legacy {
+        let cut = Cut {
+            target: Target {
+                host: Host::ChatGptDesktop,
+                execution_host: "local".into(),
+                profile: home.canonicalize().unwrap().to_str().unwrap().into(),
+                session: ID.into(),
+                provider_thread: ID.into(),
+                epoch: path.to_str().unwrap().into(),
+                workspace: home.to_str().unwrap().into(),
+            },
+            old_turn: A.into(),
+            host_item: None,
+        };
+        let mut l = open();
+        let reserved = exec::reserve(
+            &mut l,
+            &old,
+            cut,
+            TurnCondition::SwitchInterrupted,
+            "runtime",
+            &format!("2730:{}:{}", log.len(), message_sha("继续")),
+            &first.expected_account_key,
+            "runtime",
+            BASE + 37,
+        )
+        .unwrap()
+        .unwrap();
+        dispatch_reserved(&mut l, &reserved, &mut pipe, SOURCE, "继续", BASE + 37).unwrap();
+    } else {
+        ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37)
+            .unwrap();
+    }
+    assert_eq!(pipe.sends, 1);
+    let attempt = || {
+        open()
+            .attempts()
+            .find(|a| a.action().cut.old_turn == A)
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        matches!(attempt().admission(),Some(Admission::Accepted{operation,..}) if operation==B)
+    );
+    sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{B}',3983,{START},NULL,'{B}','inProgress',NULL,NULL)"));
+    assert_eq!(
+        exec::single_successor(&home, &attempt().action().cut, 2730),
+        Some(exec::Successor::Only(B.into()))
+    );
+    log+=&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_settings_applied\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{B}\"}}}}\n");
+    log += &filler.repeat(4);
+    log += r#"{"type":"response_item","payload":{"role":"user","internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}}}"#;
+    log += "\n";
+    log += filler;
+    let output=format!("<codex_delegation><source_thread_id>{SOURCE}</source_thread_id><input>继续</input></codex_delegation>");
+    log += &format!(
+        r#"{{"type":"response_item","payload":{{"type":"function_call_output","name":"send_message_to_thread","namespace":"codex_app","output":"{output}","internal_chat_message_metadata_passthrough":{{"turn_id":"{B}"}}}}}}
+{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"FunctionCallOutput","output":"{output}"}}}}}}
+"#
+    );
+    assert_eq!(log.lines().count(), 3992);
+    fs::write(&path, &log).unwrap();
+    let review = |at| {
+        review_attempt(
+            &mut open(),
+            &attempt(),
+            &store,
+            &reader,
+            std::slice::from_ref(&first),
+            at,
+            |pid, _, _, _| pid == 42,
+        )
+    };
+    review(START + 12);
+    assert_eq!(attempt().state(), State::AwaitingStart);
+    writer(&home, B, START + 20, 42);
+    if matches!(mode, "verify" | "started") {
+        review(START + 23);
+        assert_eq!(attempt().successor(), (!legacy).then_some(B));
+    }
+    if mode == "reconcile" {
+        review(BASE + 301);
+        assert_eq!(attempt().state(), State::Reconciling);
+    }
+    log += &filler.repeat(58);
+    log += r#"{"type":"event_msg","payload":{"type":"task_complete","duration_ms":1835530,"error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
+    log += "\n";
+    fs::write(&path, &log).unwrap();
+    sql(
+        &home,
+        HISTORY,
+        &format!(
+            r#"UPDATE thread_turns SET completed_at={END},duration_ms=1835530,status='failed',error_json='{{"codexErrorInfo":"usageLimitExceeded"}}' WHERE turn_id='{B}'"#
+        ),
+    );
+    if mode == "verify" {
+        review(END + 1);
+    }
+    let prior = credential_facts(store.auth_path()).unwrap();
+    if mode == "capture_conflict" {
+        writer(&home, B, START + 21, 43);
+    }
+    let mut audit = CaptureAudit::default();
+    let mut captured = capture_audited(false, &store, &Desktop, END + 1, &prior.digest, &mut audit);
+    if mode != "capture_conflict" {
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].str_at("turn_id"), Some(B));
+    } else {
+        assert!(captured.is_empty())
+    }
+    let pre = attempt();
+    if matches!(mode, "occupied" | "superseded") {
+        exec::change(&mut open(), &pre, END + 1, |a| a.close_shared(B))
+            .unwrap()
+            .unwrap();
+    }
+    if mode == "occupied" {
+        let mut claim = captured[0].clone();
+        assert!(open()
+            .append(
+                &mut claim,
+                nx_continuation::store::AppendMode::Claim,
+                (END + 1) as f64
+            )
+            .unwrap());
+    }
+    if matches!(mode, "hidden" | "paused") {
+        open()
+            .transaction((END + 2) as f64, |l| {
+                l.data
+                    .get_mut("work")
+                    .unwrap()
+                    .get_mut(ID)
+                    .unwrap()
+                    .set(mode, true.into());
+                Ok(())
+            })
+            .unwrap();
+    }
+    if mode == "generation" {
+        captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1))
+    }
+    let second = commit(&store, &prior, &captured, END + 4, "auto-limit", &audit);
+    let human = format!(
+        r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{C}"}}}}
+{{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"other"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{C}","content_item_kinds":["user.text"]}}}}}}
+{{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{C}","item":{{"type":"UserMessage"}}}}}}
+"#
+    );
+    let mut at = END + 9;
+    let reject = match mode {
+        "input" => {
+            log += &human;
+            Some("competing_input")
+        }
+        "echo" => {
+            log += human.lines().last().unwrap();
+            log += "\n";
+            Some("competing_input")
+        }
+        "tool" => {
+            log = log.replace(
+                r#""name":"send_message_to_thread""#,
+                r#""name":"send_message_to_thread","call_id":"ordinary""#,
+            );
+            log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"ordinary"}}"#;
+            log += "\n";
+            Some("ordinary_tool_call")
+        }
+        "duplicate" => {
+            let line = log.lines().nth(3990).unwrap().to_owned();
+            log += &line;
+            log += "\n";
+            Some("duplicate_output")
+        }
+        "forged" => {
+            log = log.replace(SOURCE, C);
+            Some("source_mismatch")
+        }
+        "wrong_tool" => {
+            log = log.replace("codex_app", "other");
+            Some("invalid_tool")
+        }
+        "multiple" => {
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',3100,{START},NULL,'{C}','inProgress',NULL,NULL)"));
+            Some("successor_conflict")
+        }
+        "writer" => {
+            writer(&home, B, START + 22, 43);
+            Some("writer_conflict")
+        }
+        "capture_conflict" => Some("writer_conflict"),
+        "generation" => Some("generation_changed"),
+        "hidden" | "paused" => Some("restricted"),
+        "occupied" => Some("turn_claimed"),
+        "changed" | "cold" => {
+            if mode == "cold" {
+                // 03:12:44 -> 11:19:17 cold start, followed by 13:04:48 manual input.
+                assert_eq!(
+                    exec::expire_local(store.data_dir(), END + 29193).unwrap(),
+                    0
+                );
+                at = END + 35524;
+            }
+            log += &human;
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',4052,{at},NULL,'{C}','inProgress',NULL,NULL)"));
+            Some(if mode == "cold" {
+                "expired"
+            } else {
+                "turn_changed"
+            })
+        }
+        "expired" => {
+            at = END + 304;
+            Some("expired")
+        }
+        "await" | "reconcile" | "verify" | "superseded" | "started" => None,
+        _ => panic!("unexpected case"),
+    };
+    fs::write(&path, log).unwrap();
+    let dispatch = |barrier: Option<&std::sync::Barrier>| {
+        let mut l = open();
+        let row = l.work_rows().remove(0);
+        let mut pipe = Pipe { turn: B, sends: 0 };
+        if let Some(barrier) = barrier {
+            barrier.wait();
+        }
+        if matches_switch(&row, &second) {
+            let local_reader = OrcaRead::with_root(f.folder.join("orca"));
+            Review {
+                clock: &clock,
+                store: &store,
+                reader: &local_reader,
+                settings: &settings,
+                cancelled: &cancelled,
+                fact: &second,
+            }
+            .dispatch(&mut l, &row, &mut pipe, "new", at);
+        }
+        pipe.sends
+    };
+    clock.set(at);
+    let barrier = std::sync::Barrier::new(2);
+    let mut sends = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| dispatch(Some(&barrier)));
+        dispatch(Some(&barrier)) + peer.join().unwrap()
+    });
+    for _ in 0..2 {
+        let mut retry = Pipe { turn: B, sends: 0 };
+        poll_with(
+            &store,
+            &reader,
+            &settings,
+            &cancelled,
+            &clock,
+            |pid, _, _, _| pid == 42,
+            |ctx, l, row, at| {
+                ctx.dispatch(l, row, &mut retry, "new", at);
+            },
+        );
+        sends += retry.sends;
+    }
+    let l = open();
+    let decisions = l.data.get("local_decisions").unwrap().as_array().unwrap();
+    let recorded = |phase: &str, reason: &str| {
+        decisions.iter().any(|e| {
+            e.str_at("turn") == Some(&B[..13])
+                && e.str_at("phase") == Some(phase)
+                && e.str_at("reason") == Some(reason)
+        })
+    };
+    if let Some(reason) = reject {
+        assert_eq!(sends, 0, "case={mode}");
+        assert!(
+            decisions
+                .iter()
+                .any(|e| e.str_at("turn") == Some(&B[..13]) && e.str_at("reason") == Some(reason)),
+            "missing {reason} for {mode}"
+        );
+        assert!(l.consumed(&old));
+        assert_eq!(l.attempts().count(), 1);
+        return;
+    }
+    assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
+    assert!(recorded("capture", "owner_verified"));
+    assert!(recorded("bind", "verify_predecessor"));
+    let old_state = if mode == "superseded" {
+        State::Superseded
+    } else {
+        pre.state()
+    };
+    assert!(decisions.iter().any(|e| e.str_at("turn") == Some(&B[..13])
+        && e.str_at("phase") == Some("bind")
+        && e.str_at("old_state") == Some(old_state.name())
+        && e.str_at("result") == Some("queued")));
+    assert!(recorded("dispatch", "accepted"));
+    assert!(recorded("dispatch", "turn_claimed"));
+    assert_eq!(open().attempts().count(), 2);
+    assert!(open().consumed(&old) && open().consumed(&captured[0]));
+    assert_eq!(
+        attempt().successor(),
+        (!legacy && matches!(mode, "verify" | "started")).then_some(B)
+    );
+}
+#[test]
+fn awaiting_start_does_not_swallow_next_limit() {
+    replay(false, "await")
+}
+#[test]
+fn reconciling_does_not_swallow_next_limit() {
+    replay(false, "reconcile")
+}
+#[test]
+fn legacy_double_switch() {
+    replay(true, "verify")
+}
+#[test]
+fn sourced_double_switch() {
+    replay(false, "verify");
+    replay(false, "started")
+}
+
+#[test]
+fn legacy_superseded_keeps_claim() {
+    replay(true, "superseded")
+}
+#[test]
+fn independent_failure_rejects_conflicting_inputs() {
+    for case in [
+        "input",
+        "echo",
+        "tool",
+        "forged",
+        "wrong_tool",
+        "duplicate",
+        "multiple",
+        "changed",
+    ] {
+        replay(false, case);
+    }
+    replay(true, "forged");
+}
+#[test]
+fn independent_failure_rejects_stale_or_occupied_targets() {
+    for case in [
+        "writer",
+        "capture_conflict",
+        "generation",
+        "hidden",
+        "paused",
+        "occupied",
+        "expired",
+        "cold",
+    ] {
+        replay(false, case);
+    }
+}
+#[test]
+fn diagnostics_are_bounded_and_do_not_copy_sensitive_fields() {
+    let mut data = Json::Object(vec![]);
+    let secret = "private.example.invalid";
+    let row = Json::object([
+        ("thread_id", ID.into()),
+        ("turn_id", secret.into()),
+        ("state", secret.into()),
+        ("title", secret.into()),
+        ("token", secret.into()),
+    ]);
+    for at in 0..310 {
+        decision::record(
+            &mut data,
+            &row,
+            secret,
+            at,
+            "bind",
+            decision::state(&row),
+            skip("invalid_turn"),
+        );
+    }
+    let events = data.get("local_decisions").unwrap().as_array().unwrap();
+    assert_eq!(events.len(), 256);
+    assert_eq!(events[0].int_at("at"), Some(54));
+    let encoded = data.to_compact().unwrap();
+    assert!(!encoded.contains(secret) && !encoded.contains(ID));
+}

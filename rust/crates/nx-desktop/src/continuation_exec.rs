@@ -84,6 +84,25 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
                 if l.data.get_path(&["work", id]) != Some(&row) || l.consumed(&row) {
                     continue;
                 }
+                if row.str_at("route") == Some("desktop") {
+                    let reason = if row
+                        .int_at("commit_fence")
+                        .is_some_and(|f| now >= (f / 1000).saturating_add(LOCAL_WINDOW))
+                    {
+                        "expired"
+                    } else {
+                        "switch_mismatch"
+                    };
+                    crate::desktop_resume::decision::record(
+                        &mut l.data,
+                        &row,
+                        row.str_at("operation_id").unwrap_or(""),
+                        now,
+                        "dispatch",
+                        "queued",
+                        ("skipped", reason),
+                    );
+                }
                 let mut next = row.clone();
                 nx_continuation::model::stamp_json(
                     &mut next,
