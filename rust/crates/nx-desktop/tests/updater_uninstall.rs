@@ -61,7 +61,7 @@ fn metadata(size: usize, hash: &str) -> HttpResponse {
 }
 
 #[test]
-fn renamed_repository_owner_is_bound_to_numeric_lookup() {
+fn both_repository_names_require_the_pinned_owner_id_and_asset() {
     let cancel = AtomicBool::new(false);
     let body = String::from_utf8(metadata(1024, &"a".repeat(64)).body).unwrap();
     let check = |s: String| {
@@ -71,7 +71,15 @@ fn renamed_repository_owner_is_bound_to_numeric_lookup() {
             &cancel,
         )
     };
-    assert!(check(body.replace("luirai", "new-owner")).is_ok());
+    let body = body.replacen('{', r#"{"repository_id":1390625230,"#, 1);
+    for repo in ["luirai/nx", "luirai/ChatGPTnx"] {
+        let doc = body.replace("luirai/ChatGPTnx", repo);
+        assert!(check(doc.clone()).is_ok());
+        assert!(check(doc.replace("1390625230", "1390625231")).is_err());
+        assert!(check(doc.replace("ChatGPTnx.exe", "nx.exe")).is_err());
+        assert!(check(doc.replace("luirai", "new-owner")).is_err());
+    }
+    assert!(check(body.replacen("luirai/ChatGPTnx", "luirai/nx", 1)).is_err());
     assert!(check(body.replacen("luirai", "new-owner", 1)).is_err());
     assert!(check(body.replace("ChatGPTnx/", "other/")).is_err());
     assert!(check(body.replace("luirai", "../other")).is_err());
@@ -149,6 +157,8 @@ fn non_allowlisted_redirect_and_cancellation_fail_before_accepting_bytes() {
     )
     .unwrap();
     for url in [
+        "https://github.com/other/nx/releases/download/v3.0.1/ChatGPTnx.exe",
+        "https://github.com/luirai/nx/releases/download/v3.0.1/nx.exe",
         "http://github.com/a",
         "https://github.com.evil.test/a",
         "https://github.com@evil.test/a",
@@ -164,6 +174,16 @@ fn non_allowlisted_redirect_and_cancellation_fail_before_accepting_bytes() {
         assert!(updater::download(&source, &release, &cancel).is_err());
         assert_eq!(source.0.lock().unwrap().len(), 1);
     }
+    let renamed = "https://github.com/luirai/nx/releases/download/v3.0.1/ChatGPTnx.exe";
+    let source = Source::new(vec![
+        HttpResponse {
+            status: 301,
+            headers: vec![("Location".into(), renamed.into())],
+            body: Vec::new(),
+        },
+        response(200, bytes.clone()),
+    ]);
+    assert_eq!(updater::download(&source, &release, &cancel).unwrap(), bytes);
     let mut source = Source::new(vec![response(200, bytes)]);
     source.1 = true;
     assert_eq!(
@@ -268,7 +288,7 @@ fn successful_update_ack_returns_exit_zero() {
 #[test]
 fn uninstall_confirmation_uses_utf8_chinese() {
     let prompt = nx_desktop::uninstaller::CONFIRM_PROMPT;
-    assert!(prompt.starts_with("卸载 ChatGPTnx？"));
+    assert!(prompt.starts_with("卸载 nx？"));
     assert!(prompt.contains("是：保留账号与数据。"));
     assert!(prompt.contains("否：删除此设备保存的账号与数据。"));
     assert!(prompt.contains("取消：返回。"));
@@ -302,6 +322,7 @@ fn backups(transaction: &Transaction) -> PathBuf {
 enum Ack {
     Good,
     CleanExit,
+    LaunchFailed,
     WrongToken,
     WrongPid,
     Dead,
@@ -344,6 +365,9 @@ impl ApplyPort for Processes {
         let pid = 101 + self.launches.len() as u32;
         self.launches.push(launch.clone());
         assert!(!launch.batch.join("started.json").exists());
+        if matches!(ack, Ack::LaunchFailed) {
+            return Err(Error::other("could not start candidate"));
+        }
         if !matches!(ack, Ack::Timeout) {
             write_json(
                 &launch.batch.join("started.json"),
@@ -408,6 +432,19 @@ fn upgrade_verifies_started_and_keeps_previous() {
         image(1)
     );
     assert!(transaction.apply(&mut port).is_err());
+}
+
+#[test]
+fn failed_candidate_launch_restores_and_restarts_previous_image() {
+    let fixture = Fixture::new();
+    let transaction = fixture.transaction();
+    let mut port = Processes {
+        acks: [Ack::LaunchFailed, Ack::LaunchFailed, Ack::Good].into(),
+        ..Default::default()
+    };
+    assert_eq!(transaction.apply(&mut port).unwrap(), Outcome::RolledBack);
+    assert_eq!(fs::read(&transaction.executable).unwrap(), image(1));
+    assert!(port.acks.is_empty());
 }
 
 #[test]

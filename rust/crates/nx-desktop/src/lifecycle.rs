@@ -927,9 +927,9 @@ where
     let location = resolve_startup_location(options, &root, current_exe, identity);
     if location.setup_required() {
         let message = if location.broken {
-            "ChatGPTnx 的位置设置不完整，请重新打开程序完成设置。"
+            "nx 的位置设置不完整，请重新打开程序完成设置。"
         } else {
-            "请先完成首次设置：重新打开 ChatGPTnx 并选择程序文件夹。"
+            "请先完成首次设置：重新打开 nx 并选择程序文件夹。"
         };
         return OnceOutcome {
             exit_code: 1,
@@ -956,7 +956,7 @@ where
         Ok(AcquireOutcome::Busy { .. }) => OnceOutcome {
             exit_code: 0,
             stdout: String::new(),
-            stderr: "ChatGPTnx 已在运行；请通过托盘打开。\n".to_owned(),
+            stderr: "nx 已在运行；请通过托盘打开。\n".to_owned(),
             busy: true,
             setup_required: false,
             status: None,
@@ -979,7 +979,7 @@ where
         Err(code) => OnceOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: format!("ChatGPTnx 无法创建单实例锁（错误 {code}）。\n"),
+            stderr: format!("nx 无法创建单实例锁（错误 {code}）。\n"),
             busy: false,
             setup_required: false,
             status: None,

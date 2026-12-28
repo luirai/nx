@@ -93,7 +93,7 @@ pub struct WebViewConfig {
 impl Default for WebViewConfig {
     fn default() -> Self {
         Self {
-            title: "ChatGPTnx".to_owned(),
+            title: "nx".to_owned(),
             width: 312,
             height: 458,
             min_width: 300,

@@ -41,7 +41,7 @@ def _account(service, email):
 
 def filename(email, suffix):
     safe = re.sub(r'[^A-Za-z0-9._-]+', '-', str(email)).strip('-')[:64] or 'account'
-    return f'ChatGPTnx-{safe}-{date.today().isoformat()}.{suffix}'
+    return f'nx-{safe}-{date.today().isoformat()}.{suffix}'
 
 
 # ---- export ------------------------------------------------------------

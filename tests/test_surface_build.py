@@ -21,7 +21,7 @@ class SurfaceBuildTests(unittest.TestCase):
             html=panel(demo=demo)
             self.assertEqual(html.count('window.NX_BRAND_MARK='),1)
             self.assertIn('M6.5 22V14.2',html)
-            self.assertIn('n× · ChatGPTnx',html)
+            self.assertIn('<title>nx</title>',html)
     def test_native_icon_has_small_and_high_dpi_frames(self):
         data=(ROOT/'src/assets/nx.ico').read_bytes()
         reserved,kind,count=struct.unpack('<HHH',data[:6])

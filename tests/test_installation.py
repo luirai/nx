@@ -23,7 +23,8 @@ class InstallationTests(unittest.TestCase):
         registry.CreateKey.return_value.__enter__=Mock(return_value='key');registry.CreateKey.return_value.__exit__=Mock(return_value=False)
         with patch.dict(sys.modules,{'winreg':registry}):register_application(self.exe)
         entries={c.args[1]:c.args[4] for c in registry.SetValueEx.call_args_list}
-        self.assertEqual(entries['DisplayName'],'ChatGPTnx');self.assertEqual(entries['UninstallString'],f'"{self.exe}" --uninstall')
+        self.assertEqual(entries['URLInfoAbout'],'https://github.com/luirai/nx')
+        self.assertEqual(entries['DisplayName'],'nx');self.assertEqual(entries['UninstallString'],f'"{self.exe}" --uninstall')
         self.assertEqual(entries['InstallLocation'],str(self.root));self.assertEqual(entries['NoModify'],1)
     def test_keep_data_plan_leaves_all_account_data(self):
         targets={Path(p).relative_to(self.root).as_posix() for p in uninstall_plan(self.service,True)['targets']}

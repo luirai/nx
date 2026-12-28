@@ -278,7 +278,7 @@ window.NXDemoQR = (() => {
     if (!hasExample(key)) return false;
     const uri = window.NX_DEMO_IMAGES[key];
     const raw = Uint8Array.from(atob(uri.split(',')[1]), c => c.charCodeAt(0));
-    queued = [new File([raw], 'NX-演示二维码.png', {type: 'image/png'})];
+    queued = [new File([raw], 'nx-演示二维码.png', {type: 'image/png'})];
     return true;
   }
   return {choose, clipboard, single, commitSingle, batch, commitBatch, refresh, example, hasExample, isPairingKey,

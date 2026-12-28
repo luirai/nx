@@ -933,7 +933,7 @@ fn dpi_scaling_and_multi_monitor_tray_placement() {
 
 #[test]
 fn tray_registration_taskbar_readd_menu_and_callbacks() {
-    let mut tray = TrayController::new(RecordingTray::new(), 1234, TRAY_ICON_ID, "ChatGPTnx");
+    let mut tray = TrayController::new(RecordingTray::new(), 1234, TRAY_ICON_ID, "nx");
     assert!(tray.register());
     assert!(tray.registered());
     assert!(tray.version_set());
@@ -966,11 +966,11 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     assert_eq!(last.tip.chars().count(), 127);
     assert_eq!(tray.tip().chars().count(), 127);
 
-    assert!(tray.notify("hello", "ChatGPTnx"));
+    assert!(tray.notify("hello", "nx"));
     let last = &tray.port().events.last().unwrap().1;
     assert_eq!(last.flags, shell::NIF_INFO | NIF_SHOWTIP);
     assert_eq!(last.info.as_deref(), Some("hello"));
-    assert_eq!(last.info_title.as_deref(), Some("ChatGPTnx"));
+    assert_eq!(last.info_title.as_deref(), Some("nx"));
 
     // TaskbarCreated re-adds the icon; if Add fails it falls back to Modify.
     tray.port_mut().add_results.push_back(false);
@@ -998,7 +998,7 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     assert_eq!(tray.port().events.last().unwrap().0, TrayCommand::Delete);
 
     // A failed registration marks retry-pending and succeeds on retry.
-    let mut failing = TrayController::new(RecordingTray::new(), 1234, TRAY_ICON_ID, "ChatGPTnx");
+    let mut failing = TrayController::new(RecordingTray::new(), 1234, TRAY_ICON_ID, "nx");
     failing.port_mut().add_results.extend([false, false]);
     failing.port_mut().modify_results.extend([false]);
     assert!(!failing.register());
@@ -1882,7 +1882,7 @@ fn tray_icon_flag_is_never_set_with_a_null_handle() {
             RecordingTray::with_icon(missing_icon),
             1234,
             TRAY_ICON_ID,
-            "ChatGPTnx",
+            "nx",
         );
         assert!(tray.register());
         assert!(tray.port().events.iter().all(|(_, data)| {

@@ -9,8 +9,8 @@ using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("ChatGPTnx")]
-[assembly: AssemblyProduct("ChatGPTnx")]
+[assembly: AssemblyTitle("nx")]
+[assembly: AssemblyProduct("nx")]
 [assembly: AssemblyVersion("__FILE_VERSION__")]
 [assembly: AssemblyFileVersion("__FILE_VERSION__")]
 [assembly: AssemblyInformationalVersion("__PAYLOAD_VERSION__")]
@@ -167,7 +167,7 @@ internal static class ChatGPTnxLauncher
             try { Console.Error.WriteLine(message); } catch { }
             return 1;
         }
-        try { MessageBox.Show(message, "ChatGPTnx", MessageBoxButtons.OK, MessageBoxIcon.Information); } catch { }
+        try { MessageBox.Show(message, "nx", MessageBoxButtons.OK, MessageBoxIcon.Information); } catch { }
         return 1;
     }
 
@@ -281,8 +281,8 @@ internal static class ChatGPTnxLauncher
                 if (args.Contains("--once"))
                 {
                     return ShowSetupRequired(location.Broken
-                        ? "ChatGPTnx 的位置设置不完整，请重新打开程序完成设置。"
-                        : "请先完成首次设置：重新打开 ChatGPTnx 并选择程序文件夹。", true);
+                        ? "nx 的位置设置不完整，请重新打开程序完成设置。"
+                        : "请先完成首次设置：重新打开 nx 并选择程序文件夹。", true);
                 }
                 return RunLocationSetup(root, launcher, args);
             }
@@ -322,7 +322,7 @@ internal static class ChatGPTnxLauncher
                 catch { }
                 return 1;
             }
-            try { MessageBox.Show("ChatGPTnx 启动失败：" + error.GetType().Name, "ChatGPTnx", MessageBoxButtons.OK, MessageBoxIcon.Error); } catch { }
+            try { MessageBox.Show("nx 启动失败：" + error.GetType().Name, "nx", MessageBoxButtons.OK, MessageBoxIcon.Error); } catch { }
             return 1;
         }
         finally

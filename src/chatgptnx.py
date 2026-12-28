@@ -54,7 +54,7 @@ def main():
         # Tauri apps (Cove) get this from their bundle identifier; without one
         # Windows falls back to exe path + window class, which is less stable.
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('nx.chatgptnx.app')
-    parser = argparse.ArgumentParser(description='ChatGPTnx')
+    parser = argparse.ArgumentParser(description='nx')
     parser.add_argument('--once', action='store_true', help='query once and print redacted status')
     parser.add_argument('--uninstall', action='store_true', help='open the application uninstall page')
     parser.add_argument('--home', type=Path, help='application data root; defaults beside executable')
@@ -168,14 +168,14 @@ def main():
                 from nx.installation import request_uninstall
                 request_uninstall(root)
             elif args.once:
-                print('ChatGPTnx 已在运行；请通过托盘打开。')
+                print('nx 已在运行；请通过托盘打开。')
             elif args.location_setup:
                 ctypes.windll.user32.MessageBoxW(
-                    None, 'ChatGPTnx 已在运行。请先从托盘退出正在运行的程序，再重新打开下载的文件完成首次设置。',
-                    'ChatGPTnx', 0x40)
+                    None, 'nx 已在运行。请先从托盘退出正在运行的程序，再重新打开下载的文件完成首次设置。',
+                    'nx', 0x40)
             else:
                 ctypes.windll.user32.MessageBoxW(
-                    None, 'ChatGPTnx 已在运行；请通过托盘打开。', 'ChatGPTnx', 0x40)
+                    None, 'nx 已在运行；请通过托盘打开。', 'nx', 0x40)
             return
     elif not args.once:
         raise SystemExit('桌面应用需要 Windows + WebView2；浏览器预览请打开 demo.html。')
@@ -183,7 +183,7 @@ def main():
         from nx.win_compat import desktop_runtime_issue
         issue = desktop_runtime_issue()
         if issue:
-            ctypes.windll.user32.MessageBoxW(None, issue, 'ChatGPTnx · 运行环境', 0x10)
+            ctypes.windll.user32.MessageBoxW(None, issue, 'nx · 运行环境', 0x10)
             raise SystemExit(1)
     launcher_executable = (args.launcher_executable or Path(sys.executable)).resolve()
     if args.launcher_executable:
@@ -197,7 +197,7 @@ def main():
         if os.name == 'nt':
             ctypes.windll.user32.MessageBoxW(None,
                 '凭据保护未完成，程序已停止。请保留现有文件，检查目录权限后重试。',
-                'ChatGPTnx', 0x10)
+                'nx', 0x10)
         raise SystemExit('Credential protection failed; no service started') from None
     service = Service(paths, executable=launcher_executable,
                       update_parent_pid=args.launcher_pid,

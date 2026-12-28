@@ -48,20 +48,20 @@ class TrayTests(unittest.TestCase):
         patch.object(ctypes, 'windll', SimpleNamespace(
             user32=self.user, shell32=self.shell, kernel32=self.kernel), create=True).start()
         self.clicked, self.log = Mock(), Mock()
-        self.icon = tray.TrayIcon('unused.ico', 'ChatGPTnx', self.clicked, lambda: [], log=self.log)
+        self.icon = tray.TrayIcon('unused.ico', 'nx', self.clicked, lambda: [], log=self.log)
         self.icon._hwnd, self.icon._hicon = HWND, HICON
         self.icon._taskbar_created = TASKBAR_CREATED
 
     def test_explorer_loss_restores_current_tooltip_icon_and_click_callback(self):
         self.assertTrue(self.icon._register_icon('startup'))
         self.present = False
-        self.icon.title = 'ChatGPTnx updated'
+        self.icon.title = 'nx updated'
         self.icon._wndproc(HWND, TASKBAR_CREATED, 0, 0)
         self.assertTrue(self.present)
         added = self.records[-2]
         self.assertEqual(added[:3], (tray.NIM_ADD, HWND, 1))
         self.assertEqual(added[3:7], (tray.NIF_MESSAGE | tray.NIF_ICON | tray.NIF_TIP,
-                                     tray.WM_TRAYCALLBACK, HICON, 'ChatGPTnx updated'))
+                                     tray.WM_TRAYCALLBACK, HICON, 'nx updated'))
         self.assertEqual(self.records[-1][0], tray.NIM_SET_VERSION)
         self.assertEqual(self.records[-1][-1], 4)
         self.icon._wndproc(HWND, tray.WM_TRAYCALLBACK, 1 << 16, tray.WM_LBUTTONUP)
@@ -154,10 +154,10 @@ class TrayTests(unittest.TestCase):
     def test_update_notification_click_uses_its_own_destination(self):
         self.icon._register_icon('startup')
         open_update=Mock()
-        self.assertTrue(self.icon.notify('发现更新','ChatGPTnx',action=open_update))
+        self.assertTrue(self.icon.notify('发现更新','nx',action=open_update))
         self.icon._wndproc(HWND,tray.WM_TRAYCALLBACK,0,0x405)
         open_update.assert_called_once();self.clicked.assert_not_called()
-        self.icon.notify('普通提示','ChatGPTnx')
+        self.icon.notify('普通提示','nx')
         self.icon._wndproc(HWND,tray.WM_TRAYCALLBACK,0,0x405)
         self.clicked.assert_called_once()
 

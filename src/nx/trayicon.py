@@ -114,7 +114,7 @@ class TrayIcon:
             with self._lock:
                 self._shell.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data))
 
-    def notify(self, message, title='ChatGPTnx', *, action=None):
+    def notify(self, message, title='nx', *, action=None):
         data = self._base_nid()
         if not data:
             return False
@@ -322,7 +322,7 @@ class TrayIcon:
         self._icon_target = max(16, round(16 * dpi / 96))
         self._loaded_icon_path = self._taskbar_icon_path()
         self._hicon = _load_hicon(self._loaded_icon_path, self._icon_target)
-        self._hwnd = user32.CreateWindowExW(0, CLASS_NAME, 'ChatGPTnx Tray', 0x80000000,
+        self._hwnd = user32.CreateWindowExW(0, CLASS_NAME, 'nx Tray', 0x80000000,
                                             0, 0, 0, 0, None, None, wc.hInstance, None)
         if not self._hwnd:
             self._ready.set()

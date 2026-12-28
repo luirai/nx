@@ -84,8 +84,8 @@ try {
     if($command -eq ('"'+$executable+'"')) { Remove-ItemProperty -LiteralPath $run -Name ChatGPTnx -Force }
     if(-not $document.quiet -and $stage -notin @('validate','prepare')) {
         Add-Type -AssemblyName System.Windows.Forms
-        $message=if($document.keep){'ChatGPTnx 已卸载，账号与数据已保留。'}else{'ChatGPTnx 及此设备保存的账号与数据已卸载。'}
-        [System.Windows.Forms.MessageBox]::Show($message,'ChatGPTnx') | Out-Null
+        $message=if($document.keep){'nx 已卸载，账号与数据已保留。'}else{'nx 及此设备保存的账号与数据已卸载。'}
+        [System.Windows.Forms.MessageBox]::Show($message,'nx') | Out-Null
     }
     $stage='worker'
     $uninstall=Split-Path -Parent $batch
@@ -99,7 +99,7 @@ try {
     @{ok=$false;stage=$stage;reason=$reason} | ConvertTo-Json | Set-Content -LiteralPath $failure -Encoding UTF8
     if(-not $document.quiet -and $stage -notin @('validate','prepare')) {
         Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show('卸载未完成，请重新打开 ChatGPTnx 后重试。','ChatGPTnx') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show('卸载未完成，请重新打开 nx 后重试。','nx') | Out-Null
     }
     exit 1
 }

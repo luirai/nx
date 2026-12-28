@@ -342,7 +342,7 @@ class Service:
     def _powershell(self, *args):
         try:
             if not self.paths.ps1.is_file():
-                raise RuntimeError('缺少账号切换脚本，请检查 ChatGPTnx 安装')
+                raise RuntimeError('缺少账号切换脚本，请检查 nx 安装')
             if '-To' in args:
                 try:
                     snapshot = self.paths.snapshot(args[args.index('-To') + 1])
@@ -2603,7 +2603,7 @@ class Service:
                         raise RuntimeError('无法启动已有程序，请手动打开后重试') from None
                     self._finish_location()
                     return
-                raise RuntimeError('该文件夹已有 ChatGPTnx，请选择其他文件夹')
+                raise RuntimeError('该文件夹已有 nx，请选择其他文件夹')
             self.phase('复制程序')
             try:
                 self._copy_launcher(launcher, executable)

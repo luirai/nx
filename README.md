@@ -9,24 +9,24 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/nx-mark-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/nx-mark-light.png">
-  <img src="docs/images/nx-mark.png" width="76" alt="ChatGPTnx">
+  <img src="docs/images/nx-mark.png" width="76" alt="nx">
 </picture>
 
-<h1>ChatGPTnx</h1>
+<h1>nx</h1>
 
 <p><strong>从系统托盘查看账号额度、切换账号、接续任务，也能用手机控制电脑</strong></p>
 
 <p>
-  <a href="https://github.com/luirai/ChatGPTnx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a>
+  <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/luirai/ChatGPTnx/releases/latest">版本说明与离线演示</a>
+  <a href="https://github.com/luirai/nx/releases/latest">版本说明与离线演示</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">使用说明</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">更新记录</a>
 </p>
 
-<p>从 2.3.2 或更早版本升级时，如出现“发布程序不属于指定仓库和版本”，请先从托盘退出，下载并覆盖原目录中的 ChatGPTnx.exe，保留其余文件。</p>
+<p>如旧版无法识别新版发布地址，请先从托盘退出，下载并覆盖原目录中的 ChatGPTnx.exe，保留其余文件。</p>
 
 <p>
   <img src="docs/images/badges/platform.svg" alt="支持的操作系统" height="20">
@@ -70,7 +70,7 @@ https://github.com/user-attachments/assets/e1d24f80-0716-4bba-a024-7058e5c0b2e0
 
 ## 2.4.0 更新
 
-ChatGPTnx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文字缺失和磨砂窗口圆角裁切不完整的问题，并改进了切号后对 Orca 和桌面端原任务的识别。从 2.3.2 或更早版本升级时，请先从托盘退出旧版，下载最新版 ChatGPTnx.exe 覆盖原目录中的同名文件，保留账号和数据目录。
+nx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文字缺失和磨砂窗口圆角裁切不完整的问题，并改进了切号后对 Orca 和桌面端原任务的识别。从 2.3.2 或更早版本升级时，请先从托盘退出旧版，下载最新版 ChatGPTnx.exe 覆盖原目录中的同名文件，保留账号和数据目录。
 
 ## 核心能力
 
@@ -120,7 +120,7 @@ ChatGPTnx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文�
 ## 手机远程连接与控屏
 
 <div align="center">
-  <img src="docs/images/remote-pairing.png" width="220" alt="ChatGPTnx 远程连接页，可通过云中继、私网或 Wi-Fi 扫码配对">
+  <img src="docs/images/remote-pairing.png" width="220" alt="nx 远程连接页，可通过云中继、私网或 Wi-Fi 扫码配对">
 </div>
 
 <br>
@@ -155,7 +155,7 @@ ChatGPTnx 2.4.0 将 Windows 桌面端迁移到 Rust，修复了接续通知文�
 | 组件 | 要求 |
 | :--- | :--- |
 | 操作系统 | Windows 10 / 11（64 位） |
-| 桌面客户端 | 已安装并登录与 ChatGPTnx 兼容的桌面应用 |
+| 桌面客户端 | 已安装并登录与 nx 兼容的桌面应用 |
 | 运行时 | WebView2 Runtime |
 
 ### 使用步骤
@@ -181,6 +181,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/ChatGPTnx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.5.html) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/nx/releases/latest) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [离线演示](ChatGPTnx-v2.4.5.html) · [MIT 许可](LICENSE)
 
 </div>

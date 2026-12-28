@@ -119,7 +119,7 @@ window.NXViews.settings = c => {
       +(window.NXDataTransfer?link('导入与导出','transfer-open'):''))
     +settingsGroup('关于',link('版本更新','open-update')
       +link('联系与支持','purchase-account')
-      +(window.NXDataTransfer?link('卸载 ChatGPTnx','uninstall-open'):''));
+      +(window.NXDataTransfer?link('卸载 nx','uninstall-open'):''));
   return {title:'设置',body:`<div class="settings-content" style="min-height:${ui.settingsScrollFloor||0}px">${body}</div>`,cls:'settings-body'};
 };
 window.NXViews.purchase = c => ({
@@ -128,7 +128,7 @@ window.NXViews.purchase = c => ({
       <h3 id="purchase-contact-title">咨询</h3>
       <p class="purchase-services">Plus 账号 · 接码服务 · 使用咨询</p>
       <div class="purchase-number"><label for="purchase-qq">QQ号：</label><input id="purchase-qq" class="purchase-qq" aria-label="QQ号" value="210037309" readonly spellcheck="false"></div>
-      <p class="purchase-note">添加时请备注“ChatGPTnx”</p>
+      <p class="purchase-note">添加时请备注“nx”</p>
       <button class="control control--large primary purchase-copy" data-action="copy-purchase-qq" aria-label="复制 QQ 号">${c.icon('copy')}<span>复制 QQ 号</span></button>
     </section>
     <section class="support-card surface-card"><div class="support-copy"><h3>打赏作者</h3>
@@ -161,8 +161,8 @@ window.NXViews.update = c => {
     status==='available'&&u.installable===false?'内置更新仅适用于独立 EXE':'';
   const currentVersion=esc(data.version||window.NX_CONFIG.version);
   return {title:'版本更新',cls:'update-body',
-    body:`<div class="update-main"><section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">ChatGPTnx</h3>
-      <button class="control update-github" data-action="open-github" title="github.com/luirai/ChatGPTnx" aria-label="打开 ChatGPTnx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>v${currentVersion}</span>${icon('external')}</button></section>
+    body:`<div class="update-main"><section class="update-identity">${c.brandMark('update-mark')}<h3 class="update-brand">nx</h3>
+      <button class="control update-github" data-action="open-github" title="github.com/luirai/nx" aria-label="打开 nx GitHub 项目，当前版本 v${currentVersion}">${icon('github')}<span>luirai/nx · v${currentVersion}</span>${icon('external')}</button></section>
       <section class="update-state update-release" data-disclosure="update-notes" aria-live="polite">
       <div class="update-summary">
       <div id="update-description" class="update-description${showVersion?'':' update-message'}" ${showVersion||message?'':'hidden'}>${showVersion?versionEntry:esc(message)}</div>

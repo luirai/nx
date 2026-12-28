@@ -293,13 +293,13 @@ def promote_tray_icon():
 
 
 def _find_hwnd():
-    """Return the ChatGPTnx HWND without truncating it on 64-bit Windows."""
+    """Return the nx HWND without truncating it on 64-bit Windows."""
     if os.name != 'nt':
         return None
     user32 = ctypes.windll.user32
     user32.FindWindowW.restype = ctypes.c_void_p
     user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-    return user32.FindWindowW(None, 'ChatGPTnx')
+    return user32.FindWindowW(None, 'nx')
 
 class Hotkeys:
     def __init__(self, callback, report):
@@ -773,7 +773,7 @@ class Desktop:
         # yields to a deliberate switch; another account transaction does not.
         result = self.service.switch(email)
         if not result.get('ok') and self.icon:
-            self.icon.notify(result.get('error', '暂时无法切换'), 'ChatGPTnx')
+            self.icon.notify(result.get('error', '暂时无法切换'), 'nx')
 
     def choose_program_folder(self):
         try:
@@ -824,8 +824,8 @@ class Desktop:
         try:
             import webview
             from datetime import date
-            options={'file_types':('NX 备份 (*.nxbackup)',)}
-            if save:options['save_filename']='ChatGPTnx-'+date.today().isoformat()+'.nxbackup'
+            options={'file_types':('nx 备份 (*.nxbackup)',)}
+            if save:options['save_filename']='nx-'+date.today().isoformat()+'.nxbackup'
             result=self.window.create_file_dialog(webview.SAVE_DIALOG if save else webview.OPEN_DIALOG,**options)
             path=result if isinstance(result,str) else result[0] if result else None
             return {'ok':True,'path':str(path)} if path else {'ok':True,'cancelled':True}
@@ -1216,7 +1216,7 @@ class Desktop:
         self.service.log.info('setup_close_refused reason=busy')
         if self.icon:
             try:
-                self.icon.notify('请等待安装完成', 'ChatGPTnx')
+                self.icon.notify('请等待安装完成', 'nx')
             except Exception:
                 pass
 
@@ -1374,7 +1374,7 @@ class Desktop:
              'action': lambda: self.service.relay(candidate['email']) if candidate else None},
             {'label': '开机自启', 'checked': bool(data['settings'].get('autostart')),
              'action': self.toggle_autostart},
-            {'label': '退出 ChatGPTnx', 'action': self.quit},
+            {'label': '退出 nx', 'action': self.quit},
         ]
 
     def toggle_autostart(self):
@@ -1384,7 +1384,7 @@ class Desktop:
             self.service.state.setting(autostart=enabled)
             self.service.notify()
         elif self.icon:
-            self.icon.notify(result.get('error', '开机自启设置失败'), 'ChatGPTnx')
+            self.icon.notify(result.get('error', '开机自启设置失败'), 'nx')
 
     def _show_view(self, view, script, relay_operation_id=None):
         if not self.window:
@@ -1612,12 +1612,12 @@ class Desktop:
             if login_result and login_result.get('id') != self._login_result_seen:
                 self._login_result_seen = login_result['id']
                 if self.icon and not self.visible:
-                    self.icon.notify(login_result['message'], 'ChatGPTnx')
+                    self.icon.notify(login_result['message'], 'nx')
             settings = data['settings']
             self._notify_update()
             self.hotkeys.configure([(item['email'], item['shortcut']) for item in data['hotkeys']])
             account = next((a for a in data['accounts'] if a['email'] == data['current']), None)
-            title = 'ChatGPTnx'
+            title = 'nx'
             low = False
             if account:
                 title += ' · ' + (account.get('alias') or account['email'].split('@')[0])
@@ -1629,7 +1629,7 @@ class Desktop:
             self.icon.title = title[:127]
             key = (data['current'], tuple((w['label'], w['resets_at']) for w in (account or {}).get('windows', [])))
             if settings.get('notify_low') and low and key != self.last_notice:
-                self.icon.notify('当前账号有窗口剩余额度不足。打开面板查看下一棒。', 'ChatGPTnx')
+                self.icon.notify('当前账号有窗口剩余额度不足。打开面板查看下一棒。', 'nx')
                 self.last_notice = key
             if settings.get('notify_credential', True):
                 self._notify_stale_credentials(data)
@@ -1639,9 +1639,9 @@ class Desktop:
             if relay.get('source') == 'auto' and relay['id'] != self.last_auto_relay:
                 self.last_auto_relay = relay['id']
                 if self.icon:
-                    self.icon.notify('当前账号额度已用完，已触发自动接力。', 'ChatGPTnx')
+                    self.icon.notify('当前账号额度已用完，已触发自动接力。', 'nx')
             if data.get('last_error'):
-                self.icon.title = ('ChatGPTnx · 操作未完成 · ' + data['last_error']['message'])[:127]
+                self.icon.title = ('nx · 操作未完成 · ' + data['last_error']['message'])[:127]
 
     def _notify_update(self):
         if not self.icon:
@@ -1649,7 +1649,7 @@ class Desktop:
         notice = self.service.updater.pending_notification()
         if notice:
             try:
-                if self.icon.notify(f'发现 ChatGPTnx {notice["version"]} 更新，点击查看。', 'ChatGPTnx', action=self.show_update):
+                if self.icon.notify(f'发现 nx {notice["version"]} 更新，点击查看。', 'nx', action=self.show_update):
                     self.service.updater.mark_notified(notice['key'])
             except Exception as error:
                 self.service.log.warning('update_notice_failed type=%s', type(error).__name__)
@@ -1670,7 +1670,7 @@ class Desktop:
             self.noticed.add(note_key)
             message = (f'账号 {who} 的查询被拒绝，已暂停；确认权限后可恢复查询。'
                        if code == 403 else f'账号 {who} 的登录凭据已失效，请重新登录后刷新。')
-            self.icon.notify(message, 'ChatGPTnx')
+            self.icon.notify(message, 'nx')
             self.service.log.info('credential_stale_notified account_index=%d', data['accounts'].index(account))
 
     def _notify_reset_expiry(self, data):
@@ -1682,7 +1682,7 @@ class Desktop:
         seen = {key: expiry for key, expiry in seen.items() if expiry > now}
         due = due_reset_expiry_notices(data['accounts'], seen, now)
         for key, who, days, expiry in due:
-            self.icon.notify(f'{who} 的重置次数将在 {days} 天内到期。', 'ChatGPTnx')
+            self.icon.notify(f'{who} 的重置次数将在 {days} 天内到期。', 'nx')
             seen[key] = expiry
         if due or len(seen) != len(self.service.state.get('reset_expiry_notices', {})):
             self.service.state.update(reset_expiry_notices=dict(list(seen.items())[-500:]))
@@ -1692,10 +1692,10 @@ class Desktop:
             self._refuse_setup_close()
             return
         if self.service.state.get('login'):
-            self.icon.notify('请先取消登录。', 'ChatGPTnx')
+            self.icon.notify('请先取消登录。', 'nx')
             return
         if self.service.operation or self.service.state.get('adding') or self.service.state.get('reauth'):
-            self.icon.notify('请先完成当前操作，或取消登录以恢复原账号。', 'ChatGPTnx')
+            self.icon.notify('请先完成当前操作，或取消登录以恢复原账号。', 'nx')
             return
         self.service.log.info('shutdown_requested source=tray')
         self.service.stop.set()
@@ -1772,7 +1772,7 @@ class Desktop:
         background = '#1d1d1d' if dark else self.config['background']
         # HTML injection instead of serving the app folder; snapshots are never
         # exposed through a local file server.
-        self.window = webview.create_window('ChatGPTnx', html=panel, js_api=Bridge(self.service, self),
+        self.window = webview.create_window('nx', html=panel, js_api=Bridge(self.service, self),
                                             width=size[0], height=size[1], min_size=(300, 96),
                                             frameless=True, easy_drag=False, shadow=False,
                                             hidden=True, resizable=False, transparent=False,
@@ -1789,7 +1789,7 @@ class Desktop:
         # cross-thread Invoke. First-show styling is handled by show() itself
         # plus the foreground-event repair in watch_focus().
         from .trayicon import TrayIcon
-        self.icon = TrayIcon(str(self.service.paths.resources / 'nx.ico'), 'ChatGPTnx',
+        self.icon = TrayIcon(str(self.service.paths.resources / 'nx.ico'), 'nx',
                              self.toggle, self.tray_menu, log=self.service.log,
                              light_icon_path=str(self.service.paths.resources / 'nx-light.ico'),
                              dark_icon_path=str(self.service.paths.resources / 'nx-dark.ico'))

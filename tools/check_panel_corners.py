@@ -1,4 +1,4 @@
-"""Read-only native corner diagnostic for a visible ChatGPTnx panel.
+"""Read-only native corner diagnostic for a visible nx panel.
 
 Checks the owned alpha edges and window region (legacy region on Windows 10). A pass does
 not prove the actual antialiasing, backdrop pixels, or absence of shadows.
@@ -36,9 +36,9 @@ def inspect_panel() -> dict:
     gdi.DeleteObject.argtypes = [wt.HGDIOBJ]
     gdi.DeleteObject.restype = wt.BOOL
 
-    hwnd = user.FindWindowW(None, 'ChatGPTnx')
+    hwnd = user.FindWindowW(None, 'nx')
     if not hwnd or not user.IsWindowVisible(hwnd):
-        raise RuntimeError('Open the ChatGPTnx panel first')
+        raise RuntimeError('Open the nx panel first')
     rect = wt.RECT()
     if not user.GetWindowRect(hwnd, ctypes.byref(rect)):
         raise RuntimeError('GetWindowRect failed')

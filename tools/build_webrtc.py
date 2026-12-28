@@ -8,8 +8,10 @@ import subprocess
 def build_webrtc(resources):
     target = resources/'nx-webrtc.exe'
     target.unlink(missing_ok=True)
-    go = shutil.which('go.exe') or r'D:\Tools\Go\bin\go.exe'
-    if not Path(go).is_file():
+    go = shutil.which('go.exe')
+    if not go and os.getenv('GOROOT'):
+        go = Path(os.environ['GOROOT']) / 'bin' / 'go.exe'
+    if not go or not Path(go).is_file():
         print('Go not found. Building with JPEG transport only.')
         return
     root = resources.parent

@@ -67,4 +67,4 @@ def build(core=None, output=None, *, version=APP_VERSION) -> Path:
 
 
 if __name__ == '__main__':
-    print('Built ChatGPTnx launcher:', build())
+    print('Built nx launcher:', build())

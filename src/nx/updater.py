@@ -23,8 +23,9 @@ from .storage import atomic_bytes
 from .credentials import assert_safe_path
 from .version import APP_VERSION
 
-REPOSITORY = 'luirai/ChatGPTnx'
-API = 'https://api.github.com/repositories/1390625230/releases/latest'
+REPOSITORY = 'luirai/nx'
+REPOSITORY_ID = 1390625230
+API = f'https://api.github.com/repositories/{REPOSITORY_ID}/releases/latest'
 MAX_DOWNLOAD = 150 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 CHECK_INTERVAL = 6 * 60 * 60
@@ -57,6 +58,10 @@ class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
         if req.full_url == API:
             raise UpdateError('拒绝重定向版本查询')
         safe_url(newurl)
+        host = urllib.parse.urlsplit(newurl).hostname
+        if host == 'api.github.com' or (host == 'github.com' and
+                newurl != req.full_url.replace('luirai/ChatGPTnx', REPOSITORY, 1)):
+            raise UpdateError('拒绝重定向到其他发布地址')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -81,13 +86,14 @@ def release_asset(document, current):
         raise UpdateError('发布程序大小不受支持')
     if not isinstance(digest, str) or not re.fullmatch('sha256:[0-9a-fA-F]{64}', digest):
         raise UpdateError('发布程序缺少 SHA-256 校验值，请稍后重试')
-    # The numeric endpoint pins the repo. Only its release URL may supply the owner.
-    match = re.fullmatch(r'https://api\.github\.com/repos/([A-Za-z0-9-]+)/ChatGPTnx/releases/[1-9][0-9]*',
+    # The numeric endpoint pins the repo. Require identical release and asset paths across the rename.
+    match = re.fullmatch(r'https://api\.github\.com/repos/(luirai/(?:nx|ChatGPTnx))/releases/[1-9][0-9]*',
                          str(document.get('url', '')))
-    if not match or not isinstance(url, str):
+    repo_id = document.get('repository_id', REPOSITORY_ID)
+    if type(repo_id) is not int or repo_id != REPOSITORY_ID or not match or not isinstance(url, str):
         raise UpdateError('发布仓库信息无效')
     safe_url(url)
-    expected = f'https://github.com/{match[1]}/ChatGPTnx/releases/download/{tag}/ChatGPTnx.exe'
+    expected = f'https://github.com/{match[1]}/releases/download/{tag}/ChatGPTnx.exe'
     if url != expected:
         raise UpdateError('发布程序不属于指定仓库和版本')
     # Plain text only. Release notes never become HTML or executable input.

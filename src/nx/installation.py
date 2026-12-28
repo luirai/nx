@@ -19,10 +19,10 @@ def register_application(executable):
     import winreg
     executable=Path(executable).resolve()
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER,APP_KEY) as key:
-        for name,value in {'DisplayName':'ChatGPTnx','DisplayVersion':APP_VERSION,'Publisher':'luirai',
+        for name,value in {'DisplayName':'nx','DisplayVersion':APP_VERSION,'Publisher':'luirai',
                            'InstallLocation':str(executable.parent),'DisplayIcon':str(executable),
                            'UninstallString':f'"{executable}" --uninstall',
-                           'URLInfoAbout':'https://github.com/luirai/ChatGPTnx'}.items():
+                           'URLInfoAbout':'https://github.com/luirai/nx'}.items():
             winreg.SetValueEx(key,name,0,winreg.REG_SZ,value)
         for name in ('NoModify','NoRepair'):winreg.SetValueEx(key,name,0,winreg.REG_DWORD,1)
 
@@ -41,7 +41,7 @@ def uninstall_plan(service,keep):
     if type(keep) is not bool:raise ValueError('请选择是否保留账号与数据')
     root=service.paths.root.resolve();executable=Path(service.executable or '').resolve()
     if root.parent==root or executable.parent!=root or executable.name.lower()!='chatgptnx.exe' or not executable.is_file():
-        raise ValueError('请从安装的 ChatGPTnx 程序中卸载')
+        raise ValueError('请从安装的 nx 程序中卸载')
     targets=[executable,root/'_wip'/'runtime',root/'_wip'/'run',root/'_wip'/'update']
     if not keep:targets.extend((root/'snapshots',root/'_data',root/'accounts.txt',root/'.chatgptnx-location'))
     for target in targets:
@@ -52,7 +52,7 @@ def uninstall_plan(service,keep):
             'targets':[str(t) for t in targets],'pids':[os.getpid()]+([service.update_parent_pid] if service.update_parent_pid else [])}
 
 def start_uninstall(service,keep,*,ready_timeout=15):
-    if not getattr(sys,'frozen',False):raise ValueError('请从安装的 ChatGPTnx 程序中卸载')
+    if not getattr(sys,'frozen',False):raise ValueError('请从安装的 nx 程序中卸载')
     if not service.gate.acquire(blocking=False):raise ValueError('请先完成当前操作')
     desktop=False;committed=False;process=None
     try:

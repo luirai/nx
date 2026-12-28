@@ -54,7 +54,7 @@ def seal(document,password):
 
 def unseal(raw,password):
     if len(raw)>MAX_SIZE or len(raw)<len(MAGIC)+44 or not raw.startswith(MAGIC):
-        raise ValueError('这个文件不是完整的 NX 备份，请重新选择')
+        raise ValueError('这个文件不是完整的 nx 备份，请重新选择')
     offset=len(MAGIC);salt=raw[offset:offset+16];nonce=raw[offset+16:offset+28]
     try:plain=AESGCM(password_key(password,salt)).decrypt(nonce,raw[offset+28:],MAGIC)
     except InvalidTag:raise ValueError('密码不正确或备份文件已损坏，请检查后重试') from None
@@ -172,7 +172,7 @@ def validate(document):
     """Validate every row before returning a canonical, credential-separated document."""
     if (not isinstance(document, dict) or type(document.get('schema')) is not int
             or document['schema'] != 1 or not isinstance(document.get('accounts'), list)):
-        raise ValueError('不支持的 NX 备份格式')
+        raise ValueError('不支持的 nx 备份格式')
     if not 1 <= len(document['accounts']) <= 500:
         raise ValueError('备份账号数量不合法')
     result = {'schema': 1, 'accounts': []}
@@ -387,7 +387,7 @@ class Backups:
         if path.stat().st_size>MAX_SIZE:raise ValueError('备份文件过大')
         with path.open('rb') as stream:raw=stream.read(MAX_SIZE+1)
         if len(raw)>MAX_SIZE:raise ValueError('备份文件过大')
-        if not raw.startswith(MAGIC):raise ValueError('这个文件不是 NX 备份，请重新选择')
+        if not raw.startswith(MAGIC):raise ValueError('这个文件不是 nx 备份，请重新选择')
         self.encrypted=raw;self.name=path.name
         return {'ok':True,'filename':self.name}
 

@@ -1457,7 +1457,7 @@ mod tests {
         assert!(status.int_at("retry_at").is_some_and(|time| time > 1000));
         assert_eq!(
             data.get("terminal_relay").unwrap().str_at("notice"),
-            Some("Orca 正在管理此派工，ChatGPTnx 已避让")
+            Some("Orca 正在管理此派工，nx 已避让")
         );
         *health.lock().unwrap() = (true, 0, None);
         clock.set(1300);

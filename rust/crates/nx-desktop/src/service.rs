@@ -3215,7 +3215,7 @@ impl Service {
             ]);
         };
         let password = args.get(1).and_then(Json::as_str).unwrap_or("");
-        let paths = match self.choose_native_paths("backup", "ChatGPTnx.nxbackup") {
+        let paths = match self.choose_native_paths("backup", "nx.nxbackup") {
             Ok(paths) => paths,
             Err(error) => return error_result(error),
         };
@@ -5390,8 +5390,8 @@ fn monitor_status(state: &str, failures: i64, retry: Option<i64>) -> Json {
 
 fn terminal_relay_notice(reason: Option<&str>) -> Json {
     let notice = match reason {
-        Some("owned_by_orca_native") => "Orca 正在管理此派工，ChatGPTnx 已避让",
-        Some("external_managed") => "外部工具正在管理此任务，ChatGPTnx 已避让",
+        Some("owned_by_orca_native") => "Orca 正在管理此派工，nx 已避让",
+        Some("external_managed") => "外部工具正在管理此任务，nx 已避让",
         Some("orca_dispatch_unknown") => "Orca 派工归属待确认，已暂停接续",
         _ => return Json::Object(Vec::new()),
     };

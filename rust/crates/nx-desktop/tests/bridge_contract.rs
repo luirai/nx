@@ -1605,7 +1605,7 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let scripts = parse_python_tuple(&build_source, "SCRIPTS");
     let html = assets::desktop_html();
     assert!(html.starts_with("<!doctype html>\n"));
-    assert!(html.contains("<title>n× · ChatGPTnx</title>"));
+    assert!(html.contains("<title>nx</title>"));
     assert!(html.contains("<body class=\"live\"><div id=\"app\"></div>"));
     assert!(html.contains("window.NX_CONFIG=Object.freeze("));
     assert!(html.contains("window.NX_BRAND_MARK="));

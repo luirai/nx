@@ -12,7 +12,7 @@ use std::io::{ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
 pub const CONFIRM_PROMPT: &str =
-    "卸载 ChatGPTnx？\n\n是：保留账号与数据。\n否：删除此设备保存的账号与数据。\n取消：返回。";
+    "卸载 nx？\n\n是：保留账号与数据。\n否：删除此设备保存的账号与数据。\n取消：返回。";
 
 pub trait UninstallFiles {
     fn validate_tree(&self, path: &Path) -> Result<()>;
@@ -220,7 +220,7 @@ fn confirm() -> Result<Option<bool>> {
             flags: u32,
         ) -> i32;
     }
-    let caption: Vec<u16> = "ChatGPTnx".encode_utf16().chain([0]).collect();
+    let caption: Vec<u16> = "nx".encode_utf16().chain([0]).collect();
     let prompt: Vec<u16> = CONFIRM_PROMPT.encode_utf16().chain([0]).collect();
     // SAFETY: Both strings are NUL-terminated UTF-16 buffers that live through
     // the call. A null window requests an unowned message box.
