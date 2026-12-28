@@ -294,7 +294,7 @@ pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
         && parent.parent().is_some_and(|app| path.starts_with(app))
 }
 
-pub(super) struct Pipe(File, i64, u32, i64);
+pub(super) struct Pipe(File, i64, u32, i64, Option<Instant>);
 
 pub(super) fn bridge_writer(pid: u32, started: i64, commit: i64, generation: &str) -> bool {
     let Some((_, birth)) = process(pid) else {
@@ -340,6 +340,10 @@ impl Pipe {
     }
 
     pub(super) fn discover(commit: i64) -> Option<(Self, Json)> {
+        Self::discover_until(commit, None)
+    }
+
+    pub(super) fn discover_until(commit: i64, deadline: Option<Instant>) -> Option<(Self, Json)> {
         let mut paths = std::fs::read_dir(r"\\.\pipe\")
             .ok()?
             .filter_map(Result::ok)
@@ -368,7 +372,7 @@ impl Pipe {
         if born < commit || !(path.ends_with("chatgpt.exe") || path.ends_with("codex.exe")) {
             return None;
         }
-        let mut pipe = Self(file, 0, pid, born);
+        let mut pipe = Self(file, 0, pid, born, deadline);
         let catalog = pipe.request(
             "tools/list",
             Json::object([("threadStartKind", Json::from("all"))]),
@@ -443,7 +447,9 @@ impl Bridge for Pipe {
         }
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
         frame.extend(body);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = self
+            .4
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
         self.transfer(&mut frame, true, deadline)?;
         let mut header = [0; 4];
         self.transfer(&mut header, false, deadline)?;

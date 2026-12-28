@@ -364,7 +364,8 @@
     const exhausted=data.accounts.filter(item=>item.email!==data.current);
     const waiting=exhausted.length>0&&exhausted.every(item=>displayWindows(item).some(w=>w.used>=100));
     if (!a) return `<button class="relay" data-action="refresh" ${disabled()}><span><strong class="relay-label">${icon('baton')}等待可用接力账号</strong><small>${waiting?'等待额度恢复 · 点击刷新':'点击刷新账号额度'}</small></span>${icon('refresh')}</button>`;
-    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，切换到${esc(name(a))}"><span><strong class="relay-label">${icon('baton')}下一棒 · ${esc(name(a))}</strong><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
+    const choice=data.settings.relay_pick===a.email?'已指定一次':'自动推荐';
+    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，${choice}，切换到${esc(name(a))}"><span><span class="relay-heading"><strong class="relay-label">${icon('baton')}下一棒 · ${esc(name(a))}</strong><span>${choice}</span></span><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
   }
   function accountRow(a) {
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
@@ -613,9 +614,11 @@
     }
   }
 
-  async function confirmInPanel(text){
+  async function confirmInPanel(text,cancel='取消',confirm='确认'){
     if(panelConfirm.open)return false;
     $('#panel-confirm-text').textContent=text;
+    panelConfirm.querySelector('[value="cancel"]').textContent=cancel;
+    panelConfirm.querySelector('[value="confirm"]').textContent=confirm;
     panelConfirm.returnValue='';
     panelConfirm.showModal();
     publishPanelFocus();
@@ -1230,6 +1233,7 @@
         if($('#form-error')&&['set_account_meta','set_preferences'].includes(method))formError(failure(error,'保存失败'));
         else if(switchingAccount&&error?.operation_id){
           dismiss('error:'+error.operation_id);
+          if(error.code==='handoff_unverified')return error;
           presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning');
         }else if(isRefresh(method))notifyRefreshResult(error??{ok:false});
         else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
@@ -1356,7 +1360,7 @@
         if(switchInProgress)clearSwitchProgress();
         if(done.ok && data.current===done.target){
           if(navigation.current(ui.submittedEpoch))closeSheet();
-          presentSwitchResult(done.id,'账号已切换','success');
+          presentSwitchResult(done.id,done.resume_message||'账号已切换',done.resume_message?'warning':'success');
         }
         else if(!done.ok){
           dismiss('error:'+done.id);
@@ -1591,11 +1595,17 @@
   async function executeSwitch(target,source=null) {
     if(ui.page!=='confirm'&&ui.page!=='add')show('confirm',target);
     ui.submittedEpoch=navigation.ticket();
-    const r=await actionFrom(source,ui.switchKind==='relay'?'relay':'switch',target);
+    const method=ui.switchKind==='relay'?'relay':'switch';
+    let r=await actionFrom(source,method,target);
+    if(r?.code==='handoff_unverified'&&r.operation_id&&navigation.current(ui.submittedEpoch)){
+      const force=await confirmInPanel('检测到运行中任务暂未确认可接续。强制切换可能中断当前任务，且不会自动接续。可等任务结束后再试。','暂不切换','仍强制切换');
+      if(!force||!navigation.current(ui.submittedEpoch)||busy())return;
+      r=await actionFrom(source,method,target,r.operation_id);
+    }
     if(r?.already_current||r?.committed){
       clearSwitchProgress();
       if(navigation.current(ui.submittedEpoch))closeSheet();
-      if(r.committed)presentSwitchResult(r.operation_id,'账号已切换','success');
+      if(r.committed)presentSwitchResult(r.operation_id,r.resume_message||'账号已切换',r.resume_message?'warning':'success');
       return;
     }
   }

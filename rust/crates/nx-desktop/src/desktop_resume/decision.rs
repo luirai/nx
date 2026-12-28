@@ -27,6 +27,30 @@ fn short(id: Option<&str>) -> &str {
 }
 const KEY: &str = "local_decisions";
 
+pub(crate) fn skipped_reason<'a>(
+    data: &'a Json,
+    operation: &str,
+) -> Option<(&'a str, Option<u32>)> {
+    let key = message_sha(operation);
+    data.get(KEY)?.as_array()?.iter().rev().find_map(|item| {
+        let reason = item.str_at("reason")?;
+        (item.str_at("switch") == Some(&key[..12])
+            && (item.str_at("result") == Some("skipped")
+                || item.str_at("phase") == Some("bind") && reason == "turn_claimed")
+            && !matches!(
+                reason,
+                "inactive_work" | "not_limit_failure" | "not_user_thread"
+            ))
+        .then(|| {
+            let thread = item
+                .str_at("thread")
+                .and_then(|s| s.get(..8))
+                .and_then(|s| u32::from_str_radix(s, 16).ok());
+            (reason, thread)
+        })
+    })
+}
+
 fn event(
     row: &Json,
     operation: &str,

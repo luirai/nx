@@ -8,6 +8,7 @@ pub enum SwitchNotice {
     Relaying,
     Stage(SwitchStage),
     Switched,
+    NoResume(&'static str),
     AlreadyCurrent,
     Failed(&'static str),
     Resuming,
@@ -15,6 +16,7 @@ pub enum SwitchNotice {
     ResumeNeedsReview,
     ResumeSuperseded,
     ResumeSkipped,
+    ResumeSkippedFor(&'static str, Option<u32>),
     ResumeMixed {
         done: usize,
         review: usize,
@@ -29,7 +31,7 @@ impl SwitchNotice {
     pub(crate) fn is_result(self) -> bool {
         matches!(
             self,
-            Self::Switched | Self::AlreadyCurrent | Self::Failed(_)
+            Self::Switched | Self::NoResume(_) | Self::AlreadyCurrent | Self::Failed(_)
         )
     }
     pub(crate) fn begins(self) -> bool {
@@ -44,15 +46,20 @@ impl SwitchNotice {
         match self {
             Self::Switched | Self::Resumed | Self::AlreadyCurrent => "success",
             Self::Failed(_)
+            | Self::NoResume(_)
             | Self::ResumeNeedsReview
             | Self::ResumeSuperseded
             | Self::ResumeSkipped
+            | Self::ResumeSkippedFor(..)
             | Self::ResumeMixed { .. } => "warning",
             _ => "progress",
         }
     }
 
     pub(crate) fn display_text(self) -> String {
+        if let Self::ResumeSkippedFor(message, Some(thread)) = self {
+            return format!("{message} · {thread:08x}");
+        }
         if let Self::ResumeMixed {
             done,
             review,
@@ -90,6 +97,7 @@ impl SwitchNotice {
                 SwitchStage::RollingBack => "正在恢复切换前的账号…",
             },
             Self::Switched => "账号已切换",
+            Self::NoResume(message) => message,
             Self::AlreadyCurrent => "已是当前账号",
             Self::Failed(message) => message,
             Self::Resuming => "账号已切换，正在接续任务…",
@@ -97,6 +105,7 @@ impl SwitchNotice {
             Self::ResumeNeedsReview => "任务接续待核实",
             Self::ResumeSuperseded => "任务已被新输入取代",
             Self::ResumeSkipped => "任务已跳过",
+            Self::ResumeSkippedFor(message, _) => message,
             Self::ResumeMixed { .. } => "部分任务需要查看",
         }
     }
@@ -112,6 +121,7 @@ pub(super) fn failure_message(failure: &SwitchFailure) -> &'static str {
         }
         "lock_busy" => "账号正在使用，请稍后重试",
         "desktop_busy" => "桌面端仍有任务，稍后切换",
+        "handoff_unverified" => "检测到运行中任务暂未确认可接续，已保留桌面运行",
         "trigger_changed" | "auth_changed" | "quota_expired" => "状态已变化，切换已取消",
         "desktop_restart_failed" => "桌面端未能重启，切换未完成",
         "stop_failed" => "桌面端未能退出，切换未完成",
@@ -159,6 +169,31 @@ pub(super) fn continuation_notice(
             Some("skipped" | "retired") => skipped += 1,
             Some("unresolved") => review += 1,
             _ => {}
+        }
+    }
+    if !waiting && started + review + replaced == 0 {
+        if let Some((reason, thread)) =
+            crate::desktop_resume::decision::skipped_reason(&ledger.data, operation)
+        {
+            return Some(SwitchNotice::ResumeSkippedFor(
+                match reason {
+                    "expired" => "账号已切换，原任务接续已超时",
+                    "turn_changed"
+                    | "changed_before_stop"
+                    | "bridge_turn_changed"
+                    | "successor_conflict" => "账号已切换，原轮次已结束或有新输入，未接续",
+                    "writer_conflict" | "writer_changed" => "账号已切换，写入进程冲突，未接续",
+                    "writer_missing" | "writer_unavailable" | "owner_unverified" => {
+                        "账号已切换，任务归属未确认，未接续"
+                    }
+                    "work_conflict" | "turn_claimed" | "restricted" => {
+                        "账号已切换，任务已受保护，未重复接续"
+                    }
+                    "desktop_not_restarted" => "账号已切换，桌面端未重启，未接续",
+                    _ => "账号已切换，原任务未通过接续检查",
+                },
+                thread,
+            ));
         }
     }
     if waiting {
@@ -295,6 +330,27 @@ mod tests {
             .display_text(),
             "已接续 1 · 待核实 2 · 已被新输入取代 1"
         );
+    }
+
+    #[test]
+    fn skipped_desktop_turn_reports_only_this_switch_and_a_short_thread() {
+        let fixture = Fixture::new(Host::ChatGptDesktop);
+        let mut ledger = fixture.open();
+        let row = Json::object([("thread_id", "abcd1234-1111-2222-3333-444444444444".into())]);
+        crate::desktop_resume::decision::record(
+            &mut ledger.data,
+            &row,
+            "blocked",
+            42,
+            "capture",
+            "none",
+            ("skipped", "writer_missing"),
+        );
+        let notice = continuation_notice(&ledger, "blocked").unwrap();
+        assert!(!notice.is_result());
+        assert!(notice.display_text().contains("归属未确认"));
+        assert!(notice.display_text().ends_with("abcd1234"));
+        assert_eq!(continuation_notice(&ledger, "other"), None);
     }
 
     #[test]

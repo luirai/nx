@@ -138,10 +138,10 @@ window.NXDemo = (() => {
     const rank=a=>{
       const five=a.windows.find(w=>w.duration_mins===300),week=a.windows.find(w=>w.duration_mins===10080);
       const floor=Math.min(...a.windows.map(w=>100-w.used));
-      const tier=five?(floor>=50?5:floor>=20?4:floor>=5?2:1):(floor>=20?3:floor>=5?2:1);
+      const tier=floor>=20?3:floor>=5?2:1;
       const limiting=a.windows.filter(w=>100-w.used===floor&&Number.isFinite(w.resets_at));
-      return [tier,floor,!!five,limiting.length?-Math.min(...limiting.map(w=>w.resets_at)):-Infinity,
-        five?100-five.used:-1,week?100-week.used:-1];
+      return [a.email===state.settings.relay_pick,tier,floor,limiting.length?-Math.min(...limiting.map(w=>w.resets_at)):-Infinity,
+        !!five&&!!week,window.NXComponents.planLabel(a.plan)==='Plus',a.fetched_at];
     };
     const compare=(a,b)=>{const x=rank(a),y=rank(b);for(let i=0;i<x.length;i++)if(x[i]!==y[i])return y[i]-x[i];return 0;};
     return state.accounts.filter(usable).sort(compare).map(a=>a.email);

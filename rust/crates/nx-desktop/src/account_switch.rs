@@ -83,6 +83,7 @@ pub struct SwitchRequest {
     pub source_events: Option<Vec<Json>>,
     pub balance: bool,
     pub task_continuation: bool,
+    pub force_interrupt: bool,
     pub desktop_wait_ms: u64,
     pub continuation_dir: Option<PathBuf>,
     pub(crate) zero_turns: Vec<Json>,
@@ -117,6 +118,7 @@ impl SwitchRequest {
             source_events: Some(Vec::new()),
             balance: false,
             task_continuation: true,
+            force_interrupt: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
@@ -154,6 +156,7 @@ impl SwitchRequest {
             source_events: Some(Vec::new()),
             balance: false,
             task_continuation: true,
+            force_interrupt: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
@@ -207,6 +210,7 @@ impl SwitchRequest {
             source_events: None,
             balance: false,
             task_continuation: false,
+            force_interrupt: false,
             desktop_wait_ms: DEFAULT_DESKTOP_WAIT_MS,
             continuation_dir: None,
             timing: None,
@@ -2390,11 +2394,12 @@ impl<'a> AccountSwitch<'a> {
             let cli_trigger = limit_trigger.is_some_and(|row| row.str_at("route") == Some("cli"));
             let mut capture_audit = crate::desktop_resume::CaptureAudit::default();
             let mut desktop_turns = if desktop_was_running
+                && !request.kind.user_requested()
                 && (request.task_continuation || desktop_trigger)
                 && request.kind != SwitchKind::Park
             {
                 crate::desktop_resume::capture_audited(
-                    request.kind.user_requested() || request.live_handoff(),
+                    request.live_handoff(),
                     self.store,
                     self.process,
                     self.clock.now_unix(),
@@ -2462,12 +2467,30 @@ impl<'a> AccountSwitch<'a> {
                 }
             }
             if desktop_was_running {
+                if request.kind.user_requested() && !request.force_interrupt {
+                    desktop_turns = crate::desktop_resume::manual_capture(
+                        self.store,
+                        self.process,
+                        self.clock,
+                        &baseline_sha,
+                        request.task_continuation,
+                        &mut capture_audit,
+                    )
+                    .ok_or_else(|| {
+                        SwitchFailure::new(
+                            "handoff_unverified",
+                            "检测到运行中任务暂未确认可接续，已保留桌面运行",
+                        )
+                    })?;
+                }
                 let now = self.clock.now_unix();
-                crate::desktop_resume::before_stop(
-                    self.store.codex_home(),
-                    &mut desktop_turns,
-                    now,
-                );
+                if !request.kind.user_requested() {
+                    crate::desktop_resume::before_stop(
+                        self.store.codex_home(),
+                        &mut desktop_turns,
+                        now,
+                    );
+                }
                 #[cfg(windows)]
                 let handoff = request.live_handoff()
                     && crate::desktop_resume::same_handoff(&desktop_turns, &request.zero_turns)

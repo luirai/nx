@@ -211,6 +211,7 @@ impl Drop for Watcher {
 
 #[derive(Default)]
 struct State {
+    last_balance_probe: Option<Instant>,
     seen: HashMap<FailureKey, (Instant, SwitchTiming)>,
     near: Option<(String, AccountQuota)>,
     source_trace: Option<SwitchTiming>,
@@ -280,7 +281,7 @@ impl CandidateTrace {
                     ("remaining_5h", Json::Null),
                     ("remaining_7d", Json::Null),
                     ("health", Json::Null),
-                    ("effective_capacity", Json::Null),
+                    ("bottleneck_pct", Json::Null),
                 ])
             },
             relay_rank_summary,
@@ -312,6 +313,7 @@ struct CandidateWork {
 }
 
 struct Plan {
+    balance: bool,
     recheck_at: Option<Instant>,
     rechecks: u8,
     from: String,
@@ -678,7 +680,27 @@ fn prepare_source(
             .near
             .as_ref()
             .is_some_and(|(digest, quota)| digest == &before.digest && near_limit(quota, now));
-    if event.is_none() && !cached_exhausted && !(warm && poll) {
+    // Cached percentages only authorize an idle preflight, never a switch.
+    let balance = event.is_none()
+        && !cached_exhausted
+        && settings.bool_at("balance_quota") == Some(true)
+        && state
+            .last_balance_probe
+            .is_none_or(|at| at.elapsed() >= HOT)
+        && cached_quota.as_ref().is_some_and(|origin| {
+            cached.iter().flatten().any(|row| {
+                let Some(email) = row.str_at("email") else {
+                    return false;
+                };
+                email != from
+                    && list.iter().any(|e| e == email)
+                    && !excluded.iter().any(|e| e == email)
+                    && source_quota(row, email, now).is_some_and(|q| {
+                        nx_vault::quota::balance_target(origin, &q, now as f64, None)
+                    })
+            })
+        });
+    if event.is_none() && !cached_exhausted && !balance && !(warm && poll) {
         return None;
     }
 
@@ -715,7 +737,10 @@ fn prepare_source(
         timing.mark("idle_ready");
         true
     };
-    let idle = (event.is_some() || cached_exhausted) && check_idle();
+    let idle = (event.is_some() || cached_exhausted || balance) && check_idle();
+    if balance {
+        state.last_balance_probe = Some(Instant::now());
+    }
     let mut work = CandidateWork {
         before: before.clone(),
         list,
@@ -745,10 +770,14 @@ fn prepare_source(
         }
         let quota = source_quota(&data, from, read_at);
         let near = quota.as_ref().is_some_and(|q| near_limit(q, read_at));
+        work.source = exhausted(&data, from, read_at).or_else(|| {
+            quota
+                .clone()
+                .filter(|q| balance && q.paid_target(read_at as f64))
+        });
         state.near = quota
             .filter(|_| near)
             .map(|quota| (before.digest.clone(), quota));
-        work.source = exhausted(&data, from, read_at);
         if work.source.is_none() {
             work.timing.mark("source_exhaustion_unconfirmed");
         }
@@ -876,7 +905,14 @@ fn prepare_candidates<H: HttpPort + Sync>(
         );
         return None;
     };
-    let exhaustion = if work.fresh_zero_round.is_some() {
+    let balance = work.fresh_zero_round.is_none()
+        && work.trigger.is_none()
+        && work.settings.bool_at("balance_quota") == Some(true)
+        && source.relay_exhaustion().is_empty()
+        && source.paid_target(now as f64);
+    let exhaustion = if balance {
+        source.windows.clone()
+    } else if work.fresh_zero_round.is_some() {
         zero_windows(&source).cloned().collect()
     } else {
         source.relay_exhaustion()
@@ -898,7 +934,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
             Some(from),
             &work.excluded,
             picked,
-            false,
+            balance,
             SystemClock.now_unix() as f64,
             None,
         )
@@ -1017,8 +1053,9 @@ fn prepare_candidates<H: HttpPort + Sync>(
         .enumerate()
         .map(|(index, email)| trace[email].summary(index, email == &to))
         .collect();
-    timing.candidate_selected(rows);
+    timing.candidate_selected(rows, picked == Some(to.as_str()));
     Some(Plan {
+        balance,
         recheck_at: None,
         rechecks: 0,
         from: from.clone(),
@@ -1232,6 +1269,7 @@ impl Service {
                         "auto"
                     };
                     let mut request = make_request(&p.from, &p.to, &p.before, &p.target, p.until);
+                    request.balance = p.balance;
                     request.zero_turns = zero_turns;
                     request.events = p.trigger.map(|event| vec![event]);
                     request.timing = Some(p.timing);
@@ -1710,6 +1748,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
+    fn idle_balance_requires_opt_in_and_revalidated_cross_plan_gap() {
+        let root = std::env::temp_dir().join(format!("nx-balance-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let from = "lite@example.invalid";
+        let to = "plus@example.invalid";
+        store.write_live_raw(auth(from).as_bytes()).unwrap();
+        store.write_snapshot(to, auth(to).as_bytes()).unwrap();
+        nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
+        let now = SystemClock.now_unix();
+        let reset = now + 1800;
+        for (enabled, used, expected) in [(false, 71, false), (true, 45, false), (true, 71, true)] {
+            let mut settings = nx_vault::settings::default_settings();
+            settings.set("auto_relay", true.into());
+            settings.set("balance_quota", enabled.into());
+            let value = Json::parse(&format!(
+                r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"prolite","allowed":true,
+                "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":{used},"resets_at":{reset}}}]}}"#
+            )).unwrap();
+            let work = CandidateWork {
+                before: credential_facts(store.auth_path()).unwrap(),
+                list: vec![from.into(), to.into()],
+                excluded: vec![],
+                settings,
+                trigger: None,
+                source: source_quota(&value, from, now),
+                fresh_zero_round: None,
+                timing: SwitchTiming::new(store.data_dir()),
+                started: now,
+            };
+            let plan = prepare_candidates(
+                &store,
+                work,
+                &mut Candidates::new(),
+                &CancelFlag::default(),
+                &quota_reply(to, reset),
+            );
+            assert_eq!(plan.is_some_and(|p| p.balance && p.to == to), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn require_verified_exhaustion_before_automatic_switch() {
         let mut v=Json::parse(r#"{"email":"a","ok":true,"identity_verified":true,"allowed":false,"plan":"plus","fetched_at":1000,"windows":[{"used":100,"duration_mins":300,"resets_at":3000}]}"#).unwrap();
         assert!(exhausted(&v, "a", 1001).is_some());
@@ -1767,7 +1848,10 @@ mod tests {
             slot: None,
         };
         let timing = SwitchTiming::new(&root);
-        timing.candidate_selected(vec![trace.summary(0, true), missing.summary(1, false)]);
+        timing.candidate_selected(
+            vec![trace.summary(0, true), missing.summary(1, false)],
+            true,
+        );
         let contents = std::fs::read_to_string(root.join("switch-timing.jsonl")).unwrap();
         assert!(!contents.contains("private-"));
         let event = Json::parse(contents.trim()).unwrap();
@@ -1780,9 +1864,18 @@ mod tests {
         event_keys.sort_unstable();
         assert_eq!(
             event_keys,
-            ["candidates", "elapsed_ms", "id", "rule", "stage", "utc_ms"]
+            [
+                "candidates",
+                "elapsed_ms",
+                "id",
+                "pick_hit",
+                "rule",
+                "stage",
+                "utc_ms"
+            ]
         );
         assert_eq!(event.str_at("stage"), Some("candidate_selected"));
+        assert_eq!(event.bool_at("pick_hit"), Some(true));
         assert_eq!(event.str_at("rule"), Some(nx_vault::quota::RELAY_RANK_RULE));
         let rows = event.get("candidates").unwrap().as_array().unwrap();
         for row in rows {
@@ -1796,8 +1889,8 @@ mod tests {
             assert_eq!(
                 row_keys,
                 [
+                    "bottleneck_pct",
                     "candidate",
-                    "effective_capacity",
                     "health",
                     "plan_type",
                     "reason",
@@ -1812,7 +1905,7 @@ mod tests {
         assert_eq!(row.str_at("plan_type"), Some("prolite"));
         assert_eq!(row.get("remaining_5h"), Some(&Json::Null));
         assert_eq!(row.number_at("remaining_7d"), Some(100.0));
-        assert_eq!(row.number_at("effective_capacity"), Some(5.0));
+        assert_eq!(row.number_at("bottleneck_pct"), Some(100.0));
         assert_eq!(row.str_at("health"), Some("healthy"));
         assert_eq!(row.int_at("slot"), Some(2));
         assert_eq!(row.str_at("reason"), Some("selected"));

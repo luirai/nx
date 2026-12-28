@@ -465,7 +465,7 @@ fn argument_counts_types_and_null_defaults_are_enforced() {
         error_code(&call(
             &mut bridge,
             "relay",
-            vec![Json::from("a"), Json::from("b")]
+            vec![Json::from("a"), Json::from("b"), Json::Null]
         )),
         "invalid_argument_count"
     );
@@ -587,11 +587,11 @@ fn argument_counts_types_and_null_defaults_are_enforced() {
     let relay = bridge::method_spec("relay").expect("relay");
     assert_eq!(
         bridge::resolve_arguments(relay, &[]).unwrap(),
-        vec![Json::Null]
+        vec![Json::Null, Json::Null]
     );
     assert_eq!(
         bridge::resolve_arguments(relay, &[Json::Null]).unwrap(),
-        vec![Json::Null]
+        vec![Json::Null, Json::Null]
     );
     let remote = bridge::method_spec("remote_connection").expect("remote_connection");
     assert_eq!(

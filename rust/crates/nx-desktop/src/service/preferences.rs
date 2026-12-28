@@ -128,6 +128,7 @@ impl Service {
                         | "notify_reset_expiry"
                         | "notify_credential"
                         | "auto_relay"
+                        | "balance_quota"
                         | "early_anchor"
                         | "task_continuation"
                         | "resume_message"

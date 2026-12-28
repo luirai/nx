@@ -307,6 +307,22 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         turn: A,
         sends: 0,
     };
+    if matches!(
+        mode,
+        "late_writer_conflict" | "manual_user_input" | "manual_finished" | "manual_stopped"
+    ) {
+        match mode {
+            "late_writer_conflict" => writer(&home, A, BASE, 43),
+            "manual_user_input" => sql(&home, HISTORY, &format!("INSERT INTO thread_turns VALUES('{ID}','{B}',3983,{},NULL,'{B}','inProgress',NULL,NULL)",BASE+1)),
+            "manual_finished" => sql(&home, HISTORY, &format!("UPDATE thread_turns SET status='completed', completed_at={BASE}")),
+            _ => sql(&home, HISTORY, &format!("UPDATE thread_turns SET status='interrupted', completed_at={}",BASE-3)),
+        }
+        let result = ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37);
+        assert_eq!(result.0, "skipped", "{mode}: {result:?}");
+        assert_eq!(first_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(open().attempts().count(), 0);
+        return;
+    }
     if legacy {
         let cut = Cut {
             target: Target {
@@ -814,6 +830,18 @@ fn dispatching_rechecks_rollout_before_history() {
 fn host_conditional_send_rejects_new_turn() {
     replay(false, "host_cas")
 }
+#[test]
+fn interrupted_turn_never_sends_after_conflict_completion_stop_or_user_input() {
+    for mode in [
+        "late_writer_conflict",
+        "manual_user_input",
+        "manual_finished",
+        "manual_stopped",
+    ] {
+        replay_hosts(false, mode, Schema::Installed, Schema::Installed);
+    }
+}
+
 #[test]
 fn strict_object_first_resume_omits_turn_precondition() {
     replay_hosts(false, "verify", Schema::Installed, Schema::Conditional);

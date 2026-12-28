@@ -194,7 +194,7 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "switch",
-        params: &[req_str("email")],
+        params: &[req_str("email"), opt_null_str("confirm_interrupt")],
     },
     MethodSpec {
         name: "recover_switch",
@@ -202,7 +202,7 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "relay",
-        params: &[opt_null_str("email")],
+        params: &[opt_null_str("email"), opt_null_str("confirm_interrupt")],
     },
     MethodSpec {
         name: "remove",

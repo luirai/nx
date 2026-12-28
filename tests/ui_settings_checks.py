@@ -6,6 +6,36 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('relay/balance-opt-in', 'open=relay-accounts&scenario=automation-on', r'''async()=>{
+      const toggle=()=>document.querySelector('[data-key="balance_quota"]');
+      if(toggle()?.getAttribute('aria-checked')!=='false')return false;
+      toggle().click();
+      await new Promise(resolve=>setTimeout(resolve,100));
+      await NXPreview.refresh();
+      return NXDemo.state().settings.balance_quota===true && toggle().getAttribute('aria-checked')==='true';
+    }'''),
+('relay/confirm-interruption-once', 'open=confirm&kind=relay', r'''async()=>{
+      const real=NXDemo.call,calls=[];
+      NXDemo.call=async(method,...args)=>{
+        if(method!=='relay')return real(method,...args);
+        calls.push(args);
+        return args[1]?{ok:true,committed:true,operation_id:'done',resume_message:'已强制切换，未接续任务'}:
+          {ok:false,code:'handoff_unverified',operation_id:'blocked'};
+      };
+      const dialog=document.querySelector('.panel-confirm');
+      const wait=async check=>{for(let i=0;i<40&&!check();i++)await new Promise(r=>setTimeout(r,20));};
+      const submit=()=>document.querySelector('[data-action="execute-switch"]').click();
+      submit();await wait(()=>dialog.open);
+      if(!dialog.open||!dialog.textContent.includes('可能中断')||calls.length!==1)return false;
+      const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+      dialog.querySelector('[value="cancel"]').click();await closed;
+      if(calls.length!==1)return false;
+      submit();await wait(()=>dialog.open);
+      dialog.querySelector('[value="confirm"]').click();await wait(()=>calls.length===3);
+      await wait(()=>document.querySelector('#announcer').textContent.includes('未接续'));
+      return calls.length===3&&calls[2][0]===calls[1][0]&&calls[2][1]==='blocked'
+        &&document.querySelector('#announcer').textContent.includes('未接续');
+    }'''),
 ('expiry/default-detail-fits-viewport', 'open=detail&email=backup%40example.com', r'''()=>{
       const body=document.querySelector('.detail-body'), note=body.querySelector('.detail-expiry-note');
       const account=NXDemo.state().accounts.find(row=>row.email==='backup@example.com');
@@ -15,7 +45,8 @@ CASES = [
         .map((part,index)=>String(part).padStart(index?2:4,'0')).join('/');
       const gap=document.querySelector('#app').getBoundingClientRect().bottom-note.getBoundingClientRect().bottom;
       return note.textContent===expected+' 到期' && body.scrollHeight===body.clientHeight
-        && gap>=6 && gap<=8;
+        && gap===4 && note.getBoundingClientRect().top-body.querySelector('.danger-row').getBoundingClientRect().bottom===4
+        && getComputedStyle(body.querySelector('.detail-compact')).rowGap==='4px';
     }'''),
 ('add/pairing-material-formats', 'open=add', r'''async()=>{
       const inputs=['otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP',

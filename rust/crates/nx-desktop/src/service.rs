@@ -4368,11 +4368,12 @@ impl Service {
         let operation_id = accepted.str_at("operation_id").unwrap_or("").to_owned();
         let start_revision = self.revision();
         request.operation_id = Some(operation_id.clone());
-        request.task_continuation = self
-            .settings
-            .get("task_continuation")
-            .and_then(Json::as_bool)
-            .unwrap_or(true);
+        request.task_continuation = !request.force_interrupt
+            && self
+                .settings
+                .get("task_continuation")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
         request.continuation_dir = Some(store.data_dir().to_path_buf());
         #[cfg(windows)]
         if let Some(watcher) = &self.auto_limit {
@@ -4423,13 +4424,39 @@ impl Service {
         );
         let result_json = match result {
             Ok(outcome) => {
+                let mut response = Self::switch_outcome_json(&outcome, &operation_id);
                 if outcome.committed {
                     #[cfg(windows)]
                     self.note_relay_switch();
-                    self.show_switch_notice(Some(&operation_id), SwitchNotice::Switched);
+                    let notice = if request.force_interrupt {
+                        SwitchNotice::NoResume("已强制切换，未接续任务")
+                    } else if request.kind.is_automatic() {
+                        SwitchNotice::Switched
+                    } else if !request.task_continuation {
+                        SwitchNotice::NoResume("账号已切换，任务接续已关闭")
+                    } else {
+                        match nx_continuation::store::ContinuationStore::open(
+                            store.data_dir(),
+                            self.ports.clock.now_unix() as f64,
+                        ) {
+                            Ok(ledger) if !ledger.blocked => {
+                                match switch_notice::continuation_notice(&ledger, &operation_id) {
+                                    Some(reason @ SwitchNotice::ResumeSkippedFor(..)) => reason,
+                                    Some(_) => SwitchNotice::Switched,
+                                    None => {
+                                        SwitchNotice::NoResume("账号已切换，没有需要接续的任务")
+                                    }
+                                }
+                            }
+                            _ => SwitchNotice::NoResume("账号已切换，暂时无法核实接续记录"),
+                        }
+                    };
+                    if matches!(notice, SwitchNotice::NoResume(_) | SwitchNotice::ResumeSkippedFor(..)) {
+                        response.set("resume_message", notice.display_text().into());
+                    }
+                    self.show_switch_notice(Some(&operation_id), notice);
                     if request.task_continuation && self.switch_notice_sink.is_some() {
-                        self.switch_notice_resume =
-                            Some((operation_id.clone(), SwitchNotice::Switched));
+                        self.switch_notice_resume = Some((operation_id.clone(), notice));
                         self.update_switch_resume_notice();
                     }
                     if let Some(target) = outcome
@@ -4453,7 +4480,7 @@ impl Service {
                         SwitchNotice::Failed("状态已变化，切换已取消"),
                     );
                 }
-                Self::switch_outcome_json(&outcome, &operation_id)
+                response
             }
             Err(failure) => {
                 self.show_switch_notice(
@@ -4467,13 +4494,18 @@ impl Service {
         };
         let committed = result_json.bool_at("committed") == Some(true)
             || result_json.bool_at("already_current") == Some(true);
-        let result = Json::object([
+        let mut result = Json::object([
             ("id", operation_id.as_str().into()),
             ("kind", "switch".into()),
             ("source", operation_source.into()),
             ("target", target.map_or(Json::Null, Json::from)),
             ("ok", committed.into()),
         ]);
+        for key in ["code", "resume_message"] {
+            if let Some(value) = result_json.get(key) {
+                result.set(key, value.clone());
+            }
+        }
         if let Some(message) = result_json.str_at("error") {
             self.extra.error = Some(Json::object([
                 ("id", operation_id.as_str().into()),
@@ -4528,6 +4560,24 @@ impl Service {
         }
     }
 
+    fn user_switch(&mut self, mut request: SwitchRequest, args: &[Json]) -> Json {
+        let source = request.kind.source();
+        if let Some(confirm) = args.get(1).and_then(Json::as_str) {
+            // Consent applies only to the immediately preceding blocked operation.
+            if !self.switch_result.as_ref().is_some_and(|previous| {
+                previous.str_at("code") == Some("handoff_unverified")
+                    && previous.str_at("id") == Some(confirm)
+                    && previous.str_at("source") == Some(source)
+                    && previous.str_at("target") == request.target.as_deref()
+                    && args.first().and_then(Json::as_str) == request.target.as_deref()
+            }) {
+                return error_result("切换确认已失效，请重新选择账号");
+            }
+            request.force_interrupt = true;
+        }
+        self.execute_switch_operation(request, source)
+    }
+
     pub fn switch_method(&mut self, args: &[Json]) -> Json {
         let Some(store) = self.store.as_ref() else {
             return Self::login_unavailable();
@@ -4555,7 +4605,7 @@ impl Service {
             ]);
         }
         let request = SwitchRequest::manual(&email);
-        self.execute_switch_operation(request, "manual")
+        self.user_switch(request, args)
     }
 
     pub fn relay_method(&mut self, args: &[Json]) -> Json {
@@ -4601,7 +4651,7 @@ impl Service {
             ]);
         }
         let request = SwitchRequest::relay(&target);
-        self.execute_switch_operation(request, "relay")
+        self.user_switch(request, args)
     }
 
     pub fn switch_automatic(
@@ -4894,7 +4944,12 @@ impl Service {
                     true
                 }
             });
-        let order = relay_candidates(&quotas, current, &[], now, None);
+        let mut order = relay_candidates(&quotas, current, &[], now, None);
+        if let Some(pick) = picked {
+            if let Some(i) = order.iter().position(|&i| quotas[i].email == pick) {
+                order[..=i].rotate_right(1);
+            }
+        }
         let recommended = picked.or_else(|| {
             order
                 .iter()

@@ -624,6 +624,7 @@ impl SwitchIo for HookIo {
 
 #[derive(Clone)]
 struct ScriptedProcess {
+    on_probe: Option<Rc<dyn Fn(&str, &str)>>,
     owner_started: i64,
     busy: bool,
     inner: FakeProcess,
@@ -635,6 +636,7 @@ impl ScriptedProcess {
     fn new(chatgpt_running: bool) -> Self {
         Self {
             owner_started: 1_735_689_900,
+            on_probe: None,
             busy: false,
             inner: FakeProcess::new(chatgpt_running),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
@@ -662,10 +664,16 @@ impl ScriptedProcess {
 }
 
 impl ProcessPort for ScriptedProcess {
+    fn can_handoff_desktop(&self, _: &Store, _: i64, rows: &[Json]) -> bool {
+        self.busy && rows.len() == 1
+    }
     fn can_stop_desktop(&self, _: &std::path::Path, _: i64) -> bool {
         !self.busy
     }
-    fn desktop_turn_active(&self, _: &str, _: &str) -> bool {
+    fn desktop_turn_active(&self, id: &str, turn: &str) -> bool {
+        if let Some(probe) = &self.on_probe {
+            probe(id, turn);
+        }
         self.busy
     }
     fn desktop_turn_owner(&self, pid: u32, started: i64, _thread: &str, _turn: &str) -> bool {
@@ -2071,7 +2079,7 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
             SwitchNotice::Stage(SwitchStage::ReplacingCredential),
             SwitchNotice::Stage(SwitchStage::VerifyingCredential),
             SwitchNotice::Stage(SwitchStage::RestartingDesktop),
-            SwitchNotice::Switched,
+            SwitchNotice::NoResume("账号已切换，没有需要接续的任务"),
         ]
     );
 
@@ -2273,6 +2281,13 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         "desktop",
         "running",
         "relay_running",
+        "missing_6s",
+        "late_6s",
+        "late_15s",
+        "finished_during_probe",
+        "conflict_15s",
+        "completed",
+        "stopped",
         "side_running",
         "side_quota",
         "from_side",
@@ -2325,6 +2340,17 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             }
         }
         match case{
+         "missing_6s" | "conflict_15s" | "late_6s" | "late_15s" | "finished_during_probe" => {
+             let age = if case.ends_with("_6s") { 6 } else { 15 };
+             history.exec(&format!("UPDATE thread_turns SET started_at=1735690000-{age},status='inProgress',completed_at=NULL,error_json=NULL"));
+             if case != "conflict_15s" {
+                 logs.exec("DELETE FROM logs");
+             } else {
+                 logs.exec("UPDATE logs SET ts=1735689990; INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,replace(process_uuid,'26044','26045') FROM logs");
+             }
+         }
+         "completed" => history.exec("UPDATE thread_turns SET status='completed',error_json=NULL"),
+         "stopped" => history.exec("UPDATE thread_turns SET status='interrupted',error_json=NULL"),
          "side_running"|"running"|"relay_running"|"stale_running"|"manual_disabled"=>history.exec("UPDATE thread_turns SET status='inProgress',completed_at=NULL,error_json=NULL"),
          "subagent"=>state.exec("UPDATE threads SET agent_role='worker'"),
          "other_process"=>logs.exec("UPDATE logs SET process_uuid=replace(process_uuid,'26044','26045')"),
@@ -2332,7 +2358,10 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
          "newer_turn"=>history.exec(&format!("INSERT INTO thread_turns VALUES('{ID}','{ID}',1735689980,NULL,NULL,'inProgress',2,'{ID}')")),
          _=>()
       }
-        let mut request = if matches!(case, "relay_running" | "side_running") {
+        let mut request = if matches!(
+            case,
+            "relay_running" | "side_running" | "missing_6s" | "late_6s"
+        ) {
             SwitchRequest::relay("b@example.com")
         } else {
             SwitchRequest::manual("b@example.com")
@@ -2341,18 +2370,75 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         let mut process = ScriptedProcess::new(true);
         process.busy = matches!(
             case,
-            "side_running" | "running" | "relay_running" | "manual_disabled"
+            "side_running"
+                | "running"
+                | "relay_running"
+                | "manual_disabled"
+                | "missing_6s"
+                | "conflict_15s"
+                | "late_6s"
+                | "late_15s"
         );
+        if case.starts_with("late_") {
+            process.owner_started = 1_735_690_000 - if case == "late_6s" { 6 } else { 15 };
+            let path = home.join("logs_2.sqlite");
+            let probes = std::cell::Cell::new(0);
+            process.on_probe = Some(Rc::new(move |id, turn| {
+                assert_eq!((id, turn), (ID, TURN));
+                probes.set(probes.get()+1);
+                if probes.get() < 2 {
+                    return;
+                }
+                TestDb::open(&path).exec(&format!(r#"INSERT INTO logs SELECT '{ID}',1735690000,'codex_core::session::turn','submission.id="{TURN}"','pid:26044:{ID}' WHERE NOT EXISTS (SELECT 1 FROM logs)"#));
+            }));
+        } else if case == "finished_during_probe" {
+            let path = home.join("thread_history_1.sqlite");
+            process.on_probe = Some(Rc::new(move |_, _| {
+                TestDb::open(&path)
+                    .exec("UPDATE thread_turns SET status='completed',completed_at=1735690000");
+            }));
+        }
         let clock = FakeClock::new(1_735_690_000);
-        let result = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
-            .execute(&request)
-            .unwrap();
+        let result =
+            AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new()).execute(&request);
+        if matches!(
+            case,
+            "missing_6s" | "conflict_15s" | "manual_disabled" | "newer_turn" | "stale_running"
+        ) {
+            assert_eq!(process.inner().stop_calls(), 0, "{case}");
+            assert_eq!(result.unwrap_err().code, "handoff_unverified");
+            if case == "missing_6s" {
+                assert_eq!(clock.monotonic_ms(), 2000);
+                request.force_interrupt = true;
+                let switched = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+                    .execute(&request)
+                    .unwrap();
+                assert!(switched.committed);
+                assert_eq!(process.inner().stop_calls(), 1);
+                let ledger =
+                    ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64)
+                        .unwrap();
+                assert!(ledger.data.get_path(&["work", ID]).is_none());
+            }
+            continue;
+        }
+        let result = result.unwrap();
+        if case.starts_with("late_") || case == "finished_during_probe" {
+            assert_eq!(clock.monotonic_ms(), 250);
+        }
         let store =
             ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
         let row = store.data.get_path(&["work", ID]);
         if matches!(
             case,
-            "desktop" | "running" | "relay_running" | "side_running" | "side_quota" | "from_side"
+            "desktop"
+                | "running"
+                | "relay_running"
+                | "side_running"
+                | "side_quota"
+                | "from_side"
+                | "late_6s"
+                | "late_15s"
         ) {
             let row = row.expect("desktop turn was skipped");
             assert_eq!(
@@ -2421,6 +2507,38 @@ fn resume_display_names_are_live_and_do_not_expose_prompts() {
         assert_eq!(items[1].str_at("title"), Some("Orca 任务"));
         assert!(!details.to_compact().unwrap().contains("private prompt"));
     }
+}
+
+#[test]
+fn forced_switch_requires_the_last_blocked_operation_and_target() {
+    let fixture = build_fixture("consent", true, false);
+    let mut process = ScriptedProcess::new(true);
+    process.busy = true;
+    let mut service = Service::with_ports(Ports {
+        clock: Box::new(FakeClock::new(1_735_690_000)),
+        process: Box::new(process.clone()),
+        ..Ports::headless()
+    })
+    .with_store(fixture.store.clone());
+    let blocked = service.switch_method(&["b@example.com".into()]);
+    assert_eq!(blocked.str_at("code"), Some("handoff_unverified"));
+    let id = blocked.get("operation_id").unwrap().clone();
+    for args in [
+        ["a@example.com".into(), id.clone()],
+        ["b@example.com".into(), "unrelated".into()],
+    ] {
+        assert_eq!(service.switch_method(&args).bool_at("ok"), Some(false));
+    }
+    assert_eq!(process.inner().stop_calls(), 0);
+    let args = ["b@example.com".into(), id];
+    let switched = service.switch_method(&args);
+    assert_eq!(switched.bool_at("committed"), Some(true));
+    assert!(switched
+        .str_at("resume_message")
+        .unwrap()
+        .contains("未接续"));
+    assert_eq!(service.switch_method(&args).bool_at("ok"), Some(false));
+    assert_eq!(process.inner().stop_calls(), 1);
 }
 
 #[test]

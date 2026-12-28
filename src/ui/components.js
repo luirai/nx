@@ -156,7 +156,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return `<div class="toggle-line${surface}">${copy}${switchButton({label,checked:settings[key],key})}</div>`;
   }
   const systemSettings = settings => system.map(item=>settingRow(item,settings,true)).join('');
-  const autoRelaySetting = settings => settingRow(automation[0],settings);
+  const autoRelaySetting = settings => settingRow(automation[0],settings)
+    + (settings.auto_relay?settingRow({key:'balance_quota',label:'空闲时均衡额度'},settings):'');
   const taskContinuationSetting = settings => settingRow(automation[1],settings);
   function notificationSettings(settings) {
     return notifications.map(item=>settingRow(item,settings)).join('');

@@ -222,7 +222,7 @@ fn relay_ranking_requires_windows_and_prefers_healthy_capacity() {
 }
 
 #[test]
-fn weekly_pro_lite_uses_actual_capacity_and_health_before_plan_weight() {
+fn weekly_pro_lite_uses_actual_remaining_and_health() {
     let now = 1_000.0;
     let mut lite = account("lite", "prolite", 0.0, 0.0, 2_000.0, 990.0);
     lite.windows.remove(0);
@@ -253,6 +253,52 @@ fn weekly_pro_lite_uses_actual_capacity_and_health_before_plan_weight() {
 }
 
 #[test]
+fn pool_tracks_bottleneck_in_both_directions() {
+    let mut lite = account("lite", "prolite", 0., 29., 2000., 990.);
+    lite.windows.remove(0);
+    let mut pool = vec![lite.clone()];
+    for i in 0..7 {
+        pool.push(account(&format!("plus{i}"), "plus", 0., 0., 2000., 990.));
+    }
+    let choose = |pool: &[AccountQuota], pick| relay_candidate(pool, None, pick, &[], 1000., None);
+    assert_eq!(choose(&pool, None), Some(1));
+    assert_eq!(choose(&pool, Some("lite")), Some(0));
+    assert!(balance_target(&lite, &pool[1], 1000., None));
+    for plus in &mut pool[1..] {
+        plus.windows[1].used = 50.;
+    }
+    assert_eq!(choose(&pool, None), Some(0));
+    assert!(balance_target(&pool[1], &lite, 1000., None));
+    pool[0].paused = true;
+    assert_eq!(choose(&pool, Some("lite")), Some(1));
+    let pro = account("pro", "pro", 35., 0., 2000., 990.);
+    let plus = account("plus", "plus", 0., 0., 2000., 990.);
+    assert!(balance_target(&pro, &plus, 1000., None));
+    assert_eq!(choose(&[pro, plus.clone()], None), Some(1));
+    for plan in ["team", "free"] {
+        let other = account("other", plan, 0., 0., 2000., 990.);
+        assert_eq!(choose(&[other, lite.clone()], Some("other")), Some(1));
+    }
+    for (used, health) in [
+        (80., "healthy"),
+        (80.01, "tight"),
+        (95., "tight"),
+        (95.01, "critical"),
+    ] {
+        lite.windows[0].used = used;
+        assert_eq!(
+            nx_vault::quota::relay_rank_summary(&lite).str_at("health"),
+            Some(health)
+        );
+    }
+    lite.windows[0].used = 0.;
+    lite.windows[0].resets_at = plus.windows[0].resets_at.min(plus.windows[1].resets_at);
+    assert_eq!(choose(&[lite.clone(), plus.clone()], None), Some(1));
+    lite.windows[0].resets_at -= 1.;
+    assert_eq!(choose(&[lite, plus], None), Some(0));
+}
+
+#[test]
 fn automatic_targets_respect_valid_pick_and_balance() {
     let now = 1_000.0;
     let accounts = vec![
@@ -260,7 +306,7 @@ fn automatic_targets_respect_valid_pick_and_balance() {
         account("pro@example.com", "pro", 20.0, 20.0, 2_000.0, 990.0),
         account("plus@example.com", "plus", 10.0, 10.0, 2_000.0, 990.0),
     ];
-    // A verified manual pick takes priority over automatic capacity ranking.
+    // A verified manual pick takes priority over automatic percentage ranking.
     let targets = automatic_targets(
         &accounts,
         Some("origin@example.com"),
@@ -318,7 +364,7 @@ fn automatic_targets_respect_valid_pick_and_balance() {
     assert!(!balance_target(&origin, &busy_target, now, None));
     let mut different_plan = target.clone();
     different_plan.plan = "plus".to_owned();
-    assert!(!balance_target(&origin, &different_plan, now, None));
+    assert!(balance_target(&origin, &different_plan, now, None));
     assert!(!balance_target(&origin, &target, now, Some(false)));
 }
 

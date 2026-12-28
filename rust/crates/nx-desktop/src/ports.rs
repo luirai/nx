@@ -231,6 +231,24 @@ pub trait ProcessPort {
     fn desktop_turn_active(&self, _thread: &str, _turn: &str) -> bool {
         false
     }
+    fn desktop_turn_live(
+        &self,
+        thread: &str,
+        turn: &str,
+        _writer: Option<u32>,
+        _started: i64,
+        _deadline: Instant,
+    ) -> bool {
+        self.desktop_turn_active(thread, turn)
+    }
+    fn can_handoff_desktop(
+        &self,
+        _store: &crate::vault_store::Store,
+        _now: i64,
+        _rows: &[Json],
+    ) -> bool {
+        false
+    }
     fn can_stop_desktop(&self, _home: &std::path::Path, _now: i64) -> bool {
         true
     }
@@ -920,6 +938,28 @@ impl ProcessPort for NativeProcess {
     #[cfg(windows)]
     fn desktop_turn_active(&self, thread: &str, turn: &str) -> bool {
         crate::desktop_resume::active(thread, turn)
+    }
+    #[cfg(windows)]
+    fn desktop_turn_live(
+        &self,
+        thread: &str,
+        turn: &str,
+        writer: Option<u32>,
+        started: i64,
+        deadline: Instant,
+    ) -> bool {
+        crate::desktop_resume::live_on_bridge(thread, turn, writer, started, deadline)
+    }
+    #[cfg(windows)]
+    fn can_handoff_desktop(
+        &self,
+        store: &crate::vault_store::Store,
+        now: i64,
+        rows: &[Json],
+    ) -> bool {
+        crate::service::bot_resume::read_settings(store).is_some_and(|settings| {
+            crate::desktop_resume::resumable_zero(store, now, rows, &settings)
+        })
     }
     #[cfg(windows)]
     fn can_stop_desktop(&self, home: &std::path::Path, now: i64) -> bool {

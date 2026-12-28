@@ -8,9 +8,10 @@ use std::fs;
 use std::path::Path;
 
 const LEGACY: [&str; 1] = ["orca_relay"];
-const BOOLEANS: [&str; 7] = [
+const BOOLEANS: [&str; 8] = [
     "autostart",
     "auto_relay",
+    "balance_quota",
     "early_anchor",
     "task_continuation",
     "notify_low",
@@ -53,6 +54,7 @@ pub fn default_settings() -> Json {
         ("window_material", Json::from("glass")),
         ("autostart", Json::from(false)),
         ("auto_relay", Json::from(false)),
+        ("balance_quota", Json::from(false)),
         ("auto_relay_excluded", Json::Array(Vec::new())),
         ("terminal_profiles", Json::from("")),
         ("early_anchor", Json::from(false)),

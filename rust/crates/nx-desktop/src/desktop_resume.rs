@@ -126,9 +126,10 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
     let path = database(home, "thread_history_").ok_or(())?;
     let db = Winsqlite3::system();
     let since = windows::desktop_since().ok_or(())?;
-    let active = db.query(&path, "SELECT thread_id,turn_id,started_at FROM thread_turns t WHERE (started_at>=?1 OR started_at IS NULL) AND completed_at IS NULL AND NOT EXISTS
+    let active = db.query(&path, "SELECT thread_id,turn_id,started_at,status FROM thread_turns t WHERE (started_at>=?1 OR started_at IS NULL) AND completed_at IS NULL AND NOT EXISTS
  (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id AND n.rollout_ordinal>t.rollout_ordinal)", &[SqlValue::Integer(since)]).map_err(|_| ())?;
     let logs = database(home, "logs_").ok_or(())?;
+    let mut matched = 0;
     for row in active {
         let (id, turn, start) = (
             row.str("thread_id").ok_or(())?,
@@ -138,7 +139,19 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
         if !valid_thread_id(id) || !valid_thread_id(turn) {
             return Err(());
         }
-        if saved.iter().any(|row| captured(row, id, turn, start)) {
+        if let Some(saved) = saved.iter().find(|row| captured(row, id, turn, start)) {
+            // A second writer may have appeared while the bridge was being queried.
+            let writers = exec::exact_writers(home, id, turn, start, now).ok_or(())?;
+            let [writer] = writers.as_slice() else {
+                return Ok(false);
+            };
+            if row.str("status") != Some("inProgress")
+                || saved.str_at("desktop_writer_sha") != Some(&message_sha(writer))
+                || !owner(&writers, start, windows::desktop_runtime)
+            {
+                return Ok(false);
+            }
+            matched += 1;
             continue;
         }
         if start >= now - 2 {
@@ -154,7 +167,11 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(matched
+        == saved
+            .iter()
+            .filter(|r| r.str_at("failure_kind") == Some(INTERRUPTED))
+            .count())
 }
 // Only resolve display names for the details page. A desktop "title"
 // can contain the entire first prompt, so never use it as a name.
@@ -409,10 +426,14 @@ pub(crate) fn capture_for_switch(
 
 // Capture runs before the desktop stops. Publish only if the switch commits.
 #[derive(Default)]
-pub(crate) struct CaptureAudit(Vec<(Json, &'static str)>);
+pub(crate) struct CaptureAudit {
+    events: Vec<(Json, &'static str)>,
+    deadline: Option<std::time::Instant>,
+    retry: bool,
+}
 impl CaptureAudit {
     fn add(&mut self, id: &str, turn: &str, reason: &'static str) {
-        self.0.push((
+        self.events.push((
             Json::object([("thread_id", id.into()), ("turn_id", turn.into())]),
             reason,
         ));
@@ -425,7 +446,7 @@ impl CaptureAudit {
         now: f64,
         restarted: bool,
     ) {
-        for (key, reason) in &self.0 {
+        for (key, reason) in &self.events {
             let outcome = if *reason != "captured" {
                 skip(reason)
             } else if !restarted {
@@ -448,6 +469,62 @@ impl CaptureAudit {
             );
         }
     }
+}
+
+// One shared budget for all live turns, including discovery and bridge reads.
+// Never carry a positive result across passes: ownership or the latest turn can change.
+pub(crate) fn manual_capture(
+    store: &Store,
+    process: &dyn ProcessPort,
+    clock: &dyn crate::ports::Clock,
+    origin: &str,
+    enabled: bool,
+    audit: &mut CaptureAudit,
+) -> Option<Vec<Json>> {
+    let budget = std::time::Instant::now() + std::time::Duration::from_millis(2250);
+    let start = clock.monotonic_ms();
+    for at in [0, 250, 750, 1250, 2000] {
+        let delay = u64::saturating_sub(at, clock.monotonic_ms().saturating_sub(start));
+        if delay > 0 {
+            clock.wait_ms(delay);
+        }
+        if std::time::Instant::now() >= budget {
+            break;
+        }
+        *audit = CaptureAudit {
+            deadline: Some(budget),
+            ..Default::default()
+        };
+        let mut rows = if enabled {
+            capture_audited(true, store, process, clock.now_unix(), origin, audit)
+        } else {
+            Vec::new()
+        };
+        let now = clock.now_unix();
+        before_stop(store.codex_home(), &mut rows, now);
+        let live = rows
+            .iter()
+            .any(|r| r.str_at("failure_kind") == Some(INTERRUPTED));
+        let ready = if audit.retry {
+            false
+        } else if live {
+            process.can_handoff_desktop(store, now, &rows)
+        } else {
+            process.can_stop_desktop(store.codex_home(), now)
+        };
+        if ready {
+            return Some(rows);
+        }
+        if !enabled
+            || audit
+                .events
+                .iter()
+                .any(|(_, reason)| *reason == "writer_conflict")
+        {
+            break;
+        }
+    }
+    None
 }
 
 pub(crate) fn capture_audited(
@@ -498,11 +575,15 @@ pub(crate) fn capture_audited(
                 audit.add(id, candidate, "turn_changed");
                 return None;
             }
+            let deadline = audit.deadline;
+            let running = manual && status == "inProgress" && end == 0 && start <= now;
             let mut reject = |reason| {
+                if running && deadline.is_some() {
+                    audit.retry = true;
+                }
                 audit.add(id, &turn, reason);
                 None
             };
-            let running = manual && status == "inProgress" && end == 0 && start <= now;
             if !running {
                 if !quota || status != "failed" || start > end {
                     return reject("not_limit_failure");
@@ -524,23 +605,42 @@ pub(crate) fn capture_audited(
             } else {
                 return reject("not_user_thread");
             };
-            let Some(values) =
-                exec::exact_writers(home, id, &turn, start, if running { now } else { end })
-            else {
-                return reject("writer_unavailable");
-            };
-            if values.is_empty() {
-                return reject("writer_missing");
+            let mut writers =
+                exec::exact_writers(home, id, &turn, start, if running { now } else { end });
+            if writers.as_ref().is_none_or(Vec::is_empty) {
+                // Probe the exact local turn even during log lag. A read alone
+                // cannot exclude CLI writers and must never grant ownership.
+                if let Some(until) = deadline.filter(|_| running) {
+                    if process.desktop_turn_live(id, &turn, None, start, until) {
+                        // The bridge read itself can outlast the log flush.
+                        writers = exec::exact_writers(home, id, &turn, start, now);
+                    }
+                }
             }
+            if writers.as_ref().is_none_or(Vec::is_empty) {
+                return reject(if writers.is_some() {
+                    "writer_missing"
+                } else {
+                    "writer_unavailable"
+                });
+            }
+            let values = writers?;
             if values.len() != 1 {
                 return reject("writer_conflict");
             }
+            let mut writer = None;
             if !owner(&values, start, |pid, s| {
+                writer = Some(pid);
                 process.desktop_turn_owner(pid, s, id, &turn)
             }) {
                 return reject("owner_unverified");
             }
-            if running && !process.desktop_turn_active(id, &turn) {
+            if running
+                && !deadline.map_or_else(
+                    || process.desktop_turn_active(id, &turn),
+                    |until| process.desktop_turn_live(id, &turn, writer, start, until),
+                )
+            {
                 return reject("turn_inactive");
             }
             audit.add(id, &turn, "captured");
@@ -1068,6 +1168,22 @@ pub(crate) fn active(id: &str, turn: &str) -> bool {
     windows::Pipe::connect(0)
         .is_some_and(|mut pipe| verify_state(&mut pipe, id, id, turn, Check::Running))
 }
+#[cfg(windows)]
+pub(crate) fn live_on_bridge(
+    id: &str,
+    turn: &str,
+    writer: Option<u32>,
+    started: i64,
+    deadline: std::time::Instant,
+) -> bool {
+    let Some((mut pipe, catalog)) = windows::Pipe::discover_until(0, Some(deadline)) else {
+        return false;
+    };
+    compatible(&catalog)
+        && writer.is_none_or(|pid| windows::bridge_writer(pid, started, 0, &pipe.generation()))
+        && no_orca(&OrcaRead::system(), id, turn)
+        && verify_state(&mut pipe, id, id, turn, Check::Running)
+}
 enum Check {
     Running,
     Restart,
@@ -1098,6 +1214,10 @@ fn verify_state(pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str, check
     let idle = matches!(state, Some("idle" | "notLoaded"));
     thread.str_at("id") == Some(id)
         && thread.str_at("kind") == Some("codex")
+        && thread.str_at("hostId").is_none_or(|host| host == "local")
+        && thread
+            .get_path(&["status", "activeFlags"])
+            .is_none_or(|flags| flags.as_array().is_some_and(|a| a.is_empty()))
         && last.str_at("id") == Some(turn)
         && match check {
             Check::Running => {
@@ -1839,7 +1959,7 @@ impl Review<'_> {
                 return Err(skip("switch_mismatch"));
             }
             let previous = predecessor::verify(l, home, row, &cut, &source, at)?;
-            if !interrupted && (previous.is_some() || row.get("desktop_writer_sha").is_some()) {
+            if previous.is_some() || row.get("desktop_writer_sha").is_some() {
                 let start = row.int_at("started_at").ok_or(skip("failure_changed"))?;
                 let writers = exec::exact_writers(home, id, turn, start, clock())
                     .ok_or(wait("writer_unavailable"))?;
@@ -2656,6 +2776,24 @@ pub(crate) mod tests {
                 eligible(&row, &(id.to_owned(), state.to_owned(), 1, end, false)),
                 accept
             );
+        }
+    }
+
+    #[test]
+    fn approvals_input_requests_and_remote_hosts_are_not_live_handoffs() {
+        for (host, flags) in [
+            ("local", r#"["waitingOnApproval"]"#),
+            ("local", r#"["waitingOnUserInput"]"#),
+            ("remote", "[]"),
+        ] {
+            let doc = Json::parse(&format!(r#"{{"thread":{{"id":"target","kind":"codex","hostId":"{host}","status":{{"type":"active","activeFlags":{flags}}}}},"turns":[{{"id":"original","status":"inProgress"}}]}}"#)).unwrap();
+            assert!(!verify_state(
+                &mut Reply(Some(doc)),
+                "target",
+                "target",
+                "original",
+                Check::Running
+            ));
         }
     }
 

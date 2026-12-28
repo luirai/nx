@@ -269,42 +269,18 @@ pub fn balance_target(
     if model_relay_available == Some(false) {
         return false;
     }
-    let plan = origin.relay_plan();
-    if target.relay_plan() != plan
-        || !origin.paid_target(now)
-        || !target.paid_target(now)
-        || !all_windows(origin)
-        || !all_windows(target)
-    {
+    if !origin.paid_target(now) || !target.paid_target(now) {
         return false;
     }
-    let Some(target_five) = target.quota_window(FIVE_HOURS) else {
-        return false;
+    // Use the same bottleneck as relay selection, including weekly-only Lite.
+    // Keep the source hysteresis so small fluctuations cannot reverse a switch.
+    let minimum_gap = if origin.relay_plan() == "pro" {
+        10.0
+    } else {
+        16.0
     };
-    if target_five.used > 80.0 {
-        return false;
-    }
-    let (Some(current), Some(other)) = (origin.quota_window(WEEKLY), target.quota_window(WEEKLY))
-    else {
-        return false;
-    };
-    let minimum_gap = if plan == "pro" { 10.0 } else { 16.0 };
-    if current.used - other.used < minimum_gap {
-        return false;
-    }
-    let left = current.resets_at - now;
-    let remaining = other.resets_at - now;
-    if left <= 0.0 || remaining <= 0.0 {
-        return false;
-    }
-    !(left < remaining && left <= 86_400.0)
-        && (100.0 - current.used) / left < (100.0 - other.used) / remaining
-}
-
-fn all_windows(account: &AccountQuota) -> bool {
-    [FIVE_HOURS, WEEKLY]
-        .into_iter()
-        .all(|minutes| account.quota_window(minutes).is_some())
+    let next = rank_key(target);
+    next.floor >= 20.0 && next.floor - rank_key(origin).floor >= minimum_gap
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -421,16 +397,14 @@ fn remaining(account: &AccountQuota, minutes: f64) -> Option<f64> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RankKey {
     tier: u8,
-    capacity: f64,
+    complete: bool,
+    plus: bool,
     floor: f64,
     reset_rank: f64,
     fetched_at: f64,
 }
 
-pub const RELAY_RANK_RULE: &str = "available_capacity_v1";
-const PRO_CAPACITY: f64 = 10.0;
-const PRO_LITE_CAPACITY: f64 = 5.0;
-const PLUS_CAPACITY: f64 = 1.0;
+pub const RELAY_RANK_RULE: &str = "remaining_percent_v2";
 
 fn relay_plan_type(account: &AccountQuota) -> &'static str {
     match account.plan.trim().to_ascii_lowercase().as_str() {
@@ -451,12 +425,6 @@ fn rank_key(account: &AccountQuota) -> RankKey {
         (None, Some(week)) if plan == "prolite" && account.windows.len() == 1 => week,
         _ => 0.0,
     };
-    let weight = match plan {
-        "pro" => PRO_CAPACITY,
-        "prolite" => PRO_LITE_CAPACITY,
-        "plus" => PLUS_CAPACITY,
-        _ => 0.0,
-    };
     let tier = if floor >= 20.0 {
         3
     } else if floor >= 5.0 {
@@ -472,7 +440,8 @@ fn rank_key(account: &AccountQuota) -> RankKey {
         .min_by(f64::total_cmp);
     RankKey {
         tier,
-        capacity: weight * floor / 100.0,
+        complete: five.is_some() && week.is_some(),
+        plus: plan == "plus",
         floor,
         reset_rank: limiting_reset.map_or(f64::NEG_INFINITY, |value| -value),
         fetched_at: account.fetched_at.unwrap_or(0.0),
@@ -482,13 +451,14 @@ fn rank_key(account: &AccountQuota) -> RankKey {
 fn compare_rank(left: RankKey, right: RankKey) -> std::cmp::Ordering {
     left.tier
         .cmp(&right.tier)
-        .then(left.capacity.total_cmp(&right.capacity))
         .then(left.floor.total_cmp(&right.floor))
         .then(left.reset_rank.total_cmp(&right.reset_rank))
+        .then(left.complete.cmp(&right.complete))
+        .then(left.plus.cmp(&right.plus))
         .then(left.fetched_at.total_cmp(&right.fetched_at))
 }
 
-/// Only emit quota fields normalized to plan, capacity and window data.
+/// Only emit quota fields normalized to plan, health and window data.
 pub fn relay_rank_summary(account: &AccountQuota) -> Json {
     let rank = rank_key(account);
     Json::object([
@@ -505,7 +475,7 @@ pub fn relay_rank_summary(account: &AccountQuota) -> Json {
             "health",
             ["critical", "tight", "healthy"][usize::from(rank.tier - 1)].into(),
         ),
-        ("effective_capacity", Json::Float(rank.capacity)),
+        ("bottleneck_pct", Json::Float(rank.floor)),
     ])
 }
 
