@@ -1,0 +1,48 @@
+name: Core tests
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      # tools/check_build_dependencies.py imports packaging directly.
+      - run: python -m pip install -r requirements.txt packaging
+      # See docs/test-baseline-2026-12-28.md for each omitted file and reason.
+      # These five modules need no Windows desktop, pywin32 or browser.
+      - name: Run portable unit tests
+        env:
+          PYTHONPATH: src:tests:tools
+        run: >-
+          python -B -m unittest test_build_dependencies test_diagnostics
+          test_mobile_ui test_task_metadata test_totp
+
+  rust:
+    # Windows exercises vault DPAPI and providers' Windows HTTP implementation.
+    # Include protocol, session, media, transport, continuation and relay logic.
+    # Exclude nx-win (GUI/D3D), nx-remote (nx-win and named pipes) and
+    # nx-desktop (full GUI/resource build and long-running integration tests).
+    # --tests includes unit/integration targets and omits rustdoc (see baseline).
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Run eight core crates
+        working-directory: rust
+        run: >-
+          cargo test --locked --tests -p nx-proto -p nx-session -p nx-media
+          -p nx-transport -p nx-vault -p nx-continuation -p nx-providers -p nx-relay
