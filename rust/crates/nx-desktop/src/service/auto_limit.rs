@@ -680,7 +680,7 @@ fn prepare_source(
             .near
             .as_ref()
             .is_some_and(|(digest, quota)| digest == &before.digest && near_limit(quota, now));
-    // Cached percentages only authorize an idle preflight, never a switch.
+    // Cached percentages only authorize a preflight, never a switch.
     let balance = event.is_none()
         && !cached_exhausted
         && settings.bool_at("balance_quota") == Some(true)
@@ -712,7 +712,7 @@ fn prepare_source(
             .get_or_insert_with(|| SwitchTiming::new(store.data_dir()))
             .clone()
     };
-    let check_idle = || {
+    let can_preflight = || {
         timing.mark("idle_check_start");
         match desktop_resume::switch_idle_status(
             store.codex_home(),
@@ -720,7 +720,10 @@ fn prepare_source(
             &NativeProcess,
             event.as_ref().unwrap_or(&Json::Null),
         ) {
-            Ok(true) => {}
+            Ok(true) => timing.mark("idle_ready"),
+            Ok(false) if balance && settings.bool_at("task_continuation") == Some(true) => {
+                timing.mark("handoff_check_pending");
+            }
             Ok(false) => {
                 timing.mark("waiting_for_desktop_idle");
                 return false;
@@ -734,10 +737,9 @@ fn prepare_source(
             timing.mark("waiting_for_recovery");
             return false;
         }
-        timing.mark("idle_ready");
         true
     };
-    let idle = (event.is_some() || cached_exhausted || balance) && check_idle();
+    let preflight = (event.is_some() || cached_exhausted || balance) && can_preflight();
     if balance {
         state.last_balance_probe = Some(Instant::now());
     }
@@ -752,11 +754,11 @@ fn prepare_source(
         timing,
         started: now,
     };
-    if idle || warm && poll {
+    if preflight || warm && poll {
         // Target validation can start while the source HTTP confirmation is pending.
         let _ = warming.send(work.clone());
     }
-    if idle {
+    if preflight {
         // Local observation does not preempt an account-pool request.
         let _priority = Priority::enter(source_priority);
         work.timing.mark("source_preflight_start");
@@ -1225,7 +1227,7 @@ impl Service {
                     && cooled
                     && now < p.until
                     && p.trigger.is_none()
-                    && p.fresh_zero_round.is_some()
+                    && (p.fresh_zero_round.is_some() || p.balance)
                     && p.settings.bool_at("task_continuation") == Some(true)
                     && Instant::now() < p.candidate_expiry
                 {
@@ -1739,6 +1741,8 @@ mod tests {
         let mut watcher = Watcher::with_roots(store.codex_home().to_owned(), None);
         let instant = Instant::now();
         watcher.last_switch = Some(instant);
+        assert!(!watcher.cooled(instant + Duration::from_millis(29_999)));
+        assert!(watcher.cooled(instant + Duration::from_secs(30)));
         watcher.fresh_zero = Some(proof);
         watcher.admit_fresh_zero(&store, 1001);
         assert_eq!(watcher.queued.take().unwrap().fresh_zero_round, Some(7));
@@ -1748,7 +1752,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
-    fn idle_balance_requires_opt_in_and_revalidated_cross_plan_gap() {
+    fn weekly_pro_balance_defaults_on_and_rechecks_cross_plan_gap() {
         let root = std::env::temp_dir().join(format!("nx-balance-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
@@ -1759,12 +1763,22 @@ mod tests {
         nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
         let now = SystemClock.now_unix();
         let reset = now + 1800;
-        for (enabled, used, expected) in [(false, 71, false), (true, 45, false), (true, 71, true)] {
-            let mut settings = nx_vault::settings::default_settings();
-            settings.set("auto_relay", true.into());
-            settings.set("balance_quota", enabled.into());
+        for (plan, enabled, used, expected) in [
+            ("pro", Some(false), 71, false),
+            ("prolite", Some(true), 45, false),
+            ("prolite", None, 50, true),
+            ("pro", None, 50, true),
+            ("pro", None, 49, false),
+        ] {
+            let mut settings = nx_vault::settings::normalize_settings(&Json::object([(
+                "auto_relay",
+                true.into(),
+            )]));
+            if let Some(enabled) = enabled {
+                settings.set("balance_quota", enabled.into());
+            }
             let value = Json::parse(&format!(
-                r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"prolite","allowed":true,
+                r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"{plan}","allowed":true,
                 "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":{used},"resets_at":{reset}}}]}}"#
             )).unwrap();
             let work = CandidateWork {

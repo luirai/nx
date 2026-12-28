@@ -299,6 +299,29 @@ fn pool_tracks_bottleneck_in_both_directions() {
 }
 
 #[test]
+fn weekly_pro_balance_uses_ten_points_and_a_twenty_percent_floor() {
+    let weekly = |name, plan, remaining| {
+        let mut q = account(name, plan, 0., 100. - remaining, 2000., 990.);
+        q.windows.remove(0);
+        q
+    };
+    for (from, to) in [("pro", "prolite"), ("prolite", "pro")] {
+        for (current, next, expected) in [
+            (66., 100., true),
+            (66., 76., true),
+            (66., 75., false),
+            (9., 19., false),
+            (10., 20., true),
+        ] {
+            let pool = [weekly("active", from, current), weekly("next", to, next)];
+            let targets = automatic_targets(&pool, Some("active"), &[], None, true, 1000., None);
+            assert_eq!(!targets.is_empty(), expected, "{from} {current} -> {next}");
+            assert!(!balance_target(&pool[1], &pool[0], 1000., None));
+        }
+    }
+}
+
+#[test]
 fn automatic_targets_respect_valid_pick_and_balance() {
     let now = 1_000.0;
     let accounts = vec![
