@@ -224,6 +224,9 @@ impl Files for FakeFiles {
     }
 }
 
+/// Holds the original process handles until the switch verifies their exit.
+pub type DesktopExitCheck = Box<dyn Fn() -> Result<(), PortError>>;
+
 /// Process observation boundary (no shell or script launcher in this stage).
 ///
 /// `locate_codex`, `spawn_app_server` and `open_login_browser` have unavailable
@@ -277,6 +280,17 @@ pub trait ProcessPort {
     fn open_exchange(&self, _url: &str) -> Result<(), PortError> {
         Err(PortError::Unavailable)
     }
+    /// Verified desktop writer PID and creation time (Unix ms) before stop.
+    fn desktop_writer_generations(
+        &self,
+        _thread: &str,
+        _turn: &str,
+        _started: i64,
+        _running: bool,
+        _deadline: Instant,
+    ) -> Vec<(u32, i64)> {
+        Vec::new()
+    }
     fn desktop_turn_owner(&self, _pid: u32, _started: i64, _thread: &str, _turn: &str) -> bool {
         false
     }
@@ -304,6 +318,20 @@ pub trait ProcessPort {
             }])
         } else {
             Ok(Vec::new())
+        }
+    }
+
+    /// Synthetic ports have no OS handles. Native ports pin the entire writer tree.
+    fn pin_desktop_writers(&self) -> Result<Option<DesktopExitCheck>, PortError> {
+        let session = self.current_session_id()?;
+        if self
+            .desktop_processes()?
+            .iter()
+            .any(|p| p.session_id == session)
+        {
+            Ok(Some(Box::new(|| Ok(()))))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1047,6 +1075,17 @@ impl ProcessPort for NativeProcess {
         }
         open_default_browser_url(url)
     }
+    #[cfg(windows)]
+    fn desktop_writer_generations(
+        &self,
+        thread: &str,
+        turn: &str,
+        started: i64,
+        running: bool,
+        deadline: Instant,
+    ) -> Vec<(u32, i64)> {
+        crate::desktop_resume::writer_generations(thread, turn, started, running, deadline)
+    }
     fn desktop_turn_owner(&self, pid: u32, started: i64, thread: &str, turn: &str) -> bool {
         crate::desktop_resume::desktop_runtime(pid, started)
             && crate::desktop_resume::no_orca(&crate::OrcaRead::system(), thread, turn)
@@ -1096,6 +1135,11 @@ impl ProcessPort for NativeProcess {
         {
             Err(PortError::Unavailable)
         }
+    }
+
+    #[cfg(windows)]
+    fn pin_desktop_writers(&self) -> Result<Option<DesktopExitCheck>, PortError> {
+        win_desktop::pin_desktop_writers()
     }
 
     fn stop_desktop(&self) -> Result<(), PortError> {
@@ -1463,7 +1507,7 @@ pub(crate) mod win_desktop {
         Ok(pids)
     }
 
-    fn named_processes(executables: &[&str]) -> Result<Vec<(String, u32)>, PortError> {
+    pub(crate) fn named_processes(executables: &[&str]) -> Result<Vec<(String, u32)>, PortError> {
         Ok(process_tree()?
             .into_iter()
             .filter(|(name, _, _)| executables.iter().any(|exe| name.eq_ignore_ascii_case(exe)))
@@ -1704,6 +1748,137 @@ pub(crate) mod win_desktop {
         }
     }
 
+    fn desktop_targets(
+        tree: &Tree,
+        session: u32,
+        mut session_of: impl FnMut(u32) -> Result<u32, PortError>,
+        mut inspect: impl FnMut(u32) -> Option<Image>,
+    ) -> Result<Vec<u32>, PortError> {
+        let mut targets = Vec::new();
+        for (&pid, (name, parent)) in tree {
+            // Find candidates from the snapshot before opening any handle.
+            // An inaccessible link must not turn a potential writer into an
+            // unrelated standalone CLI. Never use this walk to authorize a stop.
+            if !name.eq_ignore_ascii_case("ChatGPT.exe") {
+                if !CLI_NAMES.iter().any(|cli| name.eq_ignore_ascii_case(cli)) {
+                    continue;
+                }
+                let mut ancestor = *parent;
+                let mut candidate = false;
+                for _ in 0..tree.len() {
+                    let Some((name, next)) = tree.get(&ancestor) else {
+                        break;
+                    };
+                    if name.eq_ignore_ascii_case("orca.exe") {
+                        break;
+                    }
+                    if name.eq_ignore_ascii_case("ChatGPT.exe") {
+                        candidate = true;
+                        break;
+                    }
+                    ancestor = *next;
+                }
+                if !candidate {
+                    continue;
+                }
+            }
+            if session_of(pid).map_err(|_| PortError::Invalid("无法确认桌面进程会话".into()))?
+                != session
+            {
+                continue;
+            }
+            if !desktop_target(tree, pid, &mut inspect) {
+                return Err(PortError::Invalid("无法确认桌面进程身份".into()));
+            }
+            targets.push(pid);
+        }
+        Ok(targets)
+    }
+
+    #[test]
+    fn r3_uninspectable_child_blocks_stop_and_pinned_orphan_blocks_publication() {
+        let mut tree = Tree::from([
+            (1, ("ChatGPT.exe".into(), 0)),
+            (2, ("helper.exe".into(), 1)),
+            (3, ("codex.exe".into(), 2)),
+            (4, ("codex.exe".into(), 99)),
+        ]);
+        let collect = |unreadable| {
+            desktop_targets(
+                &tree,
+                7,
+                |_| Ok(7),
+                |pid| (pid != unreadable).then(|| (PathBuf::from(&tree[&pid].0), pid as i64)),
+            )
+        };
+        assert!(collect(3).is_err());
+        assert!(collect(2).is_err());
+        let mut targets = collect(4).unwrap();
+        targets.sort_unstable();
+        assert_eq!(targets, [1, 3]);
+        tree.remove(&1);
+        let result = stop_pinned_targets(
+            &tree,
+            &mut targets,
+            |pid| pid == 3,
+            |pid, _| Ok(pid == 1),
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(PortError::Timeout)));
+    }
+
+    struct WriterBatch {
+        tree: Tree,
+        pinned: HashMap<u32, (PlatformProcess, Image)>,
+        targets: Vec<u32>,
+    }
+
+    fn pin_batch(session: u32) -> Result<WriterBatch, PortError> {
+        let tree: Tree = process_tree()?
+            .into_iter()
+            .map(|(name, pid, parent)| (pid, (name, parent)))
+            .collect();
+        let mut pinned = HashMap::new();
+        let targets = desktop_targets(&tree, session, process_session, |p| {
+            if let Some((_, image)) = pinned.get(&p) {
+                return Some(Image::clone(image));
+            }
+            let process = PlatformProcess::open(p).ok()?;
+            let image = process.identity().ok()?;
+            if process_session(p).ok()? != session || process.exited(Duration::ZERO).ok()? {
+                return None;
+            }
+            pinned.insert(p, (process, image.clone()));
+            Some(image)
+        })?;
+        Ok(WriterBatch {
+            tree,
+            pinned,
+            targets,
+        })
+    }
+
+    pub(super) fn pin_desktop_writers() -> Result<Option<super::DesktopExitCheck>, PortError> {
+        let WriterBatch {
+            pinned, targets, ..
+        } = pin_batch(current_session_id()?)?;
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(move || {
+            for pid in &targets {
+                if !pinned[pid]
+                    .0
+                    .exited(Duration::ZERO)
+                    .map_err(|e| PortError::Io(e.to_string()))?
+                {
+                    return Err(PortError::Io("桌面写入进程尚未退出".into()));
+                }
+            }
+            Ok(())
+        })))
+    }
+
     pub fn stop_desktop() -> Result<(), PortError> {
         let deadline =
             Instant::now() + Duration::from_millis(crate::account_switch::DEFAULT_DESKTOP_STOP_MS);
@@ -1724,34 +1899,11 @@ pub(crate) mod win_desktop {
         let session = current_session_id()?;
         let mut quiet = false;
         loop {
-            let tree: Tree = process_tree()?
-                .into_iter()
-                .map(|(name, pid, parent)| (pid, (name, parent)))
-                .collect();
-            // Pin every observed generation until the stop pass ends. Re-read
-            // PPIDs after opening handles to exclude snapshot/open reuse races.
-            let mut pinned = HashMap::new();
-            let mut targets = Vec::new();
-            for &pid in tree.keys() {
-                if desktop_target(&tree, pid, |p| {
-                    if let Some((_, image)) = pinned.get(&p) {
-                        return Some(Image::clone(image));
-                    }
-                    let process = PlatformProcess::open(p).ok()?;
-                    let image = process.identity().ok()?;
-                    if process_session(p).ok()? != session || process.exited(Duration::ZERO).ok()? {
-                        return None;
-                    }
-                    pinned.insert(p, (process, image.clone()));
-                    Some(image)
-                }) {
-                    targets.push(pid);
-                } else if tree[&pid].0.eq_ignore_ascii_case("ChatGPT.exe")
-                    && process_session(pid).ok() == Some(session)
-                {
-                    return Err(PortError::Io("无法确认桌面进程身份".into()));
-                }
-            }
+            let WriterBatch {
+                tree,
+                pinned,
+                mut targets,
+            } = pin_batch(session)?;
             let found = !targets.is_empty();
             if found {
                 let confirmed: Tree = process_tree()?

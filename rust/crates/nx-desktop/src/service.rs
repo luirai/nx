@@ -4026,7 +4026,7 @@ impl Service {
             Ok(flow) => flow,
             Err(failure) => return failure.to_json(),
         };
-        flow.set_raw(raw);
+        flow.set_live_raw(raw);
         let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
         let result = match self.quota_state.as_ref() {
             Some(state) => {

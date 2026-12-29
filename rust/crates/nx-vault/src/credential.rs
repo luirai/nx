@@ -127,8 +127,11 @@ pub fn write_credential_bytes(
 }
 
 fn token_claims(data: &Json) -> Option<Json> {
-    let id_token = data.get_path(&["tokens", "id_token"])?.as_str()?;
-    let piece = id_token.split('.').nth(1)?;
+    jwt_claims(data.get_path(&["tokens", "id_token"])?.as_str()?)
+}
+
+fn jwt_claims(token: &str) -> Option<Json> {
+    let piece = token.split('.').nth(1)?;
     let decoded = base64::decode_url(piece).ok()?;
     Json::parse_bytes(&decoded).ok()
 }
@@ -147,6 +150,48 @@ fn workspace_of(data: &Json, payload: Option<&Json>) -> Option<String> {
     nonempty_str(data.get_path(&["tokens", "account_id"]))
         .or_else(|| nonempty_str(data.get("account_id")))
         .or(auth_workspace)
+}
+
+// A token refresh may change the bytes, but an outer account id must
+// never mask a conflicting workspace in either token.
+fn consistent_workspace(data: &Json, id: Option<&Json>, workspace: &str) -> bool {
+    let access = data
+        .get_path(&["tokens", "access_token"])
+        .and_then(Json::as_str)
+        .and_then(jwt_claims);
+    let mut organization = None;
+    let mut check = |claims: &Json| {
+        for field in ["account_id", "workspace_id", "chatgpt_account_id"] {
+            if claims
+                .get(field)
+                .is_some_and(|v| v.as_str() != Some(workspace))
+            {
+                return false;
+            }
+        }
+        // Organization identifiers are a separate namespace from workspace ids.
+        for field in ["organization_id", "org_id"] {
+            if let Some(value) = claims.get(field) {
+                let Some(org) = value.as_str().filter(|v| !v.trim().is_empty()) else {
+                    return false;
+                };
+                if organization.get_or_insert_with(|| org.to_owned()) != org {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let consistent = [Some(data), data.get("tokens"), id, access.as_ref()]
+        .into_iter()
+        .flatten()
+        .all(|claims| {
+            check(claims)
+                && claims
+                    .get("https://api.openai.com/auth")
+                    .is_none_or(|auth| auth.as_object().is_some() && check(auth))
+        });
+    consistent
 }
 
 fn account_key_from(data: &Json, payload: Option<&Json>, email: &str) -> String {
@@ -177,6 +222,11 @@ pub fn parse_credential(raw: &[u8]) -> Option<CredentialFacts> {
     let workspace = workspace_of(&data, payload.as_ref());
     let account_key = email
         .as_deref()
+        .filter(|_| {
+            workspace
+                .as_deref()
+                .is_none_or(|ws| consistent_workspace(&data, payload.as_ref(), ws))
+        })
         .map(|email| account_key_from(&data, payload.as_ref(), email));
     Some(CredentialFacts {
         digest: sha256::digest_hex(raw),
@@ -192,6 +242,14 @@ pub fn parse_credential(raw: &[u8]) -> Option<CredentialFacts> {
 
 /// One open handle: bytes, identity and mtime all describe the same file.
 pub fn credential_facts(path: &Path) -> Option<CredentialFacts> {
+    credential_facts_with(path, |_| ()).map(|(facts, ())| facts)
+}
+
+/// Read additional file metadata from the same handle, even across a path replacement.
+pub fn credential_facts_with<T>(
+    path: &Path,
+    observe: impl FnOnce(&fs::File) -> T,
+) -> Option<(CredentialFacts, T)> {
     let path = assert_safe_path(path).ok()?;
     let mut stream = fs::File::open(path).ok()?;
     let mut raw = Vec::new();
@@ -206,7 +264,7 @@ pub fn credential_facts(path: &Path) -> Option<CredentialFacts> {
         .min(u128::from(u64::MAX)) as u64;
     let mut facts = parse_credential(&raw)?;
     facts.mtime_ns = mtime_ns;
-    Some(facts)
+    Some((facts, observe(&stream)))
 }
 
 pub fn fingerprint(path: &Path) -> Option<String> {

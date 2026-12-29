@@ -13,10 +13,10 @@ use nx_desktop::service::Service;
 use nx_desktop::shell::{
     self, Appearance, AppearanceError, CloseAction, FocusGuardController, GuardObservation,
     HideReason, HotkeyError, HotkeyPort, HotkeyRegistration, HotkeySpec, HotkeysController,
-    PanelView, Point, QuitAction, Rect, RegistryError, RegistryPort, RelayCandidate, ShellActivity,
-    Size, TrayCallback, TrayCommand, TrayController, TrayIconData, TrayMenuAction, TrayPort,
-    WindowMaterial, AUTOSTART_KEY, AUTOSTART_VALUE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SET_VERSION,
+    PanelView, Point, QuitAction, Rect, RegistryError, RegistryPort, ShellActivity, Size,
+    TrayCallback, TrayCommand, TrayController, TrayIconData, TrayPort, WindowMaterial,
+    AUTOSTART_KEY, AUTOSTART_VALUE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, NIF_ICON,
+    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SET_VERSION,
     NIN_BALLOONUSERCLICK, TRAY_ICON_ID, TRAY_VERSION, WM_LBUTTONUP, WM_RBUTTONUP,
     WS_EX_APPWINDOW_EXT, WS_EX_TOOLWINDOW_EXT,
 };
@@ -1060,39 +1060,6 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     assert!(failing.retry_registration());
     assert!(failing.registered());
     assert!(!failing.retry_pending());
-
-    // Tray menu: next account disabled when busy or missing, autostart checked.
-    let candidate = RelayCandidate {
-        email: "alice@example.invalid".to_owned(),
-        alias: None,
-    };
-    let menu = shell::tray_menu(Some(&candidate), false, true);
-    assert_eq!(menu.len(), 3);
-    assert_eq!(menu[0].label, "下一棒 · alice");
-    assert!(menu[0].enabled);
-    assert_eq!(
-        menu[0].action,
-        TrayMenuAction::Relay(Some("alice@example.invalid".to_owned()))
-    );
-    assert!(menu[1].checked);
-    assert_eq!(menu[1].action, TrayMenuAction::ToggleAutostart);
-    assert_eq!(menu[2].action, TrayMenuAction::Quit);
-
-    let busy = shell::tray_menu(Some(&candidate), true, false);
-    assert!(!busy[0].enabled);
-    assert!(!busy[1].checked);
-    let aliased = RelayCandidate {
-        email: "bob@example.invalid".to_owned(),
-        alias: Some("Bob".to_owned()),
-    };
-    assert_eq!(
-        shell::tray_menu(Some(&aliased), false, false)[0].label,
-        "下一棒 · Bob"
-    );
-    let none = shell::tray_menu(None, false, false);
-    assert_eq!(none[0].label, "下一棒");
-    assert!(!none[0].enabled);
-    assert_eq!(none[0].action, TrayMenuAction::Relay(None));
 }
 
 #[test]

@@ -1238,10 +1238,7 @@ fn desktop_restart_transient_probe_and_slow_window_keep_verified_target() {
     assert_eq!(outcome.target.as_deref(), Some("b@example.com"));
     assert_eq!(process.start_calls(), 1);
     assert_eq!(process.stop_calls(), 1);
-    assert_eq!(
-        process.wait_timeouts(),
-        [25_000, 24_800, 15_000, 0, 0, 0, 0]
-    );
+    assert_eq!(process.wait_timeouts(), [25_000, 24_800, 15_000, 0]);
     let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
     assert!(
         log.contains("desktop_window_probe_retry")
@@ -1265,12 +1262,12 @@ fn desktop_restart_failed_probes_and_missing_window_remain_bounded() {
             process.push_wait_result(false);
         }
         let clock = FakeClock::new(1_700_000_000);
-        let failure = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+        let outcome = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
             .execute(&SwitchRequest::manual("b@example.com"))
-            .unwrap_err();
-        assert_eq!(failure.code, "desktop_restart_failed");
-        assert!(failure.rollback_complete);
-        fixture.assert_original_intact();
+            .unwrap();
+        assert!(outcome.committed && !outcome.desktop_restarted);
+        assert_eq!(fixture.store.read_live_raw().unwrap(), fixture.target_raw);
+        assert_eq!(continuation_switches(&fixture.store).len(), 1);
         let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
         assert!(log.contains("desktop_restart_failed") && log.contains(reason));
         assert!(!log.contains("private error") && !log.contains("example.com"));
@@ -1278,64 +1275,43 @@ fn desktop_restart_failed_probes_and_missing_window_remain_bounded() {
 }
 
 #[test]
-fn desktop_restart_failure_rolls_back_workspace_live_and_restarts_desktop() {
-    let fixture = build_fixture("rollback-desktop-restart", true, false);
+fn desktop_restart_failure_retains_workspace_and_published_account() {
+    let fixture = build_fixture("restart-failed", true, false);
     let process = FakeProcess::new(true);
     process.push_start_result(false);
-    let clock = FakeClock::new(1_700_000_000);
-    let io = HookIo::new();
-    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
-        .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("desktop restart should fail");
-    assert_eq!(error.code, "desktop_restart_failed");
-    assert!(error.rollback_complete);
-    assert!(!error.recovery_needed);
-    assert_eq!(error.rollback_order, vec!["workspace", "live", "desktop"]);
-    fixture.assert_original_intact();
-    assert_eq!(
-        fs::read(fixture.workspace_path()).unwrap(),
-        fixture.workspace_raw.clone().unwrap()
-    );
-    assert_eq!(process.start_calls(), 2);
-    assert_eq!(process.launched_pids().len(), 1);
-    assert!(continuation_switches(&fixture.store).is_empty());
-
-    let failing = FakeProcess::new(true);
-    failing.push_start_result(false);
-    failing.push_start_result(false);
-    let fixture = build_fixture("rollback-desktop-restart-fails", true, false);
-    let io = HookIo::new();
-    let error = AccountSwitch::new(&fixture.store, &failing, &clock, &io)
-        .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("desktop restart rollback should fail");
-    assert!(!error.recovery_needed);
-    assert!(error.rollback_complete);
-    assert_eq!(error.code, "desktop_restore_pending");
-    fixture.assert_original_intact();
-    assert!(continuation_switches(&fixture.store).is_empty());
+    let outcome = AccountSwitch::new(
+        &fixture.store,
+        &process,
+        &FakeClock::new(1_700_000_000),
+        &HookIo::new(),
+    )
+    .execute(&SwitchRequest::manual("b@example.com"))
+    .unwrap();
+    assert!(outcome.committed && !outcome.desktop_restarted);
+    assert!(outcome.workspace_migrated);
+    assert_eq!(fixture.store.read_live_raw().unwrap(), fixture.target_raw);
+    assert_eq!(process.start_calls(), 1);
+    assert_eq!(continuation_switches(&fixture.store).len(), 1);
     assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
 }
 
 #[test]
-fn stop_failure_preserves_evidence_and_allows_retry() {
+fn stop_failure_blocks_publication_and_retry_is_idempotent() {
     let fixture = build_fixture("stop-failure", true, false);
     let process = FakeProcess::new(true);
     process.push_stop_result(Err(PortError::Io("stop failed".to_owned())));
     let clock = FakeClock::new(1_700_000_000);
     let io = HookIo::new();
-    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
-        .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("stop failure");
-    assert_eq!(error.code, "stop_failed");
-    assert!(!error.recovery_needed);
-    assert!(error.rollback_order.is_empty());
-    assert!(error.recovery_file.is_some());
-    fixture.assert_original_intact();
+    let switch = AccountSwitch::new(&fixture.store, &process, &clock, &io);
+    let request = SwitchRequest::manual("b@example.com");
+    assert_eq!(switch.execute(&request).unwrap_err().code, "stop_failed");
+    assert_eq!(process.start_calls(), 0);
+    assert_eq!(fixture.store.read_live_raw().unwrap(), fixture.source_raw);
     assert!(continuation_switches(&fixture.store).is_empty());
+    assert!(switch.execute(&request).unwrap().committed);
+    assert!(switch.execute(&request).unwrap().already_current);
+    assert_eq!(continuation_switches(&fixture.store).len(), 1);
     assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
-    AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
-        .execute(&SwitchRequest::manual("b@example.com"))
-        .expect("retry");
 }
 
 #[test]
@@ -2051,7 +2027,7 @@ fn crash_journal_has_only_stage_and_hashes_and_blocks_blind_replay() {
 }
 
 #[test]
-fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
+fn service_switch_releases_pause_and_preserves_source_after_stop_failure() {
     let fixture = build_fixture("service-switch", false, false);
     let process = FakeProcess::new(false);
     let clock = FakeClock::new(1_700_000_000);
@@ -2111,7 +2087,7 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
         fixture.source_raw
     );
 
-    // A stop failure leaves credentials and continuation intact.
+    // A failed stop must abort before publication and release the service pause.
     let fixture = build_fixture("service-stop-failure", true, false);
     let process = FakeProcess::new(true);
     process.push_stop_result(Err(PortError::Io("stop failed".to_owned())));
@@ -2126,16 +2102,13 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
     .with_store(fixture.store.clone());
     let result = service.switch_method(&[Json::from("b@example.com")]);
     assert_eq!(result.bool_at("ok"), Some(false));
-    assert_eq!(result.bool_at("recovery_needed"), Some(false));
     assert!(!service.recovery_needed());
     assert!(!service.continuation_paused());
+    assert_eq!(fixture.store.read_live_raw().unwrap(), fixture.source_raw);
     assert!(continuation_switches(&fixture.store).is_empty());
-    assert_eq!(
-        service
-            .switch_method(&[Json::from("b@example.com")])
-            .bool_at("committed"),
-        Some(true)
-    );
+    let retry = service.switch_method(&[Json::from("b@example.com")]);
+    assert_eq!(retry.bool_at("committed"), Some(true));
+    assert_eq!(continuation_switches(&fixture.store).len(), 1);
 }
 
 #[test]
@@ -2243,8 +2216,8 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
     assert_eq!(process.start_calls(), 1);
 
     process.push_start_result(false);
-    let failed = request("switch", vec!["a@example.com".into()]);
-    assert_eq!(failed.bool_at("ok"), Some(false));
+    let switched = request("switch", vec!["a@example.com".into()]);
+    assert_eq!(switched.bool_at("committed"), Some(true));
     assert!(!blur_leases.holds(BlurReason::Switch));
     assert!(blur_leases.holds(BlurReason::Remote));
     request(
@@ -2252,14 +2225,10 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
         vec![false.into(), false.into(), 2.into(), false.into()],
     );
     assert!(!blur_leases.suppressed());
-    let failure = *notices.lock().unwrap().last().unwrap();
-    assert!(notices
+    assert!(!notices
         .lock()
         .unwrap()
         .contains(&SwitchNotice::Stage(SwitchStage::RollingBack)));
-    assert!(matches!(failure, SwitchNotice::Failed(_)));
-    assert_eq!(failed.str_at("error"), Some(failure.text()));
-    assert!(failure.text().chars().all(|c| !c.is_ascii_alphabetic()));
 }
 
 // ---- synthetic Orca databases for resume dispatch ----------------------
@@ -2293,6 +2262,20 @@ fn load_symbol<T: Copy>(module: *mut c_void, name: &str) -> T {
     unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&procedure) }
 }
 
+// Observe the source before the turn without publishing a switch.
+fn observe_before_first_switch(store: &Store) {
+    let process = FakeProcess::new(true);
+    process.push_stop_result(Err(PortError::Io("stop failed".to_owned())));
+    let clock = FakeClock::new(1_735_689_870);
+    let mut request = SwitchRequest::manual("b@example.com");
+    request.task_continuation = true;
+    let error = AccountSwitch::new(store, &process, &clock, &HookIo::new())
+        .execute(&request)
+        .unwrap_err();
+    assert_eq!(error.code, "stop_failed");
+    assert!(continuation_switches(store).is_empty());
+}
+
 #[test]
 fn plus_pro_plus_captures_each_failed_successor_once() {
     use nx_continuation::{machine::*, Ownership};
@@ -2316,6 +2299,7 @@ fn plus_pro_plus_captures_each_failed_successor_once() {
             ),
         )
         .unwrap();
+    observe_before_first_switch(&f.store);
     let state = TestDb::open(&f.codex_home.join("state_5.sqlite"));
     state.exec(&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source,cwd,rollout_path);
        INSERT INTO threads VALUES('{ID}','desktop',0,NULL,NULL,NULL,'user','vscode','D:/fixture','D:/fixture/rollout');"));
@@ -2458,6 +2442,7 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         "disabled",
     ] {
         let fixture = build_fixture("cross-client", true, false);
+        observe_before_first_switch(&fixture.store);
         let home = fixture.store.codex_home();
         let state = TestDb::open(&home.join("state_5.sqlite"));
         state.exec(&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
@@ -4149,10 +4134,10 @@ fn journal_commit_pending_failure_rolls_back_and_emits_no_switch_fact() {
 }
 
 #[test]
-fn mutation_during_stop_is_rejected_for_manual_relay_and_park() {
+fn workspace_change_during_stop_is_rejected_for_manual_relay_and_park() {
     let mutated = make_auth(
         "a@example.com",
-        "ws-source",
+        "ws-other",
         "sub-source",
         "user-source",
         "token-mutated-during-stop",
@@ -4207,7 +4192,7 @@ fn mutation_during_stop_is_rejected_for_manual_relay_and_park() {
 }
 
 #[test]
-fn respawned_writer_before_publish_aborts_and_rolls_back() {
+fn respawned_desktop_before_publish_blocks_publication() {
     let fixture = build_fixture("respawn-before-publish", true, false);
     let process = ScriptedProcess::new(true);
     process.push_desktop(None);
@@ -4215,41 +4200,26 @@ fn respawned_writer_before_publish_aborts_and_rolls_back() {
     process.push_desktop(Some(vec![(77, 0)]));
     let clock = FakeClock::new(1_700_000_000);
     let io = HookIo::new();
-    let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
+    let outcome = AccountSwitch::new(&fixture.store, &process, &clock, &io)
         .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("respawned desktop writer must abort publish");
-    assert_eq!(error.code, "concurrent_mutation");
-    assert!(!error.recovery_needed);
-    assert!(error.rollback_complete);
-    fixture.assert_original_intact();
-    assert_eq!(
-        fs::read(fixture.workspace_path()).unwrap(),
-        fixture.workspace_raw.clone().unwrap()
-    );
-    assert_eq!(
-        process.inner().desktop_processes().unwrap().len(),
-        1,
-        "desktop not restarted after abort"
-    );
+        .unwrap_err();
+    assert_eq!(outcome.code, "concurrent_mutation");
+    assert_eq!(fixture.store.read_live_raw().unwrap(), fixture.source_raw);
     assert!(continuation_switches(&fixture.store).is_empty());
-    let journal = read_journal(&fixture.store).expect("journal");
-    assert_eq!(journal.str_at("stage"), Some("rolled_back"));
-    assert_eq!(journal.bool_at("recovery_needed"), Some(false));
 }
 
 #[test]
 fn rollback_stop_failure_refuses_file_writes_keeps_evidence_and_blocks() {
     let fixture = build_fixture("rollback-stop-failure", true, false);
     let process = ScriptedProcess::new(true);
-    process.inner().push_start_result(false);
     process.push_desktop(None);
-    process.push_desktop(None);
-    process.push_desktop(None);
+    process.push_desktop(None); // publication check
     process.push_desktop(Some(vec![(88, 0)]));
     process.push_stop(None);
     process.push_stop(Some(Err(PortError::Io("rollback stop failed".to_owned()))));
     let clock = FakeClock::new(1_700_000_000);
     let io = HookIo::new();
+    io.fail_journal_stage("commit_pending");
     let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
         .execute(&SwitchRequest::manual("b@example.com"))
         .expect_err("rollback cannot confirm writers stopped");
@@ -4646,11 +4616,11 @@ fn rollback_workspace_backup_sha_mismatch_aborts_restore_and_marks_recovery() {
         tampered.clone(),
     );
     let process = FakeProcess::new(true);
-    process.push_start_result(false);
+    io.fail_journal_stage("commit_pending");
     let clock = FakeClock::new(1_700_000_000);
     let error = AccountSwitch::new(&fixture.store, &process, &clock, &io)
         .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("desktop restart failure after corrupted workspace backup");
+        .expect_err("journal failure after corrupted workspace backup");
     assert_eq!(error.rollback_order, vec!["workspace", "live"]);
     assert!(error.recovery_needed);
     assert!(!error.rollback_complete);
@@ -6740,7 +6710,7 @@ fn reliability_budget_before_stop() {
     assert_eq!(process.stop_calls(), 0);
 }
 #[test]
-fn reliability_stop_rotation_is_retryable() {
+fn reliability_stop_rotation_saves_latest_origin() {
     let f = build_fixture("retry-stop", true, false);
     let io = HookIo::new();
     io.mutate_once_on(
@@ -6762,9 +6732,18 @@ fn reliability_stop_rotation_is_retryable() {
         &io,
     )
     .execute(&SwitchRequest::manual("b@example.com"))
-    .err()
     .unwrap();
-    assert!(!e.recovery_needed);
+    assert!(e.committed);
+    assert_eq!(
+        f.store.read_snapshot("a@example.com").unwrap(),
+        make_auth(
+            "a@example.com",
+            "ws-source",
+            "sub-source",
+            "user-source",
+            "new"
+        )
+    );
 }
 #[test]
 fn reliability_rotation_offline() {
@@ -6906,88 +6885,60 @@ fn audit_timeout_transient_process_probe_keeps_target() {
 }
 
 #[test]
-fn r3_exit_while_waiting_for_ledger_lock_cannot_commit() {
+fn ledger_commit_does_not_probe_the_window() {
     let f = build_fixture("locked-window-exit", false, false);
     let mut p = ScriptedProcess::new(true);
     let journal = journal_path(&f.store);
-    let path = f.store.data_dir().join("continuation.lock");
-    let holder = Rc::new(RefCell::new(None::<std::thread::JoinHandle<()>>));
-    let pending = holder.clone();
-    let checked = Rc::new(std::cell::Cell::new(false));
-    let observed = checked.clone();
     p.exit_on_probe = Some(Rc::new(move || {
         let doc = Json::parse_bytes(&fs::read(&journal).unwrap()).unwrap();
-        if doc.str_at("stage") != Some("commit_pending") {
-            return false;
-        }
-        let mut task = pending.borrow_mut();
-        if let Some(worker) = task.take() {
-            worker.join().unwrap();
-            // The new probe must run while the committing transaction owns the lock.
-            assert!(nx_vault::atomic::exclusive_file_lock(&path).is_err());
-            observed.set(true);
-            return true;
-        }
-        let lock = nx_vault::atomic::exclusive_file_lock(&path).unwrap();
-        *task = Some(std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            drop(lock);
-        }));
+        assert_ne!(doc.str_at("stage"), Some("commit_pending"));
         false
     }));
-    let result = AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
-        .execute(&SwitchRequest::manual("b@example.com"));
-    if let Some(worker) = holder.borrow_mut().take() {
-        worker.join().unwrap();
-    }
-    assert!(checked.get());
-    assert_eq!(result.unwrap_err().code, "desktop_restart_failed");
-    assert!(continuation_switches(&f.store).is_empty());
-    assert_eq!(
-        read_journal(&f.store).unwrap().str_at("stage"),
-        Some("rolled_back")
-    );
-    f.assert_original_intact();
+    let outcome = AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .unwrap();
+    assert!(outcome.committed);
+    assert_eq!(continuation_switches(&f.store).len(), 1);
 }
 
 #[test]
-fn audit_flash_window_cannot_commit() {
+fn audit_flash_window_keeps_publication() {
     for replaced in [false, true] {
         let f = build_fixture("window-flash", false, false);
         let mut p = ScriptedProcess::new(true);
         p.replace_on_probe = Some(replaced);
-        let io = HookIo::new();
-        let clock = FakeClock::new(1_700_000_000);
-        let result = AccountSwitch::new(&f.store, &p, &clock, &io)
-            .execute(&SwitchRequest::manual("b@example.com"));
-        assert_eq!(result.unwrap_err().code, "desktop_restart_failed");
-        assert!(continuation_switches(&f.store).is_empty());
-        assert_eq!(
-            read_journal(&f.store).unwrap().str_at("stage"),
-            Some("rolled_back")
-        );
-        f.assert_original_intact();
+        let outcome =
+            AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
+                .execute(&SwitchRequest::manual("b@example.com"))
+                .unwrap();
+        assert!(outcome.committed);
+        assert_eq!(continuation_switches(&f.store).len(), 1);
+        assert_eq!(f.store.read_live_raw().unwrap(), f.target_raw);
     }
 }
 
 #[test]
-fn audit_partial_stop_restores_desktop_or_prompts() {
+fn audit_partial_stop_restores_desktop_without_publishing() {
     for restored in [true, false] {
         let f = build_fixture("partial-stop", false, false);
         let mut p = ScriptedProcess::new(true);
         p.stop_error_after_exit = true;
         p.inner.push_start_result(restored);
-        let e = AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
-            .execute(&SwitchRequest::manual("b@example.com"))
-            .unwrap_err();
+        let outcome =
+            AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
+                .execute(&SwitchRequest::manual("b@example.com"))
+                .unwrap_err();
         assert_eq!(p.inner.start_calls(), 1);
-        assert_eq!(p.inner.chatgpt_running().unwrap(), restored);
-        assert_eq!(e.rollback_order, ["desktop"]);
-        if !restored {
-            assert_eq!(e.code, "desktop_restore_pending");
-            assert!(e.message.contains("手动打开"));
-        }
-        f.assert_original_intact();
+        assert_eq!(
+            outcome.code,
+            if restored {
+                "stop_failed"
+            } else {
+                "desktop_restore_pending"
+            }
+        );
+        assert_eq!(f.store.read_live_raw().unwrap(), f.source_raw);
+        assert!(continuation_switches(&f.store).is_empty());
     }
 }
 

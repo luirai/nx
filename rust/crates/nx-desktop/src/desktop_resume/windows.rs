@@ -400,6 +400,49 @@ pub(super) fn bridge_writer(
     lineage(pid, started, commit, &pinned).map(drop)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Probe<'a> {
+    Health,
+    Unique,
+    Target {
+        source: &'a str,
+        thread: &'a str,
+        turn: &'a str,
+        check: Check,
+    },
+}
+
+pub(crate) fn writer_generations(
+    thread: &str,
+    turn: &str,
+    started: i64,
+    running: bool,
+    deadline: Instant,
+) -> Vec<(u32, i64)> {
+    let Ok(pipe) = Pipe::discover(
+        0,
+        deadline,
+        None,
+        None,
+        Probe::Target {
+            source: thread,
+            thread,
+            turn,
+            check: if running {
+                Check::Running
+            } else {
+                Check::Quota
+            },
+        },
+    ) else {
+        return vec![];
+    };
+    let Ok(processes) = crate::ports::win_desktop::named_processes(&["codex.exe"]) else {
+        return vec![];
+    };
+    pipe.generations(processes.into_iter().map(|(_, pid)| pid), started)
+}
+
 pub(super) struct Pipe<'a> {
     cancelled: Option<&'a AtomicBool>,
     file: File,
@@ -433,6 +476,14 @@ pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
     standalone_cli(pid, started).is_some()
 }
 impl<'a> Pipe<'a> {
+    fn generations(&self, pids: impl Iterator<Item = u32>, started: i64) -> Vec<(u32, i64)> {
+        pids.filter_map(|pid| {
+            let chain = lineage(pid, started, 0, &self.server).ok()?;
+            Some((pid, chain.first()?.birth()))
+        })
+        .collect()
+    }
+
     pub(super) fn generation(&self) -> String {
         self.server.generation()
     }
@@ -442,24 +493,41 @@ impl<'a> Pipe<'a> {
         commit: i64,
         deadline: Instant,
         writer: Option<(u32, i64)>,
+        probe: Probe<'_>,
     ) -> Result<Self, &'static str> {
         let prefix = "codex-app-tools-";
-        let paths = std::fs::read_dir(r"\\.\pipe\")
+        let mut paths: Vec<_> = std::fs::read_dir(r"\\.\pipe\")
             .map_err(|_| "pipe_enumeration")?
-            .filter_map(|entry| match entry {
-                Err(_) => Some(Err("pipe_enumeration")),
-                Ok(e) => {
-                    let name = e.file_name();
-                    let id = name.to_str()?.strip_prefix(prefix)?;
-                    // Never open a real client or a parallel test's pipe.
-                    #[cfg(test)]
-                    if !lineage_tests::private_endpoint(&e.path()) {
-                        return None;
-                    }
-                    valid_thread_id(id).then(|| Ok(e.path()))
+            .filter_map(|entry| {
+                let e = entry.ok()?;
+                let name = e.file_name();
+                let id = name.to_str()?.strip_prefix(prefix)?;
+                // Never open a real client or a parallel test's pipe.
+                #[cfg(test)]
+                if !lineage_tests::private_endpoint(&e.path()) {
+                    return None;
                 }
-            });
-        Self::select_until(paths, commit, deadline, writer, cancelled)
+                valid_thread_id(id).then(|| e.path())
+            })
+            .collect();
+        if let Probe::Target { thread, turn, .. } = probe {
+            let names = [thread, turn].map(|id| format!("{prefix}{id}"));
+            let rank = |path: &PathBuf| {
+                names
+                    .iter()
+                    .position(|name| path.file_name().is_some_and(|n| n == name.as_str()))
+                    .unwrap_or(names.len())
+            };
+            paths.sort_by_key(rank);
+        }
+        Self::select_until(
+            paths.into_iter().map(Ok),
+            commit,
+            deadline,
+            writer,
+            cancelled,
+            probe,
+        )
     }
 
     #[cfg(test)]
@@ -469,7 +537,7 @@ impl<'a> Pipe<'a> {
         deadline: Instant,
         writer: Option<(u32, i64)>,
     ) -> Result<Self, &'static str> {
-        Self::select_until(paths, commit, deadline, writer, None)
+        Self::select_until(paths, commit, deadline, writer, None, Probe::Unique)
     }
 
     fn select_until(
@@ -478,6 +546,7 @@ impl<'a> Pipe<'a> {
         deadline: Instant,
         writer: Option<(u32, i64)>,
         cancelled: Option<&'a AtomicBool>,
+        probe: Probe<'_>,
     ) -> Result<Self, &'static str> {
         let logon = local_logon().ok_or("server_identity")?;
         let mut found = None;
@@ -528,10 +597,7 @@ impl<'a> Pipe<'a> {
                 },
                 None => Vec::new(),
             };
-            if found.is_some() {
-                return Err("multiple_candidates");
-            }
-            found = Some(Self {
+            let mut pipe = Self {
                 cancelled,
                 file,
                 sequence: 0,
@@ -540,7 +606,47 @@ impl<'a> Pipe<'a> {
                 deadline,
                 catalog: None,
                 fault: "response_shape",
-            });
+            };
+            // A name is a scheduling hint only. Only the exact live read
+            // can disambiguate multiple healthy servers on the same lineage.
+            if !matches!(probe, Probe::Unique) {
+                pipe.deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+                if let Err(code) = pipe.load_catalog() {
+                    reason = code;
+                    continue;
+                }
+                match probe {
+                    Probe::Health if send_mode(pipe.catalog()).is_ok() => {
+                        pipe.deadline = deadline;
+                        return Ok(pipe);
+                    }
+                    Probe::Health => {
+                        reason = "catalog";
+                        continue;
+                    }
+                    Probe::Target {
+                        source,
+                        thread,
+                        turn,
+                        check,
+                    } => {
+                        if let Err(code) = check_state(&mut pipe, source, thread, turn, check) {
+                            reason = code;
+                            continue;
+                        }
+                    }
+                    Probe::Unique => unreachable!(),
+                }
+                pipe.deadline = deadline;
+            }
+            if found.is_some() {
+                return Err(if matches!(probe, Probe::Target { .. }) {
+                    "ambiguous_writer"
+                } else {
+                    "multiple_candidates"
+                });
+            }
+            found = Some(pipe);
         }
         if Instant::now() >= deadline {
             return Err("timeout");
@@ -553,7 +659,17 @@ impl<'a> Pipe<'a> {
         deadline: Instant,
         writer: Option<(u32, i64)>,
     ) -> Result<Self, &'static str> {
-        Self::discover(commit, deadline, writer, None)
+        Self::discover(
+            commit,
+            deadline,
+            writer,
+            None,
+            if writer.is_some() {
+                Probe::Health
+            } else {
+                Probe::Unique
+            },
+        )
     }
 
     pub(super) fn discover(
@@ -561,19 +677,26 @@ impl<'a> Pipe<'a> {
         deadline: Instant,
         writer: Option<(u32, i64)>,
         cancelled: Option<&'a AtomicBool>,
+        probe: Probe<'_>,
     ) -> Result<Self, &'static str> {
-        let mut pipe = Self::identify(cancelled, commit, deadline, writer)?;
-        let catalog = pipe
+        let mut pipe = Self::identify(cancelled, commit, deadline, writer, probe)?;
+        if pipe.catalog.is_none() {
+            pipe.load_catalog()?;
+        }
+        Ok(pipe)
+    }
+    fn load_catalog(&mut self) -> Result<(), &'static str> {
+        let catalog = self
             .request(
                 "tools/list",
                 Json::object([("threadStartKind", "all".into())]),
             )
-            .ok_or_else(|| pipe.failure())?;
+            .ok_or_else(|| self.failure())?;
         if read_fields(&catalog).is_none() {
             return Err("catalog");
         }
-        pipe.catalog = Some(catalog);
-        Ok(pipe)
+        self.catalog = Some(catalog);
+        Ok(())
     }
 
     pub(super) fn catalog(&self) -> &Json {

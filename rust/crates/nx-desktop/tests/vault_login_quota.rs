@@ -1596,7 +1596,7 @@ fn login_stale_snapshot_and_live_baselines_are_rejected() {
     ));
     let engine = LoginEngine::new(&store, &process, &clock);
     let mut flow = engine.start_reauth(email, false).expect("start current");
-    let live_changed = make_auth(email, "acct-1", "sub-1", "externally-changed");
+    let live_changed = make_auth(email, "acct-2", "sub-1", "externally-changed");
     store.write_live_raw(&live_changed).unwrap();
     fs::write(
         flow.home().join("auth.json"),

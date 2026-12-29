@@ -165,6 +165,74 @@ impl Tree {
 }
 
 #[test]
+fn ultra_cut1_two_pipes_health_and_exact_target() {
+    let tree = Tree::new();
+    let writer = (tree.writer, tree.writer_started());
+    let responders = [server(), server()]
+        .map(|(_, file)| std::thread::spawn(move || serve(file, CATALOG, None)));
+    // Each server accepts one connection. Both must be usable, and discovery
+    // must leave the second one untouched once it finds a healthy catalog.
+    for _ in 0..2 {
+        assert!(desktop_runtime(writer.0, writer.1));
+    }
+    for worker in responders {
+        assert_eq!(worker.join().unwrap(), 0);
+    }
+    for with_writer in [true, false] {
+        for both in [false, true] {
+            let (a, first) = server();
+            let (b, second) = server();
+            let name = |p: &Path| {
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("codex-app-tools-")
+                    .unwrap()
+                    .to_owned()
+            };
+            let thread = name(&a);
+            let turn = name(&b);
+            let response = |last: &str| {
+                Json::parse(&format!(
+                r#"{{"thread":{{"id":"{thread}","kind":"codex","status":{{"type":"active"}}}},"turns":[{{"id":"{last}","status":"inProgress"}}]}}"#
+            )).unwrap()
+            };
+            let workers = [
+                (first, response(if both { &turn } else { "other" })),
+                (second, response(&turn)),
+            ]
+            .map(|(file, doc)| std::thread::spawn(move || serve(file, CATALOG, Some(doc))));
+            let selected = Pipe::discover(
+                0,
+                bridge_deadline(),
+                with_writer.then_some(writer),
+                None,
+                Probe::Target {
+                    source: &thread,
+                    thread: &thread,
+                    turn: &turn,
+                    check: Check::Running,
+                },
+            );
+            if both {
+                assert_eq!(selected.err(), Some("ambiguous_writer"));
+            } else {
+                let pipe = selected.unwrap();
+                assert_eq!(pipe.generation(), tree.runtime);
+                let owners =
+                    pipe.generations([tree.writer, std::process::id()].into_iter(), writer.1);
+                assert_eq!(owners.len(), 1);
+                assert_eq!((owners[0].0, owners[0].1 / 1000), writer);
+            }
+            for worker in workers {
+                assert_eq!(worker.join().unwrap(), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn lineage_three_levels() {
     let tree = Tree::new();
     let started = DesktopProcess::open(tree.writer, local_logon().unwrap())
@@ -311,6 +379,7 @@ fn lineage_pipe_filters_and_deadlines() {
         select(vec![], 0, bridge_deadline()),
         Some("zero_candidates")
     );
+    // With neither a writer nor an exact target, choosing a sender is ambiguous.
     let (a, _a) = server();
     let (b, _b) = server();
     assert_eq!(

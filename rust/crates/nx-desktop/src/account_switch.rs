@@ -9,7 +9,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use crate::ports::{Clock, ProcessPort};
+use crate::ports::{Clock, DesktopExitCheck, ProcessPort};
 use crate::vault_store::{secure_private_path, Store};
 use nx_continuation::store::ContinuationStore;
 use nx_continuation::switch::{apply_commit, CommitInput};
@@ -1173,6 +1173,22 @@ pub struct StoreSwitchIo;
 
 static STORE_SWITCH_IO: StoreSwitchIo = StoreSwitchIo;
 
+/// Acquire after the snapshot lock, in the same order as quota renewal.
+pub(crate) fn lock_auth(store: &Store) -> Result<std::fs::File, String> {
+    let path =
+        assert_safe_path(&store.codex_home().join("auth.lock")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(store.codex_home()).map_err(|e| e.to_string())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.try_lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 /// Publish a rotation under the credential store lock held by the caller.
 pub(crate) fn publish_credential_rotation(
     path: &Path,
@@ -1892,12 +1908,13 @@ pub(crate) fn recover_switch(
         } else {
             None
         };
-        let running = owner.desktop_running().map_err(|_| cannot_confirm())?;
-        if running {
+        let writers = owner.pin_writers().map_err(|_| cannot_confirm())?;
+        let running = writers.is_some();
+        if let Some(check) = writers {
             if !process.can_stop_desktop(store.codex_home(), clock.now_unix()) {
                 return Err(cannot_confirm());
             }
-            process.stop_desktop().map_err(|_| cannot_confirm())?;
+            owner.stop_writers(check).map_err(|_| cannot_confirm())?;
         }
         let repair = || -> Result<(), String> {
             owner.verify_writers_stopped(running)?;
@@ -1979,37 +1996,11 @@ fn update_journal(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IdentitySnapshot {
-    email: String,
-    account_id: String,
-    raw: Vec<u8>,
-    raw_sha: String,
-    content_sha: String,
-    account_key: String,
-    renderer_owner: Option<String>,
-}
-
-fn identity_snapshot(raw: &[u8]) -> Result<IdentitySnapshot, String> {
-    let plain =
-        decode_credential_bytes(raw).map_err(|_| "Invalid credential document".to_owned())?;
-    let identity = credential_identity(&plain)?;
-    Ok(IdentitySnapshot {
-        email: identity.email,
-        account_id: identity.account_id,
-        raw: plain.clone(),
-        raw_sha: raw_digest(raw),
-        content_sha: raw_digest(&plain),
-        account_key: identity.account_key,
-        renderer_owner: identity.renderer_owner,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum LiveState {
     Missing,
     Present {
         raw: Vec<u8>,
-        identity: Box<IdentitySnapshot>,
+        identity: Box<CredentialIdentity>,
         times: Option<(u64, u64)>,
     },
 }
@@ -2081,16 +2072,13 @@ impl<'a> AccountSwitch<'a> {
             failure.message = error.0;
             return Err(failure);
         }
-        if let Err(error) = self.io.assert_safe(self.store.root()) {
-            failure.code = "reparse_point";
-            failure.message = error;
-            return Err(failure);
-        }
-        if let Err(error) = self.io.assert_safe(self.store.snapshots_dir()) {
-            failure.code = "reparse_point";
-            failure.message = error;
-            return Err(failure);
-        }
+        let safe = |path: &Path| {
+            self.io
+                .assert_safe(path)
+                .map_err(|e| SwitchFailure::new("reparse_point", e))
+        };
+        safe(self.store.root())?;
+        safe(self.store.snapshots_dir())?;
         let _lock = match nx_vault::exclusive_store_lock(self.store.snapshots_dir()) {
             Ok(lock) => lock,
             Err(_) => {
@@ -2109,89 +2097,42 @@ impl<'a> AccountSwitch<'a> {
         }
         self.ensure_no_pending_journal(&journal_path)?;
 
-        // Validate all relevant paths for links/reparse points before any I/O.
+        let workspace_path = self.store.codex_home().join(WORKSPACE_STATE_FILE);
         for path in [
             self.store.auth_path(),
-            self.store.snapshots_dir(),
             &self.store.recovery_dir(),
             self.store.data_dir(),
+            &workspace_path,
         ] {
-            if let Err(error) = self.io.assert_safe(path) {
-                failure.code = "reparse_point";
-                failure.message = error;
-                return Err(failure);
-            }
+            safe(path)?;
         }
-        let workspace_path = self.store.codex_home().join(WORKSPACE_STATE_FILE);
-        if let Err(error) = self.io.assert_safe(&workspace_path) {
-            failure.code = "reparse_point";
-            failure.message = error;
-            return Err(failure);
-        }
-
-        // Validate request shape and read the current live credential fail-closed.
-        let target_email = match request.kind {
-            SwitchKind::Park => None,
-            _ => match request.target.as_deref() {
-                Some(email) if valid_email(email) => {
-                    if let Err(error) = nx_vault::accounts::safe_email(email) {
-                        failure.code = "invalid_target";
-                        failure.message = error.to_string();
-                        return Err(failure);
-                    }
-                    Some(email.to_owned())
-                }
-                _ => {
-                    failure.code = "invalid_target";
-                    failure.message = "invalid target".to_owned();
-                    return Err(failure);
-                }
-            },
-        };
-        if target_email.is_some() {
-            self.report(SwitchStage::CheckingTarget);
-        }
-        let target_path = match &target_email {
-            Some(email) => match self.store.snapshot_path(email) {
-                Ok(path) => {
-                    if let Err(error) = self.io.assert_safe(&path) {
-                        failure.code = "reparse_point";
-                        failure.message = error;
-                        return Err(failure);
-                    }
-                    Some(path)
-                }
-                Err(error) => {
-                    failure.code = "invalid_target";
-                    failure.message = error.0;
-                    return Err(failure);
-                }
-            },
-            None => None,
-        };
-        let live_state = match self.read_live_state() {
-            Ok(state) => state,
-            Err((code, message)) => {
-                failure.code = code;
-                failure.message = message;
-                return Err(failure);
-            }
-        };
+        let _auth_lock = lock_auth(self.store)
+            .map_err(|_| SwitchFailure::new("lock_busy", "当前凭据忙，请重试"))?;
+        let live_state = self
+            .read_live_state()
+            .map_err(|(code, msg)| SwitchFailure::new(code, msg))?;
         if request.expected_current.as_deref().is_some_and(|expected| !matches!(&live_state,LiveState::Present{identity,..} if identity.email.eq_ignore_ascii_case(expected))) {
             return Err(SwitchFailure::new("source_mismatch","当前账号已变化，请重试"));
         }
-        let target = match &target_path {
-            Some(path) => match self.read_target(path, &target_email.clone().unwrap_or_default()) {
-                Ok(target) => Some(target),
-                Err((code, message)) => {
-                    failure.code = code;
-                    failure.message = message;
-                    return Err(failure);
-                }
-            },
-            None => None,
+        let target = if request.kind == SwitchKind::Park {
+            None
+        } else {
+            self.report(SwitchStage::CheckingTarget);
+            let email = request
+                .target
+                .as_deref()
+                .filter(|email| valid_email(email) && nx_vault::accounts::safe_email(email).is_ok())
+                .ok_or_else(|| SwitchFailure::new("invalid_target", "invalid target"))?;
+            let path = self
+                .store
+                .snapshot_path(email)
+                .map_err(|e| SwitchFailure::new("invalid_target", e.0))?;
+            safe(&path)?;
+            Some(
+                self.read_target(&path, email)
+                    .map_err(|(code, msg)| SwitchFailure::new(code, msg))?,
+            )
         };
-
         // Same email with a different workspace/account identity is never a
         // harmless already-current switch.
         if let (LiveState::Present { identity, .. }, Some(target)) = (&live_state, target.as_ref())
@@ -2207,13 +2148,8 @@ impl<'a> AccountSwitch<'a> {
         }
         if let Some(target) = target.as_ref() {
             if let Some(automatic) = &request.automatic {
-                if let Err((code, message)) =
-                    self.check_automatic_preconditions(automatic, &live_state, target, request)
-                {
-                    failure.code = code;
-                    failure.message = message;
-                    return Err(failure);
-                }
+                self.check_automatic_preconditions(automatic, &live_state, target)
+                    .map_err(|(code, msg)| SwitchFailure::new(code, msg))?;
             }
             if live_state_is_same_identity(&live_state, target) {
                 return Ok(SwitchOutcome {
@@ -2235,47 +2171,12 @@ impl<'a> AccountSwitch<'a> {
                     fact: None,
                 });
             }
-            if request.automatic.is_none() {
-                if let Err(error) = self.workspace_for_target(&workspace_path, target) {
-                    failure.code = "workspace_not_migratable";
-                    failure.message = error;
-                    return Err(failure);
-                }
-            }
+            self.workspace_for_target(&workspace_path, target)
+                .map_err(|e| SwitchFailure::new("workspace_not_migratable", e))?;
         }
-        // Automatic switching requires migratable workspace state whenever it exists.
-        if request.kind.is_automatic() {
-            if let Some(target) = target.as_ref() {
-                if let Err(error) = self.workspace_for_target(&workspace_path, target) {
-                    failure.code = "workspace_not_migratable";
-                    failure.message = error;
-                    return Err(failure);
-                }
-            }
-        }
-
-        let desktop_was_running = match self.desktop_running() {
-            Ok(value) => value,
-            Err(error) => {
-                failure.code = "process_unavailable";
-                failure.message = error;
-                return Err(failure);
-            }
-        };
-        if desktop_was_running
-            && !request.kind.user_requested()
-            && !request.live_handoff()
-            && !self
-                .process
-                .can_stop_desktop(self.store.codex_home(), self.clock.now_unix())
-        {
-            failure.code = "desktop_busy";
-            failure.message = "桌面端仍有任务运行或无法确认空闲，请待任务结束后再切换".to_owned();
-            return Err(failure);
-        }
-        if !request.has_budget(self.clock.now_unix()) {
-            return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
-        }
+        let writers = self.pin_writers().map_err(|_| {
+            SwitchFailure::new("process_probe_failed", "无法确认桌面客户端运行状态")
+        })?;
         self.execute_under_lock(
             request,
             operation_id,
@@ -2284,8 +2185,19 @@ impl<'a> AccountSwitch<'a> {
             live_state,
             target,
             workspace_path,
-            desktop_was_running,
+            writers,
         )
+    }
+
+    fn save_recovery(&self, path: &Path, raw: &[u8]) -> Result<(), SwitchFailure> {
+        let failure = |e| SwitchFailure::new("backup_failed", e);
+        self.io
+            .write_recovery(self.store, path, raw)
+            .map_err(failure)?;
+        if self.io.read_recovery(self.store, path).map_err(failure)? != raw {
+            return Err(failure("Credential encryption verification failed".into()));
+        }
+        Ok(())
     }
 
     fn ensure_no_pending_journal(&self, journal_path: &Path) -> Result<(), SwitchFailure> {
@@ -2331,7 +2243,7 @@ impl<'a> AccountSwitch<'a> {
             Ok(FileRead::Present(raw)) => raw,
             Err(error) => return Err(("live_unreadable", error)),
         };
-        let identity = identity_snapshot(&raw).map_err(|error| ("live_unreadable", error))?;
+        let identity = credential_identity(&raw).map_err(|error| ("live_unreadable", error))?;
         let times = self.io.file_times(path).ok();
         Ok(LiveState::Present {
             raw,
@@ -2379,11 +2291,7 @@ impl<'a> AccountSwitch<'a> {
         automatic: &AutoPreconditions,
         live: &LiveState,
         target: &TargetCredential,
-        request: &SwitchRequest,
     ) -> Result<(), (&'static str, String)> {
-        if !request.has_budget(self.clock.now_unix()) {
-            return Err(("quota_expired", "额度确认已过期".into()));
-        }
         let LiveState::Present { raw, identity, .. } = live else {
             return Err((
                 "live_missing",
@@ -2550,6 +2458,24 @@ impl<'a> AccountSwitch<'a> {
         failure
     }
 
+    fn pin_writers(&self) -> Result<Option<DesktopExitCheck>, String> {
+        self.probe_desktop(|| self.process.pin_desktop_writers())
+    }
+
+    fn stop_writers(&self, check: DesktopExitCheck) -> Result<(), crate::ports::PortError> {
+        self.process.stop_desktop()?;
+        // An exited generation cannot restart. Verify every original handle
+        // before recording writers_stopped, then probe for new roots at publish.
+        check()
+    }
+
+    fn stop_for_rollback(&self) -> Result<(), String> {
+        if let Some(check) = self.pin_writers()? {
+            self.stop_writers(check).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     fn verify_writers_stopped(&self, desktop_was_running: bool) -> Result<(), String> {
         match self.desktop_running() {
             Ok(true) if desktop_was_running => {
@@ -2615,8 +2541,9 @@ impl<'a> AccountSwitch<'a> {
         live_state: LiveState,
         target: Option<TargetCredential>,
         workspace_path: PathBuf,
-        desktop_was_running: bool,
+        writers: Option<DesktopExitCheck>,
     ) -> Result<SwitchOutcome, SwitchFailure> {
+        let desktop_was_running = writers.is_some();
         let switch_started_at = self.clock.now_unix() as f64;
         let mut journal = CrashJournal::new();
         let origin_email = match &live_state {
@@ -2639,7 +2566,7 @@ impl<'a> AccountSwitch<'a> {
             return Err(failure);
         }
 
-        let mut had_auth = matches!(live_state, LiveState::Present { .. });
+        let had_auth = matches!(live_state, LiveState::Present { .. });
         let initial_raw = match &live_state {
             LiveState::Present { raw, .. } => Some(raw.clone()),
             LiveState::Missing => None,
@@ -2661,7 +2588,6 @@ impl<'a> AccountSwitch<'a> {
 
         let mut recovery_path: Option<PathBuf> = None;
         let mut recovery_plain: Option<Vec<u8>> = None;
-        let mut recovery_expected_sha: Option<String> = None;
         let mut app_stopped = false;
         let mut auth_changed = false;
         let mut published_live: Option<Vec<u8>> = None;
@@ -2688,22 +2614,9 @@ impl<'a> AccountSwitch<'a> {
                 if let Err(error) = self.io.assert_safe(&path) {
                     return Err(SwitchFailure::new("reparse_point", error));
                 }
-                if let Err(error) = self.io.write_recovery(self.store, &path, raw) {
-                    return Err(SwitchFailure::new("backup_failed", error));
-                }
-                match self.io.read_recovery(self.store, &path) {
-                    Ok(readback) if readback == *raw => {}
-                    Ok(_) => {
-                        return Err(SwitchFailure::new(
-                            "backup_failed",
-                            "Credential encryption verification failed".to_owned(),
-                        ))
-                    }
-                    Err(error) => return Err(SwitchFailure::new("backup_failed", error)),
-                }
+                self.save_recovery(&path, raw)?;
                 recovery_path = Some(path);
                 recovery_plain = Some(raw.clone());
-                recovery_expected_sha = Some(raw_digest(raw));
                 journal.set_hash("recovery", Some(raw));
                 update_journal(self.io, self.store, &mut journal, "backup_written", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
@@ -2733,6 +2646,9 @@ impl<'a> AccountSwitch<'a> {
                 limit_trigger.is_some_and(|row| row.str_at("route") == Some("desktop"));
             let cli_trigger = limit_trigger.is_some_and(|row| row.str_at("route") == Some("cli"));
             let mut capture_audit = crate::desktop_resume::CaptureAudit::default();
+            if let LiveState::Present { identity, .. } = &live_state {
+                capture_audit.pin(&identity.email, &identity.account_key);
+            }
             let mut desktop_turns = if desktop_was_running
                 && !request.kind.user_requested()
                 && (request.task_continuation || desktop_trigger)
@@ -2788,7 +2704,11 @@ impl<'a> AccountSwitch<'a> {
                         desktop_turns.iter().any(|row| {
                             row.as_object().is_some_and(|fields| {
                                 fields.iter().all(|(key, value)| {
-                                    key == "detected_at" || trigger.get(key) == Some(value)
+                                    key == "detected_at"
+                                        || key == "origin_auth_sha"
+                                            && trigger.str_at("origin_account_key")
+                                                == row.str_at("origin_account_key")
+                                        || trigger.get(key) == Some(value)
                                 })
                             })
                         })
@@ -2806,7 +2726,8 @@ impl<'a> AccountSwitch<'a> {
                     ));
                 }
             }
-            if desktop_was_running {
+            let mut pending_owners = Vec::new();
+            if let Some(check) = writers {
                 if request.kind.user_requested() {
                     desktop_turns = crate::desktop_resume::manual_capture(
                         self.store,
@@ -2816,7 +2737,9 @@ impl<'a> AccountSwitch<'a> {
                         request.task_continuation,
                         &mut capture_audit,
                     )
-                    .unwrap_or_default();
+                    .ok_or_else(|| {
+                        SwitchFailure::new("desktop_busy", "无法确认桌面任务，已取消切换")
+                    })?;
                 }
                 let now = self.clock.now_unix();
                 if !request.kind.user_requested() {
@@ -2882,9 +2805,15 @@ impl<'a> AccountSwitch<'a> {
                 if !request.has_budget(self.clock.now_unix()) {
                     return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
                 }
+                pending_owners = capture_audit
+                    .pending(self.process, self.clock.now_unix())
+                    .ok_or_else(|| {
+                        SwitchFailure::new("desktop_busy", "无法确认桌面任务归属，已取消切换")
+                    })?;
                 self.report(SwitchStage::StoppingDesktop);
                 request.mark_timing("desktop_stop_started");
-                if let Err(error) = self.process.stop_desktop() {
+                if let Err(error) = self.stop_writers(check) {
+                    request.mark_timing("desktop_stop_failed");
                     return Err(self.stop_failure(error, request.desktop_wait_ms));
                 }
                 app_stopped = true;
@@ -2893,106 +2822,54 @@ impl<'a> AccountSwitch<'a> {
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
             }
 
-            // 3. Re-read after writers stopped and refresh the same recovery file.
-            let mut previous_raw: Option<Vec<u8>> = initial_raw.clone();
-            if had_auth {
-                self.report(SwitchStage::SavingCredential);
-                let path = self.store.auth_path();
-                let raw_now = match self.io.read_raw(path) {
-                    Ok(FileRead::Present(raw)) => raw,
-                    Ok(FileRead::Missing) => {
-                        return Err(SwitchFailure::new(
-                            "concurrent_mutation",
-                            "Active credential disappeared during account switch".to_owned(),
-                        ))
-                    }
-                    Err(error) => return Err(SwitchFailure::new("live_unreadable", error)),
-                };
-                let identity = match identity_snapshot(&raw_now) {
-                    Ok(identity) => identity,
-                    Err(error) => return Err(SwitchFailure::new("live_unreadable", error)),
-                };
-                if raw_digest(&raw_now) != baseline_sha {
-                    return Err(SwitchFailure::new(
-                        "concurrent_mutation",
-                        "Active credential changed during account switch".to_owned(),
-                    ));
-                }
-                if let Some(automatic) = &request.automatic {
-                    if raw_digest(&raw_now) != automatic.expected_auth_sha
-                        || !identity.email.eq_ignore_ascii_case(&automatic.from)
-                    {
-                        return Err(SwitchFailure::new(
-                            "concurrent_mutation",
-                            "Active credential changed during account switch".to_owned(),
-                        ));
-                    }
-                }
-                previous_raw = Some(raw_now.clone());
-                if let Err(error) = self
-                    .io
-                    .write_snapshot(self.store, &identity.email, &raw_now)
+            // Save exactly the locked source used by the publication CAS.
+            let fresh = self
+                .read_live_state()
+                .map_err(|(code, msg)| SwitchFailure::new(code, msg))?;
+            let changed = || SwitchFailure::new("concurrent_mutation", "当前账号身份已变化");
+            let previous_raw = match (&live_state, fresh) {
+                (LiveState::Missing, LiveState::Missing) => None,
+                (
+                    LiveState::Present { identity: old, .. },
+                    LiveState::Present { identity, raw, .. },
+                ) if old.email.eq_ignore_ascii_case(&identity.email)
+                    && old.account_id == identity.account_id
+                    && old.account_key == identity.account_key =>
                 {
-                    return Err(SwitchFailure::new("snapshot_failed", error));
-                }
-                match self.io.read_snapshot(self.store, &identity.email) {
-                    Ok(stored) if stored == raw_now => {}
-                    Ok(_) => {
-                        return Err(SwitchFailure::new(
-                            "snapshot_failed",
-                            "账号快照回读不一致".to_owned(),
-                        ))
+                    self.report(SwitchStage::SavingCredential);
+                    let snapshot = |e| SwitchFailure::new("snapshot_failed", e);
+                    self.io
+                        .write_snapshot(self.store, &identity.email, &raw)
+                        .map_err(snapshot)?;
+                    if self
+                        .io
+                        .read_snapshot(self.store, &identity.email)
+                        .map_err(snapshot)?
+                        != raw
+                    {
+                        return Err(snapshot("账号快照回读不一致".into()));
                     }
-                    Err(error) => return Err(SwitchFailure::new("snapshot_failed", error)),
-                }
-                journal.set_hash("snapshot", Some(&raw_now));
-                update_journal(self.io, self.store, &mut journal, "snapshot_saved", false)
-                    .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                if let Some(path) = recovery_path.as_ref() {
-                    if let Err(error) = self.io.write_recovery(self.store, path, &raw_now) {
-                        return Err(SwitchFailure::new("backup_failed", error));
+                    journal.set_hash("snapshot", Some(&raw));
+                    update_journal(self.io, self.store, &mut journal, "snapshot_saved", false)
+                        .map_err(|e| SwitchFailure::new("journal_failed", e))?;
+                    if Some(&raw) != initial_raw.as_ref() {
+                        let path = recovery_path.as_ref().ok_or_else(changed)?;
+                        self.save_recovery(path, &raw)?;
+                        recovery_plain = Some(raw.clone());
+                        journal.set_hash("recovery", Some(&raw));
+                        update_journal(
+                            self.io,
+                            self.store,
+                            &mut journal,
+                            "recovery_refreshed",
+                            false,
+                        )
+                        .map_err(|e| SwitchFailure::new("journal_failed", e))?;
                     }
-                    match self.io.read_recovery(self.store, path) {
-                        Ok(readback) if readback == raw_now => {}
-                        Ok(_) => {
-                            return Err(SwitchFailure::new(
-                                "backup_failed",
-                                "Credential encryption verification failed".to_owned(),
-                            ))
-                        }
-                        Err(error) => return Err(SwitchFailure::new("backup_failed", error)),
-                    }
-                    recovery_plain = Some(raw_now.clone());
-                    recovery_expected_sha = Some(raw_digest(&raw_now));
-                    journal.set_hash("recovery", Some(&raw_now));
-                    update_journal(
-                        self.io,
-                        self.store,
-                        &mut journal,
-                        "recovery_refreshed",
-                        false,
-                    )
-                    .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                } else {
-                    // A live file emerged for a previously missing credential.
-                    return Err(SwitchFailure::new(
-                        "concurrent_mutation",
-                        "Active credential appeared during account switch".to_owned(),
-                    ));
+                    Some(raw)
                 }
-                previous_raw = Some(raw_now);
-            } else {
-                match self.io.read_raw(self.store.auth_path()) {
-                    Ok(FileRead::Missing) => {}
-                    Ok(FileRead::Present(_)) => {
-                        return Err(SwitchFailure::new(
-                            "concurrent_mutation",
-                            "Active credential appeared during account switch".to_owned(),
-                        ))
-                    }
-                    Err(error) => return Err(SwitchFailure::new("live_unreadable", error)),
-                }
-            }
+                _ => return Err(changed()),
+            };
 
             #[cfg(windows)]
             let orca_turns = if request.task_continuation && request.kind != SwitchKind::Park {
@@ -3025,7 +2902,6 @@ impl<'a> AccountSwitch<'a> {
                         return Err(SwitchFailure::new("concurrent_mutation", error));
                     }
                     auth_changed = true;
-                    had_auth = true;
                     published_live = None;
                     journal.set_hash("live_after", None);
                     update_journal(self.io, self.store, &mut journal, "parked", false)
@@ -3045,8 +2921,6 @@ impl<'a> AccountSwitch<'a> {
                     Err(error) => return Err(SwitchFailure::new("publish_failed", error)),
                 };
                 let mut before_publish = || -> Result<(), PublishError> {
-                    self.verify_writers_stopped(desktop_was_running)
-                        .map_err(|_| PublishError::Changed)?;
                     if cli_trigger {
                         let generation = limit_trigger
                             .and_then(|row| row.int_at("origin_auth_mtime_ns"))
@@ -3064,7 +2938,8 @@ impl<'a> AccountSwitch<'a> {
                     {
                         return Err(PublishError::Changed);
                     }
-                    Ok(())
+                    self.verify_writers_stopped(desktop_was_running)
+                        .map_err(|_| PublishError::Changed)
                 };
                 let expected = previous_raw.as_deref();
                 if let Err(error) = self.io.publish_temp(
@@ -3077,7 +2952,6 @@ impl<'a> AccountSwitch<'a> {
                     // writer may have installed the very same target first.
                     if matches!(error, PublishError::Published(_)) {
                         auth_changed = true;
-                        had_auth = previous_raw.is_some();
                         published_live = Some(target.plaintext.clone());
                         journal.set_hash("live_after", Some(&target.plaintext));
                         let _ = update_journal(
@@ -3092,31 +2966,17 @@ impl<'a> AccountSwitch<'a> {
                     return Err(error.failure("publish_failed"));
                 }
                 auth_changed = true;
-                had_auth = previous_raw.is_some();
                 published_live = Some(target.plaintext.clone());
                 journal.set_hash("live_after", Some(&target.plaintext));
                 update_journal(self.io, self.store, &mut journal, "live_replaced", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
 
                 self.report(SwitchStage::VerifyingCredential);
-                let readback = match self.io.read_live_readback(self.store) {
-                    Ok(bytes) => bytes,
-                    Err(error) => return Err(SwitchFailure::new("readback_failed", error)),
-                };
-                let readback_identity = match credential_identity(&readback) {
-                    Ok(identity) => identity,
-                    Err(error) => return Err(SwitchFailure::new("readback_failed", error)),
-                };
-                if !readback_identity
-                    .email
-                    .eq_ignore_ascii_case(&target.identity.email)
-                    || readback_identity.account_id != target.identity.account_id
-                {
-                    return Err(SwitchFailure::new(
-                        "readback_failed",
-                        "identity verification failed".to_owned(),
-                    ));
-                }
+                // The target bytes were already parsed and identity checked.
+                let readback = self
+                    .io
+                    .read_live_readback(self.store)
+                    .map_err(|e| SwitchFailure::new("readback_failed", e))?;
                 if readback != target.plaintext {
                     return Err(SwitchFailure::new(
                         "readback_failed",
@@ -3176,10 +3036,7 @@ impl<'a> AccountSwitch<'a> {
                             false,
                         )
                         .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                        let mut before_workspace = || {
-                            self.verify_writers_stopped(desktop_was_running)
-                                .map_err(|_| PublishError::Changed)
-                        };
+                        let mut before_workspace = || Ok(());
                         if let Err(error) = self.io.replace_workspace(
                             self.store,
                             &workspace_path,
@@ -3218,12 +3075,13 @@ impl<'a> AccountSwitch<'a> {
             }
 
             // 7. Restart the desktop only when it was already running.
-            let generation = if desktop_was_running {
+            let generation = if app_stopped {
                 self.report(SwitchStage::RestartingDesktop);
                 launch_attempted = true;
                 update_journal(self.io, self.store, &mut journal, "desktop_restart", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                Some(self.restart_desktop(request.desktop_wait_ms, request.timing.as_ref())?)
+                self.restart_desktop(request.desktop_wait_ms, request.timing.as_ref())
+                    .ok()
             } else {
                 request.mark_timing("window_not_required");
                 None
@@ -3256,18 +3114,14 @@ impl<'a> AccountSwitch<'a> {
                 let Some(target) = target.as_ref() else {
                     unreachable!("non-park switch requires target");
                 };
-                let observed_live = if desktop_restarted {
-                    match self.io.read_raw(self.store.auth_path()) {
-                        Ok(FileRead::Present(raw)) => Some(raw),
-                        _ => None,
-                    }
-                } else {
-                    None
+                let observed_live = || match self.io.read_raw(self.store.auth_path()) {
+                    Ok(FileRead::Present(raw)) => Some(raw),
+                    _ => None,
                 };
                 let live_facts = match credential_facts(self.store.auth_path()) {
                     Some(facts) => facts,
                     None => {
-                        rejected_live = observed_live;
+                        rejected_live = observed_live();
                         return Err(SwitchFailure::new(
                             "commit_failed",
                             "切换后未确认目标凭据".to_owned(),
@@ -3275,7 +3129,7 @@ impl<'a> AccountSwitch<'a> {
                     }
                 };
                 if live_facts.content != target.content_sha {
-                    let rotated = match observed_live {
+                    let rotated = match observed_live() {
                         Some(raw)
                             if raw_digest(&raw) == live_facts.digest
                                 && credential_identity(&raw).is_ok_and(|actual| {
@@ -3332,9 +3186,7 @@ impl<'a> AccountSwitch<'a> {
                     switch_identity_hash(&target.identity),
                 );
                 journal.set_hash("operation", Some(operation_id.as_bytes()));
-                journal
-                    .hashes
-                    .insert("commit_origin".to_owned(), baseline_sha.clone());
+
                 let wanted_key = target.identity.account_key.clone();
                 let continuation_dir = request
                     .continuation_dir
@@ -3351,6 +3203,22 @@ impl<'a> AccountSwitch<'a> {
                         ))
                     }
                 };
+                // Retain the previous publication's link across token rotation
+                // only when both the email and the workspace-bound key match.
+                let prior = nx_continuation::SwitchFact::from_switches(&store.data);
+                let before_sha = prior
+                    .last()
+                    .filter(|fact| match &live_state {
+                        LiveState::Present { identity, .. } => {
+                            fact.target.eq_ignore_ascii_case(&identity.email)
+                                && fact.expected_account_key == identity.account_key
+                        }
+                        LiveState::Missing => false,
+                    })
+                    .map_or_else(|| baseline_sha.clone(), |f| f.target_auth_sha.clone());
+                journal
+                    .hashes
+                    .insert("commit_origin".to_owned(), before_sha.clone());
                 let switches = switch_history_digest(&store.data)
                     .filter(|_| !store.is_blocked())
                     .ok_or_else(|| {
@@ -3359,16 +3227,12 @@ impl<'a> AccountSwitch<'a> {
                 journal
                     .hashes
                     .insert("switches_before".to_owned(), switches);
-                // Rotation verification can block after the initial readiness probe.
-                if let Some(window) = generation {
-                    self.check_generation(window)?;
-                }
                 update_journal(self.io, self.store, &mut journal, "commit_pending", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
                 let events = request.events.as_deref().unwrap_or(&[]);
                 let source_events = request.source_events.as_deref();
                 let pending = self.store.data_dir().join("pending-desktop-turns.json");
-                if desktop_restarted && request.task_continuation {
+                if request.task_continuation {
                     crate::desktop_resume::pending_turn::recover(
                         &pending,
                         self.store.codex_home(),
@@ -3378,22 +3242,17 @@ impl<'a> AccountSwitch<'a> {
                         now as i64,
                     );
                 }
-                let before_sha = baseline_sha.clone();
-                if let Some(window) = generation {
-                    self.check_generation(window)?;
-                }
-                // Do not sleep or retry a failing process probe under the ledger lock.
-                let guard = || {
-                    if let Some(window) = generation {
-                        if self.process.wait_desktop_generation(0).ok().flatten() != Some(window) {
-                            return Err(nx_continuation::policy::ContinuationError::SourceChanged(
-                                "桌面窗口启动后已退出或更换，或无法确认窗口身份".into(),
-                            ));
-                        }
+                let mut cli_turns = cli_turns;
+                for row in cli_turns
+                    .iter_mut()
+                    .chain(pending_owners.iter_mut())
+                    .chain(desktop_turns.iter_mut())
+                {
+                    if row.str_at("origin_auth_sha") == Some(&baseline_sha) {
+                        row.set("origin_auth_sha", before_sha.as_str().into());
                     }
-                    Ok(())
-                };
-                let commit = store.transaction_guarded(now, guard, |store| {
+                }
+                let commit = store.transaction(now, |store| {
                     let legacy = store
                         .data
                         .get("legacy")
@@ -3441,15 +3300,14 @@ impl<'a> AccountSwitch<'a> {
                                 now,
                                 desktop_restarted,
                             );
-                            if desktop_restarted {
-                                crate::desktop_resume::bind(
-                                    &mut data,
-                                    &desktop_turns,
-                                    &result.fact,
-                                    now,
-                                    store,
-                                );
-                            }
+                            desktop_turns.extend(pending_owners);
+                            crate::desktop_resume::bind(
+                                &mut data,
+                                &desktop_turns,
+                                &result.fact,
+                                now,
+                                store,
+                            );
                             result.fact
                         })
                     };
@@ -3460,9 +3318,6 @@ impl<'a> AccountSwitch<'a> {
                     Ok(fact) => {
                         let _ = std::fs::remove_file(&pending);
                         fact
-                    }
-                    Err(nx_continuation::policy::ContinuationError::SourceChanged(message)) => {
-                        return Err(SwitchFailure::new("desktop_restart_failed", message))
                     }
                     Err(error) => {
                         return Err(SwitchFailure::new("commit_failed", error.to_string()))
@@ -3512,19 +3367,7 @@ impl<'a> AccountSwitch<'a> {
         if touched {
             self.report(SwitchStage::RollingBack);
             // Confirm desktop writers are stopped before touching either file.
-            let mut writers_confirmed = true;
-            match self.desktop_running() {
-                Ok(true) => {
-                    if let Err(_error) = self.process.stop_desktop() {
-                        writers_confirmed = false;
-                    }
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    writers_confirmed = false;
-                }
-            }
-            if !writers_confirmed {
+            if self.stop_for_rollback().is_err() {
                 // Without confirmed stopped writers, overwriting the live
                 // credential or workspace could race the desktop client.
                 rollback_failed = true;
@@ -3577,34 +3420,25 @@ impl<'a> AccountSwitch<'a> {
                     });
                     let expected = rejected_live.as_deref().or(published_live.as_deref());
                     let backup_verified =
-                        match (recovery_path.as_deref(), recovery_expected_sha.as_deref()) {
-                            (Some(path), Some(expected_sha)) => self
+                        match (recovery_path.as_deref(), recovery_plain.as_deref()) {
+                            (Some(path), Some(raw)) => self
                                 .io
                                 .read_recovery(self.store, path)
-                                .map(|bytes| raw_digest(&bytes) == expected_sha)
-                                .unwrap_or(false),
+                                .is_ok_and(|saved| saved == raw),
+                            (None, None) => !had_auth,
                             _ => false,
                         };
                     let rollback_ok = rejected_secured
-                        && match (had_auth, recovery_plain.as_ref()) {
-                            (true, Some(original)) => {
-                                backup_verified
-                                    && self
-                                        .io
-                                        .restore_live(
-                                            self.store,
-                                            Some(original),
-                                            expected,
-                                            live_times,
-                                        )
-                                        .is_ok()
-                            }
-                            (true, None) => false,
-                            (false, _) => self
-                                .io
-                                .restore_live(self.store, None, expected, None)
-                                .is_ok(),
-                        };
+                        && backup_verified
+                        && self
+                            .io
+                            .restore_live(
+                                self.store,
+                                recovery_plain.as_deref(),
+                                expected,
+                                live_times,
+                            )
+                            .is_ok();
                     if !rollback_ok {
                         rollback_failed = true;
                         recovery_needed = true;
@@ -3833,7 +3667,7 @@ pub fn restore_projects(
         }
     };
 
-    let desktop_was_running = match owner_switch.desktop_running() {
+    let writers = match owner_switch.pin_writers() {
         Ok(value) => value,
         Err(error) => {
             failure.code = "process_unavailable";
@@ -3841,6 +3675,7 @@ pub fn restore_projects(
             return Err(failure);
         }
     };
+    let desktop_was_running = writers.is_some();
     let workspace_times = io.file_times(&workspace_path).ok();
     let workspace_backup = store.recovery_dir().join(WORKSPACE_RECOVERY_FILE);
     if let Err(error) = io.assert_safe(&workspace_backup) {
@@ -3865,14 +3700,14 @@ pub fn restore_projects(
     let mut recovery_needed = false;
     let mut rollback_failed = false;
     let result = (|| -> Result<(), SwitchFailure> {
-        if desktop_was_running {
+        if let Some(check) = writers {
             if !process.can_stop_desktop(store.codex_home(), clock.now_unix()) {
                 return Err(SwitchFailure::new(
                     "desktop_busy",
                     "桌面端仍有任务运行或无法确认空闲",
                 ));
             }
-            if let Err(error) = process.stop_desktop() {
+            if let Err(error) = owner_switch.stop_writers(check) {
                 return Err(owner_switch.stop_failure(error, DEFAULT_DESKTOP_WAIT_MS));
             }
             app_stopped = true;
@@ -3953,19 +3788,7 @@ pub fn restore_projects(
     if let Err(mut error) = result {
         journal.remember(error.code);
         if app_stopped || workspace_changed {
-            let mut writers_confirmed = true;
-            match owner_switch.desktop_running() {
-                Ok(true) => {
-                    if process.stop_desktop().is_err() {
-                        writers_confirmed = false;
-                    }
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    writers_confirmed = false;
-                }
-            }
-            if !writers_confirmed {
+            if owner_switch.stop_for_rollback().is_err() {
                 rollback_failed = true;
                 recovery_needed = true;
             } else {

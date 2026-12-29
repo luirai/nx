@@ -29,7 +29,9 @@ mod windows;
 #[cfg(windows)]
 use crate::switch_timing::{ResumeDelay, SwitchTiming};
 #[cfg(windows)]
-pub(crate) use windows::{desktop_runtime, desktop_since, pin_standalone_cli, PinnedCli};
+pub(crate) use windows::{
+    desktop_runtime, desktop_since, pin_standalone_cli, writer_generations, PinnedCli,
+};
 #[cfg(not(windows))]
 pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
     false
@@ -473,13 +475,54 @@ pub(crate) struct CaptureAudit {
     events: Vec<(Json, &'static str)>,
     deadline: Option<std::time::Instant>,
     retry: bool,
+    origin: Option<(String, String)>,
+    pending: Vec<Json>,
 }
 impl CaptureAudit {
+    pub(crate) fn pin(&mut self, email: &str, key: &str) {
+        self.origin = Some((email.to_lowercase(), key.to_owned()));
+    }
     fn add(&mut self, id: &str, turn: &str, reason: &'static str) {
+        self.retry |= transient(reason);
         self.events.push((
             Json::object([("thread_id", id.into()), ("turn_id", turn.into())]),
             reason,
         ));
+    }
+    pub(crate) fn pending(&mut self, process: &dyn ProcessPort, stop: i64) -> Option<Vec<Json>> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for row in &mut self.pending {
+            let start = row.int_at("started_at")?;
+            let generations = process.desktop_writer_generations(
+                row.str_at("thread_id")?,
+                row.str_at("turn_id")?,
+                start,
+                row.str_at("failure_kind") == Some(INTERRUPTED),
+                deadline,
+            );
+            if generations.is_empty() {
+                return None;
+            }
+            row.set(
+                "desktop_generations",
+                Json::Array(
+                    generations
+                        .into_iter()
+                        .map(|(pid, birth)| {
+                            Json::object([
+                                ("pid", Json::Int(i64::from(pid))),
+                                ("birth_ms", Json::Int(birth)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+            row.set("desktop_proof", "pending_owner".into());
+            if row.str_at("failure_kind") == Some(INTERRUPTED) {
+                row.set("stop_at", Json::Int(stop));
+            }
+        }
+        Some(std::mem::take(&mut self.pending))
     }
     pub(crate) fn commit(
         &self,
@@ -490,10 +533,12 @@ impl CaptureAudit {
         restarted: bool,
     ) {
         for (key, reason) in &self.events {
-            let outcome = if *reason != "captured" {
+            let outcome = if transient(reason) {
+                wait(reason)
+            } else if *reason != "captured" {
                 skip(reason)
             } else if !restarted {
-                skip("desktop_not_restarted")
+                wait("desktop_not_restarted")
             } else if !rows.iter().any(|r| {
                 r.get("thread_id") == key.get("thread_id") && r.get("turn_id") == key.get("turn_id")
             }) {
@@ -514,6 +559,131 @@ impl CaptureAudit {
     }
 }
 
+fn transient(reason: &str) -> bool {
+    matches!(
+        reason,
+        "writer_missing"
+            | "writer_unavailable"
+            | "owner_unverified"
+            | "multiple_candidates"
+            | "ambiguous_writer"
+            | "zero_candidates"
+            | "pipe_open"
+            | "timeout"
+            | "host_unavailable"
+            | "latest_unavailable"
+            | "response_shape"
+    )
+}
+
+fn last_switch(store: &Store) -> Option<SwitchFact> {
+    let bytes = std::fs::read(store.data_dir().join("continuation.json")).ok()?;
+    SwitchFact::from_json(
+        Json::parse_bytes(&bytes)
+            .ok()?
+            .get("switches")?
+            .as_array()?
+            .last()?,
+    )
+    .ok()
+}
+
+fn target_matches(auth: &nx_vault::credential::CredentialFacts, f: &SwitchFact) -> bool {
+    auth.email.as_deref() == Some(&f.target)
+        && nx_vault::credential::live_credential(auth, &f.expected_account_key).is_ok()
+}
+
+// File identity detects replacements, ChangeTime also covers in-place rewrites
+// with restored last-write time. Neither is used as a login timestamp.
+#[cfg(windows)]
+type LoginFile = (nx_vault::FileIdentity, i64);
+#[cfg(windows)]
+fn login_file(file: &File) -> Option<LoginFile> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the open handle and writable FILE_BASIC_INFO outlive the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((nx_vault::file_identity(file).ok()?, info.ChangeTime))
+}
+#[cfg(not(windows))]
+type LoginFile = ();
+#[cfg(not(windows))]
+fn login_file(_: &File) -> Option<LoginFile> {
+    Some(())
+}
+
+// None means the published account has remained current. Once we see a
+// departure, even a return to that target needs its own observation.
+fn external_login_fence(
+    store: &Store,
+    operation: &str,
+    matches_target: bool,
+    auth: &nx_vault::credential::CredentialFacts,
+    file: Option<LoginFile>,
+    now: i64,
+) -> Option<i64> {
+    struct Observation {
+        home: PathBuf,
+        operation: String,
+        email: String,
+        key: String,
+        digest: String,
+        mtime_ns: u64,
+        file: Option<LoginFile>,
+        since: Option<i64>,
+    }
+    // Keep independent homes separate. Eviction requires a fresh observation.
+    static LAST: std::sync::Mutex<Vec<Observation>> = std::sync::Mutex::new(Vec::new());
+    let email = auth.email.as_deref().unwrap_or_default();
+    let key = auth.account_key.as_deref().unwrap_or_default();
+    let mut external = !matches_target;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = last.iter().position(|old| old.home == store.codex_home()) {
+        let old = &last[i];
+        if old.operation == operation {
+            let same_account = old.email.eq_ignore_ascii_case(email) && old.key == key;
+            external |= !same_account || old.since.is_some();
+            if same_account
+                && old.digest == auth.digest
+                && old.mtime_ns == auth.mtime_ns
+                && file.is_some()
+                && old.file == file
+            {
+                return old.since;
+            }
+        }
+        last.swap_remove(i);
+    } else if last.len() >= 32 {
+        last.remove(0);
+    }
+    // A token refresh alone cannot break continuity with a published target.
+    let since = external.then(|| now.saturating_mul(1000));
+    last.push(Observation {
+        home: store.codex_home().into(),
+        operation: operation.into(),
+        email: email.into(),
+        key: key.into(),
+        digest: auth.digest.clone(),
+        mtime_ns: auth.mtime_ns,
+        file,
+        since,
+    });
+    since
+}
+
 // One shared budget for all live turns, including discovery and bridge reads.
 // Never carry a positive result across passes: ownership or the latest turn can change.
 pub(crate) fn manual_capture(
@@ -526,6 +696,7 @@ pub(crate) fn manual_capture(
 ) -> Option<Vec<Json>> {
     let budget = std::time::Instant::now() + std::time::Duration::from_millis(2250);
     let start = clock.monotonic_ms();
+    let mut verified = Vec::new();
     for at in [0, 250, 750, 1250, 2000] {
         let delay = u64::saturating_sub(at, clock.monotonic_ms().saturating_sub(start));
         if delay > 0 {
@@ -534,17 +705,40 @@ pub(crate) fn manual_capture(
         if std::time::Instant::now() >= budget {
             break;
         }
-        *audit = CaptureAudit {
-            deadline: Some(budget),
-            ..Default::default()
-        };
+        audit.retry = false;
+        audit.deadline = Some(budget);
+        audit.events.retain(|(_, reason)| transient(reason));
+        let mut previous = std::mem::take(&mut audit.pending);
+        previous.append(&mut verified);
+        let first_event = audit.events.len();
         let mut rows = if enabled {
             capture_audited(true, store, process, clock.now_unix(), origin, audit)
         } else {
             Vec::new()
         };
         let now = clock.now_unix();
+        previous.extend(rows.iter().cloned());
         before_stop(store.codex_home(), &mut rows, now);
+        // A read gap is not evidence of completion. Keep only a candidate,
+        // never a prior positive, until latest + exact writer are rechecked.
+        for mut old in previous {
+            let id = old.str_at("thread_id")?;
+            let turn = old.str_at("turn_id")?;
+            let same =
+                |r: &Json| r.str_at("thread_id") == Some(id) && r.str_at("turn_id") == Some(turn);
+            if rows.iter().chain(&audit.pending).any(same)
+                || audit.events[first_event..]
+                    .iter()
+                    .any(|(r, reason)| same(r) && !transient(reason) && *reason != "captured")
+                || process.orca_submission(id, turn) == Some(true)
+                || latest(store.codex_home(), id).is_some_and(|v| !eligible(&old, &v))
+            {
+                continue;
+            }
+            audit.add(id, turn, "latest_unavailable");
+            old.remove("desktop_proof");
+            audit.pending.push(old);
+        }
         let live = rows
             .iter()
             .any(|r| r.str_at("failure_kind") == Some(INTERRUPTED));
@@ -558,6 +752,7 @@ pub(crate) fn manual_capture(
         if ready {
             return Some(rows);
         }
+        verified = rows;
         if !enabled
             || audit
                 .events
@@ -567,7 +762,7 @@ pub(crate) fn manual_capture(
             break;
         }
     }
-    None
+    Some(verified)
 }
 
 pub(crate) fn capture_audited(
@@ -578,9 +773,33 @@ pub(crate) fn capture_audited(
     origin: &str,
     audit: &mut CaptureAudit,
 ) -> Vec<Json> {
-    let Some(auth) = credential_facts(store.auth_path()).filter(|a| a.digest == origin) else {
+    let Some((auth, file)) =
+        nx_vault::credential::credential_facts_with(store.auth_path(), login_file)
+    else {
         return vec![];
     };
+    let (Some(email), Some(key)) = (auth.email.as_deref(), auth.account_key.as_deref()) else {
+        return vec![];
+    };
+    if nx_vault::credential::live_credential(&auth, key).is_err() {
+        return vec![];
+    }
+    let previous = last_switch(store);
+    let prior = previous.as_ref().filter(|f| target_matches(&auth, f));
+    let operation = previous.as_ref().map_or("", |f| f.operation_id.as_str());
+    // Even a different identity rejected by a pinned retry breaks continuity.
+    let observed = external_login_fence(store, operation, prior.is_some(), &auth, file, now);
+    if let Some((expected, expected_key)) = &audit.origin {
+        if !expected.eq_ignore_ascii_case(email) || expected_key != key {
+            return vec![];
+        }
+    } else if auth.digest == origin || prior.is_some_and(|f| f.target_auth_sha == origin) {
+        audit.pin(email, key);
+    } else {
+        return vec![];
+    }
+    let published = previous.as_ref().map_or(0, |f| f.commit_fence);
+    let fence = published.max(observed.unwrap_or(0));
     let home = store.codex_home();
     let Some(history) = database(home, "thread_history_") else {
         return vec![];
@@ -596,9 +815,7 @@ pub(crate) fn capture_audited(
             SqlValue::Integer(now),
             SqlValue::Integer(i64::from(manual)),
             SqlValue::Integer(if manual {
-                process
-                    .desktop_started_at()
-                    .unwrap_or(auth.mtime_ms() / 1000)
+                process.desktop_started_at().unwrap_or(published / 1000)
             } else {
                 now
             }),
@@ -685,6 +902,16 @@ pub(crate) fn capture_audited(
                 audit.add(id, &turn, reason);
                 None
             };
+            // On the first switch only a live turn can rely on the live writer
+            // checks alone. A pre-observation failure is indistinguishable from
+            // one under another account with a restored mtime, so skip both.
+            // After an external login even a live writer cannot prove account.
+            if observed.is_some()
+                && (!running || previous.is_some())
+                && (auth.mtime_ms() == 0 || start <= fence.max(auth.mtime_ms()) / 1000)
+            {
+                return reject("origin_changed");
+            }
             if !running {
                 if !quota || status != "failed" || start > end {
                     return reject("not_limit_failure");
@@ -692,7 +919,7 @@ pub(crate) fn capture_audited(
                 if !(now - WINDOW..=now).contains(&end) {
                     return reject("expired");
                 }
-                if start < auth.mtime_ms() / 1000 {
+                if start < fence / 1000 {
                     return reject("origin_changed");
                 }
             }
@@ -721,31 +948,44 @@ pub(crate) fn capture_audited(
                     }
                 }
             }
-            let writer = match writer_pid(writers.as_deref()) {
-                Ok(pid) => pid,
-                Err(reason) => return reject(reason),
-            };
-            let values = writers?;
-            if running {
-                if let Err(reason) = process.desktop_turn_live(
-                    id,
-                    &turn,
-                    Some(writer),
-                    start,
-                    deadline.unwrap_or_else(bridge_deadline),
-                ) {
-                    if reason == "orca_owner" {
-                        return None;
-                    }
+            let verified = writer_pid(writers.as_deref()).and_then(|writer| {
+                if running {
+                    process
+                        .desktop_turn_live(
+                            id,
+                            &turn,
+                            Some(writer),
+                            start,
+                            deadline.unwrap_or_else(bridge_deadline),
+                        )
+                        .map_err(|reason| match reason {
+                            "turn_inactive"
+                            | "orca_owner"
+                            | "writer_process_mismatch"
+                            | "writer_generation_mismatch"
+                            | "writer_conflict"
+                            | "writer_invalid" => reason,
+                            other if transient(other) => other,
+                            _ => "latest_unavailable",
+                        })
+                } else {
+                    process
+                        .desktop_turn_owner(writer, start, id, &turn)
+                        .then_some(())
+                        .ok_or("owner_unverified")
+                }
+            });
+            if let Err(reason) = verified {
+                if reason == "orca_owner" {
+                    return None;
+                }
+                if cross_host || !transient(reason) {
                     return reject(reason);
                 }
-            } else if !process.desktop_turn_owner(writer, start, id, &turn) {
-                return reject("owner_unverified");
             }
-            audit.add(id, &turn, "captured");
             let mut row = Json::object([
                 ("thread_id", Json::from(id)),
-                ("turn_id", Json::from(turn)),
+                ("turn_id", Json::from(&turn)),
                 ("started_at", Json::Int(start)),
                 ("completed_at", Json::Int(end)),
                 ("detected_at", Json::Int(now)),
@@ -755,11 +995,11 @@ pub(crate) fn capture_audited(
                 ),
                 ("route", Json::from("desktop")),
                 ("channel", Json::from("desktop")),
-                ("desktop_proof", Json::from("submission_process_v1")),
+                ("origin_account_key", Json::from(key)),
+                ("origin_email", Json::from(email)),
                 ("origin_auth_sha", Json::from(origin)),
             ]);
-            row.set("desktop_writer_sha", message_sha(&values[0]).into());
-            row.set("desktop_origin_fence", Json::Int(auth.mtime_ms()));
+            row.set("desktop_origin_fence", Json::Int(fence));
             if let Some(goal) = goal {
                 row.set("desktop_goal", goal.into());
             }
@@ -775,6 +1015,17 @@ pub(crate) fn capture_audited(
                 row.set("desktop_cwd", cwd.into());
                 row.set("desktop_rollout", epoch.into());
             }
+            if let Err(reason) = verified {
+                audit.add(id, &turn, reason);
+                if let Some([writer]) = writers.as_deref() {
+                    row.set("desktop_writer_sha", message_sha(writer).into());
+                }
+                audit.pending.push(row);
+                return None;
+            }
+            audit.add(id, &turn, "captured");
+            row.set("desktop_proof", "submission_process_v1".into());
+            row.set("desktop_writer_sha", message_sha(&writers?[0]).into());
             Some(row)
         })
         .collect()
@@ -988,7 +1239,8 @@ pub(crate) fn same_handoff(rows: &[Json], allowed: &[Json]) -> bool {
                     "desktop_goal",
                     "desktop_cwd",
                     "desktop_rollout",
-                    "origin_auth_sha",
+                    "origin_account_key",
+                    "origin_email",
                 ]
                 .iter()
                 .all(|key| old.get(key) == row.get(key))
@@ -1035,7 +1287,21 @@ fn bind_one(
     if !matches!(row.str_at("route"), Some("desktop" | "cli")) {
         return ("delegated_other_host", "other_route");
     }
-    if row.str_at("origin_auth_sha") != Some(&fact.origin_auth_sha) {
+    let prior = SwitchFact::from_switches(data);
+    let stable_origin = match prior.as_slice() {
+        [.., previous, current] => {
+            current.operation_id == fact.operation_id
+                && previous.target == fact.origin
+                && row.str_at("origin_account_key") == Some(&previous.expected_account_key)
+                && row.int_at("desktop_origin_fence") == Some(previous.commit_fence)
+        }
+        _ => false,
+    };
+    if row
+        .str_at("origin_email")
+        .is_some_and(|email| !email.eq_ignore_ascii_case(&fact.origin))
+        || (!stable_origin && row.str_at("origin_auth_sha") != Some(&fact.origin_auth_sha))
+    {
         return skip("origin_changed");
     }
     if restricted(row) {
@@ -1092,7 +1358,9 @@ fn bind_one(
         next.set("desktop_switch", Json::from(&fact.operation_id));
     }
     ready_account(&mut next, fact, now);
-    let outcome = if !desktop {
+    let outcome = if row.str_at("desktop_proof") == Some("pending_owner") {
+        wait("owner_unverified")
+    } else if !desktop {
         ("delegated_other_host", "cli")
     } else if next.get("desktop_predecessor").is_some() {
         ("queued", "verify_predecessor")
@@ -1228,7 +1496,18 @@ pub(crate) fn shadow_probe(
     caller: Option<&str>,
     cut: &nx_continuation::machine::Cut,
 ) -> nx_continuation::machine::ChannelCapability {
-    let Ok(mut pipe) = windows::Pipe::discover_until(commit, bridge_deadline(), None) else {
+    let Ok(mut pipe) = windows::Pipe::discover(
+        commit,
+        bridge_deadline(),
+        None,
+        None,
+        windows::Probe::Target {
+            source: caller.unwrap_or(&cut.target.provider_thread),
+            thread: &cut.target.provider_thread,
+            turn: &cut.old_turn,
+            check: Check::Quota,
+        },
+    ) else {
         return Default::default();
     };
     let (command, parameters) = bridge_capability(pipe.catalog());
@@ -1316,14 +1595,26 @@ pub(crate) fn live_on_bridge(
     started: i64,
     deadline: std::time::Instant,
 ) -> Result<(), &'static str> {
-    let mut pipe = windows::Pipe::discover_until(0, deadline, writer.map(|pid| (pid, started)))?;
+    windows::Pipe::discover(
+        0,
+        deadline,
+        writer.map(|pid| (pid, started)),
+        None,
+        windows::Probe::Target {
+            source: id,
+            thread: id,
+            turn,
+            check: Check::Running,
+        },
+    )?;
     match orca_submission(reader, id, turn) {
         Some(true) => return Err("orca_owner"),
         None => return Err("host_unavailable"),
         Some(false) => {}
     }
-    check_state(&mut pipe, id, id, turn, Check::Running)
+    Ok(())
 }
+#[derive(Clone, Copy)]
 enum Check {
     Running,
     Restart,
@@ -1920,12 +2211,15 @@ fn caller(
 }
 
 fn matches_switch(row: &Json, f: &SwitchFact) -> bool {
+    row.str_at("desktop_proof") == Some("submission_process_v1") && matches_binding(row, f)
+}
+
+fn matches_binding(row: &Json, f: &SwitchFact) -> bool {
     f.enabled
         && (!f.balance || f.desktop_handoff(row))
         && f.origin != f.target
         && !f.operation_id.is_empty()
         && row.str_at("route") == Some("desktop")
-        && row.str_at("desktop_proof") == Some("submission_process_v1")
         && (row.str_at("failure_kind") == Some("usage_limit")
             || (row.str_at("failure_kind") == Some(INTERRUPTED)
                 && (matches!(f.source.as_str(), "manual" | "relay") || f.desktop_handoff(row))
@@ -1971,11 +2265,14 @@ pub(super) fn guard(
         && crate::service::bot_resume::read_settings(store).as_ref() == Some(settings)
         && settings.bool_at("task_continuation") == Some(true)
         && !crate::account_switch::journal_requires_recovery(store).unwrap_or(true)
-        && credential_facts(store.auth_path()).is_some_and(|a| {
-            a.digest == f.target_auth_sha
-                && a.mtime_ms() == f.commit_fence
-                && a.email.as_deref() == Some(&f.target)
-                && a.account_key.as_deref() == Some(&f.expected_account_key)
+        && credential_facts(store.auth_path()).is_some_and(|a| target_matches(&a, f))
+        && last_switch(store).is_some_and(|last| {
+            last.enabled
+                && !f.operation_id.is_empty()
+                && last.operation_id == f.operation_id
+                && last.commit_fence == f.commit_fence
+                && last.expected_account_key == f.expected_account_key
+                && last.target == f.target
         })
 }
 
@@ -2658,6 +2955,46 @@ fn uncertain() -> Json {
 }
 
 #[cfg(windows)]
+fn retry_owner(home: &Path, row: &Json, process: &dyn ProcessPort) -> Result<Json, &'static str> {
+    let id = row.str_at("thread_id").ok_or("invalid_thread")?;
+    let turn = row.str_at("turn_id").ok_or("invalid_turn")?;
+    let current = latest(home, id).ok_or("history_missing")?;
+    if !eligible(row, &current) || process.orca_submission(id, turn) != Some(false) {
+        return Err("turn_changed");
+    }
+    // Only an original submission can prove ownership. Never consult a
+    // replacement process (possibly with the same PID) after shutdown.
+    let end = row.int_at("stop_at").unwrap_or(current.3);
+    let writers =
+        exec::exact_writers(home, id, turn, current.2, end).ok_or("writer_unavailable")?;
+    let pid = writer_pid(Some(&writers))?;
+    let digest = message_sha(&writers[0]);
+    let generations = row
+        .get("desktop_generations")
+        .and_then(Json::as_array)
+        .ok_or("owner_unverified")?;
+    if row
+        .str_at("desktop_writer_sha")
+        .is_some_and(|sha| sha != digest)
+        || generations
+            .iter()
+            .filter(|g| {
+                g.int_at("pid") == Some(i64::from(pid))
+                    && g.int_at("birth_ms")
+                        .is_some_and(|ms| ms > 0 && ms / 1000 <= current.2)
+            })
+            .count()
+            != 1
+    {
+        return Err("owner_unverified");
+    }
+    Ok(Json::object([
+        ("desktop_proof", "submission_process_v1".into()),
+        ("desktop_writer_sha", digest.into()),
+    ]))
+}
+
+#[cfg(windows)]
 pub(crate) fn poll(
     store: &Store,
     reader: &OrcaRead,
@@ -2672,9 +3009,29 @@ pub(crate) fn poll(
         &crate::ports::SystemClock,
         windows::bridge_writer,
         |ctx, ledger, row, now| {
+            let Some(id) = row.str_at("thread_id") else {
+                return skip("invalid_thread");
+            };
+            let Some(source) = caller(store.codex_home(), settings, id, ledger) else {
+                return wait("caller_unavailable");
+            };
             ctx.connect(ledger, row, now, |until| {
-                let pipe =
-                    windows::Pipe::discover(ctx.fact.commit_fence, until, None, Some(cancelled))?;
+                let pipe = windows::Pipe::discover(
+                    ctx.fact.commit_fence,
+                    until,
+                    None,
+                    Some(cancelled),
+                    windows::Probe::Target {
+                        source: &source,
+                        thread: id,
+                        turn: row.str_at("turn_id").ok_or("invalid_turn")?,
+                        check: if row.str_at("failure_kind") == Some(INTERRUPTED) {
+                            Check::Restart
+                        } else {
+                            Check::Quota
+                        },
+                    },
+                )?;
                 let generation = pipe.generation();
                 Ok((pipe, generation))
             })
@@ -2759,7 +3116,8 @@ fn poll_with(
             record(skip("cancelled"));
             continue;
         }
-        if row.str_at("desktop_proof") != Some("submission_process_v1") {
+        let pending_owner = row.str_at("desktop_proof") == Some("pending_owner");
+        if !pending_owner && row.str_at("desktop_proof") != Some("submission_process_v1") {
             record(skip("missing_proof"));
             continue;
         }
@@ -2785,7 +3143,7 @@ fn poll_with(
             record(skip("inactive_work"));
             continue;
         }
-        if state == Some("queued") && !matches_switch(&row, fact) {
+        if state == Some("queued") && !matches_binding(&row, fact) {
             record(skip(if restricted(&row) {
                 "restricted"
             } else {
@@ -2804,7 +3162,7 @@ fn poll_with(
             }
             continue;
         }
-        let Some(bound) = facts.iter().rev().find(|f| matches_switch(&row, f)) else {
+        let Some(bound) = facts.iter().rev().find(|f| matches_binding(&row, f)) else {
             record(skip("unbound_switch"));
             continue;
         };
@@ -2877,7 +3235,17 @@ fn poll_with(
             continue;
         }
         if state == Some("queued") && current.is_some() && guard(store, fact, settings, cancelled) {
-            record(dispatch(&ctx, &mut ledger, &row, now));
+            if pending_owner {
+                match retry_owner(store.codex_home(), &row, &crate::ports::NativeProcess) {
+                    Ok(proof) => {
+                        update(&mut ledger, &row, proof, now);
+                        record(("captured", "owner_verified"));
+                    }
+                    Err(reason) => record(wait(reason)),
+                }
+            } else {
+                record(dispatch(&ctx, &mut ledger, &row, now));
+            }
         } else {
             record(wait(if state != Some("queued") {
                 "awaiting_receipt"
@@ -2940,7 +3308,7 @@ fn review_attempt(
     let until = (fact.commit_fence / 1000).saturating_add(WINDOW);
     let same_generation = || {
         credential_facts(store.auth_path())
-            .is_some_and(|a| a.digest == fact.target_auth_sha && a.mtime_ms() == fact.commit_fence)
+            .is_some_and(|a| target_matches(&a, fact) && facts.last() == Some(fact))
     };
     // Reopening may supply delayed evidence, never another dispatch window.
     // Keep the original cut and account, including the exact commit fence.
@@ -3716,6 +4084,8 @@ pub(crate) mod tests {
         let mut fact = SwitchFact::from_switches(&ledger.data).remove(0);
         fact.commit_fence = auth.mtime_ms();
         fact.target_auth_sha = auth.digest.clone();
+        fact.target = auth.email.clone().unwrap();
+        fact.expected_account_key = auth.account_key.clone().unwrap();
         fact.switch_at = base as f64;
         let source = "dddddddd-1111-2222-3333-444444444444";
         let threads = [
@@ -4213,6 +4583,278 @@ pub(crate) mod tests {
             assert!(fixture.reserve(&mut fixture.open()).is_none());
         }
     }
+    #[test]
+    #[cfg(windows)]
+    fn ultra_cut1_late_log_uses_pre_stop_generation_even_when_last_host_probe_is_missing() {
+        use crate::ports::{FakeClock, PortError};
+        struct Desktop(std::cell::Cell<usize>);
+        impl ProcessPort for Desktop {
+            fn running_names(&self) -> Result<Vec<String>, PortError> {
+                Ok(vec![])
+            }
+            fn chatgpt_running(&self) -> Result<bool, PortError> {
+                Ok(true)
+            }
+            fn desktop_turn_owner(&self, _: u32, _: i64, _: &str, _: &str) -> bool {
+                panic!("original PID has exited")
+            }
+            fn orca_submission(&self, _: &str, _: &str) -> Option<bool> {
+                self.0.set(self.0.get() + 1);
+                (self.0.get() < 5).then_some(false)
+            }
+            fn desktop_writer_generations(
+                &self,
+                _: &str,
+                _: &str,
+                _: i64,
+                _: bool,
+                _: Instant,
+            ) -> Vec<(u32, i64)> {
+                vec![(42, 980_000)]
+            }
+        }
+        let f = crate::continuation_exec::tests::Fixture::new(Host::ChatGptDesktop);
+        let home = f.folder.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::new(&f.folder, &home).unwrap();
+        store.ensure_layout().unwrap();
+        let claims =
+            nx_vault::base64::encode_url_nopad(br#"{"email":"new@example.invalid","sub":"new"}"#);
+        store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"two","access_token":"new"}}}}"#).as_bytes()).unwrap();
+        let login = |at| {
+            File::options()
+                .write(true)
+                .open(store.auth_path())
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(at))
+                .unwrap()
+        };
+        login(990_000);
+        let origin = credential_facts(store.auth_path()).unwrap();
+        // The external login precedes the delayed writer's turn.
+        assert!(capture(
+            &store,
+            &Desktop(std::cell::Cell::new(0)),
+            995,
+            &origin.digest
+        )
+        .is_empty());
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        let turn = "bbbbbbbb-1111-2222-3333-444444444444";
+        sql(&home,"state_5.sqlite",&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source); INSERT INTO threads VALUES('{id}','Codex Desktop',0,NULL,NULL,NULL,'user','vscode')"));
+        sql(&home,"thread_history_1.sqlite",&format!("CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id); INSERT INTO thread_turns VALUES('{id}','{turn}',1000,NULL,NULL,'inProgress',1,'{turn}')"));
+        sql(
+            &home,
+            "logs_2.sqlite",
+            "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+        );
+        let desktop = Desktop(std::cell::Cell::new(0));
+        let mut audit = CaptureAudit::default();
+        assert!(manual_capture(
+            &store,
+            &desktop,
+            &FakeClock::new(1010),
+            &origin.digest,
+            true,
+            &mut audit
+        )
+        .unwrap()
+        .is_empty());
+        assert!(desktop.0.get() >= 5);
+        let mut pending = audit.pending(&desktop, 1012).unwrap();
+        assert_eq!(pending.len(), 1);
+        let row = pending.pop().unwrap();
+        // The original process is gone before its submission log is flushed.
+        sql(
+            &home,
+            "logs_2.sqlite",
+            &format!(
+                r#"INSERT INTO logs VALUES('{id}',1001,'codex_core::session::turn','submission.id="{turn}"','pid:42:{id}')"#
+            ),
+        );
+        desktop.0.set(0);
+        let proof = retry_owner(&home, &row, &desktop).unwrap();
+        assert_eq!(proof.str_at("desktop_proof"), Some("submission_process_v1"));
+        let mut reused = row.clone();
+        reused.set(
+            "desktop_generations",
+            Json::Array(vec![Json::object([
+                ("pid", Json::Int(42)),
+                ("birth_ms", Json::Int(1_005_000)),
+            ])]),
+        );
+        assert_eq!(
+            retry_owner(&home, &reused, &desktop),
+            Err("owner_unverified")
+        );
+        // External login into this same desktop cannot inherit a recent
+        // failure from the previous target, even within the boundary second.
+        sql(
+            &home,
+            "thread_history_1.sqlite",
+            r#"UPDATE thread_turns SET completed_at=1004,status='failed',error_json='{"codexErrorInfo":"usageLimitExceeded"}'"#,
+        );
+        for stamp in [1_000_500, 1_005_000] {
+            login(stamp);
+            let mut audit = CaptureAudit::default();
+            desktop.0.set(0);
+            assert!(
+                capture_audited(false, &store, &desktop, 1010, &origin.digest, &mut audit)
+                    .is_empty()
+            );
+            assert!(audit.events.iter().any(|(_, r)| *r == "origin_changed"));
+            assert!(audit.pending.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ultra_cut1_capture_retries_missing_writer_and_checks_stable_identity() {
+        use crate::ports::{FakeClock, PortError};
+        struct Desktop;
+        impl ProcessPort for Desktop {
+            fn desktop_turn_owner(&self, pid: u32, _: i64, _: &str, _: &str) -> bool {
+                pid == 42
+            }
+            fn running_names(&self) -> Result<Vec<String>, PortError> {
+                Ok(vec![])
+            }
+            fn chatgpt_running(&self) -> Result<bool, PortError> {
+                Ok(true)
+            }
+        }
+        let f = crate::continuation_exec::tests::Fixture::new(Host::ChatGptDesktop);
+        let home = f.folder.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::new(&f.folder, &home).unwrap();
+        store.ensure_layout().unwrap();
+        let claims = nx_vault::base64::encode_url_nopad(
+            br#"{"email":"test@example.invalid","sub":"fixture"}"#,
+        );
+        let write = |token: &str, ws: &str| {
+            store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{ws}","access_token":"{token}"}}}}"#).as_bytes()).unwrap();
+            File::options()
+                .write(true)
+                .open(store.auth_path())
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(990))
+                .unwrap();
+        };
+        write("old", "one");
+        let origin = credential_facts(store.auth_path()).unwrap();
+        // This fixture exercises a refresh of the published identity. An
+        // unrelated switch plus an old file timestamp cannot establish that.
+        let mut ledger = f.open();
+        let mut fact = SwitchFact::from_switches(&ledger.data).remove(0);
+        fact.target = origin.email.clone().unwrap();
+        fact.expected_account_key = origin.account_key.clone().unwrap();
+        fact.target_auth_sha = origin.digest.clone();
+        ledger
+            .transaction(10., |l| {
+                l.data.set("switches", Json::Array(vec![fact.to_json()]));
+                Ok(())
+            })
+            .unwrap();
+        drop(ledger);
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        let turn = "bbbbbbbb-1111-2222-3333-444444444444";
+        sql(&home,"state_5.sqlite",&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source); INSERT INTO threads VALUES('{id}','Codex Desktop',0,NULL,NULL,NULL,'user','vscode')"));
+        sql(
+            &home,
+            "thread_history_1.sqlite",
+            &format!(
+                r#"CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);
+         INSERT INTO thread_turns VALUES('{id}','{turn}',1000,4600,'{{"codexErrorInfo":"usageLimitExceeded"}}','failed',1,'{turn}')"#
+            ),
+        );
+        sql(
+            &home,
+            "logs_2.sqlite",
+            "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+        );
+        let mut audit = CaptureAudit::default();
+        assert!(
+            capture_audited(false, &store, &Desktop, 4601, &origin.digest, &mut audit).is_empty()
+        );
+        assert!(audit.retry);
+        let mut data = f.open().data.clone();
+        audit.commit(&mut data, &[], &fact, 4601., true);
+        let event = &data.get("local_decisions").unwrap().as_array().unwrap()[0];
+        assert_eq!(event.str_at("reason"), Some("writer_missing"));
+        assert_eq!(event.str_at("result"), Some("pending_verify"));
+        sql(
+            &home,
+            "logs_2.sqlite",
+            &format!(
+                r#"INSERT INTO logs VALUES('{id}',1001,'codex_core::session::turn','submission.id="{turn}"','pid:42:{id}')"#
+            ),
+        );
+        write("rotated", "one");
+        let rows = manual_capture(
+            &store,
+            &Desktop,
+            &FakeClock::new(4603),
+            &origin.digest,
+            true,
+            &mut audit,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].str_at("turn_id"), Some(turn));
+        write("other", "two");
+        assert!(
+            capture_audited(false, &store, &Desktop, 4604, &origin.digest, &mut audit).is_empty()
+        );
+    }
+
+    #[test]
+    fn ultra_cut1_guard_rechecks_identity_and_latest_operation() {
+        let f = crate::continuation_exec::tests::Fixture::new(Host::ChatGptDesktop);
+        let home = f.folder.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Store::new(&f.folder, &home).unwrap();
+        store.ensure_layout().unwrap();
+        std::fs::write(
+            store.state_path(),
+            br#"{"settings":{"task_continuation":true}}"#,
+        )
+        .unwrap();
+        let settings = crate::service::bot_resume::read_settings(&store).unwrap();
+        let claims = nx_vault::base64::encode_url_nopad(
+            br#"{"email":"test@example.invalid","sub":"fixture"}"#,
+        );
+        let write = |token: &str, ws: &str| {
+            store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{ws}","access_token":"{token}"}}}}"#).as_bytes()).unwrap()
+        };
+        write("old", "one");
+        let auth = credential_facts(store.auth_path()).unwrap();
+        let mut fact = SwitchFact::from_switches(&f.open().data).remove(0);
+        fact.expected_account_key = auth.account_key.unwrap();
+        fact.target = auth.email.unwrap();
+        fact.target_auth_sha = auth.digest;
+        fact.enabled = true;
+        let mut ledger = ContinuationStore::open(store.data_dir(), 10.).unwrap();
+        ledger
+            .transaction(10., |l| {
+                l.data.set("switches", Json::Array(vec![fact.to_json()]));
+                Ok(())
+            })
+            .unwrap();
+        let allowed = |f| guard(&store, f, &settings, &AtomicBool::new(false));
+        write("new", "one");
+        assert!(allowed(&fact));
+        let mut stale = fact.clone();
+        stale.operation_id.push('x');
+        assert!(!allowed(&stale));
+        write("new", "two");
+        assert!(!allowed(&fact));
+        let changed = nx_vault::base64::encode_url_nopad(
+            br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"two"}}"#,
+        );
+        write(&format!("e30.{changed}.fixture"), "one");
+        assert!(!allowed(&fact));
+    }
+
     #[test]
     fn writer_diagnostics_distinguish_unavailable_missing_invalid_and_conflicting() {
         assert_eq!(writer_pid(None), Err("writer_unavailable"));

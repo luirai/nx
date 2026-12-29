@@ -261,10 +261,13 @@ impl Bridge for TimedPipe<'_> {
 }
 
 fn auth(store: &Store, key: &str, at: i64) -> CredentialFacts {
+    auth_token(store, key, "fixture", at)
+}
+fn auth_token(store: &Store, key: &str, token: &str, at: i64) -> CredentialFacts {
     let claims = nx_vault::base64::encode_url_nopad(
         format!(r#"{{"email":"{key}@example.invalid","sub":"{key}"}}"#).as_bytes(),
     );
-    store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{key}","access_token":"fixture"}}}}"#).as_bytes()).unwrap();
+    store.write_live_raw(format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{key}","access_token":"{token}"}}}}"#).as_bytes()).unwrap();
     File::options()
         .write(true)
         .open(store.auth_path())
@@ -328,6 +331,176 @@ fn writer(home: &Path, turn: &str, at: i64, pid: u32) {
         ),
     );
 }
+
+fn login_fixture(published_at: Option<i64>) -> (Fixture, Store) {
+    let f = Fixture::new(Host::ChatGptDesktop);
+    let home = f.folder.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let store = Store::new(&f.folder, &home).unwrap();
+    store.ensure_layout().unwrap();
+    f.open()
+        .transaction(BASE as f64, |l| {
+            l.data.set("work", Json::Object(vec![]));
+            l.data.set("switches", Json::Array(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    if let Some(at) = published_at {
+        let old = auth(&store, "old", at - 10);
+        let fact = commit(
+            &store,
+            &old,
+            &[],
+            at,
+            "manual",
+            "a",
+            &CaptureAudit::default(),
+        );
+        assert_eq!(fact.commit_fence, at * 1000);
+    }
+    assert_eq!(last_switch(&store).is_some(), published_at.is_some());
+    (f, store)
+}
+
+fn login_turn(store: &Store, start: i64, running: bool) {
+    let home = store.codex_home();
+    sql(
+        home,
+        "state_5.sqlite",
+        &format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
+            INSERT INTO threads VALUES('{ID}','Codex Desktop',0,NULL,NULL,NULL,'user','vscode')"),
+    );
+    sql(
+        home,
+        HISTORY,
+        &format!("CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status,error_json);
+            INSERT INTO thread_turns VALUES('{ID}','{A}',1,{start},NULL,'{A}','inProgress',NULL)"),
+    );
+    if !running {
+        sql(
+            home,
+            HISTORY,
+            r#"UPDATE thread_turns SET completed_at=started_at+1,status='failed',error_json='{"codexErrorInfo":"usageLimitExceeded"}'"#,
+        );
+    }
+    sql(
+        home,
+        LOGS,
+        "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+    );
+    writer(home, A, start, 42);
+}
+
+fn check_login_capture(store: &Store, now: i64, accepted: bool) {
+    let mut audit = CaptureAudit::default();
+    let live = credential_facts(store.auth_path()).unwrap();
+    let rows = capture_audited(true, store, &Desktop, now, &live.digest, &mut audit);
+    assert!(audit.pending.is_empty());
+    if accepted {
+        assert_eq!(rows.len(), 1, "{:?}", audit.events);
+        assert_eq!(rows[0].str_at("turn_id"), Some(A));
+    } else {
+        assert!(rows.is_empty());
+        assert!(audit
+            .events
+            .iter()
+            .any(|(row, reason)| row.str_at("turn_id") == Some(A) && *reason == "origin_changed"));
+    }
+}
+
+#[test]
+fn r5_each_credential_change_invalidates_the_observation() {
+    let (_f, store) = login_fixture(None);
+    let mut b = auth(&store, "b", BASE);
+    let (id, change) = login_file(&File::open(store.auth_path()).unwrap()).unwrap();
+    let observe = |facts: &CredentialFacts, stamp, offset| {
+        external_login_fence(&store, "", false, facts, Some((id, stamp)), BASE + offset)
+    };
+    // Keep file identity constant so replacement alone cannot mask a missing check.
+    assert_eq!(observe(&b, change, 1), Some((BASE + 1) * 1000));
+    assert_eq!(observe(&b, change, 2), Some((BASE + 1) * 1000));
+    b.digest = "1".repeat(64);
+    assert_eq!(observe(&b, change, 3), Some((BASE + 3) * 1000));
+    b.mtime_ns += 100;
+    assert_eq!(observe(&b, change, 4), Some((BASE + 4) * 1000));
+    assert_eq!(observe(&b, change + 1, 5), Some((BASE + 5) * 1000));
+}
+
+#[test]
+fn r5_restored_login_cannot_inherit_intervening_failure() {
+    for published_at in [Some(BASE), None] {
+        for (token, stamp) in [("new", BASE), ("fixture", BASE + 1), ("fixture", BASE)] {
+            let (_f, store) = login_fixture(published_at);
+            let b = auth(&store, "b", BASE);
+            assert!(capture(&store, &Desktop, BASE + 3, &b.digest).is_empty());
+            auth(&store, "d", BASE + 4);
+            login_turn(&store, BASE + 4, false);
+            // No capture saw D. Even a byte-identical replacement can preserve mtime.
+            auth_token(&store, "b", token, stamp);
+            check_login_capture(&store, BASE + 6, false);
+        }
+    }
+}
+
+#[test]
+fn r5_external_login_rejects_running_turn_with_old_or_unknown_mtime() {
+    for stamp in [BASE, 0] {
+        let (_f, store) = login_fixture(Some(BASE));
+        login_turn(&store, BASE + 1, true);
+        auth(&store, "b", stamp);
+        check_login_capture(&store, BASE + 2, false);
+    }
+    let (_f, store) = login_fixture(Some(BASE));
+    let b = auth(&store, "b", 0);
+    capture(&store, &Desktop, BASE + 3, &b.digest);
+    login_turn(&store, BASE + 4, true);
+    check_login_capture(&store, BASE + 5, false);
+}
+
+#[test]
+fn r5_unchanged_observation_allows_later_turns_only() {
+    for (published_at, running) in [(Some(BASE), true), (Some(BASE), false), (None, false)] {
+        for offset in [3, 4] {
+            let (_f, store) = login_fixture(published_at);
+            let b = auth(&store, "b", BASE);
+            capture(&store, &Desktop, BASE + 3, &b.digest);
+            login_turn(&store, BASE + offset, running);
+            check_login_capture(&store, BASE + 5, offset > 3);
+        }
+    }
+}
+
+#[test]
+fn r5_first_failure_without_observation_is_ambiguous() {
+    let (_f, store) = login_fixture(None);
+    auth(&store, "a", BASE);
+    login_turn(&store, BASE + 1, false);
+    check_login_capture(&store, BASE + 3, false);
+}
+
+#[test]
+fn r5_published_account_refresh_keeps_live_turn() {
+    let (_f, store) = login_fixture(Some(BASE));
+    let a = credential_facts(store.auth_path()).unwrap();
+    capture(&store, &Desktop, BASE + 1, &a.digest);
+    login_turn(&store, BASE + 2, true);
+    let refreshed = auth_token(&store, "a", "refreshed", BASE + 3);
+    assert_ne!(refreshed.digest, a.digest);
+    assert_ne!(refreshed.mtime_ns, a.mtime_ns);
+    check_login_capture(&store, BASE + 4, true);
+}
+
+#[test]
+fn r5_observed_departure_breaks_published_continuity() {
+    let (_f, store) = login_fixture(Some(BASE));
+    let d = auth(&store, "d", BASE + 2);
+    capture(&store, &Desktop, BASE + 3, &d.digest);
+    login_turn(&store, BASE + 4, true);
+    auth(&store, "a", BASE);
+    check_login_capture(&store, BASE + 5, false);
+    check_login_capture(&store, BASE + 6, false);
+}
+
 fn replay(legacy: bool, mode: &str) {
     replay_hosts(legacy, mode, Schema::Conditional, Schema::Conditional)
 }
@@ -1700,12 +1873,9 @@ fn pending_turn_rejects_different_recipient_after_300_seconds() {
 
 #[test]
 fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
-    let fixture = Fixture::new(Host::ChatGptDesktop);
+    let (fixture, store) = login_fixture(Some(BASE - 100));
     let home = fixture.folder.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let store = Store::new(&fixture.folder, &home).unwrap();
-    store.ensure_layout().unwrap();
-    let origin = auth(&store, "one", BASE - 100);
+    let origin = credential_facts(store.auth_path()).unwrap();
     sql(&home,"state_5.sqlite","CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source)");
     sql(&home,HISTORY,"CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status,error_json)");
     sql(
@@ -1826,12 +1996,9 @@ fn r2_expired_middle_v2() {
 }
 
 fn cli_capture(manual: bool, pid: Option<u32>) {
-    let f = Fixture::new(Host::ChatGptDesktop);
+    let (f, store) = login_fixture(Some(BASE - 100));
     let home = f.folder.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let store = Store::new(&f.folder, &home).unwrap();
-    store.ensure_layout().unwrap();
-    let origin = auth(&store, "one", BASE - 100);
+    let origin = credential_facts(store.auth_path()).unwrap();
     sql(&home,"state_5.sqlite",&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
         INSERT INTO threads VALUES('{ID}','codex_cli_rs',0,NULL,NULL,NULL,'user','cli')"));
     sql(

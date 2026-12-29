@@ -201,6 +201,17 @@ pub trait CommitIo {
     fn read_snapshot(&self, store: &Store, email: &str) -> std::result::Result<Vec<u8>, String>;
     fn write_live(&self, store: &Store, raw: &[u8]) -> std::result::Result<(), String>;
     fn read_live(&self, store: &Store) -> std::result::Result<Vec<u8>, String>;
+    fn replace_live(
+        &self,
+        store: &Store,
+        expected: &[u8],
+        raw: &[u8],
+    ) -> std::result::Result<(), String> {
+        if fs::read(store.auth_path()).map_err(|e| e.to_string())? != expected {
+            return Err("live_changed".into());
+        }
+        self.write_live(store, raw)
+    }
     /// Read the current on-disk snapshot bytes before a commit. `Ok(None)` is
     /// a proven absence only; any I/O failure must be `Err` (never absence).
     fn read_original_snapshot(
@@ -236,6 +247,16 @@ pub struct StoreIo;
 static DEFAULT_IO: StoreIo = StoreIo;
 
 impl CommitIo for StoreIo {
+    fn replace_live(
+        &self,
+        store: &Store,
+        expected: &[u8],
+        raw: &[u8],
+    ) -> std::result::Result<(), String> {
+        #[cfg(test)]
+        assert!(crate::account_switch::lock_auth(store).is_err());
+        crate::account_switch::publish_credential_rotation(store.auth_path(), expected, raw)
+    }
     fn write_snapshot(
         &self,
         store: &Store,
@@ -314,6 +335,7 @@ struct SnapshotBaseline {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveBaseline {
     raw_digest: String,
+    key: String,
     identity: (Option<String>, Option<String>),
 }
 
@@ -342,6 +364,7 @@ pub struct LoginFlow {
     completed_at_ms: Option<u64>,
     completed: bool,
     raw: Option<Vec<u8>>,
+    sync_live: bool,
     retry: bool,
     downloading: bool,
     baseline: Option<SnapshotBaseline>,
@@ -429,6 +452,14 @@ impl LoginFlow {
 
     pub fn set_raw(&mut self, raw: Vec<u8>) {
         self.raw = Some(raw);
+        self.sync_live = false;
+    }
+
+    /// The desktop already wrote auth.json. This sample identifies the login,
+    /// but only the locked read may supply bytes for the snapshot.
+    pub fn set_live_raw(&mut self, raw: Vec<u8>) {
+        self.raw = Some(raw);
+        self.sync_live = true;
     }
 
     pub fn root(&self) -> &Path {
@@ -668,20 +699,17 @@ impl<'a> LoginEngine<'a> {
             .is_some_and(|value| value.eq_ignore_ascii_case(&existing))
         {
             let auth = self.store.auth_path();
-            let raw_digest = self.store.raw_fingerprint(auth).ok_or_else(|| {
+            let invalid = || {
                 LoginFailure::new(
                     "live_incomplete",
                     "当前账号身份不一致，无法安全重新登录",
                     false,
                 )
-            })?;
-            let identity = credential::identity(auth).ok_or_else(|| {
-                LoginFailure::new(
-                    "live_incomplete",
-                    "当前账号身份不一致，无法安全重新登录",
-                    false,
-                )
-            })?;
+            };
+            let facts = credential::credential_facts(auth).ok_or_else(invalid)?;
+            let key = facts.account_key.ok_or_else(invalid)?;
+            let raw_digest = facts.digest;
+            let identity = (facts.email, facts.workspace);
             if identity.0.is_none()
                 || identity.1.is_none()
                 || baseline.identity.1.is_some() && identity != baseline.identity
@@ -693,6 +721,7 @@ impl<'a> LoginEngine<'a> {
                 ));
             }
             Some(LiveBaseline {
+                key,
                 raw_digest,
                 identity,
             })
@@ -794,6 +823,7 @@ impl<'a> LoginEngine<'a> {
             completed_at_ms: None,
             completed: false,
             raw: None,
+            sync_live: false,
             retry: false,
             downloading: false,
             baseline,
@@ -1153,11 +1183,11 @@ impl<'a> LoginEngine<'a> {
         }
         let commit = self.commit(flow, &email, &raw, &baseline, created);
         match commit {
-            Ok(()) => {
+            Ok(saved) => {
                 flow.retry = false;
                 flow.finished.store(true, Ordering::SeqCst);
                 flow.cleanup();
-                let quota_ok = verifier.record_login(&email, &raw, &checked).is_ok();
+                let quota_ok = verifier.record_login(&email, &saved, &checked).is_ok();
                 let message = if !quota_ok {
                     "登录已保存，额度待刷新".to_owned()
                 } else {
@@ -1182,6 +1212,10 @@ impl<'a> LoginEngine<'a> {
                     ("quota_ok", Json::Bool(quota_ok)),
                     ("message", Json::from(message)),
                 ])
+            }
+            Err(failure) if failure.retryable => {
+                flow.retry = true;
+                failure.to_json()
             }
             Err(failure) => {
                 flow.cleanup();
@@ -1286,11 +1320,23 @@ impl<'a> LoginEngine<'a> {
         raw: &[u8],
         baseline: &SnapshotBaseline,
         created: bool,
-    ) -> std::result::Result<(), LoginFailure> {
+    ) -> std::result::Result<Vec<u8>, LoginFailure> {
         let commit_lock = flow.commit_lock.clone();
         let finished = flow.finished.clone();
         let cancel = flow.cancel.clone();
-        let live_baseline = flow.live_baseline.clone();
+        let live_baseline = if flow.sync_live && flow.live_baseline.is_none() {
+            // Add and a login that raced a change of current account also
+            // need the auth lock and the same identity checks as reauth.
+            let changed = || LoginFailure::new("live_changed", "当前账号已变化，请重试", false);
+            let facts = credential::parse_credential(raw).ok_or_else(changed)?;
+            Some(LiveBaseline {
+                raw_digest: facts.digest,
+                key: facts.account_key.ok_or_else(changed)?,
+                identity: (facts.email, facts.workspace),
+            })
+        } else {
+            flow.live_baseline.clone()
+        };
         let manifest = flow.manifest.clone();
         let _guard = commit_lock
             .lock()
@@ -1303,6 +1349,11 @@ impl<'a> LoginEngine<'a> {
         }
         let _store_lock = nx_vault::exclusive_store_lock(self.store.snapshots_dir())
             .map_err(|_| LoginFailure::new("snapshot_lock", "账号凭据存储忙，请重试", false))?;
+        let _auth_lock = live_baseline
+            .as_ref()
+            .map(|_| crate::account_switch::lock_auth(self.store))
+            .transpose()
+            .map_err(|_| LoginFailure::new("lock_busy", "当前凭据忙，请重试", true))?;
         let current_manifest = self
             .manifest()
             .map_err(|_| LoginFailure::new("snapshot_changed", "账号快照已变化，请重试", false))?;
@@ -1313,45 +1364,36 @@ impl<'a> LoginEngine<'a> {
                 false,
             ));
         }
-        let fresh_baseline =
-            self.login_target(email, live_baseline.is_some())
-                .map_err(|failure| {
-                    LoginFailure::new(
-                        "snapshot_changed",
-                        if failure.code == "account_missing" {
-                            "账号快照已变化，请重试"
-                        } else {
-                            &failure.message
-                        },
-                        false,
-                    )
-                })?;
-        if &fresh_baseline != baseline {
+        let fresh_baseline = self
+            .login_target(email, flow.live_baseline.is_some())
+            .map_err(|failure| {
+                LoginFailure::new(
+                    "snapshot_changed",
+                    if failure.code == "account_missing" {
+                        "账号快照已变化，请重试"
+                    } else {
+                        &failure.message
+                    },
+                    false,
+                )
+            })?;
+        if fresh_baseline != *baseline
+            && !live_baseline.as_ref().is_some_and(|live| {
+                fresh_baseline.existing == baseline.existing
+                    && fresh_baseline.identity == baseline.identity
+                    && self
+                        .store
+                        .snapshot_path(email)
+                        .ok()
+                        .and_then(|p| credential::credential_facts(&p))
+                        .is_some_and(|f| f.account_key.as_ref() == Some(&live.key))
+            })
+        {
             return Err(LoginFailure::new(
                 "snapshot_changed",
                 "账号快照已变化，请重试",
                 false,
             ));
-        }
-        if let Some(live) = live_baseline.as_ref() {
-            let current_matches = self
-                .store
-                .current_account()
-                .is_some_and(|current| current.eq_ignore_ascii_case(email));
-            let live_now = (
-                self.store.raw_fingerprint(self.store.auth_path()),
-                credential::identity(self.store.auth_path()),
-            );
-            if !current_matches
-                || live_now.0.as_deref() != Some(live.raw_digest.as_str())
-                || live_now.1.as_ref() != Some(&live.identity)
-            {
-                return Err(LoginFailure::new(
-                    "live_changed",
-                    "当前账号已变化，请重试",
-                    false,
-                ));
-            }
         }
         if cancel.is_cancelled() {
             return Err(LoginFailure::new("cancelled", "登录操作已取消", false));
@@ -1374,7 +1416,7 @@ impl<'a> LoginEngine<'a> {
                 ))
             }
         };
-        let previous_live = if live_baseline.is_some() {
+        let previous_live = if let Some(live) = &live_baseline {
             let bytes = self
                 .io
                 .read_original_live(self.store)
@@ -1384,9 +1426,39 @@ impl<'a> LoginEngine<'a> {
                 .ok_or_else(|| {
                     LoginFailure::new("live_changed", "当前账号已变化，请重试", false)
                 })?;
+            let matches = |bytes: &[u8]| {
+                credential::parse_credential(bytes).is_some_and(|f| {
+                    f.account_key.as_ref() == Some(&live.key)
+                        && (f.email, f.workspace) == live.identity
+                })
+            };
+            if !matches(&bytes)
+                || !matches(raw)
+                || !created
+                    && !self
+                        .store
+                        .current_account()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(email))
+            {
+                return Err(LoginFailure::new(
+                    "live_changed",
+                    "当前账号已变化，请重试",
+                    false,
+                ));
+            }
             Some(bytes)
         } else {
             None
+        };
+        // A replay of the prepared bytes must not undo a newer refresh.
+        // A fresh, independently verified OAuth grant supersedes the locked baseline.
+        let raw = match (&live_baseline, previous_live.as_deref()) {
+            (Some(live), Some(current))
+                if flow.sync_live || nx_vault::sha256::digest_hex(raw) == live.raw_digest =>
+            {
+                current
+            }
+            _ => raw,
         };
         let previous_order = if created {
             match fs::read(self.store.order_path()) {
@@ -1406,6 +1478,7 @@ impl<'a> LoginEngine<'a> {
         let expected_workspace = strict_login_identity(raw)
             .map(|value| value.1)
             .map_err(|_| LoginFailure::new("identity", "登录账号与目标账号不一致", false))?;
+        let mut live_attempted = false;
         let write_result = (|| -> std::result::Result<(), String> {
             self.io.write_snapshot(self.store, email, raw)?;
             let stored = self.io.read_snapshot(self.store, email)?;
@@ -1417,8 +1490,11 @@ impl<'a> LoginEngine<'a> {
             if !stored_email.eq_ignore_ascii_case(email) || stored_workspace != expected_workspace {
                 return Err("账号快照身份不一致".to_owned());
             }
-            if live_baseline.is_some() {
-                self.io.write_live(self.store, raw)?;
+            if let Some(previous) = previous_live.as_deref() {
+                if !flow.sync_live && previous != raw {
+                    live_attempted = true;
+                    self.io.replace_live(self.store, previous, raw)?;
+                }
                 let live_now = self.io.read_live(self.store)?;
                 if live_now != raw {
                     return Err("当前账号回读不一致".to_owned());
@@ -1452,14 +1528,19 @@ impl<'a> LoginEngine<'a> {
             if snapshot_restore {
                 rollback_failed = true;
             }
-            if live_baseline.is_some() {
-                match previous_live.as_deref() {
-                    Some(original) => {
-                        if self.io.restore_live(self.store, Some(original)).is_err() {
-                            rollback_failed = true;
-                        }
+            if let Some(original) = previous_live.as_deref().filter(|_| live_attempted) {
+                // A non-atomic I/O backend may leave a torn document. Restore
+                // only our grant or a partial write, never a later rotation.
+                let path = self.store.auth_path();
+                match fs::read(path) {
+                    Ok(current) if current == original => {}
+                    Ok(current) if current == raw || Json::parse_bytes(&current).is_err() => {
+                        rollback_failed |= crate::account_switch::publish_credential_rotation(
+                            path, &current, original,
+                        )
+                        .is_err();
                     }
-                    None => rollback_failed = true,
+                    _ => rollback_failed = true,
                 }
             }
             if let Some(original) = previous_order.as_deref() {
@@ -1490,7 +1571,7 @@ impl<'a> LoginEngine<'a> {
             ));
         }
         finished.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(raw.to_vec())
     }
 }
 
@@ -1617,6 +1698,66 @@ mod tests {
         fn locate_codex(&self) -> std::result::Result<PathBuf, PortError> {
             self.located.clone()
         }
+    }
+
+    #[test]
+    fn ultra_cut1_login_rotation_holds_lock_and_preserves_latest() {
+        let root = std::env::temp_dir().join(nx_vault::random_hex(12));
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::new(&root, &home).unwrap();
+        store.ensure_layout().unwrap();
+        let email = "test@example.invalid";
+        let claims = nx_vault::base64::encode_url_nopad(
+            br#"{"email":"test@example.invalid","sub":"fixture"}"#,
+        );
+        let raw = |token: &str, ws: &str| {
+            format!(r#"{{"tokens":{{"id_token":"e30.{claims}.fixture","account_id":"{ws}","access_token":"{token}","refresh_token":"r-{token}"}}}}"#).into_bytes()
+        };
+        let initial = raw("old", "one");
+        store.write_live_raw(&initial).unwrap();
+        store.write_snapshot(email, &initial).unwrap();
+        store.activate_account(email).unwrap();
+        let process = crate::ports::FakeProcess::new(false);
+        let clock = crate::ports::FakeClock::new(1_700_000_000);
+        let engine = LoginEngine::new(&store, &process, &clock);
+        let mut flow = engine.prepare_reauth(email, false).unwrap();
+        let baseline = flow.baseline.clone().unwrap();
+        let rotated = raw("rotated", "one");
+        let lock = crate::account_switch::lock_auth(&store).unwrap();
+        store.write_live_raw(&rotated).unwrap();
+        assert_eq!(
+            engine
+                .commit(&mut flow, email, &initial, &baseline, false)
+                .unwrap_err()
+                .code,
+            "lock_busy"
+        );
+        drop(lock);
+        engine
+            .commit(&mut flow, email, &initial, &baseline, false)
+            .unwrap();
+        assert_eq!(store.read_live_raw().unwrap(), rotated);
+        assert_eq!(store.read_snapshot(email).unwrap(), rotated);
+        let mut flow = engine.prepare_reauth(email, false).unwrap();
+        let baseline = flow.baseline.clone().unwrap();
+        let grant = raw("oauth", "one");
+        store.write_live_raw(&raw("external", "two")).unwrap();
+        assert_eq!(
+            engine
+                .commit(&mut flow, email, &grant, &baseline, false)
+                .unwrap_err()
+                .code,
+            "live_changed"
+        );
+        assert_eq!(store.read_live_raw().unwrap(), raw("external", "two"));
+        store.write_live_raw(&raw("renewed", "one")).unwrap();
+        engine
+            .commit(&mut flow, email, &grant, &baseline, false)
+            .unwrap();
+        assert_eq!(store.read_live_raw().unwrap(), grant);
+        assert_eq!(store.read_snapshot(email).unwrap(), grant);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn pe_fixture() -> Vec<u8> {

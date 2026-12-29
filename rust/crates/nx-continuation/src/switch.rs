@@ -5,8 +5,8 @@
 //! - fast-path switch commits are decoupled from per-session owner proof;
 //! - unconfirmed source credentials stay pending (`queued`/`delegated`), never
 //!   prematurely blocked as "未发送";
-//! - post-switch guards require strict target-owner evidence and reject
-//!   same-byte rollback by comparing the live `auth.json` mtime fence.
+//! - desktop rows bind the target identity and switch operation. Legacy
+//!   and other routes retain their original file fences.
 use crate::model::{
     delegated_changes, invalid_detection, is_review_retry, is_review_source, is_switch_source,
     note, strictly_after, truthy_at, SwitchFact, LEGACY_NATIVE_NOTE, STALE_CODE,
@@ -739,8 +739,8 @@ pub fn apply_commit(
     })
 }
 
-/// Guard for the final dispatch step: the live target credential must still
-/// match both the byte digest and the commit fence (same-byte rollbacks fail).
+/// Rows with an explicit switch generation survive token refresh. Legacy
+/// rows without an identity binding still require the original file.
 pub fn dispatch_fence_guard(
     row: &Json,
     facts: Option<&CredentialFacts>,
@@ -769,12 +769,34 @@ pub fn dispatch_fence_guard_with_evidence(
     let Some(facts) = facts else {
         return Err(Failure::blocked("发送条件已变化"));
     };
-    if row.str_at("target_auth_sha") != Some(facts.digest.as_str()) {
+    let bound = row.str_at("route") == Some("desktop")
+        && row.contains_key("operation_id")
+        && row.contains_key("expected_account_key");
+    if bound {
+        let Some(last) = switches.last() else {
+            return Err(Failure::excluded(STALE_CODE));
+        };
+        if last.operation_id.is_empty()
+            || row.str_at("operation_id") != Some(&last.operation_id)
+            || row.int_at("commit_fence") != Some(last.commit_fence)
+            || last.commit_fence <= 0
+            || !last.enabled
+        {
+            return Err(Failure::excluded(STALE_CODE));
+        }
+        if target != Some(last.target.as_str())
+            || facts.email.as_deref() != target
+            || row.str_at("expected_account_key") != Some(&last.expected_account_key)
+            || live_credential(facts, &last.expected_account_key).is_err()
+        {
+            return Err(Failure::blocked("发送条件已变化"));
+        }
+    } else if row.str_at("target_auth_sha") != Some(facts.digest.as_str()) {
         return Err(Failure::blocked("发送条件已变化"));
     }
     let limited = row.str_at("failure_kind") == Some("usage_limit");
     let fence_value = row.get("commit_fence");
-    if limited || fence_value.is_some() {
+    if !bound && (limited || fence_value.is_some()) {
         let last_fence = switches.last().map(|fact| fact.commit_fence);
         let fence = fence_value.and_then(Json::as_i64);
         if fence.is_none()
@@ -865,7 +887,11 @@ pub fn limit_switch(
             Json::Int(switches[switches.len() - 2].commit_fence),
         );
     }
-    if auth_mtime_ms != Some(last.commit_fence) {
+    if item.str_at("route") == Some("desktop") && item.contains_key("expected_account_key") {
+        if item.str_at("expected_account_key") != Some(&last.expected_account_key) {
+            return Err(Failure::blocked("发送条件已变化"));
+        }
+    } else if auth_mtime_ms != Some(last.commit_fence) {
         return if item.str_at("route") == Some("orca") {
             Err(Failure::excluded(STALE_CODE))
         } else {

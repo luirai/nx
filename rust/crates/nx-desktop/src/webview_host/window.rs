@@ -373,7 +373,7 @@ impl Window {
         self.focus.show(shell::observation_now_ms());
         self.visible = true;
     }
-    fn tray_menu(&self) -> u32 {
+    fn track_tray_popup(&self) -> u32 {
         let pinned = [
             BlurReason::Switch,
             BlurReason::Login,
@@ -440,7 +440,7 @@ impl Window {
         }
         let mut actions = ACTION.replace(0);
         if actions & MENU != 0 && actions & STOP == 0 {
-            actions |= self.tray_menu();
+            actions |= self.track_tray_popup();
         }
         self.restyle |= actions & RESTYLE != 0;
         let guarded = guard_exit(actions, &self.blur_leases);
