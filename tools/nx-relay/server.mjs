@@ -57,7 +57,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '59ce0c3de17a61d824b3267d331db76537719ef41b3a7db764c8943058aae106' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'a5cb0de630944a9880432367c835377abae2d7a0446c549af3dcf5db244e5b03' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -464,6 +464,7 @@ function hostMessage(h, b) {
   check(hosts.get(h.id)===h);
   if(op==='echo' && h.echo){
     bytes(id,16);
+    h.ws.emit('verifiedHeartbeat');
     record(h.ws,'echoed',id);
     return;
   }
@@ -587,8 +588,10 @@ function authenticate(ws, req, key) {
         const nonce=randomBytes(16);
         const live=await new Promise(resolve=>{
           const pong=data=>{if(data.equals(nonce))finish(true)};
-          const timer=setTimeout(()=>finish(false),750);
-          function finish(value){clearTimeout(timer);old.ws.off('pong',pong);resolve(value)}
+          const verified=()=>finish(true);
+          const timer=setTimeout(()=>finish(false),2500);
+          old.ws.once('verifiedHeartbeat',verified);
+          function finish(value){clearTimeout(timer);old.ws.off('pong',pong);old.ws.off('verifiedHeartbeat',verified);resolve(value)}
           old.ws.on('pong',pong);
           old.ws.ping(nonce);
         });
@@ -682,9 +685,16 @@ server.on('upgrade', (req, socket, head) => {
           observe(ws, 'close', 'socket', code);
         });
         ws.on('pong', data => {
-          if(ws.challenge && data.equals(ws.challenge)){
-            ws.alive=Date.now();ws.rtt=ws.alive-ws.pingAt;ws.challenge=null;
-          }
+          const pending=ws.challenges;
+          if(!pending)return;
+          const index=pending.findIndex(probe=>data.equals(probe.nonce));
+          if(index<0)return;
+          const sent=pending[index].sent, now=Date.now();
+          pending.splice(0,index+1);
+          if(now-sent>=8000)return;
+          ws.alive=now;
+          ws.rtt=now-sent;
+          ws.emit('verifiedHeartbeat');
         });
         try {
           if (info.internal) authenticate(ws, req, info.key);
@@ -705,8 +715,11 @@ setInterval(() => {
   for (const ws of peers)
     if (now - ws.alive >= 8000) terminate(ws, 'heartbeat');
     else if (ws.readyState === 1) {
-      ws.pingAt=now;
-      ws.ping(ws.challenge=randomBytes(16));
+      const pending=ws.challenges??=[];
+      while(pending.length && (pending.length>=16 || now-pending[0].sent>=8000))pending.shift();
+      const nonce=randomBytes(16);
+      pending.push({nonce,sent:now});
+      ws.ping(nonce);
     }
   while (events.length && now - events[0].at > 86400000) events.shift();
 }, 2000).unref();

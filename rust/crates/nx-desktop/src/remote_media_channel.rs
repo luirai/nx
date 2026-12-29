@@ -418,6 +418,7 @@ impl Worker {
                             let cause = match error.kind() {
                                 ErrorKind::Interrupted => "geometry_changed",
                                 ErrorKind::NotFound => "target_gone",
+                                ErrorKind::FileTooLarge => "window_too_large",
                                 _ => "capture_failed",
                             };
                             if pipeline.take().is_some() {
@@ -1337,7 +1338,9 @@ impl State {
                     view_only: self.viewer.view_only,
                     input_ready: false,
                     presented: None,
-                    reason: if window.is_some_and(WindowId::is_display) {
+                    reason: if previous.is_some_and(|s| s.reason == "window_too_large") {
+                        "window_too_large"
+                    } else if window.is_some_and(WindowId::is_display) {
                         "display_changed"
                     } else {
                         "destroyed"
@@ -1446,7 +1449,7 @@ impl State {
         reply.set("targetState", status.reason.into());
         reply.set(
             "retryable",
-            Json::Bool(!matches!(status.reason, "destroyed" | "display_changed")),
+            Json::Bool(!matches!(status.reason, "destroyed" | "display_changed" | "window_too_large")),
         );
         reply.set("mediaPaused", Json::Bool(self.viewer.paused));
         reply.set("viewOnly", Json::Bool(self.viewer.view_only));
@@ -2405,7 +2408,7 @@ impl State {
                 {
                     if capture_fault {
                         if active.media_epoch != 0 && result.as_ref().is_err_and(|e|
-                            !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::NotFound))
+                            !matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::NotFound | ErrorKind::FileTooLarge))
                         {
                             self.suspend_media("capture_wait", now);
                             return Ok(());
@@ -2455,7 +2458,7 @@ impl State {
                         // The worker has dropped the old frame pool. Reopen
                         // this exact window and start a new reference chain.
                         Err(error)
-                            if active.media_epoch != 0 && error.kind() == ErrorKind::NotFound =>
+                            if active.media_epoch != 0 && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) =>
                         {
                             self.target_gone = Some(active.media_epoch);
                             self.status = Some(TargetStatus {
@@ -2466,7 +2469,9 @@ impl State {
                                 view_only: self.viewer.view_only,
                                 input_ready: false,
                                 presented: None,
-                                reason: if active.window.is_display() {
+                                reason: if error.kind() == ErrorKind::FileTooLarge {
+                                    "window_too_large"
+                                } else if active.window.is_display() {
                                     "display_changed"
                                 } else {
                                     "destroyed"
@@ -8036,6 +8041,32 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert_eq!(write.result(), Some(false));
+    }
+
+    #[test]
+    fn oversized_capture_stops_worker_and_reports_target_status() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, _frames, _) = channels(&hub);
+        {
+            let mut state = hub.lock();
+            state.viewer.status_enabled = true;
+            let active = state.active.as_mut().unwrap();
+            active.media_epoch = 1;
+            let proof = active.proof;
+            let (requests, _receive) = mpsc::sync_channel(1);
+            let (output, captured) = mpsc::sync_channel(1);
+            state.worker = Some(Worker { cancel: Arc::default(), requests, frames: captured });
+            output.send(Captured {
+                proof, annex: None, capture_fault: true, capture_reset: 0, display_only: false,
+                result: Err(io::Error::new(ErrorKind::FileTooLarge, "window_too_large")),
+            }).unwrap();
+            let now = state.now();
+            state.pump(now).unwrap();
+            assert!(state.active.is_none() && state.worker.is_none());
+        }
+        let reply = control.pending_status().unwrap();
+        assert_eq!(reply.str_at("targetState"), Some("window_too_large"));
+        assert_eq!(reply.bool_at("inputReady"), Some(false));
     }
 
     #[test]

@@ -13,6 +13,13 @@ pub(crate) struct Rect {
     pub bottom: i32,
 }
 
+pub(super) fn check_capture_budget(width: i32, height: i32) -> io::Result<()> {
+    if width > 8192 || height > 8192 || i64::from(width) * i64::from(height) > 16_777_216 {
+        return Err(io::Error::new(ErrorKind::FileTooLarge, "window_too_large"));
+    }
+    Ok(())
+}
+
 impl Rect {
     fn union(self, other: Self) -> Self {
         Self {
@@ -26,8 +33,8 @@ impl Rect {
     fn size(self) -> io::Result<(usize, usize)> {
         let width = self.right.saturating_sub(self.left);
         let height = self.bottom.saturating_sub(self.top);
-        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height)
-            || i64::from(width) * i64::from(height) > 16_777_216 {
+        check_capture_budget(width, height)?;
+        if width < 1 || height < 1 {
             return Err(ErrorKind::Unsupported.into());
         }
         Ok((width as usize, height as usize))
@@ -199,6 +206,7 @@ impl Stream {
     fn open(layout: &WindowScene, id: WindowId, overlay: bool) -> io::Result<Self> {
         let source = match WgcSource::open_with_pointer(id, overlay) {
             Ok(source) => Some(source),
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(error),
             Err(_) if !id.is_display() && native::draw::allowed(layout, id) => None,
             Err(error) => return Err(error),
         };
@@ -468,6 +476,15 @@ pub use native::focus::EditFocus;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_capture_has_a_distinct_reason() {
+        for (right,bottom) in [(8193,100),(100,8193),(4096,4097)] {
+            let error = Rect { left:0, top:0, right, bottom }.size().unwrap_err();
+            assert_eq!(error.to_string(), "window_too_large");
+        }
+        assert!(Rect {left:0,top:0,right:4096,bottom:4096}.size().is_ok());
+    }
+
     use super::*;
 
     fn layer(hwnd: isize, left: i32, top: i32, right: i32, bottom: i32) -> Layer {

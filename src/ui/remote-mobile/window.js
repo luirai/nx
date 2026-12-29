@@ -170,7 +170,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const events=new Array(512),origin=performance.now();
   let nextEvent=0,diagReset=0;
   const codes=new Set(['ready','capture_wait','local_input','focus_lost','foreground_locked','activate_failed',
-    'elevated_window','protected','locked','occluded','minimized','hidden','destroyed','display_changed',
+    'elevated_window','protected','locked','occluded','minimized','hidden','destroyed','display_changed','window_too_large',
     'view_only','read_only','media_paused','stale_frame','input_unavailable','disconnected','lease_revoked',
     'claim_pending','stale_claim','invalid_binding','invalid_request','ack_failed','rejected','proof_wait',
     'paint_wait','reply_wait','send_failed','acquired','focus','released','idr','jpeg','targetStatus','pong']);
@@ -196,7 +196,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const cutoff=performance.now()-origin-60000,start=nextEvent%events.length;
     return Object.freeze(events.slice(start).concat(events.slice(0,start)).filter(e=>e.ms>=cutoff));
   }})});
-  const unavailable=()=>['destroyed','display_changed','minimized','hidden','protected'].includes(targetState);
+  const unavailable=()=>['destroyed','display_changed','window_too_large','minimized','hidden','protected'].includes(targetState);
   const scope=()=>({windowId:active,...mediaVersion(),generation:targetGeneration??(captureEpoch||undefined)});
   let shownNotice='',restoreRequest,pendingVisibility;
   function clearRestore(){
@@ -243,10 +243,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       if(restoreRequest&&!restoreRequest.failed){clearPill('target');return}
     }
-    const gone=state==='destroyed'||state==='display_changed'||state==='hidden';
+    const gone=state==='window_too_large'||state==='destroyed'||state==='display_changed'||state==='hidden';
     const elevated=elevation==='elevated_window';
     const protectionText=elevated?(pending===true?'电脑正在等待管理员确认':'需管理员权限 · 可在电脑远控设置开启'):'电脑已锁定';
-    const text={local_input:'电脑正在操作 · 点击恢复',destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
+    const text={window_too_large:'窗口尺寸过大，请在电脑端缩小后重试',local_input:'电脑正在操作 · 点击恢复',destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
       viewOnly?'窗口已最小化':'窗口已最小化 · 点此恢复',
       hidden:'窗口暂不可见',protected:protectionText,
       input_unavailable:'正在恢复窗口操控',proof_wait:'等待画面确认 · 点此重试',
@@ -1706,9 +1706,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       diagReset=numeric(m.capture_reset)??diagReset;
       record('status',m.inputPaused??reason,m);
-      if(focusPause(reason)||reason==='input_unavailable'||reason!=='minimized'&&m.inputPaused==='stale_frame'){
+      if(reason==='window_too_large'){
+        inputReason='';
+        clearPill('media');
+      }else if(focusPause(reason)||reason==='input_unavailable'||reason!=='minimized'&&m.inputPaused==='stale_frame'){
         if(!viewOnly)inputStatus(focusPause(reason)?reason:m.inputPaused==='stale_frame'?'stale_frame':reason,m.retryable);
-      }else if(reason==='ready'||unavailable()||['hidden','minimized','destroyed','display_changed'].includes(reason)){
+      }else if(reason==='ready'||unavailable()||['hidden','minimized','destroyed','display_changed','window_too_large'].includes(reason)){
         if(reason==='ready'&&!hostInputReady&&!viewOnly)inputStatus('input_unavailable');
         else if(inputReason&&(!localTakeover||reason!=='ready')&&!(reason==='ready'&&(attempt?.intent||proofExpired))){
           inputReason='';
@@ -1725,7 +1728,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         frame=null;
         if(targetState!=='minimized')clearCanvas();
         video.hidden=true;
-        if(targetState==='destroyed'||targetState==='display_changed')requestList();
+        if(['destroyed','display_changed','window_too_large'].includes(targetState))requestList();
       }
       if(!unavailable()&&before!==targetState&&['minimized','hidden'].includes(before)){
         invalidateInput(before==='minimized'&&activation?.restoreSent);frame=null;
@@ -1927,7 +1930,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         if(continuity&&['view_only','read_only'].includes(m.error)){
           deferInput('read_only');return;
         }
-        if(continuity&&['minimized','hidden','destroyed','display_changed'].includes(m.error)){
+        if(continuity&&['minimized','hidden','destroyed','display_changed','window_too_large'].includes(m.error)){
           invalidateInput();targetNotice(m.error);return;
         }
         if(continuity&&m.error==='disconnected'){retryProof('send_failed');return}
@@ -2000,7 +2003,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(m.claim_id===undefined)retryProof('rejected');
       else if(['elevated_window','locked','protected'].includes(m.error))protectMedia(m.error,m.elevationPending);
       else if(focusPause(m.error))deferInput(m.error);
-      else if(['minimized','hidden','destroyed','display_changed'].includes(m.error)){
+      else if(['minimized','hidden','destroyed','display_changed','window_too_large'].includes(m.error)){
         invalidateInput();targetNotice(m.error);
       }
       else if(['view_only','read_only'].includes(m.error))deferInput('read_only');

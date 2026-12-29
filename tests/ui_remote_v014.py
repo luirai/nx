@@ -1,4 +1,4 @@
-from ui_remote_v011 import CHROME, browser_session, setup, stage, shot
+from ui_remote_v011 import CATALOG, CHROME, browser_session, setup, stage, shot
 
 
 def notice(page):
@@ -124,6 +124,7 @@ def run(browser):
 def delayed_switch(browser):
     context, page, errors = setup(browser, 'light')
     try:
+        page.evaluate('deliver', {**CATALOG, 'continuity': 'v1'})
         stage(page)
         page.wait_for_timeout(500)
         page.evaluate("deliver({type:'hostNotification',id:'delay',app:'Orca',body:'新消息',windowId:'browser'})")
@@ -145,6 +146,16 @@ def delayed_switch(browser):
         assert page.evaluate('!firstRetry && opens>=2')
         page.wait_for_function('()=>firstRetry>0',timeout=10500)
         assert page.evaluate('firstRetry>=11990 && commands.some(m=>m.type==="recoverCapture"&&m.reopen)'), page.evaluate('[firstRetry,commands.map(m=>m.type)]')
+        page.evaluate('''() => {
+          const request=commands.find(m=>m.type==='selectTarget');
+          const latest=commands.findLast(m=>m.type==='recoverCapture'&&m.reopen);
+          const error={type:'targetStatus',epoch:12,inputReady:false,statusSeq:3,
+            targetState:'window_too_large',generation:12,protection:12};
+          deliver({...request,...error});
+          if(dynamicPill.textContent.includes('窗口尺寸过大'))throw Error('stale epoch');
+          deliver({...latest,...error});
+        }''')
+        page.wait_for_function("()=>dynamicPill.textContent.includes('窗口尺寸过大') && !dynamicPill.hidden",timeout=1800)
         assert not errors, errors
     finally:
         context.close()
@@ -161,11 +172,24 @@ def desktop(browser):
         page.wait_for_timeout(500)
         assert not page.locator('[data-feature]').count()
         shot(page, '06-desktop-remote-home.png')
-        page.click('[data-action=remote-preferences]')
+        page.emulate_media(reduced_motion='no-preference')
+        for action, target in [('preferences','overview'), ('overview','preferences'), ('preferences','overview')]:
+            button=page.locator(f'[data-action=remote-{action}]')
+            button.focus()
+            page.keyboard.press('Enter')
+            page.wait_for_timeout(340)
+            assert page.evaluate('document.activeElement.dataset.action') == 'remote-'+target, target
         page.wait_for_selector('[data-feature=tray][aria-checked=true]')
         shot(page, '06-desktop-remote-settings.png')
         page.click('[data-action=remote-picker]')
         page.wait_for_selector('[data-action=remote-notice-select]:enabled')
+        page.wait_for_timeout(350)
+        assert page.evaluate('''() => {
+          const svg=document.querySelector('[data-action=remote-picker] svg'), box=svg.getBoundingClientRect();
+          const row=svg.parentElement.getBoundingClientRect();
+          return getComputedStyle(svg).transform==='matrix(0, 1, -1, 0, 0, 0)' &&
+            Math.abs(box.top+box.height/2-row.top-row.height/2)<=0.5;
+        }''')
         shot(page, '07-desktop-remote-notify-picker.png')
         assert not page.locator('#remote-notice-app').count()
     finally:

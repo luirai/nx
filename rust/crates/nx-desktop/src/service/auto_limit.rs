@@ -1489,11 +1489,15 @@ mod tests {
     }
 
     fn quota_reply(email: &str, reset: i64) -> CandidateReply {
+        quota_reply_for_plan(email, reset, "plus")
+    }
+
+    fn quota_reply_for_plan(email: &str, reset: i64, plan: &str) -> CandidateReply {
         CandidateReply(Mutex::new(Some(HttpResponse {
             status: 200,
             headers: vec![],
             body: format!(
-                r#"{{"email":"{email}","account_id":"{email}","plan_type":"plus",
+                r#"{{"email":"{email}","account_id":"{email}","plan_type":"{plan}",
                 "rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},
                 "secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
             ).into_bytes(),
@@ -1754,23 +1758,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
-    fn weekly_pro_balance_defaults_on_and_rechecks_cross_plan_gap() {
+    fn weekly_pro_balance_rechecks_both_plans_and_gap() {
         let root = std::env::temp_dir().join(format!("nx-balance-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
         let from = "lite@example.invalid";
-        let to = "plus@example.invalid";
+        let to = "target@example.invalid";
         store.write_live_raw(auth(from).as_bytes()).unwrap();
         store.write_snapshot(to, auth(to).as_bytes()).unwrap();
         nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
         let now = SystemClock.now_unix();
         let reset = now + 1800;
-        for (plan, enabled, used, expected) in [
-            ("pro", Some(false), 71, false),
-            ("prolite", Some(true), 45, false),
-            ("prolite", None, 50, true),
-            ("pro", None, 50, true),
-            ("pro", None, 49, false),
+        for (plan, target, enabled, used, expected) in [
+            ("pro", "pro", Some(false), 71, false),
+            ("prolite", "pro", Some(true), 45, false),
+            ("prolite", "plus", None, 50, false),
+            ("pro", "plus", None, 71, false),
+            ("pro", "prolite", None, 49, false),
+            ("pro", "pro", None, 50, true),
+            ("prolite", "pro", None, 50, true),
         ] {
             let mut settings = nx_vault::settings::normalize_settings(&Json::object([(
                 "auto_relay",
@@ -1799,7 +1805,7 @@ mod tests {
                 work,
                 &mut Candidates::new(),
                 &CancelFlag::default(),
-                &quota_reply(to, reset),
+                &quota_reply_for_plan(to, reset, target),
             );
             assert_eq!(plan.is_some_and(|p| p.balance && p.to == to), expected);
         }

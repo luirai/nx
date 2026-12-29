@@ -444,12 +444,11 @@ impl WgcSource {
                 if display::size(display::bounds(target)?)? != size {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-            } else if !(16..=8192).contains(&size.width) || !(16..=8192).contains(&size.height)
-                || i64::from(size.width) * i64::from(size.height) > 16_777_216 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "unsupported capture bounds",
-                ));
+            } else {
+                scene::check_capture_budget(size.width, size.height)?;
+                if size.width < 16 || size.height < 16 {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
             }
             check(
                 com!(factory.raw(), 6, (Raw, i32, i32, Size, *mut Raw) -> Hr,

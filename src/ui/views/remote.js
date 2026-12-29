@@ -456,6 +456,8 @@ window.NXRemote = (() => {
       ctx.render();
       const body=root.querySelector('.sheet-body');
       body?.scrollTo(0,0);
+      const destination=action==='picker'?'picker':preferences?'overview':'preferences';
+      root.querySelector('[data-action="remote-'+destination+'"]')?.focus({preventScroll:true});
       if(body&&!matchMedia('(prefers-reduced-motion: reduce)').matches&&action!=='picker')
         body.animate([{opacity:0,transform:'translateX('+(preferences?16:-16)+'px)'},{opacity:1,transform:'none'}],
           {duration:200,easing:'cubic-bezier(.22,.72,.3,1)'});

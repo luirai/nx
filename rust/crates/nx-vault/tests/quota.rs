@@ -263,7 +263,7 @@ fn pool_tracks_bottleneck_in_both_directions() {
     let choose = |pool: &[AccountQuota], pick| relay_candidate(pool, None, pick, &[], 1000., None);
     assert_eq!(choose(&pool, None), Some(1));
     assert_eq!(choose(&pool, Some("lite")), Some(0));
-    assert!(balance_target(&lite, &pool[1], 1000., None));
+    assert!(!balance_target(&lite, &pool[1], 1000., None));
     for plus in &mut pool[1..] {
         plus.windows[1].used = 50.;
     }
@@ -273,7 +273,7 @@ fn pool_tracks_bottleneck_in_both_directions() {
     assert_eq!(choose(&pool, Some("lite")), Some(1));
     let pro = account("pro", "pro", 35., 0., 2000., 990.);
     let plus = account("plus", "plus", 0., 0., 2000., 990.);
-    assert!(balance_target(&pro, &plus, 1000., None));
+    assert!(!balance_target(&pro, &plus, 1000., None));
     assert_eq!(choose(&[pro, plus.clone()], None), Some(1));
     for plan in ["team", "free"] {
         let other = account("other", plan, 0., 0., 2000., 990.);
@@ -387,7 +387,7 @@ fn automatic_targets_respect_valid_pick_and_balance() {
     assert!(!balance_target(&origin, &busy_target, now, None));
     let mut different_plan = target.clone();
     different_plan.plan = "plus".to_owned();
-    assert!(balance_target(&origin, &different_plan, now, None));
+    assert!(!balance_target(&origin, &different_plan, now, None));
     assert!(!balance_target(&origin, &target, now, Some(false)));
 }
 
@@ -523,7 +523,11 @@ fn only_pro_balances_and_plus_waits_for_exhaustion() {
     for plan in ["pro", "prolite"] {
         for gap in [9., 10.] {
             let source = account("source", plan, gap, 0., 2000., 990.);
-            assert_eq!(balance_target(&source, &next, 1000., None), gap == 10.);
+            assert!(!balance_target(&source, &next, 1000., None));
+            for target in ["pro", "prolite"] {
+                let other = account("other", target, 0., 0., 2000., 990.);
+                assert_eq!(balance_target(&source, &other, 1000., None), gap == 10.);
+            }
         }
     }
 }

@@ -349,3 +349,14 @@ button.remote-config-link {
 .remote-state-icon.spinner svg { animation:spin 1s linear infinite; }
 
 .remote-app-choices { padding-inline:12px; }
+
+[data-action="remote-picker"] .disclosure-meta {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+[data-action="remote-picker"] .disclosure-meta svg { transition:transform 180ms ease; }
+[data-action="remote-picker"][aria-expanded="true"] .disclosure-meta svg { transform:rotate(90deg); }
+@media (prefers-reduced-motion:reduce) {
+  [data-action="remote-picker"] .disclosure-meta svg { transition:none; }
+}

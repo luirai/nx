@@ -136,6 +136,7 @@ static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 struct LinkHealth {
     probing: Option<std::time::Instant>,
     expected: Option<String>,
+    pending: std::collections::VecDeque<(String, std::time::Instant)>,
     echo: bool,
     last_probe: Option<std::time::Instant>,
     last_echo: Option<std::time::Instant>,
@@ -315,17 +316,19 @@ impl RelayTask {
             self.probe_route(mobile, now);
             return !self.probe_expired();
         }
-        if self.health.probing.is_some() {
+        if !self.health.pending.is_empty() {
             self.health.missed += 1;
-            if self.health.missed >= 3 {
+            if self.health.missed >= 3 || self.health.pending.front().is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(6)) {
                 self.health.record("echo_timeout", 6000);
                 return false;
             }
         }
         let Ok(bytes) = crate::relay_client::entropy::<16>() else { return false };
         let nonce = crate::relay_client::encode(&bytes);
-        self.health.expected = Some(nonce.clone());
-        self.health.probing = self.health.last_probe;
+        if self.health.pending.len() >= 16 {
+            self.health.pending.pop_front();
+        }
+        self.health.pending.push_back((nonce.clone(), std::time::Instant::now()));
         self.send(Json::Array(vec![Json::from("echo"), Json::from(nonce)]))
     }
 
@@ -342,7 +345,16 @@ impl RelayTask {
             }
         }
         let echo = op == Some("echoed");
-        if (echo && self.health.echo || op == Some("bound") && !self.health.echo)
+        if echo && self.health.echo {
+            let pending = &mut self.health.pending;
+            if let Some(index) = pending.iter().position(|(nonce, sent)| {
+                Some(nonce.as_str()) == value && sent.elapsed() < Duration::from_secs(6)
+            }) {
+                pending.drain(..=index);
+                self.health.missed = 0;
+                self.health.last_echo = Some(std::time::Instant::now());
+            }
+        } else if op == Some("bound") && !self.health.echo
             && value.is_some() && value == self.health.expected.as_deref() {
             self.health.expected = None;
             self.health.missed = 0;
@@ -1444,11 +1456,37 @@ fn route_probe_is_single_shot_and_does_not_extend_slots() {
     assert_eq!(events.iter().filter(|event| event.generation == link.health.generation).count(), 202);
     drop(events);
     link.health.echo = true;
-    link.health.expected = Some("current".into());
+    link.health.pending.push_back(("current".into(), std::time::Instant::now()));
     link.health.missed = 2;
     assert!(link.heartbeat_reply(Some("echoed"), Some("old")));
     assert!(!link.heartbeat_reply(Some("bound"), Some("current")));
     assert_eq!(link.health.missed, 2);
     assert!(link.heartbeat_reply(Some("echoed"), Some("current")));
     assert_eq!(link.health.missed, 0);
+}
+
+#[test]
+fn delayed_echo_survives_newer_probe_but_replay_does_not() {
+    let (mut link, _, receive) = RelayTask::test_link("fixture", "host");
+    link.client.ready(&Json::Array(vec![Json::from("ready"), Json::from(crate::relay_client::encode(&[0;16]))])).unwrap();
+    link.heartbeat_reply(Some("echo-v1"), None);
+    let mobile = crate::mobile_http::Mobile::new([0;32]);
+    let mut old = None::<String>;
+    for i in 0..7 {
+        link.health.last_probe = None;
+        assert!(link.heartbeat(&mobile, 100+i*2));
+        let probe = receive(Duration::from_millis(100)).0;
+        if let Some(nonce) = old {
+            link.heartbeat_reply(Some("echoed"), Some(&nonce));
+            assert_eq!(link.health.missed, 0);
+            let seen = link.health.last_echo;
+            link.heartbeat_reply(Some("echoed"), Some(&nonce));
+            assert_eq!(link.health.last_echo, seen);
+        }
+        old = Some(probe.as_array().unwrap()[1].as_str().unwrap().to_owned());
+    }
+    for i in 1..=3 {
+        link.health.last_probe = None;
+        assert_eq!(link.heartbeat(&mobile, 120+i*2), i < 3);
+    }
 }

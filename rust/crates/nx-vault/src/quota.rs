@@ -274,7 +274,7 @@ pub fn balance_target(
     }
     // Use the same bottleneck as relay selection, including weekly-only Pro plans.
     // Keep the source hysteresis so small fluctuations cannot reverse a switch.
-    if origin.relay_plan() != "pro" {
+    if origin.relay_plan() != "pro" || target.relay_plan() != "pro" {
         return false;
     }
     let minimum_gap = 10.0;

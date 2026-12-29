@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
-test('relay forwards a 1.5 MiB fragmented frame without holding up control', { timeout: 15000 }, async t => {
+async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'nx-media-test-'));
   const origin = 'https://fixture.invalid';
   const host = Buffer.alloc(16, 1).toString('base64url');
@@ -36,9 +36,9 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   const lines = createInterface({ input: child.stdout });
   const [line] = await once(lines, 'line');
   const port = /port (\d+)/.exec(line)[1];
-  async function connect(path, protocol, headers) {
+  async function connect(path, protocol, headers, autoPong=true) {
     const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`, protocol, {
-      headers: { Host: 'fixture.invalid', ...headers },
+      autoPong, headers: { Host: 'fixture.invalid', ...headers },
     });
     sockets.push(socket);
     const closed = once(socket, 'close');
@@ -52,6 +52,48 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
     return { socket, closed, send: data => socket.send(data, { binary: true }),
       receive: () => inbox.length ? Promise.resolve(inbox.shift()) : new Promise(resolve => { waiter = resolve; }) };
   }
+  return {connect,host,secret,slot,port,origin};
+}
+
+for (const [delay, echo] of [[900,true],[900,false],[2200,false],[0,false]]) {
+  test('heartbeat ping delay '+delay+' ms, echo '+echo, {timeout:16000}, async t=>{
+    const {connect,host,secret}=await fixture(t);
+    const open=()=>connect('/_relay/host','nx.relay.v1',{},false);
+    const auth=s=>s.send(JSON.stringify(['auth',host,secret.toString('base64url'),'echo-v1']));
+    const old=await open();
+    let pings=0;
+    old.socket.on('ping',data=>{
+      pings++;
+      if(delay)setTimeout(()=>{if(old.socket.readyState===1)old.socket.pong(data)},delay).unref();
+    });
+    auth(old);
+    assert.equal(JSON.parse(await old.receive())[0],'ready');
+    await old.receive();
+    if(delay===900){
+      const other=await open();
+      auth(other);
+      const start=performance.now();
+      if(echo)setTimeout(()=>{if(old.socket.readyState===1)old.send(JSON.stringify(['echo',randomBytes(16).toString('base64url')]))},400);
+      assert.equal(await Promise.race([other.closed.then(([code])=>code),old.closed.then(()=>0)]),1013);
+      if(echo)assert.ok(performance.now()-start<850,'valid echo should settle duplicate before pong');
+      else assert.ok(performance.now()-start>=850,'wait for the delayed pong');
+      assert.equal(old.socket.readyState,1);
+    }else if(delay){
+      await new Promise(resolve=>setTimeout(resolve,10600));
+      assert.equal(old.socket.readyState,1);
+      assert.ok(pings>=5);
+    }else{
+      const start=performance.now();
+      await old.closed;
+      assert.ok(performance.now()-start>=7500 && performance.now()-start<11000);
+      const next=await open();auth(next);
+      assert.equal(JSON.parse(await next.receive())[0],'ready');
+    }
+  });
+}
+
+test('relay forwards a 1.5 MiB fragmented frame without holding up control', { timeout: 15000 }, async t => {
+  const {connect,host,secret,slot,port,origin}=await fixture(t);
   const relayHost = await connect('/_relay/host', 'nx.relay.v1');
   const record = (...args) => relayHost.send(JSON.stringify(args));
   const read = async () => JSON.parse(await relayHost.receive());
