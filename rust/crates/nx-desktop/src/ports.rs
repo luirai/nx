@@ -1608,6 +1608,102 @@ pub(crate) mod win_desktop {
             p as i64
         ))));
     }
+    fn stop_pinned_targets(
+        tree: &Tree,
+        targets: &mut [u32],
+        mut terminate: impl FnMut(u32) -> bool,
+        mut exited: impl FnMut(u32, Duration) -> Result<bool, PortError>,
+        deadline: Instant,
+    ) -> Result<(), PortError> {
+        targets.sort_by_cached_key(|&pid| {
+            let mut current = pid;
+            let mut depth = 0;
+            while let Some((name, parent)) = tree.get(&current) {
+                // The launcher's PID above the desktop may already be reused.
+                if name.eq_ignore_ascii_case("ChatGPT.exe")
+                    && !tree.get(parent).is_some_and(|(parent_name, _)| {
+                        parent_name.eq_ignore_ascii_case("ChatGPT.exe")
+                    })
+                {
+                    break;
+                }
+                if *parent == 0 || *parent == current || depth == tree.len() {
+                    break;
+                }
+                current = *parent;
+                depth += 1;
+            }
+            std::cmp::Reverse(depth)
+        });
+        for &pid in targets.iter() {
+            if exited(pid, Duration::ZERO)? {
+                continue;
+            }
+            if !terminate(pid) {
+                if !exited(pid, Duration::ZERO)? {
+                    return Err(PortError::Io("无法停止桌面进程".into()));
+                }
+            } else if !exited(pid, deadline.saturating_duration_since(Instant::now()))? {
+                return Err(PortError::Timeout);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn r3_stop_deepest_first_and_confirm_pinned_exit() {
+        let tree = Tree::from([
+            (1, ("ChatGPT.exe".into(), 0)),
+            (2, ("codex.exe".into(), 1)),
+            (3, ("codex.exe".into(), 2)),
+            (4, ("codex.exe".into(), 99)),
+        ]);
+        let mut targets: Vec<_> = (1..=4)
+            .filter(|&pid| {
+                desktop_target(&tree, pid, |p| {
+                    Some((PathBuf::from(&tree.get(&p)?.0), p as i64))
+                })
+            })
+            .collect();
+        let events = std::cell::RefCell::new(Vec::new());
+        for stuck in [true, false] {
+            events.borrow_mut().clear();
+            let result = stop_pinned_targets(
+                &tree,
+                &mut targets,
+                |pid| {
+                    events.borrow_mut().push((pid, false));
+                    true
+                },
+                |pid, wait| {
+                    if wait.is_zero() {
+                        return Ok(false);
+                    }
+                    events.borrow_mut().push((pid, true));
+                    Ok(!stuck)
+                },
+                Instant::now() + Duration::from_secs(5),
+            );
+            if stuck {
+                assert!(matches!(result, Err(PortError::Timeout)));
+                assert_eq!(*events.borrow(), [(3, false), (3, true)]);
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    *events.borrow(),
+                    [
+                        (3, false),
+                        (3, true),
+                        (2, false),
+                        (2, true),
+                        (1, false),
+                        (1, true)
+                    ]
+                );
+            }
+        }
+    }
+
     pub fn stop_desktop() -> Result<(), PortError> {
         let deadline =
             Instant::now() + Duration::from_millis(crate::account_switch::DEFAULT_DESKTOP_STOP_MS);
@@ -1656,32 +1752,42 @@ pub(crate) mod win_desktop {
                     return Err(PortError::Io("无法确认桌面进程身份".into()));
                 }
             }
-            let mut found = false;
-            if !targets.is_empty() {
+            let found = !targets.is_empty();
+            if found {
                 let confirmed: Tree = process_tree()?
                     .into_iter()
                     .map(|(name, pid, parent)| (pid, (name, parent)))
                     .collect();
-                // Validate children while all ancestor handles are still live.
-                targets.sort_by_key(|pid| tree[pid].0.eq_ignore_ascii_case("ChatGPT.exe"));
-                for pid in targets {
-                    found = true;
+                // Validate the whole batch before stopping any ancestor. After this
+                // point only the pinned handles can attest to each generation's exit.
+                let exited = |pid, timeout| {
+                    pinned[&pid]
+                        .0
+                        .exited(timeout)
+                        .map_err(|e| PortError::Io(e.to_string()))
+                };
+                for &pid in &targets {
                     if !desktop_target(&confirmed, pid, |p| {
                         if tree.get(&p) != confirmed.get(&p) {
                             return None;
                         }
                         let (process, image) = pinned.get(&p)?;
                         (!process.exited(Duration::ZERO).ok()?).then(|| image.clone())
-                    }) {
-                        continue;
-                    }
-                    let (process, image) = &pinned[&pid];
-                    if process.terminate_matching(pid, image).is_err()
-                        && !process.exited(Duration::ZERO).unwrap_or(false)
+                    }) && !exited(pid, Duration::ZERO)?
                     {
-                        return Err(PortError::Io("无法停止桌面进程".into()));
+                        return Err(PortError::Io("无法确认桌面进程身份".into()));
                     }
                 }
+                stop_pinned_targets(
+                    &confirmed,
+                    &mut targets,
+                    |pid| {
+                        let (process, image) = &pinned[&pid];
+                        process.terminate_matching(pid, image).is_ok()
+                    },
+                    exited,
+                    deadline,
+                )?;
             }
             if !found && quiet {
                 return Ok(());

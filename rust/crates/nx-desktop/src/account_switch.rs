@@ -3382,7 +3382,18 @@ impl<'a> AccountSwitch<'a> {
                 if let Some(window) = generation {
                     self.check_generation(window)?;
                 }
-                let commit = store.transaction(now, |store| {
+                // Do not sleep or retry a failing process probe under the ledger lock.
+                let guard = || {
+                    if let Some(window) = generation {
+                        if self.process.wait_desktop_generation(0).ok().flatten() != Some(window) {
+                            return Err(nx_continuation::policy::ContinuationError::SourceChanged(
+                                "桌面窗口启动后已退出或更换，或无法确认窗口身份".into(),
+                            ));
+                        }
+                    }
+                    Ok(())
+                };
+                let commit = store.transaction_guarded(now, guard, |store| {
                     let legacy = store
                         .data
                         .get("legacy")
@@ -3449,6 +3460,9 @@ impl<'a> AccountSwitch<'a> {
                     Ok(fact) => {
                         let _ = std::fs::remove_file(&pending);
                         fact
+                    }
+                    Err(nx_continuation::policy::ContinuationError::SourceChanged(message)) => {
+                        return Err(SwitchFailure::new("desktop_restart_failed", message))
                     }
                     Err(error) => {
                         return Err(SwitchFailure::new("commit_failed", error.to_string()))

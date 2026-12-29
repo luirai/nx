@@ -655,6 +655,7 @@ struct ScriptedProcess {
     after_stop: Option<Rc<dyn Fn(usize)>>,
     after_ready: Option<Rc<dyn Fn()>>,
     replace_on_probe: Option<bool>,
+    exit_on_probe: Option<Rc<dyn Fn() -> bool>>,
 }
 
 impl ScriptedProcess {
@@ -671,6 +672,7 @@ impl ScriptedProcess {
             after_stop: None,
             after_ready: None,
             replace_on_probe: None,
+            exit_on_probe: None,
         }
     }
 
@@ -753,6 +755,9 @@ impl ProcessPort for ScriptedProcess {
 
     fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
         if timeout_ms == 0 && self.inner.start_calls() == 1 {
+            if self.exit_on_probe.as_ref().is_some_and(|probe| probe()) {
+                self.inner.set_desktop_processes(&[]);
+            }
             if let Some(replaced) = self.replace_on_probe {
                 self.inner
                     .set_desktop_processes(if replaced { &[(912, 0)] } else { &[] });
@@ -1233,7 +1238,10 @@ fn desktop_restart_transient_probe_and_slow_window_keep_verified_target() {
     assert_eq!(outcome.target.as_deref(), Some("b@example.com"));
     assert_eq!(process.start_calls(), 1);
     assert_eq!(process.stop_calls(), 1);
-    assert_eq!(process.wait_timeouts(), [25_000, 24_800, 15_000, 0, 0, 0]);
+    assert_eq!(
+        process.wait_timeouts(),
+        [25_000, 24_800, 15_000, 0, 0, 0, 0]
+    );
     let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
     assert!(
         log.contains("desktop_window_probe_retry")
@@ -6895,6 +6903,51 @@ fn audit_timeout_transient_process_probe_keeps_target() {
     assert_eq!(p.inner.start_calls(), 1);
     assert_eq!(p.inner.stop_calls(), 1);
     assert_eq!(f.store.read_live_raw().unwrap(), f.target_raw);
+}
+
+#[test]
+fn r3_exit_while_waiting_for_ledger_lock_cannot_commit() {
+    let f = build_fixture("locked-window-exit", false, false);
+    let mut p = ScriptedProcess::new(true);
+    let journal = journal_path(&f.store);
+    let path = f.store.data_dir().join("continuation.lock");
+    let holder = Rc::new(RefCell::new(None::<std::thread::JoinHandle<()>>));
+    let pending = holder.clone();
+    let checked = Rc::new(std::cell::Cell::new(false));
+    let observed = checked.clone();
+    p.exit_on_probe = Some(Rc::new(move || {
+        let doc = Json::parse_bytes(&fs::read(&journal).unwrap()).unwrap();
+        if doc.str_at("stage") != Some("commit_pending") {
+            return false;
+        }
+        let mut task = pending.borrow_mut();
+        if let Some(worker) = task.take() {
+            worker.join().unwrap();
+            // The new probe must run while the committing transaction owns the lock.
+            assert!(nx_vault::atomic::exclusive_file_lock(&path).is_err());
+            observed.set(true);
+            return true;
+        }
+        let lock = nx_vault::atomic::exclusive_file_lock(&path).unwrap();
+        *task = Some(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(lock);
+        }));
+        false
+    }));
+    let result = AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
+        .execute(&SwitchRequest::manual("b@example.com"));
+    if let Some(worker) = holder.borrow_mut().take() {
+        worker.join().unwrap();
+    }
+    assert!(checked.get());
+    assert_eq!(result.unwrap_err().code, "desktop_restart_failed");
+    assert!(continuation_switches(&f.store).is_empty());
+    assert_eq!(
+        read_journal(&f.store).unwrap().str_at("stage"),
+        Some("rolled_back")
+    );
+    f.assert_original_intact();
 }
 
 #[test]

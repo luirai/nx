@@ -277,11 +277,15 @@ impl ContinuationStore {
             live_dispatches: HashMap::new(),
             depth: 1,
         };
-        let result = store.transaction_inner(now, |store| {
-            store.read_ledger()?;
-            store.repair_after_crash(now)?;
-            Ok(())
-        });
+        let result = store.transaction_inner(
+            now,
+            || Ok(()),
+            |store| {
+                store.read_ledger()?;
+                store.repair_after_crash(now)?;
+                Ok(())
+            },
+        );
         store.depth = 0;
         drop(lock);
         if result.is_err() {
@@ -1113,7 +1117,15 @@ impl ContinuationStore {
     }
 
     pub fn persist(&self) -> Result<(), ContinuationError> {
+        self.persist_guarded(|| Ok(()))
+    }
+
+    fn persist_guarded(
+        &self,
+        before_publish: impl FnOnce() -> Result<(), ContinuationError>,
+    ) -> Result<(), ContinuationError> {
         let bytes = self.data.to_bytes().map_err(ContinuationError::store)?;
+        before_publish()?;
         atomic_replace(&self.path, &bytes, false)?;
         Ok(())
     }
@@ -1122,6 +1134,16 @@ impl ContinuationStore {
     pub fn transaction<T>(
         &mut self,
         now: f64,
+        operation: impl FnOnce(&mut Self) -> Result<T, ContinuationError>,
+    ) -> Result<T, ContinuationError> {
+        self.transaction_guarded(now, || Ok(()), operation)
+    }
+
+    /// Check volatile prerequisites under the store lock immediately before publication.
+    pub fn transaction_guarded<T>(
+        &mut self,
+        now: f64,
+        before_publish: impl FnOnce() -> Result<(), ContinuationError>,
         operation: impl FnOnce(&mut Self) -> Result<T, ContinuationError>,
     ) -> Result<T, ContinuationError> {
         let outer = self.depth == 0;
@@ -1133,7 +1155,7 @@ impl ContinuationStore {
             None
         };
         self.depth += 1;
-        let result = self.transaction_inner(now, operation);
+        let result = self.transaction_inner(now, before_publish, operation);
         self.depth -= 1;
         result
     }
@@ -1141,6 +1163,7 @@ impl ContinuationStore {
     fn transaction_inner<T>(
         &mut self,
         _now: f64,
+        before_publish: impl FnOnce() -> Result<(), ContinuationError>,
         operation: impl FnOnce(&mut Self) -> Result<T, ContinuationError>,
     ) -> Result<T, ContinuationError> {
         if self.blocked {
@@ -1167,7 +1190,10 @@ impl ContinuationStore {
         match operation(self) {
             Ok(value) => {
                 if previous != self.data || !self.path.exists() {
-                    self.persist()?;
+                    if let Err(error) = self.persist_guarded(before_publish) {
+                        self.data = previous;
+                        return Err(error);
+                    }
                 }
                 Ok(value)
             }
