@@ -19,9 +19,9 @@
 <p>一个常驻系统托盘的单文件程序：所有 Agent 的用量与额度一眼看清，额度耗尽自动切号并把原任务接续下去，人不在电脑前时，掏出手机就能看额度、切账号、直接操控电脑窗口。</p>
 
 <p>
-  <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>下载 ChatGPTnx.exe</b></a>
+  <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>下载 nx</b></a>
   &nbsp;·&nbsp;
-  <a href="ChatGPTnx-v0.1.0.html">离线演示（免安装看界面）</a>
+  <a href="ChatGPTnx-v0.1.4.html">离线演示（免安装看界面）</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">使用说明</a>
   &nbsp;·&nbsp;
@@ -179,7 +179,7 @@ nx 的界面不是「能用就行」的工具皮，是一套完整的设计系�
 - **手机端**：顶弧槽位与灵动搜索、双向全屏入口、星云氛围，横屏排版与分屏拖拽按拇指活动区设计。
 - **动效有分寸**：按压 120ms、界面 220ms、抽屉 300ms，弹簧曲线统一；尊重系统的减少动态效果设置。
 - **状态不跳版**：提示条、倒计时、二维码过期遮罩全部原位呈现，出现和消失不改变滚动范围；返回页面恢复展开状态、滚动位置与焦点。
-- **离线演示与真机同源**：[离线演示页](ChatGPTnx-v0.1.0.html) 与桌面面板共用同一套界面组件，免安装即可切换浅深色体验全部界面。
+- **离线演示与真机同源**：[离线演示页](ChatGPTnx-v0.1.4.html) 与桌面面板共用同一套界面组件，免安装即可切换浅深色体验全部界面。
 
 <div align="center">
 
@@ -207,13 +207,13 @@ nx 的界面不是「能用就行」的工具皮，是一套完整的设计系�
 | 桌面客户端 | 已安装并登录与 nx 兼容的桌面应用 |
 | 运行时 | WebView2 Runtime |
 
-1. **下载运行**：[下载 ChatGPTnx.exe](https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe)，首次启动选择程序文件夹，之后从系统托盘打开面板。
+1. **下载运行**：[下载 nx](https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe)，首次启动选择程序文件夹，之后从系统托盘打开面板。
 2. **添加账号**：点「添加账号」在独立窗口登录，完成后选「完成」或「切换到此账号」。
 3. **开启接力**：首页点「下一棒」手动切号，或在「设置 → 接力与接续」开启自动接力与任务接续。
 4. **配对手机**：打开「远程连接」选一条线路，手机扫码、电脑批准，即可远控。
 5. **保持最新**：「设置 → 关于 → 版本更新」一键检查安装，账号、用量与配置完整保留。
 
-> 从 2.3.2 或更早版本升级，或旧版无法识别新版发布地址时：先从托盘退出旧版，下载新版仅覆盖原目录中的 `ChatGPTnx.exe`，保留其余文件。
+> 从 2.3.2 或更早版本升级，或旧版无法识别新版发布地址时：先从托盘退出旧版，下载新版仅覆盖原目录中的程序文件，保留其余文件。
 
 详细操作见[使用说明](USAGE.md)，版本变化见[更新记录](CHANGELOG.md)。
 
@@ -228,6 +228,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/nx/releases/latest) · [离线演示](ChatGPTnx-v0.1.0.html) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/luirai/nx/issues) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/nx/releases/latest) · [离线演示](ChatGPTnx-v0.1.4.html) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/luirai/nx/issues) · [MIT 许可](LICENSE)
 
 </div>

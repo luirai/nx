@@ -19,9 +19,9 @@
 <p>A single-file app that lives in your system tray: every account's quota at a glance, automatic account switching with task continuation when a quota runs out, and full control of your PC from your phone browser when you are away.</p>
 
 <p>
-  <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>Download ChatGPTnx.exe</b></a>
+  <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>Download nx</b></a>
   &nbsp;·&nbsp;
-  <a href="ChatGPTnx-v0.1.0.html">Offline demo (no install)</a>
+  <a href="ChatGPTnx-v0.1.4.html">Offline demo (no install)</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">User Guide (Chinese)</a>
   &nbsp;·&nbsp;
@@ -181,7 +181,7 @@ nx is built on a design system, not a utilitarian skin — desktop and mobile sh
 - **On the phone**: top-arc dock with dynamic search, two-way fullscreen entry, nebula ambience, and landscape/split layouts shaped around thumb reach.
 - **Measured motion**: 120ms press, 220ms UI, 300ms sheets, one spring curve, honoring reduced-motion settings.
 - **No layout jumps**: toasts, countdowns, and QR-expiry overlays render in place without changing scroll range; returning to a page restores expansion state, scroll position, and focus.
-- **Demo equals product**: the [offline demo](ChatGPTnx-v0.1.0.html) shares the desktop panel's components, so you can try the full interface in light and dark without installing.
+- **Demo equals product**: the [offline demo](ChatGPTnx-v0.1.4.html) shares the desktop panel's components, so you can try the full interface in light and dark without installing.
 
 <div align="center">
 
@@ -209,13 +209,13 @@ nx is built on a design system, not a utilitarian skin — desktop and mobile sh
 | Desktop client | A supported desktop app with at least one signed-in account |
 | Runtime | WebView2 Runtime |
 
-1. **Download and run**: [ChatGPTnx.exe](https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe); pick a program folder on first launch, then open nx from the system tray.
+1. **Download and run**: [Download nx](https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe); pick a program folder on first launch, then open nx from the system tray.
 2. **Add accounts**: sign in inside the isolated window, then choose **Done** or **Switch to this account**.
 3. **Enable relay**: switch manually via **Next account**, or turn on automatic relay and task continuation in Settings.
 4. **Pair your phone**: open **Remote**, pick a route, scan the QR code, approve on the PC.
 5. **Stay updated**: check and install releases under **Settings → About → Version update**; accounts, usage, and settings are preserved.
 
-> Upgrading from 2.3.2 or earlier, or if an old version rejects the release URL: quit from the tray, then replace only `ChatGPTnx.exe` in the original folder and keep all other files.
+> Upgrading from 2.3.2 or earlier, or if an old version rejects the release URL: quit from the tray, then replace only the program file in the original folder and keep all other files.
 
 See the [User Guide](USAGE.md) (Chinese) for details and the [Changelog](CHANGELOG.md) for version history.
 
@@ -230,6 +230,6 @@ See [rust/README.md](rust/README.md) for single-file build instructions and [doc
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/nx/releases/latest) · [Offline Demo](ChatGPTnx-v0.1.0.html) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/luirai/nx/issues) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/nx/releases/latest) · [Offline Demo](ChatGPTnx-v0.1.4.html) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/luirai/nx/issues) · [MIT License](LICENSE)
 
 </div>
