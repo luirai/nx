@@ -2105,7 +2105,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!protection&&m.inputReady===true&&m.presentedFrameId!==undefined&&
        (!Number.isSafeInteger(m.presentedFrameId)||m.presentedFrameId<1||
         m.epoch!==captureEpoch||m.generation!==captureEpoch||m.protection!==captureEpoch))return false;
-    if(hostInstance!==m.hostInstanceId){hostInstance=m.hostInstanceId;statusSeq=-1}
+    if(hostInstance!==m.hostInstanceId){
+      hostInstance=m.hostInstanceId;statusSeq=-1;sceneRev=undefined;
+    }
     if(m.statusSeq<statusSeq)return false;
     statusSeq=m.statusSeq;
     if(sceneProtocol&&Number.isSafeInteger(m.sceneRev)){

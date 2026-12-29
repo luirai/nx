@@ -70,6 +70,47 @@ def account_recovery(browser):
         ctx.close()
 
 
+def delayed_account_status(browser,case):
+    ctx,p,errors=setup(browser,'dark')
+    try:
+        p.set_default_timeout(3500)
+        pending=[]
+        p.unroute('**/v2/status')
+        p.route('**/v2/status',lambda route:pending.append(route))
+        base=CATALOG['status']
+        def snapshot(host,rev,name):
+            current,other=base['accounts']
+            return dict(base,hostInstanceId=host,revision=rev,accounts=[current,dict(other,name=name)])
+        def publish(data):
+            # The outer media host is independent of the nested Mobile status.
+            p.evaluate('deliver',dict(CATALOG,hostInstanceId='media',status=data))
+        def await_get(n):
+            for _ in range(100):
+                if len(pending)>=n:return
+                p.wait_for_timeout(20)
+            raise AssertionError(('status GET',n,len(pending)))
+        def finish(index,data):
+            pending[index].fulfill(json=data,headers={'X-NX':'2'})
+        publish(snapshot('one',1,'initial'))
+        p.locator('#homeSettings').tap()
+        p.locator('#overlaySheet [data-open="accountSheet"]').tap()
+        await_get(1)
+        new=snapshot('two' if case=='host' else 'one',2 if case=='revision' else 1,'fresh')
+        if case=='request':
+            p.evaluate("accountSheet.dispatchEvent(new Event('sheetopen'))")
+        else:
+            publish(dict(new,accountsDeferred=True,accounts=[new['current']]))
+        await_get(2)
+        finish(1,new)
+        expect(p.locator('#panel .relay-next')).to_contain_text('fresh')
+        finish(0,snapshot('one',1,'late'))
+        p.wait_for_timeout(250)
+        assert p.evaluate("panel.textContent.includes('fresh')&&!panel.textContent.includes('late')"),case
+        assert not errors,errors
+    finally:
+        ctx.close()
+
+
 def small_desktop(browser):
     from build import panel
     height=(728-16)*96//168
@@ -454,6 +495,9 @@ if __name__=='__main__':
         for case in ('legacy-revoked','revoked','legacy-stale','stale','seq-only','not-ok','error','lost'):
             rejected_resize(browser,case)
             print('resize recovery passed',case,flush=True)
+        for race in ('host','revision','request'):
+            delayed_account_status(browser,race)
+            print('account ordering passed',race,flush=True)
         small_desktop(browser)
         account_recovery(browser)
         landscape_grips(browser)

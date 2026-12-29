@@ -1919,6 +1919,13 @@ impl State {
 
     fn reject_activation(&mut self, mut receipt: Json, reason: &'static str) -> Json {
         self.record("denied", reason, receipt.int_at("claim_id"));
+        // Legacy clients treat unknown reasons as terminal. Keep the
+        // focus receipt and subsequent pause notifications consistent.
+        let reason = if !self.authority.negotiated && reason == "foreground_busy" {
+            "input_retry"
+        } else {
+            reason
+        };
         self.pause_input(reason);
         receipt.set("type", "focus".into());
         receipt.set("error", reason.into());
@@ -4496,13 +4503,20 @@ impl Connection {
                         state.start_activation(message, now)
                     });
                 }
-                return state
-                    .input_authorized(&self.lease, |state, now| {
-                        state.active.as_mut().unwrap().next_status_probe = now;
-                        state.refresh_target(now);
-                        state.with_operation(message, now)
-                    })
-                    .map(Some);
+                return state.input_authorized(&self.lease, |state, now| {
+                    state.active.as_mut().unwrap().next_status_probe = now;
+                    state.refresh_target(now);
+                    let receipt = state.with_operation(message, now)?;
+                    // Only an unheld absolute move can be skipped. Never
+                    // acknowledge it as executed or hide a drag failure.
+                    if !state.authority.negotiated
+                        && kind == "move"
+                        && receipt.str_at("error") == Some("move_skipped")
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(receipt))
+                });
             }
         }
         let accepted = self.command(message)?;
@@ -6516,7 +6530,10 @@ mod tests {
             }
             self.focused.load(Ordering::Acquire).then_some(()).ok_or(ErrorKind::PermissionDenied.into())
         }
-        fn execute(&mut self, _: WindowId, _: &Event) -> io::Result<()> {
+        fn execute(&mut self, _: WindowId, event: &Event) -> io::Result<()> {
+            if matches!(event, Event::Move { .. }) && self.busy.load(Ordering::Acquire) {
+                return Err(ErrorKind::WouldBlock.into());
+            }
             Ok(())
         }
         fn release(&mut self, _: Held) -> io::Result<()> {
@@ -6638,6 +6655,59 @@ mod tests {
         assert!(peer.wait().unwrap().success());
         assert_eq!(grants, 2);
         assert_eq!(CAPTURE_OPENS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn r7_foreground_busy_is_a_legacy_retry_only_before_scene_negotiation() {
+        for negotiated in [false, true] {
+            let (hub, window, control, _frames, claim) = activation_fixture();
+            hub.lock().authority.negotiated = negotiated;
+            window.busy.store(true, Ordering::Release);
+            let reply = control.reply(&claim).unwrap().unwrap();
+            let expected = if negotiated {
+                "foreground_busy"
+            } else {
+                "input_retry"
+            };
+            assert_eq!(reply.str_at("error"), Some(expected));
+            assert_eq!(reply.str_at("state"), Some("VIEWING"));
+            let state = hub.lock();
+            let active = state.active.as_ref().unwrap();
+            assert_eq!(active.input_paused, Some(expected));
+            assert!(!active.local_takeover && active.lease.is_none());
+        }
+    }
+
+    #[test]
+    fn r7_skipped_buttonless_move_is_silent_only_for_legacy_clients() {
+        for negotiated in [true, false] {
+            let window = ActivationWindow::default();
+            window.focused.store(true, Ordering::Release);
+            let hub = MediaChannels::new(window.clone(), window.clone());
+            let (control, _frames, _permit) = hub.test_hold(&[]);
+            let generation = paint_for_input(&hub);
+            let mut claim = submit("acquire", generation, "");
+            claim.remove("leaseId");
+            claim.remove("seq");
+            let acquired = control.reply(&claim).unwrap().unwrap();
+            let lease = acquired.str_at("leaseId").unwrap();
+            hub.lock().authority.negotiated = negotiated;
+            window.busy.store(true, Ordering::Release);
+            let mut movement = submit("move", generation, lease);
+            movement.set("x", Json::Int(1));
+            movement.set("y", Json::Int(1));
+            let receipt = control.reply(&movement).unwrap();
+            if negotiated {
+                assert_eq!(receipt.unwrap().str_at("error"), Some("move_skipped"));
+            } else {
+                assert!(receipt.is_none(), "legacy client received {receipt:?}");
+            }
+            window.busy.store(false, Ordering::Release);
+            movement.set("seq", Json::Int(2));
+            let ack = control.reply(&movement).unwrap().unwrap();
+            assert_eq!(ack.str_at("type"), Some("ack"));
+            assert_eq!(ack.str_at("leaseId"), Some(lease));
+        }
     }
 
     #[test]

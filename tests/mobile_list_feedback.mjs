@@ -24,7 +24,7 @@ function view(write=true,initial=null){
   };
   const s={};
   const env={s,ws:s,probe:null,$,showWorkspace(){},announcePill(){},clearPill(){},scheduleLifecycle(){},current:()=>true,listRequests:{failed(){},reset(){}},document:{hidden:false},ownership:null,Date:{now:()=>now},received:0,online:false,last:initial,lastGeneration:1,generation:1,checking:false,
-    stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(row){state.panel=env.last=row;env.lastGeneration=env.generation},
+    stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(row){state.panel=env.last=row;env.lastGeneration=env.generation;return true},
     refreshStatus(){state.refetch=true},
     note(text){if(text){state.hint=text;state.renders++}},
     win:{forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
@@ -93,3 +93,38 @@ test('deferred account list needs the same connection, host and revision',()=>{
     assert.equal(v.state.panel.accounts?.length,change==='none'?200:undefined,change);
   }
 });
+
+for(const race of ['host','revision','request','post','socket','wrong-host','lower-revision']){
+  test('late mobile status cannot replace the latest roster: '+race,async()=>{
+    const gets=[],paint=[];
+    const row=(hostInstanceId,revision,name)=>({hostInstanceId,revision,accounts:[{name}],switching:{}});
+    const env={online:true,generation:1,session:{write:true},last:null,lastGeneration:0,writing:false,switching:false,
+      api:path=>path==='status'?new Promise(resolve=>gets.push(resolve)):Promise.resolve({ok:true}),
+      win:{suspend(){}},activity(){},showRoute(){},$:()=>({}),clearTimeout(){},billingTimer:null,
+      render:s=>paint.push(s.accounts[0].name),note(){},failure:e=>{throw e}};
+    runInNewContext(source.slice(source.indexOf('let requestedAccount'),source.indexOf('function route()'))+
+      source.slice(source.indexOf('async function refreshStatus'),source.indexOf('function socket(')),env);
+    env.status(row('one',race==='lower-revision'?2:1,'initial'));
+    const delayed=race==='post'?env.post('resume/toggle',{}):env.refreshStatus();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(gets.length,1);
+    if(race==='wrong-host'||race==='lower-revision'){
+      gets[0](row(race==='wrong-host'?'other':'one',1,'late'));
+      await delayed;
+      assert.deepEqual(paint,['initial']);
+      return;
+    }
+    const host=race==='host'?'two':'one',rev=race==='revision'||race==='socket'?2:1;
+    if(race==='host'||race==='revision'||race==='socket')env.status(row(host,rev,'fresh'));
+    else {
+      const current=env.refreshStatus();
+      gets[1](row(host,rev,'fresh'));
+      await current;
+    }
+    if(race==='socket')env.status(row(host,1,'obsolete list'));
+    gets[0](row('one',1,'late'));
+    await delayed;
+    assert.equal(env.last.accounts[0].name,'fresh');
+    assert.ok(!paint.includes('late')&&!paint.includes('obsolete list'));
+  });
+}

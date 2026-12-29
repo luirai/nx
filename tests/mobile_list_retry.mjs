@@ -221,11 +221,11 @@ test('one abortable session covers lock wait, repeated focus and obsolete result
 
 test('status and upload timeouts keep an authenticated controller and never resend',async()=>{
   const paths=[],closed=[],notes=[];
-  const env={generation:4,online:true,session:{write:true,csrf:'fixture'},ws:{},sessionWanted:true,
+  const env={generation:4,statusRequest:0,online:true,session:{write:true,csrf:'fixture'},ws:{},sessionWanted:true,
     fetchApi:async path=>{paths.push(path);throw Error('timeout')},
     disconnect:()=>closed.push(true),failure:e=>e.message,note:m=>notes.push(m)};
   runInNewContext(cut(app,'async function api(', 'async function fetchApi(')+
-    cut(app,'async function refreshStatus()', 'async function post(')+
+    cut(app,'async function refreshStatus(', 'async function post(')+
     'this.upload='+cut(app,'(body,signal,owner)=>{',',()=>directLabel()'),env);
   await env.refreshStatus();
   await assert.rejects(env.upload({},undefined,'fixture'),/timeout/);

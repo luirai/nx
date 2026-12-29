@@ -9,9 +9,9 @@ def exercise(browser, case):
         p.evaluate('deliver', dict(CATALOG, continuity='v1', authority='scene-v1'))
         p.locator('#choices [data-target=editor]').tap()
         p.wait_for_function('()=>!!window.hello')
-        p.evaluate("""async()=>{
+        p.evaluate("""async sceneRev=>{
           if(devicePixelRatio!==2)throw Error('DPR');
-          window.base={windowId:'editor',media_epoch:1,epoch:1,generation:1,protection:1,sceneRev:1};
+          window.base={windowId:'editor',media_epoch:1,epoch:1,generation:1,protection:1,sceneRev};
           window.draw=id=>records({id,epoch:1,shape:[360,300]}).then(feed);
           window.statusAt=(seq,id,extra={})=>deliver({...base,type:'targetStatus',hostInstanceId:'proof',
             statusSeq:seq,targetState:'ready',inputReady:!!id,presentedFrameId:id,...extra});
@@ -22,8 +22,14 @@ def exercise(browser, case):
           window.notices=[];
           new MutationObserver(()=>notices.push(dynamicPill.textContent)).observe(dynamicPill,{subtree:true,childList:true,characterData:true});
           statusAt(1);await draw(41);
-        }""")
+        }""",5 if case=='restart' else 1)
         p.wait_for_function("()=>claims().length===1")
+        if case == 'restart':
+            p.evaluate("grant(claims()[0]);statusAt(9,41)")
+            p.wait_for_function("()=>!keyboard.disabled")
+            p.evaluate("statusAt(1,41,{hostInstanceId:'restarted',sceneRev:0,viewOnly:true})")
+            p.wait_for_function("()=>keyboard.disabled",timeout=500)
+            return
         if case == 'gesture':
             p.evaluate('grant(claims()[0])')
             p.wait_for_function("()=>!keyboard.disabled")
@@ -120,7 +126,7 @@ def exercise(browser, case):
 
 if __name__=='__main__':
     with browser_session(CHROME) as browser:
-        for case in ('focus','intent','refresh','rejected','scoped','static','scene','busy',
+        for case in ('restart','focus','intent','refresh','rejected','scoped','static','scene','busy',
                      'local_input','protected','elevated','viewOnly','destroyed','switch','gesture','lost'):
             exercise(browser,case)
             print('scene recovery passed',case,flush=True)

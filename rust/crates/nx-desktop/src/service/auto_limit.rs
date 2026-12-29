@@ -414,17 +414,13 @@ fn policy(store: &Store) -> Option<Json> {
     Some(settings)
 }
 fn exhausted(value: &Json, email: &str, now: i64) -> Option<AccountQuota> {
-    let q = AccountQuota::from_json(value)?;
-    (q.email == email
-        && value.bool_at("identity_verified") == Some(true)
-        && q.fresh_windows(now as f64, true)
-        && !q.relay_exhaustion().is_empty())
-    .then_some(q)
+    source_quota(value, email, now).filter(|q| !q.relay_exhaustion().is_empty())
 }
 fn source_quota(value: &Json, email: &str, now: i64) -> Option<AccountQuota> {
     let quota = AccountQuota::from_json(value)?;
     (value.bool_at("identity_verified") == Some(true)
         && quota.email == email
+        && nx_vault::quota::relay_plan_supported(&quota.plan)
         && quota.fresh_windows(now as f64, true))
     .then_some(quota)
 }
@@ -1731,6 +1727,34 @@ mod tests {
             assert!(!service.auto_limit.as_ref().unwrap().cooled(Instant::now()));
             drop(service);
             let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn r7_automatic_source_requires_a_relay_plan() {
+        for duration in [300, 10080] {
+            for plan in [
+                "team", "free", "business", "unknown", "plus", "pro", "pro_lite",
+            ] {
+                let eligible = matches!(plan, "plus" | "pro" | "pro_lite");
+                let value=Json::parse(&format!(r#"{{"email":"active","ok":true,"identity_verified":true,"allowed":false,
+                    "plan":"{plan}","quota_round":7,"fetched_at":1000,"windows":[{{"duration_mins":{duration},"used":100,"resets_at":3000}}]}}"#)).unwrap();
+                assert_eq!(
+                    fresh_zero(&value, "active", 1001, "fixture".into()).is_some(),
+                    eligible,
+                    "delivery {plan}/{duration}"
+                );
+                assert_eq!(
+                    source_quota(&value, "active", 1001).is_some(),
+                    eligible,
+                    "preflight {plan}/{duration}"
+                );
+                assert_eq!(
+                    exhausted(&value, "active", 1001).is_some(),
+                    eligible,
+                    "exhaustion {plan}/{duration}"
+                );
+            }
         }
     }
 

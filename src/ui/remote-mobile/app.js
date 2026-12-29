@@ -105,8 +105,20 @@ async function fetchApi(path,data,signal){
   if(!r.ok)throw Object.assign(Error('请求未完成'),{status:r.status});
   return r.json();
 }
-let requestedAccount;
-function status(s){
+let requestedAccount,statusRequest=0;
+function status(s,fromHttp=false){
+  // Only a live list can announce a different Mobile instance. Its revision
+  // is independent of the media host and starts over after a restart.
+  if(s!==last&&last&&lastGeneration===generation){
+    if(s.hostInstanceId!==last.hostInstanceId){
+      if(fromHttp)return false;
+      ++statusRequest;
+    }else if(last.revision!=null&&(s.revision==null||s.revision<last.revision)){
+      // A stale list can still narrow permissions for the current panel.
+      if(!fromHttp&&!session.write)status(last);
+      return false;
+    }
+  }
   if(requestedAccount&&requestedAccount.epoch===generation&&s.current?.id===requestedAccount.id){
     requestedAccount=null;character($('#screen')).react('wink');
   }
@@ -121,6 +133,7 @@ function status(s){
   clearTimeout(billingTimer);
   if(online&&s.provider_accounts?.some(row=>row.refreshing))
     billingTimer=setTimeout(refreshStatus,1500);
+  return true;
 }
 function route(){return directLabel()||{relay:'云中继',tailscale:'私网',wifi:'局域网'}[session?.route]}
 function showRoute(){
@@ -136,11 +149,17 @@ function showRoute(){
   $('#home').classList.toggle('live',online);
   $('#home').setAttribute('aria-label',['电脑与连接',$('#computerName').textContent,label].join(' '));
 }
-async function refreshStatus(){
+async function refreshStatus(afterWrite=false){
   if(!online)return;
-  const epoch=generation;
-  try{const next=await api('status');if(epoch===generation)status(next)}
-  catch(e){if(epoch===generation)note(failure(e))}
+  const epoch=generation,request=++statusRequest;
+  const current=()=>online&&epoch===generation&&request===statusRequest;
+  try{
+    const next=await api('status');
+    if(current()&&status(next,true))return;
+  }catch(e){
+    if(current()&&afterWrite!==true)note(failure(e));
+  }
+  if(afterWrite===true&&epoch===generation)status(last);
 }
 async function post(path,data){
   if(writing||!online||!session.write)return;
@@ -161,8 +180,7 @@ async function post(path,data){
   }catch(e){if(epoch===generation)note(failure(e,relay?'请确认操作结果':'操作失败'))}
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}
-  try{const next=await api('status');if(epoch===generation)status(next)}
-  catch{if(epoch===generation)status(last)}
+  await refreshStatus(true);
 }
 function socket(path,hello={}){
   const s=relay?channel(path):new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/v2/'+path);
@@ -442,8 +460,8 @@ function connect(){
          last.hostInstanceId===m.status.hostInstanceId&&Array.isArray(last.accounts)){
         status({...m.status,accounts:last.accounts,accountsDeferred:false});
       }else{
-        status(m.status);
-        if(m.status.accountsDeferred&&$('#accountSheet').classList.contains('is-shown'))refreshStatus();
+        const accepted=status(m.status);
+        if(accepted&&m.status.accountsDeferred&&$('#accountSheet').classList.contains('is-shown'))refreshStatus();
       }
     }
     if(stopped){

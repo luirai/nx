@@ -147,7 +147,9 @@ function staticWindow(scene=false,initialScene=1){
     function setTimeout(cb,ms){const t={cb,at:now+ms};timers.push(t);return t}
     const scope={windowId:'a',epoch:1,media_epoch:1,generation:1,protection:1};
     bound=true;
-    ({sent,deny,refuse(type,error){
+    ({sent,deny,hostStatus(hostInstanceId,statusSeq,sceneRev){
+        return consumeStatus({...scope,hostInstanceId,statusSeq,sceneRev,targetState:'ready',inputReady:true});
+      },refuse(type,error){
         denial({...scope,type,error,claim_id:attempt.claimId});
       },stop(){background=true;invalidateInput()},status(ready,frameId,paused,targetState='ready',retryable=true,sceneRev=1){
         consumeStatus({...scope,sceneRev,statusSeq:++now,targetState,inputReady:ready,
@@ -345,4 +347,13 @@ test('first matching status binds an unnumbered presentation before the next sce
   assert.deepEqual(f.sent.filter(m=>m.type==='releaseTargetInput').map(m=>m.claim_id),[1]);
   const next=f.sent.filter(m=>m.type==='presented').at(-1);
   assert.deepEqual([next.frameId,next.sceneRev,next.claim_id],[42,2,2]);
+});
+
+test('a restarted media host resets both status and scene ordering',()=>{
+  const f=staticWindow(true);
+  assert.equal(f.hostStatus('first',9,5),true);
+  assert.equal(f.hostStatus('first',10,0),false);
+  assert.equal(f.hostStatus('second',1,0),true);
+  assert.equal(f.hostStatus('second',2,1),true);
+  assert.equal(f.hostStatus('second',3,0),false);
 });
