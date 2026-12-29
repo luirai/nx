@@ -2188,9 +2188,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   .c-main {padding-block:4px}
 }
 @media (prefers-reduced-motion:no-preference){
-  button:not(#split,#dynamicPill) {transition:scale 160ms var(--ease-spring),background-color 140ms}
-  button:not(#split,#dynamicPill):enabled:active {scale:.97}
-  #screen :is(.settings-row,.win-row,.history-row,.connection-line):enabled:active {scale:.99}
+  /* Keep the hit area fixed while the icon and label respond to presses. */
+  button:not(#split,#dynamicPill) {transition:background-color 140ms}
 }
 @media (hover: hover) and (pointer: fine){
   :is(.settings-row,.win-row,.icon-button):hover {background-color:color-mix(in srgb,currentColor 6%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 5%,transparent)}
