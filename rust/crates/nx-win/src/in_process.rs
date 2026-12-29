@@ -637,6 +637,7 @@ pub use display::displays;
 
 pub mod input;
 pub mod controls;
+pub mod placement;
 
 mod scene;
 pub(crate) use scene::Rect;

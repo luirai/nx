@@ -21,6 +21,7 @@ pub mod orca_read;
 pub mod panel_focus;
 pub mod ports;
 pub mod quota_net;
+pub mod remote_geometry;
 pub mod resume_dispatch;
 pub mod service;
 pub mod shell;
