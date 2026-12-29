@@ -450,7 +450,7 @@ def check_settings(settings, remote):
     expect(settings.locator('.live-actions, .card, [data-open="actionsSheet"], #zoomPill, #reconnectStage')).to_have_count(0)
     expect(settings.get_by_text('刷新画面')).to_have_count(0)
     rows = settings.locator('.settings-list > .settings-row:visible')
-    labels = ['外观', '快捷键与短语', '电脑与连接', '账号接力', '关于']
+    labels = ['外观', '系统通知', '快捷键与短语', '电脑与连接', '账号接力', '关于']
     expect(settings.locator('#privacyMode')).to_have_count(0)
     assert rows.evaluate_all('rows=>rows.map(row=>row.querySelector(\':scope > span\').textContent)') == labels
     assert rows.evaluate_all('rows=>new Set(rows.slice(1).map(row=>row.offsetHeight)).size') == 1
@@ -467,7 +467,7 @@ def check_settings(settings, remote):
             assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
         else:
             expect(button).to_be_hidden()
-    expect(settings.locator('[role="switch"]:visible')).to_have_count(0)
+    expect(settings.locator('[role="switch"]:visible')).to_have_id('systemNotify')
     expect(settings.locator('#viewOnly')).to_have_count(0)
 
 

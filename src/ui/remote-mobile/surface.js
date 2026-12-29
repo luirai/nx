@@ -1194,7 +1194,7 @@ function samplePerimeter(rect, vw, vh, spacing = 13) {
 }
 
 /**
- * Build normalized geometry & evenodd air mask from a world descriptor.
+ * Normalize both windows and their exterior masks.
  */
 function buildGeometry(world) {
   const w = max(1, world.width || 390);
@@ -1214,11 +1214,14 @@ function buildGeometry(world) {
     occluders.push(l);
   }
 
-  // Strict evenodd air mask: full viewport minus both solid windows.
-  // Guarantees zero pixel leakage inside upper and lower solid windows.
-  const air = new Path2D();
-  air.rect(0, 0, w, h);
-  for (const occ of occluders) addRoundedRectPath(air, occ, 0);
+  // Clip to the intersection of the exteriors. A single evenodd path
+  // would toggle the intersection of two solid windows back to visible.
+  const exteriors = occluders.map(occ => {
+    const path = new Path2D();
+    path.rect(0, 0, w, h);
+    addRoundedRectPath(path, occ);
+    return path;
+  });
 
   const eyes = world.eyes?.active
     ? {
@@ -1245,7 +1248,7 @@ function buildGeometry(world) {
     upper: occluders.find(o => o.id === 'upper') || null,
     lower: occluders.find(o => o.id === 'lower') || null,
     occluders,
-    air,
+    exteriors,
     eyes,
     clearAir,
   };
@@ -1468,7 +1471,9 @@ export function createSkyEngine(canvas, opts = {}) {
   let rainTails = null;
 
   // Per-mode state
-  let starField = null;
+  // Fixed-height strips in CSS pixels, independent of the address bar,
+  // keyboard and split position. Extending the sky never re-seeds a strip.
+  const stripHeight = 512, starStrips = [];
   let snowState = null;
   let rainState = null;
   let fireflyState = null;
@@ -1498,9 +1503,9 @@ export function createSkyEngine(canvas, opts = {}) {
   // -------------------------------------------------------------------------
   // 1. STARS (星穹) - Stratified sky + full-screen occluding meteors + 1px grazing glint
   // -------------------------------------------------------------------------
-  function buildStars() {
-    const { w, h } = geom;
-    const rand = sequence(seed);
+  function buildStars(index) {
+    const w = geom.w, h = stripHeight, top = index * h;
+    const rand = sequence(seed + index * 7919);
     const area = w * h;
     const count = min(680, max(90, round(area / 390)));
     const field = [];
@@ -1511,9 +1516,9 @@ export function createSkyEngine(canvas, opts = {}) {
       const primary = i < round(count * 0.036);
       const mid = i < round(count * 0.16);
       const x = snap(w * rand());
-      const y = snap(h * rand());
+      const y = snap(top + h * rand());
       const margin = primary ? 8 : 2;
-      if (x < margin || x > w - margin || y < margin || y > h - margin) continue;
+      if (x < margin || x > w - margin || y < top + margin || y > top + h - margin) continue;
       const minDistSq = primary ? 54 * 54 : mid ? 11 * 11 : 4 * 4;
       let tooClose = false;
       for (let k = 0; k < field.length; k++) {
@@ -1544,16 +1549,23 @@ export function createSkyEngine(canvas, opts = {}) {
   }
 
   function drawFirmament(t, alphaMul = 1) {
+    for (let i = 0; i * stripHeight < geom.h; i++) {
+      const strip = starStrips[i] ??= buildStars(i);
+      drawStarStrip(strip, t, alphaMul);
+    }
+  }
+
+  function drawStarStrip(starField, t, alphaMul) {
     // Keep the complete field in screen coordinates. Cache only the visible
     // paths, rebuilding them when a moving window exposes another region.
     if (starField.geometry !== geom) {
       starField.geometry = geom;
-      starField.visible = starField.bright.filter(s => !insideAnyOccluder(s.x, s.y, geom, -9));
+      starField.visible = starField.bright.filter(s => s.y < geom.h + 9 && !insideAnyOccluder(s.x, s.y, geom, -9));
       for (const band of starField.bands) {
         band.path = null;
         band.dim = [];
         for (const s of band) {
-          if (insideAnyOccluder(s.x, s.y, geom, -1)) continue;
+          if (s.y >= geom.h + 1 || insideAnyOccluder(s.x, s.y, geom, -1)) continue;
           const vis = geom.clearAir(s.x, s.y);
           if (vis < .99) {
             if (vis > .02) band.dim.push({s,vis});
@@ -2827,11 +2839,10 @@ export function createSkyEngine(canvas, opts = {}) {
     if (!geom) return;
     if (resetAll) {
       blueSpark = goldSpark = snowSpark = rainTails = null;
-      starField = snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
+      snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
     }
     if (mode === 'stars' || mode === 'aurora' || mode === 'nebula') {
       blueSpark ??= makeSpark(dpr, '139,191,255', 4.2);
-      starField ??= buildStars();
       if (mode === 'aurora') auroraState ??= buildAurora();
       if (mode === 'nebula') nebulaState ??= buildNebula();
     } else if (mode === 'snow') {
@@ -2853,7 +2864,9 @@ export function createSkyEngine(canvas, opts = {}) {
     mode = nextMode;
     if (changed) frameTimes.length = 0;
     const nextDpr = min(3, max(1, world.dpr || dpr));
-    const sizeChanged = !geom || geom.w !== world.width || geom.h !== world.height || nextDpr !== dpr;
+    const gridChanged = !geom || geom.w !== world.width || nextDpr !== dpr;
+    const sizeChanged = gridChanged || geom.h !== world.height;
+    if (gridChanged) starStrips.length = 0;
     dpr = nextDpr;
     geom = buildGeometry(world);
 
@@ -2890,8 +2903,7 @@ export function createSkyEngine(canvas, opts = {}) {
 
     ctx.clearRect(0, 0, geom.w, geom.h);
     ctx.save();
-    // Pixel-exact solid window occlusion via evenodd air mask
-    ctx.clip(geom.air, 'evenodd');
+    for (const path of geom.exteriors) ctx.clip(path, 'evenodd');
     ctx.globalCompositeOperation = 'lighter';
 
     if (mode === 'stars') {
@@ -2936,8 +2948,9 @@ export function createSkyEngine(canvas, opts = {}) {
   }
 
   function destroy() {
+    starStrips.length = 0;
     blueSpark = goldSpark = snowSpark = rainTails = null;
-    starField = snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
+    snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
     geom = null;
   }
 
@@ -2995,6 +3008,12 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     // The queued preview projects this frame from the pointer-down bounds.
     // Avoid drawing the previous frame or reading animated styles first.
     if(previewPending())return;
+    // While the entrance clip moves, measure its current edge before
+    // painting. A changed aperture already renders inside layout().
+    if(layoutBox.inset>0){
+      measure();
+      if(!box||frame)return;
+    }
     // WAAPI interpolates the same evenly spaced samples on the compositor.
     // Read its clock instead of flushing the moving sheet's layout.
     const bounce=reboundState();

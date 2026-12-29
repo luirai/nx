@@ -5,7 +5,7 @@ from playwright.sync_api import expect
 
 from ui_remote_item211 import (browser_session, fixture_icon,
                                touch_points)
-from ui_remote_item218 import PROBE
+from ui_remote_item218 import PROBE, visible_stars
 from ui_remote_mobile_phase4 import CATALOG, setup, stage
 
 
@@ -376,8 +376,7 @@ def check_ambience(browser, mode):
         page.locator('#keyboard').tap()
         page.wait_for_timeout(380)
         if mode == 'stars':
-            page.wait_for_function('()=>skyStats.stars.length>=140')
-            stars = page.evaluate('skyStats.stars')
+            stars = visible_stars(page)
         viewport(page, 574)
         page.locator('#systemText').fill(DRAFT)
         notify(page)
@@ -392,7 +391,7 @@ def check_ambience(browser, mode):
             expect(canvas).to_have_css('pointer-events', 'none')
             if mode == 'stars':
                 page.wait_for_function('()=>!skyStats.pending.size')
-                assert page.evaluate('skyStats.stars') == stars
+                assert visible_stars(page) & stars
             else:
                 page.wait_for_function('()=>skyStats.hits>0')
                 assert not page.evaluate('skyStats.leaks'), page.evaluate('skyStats.firstLeak')

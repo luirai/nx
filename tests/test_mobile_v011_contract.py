@@ -80,7 +80,7 @@ class MobileV011Contracts(unittest.TestCase):
 
     def test_weather_collisions_restore_visible_dual_surface_feedback(self):
         surface = read('src/ui/remote-mobile/surface.js')
-        for token in ("ctx.clip(geom.air, 'evenodd')", 'sweepRoundedRect(', 'worldSDF(',
+        for token in ("for (const path of geom.exteriors) ctx.clip(path, 'evenodd')", 'sweepRoundedRect(', 'worldSDF(',
                       'drawContinuousRim(', 'drawRimGlint(', 'FAR_SHARE = 0.60',
                       'eyes:{active:true,x,y,rx:10,ry:3.5}', 'radii:wide?[r,0,0,r]:[r,r,0,0]'):
             self.assertIn(token, surface)

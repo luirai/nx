@@ -4,6 +4,7 @@ from io import BytesIO
 from ui_remote_v011 import CHROME, OUTPUT, browser_session, setup, stage, compose, shot
 from build import panel
 from ui_remote_mobile_startup import BUILD
+from ui_remote_item218 import sky_regressions
 
 R2 = ('M2.65 8.15 A6.4 6.4 0 0 1 14.57 5.85 L15.1 6.8 M15.1 4.6 V6.8 H12.9 '
       'M15.35 9.85 A6.4 6.4 0 0 1 3.43 12.15 L2.9 11.2 M2.9 13.4 V11.2 H5.1')
@@ -116,3 +117,4 @@ if __name__ == '__main__':
     with browser_session(CHROME) as browser:
         desktop(browser)
         mobile(browser)
+        sky_regressions(browser)
