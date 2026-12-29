@@ -525,9 +525,19 @@ impl SwitchIo for HookIo {
         expected: Option<&[u8]>,
         before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
     ) -> Result<(), PublishError> {
+        let mut published = false;
         self.run("temp_publish", || {
             self.inner
-                .publish_temp(temp, destination, expected, before_publish)
+                .publish_temp(temp, destination, expected, before_publish)?;
+            published = true;
+            Ok(())
+        })
+        .map_err(|error: PublishError| {
+            if published {
+                PublishError::Published(error.into())
+            } else {
+                error
+            }
         })
     }
 
@@ -640,6 +650,11 @@ struct ScriptedProcess {
     inner: FakeProcess,
     desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
     stop_script: Rc<RefCell<VecDeque<StopScriptItem>>>,
+    probe_error_after_timeout: std::cell::Cell<bool>,
+    stop_error_after_exit: bool,
+    after_stop: Option<Rc<dyn Fn(usize)>>,
+    after_ready: Option<Rc<dyn Fn()>>,
+    replace_on_probe: Option<bool>,
 }
 
 impl ScriptedProcess {
@@ -651,6 +666,11 @@ impl ScriptedProcess {
             inner: FakeProcess::new(chatgpt_running),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
             stop_script: Rc::new(RefCell::new(VecDeque::new())),
+            probe_error_after_timeout: std::cell::Cell::new(false),
+            stop_error_after_exit: false,
+            after_stop: None,
+            after_ready: None,
+            replace_on_probe: None,
         }
     }
 
@@ -702,6 +722,9 @@ impl ProcessPort for ScriptedProcess {
     }
 
     fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
+        if !self.inner.wait_timeouts().is_empty() && self.probe_error_after_timeout.replace(false) {
+            return Err(PortError::Io("transient enumeration failure".into()));
+        }
         let scripted = self.desktop_script.borrow_mut().pop_front();
         if let Some(Some(processes)) = scripted {
             return Ok(processes);
@@ -714,7 +737,14 @@ impl ProcessPort for ScriptedProcess {
         if let Some(Some(result)) = scripted {
             return result;
         }
-        self.inner.stop_desktop()
+        self.inner.stop_desktop()?;
+        if let Some(after) = &self.after_stop {
+            after(self.inner.stop_calls());
+        }
+        if self.stop_error_after_exit {
+            return Err(PortError::Io("partial stop".into()));
+        }
+        Ok(())
     }
 
     fn start_desktop(&self) -> Result<(), PortError> {
@@ -722,7 +752,19 @@ impl ProcessPort for ScriptedProcess {
     }
 
     fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
-        self.inner.wait_desktop_window(timeout_ms)
+        if timeout_ms == 0 && self.inner.start_calls() == 1 {
+            if let Some(replaced) = self.replace_on_probe {
+                self.inner
+                    .set_desktop_processes(if replaced { &[(912, 0)] } else { &[] });
+            }
+        }
+        let ready = self.inner.wait_desktop_window(timeout_ms)?;
+        if ready && self.inner.wait_timeouts().len() == 1 {
+            if let Some(callback) = &self.after_ready {
+                callback();
+            }
+        }
+        Ok(ready)
     }
 
     fn open_desktop_task(&self, thread_id: &str) -> Result<bool, PortError> {
@@ -1191,7 +1233,7 @@ fn desktop_restart_transient_probe_and_slow_window_keep_verified_target() {
     assert_eq!(outcome.target.as_deref(), Some("b@example.com"));
     assert_eq!(process.start_calls(), 1);
     assert_eq!(process.stop_calls(), 1);
-    assert_eq!(process.wait_timeouts(), [25_000, 24_800, 15_000]);
+    assert_eq!(process.wait_timeouts(), [25_000, 24_800, 15_000, 0, 0, 0]);
     let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
     assert!(
         log.contains("desktop_window_probe_retry")
@@ -2503,6 +2545,14 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             }));
         }
         let clock = FakeClock::new(1_735_690_000);
+        // Observe the capture budget at shutdown, independently of the
+        // later desktop window stability check.
+        let stopped_at = Rc::new(std::cell::Cell::new(None));
+        let observed = stopped_at.clone();
+        let probe_clock = clock.clone();
+        process.after_stop = Some(Rc::new(move |_| {
+            observed.set(Some(probe_clock.monotonic_ms()))
+        }));
         let result =
             AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new()).execute(&request);
         if matches!(
@@ -2512,12 +2562,12 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             assert!(result.as_ref().unwrap().committed, "{case}");
             assert_eq!(process.inner().stop_calls(), 1, "{case}");
             if case == "missing_6s" {
-                assert_eq!(clock.monotonic_ms(), 2000);
+                assert_eq!(stopped_at.get(), Some(2000));
             }
         }
         let result = result.unwrap();
         if case.starts_with("late_") || case == "finished_during_probe" {
-            assert_eq!(clock.monotonic_ms(), 250);
+            assert_eq!(stopped_at.get(), Some(250));
         }
         let store =
             ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
@@ -6827,4 +6877,167 @@ fn reliability_import_while_signed_out() {
     assert_eq!(result.bool_at("ok"), Some(true), "{result:?}");
     assert!(!f.store.auth_path().exists());
     assert!(f.store.read_snapshot("b@example.com").is_ok());
+}
+
+#[test]
+fn audit_timeout_transient_process_probe_keeps_target() {
+    let f = build_fixture("timeout-process-probe", false, false);
+    let p = ScriptedProcess::new(true);
+    p.inner.push_wait_result(false);
+    p.probe_error_after_timeout.set(true);
+    let clock = FakeClock::new(1_700_000_000);
+    let outcome = AccountSwitch::new(&f.store, &p, &clock, &HookIo::new())
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .unwrap();
+    assert_eq!(clock.monotonic_ms(), 700); // One retry and one stability check.
+    assert!(outcome.committed);
+    assert!(!p.probe_error_after_timeout.get());
+    assert_eq!(p.inner.start_calls(), 1);
+    assert_eq!(p.inner.stop_calls(), 1);
+    assert_eq!(f.store.read_live_raw().unwrap(), f.target_raw);
+}
+
+#[test]
+fn audit_flash_window_cannot_commit() {
+    for replaced in [false, true] {
+        let f = build_fixture("window-flash", false, false);
+        let mut p = ScriptedProcess::new(true);
+        p.replace_on_probe = Some(replaced);
+        let io = HookIo::new();
+        let clock = FakeClock::new(1_700_000_000);
+        let result = AccountSwitch::new(&f.store, &p, &clock, &io)
+            .execute(&SwitchRequest::manual("b@example.com"));
+        assert_eq!(result.unwrap_err().code, "desktop_restart_failed");
+        assert!(continuation_switches(&f.store).is_empty());
+        assert_eq!(
+            read_journal(&f.store).unwrap().str_at("stage"),
+            Some("rolled_back")
+        );
+        f.assert_original_intact();
+    }
+}
+
+#[test]
+fn audit_partial_stop_restores_desktop_or_prompts() {
+    for restored in [true, false] {
+        let f = build_fixture("partial-stop", false, false);
+        let mut p = ScriptedProcess::new(true);
+        p.stop_error_after_exit = true;
+        p.inner.push_start_result(restored);
+        let e = AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &HookIo::new())
+            .execute(&SwitchRequest::manual("b@example.com"))
+            .unwrap_err();
+        assert_eq!(p.inner.start_calls(), 1);
+        assert_eq!(p.inner.chatgpt_running().unwrap(), restored);
+        assert_eq!(e.rollback_order, ["desktop"]);
+        if !restored {
+            assert_eq!(e.code, "desktop_restore_pending");
+            assert!(e.message.contains("手动打开"));
+        }
+        f.assert_original_intact();
+    }
+}
+
+#[test]
+fn audit_external_same_target_before_publish_is_preserved() {
+    let f = build_fixture("external-target", false, false);
+    let io = HookIo::new();
+    io.mutate_on(
+        "temp_publish",
+        f.store.auth_path().to_owned(),
+        f.target_raw.clone(),
+    );
+    let e = AccountSwitch::new(
+        &f.store,
+        &FakeProcess::new(true),
+        &FakeClock::new(1_700_000_000),
+        &io,
+    )
+    .execute(&SwitchRequest::manual("b@example.com"))
+    .unwrap_err();
+    assert_eq!(e.code, "concurrent_mutation");
+    assert!(!e.rollback_order.contains(&"live"));
+    assert_eq!(f.store.read_live_raw().unwrap(), f.target_raw);
+    assert!(continuation_switches(&f.store).is_empty());
+}
+
+#[test]
+fn audit_rollback_stop_preserves_later_writer() {
+    let f = build_fixture("rollback-new-write", false, false);
+    let mut p = ScriptedProcess::new(true);
+    let io = HookIo::new();
+    let newer = make_auth("d@example.com", "ws-d", "d", "d", "later");
+    let path = f.store.auth_path().to_owned();
+    let bytes = newer.clone();
+    p.after_stop = Some(Rc::new(move |count| {
+        if count == 2 {
+            fs::write(&path, &bytes).unwrap();
+        }
+    }));
+    let path = f.store.auth_path().to_owned();
+    p.after_ready = Some(Rc::new(move || {
+        fs::write(&path, make_auth("c@example.com", "ws-c", "c", "c", "wrong")).unwrap()
+    }));
+    let e = AccountSwitch::new(&f.store, &p, &FakeClock::new(1_700_000_000), &io)
+        .execute(&SwitchRequest::manual("b@example.com"))
+        .unwrap_err();
+    assert_eq!(p.inner.stop_calls(), 2);
+    assert!(e.recovery_needed && !e.rollback_complete);
+    assert_eq!(f.store.read_live_raw().unwrap(), newer);
+    assert_eq!(
+        read_journal(&f.store).unwrap().str_at("stage"),
+        Some("recovery_needed")
+    );
+    assert!(continuation_switches(&f.store).is_empty());
+}
+
+#[test]
+fn audit_transfer_same_email_other_workspace_is_independent() {
+    for active in [true, false] {
+        let f = build_fixture("import-other-workspace", false, false);
+        let email = "a@example.com";
+        f.store.write_snapshot(email, &f.source_raw).unwrap();
+        if !active {
+            f.store.write_live_raw(&f.target_raw).unwrap();
+        }
+        let live = f.store.read_live_raw().unwrap();
+        let snapshot = f.store.snapshot_path(email).unwrap();
+        let original = fs::read(&snapshot).unwrap();
+        let path = f.store.root().join("other.json");
+        fs::write(
+            &path,
+            make_auth(email, "ws-other", "sub-source", "user-source", "new"),
+        )
+        .unwrap();
+        let mut ports = Ports::headless();
+        ports.process = Box::new(FileChoice(path));
+        let mut service = Service::with_ports(ports).with_store(f.store.clone());
+        let result = rpc(
+            &mut service,
+            "account_import_credential",
+            &[Json::object([("email", email.into())])],
+        );
+        assert_eq!(result.bool_at("archived"), Some(true), "{result:?}");
+        let key = result.str_at("key").unwrap();
+        let list = rpc(&mut service, "get_archives", &[]);
+        assert!(list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.str_at("key") == Some(key)));
+        assert_ne!(
+            rpc(&mut service, "restore", &[key.into()]).bool_at("ok"),
+            Some(true)
+        );
+        let raw = f
+            .store
+            .read_credential_file(&f.store.removed_dir().join(key))
+            .unwrap();
+        assert_eq!(
+            nx_desktop::vault_store::strict_login_identity(&raw).unwrap(),
+            (email.into(), "ws-other".into())
+        );
+        assert_eq!(f.store.read_live_raw().unwrap(), live);
+        assert_eq!(fs::read(&snapshot).unwrap(), original);
+    }
 }

@@ -21,12 +21,21 @@ pub(in crate::service) fn parse(doc: &Json) -> Result<(String, Vec<u8>)> {
     let workspace = tokens
         .str_at("account_id")
         .or_else(|| doc.str_at("account_id"))
+        .or_else(|| tokens.str_at("workspace_id"))
+        .or_else(|| doc.str_at("workspace_id"))
         .or_else(|| {
             claims
                 .get("https://api.openai.com/auth")?
                 .str_at("chatgpt_account_id")
         })
         .ok_or("缺少工作区标识")?;
+    if [tokens, doc].iter().any(|item| {
+        ["account_id", "workspace_id"]
+            .iter()
+            .any(|key| item.str_at(key).is_some_and(|value| value != workspace))
+    }) {
+        return Err("工作区标识不一致");
+    }
     fields.set("account_id", workspace.into());
     let raw = Json::object([
         ("auth_mode", "chatgpt".into()),
@@ -88,6 +97,26 @@ pub(super) fn add_accounts(
     ));
     commit_transaction(s, &writes).map_err(|_| "import_failed")
 }
+// The active roster is keyed by email. Keep additional workspaces in
+// the encrypted, restorable account archive under an independent key.
+pub(super) fn workspace_key(email: &str, workspace: &str) -> String {
+    let digest = nx_vault::sha256::digest_hex(workspace.as_bytes());
+    format!("{email}.workspace.{}.json", &digest[..32])
+}
+
+fn existing_identity(path: &Path) -> Result<Option<(String, String)>> {
+    let path = nx_vault::atomic::assert_safe_path(path).map_err(|_| "凭据路径异常")?;
+    if !path.try_exists().map_err(|_| "无法确认已有账号")? {
+        return Ok(None);
+    }
+    let (Some(email), Some(workspace)) =
+        nx_vault::credential::identity(&path).ok_or("无法确认已有账号")?
+    else {
+        return Err("无法确认已有账号");
+    };
+    Ok(Some((email, workspace)))
+}
+
 fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
     let mut rows = vec![];
     let mut total = 0;
@@ -256,17 +285,39 @@ impl Service {
                 {
                     return Err("账号不一致");
                 }
-                let active = match nx_vault::accounts::try_current_account(
-                    s.snapshots_dir(),
-                    s.auth_path(),
-                    &roster,
-                ) {
-                    Ok(current) => current.is_some_and(|v| v.eq_ignore_ascii_case(email)),
-                    Err(nx_vault::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                        false
+                let (_, workspace) = strict_login_identity(&raw).map_err(|_| "凭据身份无效")?;
+                let snapshot =
+                    existing_identity(&s.snapshot_path(email).map_err(|_| "账号标识无效")?)?;
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|(owner, _)| !owner.eq_ignore_ascii_case(email))
+                {
+                    return Err("快照账号不一致");
+                }
+                let live = existing_identity(s.auth_path())?
+                    .filter(|(owner, _)| owner.eq_ignore_ascii_case(email));
+                if snapshot
+                    .iter()
+                    .chain(live.iter())
+                    .any(|(_, id)| id != &workspace)
+                {
+                    let dir = s.removed_dir();
+                    nx_vault::atomic::assert_safe_path(&dir).map_err(|_| "unsafe_archive")?;
+                    fs::create_dir_all(&dir).map_err(|_| "archive_unavailable")?;
+                    let key = workspace_key(&name, &workspace);
+                    let path = dir.join(&key);
+                    if existing_identity(&path)?.is_some_and(|(owner, id)| {
+                        !owner.eq_ignore_ascii_case(email) || id != workspace
+                    }) {
+                        return Err("归档账号不一致");
                     }
-                    Err(_) => return Err("当前账号正在使用，请稍后重试"),
-                };
+                    nx_vault::credential::write_credential_bytes(&path, &raw, None)
+                        .map_err(|_| "归档账号失败")?;
+                    out.set("archived", true.into());
+                    out.set("key", key.into());
+                    return Ok(out);
+                }
+                let active = live.is_some();
                 if active {
                     let path =
                         nx_vault::atomic::assert_safe_path(&s.codex_home().join("auth.lock"))
@@ -281,7 +332,7 @@ impl Service {
                     lock.try_lock().map_err(|_| "账号正在使用")?;
                     let old = s.read_live_raw().map_err(|_| "无法读取当前账号")?;
                     if !strict_login_identity(&old)
-                        .is_ok_and(|(v, _)| v.eq_ignore_ascii_case(email))
+                        .is_ok_and(|(v, id)| v.eq_ignore_ascii_case(email) && id == workspace)
                     {
                         return Err("当前账号已变化");
                     }

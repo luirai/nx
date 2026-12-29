@@ -271,6 +271,7 @@ mod process {
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
         fn GetProcessTimes(
             handle: *mut c_void,
             created: *mut FileTime,
@@ -288,13 +289,30 @@ mod process {
     }
     impl PlatformProcess {
         pub fn open(pid: u32) -> Result<Self> {
+            Self::open_with_access(pid, 0x101000)
+        }
+
+        fn open_with_access(pid: u32, access: u32) -> Result<Self> {
             // SAFETY: OpenProcess takes scalar arguments and returns an owned handle on success.
-            let handle = unsafe { OpenProcess(0x101000, 0, pid) };
+            let handle = unsafe { OpenProcess(access, 0, pid) };
             if handle.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
         }
+        pub(crate) fn terminate_matching(&self, pid: u32, expected: &(PathBuf, i64)) -> Result<()> {
+            // QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE.
+            let target = Self::open_with_access(pid, 0x101001)?;
+            if self.exited(Duration::ZERO)? || &target.identity()? != expected {
+                return Err(std::io::Error::other("process identity changed"));
+            }
+            // SAFETY: terminate through the same handle whose image and creation time were checked.
+            if unsafe { TerminateProcess(target.0.as_raw_handle(), 1) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
         pub(crate) fn lifetime(&self) -> Result<(i64, Option<i64>)> {
             // GetProcessTimes leaves the exit output undefined for a running process.
             let exited = self.exited(Duration::ZERO)?;

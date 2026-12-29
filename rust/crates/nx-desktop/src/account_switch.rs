@@ -1072,6 +1072,8 @@ pub enum FileRead {
 #[derive(Debug)]
 pub enum PublishError {
     Changed,
+    // Only a writer that completed the rename may report this.
+    Published(String),
     Expired,
     Io(String),
 }
@@ -1085,7 +1087,7 @@ impl From<PublishError> for String {
         match error {
             PublishError::Changed => "账号或项目状态已变化".into(),
             PublishError::Expired => "额度确认已过期".into(),
-            PublishError::Io(message) => message,
+            PublishError::Published(message) | PublishError::Io(message) => message,
         }
     }
 }
@@ -1094,7 +1096,7 @@ impl PublishError {
         let code = match self {
             Self::Changed => "concurrent_mutation",
             Self::Expired => "quota_expired",
-            Self::Io(_) => fallback,
+            Self::Published(_) | Self::Io(_) => fallback,
         };
         SwitchFailure::new(code, String::from(self))
     }
@@ -1299,6 +1301,12 @@ impl StoreSwitchIo {
                 _ => return Err(PublishError::Changed),
             }
             before_publish()?;
+            // The callback can block while inspecting writers and snapshots.
+            match Self::read_raw_impl(destination)? {
+                FileRead::Missing if expected.is_none() => {}
+                FileRead::Present(current) if expected == Some(current.as_slice()) => {}
+                _ => return Err(PublishError::Changed),
+            }
             match fs::rename(temp, destination) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -2407,7 +2415,7 @@ impl<'a> AccountSwitch<'a> {
         &self,
         wait_ms: u64,
         timing: Option<&crate::switch_timing::SwitchTiming>,
-    ) -> Result<(), SwitchFailure> {
+    ) -> Result<crate::ports::DesktopGeneration, SwitchFailure> {
         let timing = timing
             .cloned()
             .unwrap_or_else(|| crate::switch_timing::SwitchTiming::new(self.store.data_dir()));
@@ -2430,7 +2438,7 @@ impl<'a> AccountSwitch<'a> {
                 let elapsed = || self.clock.monotonic_ms().saturating_sub(began);
                 match self
                     .process
-                    .wait_desktop_window(budget.saturating_sub(elapsed()))
+                    .wait_desktop_generation(budget.saturating_sub(elapsed()))
                 {
                     Ok(ready) => return Ok(ready),
                     Err(crate::ports::PortError::Io(_))
@@ -2444,7 +2452,9 @@ impl<'a> AccountSwitch<'a> {
             }
             unreachable!()
         };
-        if !wait(wait_ms)? {
+        let generation = if let Some(window) = wait(wait_ms)? {
+            window
+        } else {
             let running = || {
                 self.desktop_running()
                     .map_err(|e| fail("process_probe_failed", e))
@@ -2458,31 +2468,86 @@ impl<'a> AccountSwitch<'a> {
                 return Err(fail("window_timeout", "桌面窗口未就绪".into()));
             }
             timing.mark("desktop_process_alive_waiting_window");
-            if !wait(DESKTOP_WINDOW_GRACE_MS)? {
+            let Some(window) = wait(DESKTOP_WINDOW_GRACE_MS)? else {
                 let reason = if running()? {
                     "window_timeout"
                 } else {
                     "process_exited"
                 };
                 return Err(fail(reason, "桌面窗口未就绪".into()));
-            }
-        }
+            };
+            window
+        };
+        self.clock.wait_ms(500);
+        self.check_generation(generation)
+            .map_err(|error| fail("process_exited", error.message))?;
         timing.mark("window_ready");
+        Ok(generation)
+    }
+
+    fn check_generation(
+        &self,
+        expected: crate::ports::DesktopGeneration,
+    ) -> Result<(), SwitchFailure> {
+        let current = self
+            .probe_desktop(|| self.process.wait_desktop_generation(0))
+            .map_err(|message| SwitchFailure::new("desktop_restart_failed", message))?;
+        if current != Some(expected) {
+            return Err(SwitchFailure::new(
+                "desktop_restart_failed",
+                "桌面窗口启动后已退出或更换",
+            ));
+        }
         Ok(())
     }
 
     fn desktop_running(&self) -> Result<bool, String> {
-        let processes = self
-            .process
-            .desktop_processes()
-            .map_err(|error| error.to_string())?;
-        let session = self
-            .process
-            .current_session_id()
-            .map_err(|error| error.to_string())?;
-        Ok(processes
-            .iter()
-            .any(|process| process.session_id == session))
+        let probe = || {
+            let session = self.process.current_session_id()?;
+            self.process
+                .desktop_processes()
+                .map(|list| list.iter().any(|p| p.session_id == session))
+        };
+        self.probe_desktop(probe)
+    }
+
+    fn probe_desktop<T>(
+        &self,
+        probe: impl Fn() -> Result<T, crate::ports::PortError>,
+    ) -> Result<T, String> {
+        for retry in 0..=3 {
+            match probe() {
+                Err(crate::ports::PortError::Io(_)) if retry < 3 => self.clock.wait_ms(200),
+                result => return result.map_err(|error| error.to_string()),
+            }
+        }
+        unreachable!()
+    }
+
+    // Stopping a process tree is not atomic. An error may follow the
+    // successful exit of the main process, before any file has changed.
+    fn stop_failure(&self, error: crate::ports::PortError, wait_ms: u64) -> SwitchFailure {
+        let mut failure = SwitchFailure::new("stop_failed", format!("无法停止桌面客户端: {error}"));
+        let visible = self.desktop_running().and_then(|running| {
+            if running {
+                self.probe_desktop(|| self.process.wait_desktop_window(0))
+            } else {
+                Ok(false)
+            }
+        });
+        let restored = match visible {
+            Ok(false) => {
+                failure.rollback_order.push("desktop");
+                self.restart_desktop(wait_ms, None).is_ok()
+            }
+            Ok(true) => true,
+            Err(_) => false,
+        };
+        if !restored {
+            failure.code = "desktop_restore_pending";
+            failure.message = "切换未完成，请手动打开桌面端".into();
+        }
+        failure
     }
 
     fn verify_writers_stopped(&self, desktop_was_running: bool) -> Result<(), String> {
@@ -2606,7 +2671,6 @@ impl<'a> AccountSwitch<'a> {
         let mut workspace_times: Option<(u64, u64)> = None;
         let mut workspace_backup_path: Option<PathBuf> = None;
         let mut workspace_changed = false;
-        let mut desktop_restarted = false;
         let mut launch_attempted = false;
         let mut rollback_order: Vec<&'static str> = Vec::new();
         let mut recovery_needed = false;
@@ -2821,11 +2885,7 @@ impl<'a> AccountSwitch<'a> {
                 self.report(SwitchStage::StoppingDesktop);
                 request.mark_timing("desktop_stop_started");
                 if let Err(error) = self.process.stop_desktop() {
-                    failure_code = "stop_failed";
-                    return Err(SwitchFailure::new(
-                        "stop_failed",
-                        format!("无法停止桌面客户端: {error}"),
-                    ));
+                    return Err(self.stop_failure(error, request.desktop_wait_ms));
                 }
                 app_stopped = true;
                 request.mark_timing("desktop_stopped");
@@ -3013,12 +3073,9 @@ impl<'a> AccountSwitch<'a> {
                     expected,
                     &mut before_publish,
                 ) {
-                    let live_now_target = matches!(
-                        self.io.read_raw(self.store.auth_path()),
-                        Ok(FileRead::Present(raw)) if raw == target.plaintext
-                    ) && previous_raw.as_deref()
-                        != Some(target.plaintext.as_slice());
-                    if live_now_target {
+                    // Equal bytes do not establish ownership. An external
+                    // writer may have installed the very same target first.
+                    if matches!(error, PublishError::Published(_)) {
                         auth_changed = true;
                         had_auth = previous_raw.is_some();
                         published_live = Some(target.plaintext.clone());
@@ -3161,18 +3218,17 @@ impl<'a> AccountSwitch<'a> {
             }
 
             // 7. Restart the desktop only when it was already running.
-            if desktop_was_running {
+            let generation = if desktop_was_running {
                 self.report(SwitchStage::RestartingDesktop);
                 launch_attempted = true;
                 update_journal(self.io, self.store, &mut journal, "desktop_restart", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                self.restart_desktop(request.desktop_wait_ms, request.timing.as_ref())?;
-                desktop_restarted = true;
-            }
-
-            if !desktop_was_running {
+                Some(self.restart_desktop(request.desktop_wait_ms, request.timing.as_ref())?)
+            } else {
                 request.mark_timing("window_not_required");
-            }
+                None
+            };
+            let desktop_restarted = generation.is_some();
 
             // 8. Verify the live credential after the desktop has started.
             let origin_for_commit = origin_email
@@ -3303,6 +3359,10 @@ impl<'a> AccountSwitch<'a> {
                 journal
                     .hashes
                     .insert("switches_before".to_owned(), switches);
+                // Rotation verification can block after the initial readiness probe.
+                if let Some(window) = generation {
+                    self.check_generation(window)?;
+                }
                 update_journal(self.io, self.store, &mut journal, "commit_pending", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
                 let events = request.events.as_deref().unwrap_or(&[]);
@@ -3319,6 +3379,9 @@ impl<'a> AccountSwitch<'a> {
                     );
                 }
                 let before_sha = baseline_sha.clone();
+                if let Some(window) = generation {
+                    self.check_generation(window)?;
+                }
                 let commit = store.transaction(now, |store| {
                     let legacy = store
                         .data
@@ -3482,13 +3545,7 @@ impl<'a> AccountSwitch<'a> {
                 }
                 if auth_changed {
                     rollback_order.push("live");
-                    if rejected_live.is_some() {
-                        if let Ok(FileRead::Present(current)) =
-                            self.io.read_raw(self.store.auth_path())
-                        {
-                            rejected_live = Some(current);
-                        }
-                    }
+                    // Never advance the rejection fence during shutdown.
                     let rejected_secured = rejected_live.as_deref().is_none_or(|raw| {
                         let path = self
                             .store
@@ -3548,12 +3605,8 @@ impl<'a> AccountSwitch<'a> {
                         recovery_needed = true;
                     } else {
                         rollback_order.push("desktop");
-                        let started = self.process.start_desktop().is_ok()
-                            && self
-                                .process
-                                .wait_desktop_window(request.desktop_wait_ms)
-                                .unwrap_or(false);
-                        if !started {
+                        if self.restart_desktop(request.desktop_wait_ms, None).is_err() {
+                            failure.message = "切换未完成，请手动打开桌面端".into();
                             failure.code = "desktop_restore_pending";
                         }
                     }
@@ -3575,7 +3628,7 @@ impl<'a> AccountSwitch<'a> {
         failure.code = failure_code;
         failure.recovery_needed = recovery_needed;
         failure.rollback_complete = !rollback_failed && failure.code != "stop_failed";
-        failure.rollback_order = rollback_order;
+        failure.rollback_order.extend(rollback_order);
         failure.recovery_file = recovery_path;
         failure.workspace_recovery_file = workspace_backup_path;
         failure.journal_path = Some(journal_path);
@@ -3806,11 +3859,7 @@ pub fn restore_projects(
                 ));
             }
             if let Err(error) = process.stop_desktop() {
-                recovery_needed = true;
-                return Err(SwitchFailure::new(
-                    "stop_failed",
-                    format!("无法停止桌面客户端: {error}"),
-                ));
+                return Err(owner_switch.stop_failure(error, DEFAULT_DESKTOP_WAIT_MS));
             }
             app_stopped = true;
             update_journal(io, store, &mut journal, "writers_stopped", false)
@@ -3929,14 +3978,12 @@ pub fn restore_projects(
                         recovery_needed = true;
                     } else {
                         rollback_order.push("desktop");
-                        if process.start_desktop().is_ok()
-                            && process
-                                .wait_desktop_window(DEFAULT_DESKTOP_WAIT_MS)
-                                .unwrap_or(false)
+                        if owner_switch
+                            .restart_desktop(DEFAULT_DESKTOP_WAIT_MS, None)
+                            .is_err()
                         {
-                        } else {
-                            rollback_failed = true;
-                            recovery_needed = true;
+                            error.code = "desktop_restore_pending";
+                            error.message = "项目恢复未完成，请手动打开桌面端".into();
                         }
                     }
                 }
@@ -3948,7 +3995,7 @@ pub fn restore_projects(
         }
         error.recovery_needed = recovery_needed;
         error.rollback_complete = !rollback_failed && error.code != "stop_failed";
-        error.rollback_order = rollback_order;
+        error.rollback_order.extend(rollback_order);
         error.workspace_recovery_file = Some(workspace_backup);
         error.journal_path = Some(journal_path);
         let _ = update_journal(

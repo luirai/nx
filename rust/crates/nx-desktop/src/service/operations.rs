@@ -154,10 +154,13 @@ fn archives(store: &Store) -> Result<Vec<Json>> {
         let Ok(raw) = store.read_credential_file(&path) else {
             continue;
         };
-        let Ok((email, _)) = strict_login_identity(&raw) else {
+        let Ok((email, workspace)) = strict_login_identity(&raw) else {
             continue;
         };
-        if active.contains(&email) || !key.starts_with(&format!("{email}.")) {
+        let separate = key == transfer::workspace_key(&email, &workspace);
+        if (!separate && active.iter().any(|v| v.eq_ignore_ascii_case(&email)))
+            || !key.starts_with(&format!("{email}."))
+        {
             continue;
         }
         let stamp = item
@@ -370,6 +373,9 @@ impl Service {
                     .find(|v| v.str_at("key") == Some(email))
                     .and_then(|v| v.str_at("email"))
                     .ok_or("invalid_archive")?;
+                if accounts.iter().any(|v| v.eq_ignore_ascii_case(name)) {
+                    return Err("请先移除清单中的同邮箱账号，再恢复此工作区");
+                }
                 accounts.push(name.to_owned());
                 (
                     name.to_owned(),

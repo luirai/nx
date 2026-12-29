@@ -331,6 +331,29 @@ pub trait ProcessPort {
         Err(PortError::Unavailable)
     }
 
+    /// The same visible window must survive the startup observation period.
+    /// Synthetic ports have a single window per simulated process.
+    fn wait_desktop_generation(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<DesktopGeneration>, PortError> {
+        if !self.wait_desktop_window(timeout_ms)? {
+            return Ok(None);
+        }
+        let session = self.current_session_id()?;
+        self.desktop_processes()?
+            .into_iter()
+            .find(|p| p.session_id == session)
+            .map(|p| {
+                Some(DesktopGeneration {
+                    pid: p.pid,
+                    created: 0,
+                    window: 0,
+                })
+            })
+            .ok_or(PortError::Unavailable)
+    }
+
     /// Focus an existing desktop task without launching another client.
     fn open_desktop_task(&self, _thread_id: &str) -> Result<bool, PortError> {
         Err(PortError::Unavailable)
@@ -359,6 +382,13 @@ pub trait ProcessPort {
 pub struct DesktopProcess {
     pub pid: u32,
     pub session_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopGeneration {
+    pub pid: u32,
+    pub created: i64,
+    pub window: usize,
 }
 
 /// One native `codex.exe app-server` launch request. The environment is
@@ -1093,13 +1123,21 @@ impl ProcessPort for NativeProcess {
     fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
         #[cfg(windows)]
         {
-            win_desktop::wait_desktop_window(timeout_ms)
+            win_desktop::wait_desktop_generation(timeout_ms).map(|w| w.is_some())
         }
         #[cfg(not(windows))]
         {
             let _ = timeout_ms;
             Err(PortError::Unavailable)
         }
+    }
+
+    #[cfg(windows)]
+    fn wait_desktop_generation(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<DesktopGeneration>, PortError> {
+        win_desktop::wait_desktop_generation(timeout_ms)
     }
 
     fn locate_codex(&self) -> Result<PathBuf, PortError> {
@@ -1211,12 +1249,14 @@ impl ProcessPort for NativeProcess {
 
 #[cfg(windows)]
 pub(crate) mod win_desktop {
-    use super::{DesktopProcess, PortError};
+    use super::{DesktopGeneration, DesktopProcess, PortError};
+    use crate::maintenance::PlatformProcess;
+    use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const PROCESS_TERMINATE: u32 = 0x0001;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const GW_OWNER: u32 = 4;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
@@ -1247,7 +1287,6 @@ pub(crate) mod win_desktop {
         fn GetApplicationUserModelId(process: *mut c_void, length: *mut u32, id: *mut u16) -> i32;
         fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
-        fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
         fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
         fn ReleaseMutex(handle: *mut c_void) -> i32;
@@ -1399,8 +1438,16 @@ pub(crate) mod win_desktop {
     }
 
     fn toolhelp_processes_in_session(names: &[&str], session: u32) -> Result<Vec<u32>, PortError> {
-        let candidates = named_processes(names)?.into_iter().map(|(_, pid)| pid);
-        cli_in_session(session, candidates)
+        // A short-lived child can exit between the snapshot and session
+        // lookup. Retry with a fresh snapshot, never a stale PID list.
+        let scan = || {
+            let candidates = named_processes(names)?.into_iter().map(|(_, pid)| pid);
+            cli_in_session(session, candidates)
+        };
+        match scan() {
+            Err(PortError::Io(_)) => scan(),
+            result => result,
+        }
     }
 
     fn cli_in_session(
@@ -1448,40 +1495,118 @@ pub(crate) mod win_desktop {
         Ok(entries)
     }
 
-    fn desktop_children(
-        tree: &[(String, u32, u32)],
-        roots: &mut std::collections::HashSet<u32>,
-    ) -> Vec<u32> {
-        loop {
-            let count = roots.len();
-            for (_, pid, parent) in tree {
-                if roots.contains(parent) {
-                    roots.insert(*pid);
+    type Image = (PathBuf, i64);
+    type Tree = HashMap<u32, (String, u32)>;
+
+    // Walk only the current snapshot. A missing link is never inherited
+    // from an earlier poll, even if a PID appears again under the same name.
+    fn desktop_target(
+        tree: &Tree,
+        pid: u32,
+        mut inspect: impl FnMut(u32) -> Option<Image>,
+    ) -> bool {
+        let mut current = pid;
+        let mut child_time = i64::MAX;
+        for _ in 0..tree.len() {
+            let Some((name, parent)) = tree.get(&current) else {
+                return false;
+            };
+            let root = name.eq_ignore_ascii_case("ChatGPT.exe");
+            if current == pid
+                && !root
+                && !CLI_NAMES.iter().any(|cli| name.eq_ignore_ascii_case(cli))
+            {
+                return false;
+            }
+            let Some((path, created)) = inspect(current) else {
+                return false;
+            };
+            if created <= 0
+                || created > child_time
+                || !path
+                    .file_name()
+                    .is_some_and(|base| base.eq_ignore_ascii_case(name.as_str()))
+                || path.components().any(|part| {
+                    part.as_os_str().eq_ignore_ascii_case("orca")
+                        || part.as_os_str().eq_ignore_ascii_case("orca.exe")
+                })
+            {
+                return false;
+            }
+            if root {
+                // A desktop-named executable inside an Orca subtree is
+                // protected too. Missing ancestors above a genuine desktop
+                // are normal after shell activation.
+                let mut ancestor = *parent;
+                for _ in 0..tree.len() {
+                    let Some((name, next)) = tree.get(&ancestor) else {
+                        break;
+                    };
+                    if name.eq_ignore_ascii_case("orca.exe") {
+                        return false;
+                    }
+                    if *next == ancestor || *next == 0 {
+                        break;
+                    }
+                    ancestor = *next;
                 }
+                return true;
             }
-            if count == roots.len() {
-                break;
-            }
+            child_time = created;
+            current = *parent;
         }
-        tree.iter()
-            .filter(|(name, pid, _)| {
-                roots.contains(pid) && CLI_NAMES.iter().any(|cli| name.eq_ignore_ascii_case(cli))
-            })
-            .map(|(_, pid, _)| *pid)
-            .collect()
+        false
     }
+
     #[test]
     fn reliability_stop_tree_excludes_standalone_cli() {
-        let mut roots = std::collections::HashSet::from([1]);
-        let mut tree = vec![
-            ("helper.exe".into(), 2, 1),
-            ("codex.exe".into(), 3, 2),
-            ("codex.exe".into(), 4, 99),
-        ];
-        assert_eq!(desktop_children(&tree, &mut roots), vec![3]);
-        tree.remove(0);
-        tree.push(("codex.exe".into(), 5, 2));
-        assert_eq!(desktop_children(&tree, &mut roots), vec![3, 5]);
+        let tree = Tree::from([
+            (1, ("ChatGPT.exe".into(), 0)),
+            (2, ("helper.exe".into(), 1)),
+            (3, ("codex.exe".into(), 2)),
+            (4, ("codex.exe".into(), 99)),
+        ]);
+        let inspect = |pid| Some((PathBuf::from(&tree.get(&pid)?.0), pid as i64));
+        assert!(desktop_target(&tree, 3, inspect));
+        assert!(!desktop_target(&tree, 4, inspect));
+    }
+
+    #[test]
+    fn audit_reused_parent_and_broken_chain_never_stop_cli() {
+        let mut tree = Tree::from([
+            (1, ("ChatGPT.exe".into(), 0)),
+            (2, ("helper.exe".into(), 1)),
+            (3, ("codex.exe".into(), 2)),
+            (4, ("orca.exe".into(), 1)),
+            (5, ("codex.exe".into(), 4)),
+        ]);
+        for (pid, times) in [
+            (3, [1, 4, 3, 4, 5]),
+            (3, [3, 2, 4, 4, 5]),
+            (5, [1, 2, 3, 4, 5]),
+        ] {
+            assert!(!desktop_target(&tree, pid, |p| Some((
+                PathBuf::from(&tree[&p].0),
+                times[p as usize - 1]
+            ))));
+        }
+        assert!(!desktop_target(&tree, 3, |p| Some((
+            "codex.exe".into(),
+            p as i64
+        ))));
+        assert!(!desktop_target(&tree, 3, |p| (p != 2)
+            .then(|| (PathBuf::from(&tree[&p].0), p as i64))));
+        tree.insert(6, ("ChatGPT.exe".into(), 4));
+        tree.insert(7, ("codex.exe".into(), 6));
+        assert!(!desktop_target(&tree, 7, |p| Some((
+            PathBuf::from(&tree[&p].0),
+            p as i64
+        ))));
+        tree.remove(&2);
+        assert!(!desktop_target(&tree, 3, |p| Some((
+            PathBuf::from(&tree[&p].0),
+            p as i64
+        ))));
     }
     pub fn stop_desktop() -> Result<(), PortError> {
         let deadline =
@@ -1501,37 +1626,61 @@ pub(crate) mod win_desktop {
             });
         }
         let session = current_session_id()?;
-        let mut roots: std::collections::HashSet<_> = processes.iter().map(|p| p.pid).collect();
         let mut quiet = false;
         loop {
-            let tree = process_tree()?;
+            let tree: Tree = process_tree()?
+                .into_iter()
+                .map(|(name, pid, parent)| (pid, (name, parent)))
+                .collect();
+            // Pin every observed generation until the stop pass ends. Re-read
+            // PPIDs after opening handles to exclude snapshot/open reuse races.
+            let mut pinned = HashMap::new();
             let mut targets = Vec::new();
-            for (name, pid, _) in &tree {
-                if name.eq_ignore_ascii_case("ChatGPT.exe") && process_session(*pid)? == session {
-                    roots.insert(*pid);
-                    targets.push(*pid);
+            for &pid in tree.keys() {
+                if desktop_target(&tree, pid, |p| {
+                    if let Some((_, image)) = pinned.get(&p) {
+                        return Some(Image::clone(image));
+                    }
+                    let process = PlatformProcess::open(p).ok()?;
+                    let image = process.identity().ok()?;
+                    if process_session(p).ok()? != session || process.exited(Duration::ZERO).ok()? {
+                        return None;
+                    }
+                    pinned.insert(p, (process, image.clone()));
+                    Some(image)
+                }) {
+                    targets.push(pid);
+                } else if tree[&pid].0.eq_ignore_ascii_case("ChatGPT.exe")
+                    && process_session(pid).ok() == Some(session)
+                {
+                    return Err(PortError::Io("无法确认桌面进程身份".into()));
                 }
             }
-            targets.extend(desktop_children(&tree, &mut roots));
             let mut found = false;
-            for pid in targets {
-                let handle = unsafe { OpenProcess(PROCESS_TERMINATE | 0x100000, 0, pid) };
-                if handle.is_null() {
-                    let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() == Some(87) {
+            if !targets.is_empty() {
+                let confirmed: Tree = process_tree()?
+                    .into_iter()
+                    .map(|(name, pid, parent)| (pid, (name, parent)))
+                    .collect();
+                // Validate children while all ancestor handles are still live.
+                targets.sort_by_key(|pid| tree[pid].0.eq_ignore_ascii_case("ChatGPT.exe"));
+                for pid in targets {
+                    found = true;
+                    if !desktop_target(&confirmed, pid, |p| {
+                        if tree.get(&p) != confirmed.get(&p) {
+                            return None;
+                        }
+                        let (process, image) = pinned.get(&p)?;
+                        (!process.exited(Duration::ZERO).ok()?).then(|| image.clone())
+                    }) {
                         continue;
                     }
-                    return Err(PortError::Io("无权停止桌面进程".into()));
-                }
-                let handle = OwnedHandle(handle);
-                if process_session(pid)? != session {
-                    continue;
-                }
-                found = true;
-                if unsafe { TerminateProcess(handle.0, 1) } == 0
-                    && unsafe { WaitForSingleObject(handle.0, 0) } != 0
-                {
-                    return Err(PortError::Io("无法停止桌面进程".into()));
+                    let (process, image) = &pinned[&pid];
+                    if process.terminate_matching(pid, image).is_err()
+                        && !process.exited(Duration::ZERO).unwrap_or(false)
+                    {
+                        return Err(PortError::Io("无法停止桌面进程".into()));
+                    }
                 }
             }
             if !found && quiet {
@@ -1587,7 +1736,7 @@ pub(crate) mod win_desktop {
 
     struct WindowSearch {
         pids: Vec<u32>,
-        found: bool,
+        found: Option<(u32, usize)>,
     }
 
     unsafe extern "system" fn find_visible_window(window: *mut c_void, lparam: isize) -> i32 {
@@ -1611,16 +1760,16 @@ pub(crate) mod win_desktop {
                     && IsHungAppWindow(window) == 0
             }
         {
-            search.found = true;
+            search.found = Some((pid, window as usize));
             return 0;
         }
         1
     }
 
-    fn has_visible_window(pids: &[u32]) -> bool {
+    fn visible_window(pids: &[u32]) -> Option<(u32, usize)> {
         let mut search = WindowSearch {
             pids: pids.to_vec(),
-            found: false,
+            found: None,
         };
         let ptr = (&mut search as *mut WindowSearch) as isize;
         // SAFETY: ptr points to a live WindowSearch for the duration of
@@ -1631,16 +1780,34 @@ pub(crate) mod win_desktop {
         search.found
     }
 
-    pub fn wait_desktop_window(timeout_ms: u64) -> Result<bool, PortError> {
+    pub fn wait_desktop_generation(
+        timeout_ms: u64,
+    ) -> Result<Option<DesktopGeneration>, PortError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let processes = desktop_processes()?;
             let pids: Vec<u32> = processes.iter().map(|item| item.pid).collect();
-            if !pids.is_empty() && has_visible_window(&pids) {
-                return Ok(true);
+            if let Some((pid, window)) = visible_window(&pids) {
+                let process =
+                    PlatformProcess::open(pid).map_err(|e| PortError::Io(e.to_string()))?;
+                let (path, created) = process
+                    .identity()
+                    .map_err(|e| PortError::Io(e.to_string()))?;
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("ChatGPT.exe"))
+                    && visible_window(&[pid]) == Some((pid, window))
+                    && matches!(process.exited(Duration::ZERO), Ok(false))
+                {
+                    return Ok(Some(DesktopGeneration {
+                        pid,
+                        created,
+                        window,
+                    }));
+                }
             }
             if Instant::now() >= deadline {
-                return Ok(false);
+                return Ok(None);
             }
             crate::webview_host::wait_for_desktop(Duration::from_millis(200));
         }

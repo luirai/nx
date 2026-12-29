@@ -687,7 +687,7 @@ window.NXDataTransfer = (() => {
         break;
       case 'account-transfer-import':
         accountRun(c,'account_import_credential',{email:c.ui.email},
-          async()=>{accountDraft(c).notice='登录凭据已更新';await c.refresh();});
+          async result=>{accountDraft(c).notice=result.archived?'不同工作区已单独归档，原账号保持不变':'登录凭据已更新';await c.refresh();});
         break;
       case 'account-fill-open':{
         state.account=blankAccount();
