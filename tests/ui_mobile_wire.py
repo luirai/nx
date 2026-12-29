@@ -74,9 +74,9 @@ def landscape_grips(browser):
             ctx.close()
 
 
-def rejected_resize(browser, legacy):
+def rejected_resize(browser, case):
     """A denied resize must neither save its preview nor lock the next lease."""
-    ctx,p,errors=setup(browser,'light' if legacy else 'dark',window_art=ART)
+    ctx,p,errors=setup(browser,'light' if case.startswith('legacy') else 'dark',window_art=ART)
     try:
         editor=dict(CATALOG['windows'][0],appKey=KEY,ratioSavable=True,ratioResizable=True,
                     geometryRev=3,visibleWidth=900,visibleHeight=1400,logicalWidth=900,logicalHeight=1400,
@@ -95,35 +95,51 @@ def rejected_resize(browser, legacy):
         def drag(side):
             x,y=mid(p,side)
             p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5);p.mouse.up()
-        grant(41,'retired')
+        grant(41,'initial')
         p.wait_for_timeout(400)
         drag('#resizeArc')
         p.locator('#ratioTools [data-action=save]').tap()
         p.mouse.click(15,40)
-        p.evaluate("""legacy=>{
+        p.evaluate("""async mode=>{
           const {windowId,epoch,media_epoch,generation,protection,leaseId,seq,frameId}=
             commands.findLast(m=>m.type==='resize_window');
           if(frameId!==41)throw Error('wrong resize frame');
           const scope={windowId,epoch,media_epoch,generation,protection};
-          window.deniedResize={...scope,type:'rejected',error:'lease_revoked',seq,
-            ...(legacy?{}:{leaseId,action:'resize_window'})};
+          const identity={...scope,leaseId,action:'resize_window'};
+          const bare={type:'rejected',seq};
+          const revoked=mode.endsWith('revoked');
+          if(!revoked)await feed(await records({id:42,shape:[900,1400]}));
+          if(mode==='lost')return;
+          window.deniedResize=revoked?
+            {...bare,...(mode==='legacy-revoked'?scope:identity),error:'lease_revoked'}:
+            mode==='legacy-stale'?{...bare,epoch,media_epoch,generation,protection,error:'stale_frame'}:
+            mode==='seq-only'?bare:
+            mode==='not-ok'?{...identity,seq,type:'ack',ok:false}:
+            mode==='error'?{type:'error',seq,error:'window_busy'}:{...bare,...identity,error:'stale_frame'};
           deliver(deniedResize);
-          deliver({...scope,type:'released',leaseId,left:false});
-        }""",legacy)
-        grant(43,'fresh')
+          if(revoked)deliver({...scope,type:'released',leaseId,left:false});
+        }""",case)
+        renewed=case.endswith('revoked')
+        if renewed:
+            grant(43,'fresh')
+        else:
+            if case=='lost':
+                p.wait_for_timeout(6250)
+            p.evaluate("async()=>feed(await records({id:43,shape:[900,1400]}))")
+            p.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===43)")
         p.evaluate('deliver',catalog)
-        p.evaluate('()=>deliver(deniedResize)')
+        p.evaluate('()=>{if(window.deniedResize)deliver(deniedResize)}')
         assert not p.evaluate("commands.some(m=>m.type==='save_app_ratio')")
         p.locator('#split').tap()
         p.wait_for_function("()=>island.dataset.ratio==='menu'",timeout=1800)
         expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(0)
         p.mouse.click(15,40);p.wait_for_timeout(250)
         drag('#resizeArcLeft')
-        assert p.evaluate("""()=>{
+        assert p.evaluate("""owner=>{
           const requests=commands.filter(m=>m.type==='resize_window');
-          return requests.length===2 && requests[1].frameId===43 && requests[1].leaseId==='fresh'
+          return requests.length===2 && requests[1].frameId===43 && requests[1].leaseId===owner
             && !commands.some(m=>m.type==='save_app_ratio');
-        }""")
+        }""",'fresh' if renewed else 'initial'),case
         assert not errors,errors
     finally:
         ctx.close()
@@ -347,8 +363,9 @@ if __name__=='__main__':
     OUT.mkdir(parents=True,exist_ok=True)
     OUTPUT.mkdir(parents=True,exist_ok=True)
     with browser_session(CHROME) as browser:
-        for legacy in (True,False):
-            rejected_resize(browser,legacy)
+        for case in ('legacy-revoked','revoked','legacy-stale','stale','seq-only','not-ok','error','lost'):
+            rejected_resize(browser,case)
+            print('resize recovery passed',case,flush=True)
         landscape_grips(browser)
         compose([exercise(browser,t) for t in ('dark','light')],OUT/'02-island-ratio-fusion-dark-light.png',vertical=True)
         desktop(browser)

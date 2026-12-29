@@ -2239,15 +2239,7 @@ impl State {
                 }
             };
             #[cfg(windows)]
-            if matches!(
-                kind,
-                "apply_ratio"
-                    | "restore_window"
-                    | "save_app_ratio"
-                    | "delete_app_ratio"
-                    | "resize_window"
-            ) && self.geometry.is_some()
-            {
+            if geometry_action(kind) && self.geometry.is_some() {
                 let wire = self.geometry.as_ref().unwrap();
                 let id = active.window;
                 let negotiated = self.ratios && active.media_epoch != 0;
@@ -3373,6 +3365,34 @@ impl MediaChannels {
     }
 }
 
+fn geometry_action(kind: &str) -> bool {
+    matches!(
+        kind,
+        "resize_window" | "apply_ratio" | "restore_window" | "save_app_ratio" | "delete_app_ratio"
+    )
+}
+
+// A denial identifies the original request, never the current input owner.
+// In particular, scene changes can reject a command before geometry dispatch.
+fn scope_geometry_denial(message: &Json, reply: &mut Json) {
+    let action = message.str_at("type").unwrap_or_default();
+    if !geometry_action(action) {
+        return;
+    }
+    reply.set("action", action.into());
+    for (key, limit) in [("windowId", 128), ("leaseId", 64)] {
+        if let Some(value) = message
+            .str_at(key)
+            .filter(|s| !s.is_empty() && s.len() <= limit)
+        {
+            reply.set(key, value.into());
+        }
+    }
+    if let Some(seq) = message.int_at("seq") {
+        reply.set("seq", Json::Int(seq));
+    }
+}
+
 pub(crate) fn rejected(message: &Json, reason: &'static str) -> Json {
     let mut reply = response("rejected");
     reply.set("error", reason.into());
@@ -3381,6 +3401,7 @@ pub(crate) fn rejected(message: &Json, reason: &'static str) -> Json {
             reply.set(field, Json::Int(value));
         }
     }
+    scope_geometry_denial(message, &mut reply);
     reply
 }
 
@@ -3850,7 +3871,13 @@ impl Connection {
     }
 
     pub(crate) fn reply(&self, message: &Json) -> io::Result<Option<Json>> {
-        let result = self.handle_message(message);
+        let mut result = self.handle_message(message);
+        // Inline denials may also carry state transitions such as VIEWING.
+        if let Ok(Some(reply)) = &mut result {
+            if reply.str_at("type") == Some("rejected") {
+                scope_geometry_denial(message, reply);
+            }
+        }
         if self.control && (message.str_at("type") == Some("acquire") ||
             result.as_ref().is_ok_and(|r| r.as_ref().is_some_and(|m| m.str_at("type") == Some("rejected"))))
         {
@@ -3889,20 +3916,6 @@ impl Connection {
             let id = window_id(active.window);
             if message.str_at("windowId") == Some(&id) {
                 reply.set("windowId", id.as_str().into());
-                // A resize rejection retires its preview, unlike a preference
-                // rejection which may be retried. Echo only the request lease.
-                let action = message.str_at("type").unwrap_or_default();
-                if reason == "lease_revoked"
-                    && matches!(action, "resize_window" | "apply_ratio" | "restore_window")
-                {
-                    if let Some(lease) = message
-                        .str_at("leaseId")
-                        .filter(|s| !s.is_empty() && s.len() <= 64)
-                    {
-                        reply.set("leaseId", lease.into());
-                        reply.set("action", action.into());
-                    }
-                }
             }
         }
         reply
@@ -6971,6 +6984,86 @@ mod tests {
         active.proof.session_epoch as i64
     }
 
+    #[test]
+    fn geometry_rejections_preserve_request_identity_across_scene_changes() {
+        struct Scene;
+        impl MediaBackend for Scene {
+            fn windows(&self) -> io::Result<Vec<WindowEntry>> {
+                Fixture.windows()
+            }
+            fn open(&self, id: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
+                Fixture.open(id)
+            }
+            fn verify_target(&self, id: WindowId) -> io::Result<()> {
+                Fixture.verify_target(id)
+            }
+            fn pin_scene(&self, proof: Proof) -> bool {
+                proof.seq == 42
+            }
+        }
+        let hub = MediaChannels::new(Scene, Fixture);
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        {
+            let mut state = hub.lock();
+            state.authority.negotiated = true;
+            let active = state.active.as_mut().unwrap();
+            active.ordered = true;
+            active.proof.seq = 40;
+        }
+        let paint = |id: u64| {
+            let now = id * 1000;
+            assert_eq!(
+                paint_phone_sample(&hub, &control, now, now, false),
+                id as i64
+            );
+        };
+        paint(41);
+        let mut claim = submit("acquire", generation, "");
+        claim.set("frameId", Json::Int(41));
+        let grant = control.reply(&claim).unwrap().unwrap();
+        let lease = grant.str_at("leaseId").unwrap();
+        let rev = hub.lock().authority.scene_rev;
+        paint(42);
+        assert_eq!(hub.lock().authority.scene_rev, rev + 1);
+        let check = |reply: &Json, request: &Json| {
+            assert_eq!(reply.str_at("type"), Some("rejected"));
+            for field in ["windowId", "leaseId", "seq"] {
+                assert_eq!(reply.get(field), request.get(field), "{field}");
+            }
+            assert_eq!(reply.str_at("action"), request.str_at("type"));
+        };
+        for (index, action) in [
+            "resize_window",
+            "apply_ratio",
+            "restore_window",
+            "save_app_ratio",
+            "delete_app_ratio",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = submit(action, generation, lease);
+            request.remove("claim_id");
+            request.set("sceneRev", Json::Int(rev as i64));
+            request.set("frameId", Json::Int(41));
+            request.set("seq", Json::Int(index as i64 + 1));
+            let stale = control.reply(&request).unwrap().unwrap();
+            assert_eq!(stale.str_at("error"), Some("stale_frame"));
+            check(&stale, &request);
+            check(&rejected(&request, "read_only"), &request);
+            check(
+                &control.rejection(&request, ErrorKind::InvalidData.into()),
+                &request,
+            );
+        }
+        paint(43);
+        assert_eq!(
+            hub.lock().active.as_ref().unwrap().lease.as_deref(),
+            Some(lease)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn resize_ack_retires_frame_41_before_a_new_grant_for_frame_43() {
@@ -7004,7 +7097,8 @@ mod tests {
         stale.remove("claim_id");
         let denied = control.rejection(&stale, control.reply(&stale).unwrap_err());
         assert_eq!(denied.str_at("error"), Some("lease_revoked"));
-        assert!(denied.get("leaseId").is_none());
+        assert_eq!(denied.str_at("leaseId"), Some(old));
+        assert_eq!(denied.str_at("action"), Some("save_app_ratio"));
         for action in ["resize_window", "apply_ratio", "restore_window"] {
             stale.set("type", action.into());
             let denied = control.rejection(&stale, control.reply(&stale).unwrap_err());

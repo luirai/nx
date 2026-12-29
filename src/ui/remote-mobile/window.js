@@ -1651,14 +1651,29 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function dimensions(row){
     return row.logicalWidth&&row.logicalHeight?{logicalWidth:row.logicalWidth,logicalHeight:row.logicalHeight}:{};
   }
+  function discardResize(pending){
+    if(resizePending!==pending)return;
+    resizePending=null;
+    if(pending.show&&island.dataset.ratio==='quick')closeRatio();
+  }
   function ratioReply(m){
-    if(m.windowId!==active||m.media_epoch!==undefined&&m.media_epoch!==mediaEpoch)return;
     // Older peers omit the lease and action. Require the full capture scope
     // and request sequence, and never invalidate a grant acquired since then.
     const revoked=p=>m.type==='rejected'&&m.error==='lease_revoked'&&p?.seq&&m.seq===p.seq&&
       p.window===active&&p.mediaEpoch===mediaEpoch&&m.media_epoch===mediaEpoch&&
       m.epoch===p.epoch&&m.protection===p.protection&&m.generation===p.generation&&
       (!m.action||m.action===p.action)&&(m.leaseId?m.leaseId===p.lease:!p.retired);
+    // A rejected or unconfirmed preview can never become a preference.
+    // Old hosts may echo just the sequence. Respect any scope they do send.
+    const failed=m.type==='rejected'||m.type==='error'||m.type==='ack'&&m.ok===false;
+    const pending=resizePending;
+    if(failed&&pending&&m.seq===pending.seq&&pending.window===active&&pending.mediaEpoch===mediaEpoch&&
+       (m.windowId===undefined||m.windowId===pending.window)&&(m.media_epoch===undefined||m.media_epoch===pending.mediaEpoch)&&
+       (m.leaseId===undefined||m.leaseId===pending.lease)&&(m.action===undefined||m.action===pending.action)){
+      discardResize(pending);
+      if(lease===pending.lease&&(m.leaseRevoked===true||revoked(pending)))invalidateInput();
+    }
+    if(m.windowId!==active||m.media_epoch!==undefined&&m.media_epoch!==mediaEpoch)return;
     const job=preference;
     if(revoked(job)){
       job.retired=job.lease;job.lease=job.seq=undefined;
@@ -1666,15 +1681,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       else submitPreference();
       return true;
     }
-    if(revoked(resizePending)){
-      // This size never took effect. A star reserved on the preview must
-      // not become a write when the next frame receives control.
-      const failed=resizePending;
-      resizePending=null;
-      if(failed.show)closeRatio();
-      if(lease===failed.lease)invalidateInput();
-      return true;
-    }
+    // A command denial (including duplicates) alone does not suspend input.
+    // Let explicit host state changes continue through the authority handlers.
+    if(failed&&m.action==='resize_window'&&!m.state&&!m.inputPaused&&!m.targetState&&!m.mediaProtected)return true;
     if(m.generation<control?.generation)return;
     const matches=p=>p?.seq&&p.window===active&&p.mediaEpoch===mediaEpoch&&m.seq===p.seq&&
       m.leaseId===p.lease&&(!m.action||p.action===m.action);
@@ -1689,9 +1698,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(island.dataset.ratio==='menu')menu();
       else if(job.r&&island.dataset.ratio==='quick')quick(job.r,true);
     }
-    if(matches(resizePending)){
-      const pending=resizePending;resizePending=null;
-      if(m.type!=='ack'||!geometry.ratioSavable||geometry.appKey!==pending.appKey||
+    if(!failed&&matches(pending)){
+      resizePending=null;
+      if(!geometry.ratioSavable||geometry.appKey!==pending.appKey||
          m.geometryRev<geometry.geometryRev||ratioRevision<0){
         if(pending.show)closeRatio();
         return;
@@ -1813,7 +1822,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           quick({w:d.size.width,h:d.size.height},false,pending,pending.until);
           setTimeout(()=>{
             if(resizePending!==pending)return;
-            if(!pending.wanted)resizePending=null;
+            // Even a starred preview expires without confirmation. Accepted
+            // saves waiting for a fresh lease live separately in preference.
+            discardResize(pending);
             requestList();
           },6000);
         }
