@@ -330,17 +330,46 @@ impl End {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+/// Coherent non-injected sample. Every event advances generation, but
+/// activity is the generation of the last press, motion or wheel event.
+/// A release preserves activity, even across multiple events between polls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Physical {
-    pub generation: u64,
-    pub held: bool,
+    generation: u64,
+    activity: u64,
+    held: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ticket(u64);
+pub enum PhysicalEvent {
+    Press,
+    Motion,
+    Wheel,
+    Release,
+}
+impl Physical {
+    /// Initialize once per observer, then feed only non-injected events.
+    /// held is the aggregate state after this event, including other keys.
+    pub fn initial(held: bool) -> Self {
+        Self {
+            held,
+            ..Self::default()
+        }
+    }
+    pub fn record(&mut self, event: PhysicalEvent, held: bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.held = held;
+        if event != PhysicalEvent::Release {
+            self.activity = self.generation
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket(u64, Option<Physical>);
 struct Offline {
     since: u64,
     baseline: Option<u64>,
     ready: bool,
+    sample: Option<Physical>,
 }
 /// All instants in monotonic milliseconds. For an expired lease, pass
 /// the expiry instant instead of the time at which it was discovered.
@@ -369,6 +398,7 @@ impl Scheduler {
             self.offline = Some(Offline {
                 since: now,
                 baseline: None,
+                sample: None,
                 ready: false,
             });
         }
@@ -415,6 +445,7 @@ impl Scheduler {
             self.offline = Some(Offline {
                 since: now,
                 baseline: None,
+                sample: None,
                 ready: true,
             });
         }
@@ -422,26 +453,38 @@ impl Scheduler {
     pub fn due(&mut self, now: u64, sample: Option<Physical>) -> Option<Ticket> {
         let o = self.offline.as_mut()?;
         let elapsed = now.saturating_sub(o.since);
-        if elapsed >= 300_000 {
-            o.ready = true
-        } else if elapsed >= 30_000 {
-            if let Some(p) = sample {
-                let baseline = o.baseline.get_or_insert(p.generation);
-                if *baseline != p.generation && !p.held {
-                    o.ready = true
+        if o.sample != sample {
+            self.generation += 1;
+            o.sample = sample;
+        }
+        if !o.ready && elapsed >= 30_000 && elapsed < 300_000 {
+            match sample {
+                None => o.baseline = None,
+                Some(p) => {
+                    o.baseline.get_or_insert(p.activity);
                 }
-            } else {
-                o.baseline = None
             }
         }
-        let ticket = Ticket(self.generation);
+        let ticket = Ticket(self.generation, sample);
         self.valid(ticket, now).then_some(ticket)
     }
-    /// Recheck inside the per-window queue immediately before every write.
+    /// Re-sample at commit, even when no timer tick occurred while queued.
+    pub fn commit_allowed(&self, t: Ticket, now: u64, latest: Option<Physical>) -> bool {
+        self.valid(t, now) && latest == t.1
+    }
+    /// Checks scheduler state only. Native writes must call commit_allowed.
     pub fn valid(&self, t: Ticket, now: u64) -> bool {
         self.generation == t.0
             && self.online.is_empty()
-            && self.offline.as_ref().is_some_and(|o| o.ready)
+            && self.offline.as_ref().is_some_and(|o| {
+                let elapsed = now.saturating_sub(o.since);
+                t.1 == o.sample
+                    && !t.1.is_some_and(|p| p.held)
+                    && (o.ready
+                        || elapsed >= 300_000
+                        || (elapsed >= 30_000
+                            && t.1.zip(o.baseline).is_some_and(|(p, b)| p.activity != b)))
+            })
             && self.deadline.is_none_or(|end| now < end)
     }
 }
@@ -455,6 +498,7 @@ pub struct WindowKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Pending,
+    PendingVerify,
     Owned,
     Restoring,
     Invalid,
@@ -464,6 +508,8 @@ pub struct OriginalWindowSnapshot<T> {
     pub key: WindowKey,
     pub original: T,
     pub last: T,
+    /// A request whose write may have succeeded. Never treated as actual.
+    pub pending: Option<T>,
     pub requested: [i32; 4],
     pub snapshot_id: u64,
     pub mutation_id: u64,
@@ -476,6 +522,7 @@ pub struct Window<T> {
     rev: u64,
     phase: Phase,
     snapshot: Option<OriginalWindowSnapshot<T>>,
+    physical: Option<Physical>,
 }
 impl<T: Clone> Window<T> {
     pub fn key(&self) -> WindowKey {
@@ -496,7 +543,10 @@ impl<T: Clone> Window<T> {
         if rev != self.rev || rev >= MAX {
             return Err(CHANGED);
         }
-        if matches!(self.phase, Phase::Restoring | Phase::Pending) {
+        if matches!(
+            self.phase,
+            Phase::Restoring | Phase::Pending | Phase::PendingVerify
+        ) {
             return Err("window_busy");
         }
         Ok(())
@@ -526,12 +576,48 @@ impl<T: Clone> Window<T> {
         changed: impl Fn(&T, &T) -> bool,
         write: impl FnOnce(&T) -> Result<(T, [i32; 4], Option<&'static str>)>,
     ) -> Result<T> {
+        self.transaction(rev, before, moved, changed, |s, _| write(s))
+    }
+    fn transaction(
+        &mut self,
+        rev: u64,
+        before: T,
+        moved: impl FnOnce(&T, &T) -> bool,
+        changed: impl Fn(&T, &T) -> bool,
+        write: impl FnOnce(&T, &mut Option<T>) -> Result<(T, [i32; 4], Option<&'static str>)>,
+    ) -> Result<T> {
         self.check(rev)?;
         if self.observe(|last| moved(last, &before)) {
             return Err("window_moved");
         }
+        let first = self.snapshot.is_none();
+        let frozen = self.snapshot.get_or_insert_with(|| OriginalWindowSnapshot {
+            key: self.key,
+            original: before.clone(),
+            last: before.clone(),
+            pending: None,
+            requested: [0; 4],
+            snapshot_id: rev,
+            mutation_id: rev,
+        });
         self.phase = Phase::Pending;
-        let result = write(&before);
+        let result = write(&before, &mut frozen.pending);
+        if frozen.pending.is_some() {
+            self.phase = Phase::PendingVerify;
+            self.advance();
+            self.snapshot
+                .as_mut()
+                .expect("pending snapshot")
+                .mutation_id = self.rev;
+            return Err(result.err().unwrap_or("pending_verify"));
+        }
+        if first
+            && !result
+                .as_ref()
+                .is_ok_and(|(actual, _, _)| changed(&before, actual))
+        {
+            self.snapshot = None;
+        }
         self.phase = if self.snapshot.is_some() {
             Phase::Owned
         } else {
@@ -547,14 +633,7 @@ impl<T: Clone> Window<T> {
         if changed(&before, &actual) {
             self.advance();
             let rev = self.rev;
-            let s = self.snapshot.get_or_insert_with(|| OriginalWindowSnapshot {
-                key: self.key,
-                original: before,
-                last: actual.clone(),
-                requested,
-                snapshot_id: rev,
-                mutation_id: rev,
-            });
+            let s = self.snapshot.as_mut().expect("frozen before native write");
             s.last = actual.clone();
             s.requested = requested;
             s.mutation_id = rev;
@@ -570,6 +649,31 @@ impl<T: Clone> Window<T> {
             None => Ok(actual),
         }
     }
+    /// Only a fresh, identity-checked read may promote an uncertain write.
+    /// A read error leaves PendingVerify intact for a later poll.
+    fn reconcile(&mut self, actual: T, same: impl Fn(&T, &T) -> bool) -> Result<()> {
+        if self.phase != Phase::PendingVerify {
+            return Ok(());
+        }
+        let frozen = self.snapshot.as_ref().ok_or("no_snapshot")?;
+        if same(&actual, &frozen.original) {
+            self.invalidate();
+            return Ok(());
+        }
+        if !same(&actual, &frozen.last)
+            && !frozen.pending.as_ref().is_some_and(|p| same(&actual, p))
+        {
+            self.invalidate();
+            return Err("manual_override");
+        }
+        self.advance();
+        let frozen = self.snapshot.as_mut().ok_or("no_snapshot")?;
+        frozen.last = actual;
+        frozen.pending = None;
+        frozen.mutation_id = self.rev;
+        self.phase = Phase::Owned;
+        Ok(())
+    }
     pub fn restore(
         &mut self,
         rev: u64,
@@ -579,7 +683,7 @@ impl<T: Clone> Window<T> {
         let s = self.snapshot.as_ref().ok_or("no_snapshot")?;
         self.phase = Phase::Restoring;
         let result = write(s);
-        if result.is_ok() || result == Err("window_moved") {
+        if result.is_ok() || matches!(result, Err("window_moved" | "manual_override")) {
             self.invalidate()
         } else {
             self.phase = Phase::Owned
@@ -590,6 +694,7 @@ impl<T: Clone> Window<T> {
 pub struct Slot<T> {
     key: WindowKey,
     live: AtomicBool,
+    locations: AtomicU64,
     window: Mutex<Window<T>>,
 }
 impl<T: Clone> Slot<T> {
@@ -646,10 +751,12 @@ impl<T: Clone> Directory<T> {
             rev,
             phase: Phase::Invalid,
             snapshot: None,
+            physical: None,
         };
         let slot = Arc::new(Slot {
             key,
             live: AtomicBool::new(true),
+            locations: AtomicU64::new(0),
             window: Mutex::new(window),
         });
         self.slots.insert(id.hwnd, slot.clone());
@@ -811,22 +918,65 @@ pub mod native {
         pub prefs: Preferences,
         pub clock: Mutex<Scheduler>,
         pub windows: Mutex<Directory<State>>,
+        sample: Arc<dyn Fn() -> Option<Physical> + Send + Sync>,
     }
     impl RemoteGeometry {
-        pub fn open(store: &Store) -> Self {
+        /// Read a coherent physical sample directly from the observer.
+        /// None disables the early shortcut and uses strict pixel checks.
+        pub fn open(
+            store: &Store,
+            sample: impl Fn() -> Option<Physical> + Send + Sync + 'static,
+        ) -> Self {
             Self {
+                sample: Arc::new(sample),
                 prefs: Preferences::open(store),
                 clock: Mutex::default(),
                 windows: Mutex::default(),
             }
         }
+        pub fn due(&self, now: u64) -> Result<Option<Ticket>> {
+            let sample = (self.sample)();
+            Ok(self
+                .clock
+                .lock()
+                .map_err(|_| "window_busy")?
+                .due(now, sample))
+        }
         pub fn event(&self, event: WindowEvent) -> Result<()> {
+            self.event_with(event, placement::capture, || (self.sample)())
+        }
+        fn event_with(
+            &self,
+            event: WindowEvent,
+            read: impl Fn(WindowId) -> Result<State>,
+            sample: impl Fn() -> Option<Physical>,
+        ) -> Result<()> {
             let h = match event {
-                WindowEvent::Location(_) => return Ok(()),
+                WindowEvent::Location(h) => {
+                    let slot = self
+                        .windows
+                        .lock()
+                        .map_err(|_| "window_busy")?
+                        .slots
+                        .get(&h)
+                        .cloned();
+                    if let Some(slot) = slot {
+                        slot.locations.fetch_add(1, Ordering::AcqRel);
+                        slot.run(|w| w.refresh(read, sample))?;
+                    }
+                    return Ok(());
+                }
                 WindowEvent::Destroy(h) | WindowEvent::Drag(h) | WindowEvent::Minimize(h) => h,
             };
-            self.windows.lock().map_err(|_| "window_busy")?.destroy(h);
-            Ok(())
+            let mut windows = self.windows.lock().map_err(|_| "window_busy")?;
+            let takeover = matches!(event, WindowEvent::Drag(_) | WindowEvent::Minimize(_))
+                && windows.slots.contains_key(&h);
+            windows.destroy(h);
+            if takeover {
+                Err("manual_override")
+            } else {
+                Ok(())
+            }
         }
         /// Close admission before releasing input. Bound the caller's wait
         /// even if another process blocks in synchronous User32 code.
@@ -849,7 +999,11 @@ pub mod native {
                 .spawn(move || {
                     release();
                     let now = || start.elapsed().as_millis() as u64;
-                    let ticket = owner.clock.lock().ok().and_then(|mut s| s.due(now(), None));
+                    let ticket = owner
+                        .clock
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.due(now(), (owner.sample)()));
                     let result = ticket
                         .ok_or("cleanup_timeout")
                         .and_then(|t| owner.restore_due(t, now, allowed));
@@ -870,7 +1024,7 @@ pub mod native {
             let valid = || {
                 self.clock
                     .lock()
-                    .is_ok_and(|clock| clock.valid(ticket, now()))
+                    .is_ok_and(|clock| clock.commit_allowed(ticket, now(), (self.sample)()))
             };
             let slots = self.windows.lock().map_err(|_| "window_busy")?.slots();
             let mut report = vec![];
@@ -879,13 +1033,27 @@ pub mod native {
                     break;
                 }
                 let result = slot.run(|w| {
+                    let location = slot.locations.load(Ordering::Acquire);
+                    w.refresh(placement::capture, || (self.sample)())?;
                     let rev = w.revision();
+                    let baseline = w.physical;
                     w.restore(rev, |s| {
-                        let guard = || slot.live() && valid() && allowed(s.key);
+                        let guard = || {
+                            slot.live()
+                                && allowed(s.key)
+                                && slot.locations.load(Ordering::Acquire) == location
+                                && valid()
+                        };
                         if !guard() {
                             return Err("window_busy");
                         }
-                        placement::restore_window_placement(&s.original, &s.last, guard).map(|_| ())
+                        placement::restore_window_placement(
+                            &s.original,
+                            &s.last,
+                            || active(baseline, (self.sample)()),
+                            guard,
+                        )
+                        .map(|_| ())
                     })
                 });
                 if result != Err("no_snapshot") {
@@ -895,22 +1063,140 @@ pub mod native {
             Ok(report)
         }
     }
+    #[test]
+    fn location_with_physical_one_pixel_yields() {
+        let owner = RemoteGeometry {
+            prefs: Preferences(Mutex::new(Some(FileData::empty()))),
+            sample: Arc::new(|| {
+                Some(Physical {
+                    generation: 2,
+                    activity: 2,
+                    held: false,
+                })
+            }),
+            clock: Mutex::default(),
+            windows: Mutex::default(),
+        };
+        let id = WindowId {
+            hwnd: 11,
+            pid: 12,
+            created_filetime: 13,
+        };
+        let slot = owner.windows.lock().unwrap().bind(id).unwrap();
+        let r = placement::Bounds {
+            left: 10,
+            top: 10,
+            right: 610,
+            bottom: 410,
+        };
+        let state = State {
+            id,
+            placement: Default::default(),
+            was_maximized: false,
+            iconic: false,
+            normal_screen: r,
+            outer: r,
+            visible: r,
+            approximate: false,
+            display: Default::default(),
+            tool_window: false,
+        };
+        let mut last = state.clone();
+        last.outer.right += 100;
+        slot.run(|w| {
+            w.resize(
+                w.rev,
+                state,
+                |_, _| false,
+                |a, b| a != b,
+                |_| Ok((last.clone(), [0; 4], None)),
+            )
+        })
+        .unwrap();
+        let mut now = last.clone();
+        now.outer.right += 1;
+        assert!(placement::relinquish(&last, &now, true, false));
+        let quiet = Some(Physical {
+            generation: 1,
+            activity: 1,
+            held: false,
+        });
+        slot.run(|w| {
+            w.physical = quiet;
+            Ok(())
+        })
+        .unwrap();
+        owner
+            .event_with(
+                WindowEvent::Location(id.hwnd),
+                |_| Ok(now.clone()),
+                || quiet,
+            )
+            .unwrap();
+        assert!(slot.run(|w| Ok(w.owned().is_some())).unwrap());
+        let result = owner.event_with(
+            WindowEvent::Location(id.hwnd),
+            |_| Ok(now.clone()),
+            || (owner.sample)(),
+        );
+        assert_eq!(result, Err("manual_override"));
+        assert!(slot.run(|w| Ok(w.owned().is_none())).unwrap());
+        assert_eq!(
+            owner.event(WindowEvent::Drag(id.hwnd)),
+            Err("manual_override")
+        );
+        assert!(!slot.live());
+        assert_eq!(owner.event(WindowEvent::Drag(id.hwnd)), Ok(()));
+    }
+    fn active(baseline: Option<Physical>, now: Option<Physical>) -> bool {
+        now.is_none_or(|p| p.held || Some(p) != baseline)
+    }
+    impl Window<State> {
+        fn refresh(
+            &mut self,
+            read: impl Fn(WindowId) -> Result<State>,
+            sample: impl Fn() -> Option<Physical>,
+        ) -> Result<()> {
+            if self.snapshot.is_none() {
+                return Ok(());
+            }
+            let actual = read(self.key.id)?;
+            let physical = active(self.physical, sample());
+            if self.phase == Phase::PendingVerify {
+                return self.reconcile(actual, |a, b| {
+                    a.tool_window == b.tool_window && !placement::relinquish(a, b, true, false)
+                });
+            }
+            if self.observe(|last| placement::relinquish(last, &actual, physical, false)) {
+                return Err("manual_override");
+            }
+            Ok(())
+        }
+    }
     impl Slot<State> {
         pub fn restore_window(
             &self,
             rev: u64,
-            physical: bool,
+            sample: impl Fn() -> Option<Physical>,
             allowed: impl Fn() -> bool,
         ) -> Result<()> {
             self.run(|w| {
+                let location = self.locations.load(Ordering::Acquire);
+                w.refresh(placement::capture, &sample)?;
+                let baseline = w.physical;
+                let input = sample();
                 w.restore(rev, |s| {
-                    let now = placement::capture(s.key.id)?;
-                    if placement::relinquish(&s.last, &now, physical, false) {
-                        return Err("window_moved");
-                    }
-                    placement::restore_window_placement(&s.original, &s.last, || {
-                        self.live() && allowed()
-                    })
+                    placement::restore_window_placement(
+                        &s.original,
+                        &s.last,
+                        || active(baseline, sample()),
+                        || {
+                            self.live()
+                                && allowed()
+                                && self.locations.load(Ordering::Acquire) == location
+                                && input == sample()
+                        },
+                    )
                     .map(|_| ())
                 })
             })
@@ -919,24 +1205,34 @@ pub mod native {
             &self,
             rev: u64,
             ratio: Ratio,
-            physical: bool,
+            sample: impl Fn() -> Option<Physical>,
             allowed: impl Fn() -> bool,
         ) -> Result<State> {
             self.run(|w| {
+                if w.phase == Phase::PendingVerify {
+                    w.refresh(placement::capture, &sample)?;
+                }
                 let before = placement::capture(w.key.id)?;
-                w.resize(
+                let input = sample();
+                let physical = active(w.physical, input);
+                let prior = w.rev;
+                let result = w.transaction(
                     rev,
                     before,
                     |last, now| placement::relinquish(last, now, physical, false),
                     |a, b| a.outer != b.outer || a.was_maximized != b.was_maximized,
-                    |s| {
+                    |s, pending| {
                         let (actual, r, error) =
                             match placement::apply_visible_ratio(s, [ratio.w, ratio.h], || {
-                                self.live() && allowed()
+                                self.live() && allowed() && sample() == input
                             }) {
                                 Ok(a) => (a.actual, a.requested, None),
                                 Err(e) => match e.residual {
-                                    Some(actual) => {
+                                    Some(placement::Residual::PendingVerify(expected)) => {
+                                        *pending = Some(*expected);
+                                        return Err(e.code);
+                                    }
+                                    Some(placement::Residual::Verified(actual)) => {
                                         let r = actual.outer;
                                         (*actual, r, Some(e.code))
                                     }
@@ -945,17 +1241,15 @@ pub mod native {
                             };
                         Ok((actual, [r.left, r.top, r.right, r.bottom], error))
                     },
-                )
+                );
+                if w.rev != prior && w.snapshot.as_ref().is_some_and(|s| s.mutation_id == w.rev) {
+                    w.physical = input
+                }
+                result
             })
         }
-        pub fn poll(&self, physical: bool) -> Result<bool> {
-            self.run(|w| {
-                if w.owned().is_none() {
-                    return Ok(false);
-                }
-                let now = placement::capture(w.key.id)?;
-                Ok(w.observe(|last| placement::relinquish(last, &now, physical, false)))
-            })
+        pub fn poll(&self, sample: impl Fn() -> Option<Physical>) -> Result<()> {
+            self.run(|w| w.refresh(placement::capture, sample))
         }
     }
 }
@@ -1179,6 +1473,45 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn uncertain_write_freezes_before_and_promotes_only_on_readback() {
+        let mut dir = Directory::default();
+        dir.bind(id(1))
+            .unwrap()
+            .run(|w| {
+                let same = |a: &i32, b: &i32| a == b;
+                for before in [1, 2] {
+                    let rev = w.rev;
+                    assert_eq!(
+                        w.transaction(
+                            rev,
+                            before,
+                            |_, _| false,
+                            |a, b| a != b,
+                            |_, pending| {
+                                *pending = Some(before + 1);
+                                Err("monitor_unavailable")
+                            }
+                        ),
+                        Err("monitor_unavailable")
+                    );
+                    assert_eq!(w.phase(), Phase::PendingVerify);
+                    let s = w.snapshot.as_ref().unwrap();
+                    assert_eq!(
+                        (s.original, s.last, s.pending),
+                        (1, before, Some(before + 1))
+                    );
+                    assert!(w.owned().is_none());
+                    assert_eq!(w.restore(w.rev, |_| panic!()), Err("window_busy"));
+                    w.reconcile(before + 1, same)?;
+                }
+                w.restore(w.rev, |s| {
+                    assert_eq!((s.original, s.last), (1, 3));
+                    Ok(())
+                })
+            })
+            .unwrap()
+    }
+    #[test]
     fn failed_rollback_preserves_first() {
         let mut dir = Directory::default();
         dir.bind(id(1))
@@ -1216,13 +1549,93 @@ mod tests {
         s
     }
     #[test]
+    fn old_release_is_not_activity() {
+        let mut s = offline();
+        let mut input = Physical::initial(true);
+        for _ in 0..7 {
+            input.record(PhysicalEvent::Press, true);
+        }
+        assert!(s.due(30000, Some(input)).is_none());
+        input.record(PhysicalEvent::Release, false);
+        assert_eq!((input.generation, input.activity), (8, 7));
+        assert!(
+            s.due(30001, Some(input)).is_none(),
+            "old release issued a ticket"
+        );
+        assert!(s.due(30002, Some(input)).is_none());
+        input.record(PhysicalEvent::Wheel, false);
+        let ticket = s.due(30003, Some(input)).unwrap();
+        input.record(PhysicalEvent::Motion, false);
+        assert!(!s.commit_allowed(ticket, 30004, Some(input)));
+    }
+    #[test]
+    fn new_press_revokes_issued_ticket() {
+        let mut s = offline();
+        s.due(
+            30000,
+            Some(Physical {
+                generation: 7,
+                activity: 7,
+                held: false,
+            }),
+        );
+        let ticket = s
+            .due(
+                30001,
+                Some(Physical {
+                    generation: 8,
+                    activity: 8,
+                    held: false,
+                }),
+            )
+            .unwrap();
+        s.due(
+            30002,
+            Some(Physical {
+                generation: 9,
+                activity: 9,
+                held: true,
+            }),
+        );
+        assert!(!s.valid(ticket, 30002), "old ticket survived a fresh press");
+    }
+    #[test]
     fn input_threshold_and_release() {
         let mut s = offline();
-        let sample = |generation, held| Some(Physical { generation, held });
-        assert!(s.due(29999, sample(2, false)).is_none());
-        assert!(s.due(30000, sample(2, false)).is_none());
-        assert!(s.due(30001, sample(3, true)).is_none());
-        assert!(s.due(30002, sample(3, false)).is_some())
+        let mut p = Physical::default();
+        p.record(PhysicalEvent::Motion, false);
+        assert!(s.due(29999, Some(p)).is_none());
+        assert!(s.due(30000, Some(p)).is_none());
+        p.record(PhysicalEvent::Press, true);
+        assert!(s.due(30001, Some(p)).is_none());
+        p.record(PhysicalEvent::Release, false);
+        assert!(s.due(30002, Some(p)).is_some())
+    }
+    #[test]
+    fn commit_fences_motion_without_a_timer_tick() {
+        let mut s = offline();
+        let sample = |generation, activity, held| {
+            Some(Physical {
+                generation,
+                activity,
+                held,
+            })
+        };
+        s.due(30000, sample(7, 7, true));
+        assert!(s.due(30001, sample(8, 7, false)).is_none());
+        assert!(s.due(30002, sample(9, 9, true)).is_none());
+        let t = s.due(30003, sample(10, 9, false)).unwrap();
+        assert!(s.commit_allowed(t, 30004, sample(10, 9, false)));
+        for changed in [
+            sample(11, 11, true),
+            sample(11, 11, false),
+            sample(11, 9, false),
+            None,
+        ] {
+            assert!(!s.commit_allowed(t, 30004, changed));
+        }
+        assert!(s.due(30005, None).is_none());
+        assert!(s.due(300_000, None).is_some());
     }
     #[test]
     fn grace_and_reconnect() {

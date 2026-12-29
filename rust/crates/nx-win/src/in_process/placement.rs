@@ -360,7 +360,8 @@ pub fn capture(id: WindowId) -> Result<OriginalWindowPlacement> {
     // Both RECTs and WINDOWPLACEMENT have the native C layout.
     unsafe {
         if GetWindowPlacement(h, &mut placement) == 0 || GetWindowRect(h, &mut outer) == 0 {
-            return Err(MOVED);
+            // A failed observation does not prove that the user moved it.
+            return Err("readback_unavailable");
         }
         outer.size()?;
         let approximate = DwmGetWindowAttribute(
@@ -379,7 +380,10 @@ pub fn capture(id: WindowId) -> Result<OriginalWindowPlacement> {
         let normal_screen = display.convert(placement.normal, tool_window, true)?;
         let was_maximized = IsZoomed(h) != 0;
         let iconic = IsIconic(h) != 0;
-        if dpi == 0 || !eligible(id) {
+        if dpi == 0 {
+            return Err("dpi_unavailable");
+        }
+        if !eligible(id) {
             return Err(MOVED);
         }
         Ok(OriginalWindowPlacement {
@@ -422,11 +426,23 @@ fn unchanged(expected: &State, guard: &impl Fn() -> bool, foreground: bool) -> R
     Ok(())
 }
 
+fn restore_check(last: &State, current: &State, latest: &State, physical: bool) -> Result<()> {
+    if relinquish(last, latest, physical, false)
+        || relinquish(current, latest, true, false)
+        || current.display != latest.display
+        || current.tool_window != latest.tool_window
+    {
+        return Err("manual_override");
+    }
+    Ok(())
+}
+
 /// Caller must fence every write against the current connection generation,
 /// physical takeover and window incarnation, including rollback and retries.
 pub fn restore_window_placement(
     original: &State,
     last: &State,
+    physical: impl Fn() -> bool,
     guard: impl Fn() -> bool,
 ) -> Result<State> {
     let _dpi = DpiGuard::enter()?;
@@ -434,9 +450,9 @@ pub fn restore_window_placement(
     if original.id != last.id
         || current.iconic
         || current.tool_window != original.tool_window
-        || relinquish(last, &current, false, false)
+        || relinquish(last, &current, physical(), false)
     {
-        return Err(MOVED);
+        return Err("manual_override");
     }
     if !guard() {
         return Err("window_busy");
@@ -445,7 +461,16 @@ pub fn restore_window_placement(
     let screens = screens()?;
     let target = choose(&original.display, &current.display, &screens)?;
     let plan = restore_plan(original, target, [limits[6], limits[7]])?;
-    unchanged(&current, &guard, original.was_maximized)?;
+    // Re-read after the cross-process min/max query and monitor enumeration.
+    // Compare both to the frozen baseline and to this attempt's first read.
+    let final_state = capture(current.id)?;
+    restore_check(last, &current, &final_state, physical())?;
+    if original.was_maximized && unsafe { GetForegroundWindow() } != current.id.hwnd {
+        return Err("window_busy");
+    }
+    if !guard() {
+        return Err("window_busy");
+    }
     if unsafe { SetWindowPlacement(last.id.hwnd, &plan) } == 0 {
         return Err(FAILED);
     }
@@ -468,8 +493,14 @@ pub struct Applied {
 #[derive(Debug)]
 pub struct ApplyFailure {
     pub code: &'static str,
-    /// A verified intermediate placement after failed rollback. Keep it owned.
-    pub residual: Option<Box<State>>,
+    pub residual: Option<Residual>,
+}
+#[derive(Debug)]
+pub enum Residual {
+    /// Last measured intermediate state after a failed rollback.
+    Verified(Box<State>),
+    /// Expected geometry only. Never use it as the measured baseline.
+    PendingVerify(Box<State>),
 }
 impl From<&'static str> for ApplyFailure {
     fn from(code: &'static str) -> Self {
@@ -520,7 +551,8 @@ impl<F: Fn() -> bool> WindowOps for Native<F> {
         capture(self.id)
     }
     fn rollback(&mut self, before: &State, last: &State) -> Result<()> {
-        restore_window_placement(before, last, &self.guard).map(|_| ())
+        // Rollback only when geometry is byte-for-byte unchanged.
+        restore_window_placement(before, last, || true, &self.guard).map(|_| ())
     }
 }
 fn apply(
@@ -532,10 +564,18 @@ fn apply(
         return Err("invalid_ratio".into());
     }
     let mut now = before.clone();
+    // Set before each write and clear only once the readback is available.
+    // A failure between these two points must not be mistaken for a no-op.
+    let mut uncertain = None;
     let attempt = (|| {
         ops.verify(before)?;
         if before.was_maximized {
+            let mut expected = before.clone();
+            expected.was_maximized = false;
+            expected.outer = before.normal_screen;
+            uncertain = Some(expected);
             now = ops.unzoom()?;
+            uncertain = None;
             if now.iconic || now.was_maximized || now.id != before.id {
                 return Err(MOVED);
             }
@@ -547,7 +587,11 @@ fn apply(
         for _ in 0..2 {
             ops.verify(&now)?;
             if goal != now.outer {
-                now = ops.set(goal)?
+                let mut expected = now.clone();
+                expected.outer = goal;
+                uncertain = Some(expected);
+                now = ops.set(goal)?;
+                uncertain = None;
             }
             if now.id != before.id || now.iconic || now.was_maximized || now.display != display {
                 return Err(MOVED);
@@ -580,15 +624,35 @@ fn apply(
     match attempt {
         Ok(a) => Ok(a),
         Err(code) => {
+            let pending = |s| ApplyFailure {
+                code,
+                residual: Some(Residual::PendingVerify(Box::new(s))),
+            };
+            if let Some(expected) = uncertain {
+                // SetWindowPos explicitly refused the write. Any earlier
+                // successful unzoom still needs the normal rollback below.
+                if code != "resize_failed" {
+                    return Err(pending(expected));
+                }
+            }
             if code != MOVED
                 && (now.outer != before.outer || now.was_maximized != before.was_maximized)
             {
-                ops.verify_rollback(&now)?;
+                let verify = |ops: &dyn WindowOps| {
+                    ops.verify_rollback(&now).map_err(|e| {
+                        if e == MOVED {
+                            e.into()
+                        } else {
+                            pending(now.clone())
+                        }
+                    })
+                };
+                verify(ops)?;
                 if ops.rollback(before, &now).is_err() {
-                    ops.verify_rollback(&now)?;
+                    verify(ops)?;
                     return Err(ApplyFailure {
                         code: FAILED,
-                        residual: Some(Box::new(now)),
+                        residual: Some(Residual::Verified(Box::new(now))),
                     });
                 }
             }
@@ -841,6 +905,7 @@ mod tests {
         fail: bool,
         drag: bool,
         rolled: bool,
+        read_error: bool,
     }
     impl Mock {
         fn new() -> Self {
@@ -852,6 +917,7 @@ mod tests {
                 fail: false,
                 drag: false,
                 rolled: false,
+                read_error: false,
             }
         }
     }
@@ -872,12 +938,18 @@ mod tests {
         }
         fn unzoom(&mut self) -> Result<State> {
             self.now.was_maximized = false;
+            if self.read_error {
+                return Err("monitor_unavailable");
+            }
             Ok(self.now.clone())
         }
         fn set(&mut self, mut r: Bounds) -> Result<State> {
             r.right -= 1;
             self.now.outer = r;
             self.now.visible = r;
+            if self.read_error {
+                return Err("monitor_unavailable");
+            }
             Ok(self.now.clone())
         }
         fn rollback(&mut self, before: &State, _: &State) -> Result<()> {
@@ -888,6 +960,55 @@ mod tests {
             self.now = before.clone();
             Ok(())
         }
+    }
+    #[test]
+    fn unzoom_lost_readback_keeps_residual() {
+        let mut m = Mock::new();
+        m.read_error = true;
+        let original = m.now.clone();
+        let e = apply(&mut m, &original, [3, 4]).unwrap_err();
+        assert_eq!(e.code, "monitor_unavailable");
+        assert!(!m.now.was_maximized);
+        assert!(
+            e.residual.is_some(),
+            "SW_RESTORE succeeded but residual was lost"
+        );
+        let Some(Residual::PendingVerify(expected)) = e.residual else {
+            panic!("unverified placement published")
+        };
+        assert!(!expected.was_maximized);
+        assert_eq!(expected.outer, original.normal_screen);
+        assert_eq!(expected.placement.normal, original.placement.normal);
+    }
+    #[test]
+    fn set_pos_lost_readback_keeps_request_unverified() {
+        let mut m = Mock::new();
+        m.now.was_maximized = false;
+        m.read_error = true;
+        let original = m.now.clone();
+        let e = apply(&mut m, &original, [1, 1]).unwrap_err();
+        assert_eq!(e.code, "monitor_unavailable");
+        let Some(Residual::PendingVerify(expected)) = e.residual else {
+            panic!("request promoted without readback")
+        };
+        assert_ne!(m.now.outer, original.outer);
+        assert_eq!(expected.outer.right, m.now.outer.right + 1);
+        assert!(!m.rolled);
+    }
+    #[test]
+    fn restore_rechecks_physical_and_geometry_after_planning() {
+        let last = fixture();
+        let mut current = last.clone();
+        current.outer.right += 1;
+        assert_eq!(restore_check(&last, &current, &current, false), Ok(()));
+        assert_eq!(
+            restore_check(&last, &current, &current, true),
+            Err("manual_override")
+        );
+        assert_eq!(
+            restore_check(&last, &last, &current, false),
+            Err("manual_override")
+        );
     }
     #[test]
     fn maximize_apply_restore_and_cancel() {
