@@ -218,6 +218,79 @@ pub(crate) struct Continuity {
     pub(crate) elevation: Arc<nx_win::in_process::input::elevation::Client>,
 }
 
+/// Local matching material for one ordinary row of the published catalogue.
+/// Minimized windows count. Never serialize these fields into a tray row.
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogueIdentity {
+    pub(crate) app_key: String,
+    pub(crate) aumid: Option<String>,
+    pub(crate) exe: Option<String>,
+}
+
+impl CatalogueIdentity {
+    fn new(aumid: Option<String>, exe: Option<String>) -> Option<Self> {
+        let material = match (&aumid, &exe) {
+            (Some(id), _) => format!(r"shell:appsfolder\{id}"),
+            (_, Some(path)) => path.clone(),
+            _ => return None,
+        };
+        let digest = nx_vault::sha256::sha256(material.as_bytes());
+        Some(Self {
+            app_key: nx_vault::sha256::hex(&digest[..16]),
+            aumid,
+            exe,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn window(id: WindowId) -> Option<Self> {
+        let source = nx_win::in_process::RunningArtwork::window_source(id)?;
+        Self::new(source.aumid(), source.exe())
+    }
+}
+
+fn represented(tray: &CatalogueIdentity, shown: &[CatalogueIdentity]) -> bool {
+    if let Some(id) = &tray.aumid {
+        if !id.is_empty() && shown.iter().any(|row| row.aumid.as_ref() == Some(id)) {
+            return true;
+        }
+    }
+    let Some(path) = tray.exe.as_deref() else {
+        return false;
+    };
+    if !path.ends_with(".exe") || path.as_bytes().get(1..3) != Some(b":\\") {
+        return false;
+    }
+    #[cfg(windows)]
+    if !nx_win::in_process::RunningArtwork::is_tray_executable(path) {
+        return false;
+    }
+    let mut matches = shown.iter().filter(|row| row.exe.as_deref() == Some(path));
+    let Some(first) = matches.next() else {
+        return false;
+    };
+    // A path is evidence only for a single application. Never collapse two
+    // explicitly different package entries, even if they launch the same PE.
+    !first.app_key.is_empty()
+        && !(tray.aumid.is_some() && first.aumid.is_some())
+        && matches.all(|row| row.app_key == first.app_key && row.aumid == first.aumid)
+}
+
+fn filter_tray(
+    names: Vec<String>,
+    shown: &[CatalogueIdentity],
+    identities: &BTreeMap<String, CatalogueIdentity>,
+) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| {
+            !identities
+                .get(name)
+                .is_some_and(|tray| represented(tray, shown))
+        })
+        .collect()
+}
+
 impl Continuity {
     pub(crate) fn settings(&self) -> Settings {
         self.settings
@@ -247,25 +320,53 @@ impl Continuity {
         backend: &dyn MediaBackend,
         shown: Option<&[WindowId]>,
     ) -> Vec<Json> {
-        let settings = self.settings();
-        if !settings.tray {
+        if !self.settings().tray {
             return vec![];
         }
-        let mut windows = backend.windows().unwrap_or_default();
-        if let Some(shown) = shown {
-            windows.retain(|entry| shown.contains(&entry.id));
-        }
-        let details = details(backend, &windows);
-        let names: Vec<_> = interactive_tray_names(backend.tray_names())
-            .into_iter()
-            .filter(|name| {
-                !details.iter().any(|(_, label)| key(label) == key(name))
-            })
+        #[cfg(windows)]
+        let identities: Vec<_> = shown
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter_map(CatalogueIdentity::window)
             .collect();
+        #[cfg(not(windows))]
+        let identities = {
+            let _ = shown;
+            Vec::new()
+        };
+        self.tray_catalogue_with_identities(backend, &identities)
+    }
+
+    pub(crate) fn tray_catalogue_with_identities(
+        &self,
+        backend: &dyn MediaBackend,
+        shown: &[CatalogueIdentity],
+    ) -> Vec<Json> {
+        if !self.settings().tray {
+            return vec![];
+        }
+        let names = interactive_tray_names(backend.tray_names());
+        let identities = if shown.is_empty() {
+            BTreeMap::new()
+        } else {
+            #[cfg(windows)]
+            {
+                nx_win::in_process::RunningArtwork::tray_sources(&names)
+                    .into_iter()
+                    .filter_map(|(name, source)| {
+                        Some((name, CatalogueIdentity::new(source.aumid(), source.exe())?))
+                    })
+                    .collect()
+            }
+            #[cfg(not(windows))]
+            BTreeMap::new()
+        };
+        let names = filter_tray(names, shown, &identities);
         let icons = backend.tray_icons(names.clone());
         // Share the relay budget before encoding text so one complex icon
         // cannot exclude the other approved apps from the list.
-        let per_app = 15 * 1024 / icons.len().max(1);
+        let per_app = 14 * 1024 / icons.len().max(1);
         names
             .into_iter()
             .filter_map(|name| {
@@ -853,8 +954,79 @@ mod tests {
         assert_eq!(shown.str_at("requestId"), Some("hm:9"));
         assert_eq!(shown.bool_at("ok"), Some(true));
         assert_eq!(shown.str_at("windowId"), Some(window_id(WINDOW).as_str()));
-        assert_eq!(runtime.tray_catalogue(&tray).len(), 1);
+        // Without published identities, an equal display label proves nothing.
+        assert_eq!(runtime.tray_catalogue(&tray).len(), 2);
         assert_eq!(runtime.tray_catalogue_for(&tray, Some(&[])).len(), 2);
+    }
+
+    fn identity(id: Option<&str>, path: &str) -> CatalogueIdentity {
+        CatalogueIdentity::new(id.map(str::to_owned), Some(path.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn shared_host_or_conflicting_package_does_not_remove_an_independent_tray() {
+        let host = identity(None, r"c:\appa\electron.exe");
+        let other = identity(None, r"d:\appb\electron.exe");
+        assert!(!represented(&other, &[host.clone()]));
+        #[cfg(windows)]
+        assert!(!represented(&host, &[host.clone()]));
+        let a = identity(Some("appa_123456789abcd!app"), r"c:\appa\app.exe");
+        let b = identity(Some("appb_123456789abcd!app"), r"c:\appa\app.exe");
+        assert!(!represented(&b, &[a.clone()]));
+        assert!(represented(&a, &[a.clone()]));
+        let plain = identity(None, r"d:\appb\app.exe");
+        assert!(represented(&plain, &[plain.clone()]));
+    }
+
+    #[test]
+    fn unresolved_product_conflict_keeps_tray_when_running_window_is_shown() {
+        let shown = [identity(None, r"c:\appa\agent.exe")];
+        // Widget has no source after the registered widget.exe conflicted
+        // with agent.exe. Another proven label for A must not hide Widget.
+        let sources = BTreeMap::from([("Agent".into(), shown[0].clone())]);
+        let names = vec!["Widget".into(), "Agent".into()];
+        assert_eq!(filter_tray(names, &shown, &sources), ["Widget"]);
+    }
+
+    #[test]
+    fn only_published_windows_hide_tray_including_minimized_and_multiple_windows() {
+        let app = identity(None, r"d:\bin\example.exe");
+        let tray = BTreeMap::from([("Registered alias".into(), app.clone())]);
+        let refresh = |batch: &[CatalogueIdentity]| {
+            filter_tray(
+                vec!["Registered alias".into(), "Unknown".into()],
+                batch,
+                &tray,
+            )
+        };
+        let minimized = app.clone();
+        assert_eq!(refresh(&[app.clone(), minimized.clone()]), ["Unknown"]);
+        assert_eq!(refresh(&[minimized]), ["Unknown"]);
+        assert_eq!(refresh(&[]), ["Registered alias", "Unknown"]);
+        assert_eq!(refresh(&[app]), ["Unknown"]);
+    }
+
+    #[test]
+    fn package_entry_beats_path_and_ambiguous_paths_keep_tray() {
+        let path = r"d:\apps\shared.exe";
+        let a = identity(Some("example_123456789abcd!app"), path);
+        let b = identity(Some("example_123456789abcd!other"), path);
+        let plain = identity(None, path);
+        let other = identity(None, r"d:\other\shared.exe");
+        assert!(!represented(&plain, &[other]));
+        assert!(!represented(&a, &[b.clone()]));
+        assert!(!represented(&plain, &[a.clone(), b.clone()]));
+        assert!(represented(&a, &[a.clone(), b]));
+        assert!(represented(&plain, &[a.clone()]));
+        assert!(represented(&a, &[plain.clone()]));
+        assert!(represented(
+            &a,
+            &[identity(a.aumid.as_deref(), r"d:\new\other.exe")]
+        ));
+        let mut ambiguous = plain.clone();
+        ambiguous.app_key = "another".into();
+        assert!(!represented(&plain, &[plain.clone(), ambiguous]));
+        assert!(CatalogueIdentity::new(None, None).is_none());
     }
 
     #[test]
