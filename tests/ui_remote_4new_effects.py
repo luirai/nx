@@ -99,6 +99,15 @@ def captures(browser):
                 getComputedStyle(document.querySelector('#screen')).backgroundColor==='rgb(0, 0, 0)' """)
             if theme == 'dark':
                 stage(page)
+                # Keep the simulated video alive during all eight captures on slow hosts.
+                page.evaluate("""()=>{
+                  let id=1;
+                  async function next(){
+                    await feed(await records({id:++id}));
+                    setTimeout(next,500);
+                  }
+                  setTimeout(next,500);
+                }""")
                 page.wait_for_timeout(650)
                 for mode in MODES:
                     page.evaluate("m=>document.querySelector('#ambience [data-value='+m+']').click()", mode)

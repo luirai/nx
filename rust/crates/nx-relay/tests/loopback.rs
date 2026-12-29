@@ -765,6 +765,62 @@ fn healthz_and_asset_digest_verification_fail_closed() {
 }
 
 #[test]
+fn assets_upgrade_from_v014() {
+    let fixture = Fixture::with_config("upgrade-v014", |config| {
+        let folder = config.public_path.parent().unwrap();
+        let previous = folder.join("previous-public");
+        fs::create_dir(&previous).unwrap();
+        // Release checks use the tag export, shallow checkouts exercise its schema.
+        let baseline = std::env::var_os("NX_RELAY_V014_PUBLIC").map(PathBuf::from);
+        let source = baseline.as_ref().unwrap_or(&config.public_path);
+        let mut raw = Vec::new();
+        for name in ASSET_FILES {
+            if name != "ambience-night.js" {
+                let bytes = fs::read(source.join(name)).unwrap();
+                fs::write(previous.join(name), &bytes).unwrap();
+                raw.push((name, bytes));
+            }
+        }
+        assert_eq!(raw.len(), 23);
+        let entries: Vec<_> = raw
+            .iter()
+            .map(|(name, data)| (*name, data.as_slice()))
+            .collect();
+        let pin = nx_relay::assets::source_digest(&entries);
+        if baseline.is_some() {
+            assert_eq!(
+                pin,
+                "a5cb0de630944a9880432367c835377abae2d7a0446c549af3dcf5db244e5b03"
+            );
+        }
+        fs::write(folder.join("previous-source.sha256"), pin).unwrap();
+    });
+    let previous = fixture.public.parent().unwrap().join("previous-public");
+    let version = expected_version(&previous);
+    let url = format!("/assets/{version}/app.js?v={version}");
+    let response = simple_get(fixture.addr, &url, Some(ORIGIN_HOST));
+    assert_eq!(response.status, 200);
+    let app = fs::read_to_string(previous.join("app.js")).unwrap();
+    assert_eq!(response.body, app.replace("__NXV__", &version).as_bytes());
+
+    // Re-load from disk after each mutation, independent of the running relay's snapshot.
+    let load = || nx_relay::assets::Assets::previous(&fixture.public);
+    assert!(load().is_some());
+    let file = previous.join("vendor.js");
+    let saved = fs::read(&file).unwrap();
+    fs::write(&file, b"tampered").unwrap();
+    assert!(load().is_none());
+    fs::remove_file(&file).unwrap();
+    assert!(load().is_none());
+    fs::write(&file, saved).unwrap();
+    fs::write(previous.join("ambience-night.js"), b"").unwrap();
+    assert!(load().is_none());
+
+    let broken = Fixture::new("missing-night", Some(("missing", "ambience-night.js")));
+    assert_eq!(simple_get(broken.addr, "/healthz", None).status, 503);
+}
+
+#[test]
 fn public_assets_keep_the_reviewed_previous_generation_without_a_slot() {
     let fixture = Fixture::with_config("previous-assets", |config| {
         let folder = config.public_path.parent().unwrap();

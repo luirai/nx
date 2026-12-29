@@ -46,7 +46,7 @@ function loadAssets(folder, reviewed, pin) {
     }),
   );
   if (!reviewed) {
-    for (const name of ['media.js', 'icons.js', 'shortcuts.js', 'files.js', 'vendor.js', ...installAssets]) {
+    for (const name of ['ambience-night.js', 'media.js', 'icons.js', 'shortcuts.js', 'files.js', 'vendor.js', ...installAssets]) {
       if (!existsSync(join(folder, name))) assets.delete(name);
     }
   }
@@ -58,7 +58,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'eea04f9b2b0c3a38b653286eb8d03f8665f1cd20de17f5b954634034668547e6' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'd7bf86e2790063fc9e8d66ffd7c31ab0e27b96dee78356522ed73ee23764b02f' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
