@@ -3889,6 +3889,20 @@ impl Connection {
             let id = window_id(active.window);
             if message.str_at("windowId") == Some(&id) {
                 reply.set("windowId", id.as_str().into());
+                // A resize rejection retires its preview, unlike a preference
+                // rejection which may be retried. Echo only the request lease.
+                let action = message.str_at("type").unwrap_or_default();
+                if reason == "lease_revoked"
+                    && matches!(action, "resize_window" | "apply_ratio" | "restore_window")
+                {
+                    if let Some(lease) = message
+                        .str_at("leaseId")
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
+                    {
+                        reply.set("leaseId", lease.into());
+                        reply.set("action", action.into());
+                    }
+                }
             }
         }
         reply
@@ -6991,6 +7005,15 @@ mod tests {
         let denied = control.rejection(&stale, control.reply(&stale).unwrap_err());
         assert_eq!(denied.str_at("error"), Some("lease_revoked"));
         assert!(denied.get("leaseId").is_none());
+        for action in ["resize_window", "apply_ratio", "restore_window"] {
+            stale.set("type", action.into());
+            let denied = control.rejection(&stale, control.reply(&stale).unwrap_err());
+            assert_eq!(denied.str_at("error"), Some("lease_revoked"));
+            assert_eq!(denied.str_at("windowId"), stale.str_at("windowId"));
+            assert_eq!(denied.int_at("seq"), Some(1));
+            assert_eq!(denied.str_at("leaseId"), Some(old));
+            assert_eq!(denied.str_at("action"), Some(action));
+        }
         assert_eq!(
             paint_phone_sample(&hub, &control, 10_000, 10_000, false),
             43
@@ -6999,6 +7022,13 @@ mod tests {
         let fresh = claim(43);
         assert_eq!(fresh.str_at("type"), Some("acquired"), "{fresh:?}");
         assert_ne!(fresh.str_at("leaseId"), Some(old));
+        stale.set("type", "resize_window".into());
+        let late = control.rejection(&stale, control.reply(&stale).unwrap_err());
+        assert_eq!(late.str_at("leaseId"), Some(old));
+        assert_eq!(
+            hub.lock().active.as_ref().unwrap().lease.as_deref(),
+            fresh.str_at("leaseId")
+        );
     }
 
     #[cfg(windows)]

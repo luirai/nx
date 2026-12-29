@@ -1653,16 +1653,26 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function ratioReply(m){
     if(m.windowId!==active||m.media_epoch!==undefined&&m.media_epoch!==mediaEpoch)return;
-    // During a rolling upgrade, a rejected sample can lack its lease ID.
-    // Match that denial to the exact in-flight write, never to a later grant.
+    // Older peers omit the lease and action. Require the full capture scope
+    // and request sequence, and never invalidate a grant acquired since then.
+    const revoked=p=>m.type==='rejected'&&m.error==='lease_revoked'&&p?.seq&&m.seq===p.seq&&
+      p.window===active&&p.mediaEpoch===mediaEpoch&&m.media_epoch===mediaEpoch&&
+      m.epoch===p.epoch&&m.protection===p.protection&&m.generation===p.generation&&
+      (!m.action||m.action===p.action)&&(m.leaseId?m.leaseId===p.lease:!p.retired);
     const job=preference;
-    if(m.type==='rejected'&&m.error==='lease_revoked'&&job?.seq&&m.seq===job.seq&&
-       job.window===active&&job.mediaEpoch===mediaEpoch&&m.media_epoch===mediaEpoch&&
-       m.epoch===job.epoch&&m.protection===job.protection&&m.generation===job.generation&&
-       (!m.action||m.action===job.action)&&(m.leaseId?m.leaseId===job.lease:!job.retired)){
+    if(revoked(job)){
       job.retired=job.lease;job.lease=job.seq=undefined;
       if(lease===job.retired)invalidateInput();
       else submitPreference();
+      return true;
+    }
+    if(revoked(resizePending)){
+      // This size never took effect. A star reserved on the preview must
+      // not become a write when the next frame receives control.
+      const failed=resizePending;
+      resizePending=null;
+      if(failed.show)closeRatio();
+      if(lease===failed.lease)invalidateInput();
       return true;
     }
     if(m.generation<control?.generation)return;
@@ -1798,6 +1808,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         resizeReceipt=seq;
         if(ratioV1&&geometry.id===active&&geometry.ratioSavable&&ratioRevision>=0){
           const pending=resizePending={action:'resize_window',seq,lease,window:active,mediaEpoch,
+            epoch:frame.epoch,protection:frame.protection,generation:control?.generation,
             appKey:geometry.appKey,show:true,until:performance.now()+3000};
           quick({w:d.size.width,h:d.size.height},false,pending,pending.until);
           setTimeout(()=>{
