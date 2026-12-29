@@ -471,6 +471,15 @@ impl Worker {
     }
 }
 
+// Clients without scene-v1 treat unknown reasons as terminal.
+fn wire_reason_for_client(negotiated_scene: bool, reason: &str) -> &str {
+    if !negotiated_scene && reason == "foreground_busy" {
+        "input_retry"
+    } else {
+        reason
+    }
+}
+
 fn activation_failure(error: &io::Error) -> &'static str {
     match error.kind() {
         ErrorKind::WouldBlock | ErrorKind::ResourceBusy => "foreground_busy",
@@ -1685,7 +1694,7 @@ impl State {
             }
         }
         reply.set("statusSeq", Json::Int(self.status_seq as i64));
-        reply.set("targetState", status.reason.into());
+        reply.set("targetState", wire_reason_for_client(self.authority.negotiated, status.reason).into());
         reply.set(
             "retryable",
             Json::Bool(!matches!(status.reason, "destroyed" | "display_changed" | "window_too_large")),
@@ -1696,7 +1705,7 @@ impl State {
         reply.set("state", if authority.is_some() { "CONTROLLING" } else { "VIEWING" }.into());
         reply.set("inputReady", Json::Bool(status.input_ready));
         if let Some(reason) = pause_reason {
-            reply.set("inputPaused", reason.into());
+            reply.set("inputPaused", wire_reason_for_client(self.authority.negotiated, reason).into());
         }
         if let Some(window) = status.window {
             reply.set("windowId", window_id(window).into());
@@ -1919,13 +1928,7 @@ impl State {
 
     fn reject_activation(&mut self, mut receipt: Json, reason: &'static str) -> Json {
         self.record("denied", reason, receipt.int_at("claim_id"));
-        // Legacy clients treat unknown reasons as terminal. Keep the
-        // focus receipt and subsequent pause notifications consistent.
-        let reason = if !self.authority.negotiated && reason == "foreground_busy" {
-            "input_retry"
-        } else {
-            reason
-        };
+        let reason = wire_reason_for_client(self.authority.negotiated, reason);
         self.pause_input(reason);
         receipt.set("type", "focus".into());
         receipt.set("error", reason.into());
@@ -2133,6 +2136,8 @@ impl State {
     }
 
     fn phone_control(&mut self, message: &Json, now: u64) -> io::Result<Json> {
+        let negotiated_scene = self.authority.negotiated;
+        let wire_error = |reason: &str| Json::from(wire_reason_for_client(negotiated_scene, reason));
         let denied = ErrorKind::PermissionDenied;
         let active = self.active.as_mut().ok_or(denied)?;
         let kind = message.str_at("type").ok_or(ErrorKind::InvalidData)?;
@@ -2219,7 +2224,7 @@ impl State {
             };
             self.pause_input(reason);
             receipt.set("state", "VIEWING".into());
-            receipt.set("error", reason.into());
+            receipt.set("error", wire_error(reason));
             return Ok(receipt);
         }
         if kind == "mouse_up" && owns_lease {
@@ -2258,7 +2263,7 @@ impl State {
                 if let Some(reason @ ("local_input" | "focus_lost")) = active.input_paused {
                     receipt.set("type", "focus".into());
                     receipt.set("state", "VIEWING".into());
-                    receipt.set("error", reason.into());
+                    receipt.set("error", wire_error(reason));
                     return Ok(receipt);
                 }
                 let stale_claim =
@@ -2284,7 +2289,7 @@ impl State {
                         "stale_frame"
                     };
                     receipt.set("type", "focus".into());
-                    receipt.set("error", reason.into());
+                    receipt.set("error", wire_error(reason));
                     return Ok(receipt);
                 }
                 // Preserve the original explicit selection for older clients.
@@ -2416,7 +2421,7 @@ impl State {
                             true
                         }
                         Err(reason) => {
-                            receipt.set("error", reason.into());
+                            receipt.set("error", wire_error(reason));
                             false
                         }
                     }
@@ -2569,7 +2574,7 @@ impl State {
                     let reason = self.backend.input_block().unwrap_or("input_retry");
                     active.mark_input_paused(reason);
                     receipt.set("type", "rejected".into());
-                    receipt.set("error", reason.into());
+                    receipt.set("error", wire_error(reason));
                     receipt.set("state", "VIEWING".into());
                     receipt.set("seq", Json::Int(request as i64));
                     receipt.set(
@@ -2624,7 +2629,7 @@ impl State {
                     } else {
                         "input_retry"
                     };
-                    receipt.set("error", reason.into());
+                    receipt.set("error", wire_error(reason));
                     active.lease = None;
                     active.mark_input_paused(reason);
                     receipt.set("state", "VIEWING".into());
@@ -4332,7 +4337,7 @@ impl Connection {
                             _ => None,
                         };
                         if let Some(reason) = reason {
-                            reply.set("inputPaused", reason.into());
+                            reply.set("inputPaused", wire_reason_for_client(state.authority.negotiated, reason).into());
                             reply.set("media_epoch", Json::Int(active.media_epoch as i64));
                             reply.set("epoch", Json::Int(active.proof.session_epoch as i64));
                         }
@@ -6174,6 +6179,13 @@ mod tests {
         fn physical_input(&self) -> bool {
             self.state.load(Ordering::Acquire) == 3
         }
+        fn input_block(&self) -> Option<&'static str> {
+            match self.state.load(Ordering::Acquire) {
+                3 => Some("local_input"),
+                5 => Some("foreground_busy"),
+                _ => None,
+            }
+        }
         fn target_focus(&self, _: WindowId) -> Option<bool> {
             Some(self.state.load(Ordering::Acquire) != 4)
         }
@@ -6655,6 +6667,60 @@ mod tests {
         assert!(peer.wait().unwrap().success());
         assert_eq!(grants, 2);
         assert_eq!(CAPTURE_OPENS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn r8_initial_input_block_respects_scene_negotiation() {
+        for (continuity, scene) in [(false, false), (true, false), (true, true)] {
+            let expected = if scene { "foreground_busy" } else { "input_retry" };
+            for kind in ["acquire", "move", "ping", "targetStatus"] {
+                let backend = WindowHealth::default();
+                let hub = MediaChannels::new(backend.clone(), Fixture);
+                let (control, _frames, _permit) = hub.test_hold(&[]);
+                let generation = paint_for_input(&hub);
+                let mut hello = response("hello");
+                if continuity {
+                    hello.set("continuity", "v1".into());
+                }
+                if scene {
+                    hello.set("authority", "scene-v1".into());
+                }
+                control.viewer_hello(&hello);
+                let mut request = submit(kind, generation, "fixture-lease");
+                if kind == "acquire" {
+                    request.remove("leaseId");
+                    request.remove("seq");
+                    request.set("automatic", true.into());
+                } else if kind == "move" {
+                    hub.lock().active.as_mut().unwrap().lease = Some("fixture-lease".into());
+                    request.set("x", Json::Int(1));
+                    request.set("y", Json::Int(1));
+                }
+                backend.state.store(5, Ordering::Release);
+                let reply = if kind == "targetStatus" {
+                    if continuity {
+                        control.pending_status().unwrap()
+                    } else {
+                        // Bare clients receive no unsolicited status. Exercise its encoder directly.
+                        assert!(control.pending_status().is_none());
+                        let mut state = hub.lock();
+                        state.refresh_target(0);
+                        let mut status = response("targetStatus");
+                        state.target_status(&mut status, false, 0);
+                        status
+                    }
+                } else {
+                    control.reply(&request).unwrap().unwrap()
+                };
+                if matches!(kind, "ping" | "targetStatus") {
+                    assert_eq!(reply.str_at("inputPaused"), Some(expected), "{kind}: {reply:?}");
+                    assert_eq!(reply.str_at("targetState"), Some(expected), "{kind}: {reply:?}");
+                } else {
+                    assert_eq!(reply.str_at("type"), Some("rejected"));
+                    assert_eq!(reply.str_at("error"), Some(expected), "{kind}: {reply:?}");
+                }
+            }
+        }
     }
 
     #[test]
