@@ -31,6 +31,9 @@
   font: 500 16px/1.55 system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;
 }
 #startup[hidden], #startup [hidden], #screen[hidden], #bootHint:empty { display: none !important; }
+/* Keep animated loading layers out of the compositor on the landing page. */
+#startup[hidden] #bootArt, #screen.landing #hint { display: none !important; }
+#startup[hidden] #bootDots circle, #screen.landing #hint circle { animation: none !important; }
 #startup section { height: 100%; display: flex; flex-direction: column; }
 #bootBrand {
   display: grid; place-items: center; box-sizing: border-box; flex: 0 0 35.5%; min-height: 130px;

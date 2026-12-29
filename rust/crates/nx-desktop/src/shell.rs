@@ -239,7 +239,12 @@ pub fn place_at_tray(
     view: PanelView,
     dpi: u32,
 ) -> Rect {
-    let size = physical_size(view, dpi);
+    let mut size = physical_size(view, dpi);
+    // A failed monitor lookup is represented by the cursor's 1px rect.
+    if work.right - work.left > 2 * POPUP_MARGIN && work.bottom - work.top > 2 * POPUP_MARGIN {
+        size.width = size.width.min(work.right - work.left - 2 * POPUP_MARGIN);
+        size.height = size.height.min(work.bottom - work.top - 2 * POPUP_MARGIN);
+    }
     let anchor = icon.unwrap_or(Rect::new(
         cursor.x - 8,
         cursor.y - 8,
@@ -1896,5 +1901,26 @@ pub(crate) mod win32 {
             return Ok(());
         }
         Err(RegistryError::with_code(result.unsigned_abs()))
+    }
+}
+
+#[test]
+fn r6_placement_constrains_high_dpi_on_small_secondary_screen() {
+    for view in [PanelView::Home, PanelView::Workspace] {
+        for w in [1366, 600] {
+            let work = Rect::new(-w, 0, 0, 728);
+            let panel = place_at_tray(
+                None,
+                Point { x: -120, y: 753 },
+                work,
+                Rect::new(-w, 0, 0, 768),
+                view,
+                168,
+            );
+            assert!(
+                panel.left >= -w + 8 && panel.right <= -8 && panel.top >= 8 && panel.bottom <= 720,
+                "{panel:?}"
+            );
+        }
     }
 }

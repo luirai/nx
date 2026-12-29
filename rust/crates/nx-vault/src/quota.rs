@@ -406,7 +406,15 @@ struct RankKey {
 pub const RELAY_RANK_RULE: &str = "remaining_percent_v2";
 
 fn relay_plan_type(account: &AccountQuota) -> &'static str {
-    match account.plan.trim().to_ascii_lowercase().as_str() {
+    relay_plan_name(&account.plan)
+}
+
+pub fn relay_plan_supported(plan: &str) -> bool {
+    matches!(relay_plan_name(plan), "pro" | "prolite" | "plus")
+}
+
+fn relay_plan_name(plan: &str) -> &'static str {
+    match plan.trim().to_ascii_lowercase().as_str() {
         "pro" => "pro",
         "prolite" | "pro_lite" => "prolite",
         "plus" => "plus",
@@ -491,7 +499,7 @@ pub fn relay_ineligible(
         Some("current_account")
     } else if excluded.contains(&account.email) {
         Some("excluded")
-    } else if !matches!(relay_plan_type(account), "pro" | "prolite" | "plus") {
+    } else if !relay_plan_supported(&account.plan) {
         Some("unsupported_plan")
     } else if account.paused || account.locked || account.retry_at.is_some_and(|retry| retry > now)
     {

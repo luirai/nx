@@ -178,7 +178,24 @@ impl Service {
                 return Err("账号不在清单中");
             }
             let (key, include) = match method {
-                "set_auto_relay_account" => ("auto_relay_excluded", !enabled),
+                "set_auto_relay_account" => {
+                    if enabled
+                        && !self
+                            .public_accounts()
+                            .as_array()
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|row| {
+                                row.str_at("email") == Some(email)
+                                    && row
+                                        .str_at("plan")
+                                        .is_some_and(nx_vault::quota::relay_plan_supported)
+                            })
+                    {
+                        return Err("该账号暂不支持自动接力");
+                    }
+                    ("auto_relay_excluded", !enabled)
+                }
                 "set_early_anchor_account" => {
                     let raw = store.read_snapshot(email).map_err(|_| "无法确认账号套餐")?;
                     let doc = Json::parse_bytes(&raw).map_err(|_| "无法确认账号套餐")?;

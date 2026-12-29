@@ -1527,6 +1527,7 @@ pub struct Mobile {
     current: Option<String>,
     status_digest: Option<[u8; 32]>,
     status_revision: i64,
+    host_instance_id: String,
     media: Option<MediaChannels>,
     screen_gate: bool,
     #[cfg(test)]
@@ -1564,6 +1565,7 @@ impl Mobile {
             current: None,
             status_digest: None,
             status_revision: 0,
+            host_instance_id: nx_vault::random_hex(16),
             media: None,
             screen_gate: false,
             #[cfg(test)]
@@ -2294,6 +2296,13 @@ fn compact_large_status(status: &mut Json) {
         if account.bool_at("current") == Some(false) {
             account.remove("current");
         }
+        // Large pools carry the same sample time in updatedAt (or capturedAt).
+        if account.get("collectedAt") == account.get("updatedAt") {
+            account.remove("collectedAt");
+        }
+        if account.bool_at("stale") == Some(false) {
+            account.remove("stale");
+        }
         if account.bool_at("available") == Some(true) {
             account.remove("available");
         }
@@ -2524,6 +2533,15 @@ fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool
                 })
                 .collect();
             let id = mobile.id(email);
+            let collected = ledger::captured(account);
+            let stale = account.bool_at("quota_retained") == Some(true)
+                || account.bool_at("quota_legacy") == Some(true)
+                || account.bool_at("identity_verified") == Some(false)
+                || account.bool_at("ok") == Some(false)
+                || now.saturating_sub(collected as u64) > 600
+                || collected <= 0
+                || (account.bool_at("ok") == Some(true)
+                    && collected as u64 > now.saturating_add(60));
             Some(Json::object([
                 ("id", Json::from(&id)),
                 (
@@ -2536,9 +2554,11 @@ fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool
                     Json::from(plan_label(account.str_at("plan").unwrap_or_default())),
                 ),
                 ("current", Json::Bool(email == current_email)),
-                ("available", Json::Bool(!windows.is_empty())),
+                ("available", Json::Bool(!stale && !windows.is_empty())),
+                ("stale", Json::Bool(stale)),
+                ("collectedAt", Json::Int(collected)),
                 ("windows", Json::Array(windows)),
-                ("updatedAt", Json::Int(ledger::captured(account))),
+                ("updatedAt", Json::Int(collected)),
             ]))
         })
         .collect();
@@ -2600,6 +2620,7 @@ fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool
     result.set("desktopControls", controls);
     ledger::preview(&mut result, source, now, |email| mobile.id(email));
     result.set("sourceRef", ledger::source(&mobile.key).into());
+    result.set("hostInstanceId", mobile.host_instance_id.as_str().into());
     result.set("dataset", ledger::DATASET.into());
     result.set("capturedAt", quota.into());
     let mut stable = result.clone();
@@ -3349,6 +3370,35 @@ fn mobile_alias_and_resume_are_projected() {
     assert_eq!(latest.int_at("done"),Some(2));
     assert_eq!(latest.int_at("updatedAt"),Some(123));
     assert!(!result.to_compact().unwrap().contains("secret"));
+}
+
+#[test]
+fn r6_retained_usage_is_historical() {
+    let source=Json::parse(r#"{"current":"a","accounts":[{"email":"a","quota_retained":true,"fetched_at":210,"windows":[{"used":90,"duration_mins":300,"resets_at":800}]}]}"#).unwrap();
+    let status = snapshot(&mut Mobile::new([12; 32]), &source, 250);
+    let row = status.get("current").unwrap();
+    assert_eq!(row.bool_at("stale"), Some(true));
+    assert_eq!(row.bool_at("available"), Some(false));
+    assert_eq!(row.int_at("collectedAt"), Some(210));
+    assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn r6_host_instance_separates_same_revision_after_restart() {
+    let source = Json::parse(r#"{"accounts":[]}"#).unwrap();
+    let mut host = Mobile::new([7; 32]);
+    let first = snapshot(&mut host, &source, 250);
+    let next = snapshot(&mut host, &source, 251);
+    let restart = snapshot(&mut Mobile::new([7; 32]), &source, 250);
+    assert_eq!(first.int_at("revision"), restart.int_at("revision"));
+    assert_eq!(
+        first.str_at("hostInstanceId"),
+        next.str_at("hostInstanceId")
+    );
+    assert_ne!(
+        first.str_at("hostInstanceId"),
+        restart.str_at("hostInstanceId")
+    );
 }
 
 #[test]

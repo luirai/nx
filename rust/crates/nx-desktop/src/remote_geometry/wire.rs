@@ -135,7 +135,7 @@ impl Wire {
     }
     pub fn disconnect(&self, binding: Connection) {
         if let Ok(mut s) = self.owner.clock.lock() {
-            s.disconnect(binding, self.now())
+            s.disconnect_at(binding, self.now(), (self.owner.sample)())
         }
     }
     fn monitor(self: &Arc<Self>) {

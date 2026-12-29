@@ -50,8 +50,11 @@ def exercise(browser, case):
         elif case == 'scene':
             p.wait_for_timeout(1150)
             assert p.evaluate('claims().length>=2 && claims().every(m=>m.claim_id===1)')
-            p.evaluate('async()=>{await draw(42);base.sceneRev=2;statusAt(2,42)}')
-            p.wait_for_function("()=>claims().at(-1).claim_id===2")
+            p.evaluate('async()=>{await draw(42);base.sceneRev=2;window.changedAt=performance.now();statusAt(2,42)}')
+            p.wait_for_function("()=>claims().at(-1).claim_id===2",timeout=500)
+            elapsed=p.evaluate("performance.now()-changedAt")
+            assert elapsed<500,elapsed
+            print(f'first scene replacement {elapsed:.1f}ms')
             assert p.evaluate("commands.filter(m=>m.type==='releaseTargetInput'&&m.claim_id===1).length===1")
         else:
             if case in ('intent','refresh'):

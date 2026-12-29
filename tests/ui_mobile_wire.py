@@ -41,6 +41,72 @@ def mid(page, selector):
     return b['x']+b['width']/2, b['y']+b['height']/2
 
 
+def account_recovery(browser):
+    ctx,p,errors=setup(browser,'dark')
+    try:
+        p.set_default_timeout(4500)
+        base=CATALOG['status']
+        current,next_up=[dict(a,stale=True,collectedAt=1798042200,available=False,
+                              windows=[dict(label='周',remaining=9)]) for a in base['accounts']]
+        pool=[dict(next_up,id=str(i),name='old-account-'+str(i)) for i in range(120)]
+        data=dict(base,current=current,accounts=[current,next_up,*pool],hostInstanceId='one')
+        p.unroute('**/v2/status')
+        p.route('**/v2/status',lambda route:route.fulfill(json=data,headers={'X-NX':'2'}))
+        p.evaluate('deliver',dict(CATALOG,status=data))
+        p.locator('#homeSettings').tap()
+        p.locator('#overlaySheet [data-open="accountSheet"]').tap()
+        expect(p.locator('#panel .q-stack')).to_contain_text('上次记录 9%')
+        expect(p.locator('#panel .relay-next')).to_contain_text('上次记录 9%')
+        assert p.evaluate("quotaBadge.hidden && !panel.querySelector('.m-fill,.q-fill')")
+        expect(p.locator('#panel')).to_contain_text('old-account-119',use_inner_text=False)
+        p.locator('#panel .relay-next .btn-sw').tap()
+        expect(p.locator('#panel .relay-next .confirm-bar')).to_be_visible()
+        data.update(hostInstanceId='two',accounts=[current,next_up,dict(next_up,id='fresh',name='new-account')])
+        p.evaluate('deliver',dict(CATALOG,status=dict(data,accounts=[current,next_up],accountsDeferred=True)))
+        expect(p.locator('#panel')).to_contain_text('new-account',use_inner_text=False)
+        assert p.evaluate("!panel.textContent.includes('old-account')&&!panel.querySelector('.confirm-bar:not([hidden])')")
+        assert not errors,errors
+    finally:
+        ctx.close()
+
+
+def small_desktop(browser):
+    from build import panel
+    height=(728-16)*96//168
+    p=browser.new_page(viewport=dict(width=312,height=height),device_scale_factor=2,reduced_motion='reduce')
+    try:
+        p.set_default_timeout(4500)
+        p.set_content(panel(demo=True).replace('location.search',repr('?appearance=dark')))
+        p.wait_for_function('window.NX_CASE_READY')
+        p.evaluate("""async()=>{
+            const state=NXDemo.state(), example=state.accounts[1];
+            for(let i=0;i<15;i++)NXDemo.importAccount({...example,email:'pool'+i+'@example.invalid',plan:i?'plus':'team'});
+            await NXPreview.refresh();
+            document.body.classList.remove('demo');
+        }""")
+        assert p.evaluate("""()=>{
+            const list=document.querySelector('.roster .account-list'),foot=document.querySelector('#home .footer');
+            list.scrollTop=list.scrollHeight;
+            return list.scrollTop>0 && foot.getBoundingClientRect().bottom<=innerHeight &&
+                document.querySelector('#app').offsetHeight===innerHeight;
+        }"""),'high DPI home bounds'
+        for i in (0,1):
+            p.evaluate("""async i=>{
+                const email='pool'+i+'@example.invalid';
+                if(i)await NXDemo.call('set_auto_relay_account',email,false);
+                await NXPreview.open(new URLSearchParams({open:'detail',email}));
+            }""",i)
+            expect(p.locator('[data-action=pick]')).to_be_disabled()
+            expect(p.locator('[data-action=switch]')).to_be_enabled()
+            assert p.evaluate("""()=>{
+                const body=document.querySelector('.sheet-body.detail-body');
+                body.scrollTop=body.scrollHeight;
+                return body.scrollTop>0 && body.getBoundingClientRect().bottom<=innerHeight
+            }""")
+    finally:
+        p.close()
+
+
 def landscape_grips(browser):
     from ui_remote_mobile_phase4 import stage
     for width,height in ((844,390),(932,430)):
@@ -166,6 +232,20 @@ def exercise(browser,theme):
             expect(p.locator('#choices .micro-tray .tray-art')).to_have_count(count)
         p.wait_for_timeout(610)
         if theme=='dark':
+            p.evaluate("""()=>{
+                window.ghosts=[];window.homeFrames=0;
+                function inspect(){
+                    homeFrames++;
+                    if(getComputedStyle(bootArt).display!=='none'||getComputedStyle(hint).display!=='none'||
+                       [...document.querySelectorAll('#bootDots circle,#hint circle')].some(
+                         dot=>getComputedStyle(dot).animationName!=='none'))ghosts.push('active buffering layer');
+                    for(const node of document.querySelectorAll('#bootArt,#bootDots,#hint svg')){
+                        if(node.getClientRects().length)ghosts.push(node.outerHTML.slice(0,40));
+                    }
+                    window.auditFrame=requestAnimationFrame(inspect);
+                }
+                inspect()
+            }""")
             home=[take(p)]
             top=p.locator('#nx-brand').bounding_box()
             name=p.locator('#deviceName').bounding_box()
@@ -175,6 +255,7 @@ def exercise(browser,theme):
             assert top==p.locator('#nx-brand').bounding_box() and name==p.locator('#deviceName').bounding_box()
             assert p.locator('#seamEyes').bounding_box()['width']>eyes['width']*1.1
             home.append(take(p));p.mouse.up();p.wait_for_timeout(500)
+            assert p.evaluate("cancelAnimationFrame(auditFrame);homeFrames>5&&!ghosts.length"),'buffering artwork on landing'
             compose(home,OUT/'04-home-pulldown-eyes.png')
         p.locator('#choices [data-target=editor]').tap()
         p.wait_for_function('()=>!!window.hello')
@@ -199,6 +280,13 @@ def exercise(browser,theme):
           window.pictures=setInterval(()=>feedFrame(++id),550);
         }""",KEY)
         p.wait_for_timeout(750)
+        assert p.evaluate("""()=>{
+            const pick=document.querySelector('#inputBar #pick');
+            return getComputedStyle(pick,'::after').content==='none' &&
+                pick.getBoundingClientRect().bottom<=innerHeight && devicePixelRatio===2
+        }"""),'bottom navigation grip'
+        if theme=='dark':
+            p.screenshot(path=OUT/'08-mobile-bottom-no-grip.png')
         def scale_to(scale):
             x,y=mid(p,'#split')
             height=p.locator('#stage').bounding_box()['height']
@@ -366,6 +454,8 @@ if __name__=='__main__':
         for case in ('legacy-revoked','revoked','legacy-stale','stale','seq-only','not-ok','error','lost'):
             rejected_resize(browser,case)
             print('resize recovery passed',case,flush=True)
+        small_desktop(browser)
+        account_recovery(browser)
         landscape_grips(browser)
         compose([exercise(browser,t) for t in ('dark','light')],OUT/'02-island-ratio-fusion-dark-light.png',vertical=True)
         desktop(browser)

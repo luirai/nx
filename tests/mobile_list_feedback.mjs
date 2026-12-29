@@ -14,7 +14,7 @@ console.log('app.js LF SHA-256',createHash('sha256').update(source).digest('hex'
 const large={type:'list',note:'error',stopped:true,windows:[]};
 const ready={type:'list',supported:true,status:{},windows:[{id:'example',control:true}]};
 const stop={type:'list',note:'stopped',stopped:true,windows:[]};
-function view(write=true){
+function view(write=true,initial=null){
   let now=0;
   const state={renders:0,opens:0,rows:0,hint:'',clears:0};
   const elements=new Map();
@@ -23,13 +23,15 @@ function view(write=true){
     return elements.get(name);
   };
   const s={};
-  const env={s,ws:s,probe:null,$,showWorkspace(){},clearPill(){},scheduleLifecycle(){},current:()=>true,listRequests:{failed(){},reset(){}},document:{hidden:false},ownership:null,Date:{now:()=>now},received:0,online:false,last:null,checking:false,
-    stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(){},
+  const env={s,ws:s,probe:null,$,showWorkspace(){},announcePill(){},clearPill(){},scheduleLifecycle(){},current:()=>true,listRequests:{failed(){},reset(){}},document:{hidden:false},ownership:null,Date:{now:()=>now},received:0,online:false,last:initial,lastGeneration:1,generation:1,checking:false,
+    stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(row){state.panel=env.last=row;env.lastGeneration=env.generation},
+    refreshStatus(){state.refetch=true},
     note(text){if(text){state.hint=text;state.renders++}},
     win:{forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
          message(m){state.renders++;state.hint=m.note||'';state.rows=m.windows.length}}};
   runInNewContext(permission+source.slice(start,end),env,{timeout:500});
-  return {state,emit:m=>s.onmessage({data:JSON.stringify(m)}),advance:ms=>now+=ms,
+  if(initial)$('#accountSheet').classList.contains=()=>true;
+  return {state,reconnect:()=>env.generation++,emit:m=>s.onmessage({data:JSON.stringify(m)}),advance:ms=>now+=ms,
     access:()=>$('#permission').textContent,
     disabled:()=>$('#permission').textContent!=='可控制'&&state.rows===0};
 }
@@ -78,4 +80,16 @@ test('previously populated view clears, waits for a complete list, and recovers'
   const v=view();v.emit(ready);v.emit(large);v.advance(10000);
   v.emit({...ready,status:undefined});assert.ok(v.disabled());
   v.emit(ready);assert.equal(v.state.rows,1);assert.equal(v.state.opens,0);
+});
+
+test('deferred account list needs the same connection, host and revision',()=>{
+  const full={revision:1,hostInstanceId:'one',accounts:Array(200).fill({name:'x'.repeat(100)})};
+  for(const change of ['none','connection','host','revision']){
+    const v=view(true,full);
+    if(change==='connection')v.reconnect();
+    v.emit({...ready,status:{accountsDeferred:true,revision:change==='revision'?2:1,
+      hostInstanceId:change==='host'?'two':'one'}});
+    assert.equal(!!v.state.refetch,change!=='none',change);
+    assert.equal(v.state.panel.accounts?.length,change==='none'?200:undefined,change);
+  }
 });

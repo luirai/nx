@@ -14,8 +14,8 @@ window.NXSettingsContent = (()=>{
     return text?`<p class="section-note relay-terminal-notice" role="status">${c.esc(text)}</p>`:'';
   }
   function relay(c) {
-    const {data,esc,name,plan,icon}=c,excluded=new Set(data.settings.auto_relay_excluded||[]);
-    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:!excluded.has(a.email),action:'auto-relay-account',email:a.email})}</div>`)}</div>`;
+    const {data,esc,name,plan}=c,{relayEligible,relayPlan}=window.NXComponents;
+    return `<div class="relay-account-list">${collection(c,'relay',data.accounts,a=>`<div class="relay-account-row collection-row"><span class="relay-account-identity"><span class="relay-account-name" title="${esc(a.email)}">${esc(name(a))}</span><span class="badge">${esc(plan(a.plan))}</span></span>${c.selectionButton({label:name(a)+'参与自动接力',checked:relayEligible(a,data.settings),disabled:!relayPlan(a),action:'auto-relay-account',email:a.email})}</div>`)}</div>`;
   }
   function hotkeys(c) {
     const {data,ui,esc,name,hotkeyLabel}=c;
@@ -106,7 +106,7 @@ window.NXSettingsContent = (()=>{
 })();
 window.NXViews.settings = c => {
   const {data,ui,settingsGroup,systemSettings,autoRelaySetting,taskContinuationSetting,notificationSettings,segmented,link}=c;
-  const x=window.NXSettingsContent,n=data.accounts.filter(a=>!(data.settings.auto_relay_excluded||[]).includes(a.email)).length;
+  const x=window.NXSettingsContent,n=data.accounts.filter(a=>window.NXComponents.relayEligible(a,data.settings)).length;
   const options=[['system','系统'],['light','浅色'],['dark','深色']];
   const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options,value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:[['glass','磨砂玻璃'],['solid','纯色']],value:data.settings.window_material||'glass',className:'compact'}),options.find(([v])=>v===data.settings.appearance)?.[1]||'系统');
   const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('连接设置','connection')+x.disclosure(c,'notifications','本机提醒',notificationSettings(data.settings)))

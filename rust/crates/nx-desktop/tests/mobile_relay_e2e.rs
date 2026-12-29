@@ -808,7 +808,10 @@ fn http_pair_status_revision_and_write_routes() {
     let printable = std::str::from_utf8(&first.body).unwrap();
     assert!(!printable.contains("example.invalid"));
     let status = data(&first);
-    assert_eq!(status.as_object().unwrap().len(), 22);
+    assert_eq!(status.as_object().unwrap().len(), 23);
+    assert!(status
+        .str_at("hostInstanceId")
+        .is_some_and(|v| !v.is_empty()));
     assert_eq!(
         status.get("desktopControls"),
         Some(&Json::object([("autoRelay", false.into()), ("notifications", false.into())]))

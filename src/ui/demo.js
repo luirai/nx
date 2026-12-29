@@ -134,7 +134,7 @@ window.NXDemo = (() => {
     state.login=state.login_progress=null;state.login_use_existing=false;
   }
   function demoRelayOrder() {
-    const usable=a=>window.NXComponents.planLabel(a.plan)!=='Free'&&Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
+    const usable=a=>window.NXComponents.relayEligible(a,state.settings)&&Number.isFinite(a.fetched_at)&&a.fetched_at>=0&&a.fetched_at<=sec()+60&&window.NXComponents.displayWindows(a).length>0&&window.NXComponents.displayWindows(a).every(w=>w.used<100&&w.resets_at>sec());
     const rank=a=>{
       const five=a.windows.find(w=>w.duration_mins===300),week=a.windows.find(w=>w.duration_mins===10080);
       const floor=Math.min(...a.windows.map(w=>100-w.used));
@@ -282,7 +282,7 @@ window.NXDemo = (() => {
         const known=new Map(state.hotkeys.map(item=>[item.email,item]));
         state.hotkeys=state.accounts.map((a,i)=>known.get(a.email)||{email:a.email,shortcut:i<9?`ctrl+alt+${i+1}`:null,registered:i<9});
         state.relay_order=demoRelayOrder();
-        if(state.accounts.some(a=>a.email===state.settings.relay_pick&&window.NXComponents.planLabel(a.plan)==='Free'))state.settings.relay_pick=null;
+        if(state.accounts.some(a=>a.email===state.settings.relay_pick&&!window.NXComponents.relayEligible(a,state.settings)))state.settings.relay_pick=null;
         const picked=state.settings.relay_pick;
         state.relay_email=(picked&&picked!==state.current&&state.accounts.some(a=>a.email===picked)?picked:null)
           ||state.relay_order.find(email=>email!==state.current&&!state.settings.auto_relay_excluded.includes(email))||null;
@@ -537,6 +537,7 @@ window.NXDemo = (() => {
 
       case 'set_auto_relay_account':{
         if(!state.accounts.some(a=>a.email===email))return {ok:false,error:'账号不存在'};
+        if(args[1]&&!window.NXComponents.relayPlan(state.accounts.find(a=>a.email===email)))return {ok:false,error:'该账号暂不支持自动接力'};
         const excluded=new Set(state.settings.auto_relay_excluded);
         if(args[1])excluded.delete(email);else excluded.add(email);
         state.settings.auto_relay_excluded=[...excluded];return {ok:true};}
@@ -547,7 +548,7 @@ window.NXDemo = (() => {
         state.settings.early_anchor_accounts=[...selected];return {ok:true};}
       case 'set_relay_pick':{
         const a=state.accounts.find(a=>a.email===email);
-        if(email&&(!a||email===state.current||window.NXComponents.planLabel(a.plan)==='Free'))return {ok:false,error:'这个账号不能设为下一棒'};
+        if(email&&(!a||email===state.current||!window.NXComponents.relayEligible(a,state.settings)))return {ok:false,error:'这个账号不能设为下一棒'};
         if(email&&(state.operation||state.adding||state.reauth))return {ok:false,error:'请先完成当前操作'};
         const exhausted=a?.ok&&a.windows?.some(w=>Number.isFinite(w.used)&&w.used>=100);
         if(exhausted){

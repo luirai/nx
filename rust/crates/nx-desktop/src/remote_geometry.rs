@@ -423,12 +423,15 @@ impl Scheduler {
         true
     }
     pub fn disconnect(&mut self, c: Connection, now: u64) {
+        self.disconnect_at(c, now, None);
+    }
+    fn disconnect_at(&mut self, c: Connection, now: u64, sample: Option<Physical>) {
         if self.online.remove(&c) && self.online.is_empty() {
             self.generation += 1;
             self.offline = Some(Offline {
                 since: now,
-                baseline: None,
-                sample: None,
+                baseline: sample.map(|p| p.activity),
+                sample,
                 ready: false,
             });
         }
@@ -487,7 +490,7 @@ impl Scheduler {
             self.generation += 1;
             o.sample = sample;
         }
-        if !o.ready && elapsed >= 30_000 && elapsed < 300_000 {
+        if !o.ready && elapsed < 300_000 {
             match sample {
                 None => o.baseline = None,
                 Some(p) => {
@@ -1664,6 +1667,17 @@ mod tests {
         s.connect(A);
         s.disconnect(A, 0);
         s
+    }
+    #[test]
+    fn r6_first_thirty_seconds_count_after_disconnect() {
+        let mut s = Scheduler::default();
+        let mut p = Physical::default();
+        s.connect(A);
+        s.disconnect_at(A, 0, Some(p));
+        p.record(PhysicalEvent::Motion, false);
+        assert!(s.due(5000, Some(p)).is_none());
+        assert!(s.due(29999, Some(p)).is_none());
+        assert!(s.due(30000, Some(p)).is_some());
     }
     #[test]
     fn old_release_is_not_activity() {

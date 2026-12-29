@@ -303,7 +303,7 @@ window.NXRemote = (() => {
       <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>生成二维码</button>`;
     else if (!overlay && !pair) overlay = `<div class="remote-issuing">${mode==='relay'?'正在连接中继…':'正在生成二维码…'}</div>`;
     else if (!overlay && (expired || failed)) overlay = `
-      <strong>${expired?(pair.paired?'已配对':'配对码已过期'):'二维码生成失败'}</strong>
+      <strong>${expired?(pair.paired?'已配对':'二维码已过期'):'二维码生成失败'}</strong>
       ${failed?'<small>请刷新后重新扫码</small>':''}
       <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>
         ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button>`;

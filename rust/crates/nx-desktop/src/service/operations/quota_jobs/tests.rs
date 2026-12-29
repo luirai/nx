@@ -2346,3 +2346,71 @@ fn item210_usage_profile_stops_when_concurrent_429_starts_cooldown() {
         assert_eq!(http.next_profiles.load(Ordering::SeqCst), 0);
     });
 }
+
+#[test]
+fn r6_pick_rejects_excluded_and_unsupported_plans() {
+    for plan in ["team", "plus"] {
+        let mut f = Fixture::new(&[ACTIVE, NEXT]);
+        let mut reply = verified_reply(NEXT, 20, f.clock.now_unix(), 7);
+        reply.set("plan", plan.into());
+        f.bridge.service_mut().record_quota(&f.store, NEXT, reply);
+        assert_eq!(f.row(NEXT).str_at("plan"), Some(plan));
+        if plan == "team" {
+            let result = f.call("set_auto_relay_account", vec![NEXT.into(), true.into()]);
+            assert_eq!(result.get_path(&["result", "ok"]), Some(&Json::Bool(false)));
+        }
+        if plan == "plus" {
+            let result = f.call("set_auto_relay_account", vec![NEXT.into(), false.into()]);
+            assert_eq!(
+                result.get_path(&["result", "ok"]),
+                Some(&Json::Bool(true)),
+                "{result:?}"
+            );
+        }
+        let result = f.call("set_relay_pick", vec![NEXT.into()]);
+        assert_ne!(
+            result.get_path(&["result", "ok"]),
+            Some(&Json::Bool(true)),
+            "{plan}: {result:?}"
+        );
+        assert_eq!(
+            super::super::raw_state(&f.store)
+                .unwrap()
+                .str_at("relay_pick"),
+            None
+        );
+    }
+}
+
+#[test]
+fn r6_timeout_keeps_pick_but_cannot_promote_cached_usage() {
+    let mut f = Fixture::new(&[ACTIVE, NEXT]);
+    let now = f.clock.now_unix();
+    f.bridge
+        .service_mut()
+        .record_quota(&f.store, NEXT, verified_reply(NEXT, 20, now, 7));
+    f.pick_fixture(NEXT);
+    let failure = Json::object([
+        ("email", NEXT.into()),
+        ("attempted_at", (now + 1).into()),
+        ("ok", false.into()),
+        ("error_code", "network".into()),
+        ("request_sent", true.into()),
+    ]);
+    f.bridge.service_mut().record_quota(&f.store, NEXT, failure);
+    let panel = f.bridge.service_mut().get_data(false);
+    assert_ne!(panel.str_at("auto_relay_email"), Some(NEXT));
+    assert_eq!(
+        super::super::raw_state(&f.store)
+            .unwrap()
+            .str_at("relay_pick"),
+        Some(NEXT)
+    );
+    f.bridge
+        .service_mut()
+        .record_quota(&f.store, NEXT, verified_reply(NEXT, 10, now + 2, 8));
+    assert_eq!(
+        f.bridge.service_mut().get_data(false).str_at("relay_email"),
+        Some(NEXT)
+    );
+}

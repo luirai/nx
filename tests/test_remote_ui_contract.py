@@ -12,6 +12,13 @@ from build_explorer import build_explorer
 
 
 class RemoteDesktopPageContracts(unittest.TestCase):
+    def test_pairing_and_writable_folder_copy(self):
+        views=ROOT/'src/ui/views'
+        onboarding=(views/'onboarding.js').read_text(encoding='utf-8')
+        self.assertNotIn(r'D:\\ChatGPTnx',onboarding)
+        self.assertIn('可写目录',onboarding)
+        self.assertIn('二维码已过期',(views/'remote.js').read_text(encoding='utf-8'))
+
     def test_settings_entry(self):
         main = (ROOT/'src/ui/views/remote.js').read_text(encoding='utf-8')
         self.assertNotIn('relay-url',main)

@@ -4972,6 +4972,20 @@ impl Service {
                                 return false;
                             }
                             RelaySnapshot::Ready(_)
+                                if row.str_at("plan").is_some_and(|plan| {
+                                    plan != "unknown"
+                                        && !nx_vault::quota::relay_plan_supported(plan)
+                                }) =>
+                            {
+                                Some("unsupported_plan")
+                            }
+                            RelaySnapshot::Ready(_)
+                                if row.str_at("error_code") == Some("reauth_required")
+                                    || matches!(row.int_at("error_code"), Some(401 | 403)) =>
+                            {
+                                Some("credential_unavailable")
+                            }
+                            RelaySnapshot::Ready(_)
                                 if row.get("fetched_at").is_none()
                                     && row.get("error_code").is_none()
                                     && row.bool_at("identity_verified") != Some(true) =>
@@ -4986,6 +5000,12 @@ impl Service {
                     }
                 };
                 if let Some(reason) = reason {
+                    if operations::pending_relay_proof(reason) {
+                        // Keep the account in the next-up refresh lane, outside
+                        // the verified candidates until a fresh proof arrives.
+                        pending_pick = Some(*pick);
+                        return false;
+                    }
                     if let Some(store) = self.store.as_ref().filter(|_| clear_invalid) {
                         operations::clear_invalid_relay_pick(store, pick, reason);
                     }

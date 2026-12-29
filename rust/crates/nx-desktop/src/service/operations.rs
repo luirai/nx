@@ -79,6 +79,18 @@ pub(super) fn update_state(store: &Store, f: impl FnOnce(&mut Json) -> Result<()
         .map_err(|_| "state_write_failed")
 }
 
+// A missing proof prevents a switch but does not cancel the user's choice.
+pub(super) fn pending_relay_proof(reason: &str) -> bool {
+    matches!(
+        reason,
+        "account_unavailable"
+            | "preflight_failed"
+            | "preflight_not_reached"
+            | "snapshot_unreadable"
+            | "quota_not_fresh"
+    )
+}
+
 pub(super) fn clear_invalid_relay_pick(store: &Store, pick: &str, reason: &'static str) -> bool {
     update_state(store, |state| {
         if state.str_at("relay_pick") != Some(pick) {
@@ -489,7 +501,15 @@ impl Service {
                     .ok_or("invalid_account")?;
                 if current.is_none()
                     || current.as_deref() == Some(email)
-                    || row.str_at("plan") == Some("free")
+                    || !row
+                        .str_at("plan")
+                        .is_some_and(nx_vault::quota::relay_plan_supported)
+                    || state
+                        .get_path(&["settings", "auto_relay_excluded"])
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|e| e.as_str() == Some(email))
                 {
                     return Err("invalid_relay");
                 }

@@ -26,7 +26,7 @@ window.NXViews.onboarding = ({data,ui,config,esc,icon,tool,busy,statusBar,status
     :failCode==='protect'
     ?{sub:'当前 Windows 用户无法加密凭据。',steps:['用平时登录的 Windows 用户运行程序','重启电脑后再试']}
     :failCode==='write'
-    ?{sub:'程序文件夹暂时无法写入。',steps:['把程序文件夹换到 D:\\ChatGPTnx','重新打开后再点“确认保存账号”']}
+    ?{sub:'程序文件夹暂时无法写入。',steps:['把 nx 移到可写目录','重新打开后再点“确认保存账号”']}
     :{sub:'保存时遇到意外问题。',steps:['重启程序后再试','仍失败请在“设置 → 关于”联系支持']};
   const title=!connected?'从这里，开始接力。':saving?'正在保存账号':failure?'保存未完成':ready?'账号已就绪':running?'等待你完成登录':'从这里，开始接力。';
   const subtitle=!connected?'连接本地应用后，继续设置你的第一个账号。':saving?'保存完成后进入首页。':failure?failCopy.sub:ready?'确认后加入你的账号列表。':running?'在 ChatGPT 桌面端登录，完成后回到这里。':'先连接你的第一个 ChatGPT 账号。';

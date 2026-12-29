@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { get } from 'node:http';
+import { get, request } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -266,4 +266,46 @@ test('isolated control and frame rate failures preserve the host and classify cl
     assert.equal(host.ws.readyState,1);
     assert.equal(host.streams.size,frames?1:0);
   }
+});
+
+test('ledger query crosses only a bound relay slot and preserves desktop authorization', {timeout:8000}, async t=>{
+  const {connect,host,secret,slot,port,origin}=await fixture(t);
+  const desktop=await connect('/_relay/host','nx.relay.v1');
+  const send=(...args)=>desktop.send(JSON.stringify(args));
+  const read=async()=>JSON.parse(await desktop.receive());
+  send('auth',host,secret.toString('base64url'),'echo-v1');
+  assert.equal((await read())[0],'ready');
+  assert.deepEqual(await read(),['echo-v1']);
+  send('bind',slot,60);
+  assert.equal((await read())[0],'bound');
+  const body=randomBytes(80),cookie=Buffer.alloc(71,4).toString('base64url');
+  const query=(id,method='POST')=>new Promise((resolve,reject)=>{
+    const req=request({host:'127.0.0.1',port,method,path:'/h/'+host+'/'+id+'/v2/ledger/query',
+      headers:{Host:'fixture.invalid',Origin:origin,Cookie:'__Host-nx_'+host+'='+cookie,
+        'Content-Type':'application/octet-stream','Content-Length':body.length,'User-Agent':'ArkWeb'}},res=>{
+      const chunks=[];
+      res.on('data',part=>chunks.push(part));
+      res.on('end',()=>resolve({status:res.statusCode,body:Buffer.concat(chunks)}));
+    });
+    req.on('error',reject);
+    req.end(body);
+  });
+  assert.equal((await query(Buffer.alloc(16,9).toString('base64url'))).status,503);
+  assert.equal((await query(slot,'GET')).status,403);
+  for(const code of [200,403]){
+    const response=query(slot);
+    const record=await Promise.race([read(),response]);
+    assert.ok(Array.isArray(record),'relay rejected ledger before desktop: '+record.status);
+    const [op,id,...fields]=record;
+    assert.equal(op,'http');
+    assert.deepEqual(fields,[slot,'v2/ledger/query',cookie,body.toString('base64url'),'HarmonyOS']);
+    const answer=randomBytes(96);
+    send('result',id,code,answer.toString('base64url'));
+    assert.deepEqual(await response,{status:code,body:answer});
+  }
+  send('unbind',slot);
+  const barrier=randomBytes(16).toString('base64url');
+  send('echo',barrier);
+  assert.deepEqual(await read(),['echoed',barrier]);
+  assert.equal((await query(slot)).status,403);
 });

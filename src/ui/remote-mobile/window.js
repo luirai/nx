@@ -1086,7 +1086,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function resetBinding(keepActivation=false){
     const tap=keepActivation?activation:null;
-  sceneRev=latestPaint=undefined;
+    sceneRev=latestPaint=undefined;
     view.remember();invalidateInput();
     activation=tap;
     annex?.reset();player.close();rtcLive=false;
@@ -1494,7 +1494,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           }
           if(meta.epoch>captureEpoch){
             if(activation)activation.epoch??=meta.epoch;
+            // Status may precede the first paint on a different carrier.
+            const initialScene=!captureEpoch&&targetGeneration===meta.epoch?sceneRev:undefined;
             resetBinding(true);captureEpoch=meta.epoch;meta.inputFence=inputFence;
+            sceneRev=initialScene;
             if(!selection)expectFirstPaint();
             annex=decoder;
           }
@@ -2133,6 +2136,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const blocked=focusPause(reason)||viewOnly||hostPaused||['hidden','minimized','protected','destroyed','display_changed','window_too_large'].includes(reason);
       if(sceneProtocol&&!blocked&&m.retryable!==false){
         const pause=m.inputPaused??reason;
+        if(attempt?.presented&&attempt.scene===undefined&&m.epoch===attempt.epoch&&
+           m.generation===captureEpoch&&m.protection===captureEpoch&&Number.isSafeInteger(m.sceneRev))
+          attempt.scene=m.sceneRev;
         if(attempt?.presented&&Number.isSafeInteger(attempt.scene)&&sceneRev>attempt.scene){
           // Only retire our own uncertain grant. The host compares claim_id
           // atomically, including if a grant crossed this status in flight.

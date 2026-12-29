@@ -296,7 +296,7 @@ small { font-size: 12px; }
 #dockGrip, #fullApps, #exitFull, #floatKeys, #extras { display: none; }
 #splitControl { position: relative; z-index: 1; width: 102px; height: 100%; }
 #split { width: 100%; height: 100%; cursor: ns-resize; }
-.sh-handle::before, #inputBar #pick::after {
+.sh-handle::before {
   content: ""; width: var(--bar-length-current,var(--bar-length)); height: var(--bar-thickness-current,var(--bar-thickness));
   border-radius: var(--radius-pill); background: var(--bar-ink); pointer-events: none;
 }
@@ -471,11 +471,6 @@ small { font-size: 12px; }
   display: flex; justify-content: center; align-items: center; gap: 10px; position: relative;
   padding: 0 10px; height: 50px; min-width: 0; width: max-content; max-width: 100%; justify-self: center;
 }
-#inputBar #pick::after {
-  position: absolute; bottom: -3px;
-  transition: transform var(--dur-sheet) var(--ease-spring);
-}
-#inputBar #pick[aria-expanded="true"]::after { transform: scaleX(1.65); }
 #pick .target-face { display: flex; font-size: 16px; font-weight: 570; min-width: 0; }
 #activeIcon:empty { display: none; }
 #activeIcon, #activeIcon :is(.win-icon,canvas,img) { width: 26px; height: 26px; display: grid; place-items: center; flex: none; }

@@ -117,7 +117,7 @@ test('an empty authoritative binding clears the stale target so it can be opened
 });
 
 // Run the production status and render callbacks with independently ordered RAFs.
-function staticWindow(scene=false){
+function staticWindow(scene=false,initialScene=1){
   const sent=[],raf=[],timers=[];
   return runInNewContext(`
     const active='a',selected=active,mediaEpoch=1,captureEpoch=1,versioned=true,
@@ -129,7 +129,7 @@ function staticWindow(scene=false){
       pendingVisibility,abandonedMediaEpoch=0,restoring=false;
     ${cut('  const isRefinement=', '  function viewportChanged(')}
     ${cut('  let continuity=', '  const scope=')}
-    continuity=true;sceneProtocol=scene;sceneRev=1;
+    continuity=true;sceneProtocol=scene;sceneRev=initialScene??undefined;
     ${cut('  const stablePaint=', '  const canEdit=')}
     ${cut('  function releaseTargetInput(', '  let control,masked=')}
     ${cut('  let target,rendered,', '  function syncCapsules(')}
@@ -163,7 +163,7 @@ function staticWindow(scene=false){
       touch(){requestForeground({isTrusted:true,target:{closest:()=>null}})},
       grant(){lease='test';attempt=null;requested=false;activation=null}})
   `,{
-    sent,raf,timers,scene,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
+    sent,raf,timers,scene,initialScene,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
     takeMove(){},targetNotice(){},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
   });
 }
@@ -337,3 +337,12 @@ for(const [type,error] of [['focus','stale_frame'],['rejected','stale_frame'],['
     assert.equal(f.sent.at(-1).automatic,true);
   });
 }
+
+test('first matching status binds an unnumbered presentation before the next scene',()=>{
+  const f=staticWindow(true,null);
+  f.paint(41);f.status(true,41);f.tick(1000);
+  f.paint(42);f.status(true,42,undefined,'ready',true,2);f.tick(499);
+  assert.deepEqual(f.sent.filter(m=>m.type==='releaseTargetInput').map(m=>m.claim_id),[1]);
+  const next=f.sent.filter(m=>m.type==='presented').at(-1);
+  assert.deepEqual([next.frameId,next.sceneRev,next.claim_id],[42,2,2]);
+});

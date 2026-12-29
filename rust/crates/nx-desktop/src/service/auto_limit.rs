@@ -1030,7 +1030,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         }
     });
     if let Some((pick, reason)) = picked.zip(invalid_pick) {
-        if !matches!(reason, "preflight_not_reached" | "snapshot_unreadable")
+        if !super::operations::pending_relay_proof(reason)
             && (super::operations::clear_invalid_relay_pick(store, pick, reason)
                 || policy(store).is_some_and(|settings| settings.str_at("relay_pick").is_none()))
         {
@@ -1519,6 +1519,15 @@ mod tests {
 
     #[test]
     fn preflight_preserves_pick_when_snapshot_is_locked_during_delivery() {
+        check_pending_pick(false);
+    }
+
+    #[test]
+    fn r6_unavailable_preflight_keeps_pick_without_a_candidate() {
+        check_pending_pick(true);
+    }
+
+    fn check_pending_pick(unavailable: bool) {
         use std::os::windows::fs::OpenOptionsExt;
         struct OnReply<F>(CandidateReply, F);
         impl<F: Fn()> HttpPort for OnReply<F> {
@@ -1575,6 +1584,25 @@ mod tests {
         });
         let cancel = CancelFlag::default();
         let mut cache = Candidates::new();
+        if unavailable {
+            struct Unavailable;
+            impl HttpPort for Unavailable {
+                fn send(&self, _: &HttpRequest) -> Result<HttpResponse, PortError> {
+                    Ok(HttpResponse {
+                        status: 503,
+                        headers: vec![],
+                        body: vec![],
+                    })
+                }
+            }
+            assert!(
+                prepare_candidates(&store, work(), &mut cache, &cancel, &Unavailable).is_none()
+            );
+            assert!(cache.is_empty());
+            assert_eq!(policy(&store).unwrap().str_at("relay_pick"), Some(pick));
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         assert!(prepare_candidates(&store, work(), &mut cache, &cancel, &http).is_none());
         assert!(cache.is_empty());
         assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(32));

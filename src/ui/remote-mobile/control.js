@@ -31,7 +31,13 @@ export function showPercent(node,value,reset=false){
   flow.textContent=value+'%';
   flow.update?.(value);
 }
-function quota(w,mini){
+function quota(w,mini,account){
+  if(account.stale){
+    const line=el(mini?'m-bar':'q-reset',w.label+' · 上次记录 '+percent(w));
+    const time=stamp(account.collectedAt||account.updatedAt);
+    if(time)line.title=time+' 采集';
+    return line;
+  }
   const track=el(mini?'m-track':'q-track'),fill=el(mini?'m-fill':'q-fill');
   fill.style.width=Number.isFinite(w.remaining)?percent(w):'0';
 
@@ -137,7 +143,7 @@ let badgeOwner;
 function badge(account){
   const node=$('#quotaBadge');
   if(!node)return;
-  const low=(account?.windows||[]).filter(w=>Number.isFinite(w.remaining)&&w.remaining<=15)
+  const low=(account?.stale?[]:account?.windows||[]).filter(w=>Number.isFinite(w.remaining)&&w.remaining<=15)
     .sort((a,b)=>a.remaining-b.remaining)[0];
   node.hidden=!low;
   const owner=low&&JSON.stringify([account.id,low.label]);
@@ -202,7 +208,7 @@ function candidate(other,next,write,revision,pending,post){
   const item=el(next?'pool-item relay-next':'pool-item'),row=el('pool-main'),bars=el('pool-bars');
   const box=description((next?'下一棒 · ':'')+other.name);
   if(other.plan)box.firstElementChild.append(el('tag',other.plan,'span'));
-  for(const w of other.windows||[])bars.append(quota(w,true));
+  for(const w of other.windows||[])bars.append(quota(w,true,other));
   if(!bars.childElementCount)bars.textContent='额度暂不可用';
   box.append(bars);
   const bar=el('confirm-bar'),actions=el('confirm-btns');
@@ -227,7 +233,7 @@ function candidate(other,next,write,revision,pending,post){
   item.append(row,bar);
   return item;
 }
-export function render(s,write,post){
+export function render(s,write,post,connection=0){
   const panel=$('#panel'),a=s.current;
   badge(a);
   $('#accountBadge').textContent=a?.name||'暂无主用账号';
@@ -237,7 +243,8 @@ export function render(s,write,post){
   // A status refresh may arrive between pressing Switch and confirming. Never
   // carry approval across revisions, lost write access, or a switch in progress.
   const canSwitch=write&&!s.switching.active&&s.revision!=null;
-  const pending=canSwitch&&panel.dataset.revision===String(s.revision)
+  const scope=JSON.stringify([connection,s.hostInstanceId]);
+  const pending=canSwitch&&panel.dataset.scope===scope&&panel.dataset.revision===String(s.revision)
     &&panel.querySelector('.confirm-bar:not([hidden])')?.dataset.account;
   const previous=new Map(Array.from(panel.querySelectorAll('details[data-section]'),d=>[d.dataset.section,d.open]));
   function detail(key,label,body){
@@ -254,7 +261,7 @@ export function render(s,write,post){
   name.append(el('acct-title',a?.name||'暂无主用账号'),tags);
   top.append(name);
   const stack=el('q-stack');
-  for(const w of a?.windows||[])stack.append(quota(w,false));
+  for(const w of a?.windows||[])stack.append(quota(w,false,a));
   if(!stack.childElementCount)stack.append(el('q-reset','额度暂不可用'));
   hero.append(top,stack);
   const others=s.accounts.filter(o=>!o.current&&o.id!==a?.id);
@@ -277,6 +284,7 @@ export function render(s,write,post){
   if(s.provider_savings?.ok)pool.append(subscriptionCard(s.provider_savings));
   if(pool.childElementCount)accounts.append(detail('accounts',count?'更多账号（'+count+'）':s.provider_accounts?.length?'更多账号':'用量详情',pool));
   relay.append(relayOptions(s,write&&!s.switching.active,post),detail('resume','接续记录',activity(s)));
+  panel.dataset.scope=scope;
   panel.dataset.revision=String(s.revision);
   panel.replaceChildren(accounts,relay);
 }

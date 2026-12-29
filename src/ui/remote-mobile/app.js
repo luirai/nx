@@ -71,7 +71,7 @@ if(theme.addEventListener)theme.addEventListener('change',syncTheme);
 else theme.addListener?.(syncTheme);
 addEventListener('storage',event=>{if(event.key===themeKey||event.key===null)restoreTheme()});
 restoreTheme();
-let session,ws,online=false,writing=false,switching=false,retry,ping,last,billingTimer;
+let session,ws,online=false,writing=false,switching=false,retry,ping,last,lastGeneration,billingTimer;
 async function api(path,data,signal){
   const epoch=generation;
   try{return await fetchApi(path,data,signal)}
@@ -112,10 +112,12 @@ function status(s){
   }
   win.suspend(switching||s.switching.active);
   activity(s);
+  // Repainting the offline panel must not adopt its roster into a new connection.
+  if(s!==last)lastGeneration=generation;
   last=s;
   $('#computerName').textContent=session.hostName||'电脑';
   showRoute();
-  render(s,online&&session.write&&!writing,post);
+  render(s,online&&session.write&&!writing,post,generation);
   clearTimeout(billingTimer);
   if(online&&s.provider_accounts?.some(row=>row.refreshing))
     billingTimer=setTimeout(refreshStatus,1500);
@@ -435,7 +437,9 @@ function connect(){
       stableAt||=received;
       $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
-      if(session.write&&m.status.accountsDeferred&&last?.revision===m.status.revision&&!last.accountsDeferred){
+      if(session.write&&m.status.accountsDeferred&&lastGeneration===generation&&
+         m.status.revision!=null&&last?.revision===m.status.revision&&!last.accountsDeferred&&
+         last.hostInstanceId===m.status.hostInstanceId&&Array.isArray(last.accounts)){
         status({...m.status,accounts:last.accounts,accountsDeferred:false});
       }else{
         status(m.status);

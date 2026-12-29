@@ -958,12 +958,13 @@
         const expiryNote=expiryDate?`${expiryDate} 到期`:'';
         const waiting=data.relay_wait?.email===a.email,picked=data.settings.relay_pick===a.email;
         const exhausted=displayWindows(a).some(w=>w.used>=100);
-        const free=plan(a.plan)==='Free';
-        const pickLabel=free&&!waiting&&!picked?'Free 不参与接力':waiting?'取消等待':picked?'取消下一棒':exhausted?'恢复后接力':'设为下一棒';
+        const eligible=window.NXComponents.relayEligible(a,data.settings);
+        const unavailable=window.NXComponents.relayPlan(a)?'已排除自动接力':esc(plan(a.plan))+' 不参与接力';
+        const pickLabel=!eligible&&!waiting&&!picked?unavailable:waiting?'取消等待':picked?'取消下一棒':exhausted?'恢复后接力':'设为下一棒';
         const pickIcon=waiting||picked?'close':exhausted?'clock':'baton';
         const actionArea=isCurrent?
           `<div class="detail-actions is-current"><button class="control control--large secondary current-status" data-action="home">返回首页</button></div>`:
-          `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(free||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" ${exhausted&&!waiting&&!free?'title="额度恢复后自动接力"':''}>${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
+          `<div class="detail-actions"><button class="control control--large primary" data-action="pick" ${attr} ${!waiting&&!picked&&(!eligible||busy()||data.login||data.adding||data.reauth)?'disabled':''} aria-pressed="${waiting||picked}" ${exhausted&&!waiting&&eligible?'title="额度恢复后自动接力"':''}>${icon(pickIcon)}${pickLabel}</button><button class="control control--large secondary" data-action="switch" ${attr} ${busy()||data.login||data.adding?'disabled':''}>切换到此账号 ${icon('arrow')}</button></div>`;
         const archive=isCurrent?`<button class="danger-row surface-flat unavailable" disabled title="切换到其他账号后可归档">${icon('archive')}归档账号</button>`:`<button class="danger-row surface-flat" data-action="remove" ${attr}>${icon('archive')}归档账号</button>`;
         body=`${accountCard(a,true,isCurrent?'正在使用':'')}${actionArea}<div class="detail-compact"><button class="link-row detail-item detail-usage surface-flat" data-action="usage-account" ${attr}>${icon('chart')}<span>个人用量</span>${icon('chevron')}</button>${window.NXEditors.account(viewContext(),a)}${resetCredits(a)}${window.NXVault.row(viewContext(),a)}<div class="detail-archive">${archive}</div></div><div class="detail-expiry-note">${esc(expiryNote)}</div>`;
         cls=`detail-body ${isCurrent?'is-current':''} has-credits${ui.resetExpanded.has(a.email)?' reset-expanded':''}${ui.vaultExpanded.has(a.email)?' vault-expanded':''}`;break;}
@@ -1946,7 +1947,7 @@
         }
         break;
       case 'toggle':preferences.set(b.dataset.key,!data.settings[b.dataset.key]);break;
-      case 'auto-relay-account':preferences.set('account:'+target,b.getAttribute('aria-checked')!=='true');break;
+      case 'auto-relay-account':if(window.NXComponents.relayPlan(data.accounts.find(a=>a.email===target)))preferences.set('account:'+target,b.getAttribute('aria-checked')!=='true');break;
       case 'early-anchor-account':preferences.set('anchor:'+target,b.getAttribute('aria-checked')!=='true');break;
       case 'pref':window.NXMotion?.settlePage();preferences.set(b.dataset.key,val);break;
       case 'collection-page':{
@@ -1972,7 +1973,9 @@
       case 'inline-reload':await loadInline(val,true);break;
       case 'hotkeys':show('hotkeys');break;
       case 'record-hotkey':ui.recording=target;renderSheet();break;
-      case 'pick':{const clearing=data.settings.relay_pick===target||data.relay_wait?.email===target;await run(clearing?'cancel_relay_pick':'set_relay_pick',target);break;}
+      case 'pick':{const clearing=data.settings.relay_pick===target||data.relay_wait?.email===target;
+        if(!clearing&&!window.NXComponents.relayEligible(data.accounts.find(a=>a.email===target),data.settings))break;
+        await run(clearing?'cancel_relay_pick':'set_relay_pick',target);break;}
       case 'quota-overview':show('quota-overview');break;
       case 'quota-platform':
         if(ui.quotaPlatform!==val){

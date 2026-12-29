@@ -165,6 +165,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return notifications.map(item=>settingRow(item,settings)).join('');
   }
   const planKey = value => String(value).trim().toLowerCase().replace(/[\s_-]+/g,'');
+  const relayPlan = a => ['pro','prolite','pro_lite','plus'].includes(String(a?.plan).trim().toLowerCase());
+  const relayEligible = (a,settings) => relayPlan(a)&&!(settings.auto_relay_excluded||[]).includes(a.email);
   const planLabel = value => ({plus:'Plus',prolite:'Pro Lite',pro:'Pro',free:'Free',go:'Go',team:'Team',business:'Business',enterprise:'Enterprise',edu:'Edu'}[planKey(value)] || (typeof value==='string'&&value!=='unknown'?'其他':'待查询'));
   const accountName = account => account?.alias || account?.email?.split('@')[0] || '未选择账号';
   // One glyph and one avatar recipe across all product surfaces.
@@ -237,5 +239,5 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status||(windows.length?'剩余额度':quotaPlaceholder(account)))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`}</span>`;
   }
   return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
-          notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planKey, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
+          notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planKey, planLabel, relayPlan, relayEligible, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

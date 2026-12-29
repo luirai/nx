@@ -89,6 +89,15 @@ pub(super) fn transient(value: &Json) -> bool {
             .is_some_and(|code| (502..=504).contains(&code))
 }
 
+fn credential_plan(raw: &[u8]) -> Option<Json> {
+    let doc = Json::parse_bytes(raw).ok()?;
+    let claims = crate::vault_store::token_claims(&doc);
+    claims
+        .get_path(&["https://api.openai.com/auth", "chatgpt_plan_type"])
+        .and_then(Json::as_str)
+        .map(Json::from)
+}
+
 // Python stored quota without an identity key. Reuse it for display only
 // when the original workspace or credential can be verified.
 pub(in crate::service) fn cached_quota(
@@ -103,7 +112,19 @@ pub(in crate::service) fn cached_quota(
     } else {
         store.snapshot_path(email).ok()?
     };
-    let (raw, fingerprint) = store.read_credential_file_with_fingerprint(&path).ok()?;
+    let (raw, fingerprint) = match store.try_read_credential_file_with_fingerprint(&path) {
+        Ok(snapshot) => snapshot,
+        // A live login can precede creation of its first roster snapshot.
+        // Only show its plan, never infer the current workspace or reuse quota.
+        Err(nx_vault::Error::Io(e)) if !is_current && e.kind() == std::io::ErrorKind::NotFound => {
+            let (raw, _) = store
+                .read_credential_file_with_fingerprint(store.auth_path())
+                .ok()?;
+            crate::vault_store::verified_quota_identity(&raw, email)?;
+            return Some(Json::object([("plan", credential_plan(&raw)?)]));
+        }
+        Err(_) => return None,
+    };
     let (workspace, identity) = crate::vault_store::verified_quota_identity(&raw, email)?;
     let matching = || {
         rows.iter().filter(|row| {
@@ -117,6 +138,20 @@ pub(in crate::service) fn cached_quota(
         .or_else(|| matching().find(bound))
         .cloned()
         .map(project_quota);
+    // The credential above has already been matched to this roster entry.
+    // Its plan can inform the UI before the first successful quota refresh,
+    // but it supplies neither verified usage nor permission to switch.
+    if current
+        .as_ref()
+        .and_then(|row| row.str_at("plan"))
+        .is_none_or(|plan| plan == "unknown")
+    {
+        if let Some(plan) = credential_plan(&raw) {
+            current
+                .get_or_insert_with(|| Json::Object(vec![]))
+                .set("plan", plan);
+        }
+    }
     let has_windows = |row: &Json| {
         row.get("windows")
             .and_then(Json::as_array)
