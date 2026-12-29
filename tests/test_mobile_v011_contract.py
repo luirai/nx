@@ -28,14 +28,14 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn(f'version = "{VERSION}"', workspace)
         build = read('rust/crates/nx-desktop/build.rs')
         self.assertIn('Ok("1") => ("2.4.6".to_owned(), 1, 246)', build)
-        self.assertIn('(env::var("CARGO_PKG_VERSION").unwrap(), 2, 8)', build)
+        self.assertIn('(env::var("CARGO_PKG_VERSION").unwrap(), 2, 9)', build)
         self.assertIn(f'<span id="mobileVersion">v{VERSION}</span>', read('src/ui/remote-mobile/index.html'))
         self.assertIn(f'return "{VERSION}"', read('src/ui/demo.js'))
         self.assertIn(f'## v{VERSION}', read('CHANGELOG.md'))
         self.assertEqual(list(ROOT.glob('ChatGPTnx-v*.html')), [ROOT / PREVIEW])
         self.assertIn(PREVIEW, read('preview.cmd'))
         contract = read('rust/crates/nx-desktop/tests/bridge_contract.rs')
-        self.assertIn('(env!("CARGO_PKG_VERSION"), 2, 8)', contract)
+        self.assertIn('(env!("CARGO_PKG_VERSION"), 2, 9)', contract)
 
     def test_mobile_asset_pins_match_all_three_implementations(self):
         import sync_mobile_assets as sync
