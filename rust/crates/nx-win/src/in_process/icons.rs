@@ -847,7 +847,17 @@ fn badge_sizes(encoder: &JpegEncoder, artwork: Artwork, min: usize, max: usize) 
     let Some((side, canvas)) = badge_canvas(&data, source) else {
         return vec![];
     };
-    let native = side.min(max);
+    let native = if min >= 64 {
+        let Some(size) = [128, 96, 64]
+            .into_iter()
+            .find(|&n| n <= side.min(max).min(source))
+        else {
+            return vec![];
+        };
+        size
+    } else {
+        side.min(max)
+    };
     [native, 96, 64, 48, 32, 24]
         .into_iter()
         .enumerate()
@@ -1260,7 +1270,6 @@ pub struct RunningArtwork {
     paths: HashMap<String, Option<Vec<u16>>>,
     images: HashMap<Vec<u16>, Vec<Vec<u8>>>,
     packages: HashMap<String, Option<Vec<u16>>>,
-    small: HashMap<Vec<u16>, Vec<Vec<u8>>>,
 }
 
 /// Local-only. The shell parsing name retains the exact registered package entry.
@@ -1289,6 +1298,7 @@ fn tray_host(stem: &str) -> bool {
                 | "node"
                 | "dotnet"
                 | "electron"
+                | "host"
                 | "wscript"
                 | "cscript"
                 | "powershell"
@@ -1303,8 +1313,7 @@ fn tray_host(stem: &str) -> bool {
 impl TraySource {
     pub fn exe(&self) -> Option<String> {
         let file = wide_text(self.path.as_deref()?)?.to_lowercase();
-        let stem = std::path::Path::new(&file).file_stem()?.to_str()?;
-        (file.ends_with(".exe") && !tray_host(stem)).then_some(file)
+        RunningArtwork::is_tray_executable(&file).then_some(file)
     }
 
     pub fn aumid(&self) -> Option<String> {
@@ -1315,7 +1324,46 @@ impl TraySource {
         )
     }
 
-    fn high(&self, encoder: &JpegEncoder) -> Option<Vec<Vec<u8>>> {
+    fn merge_item(&mut self, item: Vec<u16>) -> Option<()> {
+        let next = Self {
+            path: None,
+            item: Some(item),
+        };
+        let id = next.aumid()?;
+        if self.item.is_some() || self.path.is_some() {
+            // A path without a proven package binding cannot be joined to
+            // an AppsFolder entry by label alone.
+            if self.aumid()? != id {
+                return None;
+            }
+        }
+        self.item = next.item;
+        Some(())
+    }
+
+    fn merge_path(
+        &mut self,
+        path: Vec<u16>,
+        packages: &HashMap<String, Option<Vec<u16>>>,
+    ) -> Option<()> {
+        let candidate = Self {
+            path: Some(path),
+            item: None,
+        };
+        let file = candidate.exe()?;
+        if self.path.is_some() && self.exe()? != file {
+            return None;
+        }
+        if let Some(item) = packages.get(&file) {
+            self.merge_item(item.clone()?)?;
+        } else if self.item.is_some() {
+            return None;
+        }
+        self.path = Some(file.encode_utf16().chain([0]).collect());
+        Some(())
+    }
+
+    fn high(&self) -> Option<Artwork> {
         let path = self.path.as_deref();
         let mut image = path
             .and_then(executable_icon)
@@ -1326,10 +1374,7 @@ impl TraySource {
         if image.as_ref().is_none_or(|a| a.edge() < SOURCE_EDGE) {
             image = better_icon(image, path.and_then(jumbo));
         }
-        let image = image.filter(|a| a.edge() >= 64)?;
-        let limit = image.edge().min(MAX_EDGE);
-        let versions = badge_sizes(encoder, image, 64, limit);
-        (!versions.is_empty()).then_some(versions)
+        image.filter(|a| a.edge() >= 64)
     }
 }
 
@@ -1346,6 +1391,38 @@ fn better_icon(current: Option<Artwork>, next: Option<Artwork>) -> Option<Artwor
 type Sources = HashMap<String, TraySource>;
 type TrayPngs = std::collections::BTreeMap<String, Vec<Vec<u8>>>;
 
+#[derive(Clone)]
+struct TrayAnchor {
+    source: TraySource,
+    reference: Vec<u8>,
+}
+type Anchors = HashMap<String, TrayAnchor>;
+
+fn upgraded_pngs(
+    first: &Anchors,
+    sources: Sources,
+    encoder: &JpegEncoder,
+    high: impl Fn(&TraySource) -> Option<Artwork>,
+) -> TrayPngs {
+    sources
+        .into_iter()
+        .filter_map(|(name, source)| {
+            let anchor = first.get(&name)?;
+            let identity = (source.exe(), source.aumid());
+            if identity == (None, None) || identity != (anchor.source.exe(), anchor.source.aumid())
+            {
+                return None;
+            }
+            let image = high(&source)?;
+            if !same_icon(&anchor.reference, &image.small) {
+                return None;
+            }
+            let versions = badge_sizes(encoder, image, 64, MAX_EDGE);
+            (!versions.is_empty()).then_some((name, versions))
+        })
+        .collect()
+}
+
 impl RunningArtwork {
     fn refresh(&mut self) {
         let now = Instant::now();
@@ -1353,9 +1430,23 @@ impl RunningArtwork {
             self.packages.clear();
             self.paths = running_images(&mut self.packages);
             self.images.clear();
-            self.small.clear();
             self.expires = Some(now + Duration::from_secs(30));
         }
+    }
+
+    /// Shared-host paths cannot establish the identity of a tray application.
+    pub fn is_tray_executable(path: &str) -> bool {
+        path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && path.as_bytes().get(1..3) == Some(b":\\")
+            && path.ends_with(".exe")
+            && !path[3..].contains(['/', ':', '\0'])
+            && path[3..]
+                .split('\\')
+                .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
+            && std::path::Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| !tray_host(stem))
     }
 
     pub fn window_source(window: WindowId) -> Option<TraySource> {
@@ -1370,10 +1461,19 @@ impl RunningArtwork {
         (Desktop::identity(window.hwnd).ok()? == window).then_some(TraySource { path, item })
     }
 
-    // One bounded queue per kind of job. A stalled Shell extension must not
-    // block the first PNGs or grow a backlog of obsolete directory requests.
-    pub fn tray_upgrades(names: Vec<String>) -> Option<mpsc::Receiver<TrayPngs>> {
-        type Job = (Vec<String>, mpsc::Sender<TrayPngs>);
+    /// Return the initial PNGs and a receiver for this exact catalogue batch.
+    /// Consume only for the same directory generation. A missing key keeps its
+    /// initial icon. Neither local paths nor package identities leave this worker.
+    pub fn tray_upgrades(names: &[String]) -> (TrayPngs, Option<mpsc::Receiver<TrayPngs>>) {
+        let (initial, anchors) = Self::first_icons(names);
+        (initial, Self::queue_upgrades(anchors))
+    }
+
+    fn queue_upgrades(anchors: Anchors) -> Option<mpsc::Receiver<TrayPngs>> {
+        if anchors.is_empty() {
+            return None;
+        }
+        type Job = (Anchors, mpsc::Sender<TrayPngs>);
         static TX: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
         let tx = TX
             .get_or_init(|| {
@@ -1385,17 +1485,20 @@ impl RunningArtwork {
                         let Ok(encoder) = JpegEncoder::new() else {
                             return;
                         };
-                        for (names, reply) in rx {
+                        for (anchors, reply) in rx {
+                            let names: Vec<_> = anchors.keys().cloned().collect();
                             let mut index = Self::default();
-                            let sources = index.sources(&names, Duration::from_secs(3));
-                            let _ = reply.send(
-                                sources
-                                    .into_iter()
-                                    .filter_map(|(name, source)| {
-                                        Some((name, source.high(&encoder)?))
-                                    })
-                                    .collect(),
-                            );
+                            index.refresh();
+                            // Recheck registrations as well as processes, independently
+                            // of the first-pass cache. A missing source cannot upgrade.
+                            let entries = installed_apps().unwrap_or_default();
+                            let sources = index.sources(&names, &entries);
+                            let _ = reply.send(upgraded_pngs(
+                                &anchors,
+                                sources,
+                                &encoder,
+                                TraySource::high,
+                            ));
                         }
                     })
                     .ok()?;
@@ -1403,7 +1506,7 @@ impl RunningArtwork {
             })
             .as_ref()?;
         let (reply, rx) = mpsc::channel();
-        tx.try_send((names, reply)).ok()?;
+        tx.try_send((anchors, reply)).ok()?;
         Some(rx)
     }
 
@@ -1421,7 +1524,10 @@ impl RunningArtwork {
                     for (names, reply) in rx {
                         // Rebuild on every refresh, including after the last HWND closes.
                         let mut index = Self::default();
-                        let _ = reply.send(index.sources(&names, Duration::from_millis(80)));
+                        index.refresh();
+                        let _ = reply.send(
+                            index.sources(&names, &registered_apps(Duration::from_millis(80))),
+                        );
                     }
                 })
                 .ok()?;
@@ -1511,84 +1617,116 @@ impl RunningArtwork {
         source.map_or_else(Vec::new, |path| self.extract(path))
     }
 
-    fn sources(&mut self, names: &[String], wait: Duration) -> Sources {
-        self.refresh();
-        let mut registrations = None;
-        let mut result = Sources::new();
-        for name in names {
-            let key = exact_label(name);
-            if key.is_empty() || is_nx_identity(name) || tray_host(&key) {
-                continue;
-            }
-            let path;
-            let mut item = None;
-            let exe = self.paths.get(&format!("tray-exe:{key}"));
-            let product = self.paths.get(&format!("tray-product:{key}"));
-            if exe == Some(&None)
-                || product == Some(&None)
-                || (exe.is_some() && product.is_some() && exe != product)
-            {
-                continue;
-            }
-            if let Some(active) = exe.or(product) {
-                path = active.clone();
-            } else {
-                let entries = registrations.get_or_insert_with(|| registered_apps(wait));
-                let mut candidates = entries
-                    .iter()
-                    .filter(|(label, _)| exact_label(label) == key);
-                if let Some((_, id)) = candidates.next() {
-                    if candidates.any(|(_, other)| !other.eq_ignore_ascii_case(id))
-                        || is_nx_identity(id)
-                    {
-                        continue;
-                    }
-                    path = registered_exe(id);
-                    item = app_item(&id.encode_utf16().chain([0]).collect::<Vec<_>>());
-                } else {
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    path = registered_startup_exe(name);
+    fn sources(&self, names: &[String], registrations: &[(String, String)]) -> Sources {
+        self.resolve(names, registrations, registered_startup_exe)
+    }
+
+    // Resolve all evidence before choosing a path. A stem is only a search
+    // key: it never proves a process owns a particular notification slot.
+    fn resolve(
+        &self,
+        names: &[String],
+        registrations: &[(String, String)],
+        startup: impl Fn(&str) -> Result<Option<Vec<u16>>, ()>,
+    ) -> Sources {
+        if registrations.is_empty() {
+            return Sources::new(); // Shell timeout/unavailable: ambiguity is unknown.
+        }
+        names
+            .iter()
+            .filter_map(|name| {
+                let key = exact_label(name);
+                if key.is_empty() || is_nx_identity(name) || tray_host(&key) {
+                    return None;
                 }
-            }
-            let mut source = TraySource { path, item };
-            if source.path.is_some() {
-                let Some(file) = source.exe() else { continue };
-                if let Some(package) = self.packages.get(&file) {
-                    if package.is_none() {
+                let exe = self.paths.get(&format!("tray-exe:{key}"));
+                let product = self.paths.get(&format!("tray-product:{key}"));
+                if exe == Some(&None)
+                    || product == Some(&None)
+                    || (exe.is_some() && product.is_some() && exe != product)
+                {
+                    return None;
+                }
+                let mut source = TraySource::default();
+                if let Some(active) = exe.or(product) {
+                    source.merge_path(active.clone()?, &self.packages)?;
+                }
+                let mut registered = false;
+                for (label, id) in registrations {
+                    if exact_label(label) != key {
+                        // A differently named registered executable can still
+                        // contradict a bare file-name match, never establish one.
+                        if exe.is_some()
+                            && std::path::Path::new(id)
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .is_some_and(|stem| exact_label(stem) == key)
+                            && id.to_ascii_lowercase().ends_with(".exe")
+                            && source.exe()? != id.to_lowercase()
+                        {
+                            return None;
+                        }
                         continue;
                     }
-                    source.item = package.clone();
+                    if is_nx_identity(id) {
+                        return None;
+                    }
+                    if let Some(path) = registered_exe(id) {
+                        source.merge_path(path, &self.packages)?;
+                    } else {
+                        let item = app_item(&id.encode_utf16().chain([0]).collect::<Vec<_>>())?;
+                        source.merge_item(item)?;
+                    }
+                    registered = true;
                 }
-            }
-            if source.item.is_some() || source.path.is_some() {
-                result.insert(name.clone(), source);
+                if let Some(path) = startup(name).ok()? {
+                    source.merge_path(path, &self.packages)?;
+                    registered = true;
+                }
+                // A verified product label can identify an unregistered classic
+                // application, but an executable basename alone cannot.
+                if !registered && product.is_none() {
+                    return None;
+                }
+                Some((name.clone(), source))
+            })
+            .collect()
+    }
+
+    fn first_icons(names: &[String]) -> (TrayPngs, Anchors) {
+        let mut initial = TrayPngs::new();
+        let mut anchors = Anchors::new();
+        let Ok(encoder) = JpegEncoder::new() else {
+            return (initial, anchors);
+        };
+        let _apt = Apartment::open().ok();
+        for (name, source) in Self::tray_sources(&names[..names.len().min(16)]) {
+            let Some(image) = source
+                .path
+                .as_deref()
+                .and_then(executable_icon)
+                .or_else(|| source.item.as_deref().and_then(package_icon))
+            else {
+                continue;
+            };
+            let small = image.small.clone();
+            let versions = badge_sizes(&encoder, image, EDGE, 32);
+            if !versions.is_empty() {
+                anchors.insert(
+                    name.clone(),
+                    TrayAnchor {
+                        source,
+                        reference: small,
+                    },
+                );
+                initial.insert(name, versions);
             }
         }
-        result
+        (initial, anchors)
     }
 
     pub(super) fn icons(&mut self, names: &[String]) -> TrayPngs {
-        let Ok(encoder) = JpegEncoder::new() else {
-            return TrayPngs::new();
-        };
-        let _apt = Apartment::open().ok();
-        self.sources(&names[..names.len().min(16)], Duration::from_millis(2))
-            .into_iter()
-            .filter_map(|(name, source)| {
-                let key = source.path.as_ref().or(source.item.as_ref())?;
-                let images = self.small.entry(key.clone()).or_insert_with(|| {
-                    let image = source
-                        .path
-                        .as_deref()
-                        .and_then(executable_icon)
-                        .or_else(|| source.item.as_deref().and_then(package_icon));
-                    image.map_or_else(Vec::new, |a| badge_sizes(&encoder, a, EDGE, 32))
-                });
-                (!images.is_empty()).then(|| (name, images.clone()))
-            })
-            .collect()
+        Self::first_icons(names).0
     }
 }
 
@@ -1629,7 +1767,7 @@ fn startup_image(command: &str) -> Option<Vec<u16>> {
     registered_exe(image)
 }
 
-fn registered_startup_exe(label: &str) -> Option<Vec<u16>> {
+fn registered_startup_exe(label: &str) -> Result<Option<Vec<u16>>, ()> {
     let key = exact_label(label);
     let run: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
         .encode_utf16()
@@ -1641,7 +1779,7 @@ fn registered_startup_exe(label: &str) -> Option<Vec<u16>> {
         let mut data = [0u16; 1024];
         let mut length = size_of_val(&data) as u32;
         // REG_SZ or REG_EXPAND_SZ, read registration only.
-        if unsafe {
+        let status = unsafe {
             RegGetValueW(
                 hive as i32 as isize,
                 run.as_ptr(),
@@ -1651,9 +1789,11 @@ fn registered_startup_exe(label: &str) -> Option<Vec<u16>> {
                 data.as_mut_ptr().cast(),
                 &mut length,
             )
-        } != 0
-        {
-            continue;
+        };
+        match status {
+            0 => {}
+            2 | 3 => continue, // Missing value or Run key.
+            _ => return Err(()),
         }
         let end = data
             .iter()
@@ -1664,7 +1804,7 @@ fn registered_startup_exe(label: &str) -> Option<Vec<u16>> {
             .as_deref()
             .and_then(startup_image)
         else {
-            continue;
+            return Err(());
         };
         let image = String::from_utf16_lossy(&path[..path.len() - 1]);
         let stem = std::path::Path::new(&image)
@@ -1676,14 +1816,16 @@ fn registered_startup_exe(label: &str) -> Option<Vec<u16>> {
                 .iter()
                 .any(|name| exact_label(name) == key)
         {
-            continue;
+            return Err(());
         }
-        if unique.as_ref().is_some_and(|previous| previous != &path) {
-            return None;
+        if unique.as_ref().is_some_and(|previous: &Vec<u16>| {
+            wide_text(previous).map(|p| p.to_lowercase()) != Some(image.to_lowercase())
+        }) {
+            return Err(());
         }
         unique = Some(path);
     }
-    unique
+    Ok(unique)
 }
 
 #[link(name = "ole32")]
@@ -1726,7 +1868,7 @@ fn shell_object(call: impl FnOnce(*mut Raw) -> Hr) -> Option<Com> {
 /// Shell.Application's AppsFolder entries include registered classic
 /// executables whose elevated processes reject ordinary process queries.
 // Cache only read-only Shell registrations, never the outcome of a match.
-// Fast icon calls can warm the cache without waiting on a Shell extension.
+// Share the registration snapshot across the identity and icon passes only briefly.
 fn registered_apps(wait: Duration) -> std::sync::Arc<Vec<(String, String)>> {
     type Entries = std::sync::Arc<Vec<(String, String)>>;
     static TX: OnceLock<Option<mpsc::SyncSender<mpsc::Sender<Entries>>>> = OnceLock::new();
@@ -1740,7 +1882,7 @@ fn registered_apps(wait: Duration) -> std::sync::Arc<Vec<(String, String)>> {
                 for reply in rx {
                     if Instant::now() >= until {
                         cached = Entries::new(installed_apps().unwrap_or_default());
-                        until = Instant::now() + Duration::from_secs(30);
+                        until = Instant::now() + Duration::from_secs(2);
                     }
                     let _ = reply.send(cached.clone());
                 }
@@ -1777,11 +1919,11 @@ fn installed_apps() -> Option<Vec<(String, String)>> {
     let folder = folder?;
     let items = shell_object(|out| unsafe { com!(folder.raw(),11,(*mut Raw)->Hr,out) })?;
     let mut count = 0;
-    if unsafe { com!(items.raw(),7,(*mut i32)->Hr,&mut count) } < 0 {
+    if unsafe { com!(items.raw(),7,(*mut i32)->Hr,&mut count) } < 0 || !(1..=4096).contains(&count) {
         return None;
     }
     Some(
-        (0..count.min(4096))
+        (0..count)
             .filter_map(|index| {
                 // FolderItems::Item takes a VT_I4 index. FolderItem::Name/Path are BSTRs.
                 let variant = Variant {
@@ -1969,6 +2111,121 @@ pub fn window_details(windows: Vec<WindowId>) -> Vec<WindowDetails> {
 mod tests {
     use super::*;
 
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn registration_conflict_cannot_lend_a_running_icon_or_identity() {
+        let mut index = RunningArtwork::default();
+        let path = r"c:\appa\app.exe";
+        associate(&mut index.paths, "tray-exe:app".into(), &wide(path));
+        let resolve = |index: &RunningArtwork, id: &str| {
+            index.resolve(&["App".into()], &[("App".into(), id.into())], |_| Ok(None))
+        };
+        assert!(resolve(&index, r"d:\appb\app.exe").is_empty());
+        assert!(resolve(&index, "Other_123456789abcd!App").is_empty());
+        assert_eq!(resolve(&index, path)["App"].exe().as_deref(), Some(path));
+        associate(
+            &mut index.packages,
+            path.into(),
+            &app_item(&wide("Example_123456789abcd!App")).unwrap(),
+        );
+        assert!(resolve(&index, "Example_123456789abcd!Second").is_empty());
+        assert!(resolve(&index, "Other_123456789abcd!App").is_empty());
+        assert!(resolve(&index, "Example_123456789abcd!App").contains_key("App"));
+        assert!(index.resolve(&["App".into()], &[], |_| Ok(None)).is_empty());
+    }
+
+    #[test]
+    fn conflicting_startup_and_installed_paths_do_not_resolve() {
+        let mut index = RunningArtwork::default();
+        let a = r"c:\appa\widget.exe";
+        let b = r"d:\appb\widget.exe";
+        associate(&mut index.paths, "tray-exe:widget".into(), &wide(a));
+        let names = ["Widget".into()];
+        let entries = [("Widget".into(), a.into()), ("Widget".into(), b.into())];
+        assert!(index.resolve(&names, &entries, |_| Ok(None)).is_empty());
+        assert!(index
+            .resolve(&names, &entries[..1], |_| Ok(Some(wide(b))))
+            .is_empty());
+        assert!(index.resolve(&names, &entries[..1], |_| Err(())).is_empty());
+        let other_label = [("Widget".into(), a.into()), ("Other".into(), b.into())];
+        assert!(index.resolve(&names, &other_label, |_| Ok(None)).is_empty());
+        let unrelated = [("Unrelated".into(), "Example_123456789abcd!Main".into())];
+        assert!(index.resolve(&names, &unrelated, |_| Ok(None)).is_empty());
+        let confirmed = index.resolve(&names, &entries[..1], |_| Ok(Some(wide(a))));
+        assert_eq!(confirmed["Widget"].exe().as_deref(), Some(a));
+        for host in ["python", "electron", "host"] {
+            assert!(!RunningArtwork::is_tray_executable(&format!(
+                r"c:\appa\{host}.exe"
+            )));
+        }
+    }
+
+    #[test]
+    fn async_upgrade_cannot_replace_first_icon_from_a_different_source() {
+        let encoder = JpegEncoder::new().unwrap();
+        let source = |path: &str| TraySource {
+            path: Some(wide(path)),
+            item: None,
+        };
+        let a = source(r"c:\appa\app.exe");
+        let b = source(r"d:\appb\app.exe");
+        let art = |edge| Artwork::raster(edge, [8, 32, 80, 255].repeat(edge * edge));
+        let small = art(32);
+        let first = Anchors::from([(
+            "App".into(),
+            TrayAnchor {
+                source: a.clone(),
+                reference: small.small.clone(),
+            },
+        )]);
+        assert_eq!(badge_sizes(&encoder, small, EDGE, 32)[0][19], 32);
+        let upgrade = |src| {
+            let (reply, rx) = mpsc::channel();
+            let anchors = first.clone();
+            let worker = std::thread::spawn(move || {
+                let encoder = JpegEncoder::new().unwrap();
+                let current = Sources::from([("App".into(), src)]);
+                reply
+                    .send(upgraded_pngs(&anchors, current, &encoder, |_| {
+                        Some(art(128))
+                    }))
+                    .unwrap();
+            });
+            let images = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            worker.join().unwrap();
+            images
+        };
+        let same = upgrade(a.clone());
+        assert_eq!(same["App"][0][19], 128);
+        assert_eq!(same["App"][0][25], 6);
+        assert!(upgrade(b).is_empty());
+        let mut different_package = a.clone();
+        different_package.item = app_item(&wide("Other_123456789abcd!App"));
+        assert!(upgrade(different_package).is_empty());
+        let same_sources = Sources::from([("App".into(), a)]);
+        for edge in [32, 64, 96, 128] {
+            let images = upgraded_pngs(&first, same_sources.clone(), &encoder, |_| Some(art(edge)));
+            if edge == 32 {
+                assert!(images.is_empty());
+            } else {
+                assert_eq!(images["App"][0][19] as usize, edge);
+            }
+        }
+        assert!(
+            upgraded_pngs(&first, same_sources, &encoder, |_| Some(Artwork::raster(
+                128,
+                vec![255; 128 * 128 * 4]
+            )))
+            .is_empty()
+        );
+        assert!(upgraded_pngs(&first, Sources::new(), &encoder, |_| panic!()).is_empty());
+        let (initial, receiver) = RunningArtwork::tray_upgrades(&[]);
+        assert!(initial.is_empty() && receiver.is_none());
+    }
+
     #[test]
     fn tray_upgrade_requires_matching_art_and_keeps_only_hd_sizes() {
         let encoder = JpegEncoder::new().unwrap();
@@ -1986,7 +2243,7 @@ mod tests {
         assert!(badge_sizes(&encoder, solid(128, 12), EDGE, 32)
             .iter()
             .all(|png| png[19] <= 32));
-        assert!(TraySource::default().high(&encoder).is_none());
+        assert!(TraySource::default().high().is_none());
         assert!(badge_pngs(&encoder, Artwork::raster(128, vec![0; 128 * 128 * 4])).is_empty());
     }
 
@@ -2015,28 +2272,32 @@ mod tests {
         associate(&mut index.paths, "tray-exe:example".into(), &wide(path));
         let app = app_item(&wide("Example_123456789abcd!App")).unwrap();
         associate(&mut index.packages, path.into(), &app);
-        let app = index
-            .sources(&names, Duration::ZERO)
-            .remove("Example")
-            .unwrap();
+        let resolve = |index: &RunningArtwork| {
+            index.resolve(
+                &names,
+                &[("Example".into(), "Example_123456789abcd!App".into())],
+                |_| Ok(None),
+            )
+        };
+        let app = resolve(&index).remove("Example").unwrap();
         assert_eq!(app.aumid().as_deref(), Some("example_123456789abcd!app"));
         assert_eq!(app.exe().as_deref(), Some(path));
         let second = app_item(&wide("Example_123456789abcd!Second")).unwrap();
         associate(&mut index.packages, path.into(), &second);
-        assert!(index.sources(&names, Duration::ZERO).is_empty());
+        assert!(resolve(&index).is_empty());
         index.packages.clear();
         associate(
             &mut index.paths,
             "tray-product:example".into(),
             &wide(r"c:\other\app.exe"),
         );
-        assert!(index.sources(&names, Duration::ZERO).is_empty());
+        assert!(resolve(&index).is_empty());
         associate(
             &mut index.paths,
             "tray-exe:example".into(),
             &wide(r"c:\other\example.exe"),
         );
-        assert!(index.sources(&names, Duration::ZERO).is_empty());
+        assert!(resolve(&index).is_empty());
         assert!(RunningArtwork::window_source(WindowId {
             hwnd: 1,
             pid: 0,

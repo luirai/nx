@@ -261,6 +261,10 @@ fn represented(tray: &CatalogueIdentity, shown: &[CatalogueIdentity]) -> bool {
     if !path.ends_with(".exe") || path.as_bytes().get(1..3) != Some(b":\\") {
         return false;
     }
+    #[cfg(windows)]
+    if !nx_win::in_process::RunningArtwork::is_tray_executable(path) {
+        return false;
+    }
     let mut matches = shown.iter().filter(|row| row.exe.as_deref() == Some(path));
     let Some(first) = matches.next() else {
         return false;
@@ -957,6 +961,21 @@ mod tests {
 
     fn identity(id: Option<&str>, path: &str) -> CatalogueIdentity {
         CatalogueIdentity::new(id.map(str::to_owned), Some(path.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn shared_host_or_conflicting_package_does_not_remove_an_independent_tray() {
+        let host = identity(None, r"c:\appa\electron.exe");
+        let other = identity(None, r"d:\appb\electron.exe");
+        assert!(!represented(&other, &[host.clone()]));
+        #[cfg(windows)]
+        assert!(!represented(&host, &[host.clone()]));
+        let a = identity(Some("appa_123456789abcd!app"), r"c:\appa\app.exe");
+        let b = identity(Some("appb_123456789abcd!app"), r"c:\appa\app.exe");
+        assert!(!represented(&b, &[a.clone()]));
+        assert!(represented(&a, &[a.clone()]));
+        let plain = identity(None, r"d:\appb\app.exe");
+        assert!(represented(&plain, &[plain.clone()]));
     }
 
     #[test]
