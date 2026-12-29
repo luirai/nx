@@ -1600,15 +1600,15 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     let root = repo_root();
     let record = (
         PRODUCT_VERSION,
-        env!("NX_RELEASE_EPOCH"),
-        env!("NX_BUILD_NUMBER"),
+        env!("NX_RELEASE_EPOCH").parse::<u32>().unwrap(),
+        env!("NX_BUILD_NUMBER").parse::<u32>().unwrap(),
     );
     assert_eq!(
         record,
         if option_env!("NX_BRIDGE").is_some() {
-            ("2.4.6", "1", "246")
+            ("2.4.6", 1, 246)
         } else {
-            ("0.1.7", "2", "8")
+            (env!("CARGO_PKG_VERSION"), 2, 8)
         }
     );
 

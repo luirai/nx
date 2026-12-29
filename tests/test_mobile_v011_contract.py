@@ -1,10 +1,13 @@
-"""Static contracts for the nx v0.1.7 phone remote release."""
+"""Static contracts for the nx phone remote release."""
+import json
 from pathlib import Path
 import re
 import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = json.loads((ROOT / 'version.json').read_bytes())['version']
+PREVIEW = f'ChatGPTnx-v{VERSION}.html'
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools'))
 
@@ -17,23 +20,22 @@ class MobileV011Contracts(unittest.TestCase):
     def test_release_identity_is_synchronized_everywhere(self):
         from nx.version import APP_VERSION
         from desktop_version import DESKTOP_VERSION
-        self.assertEqual(APP_VERSION, '0.1.7')
-        self.assertEqual(DESKTOP_VERSION, '0.1.7')
+        self.assertEqual(APP_VERSION, VERSION)
+        self.assertEqual(DESKTOP_VERSION, VERSION)
         cargo = read('rust/crates/nx-desktop/Cargo.toml')
-        self.assertIn('version = "0.1.7"', cargo)
+        self.assertIn(f'version = "{VERSION}"', cargo)
         workspace = read('rust/Cargo.toml')
-        self.assertIn('version = "0.1.7"', workspace)
+        self.assertIn(f'version = "{VERSION}"', workspace)
         build = read('rust/crates/nx-desktop/build.rs')
         self.assertIn('Ok("1") => ("2.4.6".to_owned(), 1, 246)', build)
         self.assertIn('(env::var("CARGO_PKG_VERSION").unwrap(), 2, 8)', build)
-        self.assertIn('<span id="mobileVersion">v0.1.7</span>', read('src/ui/remote-mobile/index.html'))
-        self.assertIn('return "0.1.7"', read('src/ui/demo.js'))
-        self.assertIn('## 0.1.7', read('CHANGELOG.md'))
-        self.assertTrue((ROOT / 'ChatGPTnx-v0.1.7.html').is_file())
-        self.assertFalse((ROOT / 'ChatGPTnx-v0.1.1.html').exists())
-        self.assertIn('ChatGPTnx-v0.1.7.html', read('preview.cmd'))
+        self.assertIn(f'<span id="mobileVersion">v{VERSION}</span>', read('src/ui/remote-mobile/index.html'))
+        self.assertIn(f'return "{VERSION}"', read('src/ui/demo.js'))
+        self.assertIn(f'## v{VERSION}', read('CHANGELOG.md'))
+        self.assertEqual(list(ROOT.glob('ChatGPTnx-v*.html')), [ROOT / PREVIEW])
+        self.assertIn(PREVIEW, read('preview.cmd'))
         contract = read('rust/crates/nx-desktop/tests/bridge_contract.rs')
-        self.assertIn('("0.1.7", "2", "8")', contract)
+        self.assertIn('(env!("CARGO_PKG_VERSION"), 2, 8)', contract)
 
     def test_mobile_asset_pins_match_all_three_implementations(self):
         import sync_mobile_assets as sync
@@ -50,9 +52,9 @@ class MobileV011Contracts(unittest.TestCase):
 
     def test_offline_explorer_matches_current_version_and_digest(self):
         from build import ui_source_digest
-        html = read('ChatGPTnx-v0.1.7.html')
+        html = read(PREVIEW)
         self.assertIn('const sourceDigest="' + ui_source_digest() + '"', html)
-        self.assertIn('0.1.7', html)
+        self.assertIn(VERSION, html)
         self.assertIn('请刷新后重新扫码', html)
 
     def test_scan_pairing_defaults_to_camera_and_keeps_one_minimal_sheet(self):
@@ -112,7 +114,10 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('#bar #quickBar {', css)
         self.assertIn("inset: var(--arc-top) calc(var(--arc-inline) + var(--arc-size) + 4px) auto var(--arc-inline);", css)
         self.assertIn('#bar[data-rail] #seamFiles', css)
-        self.assertIn('#bar[data-rail] #seamMouth', css)
+        rail = '#screen:has(#bar[data-rail]) #island'
+        self.assertIn(rail + ' {\n  opacity: 0 !important;\n  pointer-events: none !important;', css)
+        self.assertIn(rail + ' * {pointer-events:none!important}', css)
+        self.assertEqual(read('src/ui/remote-mobile/index.html').count('id="island"'), 1)
         self.assertIn("$('#bar').toggleAttribute('data-rail',barRail)", window)
         self.assertIn("clipPath:'inset(0 0 0 100%)',transform:'translateX(18px)'", window)
         self.assertIn("clipPath:'inset(0 100% 0 0)'", window)
@@ -123,9 +128,9 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('#island[data-peel-left] {', css)
         self.assertIn('translate: -50% 0;', css)
         self.assertIn('inset 0 0 0 1px color-mix(in srgb, var(--bar-label) 26%, transparent)', css)
-        self.assertIn('const peelSide=writing&&isHorizontalSplit($(\'#work\'));', surface)
-        self.assertIn("island.toggleAttribute('data-peel-left',peelSide);", surface)
-        self.assertIn('const center=stageRect.left+stageRect.width/2;', surface)
+        self.assertIn('const wide=landing?landscape.matches:isHorizontalSplit(work);', surface)
+        self.assertIn("island.toggleAttribute('data-peel-left',writing&&wide);", surface)
+        self.assertIn('const stage=box(stageNode),x=mid(stage);', surface)
 
     def test_landscape_hand_and_touch_split_and_fullscreen_controls_exist(self):
         css = read('src/ui/remote-mobile/mobile.css')

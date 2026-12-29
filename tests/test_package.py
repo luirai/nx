@@ -131,7 +131,7 @@ class PackageTests(unittest.TestCase):
                 for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','src/nx/settings.py',
                              'src/nx/quota_policy.py','src/ui/runtime.js',
                              'src/ui/views/settings.js','tests/runtime_checks.cjs',
-                             'contracts/routes.json','tests/fixtures/remote_cut2_vectors.json',
+                             'version.json','contracts/routes.json','tests/fixtures/remote_cut2_vectors.json',
                              'tests/remote_routes_contract.mjs','src/ui/remote-mobile/manifest.webmanifest',
                              'tests/remote_wss_player.mjs',
                              'tests/ui_refactor_checks.py','tools/browser_session.py',

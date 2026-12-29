@@ -17,6 +17,14 @@ jobs:
           cache-dependency-path: requirements.txt
       # tools/check_build_dependencies.py imports packaging directly.
       - run: python -m pip install -r requirements.txt packaging
+      - name: Verify mobile assets and offline preview
+        run: python -B tools/sync_mobile_assets.py --check
+      - name: Run standalone release and remote contracts
+        env:
+          PYTHONPATH: src:tests:tools
+        run: >-
+          python -B -m unittest test_release_sync test_remote_contract_baseline
+          test_release_set test_mobile_v011_contract
       # See docs/test-baseline-2026-12-28.md for each omitted file and reason.
       # These five modules need no Windows desktop, pywin32 or browser.
       - name: Run portable unit tests
