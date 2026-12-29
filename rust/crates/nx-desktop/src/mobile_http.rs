@@ -931,6 +931,15 @@ fn upgrade(
         route.origin
     };
     let Some(auth) = mobile.reserve_channel(route.mode, scope, secret, name, now) else {
+        mobile.expire(now);
+        if !mobile.available()
+            && mobile
+                .sessions
+                .get(&sha256(secret.as_bytes()))
+                .is_some_and(|row| row.mode == route.mode && row.scope == scope)
+        {
+            return Response::locked();
+        }
         return Response::error(403);
     };
     let initial = (name == "control").then(|| control_list(mobile, desktop, now, &auth));
@@ -1458,20 +1467,6 @@ impl Mobile {
 
     pub(crate) fn enforce_screen_gate(&mut self) {
         self.screen_gate = true;
-    }
-
-    pub(crate) fn locked_relay_query(&mut self, slot: &str, secret: &str, now: u64) -> Response {
-        self.expire(now);
-        if self.enabled
-            && self
-                .sessions
-                .get(&sha256(secret.as_bytes()))
-                .is_some_and(|row| row.mode == Mode::Relay && row.scope == slot)
-        {
-            Response::locked()
-        } else {
-            Response::error(403)
-        }
     }
 
     pub(crate) fn available(&self) -> bool {
@@ -2357,22 +2352,27 @@ pub(crate) fn dispatch_with_slot(
     now: u64,
     slot: Option<&crate::relay_client::Slot>,
 ) -> Response {
+    dispatch_on_carrier(mobile, desktop, input, now, slot, true)
+}
+
+pub(crate) fn dispatch_on_carrier(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    input: Dispatch<'_>,
+    now: u64,
+    slot: Option<&crate::relay_client::Slot>,
+    carrier_available: bool,
+) -> Response {
     let Some(post) = endpoint(input.path) else {
         return Response::error(404);
     };
     if post != input.post {
         return Response::error(405);
     }
-    let available = mobile.available();
+    let available = carrier_available && mobile.available();
     if !available && (input.path == "/v2/pair" || (!mobile.enabled && input.path == "/v2/session"))
     {
-        return Response::error(503);
-    }
-    if !available
-        && input.path != "/v2/session"
-        && (!mobile.enabled || post || matches!(input.path, "/v2/control" | "/v2/frames"))
-    {
-        return Response::error(403);
+        return Response::locked();
     }
     mobile.expire(now);
     if input.path == "/v2/pair" {
@@ -2423,7 +2423,7 @@ pub(crate) fn direct_request(
     now: u64,
 ) -> Response {
     mobile.expire(now);
-    if !mobile.available() || !auth.live() || !auth.write || !auth.verify(msg) {
+    if !auth.live() || !auth.write || !auth.verify(msg) {
         return Response::error(403);
     }
     let Some(key) = mobile.sessions.iter().find_map(|(key, s)| {
@@ -2455,7 +2455,7 @@ pub(crate) fn direct_request(
         ua: "",
         data: msg.get("body").unwrap_or(&Json::Null),
     };
-    dispatch_authenticated(mobile, desktop, input, now, key, true)
+    dispatch_authenticated(mobile, desktop, input, now, key, mobile.available())
 }
 
 fn dispatch_authenticated(
@@ -2479,9 +2479,6 @@ fn dispatch_authenticated(
         }
         return Response::error(403);
     };
-    if !available {
-        return Response::locked();
-    }
     let permitted = if input.path == ledger::PATH {
         session.ledger
     } else {
@@ -2494,6 +2491,11 @@ fn dispatch_authenticated(
                 .is_some_and(|csrf| equal(csrf.as_bytes(), session.csrf.as_bytes())))
     {
         return Response::error(403);
+    }
+    // A valid paired request remains authorized while the desktop is locked.
+    // Never execute writes, renew the session, or issue a challenge here.
+    if !available {
+        return Response::locked();
     }
     session.seen = now;
     match input.path {

@@ -50,19 +50,36 @@ def exercise(browser, left):
             page.evaluate("async()=>feed(await records({id:43,epoch:1,shape:[1200,800]}))")
             page.wait_for_timeout(350)
         if left:
-            probe=page.evaluate("""() => {
-              const top=bar.getBoundingClientRect().top, bottom=work.getBoundingClientRect().bottom;
-              return [[3,top+6],[387,top+6],[4,bottom-10],[386,bottom-10],[154,bottom-5]];
-            }""")
-            for x,y in probe:
-                before=page.evaluate("commands.filter(m=>m.type==='tap').length")
-                page.mouse.click(x,y)
-                page.wait_for_timeout(110)
-                assert page.evaluate("commands.filter(m=>m.type==='tap').length")==before+1,(x,y,page.evaluate("([x,y])=>document.elementFromPoint(x,y).id",[x,y]))
             cdp=context.new_cdp_session(page)
             def touch(kind,*points):
                 cdp.send('Input.dispatchTouchEvent',dict(type='touch'+kind,touchPoints=[
                     dict(x=x,y=y,id=i) for i,(x,y) in enumerate(points)]))
+            # Chrome can retarget touches below #pick to the nearby button.
+            assert page.locator('#pick').bounding_box()['y'] < 839
+            assert page.evaluate('pick.getBoundingClientRect().bottom < 839')
+            start=page.evaluate('commands.length')
+            touch('Start',(154,839))
+            for y in [828,817,805]:
+                touch('Move',(154,y))
+            touch('End')
+            page.wait_for_timeout(160)
+            movement=page.evaluate("i=>commands.slice(i).map(m=>m.type)",start)
+            start=page.evaluate('commands.length')
+            touch('Start',(154,839))
+            touch('End')
+            page.wait_for_timeout(250)
+            tap=page.evaluate("i=>commands.slice(i).map(m=>m.type)",start)
+            assert 'move' in movement and 'windows' not in movement and tap.count('tap')==1 and 'windows' not in tap,(movement,tap)
+            probe=page.evaluate("""() => {
+              const top=bar.getBoundingClientRect().top, bottom=work.getBoundingClientRect().bottom;
+              return [[3,top+6],[387,top+6],[4,bottom-10],[386,bottom-10]];
+            }""")
+            for x,y in probe:
+                before=page.evaluate("commands.filter(m=>m.type==='tap').length")
+                touch('Start',(x,y))
+                touch('End')
+                page.wait_for_timeout(150)
+                assert page.evaluate("commands.filter(m=>m.type==='tap').length")==before+1,(x,y,page.evaluate("([x,y])=>document.elementFromPoint(x,y).id",[x,y]))
             touch('Start',(110,510),(210,510))
             touch('End')
             page.wait_for_function("()=>commands.some(m=>m.type==='tap'&&m.value==='right')")
@@ -107,6 +124,11 @@ def exercise(browser, left):
         page.evaluate("window.dispatchEvent(new Event('blur'))")
         page.mouse.up()
         assert page.evaluate('resizeCommands().length===2')
+        if left:
+            # A subsequent real hit must still reach the picker.
+            before=page.evaluate("commands.length")
+            page.locator('#pick').tap()
+            page.wait_for_function("i=>commands.slice(i).some(m=>m.type==='windows')",arg=before)
         assert not errors,errors
     except Exception:
         print('errors',errors, page.evaluate("commands.slice(-6)"))

@@ -339,6 +339,26 @@ fn remove_verified(path: &Path, image: &Image) -> Result<()> {
     Ok(())
 }
 
+fn restored(root: &Path, j: &Journal, d: &impl Desktop) -> Result<()> {
+    require(j.touched == 0 && !j.undo_failed)?;
+    let exe = j.old.verify(root)?;
+    d.check_security(&exe)?;
+    for change in &j.entries {
+        require(d.read(&change.key)? == change.before)?;
+    }
+    Ok(())
+}
+
+// One bounded launch per invocation. A timeout consumes that attempt, never
+// the right to try again after the user starts the verified installation.
+fn restart_restored(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<()> {
+    restored(root, j, d)?;
+    j.restart_attempts = j.restart_attempts.saturating_add(1);
+    j.step(root, Phase::Restart)?;
+    d.restart(root, j)?;
+    j.step(root, Phase::RolledBack)
+}
+
 fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome> {
     let installed = j.committed(root)?;
     let old = root.join(&j.old.name);
@@ -353,6 +373,10 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
             remove_verified(&old, &j.old.image)?;
         }
         j.step(root, Phase::Retired)?;
+    } else if j.phase == Phase::Restart {
+        // No more compensation is owed. Never overwrite a file or entry that
+        // changed between launch attempts.
+        restart_restored(root, j, d)?;
     } else if !matches!(j.phase, Phase::RolledBack | Phase::Disarm | Phase::Done) {
         d.stop()?;
         persist(&root.join(".nx-update/rejected.json"), &j.next.image.hash)?;
@@ -387,17 +411,7 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
             fs::remove_file(&temp)?;
         }
         j.step(root, Phase::Restored)?;
-        require(!j.undo_failed)?;
-        require(j.restart_attempts < 3)?;
-        if j.restart_attempts > 0 {
-            for c in &j.entries {
-                require(d.read(&c.key)? == c.before)?;
-            }
-        }
-        j.restart_attempts += 1;
-        j.step(root, Phase::Restart)?;
-        d.restart(root, j)?;
-        j.step(root, Phase::RolledBack)?;
+        restart_restored(root, j, d)?;
     }
     health::discard(root, j)?;
     j.step(root, Phase::Disarm)?;
@@ -417,13 +431,10 @@ fn finish(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
         Err(e)
             if j.phase == Phase::Restart
                 && e.kind() == std::io::ErrorKind::TimedOut
-                && j.restart_attempts < 3
-                && j.touched == 0
-                && !j.undo_failed
-                && j.old.verify(root).is_ok() =>
+                && restored(root, j, d).is_ok() =>
         {
             // Keep the persisted Restart marker. Startup invokes the locked rescue helper.
-            Ok(Outcome::RecoveryNeeded)
+            Ok(Outcome::RestartPending)
         }
         Err(_) => {
             j.step(root, Phase::RecoveryNeeded)?;
@@ -459,16 +470,25 @@ pub(super) fn apply(t: &Transaction, raw: &[u8], mut j: Journal) -> Result<Outco
         )
     })();
     if result.is_err() && !root.join(JOURNAL).try_exists()? {
-        if j.old.verify(root).is_err() || d.restart(root, &j).is_err() {
-            j.step(root, Phase::RecoveryNeeded)?;
-            return Ok(Outcome::RecoveryNeeded);
+        match j.old.verify(root).and_then(|_| d.restart(root, &j)) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut && restored(root, &j, &d).is_ok() =>
+            {
+                // Nothing was published or armed. The original launch path is intact.
+                return Ok(Outcome::RestartPending);
+            }
+            Err(_) => {
+                j.step(root, Phase::RecoveryNeeded)?;
+                return Ok(Outcome::RecoveryNeeded);
+            }
         }
         let _ = remove_verified(&j.rescue(root), &j.old.image);
         let _ = maintenance::clean_batch(&t.batch, false);
         return Ok(Outcome::RolledBack);
     }
     let outcome = finish(root, &mut j, &mut d)?;
-    if outcome != Outcome::RecoveryNeeded {
+    if matches!(outcome, Outcome::Installed | Outcome::RolledBack) {
         let _ = maintenance::clean_batch(&t.batch, false);
     }
     Ok(outcome)
@@ -508,7 +528,7 @@ pub fn recover(worker: &Path, token: &str) -> Result<()> {
     let mut d = windows::System::default();
     let committed = j.committed(root)?;
     let result = finish(root, &mut j, &mut d)?;
-    require(result != Outcome::RecoveryNeeded)?;
+    require(matches!(result, Outcome::Installed | Outcome::RolledBack))?;
     if committed {
         let exe = j.next.verify(root)?;
         windows::security(&exe)?;

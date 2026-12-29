@@ -549,12 +549,13 @@ mod tests {
             assert_eq!(fixture.call(user, csrf, start("test.txt", 1)).code, 403);
         }
         fixture.mobile.test_locked = true;
+        let locked = fixture.call(Some("owner"), "csrf", start("test.txt", 1));
+        assert_eq!(locked.code, 503);
         assert_eq!(
-            fixture
-                .call(Some("owner"), "csrf", start("test.txt", 1))
-                .code,
-            403
+            Json::parse_bytes(&locked.body).unwrap().str_at("reason"),
+            Some("screen_locked")
         );
+        assert_eq!(fixture.call(Some("owner"), "wrong", start("test.txt", 1)).code, 403);
         assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
     }
 

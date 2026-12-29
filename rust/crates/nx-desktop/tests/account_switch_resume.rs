@@ -905,7 +905,13 @@ fn switch_rejects_different_identity_and_restores_origin_after_desktop_stops() {
 
 #[test]
 fn b1_crash_recovery_is_once_only() {
-    for stage in ["live_replaced", "desktop_restart", "committed"] {
+    for (stage, conflict) in [
+        ("live_replaced", false),
+        ("desktop_restart", false),
+        ("commit_pending", false),
+        ("commit_pending", true),
+        ("committed", false),
+    ] {
         let f = build_fixture(stage, true, false);
         let io = HookIo::new();
         io.fail_journal_stage(&format!("crash:{stage}"));
@@ -925,6 +931,23 @@ fn b1_crash_recovery_is_once_only() {
             ..Ports::headless()
         })
         .with_store(f.store.clone());
+        if conflict {
+            let path = f.store.data_dir().join("continuation.json");
+            let raw = fs::read(&path).unwrap();
+            let mut changed = Json::parse_bytes(&raw).unwrap();
+            changed.set("switches", Json::Array(vec![Json::Null]));
+            fs::write(&path, changed.to_bytes().unwrap()).unwrap();
+            assert_eq!(
+                service
+                    .dispatch("recover_switch", &[])
+                    .unwrap()
+                    .bool_at("ok"),
+                Some(false)
+            );
+            assert!(service.remote_input_paused());
+            assert_eq!(read_journal(&f.store).unwrap().str_at("stage"), Some(stage));
+            fs::write(&path, &raw).unwrap();
+        }
         for _ in 0..2 {
             assert_eq!(
                 service

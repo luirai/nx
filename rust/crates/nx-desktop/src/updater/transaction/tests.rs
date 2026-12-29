@@ -224,6 +224,44 @@ impl Fixture {
 }
 
 #[test]
+fn b1_three_timeouts_do_not_bar_a_healthy_fourth_launch() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let (mut j, mut d) = f.prepare("nx.exe", identity("0.1.0", 2, 1), 2);
+    d.fail = true;
+    assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
+    d.timeout = true;
+    for attempt in 1..=3 {
+        assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RestartPending);
+        j = Journal::read(root).unwrap();
+        assert_eq!(d.restarts, attempt);
+        assert_eq!(j.touched, 0);
+        j.old.verify(root).unwrap();
+        assert_ne!(j.phase, Phase::RecoveryNeeded, "timeout {attempt}");
+    }
+    d.timeout = false;
+    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RolledBack);
+    assert_eq!(d.restarts, 4);
+    f.verify(&d, &j);
+}
+
+#[test]
+fn b1_restart_timeout_does_not_authorize_replacing_changed_entries() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let (mut j, mut d) = f.prepare("nx.exe", identity("0.1.0", 2, 1), 2);
+    d.fail = true;
+    assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
+    d.timeout = true;
+    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RestartPending);
+    d.run = Some(text_value("external edit"));
+    d.timeout = false;
+    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RecoveryNeeded);
+    assert_eq!(d.restarts, 1);
+    assert_eq!(d.run, Some(text_value("external edit")));
+}
+
+#[test]
 fn b1_rollback_timeout_retries_and_undo_keeps_debt() {
     for denied in [false, true] {
         let f = Fixture::new();

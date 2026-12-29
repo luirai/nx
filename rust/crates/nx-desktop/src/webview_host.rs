@@ -175,6 +175,9 @@ pub trait WebViewHost {
     fn run_script(&mut self, script: &str) -> Result<(), WebViewError>;
     fn destroy(&mut self) -> Result<(), WebViewError>;
 
+    fn supports_panel_recovery(&self) -> bool {
+        true
+    }
     fn isolate_panel(&mut self) {
         let _ = self.destroy();
     }
@@ -455,6 +458,13 @@ pub struct WebViewRuntime<H: WebViewHost> {
     pending_promises: Vec<String>,
 }
 
+#[derive(Default)]
+struct PanelState {
+    degraded: bool,
+    repairs: u8,
+    handshake: Option<std::time::Instant>,
+}
+
 impl<H: WebViewHost> WebViewRuntime<H> {
     fn deliver(&mut self) -> Result<(), WebViewError> {
         self.deliver_mode(false)
@@ -485,84 +495,149 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         config: &WebViewConfig,
         acknowledge: Option<impl FnOnce(&mut H) -> std::io::Result<()>>,
     ) -> Result<i32, WebViewError> {
-        let outcome = (|| {
-            self.create(config)?;
-            let setup = self.bridge.service().setup_data();
-            self.navigate_desktop(setup.as_ref())?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while self.host.needs_handshake() {
-                if std::time::Instant::now() >= deadline || !self.host.pump()? {
+        let initial = self.begin_panel(config, false);
+        self.run_shell(config, initial, acknowledge)
+    }
+
+    fn begin_panel(
+        &mut self,
+        config: &WebViewConfig,
+        health: bool,
+    ) -> Result<PanelState, WebViewError> {
+        let mut state = PanelState::default();
+        if let Err(error) = self.create(config).and_then(|_| self.load_panel(health)) {
+            self.isolate_panel(&mut state, error)?;
+        }
+        Ok(state)
+    }
+
+    fn load_panel(&mut self, health: bool) -> Result<(), WebViewError> {
+        let setup = if health {
+            None
+        } else {
+            self.bridge.service().setup_data()
+        };
+        self.navigate_desktop(setup.as_ref())?;
+        Ok(())
+    }
+
+    fn isolate_panel(
+        &mut self,
+        state: &mut PanelState,
+        error: WebViewError,
+    ) -> Result<(), WebViewError> {
+        if !self.host.supports_panel_recovery()
+            || !matches!(
+                error.code,
+                "webview2_host" | "webview2_unavailable" | "bridge_timeout"
+            )
+        {
+            return Err(error);
+        }
+        if state.degraded {
+            state.repairs = (state.repairs + 1).min(2);
+        }
+        state.degraded = true;
+        state.handshake = None;
+        self.bridge.service_mut().set_panel_focus_visible(false);
+        self.bridge.service_mut().set_switch_notice_sink(None);
+        self.pending_promises.clear();
+        self.next_generation();
+        self.document = None;
+        self.host.isolate_panel();
+        Ok(())
+    }
+
+    // The initial handshake, update probe and resident service use one fault
+    // boundary. The native shell remains pumpable even without a renderer.
+    fn pump_panel(
+        &mut self,
+        state: &mut PanelState,
+        config: &WebViewConfig,
+        health: bool,
+    ) -> Result<bool, WebViewError> {
+        let step = (|| {
+            if !self
+                .host
+                .pump_with_remote(!health && self.bridge.service().remote_connected())?
+            {
+                return Ok(false);
+            }
+            if state.degraded {
+                if state.repairs >= 2 && self.host.retry_requested() {
+                    state.repairs = 0;
+                }
+                if state.repairs < 2 && self.host.rebuild_panel(config)? {
+                    state.repairs += 1;
+                    state.degraded = false;
+                    self.host_created = true;
+                    self.created_config = Some(config.clone());
+                    self.bridge
+                        .service_mut()
+                        .set_switch_notice_sink(self.host.switch_notice_sink());
+                    self.load_panel(health)?;
+                }
+            } else {
+                if health {
+                    self.deliver_mode(true)?;
+                } else {
+                    self.deliver()?;
+                }
+                if !self.host.needs_handshake() {
+                    state.repairs = 0;
+                    state.handshake = None;
+                } else if state
+                    .handshake
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs()
+                    >= 15
+                {
                     return Err(WebViewError::new(
                         "bridge_timeout",
-                        "Desktop panel handshake failed",
+                        "Panel handshake timed out",
                     ));
                 }
-                self.deliver()?;
             }
-            if let Some(acknowledge) = acknowledge {
-                acknowledge(self.host_mut())
-                    .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
+            Ok(true)
+        })();
+        match step {
+            Ok(running) => Ok(running),
+            Err(error) => {
+                self.isolate_panel(state, error)?;
+                Ok(true)
             }
-            self.poll_background();
-            let mut repairs = 0;
-            let mut degraded = false;
-            let mut handshake = None;
-            loop {
-                let step = (|| {
-                    if !self
-                        .host
-                        .pump_with_remote(self.bridge.service().remote_connected())?
-                    {
-                        return Ok(false);
+        }
+    }
+
+    fn run_activated(&mut self, state: PanelState) -> Result<i32, WebViewError> {
+        let config = self.created_config.clone().unwrap_or_default();
+        self.run_shell(
+            &config,
+            Ok(state),
+            None::<fn(&mut H) -> std::io::Result<()>>,
+        )
+    }
+
+    fn run_shell(
+        &mut self,
+        config: &WebViewConfig,
+        initial: Result<PanelState, WebViewError>,
+        mut acknowledge: Option<impl FnOnce(&mut H) -> std::io::Result<()>>,
+    ) -> Result<i32, WebViewError> {
+        let outcome = (|| {
+            let mut state = initial?;
+            while !self.bridge.service().is_quitting() {
+                if !state.degraded && !self.host.needs_handshake() {
+                    if let Some(ack) = acknowledge.take() {
+                        ack(self.host_mut())
+                            .map_err(|e| WebViewError::new("update_ack_failed", e.to_string()))?;
                     }
-                    if degraded {
-                        if repairs >= 2 && self.host.retry_requested() {
-                            repairs = 0;
-                        }
-                        if repairs < 2 && self.host.rebuild_panel(config)? {
-                            self.bridge
-                                .service_mut()
-                                .set_switch_notice_sink(self.host.switch_notice_sink());
-                            let setup = self.bridge.service().setup_data();
-                            self.navigate_desktop(setup.as_ref())?;
-                            handshake = Some(std::time::Instant::now());
-                            degraded = false;
-                        }
-                    } else {
-                        self.deliver()?;
-                        if !self.host.needs_handshake() {
-                            handshake = None;
-                            repairs = 0;
-                        } else if handshake.is_some_and(|since| since.elapsed().as_secs() >= 15) {
-                            return Err(WebViewError::new(
-                                "webview2_host",
-                                "Panel handshake timed out",
-                            ));
-                        }
-                    }
-                    Ok(true)
-                })();
-                match step {
-                    Ok(false) => break,
-                    Err(e) if e.code == "webview2_host" || degraded => {
-                        if degraded || handshake.take().is_some() {
-                            repairs += 1;
-                        }
-                        self.bridge.service_mut().set_panel_focus_visible(false);
-                        self.bridge.service_mut().set_switch_notice_sink(None);
-                        self.pending_promises.clear();
-                        self.next_generation();
-                        self.document = None;
-                        self.host.isolate_panel();
-                        degraded = true;
-                    }
-                    Err(e) => return Err(e),
-                    Ok(true) => {}
-                }
-                if self.bridge.service().is_quitting() {
-                    break;
                 }
                 self.poll_background();
+                if !self.pump_panel(&mut state, config, false)? {
+                    break;
+                }
             }
             Ok(())
         })();
@@ -886,6 +961,10 @@ pub struct DynamicWebView2Host {
     probe: WebView2Probe,
     #[cfg(windows)]
     panel: Option<native::Panel>,
+    // Until a controller is completely configured the HWND and tray stay
+    // here. A failed first creation must not drop the native message source.
+    #[cfg(windows)]
+    shell: Option<window::Window>,
     profile: Option<PathBuf>,
     blur_leases: BlurLeases,
 }
@@ -907,6 +986,8 @@ impl DynamicWebView2Host {
             blur_leases: BlurLeases::default(),
             #[cfg(windows)]
             panel: None,
+            #[cfg(windows)]
+            shell: None,
         }
     }
 
@@ -920,6 +1001,8 @@ impl DynamicWebView2Host {
             blur_leases: BlurLeases::default(),
             #[cfg(windows)]
             panel: None,
+            #[cfg(windows)]
+            shell: None,
         }
     }
 
@@ -938,22 +1021,36 @@ impl DynamicWebView2Host {
 }
 
 impl WebViewHost for DynamicWebView2Host {
+    fn supports_panel_recovery(&self) -> bool {
+        // A loader-only probe has no private profile or resident desktop.
+        // Never create a tray or acknowledge an update on its behalf.
+        cfg!(windows) && self.profile.is_some()
+    }
     #[cfg(windows)]
     fn isolate_panel(&mut self) {
         if let Some(p) = self.panel.as_mut() {
-            p.isolate()
+            p.isolate();
+        } else {
+            if self.shell.is_none() {
+                self.shell = window::Window::new(self.blur_leases.clone()).ok();
+            }
+            if let Some(window) = self.shell.as_mut() {
+                window.hide();
+            }
         }
     }
     #[cfg(windows)]
-    fn rebuild_panel(&mut self, _: &WebViewConfig) -> Result<bool, WebViewError> {
-        self.panel
-            .as_mut()
-            .ok_or_else(|| com::error("Panel closed"))?
-            .rebuild()
+    fn rebuild_panel(&mut self, config: &WebViewConfig) -> Result<bool, WebViewError> {
+        if let Some(panel) = self.panel.as_mut() {
+            return panel.rebuild();
+        }
+        self.create(config)?;
+        Ok(true)
     }
     #[cfg(windows)]
     fn retry_requested(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.retry_requested())
+            || self.shell.as_ref().is_some_and(|w| w.visible)
     }
 
     #[cfg(windows)]
@@ -992,10 +1089,11 @@ impl WebViewHost for DynamicWebView2Host {
                 WebViewError::webview2_unavailable("Missing private panel directory")
             })?;
             self.panel = Some(native::Panel::new(
-                self.loader_name(),
+                self.loader.library_name(),
                 dir,
                 config,
                 self.blur_leases.clone(),
+                &mut self.shell,
             )?);
             Ok(())
         }
@@ -1025,12 +1123,16 @@ impl WebViewHost for DynamicWebView2Host {
 
     fn destroy(&mut self) -> Result<(), WebViewError> {
         #[cfg(windows)]
-        self.panel.take();
+        {
+            self.panel.take();
+            self.shell.take();
+        }
         Ok(())
     }
     #[cfg(windows)]
     fn notify(&mut self, message: &str) -> bool {
         self.panel.as_mut().is_some_and(|p| p.notify(message))
+            || self.shell.as_mut().is_some_and(|w| w.notify(message))
     }
     #[cfg(windows)]
     fn pump(&mut self) -> Result<bool, WebViewError> {
@@ -1040,7 +1142,10 @@ impl WebViewHost for DynamicWebView2Host {
     fn pump_with_remote(&mut self, connected: bool) -> Result<bool, WebViewError> {
         match &mut self.panel {
             Some(p) => p.pump(connected),
-            None => Ok(false),
+            None => Ok(self
+                .shell
+                .as_mut()
+                .map_or_else(window::messages, |w| w.update(connected))),
         }
     }
     #[cfg(windows)]
@@ -1177,28 +1282,37 @@ impl WebViewRuntime<DynamicWebView2Host> {
         activate: impl FnOnce() -> Result<Service, String>,
     ) -> Result<i32, WebViewError> {
         let failure = |e: std::io::Error| WebViewError::new("health_failed", e.to_string());
-        self.create(&WebViewConfig {
+        let config = WebViewConfig {
             hidden: true,
             ..Default::default()
-        })?;
-        self.navigate_desktop(None)?;
+        };
+        let mut state = self.begin_panel(&config, true)?;
         let mut ping = false;
         let mut acknowledged = false;
         while health.pending().map_err(failure)? {
-            if !self.host.pump()? {
+            if !self.pump_panel(&mut state, &config, true)? {
                 return Err(WebViewError::new("health_failed", "panel closed"));
             }
-            self.deliver_mode(true)?;
-            if !ping && !self.host.needs_handshake() {
-                self.host.ping(health.challenge())?;
-                ping = true;
+            if state.degraded {
+                ping = false;
+            } else if !ping && !self.host.needs_handshake() {
+                match self.host.ping(health.challenge()) {
+                    Ok(()) => ping = true,
+                    Err(error) => self.isolate_panel(&mut state, error)?,
+                }
             }
-            if let Some(hwnd) = self.host.healthy_panel(Some(health.challenge())) {
+            // Never acknowledge a degraded probe. If the installer already
+            // committed during this pump, carry the repair into the live loop.
+            if let Some(hwnd) = self
+                .host
+                .healthy_panel(Some(health.challenge()))
+                .filter(|_| !state.degraded && ping)
+            {
                 if !acknowledged {
                     health.acknowledge(hwnd).map_err(failure)?;
                     acknowledged = true;
                 }
-            } else if acknowledged {
+            } else if acknowledged && health.pending().map_err(failure)? {
                 return Err(WebViewError::new("health_failed", "lost tray or panel"));
             }
         }
@@ -1216,19 +1330,7 @@ impl WebViewRuntime<DynamicWebView2Host> {
             panel.activate(service.blur_leases().clone())
         }
         *self.bridge.service_mut() = service;
-        while self
-            .host
-            .pump_with_remote(self.bridge.service().remote_connected())?
-        {
-            self.deliver()?;
-            if self.bridge.service().is_quitting() {
-                break;
-            }
-            self.poll_background();
-        }
-        let clean = self.bridge.service_mut().shutdown();
-        self.destroy();
-        Ok(i32::from(!clean))
+        self.run_activated(state)
     }
 }
 
@@ -1440,4 +1542,42 @@ fn private_panel_round_trip() {
         runtime.deliver().unwrap();
     }
     assert!(runtime.destroy().host_destroyed);
+}
+
+#[cfg(test)]
+#[test]
+fn b1_activated_runtime_isolates_panel_failure() {
+    #[derive(Default)]
+    struct Panel {
+        pumps: usize,
+        creates: usize,
+    }
+    impl WebViewHost for Panel {
+        fn create(&mut self, _: &WebViewConfig) -> Result<(), WebViewError> {
+            self.creates += 1;
+            Ok(())
+        }
+        fn load(&mut self, _: u64, _: &HostedDocument) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn run_script(&mut self, _: &str) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn destroy(&mut self) -> Result<(), WebViewError> {
+            Ok(())
+        }
+        fn pump(&mut self) -> Result<bool, WebViewError> {
+            self.pumps += 1;
+            if self.pumps == 2 {
+                return Err(WebViewError::new("webview2_host", "show"));
+            }
+            Ok(self.pumps < 5)
+        }
+    }
+    let mut runtime = WebViewRuntime::new(Panel::default(), Service::new());
+    runtime.create(&WebViewConfig::default()).unwrap();
+    runtime.navigate_desktop(None).unwrap();
+    assert!(runtime.run_activated(PanelState::default()).is_ok());
+    assert_eq!(runtime.host().pumps, 5);
+    assert_eq!(runtime.host().creates, 2);
 }

@@ -805,13 +805,37 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     return {top,left,width:b.right-left,height:bottom-top,bottom,right:b.right};
   }
   function padContact(e){
-    if(full||work.inert||!work.contains(e.target)||e.target.closest('button,input,textarea,select,a,[role=separator],#stage,#kbdSheet,#quickBar,.overlay-sheet,.app-wheel,#island'))return false;
+    if(full||work.inert||!work.contains(e.target)||
+       e.target.closest('#stage,#kbdSheet,#quickBar,.overlay-sheet,.app-wheel,#island'))return false;
+    const control=e.target.closest('button,input,textarea,select,a,[role=separator]');
+    if(control){
+      // Mobile hit testing may snap a finger outside a button onto its DOM
+      // target. Test the physical down point before the button can capture it.
+      if(e.pointerType!=='touch')return false;
+      const rect=control.getBoundingClientRect();
+      if(e.clientX>=rect.left&&e.clientX<=rect.right&&e.clientY>=rect.top&&e.clientY<=rect.bottom)return false;
+    }
     const b=padBounds();
     return e.clientX>=b.left&&e.clientX<=b.right&&e.clientY>=b.top&&e.clientY<=b.bottom;
   }
+  let redirectedTouch;
   work.addEventListener('pointerdown',e=>{
-    if(!track.contains(e.target)&&padContact(e))down(e,track);
-  });
+    if(e.isPrimary)redirectedTouch=null;
+    if(track.contains(e.target)||!padContact(e))return;
+    if(e.pointerType==='touch'&&e.isPrimary)redirectedTouch=e.pointerId;
+    e.preventDefault();
+    e.stopPropagation();
+    down(e,track);
+  },true);
+  // Chrome can synthesize a click at the snapped target despite pointer
+  // capture. Consume only this pad contact, preserving keyboard activation.
+  work.addEventListener('click',e=>{
+    if(redirectedTouch==null||!e.detail||
+       (e.pointerId!==redirectedTouch&&!e.sourceCapabilities?.firesTouchEvents))return;
+    redirectedTouch=null;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },true);
   let glideFrame=0,glide;
   function stopGlide(){
     cancelAnimationFrame(glideFrame);glideFrame=0;glide=null;

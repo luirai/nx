@@ -667,6 +667,7 @@ fn start_checked(
 pub enum Outcome {
     Installed,
     RolledBack,
+    RestartPending,
     RecoveryNeeded,
 }
 impl Outcome {
@@ -674,6 +675,7 @@ impl Outcome {
         match self {
             Self::Installed => "installed",
             Self::RolledBack => "rolled_back",
+            Self::RestartPending => "restart_pending",
             Self::RecoveryNeeded => "recovery_needed",
         }
     }

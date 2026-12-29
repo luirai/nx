@@ -8,7 +8,7 @@ use nx_vault::sha256::digest_hex;
 use nx_vault::{atomic, base64, json::Json};
 
 use crate::mobile_http::{
-    control_list, dispatch_with_slot, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode,
+    control_list, dispatch_on_carrier, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode,
     Response,
 };
 use crate::ports::HttpPort;
@@ -1314,10 +1314,10 @@ impl<C: Counters> Client<C> {
                             .is_some_and(|actual| equal(actual.as_bytes(), expected.as_bytes()))
                 });
         let secret = cookie.as_str().and_then(|text| slot.unseal(text).ok());
-        let mut result = if !self.unlocked && !post && secret.is_some() {
-            mobile.locked_relay_query(&slot.name, secret.as_deref().unwrap(), now)
-        } else if self.unlocked && challenged {
-            dispatch_with_slot(
+        // Locking clears outstanding challenges. Authenticate the session and
+        // CSRF as usual but never let a locked request reach desktop dispatch.
+        let mut result = if !self.unlocked || challenged {
+            dispatch_on_carrier(
                 mobile,
                 desktop,
                 Dispatch {
@@ -1333,15 +1333,10 @@ impl<C: Counters> Client<C> {
                 },
                 now,
                 Some(slot),
+                self.unlocked,
             )
         } else {
-            Response::error(
-                if matches!(path.as_str(), "/v2/session" | "/v2/pair") && !self.unlocked {
-                    503
-                } else {
-                    403
-                },
-            )
+            Response::error(403)
         };
         if path == "/v2/session" && result.code == 200 {
             let challenge = encode(&entropy::<16>()?);

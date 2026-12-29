@@ -1717,65 +1717,102 @@ pub(crate) fn recover_switch(
             .history
             .iter()
             .any(|(stage, _)| stage == "committed");
-    let target_verified = (pending || legacy_committed)
-        && workspace_matches("workspace_after")
-        && live.as_deref().is_some_and(|raw| {
-            let Ok(identity) = credential_identity(raw) else {
-                return false;
-            };
-            if pending {
-                // The pending marker is written before the continuation commit.
-                // Match its transaction and credential to the durable fact.
-                if hash("live_after") != Some(live_hash) {
-                    return false;
-                }
-                let Ok(FileRead::Present(data)) =
-                    io.read_raw(&store.data_dir().join("continuation.json"))
-                else {
+    // Snapshot and continuation locks are taken in the same order as a switch.
+    // A missing or damaged projection is not proof that the transaction failed.
+    let _continuation_lock = if pending {
+        Some(
+            nx_vault::atomic::exclusive_file_lock(&store.data_dir().join("continuation.lock"))
+                .map_err(|_| cannot_confirm())?,
+        )
+    } else {
+        None
+    };
+    let mut pending_rollback = false;
+    let mut committed = false;
+    if pending {
+        let path = store.data_dir().join("continuation.json");
+        io.assert_safe(&path).map_err(|_| cannot_confirm())?;
+        let FileRead::Present(raw) = io.read_raw(&path).map_err(|_| cannot_confirm())? else {
+            return Err(cannot_confirm());
+        };
+        let data = Json::parse_bytes(&raw).map_err(|_| cannot_confirm())?;
+        if data.int_at("version") != Some(1) {
+            return Err(cannot_confirm());
+        }
+        let facts = nx_continuation::SwitchFact::from_switches(&data);
+        let ours = |fact: &nx_continuation::SwitchFact| {
+            hash("operation") == Some(raw_digest(fact.operation_id.as_bytes()).as_str())
+        };
+        if let Some(fact) = facts.last().filter(|fact| ours(fact)) {
+            // The atomic database replacement won. Finish the journal without
+            // reapplying a fact or duplicating continuation work.
+            committed = hash("commit_origin") == Some(fact.origin_auth_sha.as_str())
+                && hash("live_after") == Some(live_hash)
+                && fact.target_auth_sha == live_hash
+                && live
+                    .as_deref()
+                    .and_then(|raw| credential_identity(raw).ok())
+                    .is_some_and(|identity| {
+                        fact.target.eq_ignore_ascii_case(&identity.email)
+                            && fact.expected_account_key == identity.account_key
+                    })
+                && workspace_matches("workspace_after");
+            if !committed {
+                return Err(cannot_confirm());
+            }
+        } else {
+            let before = switch_history_digest(&data).ok_or_else(cannot_confirm)?;
+            if facts.iter().any(ours) || hash("switches_before") != Some(before.as_str()) {
+                return Err(cannot_confirm());
+            }
+            // The old projection is still authoritative. Only the verified
+            // post-restart credential may be compensated, including a rotation.
+            pending_rollback = journal.stage == "commit_pending"
+                && hash("live_after") == Some(live_hash)
+                && live
+                    .as_deref()
+                    .and_then(|raw| credential_identity(raw).ok())
+                    .is_some_and(|id| {
+                        hash("target_identity") == Some(switch_identity_hash(&id).as_str())
+                    });
+        }
+    }
+    let target_verified = committed
+        || legacy_committed
+            && workspace_matches("workspace_after")
+            && live.as_deref().is_some_and(|raw| {
+                let Ok(identity) = credential_identity(raw) else {
                     return false;
                 };
-                return Json::parse_bytes(&data).is_ok_and(|data| {
-                    data.int_at("version") == Some(1)
-                        && nx_continuation::SwitchFact::from_switches(&data)
-                            .last()
-                            .is_some_and(|fact| {
-                                hash("operation")
-                                    == Some(raw_digest(fact.operation_id.as_bytes()).as_str())
-                                    && hash("commit_origin") == Some(fact.origin_auth_sha.as_str())
-                                    && fact.target_auth_sha == live_hash
-                                    && fact.target.eq_ignore_ascii_case(&identity.email)
-                                    && fact.expected_account_key == identity.account_key
-                            })
-                });
-            }
-            if hash("live_after") == Some(live_hash) {
-                return true;
-            }
-            if hash("target_identity") == Some(switch_identity_hash(&identity).as_str()) {
-                return true;
-            }
-            let Ok(path) = store.snapshot_path(&identity.email) else {
-                return false;
-            };
-            let Ok(FileRead::Present(snapshot)) = io.read_raw(&path) else {
-                return false;
-            };
-            hash("target_file") == Some(raw_digest(raw_digest(&snapshot).as_bytes()).as_str())
-                && credential_identity(&snapshot).is_ok_and(|target| target == identity)
-        });
+                if hash("live_after") == Some(live_hash) {
+                    return true;
+                }
+                if hash("target_identity") == Some(switch_identity_hash(&identity).as_str()) {
+                    return true;
+                }
+                let Ok(path) = store.snapshot_path(&identity.email) else {
+                    return false;
+                };
+                let Ok(FileRead::Present(snapshot)) = io.read_raw(&path) else {
+                    return false;
+                };
+                hash("target_file") == Some(raw_digest(raw_digest(&snapshot).as_bytes()).as_str())
+                    && credential_identity(&snapshot).is_ok_and(|target| target == identity)
+            });
     if !origin_verified && !target_verified {
-        if pending
-            || legacy_committed
-            || hash("replacement") != Some(live_hash)
-            || !matches!(
-                journal.stage.as_str(),
-                "publish_pending"
-                    | "live_replaced"
-                    | "live_verified"
-                    | "workspace_backed_up"
-                    | "workspace_replaced"
-                    | "desktop_restart"
-            )
+        if legacy_committed
+            || pending && !pending_rollback
+            || !pending
+                && (hash("replacement") != Some(live_hash)
+                    || !matches!(
+                        journal.stage.as_str(),
+                        "publish_pending"
+                            | "live_replaced"
+                            | "live_verified"
+                            | "workspace_backed_up"
+                            | "workspace_replaced"
+                            | "desktop_restart"
+                    ))
             || !workspace_matches("workspace_before") && !workspace_matches("workspace_after")
         {
             return Err(cannot_confirm());
@@ -1870,6 +1907,13 @@ pub(crate) fn recover_switch(
     }
     update_journal(io, store, &mut journal, "recovery_cleared", false)
         .map_err(|_| "无法保存账号恢复状态，请重试".to_owned())
+}
+
+// Hash the switch list only. Background work may advance independently.
+fn switch_history_digest(data: &Json) -> Option<String> {
+    let switches = data.get("switches")?;
+    switches.as_array()?;
+    Some(raw_digest(&switches.to_bytes().ok()?))
 }
 
 fn switch_identity_hash(identity: &CredentialIdentity) -> String {
@@ -3208,6 +3252,14 @@ impl<'a> AccountSwitch<'a> {
                         ))
                     }
                 };
+                let switches = switch_history_digest(&store.data)
+                    .filter(|_| !store.is_blocked())
+                    .ok_or_else(|| {
+                        SwitchFailure::new("continuation_store_failed", "无法确认接续记录")
+                    })?;
+                journal
+                    .hashes
+                    .insert("switches_before".to_owned(), switches);
                 update_journal(self.io, self.store, &mut journal, "commit_pending", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
                 let events = request.events.as_deref().unwrap_or(&[]);

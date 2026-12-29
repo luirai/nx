@@ -151,12 +151,13 @@ impl Panel {
         dir: &Path,
         config: &WebViewConfig,
         blur_leases: BlurLeases,
+        shell: &mut Option<Window>,
     ) -> Result<Self> {
-        let sta = Apartment::new()?;
-        let mut window = Window::new(blur_leases)?;
-        if !config.hidden {
-            window.show();
+        if shell.is_none() {
+            *shell = Some(Window::new(blur_leases)?);
         }
+        let window = shell.as_mut().unwrap();
+        let sta = Apartment::new()?;
         let (module, env) = environment(name, dir)?;
         let env10 = env.query(iid(0xee0eb9df_6f12_46ce_b53f_3f47b9c928e0))?;
         let options = env10.object(20)?;
@@ -165,8 +166,26 @@ impl Panel {
             0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c,
             |cb| invoke!(env10.0,21,i32,Ptr=>window.hwnd,Ptr=>options.0,Ptr=>cb),
         )?;
-        let view = Rc::new(controller.object(25)?);
-        let mut panel = Self {
+        let prepared = (|| -> Result<Rc<Com>> {
+            let view = Rc::new(controller.object(25)?);
+            let settings = view.object(3)?;
+            for slot in [8, 10, 12, 14, 16, 18, 20] {
+                settings.flag(slot, 0)?;
+            }
+            let rect = window.position();
+            check(invoke!(controller.0,6,i32,Bounds=>rect))?;
+            controller.flag(4, 1)?;
+            Ok(view)
+        })();
+        let view = prepared.inspect_err(|_| {
+            invoke!(controller.0, 24, i32);
+        })?;
+        window.restyle = false;
+        if !config.hidden {
+            window.show();
+        }
+        let window = shell.take().unwrap();
+        Ok(Self {
             view,
             controller,
             appearance: None,
@@ -186,14 +205,7 @@ impl Panel {
             rebuilding: None,
             _module: module,
             _sta: sta,
-        };
-        let settings = panel.view.object(3)?;
-        for slot in [8, 10, 12, 14, 16, 18, 20] {
-            settings.flag(slot, 0)?
-        }
-        panel.bounds()?;
-        panel.controller.flag(4, 1)?;
-        Ok(panel)
+        })
     }
     // Keep the native HWND and tray alive. Poll the asynchronous COM completion
     // from the normal loop so remote and quota work continue during recovery.
