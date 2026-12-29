@@ -236,13 +236,20 @@ impl Drop for Install {
         fs::remove_dir_all(self.0.parent().unwrap()).unwrap()
     }
 }
+// Discovery needs a newer build even when the local release advances.
+fn next_manifest() -> Value {
+    let mut m = manifest();
+    m["build_number"] = json!(ReleaseIdentity::local().build_number + 1);
+    m
+}
+
 const PRIMARY: &str = "https://nx.lumierex.cn/releases/latest.json";
 const UPDATE: &str = "nx-update-v2.json";
 #[test]
 fn offline_primary_owner_rename_and_signed_migration() {
     let install = Install::new();
     let mut f = Fake::default();
-    let mut m = manifest();
+    let mut m = next_manifest();
     for name in ["new-owner/ChatGPTnx", "new-owner/renamed"] {
         f.listing(OLD, name, UPDATE, document(&m));
         assert!(install.run(&f).unwrap().available);
@@ -279,7 +286,7 @@ fn offline_primary_owner_rename_and_signed_migration() {
 fn numeric_fallback_checks_id_and_resolved_name() {
     let install = Install::new();
     let mut f = Fake::default();
-    f.listing(OLD, "changed/name", UPDATE, document(&manifest()));
+    f.listing(OLD, "changed/name", UPDATE, document(&next_manifest()));
     let base = format!("https://api.github.com/repositories/{OLD}");
     let r = f
         .responses
@@ -315,7 +322,7 @@ fn reliability_clock() {
 fn persisted_replay_and_dual_source_conflicts() {
     let install = Install::new();
     let mut f = Fake::default();
-    let mut m = manifest();
+    let mut m = next_manifest();
     f.add(PRIMARY, 200, document(&m));
     install.run(&f).unwrap();
     for seq in [8, 9, 10] {
@@ -333,7 +340,7 @@ fn persisted_replay_and_dual_source_conflicts() {
     f.listing(OLD, "other/repo", UPDATE, document(&m));
     assert!(Install::new().run(&f).is_err());
     m["manifest_seq"] = json!(11);
-    m["build_number"] = json!(10);
+    m["build_number"] = json!(ReleaseIdentity::local().build_number + 2);
     f.add(PRIMARY, 200, document(&m));
     assert!(install.run(&f).unwrap().available);
 }
