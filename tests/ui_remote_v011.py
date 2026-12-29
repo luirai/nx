@@ -188,12 +188,15 @@ def appearance_and_account(browser):
         assert len({round(t['width']) for t in theme}) == 1, theme
         assert theme[0]['height'] <= 46, theme
         art = layout['art']
-        assert len(art) == 8
+        assert len(art) == 12
         assert [m['value'] for m in layout['modes']] == [
-            'clean', 'stars', 'snow', 'rain', 'fireflies', 'aurora', 'petals', 'nebula']
+            'clean', 'stars', 'snow', 'rain', 'fireflies', 'aurora', 'petals', 'nebula',
+            'biolum', 'fluff', 'clouds', 'ripples']
         assert all(abs(a['x'] - b['x']) < .5 for a,b in zip(art[:4],art[4:]))
         assert len({round(b['y']) for b in art[:4]}) == 1, art
-        assert len({round(b['y']) for b in art[4:]}) == 1 and art[4]['y'] > art[0]['y'], art
+        for start in (4, 8):
+            row = art[start:start+4]
+            assert len({round(b['y']) for b in row}) == 1 and row[0]['y'] > art[start-4]['y'], art
         assert all(b['width'] > 60 and b['height'] >= 44 for b in art), art
         assert all(m['bg'] == 'none' for m in layout['modes']), layout['modes']
         assert layout['scroll'][1] <= layout['scroll'][0] + 1, layout['scroll']

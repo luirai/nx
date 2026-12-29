@@ -1936,7 +1936,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   display: grid; grid-template-columns: repeat(3,minmax(0,1fr));
   padding: 0; gap: 0; border: 0; background: transparent; flex: none;
 }
-#appearanceSheet #ambience { grid-template-columns: repeat(4,minmax(0,1fr)); row-gap: 8px; }
+#appearanceSheet #ambience { grid-template-columns: repeat(4,minmax(0,1fr)); row-gap: 6px; white-space: nowrap; }
 #appearanceSheet :is(#theme,#ambience) [role=radio] {
   display: grid; place-items: center; justify-content: center; width: 100%; position: relative; padding: 0; margin: 0;
   height: 46px; line-height: 1.25; font-size: 16px; font-weight: 400;

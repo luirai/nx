@@ -1,4 +1,5 @@
 import {createCharacter,updateCharacter,sampleCharacter,drawHand,mouthCurve,eyePair,pickerGrip} from './hand-rig.js?v=__NXV__';
+import {createNight,nightModes} from './ambience-night.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
 import {el,button} from './control.js?v=__NXV__';
 
@@ -1196,7 +1197,7 @@ function samplePerimeter(rect, vw, vh, spacing = 13) {
 /**
  * Normalize both windows and their exterior masks.
  */
-function buildGeometry(world) {
+function buildGeometry(world, margin = 0) {
   const w = max(1, world.width || 390);
   const h = max(1, world.height || 844);
   const occluders = [];
@@ -1219,7 +1220,7 @@ function buildGeometry(world) {
   const exteriors = occluders.map(occ => {
     const path = new Path2D();
     path.rect(0, 0, w, h);
-    addRoundedRectPath(path, occ);
+    addRoundedRectPath(path, occ, margin);
     return path;
   });
 
@@ -1462,7 +1463,7 @@ export function createSkyEngine(canvas, opts = {}) {
   const seed = opts.seed ?? 619;
   let mode = opts.mode || 'stars';
   let dpr = min(3, max(1, opts.dpr || (typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 2)));
-  let geom = null;
+  let geom = null, night = null, frozen = false;
 
   // Shared sprite & field caches
   let blueSpark = null;
@@ -2868,7 +2869,11 @@ export function createSkyEngine(canvas, opts = {}) {
     const sizeChanged = gridChanged || geom.h !== world.height;
     if (gridChanged) starStrips.length = 0;
     dpr = nextDpr;
-    geom = buildGeometry(world);
+    if (changed) night = null;
+    if (nightModes.has(mode)) night ??= createNight(ctx, mode);
+    geom = buildGeometry(world, night ? 1.85 / dpr : 0);
+    night?.setWorld(geom);
+    frozen = false;
 
     const pw = round(geom.w * dpr);
     const ph = round(geom.h * dpr);
@@ -2889,8 +2894,9 @@ export function createSkyEngine(canvas, opts = {}) {
     }
   }
 
-  function render(t, dt = 1 / 60) {
-    if (!geom) return 0;
+  function render(t, dt = 1 / 60, reduced = false) {
+    if (!geom || (night && reduced && frozen)) return 0;
+    frozen = reduced;
     const t0 = performance.now();
     lastRimSamples = 0;
 
@@ -2906,7 +2912,9 @@ export function createSkyEngine(canvas, opts = {}) {
     for (const path of geom.exteriors) ctx.clip(path, 'evenodd');
     ctx.globalCompositeOperation = 'lighter';
 
-    if (mode === 'stars') {
+    if (night) {
+      night.draw(reduced ? 5.75 : t);
+    } else if (mode === 'stars') {
       drawFirmament(t, 1);
       drawMeteors(t);
     } else if (mode === 'snow') {
@@ -2927,6 +2935,10 @@ export function createSkyEngine(canvas, opts = {}) {
 
     ctx.restore();
 
+    if (night && reduced) {
+      // Resolve deferred rasterization once before retaining the static frame.
+      ctx.putImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), 0, 0);
+    }
     const elapsed = performance.now() - t0;
     frameTimes.push(elapsed);
     if (frameTimes.length > 240) frameTimes.shift();
@@ -2951,6 +2963,7 @@ export function createSkyEngine(canvas, opts = {}) {
     starStrips.length = 0;
     blueSpark = goldSpark = snowSpark = rainTails = null;
     snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
+    night = null;
     geom = null;
   }
 

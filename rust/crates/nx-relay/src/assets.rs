@@ -20,6 +20,7 @@ pub const NAMES: [&str; 23] = [
     "rtc.js",
     "viewport.js",
     "surface.js",
+    "ambience-night.js",
     "hand-rig.js",
     "mobile.css",
     "manifest.webmanifest",
@@ -41,7 +42,7 @@ pub fn content_type(name: &str) -> &'static str {
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "48c355c6bf1230b64c7ce42b798b253785fe93796e971d588cbdd3930787e7b5";
+pub const SOURCE_SHA256: &str = "eea04f9b2b0c3a38b653286eb8d03f8665f1cd20de17f5b954634034668547e6";
 
 fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
