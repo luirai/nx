@@ -944,11 +944,2017 @@ function archInset(style){
   return clip.startsWith('inset(')?parseFloat(clip.slice(6))||0:0;
 }
 
+// Keep a majority of particles moving behind both solid windows.
+const FAR_SHARE = 0.60;
+const { sin, cos, sqrt, PI, abs, min, max, round, floor, atan2, exp, hypot } = Math;
+const TAU = PI * 2;
+const sat = x => min(1, max(0, x));
+const smooth = x => {
+  const t = sat(x);
+  return t * t * (3 - 2 * t);
+};
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function sequence(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/**
+ * Normalize per-corner radii [tl, tr, br, bl] clamped to box half-dimensions.
+ */
+function normRadii(rect) {
+  const hw = rect.w * 0.5, hh = rect.h * 0.5;
+  const cap = max(0, min(hw, hh));
+  if (Array.isArray(rect.radii)) {
+    return [
+      min(cap, max(0, rect.radii[0] || 0)),
+      min(cap, max(0, rect.radii[1] || 0)),
+      min(cap, max(0, rect.radii[2] || 0)),
+      min(cap, max(0, rect.radii[3] || 0)),
+    ];
+  }
+  const r = min(cap, max(0, rect.r || 0));
+  return [r, r, r, r];
+}
+
+/**
+ * Append a rounded rectangle (with optional per-corner radii and outward inflate) to a Path2D.
+ */
+function addRoundedRectPath(path, rect, inflate = 0) {
+  const x = rect.x - inflate;
+  const y = rect.y - inflate;
+  const w = rect.w + inflate * 2;
+  const h = rect.h + inflate * 2;
+  if (w <= 0 || h <= 0) return;
+  const [r0, r1, r2, r3] = normRadii(rect);
+  const cap = min(w * 0.5, h * 0.5);
+  const tl = min(cap, r0 > 0 ? r0 + inflate : 0);
+  const tr = min(cap, r1 > 0 ? r1 + inflate : 0);
+  const br = min(cap, r2 > 0 ? r2 + inflate : 0);
+  const bl = min(cap, r3 > 0 ? r3 + inflate : 0);
+  path.moveTo(x + tl, y);
+  path.lineTo(x + w - tr, y);
+  if (tr > 0) path.arc(x + w - tr, y + tr, tr, -PI * 0.5, 0);
+  path.lineTo(x + w, y + h - br);
+  if (br > 0) path.arc(x + w - br, y + h - br, br, 0, PI * 0.5);
+  path.lineTo(x + bl, y + h);
+  if (bl > 0) path.arc(x + bl, y + h - bl, bl, PI * 0.5, PI);
+  path.lineTo(x, y + tl);
+  if (tl > 0) path.arc(x + tl, y + tl, tl, PI, PI * 1.5);
+  path.closePath();
+}
+
+/**
+ * Exact signed distance, outward normal, and closest perimeter point for a
+ * rounded rectangle with arbitrary per-corner radii [tl, tr, br, bl].
+ */
+function sdfRoundedRect(px, py, rect) {
+  const { x, y, w, h } = rect;
+  const [tl, tr, br, bl] = rect._radii || normRadii(rect);
+  const cx = x + w * 0.5;
+  const cy = y + h * 0.5;
+  const rx = px - cx;
+  const ry = py - cy;
+  const r = rx >= 0 ? (ry >= 0 ? br : tr) : (ry >= 0 ? bl : tl);
+  const bx = w * 0.5 - r;
+  const by = h * 0.5 - r;
+  const qx = abs(rx) - bx;
+  const qy = abs(ry) - by;
+  const sx = rx < 0 ? -1 : 1;
+  const sy = ry < 0 ? -1 : 1;
+
+  if (qx > 0 && qy > 0) {
+    const len = hypot(qx, qy);
+    const nx = (qx / len) * sx;
+    const ny = (qy / len) * sy;
+    const dist = len - r;
+    return { dist, nx, ny, cx: px - nx * dist, cy: py - ny * dist };
+  }
+  const m = max(qx, qy);
+  const dist = m - r;
+  let nx = 0, ny = 0;
+  if (qx > qy) nx = sx;
+  else ny = sy;
+  return { dist, nx, ny, cx: px - nx * dist, cy: py - ny * dist };
+}
+
+/**
+ * Query signed distance to the nearest active solid occluder (upper or lower).
+ */
+function worldSDF(px, py, geom) {
+  let best = null;
+  for (let i = 0; i < geom.occluders.length; i++) {
+    const occ = geom.occluders[i];
+    const hit = sdfRoundedRect(px, py, occ);
+    if (!best || hit.dist < best.dist) {
+      hit.which = occ.id;
+      hit.occ = occ;
+      best = hit;
+    }
+  }
+  return best;
+}
+
+/**
+ * Exact swept disc intersection against a rounded rectangle with per-corner radii.
+ * Generalizes v0.1.4 `sweepRim` to support asymmetric arch sheets like [68, 68, 0, 0].
+ */
+function sweepRoundedRect(x0, y0, x1, y1, rect, pad = 0.6) {
+  const { x: l, y: t, w, h } = rect;
+  const rEdge = l + w, bEdge = t + h;
+  if (max(x0, x1) < l - pad || min(x0, x1) > rEdge + pad ||
+      max(y0, y1) < t - pad || min(y0, y1) > bEdge + pad) return null;
+
+  const dx = x1 - x0, dy = y1 - y0;
+  const A = dx * dx + dy * dy;
+  if (A < 1e-9) return null;
+
+  const [tl, tr, br, bl] = rect._radii || normRadii(rect);
+  let best = null;
+  function take(u, nx, ny, edge) {
+    if (u >= 0 && u <= 1 && dx * nx + dy * ny < 0 && (!best || u < best.u)) {
+      best = {
+        u,
+        x: x0 + u * dx,
+        y: y0 + u * dy,
+        nx,
+        ny,
+        angle: atan2(nx, -ny),
+        edge,
+        which: rect.id,
+        occ: rect,
+      };
+    }
+  }
+
+  // Straight edges: top, bottom, left, right
+  if (abs(dy) > 1e-9) {
+    const uTop = (t - pad - y0) / dy;
+    const xTop = x0 + uTop * dx;
+    if (xTop >= l + tl && xTop <= rEdge - tr) take(uTop, 0, -1, 'top');
+
+    const uBot = (bEdge + pad - y0) / dy;
+    const xBot = x0 + uBot * dx;
+    if (xBot >= l + bl && xBot <= rEdge - br) take(uBot, 0, 1, 'bottom');
+  }
+  if (abs(dx) > 1e-9) {
+    const uLeft = (l - pad - x0) / dx;
+    const yLeft = y0 + uLeft * dy;
+    if (yLeft >= t + tl && yLeft <= bEdge - bl) take(uLeft, -1, 0, 'left');
+
+    const uRight = (rEdge + pad - x0) / dx;
+    const yRight = y0 + uRight * dy;
+    if (yRight >= t + tr && yRight <= bEdge - br) take(uRight, 1, 0, 'right');
+  }
+
+  // Four corner circular arcs
+  const corners = [
+    [l + tl, t + tl, tl, -1, -1, 'tl'],
+    [rEdge - tr, t + tr, tr, 1, -1, 'tr'],
+    [rEdge - br, bEdge - br, br, 1, 1, 'br'],
+    [l + bl, bEdge - bl, bl, -1, 1, 'bl'],
+  ];
+  for (let i = 0; i < 4; i++) {
+    const [cx, cy, cr, sx, sy, label] = corners[i];
+    const R = cr + pad;
+    if (R <= 0) continue;
+    const rx = x0 - cx, ry = y0 - cy;
+    const B = rx * dx + ry * dy;
+    const C = rx * rx + ry * ry - R * R;
+    const D = B * B - A * C;
+    if (D < 0) continue;
+    const u = (-B - sqrt(D)) / A;
+    if (u < 0 || u > 1) continue;
+    const nx = (rx + u * dx) / R;
+    const ny = (ry + u * dy) / R;
+    if (nx * sx >= -1e-4 && ny * sy >= -1e-4) {
+      take(u, nx, ny, label);
+    }
+  }
+  return best;
+}
+
+/**
+ * Sample evenly spaced contour points around the visible perimeter of an occluder,
+ * skipping off-screen bottom/outer edges so optical rim bounce never wastes work.
+ */
+function samplePerimeter(rect, vw, vh, spacing = 13) {
+  const { x, y, w, h } = rect;
+  const [tl, tr, br, bl] = rect._radii || normRadii(rect);
+  const pts = [];
+
+  function pushPt(px, py, nx, ny, isArc) {
+    // Only keep points inside or immediately touching the visible viewport
+    if (px < -4 || px > vw + 4 || py < -4 || py > vh + 4) return;
+    // Skip edges flush with viewport boundary (no sky outside them)
+    if (nx < -0.95 && px <= 1) return;
+    if (nx > 0.95 && px >= vw - 1) return;
+    if (ny > 0.95 && py >= vh - 1) return;
+    if (ny < -0.95 && py <= 1) return;
+    pts.push({ x: px, y: py, nx, ny, tx: -ny, ty: nx, isArc });
+  }
+
+  function addLine(x0, y0, x1, y1, nx, ny) {
+    const len = hypot(x1 - x0, y1 - y0);
+    if (len < 1) return;
+    const n = max(2, round(len / spacing));
+    for (let i = 0; i < n; i++) {
+      const f = (i + 0.5) / n;
+      pushPt(lerp(x0, x1, f), lerp(y0, y1, f), nx, ny, false);
+    }
+  }
+
+  function addArc(cx, cy, r, a0, a1) {
+    if (r < 1) return;
+    const arcLen = r * abs(a1 - a0);
+    const n = max(4, round(arcLen / min(spacing, 10)));
+    for (let i = 0; i < n; i++) {
+      const f = (i + 0.5) / n;
+      const a = lerp(a0, a1, f);
+      const nx = cos(a), ny = sin(a);
+      pushPt(cx + r * nx, cy + r * ny, nx, ny, true);
+    }
+  }
+
+  // Clockwise starting at top-left arc
+  addArc(x + tl, y + tl, tl, PI, PI * 1.5);
+  addLine(x + tl, y, x + w - tr, y, 0, -1);
+  addArc(x + w - tr, y + tr, tr, -PI * 0.5, 0);
+  addLine(x + w, y + tr, x + w, y + h - br, 1, 0);
+  addArc(x + w - br, y + h - br, br, 0, PI * 0.5);
+  addLine(x + w - br, y + h, x + bl, y + h, 0, 1);
+  addArc(x + bl, y + h - bl, bl, PI * 0.5, PI);
+  addLine(x, y + h - bl, x, y + tl, -1, 0);
+
+  return pts;
+}
+
+/**
+ * Build normalized geometry & evenodd air mask from a world descriptor.
+ */
+function buildGeometry(world) {
+  const w = max(1, world.width || 390);
+  const h = max(1, world.height || 844);
+  const occluders = [];
+
+  if (world.upper?.active && world.upper.w > 2 && world.upper.h > 2) {
+    const u = { ...world.upper, id: 'upper' };
+    u._radii = normRadii(u);
+    u.perimeter = samplePerimeter(u, w, h, 14);
+    occluders.push(u);
+  }
+  if (world.lower?.active && world.lower.w > 2 && world.lower.h > 2) {
+    const l = { ...world.lower, id: 'lower' };
+    l._radii = normRadii(l);
+    l.perimeter = samplePerimeter(l, w, h, 14);
+    occluders.push(l);
+  }
+
+  // Strict evenodd air mask: full viewport minus both solid windows.
+  // Guarantees zero pixel leakage inside upper and lower solid windows.
+  const air = new Path2D();
+  air.rect(0, 0, w, h);
+  for (const occ of occluders) addRoundedRectPath(air, occ, 0);
+
+  const eyes = world.eyes?.active
+    ? {
+        active: true,
+        x: world.eyes.x,
+        y: world.eyes.y,
+        rx: world.eyes.rx || 16,
+        ry: world.eyes.ry || 7,
+      }
+    : { active: false, x: -999, y: -999, rx: 1, ry: 1 };
+
+  function clearAir(px, py) {
+    if (!eyes.active) return 1;
+    const dx = (px - eyes.x) / eyes.rx;
+    const dy = (py - eyes.y) / eyes.ry;
+    return smooth((dx * dx + dy * dy - 0.72) * 1.45);
+  }
+
+  return {
+    w,
+    h,
+    layout: world.layout || 'remote',
+    wide: !!world.wide,
+    upper: occluders.find(o => o.id === 'upper') || null,
+    lower: occluders.find(o => o.id === 'lower') || null,
+    occluders,
+    air,
+    eyes,
+    clearAir,
+  };
+}
+
+/**
+ * Check if a point lies inside any solid occluder (with optional margin).
+ */
+function insideAnyOccluder(px, py, geom, margin = 0) {
+  for (let i = 0; i < geom.occluders.length; i++) {
+    const occ = geom.occluders[i];
+    if (px < occ.x - margin || px > occ.x + occ.w + margin ||
+        py < occ.y - margin || py > occ.y + occ.h + margin) continue;
+    if (sdfRoundedRect(px, py, occ).dist <= margin) return true;
+  }
+  return false;
+}
+
+/**
+ * Create a cached radial spark sprite (same photometric curve as surface.js).
+ */
+function makeSpark(dpr, rgb, radius) {
+  const c = document.createElement('canvas');
+  const px = max(8, Math.ceil(2 * radius * dpr));
+  c.width = c.height = px;
+  const p = c.getContext('2d');
+  const n = px * 0.5;
+  const g = p.createRadialGradient(n, n, 0, n, n, n);
+  for (const [u, a] of [[0, 1], [0.17, 0.62], [0.36, 0.26], [0.6, 0.08], [1, 0]]) {
+    g.addColorStop(u, `rgba(${rgb},${a})`);
+  }
+  p.fillStyle = g;
+  p.fillRect(0, 0, px, px);
+  return c;
+}
+
+/**
+ * Create a cached 4-point cold-silver diffraction ray sprite (exact surface.js recipe).
+ */
+function makeRays(scale, length) {
+  const sprite = document.createElement('canvas');
+  const edge = Math.ceil(9 * scale);
+  sprite.width = sprite.height = 2 * edge;
+  const pen = sprite.getContext('2d');
+  pen.setTransform(scale, 0, 0, scale, edge, edge);
+  pen.globalCompositeOperation = 'lighter';
+  for (let axis = 0; axis < 2; axis++) {
+    const dx = axis ? length * 0.78 : 0;
+    const dy = axis ? 0 : length;
+    const light = pen.createLinearGradient(-dx, -dy, dx, dy);
+    for (const [k, c] of [[0, 0], [0.31, 0.29], [0.5, 1], [0.69, 0.29], [1, 0]]) {
+      light.addColorStop(k, `rgba(191,225,255,${c})`);
+    }
+    pen.fillStyle = light;
+    const wx = axis ? 0 : 0.29, wy = axis ? 0.27 : 0;
+    pen.beginPath();
+    pen.moveTo(-dx, -dy);
+    pen.lineTo(wx, wy);
+    pen.lineTo(dx, dy);
+    pen.lineTo(-wx, -wy);
+    pen.fill();
+  }
+  return sprite;
+}
+
+/**
+ * Create a cached slanted rain streak sprite per depth band.
+ */
+function makeRainTail(scale, depth, windSign) {
+  const c = document.createElement('canvas');
+  const cw = 9, ch = 20;
+  c.width = Math.ceil(cw * scale);
+  c.height = Math.ceil(ch * scale);
+  const pen = c.getContext('2d');
+  const length = 8 + 8.5 * depth;
+  const dx = -windSign * length * (0.18 + 0.032 * depth);
+  const ox = windSign < 0 ? 1.5 : cw - 1.5;
+  pen.scale(scale, scale);
+  const g = pen.createLinearGradient(ox, ch - 1.5, ox + dx, ch - 1.5 - length);
+  g.addColorStop(0, 'rgba(222,237,255,0.86)');
+  g.addColorStop(0.36, 'rgba(193,212,235,0.46)');
+  g.addColorStop(1, 'rgba(156,182,208,0)');
+  pen.strokeStyle = g;
+  pen.lineWidth = 0.62 + 0.34 * depth;
+  pen.lineCap = 'round';
+  pen.beginPath();
+  pen.moveTo(ox, ch - 1.5);
+  pen.lineTo(ox + dx, ch - 1.5 - length);
+  pen.stroke();
+  return { canvas: c, ox, oy: ch - 1.5, w: cw, h: ch };
+}
+
+/**
+ * Draw a completely seamless, zero-overlap continuous perimeter rim ribbon along an occluder.
+ * Each perimeter point owns [mid(i-1,i) -> mid(i,i+1)] with lineCap='butt', eliminating
+ * additive overlap beads while keeping zero per-frame gradient allocations.
+ */
+function drawContinuousRim(ctx, pts, sampleFn, baseWidth, spreadWidth, spreadAlphaMul) {
+  const n = pts.length;
+  if (n < 2) return 0;
+  let drawn = 0;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.lineCap = 'butt';
+  ctx.lineJoin = 'round';
+
+  for (let i = 0; i < n; i++) {
+    const cur = pts[i];
+    const s = sampleFn(cur, i);
+    if (!s || s.a < 0.012) continue;
+
+    const prev = pts[(i - 1 + n) % n];
+    const next = pts[(i + 1) % n];
+    const dPrev = hypot(cur.x - prev.x, cur.y - prev.y);
+    const dNext = hypot(next.x - cur.x, next.y - cur.y);
+
+    // Compute exact non-overlapping segment endpoints [ax,ay] -> [bx,by]
+    const ax = dPrev < 28 ? (prev.x + cur.x) * 0.5 : cur.x - cur.tx * 5;
+    const ay = dPrev < 28 ? (prev.y + cur.y) * 0.5 : cur.y - cur.ty * 5;
+    const bx = dNext < 28 ? (cur.x + next.x) * 0.5 : cur.x + cur.tx * 5;
+    const by = dNext < 28 ? (cur.y + next.y) * 0.5 : cur.y + cur.ty * 5;
+
+    // Pass 1: Soft outer atmospheric bounce strictly on the air side
+    if (spreadWidth > 0) {
+      const o2x = cur.nx * (spreadWidth * 0.42);
+      const o2y = cur.ny * (spreadWidth * 0.42);
+      ctx.strokeStyle = `rgba(${s.rgb},${sat(s.a * spreadAlphaMul).toFixed(3)})`;
+      ctx.lineWidth = spreadWidth;
+      ctx.beginPath();
+      ctx.moveTo(ax + o2x, ay + o2y);
+      ctx.lineTo(cur.x + o2x, cur.y + o2y);
+      ctx.lineTo(bx + o2x, by + o2y);
+      ctx.stroke();
+
+      const o1x = cur.nx * (spreadWidth * 0.22);
+      const o1y = cur.ny * (spreadWidth * 0.22);
+      ctx.strokeStyle = `rgba(${s.rgb},${sat(s.a * spreadAlphaMul * 1.9).toFixed(3)})`;
+      ctx.lineWidth = spreadWidth * 0.48;
+      ctx.beginPath();
+      ctx.moveTo(ax + o1x, ay + o1y);
+      ctx.lineTo(cur.x + o1x, cur.y + o1y);
+      ctx.lineTo(bx + o1x, by + o1y);
+      ctx.stroke();
+    }
+
+    // Pass 2: Crisp optical rim highlight hugging the exact outer contour
+    const ox = cur.nx * 0.75;
+    const oy = cur.ny * 0.75;
+    ctx.strokeStyle = `rgba(${s.rgb},${sat(s.a).toFixed(3)})`;
+    ctx.lineWidth = baseWidth;
+    ctx.beginPath();
+    ctx.moveTo(ax + ox, ay + oy);
+    ctx.lineTo(cur.x + ox, cur.y + oy);
+    ctx.lineTo(bx + ox, by + oy);
+    ctx.stroke();
+    drawn++;
+  }
+
+  ctx.restore();
+  return drawn;
+}
+
+/**
+ * Draw a tapered gradient glint for isolated point sources (meteors / individual fireflies).
+ */
+function drawRimGlint(ctx, cx, cy, nx, ny, halfSpan, thickness, rgb, alpha, spread = 4.5) {
+  if (alpha < 0.008) return;
+  const tx = -ny, ty = nx;
+  const ox = cx + nx * 0.85;
+  const oy = cy + ny * 0.85;
+  const x0 = ox - tx * halfSpan;
+  const y0 = oy - ty * halfSpan;
+  const x1 = ox + tx * halfSpan;
+  const y1 = oy + ty * halfSpan;
+
+  const lg = ctx.createLinearGradient(x0, y0, x1, y1);
+  lg.addColorStop(0, `rgba(${rgb},0)`);
+  lg.addColorStop(0.28, `rgba(${rgb},${(alpha * 0.68).toFixed(3)})`);
+  lg.addColorStop(0.5, `rgba(${rgb},${sat(alpha).toFixed(3)})`);
+  lg.addColorStop(0.72, `rgba(${rgb},${(alpha * 0.68).toFixed(3)})`);
+  lg.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.strokeStyle = lg;
+  ctx.lineWidth = thickness;
+  ctx.lineCap = 'round';
+  ctx.globalAlpha = 1;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
+  ctx.stroke();
+
+  if (spread > 0) {
+    const gx = cx + nx * 1.5;
+    const gy = cy + ny * 1.5;
+    const rg = ctx.createRadialGradient(gx, gy, 0, gx, gy, halfSpan * 0.78 + spread);
+    rg.addColorStop(0, `rgba(${rgb},${(alpha * 0.36).toFixed(3)})`);
+    rg.addColorStop(0.45, `rgba(${rgb},${(alpha * 0.12).toFixed(3)})`);
+    rg.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(gx, gy, halfSpan * 0.78 + spread, 0, TAU);
+    ctx.fill();
+  }
+}
+
+/**
+ * Factory: create a unified full-screen ambient world engine bound to a Canvas 2D element.
+ */
+export function createSkyEngine(canvas, opts = {}) {
+  const ctx = canvas.getContext('2d', { alpha: true });
+  const seed = opts.seed ?? 619;
+  let mode = opts.mode || 'stars';
+  let dpr = min(3, max(1, opts.dpr || (typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 2)));
+  let geom = null;
+
+  // Shared sprite & field caches
+  let blueSpark = null;
+  let goldSpark = null;
+  let snowSpark = null;
+  let rainTails = null;
+
+  // Per-mode state
+  let starField = null;
+  let snowState = null;
+  let rainState = null;
+  let fireflyState = null;
+  let petalState = null;
+  let auroraState = null;
+  let nebulaState = null;
+
+  // Diagnostics / performance stats
+  const frameTimes = [];
+  let lastRimSamples = 0;
+
+  function point(x, y, diameter, color, alpha) {
+    if (alpha < 0.006) return;
+    ctx.globalAlpha = sat(alpha);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, diameter * 0.5, 0, TAU);
+    ctx.fill();
+  }
+
+  function halo(img, x, y, a, size) {
+    if (a < 0.005) return;
+    ctx.globalAlpha = sat(a);
+    ctx.drawImage(img, x - size, y - size, size * 2, size * 2);
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. STARS (星穹) - Stratified sky + full-screen occluding meteors + 1px grazing glint
+  // -------------------------------------------------------------------------
+  function buildStars() {
+    const { w, h } = geom;
+    const rand = sequence(seed);
+    const area = w * h;
+    const count = min(680, max(90, round(area / 390)));
+    const field = [];
+    const palette = ['#eff6ff', '#e8efff', '#e3f5ff', '#fff4df', '#b9dcff'];
+    const snap = v => (floor(v * dpr) + 0.5) / dpr;
+
+    for (let i = 0, tries = 0; i < count && tries < 5000; tries++) {
+      const primary = i < round(count * 0.036);
+      const mid = i < round(count * 0.16);
+      const x = snap(w * rand());
+      const y = snap(h * rand());
+      const margin = primary ? 8 : 2;
+      if (x < margin || x > w - margin || y < margin || y > h - margin) continue;
+      const minDistSq = primary ? 54 * 54 : mid ? 11 * 11 : 4 * 4;
+      let tooClose = false;
+      for (let k = 0; k < field.length; k++) {
+        const dx = x - field[k].x, dy = y - field[k].y;
+        if (dx * dx + dy * dy < minDistSq) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
+      field.push({
+        x, y, primary, mid,
+        d: primary ? 1.25 + 0.35 * rand() : mid ? 0.95 + 0.42 * rand() : 0.48 + 0.46 * rand(),
+        a: primary ? 0.98 : mid ? 0.62 + 0.34 * rand() : 0.24 + 0.54 * rand() ** 1.4,
+        c: primary ? '#ffffff' : palette[floor(rand() * palette.length)],
+        phase: TAU * rand(),
+        rate: 0.58 + rand() * 1.32,
+        ray: 4.8 + rand() * 3.0,
+      });
+      i++;
+    }
+
+    const bands = new Map();
+    for (const s of field) {
+      if (s.mid) continue;
+      const key = s.c + round(s.a * 18);
+      if (!bands.has(key)) bands.set(key, []);
+      bands.get(key).push(s);
+    }
+    return { rays: [], bright: field.filter(s => s.mid), bands: [...bands.values()] };
+  }
+
+  function drawFirmament(t, alphaMul = 1) {
+    // Keep the complete field in screen coordinates. Cache only the visible
+    // paths, rebuilding them when a moving window exposes another region.
+    if (starField.geometry !== geom) {
+      starField.geometry = geom;
+      starField.visible = starField.bright.filter(s => !insideAnyOccluder(s.x, s.y, geom, -9));
+      for (const band of starField.bands) {
+        band.path = null;
+        band.dim = [];
+        for (const s of band) {
+          if (insideAnyOccluder(s.x, s.y, geom, -1)) continue;
+          const vis = geom.clearAir(s.x, s.y);
+          if (vis < .99) {
+            if (vis > .02) band.dim.push({s,vis});
+            continue;
+          }
+          const path = band.path ??= new Path2D();
+          path.moveTo(s.x + s.d * .5, s.y);
+          path.arc(s.x, s.y, s.d * .5, 0, TAU);
+        }
+      }
+    }
+    for (const band of starField.bands) {
+      if (!band.path && !band.dim.length) continue;
+      const first = band[0];
+      const brightness = first.a * (0.95 + 0.05 * sin(first.rate * t + first.phase)) * alphaMul;
+      if (band.path) {
+        ctx.fillStyle = first.c;
+        ctx.globalAlpha = sat(brightness);
+        ctx.fill(band.path);
+      }
+      for (const {s,vis} of band.dim) point(s.x,s.y,s.d,s.c,brightness*vis);
+    }
+
+    for (const s of starField.visible) {
+      const pulse = sin(s.rate * t + s.phase) * 0.72 + 0.28 * cos(2.3 * s.rate * t + s.phase);
+      const a = geom.clearAir(s.x, s.y) * s.a * (0.86 + 0.24 * pulse) * alphaMul;
+      if (a < 0.01) continue;
+      if (s.primary) {
+        halo(blueSpark, s.x, s.y, 0.34 * a, 3.8);
+        const key = round(s.ray * (1 + 0.12 * pulse) * 2);
+        const sprite = starField.rays[key] ?? (starField.rays[key] = makeRays(dpr, key * 0.5));
+        halo(sprite, s.x, s.y, a, sprite.width / (2 * dpr));
+      }
+      point(s.x, s.y, s.d, s.c, a);
+    }
+  }
+
+  /**
+   * Full-screen continuous meteor with exact solid occlusion and restrained 1px cold-silver rim glint.
+   */
+  function drawMeteors(t) {
+    const { w, h } = geom;
+    // Two staggered, poetic meteor tracks spanning the full screen:
+    // Track 0 streaks from top-right sky behind upper window, emerging cleanly at its lower-left edge
+    // and grazing the r=68 arch shoulder with a crisp 1px cold-silver glint!
+    const tracks = [
+      { cycle: 5.8, dur: 1.35, phase: 2.18, flip: false, y0: 0.03, y1: 0.50, x0: 0.96, x1: 0.04 },
+      { cycle: 8.5, dur: 1.35, phase: 6.20, flip: true,  y0: 0.08, y1: 0.56, x0: 0.93, x1: 0.07 },
+    ];
+
+    for (let m = 0; m < tracks.length; m++) {
+      const cfg = tracks[m];
+      const local = (t + cfg.phase) % cfg.cycle;
+      const u = local / cfg.dur;
+      if (u < 0 || u >= 1) continue;
+
+      const idx = floor((t + cfg.phase) / cfg.cycle);
+      const flip = ((idx + (cfg.flip ? 1 : 0)) & 1) === 1;
+      const travel = 1 - (1 - u) ** 1.48;
+      const sweep = min(travel, 0.44) * (0.78 + 0.22 * sin(PI * u));
+
+      const xStart = (flip ? 1 - cfg.x0 : cfg.x0) * w;
+      const xEnd = (flip ? 1 - cfg.x1 : cfg.x1) * w;
+      const yStart = (cfg.y0 + ((idx * 17) % 7) * 0.01) * h;
+      const yEnd = (cfg.y1 + ((idx * 13) % 7) * 0.012) * h;
+
+      // Subtle downward gravity bow
+      const posAt = k => ({
+        x: lerp(xStart, xEnd, k),
+        y: lerp(yStart, yEnd, k) + sin(k * PI) * h * 0.022,
+      });
+
+      const head = posAt(travel);
+      const tail = posAt(max(0, travel - sweep));
+      const mid = posAt(max(0, travel - sweep * 0.5));
+      const power = smooth(u / 0.16) * smooth((1 - u) / 0.28);
+      if (power < 0.01) continue;
+
+      // Draw full-screen meteor streak; evenodd air clip gives pixel-exact
+      // disappearance behind windows and crisp emergence on the opposite side.
+      const g = ctx.createLinearGradient(head.x, head.y, tail.x, tail.y);
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.06, '#e6f7ff');
+      g.addColorStop(0.28, 'rgba(164,218,255,0.68)');
+      g.addColorStop(0.64, 'rgba(116,187,254,0.24)');
+      g.addColorStop(1, 'rgba(102,155,255,0)');
+      ctx.strokeStyle = g;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(head.x, head.y);
+      ctx.quadraticCurveTo(mid.x, mid.y, tail.x, tail.y);
+      for (const [lw, a] of [[4.0, 0.045], [2.0, 0.12], [0.82, 0.96], [0.38, 0.68]]) {
+        ctx.lineWidth = lw;
+        ctx.globalAlpha = a * power;
+        ctx.stroke();
+      }
+      halo(blueSpark, head.x, head.y, 0.56 * power, 4.0);
+      point(head.x, head.y, 1.2, '#ffffff', power);
+
+      // Grazing 1px cold-silver specular glint wherever the meteor crosses or skims a solid edge
+      for (let s = 0; s < 5; s++) {
+        const probe = posAt(max(0, travel - s * sweep * 0.19));
+        const sdf = worldSDF(probe.x, probe.y, geom);
+        if (!sdf) continue;
+        const absD = abs(sdf.dist);
+        if (absD < 26) {
+          const proximity = (1 - absD / 26) ** 1.5;
+          const weight = max(0.25, 1 - s * 0.16);
+          const glintAlpha = power * proximity * weight * 0.82;
+          drawRimGlint(ctx, sdf.cx, sdf.cy, sdf.nx, sdf.ny, 18 + 14 * proximity, 1.05, '228,244,255', glintAlpha, 3.0);
+          lastRimSamples++;
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. SNOW (微雪) - 2-depth parallax + 4-edge & r=68 micro-drift / bounce / slide + leeward shadow
+  // -------------------------------------------------------------------------
+  // A small cross-current on either exposed flank feeds collisions even
+  // when the main wind blows away from that side of the upper window.
+  function sideCurrent(i, depth) {
+    const u = geom.upper;
+    if (!u || i % 5 > 1 || u.h < 48) return null;
+    const side = i % 5 ? 1 : -1;
+    const wall = side < 0 ? u.x : u.x + u.w;
+    const room = side < 0 ? wall : geom.w - wall;
+    if (room < 10) return null;
+    return { x: wall + side * min(room - 2, 8 + 12 * depth),
+      y: u.y + 6 + (u.h - 42) * ((i * .618) % 1), direction: -side };
+  }
+
+  function buildSnow() {
+    const { w, h } = geom;
+    const rand = sequence(seed + 191 * 4);
+    const total = min(130, max(45, round((w * h) / 2800))) + min(220, max(85, round((w * h) / 1650)));
+    const farCount = round(total * FAR_SHARE), nearCount = total - farCount;
+    const wind = -0.22; // Gentle breeze from upper-right to lower-left
+
+    const far = [];
+    for (let i = 0; i < farCount; i++) {
+      const depth = rand();
+      const v = 13 + 12 * depth;
+      far.push({
+        x: rand() * (w + h * 0.32),
+        y: rand() * (h + 24) - 12,
+        v,
+        wind: wind * (0.72 + 0.35 * depth),
+        wave: 3.5 + 3.2 * rand(),
+        freq: 0.042 + 0.025 * rand(),
+        phase: rand() * TAU,
+        diam: 0.55 + 0.62 * depth,
+        alpha: 0.24 + 0.28 * depth,
+      });
+    }
+
+    const near = [];
+    const spawnSpanW = w + h * 0.35;
+    for (let i = 0; i < nearCount; i++) {
+      const depth = rand();
+      const drift = sideCurrent(i, depth);
+      const origin = rand() * spawnSpanW - 14;
+      const x0 = drift?.x ?? origin;
+      const start = drift?.y ?? -10;
+      const v = 19 + 25 * depth;
+      const wFactor = (drift ? drift.direction * .28 : wind) * (0.85 + 0.32 * depth);
+      const wave = 4.8 + 2.8 * rand();
+      const freq = 0.055 + 0.02 * rand();
+      const phase = rand() * TAU;
+      const px = z => x0 + wFactor * (z - start) + wave * (sin(z * freq + phase) - sin(start * freq + phase));
+
+      // Solve first swept contact against upper and lower solid occluders
+      let hit = null;
+      const step = 6;
+      for (let z = start; z < h + 16 && !hit; z += step) {
+        const Z = min(z + step, h + 16);
+        const ax = px(z), bx = px(Z);
+        let best = null;
+        for (let k = 0; k < geom.occluders.length; k++) {
+          const c = sweepRoundedRect(ax, z, bx, Z, geom.occluders[k], 0.9);
+          if (c && (!best || c.u < best.u)) best = c;
+        }
+        if (best) hit = best;
+      }
+
+      const endY = hit ? hit.y : h + 14;
+      const fallDur = max(0.2, (endY - start) / v);
+      const settleDur = hit ? (abs(hit.nx) > 0.78 ? 1.55 : abs(hit.nx) > 0.24 ? 2.35 : 2.95) : 0;
+      const period = drift ? fallDur + settleDur + .5 : max((h + 36) / v + 2.6, fallDur + settleDur + 0.35 + rand() * 0.55);
+
+      near.push({
+        px, start, endY, hit, fallDur, settleDur, period, v, depth, phase,
+        offset: rand() * period,
+        diam: 0.92 + 1.05 * depth,
+        crystal: depth > 0.44,
+      });
+    }
+
+    return { far, near };
+  }
+
+  function drawSnow(t) {
+    const { w, h } = geom;
+
+    // 1) Far background slow snow (occluded behind both windows -> rich depth)
+    for (let i = 0; i < snowState.far.length; i++) {
+      const f = snowState.far[i];
+      const y = ((f.y + t * f.v) % (h + 24) + (h + 24)) % (h + 24) - 12;
+      const rawX = f.x + f.wind * (y - f.y) + f.wave * sin(y * f.freq + f.phase);
+      const span = w + 40;
+      const x = ((rawX % span) + span) % span - 20;
+      const a = geom.clearAir(x, y) * f.alpha;
+      if (a < 0.01) continue;
+      point(x, y, f.diam, '#dce9f8', a);
+    }
+
+    // 2) Subtle frosted micro-accumulation pillow along windward top edges & r=68 shoulders (seamless ribbon)
+    for (let k = 0; k < geom.occluders.length; k++) {
+      const occ = geom.occluders[k];
+      drawContinuousRim(ctx, occ.perimeter, (pt, i) => {
+        const upFactor = max(0, -pt.ny + pt.nx * 0.22);
+        if (upFactor < 0.28) return null;
+        if (occ.id === 'lower' && geom.upper) {
+          const u = geom.upper;
+          const wakeShift = -0.22 * max(0, pt.y - (u.y + u.h));
+          if (pt.x > u.x + wakeShift + 4 && pt.x < u.x + u.w + wakeShift - 4) return null;
+        }
+        const breath = 0.76 + 0.24 * sin(t * 0.35 + i * 0.55);
+        const a = geom.clearAir(pt.x, pt.y) * (upFactor ** 1.35) * 0.26 * breath;
+        return a > 0.015 ? { rgb: '234,246,255', a } : null;
+      }, 1.45, 4.2, 0.22);
+    }
+
+    // 3) Near interactive snow (collision + micro-bounce + arc shoulder glide + wall graze)
+    for (let i = 0; i < snowState.near.length; i++) {
+      const p = snowState.near[i];
+      const age = (p.offset + t) % p.period;
+
+      if (age < p.fallDur) {
+        const y = p.start + age * p.v;
+        const x = p.px(y);
+        if (x < -12 || x > w + 12) continue;
+        const a = geom.clearAir(x, y) * (0.48 + 0.52 * p.depth);
+        if (a < 0.01) continue;
+        halo(snowSpark, x, y, a * 0.36, p.diam * 2.05);
+        point(x, y, p.diam, '#eef6ff', a * (0.64 + 0.14 * sin(p.phase + t * 1.8)));
+        if (p.crystal) {
+          ctx.strokeStyle = '#e8f3ff';
+          ctx.globalAlpha = sat(0.46 * a);
+          ctx.lineWidth = 0.36;
+          ctx.beginPath();
+          for (let k = 0; k < 3; k++) {
+            const th = p.phase + t * 0.55 + k * PI / 3;
+            const dx = cos(th) * (1.2 + 0.45 * p.depth);
+            const dy = sin(th) * (1.2 + 0.45 * p.depth);
+            ctx.moveTo(x - dx, y - dy);
+            ctx.lineTo(x + dx, y + dy);
+          }
+          ctx.stroke();
+        }
+        continue;
+      }
+
+      if (!p.hit || p.settleDur <= 0) continue;
+      const u = (age - p.fallDur) / p.settleDur;
+      if (u >= 1) continue;
+
+      const hInfo = p.hit;
+      const absNx = abs(hInfo.nx);
+      let sx = hInfo.x, sy = hInfo.y;
+      let fade = (1 - u) ** 1.45;
+
+      if (absNx > 0.78) {
+        // Windward side wall: tiny soft bounce + gentle downward slip along wall
+        const bounce = sin(min(1, u * 4.5) * PI) * 2.2 * (1 - u);
+        const slide = (4 * u + 16 * u * u);
+        sx = hInfo.x + hInfo.nx * (0.8 + bounce);
+        sy = hInfo.y + slide;
+        fade = (1 - u) ** 1.3;
+      } else if (absNx > 0.22 && hInfo.occ) {
+        // Curved shoulder (r=68 arch or corner): brief cling, then smooth gravity glide along exact arc
+        const cling = smooth((u - 0.14) / 0.86);
+        const dir = hInfo.nx >= 0 ? 1 : -1;
+        const arcTravel = cling * cling * (18 + 26 * absNx);
+        const approxX = hInfo.x + dir * arcTravel * max(0.25, abs(hInfo.ny));
+        const approxY = hInfo.y + arcTravel * max(0.35, absNx);
+        const proj = sdfRoundedRect(approxX, approxY, hInfo.occ);
+        const detach = max(0, (u - 0.72) / 0.28);
+        sx = proj.cx + proj.nx * (1.0 + detach * 4.5);
+        sy = proj.cy + proj.ny * (1.0 + detach * 2.5) + detach * detach * 10;
+      } else {
+        // Flat top edge: soft micro-hop on landing, then settles into delicate snow bead
+        const hop = sin(min(1, u * 5.2) * PI) * 1.45 * (1 - u);
+        sx = hInfo.x - 1.2 * u;
+        sy = hInfo.y - 0.65 - hop;
+      }
+
+      const a = geom.clearAir(sx, sy) * fade;
+      if (a < 0.01) continue;
+      const core = (2.35 + 1.0 * p.depth) * (1 - 0.14 * u);
+      halo(snowSpark, sx, sy, 0.62 * a, core * 1.65);
+      point(sx, sy, core * 1.7, '#cfe7ff', 0.28 * a);
+      point(sx, sy, core, '#f6fcff', 0.96 * a);
+      if (u < 0.38) {
+        ctx.globalAlpha = sat(0.68 * a * (1 - u / 0.38));
+        ctx.strokeStyle = '#eaf6ff';
+        ctx.lineWidth = 0.42;
+        const arm = core * 0.56;
+        ctx.beginPath();
+        ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
+        ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. RAIN (微雨) - 2-depth slanted rain + 4-edge/r=68 splash & wall rivulets + authentic rain shadow
+  // -------------------------------------------------------------------------
+  function buildRain() {
+    const { w, h } = geom;
+    const rand = sequence(seed + 191 * 5);
+    const windSign = -1; // Consistent upper-right to lower-left slanted rain
+    const total = min(140, max(50, round((w * h) / 2500))) + min(280, max(110, round((w * h) / 1280)));
+    const farCount = round(total * FAR_SHARE), nearCount = total - farCount;
+
+    const far = [];
+    for (let i = 0; i < farCount; i++) {
+      const depth = rand();
+      const v = 135 + 75 * depth;
+      far.push({
+        x: rand() * (w + h * 0.36),
+        y: rand() * (h + 24) - 12,
+        v,
+        wind: windSign * (0.16 + 0.025 * depth),
+        depth,
+        alpha: 0.22 + 0.24 * depth,
+      });
+    }
+
+    const near = [];
+    const spawnSpanW = w + h * 0.36;
+    for (let i = 0; i < nearCount; i++) {
+      const depth = rand();
+      const drift = sideCurrent(i, depth);
+      const origin = rand() * spawnSpanW - 12;
+      const x0 = drift?.x ?? origin;
+      const start = drift?.y ?? -14;
+      const v = 185 + 115 * depth;
+      const wSlope = (drift?.direction ?? windSign) * (0.18 + 0.032 * depth);
+      const px = z => x0 + wSlope * (z - start);
+
+      // Single exact swept segment from top to bottom against both occluders
+      let hit = null;
+      const endProbeY = h + 18;
+      const endProbeX = px(endProbeY);
+      for (let k = 0; k < geom.occluders.length; k++) {
+        const c = sweepRoundedRect(x0, start, endProbeX, endProbeY, geom.occluders[k], 0.55);
+        if (c && (!hit || c.u < hit.u)) hit = c;
+      }
+
+      const endY = hit ? hit.y : endProbeY;
+      const fallDur = max(0.08, (endY - start) / v);
+      const splashDur = hit ? (abs(hit.nx) > 0.72 ? 1.05 : 0.88) : 0;
+      const period = drift ? fallDur + splashDur + .5 : max((h + 44) / v + 0.95, fallDur + splashDur + rand() * 0.38);
+
+      near.push({
+        x0, start, wSlope, px, endY, hit, fallDur, splashDur, period, v, depth,
+        offset: rand() * period,
+        tailIdx: min(15, max(0, round(depth * 15))),
+      });
+    }
+
+    return { far, near, windSign };
+  }
+
+  function drawRain(t) {
+    const { w, h } = geom;
+
+    // 1) Subtle atmospheric rain mist outside the leeward shelter pocket (highlights authentic rain shadow)
+    if (geom.upper) {
+      const u = geom.upper;
+      const shadowDrop = min(h - (u.y + u.h), 190);
+      if (shadowDrop > 20) {
+        const windDx = -0.195 * shadowDrop;
+        ctx.save();
+        // Very subtle cool ambient mist only in the rain-washed corridor, leaving the leeward shadow organically darker
+        ctx.globalCompositeOperation = 'source-over';
+        const g = ctx.createLinearGradient(u.x, u.y + u.h, u.x + windDx, u.y + u.h + shadowDrop);
+        g.addColorStop(0, 'rgba(3,5,9,0.42)');
+        g.addColorStop(0.55, 'rgba(3,5,9,0.22)');
+        g.addColorStop(1, 'rgba(3,5,9,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(u.x + 2, u.y + u.h);
+        ctx.lineTo(u.x + u.w - 4, u.y + u.h);
+        ctx.lineTo(u.x + u.w + windDx - 10, u.y + u.h + shadowDrop);
+        ctx.lineTo(u.x + windDx - 6, u.y + u.h + shadowDrop);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // 2) Far distant fine rain (occluded directly behind both windows)
+    for (let i = 0; i < rainState.far.length; i++) {
+      const f = rainState.far[i];
+      const y = ((f.y + t * f.v) % (h + 24) + (h + 24)) % (h + 24) - 12;
+      const span = w + h * 0.36;
+      const x = ((f.x + f.wind * (y - f.y)) % span + span) % span - 16;
+      const a = geom.clearAir(x, y) * f.alpha;
+      if (a < 0.01) continue;
+      const sprite = rainTails[min(15, round(f.depth * 7))];
+      ctx.globalAlpha = sat(a * 0.72);
+      ctx.drawImage(sprite.canvas, x - sprite.ox, y - sprite.oy, sprite.w, sprite.h);
+    }
+
+    // 3) Near foreground rain + full-contour splashes + wall/shoulder gliding beads
+    for (let i = 0; i < rainState.near.length; i++) {
+      const p = rainState.near[i];
+      const age = (p.offset + t) % p.period;
+
+      if (age < p.fallDur) {
+        const y = p.start + age * p.v;
+        const x = p.px(y);
+        if (x < -12 || x > w + 12) continue;
+        const a = geom.clearAir(x, y) * (0.52 + 0.48 * p.depth);
+        if (a < 0.01) continue;
+        const sprite = rainTails[p.tailIdx + (p.wSlope > 0 ? 16 : 0)];
+        ctx.globalAlpha = sat(0.9 * a);
+        ctx.drawImage(sprite.canvas, x - sprite.ox, y - sprite.oy, sprite.w, sprite.h);
+        continue;
+      }
+
+      if (!p.hit || p.splashDur <= 0) continue;
+      const u = (age - p.fallDur) / p.splashDur;
+      if (u >= 1) continue;
+
+      const hInfo = p.hit;
+      const { nx, ny, angle } = hInfo;
+      const fade = (1 - u) ** 1.62;
+      const a = geom.clearAir(hInfo.x, hInfo.y) * fade;
+      if (a < 0.008) continue;
+
+      // Compute sliding water bead along wall or r=68 arch shoulder
+      let bx = hInfo.x, by = hInfo.y;
+      if (abs(nx) > 0.72) {
+        // Windward vertical wall: clinging teardrop slides smoothly down the bezel
+        const slide = (4.2 * u + 22 * u * u) * (1 - 0.18 * u);
+        bx = hInfo.x + nx * 0.85;
+        by = hInfo.y + slide;
+        // Stop clamping to wall once past bottom corner -> crisp vertical drip!
+        if (hInfo.occ && by > hInfo.occ.y + hInfo.occ.h) {
+          bx = hInfo.x + nx * (0.85 + (by - (hInfo.occ.y + hInfo.occ.h)) * 0.08);
+        }
+      } else if (abs(nx) > 0.16 && hInfo.occ) {
+        // Curved shoulder (r=68 lower arch or corner): bead rolls smoothly along the curve
+        const dir = nx >= 0 ? 1 : -1;
+        const arcSlide = u * u * (24 + 34 * abs(nx));
+        const proj = sdfRoundedRect(hInfo.x + dir * arcSlide * abs(ny), hInfo.y + arcSlide * max(0.35, abs(nx)), hInfo.occ);
+        bx = proj.cx + proj.nx * 0.8;
+        by = proj.cy + proj.ny * 0.8;
+      } else {
+        // Flat top edge: slight wind-pushed micro-bead
+        bx = hInfo.x - 1.8 * u;
+        by = hInfo.y - 0.45 * (1 - u);
+      }
+
+      const main = (1.55 + 0.85 * p.depth) * (1 - 0.14 * u);
+      point(bx, by, main * 1.85, '#9ec3ec', 0.24 * a * (1 - u));
+      point(bx, by, main, '#eaf5ff', 0.96 * a);
+      // Elongated water streak tail for sliding wall/shoulder beads
+      if (abs(nx) > 0.35 && u > 0.12) {
+        ctx.strokeStyle = 'rgba(206,230,255,0.42)';
+        ctx.globalAlpha = sat(a * 0.72);
+        ctx.lineWidth = 0.75;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(lerp(bx, hInfo.x, 0.42), lerp(by, hInfo.y, 0.42));
+        ctx.stroke();
+      }
+
+      // Crisp normal-aligned splash micro-droplets
+      const n = p.depth > 0.52 ? 3 : 2;
+      const ca = cos(angle), sa = sin(angle);
+      for (let k = 0; k < n; k++) {
+        const side = k === 0 ? -1 : k === 1 ? 1 : 0.18;
+        const ldx = side * (1.1 + u * (3.4 + p.depth * 2.4)) - 0.55 * u;
+        const ldy = -0.6 - (k === 0 ? 11.5 : k === 1 ? 7.8 : 14.5) * u * (1 - 0.72 * u);
+        const sx = hInfo.x + ca * ldx - sa * ldy;
+        const sy = hInfo.y + sa * ldx + ca * ldy;
+        const bead = (0.78 + 0.36 * p.depth) * (1 - 0.26 * u);
+        point(sx, sy, bead * 1.15, '#b7d5f4', 0.36 * a * (1 - u));
+        point(sx, sy, bead, '#ddf0ff', 0.88 * a * (1 - 0.26 * u));
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. FIREFLIES (流萤) - Full-screen 2-depth roaming + SDF steering/lingering + <=14px warm rim bounce
+  // -------------------------------------------------------------------------
+  function buildFireflies() {
+    const { w, h } = geom;
+    const rand = sequence(seed + 21);
+    const total = min(130, max(54, round((w * h) / 3600)));
+    const list = [];
+
+    for (let i = 0; i < total; i++) {
+      const isNear = i >= round(total * FAR_SHARE);
+      const depth = rand();
+      // Place some near fireflies near window edges so lingering & rim bounce are immediately alive
+      let x = (0.04 + 0.92 * rand()) * w;
+      let y = (0.04 + 0.92 * rand()) * h;
+      let lingerOcc = null;
+
+      if (isNear && geom.occluders.length > 0 && rand() < 0.58) {
+        const occ = geom.occluders[floor(rand() * geom.occluders.length)];
+        if (occ.perimeter.length > 0) {
+          // Prefer visible curved shoulders & side walls so lingering reflections shine naturally
+          const arcPts = occ.perimeter.filter(p => p.isArc || abs(p.nx) > 0.7);
+          const pool = arcPts.length > 4 && rand() < 0.62 ? arcPts : occ.perimeter;
+          const pt = pool[floor(rand() * pool.length)];
+          const standoff = 4.2 + rand() * 8.5;
+          x = pt.x + pt.nx * standoff;
+          y = pt.y + pt.ny * standoff;
+          lingerOcc = occ.id;
+        }
+      } else if (isNear && insideAnyOccluder(x, y, geom, 6)) {
+        const sdf = worldSDF(x, y, geom);
+        if (sdf) {
+          x = sdf.cx + sdf.nx * (8 + rand() * 16);
+          y = sdf.cy + sdf.ny * (8 + rand() * 16);
+        }
+      }
+
+      const ang = rand() * TAU;
+      const spd = isNear ? (10 + 13 * rand()) : (7 + 9 * rand());
+      list.push({
+        isNear,
+        x, y,
+        baseX: x, baseY: y,
+        vx: cos(ang) * spd,
+        vy: sin(ang) * spd,
+        spd,
+        lingerOcc,
+        lingerDir: rand() < 0.5 ? -1 : 1,
+        rate: 0.92 + 1.45 * rand(),
+        phase: rand() * TAU,
+        wanderFreq: 0.42 + 0.48 * rand(),
+        depth: isNear ? (0.64 + 0.36 * depth) : (0.38 + 0.32 * depth),
+        d: isNear ? (0.95 + 0.65 * depth) : (0.65 + 0.42 * depth),
+        trail: isNear && rand() < 0.36,
+        hist: [],
+      });
+    }
+    return { list, lastT: 0 };
+  }
+
+  function stepFireflies(t, dt) {
+    const { w, h } = geom;
+    const safeDt = min(0.05, max(0, dt));
+    if (safeDt <= 0) return;
+
+    for (let i = 0; i < fireflyState.list.length; i++) {
+      const f = fireflyState.list[i];
+      const q = t * f.wanderFreq + f.phase;
+
+      if (!f.isNear) {
+        // Deep fireflies roam freely across the entire screen, passing cleanly behind windows
+        f.vx += (cos(q * 1.15) * 10 - f.vx * 0.45) * safeDt;
+        f.vy += (sin(q * 0.87 + 1.3) * 10 - f.vy * 0.45) * safeDt;
+        f.x += f.vx * safeDt;
+        f.y += f.vy * safeDt;
+        if (f.x < -12) f.x += w + 24;
+        if (f.x > w + 12) f.x -= w + 24;
+        if (f.y < -12) f.y += h + 24;
+        if (f.y > h + 12) f.y -= h + 24;
+        continue;
+      }
+
+      // Near fireflies: organic wandering + gentle SDF obstacle avoidance + wall-lingering orbit
+      let ax = cos(q * 1.3 + sin(q * 0.5)) * 16;
+      let ay = sin(q * 1.1 + cos(q * 0.63)) * 14;
+
+      const sdf = worldSDF(f.x, f.y, geom);
+      if (sdf) {
+        const d = sdf.dist;
+        const tx = -sdf.ny * f.lingerDir;
+        const ty = sdf.nx * f.lingerDir;
+
+        if (d < 26) {
+          // Smooth repulsive cushion keeps fireflies from penetrating solid windows
+          const push = max(0, (26 - d) / 26);
+          const repel = (d < 4 ? 140 : 48) * push * push;
+          ax += sdf.nx * repel;
+          ay += sdf.ny * repel;
+          // Follow the local tangent through the rounded shoulders.
+          const glide = (f.lingerOcc ? 22 : 14) * smooth((24 - d) / 18);
+          ax += tx * glide;
+          ay += ty * glide;
+        } else if (f.lingerOcc && d < 54 && sdf.which === f.lingerOcc) {
+          // Gentle attraction back toward preferred wall-lingering corridor (6..14px)
+          ax -= sdf.nx * 7.5;
+          ay -= sdf.ny * 7.5;
+          ax += tx * 8;
+          ay += ty * 8;
+        }
+      }
+
+      // Gentle viewport containment
+      const pad = 16;
+      if (f.x < pad) ax += (pad - f.x) * 2.2;
+      if (f.x > w - pad) ax -= (f.x - (w - pad)) * 2.2;
+      if (f.y < pad) ay += (pad - f.y) * 2.2;
+      if (f.y > h - pad) ay -= (f.y - (h - pad)) * 2.2;
+
+      f.vx = (f.vx + ax * safeDt) * exp(-1.15 * safeDt);
+      f.vy = (f.vy + ay * safeDt) * exp(-1.15 * safeDt);
+      const speed = hypot(f.vx, f.vy);
+      if (speed > f.spd * 1.35) {
+        const s = (f.spd * 1.35) / speed;
+        f.vx *= s;
+        f.vy *= s;
+      }
+
+      f.x += f.vx * safeDt;
+      f.y += f.vy * safeDt;
+
+      // Hard safety projection outside solid window (guarantees crisp physical collision)
+      const post = worldSDF(f.x, f.y, geom);
+      if (post && post.dist < 3.0) {
+        f.x = post.cx + post.nx * 3.0;
+        f.y = post.cy + post.ny * 3.0;
+        const vn = f.vx * post.nx + f.vy * post.ny;
+        if (vn < 0) {
+          f.vx -= 1.35 * vn * post.nx;
+          f.vy -= 1.35 * vn * post.ny;
+        }
+      }
+
+      if (f.trail) {
+        f.hist.push(f.x, f.y);
+        if (f.hist.length > 14) f.hist.splice(0, 2);
+      }
+    }
+  }
+
+  function drawFireflies(t) {
+    for (let i = 0; i < fireflyState.list.length; i++) {
+      const f = fireflyState.list[i];
+      const q = t * f.wanderFreq + f.phase;
+      const pulse = (0.5 + 0.5 * cos(f.phase + t * f.rate + 0.65 * sin(q))) ** 1.45;
+      const a = geom.clearAir(f.x, f.y) * (0.14 + 0.86 * pulse) * f.depth;
+      if (a < 0.012) continue;
+
+      // Subtle flight trail for bright foreground fireflies
+      if (f.trail && pulse > 0.42 && f.hist.length >= 4) {
+        const n = f.hist.length >> 1;
+        for (let k = 0; k < n - 1; k++) {
+          const frac = (k + 1) / n;
+          point(f.hist[k * 2], f.hist[k * 2 + 1], 0.68, '#ffc271', a * frac * 0.16);
+        }
+      }
+
+      halo(goldSpark, f.x, f.y, (f.isNear ? 0.64 : 0.42) * a, 2.4 + 3.0 * f.depth);
+      point(f.x, f.y, f.d, '#ffd993', a);
+      point(f.x, f.y, f.d * 0.82, '#fffbea', a * 1.15);
+
+      // Core Upgrade: Warm breathing rim bounce when near firefly glides within 16px of any solid edge/arch
+      if (f.isNear) {
+        const sdf = worldSDF(f.x, f.y, geom);
+        if (sdf && sdf.dist >= 0 && sdf.dist <= 16) {
+          const prox = (1 - sdf.dist / 16) ** 1.3;
+          const rimA = a * prox * 0.95;
+          if (rimA > 0.015) {
+            drawRimGlint(ctx, sdf.cx, sdf.cy, sdf.nx, sdf.ny, 8 + 5 * prox, 1.65, '255,208,128', rimA, 4.0);
+            lastRimSamples++;
+          }
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. PETALS (轻瓣) - 2-depth pearlescent petals + fall->cling->arc-slide->liftoff physics
+  // -------------------------------------------------------------------------
+  function drawPetalShape(x, y, diam, tilt, z, alpha, tintShift = 0) {
+    if (alpha < 0.01) return;
+    const face = 0.24 + 0.76 * abs(z);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt);
+    ctx.scale(diam / 9, (diam / 8) * face);
+    const light = ctx.createLinearGradient(-1.4, -2.2, 1.4, 2.2);
+    if (tintShift > 0.5) {
+      // Signature surface.js pearlescent moonlight ivory with whisper-blush warmth
+      light.addColorStop(0, '#fffafe');
+      light.addColorStop(0.42, '#ded6de');
+      light.addColorStop(0.58, '#a69da9');
+      light.addColorStop(1, 'rgba(255,248,252,0.42)');
+    } else {
+      // Classic surface.js silvery-ivory pearl petal
+      light.addColorStop(0, '#f9fbff');
+      light.addColorStop(0.41, '#c8cdd4');
+      light.addColorStop(0.55, '#9399a4');
+      light.addColorStop(1, 'rgba(255,255,255,0.4)');
+    }
+    ctx.globalAlpha = sat(alpha * (0.64 + 0.20 * z + 0.14 * face));
+    ctx.fillStyle = light;
+    ctx.beginPath();
+    ctx.moveTo(-4.5, 0.6);
+    ctx.bezierCurveTo(-2.1, -1.2, 2.5, -3.2, 4.5, -0.95);
+    ctx.bezierCurveTo(3.7, 1.45, -1.1, 2.45, -4.5, 0.6);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.68)';
+    ctx.lineWidth = 0.32;
+    ctx.beginPath();
+    ctx.moveTo(-4.15, 0.56);
+    ctx.quadraticCurveTo(1, -1.25, 4.33, -0.93);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function buildPetals() {
+    const { w, h } = geom;
+    const rand = sequence(seed + 191 * 6);
+    const total = min(40, max(18, round((w * h) / 9600))) + min(76, max(38, round((w * h) / 4700)));
+    const farCount = round(total * FAR_SHARE), nearCount = total - farCount;
+
+    const far = [];
+    for (let i = 0; i < farCount; i++) {
+      const depth = rand();
+      far.push({
+        x: rand() * (w + 160),
+        y: rand() * (h + 40) - 20,
+        v: 10 + 8 * depth,
+        wind: -0.24 - 0.08 * depth,
+        wave: 6 + 4 * rand(),
+        freq: 0.068 + 0.02 * rand(),
+        phase: rand() * TAU,
+        yaw: rand() * TAU,
+        diam: 3.8 + 2.8 * depth,
+        alpha: 0.24 + 0.22 * depth,
+        tint: rand(),
+      });
+    }
+
+    const near = [];
+    function spawnNear(p, initialSpread = false) {
+      const depth = rand();
+      const x = rand() * (w + h * 0.34) - 10;
+      const y = initialSpread ? rand() * (h * 0.92) : -12 - rand() * 40;
+      p.x = x;
+      p.y = y;
+      p.vx = -(6.5 + 6.5 * depth);
+      p.vy = 14 + 13 * depth;
+      p.baseVy = p.vy;
+      p.baseVx = p.vx;
+      p.depth = depth;
+      p.diam = 5.0 + 4.4 * depth;
+      p.phase = rand() * TAU;
+      p.yaw = rand() * TAU;
+      p.tint = rand();
+      p.state = 'fall'; // 'fall' | 'cling' | 'slide' | 'liftoff'
+      p.stateAge = 0;
+      p.clingDur = 0.55 + 0.55 * rand();
+      p.slideDur = 1.25 + 1.10 * rand();
+      p.slideDir = 0;
+      p.occ = null;
+      p.nx = 0;
+      p.ny = -1;
+      p.surfAngle = 0;
+      p.cooldown = 0;
+      // Seed natural initial shoulder/rim population on mount so all 4 stages are alive from frame 1
+      if (initialSpread && geom.occluders.length > 0 && rand() < 0.28) {
+        const occ = geom.occluders[rand() < 0.55 && geom.lower ? geom.occluders.length - 1 : 0];
+        const rimPts = occ.perimeter.filter(pt => pt.ny < 0.15);
+        if (rimPts.length > 0) {
+          const pt = rimPts[floor(rand() * rimPts.length)];
+          p.x = pt.x + pt.nx * 1.6;
+          p.y = pt.y + pt.ny * 1.6;
+          p.occ = occ;
+          p.nx = pt.nx;
+          p.ny = pt.ny;
+          p.surfAngle = atan2(pt.nx, -pt.ny);
+          p.slideDir = abs(pt.nx) > 0.14 ? (pt.nx >= 0 ? 1 : -1) : -1;
+          p.state = rand() < 0.45 ? 'cling' : 'slide';
+          p.stateAge = rand() * 0.4;
+          return;
+        }
+      }
+      // If initially spawned inside a solid window, push cleanly to air or onto rim
+      if (initialSpread && insideAnyOccluder(p.x, p.y, geom, 2)) {
+        const sdf = worldSDF(p.x, p.y, geom);
+        if (sdf) {
+          p.x = sdf.cx + sdf.nx * 2.2;
+          p.y = sdf.cy + sdf.ny * 2.2;
+          if (sdf.ny < 0.2 && rand() < 0.65) {
+            p.state = rand() < 0.45 ? 'cling' : 'slide';
+            p.stateAge = rand() * 0.35;
+            p.occ = sdf.occ;
+            p.nx = sdf.nx;
+            p.ny = sdf.ny;
+            p.surfAngle = atan2(sdf.nx, -sdf.ny);
+            p.slideDir = abs(sdf.nx) > 0.14 ? (sdf.nx >= 0 ? 1 : -1) : -1;
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < nearCount; i++) {
+      const p = {};
+      spawnNear(p, true);
+      near.push(p);
+    }
+
+    return { far, near, spawnNear };
+  }
+
+  function stepPetals(t, dt) {
+    const { w, h } = geom;
+    const safeDt = min(0.05, max(0, dt));
+    if (safeDt <= 0) return;
+
+    for (let i = 0; i < petalState.near.length; i++) {
+      const p = petalState.near[i];
+      p.stateAge += safeDt;
+      if (p.cooldown > 0) p.cooldown -= safeDt;
+
+      const gust = sin(t * 0.85 + p.phase) * 5.5 + cos(t * 0.42 + p.y * 0.015) * 3.5;
+
+      if (p.state === 'fall' || p.state === 'liftoff') {
+        const liftBoost = p.state === 'liftoff' ? exp(-p.stateAge * 2.4) : 0;
+        const targetVx = p.baseVx + gust - liftBoost * 16;
+        const targetVy = p.baseVy + sin(t * 1.6 + p.phase) * 3.2 - liftBoost * 24;
+        p.vx = lerp(p.vx, targetVx, min(1, safeDt * 2.6));
+        p.vy = lerp(p.vy, targetVy, min(1, safeDt * 2.4));
+
+        const nxPos = p.x + p.vx * safeDt;
+        const nyPos = p.y + p.vy * safeDt;
+
+        if (p.state === 'liftoff' && p.stateAge > 0.72) {
+          p.state = 'fall';
+          p.stateAge = 0;
+        }
+
+        // Check swept collision with solid windows
+        let hit = null;
+        if (p.cooldown <= 0) {
+          for (let k = 0; k < geom.occluders.length; k++) {
+            const c = sweepRoundedRect(p.x, p.y, nxPos, nyPos, geom.occluders[k], 1.4);
+            if (c && (!hit || c.u < hit.u)) hit = c;
+          }
+        }
+
+        if (hit && hit.ny < 0.45) {
+          // Land softly -> enter CLING (轻贴停顿)
+          p.x = hit.x + hit.nx * 0.5;
+          p.y = hit.y + hit.ny * 0.5;
+          p.occ = hit.occ;
+          p.nx = hit.nx;
+          p.ny = hit.ny;
+          p.surfAngle = hit.angle;
+          p.slideDir = abs(hit.nx) > 0.14 ? (hit.nx >= 0 ? 1 : -1) : -1;
+          p.state = 'cling';
+          p.stateAge = 0;
+        } else {
+          p.x = nxPos;
+          p.y = nyPos;
+        }
+      } else if (p.state === 'cling') {
+        // Gentle pause on top edge / windward wall / r=68 arch shoulder with micro-tremor
+        if (p.occ) {
+          const proj = sdfRoundedRect(p.x, p.y, p.occ);
+          p.x = proj.cx + proj.nx * 1.4;
+          p.y = proj.cy + proj.ny * 1.4;
+          p.nx = proj.nx;
+          p.ny = proj.ny;
+          p.surfAngle = atan2(proj.nx, -proj.ny);
+        }
+        if (p.stateAge >= p.clingDur) {
+          p.state = 'slide';
+          p.stateAge = 0;
+        }
+      } else if (p.state === 'slide') {
+        // Smooth tumbling slide along the r=68 circular shoulder or edge tangent
+        if (!p.occ) {
+          p.state = 'liftoff';
+          p.stateAge = 0;
+        } else {
+          // Tangent unit vector pointing along slideDir (downward on curved shoulders)
+          let tx = -p.ny * p.slideDir;
+          let ty = p.nx * p.slideDir;
+          // Make sure tangent runs downward on curved shoulders or with wind on flat top
+          if (abs(p.nx) > 0.14 && ty < 0) { tx = -tx; ty = -ty; }
+          if (abs(p.nx) <= 0.14 && tx > 0) { tx = -tx; ty = -ty; }
+
+          const slopeAccel = 14 + 34 * abs(p.nx);
+          const slideSpeed = (8 + slopeAccel * min(1, p.stateAge * 1.4));
+          const stepX = p.x + tx * slideSpeed * safeDt;
+          const stepY = p.y + ty * slideSpeed * safeDt;
+          const proj = sdfRoundedRect(stepX, stepY, p.occ);
+
+          p.x = proj.cx + proj.nx * 1.5;
+          p.y = proj.cy + proj.ny * 1.5;
+          p.nx = proj.nx;
+          p.ny = proj.ny;
+          p.surfAngle = atan2(proj.nx, -proj.ny);
+
+          // Peeling liftoff: either finished slide duration, reached steep side shoulder, or breeze lifts it!
+          const pastShoulder = abs(p.nx) > 0.86 && p.stateAge > 0.35;
+          if (p.stateAge >= p.slideDur || pastShoulder) {
+            p.state = 'liftoff';
+            p.stateAge = 0;
+            p.cooldown = 0.65;
+            p.vx = p.nx * 15 + p.baseVx * 1.15;
+            p.vy = p.ny * 14 - 8;
+            p.occ = null;
+          }
+        }
+      }
+
+      if (p.y > h + 28 || p.x < -36 || p.x > w + 48) {
+        petalState.spawnNear(p, false);
+      }
+    }
+  }
+
+  function drawPetals(t) {
+    const { w, h } = geom;
+
+    // 1) Far drifting petals (occluded behind both solid windows)
+    for (let i = 0; i < petalState.far.length; i++) {
+      const f = petalState.far[i];
+      const y = ((f.y + t * f.v) % (h + 40) + (h + 40)) % (h + 40) - 20;
+      const span = w + 160;
+      const x = ((f.x + f.wind * (y - f.y) + f.wave * sin(y * f.freq + f.phase)) % span + span) % span - 40;
+      const a = geom.clearAir(x, y) * f.alpha;
+      if (a < 0.01) continue;
+      const q = f.phase + t * 1.32;
+      const z = cos(q + f.yaw + 0.34 * sin(q));
+      const tilt = 0.52 * sin(q * 0.82) + 0.72 * sin(f.yaw) - 0.42;
+      drawPetalShape(x, y, f.diam, tilt, z, a, f.tint);
+    }
+
+    // 2) Near interactive petals
+    for (let i = 0; i < petalState.near.length; i++) {
+      const p = petalState.near[i];
+      if (p.x < -20 || p.x > w + 20 || p.y < -20 || p.y > h + 20) continue;
+      const a = geom.clearAir(p.x, p.y) * (0.56 + 0.44 * p.depth);
+      if (a < 0.01) continue;
+
+      const q = p.phase + t * (p.state === 'cling' ? 0.55 : p.state === 'slide' ? 2.4 : 1.54);
+      let z = cos(q + p.yaw + 0.36 * sin(q));
+      let tilt = 0.56 * sin(q * 0.86) + 0.75 * sin(p.yaw) - 0.42;
+
+      if (p.state === 'cling') {
+        // Flush rest with micro-breeze flutter
+        const settle = smooth(p.stateAge / 0.18);
+        tilt = lerp(tilt, p.surfAngle + 0.06 * sin(t * 4.5 + p.phase), settle);
+        z = lerp(z, 0.82, settle * 0.65);
+      } else if (p.state === 'slide') {
+        // Tumbling roll along the r=68 shoulder curve
+        const roll = sin(p.stateAge * 5.2 + p.phase) * 0.38;
+        tilt = p.surfAngle + roll;
+        z = cos(p.stateAge * 3.8 + p.yaw);
+      }
+
+      drawPetalShape(p.x, p.y, p.diam, tilt, z, a, p.tint);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. AURORA (极光) - Full-screen continuous silk curtains + live sampled atmospheric rim bounce
+  // -------------------------------------------------------------------------
+  function buildAurora() {
+    // Upscale a small column buffer rather than sampling every screen pixel.
+    const cw = min(92, max(68, round(geom.w * 0.21)));
+    const ch = min(260, max(160, round(geom.h * 0.31)));
+    const layer = document.createElement('canvas');
+    layer.width = cw;
+    layer.height = ch;
+    const c = layer.getContext('2d');
+
+    function beam(rgb) {
+      const band = document.createElement('canvas');
+      band.width = 1;
+      band.height = 256;
+      const b = band.getContext('2d');
+      const grad = b.createLinearGradient(0, 0, 0, 256);
+      for (const [k, a, j] of [
+        [0, 0, 0], [0.22, 0.12, 0], [0.48, 0.32, 1], [0.65, 0.58, 1],
+        [0.76, 0.94, 2], [0.79, 1, 2], [0.82, 0.85, 2], [0.87, 0.38, 1],
+        [0.92, 0.12, 1], [1, 0, 1],
+      ]) {
+        grad.addColorStop(k, `rgba(${rgb[j]},${a})`);
+      }
+      b.fillStyle = grad;
+      b.fillRect(0, 0, 1, 256);
+      return band;
+    }
+
+    // Exact surface.js northern-lights palette (refined indigo-violet, emerald-teal, luminous mint)
+    const palette = [
+      [[80, 72, 165], [45, 90, 175], [75, 121, 196]],
+      [[55, 89, 158], [33, 137, 153], [88, 207, 175]],
+      [[52, 97, 139], [55, 152, 159], [126, 220, 196]],
+    ];
+    const bands = palette.map(p => beam(p.map(rgb => rgb.join(','))));
+
+    return { layer, c, cw, ch, bands, palette, tick: -999 };
+  }
+
+  /**
+   * Shared analytical aurora radiance profile: drives both the curtain buffer
+   * and real-time window-edge atmospheric rim sampling.
+   */
+  function evalAuroraColumn(xNorm, t) {
+    const a = 0.23 * t, b = 0.39 * t;
+    const z = xNorm * TAU + (geom.wide ? 1.25 : 0);
+    const f = z * 2.15 + a;
+    const ripple = sin(f * 2.6 + 1.65 * sin(f + 1.2) - b);
+    const fold = f + 1.15 * sin(f - 0.7) + 0.19 * ripple;
+    const warp = sin(fold) + 0.17 * ripple + 0.036 * sin(13 * fold - b);
+    const grain = 0.56 + 0.23 * sin(z * 27 + 3 * warp + b) + 0.14 * sin(59 * z + 6 * warp - a) + 0.07 * sin(z * 97 + b);
+    const base = (geom.wide ? 0.64 : 0.53) + 0.14 * warp + 0.065 * cos(3 * z - b);
+    const power = (0.66 + 0.34 * cos(z * 3 + 0.5 * sin(f) - a)) * (0.64 + 0.40 * grain);
+
+    return {
+      b0: { level: 0.42 + 0.16 * sin(z * 1.54 + 0.6 * ripple - b), span: 0.96, alpha: 0.38 * (0.5 + 0.5 * grain) },
+      b1: { level: base, span: 0.72 + 0.22 * cos(f + a), alpha: 0.58 * power },
+      b2: { level: base + 0.064 * sin(1.84 * f - b) + 0.038, span: 0.48 + 0.1 * grain, alpha: 0.30 * power * grain },
+    };
+  }
+
+  function sampleAuroraAt(px, py, t) {
+    const xNorm = sat(px / geom.w);
+    const yNorm = sat(py / geom.h);
+    const col = evalAuroraColumn(xNorm, t);
+    const list = [col.b0, col.b1, col.b2];
+    let r = 0, g = 0, b = 0, total = 0;
+
+    for (let k = 0; k < 3; k++) {
+      const s = list[k];
+      const top = s.level - 0.79 * s.span;
+      const u = (yNorm - top) / max(0.05, s.span);
+      if (u <= 0 || u >= 1) continue;
+      // Analytical match to vertical beam luminance curve (peaks near u=0.79)
+      const env = u < 0.79 ? (u / 0.79) ** 1.85 : max(0, 1 - (u - 0.79) / 0.21) ** 1.65;
+      const w = env * s.alpha;
+      const pal = auroraState.palette[k];
+      const cIdx = u < 0.35 ? 0 : u < 0.68 ? 1 : 2;
+      r += pal[cIdx][0] * w;
+      g += pal[cIdx][1] * w;
+      b += pal[cIdx][2] * w;
+      total += w;
+    }
+    if (total < 0.01) return null;
+    const inv = 1 / total;
+    return {
+      r: min(255, round(r * inv * 1.12)),
+      g: min(255, round(g * inv * 1.12)),
+      b: min(255, round(b * inv * 1.12)),
+      intensity: sat(total * 1.25),
+    };
+  }
+
+  function drawAurora(t) {
+    const { w, h } = geom;
+    const st = auroraState;
+    const tick = floor(16 * t);
+    if (st.tick !== tick) {
+      st.tick = tick;
+      const { c, cw, ch, bands } = st;
+      c.clearRect(0, 0, cw, ch);
+      c.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < cw; i++) {
+        const xNorm = (i + 0.5) / cw;
+        const col = evalAuroraColumn(xNorm, t);
+        const list = [col.b0, col.b1, col.b2];
+        for (let k = 0; k < 3; k++) {
+          const s = list[k];
+          c.globalAlpha = sat(s.alpha);
+          c.drawImage(bands[k], i, ch * (s.level - 0.79 * s.span), 1, ch * s.span);
+        }
+      }
+      c.globalAlpha = 1;
+    }
+
+    ctx.globalAlpha = 0.94;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(st.layer, 0, 0, w, h);
+
+    // Keep subtle quiet darkness immediately behind the two eyes
+    if (geom.eyes.active) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.translate(geom.eyes.x, geom.eyes.y);
+      ctx.scale(geom.wide ? 22 : 42, geom.wide ? 42 : 22);
+      const mask = ctx.createRadialGradient(0, 0, 0.48, 0, 0, 1);
+      mask.addColorStop(0, 'rgba(0,0,0,0.85)');
+      mask.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = mask;
+      ctx.fillRect(-1, -1, 2, 2);
+      ctx.restore();
+    }
+
+    // Core Upgrade: Seamless Real-time Atmospheric Rim Bounce along upper 4 edges & lower r=68 arch
+    for (let k = 0; k < geom.occluders.length; k++) {
+      lastRimSamples += drawContinuousRim(ctx, geom.occluders[k].perimeter, pt => {
+        const sample = sampleAuroraAt(pt.x, pt.y, t);
+        if (!sample || sample.intensity < 0.06) return null;
+        const skyFacing = 0.60 + 0.40 * max(0, -pt.ny * 0.7 + 0.3);
+        const a = geom.clearAir(pt.x, pt.y) * sample.intensity * skyFacing * 0.76;
+        return a > 0.02 ? { rgb: `${sample.r},${sample.g},${sample.b}`, a } : null;
+      }, 1.45, 7.6, 0.22);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. NEBULA (星云) - Full-screen translucent cosmic dust + depth stardust + ridge edge backlight
+  // -------------------------------------------------------------------------
+  function buildNebula() {
+    const { w, h } = geom;
+    const rand = sequence(seed + 73);
+    const noise = Array.from({ length: 4096 }, rand);
+
+    function cloud(x, y) {
+      const i = floor(x), j = floor(y);
+      const u = smooth(x - i), v = smooth(y - j);
+      const row = n => noise[(i + n * 64) & 4095] * (1 - u) + noise[(i + 1 + n * 64) & 4095] * u;
+      return row(j) * (1 - v) + row(j + 1) * v;
+    }
+
+    // Preserve exact surface.js slate-blue + dusty-lavender palette + delicate bright-ridge spine
+    const layerSpecs = [
+      { rgb: [132, 160, 198], phase: 0, widthMul: 34, gain: 74 },
+      { rgb: [153, 136, 190], phase: 1.25, widthMul: 38, gain: 68 },
+      { rgb: [180, 202, 232], phase: 0.45, widthMul: 86, gain: 44 }, // Gossamer luminous spine
+    ];
+
+    const layers = layerSpecs.map((spec, k) => {
+      const layer = document.createElement('canvas');
+      const nx = layer.width = max(1, round(240 * w / max(w, h)));
+      const ny = layer.height = max(1, round(240 * h / max(w, h)));
+      const ink = layer.getContext('2d');
+      const pixels = ink.createImageData(nx, ny);
+      const field = new Float32Array(nx * ny);
+
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const x = i / nx, y = j / ny;
+          const u = i / 36 + 11 * k, v = j / 36;
+          const swirl = cloud(u, v) - 0.5;
+          const lane = y - 0.36 - 0.18 * sin(4.8 * x + spec.phase) - 0.16 * swirl;
+          const dust = 0.62 * cloud(u * 2, v * 2 + swirl) + 0.26 * cloud(u * 5, v * 5) + 0.12 * cloud(u * 13, v * 13);
+          const a = spec.gain * exp(-lane * lane * spec.widthMul) * dust * dust;
+          const idx = j * nx + i;
+          field[idx] = sat(a / 75);
+          const pos = idx * 4;
+          pixels.data[pos] = spec.rgb[0];
+          pixels.data[pos + 1] = spec.rgb[1];
+          pixels.data[pos + 2] = spec.rgb[2];
+          pixels.data[pos + 3] = min(255, round(a));
+        }
+      }
+      ink.putImageData(pixels, 0, 0);
+      return { canvas: layer, nx, ny, field, rgb: spec.rgb, k };
+    });
+
+    // Subtle multi-depth cosmic stardust orbiting around the windows
+    const dustCount = min(75, max(32, round((w * h) / 5600)));
+    const stardust = [];
+    for (let i = 0; i < dustCount; i++) {
+      const isNear = i >= round(dustCount * FAR_SHARE);
+      stardust.push({
+        isNear,
+        x: rand() * w,
+        y: rand() * h,
+        vx: (rand() - 0.5) * (isNear ? 5.5 : 2.5),
+        vy: (rand() - 0.5) * (isNear ? 3.8 : 1.8),
+        phase: rand() * TAU,
+        d: isNear ? (0.7 + 0.65 * rand()) : (0.45 + 0.45 * rand()),
+        a: isNear ? (0.28 + 0.34 * rand()) : (0.16 + 0.22 * rand()),
+        c: rand() < 0.55 ? '#dce8fb' : '#dfd6f5',
+      });
+    }
+
+    return { layers, stardust };
+  }
+
+  function sampleNebulaAt(px, py, t) {
+    const { w, h } = geom;
+    let r = 0, g = 0, b = 0, total = 0;
+    for (let i = 0; i < nebulaState.layers.length; i++) {
+      const L = nebulaState.layers[i];
+      const ox = w * (-0.08 + 0.05 * sin(0.056 * t + 3 * L.k));
+      const oy = h * (-0.08 + 0.05 * cos(0.07 * t + 2 * L.k));
+      const u = (px - ox) / (w * 1.16);
+      const v = (py - oy) / (h * 1.16);
+      if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+      const ix = min(L.nx - 1, max(0, floor(u * L.nx)));
+      const iy = min(L.ny - 1, max(0, floor(v * L.ny)));
+      const layerAlpha = 0.56 + 0.12 * sin(0.19 * t + 3 * L.k);
+      const val = L.field[iy * L.nx + ix] * layerAlpha;
+      r += L.rgb[0] * val;
+      g += L.rgb[1] * val;
+      b += L.rgb[2] * val;
+      total += val;
+    }
+    if (total < 0.04) return null;
+    const inv = 1 / total;
+    return {
+      r: min(255, round(r * inv * 1.18)),
+      g: min(255, round(g * inv * 1.18)),
+      b: min(255, round(b * inv * 1.18)),
+      intensity: sat(total * 1.45),
+    };
+  }
+
+  function drawNebula(t) {
+    const { w, h } = geom;
+    for (let i = 0; i < nebulaState.layers.length; i++) {
+      const L = nebulaState.layers[i];
+      ctx.globalAlpha = 0.56 + 0.12 * sin(0.19 * t + 3 * L.k);
+      ctx.drawImage(
+        L.canvas,
+        w * (-0.08 + 0.05 * sin(0.056 * t + 3 * L.k)),
+        h * (-0.08 + 0.05 * cos(0.07 * t + 2 * L.k)),
+        w * 1.16,
+        h * 1.16
+      );
+    }
+    ctx.globalAlpha = 1;
+
+    // Depth stardust motes (near motes gently curve around window edges for parallax)
+    for (let i = 0; i < nebulaState.stardust.length; i++) {
+      const m = nebulaState.stardust[i];
+      let x = ((m.x + t * m.vx) % w + w) % w;
+      let y = ((m.y + t * m.vy) % h + h) % h;
+      if (m.isNear) {
+        const sdf = worldSDF(x, y, geom);
+        if (sdf && sdf.dist < 14) {
+          // Gentle aerodynamic streamline deflection around the solid contour
+          const push = (14 - sdf.dist) * 0.85;
+          x += sdf.nx * push;
+          y += sdf.ny * push;
+        }
+      }
+      const a = geom.clearAir(x, y) * m.a * (0.72 + 0.28 * sin(t * 1.1 + m.phase));
+      if (a < 0.01) continue;
+      point(x, y, m.d, m.c, a);
+    }
+
+    // Core Upgrade: Seamless Nebula Ridge Edge Backlight along upper 4 walls & lower r=68 arch
+    for (let k = 0; k < geom.occluders.length; k++) {
+      lastRimSamples += drawContinuousRim(ctx, geom.occluders[k].perimeter, pt => {
+        const sample = sampleNebulaAt(pt.x, pt.y, t);
+        if (!sample || sample.intensity < 0.14) return null;
+        const crest = smooth((sample.intensity - 0.14) / 0.56);
+        const a = geom.clearAir(pt.x, pt.y) * crest * 0.46;
+        return a > 0.018 ? { rgb: `${sample.r},${sample.g},${sample.b}`, a } : null;
+      }, 1.2, 7.2, 0.20);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Lifecycle & Rendering
+  // -------------------------------------------------------------------------
+  function ensureCaches(resetAll = false) {
+    if (!geom) return;
+    if (resetAll) {
+      blueSpark = goldSpark = snowSpark = rainTails = null;
+      starField = snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
+    }
+    if (mode === 'stars' || mode === 'aurora' || mode === 'nebula') {
+      blueSpark ??= makeSpark(dpr, '139,191,255', 4.2);
+      starField ??= buildStars();
+      if (mode === 'aurora') auroraState ??= buildAurora();
+      if (mode === 'nebula') nebulaState ??= buildNebula();
+    } else if (mode === 'snow') {
+      snowSpark ??= makeSpark(dpr, '220,242,255', 4.2);
+      snowState = buildSnow();
+    } else if (mode === 'rain') {
+      rainTails ??= Array.from({ length: 32 }, (_, i) => makeRainTail(dpr, (i % 16) / 15, i < 16 ? -1 : 1));
+      rainState = buildRain();
+    } else if (mode === 'fireflies') {
+      goldSpark ??= makeSpark(dpr, '255,179,74', 5.2);
+      fireflyState = buildFireflies();
+    } else if (mode === 'petals') {
+      petalState = buildPetals();
+    }
+  }
+
+  function setWorld(world, nextMode = mode) {
+    const changed = mode !== nextMode;
+    mode = nextMode;
+    if (changed) frameTimes.length = 0;
+    const nextDpr = min(3, max(1, world.dpr || dpr));
+    const sizeChanged = !geom || geom.w !== world.width || geom.h !== world.height || nextDpr !== dpr;
+    dpr = nextDpr;
+    geom = buildGeometry(world);
+
+    const pw = round(geom.w * dpr);
+    const ph = round(geom.h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(pw / geom.w, 0, 0, ph / geom.h, 0, 0);
+
+    if (sizeChanged || changed) {
+      ensureCaches(sizeChanged);
+    } else {
+      // Rebuild geometry-dependent collision caches cleanly without recreating sprites
+      if (mode === 'snow') snowState = buildSnow();
+      else if (mode === 'rain') rainState = buildRain();
+      else if (mode === 'fireflies' && !fireflyState) fireflyState = buildFireflies();
+      else if (mode === 'petals' && !petalState) petalState = buildPetals();
+    }
+  }
+
+  function render(t, dt = 1 / 60) {
+    if (!geom) return 0;
+    const t0 = performance.now();
+    lastRimSamples = 0;
+
+    const effDt = min(0.05, max(0, dt));
+
+    if (effDt > 0) {
+      if (mode === 'fireflies' && fireflyState) stepFireflies(t, effDt);
+      else if (mode === 'petals' && petalState) stepPetals(t, effDt);
+    }
+
+    ctx.clearRect(0, 0, geom.w, geom.h);
+    ctx.save();
+    // Pixel-exact solid window occlusion via evenodd air mask
+    ctx.clip(geom.air, 'evenodd');
+    ctx.globalCompositeOperation = 'lighter';
+
+    if (mode === 'stars') {
+      drawFirmament(t, 1);
+      drawMeteors(t);
+    } else if (mode === 'snow') {
+      drawSnow(t);
+    } else if (mode === 'rain') {
+      drawRain(t);
+    } else if (mode === 'fireflies') {
+      drawFireflies(t);
+    } else if (mode === 'petals') {
+      drawPetals(t);
+    } else if (mode === 'aurora') {
+      drawAurora(t);
+      drawFirmament(t, 0.72);
+    } else if (mode === 'nebula') {
+      drawNebula(t);
+      drawFirmament(t, 0.88);
+    }
+
+    ctx.restore();
+
+    const elapsed = performance.now() - t0;
+    frameTimes.push(elapsed);
+    if (frameTimes.length > 240) frameTimes.shift();
+    return elapsed;
+  }
+
+  function getStats() {
+    if (!frameTimes.length) return { p50: 0, p95: 0, max: 0, samples: 0, rimSamples: lastRimSamples };
+    const sorted = [...frameTimes].sort((a, b) => a - b);
+    const p50 = sorted[floor(sorted.length * 0.5)];
+    const p95 = sorted[min(sorted.length - 1, floor(sorted.length * 0.95))];
+    return {
+      p50: Number(p50.toFixed(3)),
+      p95: Number(p95.toFixed(3)),
+      max: Number(sorted[sorted.length - 1].toFixed(3)),
+      samples: sorted.length,
+      rimSamples: lastRimSamples,
+    };
+  }
+
+  function destroy() {
+    blueSpark = goldSpark = snowSpark = rainTails = null;
+    starField = snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
+    geom = null;
+  }
+
+  if (opts.world) setWorld(opts.world);
+
+  return {
+    setWorld,
+    render,
+    getStats,
+    destroy,
+  };
+}
+
 function seamWorld(bar,measure,actor,previewPending,reboundState){
-  const canvas=$('#seamScenery'),ctx=canvas.getContext('2d');
-  const stage=$('#stage'),plane=$('#plane');
-  const modes=$('#ambience'),key='nx-mobile-ambience',seed=619;
-  let mode='stars',layoutBox,box,frame,last=0,time=0,scale,stars,flies,tracks,blue,gold,snowGlow,rainTails,veil;
+  const canvas=$('#seamScenery'),sky=createSkyEngine(canvas);
+  const modes=$('#ambience'),key='nx-mobile-ambience';
+  let mode='stars',layoutBox,box,frame,last=0,time=0,scale;
   const choices=segmentedChoice(modes,value=>{
     mode=value;
     try{localStorage.setItem(key,value)}catch{}
@@ -965,518 +2971,20 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   }
   label();
 
-  const {sin,cos,sqrt,PI,abs,min,max,round,floor} = Math;
-  const TAU = PI*2;
-  const sat = x => min(1,max(0,x));
-  const smooth = x => (x=sat(x), x*x*(3-2*x));
-  function sequence(seed) {
-    return () => ((seed = Math.imul(1664525,seed)+1013904223 >>> 0)/4294967296);
-  }
-
-  // The sheet and the video are disjoint. Cut both from the same viewport
-  // mask so even glow, rain tails and rotated petals stay outside the UI.
   function geometry(b){
-    const {wide,viewportWidth,viewportHeight,centerX:cx,centerY:cy}=b;
-    const w=viewportWidth;
-    const y=wide?viewportHeight:b.top,r=min(b.radius,w/2);
-    const base=wide?[b.top,b.paperTop,w,viewportHeight]:[0,y,w,viewportHeight];
-    const l=b.videoLeft,right=b.videoRight;
-    const top=b.videoTop,bottom=b.videoBottom;
-    if(!(w>0&&y>0&&right>l&&bottom>top))return null;
-    const h=Math.ceil(y+r),air=new Path2D();
-    if(wide){
-      air.rect(0,0,w,y);
-      air.roundRect(base[0],base[1],w-base[0],y-base[1],r);
-    }
-    else air.addPath(seamArc(w,r).air,new DOMMatrix().translate(0,y));
-    air.roundRect(l,top,right-l,bottom-top,wide?10:5);
-    const offset=x=>max(-r,min(r,x<r?x-r:x>w-r?x-w+r:0));
-    const roof=x=>y+r-sqrt(max(0,r*r-offset(x)**2));
-    function clear(x,z){
-      // Only the two pupil centres stay clear; the roof arc directly under
-      // the eyes belongs to the weather surface and keeps its collisions.
-      const dx=(x-cx)/10,dy=(z-cy)/3.5;
-      return smooth((dx*dx+dy*dy-.72)*1.35);
-    }
-    return {wide,w,h,l,right,top,bottom,y,r,cx,cy,air,offset,roof,clear,base};
-  }
-
-  // Near-black transparent fringes are precomputed, never blurred scene-wide.
-  function spark(dpr, color, radius) {
-    const c=document.createElement('canvas');
-    c.width=c.height=Math.ceil(2*radius*dpr);
-    const p=c.getContext('2d'), n=c.width/2;
-    const g=p.createRadialGradient(n,n,0,n,n,n);
-    for (const [u,a] of [[0,1],[.17,.62],[.36,.26],[.6,.08],[1,0]])
-      g.addColorStop(u,'rgba('+color+','+a+')');
-    p.fillStyle=g; p.fillRect(0,0,c.width,c.height);
-    return c;
-  }
-  const clearAir=(x,y)=>box.clear(x,y);
-  function point(x,y,diameter,color,alpha) {
-    if (alpha<.006 && !stars) return;
-    ctx.globalAlpha=sat(alpha); ctx.fillStyle=color;
-    ctx.beginPath(); ctx.arc(x,y,diameter*.5,0,TAU); ctx.fill();
-  }
-  function halo(img,x,y,a,size) {
-    ctx.globalAlpha=sat(a);ctx.drawImage(img,x-size,y-size,size*2,size*2);
-  }
-  // Stratify photometric classes, then use rejection to keep close doubles rare.
-  function sky() {
-    // A fixed field in screen coordinates survives keyboard resize, drag
-    // and target changes. Only the aperture moves with the sheet.
-    const rand=sequence(seed), w=layoutBox.viewportWidth,h=min(1100,max(600,w*1.25)),area=w*h;
-    const count=min(800,max(32,round(area/274)));
-    const field=[], palette=['#eff6ff','#e8efff','#e3f5ff','#fff4df','#b9dcff'];
-    const grid=scale;
-    const snap=x=>(floor(x*grid)+.5)/grid;
-    for (let i=0, tries=0; i<count && tries<4000; tries++) {
-      const primary=i<round(count*.03), mid=i<round(count*.15);
-      const x=snap(w*rand()), y=snap(h*rand()), margin=primary?6:1;
-      if (x<margin || x>w-margin || y<margin || y>h-margin) continue;
-      if (field.some(s=>(x-s.x)**2+(y-s.y)**2<(primary?58:mid?10:3.7)**2)) continue;
-      field.push({x,y,primary,mid,d:primary?1.2+.3*rand():mid?1+.4*rand():.5+.45*rand(),
-        a:primary ? .98:mid ? .65+.33*rand():.27+.55*rand()**1.4,
-        c:primary?'white':palette[floor(rand()*palette.length)],phase:TAU*rand(),
-        rate:.59+rand()*1.36,ray:4.8+rand()*2.8});
-      i++;
-    }
-    // Batch faint stars by colour and brightness. Their slow twinkle is
-    // shared within each band, while brighter stars keep individual pulses.
-    const bands=new Map();
-    for(const star of field){
-      if(star.mid)continue;
-      const key=star.c+Math.round(star.a*20);
-      if(!bands.has(key))bands.set(key,[]);
-      bands.get(key).push(star);
-    }
-    return {rays:[],bright:field.filter(s=>s.mid),bands:[...bands.values()]};
-  }
-  // Cache the two tapered rays at half-pixel intervals. The star field
-  // stays fixed, so moving the aperture only changes which sprites show.
-  function rays(length){
-    const sprite=document.createElement('canvas');
-    const edge=Math.ceil(9*scale);
-    sprite.width=sprite.height=2*edge;
-    const pen=sprite.getContext('2d'),x=0,y=0;
-    pen.setTransform(scale,0,0,scale,edge,edge);
-    pen.globalCompositeOperation='lighter';
-    for (let axis=0;axis<2;axis++) {
-      const dx=axis?length*.78:0, dy=axis?0:length;
-      const light=pen.createLinearGradient(x-dx,y-dy,x+dx,y+dy);
-      for (const [k,c] of [[0,0],[.31,.29],[.5,1],[.69,.29],[1,0]])
-        light.addColorStop(k,'rgba(191,225,255,'+c+')');
-      pen.fillStyle=light;
-      const wx=axis?0 : .29, wy=axis ? .27:0;
-      pen.beginPath();pen.moveTo(x-dx,y-dy);pen.lineTo(x+wx,y+wy);
-      pen.lineTo(x+dx,y+dy);pen.lineTo(x-wx,y-wy);pen.fill();
-    }
-    return sprite;
-  }
-  function diffraction(x,y,length,a){
-    const margin=10;
-    if(y>box.h+margin||x>box.w+margin||
-       (x>box.l+margin&&x<box.right-margin&&y>box.top+margin&&y<box.bottom-margin))return;
-    halo(blue,x,y,.34*a,3.6);
-    const key=round(length*2);
-    const sprite=stars.rays[key]??=rays(key/2);
-    halo(sprite,x,y,a,sprite.width/(2*scale));
-  }
-  function firmament(t) {
-    for(const band of stars.bands){
-      const first=band[0];
-      const brightness=first.a*(.96+.04*sin(first.rate*t+first.phase));
-      ctx.fillStyle=first.c;
-      ctx.beginPath();
-      for(const s of band){
-        const visibility=clearAir(s.x,s.y);
-        if(visibility<1){
-          ctx.globalAlpha=brightness;ctx.fill();
-          point(s.x,s.y,s.d,s.c,brightness*visibility);
-          ctx.beginPath();
-          continue;
-        }
-        ctx.moveTo(s.x+s.d/2,s.y);
-        ctx.arc(s.x,s.y,s.d/2,0,TAU);
-      }
-      ctx.globalAlpha=brightness;
-      ctx.fill();
-    }
-    for (const s of stars.bright) {
-      const pulse=sin(s.rate*t+s.phase)*.72+.28*cos(2.3*s.rate*t+s.phase);
-      const a=clearAir(s.x,s.y)*s.a*(.87+.24*pulse);
-      if (s.primary) diffraction(s.x,s.y,s.ray*(1+.12*pulse),a);
-      point(s.x,s.y,s.d,s.c,a);
-    }
-  }
-  function meteor(t) {
-    const cycle=8.7, u=(t%cycle)/1.12;
-    if (u>=1) return;
-    const {w,l,right,y}=box, flip=floor(t/cycle)%2;
-    const margin=flip?w-right:l;
-    const narrow=box.wide || margin<37;
-    const space=box.wide ? right-l : narrow ? (flip?w-box.cx:box.cx)-43 : margin;
-    if(space<24) return;
-    const travel=1-(1-u)**1.68;
-    const path=k=>space*(.99-1.42*k+.43*k*k);
-    const extent=box.wide ? .82*box.top : narrow ? .72*(y-box.bottom) : min(151,.86*y);
-    const headX=path(travel),headY=(narrow&&!box.wide?box.bottom+2:0)+extent*travel;
-    const sweep=min(travel,.71)*(.72+.28*sin(PI*u));
-    const endX=path(travel-sweep),endY=headY-extent*sweep;
-    const controlX=headX+space*sweep*(.71-.43*travel);
-    const power=smooth(u/.23)*smooth((1-u)/.4);
-    ctx.save();
-    if (flip) {ctx.translate(w,0); ctx.scale(-1,1)}
-    const g=ctx.createLinearGradient(headX,headY,endX,endY);
-    g.addColorStop(0,'#fff');g.addColorStop(.055,'#e2f7ff');
-    g.addColorStop(.24,'#a1d9ff9f');g.addColorStop(.57,'#74bbfe37');
-    g.addColorStop(1,'#669bff00');
-    ctx.strokeStyle=g; ctx.lineCap='butt';
-    ctx.beginPath();ctx.moveTo(headX,headY);
-    ctx.quadraticCurveTo(controlX,(headY+endY)*.5+(narrow?3:0),endX,endY);
-    for (const [width,a] of [[4,.034],[2,.09],[.69,1],[.32,.58]]) {
-      ctx.lineWidth=width;ctx.globalAlpha=a*power;ctx.stroke();
-    }
-    halo(blue,headX,headY,.48*power,3.4);
-    point(headX,headY,1.08,'white',power);
-    ctx.restore();
-  }
-
-  // Cache two translucent dust fields. Their positions only depend on
-  // viewport coordinates and elapsed time, never on the divider or video.
-  function nebula(){
-    const {viewportWidth:w,viewportHeight:h}=layoutBox;
-    const rand=sequence(seed+73);
-    // Sample a continuous, warped dust lane once at low resolution.
-    const noise=Array.from({length:4096},rand);
-    function cloud(x,y){
-      const i=floor(x),j=floor(y),u=smooth(x-i),v=smooth(y-j);
-      const row=n=>noise[(i+n*64)&4095]*(1-u)+noise[(i+1+n*64)&4095]*u;
-      return row(j)*(1-v)+row(j+1)*v;
-    }
-    const layers=[[132,160,198],[153,136,190]].map((rgb,k)=>{
-      const layer=document.createElement('canvas');
-      const nx=layer.width=max(1,round(256*w/max(w,h)));
-      const ny=layer.height=max(1,round(256*h/max(w,h)));
-      const ink=layer.getContext('2d'),pixels=ink.createImageData(nx,ny);
-      for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
-        const x=i/nx,y=j/ny,u=i/40+11*k,v=j/40;
-        const swirl=cloud(u,v)-.5;
-        const lane=y-.39-.19*sin(5*x+1.25*k)-.17*swirl;
-        const dust=.62*cloud(u*2,v*2+swirl)+.26*cloud(u*5,v*5)+.12*cloud(u*13,v*13);
-        const a=65*Math.exp(-lane*lane*42)*dust*dust;
-        const pos=4*(j*nx+i);
-        pixels.data.set(rgb,pos);pixels.data[pos+3]=a;
-      }
-      ink.putImageData(pixels,0,0);
-      return layer;
-    });
-    return t=>{
-      for(const [k,layer] of layers.entries()){
-        ctx.globalAlpha=.53+.12*sin(.19*t+3*k);
-        ctx.drawImage(layer,w*(-.08+.05*sin(.056*t+3*k)),h*(-.08+.05*cos(.07*t+2*k)),w*1.16,h*1.16);
-      }
-      ctx.globalAlpha=1;
-    };
-  }
-
-  // A vertical radiance profile per folded sheet. Both ends go to zero.
-  // Draw a physical column at a time into a small, slowly refreshed buffer.
-  function curtain() {
-    const layer=document.createElement('canvas'), {viewportWidth:w,viewportHeight:h}=layoutBox;
-    layer.width=round(w*min(2,scale)); layer.height=h;
-    const c=layer.getContext('2d');
-    function beam(rgb) {
-      const band=document.createElement('canvas');
-      band.width=1; band.height=256;
-      const b=band.getContext('2d'), grad=b.createLinearGradient(0,0,0,256);
-      for(const [k,a,j] of [[0,0,0],[.24,.11,0],[.49,.29,1],[.65,.56,1],
-        [.76,.94,2],[.79,1,2],[.82,.85,2],[.86,.39,1],[.91,.12,1],[1,0,1]])
-        grad.addColorStop(k,'rgba('+rgb[j]+','+a+')');
-      b.fillStyle=grad;b.fillRect(0,0,1,256);
-      return band;
-    }
-    const bands=[
-      beam(['80,72,165','45,90,175','75,121,196']),
-      beam(['55,89,158','33,137,153','88,207,175']),
-      beam(['52,97,139','55,152,159','126,220,196'])
-    ];
-    let tick=-1;
-    return t=>{
-      if (tick!==floor(24*t)) {
-        tick=floor(24*t);
-        c.clearRect(0,0,layer.width,h); c.globalCompositeOperation='lighter';
-        const a=.23*t, b=.39*t;
-        for(let i=0;i<layer.width;i++) {
-          const x=(i+.5)/layer.width, z=x*TAU, f=z*2.3+a;
-          const ripple=sin(f*2.8+1.75*sin(f+1.2)-b);
-          const fold=f+1.19*sin(f-.7)+.19*ripple;
-          const warp=sin(fold)+.17*ripple+.038*sin(13*fold-b);
-          const grain=.55+.24*sin(z*29+3*warp+b)+.14*sin(63*z+6*warp-a)+.07*sin(z*101+b);
-          const base=.66+.134*warp+.063*cos(3*z-b);
-          const power=(.65+.35*cos(z*3+.5*sin(f)-a))*(.63+.42*grain);
-
-          const glow=(band,level,span,alpha)=>{
-            c.globalAlpha=sat(alpha);
-            c.drawImage(bands[band],i,h*(level-.79*span),1,h*span);
-          };
-          glow(0,.54+.18*sin(z*1.54+.6*ripple-b),1.05,.32*(.5+.5*grain));
-          glow(1,base,.71+.23*cos(f+a),.55*power);
-          glow(2,base+.064*sin(1.84*f-b)+.043,.47+.1*grain,.27*power*grain);
-        }
-      }
-      ctx.globalAlpha=1;ctx.drawImage(layer,0,0,w,h);
-      // Preserve the darkness immediately behind the eyes, even in a fold.
-      ctx.save();
-      ctx.globalCompositeOperation='destination-out';
-      ctx.translate(box.cx,box.cy);ctx.scale(box.wide?21:44,box.wide?44:21);
-      const mask=ctx.createRadialGradient(0,0,.57,0,0,1);
-      mask.addColorStop(0,'#000');mask.addColorStop(1,'#0000');
-      ctx.fillStyle=mask;ctx.fillRect(-1,-1,2,2);
-      ctx.restore();
-    };
-  }
-  function drift(t) {
-    for (const s of flies) {
-      const q=t*s.speed+s.phase;
-      const x=s.x+9*sin(q)+5*sin(1.74*q+2);
-      const y=s.y+6*sin(q*1.32+.9)+3*cos(q*.59);
-      if(x<-6||x>box.w+6||y>box.h+6||
-        (x>box.l+10&&x<box.right-10&&y>box.top+10&&y<box.bottom-10))continue;
-      const pulse=(.5+.5*cos(s.phase+t*s.rate+.68*sin(q)))**1.55;
-      const a=clearAir(x,y)*(.11+.89*pulse)*s.depth;
-      if (a<.01) continue;
-      if (s.trail && pulse>.52) {
-        for(let i=1;i<=5;i++) {
-          const u=q-i*.054;
-          point(s.x+9*sin(u)+5*sin(1.74*u+2),s.y+6*sin(u*1.32+.9)+3*cos(u*.59),
-            .66,'#ffc271',a*(6-i)*.037);
-        }
-      }
-      halo(gold,x,y,.58*a,2.2+2.4*s.depth);
-      point(x,y,s.d,'#ffd993',a);
-      point(x,y,s.d*.85,'#fffbea',a*1.16);
-    }
-  }
-
-  // Solve each trajectory once. Particles born behind the video are a
-  // separate stream, so a roof strike cannot fall through its edge.
-  // Cache depth bands once per pixel ratio, keeping the gradient off the drag path.
-  function rainTail(depth) {
-    const c=document.createElement('canvas');
-    c.width=Math.ceil(6*scale);c.height=Math.ceil(16*scale);
-    const pen=c.getContext('2d'),length=7+7*depth,dx=length*(.174+.027*depth);
-    pen.scale(scale,scale);
-    const g=pen.createLinearGradient(1,15,1+dx,15-length);
-    g.addColorStop(0,'#dae9ffcf');g.addColorStop(.36,'#c1d4eb74');g.addColorStop(1,'#9cb6d000');
-    pen.strokeStyle=g;pen.lineWidth=.6+.3*depth;
-    pen.beginPath();pen.moveTo(1,15);pen.lineTo(1+dx,15-length);pen.stroke();
-    return c;
-  }
-  // Swept disc against a rounded rectangle. Called only when paths are built.
-  function sweepRim(x,y,X,Y,l,t,r,b,radius,pad){
-    if(Math.max(x,X)<l-pad||Math.min(x,X)>r+pad||
-       Math.max(y,Y)<t-pad||Math.min(y,Y)>b+pad)return;
-    const dx=X-x,dy=Y-y,R=radius+pad,A=dx*dx+dy*dy;
-    if(!A)return;
-    let best;
-    function take(u,nx,ny){
-      if(u>=0&&u<=1&&dx*nx+dy*ny<0&&(!best||u<best.u))
-        best={u,x:x+u*dx,y:y+u*dy,angle:Math.atan2(nx,-ny)};
-    }
-    for(const i of [-1,1]){
-      const cx=i<0?l+radius:r-radius,cy=i<0?t+radius:b-radius;
-      const ux=(cx+i*R-x)/dx,uy=(cy+i*R-y)/dy;
-      if(y+ux*dy>=t+radius&&y+ux*dy<=b-radius)take(ux,i,0);
-      if(x+uy*dx>=l+radius&&x+uy*dx<=r-radius)take(uy,0,i);
-      for(const j of [-1,1]){
-        const oy=j<0?t+radius:b-radius,rx=x-cx,ry=y-oy;
-        const B=rx*dx+ry*dy,D=B*B-A*(rx*rx+ry*ry-R*R);
-        if(D<=0)continue;
-        const u=(-B-Math.sqrt(D))/A,nx=(rx+u*dx)/R,ny=(ry+u*dy)/R;
-        if(nx*i>=0&&ny*j>=0)take(u,nx,ny);
-      }
-    }
-    return best;
-  }
-  function weatherPaths() {
-    const rain=mode==='rain', petal=mode==='petals';
-    const {y,top,l,right,roof,wide}=box;
-    const paths=[], density=rain?1080:petal?1610:490;
-
-    const rand=sequence(seed+mode.length*191);
-    function add(lower) {
-      const x=rand()*width;
-      const start=-7;
-      const depth=rand(), phase=TAU*rand(), yaw=rand()*TAU;
-      const v=rain?166+103*depth:petal?12+12*depth:15+27*depth;
-      const wind=(rain?.174+.027*depth:petal?.28:.16)*(phase<.9?1:-1);
-      const wave=rain?0:petal?6.8:5.4, freq=petal ? .084 : .064;
-      const px=z=>x+wind*(z-start)+wave*(sin(z*freq+phase)-sin(start*freq+phase));
-      const jitter=rand(),birth=rand();
-      let contact;
-      const pad=rain?.55:1,step=rain?box.h-start:5;
-      for(let z=start;z<box.h&&!contact;z+=step){
-        const Z=min(z+step,box.h),x0=px(z),x1=px(Z);
-        const upper=sweepRim(x0,z,x1,Z,l,top,right,box.bottom,wide?10:5,pad);
-        const base=sweepRim(x0,z,x1,Z,...box.base,box.r,pad);
-        if(lower&&upper&&!base)continue;
-        if(!lower&&upper&&(!base||upper.u<=base.u))contact={...upper,upper:true};
-        else if(base)contact=base;
-      }
-      if(lower&&!(px(top)>=l&&px(top)<=right)||!contact&&!wide)return;
-      const hit=!!contact?.upper,end=contact?.y??y,ex=contact?.x??px(y),angle=contact?.angle??0;
-      const duration=(end-start)/v, fade=rain ? .84:petal ? .74 : 2.4;
-      const period=span/v+fade+jitter*.34;
-      paths.push({px,start,end,ex,upper:hit,lower,angle,duration,period,v,fade,depth,phase,yaw,
-        offset:birth*period,diam:rain ? .6+.3*depth:petal?4.6+4.8*depth:.52+.95*depth});
-    }
-    // Use independent phases below the video. Keep each trajectory's
-    // clock and origin stable when the moving roof changes its lifetime.
-    const span=max(480,layoutBox.viewportHeight+32),width=layoutBox.viewportWidth+span*.31;
-    const count=min(1800,Math.ceil(width*span/density));
-    for(let i=0;i<count;i++){
-      add(false);
-      add(true);
-    }
-    return paths;
-  }
-  function leaf(x,y,p,t,a,rest=0) {
-    const q=p.phase+t*1.54, z=cos(q+p.yaw+.36*sin(q));
-    const face=.22+.78*abs(z), tilt=.56*sin(q*.86)+.75*sin(p.yaw)-.42;
-    ctx.save();ctx.translate(x,y);
-    ctx.rotate(tilt*(1-rest)+p.angle*rest);
-    ctx.scale(p.diam/9,p.diam/8*face);
-    const light=ctx.createLinearGradient(-1,-2,1,2);
-    light.addColorStop(0,'#f9fbff');light.addColorStop(.41,'#c8cdd4');
-    light.addColorStop(.55,'#9399a4');light.addColorStop(1,'#ffffff66');
-    ctx.globalAlpha=sat(a*(.6+.21*z+.14*face));
-    ctx.fillStyle=light; ctx.beginPath();ctx.moveTo(-4.5,.6);
-    ctx.bezierCurveTo(-2.1,-1.2,2.5,-3.2,4.5,-.95);
-    ctx.bezierCurveTo(3.7,1.45,-1.1,2.45,-4.5,.6);
-    ctx.fill();
-    ctx.strokeStyle='#ffffffa6';ctx.lineWidth=.31;
-    ctx.beginPath();ctx.moveTo(-4.15,.56);
-    ctx.quadraticCurveTo(1,-1.25,4.33,-.93);ctx.stroke();
-    ctx.restore();
-  }
-  function impact(p,u,t) {
-    const {ex,end,angle,depth}=p,fade=(1-u)**1.75;
-    const a=clearAir(ex,end)*fade;
-    if(a<.006 || ex<0 || ex>box.w || (!p.upper&&box.wide&&end>=box.y)) return;
-    ctx.save();ctx.translate(ex,end);
-    if (mode==='rain') {
-      let drift=0,drop=0;
-      if(abs(sin(angle))>.72){
-        drop=(3*u+14*u*u)*(1-.25*u);
-        drift=sin(angle)*.55;
-      }else if(!p.upper&&!box.wide&&angle){
-        const x=max(0,min(box.w,ex+Math.sign(angle)*u*u*box.r));
-        drift=x-ex;
-        drop=box.roof(x)-end+(x===0||x===box.w?u*u*14:0);
-      }
-      const main=(1.6+.8*depth)*(1-.14*u);
-      point(drift,drop-.35*(1-u),main*1.7,'#a9c9ef',.24*a*(1-u));
-      point(drift,drop-.35*(1-u),main,'#eaf5ff',.96*a);
-      const n=depth>.58?3:2;
-      for(let k=0;k<n;k++) {
-        const side=k===0?-1:k===1?1 : .16;
-        const dx=side*(1.0+u*(3.0+depth*2.2))-.62*u;
-        const dy=-.52-(k===0?11:k===1?7:14)*u*(1-.72*u);
-        const x=cos(angle)*dx-sin(angle)*dy,y=sin(angle)*dx+cos(angle)*dy;
-        const bead=(.82+.34*depth)*(1-.26*u);
-        point(drift+x*1.28,drop+y+.35,bead*.72,'#b7d3f2',.38*a*(1-u));
-        point(drift+x,drop+y,bead,'#d7eaff',.86*a*(1-.3*u));
-      }
-    } else if(mode==='snow') {
-      const core=(2.2+.8*depth)*(1-.12*u);
-      const x=.5*sin(angle),y=-.5*cos(angle);
-      if(snowGlow)halo(snowGlow,x,y,.58*a,core*1.55);
-      point(x,y,core*1.72,'#cfe7ff',.26*a);
-      point(x,y,core,'#f2fbff',.95*a);
-      if(u<.42){
-        ctx.globalAlpha=.72*a*(1-u/.42);ctx.strokeStyle='#eaf6ff';ctx.lineWidth=.42;
-        ctx.beginPath();
-        const arm=core*.52;
-        ctx.moveTo(x-arm,y);ctx.lineTo(x+arm,y);
-        ctx.moveTo(x,y-arm);ctx.lineTo(x,y+arm);
-        ctx.stroke();
-      }
-    } else {
-      const dx=(p.upper?-.9:sin(angle)*4-.4)*u;
-      const z=p.upper?0:box.roof(ex+dx)-end;
-      leaf(dx,z-.94+u,p,t,a*.8,smooth(u*3));
-    }
-    ctx.restore();
-  }
-  function falling(t) {
-    for(const p of tracks) {
-      const age=(p.offset+t)%p.period;
-      if(age>=p.duration) {
-        const u=(age-p.duration)/p.fade;
-        if(u<1) impact(p,u,t);
-        continue;
-      }
-      const y=p.start+age*p.v, x=p.px(y);
-      if (x<-10 || x>box.w+10 || (p.lower && y<box.bottom)) continue;
-      const a=clearAir(x,y)*(.5+.5*p.depth);
-      if(!a) continue;
-      if(mode==='rain') {
-        ctx.globalAlpha=.86*a;
-        ctx.drawImage(rainTails[round(p.depth*15)],x-1,y-15,6,16);
-      } else if(mode==='snow') {
-        if(snowGlow)halo(snowGlow,x,y,a*.42,p.diam*2);
-        point(x,y,p.diam,'#eef6ff',a*(.56+.14*sin(p.phase+t*1.83)));
-        if (p.depth>.46) {
-          ctx.strokeStyle='#e8f2ff';ctx.globalAlpha=.48*a;ctx.lineWidth=.34;
-          ctx.beginPath();
-          for (let i=0;i<3;i++) {
-            const th=p.phase+t*.57+i*PI/3;
-            const dx=cos(th)*1.33, dy=sin(th)*1.33;
-            ctx.moveTo(x-dx,y-dy);ctx.lineTo(x+dx,y+dy);
-          }
-          ctx.stroke();
-        }
-      } else leaf(x,y,p,t,a);
-    }
-  }
-
-
-  function build(reset){
-    if(reset)stars=flies=tracks=veil=blue=gold=snowGlow=rainTails=null;
-    if(mode==='stars'||mode==='aurora'||mode==='nebula'){
-      stars??=sky();blue??=spark(scale,'139,191,255',4);
-      if(mode==='aurora')veil??=curtain();
-      if(mode==='nebula')veil??=nebula();
-    }else if(mode==='fireflies'){
-      const rand=sequence(seed+21),w=layoutBox.viewportWidth,h=max(600,w);
-      gold??=spark(scale,'255,179,74',5);
-      flies??=Array.from({length:min(900,round(w*h/690))},()=>{
-        const depth=rand();
-        return {x:w*rand(),y:h*rand()+6,speed:.31+.39*rand(),
-          rate:.9+1.58*rand(),phase:TAU*rand(),depth:.52+.48*depth,
-          d:.7+.6*depth,trail:rand()<.19};
-      });
-    }else {
-      tracks=weatherPaths();
-      if(mode==='rain')rainTails??=Array.from({length:16},(_,i)=>rainTail(i/15));
-      if(mode==='snow')snowGlow??=spark(scale,'220,242,255',4);
-    }
+    const {wide,viewportWidth:width,viewportHeight:height,centerX:x,centerY:y,radius:r}=b;
+    const left=wide?b.top:0,top=wide?b.paperTop:b.top;
+    if(!(width>0&&height>0&&b.videoRight>b.videoLeft&&b.videoBottom>b.videoTop))return null;
+    return {width,height,wide,dpr:scale,
+      upper:{active:!b.landing,x:b.videoLeft,y:b.videoTop,w:b.videoRight-b.videoLeft,
+        h:b.videoBottom-b.videoTop,r:wide?10:5},
+      lower:{active:true,x:left,y:top,w:width-left,h:height-top,radii:wide?[r,0,0,r]:[r,r,0,0]},
+      eyes:{active:true,x,y,rx:10,ry:3.5}};
   }
   function draw(){
-    const now=performance.now();
-    if(last)time+=min(64,now-last)*.001;
-    last=now;
-    ctx.clearRect(0,0,layoutBox.viewportWidth,layoutBox.viewportHeight);
-    ctx.save();ctx.clip(box.air,'evenodd');
-    ctx.globalCompositeOperation='lighter';
-    if(veil)veil(time);
-    if(stars){
-      firmament(time);
-      if(mode==='stars')meteor(time);
-    }else if(flies)drift(time);
-    else falling(time);
-    ctx.restore();
+    const now=performance.now(),dt=last?min(50,now-last)*.001:0;
+    last=now;time+=dt;
+    sky.render(time,dt);
     if(!frame)frame=actor.queue(paintSeam,true);
   }
   function paintSeam(){
@@ -1505,23 +3013,17 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     const dpr=min(3,max(1,devicePixelRatio||1));
     const active=next&&mode!=='clean'&&!document.hidden&&!reducedMotion.matches;
     if(active&&box&&!reset&&scale===dpr&&Object.keys(next).every(k=>next[k]===prev[k]))return;
+    scale=dpr;
     box=active?geometry(next):null;
     if(!box){
       actor.drop(frame);frame=last=time=0;
-      stars=flies=tracks=veil=blue=gold=snowGlow=rainTails=null;
+      sky.destroy();
       canvas.hidden=true;
       if(canvas.width)canvas.width=0;
       return;
     }
-    const {viewportWidth:w,viewportHeight:h}=next;
-    const pw=round(w*dpr),ph=round(h*dpr);
-    if(canvas.width!==pw||canvas.height!==ph){
-      canvas.width=pw;canvas.height=ph;
-      ctx.setTransform(pw/w,0,0,ph/h,0,0);
-    }
+    sky.setWorld(box,mode);
     canvas.hidden=false;
-    reset=reset||scale!==dpr||prev?.viewportWidth!==w||prev?.viewportHeight!==h;
-    scale=dpr;build(reset);
     draw();
   }
   // Project from the stage origin (top center or left center) to keep the

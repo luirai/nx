@@ -38,7 +38,7 @@ window.pywebview = {api:{
   mark_resume_seen:async()=>{seen=true;},
   get_resume_details:async()=>[{...resume,updated_at:Date.now()/1000,items}],
   remote_connection:async(action,data)=>{
-    if(action==='discover-tray')return {apps:['Orca','微信','Microsoft Teams']};
+    if(action==='discover-tray')return {apps:['Orca','微信','Microsoft Teams','X','X'.repeat(32),'X'.repeat(96)]};
     if(action==='configure-continuity'){
       if(window.failSave)return {...remote,error:'无法保存远控设置'};
       if(window.delaySave)await new Promise(resolve=>window.releaseSave=resolve);
@@ -152,29 +152,35 @@ class PanelChecks(unittest.TestCase):
                 }"""))
                 expect(p.locator('.remote-device').first).to_contain_text('只读账本')
                 expect(p.locator('.remote-device').last).to_contain_text('可远控')
-                expect(p.locator('[data-action=remote-tray-select][aria-pressed=true] .icon')).to_be_visible()
+                expect(p.locator('.remote-time-left svg')).to_have_attribute('viewBox', '0 0 18 18')
                 self.assertEqual(p.locator('.remote-qr-card').bounding_box()['height'], 176)
                 devices = p.locator('.remote-device-list')
                 before = devices.bounding_box()
                 p.evaluate('remote.pending=[]')
                 expect(p.locator('.remote-confirmation')).not_to_be_visible()
                 self.assertEqual(devices.bounding_box(), before)
+            p.locator('[data-action=remote-preferences]').click()
+            expect(p.locator('[data-feature=tray]')).to_have_attribute('aria-checked','true')
             with self.subTest(theme=theme, issue='P1-9'):
                 self.assertTrue(p.locator('[data-action=remote-feature-toggle]').evaluate_all("""nodes=>
                     nodes.length===3 && nodes.every(e=>e.matches('.switch[role=switch][aria-checked]')) &&
                     new Set(nodes.map(e=>e.getBoundingClientRect().right)).size===1"""))
             with self.subTest(theme=theme, issue='P1-6'):
                 toggle = p.locator('[data-feature=elevated]')
-                toggle.click()
-                self.assertTrue(p.locator('.panel-confirm [value=cancel]').evaluate('e=>e===document.activeElement'))
-                p.keyboard.press('Escape')
-                expect(toggle).to_be_focused()
                 expect(toggle).to_have_attribute('aria-checked', 'false')
-                expect(p.locator('.panel-confirm')).not_to_be_visible()
                 toggle.click()
-                p.locator('.panel-confirm [value=confirm]').click()
                 expect(toggle).to_have_attribute('aria-checked', 'true')
                 self.assertTrue(p.evaluate('remote.continuitySettings.elevationConfirmed'))
+                toggle.click()
+                expect(toggle).to_have_attribute('aria-checked', 'false')
+                self.assertFalse(p.evaluate('remote.continuitySettings.elevationConfirmed'))
+                p.locator('[data-action=remote-overview]').click()
+                power = p.locator('.sheet-head [data-action=remote-toggle]')
+                power.click()
+                expect(p.locator('.panel-confirm [value=cancel]')).to_be_focused()
+                p.keyboard.press('Escape')
+                expect(power).to_be_focused()
+                expect(p.locator('.panel-confirm')).not_to_be_visible()
 
     def test_widths(self):
         for theme in ('light', 'dark'):
@@ -197,51 +203,37 @@ class PanelChecks(unittest.TestCase):
                     self.assertTrue(text.evaluate('e=>e.scrollWidth<=e.clientWidth'))
                 p.locator('.status-dismiss').click()
                 p.locator('#home [data-action=remote]').click()
-                field = p.locator('#remote-notice-app')
-                add = p.locator('[data-action=remote-notice-add]')
-                expect(field).to_be_visible()
+                p.locator('[data-action=remote-preferences]').click()
+                picker = p.locator('[data-action=remote-picker]')
+                picker.click()
+                expect(picker).to_have_attribute('aria-expanded', 'true')
                 for size in (1, 32, 96):
                     name = 'X' * size
-                    field.fill(name)
-                    add.click()
-                    chip = p.locator(f'[data-name="{name}"]')
-                    expect(chip).to_be_visible()
+                    choice = p.locator(f'[data-action=remote-notice-select][data-email="{name}"]')
+                    expect(choice).to_be_visible()
                     with self.subTest(theme=theme, width=width, size=size, issue='P1-4'):
-                        self.assertTrue(chip.evaluate("""e=>{
-                          const card=e.closest('.remote-features').getBoundingClientRect();
+                        self.assertTrue(choice.evaluate("""e=>{
+                          const card=e.closest('.remote-app-picker').getBoundingClientRect();
                           const body=e.closest('.sheet-body');
-                          const remove=e.lastElementChild?.getBoundingClientRect();
-                          const toggle=e.closest('.remote-feature').querySelector('[role=switch]');
-                          return body.scrollWidth<=body.clientWidth && remove?.right<card.right &&
-                            toggle.getBoundingClientRect().right<card.right &&
-                            e.querySelector('[title]')?.title===e.dataset.name;
+                          const row=e.closest('.relay-account-row');
+                          return body.scrollWidth<=body.clientWidth && e.getBoundingClientRect().right<=card.right &&
+                            row.querySelector('.relay-account-name').textContent===e.dataset.email;
                         }"""))
                     with self.subTest(theme=theme, width=width, size=size, issue='P1-5'):
-                        self.assertTrue(field.evaluate("""e=>{
-                          const a=e.getBoundingClientRect();
-                          const b=document.querySelector('[data-action=remote-notice-add]').getBoundingClientRect();
-                          return !e.value && a.top===b.top && a.height===b.height && a.right<b.left;
-                        }"""))
+                        choice.click()
+                        expect(choice).to_have_attribute('aria-checked', 'true')
+                        self.assertIn(name, p.evaluate('remote.continuitySettings.notificationApps'))
                 with self.subTest(theme=theme, width=width, issue='save'):
-                    field.fill('orca')
-                    add.click()
-                    expect(p.locator('[data-action=remote-notice-remove][data-name=Orca]')).to_be_focused()
                     p.evaluate('window.failSave=true')
-                    field.fill('Failed')
-                    add.click()
-                    expect(add).to_be_enabled()
-                    expect(field).to_have_value('Failed')
+                    choice.click()
+                    expect(choice).to_be_enabled()
+                    expect(choice).to_have_attribute('aria-checked', 'true')
                     p.evaluate('window.failSave=false;window.delaySave=true')
-                    field.fill('Later')
-                    add.click()
-                    field.fill('Edited')
+                    choice.click()
+                    expect(choice).to_be_disabled()
                     p.evaluate('releaseSave()')
-                    expect(p.locator('[data-name=Later]')).to_be_visible()
-                    expect(field).to_have_value('Edited')
-                    p.evaluate('window.delaySave=false')
-                    chip.click()
-                    expect(chip).to_have_count(0)
-                    expect(field).to_have_value('Edited')
+                    expect(choice).to_have_attribute('aria-checked', 'false')
+                    self.assertNotIn(name, p.evaluate('remote.continuitySettings.notificationApps'))
                 p.close()
 
     def test_settings_and_login(self):

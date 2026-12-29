@@ -293,7 +293,7 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .track { height: 5px; margin-top: var(--space-3); background: var(--surface-2); overflow: hidden; }
 .track > span { height: 100%; background: var(--ink); display: block; border-radius: inherit; }
 :root { --quota-low: var(--danger); }
-:root[data-appearance="dark"] { --quota-low: #ffe7e3; }
+:root[data-appearance="dark"] { --quota-low: #ff8577; }
 .low .track > span { background: var(--quota-low); }
 :root[data-motion="on"] .track > span {
   transition:width 300ms cubic-bezier(.2,0,.2,1),background-color 180ms var(--ease);
@@ -318,8 +318,9 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .add-progress li.current { color: var(--ink); font-weight: 600; }
 .add-progress li.current::before { background: var(--action); color: var(--action-ink); }
 
-.relay-label { display: flex; align-items: center; gap: 7px; }
-.relay-label .icon { width: 16px; height: 16px; }
+.relay strong.relay-label { display: flex; align-items: center; gap: 7px; }
+.relay-label > span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.relay-label .icon { flex:none; width: 16px; height: 16px; }
 .section-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--font-body); color: var(--muted); }
 .section-link { --control-size:var(--roster-heading-height); width:100%; flex:0 0 var(--roster-heading-height); margin:0 0 2px; padding-inline:12px; text-align:left; justify-content:space-between; }
 .section-link > span:last-child { display: inline-flex; align-items: center; gap: 3px; }
@@ -329,10 +330,10 @@ h3 { font-size: var(--font-page-title); font-weight: 620; }
 .row .avatar { width: 34px; height: 34px; font-size: calc(var(--font-emphasis) * .85); }
 .row .meta { flex: 1; min-width: 0; }
 .row small { display: block; color: var(--muted); margin-top: var(--space-2); font-size: var(--font-small); }
-.roster-quotas { flex:0 0 auto; display:grid; grid-template-columns:repeat(var(--quota-count,2),minmax(58px,max-content)); gap:8px; align-items:center; }
+.roster-quotas { flex:0 0 auto; display:grid; grid-template-columns:repeat(var(--quota-count,2),58px); gap:8px; align-items:center; }
 .roster-quota { min-width:0; display:grid; grid-template-columns:minmax(15px,max-content) minmax(0,1fr); align-items:center; gap:3px; white-space:nowrap; }
 .roster-quota em { font-style:normal; font-size:var(--font-small); color:var(--muted); line-height:13px; }
-.roster-quota strong { font-size:var(--font-subtitle); line-height:20px; font-weight:550; text-align:left; letter-spacing:-.4px; }
+.roster-quota strong { font-size:var(--font-subtitle); line-height:20px; font-weight:550; text-align:right; letter-spacing:0; font-variant-numeric:tabular-nums; }
 .footer { display: flex; align-items: center; gap: var(--space-4); margin-top: auto; flex-shrink: 0; padding-top: var(--space-4); background: var(--bg); position: relative; z-index: 1; }
 /* The whole refresh status is clickable; add stays on the right. */
 .footer.slim { min-height: 36px; margin-top: 0; padding: 4px 2px 0; gap: 6px; }
@@ -523,6 +524,19 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
 .current-card .avatar { width: var(--avatar-size); height: var(--avatar-size); }
 .current-card .quota-slot { height:var(--quota-slot-height); min-height:var(--quota-slot-height); margin-top:var(--quota-slot-gap); }
 .current-card .quota-bars { gap:8px; }
+.current-card .track { height:3.5px; }
+.current-card .quota-bar-head { column-gap:5px; grid-template-columns:max-content minmax(0,1fr) max-content; }
+.current-card .reset { opacity:.76; }
+.roster-quota.danger { color:var(--quota-low); }
+.header .icon { stroke-width:1.55; }
+.avatar.account-avatar { display:grid; place-items:center; flex:none; border-radius:8px; line-height:1;
+  color:#515151; background:rgba(255,255,255,.34); box-shadow:inset 0 0 0 1px rgba(0,0,0,.115); backdrop-filter:blur(10px); }
+.avatar.account-avatar > svg { width:17px; height:17px; }
+.row .avatar.account-avatar { width:28px; height:28px; font-size:13px; }
+.current-card .avatar.account-avatar { width:34px; height:34px; border-radius:9px; background:#171717; color:white; box-shadow:none; }
+.current-card .avatar.account-avatar > svg { width:21px; height:21px; }
+:root[data-appearance="dark"] .avatar.account-avatar { background:rgba(255,255,255,.055); color:#d7d7d7; box-shadow:inset 0 0 0 1px rgba(255,255,255,.18); }
+:root[data-appearance="dark"] .current-card .avatar.account-avatar { background:#fafafa; color:#151515; box-shadow:none; }
 .quota-history { color:var(--muted); }
 .quota-history .track { opacity:.55; }
 .roster { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-bottom: -4px; overflow:visible; }
@@ -1365,7 +1379,7 @@ button.login-material-identity, .login-material-toggle { background:transparent;
 .usage-report .usage-platform-mark { width: 36px; height: 36px; min-width: 36px; flex: 0 0 36px; }
 .agent-mark { display: grid; place-items: center; color: inherit; background: transparent; }
 .agent-mark > svg { width: 20px; height: 20px; display: block; }
-.usage-report .agent-mark:is(.usage-platform-mark,.avatar) { color: var(--ink); opacity: .85; border: 0; }
+.usage-report .agent-mark:is(.usage-platform-mark,.avatar):where(:not(.account-avatar)) { color: var(--ink); opacity: .85; border: 0; }
 .usage-platform-rail,.quota-platform-rail {
   display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
   overscroll-behavior-x: contain;

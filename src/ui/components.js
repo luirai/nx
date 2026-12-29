@@ -18,7 +18,7 @@ window.NXComponents = (() => {
     plus:'M9 3v12M3 9h12', minus:'M4 9h10', chart:'M3 15V9M9 15V3M15 15V6', check:'M3 9l4 4 8-8', download:'M9 2v9M5 7l4 4 4-4M3 12v3h12v-3',
     sort:'M6 14V4m-3 3 3-3 3 3m3-3v10m-3-3 3 3 3-3',
     copy:'M6 6h9v9H6zM3 12V3h9',
-    refresh:'M3.5 7a5.85 5.85 0 0 1 9.64-2.14L15 6.72M15 3v3.72h-3.72M14.5 11a5.85 5.85 0 0 1-9.64 2.14L3 11.28M3 15v-3.72h3.72',
+    refresh:'M2.65 8.15 A6.4 6.4 0 0 1 14.57 5.85 L15.1 6.8 M15.1 4.6 V6.8 H12.9 M15.35 9.85 A6.4 6.4 0 0 1 3.43 12.15 L2.9 11.2 M2.9 13.4 V11.2 H5.1',
     exportTray:'M9 11V2.5M5.5 6 9 2.5 12.5 6M2.5 10.5v3.75c0 .69.56 1.25 1.25 1.25h10.5c.69 0 1.25-.56 1.25-1.25V10.5',
     exchange:'M3 6h8M8 3l3 3-3 3M15 12H7M10 9l-3 3 3 3',
     chevron:'M7 4l5 5-5 5', baton:'M6 11l5-6a2 2 0 0 1 3 3l-5 6a2 2 0 0 1-3-3Z',
@@ -29,7 +29,7 @@ window.NXComponents = (() => {
     external:'M10 3h5v5M15 3L8 10M7 4H3v11h11v-4', clock:'M9 5v4l3 2M16 9A7 7 0 1 1 2 9a7 7 0 0 1 14 0',
     keyboard:'M2 5h14v9H2zM4 8h1M7 8h1M10 8h1M13 8h1M4 11h7M13 11h1',
     sliders:'M3 4h4m0-2v4m0-2h8M3 9h8m0-2v4m0-2h4M3 14h4m0-2v4m0-2h8',
-    settings:'M8.31 2.03L9.69 2.03L10.60 3.74L11.59 4.15L13.44 3.59L14.41 4.56L13.85 6.41L14.26 7.40L15.97 8.31L15.97 9.69L14.26 10.60L13.85 11.59L14.41 13.44L13.44 14.41L11.59 13.85L10.60 14.26L9.69 15.97L8.31 15.97L7.40 14.26L6.41 13.85L4.56 14.41L3.59 13.44L4.15 11.59L3.74 10.60L2.03 9.69L2.03 8.31L3.74 7.40L4.15 6.41L3.59 4.56L4.56 3.59L6.41 4.15L7.40 3.74ZM11.25 9A2.25 2.25 0 1 1 6.75 9A2.25 2.25 0 0 1 11.25 9Z'
+    settings:'M6.35 4.41L7.48 3.71L7.78 2.11L10.22 2.11L10.52 3.71L11.65 4.41L12.82 5.04L14.36 4.50L15.58 6.61L14.34 7.67L14.30 9.00L14.34 10.33L15.58 11.39L14.36 13.50L12.82 12.96L11.65 13.59L10.52 14.29L10.22 15.89L7.78 15.89L7.48 14.29L6.35 13.59L5.18 12.96L3.64 13.50L2.42 11.39L3.66 10.33L3.70 9.00L3.66 7.67L2.42 6.61L3.64 4.50L5.18 5.04ZM11.2 9a2.2 2.2 0 1 1-4.4 0a2.2 2.2 0 1 1 4.4 0Z'
   };
   /* GitHub mark: Primer Octicons, Copyright (c) GitHub, Inc. MIT License.
      Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -48,7 +48,7 @@ window.NXComponents = (() => {
      OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
      THE SOFTWARE. https://github.com/primer/octicons/blob/main/LICENSE */
   const githubMark='M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656';
-  /*! Lucide refresh-cw and loader-circle
+  /*! Lucide loader-circle
 ISC License
 
 Copyright (c) 2026 Lucide Icons and Contributors
@@ -65,7 +65,6 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   */
-  const refreshIcon = '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>';
   const loaderIcon = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
   const statusDot = '<circle cx="9" cy="9" r="5"/>';
   const statusDotHalo = '<circle class="icon-halo" cx="9" cy="9" r="8"/>';
@@ -78,8 +77,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   };
   const icon = (n, c='') => Object.hasOwn(statusIcons,n)
     ? `<svg class="icon icon--status ${statusIcons[n][0]} ${c}" viewBox="0 0 18 18" aria-hidden="true">${statusIcons[n][1]}</svg>`
-    : n==='refresh'||c==='spinner'
-    ? `<svg class="icon ${c}" viewBox="0 0 24 24" aria-hidden="true" style="stroke-width:2">${c==='spinner'?loaderIcon:refreshIcon}</svg>`
+    : n==='refresh'
+    ? `<svg class="icon ${c}" viewBox="0 0 18 18" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" style="stroke-width:1.55" aria-hidden="true"><path d="${paths.refresh}"/></svg>`
+    : c==='spinner'
+    ? `<svg class="icon ${c}" viewBox="0 0 24 24" aria-hidden="true" style="stroke-width:2">${loaderIcon}</svg>`
     : n==='github'
     ? `<svg class="icon ${c}" viewBox="0 0 16 16" aria-hidden="true" style="fill:currentColor;stroke:none"><path d="${githubMark}"></path></svg>`
     : `<svg class="icon ${c}" viewBox="0 0 18 18" aria-hidden="true"><path d="${paths[n] || paths.info}"></path></svg>`;
@@ -168,7 +169,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   const accountName = account => account?.alias || account?.email?.split('@')[0] || '未选择账号';
   // One glyph and one avatar recipe across all product surfaces.
   const brandMark = (className='') => `<span class="mark ${className}" role="img" aria-label="n×">${window.NX_BRAND_MARK||''}</span>`;
-  const avatar = (account,className='') => `<span class="avatar ${className}" aria-hidden="true">${esc(Array.from(accountName(account))[0]||'·')}</span>`;
+  function avatar(account,className=''){
+    const provider=String(account?.platform||account?.provider||'codex').toLowerCase();
+    const mark=['chatgpt','openai'].includes(provider)?'codex':provider==='deepseek'?'dsh':provider;
+    if(window.NXAgentMarks&&Object.hasOwn(window.NXAgentMarks,mark))
+      return window.NXAgentMark(mark,`avatar account-avatar ${className}`);
+    return `<span class="avatar account-avatar ${className}" aria-hidden="true">${esc(Array.from(accountName(account))[0]||'·')}</span>`;
+  }
   function accountIdentity(account,extra='') {
     const label=accountName(account);
     return `<div class="identity">${avatar(account)}<div class="identity-copy"><span class="identity-title"><strong title="${esc(label)}">${esc(label)}</strong><span class="badge">${account?.archived?'已归档':esc(planLabel(account?.plan))}</span></span><small title="${esc(extra||account?.email||'')}">${esc(extra||account?.email||'')}</small></div></div>`;

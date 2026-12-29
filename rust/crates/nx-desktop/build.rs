@@ -406,7 +406,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NX_UPDATE_TRUST");
     let (version, epoch, build) = match env::var("NX_BRIDGE").as_deref() {
         Ok("1") => ("2.4.6".to_owned(), 1, 246),
-        Err(env::VarError::NotPresent) => (env::var("CARGO_PKG_VERSION").unwrap(), 2, 5),
+        Err(env::VarError::NotPresent) => (env::var("CARGO_PKG_VERSION").unwrap(), 2, 6),
         _ => panic!("NX_BRIDGE must be unset or 1"),
     };
     println!("cargo:rustc-env=NX_RELEASE_EPOCH={epoch}");

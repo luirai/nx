@@ -481,7 +481,7 @@ def optical_masks(browser):
             page.locator('#split').press('Home')
             page.wait_for_timeout(400)
             assert page.evaluate('devicePixelRatio')==2
-            for mode in ('stars','aurora','fireflies','petals','snow','rain'):
+            for mode in ('stars','aurora','nebula','fireflies','petals','snow','rain'):
                 sample=page.evaluate("""async mode=>{
                   document.querySelector('#ambience [data-value='+mode+']').click();
                   const canvas=seamScenery,c=canvas.getContext('2d'),times=[];
@@ -492,8 +492,10 @@ def optical_masks(browser):
                   }
                   const {width:w,height:h}=canvas,rgba=c.getImageData(0,0,w,h).data;
                   const bar=document.querySelector('#bar'),paper=bar.getBoundingClientRect();
-                  const r=parseFloat(getComputedStyle(bar,'::before').borderTopLeftRadius);
-                  const video=plane.getBoundingClientRect(),wide=innerWidth>innerHeight;
+                  const wide=matchMedia('(min-aspect-ratio: 23/20)').matches;
+                  const style=getComputedStyle(wide?document.querySelector('#work'):bar,'::before');
+                  const r=parseFloat(style.borderTopLeftRadius);
+                  const video=plane.getBoundingClientRect();
                   let leaks=0,lit=0;
                   for(let i=3;i<rgba.length;i+=4){
                     if(!rgba[i])continue;
@@ -502,7 +504,9 @@ def optical_masks(browser):
                     const dx=Math.max(0,r-x,x-innerWidth+r);
                     // Compare normal distance so antialiasing at a vertical tangent
                     // has the same half-pixel tolerance as a horizontal edge.
-                    const inside=wide?x>paper.left+.5:Math.hypot(dx,Math.max(0,paper.top+r-y))<r-.5;
+                    const dy=Math.max(0,paper.top+r-y,y-innerHeight+r);
+                    const inside=wide?y>=paper.top&&Math.hypot(dy,Math.max(0,paper.left+r-x))<r-.5
+                      :Math.hypot(dx,Math.max(0,paper.top+r-y))<r-.5;
                     if(inside||x>video.left+10&&x<video.right-10&&y>video.top+1&&y<video.bottom-1)leaks++;
                   }
                   return {lit,leaks,medianMs:times.sort((a,b)=>a-b)[9]};

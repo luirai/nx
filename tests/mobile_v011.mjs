@@ -37,13 +37,10 @@ test('desktop pause and stop guard live devices, including a connection after po
 });
 
 test('weather collisions keep visible mist and snow crystals below the eyes',()=>{
-  assert.match(surface,/const dx=\(x-cx\)\/10,dy=\(z-cy\)\/3\.5/);
-  assert.match(surface,/fade=rain \? \.84:petal \? \.74 : 2\.4/);
-  assert.match(surface,/const main=\(1\.6\+\.8\*depth\)/);
-  assert.match(surface,/const core=\(2\.2\+\.8\*depth\)/);
-  assert.match(surface,/\.96\*a/);
-  assert.match(surface,/\.95\*a/);
-  assert.match(surface,/const n=depth>\.58\?3:2/);
+  assert.match(surface,/eyes:\{active:true,x,y,rx:10,ry:3\.5\}/);
+  assert.ok(surface.includes("point(bx, by, main, '#eaf5ff', 0.96 * a)"));
+  assert.ok(surface.includes("point(sx, sy, core, '#f6fcff', 0.96 * a)"));
+  assert.ok(surface.includes('const n = p.depth > 0.52 ? 3 : 2;'));
 });
 
 test('all top controls share one arc slot and the wide fullscreen action',()=>{
@@ -137,7 +134,32 @@ test('drag glide accelerates over 24px, stops at center and mirrors all edges',(
 });
 
 test('aurora world coordinates do not follow the moving sheet',()=>{
-  const beams=surface.slice(surface.indexOf('function curtain()'),surface.indexOf('// Preserve the darkness'));
-  assert.match(beams,/viewportWidth:w,viewportHeight:h/);
-  assert.doesNotMatch(beams,/box\.|narrow|clearAir/);
+  const beams=surface.slice(surface.indexOf('function drawAurora('),surface.indexOf('// Keep subtle quiet darkness'));
+  assert.match(beams,/const \{ w, h \} = geom/);
+  assert.ok(beams.includes('ctx.drawImage(st.layer, 0, 0, w, h)'));
+  assert.doesNotMatch(beams,/geom\.(lower|upper)|clearAir/);
+});
+
+test('far particles cover the hidden area and do not move with a window',()=>{
+  const geometry=surface.slice(surface.indexOf('const FAR_SHARE'),surface.indexOf('export function createSkyEngine'));
+  const builders=surface.slice(surface.indexOf('  function sideCurrent'),surface.indexOf('  function stepPetals'));
+  const build=runInNewContext(geometry+`
+    (top)=>{
+      const seed=619;
+      const geom=buildGeometry({width:390,height:844,
+        upper:{active:true,x:60,y:22,w:270,h:350,r:5},
+        lower:{active:true,x:0,y:top,w:390,h:844-top,radii:[68,68,0,0]}});
+      ${builders}
+      const {list}=buildFireflies();
+      return [buildSnow(), buildRain(), buildPetals(),
+        {far:list.filter(f=>!f.isNear),near:list.filter(f=>f.isNear)}];
+    }`,{Path2D:class{rect(){} moveTo(){} lineTo(){} arcTo(){} closePath(){} arc(){} quadraticCurveTo(){}}});
+  const before=build(420),after=build(690);
+  before.forEach(({far,near},i)=>{
+    const fraction=far.length/(far.length+near.length);
+    assert.ok(fraction>=.55&&fraction<=.65);
+    assert.deepEqual(far,after[i].far);
+    assert.ok(far.some(p=>p.x>60&&p.x<330&&p.y>22&&p.y<372));
+    assert.ok(far.some(p=>p.x<390&&p.y>480&&p.y<690));
+  });
 });

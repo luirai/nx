@@ -86,14 +86,16 @@ def run(browser):
         page.evaluate('''() => {
           const box=plane.getBoundingClientRect();
           if(box.width>=innerWidth*.8)throw Error('portrait fixture was not shown');
-          const ctx=seamScenery.getContext('2d'), orig=ctx.translate;
+          const ctx=seamScenery.getContext('2d'), orig=ctx.arc;
           window.contacts=[0,0];
-          ctx.translate=function(x,y){
-            if(y>box.top+6&&y<box.bottom-6){
-              if(Math.abs(x-box.left)<1.1)contacts[0]++;
-              if(Math.abs(x-box.right)<1.1)contacts[1]++;
+          ctx.arc=function(x,y,r,...args){
+            // Count only settled snow cores and sliding water beads.
+            const contact=this.fillStyle==='#f6fcff'||this.fillStyle==='#eaf5ff';
+            if(contact&&y>box.top+6&&y<box.bottom-6){
+              if(Math.abs(x-box.left)<4)contacts[0]++;
+              if(Math.abs(x-box.right)<4)contacts[1]++;
             }
-            return orig.call(this,x,y);
+            return orig.call(this,x,y,r,...args);
           };
         }''')
         for mode in ('rain','snow'):
