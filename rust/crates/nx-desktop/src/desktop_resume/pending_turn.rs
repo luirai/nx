@@ -116,7 +116,13 @@ fn pending_turn_survives_recovery_and_long_delay_once() {
         ("thread_id", "synthetic-thread".into()),
         ("detected_at", Json::Int(100)),
     ]);
-    assert!(save(&path, std::slice::from_ref(&row), "two@example.invalid", 100).is_err());
+    assert!(save(
+        &path,
+        std::slice::from_ref(&row),
+        "two@example.invalid",
+        100
+    )
+    .is_err());
     assert!(!path.exists());
     let target = nx_vault::sha256::digest_hex(b"two");
     save(&path, std::slice::from_ref(&row), &target, 100).unwrap();

@@ -260,6 +260,40 @@ fn unresolved_admission_has_its_own_counter_and_label() {
 }
 
 #[test]
+fn desktop_retirement_requires_a_distinct_later_turn_in_the_same_session() {
+    let fixture = Fixture::new();
+    let mut old = snapshot();
+    old.cut.target.host = Host::ChatGptDesktop;
+    old.cut.host_item = None;
+    let mut attempt = fixture
+        .open()
+        .reserve_attempt(&old, action(&old, Strategy::SendMessage), "runtime", 100.)
+        .unwrap()
+        .unwrap();
+    let mut next = old.cut.clone();
+    next.old_turn = "later".into();
+    assert!(attempt.begin());
+    assert!(!attempt.supersede_desktop(&next, 200));
+    assert!(attempt.record_admission(Admission::Unknown { lookup_key: None }));
+    let pending = attempt.clone();
+    let mut other = next.clone();
+    other.target.provider_thread = "another-thread".into();
+    assert!(!attempt.supersede_desktop(&other, 200));
+    assert!(!attempt.supersede_desktop(&old.cut, 200));
+    assert!(!attempt.supersede_desktop(&next, attempt.dispatched_at()));
+    assert_eq!(attempt, pending);
+    assert!(attempt.holds_session());
+    assert!(attempt.supersede_desktop(&next, 200));
+    assert!(!attempt.holds_session());
+    assert!(!attempt.begin());
+    assert_eq!(attempt.admission(), pending.admission());
+    assert_eq!(
+        attempt_row(&attempt).str_at("note"),
+        Some("原接续结果未确认，已由后续回合取代")
+    );
+}
+
+#[test]
 fn accepted_input_replaced_by_a_new_turn_has_a_distinct_history_status() {
     let fixture = Fixture::new();
     let mut store = fixture.open();

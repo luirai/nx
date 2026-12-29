@@ -15,7 +15,9 @@ PROBE=r'''()=>{
  if(dock.inert||!dock.checkVisibility({visibilityProperty:true}))problems.push('inactive');
  if(!near((d.left-b.left)/sx,16)||!near((b.right-d.right)/sx,16))problems.push('horizontal');
  if(!near((visible?r(f).top-d.bottom:b.bottom-d.bottom)/sy,visible?12:16))problems.push('inset');
- if(visible&&[...f.children].some(n=>r(n).height&&Math.abs(r(n).top-d.bottom-12*sy)>sy))problems.push('button-gap');
+ // The update footer also contains a caption below the button row.
+ if(visible&&[...f.children].some(n=>r(n).height&&(n.matches('.update-preserve')
+   ? r(n).top<r(f).bottom-sy : Math.abs(r(n).top-d.bottom-12*sy)>sy)))problems.push('button-gap');
  if(surface.querySelector('.status-runway,.dock-scroll-target'))problems.push('runway');
  const h=r(note).height/sy,radius=parseFloat(getComputedStyle(note).borderTopLeftRadius);
  if(!near(radius,h*.375))problems.push('radius-scale-mismatch');

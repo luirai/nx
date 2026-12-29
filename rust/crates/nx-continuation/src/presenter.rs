@@ -120,6 +120,9 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         {
             ("superseded", "原接续已受理，随后被新输入取代")
         }
+        State::Superseded if attempt.evidence_cursor.is_some() => {
+            ("superseded", "原接续结果未确认，已由后续回合取代")
+        }
         State::Superseded => ("superseded", "发送前发现原回合已有新输入"),
         State::Cancelled => ("skipped", "已取消接续"),
         State::Blocked => ("blocked", "接续条件未满足"),

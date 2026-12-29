@@ -44,6 +44,26 @@ impl SwitchNotice {
         self.begins() || matches!(self, Self::Stage(_))
     }
 
+    pub(crate) fn needs_attention(self) -> bool {
+        match self {
+            Self::Failed(_) | Self::ResumeNeedsReview | Self::DesktopReview(_) => true,
+            Self::ResumeMixed { review, .. } => review > 0,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn resume_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::Resumed
+                | Self::ResumeSuperseded
+                | Self::ResumeSkipped
+                | Self::ResumeMixed { .. }
+                | Self::ResumeNeedsReview
+                | Self::DesktopReview(_)
+        )
+    }
+
     pub(crate) fn tone(self) -> &'static str {
         match self {
             Self::Switched
@@ -284,6 +304,34 @@ mod tests {
     use crate::continuation_exec::{self as exec, tests::Fixture};
     use nx_continuation::machine::{Attempt, Host};
     use nx_vault::json::Json;
+
+    #[test]
+    fn attention_is_independent_of_warning_color() {
+        for notice in [
+            SwitchNotice::ResumeSuperseded,
+            SwitchNotice::ResumeSkipped,
+            SwitchNotice::ResumeMixed {
+                done: 1,
+                review: 0,
+                replaced: 1,
+                skipped: 0,
+            },
+        ] {
+            assert!(notice.resume_outcome());
+            assert_eq!(notice.tone(), "warning");
+            assert!(!notice.needs_attention());
+        }
+        assert!(SwitchNotice::Failed("切换未完成").needs_attention());
+        assert!(SwitchNotice::DesktopReview(1).needs_attention());
+        assert!(SwitchNotice::ResumeNeedsReview.needs_attention());
+        assert!(SwitchNotice::ResumeMixed {
+            done: 1,
+            review: 1,
+            replaced: 0,
+            skipped: 0
+        }
+        .needs_attention());
+    }
 
     #[test]
     fn switch_notice_automatic_reports_credential_stages_and_restart_in_order() {

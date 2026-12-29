@@ -98,7 +98,7 @@
     const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
     return [...bytes].map(b=>b.toString(16).padStart(2,'0')).join('').replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5');
   }
-  let notification=null,notificationTimer=null,activeStatusKey='',lastAnnouncedStatus='';
+  let notification=null,activeStatusKey='',lastAnnouncedStatus='';
   let switchNotice=null,switchNoticeTimer=null,switchInProgress=false;
   const switchResults=new Set();
   const pendingSwitchNotices=[];
@@ -110,6 +110,8 @@
     if(dismissed.size>64)dismissed.delete(dismissed.values().next().value);
   }
   const statusDock=window.NXFeedback.createDock();
+  const expiry=window.NXFeedback.createExpiry(statusDock.host,
+    ()=>panelVisible&&!panelConfirm.open&&!ui.loginBrowserMenuOpen);
   function settingValue(key,source=data) {
     if(key.startsWith('anchor:'))return (source.settings.early_anchor_accounts||[]).includes(key.slice(7));
     return key.startsWith('account:')?!(source.settings.auto_relay_excluded||[]).includes(key.slice(8)):source.settings[key];
@@ -154,7 +156,14 @@
   function selectStatus(surface){
     if(bridgeError)return {key:'bridge:'+bridgeId,bar:statusBar({text:'本地连接中断 · 点击重新连接',tone:'warning',action:'refresh-state'})};
     if(codexCardActive())return;
-    if(switchNotice)return {key:switchNotice.key,bar:statusBar(switchNotice)};
+    // Native events and the polled summary can describe the same outcome.
+    // Prefer the actionable summary, keeping its timer and dismissal across polls.
+    if(switchNotice?.resumeId && switchNotice.resumeId===data.resume?.id &&
+       resumeKey().startsWith('resume:') && switchNotice.persistent===resumeNeedsAttention()){
+      switchNotice=null;
+    }
+    if(switchNotice)return {key:switchNotice.key,bar:statusBar(switchNotice),
+      expire:switchNotice.active||switchNotice.persistent?null:advanceSwitchNotice};
     const op=data.operation;
     if(quotaRefreshOperation()){
       const text=op.phase==='准备中'?'正在刷新 · 准备中':Number.isInteger(op.completed)&&op.total>0
@@ -162,7 +171,7 @@
       return {key:'operation:'+op.id,bar:statusBar({text,tone:'progress'})};
     }
     if(controlOperation&&!controlOperation.id)return {key:controlOperation.key,bar:statusBar({text:controlOperation.text,tone:'progress'})};
-    if(notification)return {key:notification.key,temporary:true,bar:statusBar({...notification,action:'feedback-details'})};
+    if(notification)return {key:notification.key,temporary:true,expire:clearNotification,duration:notification.duration,bar:statusBar({...notification,action:'feedback-details'})};
     const contextual=surface.querySelector('template.status-source')?.dataset.default;
     if(contextual)return {key:op?'operation:'+op.id:'flow:'+(data.login?.id||navigation.ticket()+':'+(data.login_progress?.status||data.add_login_status||data.pending||'')),bar:contextual};
     const primary=!['error','resume'].includes(ui.page)&&notice();
@@ -221,10 +230,12 @@
 
   function advanceSwitchNotice() {
     switchNoticeTimer=null;
-    const next=pendingSwitchNotices.shift();
+    let next=pendingSwitchNotices.shift();
+    // Progress stages are paced, but a newer outcome replaces a pending one.
+    while(next&&!next.active&&pendingSwitchNotices.length)next=pendingSwitchNotices.shift();
     if(next){
       switchNotice=next;
-      switchNoticeTimer=setTimeout(advanceSwitchNotice,next.active?350:pendingSwitchNotices.length?650:3000);
+      if(next.active)switchNoticeTimer=setTimeout(advanceSwitchNotice,350);
     }else if(!switchNotice?.active){
       switchNotice=null;
     }
@@ -257,11 +268,9 @@
       clearTimeout(switchNoticeTimer);
       switchNoticeTimer=null;
       pendingSwitchNotices.length=0;
-    }else if(switchNotice&&!switchNotice.active&&!pendingSwitchNotices.length){
-      clearTimeout(switchNoticeTimer);
-      switchNoticeTimer=null;
     }
-    pendingSwitchNotices.push({key,text:event.text,tone:event.tone,active:switchInProgress});
+    pendingSwitchNotices.push({key,text:event.text,tone:event.tone,active:switchInProgress,
+      persistent:event.persistent===true,resumeId:event.resume_outcome&&event.operation_id});
     if(switchNoticeTimer===null)advanceSwitchNotice();
     render();
   }
@@ -269,8 +278,8 @@
     if(event?.event==='switch_notice'&&typeof event.text==='string'&&
        ['progress','success','warning'].includes(event.tone))presentSwitchNotice(event);
   });
-  function presentSwitchResult(id,text,tone){
-    presentSwitchNotice({operation_id:id,result:true,text,tone});
+  function presentSwitchResult(id,text,tone,persistent=false){
+    presentSwitchNotice({operation_id:id,result:true,text,tone,persistent});
   }
   function paintNotifications() {
     const surface=ui.page&&!sheet.hidden?sheet:home;
@@ -281,13 +290,14 @@
     const loginText=host.parentElement===surface&&!host.hidden&&!host.inert&&['add','reauth'].includes(ui.page)
       ?host.querySelector('.status-text')?.textContent:null;
     statusDock.paint(surface,html);
+    expiry.show(activeStatusKey,html&&event.expire,event?.duration);
     if(html)window.NXLocalMotion?.loginStatus(loginText,host.querySelector('.status-text'));
     const text=html?host.querySelector('.status-bar')?.getAttribute('aria-label')||host.querySelector('.status-text')?.textContent:'';
     const signature=text?activeStatusKey+'|'+text:'';
     if(signature!==lastAnnouncedStatus)$('#announcer').textContent=text||'';
     lastAnnouncedStatus=signature;
   }
-  function clearNotification(){clearTimeout(notificationTimer);notification=null;paintNotifications();}
+  function clearNotification(){notification=null;paintNotifications();}
 
   const now = () => Math.floor(Date.now()/1000);
   const name = accountName;
@@ -382,7 +392,14 @@
   function resumeKey(){
     const {id,phase}=data.resume;
     const active=['switching','resuming','queued','waiting_account'].includes(phase);
-    return (active?'resume-progress:':'resume:')+id;
+    if(active)return 'resume-progress:'+id;
+    // Delayed verification can change the outcome of the same operation.
+    const counts=['done','failed','blocked','unresolved','delegated','superseded','skipped'];
+    return 'resume:'+id+':'+counts.map(field=>data.resume[field]||0).join(',');
+  }
+  function resumeNeedsAttention(){
+    const r=data.resume;
+    return !!(r.unresolved||r.failed||r.blocked||!(r.done||r.delegated||r.superseded||r.skipped));
   }
   function resumeNotice() {
     const r=data.resume;if(!r)return '';
@@ -421,7 +438,8 @@
     return statusBar({text,detail,compact,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
-    const entry=(key,bar)=>({key,bar});
+    const entry=(key,bar,temporary=false)=>({key,bar,
+      expire:temporary?()=>{dismiss(key);paintNotifications();}:null});
     if(data.login?.phase==='downloading')return entry('codex:'+data.login.id,statusBar({
       text:progressText(data.login_progress?.message,'正在下载官方登录组件…'),
       action:data.login.kind,attrs:`data-email="${esc(data.login.email||'')}"`,tone:'progress'
@@ -431,7 +449,11 @@
     if(data.adding)return entry('adding',statusBar({text:'正在添加账号，返回完成',action:'add',symbol:'user'}));
     if(data.operation&&!['refresh','usage'].includes(data.operation.kind))return entry('operation:'+data.operation.id,statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress'}));
     if(data.monitor_health?.state==='degraded')return entry('monitor',statusBar({text:'任务监控暂不可用 · 正在延迟重试',tone:'warning'}));
-    const resume=resumeNotice();if(resume)return entry(resumeKey(),resume);
+    const resume=resumeNotice();
+    const key=resume&&resumeKey();
+    if(resume&&!dismissed.has(key)){
+      return entry(key,resume,key.startsWith('resume:')&&!resumeNeedsAttention());
+    }
     if(data.last_error){
       const id=data.last_error.id;
       if(id&&[data.last_result,...(data.recent_results||[])].some(result=>
@@ -456,7 +478,7 @@
     if(!data.settings.auto_relay&&valid(c)&&c.windows.some(w=>w.used>=100))
       return entry('quota:'+c.email,statusBar({text:'额度已耗尽 · 自动接力未开启',action:'settings',symbol:'info'}));
     if(data.update?.available&&!['downloading','installing'].includes(data.update.status)&&ui.page!=='update')
-      return entry('update:'+data.update.version,statusBar({text:`发现 ${data.update.version} 更新 · 点击查看`,action:'open-update',symbol:'download'}));
+      return entry('update:'+data.update.version,statusBar({text:`发现 ${data.update.version} 更新 · 点击查看`,action:'open-update',symbol:'download'}),true);
     return '';
   }
   const resumeContent=()=>window.NXViews.resume(viewContext());
@@ -476,11 +498,9 @@
       app.style.height=Math.min(size[1], Math.max(96, window.innerHeight))+'px';
     } else api('resize_panel',view).catch(()=>{});
   }
-  function notify(message,{tone='neutral',duration=5000,key='message:'+(++sequence),className=''}={}) {
-    clearTimeout(notificationTimer);
-    notification={key,text:String(message||'操作未完成'),tone,className};
+  function notify(message,{tone='neutral',duration=tone==='error'?8000:4000,key='message:'+(++sequence),className=''}={}) {
+    notification={key,text:String(message||'操作未完成'),tone,className,duration};
     paintNotifications();
-    notificationTimer=setTimeout(clearNotification,duration);
   }
   function formError(message,id='form-error') {
     const label=$('#'+id);if(label)label.textContent=message;
@@ -624,8 +644,10 @@
     panelConfirm.querySelector('[value="confirm"]').textContent=confirm;
     panelConfirm.returnValue='';
     panelConfirm.showModal();
+    expiry.sync();
     publishPanelFocus();
     await new Promise(resolve=>panelConfirm.addEventListener('close',resolve,{once:true}));
+    expiry.sync();
     publishPanelFocus();
     return panelConfirm.returnValue==='confirm';
   }
@@ -754,7 +776,7 @@
       if(document.activeElement===$('#sheet-title'))restoreFocus(sheet,saved?.focus);
     });
   }
-  function closeSheet(animate=true) {
+  function closeSheet(animate=true,keepNotification=false) {
     if(window.NXDataTransfer?.busy(ui.page))return;
     if(panelConfirm.open)panelConfirm.close();
     ui.codexPrompt=null;
@@ -767,7 +789,7 @@
     if(ui.page&&animate)window.NXMotion?.begin(sheet, -1,null,{from:ui.page,to:'home'});
     else window.NXMotion?.stop();
     resetConfirmation=null;ui.resumeClearConfirm=false;
-    feedback.clear();clearNotification();navigation.invalidate();ui.recording=null;
+    feedback.clear();if(!keepNotification)clearNotification();navigation.invalidate();ui.recording=null;
     ui.vaultExpanded.clear();ui.vaultDraft='';ui.page=null;ui.email=null;ui.connectionForm=null;ui.history=[];sheet.hidden=true;home.inert=false;
     publishPanelFocus();
     setSize('home');renderHome();
@@ -1186,7 +1208,7 @@
     const text=partial?`成功 ${result.updated??result.completed-result.failed} 个，失败 ${result.failed} 个 · ${reason||'额度查询失败'}`
       : result.ok?'账号状态已刷新':reason&&reason!=='刷新失败'?`刷新失败：${reason}`:'刷新失败';
     notify(text,{key:result.id?'result:'+result.id:undefined,
-      tone:partial?'warning':result.ok?'success':'error',duration:5000,className:partial||!result.ok?'refresh-result':''});
+      tone:partial?'warning':result.ok?'success':'error',className:partial||!result.ok?'refresh-result':''});
   }
   async function actionFrom(source,method,...args) {
     if(acting)return null;
@@ -1235,7 +1257,7 @@
         else if(switchingAccount&&error?.operation_id){
           dismiss('error:'+error.operation_id);
           if(error.code==='handoff_unverified')return null;
-          presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning');
+          presentSwitchResult(error.operation_id,failure(error,'账号切换失败'),'warning',true);
         }else if(isRefresh(method))notifyRefreshResult(error??{ok:false});
         else if(!error?.id||!['add','reauth'].includes(error.kind))notifyFailure(error);
       }
@@ -1365,7 +1387,7 @@
         }
         else if(!done.ok){
           dismiss('error:'+done.id);
-          if(done.code!=='handoff_unverified')presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning');
+          if(done.code!=='handoff_unverified')presentSwitchResult(done.id,failure(data.last_error?.id===done.id?data.last_error:done,'账号切换失败'),'warning',true);
         }
       }
       const resetDone=resetSubmission&&((data.recent_results||[]).find(r=>r.id===resetSubmission)||(data.last_result?.id===resetSubmission?data.last_result:null));
@@ -1687,15 +1709,20 @@
       }
       case 'reauth':show('reauth',target);break;
       case 'hide':if(config.demo){app.style.opacity='.35';notify('演示：窗口已隐藏，点击任意位置恢复');app.onclick=()=>{app.style.opacity='1';app.onclick=null;};}else await api('hide');break;
-      case 'dismiss-status':
-        dismiss(activeStatusKey);
+      case 'dismiss-status':{
+        if(switchNotice&&!switchNotice.active&&activeStatusKey===switchNotice.key){
+          advanceSwitchNotice();break;
+        }
+        const closing=activeStatusKey;
+        dismiss(closing);
         if(controlOperation?.id&&activeStatusKey===controlOperation.key)dismiss('operation:'+controlOperation.id);
         paintNotifications();
-        if(data.resume&&activeStatusKey==='resume:'+data.resume.id){
+        if(data.resume&&closing.startsWith('resume:')&&closing===resumeKey()){
           try{await api('mark_resume_seen',data.resume.id);await poll(true);}
           catch(error){notifyFailure(error,'设置未保存');}
         }
         break;
+      }
       case 'dismiss-feedback':clearNotification();break;
       case 'feedback-details':{clearNotification();break;}
       case 'connection':
@@ -2310,8 +2337,8 @@
   systemAppearance.addEventListener('change',()=>applyAppearance(data.settings.appearance));
   window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
-  window.nxShown=()=>{resetBrowse();panelVisible=true;workflowResume=true;closeSheet(false);setSize('home');poll();};
-  window.nxHidden=()=>{resetBrowse();clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxShown=()=>{resetBrowse();panelVisible=true;workflowResume=true;closeSheet(false,true);setSize('home');poll();};
+  window.nxHidden=()=>{resetBrowse();clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;expiry.sync();if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{

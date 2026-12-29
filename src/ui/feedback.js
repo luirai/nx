@@ -64,6 +64,48 @@ window.NXFeedback = (() => {
     function clear() {for(const entry of entries.values())clock.clearTimeout(entry.timer);entries.clear();paint();}
     return {begin,finish,paint,clear};
   }
+  // Count only visible time. Repainting the same result must not renew it.
+  function createExpiry(host, visible) {
+    let current=null, timer=null, started=0, hovering=false;
+    function pause() {
+      if(timer===null)return;
+      clearTimeout(timer);
+      timer=null;
+      current.remaining=Math.max(0,current.remaining-(performance.now()-started));
+    }
+    function sync() {
+      if(!current)return;
+      if(document.hidden||!visible()){
+        pause();
+        hovering=false;
+        current.remaining=current.duration;
+        return;
+      }
+      if(hovering||timer!==null)return;
+      const ticket=current;
+      started=performance.now();
+      timer=setTimeout(()=>{
+        if(current!==ticket)return;
+        timer=null;
+        if(document.hidden||!visible()){sync();return;}
+        current=null;
+        ticket.expire();
+      },current.remaining);
+    }
+    function show(key,expire,duration=4000) {
+      if(current?.key!==key||!expire){
+        pause();
+        current=expire?{key,expire,duration,remaining:duration}:null;
+      }
+      sync();
+    }
+    host.addEventListener('pointerenter',event=>{
+      if(event.pointerType!=='touch'){hovering=true;pause();}
+    });
+    host.addEventListener('pointerleave',()=>{hovering=false;sync();});
+    document.addEventListener('visibilitychange',sync);
+    return {show,sync};
+  }
   function createDock() {
     const host=document.createElement('div');
     host.className='status-region status-dock';host.hidden=true;
@@ -139,5 +181,5 @@ window.NXFeedback = (() => {
     window.addEventListener('resize',schedule);
     return {paint,refresh:schedule,host};
   }
-  return {status,controlKey,create,createDock};
+  return {status,controlKey,create,createDock,createExpiry};
 })();

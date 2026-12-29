@@ -12,6 +12,7 @@ use std::{
 const ID: &str = "abcdefff-1234-4567-8abc-000000000000";
 const A: &str = "aaaa0001-1234-4567-8abc-000000000001";
 const B: &str = "bbbb0002-1234-4567-8abc-000000000002";
+const PRIOR: &str = "eeee0005-1234-4567-8abc-000000000005";
 const C: &str = "cccc0003-1234-4567-8abc-000000000003";
 const SOURCE: &str = "dddd0004-1234-4567-8abc-000000000004";
 const HISTORY: &str = "thread_history_1.sqlite";
@@ -188,9 +189,22 @@ impl Bridge for Pipe<'_> {
                     return Some(Json::object([("success", false.into())]));
                 }
                 self.sends += 1;
+                if self.turn == A && self.mode == "later_lost" {
+                    return None;
+                }
                 Json::object([
                     ("threadId", ID.into()),
-                    ("turnId", if self.turn == A { B } else { C }.into()),
+                    (
+                        "turnId",
+                        if self.turn != A {
+                            C
+                        } else if self.mode.starts_with("later_") {
+                            PRIOR
+                        } else {
+                            B
+                        }
+                        .into(),
+                    ),
                 ])
             }
             _ => panic!(),
@@ -343,7 +357,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     let mut pipe = Pipe {
         schema: first_host,
         calls: &first_calls,
-        mode: "await",
+        mode: if mode.starts_with("later_") {
+            mode
+        } else {
+            "await"
+        },
         turn: A,
         sends: 0,
     };
@@ -404,7 +422,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     } else {
         assert_eq!(
             ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37),
-            ("consumed", "accepted")
+            if mode == "later_lost" {
+                wait("admission_unknown")
+            } else {
+                ("consumed", "accepted")
+            }
         );
     }
     assert_eq!(pipe.sends, 1);
@@ -421,22 +443,31 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             .unwrap()
             .clone()
     };
-    assert!(
-        matches!(attempt().admission(),Some(Admission::Accepted{operation,..}) if operation==B)
-    );
-    sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{B}',3983,{START},NULL,'{B}','inProgress',NULL,NULL)"));
+    let later = mode.starts_with("later_");
+    let accepted = if later { PRIOR } else { B };
+    if mode == "later_lost" {
+        assert!(matches!(
+            attempt().admission(),
+            Some(Admission::Unknown { .. })
+        ));
+    } else {
+        assert!(
+            matches!(attempt().admission(),Some(Admission::Accepted{operation,..}) if operation==accepted)
+        );
+    }
+    sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{accepted}',3983,{START},NULL,'{accepted}','inProgress',NULL,NULL)"));
     assert_eq!(
         exec::single_successor(&home, &attempt().action().cut, 2730),
-        Some(exec::Successor::Only(B.into()))
+        Some(exec::Successor::Only(accepted.into()))
     );
-    log+=&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_settings_applied\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{B}\"}}}}\n");
+    log+=&format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_settings_applied\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{accepted}\"}}}}\n");
     log += &filler.repeat(4);
     log += r#"{"type":"response_item","payload":{"role":"user","internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}}}"#;
     log += "\n";
     log += filler;
     let output=format!("<codex_delegation><source_thread_id>{SOURCE}</source_thread_id><input>继续</input></codex_delegation>");
     log += &format!(
-        r#"{{"type":"response_item","payload":{{"type":"function_call_output","name":"send_message_to_thread","namespace":"codex_app","output":"{output}","internal_chat_message_metadata_passthrough":{{"turn_id":"{B}"}}}}}}
+        r#"{{"type":"response_item","payload":{{"type":"function_call_output","name":"send_message_to_thread","namespace":"codex_app","output":"{output}","internal_chat_message_metadata_passthrough":{{"turn_id":"{accepted}"}}}}}}
 {{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"FunctionCallOutput","output":"{output}"}}}}}}
 "#
     );
@@ -454,16 +485,54 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         )
     };
     review(START + 12);
-    assert_eq!(attempt().state(), State::AwaitingStart);
-    writer(&home, B, START + 20, 42);
+    assert_eq!(
+        attempt().state(),
+        if mode == "later_lost" {
+            State::Reconciling
+        } else {
+            State::AwaitingStart
+        }
+    );
+    writer(&home, accepted, START + 20, 42);
     if matches!(mode, "verify" | "started") {
         review(START + 23);
-        assert_eq!(attempt().successor(), (!legacy).then_some(B));
+        assert_eq!(attempt().successor(), (!legacy).then_some(accepted));
     }
-    if mode == "reconcile" {
+    if later || mode == "reconcile" {
         review(BASE + 301);
         assert_eq!(attempt().state(), State::Reconciling);
     }
+    if later {
+        // Reopen a v1 cursor after timeout. A different user turn fails an hour later.
+        if mode == "later_generation" {
+            let prior = credential_facts(store.auth_path()).unwrap();
+            commit(
+                &store,
+                &prior,
+                &[],
+                BASE + 1000,
+                "intermediate",
+                "three",
+                &CaptureAudit::default(),
+            );
+        }
+        if mode != "later_active" {
+            let completed = if mode == "later_overlap" {
+                BASE + 3600
+            } else {
+                BASE + 350
+            };
+            sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='completed',completed_at={completed} WHERE turn_id='{PRIOR}'"));
+        }
+        sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{B}',3992,{},NULL,'{B}','inProgress',NULL,NULL)",BASE+3600));
+        writer(&home, B, BASE + 3601, 42);
+        log += &format!(
+            r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{B}"}}}}
+{{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"new task"}}]}}}}
+"#
+        );
+    }
+    let end = if later { BASE + 3641 } else { END };
     log += &filler.repeat(58);
     log += r#"{"type":"event_msg","payload":{"type":"task_complete","duration_ms":1835530,"error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
     log += "\n";
@@ -472,18 +541,18 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         &home,
         HISTORY,
         &format!(
-            r#"UPDATE thread_turns SET completed_at={END},duration_ms=1835530,status='failed',error_json='{{"codexErrorInfo":"usageLimitExceeded"}}' WHERE turn_id='{B}'"#
+            r#"UPDATE thread_turns SET completed_at={end},duration_ms=1835530,status='failed',error_json='{{"codexErrorInfo":"usageLimitExceeded"}}' WHERE turn_id='{B}'"#
         ),
     );
     if mode == "verify" {
-        review(END + 1);
+        review(end + 1);
     }
     let prior = credential_facts(store.auth_path()).unwrap();
     if mode == "capture_conflict" {
         writer(&home, B, START + 21, 43);
     }
     let mut audit = CaptureAudit::default();
-    let mut captured = capture_audited(false, &store, &Desktop, END + 1, &prior.digest, &mut audit);
+    let mut captured = capture_audited(false, &store, &Desktop, end + 1, &prior.digest, &mut audit);
     if mode != "capture_conflict" {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].str_at("turn_id"), Some(B));
@@ -492,7 +561,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     }
     let pre = attempt();
     if matches!(mode, "occupied" | "superseded") {
-        exec::change(&mut open(), &pre, END + 1, |a| a.close_shared(B))
+        exec::change(&mut open(), &pre, end + 1, |a| a.close_shared(B))
             .unwrap()
             .unwrap();
     }
@@ -502,13 +571,13 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             .append(
                 &mut claim,
                 nx_continuation::store::AppendMode::Claim,
-                (END + 1) as f64
+                (end + 1) as f64
             )
             .unwrap());
     }
     if matches!(mode, "hidden" | "paused") {
         open()
-            .transaction((END + 2) as f64, |l| {
+            .transaction((end + 2) as f64, |l| {
                 l.data
                     .get_mut("work")
                     .unwrap()
@@ -526,7 +595,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         &store,
         &prior,
         &captured,
-        END + 4,
+        end + 4,
         "auto-limit",
         "one",
         &audit,
@@ -537,7 +606,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
 {{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{C}","item":{{"type":"UserMessage"}}}}}}
 "#
     );
-    let mut at = END + 9;
+    let mut at = end + 9;
     let reject = match mode {
         "after_begin_expired" => Some("expired"),
         "after_begin_changed" => Some("turn_changed"),
@@ -658,7 +727,9 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             at = END + 304;
             Some("expired")
         }
-        "await" | "reconcile" | "verify" | "superseded" | "started" => None,
+        "later_active" | "later_overlap" => Some("predecessor_unfinished"),
+        "later_done" | "later_lost" | "later_generation" | "await" | "reconcile" | "verify"
+        | "superseded" | "started" => None,
         _ => panic!("unexpected case"),
     };
     fs::write(&path, log).unwrap();
@@ -743,6 +814,10 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         })
     };
     if let Some(reason) = reject {
+        if later {
+            assert_eq!(attempt().state(), State::Reconciling);
+            assert!(recorded("bind", "verify_predecessor"));
+        }
         assert_eq!(sends, 0, "case={mode}");
         assert_eq!(
             second_calls.load(Ordering::SeqCst),
@@ -773,6 +848,13 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         }
         return;
     }
+    if later {
+        assert!(!recorded("bind", "work_conflict"));
+        assert_eq!(attempt().state(), State::Superseded);
+        assert_eq!(attempt().presentation_state(), State::Superseded);
+        assert_eq!(attempt().admission(), pre.admission());
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    }
     assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
     assert_eq!(second_calls.load(Ordering::SeqCst), 1);
     assert!(recorded("capture", "owner_verified"));
@@ -794,6 +876,16 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         attempt().successor(),
         (!legacy && matches!(mode, "verify" | "started")).then_some(B)
     );
+}
+#[test]
+fn reconciling_does_not_block_later_user_turn() {
+    for legacy in [true, false] {
+        replay(legacy, "later_done");
+        replay(legacy, "later_active");
+        replay(legacy, "later_generation");
+        replay(legacy, "later_lost");
+        replay(legacy, "later_overlap");
+    }
 }
 #[test]
 fn awaiting_start_does_not_swallow_next_limit() {

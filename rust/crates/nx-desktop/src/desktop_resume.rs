@@ -882,13 +882,13 @@ fn replaceable<'a>(
                     let pending = host == Host::ChatGptDesktop
                         && row.str_at("failure_kind") == Some("usage_limit")
                         && matches!(attempt.state(), State::Reconciling | State::AwaitingStart);
-                    let Some(Admission::Accepted { operation, .. }) = attempt.admission() else {
-                        return false;
-                    };
-                    (legacy || pending)
-                        && (host != Host::ChatGptDesktop
-                            || row.str_at("failure_kind") != Some("usage_limit")
-                            || row.str_at("turn_id") == Some(operation))
+                    let exact = matches!(attempt.admission(), Some(Admission::Accepted { operation, .. })
+                        if host != Host::ChatGptDesktop || row.str_at("failure_kind") != Some("usage_limit")
+                            || row.str_at("turn_id") == Some(operation));
+                    // Candidate only. Require terminal history under the reservation lock.
+                    let later = pending && attempt.state() == State::Reconciling
+                        && row.int_at("started_at") > Some(attempt.dispatched_at());
+                    (((legacy || pending) && exact) || later)
                         && old.str_at("state") == Some("queued")
                         && !["pending_receipt", "claim", "request_id", "receipt"]
                             .iter()
@@ -2146,7 +2146,13 @@ impl Review<'_> {
                         };
                         exec::confirm(l, &old, now, turn, &start)?
                     } else {
-                        exec::change(l, &old, now, |a| a.close_shared(turn))?
+                        exec::change(l, &old, now, |a| {
+                            if matches!(a.admission(),Some(Admission::Accepted{operation,..}) if operation == turn) {
+                                a.close_shared(turn)
+                            } else {
+                                a.supersede_desktop(&cut, row.int_at("started_at").unwrap_or(0))
+                            }
+                        })?
                     };
                     if result.is_none() {
                         return Ok(Err(wait("predecessor_changed")));

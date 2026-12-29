@@ -35,7 +35,8 @@
   --surface-opacity: .38;
   --surface: color-mix(in srgb, var(--surface-tint) calc(var(--surface-opacity) * 100%), transparent);
   --surface-field: color-mix(in srgb, var(--bg) 72%, var(--surface-2));
-  --surface-floating: #fafafa;
+  --surface-floating: #fff; --floating-edge: rgb(32 43 61 / .13);
+  --floating-filter: none; --floating-glass: rgb(255 255 255 / .97);
   --surface-edge: color-mix(in srgb, var(--ink) 13%, transparent);
   --surface-edge-width: 1px;
   --surface-stroke: var(--surface-edge-width) solid var(--surface-edge);
@@ -46,7 +47,7 @@
   --ink: #171717; --muted: #686868; --line: #e8e8e8; --inverse: #fff;
   --danger: #a84037; --danger-muted: #a9554d; --action: #181818; --action-ink: #fff; --ok: #1f8c53;
   --shadow-window: 0 18px 56px #00000018, 0 0 0 1px #0000000a;
-  --shadow-floating: 0 8px 32px #00000024;
+  --shadow-floating: 0 7px 20px rgb(26 43 70 / .15);
   --shadow-knob: 0 1px 3px #00000022;
   --primary-hover-overlay: .08; --ease: cubic-bezier(.2,0,.2,1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -61,12 +62,13 @@
 /* app.js resolves system appearance and listens for changes. */
 :root[data-appearance="dark"] {
   --bg: #1d1d1d; --surface-tint: #343434; --surface-2: #303030;
-  --surface-floating: #343434;
+  --surface-floating: #202228; --floating-edge: rgb(235 241 255 / .18);
+  --floating-glass: rgb(20 22 28 / .97);
   --surface-edge: color-mix(in srgb, var(--ink) 12%, transparent);
   --ink: #f0f0f0; --muted: #9b9b9b; --line: #343434; --inverse: #171717;
   --danger: #e07a70; --danger-muted: #e58e85; --action: #f0f0f0; --action-ink: #171717; --ok: #4cc38a;
   --shadow-window: 0 18px 56px #00000070, 0 0 0 1px #ffffff0f;
-  --shadow-floating: 0 10px 34px #0000008a; --shadow-knob: 0 1px 4px #00000070;
+  --shadow-floating: 0 8px 22px rgb(0 0 0 / .36); --shadow-knob: 0 1px 4px #00000070;
   --primary-hover-overlay: .12;
   color-scheme: dark;
 }

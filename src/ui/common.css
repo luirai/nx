@@ -19,14 +19,17 @@ input, select, .field, .detail-line, .quota-failure, .mark { border-radius: var(
 [hidden] { display: none !important; }
 .floating-surface,.detail-compact .account-editor .field-feedback {
   background:var(--surface-floating); color:var(--ink);
-  border:1px solid var(--floating-edge,var(--surface-edge));
-  box-shadow:var(--shadow-floating); backdrop-filter:var(--floating-filter,none);
+  border:1px solid var(--floating-edge);
+  box-shadow:var(--shadow-floating); backdrop-filter:var(--floating-filter);
+}
+@supports (corner-shape: squircle) {
+  .floating-surface,.detail-compact .account-editor .field-feedback { corner-shape:squircle; }
 }
 .panel-confirm {
   width:min(260px, calc(100% - 32px)); margin:auto; padding:16px;
   border-radius:var(--radius-card); font-size:var(--font-control); line-height:var(--line-normal);
 }
-.panel-confirm::backdrop { background:transparent; }
+.panel-confirm::backdrop { background:rgb(10 16 28 / .14); }
 .panel-confirm form { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
 .icon { width: 19px; height: 19px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
 .icon--status { fill:currentColor; stroke:none; }
@@ -1295,7 +1298,6 @@ details p, .note { color: var(--muted); font-size: var(--font-body); line-height
   opacity:1; transform:translateY(0); visibility:visible;
   transition:opacity 140ms var(--ease),transform 140ms var(--ease);
 }
-:root[data-appearance="dark"] .login-browser-menu { --shadow-floating:0 3px 14px #0005; }
 .login-browser-menu[inert] {
   opacity:0; transform:translateY(4px); visibility:hidden; pointer-events:none;
   transition:opacity 140ms var(--ease),transform 140ms var(--ease),visibility 0s 140ms;

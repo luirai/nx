@@ -90,7 +90,7 @@ def expect_floating_surface(popup, material):
       const css=getComputedStyle(node);
       const alpha=Number(css.backgroundColor.match(/[,/]\s*(0\.\d+)\)$/)?.[1] ?? 1);
       return css.borderTopWidth==='1px'&&css.boxShadow!=='none'&&(glass
-        ? alpha>.5&&alpha<.8&&css.backdropFilter==='blur(20px) saturate(1.6)'
+        ? alpha>=.95&&alpha<1&&css.backdropFilter==='blur(20px) saturate(1.6)'
         : alpha===1&&css.backdropFilter==='none');
     }""", material == 'glass')
 
@@ -420,8 +420,9 @@ def mobile(browser, theme, output, *, prior=False, unavailable=False):
         try:
             page.route('**/v2/providers/refresh', refresh)
             page.goto(remote.url)
-            page.locator('#home').click()
-            page.locator('#permission:visible').wait_for(timeout=7000)
+            page.locator('#homeSettings').click()
+            page.locator('[data-open=accountSheet]').click()
+            page.locator('#panel details[data-section=accounts] > summary').click()
             title = page.locator('#panel').get_by_text('厂商账号', exact=True)
             title.wait_for()
             provider_list = title.locator('..').locator('.pool-list')

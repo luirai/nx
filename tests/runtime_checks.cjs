@@ -198,13 +198,13 @@ const patch=(root,next,options)=>{dom.next=next;context.window.NXRuntime.patchHT
   });
   await check('navigation/real-route-renderer-reuses-the-card-and-resets-only-new-route-scroll',()=>{
     const app=fs.readFileSync(path.join(__dirname,'../src/ui/app.js'),'utf8');
-    const start=app.indexOf('  function bindUsageRail('),end=app.indexOf('  const inlineWrites=',start),renderer=app.slice(start,end);
+    const start=app.indexOf('  function bindPlatformRail('),end=app.indexOf('  const inlineWrites=',start),renderer=app.slice(start,end);
     const avatar=node('span',{class:'avatar'},[text('A')]),card=node('section',{'data-motion-identity':'a'},[avatar]);
     const body=node('div',{class:'sheet-body detail-body'},[card]),sheet=node('section',{},[body]);body.scrollTop=57;
     const incoming=()=>node('section',{},[node('div',{class:'sheet-body usage-body'},[node('section',{'data-motion-identity':'a'},[node('span',{class:'avatar'},[text('A')])])])]);
     const env={sheet,ui:{page:'usage',scope:'a',history:[]},data:{accounts:[]},composingField:null,document:{activeElement:null},window:{NXMotion:{paint(){}}},
       esc:components.esc,captureScroll:context.window.NXRuntime.captureScroll,restoreScroll:context.window.NXRuntime.restoreScroll,focusKey:()=>null,restoreFocus(){},
-      usageContent:()=>'',pageHead:()=>'',statusRegion:()=>'',paintNotifications(){},syncPanelFocusGuard(){},feedback:{paint(){}},patchHTML:context.window.NXRuntime.patchHTML};
+      usageContent:()=>'',pageHead:()=>'',statusRegion:()=>'',paintNotifications(){},publishPanelFocus(){},usageOffset:0,feedback:{paint(){}},patchHTML:context.window.NXRuntime.patchHTML};
     dom.next=incoming();vm.runInNewContext(renderer+'renderSheet(false);',env);
     assert.equal(sheet.firstChild,body);assert.equal(body.firstChild,card);assert.equal(card.firstChild,avatar);assert.equal(body.scrollTop,0);
     body.scrollTop=41;dom.next=incoming();vm.runInNewContext(renderer+'renderSheet(true);',env);

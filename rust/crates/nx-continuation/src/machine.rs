@@ -666,6 +666,27 @@ impl Attempt {
         true
     }
 
+    /// Host history proves a distinct, later failed submission. Retire the
+    /// session hold only, without attributing a start or reopening the old cut.
+    pub fn supersede_desktop(&mut self, next: &Cut, started_at: i64) -> bool {
+        if self.state != State::Reconciling
+            || self.action.strategy != Strategy::SendMessage
+            || next.target.host != Host::ChatGptDesktop
+            || next.target != self.action.cut.target
+            || !next.is_bound()
+            || next.old_turn == self.action.cut.old_turn
+            || self.successor.is_some()
+            || started_at <= self.dispatched_at()
+            || matches!(&self.admission, Some(Admission::Accepted { operation, .. }) if operation == &next.old_turn)
+        {
+            return false;
+        }
+        self.evidence_cursor = Some(format!("desktop-later:{started_at}:{}", next.old_turn));
+        self.new_input = true;
+        self.move_to(State::Superseded);
+        true
+    }
+
     pub fn confirm(&mut self, evidence: &Evidence) -> bool {
         let Some(Admission::Accepted { operation, .. }) = &self.admission else {
             return false;
@@ -746,6 +767,24 @@ impl Attempt {
                                 && matches!(&self.admission,
                     Some(Admission::Accepted { request, operation, .. })
                         if request == &previous.request.request && !operation.is_empty())
+                        }
+                        State::Superseded if !accepted => {
+                            // An ambiguous call can never fall back to Ready via this path.
+                            let proof = self
+                                .evidence_cursor
+                                .as_deref()
+                                .and_then(|s| s.strip_prefix("desktop-later:"))
+                                .and_then(|s| s.split_once(':'));
+                            proof.is_some_and(|(at, turn)| {
+                                let mut next = previous.action.cut.clone();
+                                next.old_turn = turn.to_owned();
+                                self.new_input
+                                    && self.successor.is_none()
+                                    && self.admission == previous.admission
+                                    && previous
+                                        .clone()
+                                        .supersede_desktop(&next, at.parse().unwrap_or(0))
+                            })
                         }
                         State::Started
                         | State::SameTurnResumed

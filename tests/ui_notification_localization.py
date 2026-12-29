@@ -9,13 +9,13 @@ from browser_session import browser_session, demo_html
 from build_mobile_harness import fixture
 
 CASES = [
-    ('busy', '操作进行中', 'neutral'),
-    ('refresh_in_progress', '正在刷新', 'neutral'),
-    ('timeout', '请求超时', 'error'),
-    ('network', '网络异常', 'error'),
-    ('locked', '暂时锁定', 'error'),
-    ('unknown_internal_code', '操作失败', 'error'),
-    ('读取失败：Access denied (os error 5)', '操作失败', 'error'),
+    ('busy', '操作进行中'),
+    ('refresh_in_progress', '正在刷新'),
+    ('timeout', '请求超时'),
+    ('network', '网络异常'),
+    ('locked', '暂时锁定'),
+    ('unknown_internal_code', '操作失败'),
+    ('读取失败：Access denied (os error 5)', '操作失败'),
 ]
 
 
@@ -33,12 +33,14 @@ def desktop(browser, theme, screenshots):
                     : {ok:false,error:window.injected});
             };
         }""")
-        for code, expected, tone in CASES:
+        for code, message in CASES:
+            # Desktop refresh adds context and suppresses unknown backend details.
+            expected = '刷新失败' if message == '操作失败' else f'刷新失败：{message}'
             page.evaluate('(code) => window.injected = code', code)
             page.locator('.footer [data-action=refresh]').click()
             page.wait_for_function('text => document.querySelector(".status-dock .status-text")?.textContent === text', arg=expected)
             toast = page.locator('.status-dock .status-bar:visible')
-            assert tone in toast.get_attribute('class').split(), (code, toast.get_attribute('class'))
+            assert 'error' in toast.get_attribute('class').split(), (code, toast.get_attribute('class'))
             assert toast.locator('.status-text').inner_text() == expected
             if code in ('refresh_in_progress', 'timeout'):
                 page.locator('#app').screenshot(path=str(screenshots / f'desktop-{theme}-{code}.png'), animations='disabled')
@@ -67,11 +69,11 @@ def mobile(browser, theme, screenshots):
             page.route('**/v2/resume/toggle', fail)
             page.on('dialog', lambda dialog: dialog.accept())
             page.goto(remote.url)
-            page.wait_for_selector('#permission:visible', timeout=10000)
-            page.locator('#home').click()
-            for injected, expected, _ in CASES:
-                page.locator('[role=switch][aria-label=自动接续]:visible').first.click()
-                page.wait_for_function('text => document.querySelector("#notice").textContent === text', arg=expected)
+            page.locator('#homeSettings').click()
+            page.locator('[data-open=accountSheet]').click()
+            for injected, expected in CASES:
+                page.locator('#settingsResume').click()
+                page.wait_for_function('text => document.querySelector("#dynamicPill:not([hidden])")?.textContent.includes(text)', arg=expected)
                 if injected == 'network':
                     page.screenshot(path=str(screenshots / f'mobile-{theme}-network.png'), animations='disabled')
             return len(CASES)

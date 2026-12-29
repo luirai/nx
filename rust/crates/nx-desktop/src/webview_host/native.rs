@@ -116,6 +116,8 @@ fn post_switch_notice(id: Option<&str>, notice: SwitchNotice) {
         ("result", notice.is_result().into()),
         ("start", notice.begins().into()),
         ("active", notice.in_progress().into()),
+        ("persistent", notice.needs_attention().into()),
+        ("resume_outcome", notice.resume_outcome().into()),
         ("tone", notice.tone().into()),
         ("text", notice.display_text().into()),
     ]);
