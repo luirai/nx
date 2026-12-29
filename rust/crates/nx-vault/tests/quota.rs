@@ -263,7 +263,7 @@ fn pool_tracks_bottleneck_in_both_directions() {
     let choose = |pool: &[AccountQuota], pick| relay_candidate(pool, None, pick, &[], 1000., None);
     assert_eq!(choose(&pool, None), Some(1));
     assert_eq!(choose(&pool, Some("lite")), Some(0));
-    assert!(!balance_target(&lite, &pool[1], 1000., None));
+    assert!(balance_target(&lite, &pool[1], 1000., None));
     for plus in &mut pool[1..] {
         plus.windows[1].used = 50.;
     }
@@ -273,7 +273,7 @@ fn pool_tracks_bottleneck_in_both_directions() {
     assert_eq!(choose(&pool, Some("lite")), Some(1));
     let pro = account("pro", "pro", 35., 0., 2000., 990.);
     let plus = account("plus", "plus", 0., 0., 2000., 990.);
-    assert!(!balance_target(&pro, &plus, 1000., None));
+    assert!(balance_target(&pro, &plus, 1000., None));
     assert_eq!(choose(&[pro, plus.clone()], None), Some(1));
     for plan in ["team", "free"] {
         let other = account("other", plan, 0., 0., 2000., 990.);
@@ -299,7 +299,67 @@ fn pool_tracks_bottleneck_in_both_directions() {
 }
 
 #[test]
-fn weekly_pro_balance_uses_ten_points_and_a_twenty_percent_floor() {
+fn underscored_lite_preserves_weekly_rank_and_eligibility() {
+    let mut lite = account("lite", "prolite", 0., 28., 2000., 990.);
+    lite.windows.remove(0);
+    let mut alias = lite.clone();
+    alias.plan = "pro_lite".into();
+    assert_eq!(alias.relay_plan(), lite.relay_plan());
+    assert_eq!(
+        nx_vault::quota::relay_rank_summary(&alias),
+        nx_vault::quota::relay_rank_summary(&lite)
+    );
+    assert_eq!(
+        relay_candidate(&[alias], None, None, &[], 1000., None),
+        Some(0)
+    );
+}
+
+#[test]
+fn weekly_lite_balances_to_the_highest_paid_bottleneck() {
+    for plan in ["prolite", "pro_lite", " Pro_LiTe "] {
+        let mut lite = account("lite", plan, 0., 28., 2000., 990.);
+        lite.windows.remove(0);
+        assert_eq!(lite.relay_plan(), "pro");
+        assert!(lite.paid_target(1000.));
+        let pool = [
+            lite,
+            account("free", "free", 0., 0., 2000., 990.),
+            account("pro", "pro", 4., 0., 2000., 990.),
+            account("plus", "plus", 0., 3., 2000., 990.),
+        ];
+        assert!(!balance_target(&pool[0], &pool[1], 1000., None));
+        assert_eq!(
+            automatic_targets(&pool, Some("lite"), &[], None, true, 1000., None),
+            ["plus", "pro"]
+        );
+    }
+}
+
+#[test]
+fn plus_balance_boundaries_and_reverse_direction() {
+    for (from, to, expected) in [
+        (80., 95., false),
+        (80., 96., true),
+        (3., 19., false),
+        (4., 20., true),
+    ] {
+        let mut lite = account("lite", "prolite", 0., 100. - from, 2000., 990.);
+        lite.windows.remove(0);
+        let plus = account("plus", "plus", 0., 100. - to, 2000., 990.);
+        assert_eq!(balance_target(&lite, &plus, 1000., None), expected);
+    }
+    let plus = account("plus", "plus", 0., 28., 2000., 990.);
+    for plan in ["pro", "prolite", "pro_lite"] {
+        let mut pro = account("pro", plan, 0., 3., 2000., 990.);
+        pro.windows.remove(0);
+        assert!(pro.paid_target(1000.));
+        assert!(!balance_target(&plus, &pro, 1000., None));
+    }
+}
+
+#[test]
+fn weekly_pro_balance_uses_sixteen_points_and_a_twenty_percent_floor() {
     let weekly = |name, plan, remaining| {
         let mut q = account(name, plan, 0., 100. - remaining, 2000., 990.);
         q.windows.remove(0);
@@ -308,10 +368,10 @@ fn weekly_pro_balance_uses_ten_points_and_a_twenty_percent_floor() {
     for (from, to) in [("pro", "prolite"), ("prolite", "pro")] {
         for (current, next, expected) in [
             (66., 100., true),
-            (66., 76., true),
-            (66., 75., false),
-            (9., 19., false),
-            (10., 20., true),
+            (66., 82., true),
+            (66., 81., false),
+            (3., 19., false),
+            (4., 20., true),
         ] {
             let pool = [weekly("active", from, current), weekly("next", to, next)];
             let targets = automatic_targets(&pool, Some("active"), &[], None, true, 1000., None);
@@ -387,7 +447,7 @@ fn automatic_targets_respect_valid_pick_and_balance() {
     assert!(!balance_target(&origin, &busy_target, now, None));
     let mut different_plan = target.clone();
     different_plan.plan = "plus".to_owned();
-    assert!(!balance_target(&origin, &different_plan, now, None));
+    assert!(balance_target(&origin, &different_plan, now, None));
     assert!(!balance_target(&origin, &target, now, Some(false)));
 }
 
@@ -521,12 +581,12 @@ fn only_pro_balances_and_plus_waits_for_exhaustion() {
         assert_eq!(source.relay_exhaustion().len(), 1);
     }
     for plan in ["pro", "prolite"] {
-        for gap in [9., 10.] {
+        for gap in [10., 15., 16.] {
             let source = account("source", plan, gap, 0., 2000., 990.);
-            assert!(!balance_target(&source, &next, 1000., None));
+            assert_eq!(balance_target(&source, &next, 1000., None), gap == 16.);
             for target in ["pro", "prolite"] {
                 let other = account("other", target, 0., 0., 2000., 990.);
-                assert_eq!(balance_target(&source, &other, 1000., None), gap == 10.);
+                assert_eq!(balance_target(&source, &other, 1000., None), gap == 16.);
             }
         }
     }

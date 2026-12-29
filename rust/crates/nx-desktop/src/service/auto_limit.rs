@@ -1122,6 +1122,13 @@ impl Service {
     }
 
     pub(super) fn poll_limit(&mut self) -> bool {
+        self.poll_limit_with_idle_check(desktop_resume::switch_idle)
+    }
+
+    fn poll_limit_with_idle_check(
+        &mut self,
+        switch_idle: fn(&std::path::Path, i64, &dyn crate::ports::ProcessPort, &Json) -> bool,
+    ) -> bool {
         let active_operations = self.active_operations();
         let busy = active_operations != 0;
         let full_refresh_only = active_operations == 1 && self.full_refresh_running();
@@ -1217,7 +1224,7 @@ impl Service {
                         .desktop_processes()
                         .is_ok_and(|list| list.is_empty());
                 let idle = no_desktop
-                    || desktop_resume::switch_idle(
+                    || switch_idle(
                         store.codex_home(),
                         now,
                         &*self.ports.process,
@@ -1489,17 +1496,23 @@ mod tests {
     }
 
     fn quota_reply(email: &str, reset: i64) -> CandidateReply {
-        quota_reply_for_plan(email, reset, "plus")
+        quota_reply_for_plan(email, reset, "plus", 20, 40)
     }
 
-    fn quota_reply_for_plan(email: &str, reset: i64, plan: &str) -> CandidateReply {
+    fn quota_reply_for_plan(
+        email: &str,
+        reset: i64,
+        plan: &str,
+        five: u8,
+        week: u8,
+    ) -> CandidateReply {
         CandidateReply(Mutex::new(Some(HttpResponse {
             status: 200,
             headers: vec![],
             body: format!(
                 r#"{{"email":"{email}","account_id":"{email}","plan_type":"{plan}",
-                "rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},
-                "secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
+                "rate_limit":{{"allowed":true,"primary_window":{{"used_percent":{five},"limit_window_seconds":18000,"reset_at":{reset}}},
+                "secondary_window":{{"used_percent":{week},"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
             ).into_bytes(),
         })))
     }
@@ -1758,6 +1771,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
+    fn weekly_lite_balances_to_plus_through_automatic_switch_with_continuation_enabled() {
+        let root = std::env::temp_dir().join(format!("nx-lite-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let from = "lite@example.invalid";
+        let to = "plus@example.invalid";
+        store.write_live_raw(auth(from).as_bytes()).unwrap();
+        for email in [from, to] {
+            store.write_snapshot(email, auth(email).as_bytes()).unwrap();
+        }
+        nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
+        super::super::operations::update_state(&store, |state| {
+            state.set(
+                "settings",
+                Json::object([
+                    ("auto_relay", true.into()),
+                    ("balance_quota", true.into()),
+                    ("task_continuation", true.into()),
+                ]),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let now = SystemClock.now_unix();
+        let reset = now + 1800;
+        let value = Json::parse(&format!(
+            r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"prolite","allowed":true,
+            "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":28,"resets_at":{reset}}}]}}"#
+        )).unwrap();
+        let ports = Ports {
+            clock: Box::new(SystemClock),
+            process: Box::new(FakeProcess::new(false)),
+            ..Ports::headless()
+        };
+        let mut service = Service::with_ports(ports).with_store(store.clone());
+        let mut watcher = Watcher::with_roots(store.codex_home().to_owned(), None);
+        let work = CandidateWork {
+            before: credential_facts(store.auth_path()).unwrap(),
+            list: store.read_accounts().unwrap(),
+            excluded: vec![],
+            settings: policy(&store).unwrap(),
+            trigger: None,
+            source: source_quota(&value, from, now),
+            fresh_zero_round: None,
+            timing: SwitchTiming::new(store.data_dir()),
+            started: now,
+        };
+        watcher.plan = prepare_candidates(
+            &store,
+            work,
+            &mut watcher.candidates,
+            &watcher.cancelled,
+            &quota_reply_for_plan(to, reset, "plus", 0, 3),
+        );
+        let plan = watcher.plan.as_ref().expect("weekly 72% to Plus 97%");
+        assert!(plan.balance && plan.to == to && plan.trigger.is_none());
+        assert_eq!(plan.settings.bool_at("task_continuation"), Some(true));
+        service.auto_limit = Some(watcher);
+        // The native idle check requires a running desktop and its history database.
+        assert!(service.poll_limit_with_idle_check(|_, _, _, _| true));
+        assert_eq!(store.current_account().as_deref(), Some(to));
+        assert!(!service.auto_limit.as_ref().unwrap().cooled(Instant::now()));
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn weekly_pro_balance_rechecks_both_plans_and_gap() {
         let root = std::env::temp_dir().join(format!("nx-balance-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
@@ -1773,10 +1853,10 @@ mod tests {
             ("pro", "pro", Some(false), 71, false),
             ("prolite", "pro", Some(true), 45, false),
             ("prolite", "plus", None, 50, false),
-            ("pro", "plus", None, 71, false),
-            ("pro", "prolite", None, 49, false),
-            ("pro", "pro", None, 50, true),
-            ("prolite", "pro", None, 50, true),
+            ("pro", "plus", None, 71, true),
+            ("pro", "prolite", None, 55, false),
+            ("pro", "pro", None, 56, true),
+            ("prolite", "pro", None, 56, true),
         ] {
             let mut settings = nx_vault::settings::normalize_settings(&Json::object([(
                 "auto_relay",
@@ -1805,7 +1885,7 @@ mod tests {
                 work,
                 &mut Candidates::new(),
                 &CancelFlag::default(),
-                &quota_reply_for_plan(to, reset, target),
+                &quota_reply_for_plan(to, reset, target, 20, 40),
             );
             assert_eq!(plan.is_some_and(|p| p.balance && p.to == to), expected);
         }
