@@ -223,7 +223,7 @@ impl AccountQuota {
 
     pub fn relay_exhaustion(&self) -> Vec<QuotaWindow> {
         let windows = self.exhausted_windows();
-        if self.relay_plan() == "pro" {
+        if matches!(self.relay_plan().as_str(), "plus" | "pro") {
             let five = self.quota_window(FIVE_HOURS).cloned();
             let weekly = self.quota_window(WEEKLY).cloned();
             windows
@@ -274,11 +274,10 @@ pub fn balance_target(
     }
     // Use the same bottleneck as relay selection, including weekly-only Pro plans.
     // Keep the source hysteresis so small fluctuations cannot reverse a switch.
-    let minimum_gap = if origin.relay_plan() == "pro" {
-        10.0
-    } else {
-        16.0
-    };
+    if origin.relay_plan() != "pro" {
+        return false;
+    }
+    let minimum_gap = 10.0;
     let next = rank_key(target);
     next.floor >= 20.0 && next.floor - rank_key(origin).floor >= minimum_gap
 }

@@ -36,6 +36,33 @@ impl SwitchTiming {
     }
 
     #[cfg(windows)]
+    pub(crate) fn manual_trigger(&self) {
+        use nx_vault::json::Json;
+        self.append(Json::object([
+            ("id", self.id.as_str().into()),
+            ("stage", "transaction_requested".into()),
+            ("trigger", "manual".into()),
+            ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
+        ]).to_compact().ok());
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn automatic_source(&self, balance: bool, source: &nx_vault::quota::AccountQuota) {
+        use nx_vault::json::Json;
+        let remaining = |minutes| source.quota_window(minutes).map_or(Json::Null, |w| {
+            Json::Int((100.0 - w.used).clamp(0.0, 100.0).round() as i64)
+        });
+        self.append(Json::object([
+            ("id", self.id.as_str().into()),
+            ("stage", "source_checked".into()),
+            ("trigger", Json::from(if balance { "pro_balance" } else { "exhausted" })),
+            ("five_remaining", remaining(300.0)),
+            ("week_remaining", remaining(10080.0)),
+            ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
+        ]).to_compact().ok());
+    }
+
+    #[cfg(windows)]
     pub(crate) fn candidate_selected(&self, candidates: Vec<nx_vault::json::Json>, pick_hit: bool) {
         use nx_vault::json::Json;
         self.append(

@@ -29,7 +29,7 @@ def connection_checks(engine, palette, material='glass'):
     wifi = page.locator('[data-action=remote-mode][data-value=wifi]')
     relay = page.locator('[data-action=remote-mode][data-value=relay]')
     power = page.locator('.sheet-head .remote-power')
-    settings = page.locator('.sheet-head .remote-power + [data-action=connection]')
+    settings = page.locator('.sheet-head .remote-power + [data-action=remote-preferences]')
 
     def on(route):
         page.wait_for_selector(f'.sheet[data-page="{route}"]')
@@ -224,8 +224,8 @@ def connection_checks(engine, palette, material='glass'):
     assert not page.locator('.remote-qr-image,.remote-confirmation,.remote-issuing').count()
     page.evaluate('restoreRemoteDemo()')
     page.wait_for_function("document.querySelector('[data-value=relay] .segment-dot')?.dataset.state==='ready'")
-    assert settings.is_visible() and settings.get_attribute('title') == '连接设置'
-    assert settings.get_attribute('aria-label') == '连接设置'
+    assert settings.is_visible() and settings.get_attribute('title') == '远控设置'
+    assert settings.get_attribute('aria-label') == '远控设置'
     assert settings.evaluate("""button => button.getBoundingClientRect().left >=
         button.previousElementSibling.getBoundingClientRect().right""")
     sliders_path = settings.locator('svg path').get_attribute('d')
@@ -238,6 +238,7 @@ def connection_checks(engine, palette, material='glass'):
 
     # The top-bar button opens the overview on the ordinary back stack.
     settings.click()
+    page.click('.settings-body [data-action=connection]')
     on('connection')
     back.click()
     on('remote')
@@ -335,12 +336,14 @@ def connection_checks(engine, palette, material='glass'):
     page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
     capture('07-remote-paused')
     settings.click()
+    page.click('.settings-body [data-action=connection]')
     on('connection')
     back.click()
     on('remote')
     assert power.get_attribute('data-enabled') == 'false'
     assert private.is_disabled() and 'active' in private.get_attribute('class').split()
     settings.click()
+    page.click('.settings-body [data-action=connection]')
     on('connection')
     page.click('.connection-lanes [data-action=connection-private]')
     on('connection-private')

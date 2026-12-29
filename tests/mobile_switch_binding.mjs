@@ -56,7 +56,7 @@ function fixture(){
       },
       removeFromCatalog(){choices.splice(1,1)}})
   `, {
-    sent,updates,opened,prompts,document:{hidden:false},
+    sent,updates,opened,prompts,document:{hidden:false,addEventListener(){},removeEventListener(){}},page:{},masked:false,
     $:()=>element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
     catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
@@ -224,30 +224,30 @@ test('first paint escalates once without dropping the target or enabling input',
   let now=0;
   const jobs=[],notices=[],exits=[],opens=[];
   const f=runInNewContext(`
-    let selected='a',selection,frame,protectedMedia,restoring,suspended,background,resumePending,masked;
-    const unavailable=()=>false,page={},document={},fragments={clear(){}},annex={reset(){}};
+    let selected='a',lastSelection,selection,frame,protectedMedia,restoring,suspended,background,resumePending,masked;
+    const unavailable=()=>false,page={},document={addEventListener(){},removeEventListener(){}},fragments={clear(){}},annex={reset(){}};
     const endControl=m=>exits.push(m),retireMedia=()=>{},open=()=>opens.push(selected);
     ${cut('  let firstPaint','  function updateCatalog(')}
     ({expectFirstPaint,cancelFirstPaint})
-  `,{jobs,exits,opens,announcePill:n=>notices.push(n),clearPill(){},clearTimeout(t){if(t)t.cancelled=true},
+  `,{jobs,performance:{now:()=>now},exits,opens,announcePill:n=>notices.push(n),clearPill(){},clearTimeout(t){if(t)t.cancelled=true},
     setTimeout(fn,delay){const t={fn,at:now+delay};jobs.push(t);return t}});
   f.expectFirstPaint();f.expectFirstPaint();
   while(jobs.length){
     const t=jobs.sort((a,b)=>a.at-b.at).shift();
     if(t.cancelled)continue;
-    now=t.at;if(now>8500)break;t.fn();
+    now=t.at;if(now>12000)break;t.fn();if(now<12000)assert.equal(notices.length,0);
   }
   assert.deepEqual(exits,[]);
   assert.equal(notices.length,1);
-  assert.deepEqual(opens,['a']);
-  notices[0].onActivate();
   assert.deepEqual(opens,['a','a']);
+  notices[0].onActivate();
+  assert.deepEqual(opens,['a','a','a']);
 });
 
 test('resume and selection receipt deadlines reattach only the intended target',()=>{
   const jobs=[],sent=[],opened=[];
   const env={crypto:{randomUUID:()=>'only-request'},document:{},$:()=>({}),nextMediaEpoch:0,
-    active:'old',selected:'next',mediaEpoch:3,transportGeneration:4,visibilitySeq:5,
+    active:'old',selected:'next',mediaEpoch:3,transportGeneration:4,visibilitySeq:5,clearPill(){},
     frames:{},selectionTimer:null,selection:null,activation:null,pendingVisibility:null,
     background:false,wirePaused:true,resumePending:null,unavailable:()=>false,
     visibilityCommand:()=>true,cancelFirstPaint(){},invalidateInput(){},switcher:{cancel(){}},

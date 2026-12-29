@@ -279,18 +279,17 @@ function dynamicPill(actor){
   const editor=$('#kbdSheet'),stageNode=$('#stage');
   const composing=()=>editor.matches(':not([inert]),[data-folding]')&&!screen.matches('.landing,:fullscreen,.immersive');
   const entries=new Map();
-  const tucked={transform:'translateY(14px) scale(.18,.42)',opacity:0};
-  const afloat={transform:'none',opacity:1};
-  const seamTip={transform:'translate(var(--seam-offset),-6px) scale(.09,.35)',opacity:0};
-  let current,timer,press,morph,contentMotion,reveal,fit,peelMotion,peelLeft=false;
+  let current,timer,press,morph,contentMotion,reveal,fit;
 
+  let anchor,migration;
   function position(){actor.queue(place,true)}
   function place(entering=false){
     if(island.classList.contains('is-search')){
       const page=screen.getBoundingClientRect();
-      const surface=tray.classList.contains('is-shown')?tray:home;
+      const surface=screen.classList.contains('landing')?home:isHorizontalSplit($('#work'))?pad:bar;
       const bounds=surface.getBoundingClientRect();
       const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
+      if(!bounds.width)return;
       const center=bounds.left+bounds.width/2;
       const slotTop=Math.max(safeTop+8,bounds.top-page.top+16);
       island.style.setProperty('--island-x',center-page.left+'px');
@@ -303,26 +302,34 @@ function dynamicPill(actor){
     if(bar.getAnimations().some(a=>a.playState==='running'))position();
     const page=screen.getBoundingClientRect(),grip=split.getBoundingClientRect();
     const landing=screen.classList.contains('landing');
-    const sheet=screen.querySelector('.overlay-sheet.is-shown:not([inert]):not(#filmstripTray)');
     const surface=landing?home:isHorizontalSplit($('#work'))?pad:
-      tray.classList.contains('is-shown')?tray:bar;
+      bar;
     const bounds=screen.matches(':fullscreen,.immersive')?page:surface.getBoundingClientRect();
-    const width=bounds.width||page.width;
+    if(!bounds.width)return;
+    const width=bounds.width;
     const wide=surface===pad&&bounds!==page;
     const writing=composing();
 
     const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
+    const destination=writing?(wide?'left':'peeled'):bounds===page?'full':wide?'wide':'rim';
+    if(migration&&!entering)return;
+    if(!entering&&current&&anchor&&anchor!==destination&&!reducedMotion.matches&&!document.hidden){
+      const entry=current;
+      const shrink=migration=shape.animate([outline(shape.offsetWidth,shape.offsetHeight,'24px'),rest],
+        {duration:175,easing:'ease-in',fill:'both'});
+      const fade=pill.animate([{opacity:1},{opacity:0}],{duration:90,fill:'both'});
+      shrink.finished.then(()=>{
+        migration=null;shrink.cancel();fade.cancel();
+        if(current!==entry){position();return}
+        if(!entry.persistent){dismiss();return}
+        current=null;present();
+      },()=>{migration=null;fade.cancel()});
+      return;
+    }
+    anchor=destination;
     island.toggleAttribute('data-peel',writing);
     const peelSide=writing&&isHorizontalSplit($('#work'));
     island.toggleAttribute('data-peel-left',peelSide);
-    if(peelSide&&!peelLeft&&!entering&&current&&!reducedMotion.matches){
-      peelMotion=island.animate([
-        seamTip,
-        {transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72},
-        {transform:'none',opacity:1}
-      ],{duration:300,easing:'cubic-bezier(.22,.78,.26,1)'});
-    }
-    peelLeft=peelSide;
     if(!writing)delete island.dataset.compact;
     if(writing){
       if(island.hasAttribute('data-peel-left')){
@@ -336,19 +343,13 @@ function dynamicPill(actor){
       }
       // Use the stationary layout edge, not the editor's animated scale.
       const rim=bar.getBoundingClientRect(),top=rim.top-page.top;
-      const bottom=wide?top+40:top-14;
+      const eyes=$('#seamEyes').getBoundingClientRect();
+      const bottom=Math.min(top-14,eyes.top-page.top-12);
       island.toggleAttribute('data-compact',wide||bottom-safeTop<68);
       const center=editor.offsetParent.getBoundingClientRect().left+editor.offsetLeft+editor.offsetWidth/2;
       island.style.setProperty('--island-x',center-page.left+'px');
       island.style.setProperty('--island-y',bottom+'px');
       island.style.setProperty('--island-max',Math.max(0,Math.min(292,rim.width-40))+'px');
-      return;
-    }
-    if(sheet){
-      const rim=sheet.getBoundingClientRect();
-      island.style.setProperty('--island-x',rim.left+rim.width/2-page.left+'px');
-      island.style.setProperty('--island-y',Math.max(safeTop+8,rim.top-page.top-12)+'px');
-      island.style.setProperty('--island-max',Math.min(292,rim.width-64)+'px');
       return;
     }
     const center=bounds.width?bounds.left+width/2:page.left+width/2;
@@ -375,7 +376,7 @@ function dynamicPill(actor){
     shape.append(ghost);
     const fade=ghost.animate([{opacity:getComputedStyle(pill).opacity,transform:'none',filter:'blur(0)'},
       {opacity:0,transform:'translateY(-4px) scale(.83)',filter:'blur(3px)'}],
-      {duration:90,easing:'ease-out',fill:'both'});
+      {duration:100,easing:'ease-out',fill:'both'});
     fade.finished.then(()=>ghost.remove(),()=>ghost.remove());
     island.toggleAttribute('data-folding',true);
     const closing=morph=shape.animate([
@@ -386,7 +387,7 @@ function dynamicPill(actor){
     closing.finished.then(()=>{
       if(morph!==closing)return;
       island.removeAttribute('data-folding');
-      closing.cancel();
+      closing.cancel();delete island.dataset.peel;
       actor.patch({pill:false});
     },()=>{});
   }
@@ -404,24 +405,11 @@ function dynamicPill(actor){
     shape.querySelector('.pill-body')?.remove();
     island.removeAttribute('data-folding');
     pill.querySelector('#resumeInput,#focusZoom,#secondaryHint')?.removeAttribute('id');
-    morph?.cancel();peelMotion?.cancel();
+    morph?.cancel();
     if(!next){
-      if(writing&&previous&&!reducedMotion.matches&&!document.hidden){
-        if(accepted)pill.querySelector('.pill-icon')?.style.setProperty('visibility','hidden');
-        pill.inert=true;
-        const tuckedAway=island.hasAttribute('data-peel-left')
-          ?seamTip:tucked;
-        const exit=peelMotion=island.animate([afloat,tuckedAway],{duration:240,easing:'cubic-bezier(.5,0,.72,.25)',fill:'forwards'});
-        exit.finished.then(()=>{
-          if(exit!==peelMotion)return;
-          pill.hidden=true;exit.cancel();actor.patch({pill:false});
-          delete island.dataset.peel;delete island.dataset.kind;delete bar.dataset.pillMood;
-        },()=>{});
-        return;
-      }
-      delete island.dataset.peel;
+      if(!previous||reducedMotion.matches||document.hidden)delete island.dataset.peel;
       if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
-      if(previous&&!composing()&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
+      if(previous&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
       contentMotion?.cancel();reveal?.cancel();fit?.cancel();
       status.textContent='';
       pill.hidden=true;
@@ -460,25 +448,16 @@ function dynamicPill(actor){
     else delete bar.dataset.pillMood;
     if(rich)actor.send({type:'notify_peel',value:-.75});
     if(!next.persistent)timer=setTimeout(dismiss,rich?5200:2750);
-    if(!reducedMotion.matches&&composing()){
-      const left=island.hasAttribute('data-peel-left');
-      const from=left?seamTip:tucked;
-      peelMotion=island.animate([from,
-        left?{transform:'translateX(calc(var(--seam-offset)*.45)) scale(.58,1.1)',opacity:.8,offset:.32}
-          :{transform:'translateY(7px) scale(.52,1.25)',opacity:.88,offset:.32},
-        left?{transform:'translateX(-3px) scale(1.015,1.02)',opacity:1,offset:.72}
-          :{transform:'translateY(-1px) scale(1.02,1.035)',opacity:1,offset:.72},afloat],
-        {duration:left?390:320,easing:'cubic-bezier(.22,.78,.26,1)'});
-    }else if(!reducedMotion.matches){
+    if(!reducedMotion.matches){
       pill.style.opacity='0';
       actor.queue(()=>{
         const box=pill.getBoundingClientRect(),radius=getComputedStyle(pill).borderRadius;
         pill.style.removeProperty('opacity');
-        if(current!==next||reducedMotion.matches||composing())return;
+        if(current!==next||reducedMotion.matches)return;
         // The same top edge and solid ink persist from the 23 × 5 resting bar
         // through expansion, slight overshoot, interruption and return.
         const frames=[
-          {...initial,easing:'cubic-bezier(.4,0,.33,1)'},
+          {...(previous?initial:rest),easing:'cubic-bezier(.22,.85,.36,1)'},
           {...outline(box.width*1.018,box.height*1.018,rich?'23px':radius),offset:.69,
             easing:'cubic-bezier(.34,0,.28,1)'},
           outline(box.width,box.height,radius)
@@ -490,10 +469,10 @@ function dynamicPill(actor){
           transform:`${transform||'translate(0,0)'} scale(${Math.min(1,parseFloat(width)/box.width,parseFloat(height)/box.height)})`,
           offset,easing
         })),{duration:360});
-        const timing={duration:158,delay:86,fill:'backwards',easing:'cubic-bezier(.22,.6,.35,1)'};
+        const timing={duration:185,delay:76,fill:'backwards',easing:'cubic-bezier(.22,.6,.35,1)'};
         contentMotion=pill.animate([{opacity:0},{opacity:1}],timing);
         reveal=body.animate([
-          {transform:'scale(.88) translateY(-2px)',filter:'blur(4px)'},
+          {transform:'scale(.94)',filter:'blur(4px)'},
           {transform:'none',filter:'blur(0)'}
         ],timing);
       },true);
@@ -604,7 +583,7 @@ function dynamicPill(actor){
   };
   reducedMotion.addEventListener('change',()=>{
     if(!reducedMotion.matches)return;
-    for(const animation of [morph,peelMotion,contentMotion,reveal,fit,...island.getAnimations({subtree:true})])animation?.cancel();
+    for(const animation of [morph,contentMotion,reveal,fit,...island.getAnimations({subtree:true})])animation?.cancel();
     island.removeAttribute('data-folding');
     shape.querySelector('.pill-body')?.remove();
     pill.style.removeProperty('opacity');
@@ -625,8 +604,6 @@ function dynamicPill(actor){
   addEventListener('resize',position);
   bar.addEventListener('seamlayout',position);
   island.addEventListener('searchchange',position);
-  for(const name of ['sheetopen','sheetclose','transitionend','animationend'])
-    screen.addEventListener(name,e=>{if(e.target.matches('.overlay-sheet'))position()},true);
   new MutationObserver(position).observe(island,{attributeFilter:['class']});
   new MutationObserver(position).observe(screen,{attributeFilter:['class','hidden']});
   new MutationObserver(position).observe(tray,{attributeFilter:['class']});
@@ -1001,12 +978,16 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   function geometry(b){
     const {wide,viewportWidth,viewportHeight,centerX:cx,centerY:cy}=b;
     const w=viewportWidth;
-    const y=wide?viewportHeight:b.top,r=wide?0:min(b.radius,w/2);
-    const l=max(0,b.videoLeft),right=min(w,b.videoRight);
-    const top=max(0,b.videoTop),bottom=min(y,b.videoBottom);
+    const y=wide?viewportHeight:b.top,r=min(b.radius,w/2);
+    const base=wide?[b.top,b.paperTop,w,viewportHeight]:[0,y,w,viewportHeight];
+    const l=b.videoLeft,right=b.videoRight;
+    const top=b.videoTop,bottom=b.videoBottom;
     if(!(w>0&&y>0&&right>l&&bottom>top))return null;
     const h=Math.ceil(y+r),air=new Path2D();
-    if(wide)air.rect(0,0,w,y);
+    if(wide){
+      air.rect(0,0,w,y);
+      air.roundRect(base[0],base[1],w-base[0],y-base[1],r);
+    }
     else air.addPath(seamArc(w,r).air,new DOMMatrix().translate(0,y));
     air.roundRect(l,top,right-l,bottom-top,wide?10:5);
     const offset=x=>max(-r,min(r,x<r?x-r:x>w-r?x-w+r:0));
@@ -1017,7 +998,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       const dx=(x-cx)/10,dy=(z-cy)/3.5;
       return smooth((dx*dx+dy*dy-.72)*1.35);
     }
-    return {wide,w,h,l,right,top,bottom,y,r,cx,cy,air,offset,roof,clear};
+    return {wide,w,h,l,right,top,bottom,y,r,cx,cy,air,offset,roof,clear,base};
   }
 
   // Near-black transparent fringes are precomputed, never blurred scene-wide.
@@ -1292,6 +1273,32 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     pen.beginPath();pen.moveTo(1,15);pen.lineTo(1+dx,15-length);pen.stroke();
     return c;
   }
+  // Swept disc against a rounded rectangle. Called only when paths are built.
+  function sweepRim(x,y,X,Y,l,t,r,b,radius,pad){
+    if(Math.max(x,X)<l-pad||Math.min(x,X)>r+pad||
+       Math.max(y,Y)<t-pad||Math.min(y,Y)>b+pad)return;
+    const dx=X-x,dy=Y-y,R=radius+pad,A=dx*dx+dy*dy;
+    if(!A)return;
+    let best;
+    function take(u,nx,ny){
+      if(u>=0&&u<=1&&dx*nx+dy*ny<0&&(!best||u<best.u))
+        best={u,x:x+u*dx,y:y+u*dy,angle:Math.atan2(nx,-ny)};
+    }
+    for(const i of [-1,1]){
+      const cx=i<0?l+radius:r-radius,cy=i<0?t+radius:b-radius;
+      const ux=(cx+i*R-x)/dx,uy=(cy+i*R-y)/dy;
+      if(y+ux*dy>=t+radius&&y+ux*dy<=b-radius)take(ux,i,0);
+      if(x+uy*dx>=l+radius&&x+uy*dx<=r-radius)take(uy,0,i);
+      for(const j of [-1,1]){
+        const oy=j<0?t+radius:b-radius,rx=x-cx,ry=y-oy;
+        const B=rx*dx+ry*dy,D=B*B-A*(rx*rx+ry*ry-R*R);
+        if(D<=0)continue;
+        const u=(-B-Math.sqrt(D))/A,nx=(rx+u*dx)/R,ny=(ry+u*dy)/R;
+        if(nx*i>=0&&ny*j>=0)take(u,nx,ny);
+      }
+    }
+    return best;
+  }
   function weatherPaths() {
     const rain=mode==='rain', petal=mode==='petals';
     const {y,top,l,right,roof,wide}=box;
@@ -1303,25 +1310,22 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       const start=-7;
       const depth=rand(), phase=TAU*rand(), yaw=rand()*TAU;
       const v=rain?166+103*depth:petal?12+12*depth:15+27*depth;
-      const wind=rain?-.174-.027*depth:petal?-.28:-.16;
+      const wind=(rain?.174+.027*depth:petal?.28:.16)*(phase<.9?1:-1);
       const wave=rain?0:petal?6.8:5.4, freq=petal ? .084 : .064;
       const px=z=>x+wind*(z-start)+wave*(sin(z*freq+phase)-sin(start*freq+phase));
       const jitter=rand(),birth=rand();
-      const crossing=px(top),upper=crossing>=l+5 && crossing<=right-5;
-      if(lower && !upper || !lower && upper && top<=0)return;
-      const hit=upper&&!lower;
-      let end=top;
-      if(!hit) {
-        let lo=y,hi=y+box.r;
-        if(roof(px(y))===y) hi=y;
-        for(let j=0;j<32 && hi>lo;j++) {
-          const mid=(lo+hi)*.5;
-          if(mid<roof(px(mid))) lo=mid; else hi=mid;
-        }
-        end=lo;
+      let contact;
+      const pad=rain?.55:1,step=rain?box.h-start:5;
+      for(let z=start;z<box.h&&!contact;z+=step){
+        const Z=min(z+step,box.h),x0=px(z),x1=px(Z);
+        const upper=sweepRim(x0,z,x1,Z,l,top,right,box.bottom,wide?10:5,pad);
+        const base=sweepRim(x0,z,x1,Z,...box.base,box.r,pad);
+        if(lower&&upper&&!base)continue;
+        if(!lower&&upper&&(!base||upper.u<=base.u))contact={...upper,upper:true};
+        else if(base)contact=base;
       }
-      const ex=px(end);
-      const angle=hit||wide?0:Math.asin(box.offset(ex)/box.r);
+      if(lower&&!(px(top)>=l&&px(top)<=right)||!contact&&!wide)return;
+      const hit=!!contact?.upper,end=contact?.y??y,ex=contact?.x??px(y),angle=contact?.angle??0;
       const duration=(end-start)/v, fade=rain ? .84:petal ? .74 : 2.4;
       const period=span/v+fade+jitter*.34;
       paths.push({px,start,end,ex,upper:hit,lower,angle,duration,period,v,fade,depth,phase,yaw,
@@ -1359,11 +1363,14 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   function impact(p,u,t) {
     const {ex,end,angle,depth}=p,fade=(1-u)**1.75;
     const a=clearAir(ex,end)*fade;
-    if(a<.006 || ex<0 || ex>box.w || (!p.upper&&box.wide)) return;
+    if(a<.006 || ex<0 || ex>box.w || (!p.upper&&box.wide&&end>=box.y)) return;
     ctx.save();ctx.translate(ex,end);
     if (mode==='rain') {
       let drift=0,drop=0;
-      if(!p.upper&&angle){
+      if(abs(sin(angle))>.72){
+        drop=(3*u+14*u*u)*(1-.25*u);
+        drift=sin(angle)*.55;
+      }else if(!p.upper&&!box.wide&&angle){
         const x=max(0,min(box.w,ex+Math.sign(angle)*u*u*box.r));
         drift=x-ex;
         drop=box.roof(x)-end+(x===0||x===box.w?u*u*14:0);
@@ -1489,14 +1496,6 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       const pull=samples[i]+((samples[i+1]??0)-samples[i])*(index-i);
       preview({...drag,pull});
       return;
-    }
-    // Other animations can precede the resize observer. Sample the actual lip.
-    const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),video=plane.getBoundingClientRect();
-    if(layoutBox.inset||(box.wide?paper.left:paper.top)!==layoutBox.top||
-        max(video.top,picture.top)!==layoutBox.videoTop||min(video.bottom,picture.bottom)!==layoutBox.videoBottom||
-        max(video.left,picture.left)!==layoutBox.videoLeft||min(video.right,picture.right)!==layoutBox.videoRight){
-      measure();
-      if(frame||!box)return;
     }
     draw();
   }
@@ -1725,6 +1724,7 @@ function seamEyes(actor,previewPending,reboundState){
   const layout=new MutationObserver(queueLayout);
   layout.observe(screen,{attributeFilter:['class','hidden']});
   layout.observe(work,{attributeFilter:['class']});
+  layout.observe($('#plane'),{attributeFilter:['style']});
   bar.addEventListener('seamlayout',queueLayout);
   const expressions=new MutationObserver(reflectExpression);
   for(const node of [home,trackpad,focus,refresh,bar])expressions.observe(node,{attributeFilter:['class','hidden','aria-busy','data-pill-mood']});
@@ -2537,7 +2537,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     if(target&&(changed||!page.classList.contains('choosing')))focusedKey=groupKey(target);
     if(!same){
       const apps=$('#fullApps');
-      apps.replaceChildren(...rows.filter(w=>w.kind!=='tray'&&w.control!==false).map(w=>{
+      apps.replaceChildren(...rows.filter(w=>w.control!==false).map(w=>{
         const item=button('full-app','',()=>select(w.id,item.firstElementChild,'fullscreen'));
         item.dataset.target=w.id;
         item.setAttribute('aria-label',title(w));

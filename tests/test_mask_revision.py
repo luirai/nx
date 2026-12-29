@@ -258,10 +258,10 @@ class Screen(unittest.TestCase):
             if len(reads)==2:
                 data,gate = p.queue.get_nowait()
                 rows.append(unpack(data)['data'])
-                self.assertEqual(gate,self.a.protection)
+                self.assertEqual(gate,(self.a.protection,self.a.media_reset))
                 self.assertEqual(rows[-1]['frameBinding'],'protection-v1')
                 claim = dict(type='acquire',windowId=self.g.wid,epoch=self.g.epoch,frameId=1,
-                             protection=gate.version)
+                             protection=gate[0].version)
                 self.assertEqual(self.rtc(claim)['type'],'acquired')
                 self.old = self.message()
                 self.short_mask()
@@ -274,7 +274,7 @@ class Screen(unittest.TestCase):
         data,gate = p.queue.get_nowait()
         rows.append(unpack(data)['data'])
         self.assertTrue(p.queue.empty())
-        self.assertEqual(gate,self.a.protection)
+        self.assertEqual(gate,(self.a.protection,self.a.media_reset))
         self.assertEqual([(m['encodeUs'],m['protection']) for m in rows],[(1,1),(3,2)])
         self.assertEqual(self.rtc(self.old)['type'],'rejected')
         self.assertFalse(self.f.injected)

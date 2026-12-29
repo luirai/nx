@@ -26,7 +26,8 @@ impl Rect {
     fn size(self) -> io::Result<(usize, usize)> {
         let width = self.right.saturating_sub(self.left);
         let height = self.bottom.saturating_sub(self.top);
-        if !(1..=3840).contains(&width) || !(1..=2160).contains(&height) {
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height)
+            || i64::from(width) * i64::from(height) > 16_777_216 {
             return Err(ErrorKind::Unsupported.into());
         }
         Ok((width as usize, height as usize))
@@ -216,12 +217,37 @@ impl Stream {
     }
 }
 
+type Geometry = (WindowId, i32, i32, isize, u32);
+
+fn geometry(scene: &WindowScene) -> Geometry {
+    let layer = &scene.base;
+    let r = layer.rect;
+    let (monitor, dpi) = if layer.id.is_display() { (0, 0) } else {
+        super::controls::output(layer.id.hwnd)
+    };
+    (layer.id, r.right - r.left, r.bottom - r.top, monitor, dpi)
+}
+
+fn encode_size(w: usize, h: usize) -> (usize, usize) {
+    let ratio = (3840.0 / w as f64).min(2160.0 / h as f64).min(1.0);
+    ((w as f64 * ratio).round() as usize, (h as f64 * ratio).round() as usize)
+}
+
+#[test]
+fn portrait_source_scales_uniformly() {
+    assert_eq!(encode_size(1440, 2880), (1080, 2160));
+    assert_eq!(encode_size(1920, 1080), (1920, 1080));
+}
+
 pub struct WindowCapture {
     root: WindowId,
     overlay: bool,
     scene: Option<WindowScene>,
     streams: Vec<Stream>,
     parked_root: Option<Stream>,
+    geometry: Geometry,
+    changed: Option<(Geometry, std::time::Instant)>,
+    waiting: Option<std::time::Instant>,
 }
 
 impl WindowCapture {
@@ -238,6 +264,9 @@ impl WindowCapture {
             scene: None,
             streams: vec![stream],
             parked_root: None,
+            geometry: geometry(&scene),
+            changed: None,
+            waiting: Some(std::time::Instant::now()),
         })
     }
 
@@ -346,7 +375,27 @@ impl CaptureSource for WindowCapture {
     fn capture(&mut self, rev: u64, seq: u64) -> io::Result<Surface> {
         let before = self.scene.take();
         let layout = WindowScene::snapshot(self.root)?;
+        let observed = geometry(&layout);
+        if observed != self.geometry && observed.0 == self.geometry.0 {
+            if self.changed.is_none_or(|(last, _)| last != observed) {
+                self.changed = Some((observed, std::time::Instant::now()));
+            }
+            if self.changed.is_some_and(|(_, at)| at.elapsed().as_millis() >= 120) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.changed = None;
         let sample = self.sample(&layout, rev, seq);
+        if sample.is_ok() {
+            self.waiting = None;
+        } else if sample.as_ref().is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+            && (before.is_none() || before.as_ref() != Some(&layout) || self.waiting.is_some()) {
+            let start = self.waiting.get_or_insert_with(std::time::Instant::now);
+            if start.elapsed().as_secs() >= 1 {
+                return Err(ErrorKind::Interrupted.into());
+            }
+        }
         if sample
             .as_ref()
             .is_err_and(|e| e.kind() == ErrorKind::Interrupted)
@@ -384,7 +433,15 @@ impl CaptureSource for WindowCapture {
         if sample.is_ok() || unchanged_wgc {
             self.scene = Some(layout);
         }
-        sample.map_err(|e| transient(self.root, e))
+        // The input scene retains the signed physical bounds. Only the encoded
+        // pixels shrink, so normalized pointer positions map to the original HWND.
+        sample.map_err(|e| transient(self.root, e)).and_then(|frame| {
+            let (width, height) = encode_size(frame.width, frame.height);
+            if (width, height) == (frame.width, frame.height) { return Ok(frame); }
+            if width < 16 || height < 16 { return Err(ErrorKind::Unsupported.into()); }
+            Ok(Surface { width, height, bgra: super::scaled_pixels(&frame, width, height),
+                sample_us: frame.sample_us })
+        })
     }
 }
 
@@ -488,7 +545,7 @@ mod tests {
     #[test]
     fn impossible_or_disjoint_geometry_cannot_allocate_a_desktop() {
         assert!(layer(1, i32::MIN, 1, i32::MAX, 2).rect.size().is_err());
-        assert!(layer(1, 0, 0, 1, 2161).rect.size().is_err());
+        assert!(layer(1, 0, 0, 1, 8193).rect.size().is_err());
         let bounds = layer(1, 0, 0, 3, 3).rect;
         let invalid = layer(2, -1, 0, 1, 1).rect;
         let mut pixels = frame(3, 3, 0);

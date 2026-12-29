@@ -158,7 +158,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   }
   const systemSettings = settings => system.map(item=>settingRow(item,settings,true)).join('');
   const autoRelaySetting = settings => settingRow(automation[0],settings)
-    + (settings.auto_relay?settingRow({key:'balance_quota',label:'空闲时均衡额度'},settings):'');
+    + (settings.auto_relay?settingRow({key:'balance_quota',label:'Pro 额度均衡（相差至少 10 个百分点时交接）'},settings):'');
   const taskContinuationSetting = settings => settingRow(automation[1],settings);
   function notificationSettings(settings) {
     return notifications.map(item=>settingRow(item,settings)).join('');

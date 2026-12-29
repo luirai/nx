@@ -29,7 +29,7 @@ class PresentationContracts(unittest.TestCase):
         self.assertEqual(cases['first-launch-pending']['steps'][0]['click'],'[data-action="launch-chatgpt"]')
     def test_expiration_placeholder_is_plain_noninteractive_text(self):
         source=(ROOT/'src/ui/app.js').read_text(encoding='utf-8')
-        self.assertIn('未录入到期时间',source)
+        self.assertIn("const expiryNote=expiryDate?`${expiryDate} 到期`:''",source)
         self.assertNotIn('data-action="edit-expiry"',source)
         self.assertIn('<div class="detail-expiry-note"',source)
     def test_feedback_gallery_version_uses_product_version(self):

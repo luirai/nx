@@ -524,6 +524,7 @@ struct Active {
     target_park_until: Option<u64>,
     route_park_until: Option<u64>,
     captured_at: Option<u64>,
+    last_recovery: Option<u64>,
     capture_reset: u64,
     operations: VecDeque<Operation>,
     resume: Option<ResumeMedia>,
@@ -780,6 +781,7 @@ struct State {
     backend: Arc<dyn MediaBackend>,
     worker: Option<Worker>,
     worker_gate: Arc<Mutex<()>>,
+    stalled_gate: std::sync::Weak<Mutex<()>>,
     waiting: bool,
     capture_started: Option<u64>,
     control: Option<(String, Arc<ChannelLease>)>,
@@ -956,6 +958,7 @@ impl State {
             target_park_until: None,
             route_park_until: None,
             captured_at: None,
+            last_recovery: None,
             capture_reset: 0,
             operations: VecDeque::new(),
             resume: None,
@@ -1992,11 +1995,24 @@ impl State {
             if matches!(kind, "resize_window" | "clipboard_read") && active.gesture.is_none() {
                 use nx_win::in_process::controls;
                 let ok = if kind == "resize_window" {
-                    controls::resize(
+                    match controls::resize(
                         active.window,
                         message.int_at("width").unwrap_or_default(),
                         message.int_at("height").unwrap_or_default(),
-                    )
+                    ) {
+                        Ok([width, height]) => {
+                            receipt.set("width", Json::Int(width.into()));
+                            receipt.set("height", Json::Int(height.into()));
+                            active.capture_reset = active.capture_reset.saturating_add(1);
+                            active.recent_paints.clear();
+                            self.suspend_media("capture_wait", now);
+                            true
+                        }
+                        Err(reason) => {
+                            receipt.set("error", reason.into());
+                            false
+                        }
+                    }
                 } else if let Some(text) = controls::clipboard_text(
                     message.int_at("clipboardSequence").unwrap_or_default(),
                 ) {
@@ -2197,7 +2213,16 @@ impl State {
         if active.media_epoch != 0 && self.waiting && self.capture_started.is_some_and(|started|
             now.saturating_sub(started) >= crate::remote_media::MAX_AGE_US)
         {
-            self.capture_started = None;
+            active.capture_reset = active.capture_reset.saturating_add(1);
+            active.recent_paints.clear();
+            self.capture_started = Some(now);
+            // A retired receiver cannot publish late pixels. Keep at most one
+            // blocked thread alongside the current capture thread.
+            if self.stalled_gate.strong_count() == 0 {
+                self.stalled_gate = Arc::downgrade(&self.worker_gate);
+                self.release_capture("stalled");
+                self.worker_gate = Arc::default();
+            }
             self.record("capture", "stalled", None);
             self.suspend_media("capture_wait", now);
             return Ok(());
@@ -2458,8 +2483,12 @@ impl State {
                             };
                             let (annex, ordered, media_epoch) =
                                 (active.annex, active.ordered, active.media_epoch);
+                            let next_reset = active.capture_reset.saturating_add(1);
                             let proof = self.media.attach(target.id, now)?;
                             self.rebind(target, proof, now, true, annex, ordered, media_epoch);
+                            if let Some(active) = &mut self.active {
+                                active.capture_reset = next_reset;
+                            }
                             return Ok(());
                         }
                         Err(_) if annex.is_some() => {
@@ -2608,6 +2637,7 @@ impl MediaChannels {
                 backend: Arc::new(backend),
                 worker: None,
                 worker_gate: Arc::default(),
+                stalled_gate: std::sync::Weak::new(),
                 waiting: false,
                 capture_started: None,
                 control: None,
@@ -3281,6 +3311,8 @@ impl Connection {
                     state.rebind(target, proof, now, true, annex, ordered, epoch);
                     state.restore_selected_window(now);
                     reply.set("epoch", Json::Int(proof.session_epoch as i64));
+                    reply.set("captureRecovery", Json::Bool(true));
+                    reply.set("capture_reset", Json::Int(0));
                 }
                 Err(_) => {
                     state.stop();
@@ -3462,6 +3494,33 @@ impl Connection {
         }
         if self.control && kind == "selectTarget" {
             return self.select_target(message);
+        }
+        if self.control && kind == "recoverCapture" {
+            let epoch = media_epoch(message)?;
+            let reset = number(message, "capture_reset")?;
+            let mut state = self.hub.lock();
+            let now = state.now();
+            if !state.control_live(&self.lease) || !state.permitted() || state.viewer.paused
+                || state.viewer.deadline.is_some_and(|deadline| now >= deadline) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let Some(active) = state.active.as_mut() else { return Ok(None) };
+            if active.media_epoch != epoch || active.capture_reset != reset
+                || message.str_at("windowId") != Some(window_id(active.window).as_str())
+                || (message.get("epoch").is_some() && number(message, "epoch")? != active.proof.session_epoch)
+                || active.last_recovery.is_some_and(|at| now.saturating_sub(at) < 1_000_000) {
+                return Ok(None);
+            }
+            active.last_recovery = Some(now);
+            if message.bool_at("reopen") == Some(true) {
+                active.capture_reset = active.capture_reset.saturating_add(1);
+                active.recent_paints.clear();
+                state.suspend_media("capture_wait", now);
+            } else {
+                active.next_at = now;
+                state.media.recover();
+            }
+            return Ok(None);
         }
         if self.control && kind == "viewport" {
             let epoch = media_epoch(message)?;
@@ -7701,6 +7760,27 @@ mod tests {
     }
 
     #[test]
+    fn capture_recovery_is_scoped_and_idempotent() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, _frames, _old) = channels(&hub);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        let mut reset = control.reply(&select(2, SECOND, "recover")).unwrap().unwrap();
+        assert_eq!(reset.bool_at("captureRecovery"), Some(true));
+        reset.set("type", "recoverCapture".into());
+        reset.set("reopen", true.into());
+        reset.set("media_epoch", Json::Int(1));
+        control.reply(&reset).unwrap();
+        assert_eq!(hub.lock().active.as_ref().unwrap().capture_reset, 0);
+        reset.set("media_epoch", Json::Int(2));
+        control.reply(&reset).unwrap();
+        control.reply(&reset).unwrap();
+        let state = hub.lock();
+        let active = state.active.as_ref().unwrap();
+        assert_eq!(active.capture_reset, 1);
+        assert!(active.lease.is_none() && active.presented.is_none());
+    }
+
+    #[test]
     fn versioned_switch_is_idempotent_and_keeps_both_carriers() {
         let hub = MediaChannels::new(Fixture, Fixture);
         let (control, frames, mut old) = channels(&hub);
@@ -8013,6 +8093,7 @@ mod tests {
             assert_eq!(active.window, WINDOW);
             assert_eq!(active.media_epoch, 1);
             assert!(active.proof.session_epoch > old.session_epoch && active.lease.is_none());
+            assert_eq!(active.capture_reset, 1);
             let resized = active.proof;
             assert!(state.media.submit(
                 Frame {
@@ -8066,7 +8147,7 @@ mod tests {
             output
                 .send(Captured {
                     capture_fault: false,
-                    capture_reset: 0,
+                    capture_reset: 1,
                     display_only: false,
                     proof: resized,
                     annex: None,

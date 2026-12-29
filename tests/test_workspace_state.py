@@ -332,7 +332,7 @@ function Start-App {
 }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
 $failedAsExpected = $false
-try { Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and')) }
+try { Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{')) }
 catch {
     if($_.Exception.Message -ne 'Synthetic launch failure' -or $script:starts -ne 2){throw}
     $failedAsExpected = $true
@@ -360,7 +360,7 @@ function Session-AppProcesses {}
 function Stop-App { throw 'Unexpected desktop stop' }
 function Start-App { throw 'Unexpected desktop launch' }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{'))
 """)
         self.assertIn('Local credential operation completed.', output)
         self.assertEqual(self.auth.read_bytes(), target)
@@ -381,7 +381,7 @@ function Stop-App {
 }
 function Start-App {}
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-try { Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and')) }
+try { Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{')) }
 catch {
     if ($_.Exception.Message -ne 'Active credential changed during account switch') { throw }
     exit 0
@@ -403,7 +403,7 @@ $script:stopped=0; $script:started=0
 function Stop-App { $script:stopped++ }
 function Start-App { $script:started++ }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{'))
 '{0}/{1}/{2}' -f $script:stopped,$script:started,(Read-Identity $AuthFile).Email
 """)
         self.assertEqual(output.splitlines()[-1], '1/1/new@example.com')
@@ -420,7 +420,7 @@ function Session-AppProcesses {}
 function Stop-App { throw 'A closed desktop must not be stopped' }
 function Start-App { throw 'A closed desktop must not be launched' }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{'))
 (Read-Identity $AuthFile).Email
 """)
         self.assertEqual(output.splitlines()[-1], 'new@example.com')
@@ -554,7 +554,7 @@ try {
 $To=$null;$RestoreProjects=$true;$List=$false;$DryRun=$false;$Snapshot=$false;$Park=$false
 function Stop-App { throw 'Preflight stopped the desktop' }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-try { Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and')) }
+try { Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{')) }
 catch {
     if($_.Exception.Message -like '*Preflight stopped*'){throw 'Desktop was stopped before validation'}
     if($_.Exception.Message -notlike '*Multiple inactive local project layouts*'){throw}
@@ -598,7 +598,7 @@ function Stop-App {}
 $script:starts=0
 function Start-App { $script:starts++; if($script:starts -eq 1){throw 'Synthetic launch failure'} }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{'))
 ''', success=False)
         self.assertEqual(self.auth.read_bytes(), auth_before)
         self.assertEqual(self.state.read_bytes(), original)
@@ -614,7 +614,7 @@ function Stop-App {}
 $script:starts=0
 function Start-App { $script:starts++ }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{'))
 if($script:starts -ne 1){throw 'Unexpected restart count'}
 ''')
         result = json.loads(self.state.read_text(encoding='utf-8'))
@@ -633,7 +633,7 @@ if($script:starts -ne 1){throw 'Unexpected restart count'}
 $To=$null;$RestoreProjects=$true;$List=$false;$DryRun=$true;$Snapshot=$false;$Park=$false
 function Stop-App { throw 'Dry run stopped the desktop' }
 $full=[IO.File]::ReadAllText($env:NX_TEST_SCRIPT)
-Invoke-Expression $full.Substring($full.IndexOf('if ($RestoreProjects -and'))
+Invoke-Expression $full.Substring($full.IndexOf('$failureCodes = @{'))
 ''')
         self.assertEqual(self.auth.read_bytes(), auth_before)
         self.assertEqual(self.state.read_bytes(), original)

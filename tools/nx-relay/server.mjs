@@ -57,7 +57,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '6ac874f8621e99c148f839802bcd0fa7601a54a630bc8c69dac7dda4f4b83569' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '59ce0c3de17a61d824b3267d331db76537719ef41b3a7db764c8943058aae106' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -90,6 +90,8 @@ function generationFor(build) {
   if (complete && build === version) return assets;
   if (previous?.complete && previous.version === build) return previous.assets;
 }
+const issued = new Map();
+const sessionTag = (id,p,cookie) => createHash('sha256').update(id+p+cookie).digest('hex');
 const hosts = new Map(),
   attachments = new Map(),
   rates = new Map(),
@@ -203,7 +205,9 @@ function verify(req, upgrade = false) {
   const replacement = h['x-nx-replacement-slot'];
   let authorization = revoked ? 'revoked' : null;
   if (!revoked && !(hst?.slots.get(p) > Date.now())) {
-    if (upgrade && ['v2/control', 'v2/frames'].includes(path)) {
+    if (!upgrade && path==='v2/session' && req.method==='GET' && !replacement) {
+      authorization=hst?'host_reconnecting':'host_offline';
+    } else if (upgrade && ['v2/control', 'v2/frames'].includes(path)) {
       authorization = hst ? 'host_reconnecting' : 'host_offline';
     } else {
       if (req.method !== 'GET' || path !== 'v2/session' ||
@@ -221,6 +225,8 @@ function verify(req, upgrade = false) {
   const dot = value.indexOf('.');
   const cookie = dot === -1 ? value : value.slice(0, dot) === p ? value.slice(dot + 1) : '';
   if (cookie) bytes(cookie, 71);
+  if (authorization?.startsWith('host_') &&
+      !(issued.get(sessionTag(id,p,cookie))>Date.now())) return null;
   if (upgrade && authorization && !cookie) return null;
   if (path === 'v2/pair') rate('pair' + key, 4, 8);
   if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
@@ -296,8 +302,8 @@ function observe(ws, action, reason, code, now = Date.now()) {
   const role = ws.role;
   const key = [role, action, reason].join('.');
   counts.set(key, Math.min(Number.MAX_SAFE_INTEGER, (counts.get(key) || 0) + 1));
-  while (events.length && (events.length >= 256 || now - events[0].at > 60000)) events.shift();
-  events.push({ at:now, role, action, reason, code, lifetime:Math.max(0, now - ws.started),
+  while (events.length && (events.length >= 8192 || now - events[0].at > 86400000)) events.shift();
+  events.push({ at:now, mono:performance.now(), correlation:ws.correlation, role, action, reason, code, lifetime:Math.max(0, now - ws.started),
     rtt:ws.rtt, delay:Math.max(0, now - ws.alive - 10000) });
 }
 function terminate(ws, reason) {
@@ -386,6 +392,10 @@ async function request(req, res) {
         assetType(file),
       );
     }
+    if(info.authorization?.startsWith('host_')){
+      observe(hst?.ws??{role:'http',started:Date.now(),alive:Date.now(),correlation:random(8)},'503',info.authorization);
+      return reply(res,503,'','text/plain',{'X-NX-Status':info.authorization});
+    }
     if (info.authorization) {
       const headers = { 'X-NX-Authorization': info.authorization };
       const box = req.headers['x-nx-box'];
@@ -414,7 +424,10 @@ async function request(req, res) {
       box = Buffer.concat(chunks).toString('base64url');
     }
     check(bytes(box).length >= 40);
-    if (hst.http >= 8 || requests >= 128) return reply(res);
+    if (hst.http >= 8 || requests >= 128) {
+      observe(hst.ws,'503','busy');
+      return reply(res,503,'','text/plain',{'X-NX-Status':'busy'});
+    }
     // Return a retryable response for a busy upload route before a large record
     // can exhaust the shared host socket and disconnect every control session.
     if (path === 'v2/files/upload' && hst.ws.bufferedAmount > 192 * 1024) return reply(res);
@@ -448,6 +461,12 @@ function issueTurn() {
 
 function hostMessage(h, b) {
   const [op, id, value, data, cookie] = JSON.parse(b);
+  check(hosts.get(h.id)===h);
+  if(op==='echo' && h.echo){
+    bytes(id,16);
+    record(h.ws,'echoed',id);
+    return;
+  }
   if (op === 'turn') {
     try {
       bytes(id, 16);
@@ -494,6 +513,8 @@ function hostMessage(h, b) {
     } else if (cookie || cookie === '') {
       check(s.path === 'v2/pair' && value === 200);
       bytes(cookie, 71);
+      if(issued.size>=1024)issued.delete(issued.keys().next().value);
+      issued.set(sessionTag(h.id,s.p,cookie),Date.now()+34560000000);
       headers['Set-Cookie'] = sessionCookie(s.name, s.p + '.' + cookie, 34560000);
     }
     reply(s.res, value, bytes(data), 'application/octet-stream', headers);
@@ -512,6 +533,12 @@ function forward(s, b) {
     check(b.length === 16);
     clearTimeout(s.timer);
     s.ready = true;
+    // A desktop-issued control context also authenticates sessions paired
+    // before this relay process was started.
+    if(!s.token && s.cookie){
+      if(issued.size>=1024)issued.delete(issued.keys().next().value);
+      issued.set(sessionTag(s.hst.id,s.p,s.cookie),Date.now()+34560000000);
+    }
   } else check(b.length <= (s.token ? 262144 : 32768));
   send(s.phone, b, Boolean(s.token));
 }
@@ -527,11 +554,11 @@ function authenticate(ws, req, key) {
     }
   }
   ws.once('close', done);
-  ws.once('message', (b, binary) => {
+  ws.once('message', async (b, binary) => {
     done();
     try {
       check(binary && b.length < 256);
-      const [op, id, secret] = JSON.parse(b);
+      const [op, id, secret, capability] = JSON.parse(b);
       if (req.url === '/_relay/frames') {
         const s = attachments.get(id);
         check(op === 'attach' && s && s.hst.streams.has(s.id));
@@ -555,7 +582,21 @@ function authenticate(ws, req, key) {
       check(timingSafeEqual(hash, sum ? bytes(sum) : Buffer.alloc(32)) && sum);
       const bucket = rates.get('login' + key);
       if (bucket) bucket.left = Math.min(5, bucket.left + 1);
-      if (hosts.has(id) || hosts.size >= 16) return ws.close(1013);
+      const old=hosts.get(id);
+      if(old){
+        const nonce=randomBytes(16);
+        const live=await new Promise(resolve=>{
+          const pong=data=>{if(data.equals(nonce))finish(true)};
+          const timer=setTimeout(()=>finish(false),750);
+          function finish(value){clearTimeout(timer);old.ws.off('pong',pong);resolve(value)}
+          old.ws.on('pong',pong);
+          old.ws.ping(nonce);
+        });
+        if(ws.readyState!==1)return;
+        if(live||hosts.has(id)&&hosts.get(id)!==old)return ws.close(1013);
+        if(hosts.get(id)===old){hosts.delete(id);terminate(old.ws,'superseded')}
+      }
+      if (hosts.size >= 16) return ws.close(1013);
       const h = { ws, id, nonces: new Map(), slots: new Map(), streams: new Map(), seq: 0, http: 0 };
       hosts.set(id, h);
       ws.on('message', (b, bin) => {
@@ -571,6 +612,7 @@ function authenticate(ws, req, key) {
         for (const s of h.streams.values()) finish(s, false, 'host_reconnecting');
       });
       record(ws, 'ready', random(16));
+      if(capability==='echo-v1'){h.echo=true;record(ws,'echo-v1')}
     } catch {
       ws.close(1008);
     }
@@ -630,6 +672,7 @@ server.on('upgrade', (req, socket, head) => {
       head,
       (ws) => {
         peers.add(ws);
+        ws.correlation=random(8);
         ws.role = info.internal ? (req.url.endsWith('host') ? 'host' : 'desktop_frames') :
           (info.path === 'v2/frames' ? 'frames' : 'control');
         ws.alive = ws.started = Date.now();
@@ -639,8 +682,9 @@ server.on('upgrade', (req, socket, head) => {
           observe(ws, 'close', 'socket', code);
         });
         ws.on('pong', data => {
-          ws.alive = Date.now();
-          if (data.length === 8 && data.readDoubleBE() === ws.pingAt) ws.rtt = ws.alive - ws.pingAt;
+          if(ws.challenge && data.equals(ws.challenge)){
+            ws.alive=Date.now();ws.rtt=ws.alive-ws.pingAt;ws.challenge=null;
+          }
         });
         try {
           if (info.internal) authenticate(ws, req, info.key);
@@ -659,13 +703,12 @@ setInterval(() => {
   for (const [key, r] of rates) if (now - r.time > 60000) rates.delete(key);
   for (const h of hosts.values()) for (const [p, end] of h.slots) if (now >= end) unbind(h, p);
   for (const ws of peers)
-    if (now - ws.alive >= 10000) terminate(ws, 'heartbeat');
+    if (now - ws.alive >= 8000) terminate(ws, 'heartbeat');
     else if (ws.readyState === 1) {
-      const stamp = Buffer.allocUnsafe(8);
-      stamp.writeDoubleBE(ws.pingAt = now);
-      ws.ping(stamp);
+      ws.pingAt=now;
+      ws.ping(ws.challenge=randomBytes(16));
     }
-  while (events.length && now - events[0].at > 60000) events.shift();
+  while (events.length && now - events[0].at > 86400000) events.shift();
 }, 2000).unref();
 server.listen(Number(NX_PORT), NX_BIND, () => {
   const { address, port } = server.address();

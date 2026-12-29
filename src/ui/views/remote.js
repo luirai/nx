@@ -31,7 +31,7 @@ window.NXRemote = (() => {
   let editing = null, removing = null, running = null, polling = false, generation = 0;
   let error = '', mode = '', waitingForRoute = false;
   let freshDevice = '', freshTimer = 0;
-  let trayDiscovered = null;
+  let trayDiscovered = null, preferences=false, picker=false;
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -64,7 +64,7 @@ window.NXRemote = (() => {
     entering = true;
     waitingForRoute = true;
     await perform(ctx,'recheck');
-    if (ctx.active() && state.continuitySettings?.tray) await discoverTray(ctx);
+
   }
   function remainingSeconds() {
     const pair = currentPair();
@@ -162,7 +162,9 @@ window.NXRemote = (() => {
     const powerIcon = !loaded ? 'statusDotMuted' : enabled ? 'statusDot' : 'statusTriangle';
     const power = tool(powerIcon,'remote-toggle',powerLabel,
       `title="${powerLabel}" data-enabled="${enabled}" aria-pressed="${enabled}" ${locked}`,'','remote-power');
-    const headActions = power+tool('sliders','connection','连接设置',`title="连接设置" ${locked}`);
+    const headActions = power+tool('sliders','remote-preferences','远控设置',`title="远控设置" ${locked}`);
+    if(preferences)return {title:'远控设置',cls:'settings-body',headActions:'',backAction:'remote-overview',
+      body:continuitySettings(locked)};
     const base = {headActions, cls:'remote-body'};
     const active = sharing && devices.find(d=>sharing.id ? d.id===sharing.id : d.name===sharing.name);
     const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';
@@ -172,51 +174,30 @@ window.NXRemote = (() => {
       ${state.stopSave==='pending'?'<p class="section-note remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list surface-card">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
-    return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list+continuitySettings(locked)};
+    return {...base, title:'远程连接', body:routeChoices(locked)+pairingPanel(locked)+list};
   }
 
   function continuitySettings(locked) {
     const settings = state.continuitySettings;
     if (!settings) return '';
-    const toggle = (label, key, note='') => `<div class="remote-feature-row">
-      <div><strong>${label}</strong>${note ? `<small>${note}</small>` : ''}</div>
-      ${window.NXComponents.switchButton({label,key,checked:settings[key],action:'remote-feature-toggle',
-        attrs:`data-feature="${key}" ${locked}`})}
-    </div>`;
-    const selected = new Set(settings.trayApps);
-    const tray = [...new Set([...settings.trayApps, ...(trayDiscovered || [])])];
-    const helperStates = {pending:'正在启动助手，请留意本机 Windows 提示', ready:'助手正在运行',
-      denied:'未能启动，可关闭后重新开启', unavailable:'当前 Windows 策略或运行状态不支持启动助手'};
-    const appLabel = name => `<span class="remote-app-name" title="${esc(name)}">${esc(name)}</span>`;
-    const noticeApps = settings.notificationApps.map(name => command(
-      appLabel(name)+'<span aria-hidden="true">×</span>','notice-remove',`data-name="${esc(name)}" aria-label="移除 ${esc(name)}" ${locked}`
-    )).join('');
-    return `<section class="remote-devices" aria-labelledby="remote-features-title">
-      <h3 id="remote-features-title" class="section-heading">远控设置</h3>
-      <div class="remote-features surface-card">
-        <div class="remote-feature">
-          ${toggle('电脑通知同步到手机','notifications','仅提示应用名')}
-          <div class="remote-feature-apps">${noticeApps}</div>
-          <div class="remote-notice-entry">
-            <input id="remote-notice-app" maxlength="96" aria-label="关注应用名称" placeholder="应用名称">
-            ${command('添加','notice-add',locked)}
-          </div>
-        </div>
-        <div class="remote-feature">
-          ${toggle('托盘常驻应用唤醒','tray')}
-          <div class="remote-feature-apps">
-            ${tray.map(name => command((selected.has(name)?icon('check'):'')+appLabel(name),'tray-select',
-              `data-name="${esc(name)}" aria-pressed="${selected.has(name)}" ${locked}`)).join('')}
-            ${command('扫描托盘','tray-scan',locked,{className:'secondary'})}
-            ${trayDiscovered?.length === 0 ? '<small role="status">未发现可唤醒的托盘应用</small>' : ''}
-          </div>
-        </div>
-        <div class="remote-feature">
-          ${toggle('管理员窗口控制','elevated','允许远控手机操作管理员窗口')}
-          ${settings.elevated && helperStates[state.elevationState] ? `<small role="status">${helperStates[state.elevationState]}</small>` : ''}
-        </div>
-      </div>
-    </section>`;
+    const {settingsGroup,link,selectionButton,switchButton}=window.NXComponents;
+    const toggle=(label,key)=>`<div class="toggle-line surface-card"><span>${label}</span>${switchButton({
+      label,key,checked:settings[key],action:'remote-feature-toggle',attrs:`data-feature="${key}" ${locked}`
+    })}</div>`;
+    const names=[...new Set([...settings.notificationApps,...(trayDiscovered||[])])];
+    const choices=names.map(name=>{
+      const checked=settings.notificationApps.includes(name);
+      const button=selectionButton({label:name,checked,action:'remote-notice-select',email:name,
+        disabled:!!locked||(!checked&&settings.notificationApps.length>=16)});
+      return `<div class="relay-account-row collection-row"><span class="relay-account-name">${esc(name)}</span>${button}</div>`;
+    }).join('');
+    const apps=`<div class="surface-card">
+      <button type="button" class="link-row" data-action="remote-picker" aria-expanded="${picker}" ${locked}>
+        <span>通知应用</span><span class="disclosure-meta">${settings.notificationApps.length} 个应用 ${icon('chevron')}</span>
+      </button>${picker?`<div class="relay-account-list remote-app-choices">${choices}</div>`:''}</div>`;
+    return settingsGroup('连接',link('连接设置','connection'))+
+      settingsGroup('通知',toggle('电脑通知同步到手机','notifications')+apps)+
+      settingsGroup('控制',toggle('托盘常驻应用唤醒','tray')+toggle('管理员窗口控制','elevated'));
   }
 
   function panel(symbol,title,content,actions='') {
@@ -422,6 +403,7 @@ window.NXRemote = (() => {
   }
 
   function leave(api) {
+    preferences=picker=false;
     clearTimeout(pollTimer);
     ++generation;
     const close = state.pair || state.pending?.length || state.issuing || running;
@@ -468,46 +450,31 @@ window.NXRemote = (() => {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
-    if (action==='tray-scan') return discoverTray(ctx);
-    if (['feature-toggle','notice-add','notice-remove','tray-select'].includes(action)) {
-      const settings = {...state.continuitySettings};
-      const {name,feature} = button.dataset;
-      if (action==='feature-toggle') {
-        if (feature==='elevated' && !settings.elevated) {
-          const epoch = generation;
-          const allowed = await ctx.confirm('允许有远控权限的手机控制管理员窗口？Windows 可能不再提示。');
-          if (epoch!==generation || !ctx.active()) return;
-          if (!allowed) {
-            root.querySelector('[data-feature="elevated"]')?.focus({preventScroll:true});
-            return;
-          }
-          return perform(ctx,'configure-continuity',
-            {...state.continuitySettings,elevated:true,elevationConfirmed:true});
-        }
-        settings[feature] = !settings[feature];
-        if (feature==='elevated') settings.elevationConfirmed = false;
-      }
-      const input = action==='notice-add' && root.querySelector('#remote-notice-app');
-      const draft = input?.value;
-      if (action==='notice-add') {
-        const app = draft?.trim();
-        if (!app) {input?.focus();return;}
-        const duplicate = settings.notificationApps.find(name=>name.toLowerCase()===app.toLowerCase());
-        if (duplicate) {
-          root.querySelector(`[data-action="remote-notice-remove"][data-name="${CSS.escape(duplicate)}"]`)?.focus();
-          return;
-        }
-        settings.notificationApps = [...settings.notificationApps,app];
-      }
-      if (action==='notice-remove') settings.notificationApps = settings.notificationApps.filter(app=>app!==name);
-      if (action==='tray-select') settings.trayApps = settings.trayApps.includes(name)
-        ? settings.trayApps.filter(app=>app!==name) : [...settings.trayApps,name];
-      const saved = await perform(ctx,'configure-continuity',settings);
-      if (saved && input && input.value===draft && state.continuitySettings?.notificationApps.includes(draft.trim()))
-        input.value='';
-      if (feature==='tray' && settings.tray && state.continuitySettings?.tray && ctx.active())
-        await discoverTray(ctx);
+    if(action==='preferences'||action==='overview'||action==='picker'){
+      if(action==='picker')picker=!picker;
+      else {preferences=action==='preferences';picker=false}
+      ctx.render();
+      const body=root.querySelector('.sheet-body');
+      body?.scrollTo(0,0);
+      if(body&&!matchMedia('(prefers-reduced-motion: reduce)').matches&&action!=='picker')
+        body.animate([{opacity:0,transform:'translateX('+(preferences?16:-16)+'px)'},{opacity:1,transform:'none'}],
+          {duration:200,easing:'cubic-bezier(.22,.72,.3,1)'});
+      if(picker)await discoverTray(ctx);
       return;
+    }
+    if(action==='feature-toggle'||action==='notice-select'){
+      const settings={...state.continuitySettings};
+      const {email:name,feature}=button.dataset;
+      if(action==='feature-toggle'){
+        if(!['notifications','tray','elevated'].includes(feature))return;
+        settings[feature]=!settings[feature];
+        if(feature==='elevated')settings.elevationConfirmed=settings.elevated;
+        if(feature==='tray')settings.trayConfigured=true;
+      }else{
+        const selected=settings.notificationApps;
+        settings.notificationApps=selected.includes(name)?selected.filter(app=>app!==name):[...selected,name];
+      }
+      return perform(ctx,'configure-continuity',settings);
     }
     if (action==='allow'||action==='deny') return perform(ctx,action,{id});
     if(action==='registration')return ctx.copy(button,state.registration);

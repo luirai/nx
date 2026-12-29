@@ -1374,7 +1374,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen:not(:fullscreen,.immersive) #kbdSheet #systemBar :is(#files,#fnKey,#pasteComputer) {
     min-height: 36px; height: 36px; min-width: 36px; width: 36px;
   }
-  #screen:not(:fullscreen,.immersive) #kbdSheet #systemBar:has(#quickBar:not([hidden])) { gap: 1px; }
+
   /* One native horizontal scroller owns the fixed and custom keys. Give
      the inner track its full width so its normal carousel goes idle. */
   #screen:not(:fullscreen,.immersive) #kbdSheet #quickBar {
@@ -2203,3 +2203,29 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:has(#island:is([data-kind],[data-folding])) .overlay-sheet.is-shown .sh-handle::before,
 #screen:has(#island:is([data-kind],[data-folding])) #split #seamMouth {visibility:hidden}
 #screen :is(#scanMessage,#fileStatus,#shortcutStatus) {display:none}
+
+#screen #systemBar #pasteComputer {
+  transition: opacity 160ms ease, transform 190ms ease;
+}
+#screen #systemBar #pasteComputer[inert] {
+  opacity: 0; transform: scale(.84); pointer-events: none;
+}
+#screen:not(:fullscreen,.immersive) #systemBar #pasteComputer + #quickBar {
+  margin-left: -44px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #screen #systemBar #pasteComputer { transition: none; }
+}
+
+#screen:has(#island[data-kind]:not([data-peel])) .overlay-sheet > .sh-head h2 {
+  translate: 0 12px;
+}
+#screen:has(#island[data-kind="host"]:not([data-peel])) .overlay-sheet > .sh-head h2 {
+  translate: 0 23px;
+}
+#screen .overlay-sheet > .sh-head h2 { transition: translate 180ms ease; }
+#bar[data-rail] :is(#seamFiles,#fullscreenEnter) { scale: .84; }
+#bar :is(#seamFiles,#fullscreenEnter) { transition: opacity 160ms ease, scale 180ms ease; }
+@media (prefers-reduced-motion: reduce) {
+  #screen .overlay-sheet > .sh-head h2, #bar :is(#seamFiles,#fullscreenEnter) { transition: none; }
+}

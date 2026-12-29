@@ -444,7 +444,8 @@ impl WgcSource {
                 if display::size(display::bounds(target)?)? != size {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-            } else if !(16..=3840).contains(&size.width) || !(16..=2160).contains(&size.height) {
+            } else if !(16..=8192).contains(&size.width) || !(16..=8192).contains(&size.height)
+                || i64::from(size.width) * i64::from(size.height) > 16_777_216 {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "unsupported capture bounds",

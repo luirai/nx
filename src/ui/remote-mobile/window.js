@@ -226,6 +226,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     actor.patch({localInput,resuming:localInput&&!!attempt?.intent});
   }
   function targetNotice(state,elevation,pending,record=true){
+    if(!frame&&['stale_frame','paint_wait','proof_wait','reply_wait','input_unavailable'].includes(state))return;
     if(localTakeover&&active&&['','ready','capture_wait','focus_lost'].includes(state))state='local_input';
     const before=shownNotice;
     shownNotice=state;
@@ -251,7 +252,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       input_unavailable:'正在恢复窗口操控',proof_wait:'等待画面确认 · 点此重试',
       paint_wait:'等待新画面 · 点此重试',reply_wait:'电脑未响应 · 点此重试',
       send_failed:'操控未恢复 · 点此重试',rejected:'操控被拒 · 点此重试',
-      stale_frame:'画面未更新 · 点此重试',foreground_locked:'请在电脑将目标切到前台',
+      stale_frame:'操控暂不可用 · 点此重试',foreground_locked:'请在电脑将目标切到前台',
       activate_failed:'请在电脑将目标切到前台',read_only:'当前仅可观看',input_blocked:'窗口暂未就绪'}[state];
     if(!text){clearPill('target');return}
     const onActivate=state==='minimized'&&canRestore()
@@ -478,9 +479,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     fn.setAttribute('aria-expanded',String(open&&inEditor));
     seamKeys.setAttribute('aria-expanded',String(open&&!inEditor));
     if(open){
-      if(inEditor)fn.after(rail);
+      if(inEditor)$('#pasteComputer').after(rail);
       else $('#bar').append(rail);
     }
+    $('#pasteComputer').inert=open&&inEditor;
     rail.inert=!open;
     if(!open&&rail.hidden){$('#bar').removeAttribute('data-rail');return}
     if(!rail.animate||matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -649,7 +651,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     inputReason=next;record('pause',next);
     retryInputAt=0;
     if(denied||lease||next&&!refreshPause(next))invalidateInput(focusPause(next));
-    if(refreshPause(next))waitForProof();
+    if(refreshPause(next)&&frame)waitForProof();
+    if(next==='stale_frame')return;
     targetNotice(next,undefined,undefined,false);
   }
   function deferInput(reason){
@@ -1011,7 +1014,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function selectVersioned(id){
     const request={type:'selectTarget',windowId:id,request_id:crypto.randomUUID?.()??
       crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++nextMediaEpoch};
-    clearTimeout(selectionTimer);cancelFirstPaint();
+    clearTimeout(selectionTimer);cancelFirstPaint();clearPill('target');
     selection=request;pendingVisibility=null;$('#hint').hidden=false;
     const choice=activation;
     invalidateInput();
@@ -1050,29 +1053,55 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   // across reattachments of the same stream, including repeated early closes.
   let firstPaint;
   function cancelFirstPaint(){
-    clearTimeout(firstPaint?.soft);clearTimeout(firstPaint?.deadline);
+    firstPaint?.cancel();
     firstPaint=undefined;
     clearPill('media');
   }
   function expectFirstPaint(){
     if(firstPaint)return;
     const id=selected,wait=firstPaint={};
+    const binding=lastSelection;
+    const recover=reopen=>binding?.captureRecovery&&firstPaint===wait&&id===active&&command({
+      type:'recoverCapture',windowId:id,epoch:captureEpoch||undefined,media_epoch:mediaEpoch,
+      capture_reset:diagReset,reopen
+    });
     const waiting=()=>firstPaint===wait&&id===selected&&!selection&&!frame&&!protectedMedia&&
       !restoring&&!suspended&&!background&&!resumePending&&!unavailable()&&!masked&&!document.hidden&&!page.hidden;
-    // Keep one deadline even if the same target needs another attachment.
-    wait.soft=setTimeout(()=>{
-      if(!waiting())return;
-      fragments?.clear();annex?.reset('idr');
-      retireMedia();open();
-    },3500);
-    wait.deadline=setTimeout(()=>{
-      if(!waiting())return;
-      announcePill({kind:'connection',key:'media',persistent:true,text:'画面未更新 · 点此重试',
-        onActivate:()=>{
-          if(!waiting())return;
-          cancelFirstPaint();retireMedia();open();
-        }});
-    },8000);
+    const stages=[1500,3500,7000,12000];
+    let stage=0,elapsed=0,timer,since;
+    const clock=()=>performance.now();
+    function pause(){
+      clearTimeout(timer);
+      if(since!==undefined)elapsed+=clock()-since;
+      since=undefined;
+    }
+    function schedule(){
+      pause();
+      if(stage===stages.length||firstPaint!==wait||document.hidden)return;
+      if(!waiting()){timer=setTimeout(schedule,125);return}
+      since=clock();
+      timer=setTimeout(advance,Math.max(0,stages[stage]-elapsed));
+    }
+    function advance(){
+      pause();
+      if(!waiting())return schedule();
+      stage++;
+      if(stage===1){annex?.reset('idr');recover(false)}
+      else if(stage<4){
+        fragments?.clear();annex?.reset('idr');
+        if(stage===2||!recover(true)){retireMedia();open()}
+      }else{
+        announcePill({kind:'connection',key:'media',persistent:true,text:'画面未更新 · 点此重试',
+          onActivate:()=>{
+            if(!waiting())return;
+            cancelFirstPaint();retireMedia();open();
+          }});
+      }
+      schedule();
+    }
+    wait.cancel=()=>{pause();document.removeEventListener('visibilitychange',schedule)};
+    document.addEventListener('visibilitychange',schedule);
+    schedule();
   }
   function updateCatalog(){
     // Retain the previous target's caret until its frozen picture is replaced.
@@ -1085,6 +1114,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     selection=null;clearTimeout(selectionTimer);
     resetBinding(true);
     lastSelection=binding;
+    if(binding.captureRecovery)diagReset=binding.capture_reset??0;
     active=selected=binding.windowId;
     activeTitle=binding.title??choices.find(w=>w.id===active)?.label??'';
     mediaEpoch=binding.media_epoch;
@@ -1184,7 +1214,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     active=selected;updateCatalog();$('#hint').hidden=false;
     if(versioned){
       clearTimeout(selectionTimer);selection=null;
-      mediaEpoch=++nextMediaEpoch;hostInputReady=true;
+      mediaEpoch=++nextMediaEpoch;diagReset=0;hostInputReady=true;
     }
     const selectedOffer=offer;
     viewportChanged(view.geometry());

@@ -347,3 +347,5 @@ button.remote-config-link {
 .private-warning { display:flex; align-items:center; gap:var(--space-3); padding-block:var(--space-4); }
 .private-warning svg { flex:none; width:14px; height:14px; }
 .remote-state-icon.spinner svg { animation:spin 1s linear infinite; }
+
+.remote-app-choices { padding-inline:12px; }

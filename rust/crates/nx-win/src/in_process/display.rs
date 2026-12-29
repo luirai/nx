@@ -18,6 +18,14 @@ struct MonitorInfo {
     device: [u16; 32],
 }
 
+pub(super) fn work_area(handle: isize) -> Option<Rect> {
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..Default::default()
+    };
+    (handle != 0 && unsafe { GetMonitorInfoW(handle, &mut info) } != 0).then_some(info.work)
+}
+
 type Visit = unsafe extern "system" fn(isize, isize, *const Rect, isize) -> i32;
 #[link(name = "user32")]
 unsafe extern "system" {

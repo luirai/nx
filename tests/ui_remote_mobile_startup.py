@@ -186,7 +186,7 @@ def main():
                 localStorage.setItem('nx-last-slot','{SAVED}');
             """)
             page.goto(ORIGIN + SCAN + '#pair=fixture&k=' + KEY)
-            expect(page.locator('#bootState')).to_have_text('等待电脑上线' if status == 503 else '暂时连不上电脑')
+            expect(page.locator('#bootState')).to_have_text('正在连接电脑' if status == 503 else '暂时连不上电脑')
             assert page.url == ORIGIN + SCAN + '#pair=fixture&k=' + KEY
             assert page.evaluate("(path)=>localStorage.getItem('nx-key:'+location.origin+path)", SAVED) == KEY
             assert calls and all(call == ('session', SAVED + 'v2/session') for call in calls)
@@ -198,16 +198,14 @@ def main():
         controls = []
         page.route_web_socket(re.compile('/v2/control'), lambda socket: controls.append(socket))
         page.goto(ORIGIN + '/')
-        expect(page.locator('#bootState')).to_have_text('等待电脑上线')
+        expect(page.locator('#bootState')).to_have_text('正在连接电脑')
         expect(page.locator('#bootCode')).to_be_hidden()
         # Allow the 70 ms lifecycle debounce to elapse. The first pageshow
         # must not open another session ahead of the explicit retry.
         page.wait_for_timeout(140)
         assert len(calls) == 1 and not controls
-        page.locator('#bootRetry').tap()
-        expect(page.locator('#bootRetry')).to_be_disabled()
         expect(page.locator('#screen')).to_be_hidden()
-        for _ in range(40):
+        for _ in range(80):
             if controls:
                 break
             page.wait_for_timeout(25)

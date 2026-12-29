@@ -21,7 +21,7 @@ impl Default for Settings {
         Self {
             notifications: false,
             notification_apps: vec!["ChatGPT".into(), "Orca".into()],
-            tray: false,
+            tray: true,
             tray_apps: vec![],
             elevated: false,
         }
@@ -59,7 +59,8 @@ impl Settings {
         Some(Self {
             notifications: value.bool_at("notifications")?,
             notification_apps: names(value, "notificationApps")?,
-            tray: value.bool_at("tray")?,
+            tray: value.bool_at("tray")? || (value.get("trayConfigured").is_none()
+                && value.get("trayApps")?.as_array()?.is_empty()),
             tray_apps: names(value, "trayApps")?,
             elevated: value.bool_at("elevated")?
                 && value.bool_at("elevationConfirmed") == Some(true),
@@ -85,6 +86,7 @@ impl Settings {
                 ),
             ),
             ("tray", self.tray.into()),
+            ("trayConfigured", true.into()),
             (
                 "trayApps",
                 Json::Array(self.tray_apps.iter().map(|s| s.as_str().into()).collect()),
@@ -105,13 +107,10 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
     let mut entries = BTreeMap::new();
     for name in names {
         if let Some(key) = key(&name) {
-            entries
-                .entry(key)
-                .and_modify(|value| *value = None)
-                .or_insert(Some(name));
+            entries.entry(key).or_insert(name);
         }
     }
-    entries.into_values().flatten().collect()
+    entries.into_values().collect()
 }
 
 /// System tray slots include many headless Windows helpers (volume, network,
@@ -123,6 +122,7 @@ fn system_tray_noise(name: &str) -> bool {
         return true;
     }
     const GENERIC: &[&str] = &[
+        "nx", "chatgptnx", "华为控制中心", "华为电脑管家",
         "volume",
         "speaker",
         "sound",
@@ -152,6 +152,7 @@ fn system_tray_noise(name: &str) -> bool {
         return true;
     }
     const CONTAINS: &[&str] = &[
+        "ids_main_page_title", "华为分享保活",
         "音量",
         "扬声器",
         "声音",
@@ -197,6 +198,16 @@ pub(crate) fn tray_names() -> Vec<String> {
     let names = nx_win::in_process::tray::names().unwrap_or_default();
     #[cfg(not(windows))]
     let names = Vec::new();
+    #[cfg(windows)]
+    let names = {
+        use nx_win::WindowCatalog;
+        let mut names = names;
+        if let Ok(rows) = nx_win::Desktop.enumerate() {
+            let ids = rows.into_iter().take(64).map(|row| row.id).collect();
+            names.extend(nx_win::in_process::window_details(ids).into_iter().filter_map(|row| row.app));
+        }
+        names
+    };
     interactive_tray_names(names)
 }
 
@@ -240,11 +251,6 @@ impl Continuity {
         if !settings.tray {
             return vec![];
         }
-        let allowed: BTreeSet<_> = settings
-            .tray_apps
-            .iter()
-            .filter_map(|name| key(name))
-            .collect();
         let mut windows = backend.windows().unwrap_or_default();
         if let Some(shown) = shown {
             windows.retain(|entry| shown.contains(&entry.id));
@@ -253,8 +259,7 @@ impl Continuity {
         let names: Vec<_> = interactive_tray_names(backend.tray_names())
             .into_iter()
             .filter(|name| {
-                key(name).is_some_and(|normalized| allowed.contains(&normalized))
-                    && !details.iter().any(|(_, label)| key(label) == key(name))
+                !details.iter().any(|(_, label)| key(label) == key(name))
             })
             .collect();
         let icons = backend.tray_icons(names.clone());
@@ -299,13 +304,7 @@ impl Continuity {
         id: &str,
         active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Json {
-        let permitted = |settings: &Settings| {
-            settings.tray
-                && settings
-                    .tray_apps
-                    .iter()
-                    .any(|name| tray_id(name).as_deref() == Some(id))
-        };
+        let permitted = |settings: &Settings| settings.tray;
         let result = (|| {
             if !active() || !permitted(&self.settings()) {
                 return Err("not_allowed");
@@ -315,26 +314,29 @@ impl Continuity {
                 .find(|name| tray_id(name).as_deref() == Some(id))
                 .ok_or("tray_unavailable")?;
             let before = backend.windows().map_err(|_| "tray_unavailable")?;
-            let existing = locate(&name, &details(backend, &before));
-            if let Some(window) = existing {
-                return Ok(window);
+            let known = details(backend, &before);
+            if let Some(window) = locate(&name, &known) {
+                if !active() || !permitted(&self.settings()) { return Err("not_allowed"); }
+                match backend.target_visibility(window) {
+                    "ready" => return Ok(window),
+                    "minimized" => {
+                        backend.restore_window(window).map_err(|_| "tray_unavailable")?;
+                        return Ok(window);
+                    }
+                    _ => return Err("tray_unavailable"),
+                }
+            }
+            if known.iter().any(|(_, label)| key(label) == key(&name)) {
+                return Err("tray_unavailable");
             }
             let continuity = self.clone();
-            let wake_id = id.to_owned();
             let active = Arc::new(active);
             let live = active.clone();
             backend
                 .invoke_tray(
                     name.clone(),
                     Box::new(move || {
-                        live() && {
-                            let settings = continuity.settings();
-                            settings.tray
-                                && settings
-                                    .tray_apps
-                                    .iter()
-                                    .any(|name| tray_id(name).as_deref() == Some(wake_id.as_str()))
-                        }
+                        live() && continuity.settings().tray
                     }),
                 )
                 .map_err(|_| "tray_unavailable")?;
@@ -346,7 +348,9 @@ impl Continuity {
                     .filter(|row| !before.iter().any(|old| old.id == row.id))
                     .collect();
                 if let Some(window) = locate(&name, &details(backend, &fresh)) {
-                    return Ok(window);
+                    if backend.target_visibility(window) == "ready" && backend.target_focus(window) != Some(false) {
+                        return Ok(window);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(90));
             }
@@ -785,7 +789,7 @@ mod tests {
     fn whitelist_round_trips_and_rejects_bad_names() {
         let mut settings = Settings::default().json();
         let loaded = Settings::parse(&settings).unwrap();
-        assert!(!loaded.notifications && !loaded.tray && !loaded.elevated);
+        assert!(!loaded.notifications && loaded.tray && !loaded.elevated);
         assert_eq!(loaded.notification_apps, ["ChatGPT", "Orca"]);
         settings.set("elevated", true.into());
         assert!(!Settings::parse(&settings).unwrap().elevated);
@@ -805,9 +809,16 @@ mod tests {
     }
 
     #[test]
-    fn tray_requires_unique_whitelisted_identity_and_reads_back_the_window() {
+    fn tray_merges_sources_and_respects_explicit_disable() {
         let runtime = Arc::new(Continuity::default());
+        let mut legacy = Settings::default().json();
+        legacy.set("tray", false.into());
+        assert!(!Settings::parse(&legacy).unwrap().tray);
+        legacy.remove("trayConfigured");
+        assert!(Settings::parse(&legacy).unwrap().tray);
+        runtime.replace(Settings { tray: false, ..Settings::default() });
         let tray = Tray::default();
+        assert!(runtime.tray_catalogue(&tray).is_empty());
         let id = tray_id("FlClash").unwrap();
         let msg = Json::object([("requestId", "hm:9".into())]);
         let denied = runtime.wake_request(&tray, &id, &msg, || true).unwrap();
@@ -821,7 +832,7 @@ mod tests {
             ..Settings::default()
         });
         let list = runtime.tray_catalogue(&tray);
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].str_at("id"), Some(id.as_str()));
         assert_eq!(list[0].str_at("kind"), Some("tray"));
         assert_eq!(
@@ -836,17 +847,14 @@ mod tests {
             ambiguous: true,
             ..Tray::default()
         };
-        assert_eq!(
-            runtime.wake(&ambiguous, &id, || true).str_at("reason"),
-            Some("tray_unavailable")
-        );
+        assert_eq!(runtime.tray_catalogue(&ambiguous).len(), 2);
         assert!(!ambiguous.invoked.load(Ordering::Acquire));
         let shown = runtime.wake_request(&tray, &id, &msg, || true).unwrap();
         assert_eq!(shown.str_at("requestId"), Some("hm:9"));
         assert_eq!(shown.bool_at("ok"), Some(true));
         assert_eq!(shown.str_at("windowId"), Some(window_id(WINDOW).as_str()));
-        assert!(runtime.tray_catalogue(&tray).is_empty());
-        assert_eq!(runtime.tray_catalogue_for(&tray, Some(&[])).len(), 1);
+        assert_eq!(runtime.tray_catalogue(&tray).len(), 1);
+        assert_eq!(runtime.tray_catalogue_for(&tray, Some(&[])).len(), 2);
     }
 
     #[test]
@@ -856,7 +864,8 @@ mod tests {
             "QQ",
             "FlClash",
             "华为云盘",
-            "音量",
+            "ids_main_page_title", "华为分享保活",
+        "音量",
             "网络",
             "蓝牙",
             "Realtek Audio Console",

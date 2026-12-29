@@ -22,8 +22,13 @@ function currentScan(attempt){
 function showWorkspace(){
   if(!$('#startup').hidden)boot.mounted();
 }
+let unavailableSince;
 function connectionState(error){
-  const state=error.terminal?'ended':error.unpaired?'missing':error.status===503?'waiting':
+  if(error.status===503){
+    unavailableSince??=performance.now();
+    if(performance.now()-unavailableSince<8000)return;
+  }else unavailableSince=undefined;
+  const state=error.terminal?'ended':error.unpaired?'missing':error.status===503?(error.offline?'waiting':'recovering'):
     error.status===409?'assets':'network';
   boot.show(state,error.status||'session');
 }
@@ -94,7 +99,7 @@ async function fetchApi(path,data,signal){
   }
   const r=await fetch('/v2/'+path,{redirect:'error',cache:'no-store',method:data?'POST':'GET',signal,
     headers:data?{'Content-Type':'application/json','X-NX-CSRF':session?.csrf||''}:{},body:data?JSON.stringify(data):undefined});
-  if(r.status===503)throw Object.assign(Error('电脑离线'),{status:503});
+  if(r.status===503)throw Object.assign(Error('连接暂未恢复'),{status:503});
   if(r.status===403)throw authorizationError(await r.json().catch(()=>null),path);
   if(r.headers.get('X-NX')!=='2')throw Error('network');
   if(!r.ok)throw Object.assign(Error('请求未完成'),{status:r.status});
@@ -264,8 +269,8 @@ function cancelProbe(){clearTimeout(probe?.timer);probe=null}
 function retryControl(){
   clearTimeout(retry);
   if(busy||!sessionWanted||lifecycleHidden())return;
-  const delay=Math.min(8000,500*2**Math.min(retryCount++,4));
-  retry=setTimeout(recover,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
+  const delay=Math.min(4000,500*2**Math.min(retryCount++,3));
+  retry=setTimeout(recover,Math.max(500,Math.min(4000,delay*(.8+Math.random()*.4))));
 }
 // One deadline or one backoff per connection. Repeated unsolicited errors
 // do not postpone the next request or multiply timers.
@@ -523,7 +528,7 @@ async function recover(){
     if(session&&session.csrf!==next.csrf){
       win.forgetDrafts();win.leave(true);takeover=false;
     }
-    session=next;connect();
+    unavailableSince=undefined;session=next;connect();
   }catch(e){
     if(!current())return;
     if(recovery===controller){clearTimeout(retry);recovery=null}

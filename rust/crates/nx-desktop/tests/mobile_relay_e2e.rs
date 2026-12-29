@@ -176,6 +176,7 @@ mod service_regressions {
             assert_eq!(host.set_auto_relay(enabled), Some(enabled));
             assert_eq!(host.set_notifications(enabled), Some(enabled));
             settings.set("notifications", enabled.into());
+            settings.set("trayConfigured", true.into());
             assert_eq!(Json::parse_bytes(&fs::read(&path).unwrap()).unwrap(), settings);
             let status = service().snapshot();
             assert_eq!(status.get("settings").unwrap().bool_at("auto_relay"), Some(enabled));

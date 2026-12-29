@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { get } from 'node:http';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,8 +55,15 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   const relayHost = await connect('/_relay/host', 'nx.relay.v1');
   const record = (...args) => relayHost.send(JSON.stringify(args));
   const read = async () => JSON.parse(await relayHost.receive());
-  record('auth', host, secret.toString('base64url'));
+  record('auth', host, secret.toString('base64url'), 'echo-v1');
   assert.equal((await read())[0], 'ready');
+  assert.deepEqual(await read(), ['echo-v1']);
+  const challenge=randomBytes(16).toString('base64url');
+  record('echo',challenge);
+  assert.deepEqual(await read(),['echoed',challenge]);
+  const duplicate=await connect('/_relay/host','nx.relay.v1');
+  duplicate.send(JSON.stringify(['auth',host,secret.toString('base64url')]));
+  assert.equal((await duplicate.closed)[0],1013);
   record('bind', slot, 60);
   assert.equal((await read())[0], 'bound');
   const base = `/h/${host}/${slot}/v2/`;
@@ -101,10 +109,33 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   const [reconnecting, renewing] = await control.closed;
   assert.equal(reconnecting, 1013);
   assert.equal(renewing.toString(), 'host_reconnecting');
+  const status = cookie => new Promise((resolve,reject)=>{
+    get({hostname:'127.0.0.1',port,path:base+'session',headers:{
+      Host:'fixture.invalid',Cookie:cookie,'X-NX-Box':Buffer.alloc(40).toString('base64url')
+    }},response=>{
+      response.resume();
+      resolve([response.statusCode,response.headers['x-nx-status']]);
+    }).on('error',reject);
+  });
+  assert.deepEqual(await status(headers.Cookie),[503,'host_offline']);
+  assert.deepEqual(await status(''),[503,undefined]);
   const offline = await connect(base + 'control', undefined, headers);
   const [offlineCode, offlineReason] = await offline.closed;
   assert.equal(offlineCode, 1013);
   assert.equal(offlineReason.toString(), 'host_offline');
+  const next=await connect('/_relay/host','nx.relay.v1');
+  next.send(JSON.stringify(['auth',host,secret.toString('base64url')]));
+  assert.equal(JSON.parse(await next.receive())[0],'ready');
+  assert.deepEqual(await status(headers.Cookie),[503,'host_reconnecting']);
+  assert.deepEqual(await status(''),[503,undefined]);
+  next.socket.pause();
+  const successor=await connect('/_relay/host','nx.relay.v1');
+  successor.send(JSON.stringify(['auth',host,secret.toString('base64url')]));
+  assert.equal(JSON.parse(await successor.receive())[0],'ready');
+  next.socket.resume();
+  successor.send(JSON.stringify(['bind',slot,60]));
+  assert.deepEqual(JSON.parse(await successor.receive()),['bound',slot]);
+
 });
 
 import { readFileSync } from 'node:fs';
@@ -113,14 +144,14 @@ const serverSource = readFileSync(new URL('./server.mjs', import.meta.url), 'utf
 test('protocol pong tolerates six seconds, expires silent peers and classifies limits', () => {
   let now = 0, tick, terminated = 0;
   const ws = { role:'control', alive:0, started:0, readyState:1, ping(){}, terminate(){terminated++} };
-  const env = { Buffer, peers:[ws], rates:new Map(), hosts:new Map(), Date:{now:()=>now},
+  const env = { Buffer, randomBytes, performance, peers:[ws], rates:new Map(), hosts:new Map(), Date:{now:()=>now},
     setInterval(fn,ms){assert.equal(ms,2000);tick=fn;return {unref(){}}} };
   const slice = (a,b) => serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));
   runInNewContext(slice('class RateLimit','const slotEntry')+slice('const mediaQueueBytes','function send(')+
     slice('setInterval(() => {','server.listen(')+'this.rate=rate;',env);
   for(let i=0;i<144;i++)env.rate('test',96,144);
   assert.throws(()=>env.rate('test',96,144));
-  for(now=2000;now<=8000;now+=2000)tick();
+  for(now=2000;now<=6000;now+=2000)tick();
   assert.equal(terminated,0);
   ws.alive=8000;
   for(;now<=18000;now+=2000)tick();

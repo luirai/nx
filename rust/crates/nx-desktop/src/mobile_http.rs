@@ -419,6 +419,7 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
     Json::object([
         ("type", Json::from("list")),
         ("windows", Json::Array(Vec::new())),
+        ("trayAllowed", Json::Bool(auth.write)),
         ("supported", Json::Bool(false)),
         ("controlled", Json::Bool(false)),
         ("autoEnter", Json::Bool(false)),
@@ -582,14 +583,18 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
                         .any(|png| png_edge(png).is_some_and(|edge| edge >= 64))
                 });
             list.set("iconsPending", Json::Bool(pending));
-            if let Some(media) = media {
+            if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
                 add_tray_details(list, media.tray_catalogue(&_ids));
             }
             art.publish(list, &large);
             add_window_details(list, icons, names, large);
         }
-    } else if let Some(media) = media {
-        add_tray_details(list, media.tray_catalogue(&[]));
+    } else if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
+        let tray = media.tray_catalogue(&[]);
+        if !tray.is_empty() {
+            list.set("supported", true.into());
+            add_tray_details(list, tray);
+        }
     }
 }
 

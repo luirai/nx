@@ -116,7 +116,7 @@ def check_editor(browser, theme):
         field.fill(DRAFT)
         expect(page.locator('#commitText')).to_be_enabled()
         initial = geometry(page)
-        assert initial['height'] == 122 and abs(initial['inner'] - 62.1) < .02, initial
+        assert initial['height'] == 122 and abs(initial['inner'] - 62) < .02, initial
         assert initial['ink'] == ('rgb(242, 242, 245)' if theme == 'dark' else 'rgb(22, 22, 24)')
         field.fill(DRAFT * 8)
         expect(field).to_have_css('height', '69px')
@@ -136,19 +136,20 @@ def check_editor(browser, theme):
         page.locator('#fnKey').tap()
         expect(page.locator('#quickBar')).to_be_hidden()
         notify(page)
+        page.wait_for_function('islandShape.getAnimations().length>0')
         steps = page.evaluate("""()=>{
-          const pop=island.getAnimations()[0], samples=[];
+          const pop=islandShape.getAnimations()[0], samples=[];
           pop.pause();
           for(let ms=0;ms<=320;ms+=20){
             pop.currentTime=ms;
-            const sheet=kbdSheet.getBoundingClientRect(),ball=dynamicPill.getBoundingClientRect();
-            samples.push([sheet.width,ball.width,ball.bottom]);
+            const sheet=kbdSheet.getBoundingClientRect(),ball=islandShape.getBoundingClientRect();
+            samples.push([sheet.width,ball.width,seamEyes.getBoundingClientRect().top-dynamicPill.getBoundingClientRect().bottom]);
           }
           pop.finish();
           return samples;
         }""")
         assert all(a[0]==initial['width'] for a in steps) and steps[0][1]<steps[-1][1], steps
-        assert abs(steps[0][2]-steps[-1][2]-14)<.1, steps
+        assert all(step[2]>=12 for step in steps), steps
         assert initial['width'] == geometry(page, True)['width']
         expect(field).to_be_focused()
         expect(field).to_have_value(DRAFT)

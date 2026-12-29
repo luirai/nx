@@ -54,7 +54,7 @@ fn queue(request: Request) -> io::Result<()> {
                         match request {
                             Request::List(reply) => {
                                 let _ = reply.send(buttons().map_or_else(Vec::new, |scan| {
-                                    scan.entries.into_iter().map(|(name, _)| name).collect()
+                                    scan.entries.into_iter().map(|(name, _)| short_label(&name).to_owned()).collect()
                                 }));
                             }
                             Request::Invoke {
@@ -67,7 +67,7 @@ fn queue(request: Request) -> io::Result<()> {
                                     && allowed()
                                     && buttons().is_some_and(|scan| {
                                         let mut candidates =
-                                            scan.entries.iter().filter(|(label, _)| label == &name);
+                                            scan.entries.iter().filter(|(label, _)| short_label(label).eq_ignore_ascii_case(&name));
                                         let Some((_, element)) = candidates.next() else {
                                             return false;
                                         };
@@ -95,6 +95,10 @@ fn queue(request: Request) -> io::Result<()> {
         .ok_or(ErrorKind::Unsupported)?
         .try_send(request)
         .map_err(|_| ErrorKind::WouldBlock.into())
+}
+
+fn short_label(label: &str) -> &str {
+    label.split([':', '：', '·', '\n', '\r']).next().unwrap_or_default().trim()
 }
 
 pub fn names() -> io::Result<Vec<String>> {
@@ -144,10 +148,12 @@ pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<Vec<u8>>>> {
 
 pub fn invoke(name: String, allowed: impl Fn() -> bool + Send + 'static) -> io::Result<()> {
     let (reply, rx) = mpsc::channel();
-    if let Some((_, id)) = crate::Desktop::hidden_apps()
-        .into_iter()
-        .find(|(label, _)| label == &name)
-    {
+    let mut matches = crate::Desktop::hidden_apps().into_iter()
+        .filter(|(label, _)| label.eq_ignore_ascii_case(&name));
+    if let Some((_, id)) = matches.next() {
+        if matches.next().is_some() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         if !allowed() {
             return Err(ErrorKind::PermissionDenied.into());
         }

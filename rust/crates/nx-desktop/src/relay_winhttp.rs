@@ -66,7 +66,10 @@ fn registered_relay_live() {
     mobile.enabled = true;
     task.pair(&mut mobile, 100).unwrap();
     let (name, card) = task.pair_ack.take().unwrap();
-    let ack = next(&task);
+    let mut ack = next(&task);
+    if ack.as_array().and_then(|a| a.first()).and_then(Json::as_str) == Some("echo-v1") {
+        ack = next(&task);
+    }
     let fields = ack.as_array().unwrap();
     assert!(fields[0].as_str() == Some("bound") && fields[1].as_str() == Some(&name));
     assert!(card
@@ -113,24 +116,59 @@ const QUEUE_CAPACITY: usize = 16;
 const CONTROL_RESERVE: usize = 48;
 const VIDEO_CAPACITY: usize = 4;
 
+#[derive(Debug)]
+#[allow(dead_code)]
+struct LinkEvent {
+    at: std::time::Instant,
+    utc: std::time::SystemTime,
+    generation: u64,
+    correlation: String,
+    reason: &'static str,
+    elapsed_ms: u64,
+    echo_age_ms: Option<u64>,
+}
+
+static LINK_EVENTS: Mutex<std::collections::VecDeque<LinkEvent>> =
+    Mutex::new(std::collections::VecDeque::new());
+static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Default)]
 struct LinkHealth {
     probing: Option<std::time::Instant>,
-    events: std::collections::VecDeque<(std::time::Instant, &'static str, u64)>,
+    expected: Option<String>,
+    echo: bool,
+    last_probe: Option<std::time::Instant>,
+    last_echo: Option<std::time::Instant>,
+    missed: u8,
+    started: Option<std::time::Instant>,
+    generation: u64,
+    correlation: String,
 }
 
 impl LinkHealth {
-    fn record(&mut self, reason: &'static str, ms: u64) {
-        while self.events.len() >= 128
-            || self
-                .events
-                .front()
-                .is_some_and(|e| e.0.elapsed() > Duration::from_secs(60))
-        {
-            self.events.pop_front();
+    fn new() -> Self {
+        Self {
+            started: Some(std::time::Instant::now()),
+            generation: NEXT_LINK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            correlation: nx_vault::random_hex(8),
+            ..Self::default()
         }
-        self.events
-            .push_back((std::time::Instant::now(), reason, ms));
+    }
+
+    fn record(&mut self, reason: &'static str, ms: u64) {
+        let Ok(mut events) = LINK_EVENTS.lock() else { return };
+        while events.len() >= 65536 || events.front().is_some_and(|e| e.at.elapsed().as_secs() >= 86400) {
+            events.pop_front();
+        }
+        events.push_back(LinkEvent {
+            at: std::time::Instant::now(),
+            utc: std::time::SystemTime::now(),
+            generation: self.generation,
+            correlation: self.correlation.clone(),
+            reason,
+            elapsed_ms: ms,
+            echo_age_ms: self.last_echo.map(|t| t.elapsed().as_millis() as u64),
+        });
     }
 }
 
@@ -178,7 +216,7 @@ impl RelayTask {
             pair_ack: None,
             renewals: BTreeMap::new(),
             video: Arc::default(),
-            health: LinkHealth::default(),
+            health: LinkHealth::new(),
         };
         (link, inbound, move |timeout| {
             let message = outbound
@@ -197,7 +235,10 @@ impl RelayTask {
         use crate::relay_client::{encode, Client, FileCounters};
         use std::sync::mpsc;
         let client = Client::new(origin.clone(), host.clone(), FileCounters(counters));
-        let auth = client.auth(&encode(&credential));
+        let mut auth = client.auth(&encode(&credential));
+        if let Json::Array(fields) = &mut auth {
+            fields.push(Json::from("echo-v1"));
+        }
         let (to_worker, outbound) = mpsc::sync_channel(QUEUE_CAPACITY + CONTROL_RESERVE);
         let (inbound, to_service) = mpsc::sync_channel(QUEUE_CAPACITY);
         let alive = Arc::new(ChannelLease::new());
@@ -219,7 +260,7 @@ impl RelayTask {
             pair_ack: None,
             renewals: BTreeMap::new(),
             video: Arc::default(),
-            health: LinkHealth::default(),
+            health: LinkHealth::new(),
         })
     }
 
@@ -257,11 +298,58 @@ impl RelayTask {
                     Json::Int(ttl as i64),
                 ]))
             {
+                self.health.expected = Some(slot.clone());
                 self.health.probing = Some(std::time::Instant::now());
                 self.health.record("route_probe", 0);
                 break;
             }
         }
+    }
+
+    pub fn heartbeat(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) -> bool {
+        if !self.client.is_ready() || self.health.last_probe.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return true;
+        }
+        self.health.last_probe = Some(std::time::Instant::now());
+        if !self.health.echo {
+            self.probe_route(mobile, now);
+            return !self.probe_expired();
+        }
+        if self.health.probing.is_some() {
+            self.health.missed += 1;
+            if self.health.missed >= 3 {
+                self.health.record("echo_timeout", 6000);
+                return false;
+            }
+        }
+        let Ok(bytes) = crate::relay_client::entropy::<16>() else { return false };
+        let nonce = crate::relay_client::encode(&bytes);
+        self.health.expected = Some(nonce.clone());
+        self.health.probing = self.health.last_probe;
+        self.send(Json::Array(vec![Json::from("echo"), Json::from(nonce)]))
+    }
+
+    pub fn heartbeat_reply(&mut self, op: Option<&str>, value: Option<&str>) -> bool {
+        if op == Some("echo-v1") {
+            self.health.echo = true;
+            self.health.probing = None;
+            self.health.expected = None;
+            return true;
+        }
+        if op == Some("bound") {
+            if let Some(started) = self.health.started.take() {
+                self.health.record("rebound", started.elapsed().as_millis() as u64);
+            }
+        }
+        let echo = op == Some("echoed");
+        if (echo && self.health.echo || op == Some("bound") && !self.health.echo)
+            && value.is_some() && value == self.health.expected.as_deref() {
+            self.health.expected = None;
+            self.health.missed = 0;
+            self.health.last_echo = Some(std::time::Instant::now());
+            self.observed_reply();
+        }
+        echo
     }
 
     pub fn observed_reply(&mut self) {
@@ -392,6 +480,7 @@ impl Drop for WorkerAlive {
 }
 impl Drop for RelayTask {
     fn drop(&mut self) {
+        self.health.record("link_closed", 0);
         self.alive.revoke();
     }
 }
@@ -833,7 +922,8 @@ fn websocket_request_on(
     proxy::send(route, UPGRADE_BUDGET, |route, budget| {
         let started = std::time::Instant::now();
         let tunnel = if request_flags & SECURE != 0 || route.curl_proxy().is_some() {
-            ConnectTunnel::prepare(route, host, port, budget)?
+            ConnectTunnel::prepare(route, host, port, budget)
+                .map_err(|(err, retry)| (err, retry && route.mode == proxy::Mode::Auto))?
         } else {
             None
         };
@@ -1119,25 +1209,17 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_socks_proxy_falls_back_for_both_transports() {
+    fn unavailable_explicit_socks_proxy_never_bypasses_for_either_transport() {
         for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
-            let route =
-                Route::test_proxy(&format!("socks5h://{}", unavailable.local_addr().unwrap()));
+            let route = Route::test_proxy(&format!("socks5h://{}", unavailable.local_addr().unwrap()));
             drop(unavailable);
             let port = listener.local_addr().unwrap().port();
-            std::thread::scope(|scope| {
-                scope.spawn(move || {
-                    let mut peer = accept_test(listener);
-                    let head = read_head(&mut peer);
-                    assert!(head.starts_with(&format!("GET {path} ")), "{head:?}");
-                    accept_upgrade(&mut peer, &head);
-                });
-                let _request = websocket_request_on(route, "127.0.0.1", port, path, flags, 0)
-                    .unwrap_or_else(|error| panic!("SOCKS proxy for {path}: {error}"));
-                assert_eq!(proxy::take_mode(), Some(proxy::Mode::Fallback));
-            });
+            assert!(websocket_request_on(route, "127.0.0.1", port, path, flags, 0).is_err());
+            assert_eq!(proxy::take_mode(), Some(proxy::Mode::Env));
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         }
     }
 
@@ -1166,7 +1248,7 @@ mod tests {
     }
 
     #[test]
-    fn secure_websocket_falls_back_only_when_connect_does_not_answer() {
+    fn secure_websocket_preserves_explicit_proxy_even_when_connect_does_not_answer() {
         for answered in [false, true] {
             for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1191,11 +1273,7 @@ mod tests {
                     assert!(result.is_err());
                     assert_eq!(
                         proxy::take_mode(),
-                        Some(if answered {
-                            proxy::Mode::Env
-                        } else {
-                            proxy::Mode::Fallback
-                        })
+                        Some(proxy::Mode::Env)
                     );
                 });
             }
@@ -1362,5 +1440,15 @@ fn route_probe_is_single_shot_and_does_not_extend_slots() {
     for _ in 0..200 {
         link.health.record("host_reply", 1);
     }
-    assert_eq!(link.health.events.len(), 128);
+    let events = LINK_EVENTS.lock().unwrap();
+    assert_eq!(events.iter().filter(|event| event.generation == link.health.generation).count(), 202);
+    drop(events);
+    link.health.echo = true;
+    link.health.expected = Some("current".into());
+    link.health.missed = 2;
+    assert!(link.heartbeat_reply(Some("echoed"), Some("old")));
+    assert!(!link.heartbeat_reply(Some("bound"), Some("current")));
+    assert_eq!(link.health.missed, 2);
+    assert!(link.heartbeat_reply(Some("echoed"), Some("current")));
+    assert_eq!(link.health.missed, 0);
 }

@@ -910,6 +910,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
     let balance = work.fresh_zero_round.is_none()
         && work.trigger.is_none()
         && work.settings.bool_at("balance_quota") == Some(true)
+        && source.relay_plan() == "pro"
         && source.relay_exhaustion().is_empty()
         && source.paid_target(now as f64);
     let exhaustion = if balance {
@@ -1055,6 +1056,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         .enumerate()
         .map(|(index, email)| trace[email].summary(index, email == &to))
         .collect();
+    timing.automatic_source(balance, &quotas[0]);
     timing.candidate_selected(rows, picked == Some(to.as_str()));
     Some(Plan {
         balance,

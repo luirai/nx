@@ -461,6 +461,8 @@ pub struct Service {
     relay_task: Option<crate::relay_winhttp::RelayTask>,
     #[cfg(windows)]
     relay_retry_at: Option<std::time::Instant>,
+    #[cfg(windows)]
+    relay_failures: usize,
     ports: Ports,
     revision: u64,
     settings: Json,
@@ -837,6 +839,8 @@ impl Service {
             relay_task: None,
             #[cfg(windows)]
             relay_retry_at: None,
+            #[cfg(windows)]
+            relay_failures: 0,
             revision: 0,
             settings,
             view: "home".to_owned(),
@@ -2203,8 +2207,7 @@ impl Service {
             .attach_relay(origin, identity.host, identity.secret)
             .is_err()
         {
-            self.relay_retry_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            self.schedule_relay_retry();
         }
     }
 
@@ -2395,6 +2398,13 @@ impl Service {
     }
 
     #[cfg(windows)]
+    fn schedule_relay_retry(&mut self) {
+        let ms = [0, 500, 1000, 2000][self.relay_failures.min(3)];
+        self.relay_failures = self.relay_failures.saturating_add(1);
+        self.relay_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    }
+
+    #[cfg(windows)]
     fn poll_relay(
         &mut self,
         mobile: &mut crate::mobile_http::Mobile,
@@ -2402,7 +2412,6 @@ impl Service {
         unlocked: bool,
         identity_changed: bool,
     ) {
-        let retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let mut routes = [None, None];
         if self.auto_path {
             for listener in &self.mobile_listeners {
@@ -2435,7 +2444,7 @@ impl Service {
             if self.mobile_pair.as_ref().and_then(|row| row.str_at("mode")) == Some("relay") {
                 self.mobile_pair = None;
             }
-            self.relay_retry_at = retry_at;
+            self.schedule_relay_retry();
             return;
         }
         link.client.unlocked(unlocked);
@@ -2451,26 +2460,29 @@ impl Service {
             if self.direct_session.is_none() {
                 link.client.disconnect(mobile);
             }
-            self.relay_retry_at = retry_at;
+            self.schedule_relay_retry();
             return;
         }
         link.client.set_routes(routes);
         for _ in 0..8 {
             let Some(record) = link.receive() else { break };
-            link.observed_reply();
             let values = record.as_array().unwrap_or_default();
             let op = values.first().and_then(Json::as_str);
+            if link.heartbeat_reply(op, values.get(1).and_then(Json::as_str)) {
+                continue;
+            }
             if op == Some("ready") {
                 if link.client.ready(&record).is_err() || !link.restore_devices(mobile, now) {
                     if self.direct_session.is_none() {
                         link.client.disconnect(mobile);
                     }
-                    self.relay_retry_at = retry_at;
+                    self.schedule_relay_retry();
                     return;
                 }
                 continue;
             }
             if op == Some("bound") {
+                self.relay_failures = 0;
                 let name = values.get(1).and_then(Json::as_str);
                 if link.pair_ack.as_ref().is_some_and(|(slot, _)| {
                     Some(slot.as_str()) == name && mobile.awaiting_relay(slot, now)
@@ -2484,7 +2496,7 @@ impl Service {
                         if self.direct_session.is_none() {
                             link.client.disconnect(mobile);
                         }
-                        self.relay_retry_at = retry_at;
+                        self.schedule_relay_retry();
                         return;
                     }
                 }
@@ -2492,7 +2504,7 @@ impl Service {
                     if self.direct_session.is_none() {
                         link.client.disconnect(mobile);
                     }
-                    self.relay_retry_at = retry_at;
+                    self.schedule_relay_retry();
                     return;
                 }
             }
@@ -2500,13 +2512,13 @@ impl Service {
         if self.direct_session.is_none() {
             self.direct_session = link.client.promote();
         }
-        if !link.probe_expired() && link.sync_slots(mobile, now) && link.poll_media() {
+        if link.heartbeat(mobile, now) && link.sync_slots(mobile, now) && link.poll_media() {
             self.relay_task = Some(link);
         } else {
             if self.direct_session.is_none() {
                 link.client.disconnect(mobile);
             }
-            self.relay_retry_at = retry_at;
+            self.schedule_relay_retry();
         }
     }
     pub fn revoke_mobile_control(&mut self) {
@@ -4413,6 +4425,12 @@ impl Service {
             ]);
         }
         let accepted = self.begin_operation("switch", Some(operation_source));
+        #[cfg(windows)]
+        if request.kind == account_switch::SwitchKind::Manual && request.timing.is_none() {
+            let timing = crate::switch_timing::SwitchTiming::new(store.data_dir());
+            timing.manual_trigger();
+            request.timing = Some(timing);
+        }
         let blur = self.blur_leases.acquire(BlurReason::Switch);
         let operation_id = accepted.str_at("operation_id").unwrap_or("").to_owned();
         let start_revision = self.revision();

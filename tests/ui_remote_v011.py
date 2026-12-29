@@ -515,7 +515,7 @@ def shortcut_rail(browser):
         assert abs(rail['rail']['y'] - rail['keys']['y']) < 1, rail
         assert 0 <= rail['keys']['x'] - (rail['rail']['x'] + rail['rail']['width']) <= 8, rail
         assert rail['rail']['width'] > 190, rail
-        assert abs(rail['rail']['x'] - rail['files']['x']) < .5, rail
+        assert abs(rail['rail']['x'] - (rail['files']['x']-(44-rail['files']['width'])/2)) < .5, rail
         assert rail['filesOpacity'] == '0' and rail['mouthOpacity'] == '0', rail
         assert rail['seamExpanded'] == 'true', rail
         assert rail['keysCount'] >= 7 and rail['touchAction'] == 'pan-x', rail
@@ -586,7 +586,7 @@ def tray_index(browser):
         assert page.locator('#choices .tray-row').count() == 2
         assert page.locator('#choices .win-row').evaluate_all(
             "rows => rows.slice(-2).every(r => r.classList.contains('tray-row'))")
-        assert page.locator('#fullApps .full-app[data-target^="tray:"]').count() == 0
+        assert page.locator('#fullApps .full-app[data-target^="tray:"]').count() == len(tray)
         page.locator('#filmstripTray .window-find').tap()
         page.wait_for_timeout(420)
         page.locator('#windowSearch').fill('微信')
@@ -803,19 +803,21 @@ def landscape_composer_notice(browser):
         page.wait_for_timeout(320)
         page.locator('#keyboard').tap()
         page.wait_for_timeout(420)
-        motion = page.evaluate('''() => {
-          deliver({type:'hostNotification',id:'ls-2',app:'Orca',body:'任务已完成',windowId:'editor'});
-          const mid = n => {const r=n.getBoundingClientRect();return r.left+r.width/2};
-          const anims=island.getAnimations(), flight=anims[0];
+        page.evaluate("deliver({type:'hostNotification',id:'ls-2',app:'Orca',body:'任务已完成',windowId:'editor'})")
+        page.wait_for_function('()=>islandShape.getAnimations().length>0')
+        motion=page.evaluate('''() => {
+          const flight=islandShape.getAnimations()[0];
           flight.pause();
-          const samples=[0,50,180,320].map(ms=>{flight.currentTime=ms;return mid(dynamicPill)});
-          flight.currentTime=0;
-          flight.play();
-          return {samples, count:anims.length, seam:mid(split), center:mid(stage)};
+          const samples=[0,50,180,360].map(ms=>{
+            flight.currentTime=ms;
+            const b=islandShape.getBoundingClientRect(),s=stage.getBoundingClientRect();
+            return [b.width,(b.left+b.right-s.left-s.right)/2];
+          });
+          flight.finish();
+          return samples;
         }''')
-        start, moving, settling, end = motion['samples']
-        assert motion['count'] == 1 and abs(start-motion['seam']) < .5, motion
-        assert start > moving > settling and abs(end-motion['center']) < .5, motion
+        assert all(abs(delta)<.5 for _,delta in motion),motion
+        assert motion[0][0]==23 and motion[-1][0]>motion[0][0],motion
         page.wait_for_timeout(480)
         host = page.evaluate('''() => {
           const r = s => document.querySelector(s).getBoundingClientRect();

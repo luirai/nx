@@ -305,6 +305,7 @@ class StorageTests(Fixture):
 
 class TransactionTests(Fixture):
     def test_snapshot_switch_keeps_remote_but_login_flows_revoke_before_work(self):
+        self.paths.ps1.touch()
         remote = self.service.remote
         remote.bridge.status()
         remote.grant = grant = Mock()
@@ -1585,7 +1586,7 @@ class LocationSetupTests(unittest.TestCase):
             self.assertTrue(self.service.install_location(str(target))['ok'])
             self.wait()
         self.assertEqual((target / 'ChatGPTnx.exe').read_bytes(), b'other-program')
-        self.assertIn('已有 ChatGPTnx', self.service.last_error['message'])
+        self.assertIn('已有 nx', self.service.last_error['message'])
         schedule.assert_not_called()
         finish.assert_not_called()
 

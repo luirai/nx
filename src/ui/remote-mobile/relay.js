@@ -265,7 +265,7 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
       body: data ? body : undefined,
     });
     signal?.throwIfAborted();
-    if (r.status === 503) throw Object.assign(Error('电脑暂时离线'), { status: 503 });
+    if (r.status === 503) throw Object.assign(Error('连接暂未恢复'), { status: 503, offline:r.headers.get('X-NX-Status')==='host_offline' });
     const authorization = r.headers.get('X-NX-Authorization');
     if (r.status === 403 && ['revoked', 'expired'].includes(authorization)) {
       if (path === 'session') forgetGrant(credentials);

@@ -56,10 +56,16 @@ PROBE = """() => {
   });
   observe('translate',(x,y)=>{
     if(!document.querySelector('#ambience :is([data-value=rain],[data-value=snow])[aria-checked=true]'))return;
-    const edge=Math.max(stage.getBoundingClientRect().top,plane.getBoundingClientRect().top);
-    if(Math.abs(y-edge)<.01){stats.upper++;return}
-    const dx=Math.max(0,r-x,x-w+r),roof=top+r-Math.sqrt(Math.max(0,r*r-dx*dx));
-    if(Math.abs(y-roof)>.02){
+    const planeBox=plane.getBoundingClientRect(),edge=planeBox.top;
+    const pad=document.querySelector('#ambience [aria-checked=true]').dataset.value==='rain'?.55:1;
+    const distance=(left,top,right,bottom,radius)=>{
+      const dx=Math.max(left+radius-x,0,x-right+radius);
+      const dy=Math.max(top+radius-y,0,y-bottom+radius);
+      return Math.hypot(dx,dy)-radius;
+    };
+    if(Math.abs(distance(planeBox.left,edge,planeBox.right,planeBox.bottom,5)-pad)<.03){stats.upper++;return}
+    const roof=distance(0,top,w,top+10000,r);
+    if(Math.abs(roof-pad)>.03){
       stats.leaks++;
       stats.firstLeak??={x,y,roof,top,r,w,edge,plane:plane.getBoundingClientRect().toJSON(),stage:stage.getBoundingClientRect().toJSON(),mode:document.querySelector("#ambience [aria-checked=true]").dataset.value};
     }

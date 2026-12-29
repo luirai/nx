@@ -10,7 +10,7 @@ window.NXDemo = (() => {
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
     preferred_mode:'wifi',auto_path:true,private:null,relay_url:'',registration:'',
     routes:{relay:'relay_empty',tailscale:'unavailable',wifi:'ready'},
-    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],tray:false,trayApps:[],elevated:false},
+    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],tray:true,trayConfigured:true,trayApps:[],elevated:false},
     devices:[{id:'pad',write:false,ledger:true,name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
              {id:'phone',write:true,ledger:true,name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
   let holdExpiredPair = false;
@@ -95,7 +95,7 @@ window.NXDemo = (() => {
     const remain=30-moment%30;
     return {code:String(100000+(Math.floor(moment/30)+offset)%900000),remain,code_expires_at:moment+remain};
   }
-  const nextVersion=()=>{if(window.NX_CONFIG.version==="2.4.6")return "0.1.3";const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
+  const nextVersion=()=>{if(window.NX_CONFIG.version==="2.4.6")return "0.1.4";const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
   function isolated(kind,email,phase='waiting',message='等待登录'){
     state.login={mode:'isolated',kind,email,phase};
     state.login_progress={status:phase,message};

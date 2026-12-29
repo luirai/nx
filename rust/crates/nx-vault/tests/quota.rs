@@ -268,7 +268,7 @@ fn pool_tracks_bottleneck_in_both_directions() {
         plus.windows[1].used = 50.;
     }
     assert_eq!(choose(&pool, None), Some(0));
-    assert!(balance_target(&pool[1], &lite, 1000., None));
+    assert!(!balance_target(&pool[1], &lite, 1000., None));
     pool[0].paused = true;
     assert_eq!(choose(&pool, Some("lite")), Some(1));
     let pro = account("pro", "pro", 35., 0., 2000., 990.);
@@ -506,4 +506,24 @@ fn next_relay_reset_uses_earliest_fully_reset_account() {
         next_relay_reset_at(&[first, second], &excluded, now),
         Some(1_500.0)
     );
+}
+
+#[test]
+fn only_pro_balances_and_plus_waits_for_exhaustion() {
+    let next = account("next", "plus", 0., 0., 2000., 990.);
+    for remaining in [84., 81., 61., 51., 1.] {
+        let source = account("source", "plus", 100. - remaining, 0., 2000., 990.);
+        assert!(!balance_target(&source, &next, 1000., None));
+        assert!(source.relay_exhaustion().is_empty());
+    }
+    for (five, week) in [(100., 0.), (0., 100.)] {
+        let source = account("source", "plus", five, week, 2000., 990.);
+        assert_eq!(source.relay_exhaustion().len(), 1);
+    }
+    for plan in ["pro", "prolite"] {
+        for gap in [9., 10.] {
+            let source = account("source", plan, gap, 0., 2000., 990.);
+            assert_eq!(balance_target(&source, &next, 1000., None), gap == 10.);
+        }
+    }
 }

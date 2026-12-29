@@ -93,7 +93,7 @@ test('mobile entry and versioned scripts work without microphone or worker acces
     assert.equal(manifest.code, 200);
     assert.match(manifest.headers['content-type'], /^application\/manifest\+json/);
     const data = JSON.parse(manifest.body);
-    assert.equal(data.name, 'ChatGPTnx');
+    assert.equal(data.name, 'nx');
     assert.equal(data.start_url, entry);
     assert.equal(data.scope, entry);
   }
