@@ -185,7 +185,12 @@ pub trait MediaBackend: Send + Sync {
     fn elevated_target(&self, _: WindowId) -> bool {
         false
     }
-    fn valid_scene(&self, _: WindowId, _: Proof) -> bool { true }
+    fn pin_scene(&self, _: Proof) -> bool {
+        false
+    }
+    fn valid_scene(&self, _: WindowId, _: Proof) -> bool {
+        true
+    }
     fn clear_focus(&self) {}
     fn physical_input(&self) -> bool {
         false
@@ -471,7 +476,77 @@ struct Activation {
     reset_at: Option<u64>,
 }
 
+#[derive(Default)]
+struct SessionAuthority {
+    session_rev: u64,
+    negotiated: bool,
+    lease_rev: u64,
+    target_rev: u64,
+    scene_rev: u64,
+}
+#[derive(Default)]
+struct TargetBinding {
+    // This baseline is independent of transport queues and their history.
+    baseline: Option<Proof>,
+    grant: Option<Json>,
+    wheel: Option<WheelSample>,
+    held_until: Option<u64>,
+}
+#[derive(Default)]
+struct MediaDelivery {
+    stream_rev: u64,
+    timeouts: u64,
+}
+#[derive(Clone, Copy)]
+struct WheelSample {
+    gesture: u64,
+    direction: u64,
+    sample: u64,
+    total: i64,
+    horizontal: bool,
+}
+impl WheelSample {
+    fn read(m: &Json) -> io::Result<Self> {
+        Ok(Self {
+            gesture: number(m, "gestureId")?,
+            direction: number(m, "directionRev")?,
+            sample: number(m, "sampleSeq")?,
+            total: m.int_at("signedTotal").ok_or(ErrorKind::InvalidData)?,
+            horizontal: m.str_at("axis") == Some("horizontal"),
+        })
+    }
+    fn delta(self, last: Option<Self>) -> io::Result<i64> {
+        let mut previous = 0;
+        if let Some(old) = last {
+            if (self.gesture, self.direction, self.sample)
+                <= (old.gesture, old.direction, old.sample)
+            {
+                return Ok(0);
+            }
+            if self.gesture == old.gesture {
+                if self.horizontal != old.horizontal {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                if self.direction == old.direction {
+                    if self.total.signum() != old.total.signum()
+                        || self.total.unsigned_abs() < old.total.unsigned_abs()
+                    {
+                        return Ok(0);
+                    }
+                    previous = old.total;
+                }
+            }
+        }
+        self.total
+            .checked_sub(previous)
+            .filter(|v| v.unsigned_abs() <= 3840)
+            .ok_or(ErrorKind::InvalidData.into())
+    }
+}
+
 struct Active {
+    binding: TargetBinding,
+    delivery: MediaDelivery,
     #[cfg(windows)]
     panel_action: Option<panel::Pending>,
     local_pointer: bool,
@@ -548,7 +623,8 @@ impl Active {
             .into_iter()
             .flatten()
             .any(|(proof, sampled)| {
-                seq.is_none_or(|seq| seq == proof.seq || self.media_epoch != 0 && self.recent_paints.contains(&seq))
+                    seq.is_none_or(|seq| seq == proof.seq || self.media_epoch != 0 &&
+                        (self.recent_paints.contains(&seq)||self.binding.baseline.is_some_and(|base|base.seq==seq)))
                     && proof.seq > self.blocked_through
                     && !self.visual_only.contains(&proof)
                     && self
@@ -561,6 +637,7 @@ impl Active {
     }
 
     fn mark_input_paused(&mut self, reason: &'static str) {
+        self.binding = TargetBinding::default();
         self.activation = None;
         self.local_takeover |= self.phone && reason == "local_input";
         self.input_paused = Some(reason);
@@ -604,14 +681,27 @@ impl Active {
             receipt.set("resizeWidth", Json::Int(w.into()));
             receipt.set("resizeHeight", Json::Int(h.into()));
         }
+        #[cfg(windows)]
+        if let Some(limits) = nx_win::in_process::controls::resize_limits(self.window) {
+            for (name, value) in ["minWidth", "minHeight", "maxWidth", "maxHeight"]
+                .into_iter()
+                .zip(limits)
+            {
+                receipt.set(name, Json::Int(value.into()));
+            }
+        }
         backend.clear_focus();
         self.owner_claim = receipt.int_at("claim_id").map(|id| id as u64);
         if let Some((paint, _)) = self.presented {
             receipt.set("presentedFrameId", Json::Int(paint.seq as i64));
+            if let Some(base) = self.binding.baseline {
+                receipt.set("baseFrame", Json::Int(base.seq as i64));
+            }
         }
         receipt.set("capture_reset", Json::Int(self.capture_reset as i64));
         self.last_claim = self.owner_claim;
         self.next_lease += 1;
+        self.binding.wheel = None;
         self.local_takeover = false;
         self.input_paused = None;
         let lease = format!("{}-{}", self.proof.session_epoch, self.next_lease);
@@ -623,6 +713,7 @@ impl Active {
         receipt.set("inputReady", true.into());
         receipt.set("inputAck", "lease-v1".into());
         self.sample_pointer(backend, &mut receipt);
+        self.binding.grant = Some(receipt.clone());
         receipt
     }
 
@@ -773,6 +864,7 @@ struct TargetStatus {
 }
 
 struct State {
+    authority: SessionAuthority,
     continuity: Arc<crate::remote_continuity::Continuity>,
     #[cfg(windows)]
     elevation_owner: Option<String>,
@@ -909,7 +1001,11 @@ impl State {
         self.health.reset(&());
         self.delivery_generation.invalidate();
         self.backend.clear_focus();
+        self.authority.target_rev += 1;
+        self.authority.scene_rev += 1;
         self.active = Some(Active {
+            binding: Default::default(),
+            delivery: Default::default(),
             #[cfg(windows)]
             panel_action: None,
             local_pointer,
@@ -1026,20 +1122,27 @@ impl State {
             return Err(denied.into());
         }
         let control = control.clone();
-        let frames = self.frames.clone().ok_or(denied)?;
         self.check_deadline(self.now())?;
+        let frames = self.frames.clone();
         let result = control.while_live(|| {
-            frames.while_live(|| {
-                if self.paused() || !(self.desktop_available)() {
-                    return Err(denied.into());
-                }
+            if self.paused() || !(self.desktop_available)() {
+                return Err(denied.into());
+            }
+            if self.authority.negotiated {
                 execute(self, self.now())
-            })
+            } else {
+                frames
+                    .as_ref()
+                    .ok_or(denied)?
+                    .while_live(|| execute(self, self.now()))
+            }
         });
         if !control.live() || !self.media.active() {
             self.stop();
-            frames.revoke();
-        } else if !frames.live() {
+            if let Some(frames) = frames {
+                frames.revoke()
+            }
+        } else if frames.is_some_and(|f| !f.live()) {
             self.end_frames(self.now());
         }
         result
@@ -1077,7 +1180,8 @@ impl State {
         }
         self.retire_parked_capture(now);
         self.viewer.visibility_seq = Some(seq);
-        self.viewer.deadline = (!paused).then_some(now + VISIBILITY_LEASE_US);
+        self.viewer.deadline =
+            (!paused && !self.authority.negotiated).then_some(now + VISIBILITY_LEASE_US);
         self.set_viewer_paused(paused, now);
     }
 
@@ -1103,6 +1207,19 @@ impl State {
                 .as_ref()
                 .is_some_and(|active| active.resume.is_some() || active.media_epoch != 0)
         {
+            if self.authority.negotiated
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.claimable_frame(None, now))
+            {
+                self.drop_pending_media(now, false);
+                let active = self.active.as_mut().unwrap();
+                active.resume = Some(ResumeMedia::Route);
+                active.proof.seq += 1;
+                active.discarded_through = active.proof.seq - 1;
+                return;
+            }
             self.suspend_media("media_paused", now);
             let active = self.active.as_mut().unwrap();
             active.route_park_until.get_or_insert(now + VISIBILITY_GRACE_US);
@@ -1133,6 +1250,13 @@ impl State {
             self.set_viewer_paused(true, now);
         }
         self.retire_parked_capture(now);
+        if self.authority.negotiated
+            && self.active.as_ref().is_some_and(|a| {
+                a.gesture.is_some() && a.binding.held_until.is_some_and(|deadline| now >= deadline)
+            })
+        {
+            self.pause_input("stale_frame");
+        }
         let Some(active) = &mut self.active else {
             return;
         };
@@ -1403,10 +1527,11 @@ impl State {
             && !self.viewer.view_only
             && status.reason == "ready"
             && pause_reason.is_none()
-            && self.frames.as_ref().is_some_and(|lease| lease.live())
+            && (self.authority.negotiated
+                || self.frames.as_ref().is_some_and(|lease| lease.live()))
             && self.active.as_ref().is_some_and(|active| {
                 active.activation.is_none()
-                    && active.resume != Some(ResumeMedia::Route)
+                    && (self.authority.negotiated || active.resume != Some(ResumeMedia::Route))
                     && active.claimable_frame(None, now)
             });
         // The phone clears its lease on a not-ready status. Retire the host
@@ -1438,13 +1563,44 @@ impl State {
                 }
             }
         }
-        if self.status.as_ref() != Some(&status) || self.status_authority != (authority.clone(), pause_reason) {
+        if self.status.as_ref() != Some(&status)
+            || self.status_authority != (authority.clone(), pause_reason)
+        {
+            if self.status_authority.0 != authority {
+                self.authority.lease_rev += 1;
+            }
             self.status_seq += 1;
             self.status = Some(status.clone());
             self.status_authority = (authority.clone(), pause_reason);
             self.record("status", pause_reason.unwrap_or(status.reason), reply.int_at("claim_id"));
         }
         reply.set("hostInstanceId", self.host_instance.as_str().into());
+        if self.authority.negotiated {
+            let a = &self.authority;
+            for (key, n) in [
+                ("sessionRev", a.session_rev),
+                ("ownerRev", a.session_rev),
+                ("targetRev", a.target_rev),
+                ("sceneRev", a.scene_rev),
+                ("leaseRev", a.lease_rev),
+                (
+                    "visibilitySeq",
+                    self.viewer.visibility_seq.unwrap_or_default(),
+                ),
+            ] {
+                reply.set(key, Json::Int(n as i64));
+            }
+            if let Some(active) = &self.active {
+                reply.set("streamRev", Json::Int(active.delivery.stream_rev as i64));
+                reply.set(
+                    "deliveryTimeouts",
+                    Json::Int(active.delivery.timeouts as i64),
+                );
+                if let Some(base) = active.binding.baseline {
+                    reply.set("baseFrame", Json::Int(base.seq as i64));
+                }
+            }
+        }
         reply.set("statusSeq", Json::Int(self.status_seq as i64));
         reply.set("targetState", status.reason.into());
         reply.set(
@@ -1712,7 +1868,7 @@ impl State {
             active.activation = Some(Activation {
                 receipt,
                 restoring: false,
-                reset_at: Some(now.saturating_add(200_000)),
+                reset_at: (!self.authority.negotiated).then_some(now.saturating_add(200_000)),
                 deadline: now.saturating_add(3_000_000),
             });
             return Ok(None);
@@ -1835,11 +1991,20 @@ impl State {
         if active.media_epoch != 0 && number(message, "media_epoch")? != active.media_epoch {
             return Err(denied.into());
         }
+        let stale_scene = self.authority.negotiated
+            && message
+                .int_at("sceneRev")
+                .is_some_and(|v| v != self.authority.scene_rev as i64);
         let owns_lease = active
             .lease
             .as_deref()
             .is_some_and(|id| message.str_at("leaseId") == Some(id));
         let mut receipt = active.input_receipt();
+        if self.authority.negotiated {
+            receipt.set("sceneRev", Json::Int(self.authority.scene_rev as i64));
+            receipt.set("targetRev", Json::Int(self.authority.target_rev as i64));
+            receipt.set("sessionRev", Json::Int(self.authority.session_rev as i64));
+        }
         if let Some(id) = message.int_at("claim_id") {
             receipt.set("claim_id", Json::Int(id));
         }
@@ -1911,6 +2076,16 @@ impl State {
             active.gesture = None;
         } else {
             let seq = active.input_frame(message)?;
+            if stale_scene && kind == "acquire" {
+                return Ok(rejected(message, "invalid_binding"));
+            }
+            if kind == "acquire"
+                && self.authority.negotiated
+                && active.lease.is_some()
+                && active.owner_claim == Some(number(message, "claim_id")?)
+            {
+                return active.binding.grant.clone().ok_or(denied.into());
+            }
             if kind == "acquire" && active.lease.is_none() {
                 if active.activation.is_some() {
                     return Err(ErrorKind::WouldBlock.into());
@@ -1961,6 +2136,10 @@ impl State {
                 return Err(denied.into());
             }
             active.sequence = request;
+            if stale_scene {
+                // Consume the sequence, never execute against a changed scene.
+                return Ok(rejected(message, "stale_frame"));
+            }
             if active.presented_visual_only || (active.media_epoch != 0 && !active.claimable_frame(None, now)) {
                 self.pause_input("stale_frame");
                 receipt.set("type", "rejected".into());
@@ -1990,9 +2169,18 @@ impl State {
                 receipt.set("error", Json::from("focus_lost"));
                 return Ok(receipt);
             }
-            let proof = Proof {
-                seq,
-                ..active.proof
+            // Resolve a confirmed scene to its latest validated map. An input
+            // may race a refinement, but cannot cross a binding or protection fence.
+            let proof = if self.authority.negotiated {
+                if !active.claimable_frame(Some(seq), now) {
+                    return Ok(rejected(message, "stale_frame"));
+                }
+                active.presented.ok_or(denied)?.0
+            } else {
+                Proof {
+                    seq,
+                    ..active.proof
+                }
             };
             #[cfg(windows)]
             if matches!(kind, "resize_window" | "clipboard_read") && active.gesture.is_none() {
@@ -2006,6 +2194,9 @@ impl State {
                         Ok([width, height]) => {
                             receipt.set("width", Json::Int(width.into()));
                             receipt.set("height", Json::Int(height.into()));
+                            self.authority.scene_rev += 1;
+                            receipt.set("resizeWidth", Json::Int(width.into()));
+                            receipt.set("resizeHeight", Json::Int(height.into()));
                             active.capture_reset = active.capture_reset.saturating_add(1);
                             active.recent_paints.clear();
                             self.suspend_media("capture_wait", now);
@@ -2038,6 +2229,7 @@ impl State {
                 }
                 phone_button(message.str_at("button"))?;
                 active.gesture = Some(token.into());
+                active.binding.held_until = Some(now + 3_000_000);
                 receipt.set("gestureId", Json::from(token));
             } else if let Some(token) = &active.gesture {
                 let edge_scroll = kind == "wheel"
@@ -2050,7 +2242,39 @@ impl State {
             if kind != "move" {
                 self.backend.clear_focus();
             }
-            let result = phone_events(message).and_then(|events| {
+            let cumulative = if kind == "wheel" && message.contains_key("signedTotal") {
+                let sample = WheelSample::read(message)?;
+                let delta = sample.delta(active.binding.wheel)?;
+                if delta == 0 {
+                    receipt.set("seq", Json::Int(request as i64));
+                    receipt.set("type", "ack".into());
+                    return Ok(receipt);
+                }
+                Some((sample, delta))
+            } else {
+                None
+            };
+            let mut normalized;
+            let packet = if let Some((_, delta)) = cumulative {
+                normalized = message.clone();
+                normalized.set("wheelDelta", Json::Int(delta.clamp(-480, 480)));
+                &normalized
+            } else {
+                message
+            };
+            let result = phone_events(packet).and_then(|mut events| {
+                if let Some((sample, delta)) = cumulative {
+                    let mut tail = delta - delta.clamp(-480, 480);
+                    while tail != 0 {
+                        let step = tail.clamp(-480, 480) as i16;
+                        events.push(if sample.horizontal {
+                            Event::HorizontalWheel(step)
+                        } else {
+                            Event::Wheel(step)
+                        });
+                        tail -= i64::from(step);
+                    }
+                }
                 let point = match events.as_slice() {
                     [Event::Move { x, y }, Event::Click(0)]
                         if active.media_epoch != 0
@@ -2068,10 +2292,11 @@ impl State {
                         .control
                         .as_ref()
                         .is_none_or(|(_, lease)| lease.revoking.load(Ordering::Acquire))
-                        || self
-                            .frames
-                            .as_ref()
-                            .is_none_or(|lease| lease.revoking.load(Ordering::Acquire))
+                        || !self.authority.negotiated
+                            && self
+                                .frames
+                                .as_ref()
+                                .is_none_or(|lease| lease.revoking.load(Ordering::Acquire))
                         || self.closing.load(Ordering::Acquire)
                         || self.pause.load(Ordering::Acquire)
                         || !(self.desktop_available)()
@@ -2105,6 +2330,10 @@ impl State {
                         }
                         return Err(error);
                     }
+                }
+                // Commit totals only after all native events have succeeded.
+                if let Some((sample, _)) = cumulative {
+                    active.binding.wheel = Some(sample);
                 }
                 if let Some(point) = point {
                     self.backend.probe_edit(proof, request, point);
@@ -2227,7 +2456,13 @@ impl State {
                 self.worker_gate = Arc::default();
             }
             self.record("capture", "stalled", None);
-            self.suspend_media("capture_wait", now);
+            // Losing the worker cannot retire a pinned scene. The control
+            // probe still verifies the foreground and the native map.
+            if self.authority.negotiated {
+                self.delivery_timeout(now);
+            } else {
+                self.suspend_media("capture_wait", now);
+            }
             return Ok(());
         }
         let oldest = active.prior.front().map(|entry| entry.2).or(active.sent_at);
@@ -2247,10 +2482,24 @@ impl State {
                 }
                 return Err(ErrorKind::TimedOut.into());
             }
-            self.drop_pending_media(now, false);
-            self.pause_input("stale_frame");
+            self.delivery_timeout(now);
         }
         Ok(())
+    }
+
+    fn delivery_timeout(&mut self, now: u64) {
+        let keep = self.authority.negotiated
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.claimable_frame(None, now));
+        if let Some(a) = self.active.as_mut() {
+            a.delivery.timeouts += 1;
+        }
+        self.drop_pending_media(now, false);
+        if !keep {
+            self.pause_input("stale_frame");
+        }
     }
 
     fn drop_pending_media(&mut self, now: u64, finish_submitted: bool) {
@@ -2338,6 +2587,15 @@ impl State {
             } else if proof.seq > active.blocked_through
                 && active.input_resume_after.is_none_or(|floor| sampled >= floor)
             {
+                if self.authority.negotiated {
+                    if self.backend.pin_scene(proof) {
+                        self.authority.scene_rev += 1;
+                        self.status_seq += 1;
+                        active.binding.baseline = None;
+                        active.recent_paints.clear();
+                    }
+                    active.binding.baseline.get_or_insert(proof);
+                }
                 if active.recent_paints.len() == 64 {
                     active.recent_paints.pop_front();
                 }
@@ -2360,6 +2618,9 @@ impl State {
         let active = self.active.as_mut().unwrap();
         if let Some(claim) = active.activation.as_ref().and_then(|a| a.receipt.int_at("claim_id")) {
             active.owner_claim = Some(claim as u64);
+        }
+        if active.binding.baseline.is_some() {
+            self.authority.scene_rev += 1;
         }
         active.mark_input_paused(reason);
         if active.lease.take().is_some() || !active.phone {
@@ -2667,6 +2928,7 @@ impl MediaChannels {
                     .unwrap_or_else(|_| format!("{}-{:?}", std::process::id(), Instant::now())),
                 status: None,
                 status_authority: (None, None),
+                authority: Default::default(),
                 status_seq: 0,
                 diagnostics: Default::default(),
                 delivery_generation: delivery_generation.clone(),
@@ -2931,6 +3193,8 @@ impl MediaChannels {
             {
                 state.selected_window = None;
             }
+            state.authority.session_rev += 1;
+            state.authority.negotiated = false;
             state.viewer = Viewer::default();
             #[cfg(windows)]
             if state.native_clock && state.physical.is_none() {
@@ -3015,6 +3279,8 @@ impl Connection {
             .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
         {
             state.viewer.status_enabled = hello.str_at("continuity") == Some("v1");
+            state.authority.negotiated =
+                state.viewer.status_enabled && hello.str_at("authority") == Some("scene-v1");
             state.viewer.view_only = hello.bool_at("viewOnly") == Some(true);
             if let Some(seq) = hello
                 .int_at("visibilitySeq")
@@ -3172,6 +3438,7 @@ impl Connection {
             let proof = active.proof;
             let active = state.active.as_mut().unwrap();
             active.resume = Some(ResumeMedia::Frame);
+            active.delivery.stream_rev += 1;
             active.media_epoch = media_epoch;
             active.annex = annex;
             active.ordered = ordered;
@@ -3474,6 +3741,32 @@ impl Connection {
 
     fn handle_message(&self, message: &Json) -> io::Result<Option<Json>> {
         let kind = message.str_at("type").unwrap_or("");
+        if self.control && kind == "hold" {
+            let mut state = self.hub.lock();
+            if state.authority.negotiated && state.control_live(&self.lease) {
+                let now = state.now();
+                state.refresh_target(now);
+                if let Some(a) = state.active.as_mut().filter(|a| {
+                    a.lease.is_some()
+                        && a.gesture.is_some()
+                        && a.lease.as_deref() == message.str_at("leaseId")
+                        && a.gesture.as_deref() == message.str_at("gestureId")
+                }) {
+                    a.binding.held_until = Some(now + 3_000_000);
+                }
+            }
+            return Ok(None);
+        }
+        if self.control && kind == "presented" {
+            let mut claim = message.clone();
+            if !self.hub.lock().authority.negotiated
+                || number(message, "baseFrame")? != number(message, "frameId")?
+            {
+                return Ok(Some(rejected(message, "invalid_binding")));
+            }
+            claim.set("type", "acquire".into());
+            return self.handle_message(&claim);
+        }
         if self.control && kind == "wakeTrayApp" {
             let id = message
                 .str_at("id")
@@ -3517,6 +3810,16 @@ impl Connection {
                 return Ok(None);
             }
             active.last_recovery = Some(now);
+            if state.authority.negotiated
+                && state
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.claimable_frame(None, now))
+            {
+                state.drop_pending_media(now, false);
+                return Ok(None);
+            }
+            let active = state.active.as_mut().unwrap();
             if message.bool_at("reopen") == Some(true) {
                 active.capture_reset = active.capture_reset.saturating_add(1);
                 active.recent_paints.clear();
@@ -3653,6 +3956,9 @@ impl Connection {
             } else {
                 state.frames.as_ref()
             };
+            if self.control && state.authority.negotiated && state.frames.is_none() {
+                return Ok(None);
+            }
             if !owner.is_some_and(|lease| Arc::ptr_eq(lease, &self.lease)) || !state.permitted() {
                 return Err(ErrorKind::PermissionDenied.into());
             }
@@ -4130,8 +4436,7 @@ impl DeliveryPermit {
                 .is_none_or(|age| age > crate::remote_media::MAX_AGE_US)
             {
                 if active.media_epoch != 0 {
-                    state.drop_pending_media(now, false);
-                    state.pause_input("stale_frame");
+                    state.delivery_timeout(now);
                     return Err(ErrorKind::Interrupted.into());
                 }
                 return Err(ErrorKind::TimedOut.into());
@@ -4339,8 +4644,19 @@ struct Native {
 }
 
 #[cfg(windows)]
-type SceneHistory =
-    Arc<Mutex<std::collections::VecDeque<(Proof, nx_win::in_process::WindowScene)>>>;
+type SceneHistory = Arc<Mutex<SceneMaps>>;
+#[cfg(windows)]
+#[derive(Default)]
+struct SceneMaps {
+    recent: VecDeque<(Proof, nx_win::in_process::WindowScene)>,
+    pinned: Option<(Proof, nx_win::in_process::WindowScene)>,
+}
+#[cfg(windows)]
+impl SceneMaps {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &(Proof, nx_win::in_process::WindowScene)> {
+        self.recent.iter().chain(self.pinned.iter())
+    }
+}
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SharpFrame {
@@ -4428,6 +4744,20 @@ impl MediaBackend for Native {
         nx_win::Desktop::restore_window(target)
     }
 
+    fn pin_scene(&self, proof: Proof) -> bool {
+        let Ok(mut maps) = self.scenes.lock() else {
+            return true;
+        };
+        let Some(entry) = maps.recent.iter().rev().find(|(p, _)| *p == proof).cloned() else {
+            return true;
+        };
+        let changed = maps
+            .pinned
+            .as_ref()
+            .is_some_and(|(p, s)| p.session_epoch == proof.session_epoch && *s != entry.1);
+        maps.pinned = Some(entry);
+        changed
+    }
     fn valid_scene(&self, window: WindowId, proof: Proof) -> bool {
         let scene = self.scenes.lock().ok().and_then(|history|
             history.iter().rev().find(|(p, _)| *p == proof).map(|(_, scene)| scene.clone()));
@@ -4550,6 +4880,7 @@ impl NativePipeline {
                 .scenes
                 .lock()
                 .map_err(|_| ErrorKind::PermissionDenied)?;
+            let scenes = &mut scenes.recent;
             if scenes.back().is_some_and(|(p, _)| *p == proof) {
                 scenes.pop_back();
             }
@@ -6255,6 +6586,76 @@ mod tests {
             assert_eq!(pong.bool_at("inputReady"), Some(true));
             assert_eq!(pong.str_at("state"), Some("CONTROLLING"));
             assert_eq!(pong.get("inputPaused"), None);
+        }
+    }
+
+    #[test]
+    fn b1_wheel_totals_ignore_duplicates_and_retired_directions() {
+        let first = WheelSample {
+            gesture: 7,
+            direction: 1,
+            sample: 1,
+            total: 32,
+            horizontal: false,
+        };
+        let final_sample = WheelSample {
+            sample: 5,
+            total: 900,
+            ..first
+        };
+        let reverse = WheelSample {
+            direction: 2,
+            sample: 6,
+            total: -72,
+            ..first
+        };
+        assert_eq!(first.delta(None).unwrap(), 32);
+        assert_eq!(final_sample.delta(Some(first)).unwrap(), 868);
+        assert_eq!(final_sample.delta(Some(final_sample)).unwrap(), 0);
+        assert_eq!(reverse.delta(Some(final_sample)).unwrap(), -72);
+        assert_eq!(final_sample.delta(Some(reverse)).unwrap(), 0);
+    }
+
+    #[test]
+    fn b1_established_scene_survives_media_loss() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, frames, _) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        control.viewer_hello(&Json::object([
+            ("continuity", "v1".into()),
+            ("authority", "scene-v1".into()),
+        ]));
+        hub.lock().active.as_mut().unwrap().ordered = true;
+        let seq = paint_phone_sample(&hub, &control, 0, 0, false);
+        let mut claim = submit("acquire", generation, "");
+        claim.set("frameId", Json::Int(seq));
+        let grant = control.reply(&claim).unwrap().unwrap();
+        let lease = grant.str_at("leaseId").unwrap();
+        claim.set("type", "presented".into());
+        claim.set("baseFrame", Json::Int(seq));
+        assert_eq!(
+            control.reply(&claim).unwrap().unwrap().str_at("leaseId"),
+            Some(lease)
+        );
+        drop(frames);
+        for now in [60_000_000, 600_000_000] {
+            hub.lock().test_now = Some(now);
+            let status = control.reply(&response("ping")).unwrap().unwrap();
+            assert_eq!(status.bool_at("inputReady"), Some(true));
+            assert_eq!(
+                hub.lock().active.as_ref().unwrap().lease.as_deref(),
+                Some(lease)
+            );
+            let mut tap = submit("tap", generation, lease);
+            tap.set("seq", Json::Int(if now == 60_000_000 { 1 } else { 2 }));
+            tap.set("frameId", Json::Int(seq));
+            tap.set("value", "left".into());
+            tap.set("x", Json::Int(0));
+            tap.set("y", Json::Int(0));
+            assert_eq!(
+                control.reply(&tap).unwrap().unwrap().str_at("type"),
+                Some("ack")
+            );
         }
     }
 

@@ -26,6 +26,7 @@ struct Fake {
     denied: bool,
     stop_failed: bool,
     edit: bool,
+    timeout: bool,
     restarts: usize,
     stops: usize,
 }
@@ -69,6 +70,9 @@ impl Desktop for Fake {
     fn restart(&mut self, root: &Path, j: &Journal) -> Result<()> {
         j.old.verify(root)?;
         self.restarts += 1;
+        if self.timeout {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         Ok(())
     }
 }
@@ -174,6 +178,7 @@ impl Fixture {
             }],
             touched: 0,
             undo_failed: false,
+            restart_attempts: 0,
             staged: None,
         };
         private_write(&j.rescue(root), &fs::read(root.join(&j.old.name)).unwrap()).unwrap();
@@ -215,6 +220,68 @@ impl Fixture {
         for path in ["_data/proof", "snapshots/proof", "accounts.txt"] {
             assert_eq!(fs::read(root.join(path)).unwrap(), b"keep");
         }
+    }
+}
+
+#[test]
+fn b1_three_timeouts_do_not_bar_a_healthy_fourth_launch() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let (mut j, mut d) = f.prepare("nx.exe", identity("0.1.0", 2, 1), 2);
+    d.fail = true;
+    assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
+    d.timeout = true;
+    for attempt in 1..=3 {
+        assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RestartPending);
+        j = Journal::read(root).unwrap();
+        assert_eq!(d.restarts, attempt);
+        assert_eq!(j.touched, 0);
+        j.old.verify(root).unwrap();
+        assert_ne!(j.phase, Phase::RecoveryNeeded, "timeout {attempt}");
+    }
+    d.timeout = false;
+    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RolledBack);
+    assert_eq!(d.restarts, 4);
+    f.verify(&d, &j);
+}
+
+#[test]
+fn b1_restart_timeout_does_not_authorize_replacing_changed_entries() {
+    let f = Fixture::new();
+    let root = &f.root;
+    let (mut j, mut d) = f.prepare("nx.exe", identity("0.1.0", 2, 1), 2);
+    d.fail = true;
+    assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
+    d.timeout = true;
+    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RestartPending);
+    d.run = Some(text_value("external edit"));
+    d.timeout = false;
+    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RecoveryNeeded);
+    assert_eq!(d.restarts, 1);
+    assert_eq!(d.run, Some(text_value("external edit")));
+}
+
+#[test]
+fn b1_rollback_timeout_retries_and_undo_keeps_debt() {
+    for denied in [false, true] {
+        let f = Fixture::new();
+        let root = &f.root;
+        let (mut j, mut d) = f.prepare("nx.exe", identity("0.1.0", 2, 1), 2);
+        d.fail = true;
+        assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
+        d.denied = denied;
+        d.timeout = true;
+        finish(root, &mut j, &mut d).unwrap();
+        let mut j = Journal::read(root).unwrap();
+        if denied {
+            assert_eq!(j.touched, 1);
+            continue;
+        }
+        assert_ne!(j.phase, Phase::RecoveryNeeded);
+        d.timeout = false;
+        assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RolledBack);
+        assert_eq!(d.restarts, 2);
+        f.verify(&d, &j);
     }
 }
 
@@ -302,7 +369,11 @@ fn registry_denial_concurrent_user_edit_early_exit_and_stop_failure() {
         assert!(forward(root, &mut j, &image(2), |_| require(mode != 4), &mut d).is_err());
         let result = finish(root, &mut j, &mut d).unwrap();
         assert_eq!(d.stops, 1);
-        if mode == 3 {
+        if mode == 3 || mode == 1 {
+            if mode == 1 {
+                assert_eq!(d.run, Some(text_value("user edit")));
+                assert_eq!(j.touched, 1);
+            }
             assert_eq!(result, Outcome::RecoveryNeeded);
             assert_eq!(Journal::read(root).unwrap().phase, Phase::RecoveryNeeded);
             assert!(j.rescue(root).is_file());

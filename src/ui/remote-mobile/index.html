@@ -312,7 +312,7 @@
           <div id="videoStage"><canvas id="videoCanvas" hidden></canvas><video playsinline muted autoplay hidden></video></div>
           <svg id="pointer" hidden width="13" height="16" viewBox="0 0 21 26" aria-hidden="true"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#101114" stroke-width="2" stroke-linejoin="round"/></svg>
         </div>
-        <button id="resizeArc" aria-label="调整窗口大小" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14 A10 10 0 0 0 14 4" fill="none" stroke="#fffd" stroke-width="3.4" stroke-linecap="round"/></svg></button><output id="resizePreview" hidden></output>
+        <button id="resizeArcLeft" aria-label="从左下角调整窗口大小" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14 A10 10 0 0 0 14 4" fill="none" stroke="#fffd" stroke-width="3.4" stroke-linecap="round"/></svg></button><button id="resizeArc" aria-label="调整窗口大小" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14 A10 10 0 0 0 14 4" fill="none" stroke="#fffd" stroke-width="3.4" stroke-linecap="round"/></svg></button><output id="resizePreview" hidden><span></span></output>
         <span id="tapMark" aria-hidden="true" hidden></span>
         <span id="cursorCue" aria-hidden="true" hidden></span>
         <span id="focusReticle" aria-hidden="true" hidden></span>
@@ -502,7 +502,7 @@
           </div>
         <form id="addShortcut" class="inner-surface" hidden>
           <div id="shortcutModifiers" class="seg" role="group" aria-label="修饰键">
-            <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button><button type="button" aria-pressed="false">Win</button>
+            <button type="button" aria-pressed="false">Ctrl</button><button type="button" aria-pressed="false">Alt</button><button type="button" aria-pressed="false">Shift</button>
           </div>
           <div class="shortcut-fields">
             <div class="key-picker" id="shortcutKeyField">

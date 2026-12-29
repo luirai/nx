@@ -282,6 +282,8 @@ struct RecordingHost {
     configs: Vec<WebViewConfig>,
     documents: Vec<(u64, HostedDocument)>,
     scripts: Vec<String>,
+    pumps: u32,
+    handshake: bool,
     destroyed: u32,
 }
 
@@ -291,12 +293,63 @@ impl RecordingHost {
             configs: Vec::new(),
             documents: Vec::new(),
             scripts: Vec::new(),
+            pumps: 0,
+            handshake: false,
             destroyed: 0,
         }
     }
 }
 
+#[test]
+fn b1_second_show_failure_keeps_pumping() {
+    let mut runtime = WebViewRuntime::new(RecordingHost::new(), Service::new());
+    let outcome = runtime.start_for_cli(
+        &WebViewConfig::default(),
+        None::<fn(&mut RecordingHost) -> std::io::Result<()>>,
+    );
+    assert!(outcome.is_ok());
+    assert_eq!(runtime.host().configs.len(), 2);
+    assert_eq!(runtime.host().documents.len(), 2);
+    assert_eq!(runtime.host().pumps, 5);
+}
+
+#[test]
+fn b1_first_handshake_second_pump_is_isolated() {
+    let mut host = RecordingHost::new();
+    host.handshake = true;
+    let mut runtime = WebViewRuntime::new(host, Service::new());
+    let mut acknowledged = false;
+    let outcome = runtime.start_for_cli(
+        &WebViewConfig::default(),
+        Some(|host: &mut RecordingHost| {
+            assert!(!host.needs_handshake());
+            acknowledged = true;
+            Ok(())
+        }),
+    );
+    assert!(
+        outcome.is_ok(),
+        "{outcome:?}, pumps={}",
+        runtime.host().pumps
+    );
+    assert!(acknowledged);
+    assert_eq!(runtime.host().pumps, 5);
+    assert_eq!(runtime.host().documents.len(), 2);
+}
+
 impl WebViewHost for RecordingHost {
+    fn needs_handshake(&self) -> bool {
+        self.handshake && self.pumps < 4
+    }
+
+    fn pump(&mut self) -> Result<bool, WebViewError> {
+        self.pumps += 1;
+        if self.pumps == 2 {
+            return Err(WebViewError::new("webview2_host", "bounds"));
+        }
+        Ok(self.pumps < 5)
+    }
+
     fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
         self.configs.push(config.clone());
         Ok(())

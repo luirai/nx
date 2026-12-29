@@ -8,7 +8,7 @@ use nx_vault::sha256::digest_hex;
 use nx_vault::{atomic, base64, json::Json};
 
 use crate::mobile_http::{
-    control_list, dispatch_with_slot, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode,
+    control_list, dispatch_on_carrier, equal, hmac, ChannelAuth, Desktop, Dispatch, Mobile, Mode,
     Response,
 };
 use crate::ports::HttpPort;
@@ -373,16 +373,16 @@ impl<C: Counters> Client<C> {
             if channel.rx == 0 || !channel.control {
                 continue;
             }
-            if let Some(status) = channel
-                .connection
-                .as_ref()
-                .filter(|_| channel.auth.live())
-                .and_then(|channel| {
-                    channel
-                        .pending_status()
-                        .or_else(|| channel.pending_notification())
-                })
-            {
+            if !channel.auth.live() {
+                continue;
+            }
+            let connection = channel.connection.as_ref();
+            // Retry the exact unsent control message without advancing tx.
+            let status = channel.pending_status.take().or_else(|| {
+                let connection = connection?;
+                connection.pending_status().or_else(|| connection.pending_notification())
+            });
+            if let Some(status) = status {
                 let slot = self
                     .slots
                     .get(&channel.slot)
@@ -391,7 +391,13 @@ impl<C: Counters> Client<C> {
                 let boxed = channel
                     .encrypt(slot, &bytes)
                     .map_err(|_| io::ErrorKind::InvalidData)?;
-                send(data_record(id, boxed), None)?;
+                if let Err(error) = send(data_record(id, boxed), None) {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        return Err(error);
+                    }
+                    channel.pending_status = Some(status);
+                    continue;
+                }
                 channel.tx += 1;
             }
         }
@@ -425,7 +431,6 @@ impl<C: Counters> Client<C> {
                 .ok_or(io::ErrorKind::InvalidData)?;
             let mut queued = None;
             if !channel.auth.live()
-                || channel.deadline <= Instant::now()
                 || channel.tx >= MAX_SEQ
                 || connection
                     .deliver(|payload, permit| {
@@ -459,7 +464,16 @@ impl<C: Counters> Client<C> {
         }
         for id in closed {
             self.channels.remove(&id);
-            send(close(id), None)?;
+            self.pending_closes.push_back(id);
+        }
+        while let Some(&id) = self.pending_closes.front() {
+            match send(close(id), None) {
+                Ok(()) => {
+                    self.pending_closes.pop_front();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -468,7 +482,7 @@ impl<C: Counters> Client<C> {
         let mut removed = Vec::new();
         let slots = &self.slots;
         self.channels.retain(|id, channel| {
-            let live = channel.auth.live() && channel.deadline > Instant::now();
+            let live = channel.auth.live() && channel.fresh();
             if !live {
                 channel.auth.trace_close(
                     if channel.auth.taken_over() { 4009 } else { 1008 },
@@ -572,6 +586,7 @@ impl<C: Counters> Client<C> {
         self.channels.insert(
             id,
             RelayChannel {
+                pending_status: None,
                 art: Default::default(),
                 auth,
                 connection: None,
@@ -613,7 +628,7 @@ impl<C: Counters> Client<C> {
             .filter(|channel| {
                 self.unlocked
                     && channel.auth.live()
-                    && Instant::now() < channel.deadline
+                    && channel.fresh()
                     && channel.rx < MAX_SEQ
                     && channel.tx < MAX_SEQ
             })
@@ -750,6 +765,7 @@ fn data_record(id: i64, payload: String) -> Json {
 }
 
 struct RelayChannel {
+    pending_status: Option<Json>,
     art: crate::mobile_http::ArtCache,
     frame_write: Option<crate::remote_media_channel::FrameWrite>,
     auth: ChannelAuth,
@@ -763,6 +779,10 @@ struct RelayChannel {
 }
 
 impl RelayChannel {
+    fn fresh(&self) -> bool {
+        (!self.control && self.rx > 0 && self.connection.is_some())
+            || Instant::now() < self.deadline
+    }
     fn encrypt(&self, slot: &Slot, payload: &[u8]) -> Result<String, Rejected> {
         let (key, aad) = slot.derive(&format!("down|{}", self.context), self.tx, None);
         Ok(encode(&seal(
@@ -1103,6 +1123,7 @@ pub struct Client<C> {
     ready: bool,
     unlocked: bool,
     channels: BTreeMap<i64, RelayChannel>,
+    pending_closes: std::collections::VecDeque<i64>,
     routes: direct::Routes,
     direct: Option<(i64, direct::Peer)>,
 }
@@ -1119,6 +1140,7 @@ impl<C: Counters> Client<C> {
             ready: false,
             unlocked: false,
             channels: BTreeMap::new(),
+            pending_closes: Default::default(),
             routes: [None, None],
             direct: None,
         }
@@ -1143,6 +1165,7 @@ impl<C: Counters> Client<C> {
             return Err(Rejected);
         }
         self.last_id = 0;
+        self.pending_closes.clear();
         self.transferred = None;
         self.ready = true;
         Ok(())
@@ -1201,6 +1224,7 @@ impl<C: Counters> Client<C> {
         mobile.interrupt_channels();
         self.slots.clear();
         self.channels.clear();
+        self.pending_closes.clear();
     }
 
     pub fn unlocked(&mut self, unlocked: bool) {
@@ -1290,8 +1314,10 @@ impl<C: Counters> Client<C> {
                             .is_some_and(|actual| equal(actual.as_bytes(), expected.as_bytes()))
                 });
         let secret = cookie.as_str().and_then(|text| slot.unseal(text).ok());
-        let mut result = if self.unlocked && challenged {
-            dispatch_with_slot(
+        // Locking clears outstanding challenges. Authenticate the session and
+        // CSRF as usual but never let a locked request reach desktop dispatch.
+        let mut result = if !self.unlocked || challenged {
+            dispatch_on_carrier(
                 mobile,
                 desktop,
                 Dispatch {
@@ -1307,15 +1333,10 @@ impl<C: Counters> Client<C> {
                 },
                 now,
                 Some(slot),
+                self.unlocked,
             )
         } else {
-            Response::error(
-                if matches!(path.as_str(), "/v2/session" | "/v2/pair") && !self.unlocked {
-                    503
-                } else {
-                    403
-                },
-            )
+            Response::error(403)
         };
         if path == "/v2/session" && result.code == 200 {
             let challenge = encode(&entropy::<16>()?);

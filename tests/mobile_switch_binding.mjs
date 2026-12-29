@@ -37,7 +37,7 @@ function fixture(){
       activation=frames=selection=null;
       resetBinding();updateCatalog();
     }
-    function open(){opened.push(selected)}
+    const sceneProtocol=false; function open(){opened.push(selected)}
     ${cut('  function sameAttempt(', '  // Only a rendered frame')}
     ${cut('  function endControl(', '  function requestForeground(')}
     ${cut('  function claimControl(', '  function accepts(')}
@@ -160,7 +160,7 @@ function staticWindow(){
   });
 }
 
-for(const order of ['early','late','not-ready','refinement','overtaken']){
+for(const order of ['early','late','not-ready','refinement','overtaken','png42']){
   test('first static paint joins ready once: '+order,()=>{
     const f=staticWindow();
     f.status(false,undefined,undefined,'capture_wait');
@@ -169,7 +169,8 @@ for(const order of ['early','late','not-ready','refinement','overtaken']){
     if(order==='late')f.flush();
     if(order==='refinement')f.paint(2,'png');
     if(order==='overtaken')f.paint(2);
-    const id=order==='overtaken'?2:1;
+    if(order==='png42'){f.paint(41);f.paint(42,'png');}
+    const id=order==='png42'?42:order==='overtaken'?2:1;
     f.status(true,id);f.flush();f.status(true,id);
     assert.deepEqual(f.sent.map(x=>[x.type,x.frameId]),[['acquire',id]]);
     f.grant();f.tick(1250);f.status(false,undefined,'stale_frame');f.tick(60000);

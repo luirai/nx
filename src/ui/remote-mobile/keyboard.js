@@ -22,7 +22,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   function dismissReceipt(item){
     item.dismissed=true;
     item.awaiting=false;
-    pending=pending.filter(entry=>entry.attachment!==item);
+    pending=pending.filter(entry=>entry.attachment!==item);drain();
     renderAttachments();syncField();
   }
   function progress(item){
@@ -143,14 +143,15 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const queued=input('text',text,true,()=>{
       item.inserting=false;
       item.accepted=true;
-      renderAttachments();syncField();
+      renderAttachments();syncField();drain();
     },{operationId:item.operationId,segmentIndex:0},null,item);
     if(!queued)item.inserting=false;
     return queued;
   }
   async function drain(){
     if(sending)return;
-    const item=attachments.find(a=>!a.reference&&!a.failed);
+    const item=attachments.find(a=>!a.dismissed&&(!a.reference||a.selection===selection&&!a.accepted));
+    if(item?.failed||item?.reference)return;
     if(!item||!transfer.enabled())return;
     sending=item;
     const size=item.file.size||1;
@@ -251,7 +252,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   }
   function submitDraft(value){
     if(submitting||!ready()||!value)return;
-    if(attachments.some(a=>a.selection===selection&&!a.dismissed&&!a.failed&&!a.accepted))
+    if(attachments.some(a=>a.selection===selection&&!a.dismissed&&a.failed))return note('请重试或移除失败的附件');
+    if(attachments.some(a=>a.selection===selection&&!a.dismissed&&!a.accepted))
       return note('等待附件输入完成');
     if(!canType()){syncSubmit(true);requestDraftFrame();return}
     if(invalid.test(value))return note('文字中包含无法输入的控制字符');

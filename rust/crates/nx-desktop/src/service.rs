@@ -3992,7 +3992,10 @@ impl Service {
                 ("error", "尚未恢复原账号，请重试取消".into()),
             ])
         };
-        if self.recovery_needed && account_switch::recover_switch(&store).is_err() {
+        if self.recovery_needed
+            && account_switch::recover_switch(&store, &*self.ports.process, &*self.ports.clock)
+                .is_err()
+        {
             return restore_failed();
         }
         let request = previous
@@ -4378,7 +4381,7 @@ impl Service {
         if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
             return error_result("account_operation_busy");
         }
-        match account_switch::recover_switch(&store) {
+        match account_switch::recover_switch(&store, &*self.ports.process, &*self.ports.clock) {
             Ok(()) => {
                 self.set_switch_recovery(false);
                 if self

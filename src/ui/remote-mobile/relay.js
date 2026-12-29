@@ -313,7 +313,7 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
 // after the desktop confirms the transfer on the ordered DTLS channel.
 let live,cloudFrames,retryAt=0,nextLane='wifi';
 const lifecycle=body=>['mediaPause','mediaResume'].includes(body?.type)||body?.type==='ping'&&body.nonce!==undefined;
-const lowPriority=type=>['painted','framePing'].includes(type);
+const lowPriority=type=>type==='framePing';
 const releases=type=>['leave','release','releaseTargetInput','mouse_up'].includes(type);
 const input=body=>body&&!releases(body.type)&&(body.leaseId||['acquire','resume'].includes(body.type));
 export function directRequest(path,body,csrf){
@@ -642,7 +642,7 @@ export function channel(path) {
   let context,
     tx = 0,
     rx = 0,
-    out = Promise.resolve(),
+    out = [], draining = false,
     incoming = Promise.resolve(),
     pending = 0,
     waiting = 0,
@@ -654,6 +654,19 @@ export function channel(path) {
     client.onclose?.({code:1006,side:path,routeGeneration:client.routeGeneration,reason});
   };
   let direct,csrf,retired=false,closing=false,waitingLeave;
+  async function drain(){
+    if(draining)return;
+    draining=true;
+    try{
+      while(out.length&&client.readyState===1&&!retired&&!closing){
+        const entry=out.shift();
+        const bytes=await crypt('up|'+context,tx++,utf.encode(entry.value),'encrypt');
+        pending--;
+        if(client.readyState===1&&!retired&&!closing)ws.send(bytes);
+      }
+    }catch{fail('transport')}
+    finally{draining=false}
+  }
   const client = {
     readyState: 0,
     routeGeneration:0,
@@ -675,21 +688,25 @@ export function channel(path) {
       if(path==='control'&&type==='leave')waitingLeave=value;
       if(direct?.taking&&ws.readyState!==1)return false;
       if(path==='control'&&tx===0&&!csrf)csrf=body.csrf;
-      if((lowPriority(type)||input(body))&&(pending>=4||ws.bufferedAmount>65536))return false;
-      if(pending>=24&&!releases(type)&&!lifecycle(body))return false;
-      if(pending>=32||ws.bufferedAmount>1024*1024){fail('send_overload');return false}
-      pending++;
-      const at = Date.now();
-      out = out
-        .then(async () => {
-          try{
-            if(client.readyState!==1||retired)return;
-            if(lowPriority(type)&&(Date.now()-at>1500||ws.bufferedAmount>65536))return;
-            const b=await crypt('up|' + context, tx++, utf.encode(value), 'encrypt');
-            if(client.readyState===1&&!retired&&!closing)ws.send(b);
-          }finally{pending--}
-        })
-        .catch(fail);
+      // Assign encryption sequence numbers only after scheduling. Never reorder
+      // discrete input or a mouse release ahead of its own down.
+      const proof=type==='painted'||type==='presented';
+      const urgent=proof||releases(type)||lifecycle(body);
+      const rank=urgent?0:lowPriority(type)?2:1;
+      if(lowPriority(type)&&out.some(e=>e.type===type))return true;
+      // Coalesce wheel totals at the producer before assigning a wire sequence.
+        if(type==='wheel'&&body.signedTotal!=null&&!body.seal&&
+           (pending>=4||ws.bufferedAmount>65536))return false;
+        if(!urgent&&(pending>=32||ws.bufferedAmount>262144))return false;
+      if(pending>=64||ws.bufferedAmount>1024*1024){fail('send_overload');return false}
+      const entry={type,value,rank,gesture:body.gestureId};
+      let i=out.length;
+      while(i&&out[i-1].rank>rank){
+        if(type==='mouse_up'&&out[i-1].gesture===entry.gesture)break;
+        --i;
+      }
+      out.splice(i,0,entry);pending++;
+      drain();
       return true;
     },
   };

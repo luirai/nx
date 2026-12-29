@@ -142,3 +142,18 @@ fn verified_paint_only_replaces_the_age_check_for_the_exact_recorded_proof() {
     assert_eq!(s.accept_verified_paint(input(), 50, input().proof), Err(Denied::Replay));
     assert_eq!(s.accept_verified_paint(input(), 100, input().proof), Err(Denied::Closed));
 }
+
+#[test]
+fn pinned_presentation_survives_history_eviction_within_its_lease() {
+    let mut s = live();
+    assert!(s.pin_displayed(input().proof));
+    for seq in 2..=100 {
+        s.record_frame(&frame(seq), 10).unwrap();
+    }
+    assert!(!s.pin_displayed(frame(101).proof));
+    s.accept_verified_paint(input(), 50, input().proof).unwrap();
+    assert_eq!(
+        s.accept_verified_paint(input(), 100, input().proof),
+        Err(Denied::Closed)
+    );
+}

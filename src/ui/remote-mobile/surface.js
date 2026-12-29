@@ -509,9 +509,6 @@ function dynamicPill(actor){
   }
   screen.addEventListener('pointerdown',event=>{
     if(current?.kind!=='host'||island.contains(event.target)||editor.contains(event.target)||!event.isPrimary)return;
-    if(event.target.closest('#split,#homeGrip,#trackpad,#pad')){
-      event.preventDefault();event.stopPropagation();
-    }
     dismiss();
   },true);
   island.addEventListener('pillannounce',({detail})=>{
@@ -3276,6 +3273,8 @@ function seamEyes(actor,previewPending,reboundState){
       tracking={rect,x,y,kick:edge?0:2.2*Math.tanh(velocity),client:event.clientX,at:now,until:event.buttons?Infinity:now+450};
       actor.redraw();return;
     }
+    const corner=stage.dataset.resizing;
+    if(corner){actor.send({type:'gaze',value:corner==='left'?-1:1,vertical:-.75});return}
     actor.send({type:'gaze',value:(event.clientX-centerX)/Math.max(1,actor.context.width/2),
       vertical:(event.clientY-centerY)/100});
   }

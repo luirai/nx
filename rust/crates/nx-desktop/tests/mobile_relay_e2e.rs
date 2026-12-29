@@ -1626,7 +1626,16 @@ mod relay {
         }
     }
 
-    fn encrypted_roundtrip(pool: usize, expected_status: u16) {
+    #[test]
+fn b1_locked_relay_toggle_retries_without_revocation() {
+    run_encrypted_roundtrip(0, 200, true);
+}
+
+fn encrypted_roundtrip(pool: usize, expected_status: u16) {
+    run_encrypted_roundtrip(pool, expected_status, false);
+}
+
+fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
             nx_relay::crypto::random_base64url(10)
@@ -1814,6 +1823,25 @@ mod relay {
                 session.str_at("challenge"),
             )
         };
+        if locked {
+            carrier.client.unlocked(false);
+            let (code, body) = carrier.call(&mut phone, "/v2/resume/toggle", 5, args());
+            assert_eq!(code, 503);
+            assert_eq!(body.str_at("reason"), Some("screen_locked"));
+            carrier.client.unlocked(true);
+            assert_eq!(
+                carrier
+                    .call(
+                        &mut phone,
+                        "/v2/session",
+                        6,
+                        payload(Json::parse("{}").unwrap(), None, None)
+                    )
+                    .0,
+                200
+            );
+            return;
+        }
         assert_eq!(
             carrier.call(&mut phone, "/v2/resume/toggle", 5, args()).0,
             200

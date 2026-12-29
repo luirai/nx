@@ -205,7 +205,7 @@ impl Desktop for System {
             image: j.old.image.clone(),
             token,
         };
-        let result = try_start(&mut SystemApply, &launch);
+        let result = start_checked(&mut SystemApply, &launch, true);
         let _ = maintenance::clean_batch(&launch.batch, false);
         require(result?)
     }

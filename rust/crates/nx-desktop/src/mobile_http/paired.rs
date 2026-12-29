@@ -416,6 +416,61 @@ mod tests {
         );
         assert_eq!(request(&mut mobile, &secret), 503);
         assert_eq!(request(&mut mobile, "invalid"), 403);
+        let raw = format!(
+            "GET /v2/status HTTP/1.1\r\nHost: 127.0.0.1:8767\r\nCookie: nx_lan={secret}\r\n\r\n"
+        );
+        let response = handle(
+            &mut mobile,
+            &mut NoDesktop,
+            &Request::read(&mut raw.as_bytes()).unwrap(),
+            Direct {
+                mode: Mode::Wifi,
+                origin,
+                peer: "127.0.0.1",
+            },
+            2,
+        );
+        assert_eq!(response.code, 503);
+        assert_eq!(
+            Json::parse_bytes(&response.body).unwrap().str_at("reason"),
+            Some("screen_locked")
+        );
+        mobile
+            .sessions
+            .get_mut(&sha256(secret.as_bytes()))
+            .unwrap()
+            .write = true;
+        let body = r#"{"enabled":true}"#;
+        let post = |mobile: &mut Mobile, cookie: &str, csrf: &str| {
+            let raw = format!(
+                "POST /v2/resume/toggle HTTP/1.1\r\nHost: 127.0.0.1:8767\r\nOrigin: {origin}\r\nCookie: nx_lan={cookie}\r\nX-NX-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            handle(
+                mobile,
+                &mut NoDesktop,
+                &Request::read(&mut raw.as_bytes()).unwrap(),
+                Direct {
+                    mode: Mode::Wifi,
+                    origin,
+                    peer: "127.0.0.1",
+                },
+                2,
+            )
+        };
+        assert_eq!(post(&mut mobile, "invalid", "csrf").code, 403);
+        assert_eq!(post(&mut mobile, &secret, "wrong").code, 403);
+        let response = post(&mut mobile, &secret, "csrf");
+        assert_eq!(response.code, 503);
+        assert_eq!(
+            Json::parse_bytes(&response.body).unwrap().str_at("reason"),
+            Some("screen_locked")
+        );
+        mobile
+            .sessions
+            .get_mut(&sha256(secret.as_bytes()))
+            .unwrap()
+            .write = false;
         mobile.test_locked = false;
         assert_eq!(request(&mut mobile, &secret), 200);
         let denied = dispatch(
