@@ -117,7 +117,7 @@ test('an empty authoritative binding clears the stale target so it can be opened
 });
 
 // Run the production status and render callbacks with independently ordered RAFs.
-function staticWindow(){
+function staticWindow(scene=false){
   const sent=[],raf=[],timers=[];
   return runInNewContext(`
     const active='a',selected=active,mediaEpoch=1,captureEpoch=1,versioned=true,
@@ -129,7 +129,7 @@ function staticWindow(){
       pendingVisibility,abandonedMediaEpoch=0,restoring=false;
     ${cut('  const isRefinement=', '  function viewportChanged(')}
     ${cut('  let continuity=', '  const scope=')}
-    continuity=true;
+    continuity=true;sceneProtocol=scene;sceneRev=1;
     ${cut('  const stablePaint=', '  const canEdit=')}
     ${cut('  function releaseTargetInput(', '  let control,masked=')}
     ${cut('  let target,rendered,', '  function syncCapsules(')}
@@ -138,16 +138,24 @@ function staticWindow(){
     ${cut('  function painted(', '  function authority(')}
     ${cut('  function driveMedia(', '  function requestResume(')}
     ${cut('  function consumeStatus(', '  const api=')}
+    const api={heartbeat:()=>({type:'ping'})};
     function setLease(id){lease=id}
+    function deny(){deferInput('stale_frame')}
+    function denial(m){
+      ${cut("    if(sceneProtocol&&attempt&&!lease&&m.seq===undefined", "    if(ratioV1&&ratioReply(m))")}
+    }
     function setTimeout(cb,ms){const t={cb,at:now+ms};timers.push(t);return t}
     const scope={windowId:'a',epoch:1,media_epoch:1,generation:1,protection:1};
     bound=true;
-    ({sent,status(ready,frameId,paused,targetState='ready',retryable=true){
-        consumeStatus({...scope,statusSeq:++now,targetState,inputReady:ready,
+    ({sent,deny,refuse(type,error){
+        denial({...scope,type,error,claim_id:attempt.claimId});
+      },stop(){background=true;invalidateInput()},status(ready,frameId,paused,targetState='ready',retryable=true,sceneRev=1){
+        consumeStatus({...scope,sceneRev,statusSeq:++now,targetState,inputReady:ready,
           presentedFrameId:frameId,inputPaused:paused,retryable});
       },
       paint(frameId,kind='jpeg'){
         drawnAt=now;frame={...scope,frameId,frameBinding,image:{kind}};
+        if(scene)latestPaint={type:"painted",ack:frameId,epoch:1,media_epoch:1};
         painted(frame);
       },
       flush(){while(raf.length)raf.shift()()},
@@ -155,7 +163,7 @@ function staticWindow(){
       touch(){requestForeground({isTrusted:true,target:{closest:()=>null}})},
       grant(){lease='test';attempt=null;requested=false;activation=null}})
   `,{
-    sent,raf,timers,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
+    sent,raf,timers,scene,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
     takeMove(){},targetNotice(){},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
   });
 }
@@ -272,3 +280,60 @@ test('resume and selection receipt deadlines reattach only the intended target',
   assert.deepEqual(opened,['next','next']);
   assert.equal(sent.length,4);
 });
+
+test('scene proof wait requests a fresh sample and one reset without replaying the rejected paint',()=>{
+  const f=staticWindow(true);
+  f.paint(41);f.deny();f.status(true,41);
+  for(const ms of [125,175,600,2100,3000])f.tick(ms);
+  assert.deepEqual(f.sent.filter(m=>m.type==='recoverCapture').map(m=>m.reopen),[false,true]);
+  assert.equal(f.sent.filter(m=>m.type==='presented').length,1);
+  assert.ok(!f.sent.some(m=>m.type==='releaseTargetInput'));
+  f.paint(42);
+  assert.equal(f.sent.at(-1).frameId,42);
+  assert.equal(f.sent.at(-1).automatic,true);
+});
+
+test('scene change retires a lost presentation by claim id and ignores the old timer',()=>{
+  const f=staticWindow(true);
+  f.paint(41);f.tick(1000);
+  assert.equal(f.sent.at(-1).claim_id,1);
+  f.paint(42);f.status(true,42,undefined,'ready',true,2);f.tick(3500);
+  assert.deepEqual(f.sent.filter(m=>m.type==='releaseTargetInput').map(m=>m.claim_id),[1]);
+  const claims=f.sent.filter(m=>m.type==='presented');
+  assert.equal(claims.at(-1).frameId,42);
+  assert.equal(claims.at(-1).sceneRev,2);
+  assert.equal(claims.at(-1).claim_id,2);
+});
+
+test('background cancels both a pending presentation and silent proof recovery',()=>{
+  for(const denied of [true,false]){
+    const f=staticWindow(true);
+    f.paint(41);
+    if(denied)f.deny();
+    const before=f.sent.length;
+    f.stop();f.tick(10000);
+    assert.equal(f.sent.length,before);
+  }
+});
+
+test('lost grant has a bounded resend and a scoped release before the next automatic request',()=>{
+  const f=staticWindow(true);
+  f.paint(41);f.tick(1000);f.paint(42);f.tick(3500);
+  assert.deepEqual(f.sent.filter(m=>m.claim_id).map(m=>[m.type,m.claim_id]),[
+    ['presented',1],['presented',1],['releaseTargetInput',1],['presented',2]]);
+  assert.equal(f.sent.at(-1).automatic,true);
+});
+
+for(const [type,error] of [['focus','stale_frame'],['rejected','stale_frame'],['focus','foreground_busy']]){
+  test('current '+type+' / '+error+' waits for a new proof without a redundant release',()=>{
+    const f=staticWindow(true);
+    f.paint(41);f.refuse(type,error);f.status(true,41);
+    f.tick(125);f.tick(175);
+    assert.equal(f.sent.filter(m=>m.type==='presented').length,1);
+    assert.equal(f.sent.filter(m=>m.type==='ping').length,3);
+    assert.ok(!f.sent.some(m=>m.type==='releaseTargetInput'));
+    f.paint(42);
+    assert.equal(f.sent.at(-1).frameId,42);
+    assert.equal(f.sent.at(-1).automatic,true);
+  });
+}

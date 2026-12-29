@@ -173,17 +173,26 @@ pub fn heartbeat_focus(mut probe: impl FnMut() -> io::Result<()>) -> io::Result<
 // Recheck both the physical observer and the actual foreground queue, including
 // keys held before the observer started and menu/modal capture without buttons.
 fn can_raise(previous: isize) -> io::Result<()> {
-    if physical::blocked()
-        || (1..=254).any(|key| unsafe { GetAsyncKeyState(key) } < 0)
-    {
+    if physical::blocked() {
         return Err(io::ErrorKind::WouldBlock.into());
     }
     let gui = gui_thread().ok_or(io::ErrorKind::PermissionDenied)?;
+    check_queue(
+        previous,
+        gui,
+        (1..=254).any(|key| unsafe { GetAsyncKeyState(key) } < 0),
+    )
+}
+
+fn check_queue(previous: isize, gui: GuiThreadInfo, key_down: bool) -> io::Result<()> {
+    if key_down {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
     if gui.active != previous || previous == 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     if gui.capture != 0 || gui.move_size != 0 || gui.menu != 0 || gui.flags & 0x1e != 0 {
-        return Err(io::ErrorKind::WouldBlock.into());
+        return Err(io::ErrorKind::ResourceBusy.into());
     }
     Ok(())
 }
@@ -664,6 +673,24 @@ fn send_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r5_busy_foreground_queue_is_not_a_physical_event() {
+        for i in 0..5 {
+            let gui = GuiThreadInfo {
+                active: 12,
+                menu: (i == 0) as isize,
+                capture: (i == 1) as isize,
+                move_size: (i == 2) as isize,
+                flags: (i == 3) as u32 * 4,
+                ..Default::default()
+            };
+            assert_eq!(
+                check_queue(12, gui, i == 4).unwrap_err().kind(),
+                io::ErrorKind::ResourceBusy
+            );
+        }
+    }
 
     #[test]
     fn physical_activity_interrupts_remaining_text_packets() {

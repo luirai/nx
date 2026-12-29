@@ -7,6 +7,7 @@ const WINDOW_US: u64 = 60_000_000;
 #[derive(Default)]
 pub(super) struct Ring {
     start: Option<u64>,
+    paused: Option<(u64, u64, u64)>,
     events: VecDeque<Event>,
 }
 
@@ -21,6 +22,10 @@ struct Event {
     capture_reset: u64,
     status_seq: u64,
     claim_id: Option<i64>,
+    scene_rev: u64,
+    frame_delta: Option<i64>,
+    physical: bool,
+    recovery_ms: Option<u64>,
     frame: Option<u64>,
     age_ms: Option<u64>,
     kind: &'static str,
@@ -32,12 +37,41 @@ struct Event {
 }
 
 pub(super) fn code(raw: &str) -> &'static str {
-    ["acquired", "pending", "rejected", "focus_lost", "activate_failed", "foreground_locked",
-     "local_input", "occluded", "elevated_window", "protected", "minimized", "hidden",
-     "media_paused", "view_only", "read_only", "stale_frame", "lease_revoked", "input_retry",
-     "move_skipped", "display_panel_blocked", "display_target_blocked", "disconnected",
-     "invalid_request", "invalid_binding", "claim_pending", "stale_claim"]
-        .into_iter().find(|s| *s == raw).unwrap_or("other")
+    [
+        "acquired",
+        "pending",
+        "rejected",
+        "focus_lost",
+        "activate_failed",
+        "foreground_locked",
+        "foreground_busy",
+        "observer_unavailable",
+        "capture_wait",
+        "scene_changed",
+        "local_input",
+        "occluded",
+        "elevated_window",
+        "protected",
+        "minimized",
+        "hidden",
+        "media_paused",
+        "view_only",
+        "read_only",
+        "stale_frame",
+        "lease_revoked",
+        "input_retry",
+        "move_skipped",
+        "display_panel_blocked",
+        "display_target_blocked",
+        "disconnected",
+        "invalid_request",
+        "invalid_binding",
+        "claim_pending",
+        "stale_claim",
+    ]
+    .into_iter()
+    .find(|s| *s == raw)
+    .unwrap_or("other")
 }
 
 impl Ring {
@@ -50,8 +84,38 @@ impl Ring {
 
 impl State {
     pub(super) fn record(&mut self, stage: &'static str, reason: &'static str, claim: Option<i64>) {
+        self.record_request(stage, reason, claim, None);
+    }
+
+    pub(super) fn record_request(
+        &mut self,
+        stage: &'static str,
+        reason: &'static str,
+        claim: Option<i64>,
+        requested: Option<i64>,
+    ) {
         let now = self.now();
         let a = self.active.as_ref();
+        let scope = (self.authority.session_rev, self.authority.target_rev);
+        let mut recovery_ms = None;
+        if reason == "acquired" {
+            if let Some((session, target, start)) = self.diagnostics.paused.take() {
+                if scope == (session, target) {
+                    recovery_ms = Some(now.saturating_sub(start) / 1000);
+                }
+            }
+        } else if (stage == "pause"
+            || matches!(
+                reason,
+                "foreground_busy" | "capture_wait" | "scene_changed" | "stale_frame"
+            ))
+            && !self
+                .diagnostics
+                .paused
+                .is_some_and(|(s, t, _)| scope == (s, t))
+        {
+            self.diagnostics.paused = Some((scope.0, scope.1, now));
+        }
         let paint = a.and_then(|a| a.presented);
         let route = self.frames.as_ref().or_else(|| self.control.as_ref().map(|(_, lease)| lease))
             .map_or("none", |lease| lease.route());
@@ -65,6 +129,12 @@ impl State {
             status_seq: self.status_seq,
             claim_id: claim.or_else(|| a.and_then(|a| a.activation.as_ref()
                 .and_then(|p| p.receipt.int_at("claim_id")).or(a.owner_claim.map(|id| id as i64)))),
+            scene_rev: self.authority.scene_rev,
+            physical: self.backend.input_block() == Some("local_input"),
+            frame_delta: paint
+                .zip(requested)
+                .map(|((p, _), n)| (p.seq as i64).saturating_sub(n)),
+            recovery_ms,
             frame: paint.map(|(p, _)| p.seq),
             age_ms: paint.map(|(_, sampled)| now.saturating_sub(sampled) / 1000),
             kind: if paint.is_none() { "none" } else if a.is_some_and(|a| a.presented_visual_only) {
