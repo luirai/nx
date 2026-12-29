@@ -1178,6 +1178,18 @@ impl State {
         result
     }
 
+    #[cfg(windows)]
+    fn geometry_changed(&mut self, receipt: &mut Json, now: u64) {
+        // Keep the old lease ID for matching the receipt, but never let it
+        // authorize another action before a fresh paint and grant.
+        receipt.set("leaseRevoked", true.into());
+        self.authority.scene_rev += 1;
+        let active = self.active.as_mut().unwrap();
+        active.capture_reset = active.capture_reset.saturating_add(1);
+        active.recent_paints.clear();
+        self.suspend_media("capture_wait", now);
+    }
+
     fn suspend_media(&mut self, reason: &'static str, now: u64) {
         self.pause_input(reason);
         self.backend.clear_focus();
@@ -2268,10 +2280,7 @@ impl State {
                     receipt.set("error", code.into())
                 }
                 if result == Ok(true) {
-                    self.authority.scene_rev += 1;
-                    active.capture_reset = active.capture_reset.saturating_add(1);
-                    active.recent_paints.clear();
-                    self.suspend_media("capture_wait", now);
+                    self.geometry_changed(&mut receipt, now);
                 }
                 return Ok(receipt);
             }
@@ -2287,12 +2296,9 @@ impl State {
                         Ok([width, height]) => {
                             receipt.set("width", Json::Int(width.into()));
                             receipt.set("height", Json::Int(height.into()));
-                            self.authority.scene_rev += 1;
                             receipt.set("resizeWidth", Json::Int(width.into()));
                             receipt.set("resizeHeight", Json::Int(height.into()));
-                            active.capture_reset = active.capture_reset.saturating_add(1);
-                            active.recent_paints.clear();
-                            self.suspend_media("capture_wait", now);
+                            self.geometry_changed(&mut receipt, now);
                             true
                         }
                         Err(reason) => {
@@ -6949,6 +6955,50 @@ mod tests {
         active.media_epoch = 1;
         active.presented = active.delivered;
         active.proof.session_epoch as i64
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resize_ack_retires_frame_41_before_a_new_grant_for_frame_43() {
+        let hub = MediaChannels::new(Fixture, Fixture);
+        let (control, _frames, _permit) = hub.test_hold(&[]);
+        let generation = paint_for_input(&hub);
+        let claim = |frame| {
+            let mut request = submit("acquire", generation, "");
+            request.set("frameId", Json::Int(frame));
+            request.set("claim_id", Json::Int(frame));
+            control.reply(&request).unwrap().unwrap()
+        };
+        {
+            let mut state = hub.lock();
+            let active = state.active.as_mut().unwrap();
+            active.ordered = true;
+            active.proof.seq = 41;
+            active.presented = Some((active.proof, 0));
+        }
+        let first = claim(41);
+        let old = first.str_at("leaseId").unwrap();
+        let mut ack = submit("ack", generation, old);
+        ack.set("action", "resize_window".into());
+        ack.set("frameId", Json::Int(41));
+        hub.lock().geometry_changed(&mut ack, 0);
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        assert_eq!(ack.bool_at("leaseRevoked"), Some(true));
+        assert_eq!(ack.str_at("leaseId"), Some(old));
+        let mut stale = submit("save_app_ratio", generation, old);
+        stale.set("frameId", Json::Int(41));
+        stale.remove("claim_id");
+        let denied = control.rejection(&stale, control.reply(&stale).unwrap_err());
+        assert_eq!(denied.str_at("error"), Some("lease_revoked"));
+        assert!(denied.get("leaseId").is_none());
+        assert_eq!(
+            paint_phone_sample(&hub, &control, 10_000, 10_000, false),
+            43
+        );
+        control.reply(&response("ping")).unwrap();
+        let fresh = claim(43);
+        assert_eq!(fresh.str_at("type"), Some("acquired"), "{fresh:?}");
+        assert_ne!(fresh.str_at("leaseId"), Some(old));
     }
 
     #[cfg(windows)]

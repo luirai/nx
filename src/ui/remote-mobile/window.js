@@ -583,7 +583,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     else clearPill('input-update');
     if(!enabled)interruptReceipts();
     if(!enabled)keyboardUI.clear();
-    else {keyboardUI.refreshGuard();watchTyping()}
+    else {keyboardUI.refreshGuard();watchTyping();queueMicrotask(submitPreference)}
   }
   // The host may keep the same lease during a transient display check.
   // Only a negotiated non-picker stream can prove that continuity.
@@ -632,7 +632,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     sizeReport(receipt,id);
     clipboardSequence=clipboardRequest=undefined;
     lease=id;leaseClaim=id?receipt?.claim_id:undefined;
-    if(id){record('grant','acquired',receipt);queueMicrotask(submitPreference)}
+    if(id)record('grant','acquired',receipt);
     seq=moving=0;sampled=-1;lastMove=-Infinity;
     screenLease=null;
     if(id&&bound&&!target&&receipt?.state==='CONTROLLING'&&receipt.windowId===active&&
@@ -1583,16 +1583,22 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(preference||!geometry.appKey||!geometry.ratioSavable||ratioRevision<0||geometry.id!==active)return;
     const action=r?'save_app_ratio':'delete_app_ratio';
     const {appKey}=geometry;
-    const job=preference={action,appKey,window:active,mediaEpoch,r,ratioRevision};
+    preference={action,appKey,window:active,mediaEpoch,r,ratioRevision};
     submitPreference();
-    setTimeout(()=>{if(preference===job){preference=null;requestList()}},6000);
   }
   function submitPreference(){
     const job=preference;
     if(!job||job.seq||job.window!==active||job.mediaEpoch!==mediaEpoch||!inputLease()||
-       job.appKey!==geometry.appKey)return;
+       job.appKey!==geometry.appKey||geometry.id!==active||job.retired===lease)return;
     if(send(job.action,null,{appKey:job.appKey,ratioRevision:job.ratioRevision,...job.r})){
       job.seq=seq;job.lease=lease;
+      job.epoch=frame.epoch;job.protection=frame.protection;job.generation=control?.generation;
+      // Only time out an actual submission. A suspended capture can take
+      // longer than six seconds to yield a fresh frame and input lease.
+      const sent=lease;
+      setTimeout(()=>{
+        if(preference===job&&job.lease===sent){preference=null;requestList()}
+      },6000);
     }
   }
   function quick(r,filled=false,pending=null,until=performance.now()+3000){
@@ -1646,13 +1652,29 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     return row.logicalWidth&&row.logicalHeight?{logicalWidth:row.logicalWidth,logicalHeight:row.logicalHeight}:{};
   }
   function ratioReply(m){
-    if(m.windowId!==active||m.media_epoch!==undefined&&m.media_epoch!==mediaEpoch||m.generation<control?.generation)return;
-    const matches=p=>p&&p.window===active&&p.mediaEpoch===mediaEpoch&&m.seq===p.seq&&m.leaseId===p.lease&&(!m.action||p.action===m.action);
+    if(m.windowId!==active||m.media_epoch!==undefined&&m.media_epoch!==mediaEpoch)return;
+    // During a rolling upgrade, a rejected sample can lack its lease ID.
+    // Match that denial to the exact in-flight write, never to a later grant.
+    const job=preference;
+    if(m.type==='rejected'&&m.error==='lease_revoked'&&job?.seq&&m.seq===job.seq&&
+       job.window===active&&job.mediaEpoch===mediaEpoch&&m.media_epoch===mediaEpoch&&
+       m.epoch===job.epoch&&m.protection===job.protection&&m.generation===job.generation&&
+       (!m.action||m.action===job.action)&&(m.leaseId?m.leaseId===job.lease:!job.retired)){
+      job.retired=job.lease;job.lease=job.seq=undefined;
+      if(lease===job.retired)invalidateInput();
+      else submitPreference();
+      return true;
+    }
+    if(m.generation<control?.generation)return;
+    const matches=p=>p?.seq&&p.window===active&&p.mediaEpoch===mediaEpoch&&m.seq===p.seq&&
+      m.leaseId===p.lease&&(!m.action||p.action===m.action);
     if(m.leaseId&&m.leaseId!==lease&&!matches(preference)&&!matches(resizePending))return;
+    if(m.type==='ack'&&m.leaseRevoked===true&&lease&&m.leaseId===lease&&
+       ['resize_window','apply_ratio','restore_window'].includes(m.action))invalidateInput();
     if(m.type==='targetStatus'||m.type==='pong'||m.type==='ack'||m.type==='rejected')readRatio(m);
     if(!['ack','rejected'].includes(m.type))return;
-    if(matches(preference)){
-      const job=preference;preference=null;
+    if(matches(job)){
+      preference=null;
       if(m.type!=='ack')return closeRatio();
       if(island.dataset.ratio==='menu')menu();
       else if(job.r&&island.dataset.ratio==='quick')quick(job.r,true);
@@ -1778,7 +1800,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           const pending=resizePending={action:'resize_window',seq,lease,window:active,mediaEpoch,
             appKey:geometry.appKey,show:true,until:performance.now()+3000};
           quick({w:d.size.width,h:d.size.height},false,pending,pending.until);
-          setTimeout(()=>{if(resizePending===pending){resizePending=null;requestList()}},6000);
+          setTimeout(()=>{
+            if(resizePending!==pending)return;
+            if(!pending.wanted)resizePending=null;
+            requestList();
+          },6000);
         }
       }
     };
@@ -2128,7 +2154,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
     }
     if(['acquired','focus','rejected','released'].includes(m.type))record('reply',m.error??m.type,m);
-    if(ratioV1)ratioReply(m);
+    if(ratioV1&&ratioReply(m))return;
     if(lease&&m.windowId===active&&Number.isSafeInteger(m.resizeWidth)&&Number.isSafeInteger(m.resizeHeight)){
         sizeReport(m,lease);
     }

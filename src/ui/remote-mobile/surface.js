@@ -355,7 +355,8 @@ function dynamicPill(actor){
     }
     const center=bounds.width?bounds.left+width/2:page.left+width/2;
     // Keep status and recovery text clear of both the caret and the eyes.
-    const y=landing?$('#homeGrip').getBoundingClientRect().top+5:grip.height&&!wide?grip.top+grip.height/2-2:wide?$('#bar').getBoundingClientRect().top+8:bounds.top+12;
+    const y=landing?(viewportOrientation()==='landscape'?bounds.top+12:$('#homeGrip').getBoundingClientRect().top+5):
+      grip.height&&!wide?grip.top+grip.height/2-2:wide?$('#bar').getBoundingClientRect().top+8:bounds.top+12;
     island.style.setProperty('--island-x',center-page.left+'px');
     const top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
     island.style.setProperty('--island-y',top+'px');
@@ -3091,7 +3092,15 @@ function seamEyes(actor,previewPending,reboundState){
   const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
   const mouth=$('#seamMouth path'),trayMouth=$('#filmstripTray .sh-handle path');
-  const homeMouth=$('#homeGrip svg'),header=$('.c-top'),landingPanel=$('#windowHome');
+  const homeGrip=$('#homeGrip'),homeMouth=homeGrip.querySelector('svg'),header=$('.c-top'),landingPanel=$('#windowHome');
+  const landscape=matchMedia('(min-aspect-ratio: 23/20)');
+  // The clipped picker cannot paint a grip outside its rounded edge.
+  // Keep the same node (and gesture handlers) when the orientation changes.
+  function placeHomeGrip(){
+    (landscape.matches?header:landingPanel).prepend(homeGrip);
+  }
+  placeHomeGrip();
+  landscape.addEventListener('change',placeHomeGrip);
   const sky=seamWorld(bar,measure,actor,previewPending,reboundState);
   const refresh=$('#refresh'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusReticle');
   let visible=false,dragging=false,wide,gap,centerX,centerY,tap,sleepTimer,shyTimer,asleep=false;
@@ -3203,7 +3212,10 @@ function seamEyes(actor,previewPending,reboundState){
       const paper=landingPanel.getBoundingClientRect();
       const bounds=screen.getBoundingClientRect(),head=header.getBoundingClientRect();
       wide=dragging=false;gap=24;
-      centerX=head.left+head.width/2;centerY=head.bottom-14;
+      const mid=bounds.top+bounds.height/2;
+      header.style.setProperty('--grip-center',(mid-head.top)+'px');
+      centerX=landscape.matches?(head.right+paper.left)/2:head.left+head.width/2;
+      centerY=landscape.matches?mid-33:head.bottom-14;
       visible=!screen.hidden&&!document.hidden&&head.height>=60&&paper.width>0;
       eyes.classList.toggle('is-visible',visible);
       const radius=parseFloat(getComputedStyle(landingPanel).borderTopLeftRadius)||0;
@@ -3223,7 +3235,9 @@ function seamEyes(actor,previewPending,reboundState){
     if(availableGap!==gap)current=null;
     gap=availableGap;
     centerX=wide?paper.left-gap/2:grip.left+grip.width/2;
-    centerY=wide?grip.top+grip.height/2:paper.top-gap/2;
+    const mid=bounds.top+bounds.height/2;
+    if(wide)bar.style.setProperty('--grip-center',(mid-paper.top)+'px');
+    centerY=wide?mid-33:paper.top-gap/2;
     dragging=work.classList.contains('split-dragging');
     const edgeLength=wide?picture.height:paper.width;
     const paperStyle=getComputedStyle(wide?work:bar,'::before');

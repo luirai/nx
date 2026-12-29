@@ -182,6 +182,65 @@ class PanelChecks(unittest.TestCase):
                 expect(power).to_be_focused()
                 expect(p.locator('.panel-confirm')).not_to_be_visible()
 
+    def test_notification_app_scroll(self):
+        from io import BytesIO
+        from PIL import Image
+
+        photos = []
+        for theme in ('light', 'dark'):
+            p = self.start(theme)
+            p.evaluate("""remote.continuitySettings.notificationApps=[
+                'ChatGPT','Orca','微信','Microsoft Teams','Outlook','OneDrive','Slack','飞书','钉钉']""")
+            p.locator('.status-dismiss').click()
+            p.locator('#home [data-action=remote]').click()
+            p.locator('[data-action=remote-preferences]').click()
+            picker = p.locator('[data-action=remote-picker]')
+            picker.click()
+            expect(picker).to_have_attribute('aria-expanded', 'true')
+            choices = p.locator('.remote-app-choices')
+            rows = choices.locator('.collection-row')
+            expect(rows.nth(8)).to_be_attached()
+            card = p.locator('.remote-app-picker')
+            card.evaluate("e=>e.scrollIntoView({block:'center'})")
+            self.assertEqual(p.evaluate('devicePixelRatio'), 2)
+            height = rows.first.bounding_box()['height']
+            self.assertEqual(height, 42)
+            self.assertEqual(choices.bounding_box()['height'], height * 5)
+            self.assertTrue(choices.evaluate("""e=>e.scrollHeight>e.clientHeight &&
+                getComputedStyle(e).overflowY==='auto' && e.scrollWidth===e.clientWidth"""))
+            self.assertTrue(picker.evaluate("""e=>{
+                const b=e.getBoundingClientRect(), s=getComputedStyle(e);
+                return b.width===e.parentElement.clientWidth && s.borderBottomLeftRadius==='0px'
+                    && s.borderBottomRightRadius==='0px' && [b.left+1,b.right-1].every(x=>
+                        document.elementFromPoint(x,b.bottom-2)?.closest('button')===e);
+            }"""))
+            picker.hover()
+            p.wait_for_timeout(300)
+            image = Image.open(BytesIO(picker.screenshot())).convert('RGB')
+            for x in (2, image.width-3):
+                self.assertEqual(image.getpixel((x,image.height-5)), image.getpixel((x,image.height//2)))
+            p.mouse.move(2, 2)
+            p.wait_for_timeout(300)
+            photos.append(Image.open(BytesIO(p.screenshot())).convert('RGB'))
+            outer = choices.evaluate("e=>e.closest('.sheet-body').scrollTop")
+            choices.hover()
+            p.mouse.wheel(0, height*2)
+            p.wait_for_function("document.querySelector('.remote-app-choices').scrollTop>0")
+            choices.evaluate("e=>e.scrollTo({top:e.scrollHeight,behavior:'smooth'})")
+            p.wait_for_function("""()=>{const e=document.querySelector('.remote-app-choices');
+                return e.scrollTop+e.clientHeight===e.scrollHeight}""")
+            self.assertEqual(choices.evaluate("e=>e.closest('.sheet-body').scrollTop"), outer)
+            self.assertTrue(rows.last.evaluate("""e=>{const b=e.getBoundingClientRect();
+                return e.contains(document.elementFromPoint(b.x+30,b.y+b.height/2))}"""))
+            p.close()
+        if self.output:
+            self.output.mkdir(parents=True,exist_ok=True)
+            w,h = photos[0].size
+            pair = Image.new('RGB',(2*w+18,h),(14,14,14))
+            for i,photo in enumerate(photos):
+                pair.paste(photo,(i*(w+18),0))
+            pair.save(self.output / '07-desktop-remote-notify-5rows.png')
+
     def test_widths(self):
         for theme in ('light', 'dark'):
             for width in (312, 300, 327, 460):

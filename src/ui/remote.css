@@ -353,8 +353,15 @@ button.remote-config-link {
 .remote-app-picker > .link-row[aria-expanded="true"] {
   border-bottom-left-radius:0;
   border-bottom-right-radius:0;
+  box-shadow:inset 0 -1px var(--line);
 }
-.remote-app-choices { padding-inline:12px; border-top:1px solid var(--line); }
+.remote-app-choices {
+  max-height:calc(5 * var(--height-row)); padding-inline:12px;
+  overflow-x:hidden; overflow-y:auto; overscroll-behavior-y:contain;
+}
+@media (prefers-reduced-motion:no-preference) {
+  .remote-app-choices { scroll-behavior:smooth; }
+}
 
 [data-action="remote-picker"] .disclosure-meta {
   display:inline-flex;

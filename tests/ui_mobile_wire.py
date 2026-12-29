@@ -41,6 +41,39 @@ def mid(page, selector):
     return b['x']+b['width']/2, b['y']+b['height']/2
 
 
+def landscape_grips(browser):
+    from ui_remote_mobile_phase4 import stage
+    for width,height in ((844,390),(932,430)):
+        ctx,p,errors=setup(browser,'dark',width=width,height=height)
+        try:
+            if width==932:
+                p.set_viewport_size({'width':height,'height':width})
+                expect(p.locator('#windowHome > #homeGrip')).to_be_visible()
+                p.set_viewport_size({'width':width,'height':height})
+            for mode in ('home','remote','picker'):
+                if mode=='remote':
+                    stage(p)
+                if mode=='picker':
+                    p.locator('#pick').tap()
+                p.wait_for_timeout(660)
+                metrics=p.evaluate("""mode=>{
+                    const e=s=>document.querySelector(s),r=s=>e(s).getBoundingClientRect();
+                    const home=mode==='home', grip=home?'#homeGrip svg':'#seamMouth';
+                    const left=r(home?'.c-top':'#stage').right,right=r(home?'#windowHome':'#bar').left;
+                    const b=r(grip), eyes=r('#seamEyes');
+                    return {x:b.x+b.width/2,y:b.y+b.height/2,target:(left+right)/2,
+                        height:b.height,gap:right-left,visible:getComputedStyle(e(grip)).visibility,
+                        eyesBottom:eyes.bottom,dpr:devicePixelRatio};
+                }""",mode)
+                print('landscape',width,mode,metrics,flush=True)
+                assert metrics['dpr']==2 and metrics['visible']=='visible' and metrics['height']==28
+                assert abs(metrics['x']-metrics['target'])<=.5 and abs(metrics['y']-height/2)<=.5
+                assert metrics['gap']>=24 and metrics['eyesBottom']<metrics['y']-14
+            assert not errors,errors
+        finally:
+            ctx.close()
+
+
 def exercise(browser,theme):
     context,p,errors=setup(browser,theme,reduced_motion='no-preference',window_art=ART)
     p.set_default_timeout(6000)
@@ -92,7 +125,7 @@ def exercise(browser,theme):
           };
           deliver({...data,type:'acquired',state:'CONTROLLING',revision:1,inputAck:'lease-v1'});
           let id=1;
-          setInterval(()=>feedFrame(++id),550);
+          window.pictures=setInterval(()=>feedFrame(++id),550);
         }""",KEY)
         p.wait_for_timeout(750)
         def scale_to(scale):
@@ -174,15 +207,73 @@ def exercise(browser,theme):
         p.evaluate("()=>reply('restore_window',{geometryRev:6,resizedByRemote:false})")
         p.wait_for_timeout(430);menu()
         assert not p.locator('#ratioTools [data-action=restore]').count()
-        # Reserve a resize before its receipt. An outside tap only dismisses the UI.
+        # Model both the current peer and a rolling-upgrade host that only
+        # reports revocation on the first write, without echoing the lease.
         p.mouse.click(16,40);p.wait_for_timeout(260)
+        p.evaluate("async()=>{clearInterval(pictures);await feedFrame(41)}")
+        p.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===41)")
         x,y=mid(p,'#resizeArc')
         p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5);p.mouse.up()
         p.locator('#ratioTools [data-action=save]').tap()
         p.mouse.click(15,40)
-        p.evaluate("()=>{const ack={geometryRev:7,logicalWidth:810,logicalHeight:1260};reply('resize_window',ack);reply('resize_window',ack)}")
-        assert p.evaluate("commands.filter(m=>m.type==='save_app_ratio'&&m.logicalWidth===810).length===1")
-        assert not p.evaluate('!!island.dataset.ratio')
+        flagged = theme == 'dark'
+        p.evaluate("""([flagged,catalog])=>{
+          const resize=commands.findLast(m=>m.type==='resize_window');
+          if(resize.frameId!==41)throw Error('expected frame 41');
+          const {windowId,epoch,media_epoch,generation,protection,leaseId,seq}=resize;
+          const scope={windowId,epoch,media_epoch,generation,protection};
+          const record={geometryRev:7,logicalWidth:810,logicalHeight:1260,visibleWidth:1215,visibleHeight:1890};
+          Object.assign(data,record);
+          window.writes=[];window.denials=[];
+          const send=ctl.send.bind(ctl);
+          ctl.send=raw=>{
+            send(raw);
+            const m=JSON.parse(raw);
+            if(m.type==='windows'&&m.ratioV1&&writes.length){
+              window.reread={...catalog,ratioRevision:3,ratioPrefs:structuredClone(savedPrefs)};
+              queueMicrotask(()=>deliver(reread));
+            }
+            if(m.type!=='save_app_ratio')return;
+            if(m.leaseId!== 'renewed'||m.frameId!==43){
+              const denied={...scope,type:'rejected',error:'lease_revoked',seq:m.seq};
+              denials.push(denied);queueMicrotask(()=>deliver(denied));return;
+            }
+            if(m.appKey!==data.appKey||m.windowId!==windowId||m.ratioRevision!==2||m.seq!==1||
+               m.w!==1215||m.h!==1890||m.logicalWidth!==810||m.logicalHeight!==1260)
+              throw Error('wrong preference transaction');
+            writes.push(m);
+            const {logicalWidth,logicalHeight,w,h}=m;
+            const gcd=(a,b)=>b?gcd(b,a%b):a, divisor=gcd(w,h);
+            window.savedPrefs={[m.appKey]:{w:w/divisor,h:h/divisor,logicalWidth,logicalHeight}};
+            const receipt={...scope,leaseId:m.leaseId,seq:m.seq,type:'ack',action:m.type,ratioRevision:3};
+            queueMicrotask(()=>{deliver(receipt);deliver(receipt)});
+          };
+          window.resized={...scope,...record,type:'ack',action:'resize_window',seq,leaseId,
+            appKey:data.appKey,ratioSavable:true,ratioResizable:true,ratioPrefs:{},ratioRevision:2,
+            ...(flagged?{leaseRevoked:true}:{})};
+          deliver(resized);deliver(resized);
+        }""",[flagged,catalog])
+        assert p.evaluate("denials.length")==int(not flagged), 'save sent on a retired lease'
+        assert not p.evaluate('!!island.dataset.ratio || writes.length')
+        if flagged:
+            # A long capture restart must not expire an unsent transaction.
+            p.wait_for_timeout(6100)
+        p.evaluate("()=>feedFrame(43)")
+        p.wait_for_function("()=>commands.some(m=>m.type==='acquire'&&m.frameId===43)")
+        p.evaluate("""()=>{
+          const claim=commands.findLast(m=>m.type==='acquire');
+          deliver({...data,...claim,type:'acquired',revision:3,leaseId:'renewed',state:'CONTROLLING',inputAck:'lease-v1'});
+        }""")
+        p.wait_for_function('()=>writes.length===1')
+        p.evaluate("()=>{deliver(resized);if(denials.length)deliver(denials[0])}")
+        p.locator('#pick').tap()
+        p.wait_for_function("()=>!!window.reread")
+        assert p.evaluate('reread.ratioPrefs')=={KEY:dict(w=9,h=14,logicalWidth=810,logicalHeight=1260)}
+        assert p.evaluate('writes.length')==1
+        p.keyboard.press('Escape');p.wait_for_timeout(520)
+        menu()
+        expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(1)
+        p.mouse.click(16,40);p.wait_for_timeout(280)
         p.locator('#more').tap()
         p.locator('#control').tap()
         p.wait_for_function("()=>commands.filter(m=>m.type==='end_remote').length===1")
@@ -201,6 +292,7 @@ if __name__=='__main__':
     OUT.mkdir(parents=True,exist_ok=True)
     OUTPUT.mkdir(parents=True,exist_ok=True)
     with browser_session(CHROME) as browser:
+        landscape_grips(browser)
         compose([exercise(browser,t) for t in ('dark','light')],OUT/'02-island-ratio-fusion-dark-light.png',vertical=True)
         desktop(browser)
         compose([OUTPUT/f'0{i}-desktop-home-{t}.png' for i,t in enumerate(('light','dark'),1)],OUT/'05-desktop-panel-v015.png')

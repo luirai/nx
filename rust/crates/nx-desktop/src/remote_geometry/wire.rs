@@ -253,6 +253,34 @@ impl Wire {
         let key = self.row(id, out);
         self.project(out, key);
     }
+    fn persist(
+        &self,
+        command: Command,
+        size: Option<[u32; 2]>,
+        identity: impl Fn() -> Option<String>,
+    ) -> Result<u64> {
+        let (key, revision, ratio) = match command {
+            Command::SaveAppRatio {
+                app_key,
+                ratio_revision,
+                w,
+                h,
+            } => (app_key, ratio_revision, Some(Ratio { w, h })),
+            Command::DeleteAppRatio {
+                app_key,
+                ratio_revision,
+            } => (app_key, ratio_revision, None),
+            _ => return Err("invalid_request"),
+        };
+        self.owner
+            .prefs
+            .commit_size(revision, &key, ratio, size, identity, |bytes| {
+                self.store
+                    .write_raw_private(&self.store.data_dir().join(FILE), bytes)
+                    .map_err(|_| UNAVAILABLE)
+            })
+    }
+
     pub fn execute(
         &self,
         id: WindowId,
@@ -293,32 +321,8 @@ impl Wire {
             Command::ResizeWindow { width, height } => {
                 slot.resize_outer(width, height, sample, allowed)?;
             }
-            Command::SaveAppRatio {
-                ref app_key,
-                ratio_revision,
-                ..
-            }
-            | Command::DeleteAppRatio {
-                ref app_key,
-                ratio_revision,
-            } => {
-                let ratio = if let Command::SaveAppRatio { w, h, .. } = command {
-                    Some(Ratio { w, h })
-                } else {
-                    None
-                };
-                self.owner.prefs.commit_size(
-                    ratio_revision,
-                    app_key,
-                    ratio,
-                    size,
-                    || if allowed() { stable(id) } else { None },
-                    |bytes| {
-                        self.store
-                            .write_raw_private(&self.store.data_dir().join(FILE), bytes)
-                            .map_err(|_| UNAVAILABLE)
-                    },
-                )?;
+            Command::SaveAppRatio { .. } | Command::DeleteAppRatio { .. } => {
+                self.persist(command, size, || if allowed() { stable(id) } else { None })?;
                 return Ok(false);
             }
         }
@@ -362,4 +366,45 @@ fn wire_save_size_is_optional_but_atomic() {
     assert_eq!(body(&m, true).unwrap().1, Some([900, 1400]));
     m.set("hwnd", Json::Int(12));
     assert!(body(&m, true).is_err());
+}
+
+#[test]
+fn renewed_save_roundtrips_once_through_private_store_and_windows_projection() {
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("ratio-renewal-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let store = Store::new(&dir, dir.join("home")).unwrap();
+    std::fs::create_dir(store.data_dir()).unwrap();
+    let key = "0123456789abcdef0123456789abcdef";
+    let request = Json::parse_bytes(
+        br#"{
+        "type":"save_app_ratio","epoch":11,"generation":1,"protection":1,
+        "media_epoch":1,"leaseId":"renewed","frameId":43,"seq":1,"windowId":"editor",
+        "appKey":"0123456789abcdef0123456789abcdef","ratioRevision":0,
+        "w":1215,"h":1890,"logicalWidth":810,"logicalHeight":1260
+    }"#,
+    )
+    .unwrap();
+    let wire = Wire::new(&store);
+    let save = |identity: &str| {
+        let (cmd, size) = body(&request, true).unwrap();
+        wire.persist(cmd, size, || Some(identity.to_owned()))
+    };
+    assert_eq!(save("different-app"), Err("unstable_app"));
+    assert_eq!(save(key), Ok(1));
+    assert_eq!(save(key), Err("prefs_conflict"));
+    drop(wire);
+    let mut windows = Json::object([("type", "list".into())]);
+    Wire::new(&store).project(&mut windows, [key.to_owned()]);
+    assert_eq!(windows.int_at("ratioRevision"), Some(1));
+    let pref = windows.get("ratioPrefs").unwrap().get(key).unwrap();
+    assert_eq!((pref.int_at("w"), pref.int_at("h")), (Some(9), Some(14)));
+    assert_eq!(pref.int_at("logicalWidth"), Some(810));
+    assert_eq!(pref.int_at("logicalHeight"), Some(1260));
+    std::fs::remove_file(store.data_dir().join(FILE)).unwrap();
+    std::fs::remove_dir(store.data_dir()).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
