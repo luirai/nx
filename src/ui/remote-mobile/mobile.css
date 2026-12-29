@@ -318,10 +318,10 @@ small { font-size: 12px; }
 #seamMouth {
   width: 28px; height: 14px; overflow: visible; pointer-events: none; scale: var(--bar-pulse);
 }
-.split-dragging #seamMouth {
+#island[data-stretched] #seamMouth {
   transform: scaleX(calc(1.652174 + .782609 * var(--bar-stretch,0))) scaleY(calc(1.1 + .3 * var(--bar-stretch,0)));
 }
-#split[data-zoom] #seamMouth { opacity: 0; }
+#island[data-owner=split][data-muted] #seamMouth { opacity: 0; }
 #zoomWave {
   position: absolute; width: min(64vw,248px); height: 26px; pointer-events: none;
   left: 50%; top: 50%; translate: -50% -50%; scale: .18 1; opacity: 0;
@@ -340,23 +340,30 @@ small { font-size: 12px; }
 #screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-zoom]::after { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
   #split::after { transition: opacity 140ms; }
-  #split[data-zoom] #seamMouth, #split:not(:active) #seamMouth { transition: transform 220ms var(--ease-spring); }
-  #screen:not(:has(#island:is([data-kind],[data-folding]))) #split[data-activity]:not([data-zoom],:active) #seamMouth {
+  #screen:has(#split[data-activity]:not([data-zoom],:active)) #island[data-owner=split]:not([data-kind],[data-folding],[data-ratio]) #seamMouth {
     animation: taskPulse 2.8s ease-in-out infinite;
   }
 }
 @keyframes taskPulse { 50% { scale: 1.13 1.06; opacity: .68; } }
 #seamMouth path { fill: none; stroke: var(--bar-ink); stroke-width: 5; stroke-linecap: round; }
 
-#screen:is(.landing,:fullscreen,.immersive) #seamMouth,
-#work[inert] #seamMouth,
-#screen:has(#island:is([data-kind],[data-folding])) #seamMouth { visibility: hidden; }
-#screen:has(#island:is([data-kind],[data-folding])) #filmstripTray .sh-handle::before { visibility: hidden; }
-
+.overlay-sheet > .sh-handle::before { content: none; }
+#island:not([data-owner]) :is(#seamMouth,.grip-unread),
+#island:is([data-muted],[data-kind],[data-folding],.is-search) :is(#seamMouth,.grip-unread),
+#island:has(#ratioTools:not([hidden])) #seamMouth { visibility: hidden; }
 #island {
-  position: absolute; z-index: 25; left: var(--island-x,50%); top: var(--island-y,44px);
-  translate: -50% 0; pointer-events: none; isolation: isolate;
+  position: absolute; z-index: 25; left: 0; top: 0; width: 23px; height: 5px;
+  translate: -50% -50%; pointer-events: none; isolation: isolate; overflow: visible;
   --island-radius: 999px;
+}
+#island:is([data-kind],[data-folding],.is-search) {
+  translate: -50% 0; width: max-content; height: auto; --ink-height: 30px;
+}
+#island[data-kind=host] { --ink-height: 100%; }
+#island:is([data-kind],[data-folding],.is-search) #seamMouth { top: 2.5px; }
+#island[data-peel]:not([data-peel-left]) #seamMouth { top: auto; bottom: 2.5px; translate: -50% 50%; }
+#island[data-peel]:not([data-peel-left]) :is(#islandShape,.pill-mask) {
+  top: auto; bottom: 0; transform-origin: 50% 100%;
 }
 #island:is([data-kind],[data-folding]):not(.is-search),
 #island:is([data-kind],[data-folding]) :is(#islandShape,#dynamicPill,.pill-mask,.pill-body) {
@@ -368,7 +375,7 @@ small { font-size: 12px; }
   width: 23px; height: 5px; transform-origin: 50% 0;
   border-radius: var(--island-radius); z-index: -1;
 }
-#island[data-kind] #islandShape { width: 100%; height: 100%; }
+#island[data-kind] #islandShape { width: 100%; height: var(--ink-height); }
 #island:is([data-kind],[data-folding]) #islandShape {
   background: var(--bar-ink); box-shadow: var(--island-shadow, none); overflow: hidden;
 }
@@ -376,7 +383,9 @@ small { font-size: 12px; }
   display: flex; align-items: center; justify-content: center; gap: 6px;
   padding: 0 11px; width: 100%; min-width: 0; height: 100%; pointer-events: none;
 }
-#island .pill-mask { width: 100%; min-width: 0; align-self: stretch; display: flex; align-items: center; transform-origin: 50% 0; }
+#island .pill-mask { width: 100%; min-width: 0; height: var(--ink-height); align-self: start; display: flex; align-items: center; transform-origin: 50% 0; }
+#island[data-peel]:not([data-peel-left]) .pill-mask { align-self: end; }
+#island[data-kind=host] .pill-mask { align-self: stretch; height: auto; }
 #islandShape > .pill-body {
   position: absolute; left: 50%; top: 0; translate: -50% 0;
   color: var(--bar-label); font-size: 13px; font-weight: 560;
@@ -385,8 +394,8 @@ small { font-size: 12px; }
 #dynamicPill {
   display: flex; justify-content: center; align-items: center; gap: 6px;
   width: max-content; min-width: min(96px,var(--island-max,292px));
-  max-width: var(--island-max,292px); max-height: 62px; height: 30px; min-height: 0;
-  padding: 0; overflow: hidden; border-radius: var(--island-radius);
+  max-width: var(--island-max,292px); max-height: 62px; height: 44px; min-height: 44px;
+  padding: 0; overflow: visible; border-radius: var(--island-radius);
   color: var(--bar-label); background: transparent; font-size: 13px; font-weight: 560;
   pointer-events: auto; touch-action: none;
 }
@@ -415,12 +424,6 @@ small { font-size: 12px; }
   font-size: 12px; line-height: 1.35; font-weight: 400; color: var(--bar-secondary);
 }
 .tray-label { width: fit-content; color: var(--muted); }
-#filmstripTray .sh-handle svg { display: none; }
-#filmstripTray:not(.is-shown) .sh-handle svg { opacity: 0; }
-#screen:has(#switchMotion[data-origin="picker"]) #filmstripTray .sh-handle::before { display: none; }
-#screen:has(#switchMotion[data-origin="picker"]):not(:has(#island:is([data-kind],[data-folding]))) #filmstripTray .sh-handle svg {
-  display: block; width: 28px; height: 14px; fill: none; stroke: var(--bar-ink); stroke-width: 5; stroke-linecap: round;
-}
 .split-toggling { transition: --frame-scale 240ms var(--ease-standard); }
 .split-dragging :is(.stage,#trackpad) { pointer-events: none; }
 .split-dragging .stage { transform-origin: center top; transform: scale(var(--split-preview-scale,1)); }
@@ -1035,7 +1038,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #windowHome > #sheetStack .sh-body { flex: 1; }
 #windowHome > #sheetStack .sh-handle::before { content: none; }
-#windowHome > #homeGrip { z-index: 24; pointer-events: none; }
 #windowHome > :is(#appList,.window-search-dock)[inert] { visibility: hidden; }
 #screen:not(.landing,:fullscreen,.immersive) #sheetStack[style*="--sheet-clip"] .overlay-sheet {
   border-radius: 0;
@@ -1113,8 +1115,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     top: var(--grip-center,50cqh); translate: 0 -50%; width: 24px; height: 68px;
   }
   #split { cursor: ew-resize; --bar-ink: #cfcfcf; }
-  #screen:not(.landing,.immersive,:fullscreen):has(#island:is([data-kind],[data-folding])) #work:not([inert]) #split #seamMouth { visibility: visible; }
-  #seamMouth { rotate: 90deg; --bar-ink: #cfcfcf; }
+  #island:not([data-kind],[data-folding]) #seamMouth { rotate: 90deg; --bar-ink: #cfcfcf; }
   #dynamicPill[data-passive] { pointer-events: auto; }
   #trackpad { grid-area: 3/2; margin-left: 0; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }
@@ -1287,7 +1288,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) #splitControl,
 #screen:not(:fullscreen,.immersive):has(#kbdSheet:is(:not([inert]),[data-folding])) #seamMouth { visibility: hidden; }
 #work:has(#kbdSheet:not([inert])) #trackpad:not([data-edge-scroll]) .edge-wheel { opacity: .46; }
-#island[data-peel] { translate: -50% -100%; transform-origin: 50% 100%; }
+#island[data-peel]:not(.is-search,[data-peel-left]) { translate: -50% -100%; transform-origin: 50% 100%; }
 #island[data-peel] #islandShape {
   box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--bar-label) 28%,transparent), 0 4px 16px #0003;
 }
@@ -1334,9 +1335,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     border-radius: var(--composer-radius) 20px 20px 20px;
     padding-left: max(13px,calc(var(--composer-radius) * .52));
     max-height: calc(100cqh - var(--composer-gap) - var(--pad-min));
-  }
-  #screen:not(.landing,:fullscreen,.immersive):has(#kbdSheet:not([inert])) #work:not([inert]) #split #seamMouth {
-    visibility: visible;
   }
   #screen:not(.landing,:fullscreen,.immersive) #sheetStack {
     /* The mask belongs to the stationary pane, even during a drag. */
@@ -1524,7 +1522,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #panel .relay-detail[open] > summary { border: 0; margin: 0; }
 #panel .relay-body { padding-bottom: 12px; font-size: 14px; }
 
-#island[data-compact][data-peel] #dynamicPill { min-height: 32px; height: 32px; }
+#island[data-compact][data-peel] { --ink-height: 32px; }
+#island[data-compact][data-peel] #dynamicPill { min-height: 44px; height: 44px; }
+#island[data-compact][data-peel] .pill-mask { height: 32px; }
 #island[data-compact] .pill-icon { width: 22px; height: 22px; }
 #island[data-compact] .pill-copy { display: flex; gap: 6px; align-items: center; }
 #island[data-compact] .pill-summary { display: block; margin: 0; text-overflow: ellipsis; white-space: nowrap; }
@@ -1538,10 +1538,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   width: 58px; height: 24px; --eyes-gap: 24px; transform: translateX(-50%);
 }
 #screen.landing #work.preparing { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; }
-#homeGrip { position: absolute; left: 50%; top: calc(var(--grip-height) / 2); transform: translate(-50%,-50%); }
-#homeGrip svg { display: block; width: 28px; height: 14px; stroke: var(--bar-ink); stroke-width: 5; stroke-linecap: round; fill: none; }
+#homeGrip {
+  display: none; position: absolute; z-index: 24; translate: -50% -50%; touch-action: none;
+  box-sizing: content-box; width: 28px; height: 14px; padding: 10px 24px;
+}
+#screen.landing:not(:has(.overlay-sheet.is-shown)) > #homeGrip { display: block; }
 #screen:has(#island:is([data-kind],[data-folding])) #homeGrip { visibility: hidden; }
-#windowHome.searching #homeGrip { visibility: hidden; }
 
 /* ===== nx v0.1.1 ====================================================== */
 
@@ -1728,8 +1730,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   z-index: 26;
   transform-origin: 50% 0;
   box-shadow: 0 2px 10px #0003, inset 0 1px 0 rgb(255 255 255 / .22);
-  transition: width 300ms var(--ease-standard), height 300ms var(--ease-spring),
-    opacity 140ms ease-out, padding 260ms var(--ease-standard);
+  transition: opacity 140ms ease-out;
 }
 #island.is-search #searchCapsule {
   width: min(var(--island-max, 300px), 330px);
@@ -1799,13 +1800,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #bar #quickBar #manageShortcuts { width: 38px; }
 #bar[data-rail] #seamFiles,
 #bar[data-rail] #fullscreenEnter,
-#bar[data-rail] #seamMouth,
 #bar[data-rail] #seamEyes,
 #screen:has(#bar[data-rail]) #island {
   opacity: 0 !important;
   pointer-events: none !important;
 }
-#bar #seamMouth, #bar .seam-tool, #bar .seam-tool .ico { transition: opacity 160ms var(--ease-standard); }
+#bar .seam-tool, #bar .seam-tool .ico { transition: opacity 160ms var(--ease-standard); }
 #bar #seamFiles, #bar #seamKeys { transition: opacity 160ms var(--ease-standard); }
 #bar #seamFiles { pointer-events: auto; }
 
@@ -2142,18 +2142,22 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   .scan-frame::after { animation: none; }
 }
 
-#windowHome > #homeGrip { pointer-events:auto; padding:10px 24px; touch-action:none }
 #splitControl,#split,:is(#resizeArc,#resizeArcLeft) { touch-action:none; pointer-events:auto }
 #splitControl { z-index:30 }
 /* A single unread marker travels with the visible grip, including its transforms. */
 .grip-unread {
-  position:absolute; left:calc(50% + 18px); top:calc(50% - 2px); pointer-events:none;
+  position:absolute; left:50%; top:50%; translate:-50% -50%; pointer-events:none;
   width:4px; height:4px; border-radius:50%; background:var(--bar-ink);
 }
-.grip-unread[data-count="2"] { box-shadow:7px 0 var(--bar-ink); }
-#island > .grip-unread { left:calc(100% + 6px); }
-#screen:has(#island:is([data-kind],[data-folding],.is-search)) .grip-unread,
-#split[data-zoom] > .grip-unread { visibility:hidden; }
+.grip-unread::after {
+  content:""; position:absolute; inset:0; border-radius:inherit; background:inherit;
+  translate:var(--second-x,7px) var(--second-y,0px); opacity:0;
+}
+.grip-unread[data-count="0"] {opacity:0}
+.grip-unread[data-count="2"]::after {opacity:1}
+@media (prefers-reduced-motion:no-preference) {
+  .grip-unread,.grip-unread::after {transition:opacity 120ms}
+}
 .deck-page { font-size:11px;opacity:.62;white-space:nowrap }
 #screen:not(:fullscreen,.immersive) #stage:not([data-magnified]) {
   overflow:visible;border-radius:12px;background:transparent;
@@ -2207,21 +2211,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #stage:has(#videoCanvas[hidden]+video[hidden])::after {border:0}
 @media (min-aspect-ratio:23/20) {
   #splitControl {height:106px}
-  #screen.choosing:has(#filmstripTray.is-shown) #work[inert] #split #seamMouth {visibility:visible}
-  #screen.landing .c-top #homeGrip {
-    top:var(--grip-center,50%); left:calc(100% + 16px); z-index:24;
-    display:grid; place-items:center; width:44px; height:106px; touch-action:none;
-    --bar-ink:#cfcfcf;
-  }
-  #screen.landing .c-top #homeGrip svg {rotate:90deg}
+  #screen.landing > #homeGrip { width:44px; height:106px; padding:0; }
   #screen.landing .c-top #seamEyes {
     left:calc(100% + 16px); top:calc(var(--grip-center,50%) - 44px);
     width:32px; height:22px; bottom:auto;
   }
   #screen.landing:has(#windowHome.searching) #homeGrip {visibility:hidden}
-  :is(#split,#homeGrip) > .grip-unread {top:calc(50% + 19px);left:calc(50% - 2px)}
-  :is(#split,#homeGrip) > .grip-unread[data-count="2"] {box-shadow:0 7px var(--bar-ink)}
-  #screen:has(#switchMotion[data-origin="picker"]) #filmstripTray .sh-handle svg {display:none}
 }
 @media (max-aspect-ratio:23/20){
   #screen:not(.landing,:fullscreen,.immersive):has(#kbdSheet:not([inert])) #bar #seamEyes {
@@ -2233,8 +2228,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   box-shadow:0 6px 0 -2px color-mix(in srgb,var(--bar-label) 30%,transparent),0 12px 0 -5px color-mix(in srgb,var(--bar-label) 18%,transparent);
 }
 
-#screen:has(#island:is([data-kind],[data-folding])) .overlay-sheet.is-shown .sh-handle::before,
-#screen:has(#island:is([data-kind],[data-folding])) #split #seamMouth {visibility:hidden}
+#island[data-narrow] #dynamicPill {visibility:hidden;pointer-events:none}
+#island[data-narrow] #islandShape {max-height:5px}
+#screen:has(#bar[data-rail]) #island * {pointer-events:none!important}
 #screen :is(#scanMessage,#fileStatus,#shortcutStatus) {display:none}
 
 #screen #systemBar #pasteComputer {
@@ -2263,18 +2259,11 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen .overlay-sheet > .sh-head h2, #bar :is(#seamFiles,#fullscreenEnter) { transition: none; }
 }
 
-#splitControl > #island { left:50%; top:50%; }
-#splitControl > #island[data-ratio] { top:calc(var(--arc-top) + var(--arc-size) / 2); }
-#bar:has(#island[data-ratio]) #fullscreenEnter { opacity:0; pointer-events:none; }
-#island:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) {
-  display:grid;place-items:center;translate:-50% -50%;width:23px;height:5px;
-  --ratio-timing:300ms cubic-bezier(.22,1,.36,1);
-  transition:width var(--ratio-timing),height var(--ratio-timing),top var(--ratio-timing);
-}
-#island[data-ratio]:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) {
+#screen:has(#island[data-ratio]) #bar #fullscreenEnter { opacity:0; pointer-events:none; }
+#island[data-ratio]:not([data-kind],[data-folding],.is-search) {
   width:min(var(--ratio-width),var(--ratio-max));height:31px;
 }
-#island[data-ratio=menu]:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) {height:36px}
+#island[data-ratio=menu]:not([data-kind],[data-folding],.is-search) {height:36px}
 #island:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) #islandShape {
   background:var(--bar-ink);width:100%;height:100%;
 }
@@ -2282,13 +2271,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   position:absolute;top:50%;left:50%;translate:-50% -50%;width:max-content;
   display:flex;align-items:center;justify-content:center;white-space:nowrap;
   font:600 14px/18px Consolas,monospace;font-variant-numeric:tabular-nums;
-  color:var(--bar-label);opacity:0;transition:opacity 95ms;min-width:0;
+  color:var(--bar-label);opacity:0;min-width:0;
 }
-#island[data-ratio] #ratioTools {opacity:1;transition:opacity 125ms 65ms}
-#island[data-ratio]:not([data-ratio=drag]) #ratioTools {pointer-events:auto}
-#ratioTools button {color:inherit;font:inherit;padding:0;background:none;height:42px;min-width:28px}
+#island[data-ratio] #ratioTools {opacity:1}
+#island:is([data-ratio=menu],[data-ratio=quick]) #ratioTools:not([inert]) button {pointer-events:auto}
+#ratioTools button {color:inherit;font:inherit;padding:0;background:none;height:44px;min-width:44px}
 #ratioTools [data-action=save] {font:18px system-ui;position:relative}
-#ratioTools [data-action=save]::after {content:"";position:absolute;inset:-1px -8px}
 #ratioTools [data-action=save][aria-label="已收藏"] {animation:star-in .26s var(--ease-spring)}
 @keyframes star-in {50%{transform:scale(1.22)}}
 #ratioTools [data-action=delete] {font:13px system-ui}
@@ -2302,11 +2290,10 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #ratioTools [data-action=apply] {padding-inline:4px;opacity:.7;font:500 15px system-ui}
 #ratioTools [aria-pressed=true] {opacity:1;font-weight:680}
 #screen:has(#island[data-ratio=menu]) #bar .seam-tool {opacity:0;pointer-events:none}
-#screen:has(#ratioTools:not([hidden])) #split #seamMouth {visibility:hidden}
 #ratioTools.tight > div {padding-inline:2px}
 #ratioTools.tight [data-action=apply] {font-size:13px;padding-inline:2px}
 #ratioTools.tight [data-action=restore] {width:30px}
 @media(prefers-reduced-motion:reduce){
-  #screen #island:has(#ratioTools:not([hidden])),#screen #island #ratioTools {transition:none!important}
+  .split-toggling,#searchCapsule {transition:none!important}
   #screen #ratioTools [data-action=save] {animation:none}
 }

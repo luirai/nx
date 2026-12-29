@@ -164,7 +164,7 @@ for(const ackFirst of [true,false])test('v3_ack_lease_revoked_star_order '+ackFi
     const sent=[],frame={epoch:1,protection:1},control={generation:1},inputLease=()=>lease,
       send=(action,_,body)=>sent.push({lease,action,body}),invalidateInput=()=>lease=null,
       setTimeout=()=>{},closeRatio=()=>{};
-    ${part(win,'  const sameShape=','  const islandHome=')}
+    ${part(win,'  const sameShape=','  function closeRatio(')}
     ${part(win,'  function prefer(','  function quick(')}
     ${part(win,'  function dimensions',"  island.addEventListener('ratio-menu'")}
     if(!ackFirst)invalidateInput();

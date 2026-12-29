@@ -70,6 +70,8 @@ export function character(screen){
   const request=()=>{
     if(!raf&&!running&&!state.context.hidden)raf=requestAnimationFrame(frame);
   };
+  let commitIsland,islandDirty=false;
+  function positionIsland(){islandDirty=true;request()}
   function queue(fn,read=false){
     (read?reads:jobs).add(fn);request();
     return fn;
@@ -148,8 +150,12 @@ export function character(screen){
         }
       }
     }
+    // Preview, panel gestures and transfer jobs have now written this frame.
+    if(!state.context.hidden&&(islandDirty||work.length||measure.length)){
+      islandDirty=false;commitIsland?.();
+    }
     running=false;
-    if(jobs.size||reads.size||dirty)request();
+    if(jobs.size||reads.size||dirty||islandDirty)request();
   }
   function invalidate(){
     patch({layoutKey:++geometry,invalid:true});
@@ -157,7 +163,7 @@ export function character(screen){
   }
   function visibility(hidden){
     if(hidden){patch({hidden:true});face?.hide()}
-    else{patch({hidden:false,invalid:true});face?.measure()}
+    else{patch({hidden:false,invalid:true});face?.measure();positionIsland()}
   }
   document.addEventListener('visibilitychange',()=>visibility(document.hidden));
   addEventListener('pagehide',()=>visibility(true));
@@ -171,7 +177,8 @@ export function character(screen){
   }
   new MutationObserver(appearance).observe(document.documentElement,{attributeFilter:['data-appearance']});
   appearance();
-  const api={queue,drop,send,patch,cancel,
+  const api={queue,drop,send,patch,cancel,positionIsland,
+    bindIsland(fn){commitIsland=fn;positionIsland()},
     redraw(){dirty=true;request()},
     react(name){face?.react(name)},
     get layoutKey(){return geometry},
@@ -301,109 +308,242 @@ function dynamicPill(actor){
   const entries=new Map();
   let current,timer,press,morph,contentMotion,reveal,fit;
 
-  let anchor,migration;
-  function position(){actor.queue(place,true)}
-  function place(entering=false){
-    if(island.classList.contains('is-search')){
-      const page=screen.getBoundingClientRect();
-      const surface=screen.classList.contains('landing')?home:isHorizontalSplit($('#work'))?pad:bar;
-      const bounds=surface.getBoundingClientRect();
-      const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
-      if(!bounds.width)return;
-      const center=bounds.left+bounds.width/2;
-      const slotTop=Math.max(safeTop+8,bounds.top-page.top+16);
-      island.style.setProperty('--island-x',center-page.left+'px');
-      island.style.setProperty('--island-y',slotTop+'px');
-      island.style.setProperty('--island-max',Math.max(0,Math.min(330,bounds.width-48))+'px');
-      return;
+  const work=$('#work'),control=$('#splitControl'),header=$('.c-top'),homeGrip=$('#homeGrip');
+  const mouth=$('#seamMouth'),dot=island.querySelector('.grip-unread'),tools=$('#ratioTools');
+  const capsule=$('#searchCapsule'),eyes=$('#seamEyes');
+  const panels=[...screen.querySelectorAll('.overlay-sheet')];
+  const handles=panels.map(panel=>panel.querySelector(':scope > .sh-handle')).filter(Boolean);
+  const landscape=matchMedia('(min-aspect-ratio: 23/20)');
+  const position=actor.positionIsland;
+  const number=(node,key)=>parseFloat(getComputedStyle(node).getPropertyValue(key))||0;
+  const mid=r=>r.left+r.width/2;
+  const px=n=>n+'px';
+  const smooth=()=>!reducedMotion.matches&&!document.hidden;
+  let last,travel,ratioMotion,ratioFade,turn,searchMotion;
+  // All measurements below are in the screen's padding-box coordinates.
+  function measure(){
+    const page=screen.getBoundingClientRect();
+    const sx=page.width/screen.offsetWidth||1,sy=page.height/screen.offsetHeight||1;
+    const box=node=>{
+      const r=node.getBoundingClientRect();
+      const left=(r.left-page.left)/sx-screen.clientLeft,top=(r.top-page.top)/sy-screen.clientTop;
+      const width=r.width/sx,height=r.height/sy;
+      return {left,top,width,height,right:left+width,bottom:top+height};
+    };
+    const full=screen.matches(':fullscreen,.immersive'),landing=screen.classList.contains('landing');
+    const wide=landing?landscape.matches:isHorizontalSplit(work);
+    const rim=box(bar),grip=box(split),sheet=box(home),track=box(pad);
+    const safe=number(screen,'--safe-top'),start=number(screen,'--safe-start'),end=number(screen,'--safe-end');
+    const bounds=full?box(screen):landing?sheet:wide?track:rim;
+    let owner='',reference=grip,handle;
+    if(landing&&homeGrip.offsetHeight){
+      const head=box(header);
+      const x=wide?head.right+16:mid(sheet);
+      const y=wide?head.top+(number(header,'--grip-center')||head.height/2):sheet.top+number(home,'--grip-height')/2;
+      reference={left:x-14,width:28,top:y-17,height:34};
+      return {box,owner:'home',reference,landing,wide,full,rim,grip,bounds,safe,start,end,x,y};
     }
-    // The aspect-ratio transition translates the bar without a resize event.
-    if(!current&&!island.hasAttribute('data-folding'))return;
-    if(bar.getAnimations().some(a=>a.playState==='running'))position();
-    const page=screen.getBoundingClientRect(),grip=split.getBoundingClientRect();
-    const landing=screen.classList.contains('landing');
-    const surface=landing?home:isHorizontalSplit($('#work'))?pad:
-      bar;
-    const bounds=screen.matches(':fullscreen,.immersive')?page:surface.getBoundingClientRect();
-    if(!bounds.width)return;
-    const width=bounds.width;
-    const wide=surface===pad&&bounds!==page;
-    const writing=composing();
-
-    const safeTop=parseFloat(getComputedStyle(screen).getPropertyValue('--safe-top'))||0;
-    const destination=writing?(wide?'left':'peeled'):bounds===page?'full':wide?'wide':'rim';
-    if(migration&&!entering)return;
-    if(!entering&&current&&anchor&&anchor!==destination&&!reducedMotion.matches&&!document.hidden){
-      const entry=current;
-      const shrink=migration=shape.animate([outline(shape.offsetWidth,shape.offsetHeight,'24px'),rest],
-        {duration:175,easing:'ease-in',fill:'both'});
-      const fade=pill.animate([{opacity:1},{opacity:0}],{duration:90,fill:'both'});
-      shrink.finished.then(()=>{
-        migration=null;shrink.cancel();fade.cancel();
-        if(current!==entry){position();return}
-        if(!entry.persistent){dismiss();return}
-        current=null;present();
-      },()=>{migration=null;fade.cancel()});
-      return;
+    if(!full){
+      handle=handles.find(node=>node.parentElement.matches('.is-shown:not([hidden],[inert])')&&node.offsetHeight);
+      if(handle){owner='panel';reference=box(handle)}
+      else if(!landing&&grip.height&&(!work.inert||wide&&screen.matches('.choosing'))&&!work.hasAttribute('data-flight'))owner='split';
     }
-    anchor=destination;
-    island.toggleAttribute('data-peel',writing);
-    const peelSide=writing&&isHorizontalSplit($('#work'));
-    island.toggleAttribute('data-peel-left',peelSide);
-    if(!writing)delete island.dataset.compact;
-    if(writing){
-      if(island.hasAttribute('data-peel-left')){
-        const stageRect=stageNode.getBoundingClientRect();
-        const center=stageRect.left+stageRect.width/2;
-        island.style.setProperty('--seam-offset',(grip.left+grip.width/2-center)+'px');
-        island.style.setProperty('--island-x',(center-page.left)+'px');
-        island.style.setProperty('--island-y',(safeTop+10)+'px');
-        island.style.setProperty('--island-max',Math.max(0,Math.min(292,stageRect.width-32))+'px');
-        return;
-      }
-      // Use the stationary layout edge, not the editor's animated scale.
-      const rim=bar.getBoundingClientRect(),top=rim.top-page.top;
-      const eyes=$('#seamEyes').getBoundingClientRect();
-      const bottom=Math.min(top-14,eyes.top-page.top-12);
-      island.toggleAttribute('data-compact',wide||bottom-safeTop<68);
-      const center=editor.offsetParent.getBoundingClientRect().left+editor.offsetLeft+editor.offsetWidth/2;
-      island.style.setProperty('--island-x',center-page.left+'px');
-      island.style.setProperty('--island-y',bottom+'px');
-      island.style.setProperty('--island-max',Math.max(0,Math.min(292,rim.width-40))+'px');
-      return;
-    }
-    const center=bounds.width?bounds.left+width/2:page.left+width/2;
-    // Keep status and recovery text clear of both the caret and the eyes.
-    const y=landing?(viewportOrientation()==='landscape'?bounds.top+12:$('#homeGrip').getBoundingClientRect().top+5):
-      grip.height&&!wide?grip.top+grip.height/2-2:wide?$('#bar').getBoundingClientRect().top+8:bounds.top+12;
-    island.style.setProperty('--island-x',center-page.left+'px');
-    let top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
-    const style=getComputedStyle(screen),margin=wide?44:28;
-    const panelNode=landing?home:!tray.hidden?tray:surface;
-    const rect=panelNode.getBoundingClientRect(),corners=getComputedStyle(panelNode,panelNode===bar?'::before':null);
-    const panel={left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,
-      start:parseFloat(corners.borderTopLeftRadius)||0,end:parseFloat(corners.borderTopRightRadius)||0};
-    const buttons=[];
-    for(const node of screen.querySelectorAll('.window-find,#bar > .icon-button,#refresh,.sh-head > .icon-button')){
-      if(!node.offsetWidth||node.closest('[inert]'))continue;
-      const buttonStyle=getComputedStyle(node);
-      if(buttonStyle.visibility==='hidden'||buttonStyle.pointerEvents==='none')continue;
-      const box=node.getBoundingClientRect();
-      if(box.width&&box.height)buttons.push(box);
-    }
-    const measure=()=>pillInterval({center,panel,buttons,top:page.top+top,height:64,
-      left:Math.max(bounds.left+margin,page.left+(parseFloat(style.getPropertyValue('--safe-start'))||0)+8),
-      right:Math.min(bounds.right-margin,page.right-(parseFloat(style.getPropertyValue('--safe-end'))||0)-8)});
-    let {maxWidth}=measure();
-    if(maxWidth<96){
-      top=Math.max(top,panel.top-page.top+Math.max(panel.start,panel.end)+8,
-        ...buttons.filter(b=>b.top<=page.top+top+64).map(b=>b.bottom-page.top+8));
-      maxWidth=measure().maxWidth;
-    }
-    if(panelNode.getAnimations().some(a=>a.playState==='running'))position();
-    island.style.setProperty('--island-y',top+'px');
-    island.style.setProperty('--island-max',maxWidth+'px');
+    return {box,owner,reference,handle,landing,wide,full,rim,grip,bounds,safe,start,end,
+      x:mid(reference),y:reference.top+reference.height/2};
   }
+  function ratioSlot({wide,box,start,end}){
+    const base=box(wide?pad:control),x=mid(base);
+    const y=base.top+(wide?22:number(control,'--arc-top')+number(control,'--arc-size')/2);
+    const room=Math.min(x-start-8,screen.clientWidth-end-x-19,wide?base.width/2-19:Infinity);
+    const max=Math.max(0,Math.floor(2*room));
+    island.style.setProperty('--ratio-max',px(max));
+    return {x,y,max};
+  }
+  function statusSlot(g){
+    const {landing,wide,full,box,rim,grip,bounds,safe,start,end}=g;
+    const writing=composing();
+    island.toggleAttribute('data-peel',writing);
+    island.toggleAttribute('data-peel-left',writing&&wide);
+    island.toggleAttribute('data-compact',writing&&!wide&&Math.min(rim.top-14,box(eyes).top-12)-safe<68);
+    if(writing){
+      if(wide){
+        const stage=box(stageNode),x=mid(stage);
+        island.style.setProperty('--seam-offset',px(mid(grip)-x));
+        return {x,y:safe+10,max:Math.min(292,stage.width-32),key:'left'};
+      }
+      const x=box(editor.offsetParent).left+editor.offsetLeft+editor.offsetWidth/2;
+      return {x,y:Math.min(rim.top-14,box(eyes).top-12),max:Math.min(292,rim.width-40),key:'bottom'};
+    }
+    const center=mid(bounds),margin=wide&&!landing?44:28;
+    const target=landing?(wide?bounds.top+12:bounds.top+5):
+      wide?rim.top+8:grip.height?grip.top+grip.height/2-2:bounds.top+12;
+    let y=full?safe+8:Math.max(safe+8,Math.min(target,screen.clientHeight-84));
+    const node=landing?home:!tray.hidden?tray:wide?pad:bar;
+    const corners=getComputedStyle(node,node===bar?'::before':null);
+    const panel={...box(node),start:parseFloat(corners.borderTopLeftRadius)||0,end:parseFloat(corners.borderTopRightRadius)||0};
+    const buttons=[];
+    for(const button of screen.querySelectorAll('.window-find,#bar > .icon-button,#refresh,.sh-head > .icon-button')){
+      if(!button.offsetWidth||button.closest('[inert]'))continue;
+      const style=getComputedStyle(button);
+      if(style.visibility!=='hidden'&&style.pointerEvents!=='none')buttons.push(box(button));
+    }
+    const limit=(top,x=center)=>pillInterval({center:x,panel,buttons,top,height:64,
+      left:Math.max(bounds.left+margin,start+8),right:Math.min(bounds.right-margin,screen.clientWidth-end-8)}).maxWidth;
+    if(limit(y)<96)y=Math.max(y,panel.top+Math.max(panel.start,panel.end)+8,
+      ...buttons.filter(b=>b.top<=y+64).map(b=>b.bottom+8));
+    return {x:center,y,max:limit(y),limit,key:full?'full':landing?'home':wide?'wide':'rim'};
+  }
+  function searchSlot({bounds,safe}){
+    return {x:mid(bounds),y:Math.max(safe+8,bounds.top+16),max:Math.min(330,bounds.width-48),key:'search'};
+  }
+  function constrain(slot){
+    island.style.setProperty('--island-max',px(Math.max(0,slot.max)));
+  }
+  // Solve the time coordinate of each WAAPI easing segment. Only the
+  // offset changes with progress. The moving reference is never filtered.
+  function ease(t,x1,y1,x2,y2){
+    if(t<=0||t>=1)return Math.min(1,Math.max(0,t));
+    const curve=(u,a,b)=>3*u*(1-u)*((1-u)*a+u*b)+u**3;
+    let lo=0,hi=1;
+    for(let i=0;i<18;i++){
+      const u=(lo+hi)/2;
+      if(curve(u,x1,x2)<t)lo=u;else hi=u;
+    }
+    return curve((lo+hi)/2,y1,y2);
+  }
+  function progress(animation,closing=false){
+    const t=animation?.effect.getComputedTiming().progress??1;
+    if(!closing)return ease(t/.69,.22,.85,.36,1);
+    return t<.45?.45*ease(t/.45,.34,.04,.62,1):.45+.55*ease((t-.45)/.55,.22,1,.36,1);
+  }
+  function expand(initial,width,height,radius,max){
+    return [{...initial,easing:'cubic-bezier(.22,.85,.36,1)'},
+      {...outline(Math.min(width*1.018,max),height*1.018,radius),offset:.69,easing:'cubic-bezier(.34,0,.28,1)'},
+      outline(width,height,radius)];
+  }
+  const collapse=initial=>[{...initial,easing:'cubic-bezier(.34,.04,.62,1)'},
+    {...outline(49,8,'8px'),offset:.45,easing:'cubic-bezier(.22,1,.36,1)'},rest];
+  function retireRatio(){
+    ratioMotion?.cancel();ratioFade?.cancel();ratioMotion=ratioFade=null;
+    tools.hidden=tools.inert=true;
+    tools.replaceChildren();
+  }
+  island.addEventListener('ratiolayout',()=>ratioSlot(measure()));
+  island.addEventListener('ratiochange',position);
+  function ratioFrame(mode,slot,changed){
+    if(!changed)return;
+    const initial=outline(last?.width||23,last?.height||5,'999px');
+    const opacity=mode?'0':last?.opacity||'0';
+    ratioMotion?.cancel();ratioFade?.cancel();
+    if(!smooth()){if(!mode)retireRatio();return}
+    const frames=mode?expand(initial,Math.min(slot.max,number(island,'--ratio-width')),mode==='menu'?36:31,'999px',slot.max):collapse(initial);
+    ratioMotion=island.animate(frames,{duration:mode?360:260});
+    ratioFade=tools.animate(mode?[{opacity:0},{opacity:1}]:[{opacity},{opacity:0}],
+      {duration:mode?125:95,delay:mode?65:0,fill:'backwards'});
+    ratioMotion.finished.then(position,()=>{});
+  }
+  function moving(nodes){
+    const seen=new Set();
+    for(let node of nodes){
+      for(;node&&!seen.has(node);node=node.parentElement){
+        seen.add(node);
+        if(node.getAnimations().some(a=>!a.effect.pseudoElement&&a.playState==='running'&&
+          a.effect.getKeyframes().some(f=>['transform','translate','scale','width','height','top','left','--frame-scale'].some(k=>k in f))))return true;
+        if(node===screen)break;
+      }
+    }
+    return false;
+  }
+  function resolveIsland(){
+    if(screen.hidden||!screen.offsetWidth)return;
+    const g=measure(),{owner,wide,x,y,box,handle,landing}=g;
+    if(owner==='home'){
+      if(homeGrip.style.left!==px(x))homeGrip.style.left=px(x);
+      if(homeGrip.style.top!==px(y))homeGrip.style.top=px(y);
+    }
+    if(!owner)delete island.dataset.owner;
+    else if(island.dataset.owner!==owner)island.dataset.owner=owner;
+    island.toggleAttribute('data-muted',owner==='split'&&(split.hasAttribute('data-zoom')||composing()));
+    const pulling=handle?.parentElement.hasAttribute('data-pulling');
+    island.toggleAttribute('data-stretched',!!pulling||owner==='split'&&work.classList.contains('split-dragging'));
+    if(pulling)island.style.setProperty('--bar-stretch',number(handle,'--bar-stretch'));
+    else if(!work.classList.contains('split-dragging'))island.style.removeProperty('--bar-stretch');
+
+    const search=island.classList.contains('is-search'),folding=island.hasAttribute('data-folding');
+    const mode=island.dataset.ratio,ratio=!tools.hidden&&!search&&!current&&!folding;
+    if(!ratio&&!tools.hidden)retireRatio();
+    const peelBottom=()=>island.matches('[data-peel]:not([data-peel-left])');
+    let slot={x,y,key:'rest'},clock;
+    if(search){
+      slot=searchSlot(g);
+      constrain(slot);
+      if(last?.key!=='search'&&smooth()){
+        searchMotion?.cancel();
+        searchMotion=capsule.animate(expand(outline(last?.width||23,last?.height||5,'999px'),
+          slot.max,number(capsule,'--arc-size'),'999px',slot.max),{duration:360});
+      }
+      clock=searchMotion;
+    }else if(current){
+      slot=statusSlot(g);clock=morph;
+      if(!current.persistent&&last?.entry===current&&last.key!==slot.key&&last.key!=='search'){
+        dismiss();return resolveIsland();
+      }
+      updateHitArea(current);
+      constrain(slot);
+    }else if(folding){
+      slot={x,y:y+(peelBottom()?2.5:-2.5),key:'fold'};clock=morph;
+    }else if(ratio){
+      if(mode){
+        slot=ratioSlot(g);
+        slot.key=mode+':'+Math.min(slot.max,number(island,'--ratio-width'));
+      }else slot.key='close';
+      ratioFrame(mode,slot,last?.key!==slot.key);
+      clock=ratioMotion;
+      if(!mode&&(!smooth()||!clock||clock.playState==='finished')){
+        retireRatio();slot.key='rest';clock=null;
+      }
+    }
+    const key=slot.key,bottom=!search&&peelBottom();
+    const centered=!search&&!current&&!folding;
+    const pivot=centered?.5:bottom?1:0;
+    if(last?.key!==key||last?.wide!==wide||last?.pivot!==pivot){
+      travel?.aux?.cancel();travel=null;
+      if(last&&smooth()&&key!=='rest'){
+        const aux=!clock||clock.playState==='finished'?island.animate([{},{}],{duration:360}):null;
+        travel={dx:last.x-slot.x,dy:last.y+(pivot-last.pivot)*last.height-slot.y,
+          clock:aux||clock,aux,closing:folding||key==='close'};
+      }
+    }
+    const remaining=travel&&smooth()?1-progress(travel.clock,travel.closing):0;
+    const ax=slot.x+(travel?.dx||0)*remaining,ay=slot.y+(travel?.dy||0)*remaining;
+    if(slot.limit){
+      const max=Math.min(slot.max,slot.limit(ay));
+      island.toggleAttribute('data-narrow',max<96&&remaining>0);
+      constrain({max:max<96&&remaining>0?23:max});
+    }else island.removeAttribute('data-narrow');
+    island.style.transform='translate3d('+px(ax)+','+px(ay)+',0)';
+
+    const ink=box(search?capsule:shape);
+    const vertical=wide&&!mode?1:0;
+    if(last&&last.vertical!==vertical){
+      turn?.aux?.cancel();
+      const aux=smooth()&&clock?.playState!=='running'?island.animate([{},{}],{duration:360}):null;
+      turn=smooth()?{from:last.axis,clock:aux||clock,aux,closing:key==='close'}:null;
+    }
+    const axis=turn&&smooth()?turn.from+(vertical-turn.from)*progress(turn.clock,turn.closing):vertical;
+    const length=!tools.hidden?ink.width:(wide?box(mouth).height:box(mouth).width)*23/28;
+    const distance=Math.max(20,length/2+8);
+    dot.style.transform='translate('+px((1-axis)*distance)+','+px(axis*distance)+')';
+    dot.style.setProperty('--second-x',px(7*(1-axis)));
+    dot.style.setProperty('--second-y',px(7*axis));
+    last={key,wide,pivot,entry:current,x:ax,y:ay,width:ink.width,height:ink.height,axis,vertical,
+      opacity:tools.hidden?'0':getComputedStyle(tools).opacity};
+    if(mode&&mode!=='drag')tools.inert=Number(last.opacity)===0;
+    if([clock,travel?.clock,turn?.clock].some(a=>a?.playState==='running')||
+        moving([bar,work,control,split,pad,editor,home,header,handle,stageNode])||
+        mouth.getAnimations().some(a=>a.playState==='running'&&(!a.animationName||deck.length)))position();
+  }
+  actor.bindIsland(resolveIsland);
   const rest={width:'23px',height:'5px',borderRadius:'999px'};
   const outline=(width,height,radius)=>({width:width+'px',height:height+'px',borderRadius:radius});
   function fold(initial,accepted){
@@ -411,7 +551,7 @@ function dynamicPill(actor){
     if(!body)return;
     // Keep the departing text inside the shrinking outline. The live button
     // stops taking input immediately and the picked icon moves independently.
-    const bounds=pill.getBoundingClientRect(),ghost=body.cloneNode(true);
+    const bounds=measure().box(body),ghost=body.cloneNode(true);
     if(accepted)ghost.querySelector('.pill-icon')?.style.setProperty('visibility','hidden');
     const canvas=body.querySelector('canvas');
     if(canvas&&!accepted)ghost.querySelector('canvas').getContext('2d').drawImage(canvas,0,0);
@@ -423,26 +563,23 @@ function dynamicPill(actor){
       {duration:100,easing:'ease-out',fill:'both'});
     fade.finished.then(()=>ghost.remove(),()=>ghost.remove());
     island.toggleAttribute('data-folding',true);
-    const closing=morph=shape.animate([
-      {...initial,easing:'cubic-bezier(.34,.04,.62,1)'},
-      {...outline(49,8,'8px'),offset:.45,easing:'cubic-bezier(.22,1,.36,1)'},
-      rest
-    ],{duration:260,fill:'both'});
+    const closing=morph=shape.animate(collapse(initial),{duration:260,fill:'both'});
     closing.finished.then(()=>{
       if(morph!==closing)return;
       island.removeAttribute('data-folding');
-      closing.cancel();delete island.dataset.peel;
+      closing.cancel();delete island.dataset.peel;delete island.dataset.peelLeft;position();
       actor.patch({pill:false});
     },()=>{});
   }
   function present(accepted=false){
-    const writing=composing(),all=[...entries.values()];
+    position();
+    const all=[...entries.values()];
     const highest=items=>items.reduce((top,entry)=>
       !top||islandPriorities[entry.kind]>=islandPriorities[top.kind]?entry:top,null);
     const next=highest(all);
     status.textContent=next?.text||'';
     if(next===current)return;
-    const old=shape.getBoundingClientRect(),previous=current;
+    const old=measure().box(shape),previous=current;
     const initial=outline(old.width,old.height,getComputedStyle(shape).borderRadius);
     current=next;press=null;
     clearTimeout(timer);
@@ -451,12 +588,14 @@ function dynamicPill(actor){
     pill.querySelector('#resumeInput,#focusZoom,#secondaryHint')?.removeAttribute('id');
     morph?.cancel();
     if(!next){
-      if(!previous||reducedMotion.matches||document.hidden)delete island.dataset.peel;
+      if(!previous||!smooth()){
+        delete island.dataset.peel;delete island.dataset.peelLeft;
+      }
       if(document.activeElement===pill&&split.getBoundingClientRect().height)split.focus({preventScroll:true});
       if(previous&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
       contentMotion?.cancel();reveal?.cancel();fit?.cancel();
       status.textContent='';
-      pill.hidden=true;
+      pill.inert=pill.hidden=true;
       if(!island.hasAttribute('data-folding'))actor.patch({pill:false});
       delete island.dataset.kind;delete bar.dataset.pillMood;
       return;
@@ -464,7 +603,7 @@ function dynamicPill(actor){
     contentMotion?.cancel();reveal?.cancel();fit?.cancel();
     actor.patch({pill:true});
     island.dataset.kind=next.kind;
-    place(true);
+    if(!island.classList.contains('is-search'))constrain(statusSlot(measure()));
     bar.dispatchEvent(new Event('seamcancel'));
     const rich=next.kind==='host';
     const copy=rich?el('pill-copy'):el('pill-label',next.text,'span');
@@ -483,7 +622,7 @@ function dynamicPill(actor){
     pill.replaceChildren(mask);
     pill.setAttribute('aria-label',rich?`${next.app}，${next.text}`:next.text);
     status.textContent=pill.getAttribute('aria-label');
-    pill.inert=false;
+    pill.inert=island.classList.contains('is-search');
     pill.hidden=false;
     updateHitArea(next);
 
@@ -495,17 +634,12 @@ function dynamicPill(actor){
     if(!reducedMotion.matches){
       pill.style.opacity='0';
       actor.queue(()=>{
-        const box=pill.getBoundingClientRect(),radius=getComputedStyle(pill).borderRadius;
-        pill.style.removeProperty('opacity');
         if(current!==next||reducedMotion.matches)return;
+        const box=measure().box(mask),radius=getComputedStyle(pill).borderRadius;
+        pill.style.removeProperty('opacity');
         // The same top edge and solid ink persist from the 23 × 5 resting bar
         // through expansion, slight overshoot, interruption and return.
-        const frames=[
-          {...(previous?initial:rest),easing:'cubic-bezier(.22,.85,.36,1)'},
-          {...outline(Math.min(box.width*1.018,parseFloat(island.style.getPropertyValue('--island-max'))),box.height*1.018,rich?'23px':radius),offset:.69,
-            easing:'cubic-bezier(.34,0,.28,1)'},
-          outline(box.width,box.height,radius)
-        ];
+        const frames=expand(initial,box.width,box.height,rich?'23px':radius,number(island,'--island-max'));
         morph=shape.animate(frames,{duration:360});
         // Fit both the icon and copy inside the growing surface throughout the
         // reveal. Keep the full button hit area available on frame one.
@@ -524,28 +658,14 @@ function dynamicPill(actor){
   }
   function updateHitArea(entry){
     const passive=entry.persistent===true&&!entry.onActivate;
+    pill.inert=island.classList.contains('is-search')||passive&&!screen.matches(':fullscreen,.immersive')&&!isHorizontalSplit(work);
     pill.toggleAttribute('data-passive',passive);
-    pill.tabIndex=passive?-1:0;
+    pill.tabIndex=pill.inert?-1:0;
   }
   let deck=[];
-  const dot=document.createElement('span');
-  dot.className='grip-unread';
-  dot.setAttribute('aria-hidden','true');
-  function attachBadge(){
-    if(!deck.length){dot.remove();return}
-    const handle=screen.querySelector('.overlay-sheet.is-shown:not([inert]) > .sh-handle');
-    const anchor=screen.classList.contains('landing')?$('#homeGrip'):
-      handle&&handle.offsetHeight?handle:
-      !$('#ratioTools').hidden?island:split;
-    if(dot.parentElement!==anchor)anchor.append(dot);
-  }
-  const gripChanges=new MutationObserver(attachBadge);
-  for(const node of [screen,island,$('#ratioTools'),...screen.querySelectorAll('.overlay-sheet')])
-    gripChanges.observe(node,{attributes:true,attributeFilter:['class','hidden','inert','data-ratio']});
-  addEventListener('resize',attachBadge);
   function badge(){
     dot.dataset.count=Math.min(2,deck.length);
-    attachBadge();
+    position();
     for(const grip of [split,$('#homeGrip')]){
       if(deck.length)grip.dataset.unread=Math.min(2,deck.length);
       else delete grip.dataset.unread;
@@ -640,38 +760,47 @@ function dynamicPill(actor){
     }
   };
   reducedMotion.addEventListener('change',()=>{
+    position();
     if(!reducedMotion.matches)return;
-    for(const animation of [morph,contentMotion,reveal,fit,...island.getAnimations({subtree:true})])animation?.cancel();
+    for(const animation of island.getAnimations({subtree:true}))animation.cancel();
+    travel=turn=null;
     island.removeAttribute('data-folding');
     shape.querySelector('.pill-body')?.remove();
     pill.style.removeProperty('opacity');
-    if(!current){pill.hidden=true;delete island.dataset.kind;delete island.dataset.peel;delete bar.dataset.pillMood}
+    if(!island.dataset.ratio)retireRatio();
+    if(!current){
+      pill.hidden=true;delete island.dataset.kind;delete island.dataset.peel;
+      delete island.dataset.peelLeft;delete bar.dataset.pillMood;
+    }
     actor.patch({pill:!!current});
   });
-  new MutationObserver(()=>{
-    if(composing()){
-      for(const a of [morph,contentMotion,reveal,fit])a?.cancel();
-      island.removeAttribute('data-folding');
-      shape.querySelector('.pill-body')?.remove();
-      actor.patch({pill:!!current});
-    }
-    present();position();
-  }).observe(editor,{attributeFilter:['inert','data-folding']});
   const resize=window.ResizeObserver&&new ResizeObserver(position);
-  for(const node of [screen,bar,split,home,pad,tray,editor,$('#stage')])resize?.observe(node);
+  const changes=new MutationObserver(position);
+  const references=[screen,work,bar,control,split,home,homeGrip,pad,editor,header,stageNode,
+    $('#sheetStack'),...panels,...handles];
+  for(const node of references){
+    resize?.observe(node);
+    if(node!==homeGrip)changes.observe(node,{attributeFilter:['class','hidden','inert','style','data-flight','data-zoom',
+      'data-folding','data-pulling','data-dragging','data-activity','data-rail']});
+  }
+  changes.observe(island,{attributeFilter:['class','data-ratio']});
+  resize?.observe(pill);
+  for(const type of ['transitionrun','transitionend','transitioncancel','animationstart','animationend','animationcancel'])
+    screen.addEventListener(type,e=>{if(references.includes(e.target))position()});
   addEventListener('resize',position);
   bar.addEventListener('seamlayout',position);
   island.addEventListener('searchchange',position);
-  new MutationObserver(position).observe(island,{attributeFilter:['class','data-ratio']});
-  new MutationObserver(position).observe(home,{attributeFilter:['class'],childList:true});
+  island.addEventListener('searchchange',()=>{
+    pill.inert=pill.hidden||island.classList.contains('is-search');
+    if(!island.classList.contains('is-search'))searchMotion?.cancel();
+  });
   window.visualViewport?.addEventListener('resize',position);
+  window.visualViewport?.addEventListener('scroll',position);
   document.fonts?.addEventListener('loadingdone',position);
-  resize?.observe(pill);
-  new MutationObserver(position).observe(screen,{attributeFilter:['class','hidden']});
-  new MutationObserver(position).observe(tray,{attributeFilter:['class','hidden','inert'],childList:true});
   document.addEventListener('fullscreenchange',position);
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden){for(const [key,entry] of entries)if(!entry.persistent)entries.delete(key);present()}
+    position();
   });
 }
 
@@ -773,7 +902,7 @@ export function surface(lens){
     drag=null;
     work.classList.remove('split-dragging');
     for(const key of ['--seam-pull','--split-preview-scale','--split-preview-offset'])work.style.removeProperty(key);
-    split.style.removeProperty('--bar-stretch');
+    $('island').style.removeProperty('--bar-stretch');
     stable();
   }
   const interrupt=()=>{if(drag||rebound.length)reset()};
@@ -790,6 +919,7 @@ export function surface(lens){
   else {orient();addEventListener('resize',orient)}
   const clampScale=value=>Math.min(1,Math.max(.55,value));
   function setScale(value,smooth=false){
+    actor.positionIsland();
     scale=clampScale(value);
     work.classList.toggle('split-toggling',smooth);
     work.style.setProperty('--frame-scale',scale);
@@ -797,7 +927,7 @@ export function surface(lens){
   }
   function toggleScale(){
     setScale(scale===1?balancedScale:1,true);
-    motion(split,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
+    motion(mouth,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
       {'--bar-pulse':1.37,offset:.57},{'--bar-pulse':.94,offset:.82},{'--bar-pulse':1}],'--dur-sheet');
     actor.send({type:'gaze',value:0});
   }
@@ -869,7 +999,7 @@ export function surface(lens){
     paint=0;
     if(!drag)return;
     drag.serial=actor.send({type:'sheet_drag',value:(drag.offset+drag.pull)/72});
-    split.style.setProperty('--bar-stretch',drag.stretch);
+    $('island').style.setProperty('--bar-stretch',drag.stretch);
     work.style.setProperty('--seam-pull',drag.pull+'px');
     work.style.setProperty('--split-preview-scale',drag.value/scale);
     work.style.setProperty('--split-preview-offset',drag.offset+'px');
@@ -3153,16 +3283,8 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
 function seamEyes(actor,previewPending,reboundState){
   const screen=$('#screen'),work=$('#work'),stage=$('#stage'),bar=$('#bar'),split=$('#split');
   const eyes=$('#seamEyes'),gaze=eyes.querySelector('.seam-eyes-gaze'),lids=eyes.querySelector('.seam-eyes-lids');
-  const mouth=$('#seamMouth path'),trayMouth=$('#filmstripTray .sh-handle path');
-  const homeGrip=$('#homeGrip'),homeMouth=homeGrip.querySelector('svg'),header=$('.c-top'),landingPanel=$('#windowHome');
+  const mouth=$('#seamMouth path'),header=$('.c-top'),landingPanel=$('#windowHome');
   const landscape=matchMedia('(min-aspect-ratio: 23/20)');
-  // The clipped picker cannot paint a grip outside its rounded edge.
-  // Keep the same node (and gesture handlers) when the orientation changes.
-  function placeHomeGrip(){
-    (landscape.matches?header:landingPanel).prepend(homeGrip);
-  }
-  placeHomeGrip();
-  landscape.addEventListener('change',placeHomeGrip);
   const sky=seamWorld(bar,measure,actor,previewPending,reboundState);
   const refresh=$('#refresh'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusReticle');
   let visible=false,dragging=false,wide,gap,centerX,centerY,tap,sleepTimer,shyTimer,asleep=false;
@@ -3228,11 +3350,10 @@ function seamEyes(actor,previewPending,reboundState){
       eyes.style.transition=opacity?'none':'';
     }
     const mouthOpacity=e.mouthOpacity==null?opacity:String(e.mouthOpacity);
-    if(mouth.parentNode.style.opacity!==mouthOpacity)homeMouth.style.opacity=mouth.parentNode.style.opacity=trayMouth.parentNode.style.opacity=mouthOpacity;
+    if(mouth.parentNode.style.opacity!==mouthOpacity)mouth.parentNode.style.opacity=mouthOpacity;
     if(value!==curve){
       curve=value;
-      const d=mouthCurve(curve);homeMouth.firstElementChild.setAttribute('d',d);
-      mouth.setAttribute('d',d);trayMouth.setAttribute('d',d);
+      mouth.setAttribute('d',mouthCurve(curve));
     }
     const busy=mode!=='idle'&&mode!=='gaze';
     if(busy!==eyes.classList.contains('directed'))eyes.classList.toggle('directed',busy);
@@ -3737,7 +3858,8 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   const searchOpen=()=>searchSheet().classList.contains('searching');
   function syncSearchCapsule(open){
     island.classList.toggle('is-search',open);
-    capsule?.setAttribute('aria-hidden',String(!open));
+    capsule.inert=!open;
+    capsule.setAttribute('aria-hidden',String(!open));
     search.inert=!open;
     search.tabIndex=open?0:-1;
     island.dispatchEvent(new Event('searchchange'));

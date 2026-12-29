@@ -1630,7 +1630,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let resizeSize,clipboardSequence,resizeDrag,clipboardRequest,resizeReceipt;
   const arcs=[$('#resizeArcLeft'),$('#resizeArc')],outline=$('#resizePreview'),resizeStage=$('#stage');
   const island=$('#island'),ratioTools=$('#ratioTools');
-  let ratioV1=false,geometry={},ratioRevision=-1,saved={},quickTimer,foldTimer,resizePending,preference,exit;
+  let ratioV1=false,geometry={},ratioRevision=-1,saved={},quickTimer,resizePending,preference,exit;
   const blockedIsland=()=>island.matches('[data-kind],[data-folding],.is-search')||
     page.matches('.landing,.choosing,:fullscreen,.immersive')||!$('#kbdSheet').inert||document.hidden;
   const sameShape=(a,b)=>a&&b&&Math.abs(a.w*b.h-b.w*a.h)<.02*Math.max(a.w*b.h,b.w*a.h);
@@ -1650,54 +1650,53 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       saved[row.appKey]=m.ratioPrefs[row.appKey];
     }
   }
-  const islandHome=island.parentNode,islandNext=island.nextSibling;
-  function restoreIsland(){
-    if(island.parentNode===islandHome)return;
-    islandHome.insertBefore(island,islandNext);
-    $('#bar').dispatchEvent(new Event('seamlayout'));
-  }
   function closeRatio(){
     clearTimeout(quickTimer);
-    if(blockedIsland()){
-      clearTimeout(foldTimer);ratioTools.hidden=ratioTools.inert=true;
-      delete island.dataset.ratio;restoreIsland();return;
-    }
     if(!island.dataset.ratio)return;
     delete island.dataset.ratio;
     ratioTools.inert=true;
-    clearTimeout(foldTimer);
-    foldTimer=setTimeout(()=>{ratioTools.hidden=true;ratioTools.replaceChildren();restoreIsland()},matchMedia('(prefers-reduced-motion: reduce)').matches?0:300);
+    island.dispatchEvent(new Event('ratiochange'));
+    $('#bar').dispatchEvent(new Event('seamlayout'));
   }
   function resetRatios(){
     ratioV1=false;geometry={};ratioRevision=-1;saved={};preference=resizePending=null;closeRatio();
   }
-  function layoutRatio(){
-    const split=$('#split').getBoundingClientRect(),bounds=page.getBoundingClientRect();
-    const wide=getComputedStyle($('#work')).getPropertyValue('--split-horizontal').trim()==='1',base=wide?$('#trackpad').getBoundingClientRect():split;
-    // Portrait follows the grip's actual transform, including interrupted frame transitions.
-    if(!wide){
-      const grip=$('#splitControl');
-      if(island.parentNode!==grip)grip.append(island);
-    }else restoreIsland();
-    island.style.setProperty('--island-x',base.left+base.width/2-bounds.left+'px');
-    island.style.setProperty('--island-y',(wide?base.top+22:base.top+base.height/2)-bounds.top+'px');
-    island.style.setProperty('--ratio-max',Math.max(0,(wide?base.width:bounds.width)-28)+'px');
-  }
   function showRatio(mode,nodes){
     if(blockedIsland())return closeRatio();
-    layoutRatio();clearTimeout(foldTimer);clearTimeout(quickTimer);
-    ratioTools.inert=false;ratioTools.hidden=false;
-    if(!island.dataset.ratio)ratioTools.getBoundingClientRect();
+    clearTimeout(quickTimer);
+    island.dispatchEvent(new Event('ratiolayout'));
+    ratioTools.inert=mode==='drag'||!island.dataset.ratio;
+    ratioTools.hidden=false;
     ratioTools.classList.remove('tight');
     ratioTools.replaceChildren(...nodes);
-    island.style.setProperty('--ratio-width',mode==='menu'?(nodes.length>3?268:204)+'px':
-      Math.max(68,nodes[0].textContent.length*8.5+26)+(nodes.length>1?28:0)+'px');
     island.dataset.ratio=mode;
-    if(mode==='menu'){
-      const max=parseFloat(island.style.getPropertyValue('--ratio-max'));
-      if(ratioTools.offsetWidth+16>Math.min(268,max))ratioTools.classList.add('tight');
-      if(ratioTools.offsetWidth+12>max&&ratioTools.querySelectorAll('div').length>2)ratioTools.lastElementChild.remove();
-      island.style.setProperty('--ratio-width',Math.max(148,ratioTools.offsetWidth+22)+'px');
+    const max=parseFloat(island.style.getPropertyValue('--ratio-max'));
+    if(mode==='menu'&&ratioTools.offsetWidth+16>Math.min(268,max)){
+      ratioTools.classList.add('tight');
+      // Keep every saved action reachable without overlapping touch targets.
+      if(ratioTools.offsetWidth+12>max&&nodes.length>1){
+        let start=0;
+        const more=controlButton('…','more',page);
+        more.setAttribute('aria-label','下一组比例');
+        function page(){
+          ratioTools.replaceChildren(more);
+          for(let i=0;i<nodes.length;i++){
+            const node=nodes[start];
+            more.before(node);
+            if(i&&ratioTools.offsetWidth+12>max){node.remove();break}
+            start=(start+1)%nodes.length;
+          }
+          size();
+        }
+        page();return;
+      }
+    }
+    size();
+    function size(){
+      const width=mode==='menu'?Math.max(148,ratioTools.offsetWidth+12):
+        Math.max(112,ratioTools.offsetWidth+20);
+      island.style.setProperty('--ratio-width',width+'px');
+      island.dispatchEvent(new Event('ratiochange'));
     }
   }
   function controlButton(text,action,fn){
@@ -1846,6 +1845,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   island.addEventListener('ratio-menu',menu);
   new MutationObserver(()=>{if(blockedIsland())closeRatio()}).observe(island,{attributes:true,attributeFilter:['data-kind','class']});
+  const blockRatio=new MutationObserver(()=>{if(blockedIsland())closeRatio()});
+  blockRatio.observe(page,{attributeFilter:['class']});
+  blockRatio.observe($('#kbdSheet'),{attributeFilter:['inert']});
   document.addEventListener('pointerdown',e=>{
     if(!ratioTools.contains(e.target)&&!arcs.includes(e.target)){if(resizePending)resizePending.show=false;closeRatio()}
   },true);

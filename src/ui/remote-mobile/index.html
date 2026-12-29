@@ -304,7 +304,6 @@
       </button>
     </header>
     <section id="windowHome" aria-labelledby="appsTitle">
-      <div id="homeGrip" aria-hidden="true"><svg viewBox="0 0 28 14"><path d="M5 7 Q14 7 23 7"/></svg></div>
       <div id="appList">
         <div class="list-head">
           <h2 id="appsTitle">应用窗口</h2>
@@ -341,7 +340,7 @@
         <button class="icon-button seam-tool" type="button" id="seamKeys" aria-controls="quickBar" aria-expanded="false" aria-label="快捷键"><i data-icon="shortcuts"></i></button>
         <button class="icon-button seam-tool" type="button" id="fullscreenEnter" aria-label="全屏"><i data-icon="full"></i></button>
         <div id="splitControl">
-          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas><svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M5 7 Q14 7 23 7"/></svg></div>
+          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas></div>
         </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
@@ -378,7 +377,7 @@
   <div class="sheet-backdrop" hidden></div>
   <div id="sheetStack">
   <section class="overlay-sheet compact-sheet" id="filmstripTray" role="dialog" aria-modal="true" aria-labelledby="windowTitle" hidden>
-    <div class="sh-handle"><svg aria-hidden="true" viewBox="0 0 28 14"><path d="M5 7 Q14 7 23 7"/></svg></div>
+    <div class="sh-handle"></div>
     <header class="sh-head window-actions">
       <h2 id="windowTitle">选择窗口</h2>
       <button class="icon-button" id="refresh" aria-label="刷新窗口列表"><i data-icon="refresh"></i></button>
@@ -533,15 +532,18 @@
     <div class="switch-symbol"></div>
   </div>
   <input id="fileInput" type="file" multiple hidden>
+  <div id="homeGrip" aria-hidden="true"></div>
   <div id="island">
-    <div id="searchCapsule" aria-hidden="true">
+    <svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M5 7 Q14 7 23 7"/></svg>
+    <span class="grip-unread" aria-hidden="true" data-count="0"></span>
+    <div id="searchCapsule" inert aria-hidden="true">
       <i data-icon="search"></i>
       <input id="windowSearch" type="text" role="searchbox" inputmode="search" enterkeyhint="search" autocomplete="off" aria-label="搜索窗口" placeholder="搜窗口…">
       <button id="searchClose" type="button" aria-label="关闭搜索"><i data-icon="close"></i></button>
     </div>
     <div id="islandShape" aria-hidden="true">
     </div>
-    <div id="ratioTools" hidden></div>
+    <div id="ratioTools" inert hidden></div>
     <button id="dynamicPill" type="button" hidden></button>
     <span id="pillStatus" class="sr-only" role="status"></span>
   </div>
