@@ -1772,6 +1772,65 @@ mod tests {
     }
     #[test]
     fn weekly_lite_balances_to_plus_through_automatic_switch_with_continuation_enabled() {
+        check_lite_switch("prolite", "idle");
+    }
+
+    #[test]
+    fn active_lite_balance_requires_a_verified_turn_at_both_captures() {
+        for plan in ["prolite", "pro_lite"] {
+            for case in ["disabled", "conflict", "changed", "active"] {
+                check_lite_switch(plan, case);
+            }
+        }
+    }
+
+    fn check_lite_switch(plan_type: &str, case: &str) {
+        use crate::ports::ProcessPort;
+        use desktop_resume::tests::{idle_windows, sql};
+        use std::{cell::Cell, rc::Rc};
+        const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+        const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
+        const CALLER: &str = "cccccccc-1111-2222-3333-444444444444";
+        const PID: u32 = 1; // FakeProcess starts with PID 1.
+
+        struct Desktop {
+            process: FakeProcess,
+            since: i64,
+            probes: Rc<Cell<u32>>,
+            changed: bool,
+        }
+        impl ProcessPort for Desktop {
+            fn chatgpt_running(&self) -> Result<bool, PortError> {
+                self.process.chatgpt_running()
+            }
+            fn running_names(&self) -> Result<Vec<String>, PortError> {
+                self.process.running_names()
+            }
+            fn desktop_started_at(&self) -> Option<i64> {
+                Some(self.since)
+            }
+            fn desktop_turn_owner(&self, pid: u32, start: i64, id: &str, turn: &str) -> bool {
+                pid == PID && start >= self.since && (id, turn) == (ID, TURN)
+            }
+            fn desktop_turn_active(&self, id: &str, turn: &str) -> bool {
+                self.probes.set(self.probes.get() + 1);
+                (id, turn) == (ID, TURN) && (!self.changed || self.probes.get() == 1)
+            }
+            fn can_stop_desktop(&self, _: &std::path::Path, _: i64) -> bool {
+                false
+            }
+            fn stop_desktop(&self) -> Result<(), PortError> {
+                self.process.stop_desktop()
+            }
+            fn start_desktop(&self) -> Result<(), PortError> {
+                self.process.start_desktop()
+            }
+            fn wait_desktop_window(&self, ms: u64) -> Result<bool, PortError> {
+                self.process.wait_desktop_window(ms)
+            }
+        }
+        let idle = case == "idle";
+        let enabled = case != "disabled";
         let root = std::env::temp_dir().join(format!("nx-lite-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
@@ -1788,7 +1847,8 @@ mod tests {
                 Json::object([
                     ("auto_relay", true.into()),
                     ("balance_quota", true.into()),
-                    ("task_continuation", true.into()),
+                    ("task_continuation", enabled.into()),
+                    ("resume_source_thread_id", CALLER.into()),
                 ]),
             );
             Ok(())
@@ -1797,12 +1857,45 @@ mod tests {
         let now = SystemClock.now_unix();
         let reset = now + 1800;
         let value = Json::parse(&format!(
-            r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"prolite","allowed":true,
+            r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"{plan_type}","allowed":true,
             "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":28,"resets_at":{reset}}}]}}"#
         )).unwrap();
+        let home = store.codex_home();
+        let since = now - 60;
+        if !idle {
+            let cwd = home.display().to_string().replace('\'', "''");
+            let started = now - 5;
+            sql(home, "state_5.sqlite", &format!("CREATE TABLE threads(id,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source,cwd,rollout_path);
+                INSERT INTO threads VALUES('{ID}',0,NULL,NULL,NULL,'user','vscode','{cwd}','{cwd}/turn.jsonl'),
+                ('{CALLER}',0,NULL,NULL,NULL,'user','vscode','{cwd}','{cwd}/caller.jsonl');"));
+            sql(home, "thread_history_1.sqlite", &format!("CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);
+                INSERT INTO thread_turns VALUES('{ID}','{TURN}',{started},NULL,NULL,'inProgress',1,'{TURN}');"));
+            sql(
+                home,
+                "logs_2.sqlite",
+                &format!(
+                    r#"CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid);
+                INSERT INTO logs VALUES('{ID}',{started},'codex_core::session::turn','submission.id="{TURN}"','pid:{PID}:{ID}');"#
+                ),
+            );
+            if case == "conflict" {
+                sql(home, "logs_2.sqlite", &format!("INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,'pid:26045:{ID}' FROM logs"));
+            }
+        }
+        let process = FakeProcess::new(!idle);
+        let probes = Rc::new(Cell::new(0));
         let ports = Ports {
             clock: Box::new(SystemClock),
-            process: Box::new(FakeProcess::new(false)),
+            process: if idle {
+                Box::new(process.clone())
+            } else {
+                Box::new(Desktop {
+                    process: process.clone(),
+                    since,
+                    probes: probes.clone(),
+                    changed: case == "changed",
+                })
+            },
             ..Ports::headless()
         };
         let mut service = Service::with_ports(ports).with_store(store.clone());
@@ -1827,12 +1920,68 @@ mod tests {
         );
         let plan = watcher.plan.as_ref().expect("weekly 72% to Plus 97%");
         assert!(plan.balance && plan.to == to && plan.trigger.is_none());
-        assert_eq!(plan.settings.bool_at("task_continuation"), Some(true));
+        assert_eq!(plan.settings.bool_at("task_continuation"), Some(enabled));
+        watcher.schedule.due = Instant::now() + HOT;
+        watcher.schedule.scan_due = watcher.schedule.due;
         service.auto_limit = Some(watcher);
-        // The native idle check requires a running desktop and its history database.
-        assert!(service.poll_limit_with_idle_check(|_, _, _, _| true));
-        assert_eq!(store.current_account().as_deref(), Some(to));
-        assert!(!service.auto_limit.as_ref().unwrap().cooled(Instant::now()));
+        if idle {
+            assert!(service.poll_limit_with_idle_check(|_, _, _, _| true));
+        } else {
+            idle_windows::with_desktop(PID, since, || {
+                assert_eq!(
+                    desktop_resume::switch_idle_status(
+                        home,
+                        now,
+                        &*service.ports.process,
+                        &Json::Null
+                    ),
+                    Ok(false)
+                );
+                service.poll_limit();
+            });
+        }
+        let switched = idle || case == "active";
+        let ledger =
+            nx_continuation::store::ContinuationStore::open(&store.data_dir(), now as f64).unwrap();
+        assert_eq!(
+            probes.get(),
+            if matches!(case, "changed" | "active") {
+                2
+            } else {
+                0
+            },
+            "{plan_type} {case}"
+        );
+        assert_eq!(
+            store.current_account().as_deref(),
+            Some(if switched { to } else { from }),
+            "{plan_type} {case}"
+        );
+        assert_eq!(process.stop_calls(), usize::from(case == "active"));
+        assert_eq!(process.start_calls(), usize::from(case == "active"));
+        let facts = nx_continuation::SwitchFact::from_switches(&ledger.data);
+        assert_eq!(facts.len(), usize::from(switched));
+        if case == "active" {
+            let rows = ledger.work_rows();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.str_at("thread_id"), Some(ID));
+            assert_eq!(row.str_at("turn_id"), Some(TURN));
+            assert_eq!(row.str_at("state"), Some("queued"));
+            let fact = &facts[0];
+            assert!(fact.balance && fact.enabled && fact.desktop_handoff(row));
+            assert_eq!((fact.origin.as_str(), fact.target.as_str()), (from, to));
+            assert_eq!(
+                row.str_at("desktop_switch"),
+                Some(fact.operation_id.as_str())
+            );
+        } else {
+            assert!(ledger.work_rows().is_empty());
+        }
+        if switched {
+            assert!(!service.auto_limit.as_ref().unwrap().cooled(Instant::now()));
+        }
+        drop(ledger);
         drop(service);
         std::fs::remove_dir_all(root).unwrap();
     }

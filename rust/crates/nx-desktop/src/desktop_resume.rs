@@ -124,6 +124,8 @@ fn captured(row: &Json, id: &str, turn: &str, start: i64) -> bool {
 
 #[cfg(windows)]
 fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
+    #[cfg(test)]
+    use tests::idle_windows as windows;
     let path = database(home, "thread_history_").ok_or(())?;
     let db = Winsqlite3::system();
     let since = windows::desktop_since().ok_or(())?;
@@ -2576,6 +2578,45 @@ pub(crate) fn poll(_: &Store, _: &OrcaRead, _: &Json, _: &AtomicBool) -> i64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(windows)]
+    pub(crate) mod idle_windows {
+        use super::super::windows;
+        thread_local! {
+            static DESKTOP: std::cell::Cell<Option<(u32, i64)>> = const { std::cell::Cell::new(None) };
+        }
+
+        pub(crate) fn with_desktop(pid: u32, since: i64, run: impl FnOnce()) {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    DESKTOP.set(None);
+                }
+            }
+            assert!(DESKTOP.get().is_none());
+            let _reset = Reset;
+            DESKTOP.set(Some((pid, since)));
+            run();
+        }
+
+        pub(crate) fn desktop_since() -> Option<i64> {
+            DESKTOP
+                .get()
+                .map(|(_, since)| since)
+                .or_else(windows::desktop_since)
+        }
+
+        pub(crate) fn desktop_runtime(pid: u32, start: i64) -> bool {
+            DESKTOP.get().map_or_else(
+                || windows::desktop_runtime(pid, start),
+                |(owner, since)| pid == owner && start >= since,
+            )
+        }
+
+        pub(crate) fn independent_cli(pid: u32, start: i64) -> bool {
+            DESKTOP.get().is_none() && windows::independent_cli(pid, start)
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn only_bot_may_switch_when_desktop_is_confirmed_absent() {
