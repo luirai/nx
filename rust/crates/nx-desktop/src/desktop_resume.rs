@@ -348,16 +348,28 @@ pub(crate) fn orca_submission(reader: &OrcaRead, id: &str, turn: &str) -> Option
         .map(|rows| !rows.is_empty())
 }
 
-fn orca_created(home: &Path, id: &str) -> bool {
-    database(home, "state_").is_some_and(|state| {
-        Winsqlite3::system()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creator {
+    Orca,
+    Cli,
+    Other,
+}
+
+fn creator(home: &Path, id: &str) -> Creator {
+    database(home, "state_").and_then(|state| {
+        let rows = Winsqlite3::system()
             .query(
                 &state,
-                "SELECT 1 FROM threads WHERE id=?1 AND lower(originator)='orca_desktop' LIMIT 1",
+                "SELECT lower(originator) AS origin, lower(source) AS source FROM threads WHERE id=?1 LIMIT 1",
                 &[text(id)],
-            )
-            .is_ok_and(|rows| !rows.is_empty())
-    })
+            ).ok()?;
+        let row = rows.first()?;
+        match row.str("origin")? {
+            "orca_desktop" => Some(Creator::Orca),
+            "codex_cli_rs" if row.str("source") == Some("cli") => Some(Creator::Cli),
+            _ => None,
+        }
+    }).unwrap_or(Creator::Other)
 }
 
 pub(super) fn owner(
@@ -603,20 +615,21 @@ pub(crate) fn capture_audited(
             match process.orca_submission(id, candidate) {
                 Some(true) => return None,
                 None => {
-                    if !orca_created(home, id) {
+                    if creator(home, id) == Creator::Other {
                         audit.add(id, candidate, "host_unavailable");
                     }
                     return None;
                 }
                 Some(false) => {}
             }
-            Some((orca_created(home, id), id, candidate))
+            Some((creator(home, id), id, candidate))
         })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|(cross_host, _, _)| *cross_host);
+    candidates.sort_by_key(|(host, _, _)| *host != Creator::Other);
     candidates
         .into_iter()
-        .filter_map(|(cross_host, id, candidate)| {
+        .filter_map(|(host, id, candidate)| {
+            let cross_host = host != Creator::Other;
             let Some((turn, status, start, end, quota)) = latest(home, id) else {
                 if cross_host {
                     return None;
@@ -636,7 +649,7 @@ pub(crate) fn capture_audited(
             // An Orca-created conversation can move to Desktop. Demand a
             // positive live read before letting it consume desktop retries.
             if running
-                && cross_host
+                && host == Creator::Orca
                 && process
                     .desktop_turn_live(
                         id,
@@ -653,6 +666,11 @@ pub(crate) fn capture_audited(
                 return None;
             }
             let mut reject = |reason| {
+                // A CLI-created thread can move to desktop, but only an exact
+                // verified writer can promote it to a desktop candidate.
+                if host == Creator::Cli {
+                    return None;
+                }
                 if cross_host {
                     // A readable conversation alone does not prove a change of host.
                     // Allow for a delayed log after a positive live probe, but never
@@ -2085,7 +2103,7 @@ impl Review<'_> {
         };
         check_state(pipe, &source, id, turn, check()).map_err(wait)?;
         let clock = || clock.now_unix().max(now);
-        let verify = |l: &ContinuationStore, at| {
+        let verify = |l: &ContinuationStore, at, proof: &Json| {
             if !live(at) {
                 return Err(skip("expired"));
             }
@@ -2093,7 +2111,7 @@ impl Review<'_> {
             if current.as_ref().is_none_or(|f| !matches_switch(row, f)) {
                 return Err(skip("switch_mismatch"));
             }
-            let previous = predecessor::verify(l, home, row, &cut, &source, at)?;
+            let previous = predecessor::verify(l, home, proof, &cut, &source, at)?;
             if previous.is_some() || row.get("desktop_writer_sha").is_some() {
                 let start = row.int_at("started_at").ok_or(skip("failure_changed"))?;
                 let writers = exec::exact_writers(home, id, turn, start, clock())
@@ -2125,6 +2143,7 @@ impl Review<'_> {
         };
         // Compare the current row and predecessor under the same process/file
         // lock as reserve. Preserve the original claim and never credit v1 as started.
+        let mut proof = row.clone();
         let reserved = ledger
             .transaction(now as f64, |l| {
                 if l.data.get_path(&["work", id]) != Some(row) {
@@ -2133,7 +2152,22 @@ impl Review<'_> {
                 if occupied(l, row) {
                     return Ok(Err(("consumed", "turn_claimed")));
                 }
-                let old = match verify(l, clock()) {
+                // An expired queued cut can replace the work row without ever
+                // reserving. Pin the actual holder for both pre-send rechecks.
+                if proof.get("desktop_predecessor").is_none()
+                    && row.str_at("failure_kind") == Some("usage_limit")
+                {
+                    let mut conflicts = l.session_conflicts(&cut);
+                    if let Some(holder) = conflicts.next() {
+                        if conflicts.next().is_some() {
+                            return Ok(Err(skip("ambiguous_predecessor")));
+                        }
+                        if holder.state() == State::Reconciling && holder.action().cut.target == cut.target {
+                            proof.set("desktop_predecessor", holder.request().operation.as_str().into());
+                        }
+                    }
+                }
+                let old = match verify(l, clock(), &proof) {
                     Ok(old) => old,
                     Err(reason) => return Ok(Err(reason)),
                 };
@@ -2191,7 +2225,7 @@ impl Review<'_> {
             {
                 return Err(skip("work_changed"));
             }
-            verify(l, clock()).map(|_| ())
+            verify(l, clock(), &proof).map(|_| ())
         };
         let pending = ledger
             .transaction(now as f64, |l| {

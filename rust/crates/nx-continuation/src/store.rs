@@ -872,18 +872,8 @@ impl ContinuationStore {
         self.transaction(now, |store| {
             store.read_ledger()?;
             let row = Self::cut_row(&action.cut);
-            let target = &action.cut.target;
             if store.consumed(&row)
-                || store.attempts().any(|attempt| {
-                    let old = &attempt.action.cut.target;
-                    // A new epoch on the same placement cannot release unknown admission.
-                    attempt.holds_session()
-                        && (old.provider_thread == target.provider_thread
-                            || (old.host == target.host
-                                && old.execution_host == target.execution_host
-                                && old.profile == target.profile
-                                && old.session == target.session))
-                })
+                || store.session_conflicts(&action.cut).next().is_some()
                 || store.review_rows().any(|old| {
                     (old.bool_at("unresolved") == Some(true)
                         || matches!(old.str_at("state"), Some("sending" | "sent")))
@@ -989,6 +979,20 @@ impl ContinuationStore {
 
     pub fn attempts(&self) -> impl Iterator<Item = &Attempt> {
         self.ledger.attempts.values()
+    }
+
+    /// Include hidden attempts. A new epoch cannot release unknown admission.
+    pub fn session_conflicts<'a>(&'a self, cut: &'a Cut) -> impl Iterator<Item = &'a Attempt> {
+        let target = &cut.target;
+        self.attempts().filter(move |attempt| {
+            let old = &attempt.action.cut.target;
+            attempt.holds_session()
+                && (old.provider_thread == target.provider_thread
+                    || (old.host == target.host
+                        && old.execution_host == target.execution_host
+                        && old.profile == target.profile
+                        && old.session == target.session))
+        })
     }
 
     pub fn visible_attempts(&self) -> impl Iterator<Item = &Attempt> {

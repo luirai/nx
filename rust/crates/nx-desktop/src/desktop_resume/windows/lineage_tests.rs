@@ -171,8 +171,13 @@ fn lineage_three_levels() {
         .unwrap()
         .birth()
         / 1000;
-    let (_path, _file) = server();
+    let (_path, file) = server();
+    assert!(!desktop_runtime(tree.writer, started));
+    drop(file);
+    let (_, file) = server();
+    let worker = std::thread::spawn(move || serve(file, CATALOG, None));
     assert!(desktop_runtime(tree.writer, started));
+    assert_eq!(worker.join().unwrap(), 0);
     assert!(bridge_writer(tree.writer, started, tree.birth, &tree.runtime).is_ok());
 }
 

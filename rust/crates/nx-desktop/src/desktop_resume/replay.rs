@@ -196,7 +196,9 @@ impl Bridge for Pipe<'_> {
                     ("threadId", ID.into()),
                     (
                         "turnId",
-                        if self.turn != A {
+                        if self.turn == C {
+                            SOURCE
+                        } else if self.turn != A {
                             C
                         } else if self.mode.starts_with("later_") {
                             PRIOR
@@ -606,6 +608,65 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
 {{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{C}","item":{{"type":"UserMessage"}}}}}}
 "#
     );
+    if mode == "later_expired" {
+        assert_eq!(open().work_rows()[0].str_at("turn_id"), Some(B));
+        assert_eq!(exec::expire_local(store.data_dir(), end + 310).unwrap(), 0);
+        assert_eq!(open().work_rows()[0].str_at("state"), Some("retired"));
+        assert_eq!(attempt().state(), State::Reconciling);
+        let start = end + 400;
+        let finish = start + 30;
+        let ordinal = log.lines().count();
+        log += &human;
+        log += r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
+        log.push('\n');
+        fs::write(&path, log).unwrap();
+        sql(
+            &home,
+            HISTORY,
+            &format!(
+                r#"INSERT INTO thread_turns VALUES('{ID}','{C}',{ordinal},{start},{finish},'{C}','failed','{{"codexErrorInfo":"usageLimitExceeded"}}',30000)"#
+            ),
+        );
+        writer(&home, C, start + 1, 42);
+        let prior = credential_facts(store.auth_path()).unwrap();
+        let mut audit = CaptureAudit::default();
+        let rows = capture_audited(
+            false,
+            &store,
+            &Desktop,
+            finish + 1,
+            &prior.digest,
+            &mut audit,
+        );
+        assert_eq!(rows.len(), 1);
+        let third = commit(&store, &prior, &rows, finish + 4, "third", "three", &audit);
+        let at = finish + 9;
+        clock.set(at);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut pipe = Pipe {
+            schema: second_host,
+            calls: &calls,
+            mode,
+            turn: C,
+            sends: 0,
+        };
+        let review = Review {
+            clock: &clock,
+            store: &store,
+            reader: &reader,
+            settings: &settings,
+            cancelled: &cancelled,
+            fact: &third,
+        };
+        let row = open().work_rows().remove(0);
+        let result = review.dispatch(&mut open(), &row, &mut pipe, "new", at);
+        assert_eq!(pipe.sends, 1, "{result:?}");
+        review.dispatch(&mut open(), &row, &mut pipe, "new", at);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(attempt().state(), State::Superseded);
+        assert!(open().consumed(&old) && open().consumed(&rows[0]));
+        return;
+    }
     let mut at = end + 9;
     let reject = match mode {
         "after_begin_expired" => Some("expired"),
@@ -1254,4 +1315,69 @@ fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
         assert_eq!(audit.events.len(), 1);
         assert_eq!(crate::ports::Clock::monotonic_ms(&clock), 0);
     }
+}
+
+#[test]
+fn r2_expired_middle_v1() {
+    replay(true, "later_expired");
+}
+#[test]
+fn r2_expired_middle_v2() {
+    replay(false, "later_expired");
+}
+
+fn cli_capture(manual: bool, pid: Option<u32>) {
+    let f = Fixture::new(Host::ChatGptDesktop);
+    let home = f.folder.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let store = Store::new(&f.folder, &home).unwrap();
+    store.ensure_layout().unwrap();
+    let origin = auth(&store, "one", BASE - 100);
+    sql(&home,"state_5.sqlite",&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
+        INSERT INTO threads VALUES('{ID}','codex_cli_rs',0,NULL,NULL,NULL,'user','cli')"));
+    sql(
+        &home,
+        HISTORY,
+        &format!(
+            r#"CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status,error_json);
+        INSERT INTO thread_turns VALUES('{ID}','{A}',1,{},{},'{A}','{}','{{"codexErrorInfo":"usageLimitExceeded"}}')"#,
+            BASE - 30,
+            if manual {
+                "NULL".into()
+            } else {
+                (BASE - 1).to_string()
+            },
+            if manual { "inProgress" } else { "failed" }
+        ),
+    );
+    sql(
+        &home,
+        LOGS,
+        "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+    );
+    if let Some(pid) = pid {
+        writer(&home, A, BASE - 29, pid);
+    }
+    let mut audit = CaptureAudit {
+        deadline: Some(std::time::Instant::now() + Duration::from_secs(2)),
+        ..Default::default()
+    };
+    let rows = capture_audited(manual, &store, &Desktop, BASE, &origin.digest, &mut audit);
+    assert_eq!(rows.len(), usize::from(pid == Some(42)));
+    assert!(!audit.retry);
+    assert_eq!(audit.events.len(), rows.len(), "{:?}", audit.events);
+}
+#[test]
+fn r2_cli_missing() {
+    cli_capture(false, None);
+}
+#[test]
+fn r2_cli_other() {
+    cli_capture(false, Some(43));
+}
+#[test]
+fn r2_cli_running() {
+    cli_capture(true, None);
+    cli_capture(true, Some(43));
+    cli_capture(true, Some(42));
 }

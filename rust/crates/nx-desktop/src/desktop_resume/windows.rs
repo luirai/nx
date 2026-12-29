@@ -370,7 +370,9 @@ fn lineage(
 }
 
 pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
-    Pipe::identify(0, bridge_deadline(), Some((pid, started))).is_ok()
+    // A connected handle alone does not prove a responsive desktop host.
+    Pipe::discover_until(0, bridge_deadline(), Some((pid, started)))
+        .is_ok_and(|pipe| send_mode(pipe.catalog()).is_ok())
 }
 
 pub(super) fn bridge_writer(
