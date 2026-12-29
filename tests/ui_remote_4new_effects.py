@@ -83,6 +83,8 @@ def captures(browser):
             page.locator('#homeSettings').tap()
             page.locator('#overlaySheet [data-open=appearanceSheet]').tap()
             page.locator('#ambience [data-value=ripples]').tap()
+            page.wait_for_function("""()=>document.querySelector('#ambience').getAnimations({subtree:true})
+                .every(a=>a.effect.getComputedTiming().iterations===Infinity || a.playState!=='running')""")
             page.wait_for_timeout(450)
             assert page.locator('#ambience').evaluate("""el=>{
               const cells=[...el.children],boxes=cells.map(e=>e.getBoundingClientRect());

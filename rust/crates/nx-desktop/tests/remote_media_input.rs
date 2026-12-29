@@ -206,6 +206,43 @@ impl Channel {
 }
 
 #[test]
+fn windows_read_requires_pairing_and_does_not_acquire_control() {
+    let events = Recorded::default();
+    let mut mobile = Mobile::new([4; 32]);
+    mobile.enabled = true;
+    assert_eq!(request(&mut mobile, "GET", "/v2/windows", "", "").code, 401);
+    let (cookie, _) = pair(&mut mobile);
+    assert_eq!(
+        request(&mut mobile, "GET", "/v2/windows", &cookie, "").code,
+        503
+    );
+    mobile.set_media(MediaChannels::new(Backend, events.clone()));
+    assert_eq!(
+        request(&mut mobile, "GET", "/v2/windows?", &cookie, "").code,
+        400
+    );
+    assert_eq!(
+        request(&mut mobile, "POST", "/v2/windows", &cookie, "{}").code,
+        405
+    );
+    let response = request(&mut mobile, "GET", "/v2/windows", &cookie, "");
+    assert_eq!(response.code, 200);
+    let rows = Json::parse_bytes(&response.body).unwrap();
+    assert!(rows.get("status").is_none() && rows.get("trayApps").is_none());
+    assert_eq!(
+        rows.get("windows").unwrap().as_array().unwrap()[0].str_at("title"),
+        Some("fixture")
+    );
+    let mut wire = Vec::new();
+    response.write(&mut wire, Mode::Wifi).unwrap();
+    assert!(String::from_utf8(wire)
+        .unwrap()
+        .to_lowercase()
+        .contains("cache-control: no-store"));
+    assert!(events.0.lock().unwrap().is_empty());
+}
+
+#[test]
 fn paired_websockets_share_only_fresh_frames_and_release_on_disconnect() {
     let events = Recorded::default();
     let mut mobile = Mobile::new([4; 32]);

@@ -121,6 +121,14 @@ fn fit(old: Rect, work: Rect, info: [i32; 10], width: i32, height: i32) -> Optio
 }
 
 pub fn resize(target: WindowId, width: i64, height: i64) -> Result<[i32; 2], &'static str> {
+    resize_guarded(target, width, height, || true)
+}
+pub fn resize_guarded(
+    target: WindowId,
+    width: i64,
+    height: i64,
+    guard: impl Fn() -> bool,
+) -> Result<[i32; 2], &'static str> {
     if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
         return Err("invalid_size");
     }
@@ -151,15 +159,16 @@ pub fn resize(target: WindowId, width: i64, height: i64) -> Result<[i32; 2], &'s
         let mut goal = fit(old, work, info, width as i32, height as i32).ok_or("size_limits")?;
         let mut expected = old;
         let apply = |r: Rect| {
-            SetWindowPos(
-                h,
-                0,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                0x214,
-            ) != 0
+            guard()
+                && SetWindowPos(
+                    h,
+                    0,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    0x214,
+                ) != 0
         };
         let unchanged = |r| GetAsyncKeyState(1) >= 0 && read() == Some(r);
         for _ in 0..2 {

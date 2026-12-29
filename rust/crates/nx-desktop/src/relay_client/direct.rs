@@ -381,7 +381,19 @@ impl Session {
                         self.control.art.chunk(data)
                     } else if data.str_at("type") == Some("windows") {
                         let mut list = control_list(mobile, desktop, now, &self.control.auth);
-                        crate::mobile_http::add_windows(&mut list, mobile.media().as_ref(), &mut self.control.art);
+                        if let Some(extended) = self
+                            .control
+                            .connection
+                            .as_ref()
+                            .and_then(|c| c.catalogue(data))
+                        {
+                            crate::mobile_http::add_windows(
+                                &mut list,
+                                mobile.media().as_ref(),
+                                &mut self.control.art,
+                                extended,
+                            );
+                        }
                         Some(list)
                     } else {
                         match &self.control.connection {

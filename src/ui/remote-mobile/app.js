@@ -170,7 +170,7 @@ function socket(path,hello={}){
 function command(data){return ws?.readyState===1&&ws.send(JSON.stringify(data))!==false}
 function requestWindows(){
   if(ws?.readyState!==1||!listRequests?.begin())return false;
-  command({type:'windows'});
+  command({type:'windows',...(win.ratioV1?{ratioV1:true}:{})});
   return true;
 }
 const win=windows(socket,command,note,requestWindows,()=>disconnect(ws,true),

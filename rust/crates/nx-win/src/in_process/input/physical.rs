@@ -50,12 +50,53 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
 }
 
-fn activity(key: Option<(usize, bool)>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Press,
+    Motion,
+    Wheel,
+    Release,
+}
+
+type Listener = dyn Fn(Event, bool) + Send + Sync;
+static LISTENERS: std::sync::Mutex<Vec<std::sync::Weak<Listener>>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub fn observe(callback: &std::sync::Arc<Listener>) -> bool {
+    if !RUNNING.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut listeners) = LISTENERS.lock() else {
+        return false;
+    };
+    listeners.retain(|f| f.strong_count() != 0);
+    listeners.push(std::sync::Arc::downgrade(callback));
+    true
+}
+pub fn any_held() -> bool {
+    HELD.iter().any(|h| h.load(Ordering::Acquire))
+}
+pub fn available() -> bool {
+    RUNNING.load(Ordering::Acquire)
+}
+
+fn activity(key: Option<(usize, bool)>, wheel: bool) {
     ACTIVITY.fetch_add(1, Ordering::AcqRel);
     LAST.store(monotonic_qpc_us(), Ordering::Release);
     if let Some((key, down)) = key {
         if let Some(held) = HELD.get(key) {
             held.store(down, Ordering::Release);
+        }
+    }
+    let event = match key {
+        Some((_, true)) => Event::Press,
+        Some((_, false)) => Event::Release,
+        None if wheel => Event::Wheel,
+        None => Event::Motion,
+    };
+    if let Ok(callbacks) = LISTENERS.lock() {
+        for f in callbacks.iter().filter_map(std::sync::Weak::upgrade) {
+            f(event, any_held());
         }
     }
 }
@@ -74,7 +115,7 @@ unsafe extern "system" fn keyboard(code: i32, msg: usize, data: isize) -> isize 
             return 1;
         }
         if key.extra != MARKER && key.flags & 0x10 == 0 {
-            activity(Some((vk, !up)));
+            activity(Some((vk, !up)), false);
         }
     }
     unsafe { CallNextHookEx(0, code, msg, data) }
@@ -94,7 +135,7 @@ unsafe extern "system" fn mouse(code: i32, msg: usize, data: isize) -> isize {
             return 1;
         }
         if mouse.extra != MARKER && mouse.flags & 1 == 0 {
-            activity(key);
+            activity(key, matches!(msg, 0x20a | 0x20e));
         }
     }
     unsafe { CallNextHookEx(0, code, msg, data) }

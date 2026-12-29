@@ -581,14 +581,13 @@ def tray_index(browser):
         page.wait_for_timeout(360)
         page.locator('#pick').tap()
         page.wait_for_timeout(650)
-        assert page.locator('.app-slide').count() == 4
-        labels = page.locator('.app-slide').evaluate_all("a => a.map(x => x.getAttribute('aria-label'))")
-        assert not any('微信' in label or 'QQ' in label for label in labels), labels
-        assert page.locator('#choices .tray-group').count() == 1
-        expect(page.locator('#choices .tray-heading')).to_have_text('托盘应用')
-        assert page.locator('#choices .tray-row').count() == 2
-        assert page.locator('#choices .win-row').evaluate_all(
-            "rows => rows.slice(-2).every(r => r.classList.contains('tray-row'))")
+        assert page.locator('.app-slide').count() == 5
+        assert not page.locator('#choices .tray-group,#choices .tray-row').count()
+        slot=page.locator('#choices .app-slide[data-artwork-key=tray]')
+        assert slot.locator('.micro-tray > .tray-art').count()==2
+        slot.tap()
+        expect(page.locator('#choices .app-caption')).to_have_text('托盘应用')
+        expect(page.locator('#choices .tray-row')).to_have_count(2)
         assert page.locator('#fullApps .full-app[data-target^="tray:"]').count() == len(tray)
         page.locator('#filmstripTray .window-find').tap()
         page.wait_for_timeout(420)
@@ -873,28 +872,31 @@ def weather_collisions(browser):
         for mode in ('rain', 'snow'):
             page.evaluate(f"document.querySelector('#ambience [data-value={mode}]').click()")
             page.wait_for_timeout(1400)
-            stats[mode] = page.evaluate('''() => {
-              const c = seamScenery, ctx = c.getContext('2d');
-              const data = ctx.getImageData(0, 0, c.width, c.height).data;
-              const dpr = devicePixelRatio || 1;
-              const count = (x0, y0, x1, y1) => {
-                let n = 0, peak = 0;
-                for (let y = Math.round(y0 * dpr); y < Math.round(y1 * dpr); y++)
-                  for (let x = Math.round(x0 * dpr); x < Math.round(x1 * dpr); x++) {
-                    const i = (y * c.width + x) * 4, a = data[i + 3];
-                    const lum = (data[i] + data[i + 1] + data[i + 2]) / 3;
-                    if (a > 24 && lum > 110) { n++; peak = Math.max(peak, a * lum / 255); }
-                  }
-                return {n, peak: Math.round(peak)};
+            # Sample the two exposed shoulders. The upper window casts a real
+            # rain shadow over the middle of the lower panel in the layered sky.
+            stats[mode] = page.evaluate('''async () => {
+              const c=seamScenery,ctx=c.getContext('2d'),k=devicePixelRatio;
+              const roof=bar.getBoundingClientRect().top, top=plane.getBoundingClientRect().top;
+              const count=(x,y,w,h)=>{
+                const a=ctx.getImageData(x*k,y*k,w*k,h*k).data;
+                let n=0;
+                for(let i=0;i<a.length;i+=4)if(a[i+3]>24&&a[i]+a[i+1]+a[i+2]>330)n++;
+                return n;
               };
-              return {roof: count(80, 274, 310, 292), centre: count(168, 275, 222, 290),
-                video: count(20, 15, 370, 27)};
+              let left=0,right=0,video=0,leaks=0;
+              for(let i=0;i<25;i++){
+                await new Promise(resolve=>setTimeout(resolve,60));
+                left+=count(0,roof-10,52,75);
+                right+=count(innerWidth-52,roof-10,52,75);
+                video+=count(20,top-12,350,12);
+                leaks+=count(60,top+15,260,50)+count(65,roof+25,260,50);
+              }
+              return {left,right,video,leaks};
             }''')
             shots[mode] = shot(page, f'_weather-{mode}.png')
-        assert stats['rain']['roof']['n'] > 100 and stats['rain']['centre']['n'] > 25, stats
-        assert stats['rain']['video']['n'] > 60, stats
-        assert stats['snow']['roof']['n'] > 25 and stats['snow']['centre']['n'] > 8, stats
-        assert stats['snow']['video']['n'] > 25, stats
+        for sample in stats.values():
+            assert sample['leaks']==0 and sample['video']>60,stats
+            assert min(sample['left'],sample['right'])>25 and sample['left']+sample['right']>100,stats
         crops = []
         for mode in ('rain', 'snow'):
             image = Image.open(shots[mode]).convert('RGB')

@@ -1742,6 +1742,7 @@ impl RunningArtwork {
         (initial, anchors)
     }
 
+    #[cfg(test)]
     pub(super) fn icons(&mut self, names: &[String]) -> TrayPngs {
         Self::first_icons(names).0
     }

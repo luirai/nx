@@ -52,7 +52,7 @@ fn token<const N: usize>() -> Option<String> {
         &crate::relay_client::entropy::<N>().ok()?,
     ))
 }
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 pub(crate) fn equal(a: &[u8], b: &[u8]) -> bool {
@@ -212,6 +212,7 @@ impl Response {
             200 => "OK",
             202 => "Accepted",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
@@ -512,7 +513,11 @@ fn png_edge(png: &[u8]) -> Option<u32> {
 // Only the current authenticated control channel's last approved catalogue.
 // A pull returns exactly one chunk, so input never queues behind an image.
 #[derive(Default)]
-pub(crate) struct ArtCache(Vec<(String, String, Vec<u8>)>);
+pub(crate) struct ArtCache {
+    images: Vec<(String, String, Vec<u8>)>,
+    upgrades: Option<std::sync::mpsc::Receiver<crate::remote_continuity::TrayImages>>,
+    tray_keys: Vec<(String, String, String)>,
+}
 
 impl ArtCache {
     #[cfg(any(windows, test))]
@@ -528,14 +533,78 @@ impl ArtCache {
             room -= 82;
             row.set("artId", key.as_str().into());
             row.set("artRevision", revision.as_str().into());
-            self.0.push((key, revision, png.clone()));
+            self.images.push((key, revision, png.clone()));
         }
     }
 
-    pub(crate) fn chunk(&self, msg: &Json) -> Option<Json> {
+    fn tray(&mut self, list: &mut Json, mut rows: Vec<Json>) {
+        // Tie each pull to this batch, even if a process with the same label restarts.
+        if self.upgrades.is_some() {
+            if let Ok(nonce) = crate::relay_client::entropy::<12>() {
+                let rev = hex(&nonce);
+                for row in &mut rows {
+                    let Some(name) = row.str_at("name").map(str::to_owned) else {
+                        continue;
+                    };
+                    let id = hex(&sha256(name.as_bytes())[..12]);
+                    row.set("artId", id.as_str().into());
+                    row.set("artRevision", rev.as_str().into());
+                    self.tray_keys.push((id, rev.clone(), name));
+                }
+            }
+        }
+        add_tray_details(list, rows);
+        if let Some(rows) = list.get("trayApps").and_then(Json::as_array) {
+            self.tray_keys.retain(|(id, rev, _)| {
+                rows.iter().any(|row| {
+                    row.str_at("artId") == Some(id.as_str())
+                        && row.str_at("artRevision") == Some(rev.as_str())
+                })
+            });
+        }
+    }
+
+    pub(crate) fn chunk(&mut self, msg: &Json) -> Option<Json> {
         let key = msg.str_at("artId")?;
         let rev = msg.str_at("revision")?;
-        let (_, _, data) = self.0.iter().find(|(k,r,_)| k == key && r == rev)?;
+        if self
+            .tray_keys
+            .iter()
+            .any(|(id, r, _)| id == key && r == rev)
+        {
+            if let Some(rx) = self.upgrades.take() {
+                match rx.try_recv() {
+                    Ok(images) => {
+                        for (id, version, name) in &self.tray_keys {
+                            if let Some(png) = images
+                                .get(name)
+                                .into_iter()
+                                .flatten()
+                                .filter(|p| {
+                                    p.len() <= 320 * 1024
+                                        && matches!(png_edge(p), Some(64 | 96 | 128))
+                                })
+                                .max_by_key(|p| png_edge(p))
+                            {
+                                self.images.push((id.clone(), version.clone(), png.clone()));
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => self.upgrades = Some(rx),
+                    Err(_) => {}
+                }
+            }
+            if !self.images.iter().any(|(k, r, _)| k == key && r == rev) {
+                return Some(Json::object([
+                    ("type", "art".into()),
+                    ("artId", key.into()),
+                    ("revision", rev.into()),
+                    ("offset", 0.into()),
+                    ("pending", self.upgrades.is_some().into()),
+                ]));
+            }
+        }
+        let (_, _, data) = self.images.iter().find(|(k, r, _)| k == key && r == rev)?;
         let offset = usize::try_from(msg.int_at("offset")?).ok()?;
         const CHUNK: usize = 12 * 1024;
         if offset >= data.len() || offset % CHUNK != 0 { return None; }
@@ -550,8 +619,43 @@ impl ArtCache {
     }
 }
 
-pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &mut ArtCache) {
-    art.0.clear();
+fn ratios(list: &mut Json, media: &MediaChannels, ids: &[nx_win::WindowId], extended: bool) {
+    #[cfg(windows)]
+    if let Some(wire) = media.geometry() {
+        list.set("ratioV1", true.into());
+        if extended {
+            let mut keys = Vec::new();
+            if let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) {
+                for (row, id) in rows.iter_mut().zip(ids) {
+                    if let Some(k) = wire.row(*id, row) {
+                        keys.push(k)
+                    }
+                }
+            }
+            wire.project(list, keys);
+        }
+    }
+    let _ = (list, media, ids, extended);
+}
+
+pub(crate) fn add_windows(
+    list: &mut Json,
+    media: Option<&MediaChannels>,
+    art: &mut ArtCache,
+    extended: bool,
+) {
+    *art = ArtCache::default();
+    for key in [
+        "ratioV1",
+        "ratioRevision",
+        "ratioPrefs",
+        "trayApps",
+        "iconsPending",
+    ] {
+        list.remove(key);
+    }
+    list.set("windows", Json::Array(vec![]));
+    list.set("supported", false.into());
     list.set("mediaSessions", Json::Bool(media.is_some()));
     if media.is_some() {
         list.set("continuity", Json::from("v1"));
@@ -560,11 +664,26 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
         let (_ids, mut windows) = catalog_rows(windows);
         #[cfg(windows)]
-        for (row, id) in windows.iter_mut().zip(&_ids) {
-            let identity = nx_win::in_process::application_identity(*id);
-            row.set("appKey", hex(&sha256(identity.as_bytes())[..16]).into());
-        }
+        let shown: Vec<_> = windows
+            .iter_mut()
+            .zip(&_ids)
+            .filter_map(|(row, id)| {
+                let identity = crate::remote_continuity::CatalogueIdentity::window(*id);
+                let key = identity
+                    .as_ref()
+                    .map(|item| item.app_key.clone())
+                    .unwrap_or_else(|| {
+                        let name = nx_win::in_process::application_identity(*id);
+                        hex(&sha256(name.as_bytes())[..16])
+                    });
+                row.set("appKey", key.into());
+                identity
+            })
+            .collect();
         list.set("windows", Json::Array(windows));
+        if let Some(media) = media {
+            ratios(list, media, &_ids, extended)
+        }
         list.set("supported", Json::Bool(true));
         list.set("note", Json::from(""));
         #[cfg(windows)]
@@ -588,16 +707,76 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
                 });
             list.set("iconsPending", Json::Bool(pending));
             if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
-                add_tray_details(list, media.tray_catalogue(&_ids));
+                let tray = media.tray_catalogue(&shown, &mut art.upgrades);
+                art.tray(list, tray);
             }
+            trim_catalogue(list);
             art.publish(list, &large);
             add_window_details(list, icons, names, large);
         }
     } else if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
-        let tray = media.tray_catalogue(&[]);
+        let tray = media.tray_catalogue(&[], &mut art.upgrades);
         if !tray.is_empty() {
             list.set("supported", true.into());
-            add_tray_details(list, tray);
+            art.tray(list, tray);
+        }
+    }
+}
+
+fn trim_catalogue(list: &mut Json) {
+    // Preserve every window and display ID. The duplicated title and tray
+    // pull tokens are optional when labels and preferences share a record.
+    let mut excess = list
+        .to_bytes()
+        .map_or(usize::MAX, |b| b.len())
+        .saturating_sub(32580);
+    if excess == 0 {
+        return;
+    }
+    if let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) {
+        for row in rows.iter_mut().rev() {
+            if row.str_at("title") == row.str_at("label") {
+                if let Some(title) = row.remove("title") {
+                    excess = excess.saturating_sub(title.to_bytes().map_or(0, |s| s.len() + 9))
+                }
+                if excess == 0 {
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(rows) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
+        for row in rows.iter_mut().rev() {
+            for field in ["artId", "artRevision", "name"] {
+                if let Some(v) = row.remove(field) {
+                    excess =
+                        excess.saturating_sub(v.to_bytes().map_or(0, |s| s.len() + field.len() + 4))
+                }
+            }
+            if excess == 0 {
+                return;
+            }
+        }
+        while let Some(row) = rows.pop() {
+            excess = excess.saturating_sub(row.to_bytes().map_or(0, |s| s.len()));
+            if excess == 0 {
+                return;
+            }
+        }
+    }
+    // A full catalogue with saved sizes can exceed the transport limit
+    // even without artwork. Preserve IDs, logical dimensions and prefs.
+    if let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) {
+        for row in rows.iter_mut().rev() {
+            for field in ["title", "appKind", "visibleWidth", "visibleHeight"] {
+                if let Some(v) = row.remove(field) {
+                    excess =
+                        excess.saturating_sub(v.to_bytes().map_or(0, |s| s.len() + field.len() + 4))
+                }
+            }
+            if excess == 0 {
+                return;
+            }
         }
     }
 }
@@ -609,6 +788,7 @@ fn add_tray_details(list: &mut Json, mut tray: Vec<Json>) {
         icon
     }).collect();
     list.set("trayApps", Json::Array(tray));
+    trim_catalogue(list);
     // Leave space for the encrypted record overhead and transport fields.
     let mut budget = (32_768usize - 128).saturating_sub(list.to_bytes().map_or(32_768, |bytes| bytes.len()));
     if let Some(entries) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
@@ -624,6 +804,79 @@ fn add_tray_details(list: &mut Json, mut tray: Vec<Json>) {
             }
         }
     }
+}
+
+#[test]
+fn full_ratio_catalogue_preserves_windows_and_preferences_within_record_limit() {
+    let entries = (1..=56)
+        .map(|i| nx_win::WindowEntry {
+            id: nx_win::WindowId {
+                hwnd: i,
+                pid: if i > 48 { 0 } else { 1234 },
+                created_filetime: 123456789012345678,
+            },
+            title: "界".repeat(if i > 48 { 64 } else { 19 }),
+        })
+        .collect();
+    let (ids, mut rows) = catalog_rows(entries);
+    assert_eq!(ids.len(), 48);
+    let mut prefs = Json::Object(vec![]);
+    for (i, row) in rows.iter_mut().take(ids.len()).enumerate() {
+        let key = format!("{i:032x}");
+        row.set("appKey", key.as_str().into());
+        row.set("appKind", "generic".into());
+        row.set("ratioSavable", true.into());
+        row.set("ratioResizable", true.into());
+        row.set("resizedByRemote", false.into());
+        row.set("geometryRev", Json::Int(99999));
+        for field in [
+            "logicalWidth",
+            "logicalHeight",
+            "visibleWidth",
+            "visibleHeight",
+        ] {
+            row.set(field, Json::Int(10000));
+        }
+        prefs.set(
+            &key,
+            Json::object([
+                ("w", Json::Int(10000)),
+                ("h", Json::Int(10001)),
+                ("logicalWidth", Json::Int(10000)),
+                ("logicalHeight", Json::Int(10001)),
+            ]),
+        );
+    }
+    let mut list = Json::object([
+        ("windows", Json::Array(rows)),
+        ("ratioPrefs", prefs.clone()),
+        (
+            "trayApps",
+            Json::Array(
+                (0..24)
+                    .map(|n| {
+                        Json::object([
+                            ("id", format!("{n:032x}").into()),
+                            ("label", format!("Tray item {n}").into()),
+                            ("artRevision", "a".repeat(24).into()),
+                            ("artId", format!("{n:024x}").into()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("reserved", "x".repeat(1024).into()),
+    ]);
+    assert!(list.to_bytes().unwrap().len() > 32720);
+    trim_catalogue(&mut list);
+    let rows = list.get("windows").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 56);
+    for (id, row) in ids.iter().zip(rows) {
+        assert_eq!(row.str_at("id"), Some(window_id(*id).as_str()));
+        assert_eq!(row.int_at("logicalWidth"), Some(10000));
+    }
+    assert_eq!(list.get("ratioPrefs"), Some(&prefs));
+    assert!(list.to_bytes().unwrap().len() <= 32720);
 }
 
 #[test]
@@ -828,6 +1081,48 @@ fn sample_png(edge: u32, size: usize) -> Vec<u8> {
 }
 
 #[test]
+fn tray_upgrade_is_scoped_to_one_catalogue_and_does_not_replace_missing_images() {
+    let mut cache = ArtCache::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    cache.upgrades = Some(rx);
+    let mut list = object();
+    cache.tray(
+        &mut list,
+        ["one", "two"]
+            .map(|name| Json::object([("name", name.into()), ("iconDataUrl", "first".into())]))
+            .to_vec(),
+    );
+    let request = |row: &Json| {
+        Json::object([
+            ("artId", row.get("artId").unwrap().clone()),
+            ("revision", row.get("artRevision").unwrap().clone()),
+            ("offset", 0.into()),
+        ])
+    };
+    let rows = list.get("trayApps").unwrap().as_array().unwrap();
+    let first = request(&rows[0]);
+    assert_eq!(cache.chunk(&first).unwrap().bool_at("pending"), Some(true));
+    tx.send(BTreeMap::from([(
+        "one".to_owned(),
+        vec![sample_png(64, 120), sample_png(128, 215)],
+    )]))
+    .unwrap();
+    let chunk = cache.chunk(&first).unwrap();
+    assert_eq!(
+        png_edge(&base64::decode(chunk.str_at("data").unwrap()).unwrap()),
+        Some(128)
+    );
+    assert_eq!(
+        cache.chunk(&request(&rows[1])).unwrap().bool_at("pending"),
+        Some(false)
+    );
+    assert_eq!(rows[1].str_at("iconDataUrl"), Some("first"));
+    add_windows(&mut list, None, &mut cache, false);
+    assert!(cache.chunk(&first).is_none());
+    assert!(!list.contains_key("trayApps"));
+}
+
+#[test]
 fn native_art_is_scoped_chunked_and_not_inline() {
     let mut png = sample_png(256, 20000);
     assert_eq!(png_edge(&png), Some(256));
@@ -835,7 +1130,7 @@ fn native_art_is_scoped_chunked_and_not_inline() {
     let mut list = Json::object([("windows", Json::Array(vec![Json::object([("id","app".into())])]))]);
     cache.publish(&mut list, &[vec![png.clone()]]);
     assert!(list.to_bytes().unwrap().len() < 200);
-    let (key, revision, _) = &cache.0[0];
+    let (key, revision, _) = &cache.images[0];
     let mut req = Json::object([("artId", key.as_str().into()), ("revision", revision.as_str().into()), ("offset", Json::Int(0))]);
     let mut bytes = vec![];
     for offset in [0, 12288] {
@@ -1042,7 +1337,12 @@ impl Channel {
         let mut art = ArtCache::default();
         let mut initial = self.initial;
         if let Some(initial) = initial.as_mut() {
-            add_windows(initial, self.media.as_ref().filter(|_| self.auth.write), &mut art);
+            add_windows(
+                initial,
+                self.media.as_ref().filter(|_| self.auth.write),
+                &mut art,
+                false,
+            );
             send(
                 stream,
                 1,
@@ -1132,10 +1432,15 @@ impl Channel {
                             (Some(message), _) if control && self.auth.write && message.str_at("type") == Some("art") => art.chunk(message),
                             (Some(message), _) if message.str_at("type") == Some("windows") => {
                                 if let Some(list) = initial.as_mut() {
+                                    let grant =
+                                        connection.as_ref().and_then(|c| c.catalogue(message));
                                     add_windows(
                                         list,
-                                        self.media.as_ref().filter(|_| self.auth.write),
+                                        self.media
+                                            .as_ref()
+                                            .filter(|_| self.auth.write && grant.is_some()),
                                         &mut art,
+                                        grant.unwrap_or(false),
                                     );
                                 }
                                 initial.clone()
@@ -1872,7 +2177,7 @@ fn endpoint(path: &str) -> Option<bool> {
         | "/v2/notifications/toggle"
         | "/v2/providers/refresh"
         | upload::PATH => Some(true),
-        "/v2/session" | "/v2/status" | "/v2/control" | "/v2/frames" => Some(false),
+        "/v2/session" | "/v2/status" | "/v2/windows" | "/v2/control" | "/v2/frames" => Some(false),
         _ => None,
     }
 }
@@ -2379,6 +2684,9 @@ pub(crate) fn dispatch_on_carrier(
         return mobile.pair(&input, now, slot);
     }
     let Some(key) = input.secret.map(|secret| sha256(secret.as_bytes())) else {
+        if input.path == "/v2/windows" {
+            return Response::error(401);
+        }
         if input.path == "/v2/session" {
             return if available {
                 authorization("missing")
@@ -2438,6 +2746,7 @@ pub(crate) fn direct_request(
     };
     let path = match msg.str_at("path") {
         Some("status") => "/v2/status",
+        Some("windows") => "/v2/windows",
         Some("resume/toggle") => "/v2/resume/toggle",
         Some("auto-relay/toggle") => "/v2/auto-relay/toggle",
         Some("notifications/toggle") => "/v2/notifications/toggle",
@@ -2449,7 +2758,7 @@ pub(crate) fn direct_request(
         origin: "",
         peer: slot,
         path,
-        post: path != "/v2/status",
+        post: !matches!(path, "/v2/status" | "/v2/windows"),
         secret: None,
         csrf: msg.str_at("csrf"),
         ua: "",
@@ -2472,6 +2781,9 @@ fn dispatch_authenticated(
         .get_mut(&key)
         .filter(|row| row.mode == input.mode && row.scope == input.scope())
     else {
+        if input.path == "/v2/windows" {
+            return Response::error(401);
+        }
         if input.path == "/v2/session" {
             let mut response = authorization("ended");
             response.clear_cookie = true;
@@ -2496,6 +2808,29 @@ fn dispatch_authenticated(
     // Never execute writes, renew the session, or issue a challenge here.
     if !available {
         return Response::locked();
+    }
+    if input.path == "/v2/windows" {
+        if !session.write {
+            return Response::error(403);
+        }
+        if input.data != &Json::Null && !fields(input.data, 0) {
+            return Response::error(400);
+        }
+        let Some(media) = mobile.media.as_ref() else {
+            return Response::error(503);
+        };
+        let Ok(entries) = media.windows() else {
+            return Response::error(503);
+        };
+        let (ids, rows) = catalog_rows(entries);
+        let mut list = Json::object([
+            ("type", "list".into()),
+            ("supported", true.into()),
+            ("windows", Json::Array(rows)),
+        ]);
+        ratios(&mut list, media, &ids, true);
+        trim_catalogue(&mut list);
+        return Response::json(200, list);
     }
     session.seen = now;
     match input.path {

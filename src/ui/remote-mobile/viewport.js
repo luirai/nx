@@ -500,7 +500,11 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const maxX=b.w*(zoom-1)/2,maxY=b.h*(zoom-1)/2;
     x=clamp(x+maxX,2*maxX)-maxX;y=clamp(y+maxY,2*maxY)-maxY;
     if(plane.style.width!==b.w+'px'||plane.style.height!==b.h+'px')
+    {
       Object.assign(plane.style,{width:b.w+'px',height:b.h+'px'});
+      plane.parentElement.style.setProperty('--plane-w',b.w+'px');
+      plane.parentElement.style.setProperty('--plane-h',b.h+'px');
+    }
     drawMedia(b);
     if(changed)changed(geometryAt(b.box,b,zoom,x,y));
   }

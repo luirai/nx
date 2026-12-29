@@ -672,7 +672,12 @@ impl<C: Counters> Client<C> {
                 }
                 let mut list = control_list(mobile, desktop, now, &channel.auth);
                 if channel.connection.is_some() {
-                    crate::mobile_http::add_windows(&mut list, media.as_ref(), &mut channel.art);
+                    crate::mobile_http::add_windows(
+                        &mut list,
+                        media.as_ref(),
+                        &mut channel.art,
+                        false,
+                    );
                 }
                 Some(list)
             } else {
@@ -692,8 +697,17 @@ impl<C: Counters> Client<C> {
         } else if channel.control && message.str_at("type") == Some("windows") {
             let mut list = control_list(mobile, desktop, now, &channel.auth);
             let media = mobile.media();
-            if channel.connection.is_some() {
-                crate::mobile_http::add_windows(&mut list, media.as_ref(), &mut channel.art);
+            if let Some(extended) = channel
+                .connection
+                .as_ref()
+                .and_then(|c| c.catalogue(&message))
+            {
+                crate::mobile_http::add_windows(
+                    &mut list,
+                    media.as_ref(),
+                    &mut channel.art,
+                    extended,
+                );
             }
             Some(list)
         } else if channel.control && message.str_at("type") == Some("direct-offer") {
@@ -1285,7 +1299,7 @@ impl<C: Counters> Client<C> {
                 | "/v2/providers/refresh"
                 | crate::mobile_http::upload::PATH
         );
-        if !post && !matches!(path.as_str(), "/v2/status" | "/v2/session") {
+        if !post && !matches!(path.as_str(), "/v2/status" | "/v2/session" | "/v2/windows") {
             return Err(Rejected);
         }
         let (seq, purpose, request) = slot.request(&path, boxed.as_str().ok_or(Rejected)?)?;

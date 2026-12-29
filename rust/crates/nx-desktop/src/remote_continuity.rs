@@ -335,13 +335,14 @@ impl Continuity {
             let _ = shown;
             Vec::new()
         };
-        self.tray_catalogue_with_identities(backend, &identities)
+        self.tray_catalogue_with_identities(backend, &identities, &mut None)
     }
 
     pub(crate) fn tray_catalogue_with_identities(
         &self,
         backend: &dyn MediaBackend,
         shown: &[CatalogueIdentity],
+        upgrades: &mut Option<std::sync::mpsc::Receiver<TrayImages>>,
     ) -> Vec<Json> {
         if !self.settings().tray {
             return vec![];
@@ -363,7 +364,8 @@ impl Continuity {
             BTreeMap::new()
         };
         let names = filter_tray(names, shown, &identities);
-        let icons = backend.tray_icons(names.clone());
+        let (icons, pending) = backend.tray_batch(names.clone());
+        *upgrades = pending;
         // Share the relay budget before encoding text so one complex icon
         // cannot exclude the other approved apps from the list.
         let per_app = 14 * 1024 / icons.len().max(1);
@@ -480,6 +482,7 @@ fn details(backend: &dyn MediaBackend, windows: &[WindowEntry]) -> Details {
         .collect()
 }
 
+pub type TrayImages = BTreeMap<String, Vec<Vec<u8>>>;
 fn best_png_url(images: &[Vec<u8>], data_url_budget: usize) -> Option<String> {
     const PREFIX: &str = "data:image/png;base64,";
     let fit = images.iter().find(|bytes| {

@@ -116,7 +116,7 @@ def exercise(browser, left):
         page.evaluate("""()=>deliver({...base,type:'ack',seq:resizeCommands()[0].seq,leaseId:'test',
             resizeWidth:900,resizeHeight:800})""")
         drag(3 if left else 387)
-        page.wait_for_function("()=>parseInt(resizePreview.textContent)>1200")
+        page.wait_for_function("()=>Number(resizePreview.dataset.width)>1200")
         shot(page,'03-left.png' if left else '04-right.png')
         page.mouse.up()
         assert page.evaluate('resizeCommands().length===2&&resizeCommands()[1].width>1200')

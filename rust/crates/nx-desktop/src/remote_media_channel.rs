@@ -175,6 +175,15 @@ pub trait MediaBackend: Send + Sync {
     fn invoke_tray(&self, _: String, _: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
         Err(ErrorKind::Unsupported.into())
     }
+    fn tray_batch(
+        &self,
+        names: Vec<String>,
+    ) -> (
+        crate::remote_continuity::TrayImages,
+        Option<std::sync::mpsc::Receiver<crate::remote_continuity::TrayImages>>,
+    ) {
+        (self.tray_icons(names), None)
+    }
     fn tray_icons(&self, _: Vec<String>) -> std::collections::BTreeMap<String, Vec<Vec<u8>>> {
         Default::default()
     }
@@ -864,6 +873,10 @@ struct TargetStatus {
 }
 
 struct State {
+    #[cfg(windows)]
+    geometry: Option<Arc<crate::remote_geometry::wire::Wire>>,
+    ratios: bool,
+    remote_ended: bool,
     authority: SessionAuthority,
     continuity: Arc<crate::remote_continuity::Continuity>,
     #[cfg(windows)]
@@ -916,11 +929,27 @@ impl State {
         ));
     }
 
+    #[cfg(windows)]
+    fn geometry_binding(&self) -> crate::remote_geometry::Connection {
+        crate::remote_geometry::Connection {
+            session: 0,
+            generation: self.authority.session_rev,
+        }
+    }
+    #[cfg(windows)]
+    fn disconnect_geometry(&self) {
+        if let Some(wire) = &self.geometry {
+            wire.disconnect(self.geometry_binding())
+        }
+    }
+
     fn revoke_channels(&mut self, desktop_protection: bool) {
         #[cfg(windows)]
         self.revoke_helper(desktop_protection);
         #[cfg(not(windows))]
         let _ = desktop_protection;
+        #[cfg(windows)]
+        self.disconnect_geometry();
         if let Some((_, lease)) = self.control.take() {
             lease.revoke();
         }
@@ -1095,7 +1124,8 @@ impl State {
     }
 
     fn permitted(&self) -> bool {
-        !self.paused()
+        !self.remote_ended
+            && !self.paused()
             && (self.desktop_available)()
             && self.control.as_ref().is_some_and(|(_, lease)| lease.live())
             && self.frames.as_ref().is_some_and(|lease| lease.live())
@@ -1118,7 +1148,7 @@ impl State {
     ) -> io::Result<T> {
         let denied = ErrorKind::PermissionDenied;
         let (_, control) = self.control.as_ref().ok_or(denied)?;
-        if !Arc::ptr_eq(control, owner) {
+        if self.remote_ended || !Arc::ptr_eq(control, owner) {
             return Err(denied.into());
         }
         let control = control.clone();
@@ -1416,6 +1446,14 @@ impl State {
         if !protected && !self.viewer.paused {
             if let Some(active) = self.active.as_ref().filter(|a| a.lease.is_some()) {
                 use nx_win::in_process::controls;
+                if self.ratios
+                    && !self.viewer.view_only
+                    && !self.backend.elevated_target(active.window)
+                {
+                    if let Some(wire) = &self.geometry {
+                        wire.active(active.window, reply);
+                    }
+                }
                 reply.set("clipboardSequence", Json::Int(controls::clipboard_sequence().into()));
                 let [w, h] = controls::dimensions(active.window).unwrap_or_default();
                 reply.set("resizeWidth", Json::Int(w.into()));
@@ -2129,6 +2167,12 @@ impl State {
                     receipt.set("error", "focus_lost".into());
                     return Ok(receipt);
                 }
+                #[cfg(windows)]
+                if self.ratios {
+                    if let Some(wire) = &self.geometry {
+                        wire.active(active.window, &mut receipt);
+                    }
+                }
                 return Ok(active.grant_input(self.backend.as_ref(), receipt));
             }
             let request = number(message, "seq")?;
@@ -2182,6 +2226,55 @@ impl State {
                     ..active.proof
                 }
             };
+            #[cfg(windows)]
+            if matches!(
+                kind,
+                "apply_ratio"
+                    | "restore_window"
+                    | "save_app_ratio"
+                    | "delete_app_ratio"
+                    | "resize_window"
+            ) && self.geometry.is_some()
+            {
+                let wire = self.geometry.as_ref().unwrap();
+                let id = active.window;
+                let negotiated = self.ratios && active.media_epoch != 0;
+                let result = if active.gesture.is_some() || id.is_display() {
+                    Err("window_busy")
+                } else if kind != "resize_window" && !active.claimable_frame(Some(seq), now) {
+                    Err("stale_frame")
+                } else {
+                    wire.execute(id, message, negotiated, &mut receipt, || {
+                        self.control
+                            .as_ref()
+                            .is_some_and(|(_, c)| !c.revoking.load(Ordering::Acquire))
+                            && !self.closing.load(Ordering::Acquire)
+                            && !self.pause.load(Ordering::Acquire)
+                            && (self.desktop_available)()
+                            && self.backend.target_focus(id) != Some(false)
+                            && !self.backend.elevated_target(id)
+                    })
+                };
+                receipt.set("action", kind.into());
+                receipt.set("seq", Json::Int(request as i64));
+                if negotiated {
+                    wire.active(id, &mut receipt);
+                }
+                receipt.set(
+                    "type",
+                    if result.is_ok() { "ack" } else { "rejected" }.into(),
+                );
+                if let Err(code) = result {
+                    receipt.set("error", code.into())
+                }
+                if result == Ok(true) {
+                    self.authority.scene_rev += 1;
+                    active.capture_reset = active.capture_reset.saturating_add(1);
+                    active.recent_paints.clear();
+                    self.suspend_media("capture_wait", now);
+                }
+                return Ok(receipt);
+            }
             #[cfg(windows)]
             if matches!(kind, "resize_window" | "clipboard_read") && active.gesture.is_none() {
                 use nx_win::in_process::controls;
@@ -2894,6 +2987,10 @@ impl MediaChannels {
         let continuity = Arc::new(crate::remote_continuity::Continuity::default());
         Self {
             state: Arc::new(Mutex::new(State {
+                #[cfg(windows)]
+                geometry: None,
+                ratios: false,
+                remote_ended: false,
                 continuity: continuity.clone(),
                 #[cfg(windows)]
                 elevation_owner: None,
@@ -2961,9 +3058,27 @@ impl MediaChannels {
         channels
     }
 
-    pub(crate) fn tray_catalogue(&self, shown: &[WindowId]) -> Vec<Json> {
+    #[cfg(windows)]
+    pub(crate) fn with_geometry(self, store: Option<&crate::vault_store::Store>) -> Self {
+        self.lock().geometry = store.map(crate::remote_geometry::wire::Wire::new);
+        self
+    }
+    #[cfg(windows)]
+    pub(crate) fn geometry(&self) -> Option<Arc<crate::remote_geometry::wire::Wire>> {
+        let s = self.lock();
+        if s.paused() || !(s.desktop_available)() {
+            return None;
+        }
+        s.geometry.clone()
+    }
+    pub(crate) fn tray_catalogue(
+        &self,
+        shown: &[crate::remote_continuity::CatalogueIdentity],
+        upgrades: &mut Option<std::sync::mpsc::Receiver<crate::remote_continuity::TrayImages>>,
+    ) -> Vec<Json> {
         let backend = self.lock().backend.clone();
-        self.continuity.tray_catalogue_for(backend.as_ref(), Some(shown))
+        self.continuity
+            .tray_catalogue_with_identities(backend.as_ref(), shown, upgrades)
     }
 
     /// Local, read-only hook for an attached desktop debugger. Never exposed
@@ -3089,7 +3204,21 @@ impl MediaChannels {
         self.input
             .lock()
             .map_err(|_| ErrorKind::PermissionDenied)?
-            .shutdown(deadline)
+            .shutdown(deadline)?;
+        #[cfg(windows)]
+        if let Some(wire) = self.lock().geometry.clone() {
+            let report = wire
+                .owner
+                .shutdown(deadline, || {}, |_| crate::mobile_ws::interactive_desktop())
+                .map_err(|_| ErrorKind::TimedOut)?;
+            if report
+                .iter()
+                .any(|(_, r)| r.is_err() && !matches!(r, Err("manual_override" | "window_moved")))
+            {
+                return Err(ErrorKind::Other.into());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn revoke_expired(&self) {
@@ -3125,6 +3254,7 @@ impl MediaChannels {
                 .as_ref()
                 .is_none_or(|(_, lease)| !lease.live())
         {
+            state.disconnect_geometry();
             state.physical = None;
         }
         let _ = cleaned;
@@ -3193,7 +3323,17 @@ impl MediaChannels {
             {
                 state.selected_window = None;
             }
+            #[cfg(windows)]
+            state.disconnect_geometry();
             state.authority.session_rev += 1;
+            state.ratios = false;
+            state.remote_ended = false;
+            #[cfg(windows)]
+            if let Some(wire) = &state.geometry {
+                if !wire.connect(state.geometry_binding()) {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+            }
             state.authority.negotiated = false;
             state.viewer = Viewer::default();
             #[cfg(windows)]
@@ -3202,10 +3342,11 @@ impl MediaChannels {
             }
             state.control = Some((id.into(), lease.clone()));
         } else {
-            if !state
-                .control
-                .as_ref()
-                .is_some_and(|(owner, lease)| owner == id && lease.live())
+            if state.remote_ended
+                || !state
+                    .control
+                    .as_ref()
+                    .is_some_and(|(owner, lease)| owner == id && lease.live())
             {
                 return Err(ErrorKind::PermissionDenied.into());
             }
@@ -3245,6 +3386,14 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn catalogue(&self, request: &Json) -> Option<bool> {
+        let mut s = self.hub.lock();
+        if !self.control || !s.control_live(&self.lease) || s.remote_ended {
+            return None;
+        }
+        s.ratios |= request.bool_at("ratioV1") == Some(true);
+        Some(s.ratios)
+    }
     pub(crate) fn pending_notification(&self) -> Option<Json> {
         if !self.control {
             return None;
@@ -3741,6 +3890,57 @@ impl Connection {
 
     fn handle_message(&self, message: &Json) -> io::Result<Option<Json>> {
         let kind = message.str_at("type").unwrap_or("");
+        if self.control {
+            let mut s = self.hub.lock();
+            #[cfg(windows)]
+            if kind == "end_remote" {
+                let request = message
+                    .str_at("requestId")
+                    .filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= 64
+                            && id
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                    })
+                    .ok_or(ErrorKind::InvalidData)?;
+                if !s.ratios
+                    || !s.control_live(&self.lease)
+                    || s.viewer.view_only
+                    || message.as_object().is_none_or(|r| r.len() != 2)
+                {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                let wire = s.geometry.clone().ok_or(ErrorKind::Unsupported)?;
+                s.remote_ended = true;
+                s.stop();
+                s.media.retry_cleanup()?;
+                let slots = wire
+                    .owner
+                    .windows
+                    .lock()
+                    .map_err(|_| ErrorKind::Other)?
+                    .slots();
+                let owned = slots
+                    .iter()
+                    .any(|slot| slot.run(|w| Ok(w.owned().is_some())).unwrap_or(false));
+                let end = wire
+                    .owner
+                    .clock
+                    .lock()
+                    .map_err(|_| ErrorKind::Other)?
+                    .end_remote(s.geometry_binding(), request, owned, wire.now())
+                    .map_err(|_| ErrorKind::InvalidData)?;
+                return Ok(Some(Json::object([
+                    ("type", "remote_ended".into()),
+                    ("requestId", request.into()),
+                    ("restore", end.wire().into()),
+                ])));
+            }
+            if s.remote_ended {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
         if self.control && kind == "hold" {
             let mut state = self.hub.lock();
             if state.authority.negotiated && state.control_live(&self.lease) {
@@ -4511,6 +4711,8 @@ impl Drop for Connection {
                 .as_ref()
                 .is_some_and(|(_, lease)| Arc::ptr_eq(lease, &self.lease))
         {
+            #[cfg(windows)]
+            state.disconnect_geometry();
             state.control = None;
             #[cfg(windows)]
             {
@@ -4694,6 +4896,15 @@ impl MediaBackend for Native {
         nx_win::in_process::tray::invoke(name, allowed)
     }
 
+    fn tray_batch(
+        &self,
+        names: Vec<String>,
+    ) -> (
+        crate::remote_continuity::TrayImages,
+        Option<std::sync::mpsc::Receiver<crate::remote_continuity::TrayImages>>,
+    ) {
+        nx_win::in_process::tray::icon_batch(names).unwrap_or_default()
+    }
     fn tray_icons(&self, names: Vec<String>) -> std::collections::BTreeMap<String, Vec<Vec<u8>>> {
         nx_win::in_process::tray::icons(names).unwrap_or_default()
     }

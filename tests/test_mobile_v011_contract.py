@@ -186,7 +186,8 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('fn interactive_tray_names(names: Vec<String>) -> Vec<String>', continuity)
         self.assertIn('interactive_tray_names(backend.tray_names())', continuity)
         surface = read('src/ui/remote-mobile/surface.js')
-        self.assertIn("el('tray-heading','托盘应用')", surface)
+        self.assertIn("microTray(app.items)", surface)
+        self.assertNotIn("el('tray-heading'", surface)
         self.assertIn("rows.filter(w=>w.kind!=='tray'", surface)
 
 

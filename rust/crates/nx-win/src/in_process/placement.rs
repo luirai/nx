@@ -136,6 +136,14 @@ pub fn relinquish(
 }
 
 fn ratio_goal(s: &OriginalWindowPlacement, [w, h]: [u32; 2], limits: [i32; 10]) -> Result<Bounds> {
+    sized_goal(s, [w, h], limits, None)
+}
+fn sized_goal(
+    s: &State,
+    [w, h]: [u32; 2],
+    limits: [i32; 10],
+    logical: Option<[u32; 2]>,
+) -> Result<Bounds> {
     if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
         return Err("invalid_ratio");
     }
@@ -162,9 +170,10 @@ fn ratio_goal(s: &OriginalWindowPlacement, [w, h]: [u32; 2], limits: [i32; 10]) 
     if lo > hi {
         return Err(LIMIT);
     }
-    let k = ((vw as f64 * vh as f64) / (ratio[0] * ratio[1]))
-        .sqrt()
-        .clamp(lo, hi);
+    let area = logical.map_or(vw as f64 * vh as f64, |[x, y]| {
+        x as f64 * y as f64 * (s.display.dpi as f64 / 96.).powi(2)
+    });
+    let k = (area / (ratio[0] * ratio[1])).sqrt().clamp(lo, hi);
     let mut size = [0; 2];
     for i in 0..2 {
         let n = i32::try_from((k * ratio[i]).round() as i64 + frame[i]).map_err(|_| LIMIT)?;
@@ -560,6 +569,14 @@ fn apply(
     before: &State,
     ratio: [u32; 2],
 ) -> std::result::Result<Applied, ApplyFailure> {
+    apply_sized(ops, before, ratio, None)
+}
+fn apply_sized(
+    ops: &mut impl WindowOps,
+    before: &State,
+    ratio: [u32; 2],
+    logical: Option<[u32; 2]>,
+) -> std::result::Result<Applied, ApplyFailure> {
     if !ratio.iter().all(|v| (1..=16384).contains(v)) {
         return Err("invalid_ratio".into());
     }
@@ -582,7 +599,11 @@ fn apply(
             ops.verify(&now)?;
         }
         let limits = ops.limits()?;
-        let mut goal = ratio_goal(&now, ratio, limits)?;
+        let mut goal = if logical.is_some() {
+            sized_goal(&now, ratio, limits, logical)?
+        } else {
+            ratio_goal(&now, ratio, limits)?
+        };
         let display = now.display.clone();
         for _ in 0..2 {
             ops.verify(&now)?;
@@ -661,6 +682,24 @@ fn apply(
     }
 }
 /// Pass the pending snapshot captured before any SW_RESTORE.
+pub fn apply_saved_ratio(
+    before: &State,
+    ratio: [u32; 2],
+    logical: [u32; 2],
+    guard: impl Fn() -> bool,
+) -> std::result::Result<Applied, ApplyFailure> {
+    let _dpi = DpiGuard::enter()?;
+    apply_sized(
+        &mut Native {
+            id: before.id,
+            guard,
+        },
+        before,
+        ratio,
+        Some(logical),
+    )
+}
+
 pub fn apply_visible_ratio(
     before: &State,
     ratio: [u32; 2],
@@ -720,6 +759,17 @@ extern "system" fn notify(_: isize, event: u32, h: isize, obj: i32, child: i32, 
 }
 /// Install and keep on a message-pumping thread. Drain events before taking
 /// a new incarnation. Poll owned HWNDs every 250 ms in addition to events.
+pub fn pump_events() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PeekMessageW(msg: *mut usize, h: isize, min: u32, max: u32, flags: u32) -> i32;
+    }
+    let mut msg = [0usize; 12];
+    // SAFETY: the buffer exceeds MSG on both Windows ABIs. This dedicated
+    // thread owns no windows and needs only the outstanding WinEvent calls.
+    unsafe { while PeekMessageW(msg.as_mut_ptr(), 0, 0, 0, 1) != 0 {} }
+}
+
 pub struct Hooks(Vec<isize>, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Hooks {
     pub fn install(tx: std::sync::mpsc::Sender<WindowEvent>) -> Result<Self> {

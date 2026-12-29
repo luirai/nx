@@ -116,11 +116,18 @@ pub fn names() -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<Vec<u8>>>> {
+pub type Batch = BTreeMap<String, Vec<Vec<u8>>>;
+pub fn icons(names: Vec<String>) -> io::Result<Batch> {
+    icon_batch(names).map(|b| b.0)
+}
+pub fn icon_batch(names: Vec<String>) -> io::Result<(Batch, Option<mpsc::Receiver<Batch>>)> {
     if names.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), None));
     }
-    type Job = (Vec<String>, mpsc::Sender<BTreeMap<String, Vec<Vec<u8>>>>);
+    type Job = (
+        Vec<String>,
+        mpsc::Sender<(Batch, Option<mpsc::Receiver<Batch>>)>,
+    );
     static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
     let worker = WORKER
         .get_or_init(|| {
@@ -128,9 +135,10 @@ pub fn icons(names: Vec<String>) -> io::Result<BTreeMap<String, Vec<Vec<u8>>>> {
             std::thread::Builder::new()
                 .name("nx-tray-icons".into())
                 .spawn(move || {
-                    let mut artwork = super::icons::RunningArtwork::default();
+                    use super::icons::RunningArtwork;
                     for (names, reply) in receive {
-                        let _ = reply.send(artwork.icons(&names));
+                        let (first, upgrades) = RunningArtwork::tray_upgrades(&names);
+                        let _ = reply.send((first, upgrades));
                     }
                 })
                 .ok()?;

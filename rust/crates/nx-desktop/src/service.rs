@@ -1989,10 +1989,13 @@ impl Service {
             let mut mobile = crate::mobile_http::Mobile::new(key);
             mobile.enforce_screen_gate();
             #[cfg(windows)]
-            mobile.set_media(crate::remote_media_channel::MediaChannels::native(
-                self.pauses.remote_input.clone(),
-                self.remote_continuity.clone(),
-            ));
+            mobile.set_media(
+                crate::remote_media_channel::MediaChannels::native(
+                    self.pauses.remote_input.clone(),
+                    self.remote_continuity.clone(),
+                )
+                .with_geometry(self.store.as_ref()),
+            );
             #[cfg(windows)]
             if let Some(store) = self.store.as_ref() {
                 if mobile

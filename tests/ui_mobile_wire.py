@@ -1,0 +1,208 @@
+"""Chrome DPR 2. Real client, synthetic desktop catalogue and scoped input receipts."""
+import base64
+from io import BytesIO
+import os
+from pathlib import Path
+
+from ui_remote_v011 import CHROME, OUTPUT, browser_session, setup, compose, CATALOG, expect
+from ui_remote_item211 import fixture_icon
+from ui_wave_a import R2, desktop
+from ui_remote_4new_effects import captures
+
+OUT = Path(os.getenv('NX_WIRE_SHOTS', OUTPUT))
+KEY = '1234567890abcdef' * 2
+ART = """
+  const light=matchMedia('(prefers-color-scheme:light)').matches;
+  ctx.fillStyle=light?'#fcfcff':'#1c1e24';ctx.fillRect(0,0,...size);
+  ctx.fillStyle=light?'#157451':'#282a31';ctx.fillRect(0,0,size[0],78);
+  ctx.fillStyle='#eee';ctx.font='30px Segoe UI';ctx.fillText('‹    ›       studio   /   terrain.ts',38,50);
+  const lines=['import { noise, vec2 } from "./math";','','const ridge = (x: number, y: number) => {',
+   '  const n = vec2(x, y);','  return Math.sin(x * .03) + noise(n);','};','',
+   'export function path(w: number) {','  const points = [];','  for (let x = 0; x < w; x++) {',
+   '    const h = ridge(x, 0);','    points.push([x, h]);','  }','  return points;','}'];
+  ctx.font='28px Consolas';
+  for(let i=0;i<24;i++){
+    ctx.fillStyle='#818998';ctx.fillText(String(i+1).padStart(2),22,148+i*51);
+    ctx.fillStyle=light?'#315680':['#a9c9f6','#d4bcf6','#d7d8dc'][i%3];
+    ctx.fillText(lines[i%lines.length],91,148+i*51);
+  }
+  ctx.fillStyle=light?'#e6eaef':'#282a31';ctx.fillRect(0,size[1]-49,size[0],49);
+  ctx.fillStyle='#929bac';ctx.font='24px Consolas';ctx.fillText('  main      terrain.ts                              UTF-8',22,size[1]-16);
+"""
+
+
+def take(page):
+    assert page.evaluate('devicePixelRatio===2')
+    return BytesIO(page.screenshot())
+
+
+def mid(page, selector):
+    b = page.locator(selector).bounding_box()
+    return b['x']+b['width']/2, b['y']+b['height']/2
+
+
+def exercise(browser,theme):
+    context,p,errors=setup(browser,theme,reduced_motion='no-preference',window_art=ART)
+    p.set_default_timeout(6000)
+    try:
+        icons=[fixture_icon(k) for k in ('orca','flclash','chatgpt')]
+        mark=BytesIO()
+        from PIL import Image
+        Image.open(Path(__file__).parents[1]/'src/assets/nx.ico').save(mark,format='PNG')
+        icons.append('data:image/png;base64,'+base64.b64encode(mark.getvalue()).decode())
+        tray=[dict(id='tray:'+app,kind='tray',label=app,iconDataUrl=url)
+              for app,url in zip(['Orca','FlClash','ChatGPT','nx'],icons)]
+        windows=[dict(CATALOG['windows'][0],app='Studio',appKey=KEY,title='terrain.ts',label='terrain.ts'),
+                 dict(CATALOG['windows'][0],id='scene',app='Studio',appKey=KEY,label='scene.ts'),
+                 CATALOG['windows'][-1]]
+        catalog=dict(CATALOG,ratioV1=True,ratioRevision=0,ratioPrefs={},windows=windows)
+        p.evaluate('deliver',catalog)
+        for count in (0,1,2,3,4):
+            p.evaluate('deliver',dict(catalog,trayApps=tray[:count]+[dict(id='dupe',label='Studio')]))
+            expect(p.locator('#choices .micro-tray .tray-art')).to_have_count(count)
+        p.wait_for_timeout(610)
+        if theme=='dark':
+            home=[take(p)]
+            top=p.locator('#nx-brand').bounding_box()
+            name=p.locator('#deviceName').bounding_box()
+            eyes=p.locator('#seamEyes').bounding_box()
+            x,y=mid(p,'#homeGrip')
+            p.mouse.move(x,y);p.mouse.down();p.mouse.move(x,y+160,steps=10)
+            assert top==p.locator('#nx-brand').bounding_box() and name==p.locator('#deviceName').bounding_box()
+            assert p.locator('#seamEyes').bounding_box()['width']>eyes['width']*1.1
+            home.append(take(p));p.mouse.up();p.wait_for_timeout(500)
+            compose(home,OUT/'04-home-pulldown-eyes.png')
+        p.locator('#choices [data-target=editor]').tap()
+        p.wait_for_function('()=>!!window.hello')
+        p.evaluate("""async()=>{
+            window.feedFrame=async id=>feed(await records({id,shape:[900,1400]}));
+            await feedFrame(1);
+        }""")
+        p.wait_for_function("()=>commands.some(m=>m.type==='acquire')")
+        p.evaluate("""key=>{
+          const claim=commands.find(m=>m.type==='acquire');
+          window.data={...claim,appKey:key,ratioResizable:true,ratioSavable:true,
+            geometryRev:3,visibleWidth:900,visibleHeight:1400,logicalWidth:900,logicalHeight:1400,
+            resizeWidth:900,resizeHeight:1400,leaseId:'fixture',ratioRevision:0,ratioPrefs:{},resizedByRemote:false};
+          window.reply=(kind,extra={})=>{
+            const request=commands.findLast(m=>m.type===kind);
+            if(!request)throw Error('missing '+kind);
+            Object.assign(data,extra);
+            deliver({...data,...request,...extra,type:'ack',action:kind});
+          };
+          deliver({...data,type:'acquired',state:'CONTROLLING',revision:1,inputAck:'lease-v1'});
+          let id=1;
+          setInterval(()=>feedFrame(++id),550);
+        }""",KEY)
+        p.wait_for_timeout(750)
+        def scale_to(scale):
+            x,y=mid(p,'#split')
+            height=p.locator('#stage').bounding_box()['height']
+            p.mouse.move(x,y);p.mouse.down();p.mouse.move(x,y+height*(scale-1),steps=10);p.mouse.up()
+            p.wait_for_timeout(500)
+        if theme=='dark':
+            scale_to(.59)
+            p.locator('#pick').tap();p.wait_for_timeout(690)
+            assert not p.locator('#choices .pin-app,#choices .tray-row,#choices .tray-group').count()
+            expect(p.locator('#choices .micro-tray canvas')).to_have_count(4)
+            picker=[take(p)]
+            p.locator('#choices [data-artwork-key=tray]').first.tap()
+            expect(p.locator('#choices .tray-row')).to_have_count(4)
+            p.wait_for_timeout(610)
+            assert p.locator('#choices .tray-row .win-icon').evaluate_all("""els=>els.every(e=>
+              e.classList.contains('has-artwork')&&getComputedStyle(e).backgroundColor==='rgba(0, 0, 0, 0)')""")
+            picker.append(take(p));compose(picker,OUT/'03-picker-t1-tray-wheel.png')
+            p.keyboard.press('Escape');p.wait_for_timeout(560);scale_to(1/.59)
+        p.wait_for_function("()=>!resizeArc.hidden && !island.dataset.kind")
+        assert p.evaluate("""()=>{
+          const b=plane.getBoundingClientRect();
+          return b.left>=11&&innerWidth-b.right>=11&&[resizeArcLeft,resizeArc].every((e,i)=>{
+            const s=e.querySelector('path'),l=s.getTotalLength(),a=s.getPointAtLength(0),z=s.getPointAtLength(l);
+            const r=e.getBoundingClientRect();
+            return Math.abs(a.x-z.y)<.001&&Math.abs(a.y-z.x)<.001&&
+              Math.abs(Math.hypot(a.x-22,a.y-22)-16)<.001&&
+              Math.abs(r.x+22-(i?b.right-12:b.left+12))<.55&&Math.abs(r.y+22-b.bottom+12)<.55&&
+              getComputedStyle(e).transform===(i?'none':'matrix(-1, 0, 0, 1, 0, 0)');
+          })
+        }""")
+        def menu():
+            p.locator('#split').tap()
+            p.wait_for_function("()=>island.dataset.ratio==='menu'")
+            p.wait_for_timeout(310)
+            assert p.evaluate(r"""()=>[...ratioTools.querySelectorAll('[data-action=apply]')].every(
+              b=>/^\d+(\.\d+)? : \d+(\.\d+)?$/.test(b.textContent))&&ratioTools.scrollWidth<=island.clientWidth+1""")
+        menu()
+        assert not p.locator('#ratioTools [data-action=restore]').count()
+        p.mouse.click(12,40);p.wait_for_timeout(290)
+        dual=[take(p)]
+        for side in ('#resizeArcLeft','#resizeArc'):
+            x,y=mid(p,side);p.mouse.move(x,y);p.mouse.down()
+            p.mouse.move(x,y- (98 if side.endswith('Left') else 71),steps=7)
+            p.wait_for_timeout(320)
+            assert p.evaluate("!resizePreview.hidden&&!resizePreview.textContent&&island.dataset.ratio==='drag'")
+            dual.append(take(p))
+            p.mouse.up()
+            p.evaluate("()=>reply('resize_window',{geometryRev:4,resizedByRemote:true})")
+            p.wait_for_function("()=>island.dataset.ratio==='quick'")
+            if side.endswith('Left'):
+                p.wait_for_timeout(2650)
+                assert p.evaluate("island.dataset.ratio==='quick'")
+                p.wait_for_timeout(630)
+                assert p.evaluate("!island.dataset.ratio")
+        if theme=='dark':compose(dual,OUT/'01-dual-outer-45deg-dark.png')
+        p.wait_for_timeout(340);ratio=[take(p)]
+        p.locator('#ratioTools [data-action=save]').tap()
+        assert p.evaluate("""()=>{const s=commands.findLast(m=>m.type==='save_app_ratio');
+          return s.w===900&&s.h===1400&&s.logicalWidth===900&&s.logicalHeight===1400}""")
+        p.evaluate("key=>reply('save_app_ratio',{ratioRevision:1,ratioPrefs:{[key]:{w:9,h:14,logicalWidth:900,logicalHeight:1400}}})",KEY)
+        p.wait_for_timeout(190);expect(p.locator('#ratioTools [data-action=save]')).to_have_text('★')
+        ratio.append(take(p));p.wait_for_timeout(830)
+        scale_to(.75)
+        menu()
+        restore=p.locator('#ratioTools [data-action=restore] svg')
+        assert restore.locator('.sync-action').get_attribute('d')==R2
+        assert restore.evaluate("e=>getComputedStyle(e).transform==='matrix(-1, 0, 0, 1, 0, 0)' && getComputedStyle(e).strokeWidth==='1.55px'")
+        expect(p.locator('#ratioTools [data-action=apply]')).to_have_count(3)
+        ratio.append(take(p))
+        p.locator('#ratioTools [data-action=delete]').tap()
+        p.evaluate("()=>reply('delete_app_ratio',{ratioRevision:2,ratioPrefs:{}})")
+        expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(0)
+        p.locator('#ratioTools [data-action=apply]').last.tap()
+        p.evaluate("()=>reply('apply_ratio',{geometryRev:5})")
+        p.wait_for_timeout(430);menu()
+        p.locator('#ratioTools [data-action=restore]').tap()
+        p.evaluate("()=>reply('restore_window',{geometryRev:6,resizedByRemote:false})")
+        p.wait_for_timeout(430);menu()
+        assert not p.locator('#ratioTools [data-action=restore]').count()
+        # Reserve a resize before its receipt. An outside tap only dismisses the UI.
+        p.mouse.click(16,40);p.wait_for_timeout(260)
+        x,y=mid(p,'#resizeArc')
+        p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5);p.mouse.up()
+        p.locator('#ratioTools [data-action=save]').tap()
+        p.mouse.click(15,40)
+        p.evaluate("()=>{const ack={geometryRev:7,logicalWidth:810,logicalHeight:1260};reply('resize_window',ack);reply('resize_window',ack)}")
+        assert p.evaluate("commands.filter(m=>m.type==='save_app_ratio'&&m.logicalWidth===810).length===1")
+        assert not p.evaluate('!!island.dataset.ratio')
+        p.locator('#more').tap()
+        p.locator('#control').tap()
+        p.wait_for_function("()=>commands.filter(m=>m.type==='end_remote').length===1")
+        assert not errors,errors
+        row=BytesIO();row.name='row.png';compose(ratio,row)
+        return row
+    except Exception:
+        print('errors',errors,p.evaluate("({island:island.outerHTML.slice(0,450),cmd:commands.slice(-4).map(m=>m.type),screen:document.querySelector('#screen').className})"))
+        p.screenshot(path=str(OUTPUT/'failed.png'))
+        raise
+    finally:
+        context.close()
+
+
+if __name__=='__main__':
+    OUT.mkdir(parents=True,exist_ok=True)
+    OUTPUT.mkdir(parents=True,exist_ok=True)
+    with browser_session(CHROME) as browser:
+        compose([exercise(browser,t) for t in ('dark','light')],OUT/'02-island-ratio-fusion-dark-light.png',vertical=True)
+        desktop(browser)
+        compose([OUTPUT/f'0{i}-desktop-home-{t}.png' for i,t in enumerate(('light','dark'),1)],OUT/'05-desktop-panel-v015.png')
+        captures(browser)
+        compose([OUTPUT/'01-appearance-3x4-light-dark.png',OUTPUT/'02-4new-remote-and-reveal.png'],OUT/'06-appearance-12-effects.png',vertical=True)

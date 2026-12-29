@@ -137,12 +137,15 @@
       pull.dist=96*(1-Math.exp(-Math.max(0,e.clientY-pull.y)/145));
       panel.style.translate='0 '+pull.dist+'px';
       brand.style.scale=1+pull.dist/360;
+      if(brand.id==='seamEyes')brand.style.translate='0 '+pull.dist+'px';
     };
     grip.onlostpointercapture=grip.onpointercancel=grip.onpointerup=function(e){
       if(!pull||pull.id!==e.pointerId)return;
       if(pull.dist<4&&e.type==='pointerup')tap();
       animations=[];
-      [[panel,'translate','0 0'],[brand,'scale','1']].forEach(function(row){
+      var targets=[[panel,'translate','0 0'],[brand,'scale','1']];
+      if(brand.id==='seamEyes')targets.push([brand,'translate','0 0']);
+      targets.forEach(function(row){
         var node=row[0],key=row[1],from={},to={};
         from[key]=node.style[key];to[key]=row[2];
         if(node.animate&&node.style[key]&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -312,7 +315,7 @@
           <div id="videoStage"><canvas id="videoCanvas" hidden></canvas><video playsinline muted autoplay hidden></video></div>
           <svg id="pointer" hidden width="13" height="16" viewBox="0 0 21 26" aria-hidden="true"><path d="M2 2L2 21 7 16 11 24 15 22 11 14 19 14Z" fill="#fff" stroke="#101114" stroke-width="2" stroke-linejoin="round"/></svg>
         </div>
-        <button id="resizeArcLeft" aria-label="从左下角调整窗口大小" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14 A10 10 0 0 0 14 4" fill="none" stroke="#fffd" stroke-width="3.4" stroke-linecap="round"/></svg></button><button id="resizeArc" aria-label="调整窗口大小" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14 A10 10 0 0 0 14 4" fill="none" stroke="#fffd" stroke-width="3.4" stroke-linecap="round"/></svg></button><output id="resizePreview" hidden><span></span></output>
+        <button id="resizeArcLeft" aria-label="从左下角调整窗口大小" hidden><svg viewBox="0 0 44 44" aria-hidden="true"><path d="M37.2169 26.9443 A16 16 0 0 1 26.9443 37.2169" fill="none" stroke="white" stroke-width="3.3" stroke-linecap="round"/></svg></button><button id="resizeArc" aria-label="调整窗口大小" hidden><svg viewBox="0 0 44 44" aria-hidden="true"><path d="M37.2169 26.9443 A16 16 0 0 1 26.9443 37.2169" fill="none" stroke="white" stroke-width="3.3" stroke-linecap="round"/></svg></button><output id="resizePreview" hidden></output>
         <span id="tapMark" aria-hidden="true" hidden></span>
         <span id="cursorCue" aria-hidden="true" hidden></span>
         <span id="focusReticle" aria-hidden="true" hidden></span>
@@ -535,6 +538,7 @@
     </div>
     <div id="islandShape" aria-hidden="true">
     </div>
+    <div id="ratioTools" hidden></div>
     <button id="dynamicPill" type="button" hidden></button>
     <span id="pillStatus" class="sr-only" role="status"></span>
   </div>

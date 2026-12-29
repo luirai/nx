@@ -58,7 +58,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === 'd2f4d778a10c72ae5b8604601a2ac2ac705d5f8cc3881302bc17a01e30ae35d7' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '0e516c904ba0e8093cd9ddd24b7251d82430d37cbc00265f62c477e4b70029f0' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -408,7 +408,7 @@ async function request(req, res) {
     check(
       post
         ? ['v2/pair', 'v2/accounts/switch', 'v2/resume/toggle', 'v2/auto-relay/toggle', 'v2/notifications/toggle', 'v2/providers/refresh', 'v2/files/upload'].includes(path)
-        : req.method === 'GET' && ['v2/session', 'v2/status'].includes(path),
+        : req.method === 'GET' && ['v2/session', 'v2/status', 'v2/windows'].includes(path),
     );
     let box = req.headers['x-nx-box'];
     if (post) {
@@ -506,7 +506,7 @@ function hostMessage(h, b) {
   if (s.res) {
     check(
       op === 'result' &&
-        [200, 202, 400, 403, 404, 409, 413, 503].includes(value) &&
+        [200, 202, 400, 401, 403, 404, 409, 413, 503].includes(value) &&
         bytes(data).length <= 32768,
     );
     const headers = {};

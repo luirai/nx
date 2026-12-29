@@ -1,6 +1,8 @@
 //! Service-owned preferences and deterministic geometry state. Transport code
 //! supplies verified stable keys, lease generations and monotonic milliseconds.
 use crate::vault_store::Store;
+#[cfg(windows)]
+pub(crate) mod wire;
 use nx_win::WindowId;
 use serde::{
     de::{Error, MapAccess, Visitor},
@@ -203,6 +205,8 @@ struct FileData {
     revision: u64,
     #[serde(deserialize_with = "apps")]
     apps: Apps,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sizes: BTreeMap<String, [u32; 2]>,
 }
 impl FileData {
     fn empty() -> Self {
@@ -210,6 +214,7 @@ impl FileData {
             schema: 1,
             revision: 0,
             apps: Apps::new(),
+            sizes: BTreeMap::new(),
         }
     }
     fn parse(bytes: &[u8]) -> Option<Self> {
@@ -217,7 +222,12 @@ impl FileData {
             return None;
         }
         let data: Self = serde_json::from_slice(bytes).ok()?;
-        (data.schema == 1 && data.revision <= MAX).then_some(data)
+        (data.schema == 1
+            && data.revision <= MAX
+            && data.sizes.iter().all(|(k, size)| {
+                data.apps.contains_key(k) && size.iter().all(|n| (1..=16384).contains(n))
+            }))
+        .then_some(data)
     }
     fn load(store: &Store) -> Option<Self> {
         let file = match std::fs::File::open(store.data_dir().join(FILE)) {
@@ -272,6 +282,20 @@ impl Preferences {
         stable: impl Fn() -> Option<String>,
         write: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<u64> {
+        self.commit_size(revision, key, ratio, None, stable, write)
+    }
+    fn commit_size(
+        &self,
+        revision: u64,
+        key: &str,
+        ratio: Option<Ratio>,
+        size: Option<[u32; 2]>,
+        stable: impl Fn() -> Option<String>,
+        write: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        if size.is_some_and(|s| ratio.is_none() || s.iter().any(|n| !(1..=16384).contains(n))) {
+            return Err("invalid_size");
+        }
         if !valid(key) || stable().as_deref() != Some(key) {
             return Err("unstable_app");
         }
@@ -281,13 +305,19 @@ impl Preferences {
         if data.revision != revision {
             return Err("prefs_conflict");
         }
-        if data.apps.get(key).copied() == ratio {
+        if data.apps.get(key).copied() == ratio
+            && (size.is_none() || data.sizes.get(key).copied() == size)
+        {
             return Ok(revision);
         }
         if revision >= MAX {
             return Err(UNAVAILABLE);
         }
         let mut next = data.clone();
+        next.sizes.remove(key);
+        if let Some(size) = size {
+            next.sizes.insert(key.into(), size);
+        }
         if let Some(r) = ratio {
             next.apps.insert(key.into(), r);
             if next.apps.len() > 1024 {
@@ -918,7 +948,7 @@ pub mod native {
         pub prefs: Preferences,
         pub clock: Mutex<Scheduler>,
         pub windows: Mutex<Directory<State>>,
-        sample: Arc<dyn Fn() -> Option<Physical> + Send + Sync>,
+        pub(super) sample: Arc<dyn Fn() -> Option<Physical> + Send + Sync>,
     }
     impl RemoteGeometry {
         /// Read a coherent physical sample directly from the observer.
@@ -1201,10 +1231,67 @@ pub mod native {
                 })
             })
         }
+        pub fn resize_outer(
+            &self,
+            width: u32,
+            height: u32,
+            sample: impl Fn() -> Option<Physical>,
+            allowed: impl Fn() -> bool,
+        ) -> Result<State> {
+            self.run(|w| {
+                w.refresh(placement::capture, &sample)?;
+                let before = placement::capture(w.key.id)?;
+                let input = sample();
+                let rev = w.rev;
+                let result = w.transaction(
+                    rev,
+                    before,
+                    |_, _| false,
+                    |a, b| a.outer != b.outer,
+                    |s, pending| {
+                        let mut wrote = false;
+                        let outcome = nx_win::in_process::controls::resize_guarded(
+                            s.id,
+                            width.into(),
+                            height.into(),
+                            || self.live() && allowed() && sample() == input,
+                        );
+                        let mut expected = s.clone();
+                        if let Ok([x, y]) = outcome {
+                            expected.outer.right = expected.outer.left.saturating_add(x);
+                            expected.outer.bottom = expected.outer.top.saturating_add(y);
+                            wrote = true;
+                        }
+                        if !wrote && outcome != Err("resize_failed") {
+                            return Err(outcome.unwrap_err());
+                        }
+                        *pending = Some(expected);
+                        let actual = placement::capture(s.id)?;
+                        *pending = None;
+                        let r = actual.outer;
+                        Ok((actual, [r.left, r.top, r.right, r.bottom], outcome.err()))
+                    },
+                );
+                if w.rev != rev {
+                    w.physical = input
+                }
+                result
+            })
+        }
         pub fn apply_ratio(
             &self,
             rev: u64,
             ratio: Ratio,
+            sample: impl Fn() -> Option<Physical>,
+            allowed: impl Fn() -> bool,
+        ) -> Result<State> {
+            self.apply_sized(rev, ratio, None, sample, allowed)
+        }
+        pub fn apply_sized(
+            &self,
+            rev: u64,
+            ratio: Ratio,
+            logical: Option<[u32; 2]>,
             sample: impl Fn() -> Option<Physical>,
             allowed: impl Fn() -> bool,
         ) -> Result<State> {
@@ -1222,23 +1309,27 @@ pub mod native {
                     |last, now| placement::relinquish(last, now, physical, false),
                     |a, b| a.outer != b.outer || a.was_maximized != b.was_maximized,
                     |s, pending| {
-                        let (actual, r, error) =
-                            match placement::apply_visible_ratio(s, [ratio.w, ratio.h], || {
-                                self.live() && allowed() && sample() == input
-                            }) {
-                                Ok(a) => (a.actual, a.requested, None),
-                                Err(e) => match e.residual {
-                                    Some(placement::Residual::PendingVerify(expected)) => {
-                                        *pending = Some(*expected);
-                                        return Err(e.code);
-                                    }
-                                    Some(placement::Residual::Verified(actual)) => {
-                                        let r = actual.outer;
-                                        (*actual, r, Some(e.code))
-                                    }
-                                    None => return Err(e.code),
-                                },
-                            };
+                        let guard = || self.live() && allowed() && sample() == input;
+                        let applied = match logical {
+                            Some(size) => {
+                                placement::apply_saved_ratio(s, [ratio.w, ratio.h], size, guard)
+                            }
+                            None => placement::apply_visible_ratio(s, [ratio.w, ratio.h], guard),
+                        };
+                        let (actual, r, error) = match applied {
+                            Ok(a) => (a.actual, a.requested, None),
+                            Err(e) => match e.residual {
+                                Some(placement::Residual::PendingVerify(expected)) => {
+                                    *pending = Some(*expected);
+                                    return Err(e.code);
+                                }
+                                Some(placement::Residual::Verified(actual)) => {
+                                    let r = actual.outer;
+                                    (*actual, r, Some(e.code))
+                                }
+                                None => return Err(e.code),
+                            },
+                        };
                         Ok((actual, [r.left, r.top, r.right, r.bottom], error))
                     },
                 );
@@ -1264,6 +1355,32 @@ mod tests {
     }
     fn prefs() -> Preferences {
         Preferences(Mutex::new(Some(FileData::empty())))
+    }
+    #[test]
+    fn saved_size_updates_even_at_identical_ratio() {
+        let p = prefs();
+        let mut encoded = vec![];
+        for (rev, size) in [[900, 1400], [990, 1540]].into_iter().enumerate() {
+            assert_eq!(
+                p.commit_size(rev as u64, KEY, Some(R), Some(size), stable, |data| {
+                    encoded = data.to_vec();
+                    Ok(())
+                }),
+                Ok(rev as u64 + 1)
+            );
+            assert_eq!(
+                FileData::parse(&encoded).unwrap().sizes.get(KEY),
+                Some(&size)
+            );
+        }
+        assert_eq!(
+            p.commit(2, KEY, None, stable, |data| {
+                encoded = data.to_vec();
+                Ok(())
+            }),
+            Ok(3)
+        );
+        assert!(FileData::parse(&encoded).unwrap().sizes.is_empty());
     }
     #[test]
     fn strict_json() {

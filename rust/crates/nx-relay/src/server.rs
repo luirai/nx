@@ -23,7 +23,7 @@ const MAX_HEADER_DUP_CHECK: [&str; 6] = [
     "sec-fetch-site",
     "x-nx-box",
 ];
-const ALLOWED_RESULT_STATUS: [u16; 8] = [200, 202, 400, 403, 404, 409, 413, 503];
+const ALLOWED_RESULT_STATUS: [u16; 9] = [200, 202, 400, 401, 403, 404, 409, 413, 503];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -1238,7 +1238,10 @@ fn handle_http(
                 | "v2/files/upload"
         )
     } else if request.method == "GET" {
-        matches!(info.path.as_str(), "v2/session" | "v2/status")
+        matches!(
+            info.path.as_str(),
+            "v2/session" | "v2/status" | "v2/windows"
+        )
     } else {
         false
     };

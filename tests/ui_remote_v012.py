@@ -136,8 +136,9 @@ def history(browser):
           for(const n of ['a','b','c'])data.items.add(new File(['abc'],n+'.pdf'));
           systemText.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
         }''')
-        expect(page.locator('#attachments .complete')).to_have_count(3)
+        # The ordered upload queue advances after each insertion receipt.
         for i in range(3):
+            expect(page.locator('#attachments .complete')).to_have_count(i+1)
             msg=page.wait_for_function("i=>commands.filter(m=>m.type==='text')[i]",arg=i).json_value()
             page.evaluate("m=>deliver({...m,type:'ack'})",msg)
         page.locator('#files').tap()
@@ -196,7 +197,9 @@ def touches(browser):
         rail=page.locator('#edgeWheel').bounding_box()
         rx=rail['x']+rail['width']-21
         touch('Start',(rx,y))
-        touch('Move',(rx,rail['y']+rail['height']-4))
+        # B1 extended sustained scrolling to the outer edge of the whole pad.
+        bottom=page.evaluate("Math.min(innerHeight,work.getBoundingClientRect().bottom)")
+        touch('Move',(rx,bottom-4))
         page.wait_for_timeout(160)
         before=count('wheel')
         page.wait_for_timeout(240)
