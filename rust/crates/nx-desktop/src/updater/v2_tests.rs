@@ -54,8 +54,8 @@ fn signed(bytes: &[u8], root: bool) -> Vec<u8> {
 fn manifest() -> Value {
     json!({"schema":2,"product_id":"nx.desktop.windows","channel":"stable",
  "issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-01-01T00:00:00Z",
- "manifest_seq":9,"min_updater":2,"display_version":"0.1.7","release_epoch":2,"build_number":8,
- "github":{"repository_id":OLD,"tag":"v0.1.7"},
+ "manifest_seq":9,"min_updater":2,"display_version":"0.1.8","release_epoch":2,"build_number":9,
+ "github":{"repository_id":OLD,"tag":"v0.1.8"},
  "artifacts":[{"platform":"windows-x86_64","asset_name":"asset.exe","target_name":"nx.exe","sha256":"a".repeat(64),"size":1024,"urls":[]}]})
 }
 fn verify(raw: Vec<u8>) -> Result<Verified> {
@@ -182,8 +182,8 @@ impl Fake {
         );
     }
     fn listing(&mut self, id: u64, name: &str, file: &str, bytes: Vec<u8>) {
-        let url = format!("https://github.com/{name}/releases/download/v0.1.7/{file}");
-        let listing = json!({"url":format!("https://api.github.com/repos/{name}/releases/8"),"id":8,"tag_name":"v0.1.7","draft":false,"prerelease":false,"assets":[{"name":file,"size":bytes.len(),"state":"uploaded","browser_download_url":url}]});
+        let url = format!("https://github.com/{name}/releases/download/v0.1.8/{file}");
+        let listing = json!({"url":format!("https://api.github.com/repos/{name}/releases/8"),"id":8,"tag_name":"v0.1.8","draft":false,"prerelease":false,"assets":[{"name":file,"size":bytes.len(),"state":"uploaded","browser_download_url":url}]});
         self.add(
             &format!("https://api.github.com/repositories/{id}/releases/latest"),
             200,
@@ -333,7 +333,7 @@ fn persisted_replay_and_dual_source_conflicts() {
     f.listing(OLD, "other/repo", UPDATE, document(&m));
     assert!(Install::new().run(&f).is_err());
     m["manifest_seq"] = json!(11);
-    m["build_number"] = json!(9);
+    m["build_number"] = json!(10);
     f.add(PRIMARY, 200, document(&m));
     assert!(install.run(&f).unwrap().available);
 }
@@ -402,7 +402,7 @@ fn image_checks_size_hash_machine_and_embedded_identity() {
     image[..2].copy_from_slice(b"MZ");
     image[60] = 128;
     image[128..134].copy_from_slice(b"PE\0\0\x64\x86");
-    let marker: Vec<_> = "nx.desktop.windows/0.1.7/2/8\0"
+    let marker: Vec<_> = "nx.desktop.windows/0.1.8/2/9\0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();

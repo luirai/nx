@@ -1608,7 +1608,7 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
         if option_env!("NX_BRIDGE").is_some() {
             ("2.4.6", "1", "246")
         } else {
-            ("0.1.6", "2", "7")
+            ("0.1.7", "2", "8")
         }
     );
 
