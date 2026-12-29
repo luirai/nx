@@ -282,6 +282,7 @@ struct RecordingHost {
     configs: Vec<WebViewConfig>,
     documents: Vec<(u64, HostedDocument)>,
     scripts: Vec<String>,
+    pumps: u32,
     destroyed: u32,
 }
 
@@ -291,12 +292,34 @@ impl RecordingHost {
             configs: Vec::new(),
             documents: Vec::new(),
             scripts: Vec::new(),
+            pumps: 0,
             destroyed: 0,
         }
     }
 }
 
+#[test]
+fn b1_second_show_failure_keeps_pumping() {
+    let mut runtime = WebViewRuntime::new(RecordingHost::new(), Service::new());
+    let outcome = runtime.start_for_cli(
+        &WebViewConfig::default(),
+        None::<fn(&mut RecordingHost) -> std::io::Result<()>>,
+    );
+    assert!(outcome.is_ok());
+    assert_eq!(runtime.host().configs.len(), 2);
+    assert_eq!(runtime.host().documents.len(), 2);
+    assert_eq!(runtime.host().pumps, 5);
+}
+
 impl WebViewHost for RecordingHost {
+    fn pump(&mut self) -> Result<bool, WebViewError> {
+        self.pumps += 1;
+        if self.pumps == 2 {
+            return Err(WebViewError::new("webview2_host", "bounds"));
+        }
+        Ok(self.pumps < 5)
+    }
+
     fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
         self.configs.push(config.clone());
         Ok(())

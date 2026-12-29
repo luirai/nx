@@ -181,6 +181,9 @@ impl RemoteMedia {
         if !self.frames.presented(proof) {
             return false;
         }
+        if authorizing && !self.session.pin_displayed(proof) {
+            return false;
+        }
         self.presented = authorizing.then_some(proof);
         true
     }
@@ -240,14 +243,12 @@ impl RemoteMedia {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let denied = io::ErrorKind::PermissionDenied;
-        if self.presented != Some(input.proof) {
-            return Err(denied.into());
-        }
+        let scene = self.presented.ok_or(denied)?;
         if verified {
-            if !self.session.accept_verified_paint(input, now, self.presented.unwrap()) {
+            if !self.session.accept_verified_paint(input, now, scene) {
                 return Err(denied.into());
             }
-        } else if !matches!(
+        } else if scene!=input.proof || !matches!(
             self.lifecycle(Message::Input(input), now)?,
             Some(Message::Ack {
                 stage: Stage::InputExecuted,

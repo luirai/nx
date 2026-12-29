@@ -547,13 +547,17 @@ pub fn mouse_button(scene: Option<&WindowScene>, button: u8, down: bool) -> io::
     send(&[mouse(0, 0, if down { flag } else { flag << 1 }, data)])
 }
 
+pub fn supported_key(vk: u16) -> bool {
+    (0x08..=0xfe).contains(&vk) && !matches!(vk, 0x5b | 0x5c)
+}
+
 pub fn keyboard(scene: Option<&WindowScene>, vk: u16, down: bool) -> io::Result<()> {
     if let Some(scene) = scene {
         keyboard_recipient(scene)?;
     } else if down {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if !(0x08..=0xfe).contains(&vk) || matches!(vk, 0x5b | 0x5c) {
+    if !supported_key(vk) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if !down && physical::held(vk as usize) {

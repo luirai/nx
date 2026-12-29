@@ -555,7 +555,17 @@ impl SwitchIo for HookIo {
                     document.str_at("stage").unwrap_or("")
                 ));
             }
-            self.inner.write_journal(store, document)
+            self.inner.write_journal(store, document)?;
+            if self
+                .fail_journal_stage
+                .borrow()
+                .as_deref()
+                .and_then(|s| s.strip_prefix("crash:"))
+                == document.str_at("stage")
+            {
+                panic!("power interruption");
+            }
+            Ok(())
         })
     }
 
@@ -890,6 +900,44 @@ fn switch_rejects_different_identity_and_restores_origin_after_desktop_stops() {
             fixture.store.read_credential_file(&rejected).unwrap(),
             wrong
         );
+    }
+}
+
+#[test]
+fn b1_crash_recovery_is_once_only() {
+    for stage in ["live_replaced", "desktop_restart", "committed"] {
+        let f = build_fixture(stage, true, false);
+        let io = HookIo::new();
+        io.fail_journal_stage(&format!("crash:{stage}"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            AccountSwitch::new(
+                &f.store,
+                &FakeProcess::new(true),
+                &FakeClock::new(1_736_000_000),
+                &io,
+            )
+            .execute(&SwitchRequest::manual("b@example.com"))
+        }));
+        assert!(result.is_err());
+        assert_eq!(read_journal(&f.store).unwrap().str_at("stage"), Some(stage));
+        let mut service = Service::with_ports(Ports {
+            process: Box::new(FakeProcess::new(stage == "desktop_restart")),
+            ..Ports::headless()
+        })
+        .with_store(f.store.clone());
+        for _ in 0..2 {
+            assert_eq!(
+                service
+                    .dispatch("recover_switch", &[])
+                    .unwrap()
+                    .bool_at("ok"),
+                Some(true)
+            );
+            assert!(!service.remote_input_paused());
+            if stage != "committed" {
+                f.assert_original_intact();
+            }
+        }
     }
 }
 
@@ -1820,6 +1868,7 @@ fn crash_journal_has_only_stage_and_hashes_and_blocks_blind_replay() {
         "snapshot_saved",
         "recovery_refreshed",
         "parked",
+        "publish_pending",
         "live_replaced",
         "live_verified",
         "workspace_backed_up",
@@ -4593,6 +4642,7 @@ fn restore_projects_records_stage_and_hash_only_journal() {
         "snapshot_saved",
         "recovery_refreshed",
         "parked",
+        "publish_pending",
         "live_replaced",
         "live_verified",
         "workspace_backed_up",

@@ -139,6 +139,9 @@ pub(super) struct Panel {
     confirmed: Rc<Cell<bool>>,
     pong: Rc<RefCell<String>>,
     visible: bool,
+    isolated: bool,
+    reopen: bool,
+    rebuilding: Option<(Instant, Rc<RefCell<Option<Result<Com>>>>)>,
     _module: Loader,
     _sta: Apartment,
 }
@@ -178,6 +181,9 @@ impl Panel {
             confirmed: Rc::default(),
             pong: Rc::default(),
             visible: false,
+            isolated: false,
+            reopen: false,
+            rebuilding: None,
             _module: module,
             _sta: sta,
         };
@@ -188,6 +194,71 @@ impl Panel {
         panel.bounds()?;
         panel.controller.flag(4, 1)?;
         Ok(panel)
+    }
+    // Keep the native HWND and tray alive. Poll the asynchronous COM completion
+    // from the normal loop so remote and quota work continue during recovery.
+    pub fn isolate(&mut self) {
+        self.reopen |= self.window.visible;
+        self.window.hide();
+        self.ready = false;
+        self.visible = false;
+        self.loaded = false;
+        self.delivered = false;
+        self.inbox = Rc::default();
+        self.confirmed = Rc::default();
+        self.browse = Rc::default();
+        self.pong = Rc::default();
+        self.rebuilding = None;
+        if !self.isolated {
+            invoke!(self.controller.0, 24, i32);
+        }
+        self.isolated = true;
+    }
+    pub fn retry_requested(&self) -> bool {
+        self.window.visible
+    }
+    pub fn rebuild(&mut self) -> Result<bool> {
+        if let Some((since, result)) = &self.rebuilding {
+            let Some(controller) = result.borrow_mut().take() else {
+                return if since.elapsed() > Duration::from_secs(15) {
+                    Err(error("Panel timeout"))
+                } else {
+                    Ok(false)
+                };
+            };
+            self.rebuilding = None;
+            self.controller = controller?;
+            self.isolated = false;
+            self.view = Rc::new(self.controller.object(25)?);
+            let settings = self.view.object(3)?;
+            for slot in [8, 10, 12, 14, 16, 18, 20] {
+                settings.flag(slot, 0)?
+            }
+            self.bounds()?;
+            self.controller.flag(4, 1)?;
+            if std::mem::take(&mut self.reopen) {
+                self.window.show();
+            }
+            return Ok(true);
+        }
+        let env = self
+            .env
+            .query(iid(0xee0eb9df_6f12_46ce_b53f_3f47b9c928e0))?;
+        let options = env.object(20)?;
+        options.flag(6, 1)?;
+        let result = Rc::new(RefCell::new(None));
+        let out = Rc::downgrade(&result);
+        let cb = Handler::completion(0x6c4819f3_c9b7_4260_8127_c9f5bde7f68c, move |hr, p| {
+            if let Some(out) = out.upgrade() {
+                *out.borrow_mut() = Some(check(hr).and_then(|_| Com::retain(p)))
+            } else if hr >= 0 && !p.is_null() {
+                invoke!(p, 24, i32);
+            }
+            Ok(())
+        });
+        check(invoke!(env.0,21,i32,Ptr=>self.window.hwnd,Ptr=>options.0,Ptr=>cb.0))?;
+        self.rebuilding = Some((Instant::now(), result));
+        Ok(false)
     }
     fn bounds(&mut self) -> Result<()> {
         let rect = self.window.position();
@@ -417,6 +488,9 @@ impl Panel {
         if !self.window.update(connected) {
             return Ok(false);
         }
+        if self.isolated {
+            return Ok(true);
+        }
         self.ready = self.delivered && self.confirmed.get();
         if self.ready && self.window.visible && (!self.visible || self.window.restyle) {
             self.bounds()?;
@@ -431,6 +505,8 @@ impl Panel {
 }
 impl Drop for Panel {
     fn drop(&mut self) {
-        invoke!(self.controller.0, 24, i32);
+        if !self.isolated {
+            invoke!(self.controller.0, 24, i32);
+        }
     }
 }

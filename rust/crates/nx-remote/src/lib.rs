@@ -85,6 +85,15 @@ impl<C: Default> Lifecycle<C> {
             session.accept_verified_paint(input, now, paint).is_ok())
     }
 
+    pub fn pin_displayed(&mut self, proof: Proof) -> bool {
+        self.external
+            && !self.closed
+            && self
+                .session
+                .as_mut()
+                .is_some_and(|s| s.pin_displayed(proof))
+    }
+
     pub fn record_external_frame(&mut self, frame: &Frame, now: u64) -> io::Result<()> {
         if !self.external || frame.payload.len() > self.caps.ok_or_else(invalid)?.max_frame as usize
         {

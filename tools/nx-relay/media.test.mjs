@@ -56,7 +56,7 @@ async function fixture(t) {
 }
 
 for (const [delay, echo] of [[900,true],[900,false],[2200,false],[0,false]]) {
-  test('heartbeat ping delay '+delay+' ms, echo '+echo, {timeout:16000}, async t=>{
+  test('heartbeat ping delay '+delay+' ms, echo '+echo, {timeout:26000}, async t=>{
     const {connect,host,secret}=await fixture(t);
     const open=()=>connect('/_relay/host','nx.relay.v1',{},false);
     const auth=s=>s.send(JSON.stringify(['auth',host,secret.toString('base64url'),'echo-v1']));
@@ -81,11 +81,11 @@ for (const [delay, echo] of [[900,true],[900,false],[2200,false],[0,false]]) {
     }else if(delay){
       await new Promise(resolve=>setTimeout(resolve,10600));
       assert.equal(old.socket.readyState,1);
-      assert.ok(pings>=5);
+      assert.ok(pings>=2);
     }else{
       const start=performance.now();
       await old.closed;
-      assert.ok(performance.now()-start>=7500 && performance.now()-start<11000);
+      assert.ok(performance.now()-start>=14500 && performance.now()-start<21000);
       const next=await open();auth(next);
       assert.equal(JSON.parse(await next.receive())[0],'ready');
     }
@@ -124,7 +124,12 @@ test('relay forwards a 1.5 MiB fragmented frame without holding up control', { t
   assert.equal(busyReason.toString(), 'busy');
   challenger.socket.close();
   assert.deepEqual(await read(), ['close', challengerId]);
+  const prior=await connect(base+'frames',undefined,headers);
+  const [,oldStream]=await read();
   const phone = await connect(base + 'frames', undefined, headers);
+  assert.deepEqual(await read(),['close',oldStream]);
+  await prior.closed;
+  assert.equal(phone.socket.readyState,WebSocket.OPEN);
   const [, , , , , attachment] = await read();
   const desktop = await connect('/_relay/frames', 'nx.relay.v1');
   desktop.send(JSON.stringify(['attach', attachment]));
@@ -187,7 +192,7 @@ test('protocol pong tolerates six seconds, expires silent peers and classifies l
   let now = 0, tick, terminated = 0;
   const ws = { role:'control', alive:0, started:0, readyState:1, ping(){}, terminate(){terminated++} };
   const env = { Buffer, randomBytes, performance, peers:[ws], rates:new Map(), hosts:new Map(), Date:{now:()=>now},
-    setInterval(fn,ms){assert.equal(ms,2000);tick=fn;return {unref(){}}} };
+    setInterval(fn,ms){assert.equal(ms,5000);tick=fn;return {unref(){}}} };
   const slice = (a,b) => serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));
   runInNewContext(slice('class RateLimit','const slotEntry')+slice('const mediaQueueBytes','function send(')+
     slice('setInterval(() => {','server.listen(')+'this.rate=rate;',env);
@@ -196,7 +201,7 @@ test('protocol pong tolerates six seconds, expires silent peers and classifies l
   for(now=2000;now<=6000;now+=2000)tick();
   assert.equal(terminated,0);
   ws.alive=8000;
-  for(;now<=18000;now+=2000)tick();
+  for(now=13000;now<=23000;now+=5000)tick();
   assert.equal(terminated,1);
   assert.equal(runInNewContext("events.at(-1).reason",env),'heartbeat');
 });
@@ -240,11 +245,11 @@ test('delayed legal control burst decrypts in order and excess fails explicitly'
 test('isolated control and frame rate failures preserve the host and classify closes',()=>{
   for(const frames of [false,true]){
     const sent=[],closed=[],events=[];
-    const host={ws:{readyState:1},seq:0,streams:new Map(),video:false};
-    if(frames)host.streams.set(0,{p:'test',phone:{},ready:true});
+    const host={ws:{readyState:1},seq:0,streams:new Map(),delivery:null};
+    if(frames)host.streams.set(0,{p:'test',cookie:true,phone:{},ready:true});
     const handlers={};
     const ws={once(){},on(k,fn){handlers[k]=fn},close:(...args)=>closed.push(args)};
-    const env={Date:{now:()=>10},rates:new Map(),videos:0,controls:0,attachments:new Map(),
+    const env={sessionTag:()=>1,Date:{now:()=>10},rates:new Map(),videos:0,controls:0,attachments:new Map(),
       check(ok){assert.ok(ok)},send(){},observe:(ws,action,reason)=>events.push([action,reason]),
       record:(ws,...args)=>sent.push(args),setTimeout(){},clearTimeout(){},random:()=>1};
     const part=(a,b)=>serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));

@@ -33,10 +33,6 @@ export function pointerDelta(dx,dy,elapsed,width,height,zoom,magnification){
   return {x:dx*pixels/width,y:dy*pixels/height,distance,velocity};
 }
 
-export function wheelGain(speed){
-  const v=Math.min(3,Math.abs(speed));
-  return 2.4+6.6*v*v/(.65+v*v);
-}
 
 // Presentation only: never delay cursor packets on painting or a layout read.
 function padFeedback(){
@@ -136,8 +132,66 @@ function padFeedback(){
   return {drawTicks,scrub};
 }
 
-export function edgeSpeed(position,extent){
-  const t=Math.min(1,Math.max(0,1-Math.min(position,extent-position)/24));
+// Logical CSS pixels, monotonically increasing milliseconds. Only the wire
+// adapter knows about the classic direction setting or 120-unit receivers.
+function scrollKernel(start,emit){
+  let at=start,dir=0,turn=null,hold=null,inertia=null,samples=[],position=0;
+  function move(d,time){
+    if(!d)return;
+    inertia=null;
+    const sign=Math.sign(d);
+    if(dir&&sign!==dir){
+      hold=null;
+      turn??={distance:0,count:0,since:time};
+      turn.distance+=d;turn.count++;
+      if(Math.abs(turn.distance)<6||turn.count<2&&time-turn.since<40)return;
+      d=turn.distance;samples=[];
+    }
+    turn=null;dir=sign;
+    if(time-at>70)samples=[];
+    if(!samples.length)samples.push({time:at,position});
+    position+=d;at=time;
+    samples.push({time,position});
+    while(samples.length&&samples[0].time<time-70)samples.shift();
+    emit(5*d);
+  }
+  function velocity(){
+    let w=0,x=0,y=0,xy=0,xx=0;
+    for(const p of samples){
+      const t=p.time-at,k=1+t/100;
+      w+=k;x+=k*t;y+=k*p.position;xy+=k*t*p.position;xx+=k*t*t;
+    }
+    return (w*xy-x*y)/(w*xx-x*x)||0;
+  }
+  function lift(time){
+    const held=hold&&time>=hold.start;
+    hold=null;
+    if(held||turn||time-at>70)return;
+    const v=velocity();
+    if(v*dir>=.25)inertia={v:.68*Math.min(2.5,Math.abs(v))*dir,at:time,end:time+450};
+  }
+  return {move,lift,hold(speed,time){
+    if(turn||speed*dir<=0){hold=null;return}
+    hold??={start:time+140,at:time+140};
+    hold.speed=Math.min(1,Math.abs(speed));
+  },tick(time){
+    if(hold){
+      if(time<=hold.start)return true;
+      const dt=Math.max(0,time-hold.at);hold.at=time;
+      if(dt>120){hold=null;return false}
+      if(dt)emit(dir*5*.35*dt*hold.speed*Math.min(1,(time-hold.start)/160));
+      return true;
+    }
+    if(!inertia||time-inertia.at>120){inertia=null;return false}
+    const dt=Math.max(0,Math.min(inertia.end,time)-inertia.at),decay=Math.exp(-dt/130);
+    if(dt)emit(5*inertia.v*130*(1-decay));
+    inertia.v*=decay;inertia.at=time;
+    if(time>=inertia.end||Math.abs(inertia.v)<.04)inertia=null;
+    return !!inertia;
+  }};
+}
+export function edgeSpeed(position,extent,band=24){
+  const t=Math.min(1,Math.max(0,1-Math.min(position,extent-position)/band));
   return (position<extent/2?-1:1)*t*t*(3-2*t);
 }
 
@@ -613,7 +667,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     return [(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)];
   }
   function endSwipe(){
-    if(swipe?.edge&&!scrolling?.glide){
+    if(swipe?.edge&&!scrolling?.lifted){
       delete track.dataset.edgeScroll;
       feedback?.drawTicks();
     }
@@ -682,71 +736,97 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
     cancelAnimationFrame(scrollFrame);scrollFrame=0;scrolling=null;
   }
+  let wheelSerial=0;
+  function advance(s,amount){
+    if(s.direction&&Math.sign(amount)!==s.direction){
+      // Seal the last unsent total before switching direction.
+      dispatchScroll(s,true);
+      s.rev++;s.total=s.sent=0;
+    }
+    s.direction=Math.sign(amount);s.total+=amount;
+    if(s.edge)feedback?.drawTicks(s.edge,s.y+=amount/5);
+  }
+  function dispatchScroll(s,seal=false){
+    const unit=s.fine?1:120;
+    const pending=Math.trunc((s.total-s.sent)/unit)*unit;
+    if(!pending)return false;
+    const step=Math.sign(pending)*Math.min(480,Math.abs(pending));
+    const sign=capabilities().classicWheel?-1:1;
+    const args={x:px,y:py,...(s.axis?{axis:s.axis}:{}),...(s.fine?{wheelDelta:step*sign}:{})};
+    if(s.cumulative)Object.assign(args,{gestureId:s.id,directionRev:s.rev,sampleSeq:++s.seq,
+      signedTotal:(s.sent+step)*sign,seal});
+    if(send('wheel',s.fine?null:step*sign/unit,args)){
+      s.sent+=step;s.blocked=0;lastTick=performance.now();
+    }else{
+      s.blocked||=performance.now();
+      if(performance.now()-s.blocked>125){s.total=s.sent;s.blocked=0}
+    }
+    return Math.abs(s.total-s.sent)>=unit;
+  }
   function flushScroll(now){
     scrollFrame=0;
     const s=scrolling;
     if(!s||!controlled||s.lease!==inputLease()||document.hidden)return stopScroll();
-    if(s.glide){
-      if(now-s.glide.time>120||now>s.glide.until)return stopScroll();
-      const dt=Math.max(0,now-s.glide.time);
-      const decay=Math.exp(-dt/185);
-      const travel=s.glide.velocity*185*(1-decay);
-      s.pending=Math.max(-480,Math.min(480,s.pending+travel*s.glide.gain));
-      if(s.edge)feedback?.drawTicks(s.edge,s.y+=travel);
-      s.glide.velocity*=decay;s.glide.time=now;
-      if(Math.abs(s.glide.velocity)<.035){
-        s.glide=null;
-        if(s.edge){delete track.dataset.edgeScroll;feedback?.drawTicks()}
-      }
-    }
-    const unit=s.fine?1:120;
-    const amount=Math.sign(s.pending)*Math.min(4*120/unit,Math.floor(Math.abs(s.pending)/unit));
-    if(amount&&now-lastTick>=24){
-      const args={x:px,y:py,...(s.axis?{axis:s.axis}:{}),...(s.fine?{wheelDelta:amount}:{})};
-      if(send('wheel',s.fine?null:amount,args)){
-        lastTick=now;s.pending-=amount*unit;
-      }else if(!s.glide&&now-s.at>100)return stopScroll();
-    }
-    if(s.glide||Math.abs(s.pending)>=unit)scrollFrame=requestAnimationFrame(flushScroll);
+    const busy=s.kernel.tick(now);
+    const pending=now-lastTick<16?Math.abs(s.total-s.sent)>=(s.fine?1:120):dispatchScroll(s,s.lifted&&!busy);
+    if(busy||pending)scrollFrame=requestAnimationFrame(flushScroll);
+    else if(s.lifted)stopScroll();
   }
   function scrollMove(y,previous,time,axis){
-    const d=y-previous;
-    if(!d||!authorized())return;
-    const s=scrolling??={lease:gestureLease,fine:capabilities().fineWheel===true,axis,edge:swipe?.edge,pending:0,velocity:0,at:start.timeStamp,samples:[]};
-    const elapsed=Math.max(5,time-s.at);
-    if(Math.sign(s.velocity)!==Math.sign(d))s.pending=0;
-    if(Math.sign(s.velocity)!==Math.sign(d)||elapsed>100)s.samples.length=0;
-    s.samples.push({time,d,elapsed});
-    while(s.samples[0].time<time-85)s.samples.shift();
-    const speed=s.samples.reduce((total,p)=>total+p.d,0)/s.samples.reduce((total,p)=>total+p.elapsed,0);
-    s.velocity=Math.max(-2.5,Math.min(2.5,speed));
-    s.at=time;
-    if(s.edge)s.y=y-swipe.edgeTop;
-    s.pending=Math.max(-480,Math.min(480,s.pending+d*(s.edge?wheelGain(speed):5)));
-    if(!scrollFrame)flushScroll(performance.now());
+    if(!authorized()||y===previous)return;
+    if(!scrolling){
+      const s=scrolling={lease:gestureLease,axis,edge:swipe?.edge,fine:capabilities().fineWheel===true,
+        cumulative:capabilities().cumulativeWheel===true,id:++wheelSerial,rev:1,seq:0,total:0,sent:0,
+        y:previous-(swipe?.edgeTop||0)};
+      s.kernel=scrollKernel(start.timeStamp,v=>advance(s,v));
+    }
+    const s=scrolling;
+    s.kernel.move(y-previous,time);
+    if(s.edge){
+      const r=padBounds();
+      s.kernel.hold(edgeSpeed(y-r.top,r.height,16),time);
+    }
+    if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
   }
   function liftScroll(time){
     const s=scrolling;
     if(!s)return;
-    if(!reduceMotion.matches&&time-s.at<85&&Math.abs(s.velocity)>.23){
-      const now=performance.now();
-      s.glide={velocity:s.velocity*.75,gain:s.edge?wheelGain(s.velocity):5,time:now,until:now+760};
-      if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
-    }
+    s.lifted=true;
+    s.kernel.lift(reduceMotion.matches?Infinity:time);
+    if(!scrollFrame)scrollFrame=requestAnimationFrame(flushScroll);
   }
+  // Extend ownership through blank margins and bottom toolbar gaps. The
+  // actual controls still win hit testing, including the splitter.
+  function padBounds(){
+    const r=track.getBoundingClientRect(),b=work.getBoundingClientRect();
+    const bar=$('#bar').getBoundingClientRect(),bottom=Math.min(innerHeight,b.bottom);
+    const top=Math.min(r.top,bar.top);
+    const left=b.width>r.width*1.5?r.left:b.left;
+    return {top,left,width:b.right-left,height:bottom-top,bottom,right:b.right};
+  }
+  function padContact(e){
+    if(full||work.inert||!work.contains(e.target)||e.target.closest('button,input,textarea,select,a,[role=separator],#stage,#kbdSheet,#quickBar,.overlay-sheet,.app-wheel,#island'))return false;
+    const b=padBounds();
+    return e.clientX>=b.left&&e.clientX<=b.right&&e.clientY>=b.top&&e.clientY<=b.bottom;
+  }
+  work.addEventListener('pointerdown',e=>{
+    if(!track.contains(e.target)&&padContact(e))down(e,track);
+  });
   let glideFrame=0,glide;
   function stopGlide(){
     cancelAnimationFrame(glideFrame);glideFrame=0;glide=null;
     delete track.dataset.glide;
   }
-  function edgeGlide(e){
-    const r=track.getBoundingClientRect();
-    const rail=swipe.edge&&track.querySelector('[data-side="'+swipe.edge+'"]').getBoundingClientRect();
-    const x=rail?0:edgeSpeed(e.clientX-r.left,r.width),y=rail?edgeSpeed(e.clientY-rail.top,rail.height):edgeSpeed(e.clientY-r.top,r.height);
+  function edgeGlide(e,dx,dy){
+    const r=padBounds();
+    function outward(speed,delta,prior){
+      return speed*delta>0||!delta&&speed*prior>0?speed:0;
+    }
+    const x=outward(edgeSpeed(e.clientX-r.left,r.width),dx,glide?.x);
+    const y=outward(edgeSpeed(e.clientY-r.top,r.height),dy,glide?.y);
     if(!x&&!y)return stopGlide();
     const now=performance.now();
     if(!glide)glide={at:now};
-    if(Math.sign(y)!==Math.sign(glide.y)||Math.abs(y)<.7)glide.wheelAt=now+350;
     Object.assign(glide,{x,y});
     track.dataset.glide=Math.abs(x)>Math.abs(y)?'vertical':'horizontal';
     track.style.setProperty('--glide-x',(x?x<0?0:r.width:e.clientX-r.left)+'px');
@@ -759,10 +839,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!authorized()||document.hidden)return cancel();
     const dt=Math.max(0,Math.min(48,now-glide.at));
     glide.at=now;
-    if(swipe.edge){
-      const line=fingers.values().next().value.clientY;
-      scrollMove(line,line+glide.y*dt*.48,now);
-    }else if(!drag){
+    if(!drag){
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const next={x:clamp(px+glide.x*dt*.52/w,1),y:clamp(py+glide.y*dt*.52/h,1)};
       if(send('move',null,next,[px,py]))trackPointer(next);
@@ -771,11 +848,6 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const next={x:clamp(drag.next.x+glide.x*dt*.52/w,1),
         y:clamp(drag.next.y+glide.y*dt*.52/h,1)};
       if(next.x!==drag.next.x||next.y!==drag.next.y)dragTo(next);
-      if(glide&&capabilities().dragWheel&&Math.abs(glide.y)>=.7&&now>=glide.wheelAt&&
-          next.y===(glide.y<0?0:1)){
-        send('wheel',null,{...next,gestureId:drag.gestureId,wheelDelta:-Math.sign(glide.y)*24});
-        glide.wheelAt=now+130;
-      }
     }
     if(glide)glideFrame=requestAnimationFrame(glideStep);
   }
@@ -806,15 +878,15 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   document.addEventListener('pointerdown',e=>{
     stopScroll();
     if(!fingers.size)return;
-    if(!origin.contains(e.target)||fingers.size>1||multi||drag){
+    if(!(origin.contains(e.target)||origin===track&&padContact(e))||fingers.size>1||multi||drag){
       cancel();e.stopPropagation();e.preventDefault();
     }
   },true);
-  function down(e){
+  function down(e,node=e.currentTarget){
     syncMode();
     clearSecondary();
     stopPan();stopFollow();
-    const pad=e.currentTarget===track&&!full;
+    const pad=node===track&&!full;
     if(fingers.size>=2)return cancel();
     const secondary=e.button===2&&e.pointerType==='mouse';
     if(!meta||(!fingers.size&&e.isPrimary===false)||(!pad&&(e.clientX<10||e.clientX>innerWidth-10))||(!secondary&&e.button!==0)){
@@ -827,7 +899,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       if(!followed){zoom=1;x=y=0;draw()}
     }
     clearTimeout(focusTimer);awaitingEdit=null;
-    origin=e.currentTarget;
+    origin=node;
     origin.setPointerCapture(e.pointerId);
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
@@ -847,12 +919,12 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const rect=direct()?null:origin.getBoundingClientRect();
     // The initial contact owns the entire stroke, even outside the visible grip.
     let edge,edgeTop;
-    if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3){
+    if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3&&e.clientY<=rect.bottom){
       const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
       const right=$('#edgeWheel').getBoundingClientRect();
       edgeTop=left.top;
-      if(e.clientX>=16&&e.clientX<=left.right)edge='left';
-      else if(e.clientX<=innerWidth-16&&e.clientX>=right.left)edge='right';
+      if(e.clientX>=left.left+16&&e.clientX<=left.right)edge='left';
+      else if(e.clientX<=right.right-16&&e.clientX>=right.left)edge='right';
     }
     swipe={line:e.clientY,edge,edgeTop};
     gestureLease=controlled&&inputLease();
@@ -887,12 +959,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       fingers.set(e.pointerId,e);
       const dy=e.clientY-prev.clientY;
       if(!dy)return;
-      // Ignore the small reversals that come from first resting a thumb.
-      if(!moved&&Math.abs(e.clientY-start.clientY)<6)return;
+    if(!moved&&Math.abs(e.clientY-start.clientY)<5)return;
       const previous=moved?prev.clientY:start.clientY;
       moved=true;
       feedback?.drawTicks(swipe.edge,e.clientY-swipe.edgeTop);
-      edgeGlide(e);
       return scrollMove(e.clientY,previous,e.timeStamp);
     }
     if(two?.tap){
@@ -961,7 +1031,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const delta=pointerDelta(dx,dy,e.timeStamp-old.timeStamp,w,h,zoom,displayZoom());
       const travel={x:(drag?.next?.x??px)+delta.x,y:(drag?.next?.y??py)+delta.y};
       const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
-      if(origin===track)edgeGlide(e);
+      if(origin===track)edgeGlide(e,dx,dy);
       if(held)return dragTo(next);
       if(!send('move',null,next,[px,py]))return;
       trackPointer(next,travel,e.timeStamp);
@@ -974,10 +1044,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function up(e){
     if(!fingers.delete(e.pointerId))return;
-    const sustained=!!glide;stopGlide();
+    stopGlide();
     clearTimeout(hold);
     if(swipe.edge){
-      if(sustained)stopScroll();else liftScroll(e.timeStamp);
+      liftScroll(e.timeStamp);
       endSwipe();
       gestureLease=origin=start=null;
       return;

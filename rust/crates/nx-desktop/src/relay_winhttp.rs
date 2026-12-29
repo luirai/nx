@@ -308,7 +308,12 @@ impl RelayTask {
     }
 
     pub fn heartbeat(&mut self, mobile: &crate::mobile_http::Mobile, now: u64) -> bool {
-        if !self.client.is_ready() || self.health.last_probe.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        if !self.client.is_ready()
+            || self
+                .health
+                .last_probe
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
             return true;
         }
         self.health.last_probe = Some(std::time::Instant::now());
@@ -318,8 +323,14 @@ impl RelayTask {
         }
         if !self.health.pending.is_empty() {
             self.health.missed += 1;
-            if self.health.missed >= 3 || self.health.pending.front().is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(6)) {
-                self.health.record("echo_timeout", 6000);
+            if self.health.missed >= 3
+                || self
+                    .health
+                    .pending
+                    .front()
+                    .is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(15))
+            {
+                self.health.record("echo_timeout", 15000);
                 return false;
             }
         }
@@ -348,7 +359,7 @@ impl RelayTask {
         if echo && self.health.echo {
             let pending = &mut self.health.pending;
             if let Some(index) = pending.iter().position(|(nonce, sent)| {
-                Some(nonce.as_str()) == value && sent.elapsed() < Duration::from_secs(6)
+                Some(nonce.as_str()) == value && sent.elapsed() < Duration::from_secs(15)
             }) {
                 pending.drain(..=index);
                 self.health.missed = 0;
@@ -404,9 +415,17 @@ impl RelayTask {
                         permit,
                         _video: ticket,
                     })
-                    .map_err(|_| io::ErrorKind::WouldBlock.into())
+                    .map_err(|error| match error {
+                        std::sync::mpsc::TrySendError::Full(_) => {
+                            health.record("queue_full", 0);
+                            io::Error::from(io::ErrorKind::WouldBlock)
+                        }
+                        std::sync::mpsc::TrySendError::Disconnected(_) => {
+                            io::ErrorKind::BrokenPipe.into()
+                        }
+                    })
             })
-            .is_ok()
+            .map_or_else(|e| e.kind() == io::ErrorKind::WouldBlock, |_| true)
     }
 
     pub fn pair(

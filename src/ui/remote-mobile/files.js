@@ -189,6 +189,7 @@ export function files(request) {
     } catch (error) {
       if (owns(active) && current()) {
         if (item.upload) paused = item.upload;
+        item.failed = true;
         message(error?.message || '文件发送失败，请重试。', true);
       }
       return false;

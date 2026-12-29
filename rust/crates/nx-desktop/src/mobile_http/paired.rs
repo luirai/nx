@@ -416,6 +416,25 @@ mod tests {
         );
         assert_eq!(request(&mut mobile, &secret), 503);
         assert_eq!(request(&mut mobile, "invalid"), 403);
+        let raw = format!(
+            "GET /v2/status HTTP/1.1\r\nHost: 127.0.0.1:8767\r\nCookie: nx_lan={secret}\r\n\r\n"
+        );
+        let response = handle(
+            &mut mobile,
+            &mut NoDesktop,
+            &Request::read(&mut raw.as_bytes()).unwrap(),
+            Direct {
+                mode: Mode::Wifi,
+                origin,
+                peer: "127.0.0.1",
+            },
+            2,
+        );
+        assert_eq!(response.code, 503);
+        assert_eq!(
+            Json::parse_bytes(&response.body).unwrap().str_at("reason"),
+            Some("screen_locked")
+        );
         mobile.test_locked = false;
         assert_eq!(request(&mut mobile, &secret), 200);
         let denied = dispatch(

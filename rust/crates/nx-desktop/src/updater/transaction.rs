@@ -67,6 +67,8 @@ pub(super) struct Journal {
     entries: Vec<Change>,
     touched: usize,
     undo_failed: bool,
+    #[serde(default)]
+    restart_attempts: u8,
     staged: Option<[u64; 2]>,
     original: [u64; 2],
 }
@@ -140,9 +142,10 @@ fn update_entry(d: &mut impl Desktop, c: &Change, undo: bool) -> Result<()> {
     } else {
         (&c.before, &after)
     };
-    if &d.read(&c.key)? != expected {
+    let observed = d.read(&c.key)?;
+    if &observed != expected {
         // A user edit or an already undone entry always wins during compensation.
-        return if undo {
+        return if undo && &observed == wanted {
             Ok(())
         } else {
             Err(err("system entry changed"))
@@ -236,6 +239,7 @@ pub(super) fn verify_plan(t: &Transaction, plan: &Json, raw: &[u8]) -> Result<Jo
         entries: vec![],
         touched: 0,
         undo_failed: false,
+        restart_attempts: 0,
         staged: None,
         original: file_id(&t.executable)?,
     };
@@ -354,7 +358,7 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
         persist(&root.join(".nx-update/rejected.json"), &j.next.image.hash)?;
         while j.touched > 0 {
             j.step(root, Phase::UndoEntry)?;
-            j.undo_failed |= update_entry(d, &j.entries[j.touched - 1], true).is_err();
+            update_entry(d, &j.entries[j.touched - 1], true)?;
             j.touched -= 1;
             j.step(root, Phase::Undone)?;
         }
@@ -384,6 +388,13 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
         }
         j.step(root, Phase::Restored)?;
         require(!j.undo_failed)?;
+        require(j.restart_attempts < 3)?;
+        if j.restart_attempts > 0 {
+            for c in &j.entries {
+                require(d.read(&c.key)? == c.before)?;
+            }
+        }
+        j.restart_attempts += 1;
         j.step(root, Phase::Restart)?;
         d.restart(root, j)?;
         j.step(root, Phase::RolledBack)?;
@@ -403,6 +414,17 @@ fn finish(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
     match settle(root, j, d) {
         Ok(result) => Ok(result),
         Err(_) if j.committed(root)? => Ok(Outcome::Installed), // Retry only cleanup.
+        Err(e)
+            if j.phase == Phase::Restart
+                && e.kind() == std::io::ErrorKind::TimedOut
+                && j.restart_attempts < 3
+                && j.touched == 0
+                && !j.undo_failed
+                && j.old.verify(root).is_ok() =>
+        {
+            // Keep the persisted Restart marker. Startup invokes the locked rescue helper.
+            Ok(Outcome::RecoveryNeeded)
+        }
         Err(_) => {
             j.step(root, Phase::RecoveryNeeded)?;
             Ok(Outcome::RecoveryNeeded)

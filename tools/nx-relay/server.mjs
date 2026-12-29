@@ -57,7 +57,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '48c355c6bf1230b64c7ce42b798b253785fe93796e971d588cbdd3930787e7b5' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === 'e13a84be94a39fad7b34a01a8cc90f7f21e5177476aa160f748c434c84219cb9' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -340,7 +340,7 @@ function finish(s, notify = true, reason) {
     if (s.token) {
       attachments.delete(s.token);
       videos--;
-      s.hst.video = false;
+      if(s.hst.delivery?.streamRev===s.id)s.hst.delivery=null;
       if (s.frame) terminate(s.frame, 'frame_end');
     } else controls--;
     s.phone.close(1013, reason);
@@ -629,8 +629,11 @@ function mobile(ws, info) {
   const same = [...hst.streams.values()].filter((s) => s.p === p && s.phone);
   check(cookie);
   if (frames) {
-    if (hst.video || videos >= 4) return ws.close(4009, 'busy');
-    if (!same.some((s) => !s.token && s.ready)) return ws.close(1013, 'control_unavailable');
+    const owner=sessionTag(hst.id,p,cookie);
+    if (hst.delivery && hst.delivery.owner!==owner) return ws.close(4009,'busy');
+    if (!same.some(s=>!s.token&&s.ready&&s.cookie===cookie)) return ws.close(1013,'control_unavailable');
+    if(hst.delivery)finish(hst.delivery.stream,true,'replaced');
+    if(videos>=4)return ws.close(4009,'busy');
   } else if (same.filter((s) => s.path === path).length >= 2 || controls >= 32 ||
       [...hst.streams.values()].filter((s) => s.phone && !s.token).length >= 4) {
     return ws.close(4009, 'busy');
@@ -639,7 +642,7 @@ function mobile(ws, info) {
   const s = stream(info, { phone: ws, token }, frames ? 15000 : 5000);
   if (frames) {
     videos++;
-    hst.video = true;
+    hst.delivery={owner:sessionTag(hst.id,p,cookie),streamRev:s.id,stream:s};
     attachments.set(token, s);
   } else controls++;
   ws.once('close', () => finish(s));
@@ -691,7 +694,7 @@ server.on('upgrade', (req, socket, head) => {
           if(index<0)return;
           const sent=pending[index].sent, now=Date.now();
           pending.splice(0,index+1);
-          if(now-sent>=8000)return;
+          if(now-sent>=15000)return;
           ws.alive=now;
           ws.rtt=now-sent;
           ws.emit('verifiedHeartbeat');
@@ -713,16 +716,16 @@ setInterval(() => {
   for (const [key, r] of rates) if (now - r.time > 60000) rates.delete(key);
   for (const h of hosts.values()) for (const [p, end] of h.slots) if (now >= end) unbind(h, p);
   for (const ws of peers)
-    if (now - ws.alive >= 8000) terminate(ws, 'heartbeat');
+    if (now - ws.alive >= 15000) terminate(ws, 'heartbeat');
     else if (ws.readyState === 1) {
       const pending=ws.challenges??=[];
-      while(pending.length && (pending.length>=16 || now-pending[0].sent>=8000))pending.shift();
+      while(pending.length && (pending.length>=16 || now-pending[0].sent>=15000))pending.shift();
       const nonce=randomBytes(16);
       pending.push({nonce,sent:now});
       ws.ping(nonce);
     }
   while (events.length && now - events[0].at > 86400000) events.shift();
-}, 2000).unref();
+}, 5000).unref();
 server.listen(Number(NX_PORT), NX_BIND, () => {
   const { address, port } = server.address();
   console.log(`Node relay listening on ${address} port ${port}`);

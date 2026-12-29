@@ -622,6 +622,13 @@ impl ApplyPort for SystemApply {
 }
 
 fn try_start(port: &mut impl ApplyPort, launch: &Launch) -> Result<bool> {
+    start_checked(port, launch, false)
+}
+fn start_checked(
+    port: &mut impl ApplyPort,
+    launch: &Launch,
+    distinguish_timeout: bool,
+) -> Result<bool> {
     match fs::remove_file(safe(&launch.batch.join("started.json"))?) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -638,6 +645,9 @@ fn try_start(port: &mut impl ApplyPort, launch: &Launch) -> Result<bool> {
             launch.image.load(&launch.executable)?;
             return child.alive();
         }
+        if alive && distinguish_timeout && Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         if !alive || Instant::now() >= deadline {
             return Ok(false);
         }
@@ -647,6 +657,9 @@ fn try_start(port: &mut impl ApplyPort, launch: &Launch) -> Result<bool> {
         return Ok(true);
     }
     child.stop()?;
+    if distinguish_timeout {
+        check?;
+    }
     Ok(false)
 }
 

@@ -194,6 +194,9 @@ impl Response {
             immutable: false,
         }
     }
+    pub(crate) fn locked() -> Self {
+        Self::json(503, Json::object([("reason", "screen_locked".into())]))
+    }
     pub fn error(code: u16) -> Self {
         Self::json(code, object())
     }
@@ -552,6 +555,7 @@ pub(crate) fn add_windows(list: &mut Json, media: Option<&MediaChannels>, art: &
     list.set("mediaSessions", Json::Bool(media.is_some()));
     if media.is_some() {
         list.set("continuity", Json::from("v1"));
+        list.set("authority", "scene-v1".into());
     }
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
         let (_ids, mut windows) = catalog_rows(windows);
@@ -1456,6 +1460,20 @@ impl Mobile {
         self.screen_gate = true;
     }
 
+    pub(crate) fn locked_relay_query(&mut self, slot: &str, secret: &str, now: u64) -> Response {
+        self.expire(now);
+        if self.enabled
+            && self
+                .sessions
+                .get(&sha256(secret.as_bytes()))
+                .is_some_and(|row| row.mode == Mode::Relay && row.scope == slot)
+        {
+            Response::locked()
+        } else {
+            Response::error(403)
+        }
+    }
+
     pub(crate) fn available(&self) -> bool {
         #[cfg(test)]
         if self.test_locked {
@@ -2350,7 +2368,10 @@ pub(crate) fn dispatch_with_slot(
     {
         return Response::error(503);
     }
-    if !available && input.path != "/v2/session" {
+    if !available
+        && input.path != "/v2/session"
+        && (!mobile.enabled || post || matches!(input.path, "/v2/control" | "/v2/frames"))
+    {
         return Response::error(403);
     }
     mobile.expire(now);
@@ -2459,7 +2480,7 @@ fn dispatch_authenticated(
         return Response::error(403);
     };
     if !available {
-        return Response::error(503);
+        return Response::locked();
     }
     let permitted = if input.path == ledger::PATH {
         session.ledger
@@ -2513,6 +2534,7 @@ fn dispatch_authenticated(
                             "xButtons",
                             "horizontalWheel",
                             "fineWheel",
+                            "cumulativeWheel",
                             "dragWheel",
                             "multiClick",
                         ]

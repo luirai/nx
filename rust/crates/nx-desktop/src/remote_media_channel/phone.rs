@@ -315,7 +315,6 @@ fn phone_chord(value: &str) -> Option<Vec<u16>> {
             "Ctrl" => (0, 17),
             "Alt" => (1, 18),
             "Shift" => (2, 16),
-            "Win" => (3, 0x5b),
             _ => return None,
         };
         if order >= previous {
@@ -324,6 +323,14 @@ fn phone_chord(value: &str) -> Option<Vec<u16>> {
         previous = order;
         chord.push(code);
     }
+    #[cfg(windows)]
+    if !chord
+        .iter()
+        .copied()
+        .all(nx_win::in_process::input::supported_key)
+    {
+        return None;
+    }
     chord.reverse();
     Some(chord)
 }
@@ -331,7 +338,8 @@ fn phone_chord(value: &str) -> Option<Vec<u16>> {
 #[test]
 fn phone_chords_are_bounded_and_canonical() {
     assert_eq!(phone_chord("Ctrl+Shift+P"), Some(vec![17, 16, 80]));
-    assert_eq!(phone_chord("Alt+Win+F12"), Some(vec![18, 0x5b, 123]));
+    assert_eq!(phone_chord("Alt+Win+F12"), None);
+    assert_eq!(phone_chord("Win+D"), None);
     assert_eq!(phone_chord("Alt+Tab"), Some(vec![18, 9]));
     for invalid in [
         "Ctrl+Ctrl+P",

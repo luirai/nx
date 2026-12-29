@@ -25,6 +25,7 @@ pub struct Session {
     target: u64,
     lease: Option<Lease>,
     history: VecDeque<(u64, u64)>,
+    displayed: Option<(u64, u64)>,
     last_request: Option<u64>,
     max_age: u64,
 }
@@ -35,6 +36,7 @@ impl Session {
             target: 0,
             lease: None,
             history: VecDeque::new(),
+            displayed: None,
             last_request: None,
             max_age: max_age_us,
         }
@@ -62,6 +64,7 @@ impl Session {
     pub fn revoke(&mut self) {
         self.lease = None;
         self.history.clear();
+        self.displayed = None;
         self.last_request = None;
         // Retire the epoch even if a delayed grant arrives.
         self.epoch = self.epoch.saturating_add(1);
@@ -72,6 +75,7 @@ impl Session {
     }
     pub fn switch_target(&mut self) -> Result<u64, Denied> {
         self.history.clear();
+        self.displayed = None;
         let Some(next) = self.target.checked_add(1) else {
             self.revoke();
             return Err(Denied::Closed);
@@ -133,6 +137,18 @@ impl Session {
         self.check_input(i, now, None)
     }
 
+    /// Only an actual, recorded presentation can outlive the rolling frame queue.
+    pub fn pin_displayed(&mut self, proof: Proof) -> bool {
+        if proof.session_epoch != self.epoch || proof.target_rev != self.target {
+            return false;
+        }
+        let Some(sample) = self.history.iter().find(|(id, _)| *id == proof.seq) else {
+            return false;
+        };
+        self.displayed = Some(*sample);
+        true
+    }
+
     /// The in-process host has verified this exact painted scene against the
     /// current capture and foreground. No wire message can set this proof.
     pub fn accept_verified_paint(&mut self, i: Input, now: u64, paint: Proof) -> Result<(), Denied> {
@@ -150,8 +166,12 @@ impl Session {
         if !self
             .history
             .iter()
-            .any(|&(seq, time)| seq == i.proof.seq && time <= now
-                && (paint == Some(i.proof) || self.recent(time, now)))
+            .chain(self.displayed.iter().filter(|_| paint == Some(i.proof)))
+            .any(|&(seq, time)| {
+                seq == i.proof.seq
+                    && time <= now
+                    && (paint == Some(i.proof) || self.recent(time, now))
+            })
         {
             return Err(Denied::Stale);
         }

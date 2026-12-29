@@ -1584,6 +1584,18 @@ impl CrashJournal {
         ])
     }
 
+    fn save_times(&mut self, key: &str, times: Option<(u64, u64)>) {
+        if let Some((a, b)) = times {
+            self.hashes.insert(key.into(), format!("{a:032x}{b:032x}"));
+        }
+    }
+    fn times(&self, key: &str) -> Option<(u64, u64)> {
+        let t = self.hashes.get(key)?;
+        Some((
+            u64::from_str_radix(t.get(..32)?, 16).ok()?,
+            u64::from_str_radix(t.get(32..)?, 16).ok()?,
+        ))
+    }
     fn set_hash(&mut self, key: &str, bytes: Option<&[u8]>) {
         let value = match bytes {
             Some(bytes) => raw_digest(bytes),
@@ -1661,9 +1673,12 @@ fn recover_journal_state(store: &Store) -> Result<(), String> {
     }
 }
 
-/// Confirm a coherent state left on disk without overwriting credentials or
-/// replaying a switch. Legacy journals identify the target by snapshot hash.
-pub(crate) fn recover_switch(store: &Store) -> Result<(), String> {
+/// Reconcile a durable commit, or compensate a verified pre-commit publish.
+pub(crate) fn recover_switch(
+    store: &Store,
+    process: &dyn ProcessPort,
+    clock: &dyn Clock,
+) -> Result<(), String> {
     let _lock = nx_vault::exclusive_store_lock(store.snapshots_dir())
         .map_err(|_| "账号正在使用，请稍后重试".to_owned())?;
     let io = &STORE_SWITCH_IO;
@@ -1749,7 +1764,109 @@ pub(crate) fn recover_switch(store: &Store) -> Result<(), String> {
                 && credential_identity(&snapshot).is_ok_and(|target| target == identity)
         });
     if !origin_verified && !target_verified {
-        return Err(cannot_confirm());
+        if pending
+            || legacy_committed
+            || hash("replacement") != Some(live_hash)
+            || !matches!(
+                journal.stage.as_str(),
+                "publish_pending"
+                    | "live_replaced"
+                    | "live_verified"
+                    | "workspace_backed_up"
+                    | "workspace_replaced"
+                    | "desktop_restart"
+            )
+            || !workspace_matches("workspace_before") && !workspace_matches("workspace_after")
+        {
+            return Err(cannot_confirm());
+        }
+        let owner = AccountSwitch::new(store, process, clock, io);
+        let original = if hash("origin_auth") == Some("missing") {
+            None
+        } else {
+            let id = hash("backup_id")
+                .filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or_else(cannot_confirm)?;
+            let path = store
+                .recovery_dir()
+                .join(format!("{AUTH_RECOVERY_PREFIX}{id}.json"));
+            io.assert_safe(&path).map_err(|_| cannot_confirm())?;
+            let raw = io
+                .read_recovery(store, &path)
+                .map_err(|_| cannot_confirm())?;
+            if hash("origin_auth") != Some(raw_digest(&raw).as_str())
+                || hash("origin_auth") != hash("recovery")
+            {
+                return Err(cannot_confirm());
+            }
+            Some(raw)
+        };
+        let repair_workspace = if !workspace_matches("workspace_before") {
+            let path = store.recovery_dir().join(WORKSPACE_RECOVERY_FILE);
+            io.assert_safe(&path).map_err(|_| cannot_confirm())?;
+            let original = io
+                .read_workspace_backup(store, &path)
+                .map_err(|_| cannot_confirm())?;
+            let FileRead::Present(current) =
+                io.read_raw(&workspace).map_err(|_| cannot_confirm())?
+            else {
+                return Err(cannot_confirm());
+            };
+            if hash("workspace_before") != Some(raw_digest(&original).as_str())
+                || hash("workspace_after") != Some(raw_digest(&current).as_str())
+            {
+                return Err(cannot_confirm());
+            }
+            Some((original, current))
+        } else {
+            None
+        };
+        let running = owner.desktop_running().map_err(|_| cannot_confirm())?;
+        if running {
+            if !process.can_stop_desktop(store.codex_home(), clock.now_unix()) {
+                return Err(cannot_confirm());
+            }
+            process.stop_desktop().map_err(|_| cannot_confirm())?;
+        }
+        let repair = || -> Result<(), String> {
+            owner.verify_writers_stopped(running)?;
+            if !matches!(io.read_raw(store.auth_path())?,FileRead::Present(raw) if Some(&raw)==live.as_ref())
+            {
+                return Err(cannot_confirm());
+            }
+            if let Some((before, after)) = repair_workspace {
+                io.restore_workspace(
+                    &workspace,
+                    &before,
+                    &after,
+                    journal
+                        .times("workspace_times")
+                        .unwrap_or(io.file_times(&workspace)?),
+                )?;
+            }
+            if !workspace_matches("workspace_before") {
+                return Err(cannot_confirm());
+            }
+            owner.verify_writers_stopped(running)?;
+            io.restore_live(
+                store,
+                original.as_deref(),
+                live.as_deref(),
+                journal.times("live_times"),
+            )?;
+            let restored = match io.read_raw(store.auth_path())? {
+                FileRead::Present(raw) => Some(raw),
+                FileRead::Missing => None,
+            };
+            if original != restored || !workspace_matches("workspace_before") {
+                return Err(cannot_confirm());
+            }
+            Ok(())
+        };
+        repair().map_err(|_| cannot_confirm())?;
+        if running {
+            process.start_desktop().map_err(|_| cannot_confirm())?;
+        }
     }
     update_journal(io, store, &mut journal, "recovery_cleared", false)
         .map_err(|_| "无法保存账号恢复状态，请重试".to_owned())
@@ -2369,10 +2486,12 @@ impl<'a> AccountSwitch<'a> {
         let outcome = (|| -> Result<SwitchOutcome, SwitchFailure> {
             // 1. Encrypted backup of the original live credential.
             if let Some(raw) = &initial_raw {
-                let path = self.store.recovery_dir().join(format!(
-                    "{AUTH_RECOVERY_PREFIX}{}.json",
-                    nx_vault::random_hex(16)
-                ));
+                let id = nx_vault::random_hex(32);
+                let path = self
+                    .store
+                    .recovery_dir()
+                    .join(format!("{AUTH_RECOVERY_PREFIX}{id}.json"));
+                journal.hashes.insert("backup_id".into(), id);
                 if let Err(error) = self.io.assert_safe(&path) {
                     return Err(SwitchFailure::new("reparse_point", error));
                 }
@@ -2715,6 +2834,11 @@ impl<'a> AccountSwitch<'a> {
                 }
             } else if let Some(target) = target.as_ref() {
                 self.report(SwitchStage::ReplacingCredential);
+                journal.set_hash("origin_auth", previous_raw.as_deref());
+                journal.save_times("live_times", live_times);
+                journal.set_hash("replacement", Some(&target.plaintext));
+                update_journal(self.io, self.store, &mut journal, "publish_pending", false)
+                    .map_err(|error| SwitchFailure::new("journal_failed", error))?;
                 // 5. Stage private temp in the same directory, re-check the
                 // previous bytes/preconditions, publish and verify identity.
                 let temp = match self.io.stage_temp(&live_parent, &target.plaintext, None) {
@@ -2884,6 +3008,7 @@ impl<'a> AccountSwitch<'a> {
                             }
                         }
                         workspace_times = self.io.file_times(&workspace_path).ok();
+                        journal.save_times("workspace_times", workspace_times);
                         workspace_backup_path = Some(backup_path);
                         workspace_original_sha = Some(raw_digest(&original));
                         journal.set_hash("workspace_before", Some(&original));

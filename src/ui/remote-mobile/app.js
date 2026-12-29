@@ -486,7 +486,7 @@ function connect(){
   ping=setInterval(()=>{
     if(s!==ws||!sessionWanted||lifecycleHidden()||hideSince!==undefined||probe)return;
     const elapsed=Date.now()-opened;
-    if(online&&Date.now()-received>=3500)return resumeLifecycle(true);
+    if(online&&Date.now()-received>=4000)return resumeLifecycle(true);
     if(!online&&elapsed>=11000)return disconnect(s,true);
     if(!online&&!requested&&elapsed>=3000&&s.readyState===1){
       requested=true;
@@ -574,13 +574,13 @@ function resumeLifecycle(force=false){
   if(!online||probe)return;
   const recent=lastProbe?.socket===ws&&lastProbe.generation===generation&&
     lastProbe.routeGeneration===ws.routeGeneration&&Date.now()-lastProbe.at<1000;
-  if(!recent&&(force||Date.now()-received>=3500||win.staleMedia)){
+  if(!recent&&(force||Date.now()-received>=4000||win.staleMedia)){
     const socket=ws,at=Date.now();
     const request=probe=lastProbe={socket,nonces:[],generation,routeGeneration:socket.routeGeneration,at};
     function verify(second){
       const nonce=++probeSerial;
       request.nonces.push(nonce);
-      const deadline=at+(second?3000:1100);
+      const deadline=second?Math.max(at+3000,received+10000):at+1500;
       request.timer=setTimeout(()=>{
         if(!currentProbe(request))return;
         const now=Date.now();

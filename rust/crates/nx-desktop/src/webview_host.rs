@@ -175,6 +175,16 @@ pub trait WebViewHost {
     fn run_script(&mut self, script: &str) -> Result<(), WebViewError>;
     fn destroy(&mut self) -> Result<(), WebViewError>;
 
+    fn isolate_panel(&mut self) {
+        let _ = self.destroy();
+    }
+    fn rebuild_panel(&mut self, config: &WebViewConfig) -> Result<bool, WebViewError> {
+        self.create(config)?;
+        Ok(true)
+    }
+    fn retry_requested(&self) -> bool {
+        false
+    }
     fn take_message(&mut self) -> Option<IncomingWebMessage> {
         None
     }
@@ -494,11 +504,61 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                     .map_err(|error| WebViewError::new("update_ack_failed", error.to_string()))?;
             }
             self.poll_background();
-            while self
-                .host
-                .pump_with_remote(self.bridge.service().remote_connected())?
-            {
-                self.deliver()?;
+            let mut repairs = 0;
+            let mut degraded = false;
+            let mut handshake = None;
+            loop {
+                let step = (|| {
+                    if !self
+                        .host
+                        .pump_with_remote(self.bridge.service().remote_connected())?
+                    {
+                        return Ok(false);
+                    }
+                    if degraded {
+                        if repairs >= 2 && self.host.retry_requested() {
+                            repairs = 0;
+                        }
+                        if repairs < 2 && self.host.rebuild_panel(config)? {
+                            self.bridge
+                                .service_mut()
+                                .set_switch_notice_sink(self.host.switch_notice_sink());
+                            let setup = self.bridge.service().setup_data();
+                            self.navigate_desktop(setup.as_ref())?;
+                            handshake = Some(std::time::Instant::now());
+                            degraded = false;
+                        }
+                    } else {
+                        self.deliver()?;
+                        if !self.host.needs_handshake() {
+                            handshake = None;
+                            repairs = 0;
+                        } else if handshake.is_some_and(|since| since.elapsed().as_secs() >= 15) {
+                            return Err(WebViewError::new(
+                                "webview2_host",
+                                "Panel handshake timed out",
+                            ));
+                        }
+                    }
+                    Ok(true)
+                })();
+                match step {
+                    Ok(false) => break,
+                    Err(e) if e.code == "webview2_host" || degraded => {
+                        if degraded || handshake.take().is_some() {
+                            repairs += 1;
+                        }
+                        self.bridge.service_mut().set_panel_focus_visible(false);
+                        self.bridge.service_mut().set_switch_notice_sink(None);
+                        self.pending_promises.clear();
+                        self.next_generation();
+                        self.document = None;
+                        self.host.isolate_panel();
+                        degraded = true;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(true) => {}
+                }
                 if self.bridge.service().is_quitting() {
                     break;
                 }
@@ -878,6 +938,24 @@ impl DynamicWebView2Host {
 }
 
 impl WebViewHost for DynamicWebView2Host {
+    #[cfg(windows)]
+    fn isolate_panel(&mut self) {
+        if let Some(p) = self.panel.as_mut() {
+            p.isolate()
+        }
+    }
+    #[cfg(windows)]
+    fn rebuild_panel(&mut self, _: &WebViewConfig) -> Result<bool, WebViewError> {
+        self.panel
+            .as_mut()
+            .ok_or_else(|| com::error("Panel closed"))?
+            .rebuild()
+    }
+    #[cfg(windows)]
+    fn retry_requested(&self) -> bool {
+        self.panel.as_ref().is_some_and(|p| p.retry_requested())
+    }
+
     #[cfg(windows)]
     fn poll_panel(&self, service: &Service) {
         if let (Some(panel), Some(media)) = (self.panel.as_ref(), service.panel_media()) {

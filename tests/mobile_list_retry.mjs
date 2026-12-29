@@ -184,7 +184,7 @@ test('resume probes tolerate jitter and disconnect once only for sustained silen
       assert.ok(jobs.length<=2);
     }
     assert.equal(closed.length,jitter<3000?0:1);
-    assert.equal(sent.length,jitter<1100?1:2);
+    assert.equal(sent.length,jitter<1500?1:2);
   }
 });
 

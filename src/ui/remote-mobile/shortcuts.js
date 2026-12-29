@@ -234,9 +234,10 @@ export function shortcuts(execute) {
     items = load();
     render();
   });
-  const title = item => item.name || item.value;
-  const supported = item => item.kind === 'text' || caps.customKeys ||
-    (caps.extendedKeys ? legacyKeys : basicKeys).has(item.value);
+  const unsupported = item => item.kind==='keys' && item.value.split('+').includes('Win');
+  const title = item => (item.name || item.value)+(unsupported(item)?'（不可用）':'');
+  const supported = item => !unsupported(item) && (item.kind === 'text' || caps.customKeys ||
+    (caps.extendedKeys ? legacyKeys : basicKeys).has(item.value));
   function message(text) {
     if(text)announcePill({key:'shortcut',text});
     else clearPill('shortcut');
@@ -425,6 +426,7 @@ export function shortcuts(execute) {
     for (const b of controls) b.setAttribute('aria-pressed', String(keys.includes(b.textContent)));
     $('saveShortcut').firstElementChild.textContent = item ? '保存' : '添加';
     showKind(item?.kind ?? kind);
+    if (item && unsupported(item)) message('Win 组合键不可用，请重新选择按键');
   }
   function showKind(next) {
     keyPicker.close();
@@ -466,6 +468,9 @@ export function shortcuts(execute) {
       name: name.value.trim(),
       value: kind === 'keys' ? selectedKeys().join('+') : phrase.value.trim(),
     };
+    if (unsupported(item) || (original && unsupported(original) && kind === 'keys' &&
+        item.value === original.value.split('+').filter(key => key !== 'Win').join('+')))
+      return message('Win 组合键不可用，请重新选择按键');
     if (!valid(item)) return message(kind === 'keys' ? '请输入有效的快捷键' : '请输入有效的单行短语');
     if (await save(latest => {
       if (!original && latest.length >= limit) return message('最多保存 40 项');

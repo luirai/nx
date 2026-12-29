@@ -72,12 +72,35 @@ impl Drop for DpiGuard {
     }
 }
 
-fn fit(old: Rect, work: Rect, info: [i32; 10], width: i32, height: i32) -> Option<Rect> {
+pub fn resize_limits(target: WindowId) -> Option<[i32; 4]> {
+    dimensions(target)?;
+    let h = target.hwnd;
+    unsafe {
+        let context = SetThreadDpiAwarenessContext(-4);
+        if context == 0 {
+            return None;
+        }
+        let _guard = DpiGuard(context);
+        let work = super::display::work_area(MonitorFromWindow(h, 2))?;
+        let mut info = [0i32; 10];
+        let mut result = 0;
+        if SendMessageTimeoutW(h, 0x24, 0, info.as_mut_ptr() as isize, 2, 180, &mut result) == 0 {
+            return None;
+        }
+        limits(work, info)
+    }
+}
+
+fn limits(work: Rect, info: [i32; 10]) -> Option<[i32; 4]> {
     let limit = |span: i32, cap: i32, app: i32| span.min(cap).min(if app > 0 { app } else { cap });
     let mw = limit(work.right.checked_sub(work.left)?, 3840, info[8]);
     let mh = limit(work.bottom.checked_sub(work.top)?, 2160, info[9]);
     let (lw, lh) = (info[6].max(16), info[7].max(16));
-    if lw > mw || lh > mh || width <= 0 || height <= 0 {
+    (lw <= mw && lh <= mh).then_some([lw, lh, mw, mh])
+}
+fn fit(old: Rect, work: Rect, info: [i32; 10], width: i32, height: i32) -> Option<Rect> {
+    let [lw, lh, mw, mh] = limits(work, info)?;
+    if width <= 0 || height <= 0 {
         return None;
     }
     let scale = 1f64
