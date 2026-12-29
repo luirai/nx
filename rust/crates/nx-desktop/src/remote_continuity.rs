@@ -979,6 +979,16 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_product_conflict_keeps_tray_when_running_window_is_shown() {
+        let shown = [identity(None, r"c:\appa\agent.exe")];
+        // Widget has no source after the registered widget.exe conflicted
+        // with agent.exe. Another proven label for A must not hide Widget.
+        let sources = BTreeMap::from([("Agent".into(), shown[0].clone())]);
+        let names = vec!["Widget".into(), "Agent".into()];
+        assert_eq!(filter_tray(names, &shown, &sources), ["Widget"]);
+    }
+
+    #[test]
     fn only_published_windows_hide_tray_including_minimized_and_multiple_windows() {
         let app = identity(None, r"d:\bin\example.exe");
         let tray = BTreeMap::from([("Registered alias".into(), app.clone())]);

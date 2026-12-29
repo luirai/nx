@@ -371,13 +371,29 @@ impl Artwork {
 // Compare small renders before borrowing a higher resolution source. A
 // document or installed web app can override its executable's default icon.
 fn same_icon(a: &[u8], b: &[u8]) -> bool {
-    a.len() == BYTES
-        && b.len() == BYTES
-        && a.iter()
-            .zip(b)
-            .map(|(x, y)| usize::from(x.abs_diff(*y)))
-            .sum::<usize>()
-            <= BYTES * 32
+    if a.len() != BYTES || b.len() != BYTES {
+        return false;
+    }
+    // Soft mask IoU keeps antialiased edges proportional to their coverage.
+    // Transparent padding must give no credit to a mismatched silhouette.
+    let (mut overlap, mut union, mut colour_error) = (0u32, 0u32, 0u32);
+    for (left, right) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        let (x, y) = (u32::from(left[3]), u32::from(right[3]));
+        let shared = x.min(y);
+        union += x.max(y);
+        if shared == 0 {
+            continue;
+        }
+        overlap += shared;
+        // BGRA is premultiplied. Weight the largest straight-channel
+        // difference by shared alpha without dividing by a tiny opacity.
+        let delta = (0..3)
+            .map(|c| (u32::from(left[c]) * y).abs_diff(u32::from(right[c]) * x))
+            .max()
+            .unwrap_or(0);
+        colour_error += delta * 255 / x.max(y);
+    }
+    overlap > 0 && overlap * 100 >= union * 70 && colour_error <= overlap * 40
 }
 
 fn artwork(icon: usize) -> Option<Artwork> {
@@ -1648,15 +1664,16 @@ impl RunningArtwork {
                     return None;
                 }
                 let mut source = TraySource::default();
-                if let Some(active) = exe.or(product) {
+                let active = exe.or(product);
+                if let Some(active) = active {
                     source.merge_path(active.clone()?, &self.packages)?;
                 }
                 let mut registered = false;
                 for (label, id) in registrations {
                     if exact_label(label) != key {
                         // A differently named registered executable can still
-                        // contradict a bare file-name match, never establish one.
-                        if exe.is_some()
+                        // contradict either running match, never establish one.
+                        if active.is_some()
                             && std::path::Path::new(id)
                                 .file_stem()
                                 .and_then(|stem| stem.to_str())
@@ -2161,6 +2178,75 @@ mod tests {
                 r"c:\appa\{host}.exe"
             )));
         }
+    }
+
+    #[test]
+    fn product_match_cannot_override_a_differently_named_registration() {
+        let mut index = RunningArtwork::default();
+        let path = r"c:\appa\agent.exe";
+        associate(&mut index.paths, "tray-product:widget".into(), &wide(path));
+        let resolve = |id: &str| {
+            index.resolve(&["Widget".into()], &[("Other".into(), id.into())], |_| {
+                Ok(None)
+            })
+        };
+        // Without a resolved source neither tray filtering nor icon extraction can borrow A.
+        assert!(resolve(r"D:\AppB\widget.exe").is_empty());
+        assert_eq!(
+            resolve(r"D:\AppB\unrelated.exe")["Widget"].exe().as_deref(),
+            Some(path)
+        );
+    }
+
+    #[test]
+    fn foreground_shape_and_colour_must_match_before_hd_replacement() {
+        let bar = |edge: usize, vertical: bool, colour: [u8; 4]| {
+            let mut data = vec![0; edge * edge * 4];
+            for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+                let pos = if vertical { i % edge } else { i / edge };
+                if (edge * 3 / 8..edge * 5 / 8).contains(&pos) {
+                    pixel.copy_from_slice(&colour);
+                }
+            }
+            Artwork::raster(edge, data)
+        };
+        let black = [0, 0, 0, 255];
+        let source = TraySource {
+            path: Some(wide(r"c:\appa\agent.exe")),
+            item: None,
+        };
+        let first = Anchors::from([(
+            "Widget".into(),
+            TrayAnchor {
+                source: source.clone(),
+                reference: bar(32, false, black).small,
+            },
+        )]);
+        let encoder = JpegEncoder::new().unwrap();
+        let upgrade = |vertical, colour| {
+            upgraded_pngs(
+                &first,
+                Sources::from([("Widget".into(), source.clone())]),
+                &encoder,
+                |_| Some(bar(128, vertical, colour)),
+            )
+        };
+        assert!(
+            upgrade(true, black).is_empty(),
+            "vertical bar replaced horizontal bar"
+        );
+        assert!(
+            upgrade(false, [0, 0, 255, 255]).is_empty(),
+            "red bar replaced black bar"
+        );
+        assert_eq!(upgrade(false, black)["Widget"][0][19], 128);
+        assert!(!same_icon(&[0; BYTES], &[0; BYTES]));
+        // The same colour at different coverage should still match, even
+        // when the resampled antialiasing fringe has a slightly different alpha.
+        assert!(same_icon(
+            &bar(32, false, [0, 0, 180, 200]).small,
+            &bar(128, false, [0, 0, 225, 250]).small
+        ));
     }
 
     #[test]
