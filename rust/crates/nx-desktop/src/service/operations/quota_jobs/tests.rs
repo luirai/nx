@@ -43,8 +43,12 @@ fn quota_identity_tracks_the_exact_current_document() {
 }
 
 fn response(email: &str, key: &str, reset: i64) -> String {
+    quota_response(email, key, reset, 20, true)
+}
+
+fn quota_response(email: &str, key: &str, reset: i64, used: u8, allowed: bool) -> String {
     format!(
-        r#"{{"email":"{email}","account_id":"{key}","plan_type":"plus","rate_limit":{{"allowed":true,"primary_window":{{"used_percent":20,"limit_window_seconds":18000,"reset_at":{reset}}},"secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
+        r#"{{"email":"{email}","account_id":"{key}","plan_type":"plus","rate_limit":{{"allowed":{allowed},"primary_window":{{"used_percent":{used},"limit_window_seconds":18000,"reset_at":{reset}}},"secondary_window":{{"used_percent":40,"limit_window_seconds":604800,"reset_at":{reset}}}}}}}"#
     )
 }
 
@@ -52,6 +56,7 @@ enum Reply {
     Drop,
     Quota,
     QuotaUsage(u8),
+    Exhausted,
     Status(u16, &'static str),
     TruncatedStatus(u16, &'static str),
     Block,
@@ -197,8 +202,12 @@ fn serve(
         Reply::QuotaUsage(used) => (
             200,
             "",
-            response(&format!("{key}@example.invalid"), &key, reset)
-                .replace("\"used_percent\":20", &format!("\"used_percent\":{used}")),
+            quota_response(&format!("{key}@example.invalid"), &key, reset, used, true),
+        ),
+        Reply::Exhausted => (
+            200,
+            "",
+            quota_response(&format!("{key}@example.invalid"), &key, reset, 100, false),
         ),
     };
     let _ = write!(
@@ -1489,7 +1498,7 @@ fn full_refresh_does_not_delay_fresh_zero_switch_past_its_deadline() {
     let mut f = Fixture::new(&[ACTIVE, NEXT, POOL]);
     let now = f.clock.now_unix();
     let batch_stalled = Arc::new(AtomicBool::new(false));
-    f.server.set("active", [Reply::QuotaUsage(100)]);
+    f.server.set("active", [Reply::Exhausted]);
     f.server.set("pool", [Reply::Wait(batch_stalled.clone())]);
     super::super::update_state(&f.store, |state| {
         state.set(

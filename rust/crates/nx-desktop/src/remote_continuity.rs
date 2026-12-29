@@ -1,19 +1,18 @@
-use crate::remote_media_channel::{MediaBackend, window_id};
+use crate::remote_media_channel::{window_id, MediaBackend};
 use nx_vault::{base64, json::Json};
 use nx_win::{WindowEntry, WindowId};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) notifications: bool,
-    notification_apps: Vec<String>,
+    pub(crate) notification_apps: Vec<String>,
     tray: bool,
     tray_apps: Vec<String>,
-    pub(crate) elevated: bool,
 }
 
 impl Default for Settings {
@@ -23,7 +22,6 @@ impl Default for Settings {
             notification_apps: vec!["ChatGPT".into(), "Orca".into()],
             tray: true,
             tray_apps: vec![],
-            elevated: false,
         }
     }
 }
@@ -59,17 +57,18 @@ impl Settings {
         Some(Self {
             notifications: value.bool_at("notifications")?,
             notification_apps: names(value, "notificationApps")?,
-            tray: value.bool_at("tray")? || (value.get("trayConfigured").is_none()
-                && value.get("trayApps")?.as_array()?.is_empty()),
+            tray: value.bool_at("tray")?
+                || (value.get("trayConfigured").is_none()
+                    && value.get("trayApps")?.as_array()?.is_empty()),
             tray_apps: names(value, "trayApps")?,
-            elevated: value.bool_at("elevated")?
-                && value.bool_at("elevationConfirmed") == Some(true),
         })
     }
 
     pub(crate) fn save(&self, store: &crate::vault_store::Store) -> bool {
         self.json().to_bytes().is_ok_and(|bytes| {
-            store.write_raw_private(&store.data_dir().join("remote-continuity.json"), &bytes).is_ok()
+            store
+                .write_raw_private(&store.data_dir().join("remote-continuity.json"), &bytes)
+                .is_ok()
         })
     }
 
@@ -91,8 +90,6 @@ impl Settings {
                 "trayApps",
                 Json::Array(self.tray_apps.iter().map(|s| s.as_str().into()).collect()),
             ),
-            ("elevated", self.elevated.into()),
-            ("elevationConfirmed", self.elevated.into()),
         ])
     }
 }
@@ -122,7 +119,10 @@ fn system_tray_noise(name: &str) -> bool {
         return true;
     }
     const GENERIC: &[&str] = &[
-        "nx", "chatgptnx", "华为控制中心", "华为电脑管家",
+        "nx",
+        "chatgptnx",
+        "华为控制中心",
+        "华为电脑管家",
         "volume",
         "speaker",
         "sound",
@@ -152,7 +152,8 @@ fn system_tray_noise(name: &str) -> bool {
         return true;
     }
     const CONTAINS: &[&str] = &[
-        "ids_main_page_title", "华为分享保活",
+        "ids_main_page_title",
+        "华为分享保活",
         "音量",
         "扬声器",
         "声音",
@@ -204,7 +205,11 @@ pub(crate) fn tray_names() -> Vec<String> {
         let mut names = names;
         if let Ok(rows) = nx_win::Desktop.enumerate() {
             let ids = rows.into_iter().take(64).map(|row| row.id).collect();
-            names.extend(nx_win::in_process::window_details(ids).into_iter().filter_map(|row| row.app));
+            names.extend(
+                nx_win::in_process::window_details(ids)
+                    .into_iter()
+                    .filter_map(|row| row.app),
+            );
         }
         names
     };
@@ -214,8 +219,6 @@ pub(crate) fn tray_names() -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct Continuity {
     settings: Mutex<Settings>,
-    #[cfg(windows)]
-    pub(crate) elevation: Arc<nx_win::in_process::input::elevation::Client>,
 }
 
 /// Local matching material for one ordinary row of the published catalogue.
@@ -304,10 +307,6 @@ impl Continuity {
             .settings
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        #[cfg(windows)]
-        if !next.elevated {
-            self.elevation.disable();
-        }
         *settings = next;
     }
 
@@ -348,23 +347,22 @@ impl Continuity {
             return vec![];
         }
         let names = interactive_tray_names(backend.tray_names());
-        let identities = if shown.is_empty() {
-            BTreeMap::new()
-        } else {
-            #[cfg(windows)]
-            {
-                nx_win::in_process::RunningArtwork::tray_sources(&names)
-                    .into_iter()
-                    .filter_map(|(name, source)| {
-                        Some((name, CatalogueIdentity::new(source.aumid(), source.exe())?))
-                    })
-                    .collect()
-            }
-            #[cfg(not(windows))]
-            BTreeMap::new()
-        };
+        #[cfg(windows)]
+        let ((mut icons, pending), sources) =
+            nx_win::in_process::tray::with_sources(|| backend.tray_batch(names.clone()));
+        #[cfg(not(windows))]
+        let (mut icons, pending) = backend.tray_batch(names.clone());
+        #[cfg(windows)]
+        let identities = sources
+            .into_iter()
+            .filter_map(|(name, source)| {
+                Some((name, CatalogueIdentity::new(source.aumid(), source.exe())?))
+            })
+            .collect();
+        #[cfg(not(windows))]
+        let identities = BTreeMap::new();
         let names = filter_tray(names, shown, &identities);
-        let (icons, pending) = backend.tray_batch(names.clone());
+        icons.retain(|name, _| names.contains(name));
         *upgrades = pending;
         // Share the relay budget before encoding text so one complex icon
         // cannot exclude the other approved apps from the list.
@@ -419,11 +417,15 @@ impl Continuity {
             let before = backend.windows().map_err(|_| "tray_unavailable")?;
             let known = details(backend, &before);
             if let Some(window) = locate(&name, &known) {
-                if !active() || !permitted(&self.settings()) { return Err("not_allowed"); }
+                if !active() || !permitted(&self.settings()) {
+                    return Err("not_allowed");
+                }
                 match backend.target_visibility(window) {
                     "ready" => return Ok(window),
                     "minimized" => {
-                        backend.restore_window(window).map_err(|_| "tray_unavailable")?;
+                        backend
+                            .restore_window(window)
+                            .map_err(|_| "tray_unavailable")?;
                         return Ok(window);
                     }
                     _ => return Err("tray_unavailable"),
@@ -438,9 +440,7 @@ impl Continuity {
             backend
                 .invoke_tray(
                     name.clone(),
-                    Box::new(move || {
-                        live() && continuity.settings().tray
-                    }),
+                    Box::new(move || live() && continuity.settings().tray),
                 )
                 .map_err(|_| "tray_unavailable")?;
             let deadline = Instant::now() + Duration::from_millis(1400);
@@ -451,7 +451,9 @@ impl Continuity {
                     .filter(|row| !before.iter().any(|old| old.id == row.id))
                     .collect();
                 if let Some(window) = locate(&name, &details(backend, &fresh)) {
-                    if backend.target_visibility(window) == "ready" && backend.target_focus(window) != Some(false) {
+                    if backend.target_visibility(window) == "ready"
+                        && backend.target_focus(window) != Some(false)
+                    {
                         return Ok(window);
                     }
                 }
@@ -483,6 +485,21 @@ fn details(backend: &dyn MediaBackend, windows: &[WindowEntry]) -> Details {
 }
 
 pub type TrayImages = BTreeMap<String, Vec<Vec<u8>>>;
+/// Inspect final rows after trimming. The publisher must check each key
+/// against its live pending set, excluding completed and unavailable pulls.
+pub(crate) fn tray_icons_pending(rows: &[Json], pending: impl Fn(&str, &str) -> bool) -> usize {
+    rows.iter()
+        .filter(|row| {
+            let Some((id, rev)) = row.str_at("artId").zip(row.str_at("artRevision")) else {
+                return false;
+            };
+            row.str_at("iconDataUrl").is_none_or(str::is_empty)
+                && !id.is_empty()
+                && !rev.is_empty()
+                && pending(id, rev)
+        })
+        .count()
+}
 fn best_png_url(images: &[Vec<u8>], data_url_budget: usize) -> Option<String> {
     const PREFIX: &str = "data:image/png;base64,";
     let fit = images.iter().find(|bytes| {
@@ -498,7 +515,7 @@ fn locate(name: &str, details: &Details) -> Option<WindowId> {
     matches.next().is_none().then_some(*id)
 }
 
-const FILETIME_EPOCH: i64 = 116_444_736_000_000_000;
+pub(crate) const FILETIME_EPOCH: i64 = 116_444_736_000_000_000;
 
 fn filetime() -> i64 {
     let now = SystemTime::now()
@@ -540,14 +557,64 @@ struct Notice {
 
 impl Notice {
     fn app<'a>(&self, allowed: &'a [String]) -> Option<&'a str> {
-        notification_app(&self.handler, allowed).or_else(|| {
-            let name = key(self.display_name.as_deref()?)?;
-            allowed
-                .iter()
-                .find(|app| key(app).as_deref() == Some(name.as_str()))
-                .map(String::as_str)
-        })
+        allowed_app(&self.handler, self.display_name.as_deref(), allowed)
     }
+}
+pub(crate) fn allowed_app<'a>(
+    handler: &str,
+    display: Option<&str>,
+    allowed: &'a [String],
+) -> Option<&'a str> {
+    notification_app(handler, allowed).or_else(|| {
+        let name = key(display?)?;
+        allowed
+            .iter()
+            .find(|app| key(app).as_deref() == Some(name.as_str()))
+            .map(String::as_str)
+    })
+}
+
+fn notice_rows(after: (i64, i64)) -> Vec<Notice> {
+    match read_notices(after) {
+        Ok(rows) => rows,
+        Err(error)
+            if error.is_unknown()
+                && !matches!(error, crate::sqlite_ro::SqliteError::WalUnavailable(_)) =>
+        {
+            vec![]
+        }
+        Err(_) => compatibility_notices(after),
+    }
+}
+
+pub(crate) fn notice_metadata(
+    after: (i64, i64),
+    allowed: &[String],
+) -> Vec<crate::remote_notices::Metadata> {
+    notice_rows(after)
+        .into_iter()
+        .map(|row| {
+            #[cfg(windows)]
+            let display_name = if row.app(allowed).is_none() {
+                row.display_name
+                    .or_else(|| nx_win::in_process::notification_app_name(&row.handler))
+            } else {
+                row.display_name
+            };
+            #[cfg(not(windows))]
+            let display_name = {
+                let _ = allowed;
+                row.display_name
+            };
+            crate::remote_notices::Metadata {
+                arrival: row.arrival,
+                id: row.id,
+                handler: row.handler,
+                display_name,
+                origin: None,
+            }
+        })
+        .collect()
 }
 
 struct NoticeJob {
@@ -573,19 +640,7 @@ fn schedule_notices(job: NoticeJob) -> bool {
                     #[cfg(windows)]
                     let mut refreshed = Instant::now();
                     for job in rx {
-                        let mut rows = match read_notices(job.after) {
-                            Ok(rows) => rows,
-                            Err(error)
-                                if error.is_unknown()
-                                    && !matches!(
-                                        error,
-                                        crate::sqlite_ro::SqliteError::WalUnavailable(_)
-                                    ) =>
-                            {
-                                vec![]
-                            }
-                            Err(_) => compatibility_notices(job.after),
-                        };
+                        let mut rows = notice_rows(job.after);
                         #[cfg(windows)]
                         if refreshed.elapsed() >= Duration::from_secs(120)
                             || names.len() >= 128
@@ -893,16 +948,13 @@ mod tests {
     fn whitelist_round_trips_and_rejects_bad_names() {
         let mut settings = Settings::default().json();
         let loaded = Settings::parse(&settings).unwrap();
-        assert!(!loaded.notifications && loaded.tray && !loaded.elevated);
+        assert!(!loaded.notifications && loaded.tray);
         assert_eq!(loaded.notification_apps, ["ChatGPT", "Orca"]);
-        settings.set("elevated", true.into());
-        assert!(!Settings::parse(&settings).unwrap().elevated);
-        settings.set("elevationConfirmed", true.into());
-        let confirmed = Settings::parse(&settings).unwrap();
-        assert!(confirmed.elevated);
-        assert!(Settings::parse(&confirmed.json()).unwrap().elevated);
-        settings.set("elevated", false.into());
-        assert!(!Settings::parse(&settings).unwrap().elevated);
+        for enabled in [false, true] {
+            settings.set("elevated", enabled.into());
+            settings.set("elevationConfirmed", enabled.into());
+            assert_eq!(Settings::parse(&settings).unwrap().json(), loaded.json());
+        }
         settings.set(
             "trayApps",
             Json::Array(vec![" FlClash ".into(), "flclash".into()]),
@@ -913,6 +965,34 @@ mod tests {
     }
 
     #[test]
+    fn audit_pure_tray_budget_and_pending_are_independent_of_windows() {
+        let images = vec![vec![1; 2671], vec![2; 2670]];
+        assert_eq!(best_png_url(&images, 3584).unwrap().len(), 3582);
+        assert!(best_png_url(&images, 3581).is_none());
+        let row = |id: &str, rev: &str, icon: Json| {
+            Json::object([
+                ("artId", id.into()),
+                ("artRevision", rev.into()),
+                ("iconDataUrl", icon),
+            ])
+        };
+        let rows = [
+            Json::object([("iconDataUrl", Json::Null)]),
+            row("waiting", "v2", Json::Null),
+            row("waiting", "v1", Json::Null),
+            row("done", "v2", Json::Null),
+            row("inline", "v2", "image".into()),
+            row("", "v2", Json::Null),
+            row("waiting", "", Json::Null),
+        ];
+        assert_eq!(
+            tray_icons_pending(&rows, |id, rev| id != "done" && rev == "v2"),
+            1
+        );
+        assert_eq!(tray_icons_pending(&rows, |_, _| false), 0);
+    }
+
+    #[test]
     fn tray_merges_sources_and_respects_explicit_disable() {
         let runtime = Arc::new(Continuity::default());
         let mut legacy = Settings::default().json();
@@ -920,14 +1000,21 @@ mod tests {
         assert!(!Settings::parse(&legacy).unwrap().tray);
         legacy.remove("trayConfigured");
         assert!(Settings::parse(&legacy).unwrap().tray);
-        runtime.replace(Settings { tray: false, ..Settings::default() });
+        runtime.replace(Settings {
+            tray: false,
+            ..Settings::default()
+        });
         let tray = Tray::default();
         assert!(runtime.tray_catalogue(&tray).is_empty());
         let id = tray_id("FlClash").unwrap();
         let msg = Json::object([("requestId", "hm:9".into())]);
         let denied = runtime.wake_request(&tray, &id, &msg, || true).unwrap();
         assert_eq!(denied.str_at("requestId"), Some("hm:9"));
-        assert!(runtime.wake_request(&tray, &id, &Json::Null, || true).unwrap().get("requestId").is_none());
+        assert!(runtime
+            .wake_request(&tray, &id, &Json::Null, || true)
+            .unwrap()
+            .get("requestId")
+            .is_none());
         assert_eq!(denied.str_at("type"), Some("trayWakeResult"));
         assert_eq!(denied.str_at("reason"), Some("not_allowed"));
         runtime.replace(Settings {
@@ -1039,8 +1126,9 @@ mod tests {
             "QQ",
             "FlClash",
             "华为云盘",
-            "ids_main_page_title", "华为分享保活",
-        "音量",
+            "ids_main_page_title",
+            "华为分享保活",
+            "音量",
             "网络",
             "蓝牙",
             "Realtek Audio Console",
@@ -1150,10 +1238,18 @@ mod tests {
 }
 
 fn wake_request_id(message: &Json) -> Result<Option<&str>, ()> {
-    let Some(value) = message.get("requestId") else { return Ok(None) };
-    value.as_str().filter(|v| (1..=64).contains(&v.len()) &&
-        v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
-        .map(Some).ok_or(())
+    let Some(value) = message.get("requestId") else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .filter(|v| {
+            (1..=64).contains(&v.len())
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        })
+        .map(Some)
+        .ok_or(())
 }
 
 #[test]

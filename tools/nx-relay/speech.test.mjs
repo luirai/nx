@@ -22,6 +22,7 @@ async function fixture(t) {
   });
   await cp(new URL('../../src/ui/remote-mobile/', import.meta.url), assets, { recursive: true });
   await copyFile(new URL('../../src/ui/tokens.css', import.meta.url), join(assets, 'tokens.css'));
+  await copyFile(new URL('../../contracts/routes.json', import.meta.url), join(root, 'routes.json'));
   await writeFile(hosts, '{}');
   // Even a reused release directory containing legacy files must not serve them.
   const old = join(root, 'speech', 'cn-022-v1');
@@ -62,6 +63,19 @@ async function fixture(t) {
   return get;
 }
 
+test('HTTP throttling specifies a retry delay without an offline status', async t => {
+  const get = await fixture(t);
+  const replies = await Promise.all(Array.from({ length: 120 }, () => get('/invalid')));
+  const limited = replies.filter(reply => reply.code === 429);
+  assert.ok(limited.length > 0);
+  for (const { headers } of limited) {
+    assert.equal(headers['retry-after'], '1');
+    assert.equal(headers['x-nx-status'], undefined);
+  }
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  assert.equal((await get('/')).code, 200);
+});
+
 test('mobile entry and versioned scripts work without microphone or worker access', async t => {
   const get = await fixture(t);
   assert.equal((await get('/healthz')).code, 200);
@@ -70,6 +84,9 @@ test('mobile entry and versioned scripts work without microphone or worker acces
   const version = /data-build="([a-f0-9]{12})"/.exec(page.body.toString())[1];
   const offline = await get('/h/' + 'A'.repeat(22) + '/' + 'A'.repeat(22) + '/');
   assert.equal(offline.code, 503);
+  const retry = await get('/h/' + 'A'.repeat(22) + '/' + 'A'.repeat(22) + '/?');
+  assert.equal(retry.code, 503);
+  assert.deepEqual(retry.body, offline.body);
   assert.ok(offline.body.toString().includes('/assets/' + version + '/app.js?v=' + version));
   for (const response of [page, offline]) {
     const policy = response.headers['content-security-policy'];

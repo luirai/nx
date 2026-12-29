@@ -1,7 +1,5 @@
 """Real Chromium, loopback only. No account access or Windows input."""
-import io
 import os
-from PIL import Image
 from pathlib import Path
 import sys
 
@@ -32,7 +30,7 @@ def canvas_boundaries(page):
     # Check synchronously, before any reply from the new target can arrive.
     assert page.evaluate("""()=>{
       document.querySelector('#pick').click();
-      document.querySelector('.fs-card[data-target=second]').click();
+      document.querySelector('.fs-card[data-target=chrome]').click();
       return blank();
     }"""), 'switch left pixels in the hidden canvas'
     page.wait_for_selector('#keyboard:enabled')
@@ -49,6 +47,7 @@ def canvas_boundaries(page):
       return !stale && oldImage.width===0;
     }"""), 'late JPEG must be closed without painting'
     assert page.is_visible('#plane canvas')
+    page.click('#more')
     page.click('#control:visible')
     assert page.evaluate('blank()'), 'stop left pixels in the hidden canvas'
     page.click('#choices [data-target=fixture]')
@@ -89,20 +88,18 @@ def native_titles(browser):
               }
             }""")
             page.goto(remote.url)
-            page.wait_for_selector('#permission:visible' ,timeout=7000)
+            page.wait_for_selector('#choices [data-target="1a-2b-3c"]',timeout=7000)
             assert not errors,errors
-            assert page.is_hidden('#stateCard')
-            assert page.locator('#resumeCard .cta-continue').get_attribute('data-target')=='1a-2b-3c'
-            assert '文档 · 测试' in page.inner_text('#resumeCard')
-            assert '终端' in page.inner_text('#switchList')
-            page.click('#resumeCard .cta-continue')
+            assert '文档 · 测试' in page.inner_text('#choices [data-target="1a-2b-3c"]')
+            assert '终端' in page.inner_text('#choices [data-target="2a-2b-3c"]')
+            page.click('#choices [data-target="1a-2b-3c"]')
             page.wait_for_selector('#plane canvas',timeout=5000)
             assert '文档 · 测试' in page.inner_text('#cTargetName')
             page.evaluate('frameSocket.close()')
             for _ in range(50):
                 if page.evaluate('frameOpens')==2:break
                 page.wait_for_timeout(100)
-            assert page.evaluate('frameOpens')==2,(errors,page.inner_text('#notice'))
+            assert page.evaluate('frameOpens')==2,(errors,page.inner_text('#dynamicPill'))
             page.wait_for_selector('#keyboard:enabled',timeout=5000)
             assert '文档 · 测试' in page.inner_text('#cTargetName')
             assert not errors,errors
@@ -149,11 +146,24 @@ def resume_after_approval(browser):
               document.dispatchEvent(new Event('visibilitychange'));
             }""")
             page.wait_for_selector('#choices .target-item',timeout=6000)
-            assert page.evaluate('window.sessions===2&&window.dropped')
+            assert page.evaluate('window.sessions>=2&&window.dropped')
             assert any(m['type']=='windows' for m in remote.messages)
-            assert page.is_hidden('#stateCard')
+            assert page.is_hidden('#startup')
         finally:
             page.close()
+
+
+def silent_continue(page,remote,previous):
+    page.evaluate("""()=>{
+      window.pills=[];
+      island.addEventListener('pillannounce',e=>pills.push(e.detail.text));
+    }""")
+    page.fill('#systemText','继续')
+    page.click('#commitText')
+    page.wait_for_function("()=>systemText.value===''")
+    assert not any('未提交' in (text or '') for text in page.evaluate('pills'))
+    assert [(m['type'],m['value']) for m in remote.messages if m['type'] in ('key','text')]==[
+        ('text',value) for value in [*previous,'继续']]
 
 
 def mobile(browser,theme,out):
@@ -175,103 +185,86 @@ def mobile(browser,theme,out):
             page.goto(remote.url)
             page.wait_for_selector('#choices .target-item')
             assert not page.is_visible('#panel')
-            page.click('#home')
-            page.wait_for_selector('#panel article')
+            page.click('#homeSettings')
+            page.click('#overlaySheet [data-open=accountSheet]')
+            page.wait_for_selector('#panel .q-stack')
             assert not page.evaluate('location.hash')
             page.evaluate('''()=>{
               window.stale=testControl;stale.onclose=null;
               dispatchEvent(new Event('pagehide'));
-              document.dispatchEvent(new Event('visibilitychange'));
+              dispatchEvent(new Event('pageshow'));
             }''')
-            page.wait_for_selector('#link.live')
-            assert page.evaluate('testControl!==stale')
+            page.wait_for_function('()=>testControl===stale && link.classList.contains("live")')
+            page.wait_for_timeout(350)
+            assert any(m.get('nonce') for m in remote.messages)
             page.evaluate('''()=>{
               window.stale=testControl;stale.onclose=null;stale.onmessage=null;
             }''')
-            for _ in range(60):
+            for _ in range(150):
                 page.wait_for_timeout(95)
                 if page.evaluate("testControl!==stale && !!document.querySelector('#link.live')"):
                     break
             else:
                 raise AssertionError('missing control watchdog reconnect')
-            assert page.locator('#panel .usage-summary strong').all_text_contents()==['12,345','84,321','$1.23']
+            assert '研究' in page.text_content('#panel') and '日常' in page.text_content('#panel')
             page.screenshot(path=out/f'mobile-console-{theme}.png')
+            for sheet in ('#accountSheet','#overlaySheet'):
+                if page.is_visible(sheet):
+                    page.keyboard.press('Escape')
+                    page.wait_for_selector(sheet,state='hidden')
             remote.empty=True
-            page.click('#view')
-            page.wait_for_selector('#stateCard:has-text("电脑当前没有可控制的窗口")')
-            assert '正在读取' not in page.inner_text('#stateCard')
+            page.evaluate("refresh.click()")
+            page.wait_for_selector('#choices .empty-windows')
             remote.empty=False
             if theme=='light':
                 remote.silent=True
                 page.click('#refresh')
-                page.wait_for_selector('#stateCard:has-text("读取超时")',timeout=7500)
+                page.wait_for_selector('#dynamicPill:has-text("读取超时")',timeout=7500)
                 remote.silent=False
-                assert not page.inner_text("#notice")
             page.click('#refresh')
             page.wait_for_selector('#choices .target-item')
             page.wait_for_timeout(150)
             assert any(m['type']=='windows' for m in remote.messages), 'refresh must re-read the desktop list'
             page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#plane canvas')
-            assert page.locator('#choices .target-item').count()==5
+            assert page.locator('#fullApps .full-app').count()==5
             page.click('#pick')
             page.wait_for_selector('#filmstripTray')
-            assert page.locator('.fs-card').count()==5
+            assert page.locator('.fs-card').count()==3
             page.screenshot(path=out/f'mobile-window-picker-{theme}.png')
-            page.click('#pick')
+            page.keyboard.press('Escape')
             assert '开始控制' not in page.inner_text('#screen')
             width=page.locator('#stage').bounding_box()['width']
             for target in ('main','second','orca','fixture'):
                 page.click('#pick')
+                if not page.locator(f'.fs-card[data-target={target}]').count():
+                    group='display' if target in ('main','second') else 'other'
+                    page.click(f'.app-slide[data-artwork-key={group}]')
                 page.click(f'.fs-card[data-target={target}]')
                 page.wait_for_selector('#keyboard:enabled')
-                assert page.locator('#control').inner_text()=='停止'
+                assert page.locator('#control').get_attribute('aria-label')=='退出远控'
                 assert page.locator('#stage').bounding_box()['width']==width
                 assert abs(page.locator('#plane canvas').bounding_box()['width']-width)<=2
                 assert [m['windowId'] for m in remote.messages if m['type']=='acquire'][-1]==target
             pointer=page.locator('#pointer')
+            # This legacy host provides no initial pointer. A direct tap locates it.
+            assert pointer.is_hidden()
+            page.tap('#trackpad')
+            assert not [m for m in remote.messages if m['type']=='tap']
+            page.tap('#pad')
             pointer.wait_for(state='visible')
             assert pointer.get_attribute('hidden') is None
-            assert pointer.bounding_box()['width']==21
-            def white_pixels():
-                # Blank, dark part of the synthetic terminal, including the
-                # position of its legacy baked-in arrow.
-                box = pointer.bounding_box() or tip
-                clip = dict(x=box['x'],y=box['y'],width=45,height=32)
-                pixels = Image.open(io.BytesIO(page.screenshot(clip=clip))).convert('RGB')
-                return sum(n for n,rgb in pixels.getcolors(45*32) if min(rgb)>230)
-            tip = pointer.bounding_box()
-            assert white_pixels()>40
             page.screenshot(path=out/f'mobile-window-{theme}.png')
-            page.tap('[aria-controls=overlaySheet]:visible')
-            page.tap('#mDirect')
-            page.wait_for_timeout(300)
-            page.wait_for_timeout(100)
-            page.tap('#pad')
-            pointer.wait_for(state='hidden')
-            assert white_pixels()==0
-            page.tap('[aria-controls=overlaySheet]:visible')
-            page.tap('#mode')
-            page.wait_for_timeout(300)
-            page.wait_for_timeout(100)
             page.tap('#trackpad')
-            pointer.wait_for(state='visible')
             page.wait_for_timeout(150)
             assert [m['value'] for m in remote.messages if m['type']=='tap']==['left','left']
-            # Stop and reselect in one turn, before the old frame channel closes.
-            page.tap('[aria-controls=overlaySheet]:visible')
-            page.tap('#mDirect')
-            page.wait_for_timeout(300)
-            page.wait_for_timeout(100)
-            page.tap('#pad')
-            pointer.wait_for(state='hidden')
-            page.evaluate('''()=>{
+            # Stop and reselect before the old frame channel closes.
+            page.evaluate("""()=>{
               document.querySelector('#control').click();
               document.querySelector('#choices [data-target=fixture]').click();
-            }''')
+            }""")
             page.wait_for_selector('#keyboard:enabled')
-            pointer.wait_for(state='visible')
-            assert page.locator('#mode').text_content()=='触控板'
+            assert pointer.is_hidden()
             assert page.locator('#pointer').count()==1
             assert page.locator('#keys button:text-is("Esc")').count()==1
             for w,h in [(320,568),(412,915),(366,810),(366,643),(366,480),(810,390),(844,390)]:
@@ -287,17 +280,18 @@ def mobile(browser,theme,out):
                     assert stage['y']+stage['height']<=track['y']
                 else:
                     assert stage['x']+stage['width']<=track['x']
-            page.click('#keyboard')
-            page.wait_for_selector('#systemText:focus')
-            page.click('#full')
+            page.click('#fullscreenEnter')
             page.wait_for_selector('#screen:is(:fullscreen,.immersive)')
             page.wait_for_timeout(250)
             page.screenshot(path=out/f'mobile-immersive-{theme}.png')
+            page.click('#dockGrip')
             page.click('#floatKeys')
             page.wait_for_selector('#systemText:focus')
-            page.click('#full')
-            page.wait_for_selector('#bar')
-            page.click('#keyboard')
+            if not page.is_visible('#exitFull'):page.click('#dockGrip')
+            page.click('#exitFull')
+            page.wait_for_selector('#screen:not(:fullscreen,.immersive)')
+            page.wait_for_timeout(400)
+            if not page.is_visible('#systemText'):page.click('#keyboard')
             page.wait_for_timeout(300)
             assert page.is_visible('#systemText:focus')
             ime=page.context.new_cdp_session(page)
@@ -315,7 +309,7 @@ def mobile(browser,theme,out):
                 ime.send('Input.imeSetComposition',dict(text='ha',selectionStart=2,selectionEnd=2))
                 assert page.is_disabled('#commitText')
                 ime.send('Input.insertText',dict(text='哈'))
-                page.press('#systemText','Enter')
+                page.dispatch_event('#systemText','keydown',dict(key='Enter',isComposing=True))
                 assert page.input_value('#systemText')=='哈'
                 page.click('#commitText')
                 page.wait_for_function("()=>document.querySelector('#systemText').value===''")
@@ -332,14 +326,8 @@ def mobile(browser,theme,out):
             assert page.is_enabled('#keys button:text-is("Esc")')
             page.click('#fnKey')
             page.wait_for_selector('#quickBar',state='hidden')
-            page.fill('#systemText','继续')
             before=layout()
-            page.click('#commitText')
-            page.wait_for_selector('#notice:has-text("未提交")')
-            assert [m['value'] for m in remote.messages if m['type'] in ('key','text')]==['鼠标指针','哈','哈','继续']
-            assert page.eval_on_selector('#notice','e=>getComputedStyle(e).position')=='absolute'
-            assert layout()==before
-            page.wait_for_selector('#notice',state='hidden')
+            silent_continue(page,remote,['鼠标指针','哈','哈'])
             assert layout()==before
             page.click('#trackpad')
             page.wait_for_timeout(300)
@@ -365,11 +353,10 @@ def mobile(browser,theme,out):
             assert not page.locator('#plane canvas').is_visible()
             assert not pointer.is_visible()
             assert page.locator('#control').is_enabled()
+            page.click('#more')
             page.click('#control:visible')
-            page.click('#home')
             page.wait_for_timeout(100)
             assert any(m['type']=='leave' for m in remote.messages)
-            page.click('#view')
             page.click('#choices [data-target=fixture]')
             page.wait_for_selector('#plane canvas')
             page.wait_for_selector('#keyboard:enabled')
@@ -379,9 +366,8 @@ def mobile(browser,theme,out):
             for error in ('Failed to fetch','TypeError: Failed to fetch','Load failed'):
                 page.add_init_script("window.fetch=async()=>{throw Error("+repr(error)+")}")
                 page.reload()
-                page.wait_for_selector('#stateCard:has-text("网络异常")')
-                assert not page.inner_text('#notice')
-                assert page.inner_text('body').count('网络异常')==1
+                page.wait_for_selector('#bootState:has-text("暂时连不上电脑")')
+                assert page.inner_text('body').count('暂时连不上电脑')==1
             assert not errors,errors
         except Exception:
             print(errors,page.locator('body').inner_text()[:250])

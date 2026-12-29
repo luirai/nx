@@ -81,13 +81,8 @@ fn retry_orphans(cleanup: &Cleanup) -> io::Result<MutexGuard<'_, CleanupState>> 
 }
 
 fn retain_unreleased(held: &mut Vec<Held>, mut failed: impl FnMut(Held) -> bool) {
-    // Unwind a chord in reverse press order. Release keyboard keys before
-    // pointer buttons, as on the existing mixed-input cleanup path.
+    // Unwind exactly in reverse press order, including mixed drags and chords.
     held.reverse();
-    held.sort_by_key(|held| match held {
-        Held::Key(_) => (0, 0),
-        Held::Mouse(button) => (1, *button),
-    });
     held.retain(|held| failed(*held));
     held.reverse();
 }
@@ -170,10 +165,20 @@ impl InputGuard {
     }
 
     pub fn acquire(&mut self, target: WindowId, automatic: bool) -> io::Result<()> {
+        self.acquire_checked(target, automatic, || Ok(()))
+    }
+
+    pub(crate) fn acquire_checked(
+        &mut self,
+        target: WindowId,
+        automatic: bool,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.cleanup || self.owner.is_some_and(|owner| owner != target) {
             self.release_all()?;
         }
         let _authority = self.authorization(&self.domain)?;
+        check()?;
         self.controller.as_mut().unwrap().acquire(target, automatic)
     }
 
@@ -189,6 +194,15 @@ impl InputGuard {
     }
 
     pub fn execute(&mut self, target: WindowId, event: Event) -> io::Result<()> {
+        self.execute_checked(target, event, || Ok(()))
+    }
+
+    pub(crate) fn execute_checked(
+        &mut self,
+        target: WindowId,
+        event: Event,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.cleanup || self.owner.is_some_and(|owner| owner != target) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -198,6 +212,7 @@ impl InputGuard {
         }
         let domain = self.domain.clone();
         let mut authority = self.authorization(&domain)?;
+        check()?;
         let result = self.execute_owned(target, event);
         authority.owner = (!self.held.is_empty()).then(|| self.token.clone());
         result
@@ -264,6 +279,18 @@ impl InputGuard {
             _ => controller.execute(target, &event)?,
         }
         Ok(())
+    }
+
+    pub(crate) fn has_held_input(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub(crate) fn cleanup_remaining(&self) -> usize {
+        let local = if self.cleanup { self.held.len() } else { 0 };
+        match self.domain.try_lock() {
+            Ok(state) => local + state.pending.as_ref().map_or(0, |p| p.held.len()),
+            Err(_) => local.max(1),
+        }
     }
 
     pub fn retry_cleanup(&mut self) -> io::Result<()> {

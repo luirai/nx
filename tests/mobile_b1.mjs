@@ -72,14 +72,17 @@ test('scroll direction, cadence, rebound and endpoint',()=>{
   }
 });
 
-test('legacy Win chords stay visible but disabled even with custom keyboard support',()=>{
-  const controls=Function('localStorage',
-    section('shortcuts.js','const keyGroups', 'function mainKeyPicker')+
-    'const caps={customKeys:true};'+section('shortcuts.js','const unsupported =', 'function message(')+
-    'return load().map(item=>[title(item),supported(item)])');
+test('legacy Win chords are removed once without turning into executable keys',()=>{
   const items=['Win+D','Ctrl+Win+F1','Ctrl+D'].map(value=>({id:value,kind:'keys',value,name:''}));
-  assert.deepEqual(controls({getItem:()=>JSON.stringify({version:2,items})}),
-    [['Win+D（不可用）',false],['Ctrl+Win+F1（不可用）',false],['Ctrl+D',true]]);
+  items.push({id:'phrase',kind:'text',value:'Win+D',name:''});
+  let data=JSON.stringify({version:2,items}), writes=0;
+  const load=Function('localStorage',section('shortcuts.js','const keyGroups', 'function mainKeyPicker')+
+    'return load')({getItem:()=>data,setItem(_,value){data=value;writes++}});
+  assert.deepEqual(load(),items.slice(2));
+  assert.deepEqual(load(true),items.slice(2));
+  assert.deepEqual(JSON.parse(data).items,items.slice(2));
+  assert.deepEqual(load(true),items.slice(2));
+  assert.equal(writes,1);
   assert.doesNotMatch(src('index.html'),/>Win<\/button>/);
 });
 
@@ -87,7 +90,7 @@ test('blocked wheel coalesces before sequencing and retires old direction',()=>{
   let time=0,blocked=true;
   const sent=[];
   const advance=Function('performance','send',
-    'const capabilities=()=>({}),px=0,py=0;let lastTick=0;'+
+    'const capabilities=()=>({}),positioned=true,px=0,py=0;let lastTick=0;'+
     section('viewport.js','function advance(s,amount)', 'function flushScroll(')+
     'return (s,d)=>{advance(s,d);dispatchScroll(s)};')(
       {now:()=>time},(_,__,packet)=>{if(blocked)return false;sent.push(packet);return true});

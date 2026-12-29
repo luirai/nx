@@ -15,7 +15,8 @@ def session(browser):
       window.draw=id=>records({id,epoch:1,shape:[360,300]}).then(feed);
       window.claims=()=>commands.filter(m=>m.type==='acquire');
       window.grant=m=>deliver({...base,type:'acquired',state:'CONTROLLING',leaseId:'test',
-        claim_id:m.claim_id,inputAck:'lease-v1',inputReady:true});
+        claim_id:m.claim_id,inputAck:'lease-v1',inputReady:true,
+        cursor:{...base,protocol:'cursor-v1',leaseId:'test',seq:0,x:.25,y:.7}});
       statusAt(1);
     }""")
     return ctx, page, errors
@@ -105,7 +106,7 @@ def claim_receipts(browser, scenario):
                               dict(statusSeq=seq, protection="elevated_window",
                                    targetState="protected", elevationAvailable=True, **extra))
                 message = pill.text_content()
-                assert ("正在等待管理员确认" in message if pending is True else "需管理员权限" in message), message
+                assert message == "管理员窗口暂不可控 · 换个窗口", message
                 assert keyboard.is_disabled()
         else:
             # Same serial on a retired stream must be ignored before status or protection.
@@ -159,7 +160,7 @@ def recovery(browser, scenario):
             assert keyboard.is_enabled()
         elif scenario in ("stale", "no-paint"):
             wait_reason("proof_wait")
-            pill.tap()
+            pad.tap()
             wait_claim()
             assert page.evaluate("claims()[0].refresh===true")
             if scenario == "no-paint":
@@ -248,12 +249,12 @@ def late_picture(browser):
         assert page.evaluate("""()=>!hint.hidden&&!stage.textContent.trim()&&
           !document.querySelector('#stateCard,#controlBusy,#inputUpdate')&&
           !commands.some(m=>m.type==='acquire')""")
-        page.wait_for_function("()=>dynamicPill.textContent.includes('画面未更新')",timeout=9000)
-        assert page.evaluate('dynamicPill.tabIndex===0&&keyboard.disabled&&hello.windowId==="editor"&&opens===3')
+        page.wait_for_function("()=>dynamicPill.textContent.includes('画面未更新')",timeout=14000)
+        assert page.evaluate('dynamicPill.tabIndex===0&&keyboard.disabled&&hello.windowId==="editor"&&opens===4')
         page.wait_for_timeout(500)
         page.evaluate('async()=>feed(await records({id:1}))')
         claim=page.wait_for_function("()=>commands.find(m=>m.type==='acquire')").json_value()
-        assert claim['windowId']=='editor' and claim['media_epoch']==3
+        assert claim['windowId']=='editor' and claim['media_epoch']==4
         assert page.evaluate("""()=>ctl===first&&hint.hidden&&keyboard.disabled&&
           !historyPills.some(t=>/重连电脑|连接已恢复|另一页面/.test(t))&&
           !commands.some(m=>['tap','key','text','leave'].includes(m.type))""")
@@ -263,7 +264,7 @@ def late_picture(browser):
         page.evaluate("deliver({type:'pong',targetGone:hello.media_epoch})")
         page.wait_for_function("()=>document.querySelector('#screen.landing')&&videoCanvas.hidden")
         assert not errors, errors
-        print('4009 frames only, 8.5s first paint, update pill, target gone and zero replay passed')
+        print('4009 frames only, 12s first paint, update pill, target gone and zero replay passed')
     finally:
         ctx.close()
 

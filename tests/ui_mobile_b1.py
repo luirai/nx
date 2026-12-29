@@ -33,10 +33,10 @@ def exercise(browser, left):
                 return claims.length>=2 && claims.every(m=>m.claim_id===claims[0].claim_id);
             }''')
         page.evaluate("""()=>{
-          const m=commands.find(x=>x.type==='presented');
-          deliver({...base,type:'acquired',state:'CONTROLLING',leaseId:'test',claim_id:m.claim_id,
-              inputAck:'lease-v1',inputReady:true,presentedFrameId:42,baseFrame:41,resizeWidth:1200,resizeHeight:800,
+          window.grantResize=m=>deliver({...base,type:'acquired',state:'CONTROLLING',leaseId:'test',claim_id:m.claim_id,
+              inputAck:'lease-v1',inputReady:true,presentedFrameId:m.frameId,baseFrame:41,resizeWidth:1200,resizeHeight:800,
               maxWidth:1920,maxHeight:1040});
+          grantResize(commands.find(x=>x.type==='presented'));
           window.resizeCommands=()=>commands.filter(x=>x.type==='resize_window');
         }""")
         page.wait_for_function("()=>!keyboard.disabled && !resizeArc.hidden && !resizeArcLeft.hidden")
@@ -45,10 +45,13 @@ def exercise(browser, left):
             shot(page,'01-dual.png')
             page.evaluate('media.onclose({code:1006})')
             page.wait_for_function('()=>opens===2')
-            assert page.evaluate('!keyboard.disabled && !videoCanvas.hidden && pixel()[3]===255')
+            assert page.evaluate('keyboard.disabled && !videoCanvas.hidden && pixel()[3]===255')
+            assert page.evaluate("commands.some(m=>m.type==='releaseTargetInput')")
             shot(page,'02-static.png')
             page.evaluate("async()=>feed(await records({id:43,epoch:1,shape:[1200,800]}))")
-            page.wait_for_timeout(350)
+            page.wait_for_function("()=>commands.some(m=>m.type==='presented'&&m.frameId===43)")
+            page.evaluate("grantResize(commands.find(m=>m.type==='presented'&&m.frameId===43))")
+            page.wait_for_selector('#keyboard:enabled')
         if left:
             cdp=context.new_cdp_session(page)
             def touch(kind,*points):
@@ -100,10 +103,15 @@ def exercise(browser, left):
                 page.wait_for_timeout(80)
                 packets=page.evaluate("start=>commands.slice(start).filter(m=>m.type==='wheel'||m.type==='move')",before)
                 assert len(packets)>2 and all(m['type']=='wheel' and m['wheelDelta']*direction>0 and m['signedTotal']*direction>0 for m in packets),packets
+        def menu():
+            page.locator('#split').tap()
+            page.wait_for_selector('#resizeArc')
+        menu()
         arc=page.locator('#resizeArcLeft' if left else '#resizeArc').bounding_box()
         sign=-1 if left else 1
         x,y=arc['x']+19,arc['y']+19
         def drag(goal):
+            if not page.is_visible("#resizeArc"):menu()
             page.mouse.move(x,y)
             page.mouse.down()
             page.mouse.move(goal,y,steps=6)

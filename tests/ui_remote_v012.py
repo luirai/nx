@@ -69,12 +69,16 @@ def controls(browser):
           revision:1,leaseId:'fixture',inputAck:'lease-v1',resizeWidth:1024,resizeHeight:640})''',select_editor(page))
         page.wait_for_timeout(480)
         arc=page.locator('#resizeArc')
+        expect(arc).to_be_hidden()
+        page.locator('#split').tap()
         expect(arc).to_be_visible()
         path=arc.locator('path')
         expect(path).to_have_css('stroke-linecap','round')
         assert 3.2<=path.evaluate('p=>parseFloat(getComputedStyle(p).strokeWidth)')<=3.5
         assert 14<=path.evaluate('p=>p.getTotalLength()')<=16
         shot(page,'04-zoom-corner-arc.png')
+        page.evaluate('async()=>feed(await records({id:2}))')
+        page.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===2)")
         box=arc.bounding_box()
         page.mouse.move(box['x']+25,box['y']+25)
         page.mouse.down()

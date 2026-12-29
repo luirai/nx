@@ -93,7 +93,13 @@ pub fn choose(kind: &str, name: &str) -> Result<Vec<PathBuf>, PortError> {
         "backup" => "nxbackup",
         _ => "json",
     };
-    let filter: Vec<_> = format!("{ext}\0*.{ext}\0\0").encode_utf16().collect();
+    let filter: Vec<_> = if kind == "backup" && !save {
+        "nx (*.nxbackup, *.json)\0*.nxbackup;*.json\0\0".to_owned()
+    } else {
+        format!("{ext}\0*.{ext}\0\0")
+    }
+    .encode_utf16()
+    .collect();
     let extension: Vec<_> = format!("{ext}\0").encode_utf16().collect();
     for (slot, c) in buf.iter_mut().take(255).zip(name.encode_utf16()) {
         *slot = c

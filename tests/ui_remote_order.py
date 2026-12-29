@@ -24,7 +24,7 @@ class FollowHost(picker_test.SingleWindow):
             def reply(raw):
                 if remote.messages:
                     m=remote.messages[-1]
-                    if m['type'] in ('acquire','key','text','tap'):
+                    if m['type'] in ('acquire','key','text','move','tap'):
                         with self.r.lock:
                             result=self.r.command(self.s,m)
                         self.replies.append(result)
@@ -90,6 +90,10 @@ def run(browser,name,follow=False):
                 p.tap('#keyboard')
                 p.wait_for_selector('#systemText:focus')
                 assert p.get_attribute('#fnKey','aria-expanded')=='false' and p.is_hidden('#quickBar')
+            def fold():
+                if p.is_visible('#systemText'):
+                    p.tap('#trackpad')
+                p.wait_for_selector('#keyboard')
             def show_fn():
                 if p.get_attribute('#fnKey','aria-expanded')!='true':
                     p.tap('#fnKey')
@@ -118,27 +122,37 @@ def run(browser,name,follow=False):
                   };
                   window.release=()=>{socket.onmessage=original;for(const e of waiting)original.call(socket,e)};
                   window.inject=m=>original.call(socket,{data:JSON.stringify(m)});
-                  window.alerts=[];
-                  new MutationObserver(()=>{if(notice.textContent)alerts.push(notice.textContent)})
-                    .observe(notice,{childList:true});
                 }""")
-            if name in ('lateNotice','oldNotice'):
+            p.evaluate('''() => {
+                window.pills=[];
+                island.addEventListener('pillannounce',e=>pills.push(e.detail.text));
+            }''')
+            if name=='segments':
+                for text in ('继续','一般文本','字'*256+'继续'):
+                    commit(text)
+                    p.wait_for_function("()=>systemText.value===''")
+                tap('Enter')
+                p.wait_for_timeout(200)
+                assert [(m['type'],m['value']) for m in remote.messages if m['type'] in ('text','key')]==[
+                    ('text','继续'),('text','一般文本'),('text','字'*256),('text','继续'),('key','Enter')]
+            elif name in ('lateNotice','oldNotice'):
                 if name=='lateNotice':lag()
                 tap('继续')
                 p.wait_for_timeout(180)
                 assert messages()==['继续']
                 if name=='lateNotice':
-                    p.evaluate("dispatchEvent(new Event('blur'));notice.textContent='当前窗口已中断';release()")
+                    p.evaluate("dispatchEvent(new Event('blur'));release()")
                     p.wait_for_timeout(150)
-                    assert p.text_content('#notice')=='当前窗口已中断'
+                    assert '核对' in p.inner_text('#resumeInput')
                     p.tap('#resumeInput')
-                    assert p.text_content('#notice')=='当前窗口已中断'
+                    p.wait_for_selector('#resumeInput',state='hidden')
                 else:
-                    assert '未提交' in p.text_content('#notice')
-                    p.tap('#pick')
+                    assert '未提交' not in p.text_content('#dynamicPill')
+                    fold();p.tap('#pick')
+                    p.tap('.app-slide[data-artwork-key=display]')
                     p.tap('.fs-card[data-target=second]')
                     p.wait_for_selector('#keyboard:enabled')
-                    assert '未提交' not in p.text_content('#notice')
+                    assert '未提交' not in p.text_content('#dynamicPill')
                 assert messages()==['继续']
             elif name=='held':
                 show_fn()
@@ -152,38 +166,34 @@ def run(browser,name,follow=False):
                 assert not messages()
             elif name=='draft':
                 assert p.inner_text('#draftPreview')=='输入文字…'
-                p.tap('#openEditor')
+                p.tap('#keyboard')
                 p.wait_for_selector('#systemText:focus')
                 p.fill('#systemText','我的草稿')
-                p.tap('#keyboard')
-                p.wait_for_selector('#openEditor.has-draft')
+                fold()
+                p.wait_for_selector('#openEditor.has-draft',state='attached')
                 assert p.inner_text('#draftPreview')=='我的草稿' and not messages()
-                p.tap('#openEditor')
+                p.tap('#keyboard')
                 p.wait_for_selector('#systemText:focus')
                 assert p.input_value('#systemText')=='我的草稿'
                 p.fill('#systemText','修改后')
                 p.tap('#commitText')
                 p.wait_for_function("() => systemText.value===''")
-                p.tap('#keyboard')
+                fold()
                 assert messages()==['修改后'] and p.inner_text('#draftPreview')=='输入文字…'
-                p.tap('#more')
-                p.tap('#historyButton')
-                assert '修改后' in p.inner_text('#historyList')
-                p.tap('#historyList button')
-                p.wait_for_selector('#systemText:focus')
-                assert p.input_value('#systemText')=='修改后' and messages()==['修改后']
+                open_input()
+                assert p.input_value('#systemText')=='' and messages()==['修改后']
             elif name=='ime':
                 cdp=p.context.new_cdp_session(p)
                 try:
                     cdp.send('Input.imeSetComposition',dict(text='ni',selectionStart=2,selectionEnd=2))
                     assert p.input_value('#systemText')=='ni' and p.is_disabled('#commitText')
-                    p.keyboard.press('Enter')
+                    p.dispatch_event('#systemText','keydown',dict(key='Enter',isComposing=True))
                     cdp.send('Input.insertText',dict(text='你'))
                 finally:
                     cdp.detach()
-                p.keyboard.press('Enter')
+                assert not messages()
                 assert p.input_value('#systemText')=='你' and p.is_enabled('#commitText')
-                p.tap('#keyboard')
+                fold()
                 open_input()
                 assert p.input_value('#systemText')=='你'
                 snap()
@@ -218,7 +228,7 @@ def run(browser,name,follow=False):
                     assert p.is_hidden('#quickBar')
                     tap('Enter')
                 elif name=='fold':
-                    p.tap('#keyboard')
+                    fold()
                     p.wait_for_timeout(300)
                 elif name=='foldedLandscape':
                     tap('继续')
@@ -227,6 +237,8 @@ def run(browser,name,follow=False):
                     tap('Enter')
                 elif name=='focus':
                     p.tap('#trackpad')
+                    assert not [m for m in remote.messages if m['type']=='tap']
+                    p.evaluate("dispatchEvent(new Event('blur'))")
                 else:
                     tap(name if name in ('继续','Ctrl+S','短语') else 'Enter')
                 p.wait_for_timeout(160)
@@ -252,7 +264,8 @@ def run(browser,name,follow=False):
                         assert p.is_disabled('#keyboard')
                         p.click('#choices [data-target=fixture]')
                     else:
-                        p.tap('#pick')
+                        fold();p.tap('#pick')
+                        p.tap('.app-slide[data-artwork-key=display]')
                         p.tap('.fs-card[data-target=second]')
                         p.evaluate("release()")
                     p.wait_for_selector('#keyboard:enabled')
@@ -277,51 +290,29 @@ def run(browser,name,follow=False):
                     p.close()
                     return
                 if name=='switch':
-                    p.tap('#pick')
+                    fold();p.tap('#pick')
+                    p.tap('.app-slide[data-artwork-key=display]')
                     p.tap('.fs-card[data-target=second]')
                     p.wait_for_selector('#keyboard:enabled')
                 if name=='stale':p.wait_for_timeout(1700)
                 if name=='blur':p.evaluate("dispatchEvent(new Event('blur'))")
                 if name=='revoke':p.evaluate("inject({type:'revoked'})")
-                if name in ('reject','overflow','timeout','blur','focus'):tap('Enter')
+                if name in ('reject','overflow','timeout','blur'):tap('Enter')
                 if name=='timeout':
-                    p.tap('#keyboard')
+                    fold()
                     p.wait_for_timeout(300)
                     assert p.locator('#resumeInput').count()==1
                     p.screenshot(path=Path(os.environ['NX_SCREENSHOTS'])/'folded-warning.png')
                     p.tap('#keyboard')
-                    p.wait_for_timeout(300)
+                    p.wait_for_selector('#kbdSheet:not([inert])')
                 p.evaluate('release()')
                 p.wait_for_timeout(350)
-                alerts=p.evaluate('alerts')
+                alerts=p.evaluate('pills')
                 print(name,'before',pre,'after',messages(),'notice',alerts,flush=True)
-                if name=='继续':
-                    assert p.is_visible('#notice')
-                    overlap=p.evaluate("""()=>{
-                      const a=document.querySelector('#notice').getBoundingClientRect();
-                      return ['#systemBar','#quickBar','#trackpad','#bar'].filter(s=>{
-                        const b=document.querySelector(s).getBoundingClientRect();
-                        return Math.min(a.right,b.right)>Math.max(a.left,b.left)&&
-                               Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
-                      });
-                    }""")
-                    assert not overlap, overlap
                 if name=='foldedLandscape':
-                    p.tap('#keyboard')
+                    fold()
                     p.wait_for_selector('#kbdSheet[inert]',state='attached')
-                    assert p.is_hidden('#systemText') and p.is_hidden('#quickBar') and p.is_visible('#openEditor')
-                    assert p.is_visible('#notice')
-                    overlap=p.evaluate("""()=>{
-                      const a=document.querySelector('#notice').getBoundingClientRect();
-                      return ['#trackpad','#bar','#openEditor'].filter(s=>{
-                        const b=document.querySelector(s).getBoundingClientRect();
-                        return Math.min(a.right,b.right)>Math.max(a.left,b.left)&&
-                               Math.min(a.bottom,b.bottom)>Math.max(a.top,b.top);
-                      });
-                    }""")
-                    assert not overlap, overlap
-                    # The notice floats above the header. The keyboard action must
-                    # remain reachable while the acknowledgement is visible.
+                    assert p.is_hidden('#systemText') and p.is_hidden('#quickBar') and p.is_visible('#keyboard')
                     assert p.evaluate("""()=>{
                       const a=document.querySelector('#keyboard').getBoundingClientRect();
                       return document.elementFromPoint(a.x+a.width/2,a.y+a.height/2)?.closest('#keyboard')!=null;
@@ -330,11 +321,11 @@ def run(browser,name,follow=False):
                 assert pre==['a']
                 if name in ('reject','overflow','timeout','blur','revoke','focus','switch','stale'):
                     assert messages()==['a']
-                    if name not in ('switch','revoke'):
-                        assert not any('核对' in m for m in alerts)
+                    if name!='revoke':
+                        assert any('核对' in (m or '') for m in alerts)
                         assert '核对' in p.inner_text('#resumeInput')
                     else:
-                        assert not p.locator('#notice').text_content().startswith('输入中断')
+                        assert not p.locator('#dynamicPill').text_content().startswith('输入中断')
                     if name in ('reject','timeout','overflow','stale'):
                         if name=='timeout':
                             # Reopening the sheet during suspension keeps Fn
@@ -355,10 +346,11 @@ def run(browser,name,follow=False):
                 else:
                     tail='继续' if name=='foldedLandscape' else ('Enter' if name in ('rapid','duplicate') else name)
                     assert messages()==['a','b']+([] if name=='fold' else [tail])
-                    assert ('未提交' in p.text_content('#notice'))==(name in ('继续','foldedLandscape'))
+                    assert '未提交' not in p.text_content('#dynamicPill')
                 if follow:
                     for ack in host.replies[1:]:
                         assert all(k in ack for k in ('seq','windowId','epoch','leaseId','generation','followId','targetId','targetRev'))
+            assert not any('未提交' in (text or '') for text in p.evaluate('pills'))
             print("PASS",name,flush=True)
             p.close()
     finally:
@@ -368,7 +360,7 @@ def run(browser,name,follow=False):
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for name in sys.argv[1:] or ['Enter','继续','Ctrl+S','短语','fold','foldedLandscape','ime','draft','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
+        for name in sys.argv[1:] or ['segments','Enter','继续','Ctrl+S','短语','fold','foldedLandscape','ime','draft','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
             try:
                 run(browser,name,name in ('Enter','继续','Ctrl+S','短语','fold','foldedLandscape','reject','timeout','rapid','duplicate'))
             except Exception:

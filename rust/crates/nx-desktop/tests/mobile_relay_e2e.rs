@@ -12,6 +12,9 @@ const HOST: &str = "127.0.0.1:8767";
 #[derive(Default)]
 struct FixtureDesktop {
     pool: usize,
+    retained: bool,
+    aged: bool,
+    alias: Option<fn(usize) -> String>,
     staggered_providers: Option<Json>,
     writes: usize,
     resume: bool,
@@ -35,14 +38,27 @@ impl Desktop for FixtureDesktop {
         if self.pool > 0 {
             let accounts = (0..self.pool)
                 .map(|i| {
-                    let age = if self.staggered_providers.is_some() {
+                    let age = if self.aged {
+                        900 + 2 * (self.pool - 1 - i) as i64
+                    } else if self.staggered_providers.is_some() {
                         2 * (self.pool - 1 - i) as i64
                     } else {
                         0
                     };
                     Json::object([
                         ("email", format!("person{i}@example.invalid").into()),
-                        ("alias", format!("Sensitive customer {i}").into()),
+                        ("quota_retained", self.retained.into()),
+                        (
+                            "alias",
+                            if let Some(alias) = self.alias {
+                                alias(i)
+                            } else if self.aged {
+                                format!("{}{:03}", "长".repeat(21), i)
+                            } else {
+                                format!("Sensitive customer {i}")
+                            }
+                            .into(),
+                        ),
                         ("token", "fixture-secret".into()),
                         ("plan", "plus".into()),
                         ("fetched_at", (1_798_042_200 - age).into()),
@@ -170,16 +186,25 @@ mod service_regressions {
         let path = store.data_dir().join("remote-continuity.json");
         let mut settings = Json::parse(r#"{"notifications":false,"notificationApps":["Example"],"tray":true,"trayApps":["Editor"],"elevated":false,"elevationConfirmed":false}"#).unwrap();
         fs::write(&path, settings.to_bytes().unwrap()).unwrap();
+        settings.remove("elevated");
+        settings.remove("elevationConfirmed");
         for enabled in [true, false] {
-            let service = || Service::with_ports(fake_ports(FakeHttp::new())).with_store(store.clone());
+            let service =
+                || Service::with_ports(fake_ports(FakeHttp::new())).with_store(store.clone());
             let mut host = service();
             assert_eq!(host.set_auto_relay(enabled), Some(enabled));
             assert_eq!(host.set_notifications(enabled), Some(enabled));
             settings.set("notifications", enabled.into());
             settings.set("trayConfigured", true.into());
-            assert_eq!(Json::parse_bytes(&fs::read(&path).unwrap()).unwrap(), settings);
+            assert_eq!(
+                Json::parse_bytes(&fs::read(&path).unwrap()).unwrap(),
+                settings
+            );
             let status = service().snapshot();
-            assert_eq!(status.get("settings").unwrap().bool_at("auto_relay"), Some(enabled));
+            assert_eq!(
+                status.get("settings").unwrap().bool_at("auto_relay"),
+                Some(enabled)
+            );
             assert_eq!(status.bool_at("syncNotifications"), Some(enabled));
         }
     }
@@ -469,7 +494,11 @@ mod service_regressions {
 
     #[test]
     fn duplicate_ready_cannot_reset_a_live_relay_epoch() {
-        let mut client = Client::new("https://relay.example.invalid".into(), encode(&[11; 16]), MemoryCounters);
+        let mut client = Client::new(
+            "https://relay.example.invalid".into(),
+            encode(&[11; 16]),
+            MemoryCounters,
+        );
         let ready = Json::Array(vec![Json::from("ready"), Json::from(encode(&[9; 16]))]);
         client.ready(&ready).unwrap();
         assert!(client.ready(&ready).is_err());
@@ -716,7 +745,7 @@ fn pair_with_permission(
     let session = request(state, desktop, &get("/v2/session", &cookie), 105);
     assert_eq!(session.code, 200);
     let session = data(&session);
-    assert_eq!(session.as_object().unwrap().len(), 9);
+    assert_eq!(session.as_object().unwrap().len(), 10);
     assert!(session.str_at("sourceRef").is_some());
     for flag in ["ledgerV1", "relayPreviewV1"] {
         assert_eq!(
@@ -814,7 +843,10 @@ fn http_pair_status_revision_and_write_routes() {
         .is_some_and(|v| !v.is_empty()));
     assert_eq!(
         status.get("desktopControls"),
-        Some(&Json::object([("autoRelay", false.into()), ("notifications", false.into())]))
+        Some(&Json::object([
+            ("autoRelay", false.into()),
+            ("notifications", false.into())
+        ]))
     );
     assert_eq!(status.get("provider_accounts"), Some(&Json::Array(vec![])));
     assert_eq!(status.get("provider_savings"), Some(&Json::Null));
@@ -903,12 +935,19 @@ fn desktop_toggles_require_live_write_session_csrf_and_exact_boolean() {
                 assert_eq!(call(post(path, headers, on)).code, 403);
             }
             assert_eq!(call(get(path, &cookie)).code, 405);
-            assert_eq!(call(post(path, &auth, on).replace(ORIGIN, "https://invalid.test")).code, 403);
+            assert_eq!(
+                call(post(path, &auth, on).replace(ORIGIN, "https://invalid.test")).code,
+                403
+            );
             if !write {
                 assert_eq!(call(post(path, &auth, on)).code, 403);
                 continue;
             }
-            for bad in ["{}", r#"{"enabled":1}"#, r#"{"enabled":true,"elevated":true}"#] {
+            for bad in [
+                "{}",
+                r#"{"enabled":1}"#,
+                r#"{"enabled":true,"elevated":true}"#,
+            ] {
                 assert_eq!(call(post(path, &auth, bad)).code, 400);
             }
             let auto = path == "/v2/auto-relay/toggle";
@@ -920,11 +959,20 @@ fn desktop_toggles_require_live_write_session_csrf_and_exact_boolean() {
                 let options = status.get("desktopControls").unwrap();
                 assert_eq!(options.bool_at("autoRelay"), Some(enabled && auto));
                 assert_eq!(options.bool_at("notifications"), Some(enabled && !auto));
-                assert_eq!(status.get("resume").unwrap().bool_at("autoRelay"), Some(enabled && auto));
-                assert_eq!(status.get("resume").unwrap().bool_at("enabled"), Some(false));
+                assert_eq!(
+                    status.get("resume").unwrap().bool_at("autoRelay"),
+                    Some(enabled && auto)
+                );
+                assert_eq!(
+                    status.get("resume").unwrap().bool_at("enabled"),
+                    Some(false)
+                );
             }
             desktop.mismatch = true;
-            assert_eq!(request(&mut state, &mut desktop, &post(path, &auth, on), 107).code, 409);
+            assert_eq!(
+                request(&mut state, &mut desktop, &post(path, &auth, on), 107).code,
+                409
+            );
         }
     }
 }
@@ -1533,16 +1581,48 @@ mod relay {
     }
 
     #[test]
+    fn r2_encrypted_status_fits_retained_dual_windows() {
+        for pool in [128, 140] {
+            for aged in [false, true] {
+                status_roundtrip(pool, 200, false, Some(aged), None);
+            }
+        }
+    }
+
+    #[test]
+    fn r3_web_status_four_byte_aliases_with_wallets() {
+        status_roundtrip(
+            140,
+            200,
+            false,
+            Some(true),
+            Some(|i| format!("{}{i:03}", "𠀀".repeat(21))),
+        );
+    }
+
+    #[test]
+    fn r3_web_status_full_width_suffixes_with_wallets() {
+        status_roundtrip(
+            140,
+            200,
+            false,
+            Some(true),
+            Some(|i| {
+                let suffix: String = format!("{i:03}")
+                    .bytes()
+                    .map(|d| char::from_u32('０' as u32 + (d - b'0') as u32).unwrap())
+                    .collect();
+                format!("{}{suffix}", "长".repeat(21))
+            }),
+        );
+    }
+
+    #[test]
     fn encrypted_status_reports_capacity_instead_of_truncating() {
         encrypted_roundtrip(256, 413);
     }
 
-    fn staggered_status(
-        carrier: &mut Host,
-        phone: &mut Phone<'_>,
-        session: &Json,
-        baseline: &Json,
-    ) {
+    fn wallet_fixtures() -> (Json, Json) {
         let mut provider = Json::parse(
             r#"{
             "id":"0123456789abcdef0123456789abcdef","provider":"deepseek",
@@ -1567,6 +1647,16 @@ mod relay {
             )
             .unwrap(),
         );
+        (pending, provider)
+    }
+
+    fn staggered_status(
+        carrier: &mut Host,
+        phone: &mut Phone<'_>,
+        session: &Json,
+        baseline: &Json,
+    ) {
+        let (pending, provider) = wallet_fixtures();
         let mut seq = 6;
         let original = baseline.get("accounts").unwrap().as_array().unwrap();
         for providers in [vec![], vec![pending], vec![provider]] {
@@ -1601,7 +1691,11 @@ mod relay {
                     let windows = row.get("windows").unwrap().as_array().unwrap();
                     assert_eq!(windows.len(), 2);
                     let name = row.str_at("name").unwrap();
-                    assert!(name.starts_with("pe") && name.trim_end_matches("...").ends_with(&i.to_string()), "{name}");
+                    assert!(
+                        name.starts_with("pe")
+                            && name.trim_end_matches("...").ends_with(&i.to_string()),
+                        "{name}"
+                    );
                     if csrf.is_some() {
                         assert_eq!(name, format!("person{i}..."));
                     }
@@ -1630,15 +1724,24 @@ mod relay {
     }
 
     #[test]
-fn b1_locked_relay_toggle_retries_without_revocation() {
-    run_encrypted_roundtrip(0, 200, true);
-}
+    fn b1_locked_relay_toggle_retries_without_revocation() {
+        run_encrypted_roundtrip(0, 200, true);
+    }
 
-fn encrypted_roundtrip(pool: usize, expected_status: u16) {
-    run_encrypted_roundtrip(pool, expected_status, false);
-}
+    fn encrypted_roundtrip(pool: usize, expected_status: u16) {
+        run_encrypted_roundtrip(pool, expected_status, false);
+    }
 
-fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
+    fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
+        status_roundtrip(pool, expected_status, locked, None, None);
+    }
+    fn status_roundtrip(
+        pool: usize,
+        expected_status: u16,
+        locked: bool,
+        retained: Option<bool>,
+        alias: Option<fn(usize) -> String>,
+    ) {
         let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "nx-mobile-relay-{}",
             nx_relay::crypto::random_base64url(10)
@@ -1702,6 +1805,15 @@ fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
             state,
             desktop: FixtureDesktop {
                 pool,
+                retained: retained.is_some(),
+                aged: retained.unwrap_or(false),
+                alias,
+                staggered_providers: alias.map(|_| {
+                    let (_, provider) = wallet_fixtures();
+                    let mut other = provider.clone();
+                    other.set("id", "1123456789abcdef0123456789abcdef".into());
+                    Json::Array(vec![provider, other])
+                }),
                 inbox: Some(inbox.clone()),
                 ..FixtureDesktop::default()
             },
@@ -1719,9 +1831,12 @@ fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
             payload(Json::object([("ticket", Json::from(ticket))]), None, None),
         );
         assert_eq!(code, 202);
-        assert!(carrier
-            .state
-            .decide(proof.str_at("id").unwrap(), true, pool == 0, 101));
+        assert!(carrier.state.decide(
+            proof.str_at("id").unwrap(),
+            true,
+            pool == 0 || retained.is_some(),
+            101
+        ));
         assert_eq!(
             carrier
                 .call(&mut phone, "/v2/pair", 2, payload(proof, None, None))
@@ -1736,6 +1851,66 @@ fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
         );
         assert_eq!(code, 200);
         assert_eq!(session.str_at("route"), Some("relay"));
+        if let Some(aged) = retained {
+            for (seq, csrf) in [(4, None), (5, session.str_at("csrf"))] {
+                let (code, status) = carrier.call(
+                    &mut phone,
+                    "/v2/status",
+                    seq,
+                    payload(Json::parse("{}").unwrap(), csrf, None),
+                );
+                let size = status.to_bytes().unwrap().len();
+                eprintln!(
+                    "pool={pool} aged={aged} web={} code={code} size={size}",
+                    csrf.is_some()
+                );
+                assert_eq!(code, 200);
+                assert!(size + 28 < 32720);
+                let rows = status.get("accounts").unwrap().as_array().unwrap();
+                assert_eq!(rows.len(), pool);
+                assert_eq!(rows[0].str_at("id"), status.str_at("currentId"));
+                assert_eq!(rows[1].str_at("id"), status.str_at("nextId"));
+                if alias.is_some() {
+                    let providers = status.get("provider_accounts").unwrap().as_array().unwrap();
+                    assert_eq!(providers.len(), 2);
+                    assert!(providers
+                        .iter()
+                        .all(|r| r.get_path(&["snapshot", "wallets"]).is_some()));
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row.bool_at("stale"), Some(true));
+                    if csrf.is_none() {
+                        assert_eq!(row.bool_at("available"), Some(false));
+                        assert!(row.str_at("accountRef").is_some());
+                    } else {
+                        let name = row.str_at("name").unwrap();
+                        if let Some(alias) = alias {
+                            let original = alias(i);
+                            let suffix = &original[original.char_indices().nth(21).unwrap().0..];
+                            assert!(
+                                name.starts_with(original.chars().next().unwrap())
+                                    && name.ends_with(suffix)
+                            );
+                        } else if aged {
+                            assert_eq!(name, format!("{}{:03}", "长".repeat(21), i));
+                        } else {
+                            assert_eq!(name, format!("Sensitive customer {i}"));
+                        }
+                        assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(), 2);
+                    }
+                    let age = if aged {
+                        900 + 2 * (pool - 1 - i) as i64
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        row.int_at("updatedAt").or(status.int_at("capturedAt")),
+                        Some(1_798_042_200 - age)
+                    );
+                }
+            }
+            return;
+        }
         let (code, status) = carrier.call(
             &mut phone,
             "/v2/status",
@@ -1993,14 +2168,26 @@ fn run_encrypted_roundtrip(pool: usize, expected_status: u16, locked: bool) {
                 200
             );
             if !restart {
-                let on = || payload(
-                    Json::object([("enabled", true.into())]),
-                    renewed.str_at("csrf"),
-                    renewed.str_at("challenge"),
+                let on = || {
+                    payload(
+                        Json::object([("enabled", true.into())]),
+                        renewed.str_at("csrf"),
+                        renewed.str_at("challenge"),
+                    )
+                };
+                assert_eq!(
+                    carrier
+                        .call(&mut phone, "/v2/auto-relay/toggle", seq + 3, on())
+                        .0,
+                    200
                 );
-                assert_eq!(carrier.call(&mut phone, "/v2/auto-relay/toggle", seq + 3, on()).0, 200);
                 assert!(carrier.desktop.auto_relay);
-                assert_eq!(carrier.call(&mut phone, "/v2/notifications/toggle", seq + 4, on()).0, 403);
+                assert_eq!(
+                    carrier
+                        .call(&mut phone, "/v2/notifications/toggle", seq + 4, on())
+                        .0,
+                    403
+                );
                 assert!(!carrier.desktop.notifications);
             }
             if restart {

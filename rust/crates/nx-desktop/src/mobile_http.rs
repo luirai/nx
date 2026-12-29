@@ -361,12 +361,20 @@ pub(crate) struct ChannelAuth {
 
 impl ChannelAuth {
     pub(crate) fn unavailable(&self, message: &Json) -> Json {
-        crate::remote_media_channel::rejected(message, if self.write { "disconnected" } else { "read_only" })
+        crate::remote_media_channel::rejected(
+            message,
+            if self.write {
+                "disconnected"
+            } else {
+                "read_only"
+            },
+        )
     }
 
     pub(crate) fn trace_close(&self, code: u16, side: &'static str) {
         crate::remote_media_channel::trace_event(format_args!(
-            "ws_close route={} side={side} code={code}", self.lease.route()
+            "ws_close route={} side={side} code={code}",
+            self.lease.route()
         ));
     }
 
@@ -415,7 +423,12 @@ fn visible_status(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, wri
     snapshot_with(mobile, &desktop.snapshot(), now, write)
 }
 
-pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now: u64, auth: &ChannelAuth) -> Json {
+pub(crate) fn control_list(
+    mobile: &mut Mobile,
+    desktop: &mut impl Desktop,
+    now: u64,
+    auth: &ChannelAuth,
+) -> Json {
     let mut status = visible_status(mobile, desktop, now, auth.write);
     // The account sheet fetches /v2/status when opened. Reserve enough room
     // here for the actual window titles, tray and initial low-res icons.
@@ -424,6 +437,7 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
         ("type", Json::from("list")),
         ("windows", Json::Array(Vec::new())),
         ("trayAllowed", Json::Bool(auth.write)),
+        ("noticeFeedV1", auth.write.into()),
         ("supported", Json::Bool(false)),
         ("controlled", Json::Bool(false)),
         ("autoEnter", Json::Bool(false)),
@@ -433,17 +447,54 @@ pub(crate) fn control_list(mobile: &mut Mobile, desktop: &mut impl Desktop, now:
     ])
 }
 
-// Keep all twelve ordinary window slots. Monitor rows carry no PNG and
-// follow the windows, so their opaque handles never reach icon extraction.
-fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<Json>) {
+type Identity = crate::remote_continuity::CatalogueIdentity;
+
+pub(crate) fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<Json>) {
+    let (ids, rows, _) = catalogue(items, window_identity);
+    (ids, rows)
+}
+
+fn window_identity(id: nx_win::WindowId) -> Option<Identity> {
+    #[cfg(windows)]
+    {
+        Identity::window(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+// Resolve stable identity once, before either cutoff. Keep display order,
+// and carry the same identity through publication and tray deduplication.
+fn catalogue(
+    items: Vec<nx_win::WindowEntry>,
+    identity: impl Fn(nx_win::WindowId) -> Option<Identity>,
+) -> (Vec<nx_win::WindowId>, Vec<Json>, Vec<Identity>) {
     let (displays, windows): (Vec<_>, Vec<_>) =
         items.into_iter().partition(|item| item.id.is_display());
+    let mut windows: Vec<_> = windows
+        .into_iter()
+        .map(|entry| {
+            let app = identity(entry.id);
+            (entry, app)
+        })
+        .collect();
+    windows.sort_unstable_by(|(a, left), (b, right)| {
+        let key = |id: nx_win::WindowId| (id.hwnd, id.pid, id.created_filetime);
+        left.as_ref()
+            .map(|v| &v.app_key)
+            .cmp(&right.as_ref().map(|v| &v.app_key))
+            .then_with(|| key(a.id).cmp(&key(b.id)))
+    });
+    let mut shown = Vec::new();
     let mut ids = Vec::new();
     let mut rows = Vec::new();
     // Reserve room for status, displays and tray metadata. Artwork has its
     // own budget and must not determine which applications can be searched.
     let mut room = 14 * 1024usize;
-    for entry in windows.into_iter().take(48) {
+    for (entry, app) in windows.into_iter().take(48) {
         let title: String = entry.title.chars().take(96).collect();
         let row = Json::object([
             ("id", Json::from(window_id(entry.id))),
@@ -456,6 +507,16 @@ fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<
             continue;
         }
         room -= cost;
+        let mut row = row;
+        if let Some(app) = app {
+            row.set("appKey", app.app_key.as_str().into());
+            shown.push(app);
+        } else {
+            row.set(
+                "appKey",
+                hex(&sha256(window_id(entry.id).as_bytes())[..16]).into(),
+            );
+        }
         ids.push(entry.id);
         rows.push(row);
     }
@@ -469,7 +530,7 @@ fn catalog_rows(items: Vec<nx_win::WindowEntry>) -> (Vec<nx_win::WindowId>, Vec<
             ("title", Json::from(title)),
         ]));
     }
-    (ids, rows)
+    (ids, rows, shown)
 }
 
 #[test]
@@ -517,23 +578,58 @@ pub(crate) struct ArtCache {
     images: Vec<(String, String, Vec<u8>)>,
     upgrades: Option<std::sync::mpsc::Receiver<crate::remote_continuity::TrayImages>>,
     tray_keys: Vec<(String, String, String)>,
+    window_pending: bool,
 }
 
 impl ArtCache {
     #[cfg(any(windows, test))]
     fn publish(&mut self, list: &mut Json, large: &[Vec<Vec<u8>>]) {
         let mut room = 32_720usize.saturating_sub(list.to_bytes().map_or(usize::MAX, |v| v.len()));
-        let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else { return };
+        let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else {
+            return;
+        };
         for (row, icons) in rows.iter_mut().zip(large).take(12) {
             let Some(id) = row.str_at("id") else { continue };
-            let Some(png) = icons.iter().find(|v| v.len() <= 320 * 1024 && matches!(png_edge(v), Some(256 | 192))) else { continue };
+            let Some(png) = icons
+                .iter()
+                .find(|v| v.len() <= 320 * 1024 && matches!(png_edge(v), Some(256 | 192)))
+            else {
+                continue;
+            };
             let key = hex(&sha256(id.as_bytes())[..12]);
             let revision = hex(&sha256(png)[..12]);
-            if room < 82 { break }
+            if room < 82 {
+                break;
+            }
             room -= 82;
             row.set("artId", key.as_str().into());
             row.set("artRevision", revision.as_str().into());
             self.images.push((key, revision, png.clone()));
+        }
+    }
+
+    fn drain_tray(&mut self) {
+        if let Some(rx) = self.upgrades.take() {
+            match rx.try_recv() {
+                Ok(images) => {
+                    for (id, version, name) in &self.tray_keys {
+                        if let Some(png) = images
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .filter(|p| {
+                                p.len() <= 320 * 1024
+                                    && matches!(png_edge(p), Some(32 | 64 | 96 | 128))
+                            })
+                            .max_by_key(|p| png_edge(p))
+                        {
+                            self.images.push((id.clone(), version.clone(), png.clone()));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.upgrades = Some(rx),
+                Err(_) => {}
+            }
         }
     }
 
@@ -553,15 +649,51 @@ impl ArtCache {
                 }
             }
         }
+        // Resolve a ready/disconnected batch before deciding which rows
+        // can still be pulled. Never bind a late reply by name across batches.
+        self.window_pending = list.bool_at("iconsPending") == Some(true);
+        list.set("iconsPending", self.window_pending.into());
+        self.drain_tray();
+        self.inline_first(&mut rows);
         add_tray_details(list, rows);
-        if let Some(rows) = list.get("trayApps").and_then(Json::as_array) {
-            self.tray_keys.retain(|(id, rev, _)| {
-                rows.iter().any(|row| {
-                    row.str_at("artId") == Some(id.as_str())
-                        && row.str_at("artRevision") == Some(rev.as_str())
-                })
-            });
+        self.finish_tray(list);
+    }
+
+    fn inline_first(&self, rows: &mut [Json]) {
+        for row in rows {
+            if row.str_at("iconDataUrl").is_some_and(|url| !url.is_empty()) {
+                continue;
+            }
+            if let Some((_, _, png)) = self.images.iter().find(|(id, rev, _)| {
+                row.str_at("artId") == Some(id.as_str())
+                    && row.str_at("artRevision") == Some(rev.as_str())
+            }) {
+                if png.len() <= 2400 {
+                    row.set(
+                        "iconDataUrl",
+                        format!("data:image/png;base64,{}", base64::encode(png)).into(),
+                    );
+                }
+            }
         }
+    }
+
+    fn finish_tray(&mut self, list: &mut Json) {
+        let Some(rows) = list.get("trayApps").and_then(Json::as_array) else {
+            return;
+        };
+        self.tray_keys.retain(|(id, rev, _)| {
+            rows.iter().any(|r| {
+                r.str_at("artId") == Some(id.as_str())
+                    && r.str_at("artRevision") == Some(rev.as_str())
+            })
+        });
+        let count = crate::remote_continuity::tray_icons_pending(rows, |id, rev| {
+            self.upgrades.is_some()
+                && self.tray_keys.iter().any(|(k, r, _)| k == id && r == rev)
+                && !self.images.iter().any(|(k, r, _)| k == id && r == rev)
+        });
+        list.set("iconsPending", (self.window_pending || count > 0).into());
     }
 
     pub(crate) fn chunk(&mut self, msg: &Json) -> Option<Json> {
@@ -572,28 +704,7 @@ impl ArtCache {
             .iter()
             .any(|(id, r, _)| id == key && r == rev)
         {
-            if let Some(rx) = self.upgrades.take() {
-                match rx.try_recv() {
-                    Ok(images) => {
-                        for (id, version, name) in &self.tray_keys {
-                            if let Some(png) = images
-                                .get(name)
-                                .into_iter()
-                                .flatten()
-                                .filter(|p| {
-                                    p.len() <= 320 * 1024
-                                        && matches!(png_edge(p), Some(64 | 96 | 128))
-                                })
-                                .max_by_key(|p| png_edge(p))
-                            {
-                                self.images.push((id.clone(), version.clone(), png.clone()));
-                            }
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => self.upgrades = Some(rx),
-                    Err(_) => {}
-                }
-            }
+            self.drain_tray();
             if !self.images.iter().any(|(k, r, _)| k == key && r == rev) {
                 return Some(Json::object([
                     ("type", "art".into()),
@@ -607,14 +718,19 @@ impl ArtCache {
         let (_, _, data) = self.images.iter().find(|(k, r, _)| k == key && r == rev)?;
         let offset = usize::try_from(msg.int_at("offset")?).ok()?;
         const CHUNK: usize = 12 * 1024;
-        if offset >= data.len() || offset % CHUNK != 0 { return None; }
+        if offset >= data.len() || offset % CHUNK != 0 {
+            return None;
+        }
         Some(Json::object([
             ("type", "art".into()),
             ("artId", key.into()),
             ("revision", rev.into()),
             ("offset", Json::Int(offset as i64)),
             ("total", Json::Int(data.len() as i64)),
-            ("data", base64::encode(&data[offset..data.len().min(offset + CHUNK)]).into()),
+            (
+                "data",
+                base64::encode(&data[offset..data.len().min(offset + CHUNK)]).into(),
+            ),
         ]))
     }
 }
@@ -645,6 +761,8 @@ pub(crate) fn add_windows(
     extended: bool,
 ) {
     *art = ArtCache::default();
+    #[cfg(windows)]
+    let first_revision = nx_win::in_process::tray::artwork_revision();
     for key in [
         "ratioV1",
         "ratioRevision",
@@ -662,24 +780,7 @@ pub(crate) fn add_windows(
         list.set("authority", "scene-v1".into());
     }
     if let Some(windows) = media.and_then(|media| media.windows().ok()) {
-        let (_ids, mut windows) = catalog_rows(windows);
-        #[cfg(windows)]
-        let shown: Vec<_> = windows
-            .iter_mut()
-            .zip(&_ids)
-            .filter_map(|(row, id)| {
-                let identity = crate::remote_continuity::CatalogueIdentity::window(*id);
-                let key = identity
-                    .as_ref()
-                    .map(|item| item.app_key.clone())
-                    .unwrap_or_else(|| {
-                        let name = nx_win::in_process::application_identity(*id);
-                        hex(&sha256(name.as_bytes())[..16])
-                    });
-                row.set("appKey", key.into());
-                identity
-            })
-            .collect();
+        let (_ids, windows, _shown) = catalogue(windows, window_identity);
         list.set("windows", Json::Array(windows));
         if let Some(media) = media {
             ratios(list, media, &_ids, extended)
@@ -705,9 +806,10 @@ pub(crate) fn add_windows(
                         .iter()
                         .any(|png| png_edge(png).is_some_and(|edge| edge >= 64))
                 });
+            art.window_pending = pending;
             list.set("iconsPending", Json::Bool(pending));
             if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
-                let tray = media.tray_catalogue(&shown, &mut art.upgrades);
+                let tray = media.tray_catalogue(&_shown, &mut art.upgrades);
                 art.tray(list, tray);
             }
             trim_catalogue(list);
@@ -721,6 +823,14 @@ pub(crate) fn add_windows(
             art.tray(list, tray);
         }
     }
+    #[cfg(windows)]
+    if first_revision != nx_win::in_process::tray::artwork_revision() {
+        // The first image may have landed while window labels were encoded.
+        // Pull only from the receiver belonging to this catalogue.
+        art.drain_tray();
+    }
+    // Budget trimming can strip pull tokens even without a revision change.
+    art.finish_tray(list);
 }
 
 fn trim_catalogue(list: &mut Json) {
@@ -782,15 +892,19 @@ fn trim_catalogue(list: &mut Json) {
 }
 
 fn add_tray_details(list: &mut Json, mut tray: Vec<Json>) {
-    let icons: Vec<_> = tray.iter_mut().map(|entry| {
-        let icon = entry.get("iconDataUrl").cloned();
-        entry.set("iconDataUrl", Json::Null);
-        icon
-    }).collect();
+    let icons: Vec<_> = tray
+        .iter_mut()
+        .map(|entry| {
+            let icon = entry.get("iconDataUrl").cloned();
+            entry.set("iconDataUrl", Json::Null);
+            icon
+        })
+        .collect();
     list.set("trayApps", Json::Array(tray));
     trim_catalogue(list);
     // Leave space for the encrypted record overhead and transport fields.
-    let mut budget = (32_768usize - 128).saturating_sub(list.to_bytes().map_or(32_768, |bytes| bytes.len()));
+    let mut budget =
+        (32_768usize - 128).saturating_sub(list.to_bytes().map_or(32_768, |bytes| bytes.len()));
     if let Some(entries) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
         for (entry, icon) in entries.iter_mut().zip(icons) {
             if let Some(icon) = icon {
@@ -882,18 +996,28 @@ fn full_ratio_catalogue_preserves_windows_and_preferences_within_record_limit() 
 #[test]
 fn tray_images_never_displace_window_rows_or_overflow_the_relay_record() {
     let mut list = Json::object([
-        ("windows", Json::Array(vec![Json::object([("id", "original-window".into())])])),
+        (
+            "windows",
+            Json::Array(vec![Json::object([("id", "original-window".into())])]),
+        ),
         ("reserved", "x".repeat(30_000).into()),
     ]);
-    let tray = ["small", "too-large"].into_iter().zip([1_000, 4_000]).map(|(id, size)| {
-        Json::object([("id", id.into()), ("iconDataUrl", "a".repeat(size).into())])
-    }).collect();
+    let tray = ["small", "too-large"]
+        .into_iter()
+        .zip([1_000, 4_000])
+        .map(|(id, size)| {
+            Json::object([("id", id.into()), ("iconDataUrl", "a".repeat(size).into())])
+        })
+        .collect();
     add_tray_details(&mut list, tray);
     let rows = list.get("trayApps").unwrap().as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows[0].str_at("iconDataUrl").is_some());
     assert!(rows[1].get("iconDataUrl").unwrap().is_null());
-    assert_eq!(list.get("windows").unwrap().as_array().unwrap()[0].str_at("id"), Some("original-window"));
+    assert_eq!(
+        list.get("windows").unwrap().as_array().unwrap()[0].str_at("id"),
+        Some("original-window")
+    );
     assert!(list.to_bytes().unwrap().len() <= 32_768 - 128);
 }
 
@@ -1127,11 +1251,18 @@ fn native_art_is_scoped_chunked_and_not_inline() {
     let mut png = sample_png(256, 20000);
     assert_eq!(png_edge(&png), Some(256));
     let mut cache = ArtCache::default();
-    let mut list = Json::object([("windows", Json::Array(vec![Json::object([("id","app".into())])]))]);
+    let mut list = Json::object([(
+        "windows",
+        Json::Array(vec![Json::object([("id", "app".into())])]),
+    )]);
     cache.publish(&mut list, &[vec![png.clone()]]);
     assert!(list.to_bytes().unwrap().len() < 200);
     let (key, revision, _) = &cache.images[0];
-    let mut req = Json::object([("artId", key.as_str().into()), ("revision", revision.as_str().into()), ("offset", Json::Int(0))]);
+    let mut req = Json::object([
+        ("artId", key.as_str().into()),
+        ("revision", revision.as_str().into()),
+        ("offset", Json::Int(0)),
+    ]);
     let mut bytes = vec![];
     for offset in [0, 12288] {
         req.set("offset", Json::Int(offset));
@@ -1174,7 +1305,14 @@ fn icons_upgrade_each_application_once_within_relay_budget() {
     let names = ["A", "A", "B", "C", "D", "E"]
         .map(|s| Some(s.to_owned()))
         .to_vec();
-    let mut large = vec![vec![sample_png(128, 9001), sample_png(64, 2101), sample_png(32, 800)]; 6];
+    let mut large = vec![
+        vec![
+            sample_png(128, 9001),
+            sample_png(64, 2101),
+            sample_png(32, 800)
+        ];
+        6
+    ];
     large[0].clear();
     add_window_details(&mut list, vec![Some(vec![42; 1400]); 6], names, large);
     list.set("directControl", Json::Bool(false));
@@ -1415,8 +1553,12 @@ impl Channel {
             match frames.recv(stream, deadline) {
                 Ok(packet) => match packet.opcode {
                     8 => {
-                        let code = packet.body.get(..2).and_then(|bytes| bytes.try_into().ok())
-                            .map(u16::from_be_bytes).unwrap_or(1005);
+                        let code = packet
+                            .body
+                            .get(..2)
+                            .and_then(|bytes| bytes.try_into().ok())
+                            .map(u16::from_be_bytes)
+                            .unwrap_or(1005);
                         self.auth.trace_close(code, "phone");
                         drop(connection);
                         return send(stream, 8, &packet.body, false);
@@ -1429,7 +1571,13 @@ impl Channel {
                     1 => {
                         let message = Json::parse_bytes(&packet.body).ok();
                         let reply = match (message.as_ref(), connection.as_ref()) {
-                            (Some(message), _) if control && self.auth.write && message.str_at("type") == Some("art") => art.chunk(message),
+                            (Some(message), _)
+                                if control
+                                    && self.auth.write
+                                    && message.str_at("type") == Some("art") =>
+                            {
+                                art.chunk(message)
+                            }
                             (Some(message), _) if message.str_at("type") == Some("windows") => {
                                 if let Some(list) = initial.as_mut() {
                                     let grant =
@@ -1454,7 +1602,10 @@ impl Channel {
                                 Some(Json::object([("type", Json::from("pong"))]))
                             }
                             (Some(message), _) => Some(self.auth.unavailable(message)),
-                            _ => Some(crate::remote_media_channel::rejected(&Json::Null, "invalid_request")),
+                            _ => Some(crate::remote_media_channel::rejected(
+                                &Json::Null,
+                                "invalid_request",
+                            )),
                         };
                         if let Some(reply) = reply {
                             send(
@@ -1528,6 +1679,7 @@ pub struct Mobile {
     status_digest: Option<[u8; 32]>,
     status_revision: i64,
     host_instance_id: String,
+    pub(crate) notice_hub: crate::remote_notices::SharedHub,
     media: Option<MediaChannels>,
     screen_gate: bool,
     #[cfg(test)]
@@ -1541,9 +1693,10 @@ impl Drop for Mobile {
 impl Mobile {
     pub(crate) fn connected(&self, now: u64) -> bool {
         self.enabled
-            && self.sessions.values().any(|row| {
-                row.end > now && now.saturating_sub(row.seen) < IDLE && row.connected()
-            })
+            && self
+                .sessions
+                .values()
+                .any(|row| row.end > now && now.saturating_sub(row.seen) < IDLE && row.connected())
     }
 
     pub(crate) fn media(&self) -> Option<MediaChannels> {
@@ -1566,6 +1719,7 @@ impl Mobile {
             status_digest: None,
             status_revision: 0,
             host_instance_id: nx_vault::random_hex(16),
+            notice_hub: Default::default(),
             media: None,
             screen_gate: false,
             #[cfg(test)]
@@ -1573,6 +1727,7 @@ impl Mobile {
         }
     }
     pub fn set_media(&mut self, media: MediaChannels) {
+        media.bind_host(&self.host_instance_id, self.notice_hub.clone());
         if let Some(current) = self.media.replace(media) {
             current.revoke();
         }
@@ -1687,8 +1842,12 @@ impl Mobile {
             .get("frames")
             .and_then(Weak::upgrade)
             .is_some_and(|f| f.live());
-        if primary_live && (self.media.is_none()
-            || session.competing_frames.upgrade().is_some_and(|lease| lease.live()))
+        if primary_live
+            && (self.media.is_none()
+                || session
+                    .competing_frames
+                    .upgrade()
+                    .is_some_and(|lease| lease.live()))
         {
             return None;
         }
@@ -1730,7 +1889,10 @@ impl Mobile {
     // transport loss must still permit the phone to revalidate its session.
     pub(crate) fn stop_control(&mut self) {
         for session in self.sessions.values() {
-            for lease in session.channels.get("control").into_iter()
+            for lease in session
+                .channels
+                .get("control")
+                .into_iter()
                 .chain([&session.competing_control])
                 .filter_map(Weak::upgrade)
             {
@@ -1741,6 +1903,9 @@ impl Mobile {
     }
 
     pub fn revoke_control(&mut self) {
+        if let Ok(mut hub) = self.notice_hub.lock() {
+            hub.retain_devices(|_| false);
+        }
         self.uploads.clear();
         self.interrupt_channels();
     }
@@ -1929,6 +2094,11 @@ impl Mobile {
         self.uploads
             .expire(now, |key| self.sessions.contains_key(key));
         let mut cleaned = before != self.sessions.len();
+        if cleaned {
+            if let Ok(mut hub) = self.notice_hub.lock() {
+                hub.retain_devices(|id| self.sessions.values().any(|s| s.id == id && s.write));
+            }
+        }
         for row in self.sessions.values_mut() {
             if row
                 .receipt
@@ -2176,6 +2346,8 @@ fn endpoint(path: &str) -> Option<bool> {
         | "/v2/accounts/switch"
         | "/v2/resume/toggle"
         | "/v2/auto-relay/toggle"
+        | "/v2/notifications/query"
+        | "/v2/notifications/resolve"
         | "/v2/notifications/toggle"
         | "/v2/providers/refresh"
         | upload::PATH => Some(true),
@@ -2221,8 +2393,10 @@ fn display_name(account: &Json, allow_alias: bool) -> String {
     let alias = account.str_at("alias").unwrap_or_default().trim();
     if allow_alias
         && !alias.is_empty()
-        && alias.chars().all(|c| c.is_alphanumeric()
-        || " ._-·()（）".contains(c)) && !alias.to_ascii_lowercase().starts_with("bearer ")
+        && alias
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-·()（）".contains(c))
+        && !alias.to_ascii_lowercase().starts_with("bearer ")
         && alias.chars().count() <= 24
     {
         alias.to_owned()
@@ -2232,7 +2406,9 @@ fn display_name(account: &Json, allow_alias: bool) -> String {
 }
 
 fn mobile_resume(source: &Json) -> Json {
-    let Some(row) = source.get("resume") else { return Json::Null };
+    let Some(row) = source.get("resume") else {
+        return Json::Null;
+    };
     // The presenter folds skipped, superseded and delegated rows into the
     // settled "done" phase. Only the counters describe what actually happened.
     let outcomes = [
@@ -2254,7 +2430,11 @@ fn mobile_resume(source: &Json) -> Json {
         let count = row.int_at(key).unwrap_or_default().max(0);
         latest.set(key, Json::Int(count));
         if count > 0 {
-            result_label = Some(if result_label.is_some() { "多种状态" } else { label });
+            result_label = Some(if result_label.is_some() {
+                "多种状态"
+            } else {
+                label
+            });
         }
     }
     let label = match row.str_at("phase") {
@@ -2262,7 +2442,9 @@ fn mobile_resume(source: &Json) -> Json {
         Some("waiting_account") => "等待账号",
         Some("resuming") => "正在接续",
         Some("done" | "failed" | "blocked" | "unresolved") => {
-            let Some(label) = result_label else { return Json::Null };
+            let Some(label) = result_label else {
+                return Json::Null;
+            };
             label
         }
         _ => return Json::Null,
@@ -2275,12 +2457,17 @@ fn mobile_resume(source: &Json) -> Json {
 // from account.updatedAt. Both clients use remaining and resetsAt directly.
 // Keep the expanded fields for small pools and reserve room for capabilities.
 fn compact_list_status(status: &mut Json) {
-    if status.to_bytes().is_ok_and(|bytes| bytes.len() <= 16 * 1024) {
+    if status
+        .to_bytes()
+        .is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+    {
         return;
     }
     let next = status.str_at("nextId").map(str::to_owned);
     if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-        rows.retain(|row| row.bool_at("current") == Some(true) || row.str_at("id") == next.as_deref());
+        rows.retain(|row| {
+            row.bool_at("current") == Some(true) || row.str_at("id") == next.as_deref()
+        });
     }
     status.set("accountsDeferred", true.into());
 }
@@ -2330,6 +2517,26 @@ fn compact_large_status(status: &mut Json) {
 // Slot::answer adds a 12-byte nonce and a 16-byte GCM tag. Measure the
 // complete status, including capabilities, before applying the relay limit.
 const RELAY_STATUS_LIMIT: usize = 32_720 - 12 - 16;
+
+// Keep both ends of a long Web label, including three full-width or
+// supplementary characters at the end. Action IDs are never shortened.
+fn compact_web_names(status: &mut Json) {
+    const BYTES: usize = 32;
+    const TAIL: usize = 12;
+    let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        if row.bool_at("current") == Some(true) {
+            continue;
+        }
+        if let Some(name) = row.str_at("name").filter(|name| name.len() > BYTES) {
+            let suffix = &name[name.ceil_char_boundary(name.len() - TAIL)..];
+            let head = &name[..name.floor_char_boundary(BYTES - "…".len() - suffix.len())];
+            row.set("name", format!("{head}…{suffix}").into());
+        }
+    }
+}
 
 fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
     let Ok(body) = status.to_bytes() else {
@@ -2390,7 +2597,9 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
                 if let Some(name) = account.str_at("name") {
                     let mut short = String::new();
                     for c in name.chars() {
-                        if short.len() + c.len_utf8() > 12 { break; }
+                        if short.len() + c.len_utf8() > 12 {
+                            break;
+                        }
                         short.push(c);
                     }
                     account.set("name", short.into());
@@ -2407,10 +2616,32 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
             }
         }
     }
-    if !web && status.to_bytes().is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT) {
+    if !web
+        && status
+            .to_bytes()
+            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
+    {
+        // Native projection ignores windows for unavailable accounts. Keep
+        // their identity, exact sample time and flags, and the current card.
+        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+            for row in rows {
+                if row.bool_at("current") != Some(true) && row.bool_at("available") == Some(false) {
+                    row.remove("windows");
+                }
+            }
+        }
+    }
+    if !web
+        && status
+            .to_bytes()
+            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
+    {
         // Preserve distinguishing suffixes when provider snapshots share the frame.
         if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-            for row in rows.iter_mut().filter(|r| r.bool_at("current") != Some(true)) {
+            for row in rows
+                .iter_mut()
+                .filter(|r| r.bool_at("current") != Some(true))
+            {
                 if let Some(name) = row.str_at("name") {
                     let short = name.strip_suffix("...").unwrap_or(name);
                     let label = if short.len() > 8 {
@@ -2427,17 +2658,24 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
                     } else {
                         short.to_owned()
                     };
-                    row.set("name",label.into());
+                    row.set("name", label.into());
                 }
             }
         }
     }
-    if web && status.to_bytes().is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT) {
-        // Only the native ledger consumes accountRef. The Web candidate
-        // bars need percentages but only the current card shows reset times.
+    if status
+        .to_bytes()
+        .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
+    {
+        // Only the native ledger consumes accountRef and available. The web
+        // candidate bars read stale directly. Reset times are optional for
+        // candidates, but the current card must keep them.
         if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
             for row in rows {
-                row.remove("accountRef");
+                if web {
+                    row.remove("accountRef");
+                    row.remove("available");
+                }
                 if row.bool_at("current") != Some(true) {
                     if let Some(windows) = row.get_mut("windows").and_then(Json::as_array_mut) {
                         for window in windows {
@@ -2446,6 +2684,19 @@ fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
                     }
                 }
             }
+        }
+    }
+    if web
+        && status
+            .to_bytes()
+            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
+    {
+        compact_web_names(&mut status);
+        if status
+            .to_bytes()
+            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
+        {
+            compact_list_status(&mut status);
         }
     }
     let response = Response::json(200, status);
@@ -2609,7 +2860,10 @@ fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool
                 ("autoRelay", Json::Bool(setting("auto_relay"))),
                 ("latest", mobile_resume(source)),
                 ("active", Json::Null),
-                ("unavailable", Json::Bool(source.bool_at("resumeUnavailable").unwrap_or(false))),
+                (
+                    "unavailable",
+                    Json::Bool(source.bool_at("resumeUnavailable").unwrap_or(false)),
+                ),
             ]),
         ),
     ]);
@@ -2770,6 +3024,8 @@ pub(crate) fn direct_request(
         Some("windows") => "/v2/windows",
         Some("resume/toggle") => "/v2/resume/toggle",
         Some("auto-relay/toggle") => "/v2/auto-relay/toggle",
+        Some("notifications/query") => "/v2/notifications/query",
+        Some("notifications/resolve") => "/v2/notifications/resolve",
         Some("notifications/toggle") => "/v2/notifications/toggle",
         Some("providers/refresh") => "/v2/providers/refresh",
         _ => return Response::error(404),
@@ -2786,6 +3042,118 @@ pub(crate) fn direct_request(
         data: msg.get("body").unwrap_or(&Json::Null),
     };
     dispatch_authenticated(mobile, desktop, input, now, key, mobile.available())
+}
+
+pub(crate) fn notice_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn notice_request(
+    mobile: &Mobile,
+    scope: crate::remote_notices::Scope,
+    path: &str,
+    data: &Json,
+) -> Response {
+    use crate::remote_notices::{Error, Query};
+    // A missing feed is recoverable. Only the session checks may reject authorization.
+    let disabled = || {
+        Response::json(
+            409,
+            Json::object([
+                ("reason", "notifications_disabled".into()),
+                ("enabled", false.into()),
+            ]),
+        )
+    };
+    let now = notice_now();
+    let Ok(mut hub) = mobile.notice_hub.lock() else {
+        return Response::error(503);
+    };
+    let Some(grant) = hub.grant() else {
+        return disabled();
+    };
+    if path == "/v2/notifications/query" {
+        if !matches!(data, Json::Object(_)) {
+            return Response::error(400);
+        }
+        let Some(q) = data
+            .to_bytes()
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Query>(&raw).ok())
+        else {
+            return Response::error(400);
+        };
+        hub.authorize(scope.clone(), grant, now);
+        let mut page = match hub.query(&scope, &q, now, 24 * 1024) {
+            Ok(page) => page,
+            Err(Error::InvalidCursor) => return Response::error(400),
+            Err(Error::Denied) => return disabled(),
+            Err(Error::Locked) => return Response::locked(),
+            Err(_) => return Response::error(409),
+        };
+        drop(hub);
+        if page.events.iter().any(|event| event.target_ref.is_some()) {
+            let visible = mobile
+                .media
+                .as_ref()
+                .map(MediaChannels::notice_windows)
+                .unwrap_or_default();
+            if !mobile.available() {
+                return Response::locked();
+            }
+            let Ok(mut hub) = mobile.notice_hub.lock() else {
+                return Response::error(503);
+            };
+            if hub
+                .revalidate_targets(&scope, &mut page, notice_now(), &visible)
+                .is_err()
+            {
+                return disabled();
+            }
+        }
+        return match serde_json::to_vec(&page) {
+            Ok(bytes) => Response::json_bytes(200, bytes),
+            Err(_) => Response::error(503),
+        };
+    }
+    let Some(reference) = data
+        .str_at("targetRef")
+        .or_else(|| data.str_at("nxNoticeKey"))
+        .filter(|v| {
+            fields(data, 1)
+                && !v.is_empty()
+                && v.len() <= 39
+                && v.bytes().all(|c| c.is_ascii_digit())
+        })
+    else {
+        return Response::error(400);
+    };
+    if !hub.subscribed(&scope.device) {
+        return disabled();
+    }
+    drop(hub);
+    let Some(media) = mobile.media.as_ref() else {
+        return Response::error(409);
+    };
+    let visible = media.notice_windows();
+    if !mobile.available() {
+        return Response::locked();
+    }
+    let Ok(mut hub) = mobile.notice_hub.lock() else {
+        return Response::error(503);
+    };
+    match hub.resolve_target(&scope, reference, notice_now(), false, &visible) {
+        Ok(target) => match serde_json::to_vec(&target) {
+            Ok(bytes) => Response::json_bytes(200, bytes),
+            Err(_) => Response::error(503),
+        },
+        Err(Error::Denied) => disabled(),
+        Err(Error::Locked) => Response::locked(),
+        Err(_) => Response::error(409),
+    }
 }
 
 fn dispatch_authenticated(
@@ -2854,6 +3222,21 @@ fn dispatch_authenticated(
         return Response::json(200, list);
     }
     session.seen = now;
+    if matches!(
+        input.path,
+        "/v2/notifications/query" | "/v2/notifications/resolve"
+    ) {
+        let Some(account) = mobile.current.clone() else {
+            return Response::error(403);
+        };
+        let scope = crate::remote_notices::Scope {
+            host: mobile.host_instance_id.clone(),
+            device: session.id.clone(),
+            pairing: u64::from_le_bytes(key[..8].try_into().unwrap()),
+            account,
+        };
+        return notice_request(mobile, scope, input.path, input.data);
+    }
     match input.path {
         ledger::PATH => mobile
             .ledger
@@ -2865,6 +3248,7 @@ fn dispatch_authenticated(
             200,
             Json::object([
                 ("csrf", Json::from(session.csrf.as_str())),
+                ("hostInstanceId", mobile.host_instance_id.as_str().into()),
                 // Namespace tab-local drafts without exposing a credential to storage.
                 (
                     "draftScope",
@@ -2902,6 +3286,7 @@ fn dispatch_authenticated(
                             let upload = session.write && desktop.file_inbox().is_some();
                             [
                                 ("ledgerV1", session.ledger.into()),
+                                ("noticeFeedV1", session.write.into()),
                                 ("relayPreviewV1", true.into()),
                                 ("fileUpload", Json::Bool(upload)),
                                 ("uploadResume", Json::Bool(upload)),
@@ -2919,6 +3304,7 @@ fn dispatch_authenticated(
                 "capabilities",
                 Json::object([
                     ("ledgerV1", granted.into()),
+                    ("noticeFeedV1", write.into()),
                     ("relayPreviewV1", true.into()),
                 ]),
             );
@@ -2943,17 +3329,20 @@ fn dispatch_authenticated(
                 return Response::error(400);
             };
             let (saved, error) = match input.path {
-                "/v2/auto-relay/toggle" => (desktop.set_auto_relay(enabled), "auto_relay_readback_mismatch"),
-                "/v2/notifications/toggle" => (desktop.set_notifications(enabled), "notifications_readback_mismatch"),
+                "/v2/auto-relay/toggle" => (
+                    desktop.set_auto_relay(enabled),
+                    "auto_relay_readback_mismatch",
+                ),
+                "/v2/notifications/toggle" => (
+                    desktop.set_notifications(enabled),
+                    "notifications_readback_mismatch",
+                ),
                 _ => (desktop.set_resume(enabled), "resume_readback_mismatch"),
             };
             if saved != Some(enabled) {
                 return Response::json(
                     409,
-                    Json::object([
-                        ("ok", Json::Bool(false)),
-                        ("error", Json::from(error)),
-                    ]),
+                    Json::object([("ok", Json::Bool(false)), ("error", Json::from(error))]),
                 );
             }
             Response::json(
@@ -2989,7 +3378,10 @@ fn dispatch_authenticated(
                 .unwrap_or_default()
                 .iter()
                 .enumerate()
-                .find(|(_, row)| row.str_at("email").is_some_and(|email| mobile.id(email) == id))
+                .find(|(_, row)| {
+                    row.str_at("email")
+                        .is_some_and(|email| mobile.id(email) == id)
+                })
             else {
                 return Response::error(403);
             };
@@ -3235,6 +3627,259 @@ pub fn handle(
 }
 
 #[test]
+fn r3_remote_notices_query_redacts_window_hidden_after_enqueue() {
+    use crate::remote_notices::{Metadata, Scope, Visible};
+    let mut mobile = Mobile::new([2; 32]);
+    mobile.enabled = true;
+    let media = crate::remote_media_channel::tests::notice_fixture();
+    mobile.set_media(media.clone());
+    let scope = Scope {
+        host: "host".into(),
+        device: "phone".into(),
+        pairing: 1,
+        account: "fixture".into(),
+    };
+    mobile
+        .notice_hub
+        .lock()
+        .unwrap()
+        .configure(true, vec!["Widget".into()], notice_now());
+    let query = |data: &Json| {
+        let reply = notice_request(&mobile, scope.clone(), "/v2/notifications/query", data);
+        assert_eq!(reply.code, 200);
+        Json::parse_bytes(&reply.body).unwrap()
+    };
+    let first = query(&object());
+    let mut visible = media.notice_windows();
+    // Only the first window will still be visible in the host catalogue at query time.
+    visible.push(Visible {
+        window: nx_win::WindowId {
+            hwnd: 99,
+            ..visible[0].window
+        },
+        app: "Widget".into(),
+    });
+    let ts = notice_now() + 5;
+    mobile
+        .notice_hub
+        .lock()
+        .unwrap()
+        .tick_with(ts, &visible, |_, _| {
+            visible
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| Metadata {
+                    arrival: crate::remote_continuity::FILETIME_EPOCH + ts * 10000,
+                    id: 82 + i as i64,
+                    handler: "widget.exe".into(),
+                    display_name: None,
+                    origin: Some(entry.window),
+                })
+                .collect()
+        });
+    let page = query(&Json::object([
+        ("epoch", first.get("epoch").unwrap().clone()),
+        ("after", first.get("next").unwrap().clone()),
+    ]));
+    let events = page.get("events").unwrap().as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].str_at("windowId"), Some("1-2-3"));
+    assert!(events[0].str_at("targetRef").is_some());
+    assert_eq!(events[1].get("windowId"), Some(&Json::Null));
+    assert_eq!(events[1].get("targetRef"), Some(&Json::Null));
+    assert_eq!(events[1].str_at("targetConfidence"), Some("app"));
+}
+
+#[test]
+fn unified_notice_http_and_host_instance() {
+    struct Stub;
+    impl Desktop for Stub {
+        fn snapshot(&mut self) -> Json {
+            object()
+        }
+        fn switch(&mut self, _: &str) -> Json {
+            unreachable!()
+        }
+        fn set_resume(&mut self, _: bool) -> Option<bool> {
+            unreachable!()
+        }
+    }
+    let mut mobile = Mobile::new([2; 32]);
+    mobile.enabled = true;
+    mobile.observe("fixture-account", 100);
+    let media = crate::remote_media_channel::tests::notice_fixture();
+    mobile.set_media(media.clone());
+    let key = sha256(b"test");
+    mobile.sessions.insert(
+        sha256(b"test"),
+        Session {
+            relay: None,
+            saved_seen: 100,
+            id: "phone".into(),
+            name: "fixture".into(),
+            mode: Mode::Relay,
+            csrf: "fixture".into(),
+            write: true,
+            ledger: false,
+            scope: "slot".into(),
+            end: 200,
+            seen: 100,
+            results: VecDeque::new(),
+            channels: BTreeMap::new(),
+            competing_control: Weak::new(),
+            competing_frames: Weak::new(),
+            receipt: None,
+        },
+    );
+
+    let call = |m: &mut Mobile, path: &str, post: bool, data: &Json, csrf: &str| {
+        dispatch(
+            m,
+            &mut Stub,
+            Dispatch {
+                mode: Mode::Relay,
+                origin: "",
+                peer: "slot",
+                path,
+                post,
+                data,
+                secret: Some("test"),
+                csrf: Some(csrf),
+                ua: "",
+            },
+            100,
+        )
+    };
+    let body = |reply: Response| {
+        assert_eq!(reply.code, 200);
+        Json::parse_bytes(&reply.body).unwrap()
+    };
+    let session = body(call(&mut mobile, "/v2/session", false, &object(), ""));
+    let status = body(call(&mut mobile, "/v2/status", false, &object(), ""));
+    let instance = session.str_at("hostInstanceId").unwrap();
+    assert!(
+        instance.len() == 32
+            && instance
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert_eq!(status.str_at("hostInstanceId"), Some(instance));
+    assert_eq!(
+        crate::remote_media_channel::tests::fixture_status(&media).str_at("hostInstanceId"),
+        Some(instance)
+    );
+    assert_eq!(
+        session.get("capabilities").unwrap().bool_at("noticeFeedV1"),
+        Some(true)
+    );
+    let q = "/v2/notifications/query";
+    let r = "/v2/notifications/resolve";
+    let post = |m: &mut Mobile, path: &str, data: &Json| call(m, path, true, data, "fixture");
+    let missing = Json::object([("targetRef", "0".into())]);
+    let assert_disabled = |reply: Response| {
+        assert_eq!(reply.code, 409);
+        let data = Json::parse_bytes(&reply.body).unwrap();
+        assert_eq!(data.str_at("reason"), Some("notifications_disabled"));
+        assert_eq!(data.bool_at("enabled"), Some(false));
+        assert!(fields(&data, 2));
+    };
+    for (enabled, apps) in [(true, vec![]), (false, vec!["Widget".into()])] {
+        mobile
+            .notice_hub
+            .lock()
+            .unwrap()
+            .configure(enabled, apps, notice_now());
+        assert_disabled(post(&mut mobile, q, &object()));
+        assert_disabled(post(&mut mobile, r, &missing));
+        assert!(mobile
+            .notice_hub
+            .lock()
+            .unwrap()
+            .poll_request(notice_now())
+            .is_none());
+    }
+    for path in [q, r] {
+        assert_eq!(
+            call(&mut mobile, path, false, &object(), "fixture").code,
+            405
+        );
+        assert_eq!(call(&mut mobile, path, true, &object(), "bad").code, 403);
+        mobile.test_locked = true;
+        let locked = post(&mut mobile, path, &object());
+        assert_eq!(locked.code, 503);
+        assert_eq!(
+            Json::parse_bytes(&locked.body).unwrap().str_at("reason"),
+            Some("screen_locked")
+        );
+        mobile.test_locked = false;
+        mobile.sessions.get_mut(&key).unwrap().write = false;
+        assert_eq!(
+            call(&mut mobile, path, true, &object(), "fixture").code,
+            403
+        );
+        mobile.sessions.get_mut(&key).unwrap().write = true;
+    }
+    mobile
+        .notice_hub
+        .lock()
+        .unwrap()
+        .configure(true, vec!["Widget".into()], notice_now());
+    assert_disabled(post(&mut mobile, r, &missing));
+    assert_eq!(
+        post(&mut mobile, q, &Json::object([("device", "other".into())])).code,
+        400
+    );
+    let first = body(post(&mut mobile, q, &object()));
+    let cursor = Json::object([
+        ("epoch", first.get("epoch").unwrap().clone()),
+        ("after", first.get("next").unwrap().clone()),
+    ]);
+    let ts = notice_now() + 5;
+    let visible = media.notice_windows();
+    mobile
+        .notice_hub
+        .lock()
+        .unwrap()
+        .tick_with(ts, &visible, |_, _| {
+            vec![crate::remote_notices::Metadata {
+                arrival: crate::remote_continuity::FILETIME_EPOCH + ts * 10000,
+                id: 82,
+                handler: r"C:\private\widget.exe".into(),
+                display_name: None,
+                origin: Some(visible[0].window),
+            }]
+        });
+    let page = body(post(&mut mobile, q, &cursor));
+    let encoded = page.to_compact().unwrap();
+    assert!(!encoded.contains("private"));
+    let event = &page.get("events").unwrap().as_array().unwrap()[0];
+    assert_eq!(event.str_at("windowId"), Some("1-2-3"));
+    assert_eq!(event.str_at("targetConfidence"), Some("exact"));
+    let key = event.get("targetRef").unwrap().clone();
+    for name in ["targetRef", "nxNoticeKey"] {
+        let target = body(post(&mut mobile, r, &Json::object([(name, key.clone())])));
+        assert_eq!(target.str_at("windowId"), Some("1-2-3"));
+        assert_eq!(target.str_at("targetConfidence"), Some("exact"));
+        assert_eq!(target.get("targetRef"), Some(&key));
+        assert_eq!(target.bool_at("locked"), Some(false));
+        assert!(fields(&target, 4));
+    }
+    let stale = post(&mut mobile, r, &missing);
+    assert_eq!(stale.code, 409);
+    assert!(fields(&Json::parse_bytes(&stale.body).unwrap(), 0));
+    let target = Json::object([("targetRef", key)]);
+    mobile.observe("other", 101);
+    assert_disabled(post(&mut mobile, r, &target));
+    assert_eq!(
+        body(post(&mut mobile, q, &cursor)).bool_at("reset"),
+        Some(true)
+    );
+    mobile.revoke("phone");
+    assert_eq!(post(&mut mobile, q, &cursor).code, 403);
+    assert_eq!(post(&mut mobile, r, &target).code, 403);
+}
+
+#[test]
 fn direct_calls_require_the_original_live_write_lease() {
     struct Stub;
     impl Desktop for Stub {
@@ -3329,15 +3974,21 @@ fn mobile_resume_projects_presenter_outcomes_without_misreporting_completion() {
         ("waiting", "等待账号"),
     ];
     let project = |keys: &[&str]| {
-        let rows: Vec<_> = keys.iter().map(|&key| {
-            Json::object([
-                ("state", Json::from(if key == "waiting" { "queued" } else { key })),
-                ("operation_id", "private-id".into()),
-                ("origin", "private@example.org".into()),
-                ("note", "private-message".into()),
-                ("updated_at", Json::Int(123)),
-            ])
-        }).collect();
+        let rows: Vec<_> = keys
+            .iter()
+            .map(|&key| {
+                Json::object([
+                    (
+                        "state",
+                        Json::from(if key == "waiting" { "queued" } else { key }),
+                    ),
+                    ("operation_id", "private-id".into()),
+                    ("origin", "private@example.org".into()),
+                    ("note", "private-message".into()),
+                    ("updated_at", Json::Int(123)),
+                ])
+            })
+            .collect();
         let groups = build_groups(&rows, &[], 130.0, &PresenterOptions::default());
         let summary = build_summary(&groups, None, 130.0).unwrap();
         let source = Json::object([("resume", summary)]);
@@ -3364,11 +4015,14 @@ fn mobile_resume_projects_presenter_outcomes_without_misreporting_completion() {
 #[test]
 fn mobile_alias_and_resume_are_projected() {
     let source = Json::parse_bytes(br#"{"accounts":[{"email":"one@host","alias":"Main"},{"email":"two@host","alias":"Cookie=secret"}],"current":"one@host","resume":{"phase":"resuming","done":2,"total":3,"updated_at":123,"title":"secret"}}"#).unwrap();
-    let result = snapshot(&mut Mobile::new([12;32]), &source, 250);
-    assert_eq!(result.get_path(&["current","name"]).and_then(Json::as_str),Some("Main"));
-    let latest = result.get_path(&["resume","latest"]).unwrap();
-    assert_eq!(latest.int_at("done"),Some(2));
-    assert_eq!(latest.int_at("updatedAt"),Some(123));
+    let result = snapshot(&mut Mobile::new([12; 32]), &source, 250);
+    assert_eq!(
+        result.get_path(&["current", "name"]).and_then(Json::as_str),
+        Some("Main")
+    );
+    let latest = result.get_path(&["resume", "latest"]).unwrap();
+    assert_eq!(latest.int_at("done"), Some(2));
+    assert_eq!(latest.int_at("updatedAt"), Some(123));
     assert!(!result.to_compact().unwrap().contains("secret"));
 }
 
@@ -3440,50 +4094,264 @@ fn account_names_use_readable_masked_email_prefixes() {
 }
 
 #[test]
+fn r3_web_status_defers_only_after_compacting_candidates() {
+    let accounts = (0..256)
+        .map(|i| {
+            Json::object([
+                ("email", format!("person{i}@example.invalid").into()),
+                ("alias", format!("{}{:03}", "𠀀".repeat(21), i).into()),
+                ("fetched_at", Json::Int(1_798_042_200)),
+                ("quota_retained", true.into()),
+                (
+                    "windows",
+                    Json::Array(
+                        [300, 10080]
+                            .map(|duration| {
+                                Json::object([
+                                    ("duration_mins", Json::Int(duration)),
+                                    ("used", Json::Float(12.3)),
+                                    ("resets_at", Json::Int(1_798_046_200)),
+                                ])
+                            })
+                            .into(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    let source = Json::object([
+        ("current", "person0@example.invalid".into()),
+        ("next", "person1@example.invalid".into()),
+        ("accounts", Json::Array(accounts)),
+    ]);
+    let status = snapshot(&mut Mobile::new([7; 32]), &source, 1_798_042_200);
+    let reply = status_response(
+        &Dispatch {
+            mode: Mode::Relay,
+            origin: "",
+            path: "/v2/status",
+            post: false,
+            data: &Json::Null,
+            secret: None,
+            csrf: Some("fixture"),
+            peer: "",
+            ua: "",
+        },
+        status,
+    );
+    assert_eq!(reply.code, 200);
+    assert!(reply.body.len() < RELAY_STATUS_LIMIT);
+    let page = Json::parse_bytes(&reply.body).unwrap();
+    assert_eq!(page.bool_at("accountsDeferred"), Some(true));
+    let rows = page.get("accounts").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].str_at("id"), page.str_at("currentId"));
+    assert_eq!(rows[1].str_at("id"), page.str_at("nextId"));
+    assert!(rows[1].str_at("name").unwrap().ends_with("001"));
+}
+
+#[test]
 fn web_aliases_fit_large_pools_without_changing_switch_ids() {
     for count in [109, 128] {
-        let accounts = (0..count).map(|index| Json::object([
-            ("email",format!("u{index}@test.invalid").into()),
-            ("alias",format!("手机工作账号第{index}组日常科研与论文校阅").into()),
-            ("plan","pro".into()),
-            ("fetched_at", Json::Int(1_798_042_200-index)),
-            ("windows", Json::Array([300,10080].map(|minutes| Json::object([
-                ("duration_mins",Json::Int(minutes)),
-                ("used",Json::Float(12.3)),
-                ("resets_at",Json::Int(1_798_042_200+minutes*60)),
-            ])).into())),
-        ])).collect();
+        let accounts = (0..count)
+            .map(|index| {
+                Json::object([
+                    ("email", format!("u{index}@test.invalid").into()),
+                    (
+                        "alias",
+                        format!("手机工作账号第{index}组日常科研与论文校阅").into(),
+                    ),
+                    ("plan", "pro".into()),
+                    ("fetched_at", Json::Int(1_798_042_200 - index)),
+                    (
+                        "windows",
+                        Json::Array(
+                            [300, 10080]
+                                .map(|minutes| {
+                                    Json::object([
+                                        ("duration_mins", Json::Int(minutes)),
+                                        ("used", Json::Float(12.3)),
+                                        ("resets_at", Json::Int(1_798_042_200 + minutes * 60)),
+                                    ])
+                                })
+                                .into(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
         let source = Json::object([
-            ("current","u0@test.invalid".into()),
-            ("accounts",Json::Array(accounts)),
+            ("current", "u0@test.invalid".into()),
+            ("accounts", Json::Array(accounts)),
         ]);
-        let mut mobile = Mobile::new([7;32]);
-        let status = snapshot(&mut mobile,&source,1_798_042_200);
+        let mut mobile = Mobile::new([7; 32]);
+        let status = snapshot(&mut mobile, &source, 1_798_042_200);
         let input = Dispatch {
-            mode:Mode::Relay, origin:"", path:"/v2/status", post:false, data:&Json::Null,
-            secret:None, csrf:Some("fixture"), peer:"", ua:"",
+            mode: Mode::Relay,
+            origin: "",
+            path: "/v2/status",
+            post: false,
+            data: &Json::Null,
+            secret: None,
+            csrf: Some("fixture"),
+            peer: "",
+            ua: "",
         };
         let mut inline = status.clone();
         compact_list_status(&mut inline);
         assert!(inline.to_bytes().unwrap().len() < 16 * 1024);
-        assert_eq!(inline.bool_at("accountsDeferred"),Some(true));
-        let native = status_response(&Dispatch {csrf:None, ..input},status.clone());
-        assert_eq!(native.code,200);
-        assert!(native.body.len()<RELAY_STATUS_LIMIT);
+        assert_eq!(inline.bool_at("accountsDeferred"), Some(true));
+        let native = status_response(
+            &Dispatch {
+                csrf: None,
+                ..input
+            },
+            status.clone(),
+        );
+        assert_eq!(native.code, 200);
+        assert!(native.body.len() < RELAY_STATUS_LIMIT);
         let native = Json::parse_bytes(&native.body).unwrap();
         for row in native.get("accounts").unwrap().as_array().unwrap() {
             assert!(row.str_at("name").unwrap().starts_with("手机工作"));
         }
-        let result = status_response(&input,status.clone());
-        assert_eq!(result.code,200);
+        let result = status_response(&input, status.clone());
+        assert_eq!(result.code, 200);
         let body = Json::parse_bytes(&result.body).unwrap();
-        assert_eq!(body.int_at("revision"),status.int_at("revision"));
+        assert_eq!(body.int_at("revision"), status.int_at("revision"));
         let rows = body.get("accounts").unwrap().as_array().unwrap();
-        assert_eq!(rows.len(),count as usize);
-        for (index,row) in rows.iter().enumerate() {
-            assert_eq!(row.str_at("id"),Some(mobile.id(&format!("u{index}@test.invalid")).as_str()));
-            assert_eq!(row.str_at("name"),Some(format!("手机工作账号第{index}组日常科研与论文校阅").as_str()));
-            assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(),2);
+        assert_eq!(rows.len(), count as usize);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.str_at("id"),
+                Some(mobile.id(&format!("u{index}@test.invalid")).as_str())
+            );
+            assert_eq!(
+                row.str_at("name"),
+                Some(format!("手机工作账号第{index}组日常科研与论文校阅").as_str())
+            );
+            assert_eq!(row.get("windows").unwrap().as_array().unwrap().len(), 2);
         }
     }
+}
+
+#[test]
+fn unified_catalogue_order_precedes_both_budgets() {
+    for long in [false, true] {
+        let run = |order: &[isize], variant: bool| {
+            let entries = order
+                .iter()
+                .map(|&n| nx_win::WindowEntry {
+                    id: nx_win::WindowId {
+                        hwnd: n % 20 + 1000,
+                        pid: (n % 10 + 9000) as u32,
+                        created_filetime: n as u64 + 1,
+                    },
+                    title: if long {
+                        "界".repeat(96)
+                    } else if variant {
+                        "dynamic".into()
+                    } else {
+                        "renamed".into()
+                    },
+                })
+                .collect();
+            let (ids, mut rows, _) = catalogue(entries, |id| {
+                Some(Identity {
+                    app_key: format!("{:032x}", id.created_filetime % 5),
+                    aumid: None,
+                    exe: None,
+                })
+            });
+            let icons: Vec<_> = ids
+                .iter()
+                .map(|id| Some(vec![id.created_filetime as u8]))
+                .collect();
+            let mut list = Json::object([("windows", Json::Array(std::mem::take(&mut rows)))]);
+            add_window_details(&mut list, icons, vec![], vec![]);
+            list.get("windows")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(ids)
+                .map(|(row, id)| {
+                    assert_eq!(row.str_at("id"), Some(window_id(id).as_str()));
+                    assert_eq!(
+                        base64::decode(row.str_at("iconPng").unwrap()).unwrap(),
+                        [id.created_filetime as u8]
+                    );
+                    (
+                        row.str_at("appKey").unwrap().to_owned(),
+                        id.hwnd,
+                        id.pid,
+                        id.created_filetime,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut order: Vec<_> = (1..=73).collect();
+        let expected = run(&order, false);
+        assert!(expected.windows(2).all(|w| w[0] < w[1]));
+        if long {
+            assert!((10..48).contains(&expected.len()))
+        } else {
+            assert_eq!(expected.len(), 48)
+        }
+        order.reverse();
+        assert_eq!(run(&order, true), expected);
+        let mut seed = 13u32;
+        for _ in 0..16 {
+            for i in (1..order.len()).rev() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                order.swap(i, seed as usize % (i + 1));
+            }
+            assert_eq!(run(&order, true), expected);
+        }
+    }
+}
+
+#[test]
+fn unified_tray_pending_and_32px_pull() {
+    for window_pending in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut art = ArtCache {
+            upgrades: Some(rx),
+            ..Default::default()
+        };
+        let mut list = Json::object([("iconsPending", window_pending.into())]);
+        art.tray(
+            &mut list,
+            vec![
+                Json::object([("name", "late".into())]),
+                Json::object([("name", "shown".into()), ("iconDataUrl", "ready".into())]),
+            ],
+        );
+        assert_eq!(list.bool_at("iconsPending"), Some(true));
+        let row = &list.get("trayApps").unwrap().as_array().unwrap()[0];
+        let request = Json::object([
+            ("artId", row.get("artId").unwrap().clone()),
+            ("revision", row.get("artRevision").unwrap().clone()),
+            ("offset", 0.into()),
+        ]);
+        tx.send(BTreeMap::from([("late".into(), vec![sample_png(32, 150)])]))
+            .unwrap();
+        let chunk = art.chunk(&request).unwrap();
+        assert_eq!(
+            png_edge(&base64::decode(chunk.str_at("data").unwrap()).unwrap()),
+            Some(32)
+        );
+        art.finish_tray(&mut list);
+        assert_eq!(list.bool_at("iconsPending"), Some(window_pending));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut art = ArtCache {
+        upgrades: Some(rx),
+        ..Default::default()
+    };
+    let mut list = object();
+    art.tray(&mut list, vec![Json::object([("name", "late".into())])]);
+    list.get_mut("trayApps").unwrap().as_array_mut().unwrap()[0].remove("artRevision");
+    art.finish_tray(&mut list);
+    assert_eq!(list.bool_at("iconsPending"), Some(false));
+    drop(tx);
 }

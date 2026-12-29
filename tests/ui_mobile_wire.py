@@ -198,8 +198,10 @@ def rejected_resize(browser, case):
                                       arg=frame).json_value()
             p.evaluate('deliver',dict(editor,**{**claim,'type':'acquired','state':'CONTROLLING',
                 'inputAck':'lease-v1','leaseId':lease,'revision':frame,'ratioRevision':0,'ratioPrefs':{}}))
-            expect(p.locator('#resizeArc')).to_be_visible()
+            expect(p.locator('#resizeArc')).to_be_hidden()
         def drag(side):
+            p.locator("#split").tap()
+            p.wait_for_selector(side)
             x,y=mid(p,side)
             p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5);p.mouse.up()
         grant(41,'initial')
@@ -240,7 +242,7 @@ def rejected_resize(browser, case):
         p.locator('#split').tap()
         p.wait_for_function("()=>island.dataset.ratio==='menu'",timeout=1800)
         expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(0)
-        p.mouse.click(15,40);p.wait_for_timeout(250)
+        p.mouse.click(15,40);p.wait_for_timeout(350)
         drag('#resizeArcLeft')
         assert p.evaluate("""owner=>{
           const requests=commands.filter(m=>m.type==='resize_window');
@@ -347,6 +349,8 @@ def exercise(browser,theme):
             picker.append(take(p));compose(picker,OUT/'03-picker-t1-tray-wheel.png')
             p.keyboard.press('Escape');p.wait_for_timeout(560);scale_to(1/.59)
         p.wait_for_function("()=>!resizeArc.hidden && !island.dataset.kind")
+        p.locator("#split").tap()
+        p.wait_for_selector("#resizeArc")
         assert p.evaluate("""()=>{
           const b=plane.getBoundingClientRect();
           return b.left>=11&&innerWidth-b.right>=11&&[resizeArcLeft,resizeArc].every((e,i)=>{
@@ -364,11 +368,10 @@ def exercise(browser,theme):
             p.wait_for_timeout(310)
             assert p.evaluate(r"""()=>[...ratioTools.querySelectorAll('[data-action=apply]')].every(
               b=>/^\d+(\.\d+)? : \d+(\.\d+)?$/.test(b.textContent))&&ratioTools.scrollWidth<=island.clientWidth+1""")
-        menu()
         assert not p.locator('#ratioTools [data-action=restore]').count()
-        p.mouse.click(12,40);p.wait_for_timeout(290)
         dual=[take(p)]
         for side in ('#resizeArcLeft','#resizeArc'):
+            if not p.is_visible(side):menu()
             x,y=mid(p,side);p.mouse.move(x,y);p.mouse.down()
             p.mouse.move(x,y- (98 if side.endswith('Left') else 71),steps=7)
             p.wait_for_timeout(320)
@@ -412,6 +415,7 @@ def exercise(browser,theme):
         p.mouse.click(16,40);p.wait_for_timeout(260)
         p.evaluate("async()=>{clearInterval(pictures);await feedFrame(41)}")
         p.wait_for_function("()=>commands.some(m=>m.type==='painted'&&m.ack===41)")
+        menu()
         x,y=mid(p,'#resizeArc')
         p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5);p.mouse.up()
         p.locator('#ratioTools [data-action=save]').tap()

@@ -490,10 +490,17 @@ pub struct Reply {
     pub content_type: &'static str,
     pub set_cookie: Option<String>,
     pub immutable: bool,
+    pub status_header: Option<&'static str>,
     pub authorization: Option<&'static str>,
 }
 
 impl Reply {
+    pub fn unavailable(reason: &'static str) -> Self {
+        let mut reply = Self::text(503, "", "text/plain");
+        reply.status_header = Some(reason);
+        reply
+    }
+
     pub fn text(status: u16, body: &str, content_type: &'static str) -> Self {
         Self {
             status,
@@ -501,6 +508,7 @@ impl Reply {
             content_type,
             set_cookie: None,
             immutable: false,
+            status_header: None,
             authorization: None,
         }
     }
@@ -512,6 +520,7 @@ impl Reply {
             content_type,
             set_cookie: None,
             immutable: false,
+            status_header: None,
             authorization: None,
         }
     }
@@ -525,6 +534,7 @@ pub fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
+        401 => "Unauthorized",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -605,6 +615,12 @@ pub fn encode_response(
     } else {
         output.extend_from_slice(b"Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nExpires: 0\r\n");
     }
+    if reply.status == 429 {
+        output.extend_from_slice(b"Retry-After: 1\r\n");
+    }
+    if let Some(status) = reply.status_header {
+        output.extend_from_slice(format!("X-NX-Status: {status}\r\n").as_bytes());
+    }
     if let Some(authorization) = reply.authorization {
         output.extend_from_slice(format!("X-NX-Authorization: {authorization}\r\n").as_bytes());
     }
@@ -673,4 +689,25 @@ pub fn request_timeout() -> Vec<u8> {
     output.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\n");
     output.extend_from_slice(b"Content-Length: 0\r\n\r\n");
     output
+}
+
+#[test]
+fn relay_response_headers() {
+    let encoded = |reply| {
+        String::from_utf8(encode_response(
+            "wss://fixture.invalid",
+            &reply,
+            false,
+            false,
+        ))
+        .unwrap()
+    };
+    assert!(
+        encoded(Reply::text(401, "", "text/plain")).starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    );
+    for reason in ["busy", "host_offline", "host_reconnecting"] {
+        let response = encoded(Reply::unavailable(reason));
+        assert!(response.contains(&format!("X-NX-Status: {reason}\r\n")));
+        assert!(!response.contains("X-NX-Authorization:"));
+    }
 }

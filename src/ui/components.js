@@ -17,7 +17,9 @@ window.NXComponents = (() => {
     more:'M4 9h.01M9 9h.01M14 9h.01',
     plus:'M9 3v12M3 9h12', minus:'M4 9h10', chart:'M3 15V9M9 15V3M15 15V6', check:'M3 9l4 4 8-8', download:'M9 2v9M5 7l4 4 4-4M3 12v3h12v-3',
     sort:'M6 14V4m-3 3 3-3 3 3m3-3v10m-3-3 3 3 3-3',
-    copy:'M6 6h9v9H6zM3 12V3h9',
+    copy:'M7.5 6h6.25a1.75 1.75 0 0 1 1.75 1.75v6a1.75 1.75 0 0 1-1.75 1.75H7.5a1.75 1.75 0 0 1-1.75-1.75v-6A1.75 1.75 0 0 1 7.5 6ZM3 11.5a1.7 1.7 0 0 1-.5-1.25v-6A1.75 1.75 0 0 1 4.25 2.5h6A1.75 1.75 0 0 1 12 4',
+    eye:'M1.75 9C3.3 5.75 5.95 4.25 9 4.25S14.7 5.75 16.25 9C14.7 12.25 12.05 13.75 9 13.75S3.3 12.25 1.75 9ZM9 11.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z',
+    eyeOff:'M2.5 2.5l13 13M7.4 7.4a2.25 2.25 0 0 0 3.2 3.2M5.2 5.45C3.7 6.3 2.55 7.5 1.75 9c1.55 3.25 4.2 4.75 7.25 4.75 1.35 0 2.6-.3 3.7-.85M10.75 4.55c2.25.55 4.15 2.05 5.5 4.45-.55 1.15-1.25 2.1-2.1 2.85',
     refresh:'M2.65 8.15 A6.4 6.4 0 0 1 14.57 5.85 L15.1 6.8 M15.1 4.6 V6.8 H12.9 M15.35 9.85 A6.4 6.4 0 0 1 3.43 12.15 L2.9 11.2 M2.9 13.4 V11.2 H5.1',
     exportTray:'M9 11V2.5M5.5 6 9 2.5 12.5 6M2.5 10.5v3.75c0 .69.56 1.25 1.25 1.25h10.5c.69 0 1.25-.56 1.25-1.25V10.5',
     exchange:'M3 6h8M8 3l3 3-3 3M15 12H7M10 9l-3 3 3 3',
@@ -238,6 +240,12 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const status=quotaStatus(account);
     return `<span class="roster-quotas" style="--quota-count:${Math.max(1,windows.length)}" aria-label="${esc(status||(windows.length?'剩余额度':quotaPlaceholder(account)))}" ${status?`title="${esc(status)}"`:''}>${cells||`<span class="unavailable">${esc(quotaPlaceholder(account))}</span>`}</span>`;
   }
-  return {esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
+  function secretField(id,label,value='',autocomplete='off'){
+    const eye=actionButton({action:'transfer-eye',content:icon('eye'),label:'查看'+label,
+      size:'small',iconOnly:true,className:'tool transfer-eye',attrs:`data-target="${esc(id)}" aria-pressed="false"`});
+    return `<div class="transfer-entry"><input class="field" type="password" id="${esc(id)}" value="${esc(value)}"
+      aria-label="${esc(label)}" placeholder="${esc(label)}" autocomplete="${autocomplete}" spellcheck="false">${eye}</div>`;
+  }
+  return {secretField, esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
           notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planKey, planLabel, relayPlan, relayEligible, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

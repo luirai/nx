@@ -131,7 +131,11 @@ impl Watcher {
     }
 
     fn admit_fresh_zero(&mut self, store: &Store, now: i64) {
-        if self.cancelled.is_cancelled() || self.candidate_job.is_some() || self.plan.is_some() {
+        if self.cancelled.is_cancelled()
+            || self.candidate_job.is_some()
+            || self.plan.is_some()
+            || !self.cooled(Instant::now())
+        {
             return;
         }
         if let Some(proof) = self
@@ -337,13 +341,6 @@ struct FreshZero {
     observed_utc_ms: u128,
 }
 
-fn zero_windows(quota: &AccountQuota) -> impl Iterator<Item = &nx_vault::quota::QuotaWindow> {
-    [300.0, 10080.0]
-        .into_iter()
-        .filter_map(|duration| quota.quota_window(duration))
-        .filter(|window| window.used >= 100.0)
-}
-
 fn fresh_zero(value: &Json, email: &str, now: i64, credential: String) -> Option<FreshZero> {
     let round = value.int_at("quota_round").filter(|round| *round > 0)?;
     let stamp = value.int_at("fetched_at")?;
@@ -352,8 +349,7 @@ fn fresh_zero(value: &Json, email: &str, now: i64, credential: String) -> Option
     {
         return None;
     }
-    let source = source_quota(value, email, now)?;
-    zero_windows(&source).next()?;
+    let source = exhausted(value, email, now)?;
     Some(FreshZero {
         round,
         stamp,
@@ -380,6 +376,7 @@ fn zero_candidate_work(store: &Store, proof: &FreshZero, now: i64) -> Option<Can
         || !list.contains(from)
         || excluded.contains(from)
         || !proof.source.fresh_windows(now as f64, true)
+        || proof.source.relay_exhaustion().is_empty()
         || !(0..ADMIT_ZERO).contains(&now.saturating_sub(proof.stamp))
         || !list
             .iter()
@@ -925,8 +922,6 @@ fn prepare_candidates<H: HttpPort + Sync>(
         && source.paid_target(now as f64);
     let exhaustion = if balance {
         source.windows.clone()
-    } else if work.fresh_zero_round.is_some() {
-        zero_windows(&source).cloned().collect()
     } else {
         source.relay_exhaustion()
     };
@@ -1217,7 +1212,7 @@ impl Service {
                             && proof.source.fresh_windows(now as f64, true)
                     })
                 });
-                let cooled = p.fresh_zero_round.is_some() || w.cooled(Instant::now());
+                let cooled = w.cooled(Instant::now());
                 let no_desktop = p.fresh_zero_round.is_some()
                     && self
                         .ports
@@ -1521,15 +1516,20 @@ mod tests {
 
     #[test]
     fn preflight_preserves_pick_when_snapshot_is_locked_during_delivery() {
-        check_pending_pick(false);
+        check_pending_pick(None);
     }
 
     #[test]
     fn r6_unavailable_preflight_keeps_pick_without_a_candidate() {
-        check_pending_pick(true);
+        check_pending_pick(Some(false));
     }
 
-    fn check_pending_pick(unavailable: bool) {
+    #[test]
+    fn unified_timeout_preserves_manual_pick() {
+        check_pending_pick(Some(true));
+    }
+
+    fn check_pending_pick(timeout: Option<bool>) {
         use std::os::windows::fs::OpenOptionsExt;
         struct OnReply<F>(CandidateReply, F);
         impl<F: Fn()> HttpPort for OnReply<F> {
@@ -1586,10 +1586,13 @@ mod tests {
         });
         let cancel = CancelFlag::default();
         let mut cache = Candidates::new();
-        if unavailable {
-            struct Unavailable;
+        if let Some(timeout) = timeout {
+            struct Unavailable(bool);
             impl HttpPort for Unavailable {
                 fn send(&self, _: &HttpRequest) -> Result<HttpResponse, PortError> {
+                    if self.0 {
+                        return Err(PortError::Timeout);
+                    }
                     Ok(HttpResponse {
                         status: 503,
                         headers: vec![],
@@ -1598,7 +1601,8 @@ mod tests {
                 }
             }
             assert!(
-                prepare_candidates(&store, work(), &mut cache, &cancel, &Unavailable).is_none()
+                prepare_candidates(&store, work(), &mut cache, &cancel, &Unavailable(timeout))
+                    .is_none()
             );
             assert!(cache.is_empty());
             assert_eq!(policy(&store).unwrap().str_at("relay_pick"), Some(pick));
@@ -1615,6 +1619,12 @@ mod tests {
             RelaySnapshot::Ready(_)
         ));
         let state = nx_vault::settings::read_state(&store.state_path()).unwrap();
+        assert!(!super::super::operations::clear_invalid_relay_pick(
+            &store,
+            pick,
+            "preflight_failed"
+        ));
+        assert_eq!(policy(&store).unwrap().str_at("relay_pick"), Some(pick));
         assert_eq!(state.str_at("relay_pick_clear_reason"), None);
         assert_eq!(state.str_at("relay_pick"), Some(pick));
 
@@ -1684,7 +1694,7 @@ mod tests {
             let reset = now + 1800;
             let value = Json::parse(&format!(
                 r#"{{"email":"{active}","ok":true,"identity_verified":true,"plan":"plus","quota_round":7,
-                "fetched_at":{now},"windows":[{{"duration_mins":{duration},"used":100,"resets_at":{reset}}}]}}"#
+                "allowed":false,"fetched_at":{now},"windows":[{{"duration_mins":{duration},"used":100,"resets_at":{reset}}}]}}"#
             ))
             .unwrap();
             let http = quota_reply(standby, reset);
@@ -1772,7 +1782,7 @@ mod tests {
             (60, 100, false),
             (300, 99, false),
         ] {
-            let mut value = Json::parse(&format!(r#"{{"email":"active","ok":true,"identity_verified":true,"allowed":true,
+            let mut value = Json::parse(&format!(r#"{{"email":"active","ok":true,"identity_verified":true,"allowed":false,
                 "plan":"plus","quota_round":7,"fetched_at":1000,"windows":[{{"duration_mins":{duration},"used":{used},"resets_at":3000}}]}}"#)).unwrap();
             let proof = |value: &Json, name, now| fresh_zero(value, name, now, "credential".into());
             assert_eq!(proof(&value, "active", 1001).is_some(), expected);
@@ -1787,7 +1797,99 @@ mod tests {
     }
 
     #[test]
-    fn fresh_zero_candidate_admission_honors_roster_and_skips_switch_cooldown() {
+    fn allowed_or_credits_never_admits_fresh_zero() {
+        let root = std::env::temp_dir().join(format!("nx-zero-gates-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let active = "active@example.invalid";
+        let next = "next@example.invalid";
+        store.write_live_raw(auth(active).as_bytes()).unwrap();
+        store
+            .write_snapshot(active, auth(active).as_bytes())
+            .unwrap();
+        store.write_snapshot(next, auth(next).as_bytes()).unwrap();
+        nx_vault::accounts::write_accounts(store.order_path(), &[active.into(), next.into()])
+            .unwrap();
+        super::super::operations::update_state(&store, |state| {
+            state.set("settings", Json::object([("auto_relay", true.into())]));
+            Ok(())
+        })
+        .unwrap();
+        let now = SystemClock.now_unix();
+        let reset = now + 1800;
+        let mut value = Json::parse(&format!(
+            r#"{{"email":"{active}","ok":true,"identity_verified":true,"plan":"plus","quota_round":7,
+            "allowed":false,"fetched_at":{now},"windows":[{{"duration_mins":300,"used":100,"resets_at":{reset}}}]}}"#
+        )).unwrap();
+        let digest = credential_facts(store.auth_path()).unwrap().digest;
+        let proof = fresh_zero(&value, active, now, digest.clone()).unwrap();
+        let work = zero_candidate_work(&store, &proof, now).unwrap();
+        let mut service = Service::with_ports(Ports {
+            clock: Box::new(SystemClock),
+            process: Box::new(FakeProcess::new(false)),
+            ..Ports::headless()
+        })
+        .with_store(store.clone());
+        service.isolate_test_relay_watcher();
+        service.record_quota(&store, active, value.clone());
+        let watcher = service.auto_limit.as_mut().unwrap();
+        assert!(watcher.fresh_zero.is_some());
+        // Even a prepared plan must honor a switch that happened during preflight.
+        watcher.plan = prepare_candidates(
+            &store,
+            work,
+            &mut watcher.candidates,
+            &watcher.cancelled,
+            &quota_reply(next, reset),
+        );
+        assert!(watcher.plan.is_some());
+        watcher.schedule.due = Instant::now() + HOT;
+        watcher.schedule.scan_due = watcher.schedule.due;
+        service.note_relay_switch();
+        assert!(service.poll_limit());
+        assert_eq!(store.current_account().as_deref(), Some(active));
+        for (round, allowed, status, balance) in [
+            (8, true, "empty", 0),
+            (9, false, "available", 1),
+            (10, false, "unlimited", 0),
+        ] {
+            value.set("quota_round", Json::Int(round));
+            value.set("allowed", allowed.into());
+            value.set("credits_declared", true.into());
+            value.set(
+                "credit_info",
+                Json::object([("status", status.into()), ("balance", Json::Int(balance))]),
+            );
+            assert!(fresh_zero(&value, active, now, digest.clone()).is_none());
+            service.record_quota(&store, active, value.clone());
+            let watcher = service.auto_limit.as_mut().unwrap();
+            assert!(watcher.fresh_zero.is_none());
+            assert_eq!(watcher.last_zero_round, Some(round));
+            assert!(watcher.plan.is_none());
+            // Recheck work queued before the new allowance arrived.
+            let updated = FreshZero {
+                source: source_quota(&value, active, now).unwrap(),
+                credential: digest.clone(),
+                ..proof
+            };
+            assert!(zero_candidate_work(&store, &updated, now).is_none());
+            let mut work = zero_candidate_work(&store, &proof, now).unwrap();
+            work.source = Some(updated.source);
+            assert!(prepare_candidates(
+                &store,
+                work,
+                &mut watcher.candidates,
+                &watcher.cancelled,
+                &CandidateReply(Mutex::new(None))
+            )
+            .is_none());
+        }
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_zero_candidate_admission_honors_roster_and_switch_cooldown() {
         let root = std::env::temp_dir().join(format!("nx-zero-quota-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
@@ -1799,7 +1901,7 @@ mod tests {
         let digest = credential_facts(store.auth_path()).unwrap().digest;
         let value = Json::parse(&format!(
             r#"{{"email":"{email}","ok":true,"identity_verified":true,"plan":"plus","quota_round":7,
-            "fetched_at":1000,"windows":[{{"duration_mins":300,"used":100,"resets_at":3000}}]}}"#
+            "allowed":false,"fetched_at":1000,"windows":[{{"duration_mins":300,"used":100,"resets_at":3000}}]}}"#
         ))
         .unwrap();
         super::super::operations::update_state(&store, |state| {
@@ -1821,6 +1923,10 @@ mod tests {
         assert!(!watcher.cooled(instant + Duration::from_millis(29_999)));
         assert!(watcher.cooled(instant + Duration::from_secs(30)));
         watcher.fresh_zero = Some(proof);
+        watcher.admit_fresh_zero(&store, 1001);
+        assert!(watcher.queued.is_none());
+        assert!(watcher.last_admitted_round.is_none());
+        watcher.last_switch = Some(instant - COOLDOWN);
         watcher.admit_fresh_zero(&store, 1001);
         assert_eq!(watcher.queued.take().unwrap().fresh_zero_round, Some(7));
         watcher.admit_fresh_zero(&store, 1001);

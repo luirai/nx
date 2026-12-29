@@ -1198,6 +1198,7 @@ pub fn bridge_adapter_js() -> String {
         || ['backup_info','codex_capability','observe_update'].includes(method)
         || method === 'remote_connection' && args[0] === 'status';
       const dialog = ['backup_choose','backup_export','credential_import_choose','choose_program_folder',
+        'account_save_login','account_import_credential','authenticator_choose','mfa_choose',
         'account_export_credential','install_location'].includes(method)
         || method === 'export_diagnostics' && !args[0];
       const timeout = dialog ? 300000 : read ? 12000 : 90000;
@@ -1359,4 +1360,25 @@ pub fn self_check(bridge: &mut Bridge) -> Result<BridgeCheck, String> {
         implemented,
         unavailable,
     })
+}
+
+#[test]
+fn unified_native_dialog_timeout() {
+    let js = bridge_adapter_js();
+    let list = js
+        .split("const dialog = [")
+        .nth(1)
+        .unwrap()
+        .split("].includes(method)")
+        .next()
+        .unwrap();
+    for method in [
+        "account_save_login",
+        "account_import_credential",
+        "authenticator_choose",
+        "mfa_choose",
+    ] {
+        assert!(list.contains(method));
+    }
+    assert!(js.contains("dialog ? 300000"));
 }

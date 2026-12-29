@@ -89,7 +89,7 @@ async function api(path,data,signal){
 async function fetchApi(path,data,signal){
   if(relay){
     const epoch=generation, bound=session;
-    if(bound&&online&&['status','resume/toggle','auto-relay/toggle','notifications/toggle'].includes(path)){
+    if(bound&&online&&['status','resume/toggle','auto-relay/toggle','notifications/toggle','providers/refresh'].includes(path)){
       const local=directRequest(path,data,bound.csrf);
       if(local)return local;
     }
@@ -460,8 +460,9 @@ function connect(){
          last.hostInstanceId===m.status.hostInstanceId&&Array.isArray(last.accounts)){
         status({...m.status,accounts:last.accounts,accountsDeferred:false});
       }else{
+        const changed=last&&last.hostInstanceId!==m.status.hostInstanceId;
         const accepted=status(m.status);
-        if(accepted&&m.status.accountsDeferred&&$('#accountSheet').classList.contains('is-shown'))refreshStatus();
+        if(accepted&&m.status.accountsDeferred&&(changed||$('#accountSheet').classList.contains('is-shown')))refreshStatus();
       }
     }
     if(stopped){

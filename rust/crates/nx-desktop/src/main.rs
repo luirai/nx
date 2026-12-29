@@ -481,14 +481,6 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(maintenance_start(&args).unwrap_or(1) as u8);
     }
     crash_trace::install();
-    #[cfg(windows)]
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--elevated-input-helper")
-    {
-        let result = nx_win::in_process::input::elevation::run_helper(&args[1..]);
-        return std::process::ExitCode::from(u8::from(result.is_err()));
-    }
     let code = run(&args);
     if code != 0 {
         Failure::NonzeroExit.record();

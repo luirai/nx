@@ -378,10 +378,19 @@ impl<C: Counters> Client<C> {
             }
             let connection = channel.connection.as_ref();
             // Retry the exact unsent control message without advancing tx.
-            let status = channel.pending_status.take().or_else(|| {
-                let connection = connection?;
-                connection.pending_status().or_else(|| connection.pending_notification())
-            });
+            let status = channel
+                .pending_status
+                .take()
+                .filter(|msg| {
+                    msg.str_at("type") != Some("hostNotification")
+                        || connection.is_some_and(|c| !c.uses_notice_feed())
+                })
+                .or_else(|| {
+                    let connection = connection?;
+                    connection
+                        .pending_status()
+                        .or_else(|| connection.pending_notification())
+                });
             if let Some(status) = status {
                 let slot = self
                     .slots
@@ -485,7 +494,11 @@ impl<C: Counters> Client<C> {
             let live = channel.auth.live() && channel.fresh();
             if !live {
                 channel.auth.trace_close(
-                    if channel.auth.taken_over() { 4009 } else { 1008 },
+                    if channel.auth.taken_over() {
+                        4009
+                    } else {
+                        1008
+                    },
                     "relay_host",
                 );
                 if channel.control {
@@ -692,7 +705,10 @@ impl<C: Counters> Client<C> {
                 }
                 None
             }
-        } else if channel.control && channel.connection.is_some() && message.str_at("type") == Some("art") {
+        } else if channel.control
+            && channel.connection.is_some()
+            && message.str_at("type") == Some("art")
+        {
             channel.art.chunk(&message)
         } else if channel.control && message.str_at("type") == Some("windows") {
             let mut list = control_list(mobile, desktop, now, &channel.auth);
@@ -1295,6 +1311,8 @@ impl<C: Counters> Client<C> {
                 | "/v2/accounts/switch"
                 | "/v2/resume/toggle"
                 | "/v2/auto-relay/toggle"
+                | "/v2/notifications/query"
+                | "/v2/notifications/resolve"
                 | "/v2/notifications/toggle"
                 | "/v2/providers/refresh"
                 | crate::mobile_http::upload::PATH

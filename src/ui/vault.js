@@ -38,6 +38,7 @@ window.NXVault = (() => {
       row.querySelector('[data-code-copy]').disabled = true;
       return false;
     }
+    row.style.setProperty('--remaining',remain/30);
     label.textContent = remain + 's';
     label.classList.toggle('danger', remain <= 5);
     code.classList.toggle('danger', remain <= 5);
@@ -54,12 +55,8 @@ window.NXVault = (() => {
   }
 
   function editor(c) {
-    return `<label class="form-row vault-line credential-field" for="vault-password">
-      <span class="vault-label">密码</span>
-      <input class="field field--inline field--regular" id="vault-password" type="password"
-        value="${c.esc(c.ui.vaultEditor.password)}" placeholder="账号当前密码"
-        aria-describedby="credential-error" autocomplete="off" spellcheck="false">
-    </label>`;
+    return `<div class="form-row vault-line credential-field"><span class="vault-label">密码</span>
+      ${window.NXComponents.secretField('vault-password','账号当前密码',c.ui.vaultEditor.password)}</div>`;
   }
 
   function credentialDetails(c, account, manage=true, joined=false) {
@@ -90,10 +87,9 @@ window.NXVault = (() => {
         : pendingMark('vault-edit', '录入密码，补全登录资料', `data-email="${esc(account.email)}"`);
       const value = entry?.has_password
         ? `<div class="vault-value-slot${revealing ? ' is-revealed' : ''}">
-            <button type="button" class="vault-value control--embedded mono" data-action="vault-reveal"
-              data-email="${esc(account.email)}" aria-label="${revealing ? '隐藏密码' : '显示密码'}">
-              <strong>${esc(revealing ? ui.vaultReveal.value : '••••••••')}</strong>
-            </button></div>${edit}${copy('password')}`
+            <button type="button" class="vault-value control--embedded mono" data-action="vault-value-toggle"
+              data-email="${esc(account.email)}" aria-label="${revealing?'遮盖密码':'查看密码'}"><strong>${esc(revealing ? ui.vaultReveal.value : '••••••••')}</strong></button></div>
+          ${tool('vault-reveal',revealing?'eyeOff':'eye',revealing?'遮盖密码':'查看密码',`aria-pressed="${revealing}"`)}${edit}${copy('password')}`
         : manage ? edit : '<strong>未保存</strong>';
       password = `<div class="form-row vault-line"><span class="vault-label">密码</span>${value}</div>`;
     }
@@ -129,7 +125,7 @@ window.NXVault = (() => {
       <div class="form-row vault-line"><span class="vault-label">邮箱</span>
         <strong class="mono" title="${esc(account.email)}">${esc(account.email)}</strong>${copy('email')}</div>
       ${password}
-      <div class="form-row vault-line vault-verifier" ${live ? `data-code-expires-at="${esc(verifier.code_expires_at)}"` : ''}><span class="vault-label">2FA</span>
+      <div class="form-row vault-line vault-verifier" ${live ? `style="--remaining:${live.remain/30}" data-code-expires-at="${esc(verifier.code_expires_at)}"` : ''}><span class="vault-label">2FA</span>
         ${codeCell}${authenticator}</div>
       ${actions}${binding}</div>`;
   }

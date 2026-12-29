@@ -273,6 +273,25 @@ function appArtwork(name,url,className,fallback){
   return badge;
 }
 
+// All edges are in viewport CSS pixels. Use the narrowest chord touched
+// by the outline, including the expansion and the departing copy.
+export function pillInterval({left,right,center,top,height,panel,buttons}){
+  const inset=radius=>{
+    const dy=Math.max(0,radius-Math.max(0,top-panel.top));
+    return radius-Math.sqrt(Math.max(0,radius*radius-dy*dy));
+  };
+  if(panel&&top+height>panel.top&&top<panel.bottom){
+    left=Math.max(left,panel.left+inset(panel.start)+8);
+    right=Math.min(right,panel.right-inset(panel.end)-8);
+  }
+  for(const box of buttons){
+    if(top>=box.bottom+8||top+height<=box.top-8)continue;
+    if(box.left+box.right>2*center)right=Math.min(right,box.left-8);
+    else left=Math.max(left,box.right+8);
+  }
+  return {left,right,maxWidth:Math.floor(Math.max(0,Math.min(292,2*Math.min(center-left,right-center))))};
+}
+
 function dynamicPill(actor){
   const island=$('#island'),pill=$('#dynamicPill'),shape=$('#islandShape'),status=$('#pillStatus');
   const bar=$('#bar'),split=$('#split'),screen=$('#screen');
@@ -358,9 +377,32 @@ function dynamicPill(actor){
     const y=landing?(viewportOrientation()==='landscape'?bounds.top+12:$('#homeGrip').getBoundingClientRect().top+5):
       grip.height&&!wide?grip.top+grip.height/2-2:wide?$('#bar').getBoundingClientRect().top+8:bounds.top+12;
     island.style.setProperty('--island-x',center-page.left+'px');
-    const top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
+    let top=bounds===page?safeTop+8:Math.max(safeTop+8,Math.min(y-page.top,page.height-84));
+    const style=getComputedStyle(screen),margin=wide?44:28;
+    const panelNode=landing?home:!tray.hidden?tray:surface;
+    const rect=panelNode.getBoundingClientRect(),corners=getComputedStyle(panelNode,panelNode===bar?'::before':null);
+    const panel={left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,
+      start:parseFloat(corners.borderTopLeftRadius)||0,end:parseFloat(corners.borderTopRightRadius)||0};
+    const buttons=[];
+    for(const node of screen.querySelectorAll('.window-find,#bar > .icon-button,#refresh,.sh-head > .icon-button')){
+      if(!node.offsetWidth||node.closest('[inert]'))continue;
+      const buttonStyle=getComputedStyle(node);
+      if(buttonStyle.visibility==='hidden'||buttonStyle.pointerEvents==='none')continue;
+      const box=node.getBoundingClientRect();
+      if(box.width&&box.height)buttons.push(box);
+    }
+    const measure=()=>pillInterval({center,panel,buttons,top:page.top+top,height:64,
+      left:Math.max(bounds.left+margin,page.left+(parseFloat(style.getPropertyValue('--safe-start'))||0)+8),
+      right:Math.min(bounds.right-margin,page.right-(parseFloat(style.getPropertyValue('--safe-end'))||0)-8)});
+    let {maxWidth}=measure();
+    if(maxWidth<96){
+      top=Math.max(top,panel.top-page.top+Math.max(panel.start,panel.end)+8,
+        ...buttons.filter(b=>b.top<=page.top+top+64).map(b=>b.bottom-page.top+8));
+      maxWidth=measure().maxWidth;
+    }
+    if(panelNode.getAnimations().some(a=>a.playState==='running'))position();
     island.style.setProperty('--island-y',top+'px');
-    island.style.setProperty('--island-max',Math.max(0,Math.min(292,width-(wide?88:56)))+'px');
+    island.style.setProperty('--island-max',maxWidth+'px');
   }
   const rest={width:'23px',height:'5px',borderRadius:'999px'};
   const outline=(width,height,radius)=>({width:width+'px',height:height+'px',borderRadius:radius});
@@ -421,8 +463,8 @@ function dynamicPill(actor){
     }
     contentMotion?.cancel();reveal?.cancel();fit?.cancel();
     actor.patch({pill:true});
-    place(true);
     island.dataset.kind=next.kind;
+    place(true);
     bar.dispatchEvent(new Event('seamcancel'));
     const rich=next.kind==='host';
     const copy=rich?el('pill-copy'):el('pill-label',next.text,'span');
@@ -460,7 +502,7 @@ function dynamicPill(actor){
         // through expansion, slight overshoot, interruption and return.
         const frames=[
           {...(previous?initial:rest),easing:'cubic-bezier(.22,.85,.36,1)'},
-          {...outline(box.width*1.018,box.height*1.018,rich?'23px':radius),offset:.69,
+          {...outline(Math.min(box.width*1.018,parseFloat(island.style.getPropertyValue('--island-max'))),box.height*1.018,rich?'23px':radius),offset:.69,
             easing:'cubic-bezier(.34,0,.28,1)'},
           outline(box.width,box.height,radius)
         ];
@@ -486,7 +528,24 @@ function dynamicPill(actor){
     pill.tabIndex=passive?-1:0;
   }
   let deck=[];
+  const dot=document.createElement('span');
+  dot.className='grip-unread';
+  dot.setAttribute('aria-hidden','true');
+  function attachBadge(){
+    if(!deck.length){dot.remove();return}
+    const handle=screen.querySelector('.overlay-sheet.is-shown:not([inert]) > .sh-handle');
+    const anchor=screen.classList.contains('landing')?$('#homeGrip'):
+      handle&&handle.offsetHeight?handle:
+      !$('#ratioTools').hidden?island:split;
+    if(dot.parentElement!==anchor)anchor.append(dot);
+  }
+  const gripChanges=new MutationObserver(attachBadge);
+  for(const node of [screen,island,$('#ratioTools'),...screen.querySelectorAll('.overlay-sheet')])
+    gripChanges.observe(node,{attributes:true,attributeFilter:['class','hidden','inert','data-ratio']});
+  addEventListener('resize',attachBadge);
   function badge(){
+    dot.dataset.count=Math.min(2,deck.length);
+    attachBadge();
     for(const grip of [split,$('#homeGrip')]){
       if(deck.length)grip.dataset.unread=Math.min(2,deck.length);
       else delete grip.dataset.unread;
@@ -603,9 +662,13 @@ function dynamicPill(actor){
   addEventListener('resize',position);
   bar.addEventListener('seamlayout',position);
   island.addEventListener('searchchange',position);
-  new MutationObserver(position).observe(island,{attributeFilter:['class']});
+  new MutationObserver(position).observe(island,{attributeFilter:['class','data-ratio']});
+  new MutationObserver(position).observe(home,{attributeFilter:['class'],childList:true});
+  window.visualViewport?.addEventListener('resize',position);
+  document.fonts?.addEventListener('loadingdone',position);
+  resize?.observe(pill);
   new MutationObserver(position).observe(screen,{attributeFilter:['class','hidden']});
-  new MutationObserver(position).observe(tray,{attributeFilter:['class']});
+  new MutationObserver(position).observe(tray,{attributeFilter:['class','hidden','inert'],childList:true});
   document.addEventListener('fullscreenchange',position);
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden){for(const [key,entry] of entries)if(!entry.persistent)entries.delete(key);present()}
@@ -2182,13 +2245,6 @@ export function createSkyEngine(canvas, opts = {}) {
         }
       }
 
-      // Gentle viewport containment
-      const pad = 16;
-      if (f.x < pad) ax += (pad - f.x) * 2.2;
-      if (f.x > w - pad) ax -= (f.x - (w - pad)) * 2.2;
-      if (f.y < pad) ay += (pad - f.y) * 2.2;
-      if (f.y > h - pad) ay -= (f.y - (h - pad)) * 2.2;
-
       f.vx = (f.vx + ax * safeDt) * exp(-1.15 * safeDt);
       f.vy = (f.vy + ay * safeDt) * exp(-1.15 * safeDt);
       const speed = hypot(f.vx, f.vy);
@@ -2200,6 +2256,12 @@ export function createSkyEngine(canvas, opts = {}) {
 
       f.x += f.vx * safeDt;
       f.y += f.vy * safeDt;
+
+      // Wrap beyond the glow radius, preserving velocity and window collisions.
+      if (f.x < -12) f.x += w + 24;
+      if (f.x > w + 12) f.x -= w + 24;
+      if (f.y < -12) f.y += h + 24;
+      if (f.y > h + 12) f.y -= h + 24;
 
       // Hard safety projection outside solid window (guarantees crisp physical collision)
       const post = worldSDF(f.x, f.y, geom);
@@ -3641,7 +3703,8 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
   const isScreen=w=>w.kind?w.kind==='display':/^(整个桌面|屏幕)/.test(w.label);
-  const groupKey=w=>w.kind==='tray'?'tray':isScreen(w)?'display':w.appKey?'key:'+w.appKey:w.app?'app:'+w.app:w.iconPng?'icon:'+w.iconPng:'other';
+  // Artwork can arrive asynchronously. It is presentation data and must never change the identity of a metadata-less window group, otherwise a late icon replaces the carousel slide and resets the list scroll.
+  const groupKey=w=>w.kind==='tray'?'tray':isScreen(w)?'display':w.appKey?'key:'+w.appKey:w.app?'app:'+w.app:'other';
   const title=w=>isScreen(w)?(w.title||w.label||'整个桌面').replace(/^整个桌面 · /,'').split(' · ')[0]:w.title||w.label||w.app||'未命名窗口';
   function clear(){focusedKey=undefined}
   function enter(w,button){
@@ -3677,7 +3740,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     capsule?.setAttribute('aria-hidden',String(!open));
     search.inert=!open;
     search.tabIndex=open?0:-1;
-    if(open)island.dispatchEvent(new Event('searchchange'));
+    island.dispatchEvent(new Event('searchchange'));
   }
   search.inert=true;search.tabIndex=-1;
   if(searchClose)searchClose.onclick=()=>showSearch(false);
@@ -3776,7 +3839,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       const eligible=w=>w?.artId&&w.artRevision&&!native.has(artKey(w))&&!failed.has(artKey(w));
       const row=[rows.find(w=>w.id===current),...rows.filter(w=>w.kind==='tray'),...near.map(k=>rows.find(w=>groupKey(w)===k))].find(eligible);
       if(!row)return;
-      pull={artId:row.artId,revision:row.artRevision,key:artKey(row),offset:0,data:''};
+      pull={artId:row.artId,revision:row.artRevision,key:artKey(row),tray:row.kind==='tray',offset:0,data:''};
       nextChunk();
     },40);
   }
@@ -3800,7 +3863,8 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
        typeof m.data!=='string'||m.data.length!==4*Math.ceil(size/3))return abandon();
     job.total=m.total;job.data+=m.data;job.offset+=size;
     if(job.offset<job.total){job.timer=setTimeout(nextChunk,12);return}
-    if(![64,96,128,192,256].includes(iconEdge(job.data)))return abandon();
+    const edge=iconEdge(job.data);
+    if(!(job.tray&&edge===32)&&![64,96,128,192,256].includes(edge))return abandon();
     const image=await artwork(job.data,437000);
     if(job!==pull)return;
     if(!image)return abandon();
@@ -3890,6 +3954,16 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     motion(caption,[{opacity:.4,transform:'translateY(4px)'},{opacity:1,transform:'none'}],rowTiming.caption);
     motion(results,[{opacity:.2,transform:'translateY(7px)'},{opacity:1,transform:'none'}],rowTiming.results);
   }
+  function updateTitle(b,w,withIcons){
+    const name=b.querySelector('.target-name');
+    name.textContent=title(w);
+    if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
+    if(isScreen(w)){
+      const size=w.title?.match(/\d+ × \d+$/)?.[0];
+      b.querySelector('.resolution')?.remove();
+      if(size)name.after(el('resolution',size,'small'));
+    }
+  }
   function showRows(items,withIcons,animate=false){
     const content=document.createDocumentFragment();
     for(const w of items){
@@ -3902,13 +3976,8 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
         markArtwork(b,'window:'+w.id);
         b.append(identity(w));
       }
-      const name=el('target-name',title(w),'span');
-      if(withIcons&&w.app&&w.app!==title(w))name.append(el('window-title',w.app,'small'));
-      b.append(name);
-      if(isScreen(w)){
-        const size=w.title?.match(/\d+ × \d+$/)?.[0];
-        if(size)b.append(el('resolution',size,'small'));
-      }
+      b.append(el('target-name','','span'));
+      updateTitle(b,w,withIcons);
       b.append(icon(active?'check':'launch'));
       content.append(b);
     }
@@ -3925,11 +3994,15 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       results.scrollTop=0;
     }
   }
-  function matches(){
+  function matches(refresh=false){
     const query=search.value.trim().toLocaleLowerCase();
     const matchesRow=w=>[title(w),w.label,w.app,w.kind==='tray'?'托盘':'']
       .join(' ').toLocaleLowerCase().includes(query);
-    showRows(rows.filter(matchesRow),true);
+    const found=rows.filter(matchesRow);
+    if(refresh&&found.length===results.childElementCount&&found.every((w,i)=>results.children[i].dataset.target===w.id))return;
+    const top=refresh?results.scrollTop:0;
+    showRows(found,true);
+    results.scrollTop=top;
   }
   function film(){
     if(carousel?.busy)return;
@@ -3952,13 +4025,13 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       groups.get(key).items.push(w);
     }
     if(trayRows.length)groups.set('tray',{key:'tray',name:'托盘应用',items:trayRows});
-    const apps=[...groups.values()].sort((a,b)=>Number(a.key==='display')-Number(b.key==='display'));
-    if(!apps.length){wheel.hidden=caption.hidden=true;matches();return}
-    const count=apps.length;
-    const activeKey=groups.has(focusedKey)?focusedKey:apps[0].key;
+    const ordered=[...groups.values()].sort((a,b)=>Number(a.key==='display')-Number(b.key==='display'));
+    if(!ordered.length){wheel.hidden=caption.hidden=true;matches();return}
+    const count=ordered.length;
+    const activeKey=groups.has(focusedKey)?focusedKey:ordered[0].key;
     // With too few applications for continuous looping, give the first
     // application a visible neighbour on each side wherever possible.
-    if(count===3||count===4)apps.unshift(apps.pop());
+    const apps=count===3||count===4?[ordered.at(-1),...ordered.slice(0,-1)]:ordered;
     const initial=apps.findIndex(app=>app.key===activeKey);
     const slides=apps.map((app,i)=>{
       const slide=button('app-slide','',()=>{
@@ -3984,7 +4057,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       else tabStops();
       slides.forEach((item,i)=>item.setAttribute('aria-pressed',String(i===index)));
       caption.textContent=app.name;
-      showRows(app.items,app.key==='other'||app.key==='tray',animate);
+      showRows(rows.filter(w=>groupKey(w)===app.key),app.key==='other'||app.key==='tray',animate);
     }
     focusGroup(initial,false);
     if(count<2||(!landing&&tray.hidden)||!wheel.clientWidth)return;
@@ -4066,16 +4139,17 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       return old?.iconPngHd&&iconEdge(old.iconPngHd)>iconEdge(w.iconPngHd)?{...w,iconPngHd:old.iconPngHd}:w;
     });
     const sameRows=selected===current&&items.length===rows.length&&items.every((w,i)=>
-      ['id','kind','app','label','title','control','primary','iconDataUrl'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
-    const changedIcons=new Set(items.filter((w,i)=>!sameRows||w.iconPng!==rows[i].iconPng||
+      ['id','kind','app','control','primary'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
+    const titles=new Map(items.filter((w,i)=>sameRows&&(w.title!==rows[i].title||w.label!==rows[i].label)).map(w=>[w.id,w]));
+    const changedIcons=new Set(items.filter((w,i)=>!sameRows||w.iconDataUrl!==rows[i].iconDataUrl||w.iconPng!==rows[i].iconPng||
       w.iconPngHd!==rows[i].iconPngHd||w.artRevision!==rows[i].artRevision).map(groupKey));
-    const same=sameRows&&!changedIcons.size;
+    const same=sameRows&&!changedIcons.size&&!titles.size;
     rows=items;current=selected;
     mount(!current);
     const target=rows.find(w=>w.id===selected);
-    if(target&&(changed||!page.classList.contains('choosing')))focusedKey=groupKey(target);
-    if(!same){
-      const apps=$('#fullApps');
+    if(target&&(!sameRows||!focusedKey)&&(changed||!page.classList.contains('choosing')))focusedKey=groupKey(target);
+    const apps=$('#fullApps');
+    if(!sameRows){
       apps.replaceChildren(...rows.filter(w=>w.control!==false).map(w=>{
         const item=button('full-app','',()=>select(w.id,item.firstElementChild,'fullscreen'));
         item.dataset.target=w.id;
@@ -4093,9 +4167,20 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     ],'--dur-ui','--ease-spring');
     if(!sameRows||!results.childElementCount)film();
     else if(!same){
+      if(titles.size){
+        if(searchOpen()||wheel.hidden)matches(true);
+        for(const b of results.querySelectorAll('.win-row')){
+          const w=titles.get(b.dataset.target);
+          if(w)updateTitle(b,w,!!b.querySelector('.win-icon'));
+        }
+        for(const b of apps.children){
+          const w=titles.get(b.dataset.target);
+          if(w)b.setAttribute('aria-label',title(w));
+        }
+      }
       // Shell artwork may arrive after the first list. Preserve the live
       // carousel, scale and scroll position underneath a moving finger.
-      for(const badge of list.querySelectorAll('.win-icon[data-source]')){
+      for(const badge of document.querySelectorAll('#choices .win-icon[data-source],#fullApps .win-icon[data-source]')){
         const row=rows.find(w=>w.id===badge.dataset.source);
         if(!row||!changedIcons.has(groupKey(row)))continue;
         const replacement=identity(row);

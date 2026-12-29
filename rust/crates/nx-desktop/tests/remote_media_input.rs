@@ -379,8 +379,8 @@ fn pause_releases_every_held_input_and_retires_media() {
         vec![
             Event::Down(Held::Key(17)),
             Event::Down(Held::Mouse(0)),
-            Event::Up(Held::Key(17)),
             Event::Up(Held::Mouse(0)),
+            Event::Up(Held::Key(17)),
         ]
     );
 }
@@ -458,8 +458,8 @@ fn lock_pause_stop_and_identity_change_retire_live_control() {
             [
                 Event::Down(Held::Key(65)),
                 Event::Down(Held::Mouse(1)),
-                Event::Up(Held::Key(65)),
                 Event::Up(Held::Mouse(1)),
+                Event::Up(Held::Key(65)),
             ],
             "{reason}"
         );
@@ -846,7 +846,10 @@ fn ack_timeout_resumes_phone_frames_and_rejects_old_control() {
     let receipt = Json::parse_bytes(&control.packet().body).unwrap();
     let lease = receipt.str_at("leaseId").unwrap();
     let recovered = frames.packet();
-    assert_eq!(recovered.opcode, 2, "phone media resumes on the same carrier");
+    assert_eq!(
+        recovered.opcode, 2,
+        "phone media resumes on the same carrier"
+    );
     let recovered = phone_metadata(&recovered.body);
     assert_eq!(recovered.int_at("epoch"), Some(epoch));
     assert!(recovered.int_at("frameId").unwrap() > id);

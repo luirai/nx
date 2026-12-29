@@ -7,7 +7,7 @@
   text-align: left; font-size:var(--font-control); font-weight:inherit; line-height: 20px;
 }
 .status-bar > .icon { width: 16px; height: 16px; }
-.status-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-text { flex: 1; min-width: 0; overflow: hidden; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; white-space:normal; overflow-wrap:anywhere; }
 .status-bar.progress { color: var(--ink); }
 .status-bar.error,.status-bar.warning { color: var(--danger); }
 .status-bar.success { color: var(--ok); }
@@ -18,9 +18,9 @@
 }
 .sheet:has(.login-browser-menu:not([inert])) > .status-dock { visibility:hidden; }
 .status-notification { --status-radius:calc(var(--status-height) * var(--control-radius-ratio));
-  position:relative; height:var(--status-height); border-radius:var(--detail-row-radius,var(--status-radius));
+  position:relative; height:auto; border-radius:var(--detail-row-radius,var(--status-radius));
   pointer-events:auto; }
-.status-notification > .status-bar { height:calc(var(--status-height) - 2px); min-height:0; padding:6px 42px 6px 12px; border-radius:inherit; border:0; background:transparent; }
+.status-notification > .status-bar { height:auto; min-height:calc(var(--status-height) - 2px); padding:6px 42px 6px 12px; border-radius:inherit; border:0; background:transparent; }
 .status-notification:has(> .refresh-result) { height:auto; }
 .status-notification > .refresh-result { height:auto; min-height:calc(var(--status-height) - 2px); line-height:1.35; }
 .refresh-result > .status-text { white-space:normal; overflow-wrap:anywhere; }

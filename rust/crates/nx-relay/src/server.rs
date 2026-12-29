@@ -234,7 +234,48 @@ enum StreamKind {
     },
 }
 
+fn notification_read(path: &str) -> bool {
+    matches!(path, "v2/notifications/query" | "v2/notifications/resolve")
+}
+
+const HTTP_ROUTES: &[(&str, &str, usize)] = &[
+    ("POST", "v2/pair", 8232),
+    ("POST", "v2/ledger/query", 8232),
+    ("POST", "v2/accounts/switch", 8232),
+    ("POST", "v2/resume/toggle", 8232),
+    ("POST", "v2/auto-relay/toggle", 8232),
+    ("POST", "v2/notifications/toggle", 8232),
+    ("POST", "v2/notifications/query", 8232),
+    ("POST", "v2/notifications/resolve", 8232),
+    ("POST", "v2/providers/refresh", 8232),
+    ("POST", "v2/files/upload", 34816),
+    ("GET", "v2/session", 8232),
+    ("GET", "v2/status", 8232),
+    ("GET", "v2/windows", 8232),
+];
+const WS_ROUTES: &[&str] = &["v2/control", "v2/frames"];
+
+type Owner = [u8; 32];
+fn owner(id: &str, p: &str, cookie: &str) -> Owner {
+    crypto::sha256(format!("{id}{p}{cookie}").as_bytes())
+}
+#[derive(Default)]
+struct Issued(Vec<(Owner, i64)>);
+impl Issued {
+    fn remember(&mut self, tag: Owner, now: i64) {
+        self.0.retain(|(key, end)| *end > now && *key != tag);
+        if self.0.len() >= 1024 {
+            self.0.remove(0);
+        }
+        self.0.push((tag, now + 34_560_000_000));
+    }
+    fn contains(&self, tag: Owner, now: i64) -> bool {
+        self.0.iter().any(|(key, end)| *end > now && *key == tag)
+    }
+}
+
 struct Stream {
+    owner: Owner,
     p: String,
     path: String,
     name: String,
@@ -257,6 +298,7 @@ impl Stream {
 }
 
 struct Host {
+    echo: bool,
     ws: Arc<WsConn>,
     nonces: HashMap<String, i64>,
     slots: HashMap<String, i64>,
@@ -266,6 +308,7 @@ struct Host {
 }
 
 struct State {
+    issued: Issued,
     allowed: HashMap<String, Vec<u8>>,
     hosts: HashMap<String, Host>,
     attachments: HashMap<String, (String, u64)>,
@@ -400,6 +443,7 @@ impl Relay {
                 revoked: Vec::new(),
                 pending: 0,
                 requests: 0,
+                issued: Issued::default(),
                 videos: 0,
                 controls: 0,
                 next_ws_id: 0,
@@ -770,6 +814,12 @@ fn verify(
     let url = target_parts.next().unwrap_or("");
     let asset = target_parts.next().map(str::to_owned);
     let extra = target_parts.next();
+    let retry = !upgrade
+        && request.method == "GET"
+        && asset.as_deref() == Some("")
+        && extra.is_none()
+        && parse_slot_url(url).is_some_and(|(_, _, path)| path.is_empty());
+    let asset = if retry { None } else { asset };
     if !upgrade && request.method == "GET" && asset.is_none() && url == "/manifest.webmanifest" {
         return Ok(Some(Verified {
             manifest_entry: Some("/".to_owned()),
@@ -839,7 +889,12 @@ fn verify(
         // A newly registered slot proves this host is online. Without it an
         // absent registration can simply mean the host is still reconnecting.
         Some("expired")
-    } else if upgrade && matches!(path, "v2/control" | "v2/frames") {
+    } else if (upgrade && WS_ROUTES.contains(&path))
+        || (!upgrade
+            && request.method == "GET"
+            && path == "v2/session"
+            && request.header("x-nx-replacement-slot").is_none())
+    {
         Some(if host_id.is_some() {
             "host_reconnecting"
         } else {
@@ -871,6 +926,12 @@ fn verify(
     };
     if !cookie.is_empty() {
         decode_wire(cookie, Some(71))?;
+    }
+    if !upgrade
+        && matches!(authorization, Some("host_offline" | "host_reconnecting"))
+        && (cookie.is_empty() || !state.issued.contains(owner(id, p, cookie), now_ms))
+    {
+        return Ok(None);
     }
     if upgrade && authorization.is_some() && cookie.is_empty() {
         return Ok(None);
@@ -1148,7 +1209,8 @@ fn handle_http(
         Ok(Some(info)) => info,
         Ok(None) => {
             if request.method == "GET"
-                && parse_slot_url(&request.target).is_some_and(|(_, _, path)| path.is_empty())
+                && parse_slot_url(&request.target)
+                    .is_some_and(|(_, _, path)| matches!(path, "" | "?"))
             {
                 return HttpOutcome::Reply(mobile_entry(context, 503));
             }
@@ -1210,6 +1272,9 @@ fn handle_http(
         return HttpOutcome::Reply(Reply::bytes(200, body, content_type));
     }
     if let Some(authorization) = info.authorization {
+        if matches!(authorization, "host_offline" | "host_reconnecting") {
+            return HttpOutcome::Reply(Reply::unavailable(authorization));
+        }
         let mut reply = Reply::text(403, "", "text/plain");
         reply.authorization = Some(authorization);
         if info.path == "v2/session"
@@ -1225,36 +1290,17 @@ fn handle_http(
         return HttpOutcome::Reply(reply);
     }
     let post = request.method == "POST";
-    let route_ok = if post {
-        matches!(
-            info.path.as_str(),
-            "v2/pair"
-                | "v2/ledger/query"
-                | "v2/accounts/switch"
-                | "v2/resume/toggle"
-                | "v2/auto-relay/toggle"
-                | "v2/notifications/toggle"
-                | "v2/providers/refresh"
-                | "v2/files/upload"
-        )
-    } else if request.method == "GET" {
-        matches!(
-            info.path.as_str(),
-            "v2/session" | "v2/status" | "v2/windows"
-        )
-    } else {
-        false
+    let Some(&(_, _, body_limit)) = HTTP_ROUTES
+        .iter()
+        .find(|(method, path, _)| *method == request.method && *path == info.path)
+    else {
+        return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
     };
-    if !route_ok {
+    if notification_read(&info.path) && info.cookie.is_empty() {
         return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
     }
     let mut box_value = request.header("x-nx-box").map(str::to_owned);
     if post {
-        let body_limit = if info.path == "v2/files/upload" {
-            34 * 1024
-        } else {
-            12288
-        };
         let declared_length = request
             .header("content-length")
             .map(js_number)
@@ -1290,7 +1336,11 @@ fn handle_http(
     let Some(box_string) = box_value else {
         return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
     };
-    if crypto::base64url_decode(&box_string).is_none_or(|bytes| bytes.len() < 40) {
+    let size = crypto::base64url_decode(&box_string).map_or(0, |v| v.len());
+    if size > body_limit {
+        return HttpOutcome::Reply(Reply::text(413, "", "text/plain"));
+    }
+    if size < 40 {
         return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
     }
     let Some(host_id) = info.host_id.clone() else {
@@ -1311,6 +1361,9 @@ fn handle_http(
             return HttpOutcome::Reply(Reply::text(403, "", "text/plain"));
         };
         if host.http >= 8 || *requests >= 128 {
+            return HttpOutcome::Reply(Reply::unavailable("busy"));
+        }
+        if info.path == "v2/files/upload" && host.ws.queued_bytes() > 192 * 1024 {
             return HttpOutcome::Reply(Reply::offline());
         }
         if !host.ws.is_open() {
@@ -1326,6 +1379,7 @@ fn handle_http(
                 p: info.p.clone(),
                 path: info.path.clone(),
                 name: info.name.clone(),
+                owner: owner(&host_id, &info.p, &info.cookie),
                 kind: StreamKind::Http(slot.clone()),
                 deadline: Some(Instant::now() + Duration::from_secs(12)),
                 ready: false,
@@ -1407,19 +1461,33 @@ fn mobile_entry(context: &Context, status: u16) -> Reply {
     }
 }
 
+struct PendingUpgrade<'a>(Option<&'a Context>);
+
+impl Drop for PendingUpgrade<'_> {
+    fn drop(&mut self) {
+        if let Some(context) = self.0 {
+            let mut state = context.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending -= 1;
+        }
+    }
+}
+
 fn handle_upgrade(context: Arc<Context>, mut conn: Conn, request: Request, peer_ip: IpAddr) {
     let now_ms = current_ms();
-    let verified = {
-        let mut state = context
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        verify(&mut state, &context.config, &request, true, peer_ip, now_ms)
+    let mut pending = PendingUpgrade(None);
+    let info = {
+        let mut state = context.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(Some(info)) = verify(&mut state, &context.config, &request, true, peer_ip, now_ms)
+        else {
+            return;
+        };
+        if info.internal {
+            state.pending += 1;
+            pending.0 = Some(&context);
+        }
+        info
     };
-    let Ok(Some(info)) = verified else {
-        return;
-    };
-    if !info.internal && !matches!(info.path.as_str(), "v2/control" | "v2/frames") {
+    if !info.internal && !WS_ROUTES.contains(&info.path.as_str()) {
         return;
     }
     let handshake_ok = request.method == "GET"
@@ -1470,8 +1538,14 @@ fn handle_upgrade(context: Arc<Context>, mut conn: Conn, request: Request, peer_
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if info.internal {
+            ws.begin_auth(Instant::now() + Duration::from_secs(3));
+        }
         state.peers.insert(ws_id, ws.clone());
+        // The registered peer now releases the slot via finish_auth_pending.
+        pending.0 = None;
     }
+    drop(pending);
     let input = ws::Input::new(reader_stream, leftover);
     if info.internal {
         let target = request.target.clone();
@@ -1479,6 +1553,71 @@ fn handle_upgrade(context: Arc<Context>, mut conn: Conn, request: Request, peer_
     } else {
         run_mobile(context, ws, input, info, ws_id);
     }
+}
+
+fn register_host(
+    context: &Context,
+    ws: &Arc<WsConn>,
+    key: &str,
+    id: &str,
+    secret: &[u8],
+    echo: bool,
+) -> Result<(), u16> {
+    let hash = crypto::sha256(secret);
+    let mut state = context.state.lock().unwrap_or_else(|e| e.into_inner());
+    let authorized = |state: &State| {
+        let sum = state.allowed.get(id);
+        crypto::constant_time_eq(&hash, sum.map(Vec::as_slice).unwrap_or(&[0; 32])) && sum.is_some()
+    };
+    if !authorized(&state) {
+        return Err(1008);
+    }
+    if let Some(bucket) = state.rates.get_mut(&format!("login{key}")) {
+        bucket.left = 5.0f64.min(bucket.left + 1.0);
+    }
+    let old = state.hosts.get(id).map(|host| host.ws.clone());
+    if let Some(previous) = &old {
+        drop(state);
+        if previous.probe_live(ws) {
+            return Err(1013);
+        }
+        state = context.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A registry reload or a competing takeover may have won during the probe.
+        if !authorized(&state) {
+            return Err(1008);
+        }
+        if !ws.is_open()
+            || state
+                .hosts
+                .get(id)
+                .is_some_and(|host| host.ws.id != previous.id)
+        {
+            return Err(1013);
+        }
+        if let Some(host) = state.hosts.remove(id) {
+            cleanup_host(&mut state, host);
+        }
+    }
+    if state.hosts.len() >= 16 {
+        return Err(1013);
+    }
+    state.hosts.insert(
+        id.to_owned(),
+        Host {
+            ws: ws.clone(),
+            echo,
+            nonces: HashMap::new(),
+            slots: HashMap::new(),
+            streams: BTreeMap::new(),
+            http: 0,
+            video: false,
+        },
+    );
+    drop(state);
+    if let Some(superseded) = old {
+        superseded.terminate();
+    }
+    Ok(())
 }
 
 fn run_internal(
@@ -1497,22 +1636,14 @@ fn run_internal(
     let mut fragments = FragState::default();
     let mut host_id: Option<String> = None;
     let mut attachment: Option<(String, u64)> = None;
-    {
-        let mut state = context
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.pending += 1;
-    }
-    ws.begin_auth(Instant::now() + Duration::from_secs(3));
     let mut first_message: Option<(bool, Vec<u8>)> = None;
     loop {
         match input.read_event(max_payload, &mut fragments) {
             Ok(Some(Event::Ping(payload))) => {
                 ws.send_pong(&payload);
             }
-            Ok(Some(Event::Pong(_))) => {
-                ws.mark_alive(current_ms() as u64);
+            Ok(Some(Event::Pong(payload))) => {
+                ws.receive_pong(&payload);
             }
             Ok(Some(Event::Close(payload))) => {
                 ws.echo_close(&payload);
@@ -1542,6 +1673,7 @@ fn run_internal(
                 .unwrap_or_else(|error| error.into_inner());
             state.pending = state.pending.saturating_sub(1);
         }
+        let mut echo = false;
         let mut close_code: Option<u16> = None;
         if !binary || data.len() >= 256 {
             close_code = Some(1008);
@@ -1583,51 +1715,28 @@ fn run_internal(
                             close_code = Some(1008);
                         }
                     } else {
-                        let parsed = (|| -> Result<(String, Vec<u8>), ()> {
+                        let parsed = (|| -> Result<(String, Vec<u8>, bool), ()> {
                             if items.first().and_then(Json::as_str) != Some("auth") {
                                 return Err(());
                             }
                             let id = items.get(1).and_then(Json::as_str).ok_or(())?;
                             decode_wire(id, Some(16)).map_err(|_| ())?;
                             let secret = json_bytes(items.get(2), Some(32)).map_err(|_| ())?;
-                            Ok((id.to_owned(), secret))
+                            Ok((
+                                id.to_owned(),
+                                secret,
+                                items.get(3).and_then(Json::as_str) == Some("echo-v1"),
+                            ))
                         })();
                         match parsed {
                             Err(()) => close_code = Some(1008),
-                            Ok((id, secret)) => {
-                                let hash = crypto::sha256(&secret);
-                                let mut state = context
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
-                                let (sum, present) = match state.allowed.get(&id) {
-                                    Some(sum) => (sum.clone(), true),
-                                    None => (vec![0u8; 32], false),
-                                };
-                                let equal = crypto::constant_time_eq(&hash, &sum);
-                                if !(equal && present) {
-                                    close_code = Some(1008);
-                                } else {
-                                    let login_key = format!("login{key}");
-                                    if let Some(bucket) = state.rates.get_mut(&login_key) {
-                                        bucket.left = 5.0f64.min(bucket.left + 1.0);
-                                    }
-                                    if state.hosts.contains_key(&id) || state.hosts.len() >= 16 {
-                                        close_code = Some(1013);
-                                    } else {
-                                        state.hosts.insert(
-                                            id.clone(),
-                                            Host {
-                                                ws: ws.clone(),
-                                                nonces: HashMap::new(),
-                                                slots: HashMap::new(),
-                                                streams: BTreeMap::new(),
-                                                http: 0,
-                                                video: false,
-                                            },
-                                        );
+                            Ok((id, secret, capability)) => {
+                                match register_host(&context, &ws, key, &id, &secret, capability) {
+                                    Ok(()) => {
                                         host_id = Some(id);
+                                        echo = capability;
                                     }
+                                    Err(code) => close_code = Some(code),
                                 }
                             }
                         }
@@ -1646,13 +1755,16 @@ fn run_internal(
                     Json::from(crypto::random_base64url(16)),
                 ],
             );
+            if echo {
+                record_values(&ws, vec![Json::from("echo-v1")]);
+            }
             loop {
                 match input.read_event(131_072, &mut fragments) {
                     Ok(Some(Event::Ping(payload))) => {
                         ws.send_pong(&payload);
                     }
-                    Ok(Some(Event::Pong(_))) => {
-                        ws.mark_alive(current_ms() as u64);
+                    Ok(Some(Event::Pong(payload))) => {
+                        ws.receive_pong(&payload);
                     }
                     Ok(Some(Event::Close(payload))) => {
                         ws.echo_close(&payload);
@@ -1693,8 +1805,8 @@ fn run_internal(
                     Ok(Some(Event::Ping(payload))) => {
                         ws.send_pong(&payload);
                     }
-                    Ok(Some(Event::Pong(_))) => {
-                        ws.mark_alive(current_ms() as u64);
+                    Ok(Some(Event::Pong(payload))) => {
+                        ws.receive_pong(&payload);
                     }
                     Ok(Some(Event::Close(payload))) => {
                         ws.echo_close(&payload);
@@ -1767,14 +1879,6 @@ fn mobile_attach(
     info: &Verified,
     ws: &Arc<WsConn>,
 ) -> Result<(String, u64, bool), (u16, &'static str)> {
-    let State {
-        hosts,
-        attachments,
-        videos,
-        controls,
-        next_stream_id,
-        ..
-    } = state;
     let frames = info.path == "v2/frames";
     if let Some(reason) = info.authorization {
         return Err((1013, reason));
@@ -1783,6 +1887,35 @@ fn mobile_attach(
     if info.cookie.is_empty() {
         return Err((1008, "authorization_required"));
     }
+    let tag = owner(&host_id, &info.p, &info.cookie);
+    if frames {
+        let host = state
+            .hosts
+            .get(&host_id)
+            .ok_or((1013, "host_reconnecting"))?;
+        if !host
+            .streams
+            .values()
+            .any(|s| s.owner == tag && s.ready && matches!(s.kind, StreamKind::Control { .. }))
+        {
+            return Err((1013, "control_unavailable"));
+        }
+        if let Some((&old, _)) = host
+            .streams
+            .iter()
+            .find(|(_, s)| s.owner == tag && s.has_token())
+        {
+            finish_stream(state, &host_id, old, true);
+        }
+    }
+    let State {
+        hosts,
+        attachments,
+        videos,
+        controls,
+        next_stream_id,
+        ..
+    } = state;
     let host = hosts.get_mut(&host_id).ok_or((1013, "host_reconnecting"))?;
     if !host.ws.is_open() {
         return Err((1013, "host_reconnecting"));
@@ -1848,6 +1981,7 @@ fn mobile_attach(
             p: info.p.clone(),
             path: info.path.clone(),
             name: info.name.clone(),
+            owner: tag,
             kind,
             deadline: Some(deadline),
             ready: false,
@@ -1981,8 +2115,8 @@ fn run_mobile(
             Ok(Some(Event::Ping(payload))) => {
                 ws.send_pong(&payload);
             }
-            Ok(Some(Event::Pong(_))) => {
-                ws.mark_alive(current_ms() as u64);
+            Ok(Some(Event::Pong(payload))) => {
+                ws.receive_pong(&payload);
             }
             Ok(Some(Event::Close(payload))) => {
                 ws.echo_close(&payload);
@@ -2061,6 +2195,11 @@ fn host_message(
     ws: &Arc<WsConn>,
     payload: &[u8],
 ) -> Result<(), ()> {
+    let host = state
+        .hosts
+        .get(host_id)
+        .filter(|host| host.ws.id == ws.id)
+        .ok_or(())?;
     let parsed = Json::parse_lossy(payload).map_err(|_| ())?;
     let arr = match &parsed {
         Json::Array(items) => items,
@@ -2068,6 +2207,18 @@ fn host_message(
     };
     let op = arr.first().and_then(Json::as_str);
     match op {
+        Some("echo") => {
+            if host.echo {
+                if payload.len() >= 256 {
+                    return Err(());
+                }
+                let nonce = arr.get(1).and_then(Json::as_str).ok_or(())?;
+                decode_wire(nonce, Some(16)).map_err(|_| ())?;
+                ws.verified_echo();
+                record_values(ws, vec![Json::from("echoed"), Json::from(nonce)]);
+            }
+            return Ok(());
+        }
         Some("turn") => {
             let id_json = arr.get(1).cloned().unwrap_or(Json::Null);
             let pair = (|| -> Result<Vec<Json>, CheckError> {
@@ -2201,6 +2352,9 @@ fn host_message(
                     .iter()
                     .copied()
                     .find(|value| f64::from(*value) == status_value)
+                    .filter(|value| {
+                        !notification_read(&path) || matches!(value, 200 | 400 | 403 | 409 | 503)
+                    })
                     .ok_or(())?;
                 let data = json_bytes(arr.get(3), None).map_err(|_| ())?;
                 if data.len() > 32768 {
@@ -2216,6 +2370,9 @@ fn host_message(
                     }
                     Some(Json::Str(value)) if path == "v2/pair" && status == 200 => {
                         decode_wire(value, Some(71)).map_err(|_| ())?;
+                        state
+                            .issued
+                            .remember(owner(host_id, &slot_name, value), current_ms());
                         set_cookie = Some(session_cookie(
                             &name,
                             &format!("{slot_name}.{value}"),
@@ -2233,6 +2390,7 @@ fn host_message(
                     content_type: "application/octet-stream",
                     set_cookie,
                     immutable: false,
+                    status_header: None,
                     authorization: None,
                 });
                 finish_stream(state, host_id, stream_id, false);
@@ -2255,6 +2413,9 @@ fn host_message(
                 }
                 stream.deadline = None;
                 stream.ready = true;
+                if !is_frames {
+                    state.issued.remember(stream.owner, current_ms());
+                }
             } else {
                 let limit = if is_frames { 262_144 } else { 32_768 };
                 if value.len() > limit {
@@ -2313,6 +2474,7 @@ fn issue_turn(config: &Config) -> Vec<Json> {
 }
 
 fn ticker_loop(context: Arc<Context>, shutdown: Arc<AtomicBool>) {
+    let mut next_ping = Instant::now() + Duration::from_secs(5);
     let mut next_housekeeping = Instant::now() + Duration::from_secs(2);
     while !shutdown.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -2378,16 +2540,20 @@ fn ticker_loop(context: Arc<Context>, shutdown: Arc<AtomicBool>) {
                 for (host_id, slot) in expired_slots {
                     unbind(&mut state, &host_id, &slot);
                 }
+            }
+            if now >= next_ping {
+                next_ping = now + Duration::from_secs(5);
+                let now_ms = current_ms();
                 let peers: Vec<(Arc<WsConn>, bool)> = state
                     .peers
                     .values()
-                    .map(|ws| (ws.clone(), ws.alive_expired(now_ms as u64, 5500)))
+                    .map(|ws| (ws.clone(), ws.alive_expired(now_ms as u64, 15_000)))
                     .collect();
                 for (ws, expired) in peers {
                     if expired {
                         ws.terminate();
                     } else if ws.is_open() {
-                        ws.send_ping();
+                        ws.challenge(None);
                     }
                 }
             }
@@ -2459,4 +2625,65 @@ pub fn install_sighup() -> Result<(), String> {
 #[cfg(not(unix))]
 pub fn install_sighup() -> Result<(), String> {
     Ok(())
+}
+
+#[test]
+fn relay_routes_contract_parity() {
+    let c = Json::parse(include_str!("../../../../contracts/routes.json")).unwrap();
+    let list = |key| c.get(key).unwrap().as_array().unwrap();
+    let mut actual = HTTP_ROUTES.to_vec();
+    let mut expected: Vec<_> = list("http")
+        .iter()
+        .map(|r| {
+            let limit = r
+                .get("maxRelayEnvelopeBytes")
+                .unwrap()
+                .as_integer()
+                .unwrap();
+            if let Some(n) = r.get("maxRelayHttpBytes") {
+                assert_eq!(
+                    n.as_integer(),
+                    Some(if r.get("method").and_then(Json::as_str) == Some("GET") {
+                        0
+                    } else {
+                        limit
+                    })
+                );
+            }
+            (
+                r.get("method").unwrap().as_str().unwrap(),
+                r.get("path").unwrap().as_str().unwrap(),
+                limit as usize,
+            )
+        })
+        .collect();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    let mut ws: Vec<_> = list("ws")
+        .iter()
+        .map(|r| r.get("path").unwrap().as_str().unwrap())
+        .collect();
+    ws.sort();
+    assert_eq!(ws, WS_ROUTES);
+    let statuses: Vec<_> = c
+        .get("relay")
+        .unwrap()
+        .get("allowedResultStatus")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_integer().unwrap())
+        .collect();
+    assert_eq!(statuses, ALLOWED_RESULT_STATUS.map(i64::from));
+}
+#[test]
+fn issued_sessions_are_slot_bound_and_expire() {
+    let mut issued = Issued::default();
+    let tag = owner("h", "p", "c");
+    issued.remember(tag, 10);
+    assert!(issued.contains(tag, 11));
+    assert!(!issued.contains(owner("h", "q", "c"), 11));
+    assert!(!issued.contains(tag, 34_560_000_010));
 }

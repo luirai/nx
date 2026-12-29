@@ -449,6 +449,8 @@ pub struct Service {
     auto_path: bool,
     mobile_enabled: bool,
     remote_continuity: Arc<crate::remote_continuity::Continuity>,
+    notice_hub: crate::remote_notices::SharedHub,
+    notice_read: Option<crate::remote_notices::PendingRead>,
     mobile_started: bool,
     mobile_retry_at: Option<std::time::Instant>,
     mobile_load_retry: Option<std::time::Instant>,
@@ -782,11 +784,18 @@ impl crate::mobile_http::Desktop for Service {
         if self.remote_input_gate().is_err() || self.quitting {
             return None;
         }
-        // The phone cannot change app lists, tray access or elevation.
+        // The phone cannot change app lists or tray access.
         let mut settings = self.remote_continuity.settings();
         settings.notifications = enabled;
         if !settings.save(self.store.as_ref()?) {
             return None;
+        }
+        if let Ok(mut hub) = self.notice_hub.lock() {
+            hub.configure(
+                enabled,
+                settings.notification_apps.clone(),
+                crate::mobile_http::notice_now(),
+            );
         }
         self.remote_continuity.replace(settings);
         Some(self.remote_continuity.settings().notifications)
@@ -831,6 +840,8 @@ impl Service {
             auto_path: true,
             mobile_enabled: false,
             remote_continuity: Arc::default(),
+            notice_hub: Default::default(),
+            notice_read: None,
             mobile_started: false,
             mobile_retry_at: None,
             mobile_load_retry: None,
@@ -1398,7 +1409,6 @@ impl Service {
             ("auto_relay", Json::Bool(auto_relay)),
             ("task_continuation", Json::Bool(task_continuation)),
             ("monitor", self.monitor_health()),
-            ("events", Json::Array(Vec::new())),
             ("accounts", Json::Array(Vec::new())),
         ]);
         let text = report
@@ -1994,6 +2004,7 @@ impl Service {
             }
             let key = crate::relay_client::entropy::<32>().ok()?;
             let mut mobile = crate::mobile_http::Mobile::new(key);
+            mobile.notice_hub = self.notice_hub.clone();
             mobile.enforce_screen_gate();
             #[cfg(windows)]
             mobile.set_media(
@@ -2280,6 +2291,59 @@ impl Service {
         }
     }
 
+    fn poll_notice_feed(&mut self, mobile: &crate::mobile_http::Mobile, unlocked: bool) {
+        let now = crate::mobile_http::notice_now();
+        let settings = self.remote_continuity.settings();
+        let enabled = unlocked && mobile.enabled && settings.notifications;
+        let Ok(mut hub) = self.notice_hub.lock() else {
+            return;
+        };
+        hub.configure(enabled, settings.notification_apps, now);
+        if self
+            .notice_read
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+        {
+            return;
+        }
+        let ready = self.notice_read.take().and_then(|job| job.join().ok());
+        let Some((after, apps)) = hub.poll_request(now) else {
+            return;
+        };
+        drop(hub);
+        let media = mobile.media();
+        if let Some((rows, visible)) = ready {
+            let watching = media.as_ref().and_then(|m| m.watching());
+            if let Ok(mut hub) = self.notice_hub.lock() {
+                hub.tick_watching(
+                    now,
+                    &visible,
+                    |scope| {
+                        watching
+                            .as_ref()
+                            .filter(|(owner, _)| owner == &scope.device)
+                            .map(|(_, id)| *id)
+                    },
+                    |_, _| rows,
+                );
+            }
+            return;
+        }
+        // Never block control or frame polling on the Windows notification DB.
+        self.notice_read = std::thread::Builder::new()
+            .name("nx-notice-feed".into())
+            .spawn(move || {
+                let rows = crate::remote_continuity::notice_metadata(after, &apps);
+                let visible = if rows.is_empty() {
+                    vec![]
+                } else {
+                    media.map_or_else(Vec::new, |m| m.notice_windows())
+                };
+                (rows, visible)
+            })
+            .ok();
+    }
+
     /// Drain the bounded listener queue and relay link on the service's
     /// owning thread. Safe to call from a background poll before any bridge
     /// dispatch has initialized the mobile state.
@@ -2332,6 +2396,7 @@ impl Service {
             .is_some_and(|previous| previous != identity.as_deref().unwrap_or(""));
         self.mobile_identity = Some(identity.clone().unwrap_or_default());
         mobile.observe(identity.as_deref().unwrap_or_default(), now);
+        self.poll_notice_feed(&mobile, unlocked);
         if !unlocked {
             if can_control && !identity_changed {
                 mobile.protect_control();
@@ -3071,19 +3136,6 @@ impl Service {
                 "continuitySettings",
                 self.remote_continuity.settings().json(),
             ),
-            (
-                "elevationState",
-                Json::from({
-                    #[cfg(windows)]
-                    {
-                        self.remote_continuity.elevation.status()
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        "idle"
-                    }
-                }),
-            ),
         ])
     }
 
@@ -3199,23 +3251,31 @@ impl Service {
     }
 
     pub fn backup_select_bytes(&mut self, raw: Vec<u8>, name: &str) -> Json {
-        match self.backup.select_bytes(raw, name) {
-            Ok(()) => Json::object([
-                ("ok", Json::Bool(true)),
-                ("filename", Json::from(self.backup.name().to_owned())),
-            ]),
-            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
-        }
+        let result = self.backup.select_bytes(raw, name);
+        self.backup_selection(result)
     }
 
     pub fn backup_select_path(&mut self, path: &std::path::Path) -> Json {
-        match self.backup.select_path(path) {
-            Ok(()) => Json::object([
-                ("ok", Json::Bool(true)),
-                ("filename", Json::from(self.backup.name().to_owned())),
-            ]),
-            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+        let result = self.backup.select_path(path);
+        self.backup_selection(result)
+    }
+
+    fn backup_selection(&self, result: crate::vault_store::Result<()>) -> Json {
+        if let Err(error) = result {
+            return Json::object([("ok", false.into()), ("error", error.0.into())]);
         }
+        let mut response = if self.backup.unlocked() {
+            let Some(store) = self.store.as_ref() else {
+                return Self::vault_unavailable();
+            };
+            let mut preview = self.backup.preview(store);
+            preview.set("mode", "plaintext".into());
+            preview
+        } else {
+            Json::object([("ok", true.into())])
+        };
+        response.set("filename", self.backup.name().into());
+        response
     }
 
     fn backup_info(&self) -> Json {
@@ -3269,7 +3329,12 @@ impl Service {
             ]);
         };
         let password = args.get(1).and_then(Json::as_str).unwrap_or("");
-        let paths = match self.choose_native_paths("backup", "nx.nxbackup") {
+        let picker = match BackupSession::plaintext(options, password) {
+            Ok(true) => ("credential", "nx.json"),
+            Ok(false) => ("backup", "nx.nxbackup"),
+            Err(error) => return Json::object([("ok", false.into()), ("error", error.0.into())]),
+        };
+        let paths = match self.choose_native_paths(picker.0, picker.1) {
             Ok(paths) => paths,
             Err(error) => return error_result(error),
         };
@@ -6422,7 +6487,7 @@ mod shutdown_tests {
                 std::io::ErrorKind::PermissionDenied
             );
             assert!(cleaned && paused);
-            assert_eq!(releases, [Held::Key(17), Held::Mouse(0)]);
+            assert_eq!(releases, [Held::Mouse(0), Held::Key(17)]);
             assert!(queued
                 .write(|| panic!("queued media wrote after quit"))
                 .is_err());

@@ -42,7 +42,7 @@ window.NXDataDemo=(()=>{
     if(flow==='export-long'){state.openAccounts=true;c.ui.disclosures.add('transfer-accounts');}
     if(flow==='export-done')state.exportCount=state.selected.size;
     if(flow.startsWith('import-')){
-      state.file=filename();state.importStage=flow.slice(7);
+      state.file=filename();state.importStage=['import-plaintext','import-json'].includes(flow)?'choose':flow.slice(7);
       if(flow==='import-long'){
         const sample=fixture(c),template=sample.at(-1);
         state.loadedAccounts=sample.concat(Array.from({length:9},(_,i)=>({...copy(template),email:`import-${i+1}@example.com`,alias:`备份账号 ${i+6}`,identity_key:`import-${i+1}`,duplicate:false})));
@@ -85,7 +85,14 @@ window.NXDataDemo=(()=>{
     const c=context;
     if(method==='backup_clear')return {ok:true};
     if(method==='backup_info')return {ok:true,archived_count:archivedAccounts.length,archived_accounts:archivedAccounts};
-    if(method==='backup_choose')return {ok:true,filename:filename()};
+    if(method==='backup_choose'){
+      if(flow==='import-plaintext'||flow==='import-json'){
+        const credential=flow==='import-json';
+        return {ok:true,filename:'nx.json',mode:credential?'credential_json':'plaintext',
+          accounts:fixture(c).slice(0,credential?1:5),usage:!credential,preferences:!credential};
+      }
+      return {ok:true,mode:'encrypted',filename:filename()};
+    }
     if(method==='backup_unlock')return args[0]==='nx-demo-2026'?{ok:true,accounts:fixture(c),usage:true,preferences:true}:{ok:false,error:'密码不正确，请重新输入。'};
     if(method==='credential_import_clear')return {ok:true};
     if(method==='credential_import_choose'){
@@ -128,7 +135,7 @@ window.NXDataDemo=(()=>{
       window.NXDemo.importAccount({email:payload.email},entry);
       return {ok:true,password:!!password,secret:!!secret};
     }
-    if(method==='backup_export')return {ok:true,filename:filename(),count:args[0].accounts.length+args[0].archived.length};
+    if(method==='backup_export')return {ok:true,filename:args[0].format==='plaintext'?'nx.json':filename(),count:args[0].accounts.length+args[0].archived.length};
     if(method==='uninstall_app')return {ok:true};
     if(method==='backup_import'){
       const options=args[0],rows=fixture(c).filter(a=>options.accounts.includes(a.email));

@@ -925,6 +925,39 @@ fn slot_cap_allows_ten_and_rejects_eleventh_cleanly() {
 }
 
 #[test]
+fn concurrent_internal_upgrades_admit_only_16_pending_peers() {
+    let fixture = Fixture::new("pending-limit", None);
+    let addr = fixture.addr;
+    let start = std::sync::Barrier::new(32);
+    let results = thread::scope(|scope| {
+        let workers: Vec<_> = (0..32)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    WsClient::connect(
+                        addr,
+                        "/_relay/frames",
+                        Some(ORIGIN_HOST),
+                        None,
+                        None,
+                        Some("nx.relay.v1"),
+                    )
+                })
+            })
+            .collect();
+        // Keep successful sockets unauthenticated until every attempt finishes.
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 16);
+    for error in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert_eq!(error, "closed during handshake");
+    }
+}
+
+#[test]
 fn rate_limit_returns_429_caps_and_path_traversal_rejected() {
     let fixture = Fixture::new("limits", None);
     let mut stream = TcpStream::connect(fixture.addr).expect("connect");
@@ -958,6 +991,11 @@ fn rate_limit_returns_429_caps_and_path_traversal_rejected() {
         let status = String::from_utf8_lossy(&raw[start..start + 3])
             .parse::<u16>()
             .unwrap_or(0);
+        if status == 429 {
+            let reply = parse_http(&raw[start - 9..]);
+            assert_eq!(reply.header("Retry-After"), Some("1"));
+            assert_eq!(reply.header("X-NX-Status"), None);
+        }
         statuses.push(status);
         cursor = start + 3;
     }
@@ -1011,7 +1049,7 @@ fn rate_limit_returns_429_caps_and_path_traversal_rejected() {
         None,
     );
     assert_eq!(duplicate_host.status, 403);
-    let oversized = vec![0u8; 12289];
+    let oversized = vec![0u8; 8233];
     let too_large = http_request(
         fixture.addr,
         "POST",
@@ -1111,6 +1149,40 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
     assert!(response.header("set-cookie").is_none());
 
     let post_body = [0x99u8; 80];
+    for route in ["v2/notifications/query", "v2/notifications/resolve"] {
+        let path = format!("{base}{route}");
+        let addr = fixture.addr;
+        let headers = [
+            ("Host", ORIGIN_HOST),
+            ("Origin", ORIGIN),
+            ("Content-Type", "application/octet-stream"),
+        ];
+        let denied = http_request(addr, "POST", &path, &headers, Some(&post_body));
+        assert_eq!(denied.status, 403, "{route}");
+        let cookie_header = cookie_header.clone();
+        let pending = thread::spawn(move || {
+            let mut headers = headers.to_vec();
+            headers.push(("Cookie", cookie_header.as_str()));
+            http_request(addr, "POST", &path, &headers, Some(&post_body))
+        });
+        let record = host
+            .recv_json(Duration::from_secs(2))
+            .expect("notification");
+        let fields = record.as_array().unwrap();
+        assert_eq!(fields[0].as_str(), Some("http"));
+        assert_eq!(fields[2].as_str(), Some(slot.as_str()));
+        assert_eq!(fields[3].as_str(), Some(route));
+        assert_eq!(fields[4].as_str(), Some(cookie.as_str()));
+        assert_eq!(
+            fields[5].as_str(),
+            Some(crypto::base64url_encode(&post_body).as_str())
+        );
+        let id = fields[1].as_integer().unwrap();
+        host.send_json(&host_result_record(id, 409, &response_cipher, None));
+        let response = pending.join().unwrap();
+        assert_eq!(response.status, 409);
+        assert_eq!(response.body, response_cipher);
+    }
     let post_thread = {
         let addr = fixture.addr;
         let path = format!("{base}v2/pair");
@@ -1353,12 +1425,176 @@ fn encrypted_v2_forwarding_roundtrip_without_decrypting() {
     host.close_clean();
     let teardown = control.recv_event(Duration::from_secs(2));
     assert!(matches!(teardown, Ok(WsEvent::Close(Some(1013))) | Err(_)));
+
+    let probe = |cookie: &str| {
+        http_request(
+            fixture.addr,
+            "GET",
+            &format!("{base}v2/session"),
+            &[
+                ("Host", ORIGIN_HOST),
+                ("Origin", ORIGIN),
+                ("X-NX-Box", box_value.as_str()),
+                ("Cookie", cookie),
+            ],
+            None,
+        )
+    };
+    let offline = probe(&current_cookie);
+    assert_eq!(offline.status, 503);
+    assert_eq!(offline.header("x-nx-status"), Some("host_offline"));
+    assert!(offline.header("set-cookie").is_none());
+    assert!(probe("").header("x-nx-status").is_none());
+    let mut replacement = connect_host(&fixture);
+    assert_eq!(
+        probe(&current_cookie).header("x-nx-status"),
+        Some("host_reconnecting")
+    );
+    assert!(probe("").header("x-nx-status").is_none());
+    replacement.close_clean();
+}
+
+fn start_host(fixture: &Fixture, echo: bool) -> WsClient {
+    let mut ws = WsClient::connect(
+        fixture.addr,
+        "/_relay/host",
+        Some(ORIGIN_HOST),
+        None,
+        None,
+        Some("nx.relay.v1"),
+    )
+    .unwrap();
+    let mut auth = vec![
+        Json::from("auth"),
+        Json::from(fixture.host_id.as_str()),
+        Json::from(fixture.host_secret.as_str()),
+    ];
+    if echo {
+        auth.push(Json::from("echo-v1"));
+    }
+    ws.send_json(&Json::Array(auth));
+    ws
+}
+
+fn probe_ping(host: &mut WsClient) -> Vec<u8> {
+    let WsEvent::Ping(nonce) = host.recv_event(Duration::from_secs(2)).unwrap() else {
+        panic!("expected probe")
+    };
+    assert_eq!(nonce.len(), 16);
+    nonce
+}
+
+#[test]
+fn negotiated_echo_proves_liveness() {
+    let fixture = Fixture::new("echo", None);
+    let mut host = start_host(&fixture, true);
+    let timeout = Duration::from_secs(2);
+    assert_eq!(
+        host.recv_json(timeout).unwrap().as_array().unwrap()[0].as_str(),
+        Some("ready")
+    );
+    assert_eq!(
+        host.recv_json(timeout).unwrap().to_compact(),
+        r#"["echo-v1"]"#
+    );
+    let mut second = start_host(&fixture, false);
+    probe_ping(&mut host);
+    let nonce = slot_id(23);
+    host.send_json(&Json::Array(vec![
+        Json::from("echo"),
+        Json::from(nonce.as_str()),
+    ]));
+    assert_eq!(
+        host.recv_json(timeout).unwrap().to_compact(),
+        format!(r#"["echoed","{nonce}"]"#)
+    );
+    assert!(matches!(
+        second.recv_event(timeout),
+        Ok(WsEvent::Close(Some(1013)))
+    ));
+    host.send_json(&Json::Array(vec![
+        Json::from("echo"),
+        Json::from("invalid"),
+    ]));
+    assert!(matches!(host.recv_event(timeout), Err(ref e) if e=="eof"));
+}
+
+#[test]
+fn silent_host_is_superseded_once_and_slots_must_rebind() {
+    let fixture = Fixture::new("takeover", None);
+    let mut host = connect_host(&fixture);
+    let slot = slot_id(21);
+    bind_slot(&mut host, &slot);
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let start = std::time::Instant::now();
+    let mut first = start_host(&fixture, false);
+    let mut second = start_host(&fixture, false);
+    let mut wrong = probe_ping(&mut host);
+    wrong[0] ^= 1;
+    host.send_frame(10, &wrong);
+    probe_ping(&mut host);
+    assert_eq!(
+        simple_get(fixture.addr, &base, Some(ORIGIN_HOST)).status,
+        200
+    );
+    let timeout = Duration::from_secs(4);
+    let (mut winner, ready) = match (first.recv_event(timeout), second.recv_event(timeout)) {
+        (Ok(WsEvent::Binary(data)), Ok(WsEvent::Close(Some(1013)))) => (first, data),
+        (Ok(WsEvent::Close(Some(1013))), Ok(WsEvent::Binary(data))) => (second, data),
+        other => panic!("unexpected takeover: {other:?}"),
+    };
+    assert!((Duration::from_millis(2450)..Duration::from_millis(3500)).contains(&start.elapsed()));
+    assert_eq!(
+        Json::parse_lossy(&ready).unwrap().as_array().unwrap()[0].as_str(),
+        Some("ready")
+    );
+    assert!(matches!(host.recv_event(timeout),Err(ref e) if e=="eof"));
+    assert_eq!(
+        simple_get(fixture.addr, &base, Some(ORIGIN_HOST)).status,
+        503
+    );
+    bind_slot(&mut winner, &slot);
+    assert_eq!(
+        simple_get(fixture.addr, &base, Some(ORIGIN_HOST)).status,
+        200
+    );
+}
+
+#[test]
+fn empty_query_retries_only_slot_root() {
+    let fixture = Fixture::new("retry", None);
+    let slot = slot_id(17);
+    let base = format!("/h/{}/{slot}/", fixture.host_id);
+    let get =
+        |suffix: &str| simple_get(fixture.addr, &format!("{base}{suffix}"), Some(ORIGIN_HOST));
+    let offline = get("?");
+    assert_eq!(offline.status, 503);
+    assert!(offline
+        .header("content-type")
+        .unwrap()
+        .starts_with("text/html"));
+    assert!(String::from_utf8_lossy(&offline.body).contains("nx-startup"));
+    let mut host = connect_host(&fixture);
+    bind_slot(&mut host, &slot);
+    let online = get("?");
+    assert_eq!(online.status, 200);
+    assert!(online
+        .header("content-type")
+        .unwrap()
+        .starts_with("text/html"));
+    assert_eq!(online.body, get("").body);
+    for suffix in ["../?", "??", "?v=x&y", "?v=0123456789ab", "app.js?"] {
+        assert_eq!(get(suffix).status, 403, "{suffix}");
+    }
 }
 
 #[test]
 fn websocket_auth_close_and_host_teardown() {
     let fixture = Fixture::new("ws", None);
-    // Invalid secret closes with 1008.
+    let mut host = connect_host(&fixture);
+    let slot = slot_id(7);
+    bind_slot(&mut host, &slot);
+    // Invalid secret closes with 1008 without probing the registered host.
     let mut bad = WsClient::connect(
         fixture.addr,
         "/_relay/host",
@@ -1376,8 +1612,15 @@ fn websocket_auth_close_and_host_teardown() {
     let event = bad.recv_event(Duration::from_secs(2)).expect("close frame");
     assert!(matches!(event, WsEvent::Close(Some(1008))), "{event:?}");
 
-    // A duplicate host connection is rejected with 1013.
-    let mut host = connect_host(&fixture);
+    // No capability: no echo reply. Ping is a barrier for earlier frames.
+    host.send_json(&Json::Array(vec![
+        Json::from("echo"),
+        Json::from(slot.as_str()),
+    ]));
+    host.send_frame(9, b"barrier");
+    assert!(
+        matches!(host.recv_event(Duration::from_secs(2)), Ok(WsEvent::Pong(p)) if p == b"barrier")
+    );
     let mut second = WsClient::connect(
         fixture.addr,
         "/_relay/host",
@@ -1392,13 +1635,13 @@ fn websocket_auth_close_and_host_teardown() {
         Json::from(fixture.host_id.as_str()),
         Json::from(fixture.host_secret.as_str()),
     ]));
+    let challenge = probe_ping(&mut host);
+    host.send_frame(10, &challenge);
     let event = second
         .recv_event(Duration::from_secs(2))
         .expect("close frame");
     assert!(matches!(event, WsEvent::Close(Some(1013))), "{event:?}");
 
-    let slot = slot_id(7);
-    bind_slot(&mut host, &slot);
     let cookie = cookie_value();
     let base = format!("/h/{}/{slot}/", fixture.host_id);
     let cookie_header = format!("__Host-nx_{}={cookie}", fixture.host_id);

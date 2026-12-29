@@ -54,7 +54,10 @@ fn queue(request: Request) -> io::Result<()> {
                         match request {
                             Request::List(reply) => {
                                 let _ = reply.send(buttons().map_or_else(Vec::new, |scan| {
-                                    scan.entries.into_iter().map(|(name, _)| short_label(&name).to_owned()).collect()
+                                    scan.entries
+                                        .into_iter()
+                                        .map(|(name, _)| short_label(&name).to_owned())
+                                        .collect()
                                 }));
                             }
                             Request::Invoke {
@@ -67,7 +70,9 @@ fn queue(request: Request) -> io::Result<()> {
                                     && allowed()
                                     && buttons().is_some_and(|scan| {
                                         let mut candidates =
-                                            scan.entries.iter().filter(|(label, _)| short_label(label).eq_ignore_ascii_case(&name));
+                                            scan.entries.iter().filter(|(label, _)| {
+                                                short_label(label).eq_ignore_ascii_case(&name)
+                                            });
                                         let Some((_, element)) = candidates.next() else {
                                             return false;
                                         };
@@ -98,13 +103,18 @@ fn queue(request: Request) -> io::Result<()> {
 }
 
 fn short_label(label: &str) -> &str {
-    label.split([':', '：', '·', '\n', '\r']).next().unwrap_or_default().trim()
+    label
+        .split([':', '：', '·', '\n', '\r'])
+        .next()
+        .unwrap_or_default()
+        .trim()
 }
 
 pub fn names() -> io::Result<Vec<String>> {
     let (reply, rx) = mpsc::channel();
     let mut names = if queue(Request::List(reply)).is_ok() {
-        rx.recv_timeout(Duration::from_millis(300)).unwrap_or_default()
+        rx.recv_timeout(Duration::from_millis(300))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -120,43 +130,195 @@ pub type Batch = BTreeMap<String, Vec<Vec<u8>>>;
 pub fn icons(names: Vec<String>) -> io::Result<Batch> {
     icon_batch(names).map(|b| b.0)
 }
+// The backend trait only carries PNGs. Capture the local identity evidence
+// during this exact synchronous callback, never across catalogue generations.
+thread_local! {
+    static CAPTURE: std::cell::Cell<Option<super::icons::Sources>> = const { std::cell::Cell::new(None) };
+}
+pub fn with_sources<T>(batch: impl FnOnce() -> T) -> (T, super::icons::Sources) {
+    struct Restore(Option<super::icons::Sources>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE.set(self.0.take());
+        }
+    }
+    let _guard = Restore(CAPTURE.replace(Some(Default::default())));
+    let result = batch();
+    (result, CAPTURE.take().unwrap_or_default())
+}
+
+// Retain only the latest small batch. Never reuse by label alone.
+#[derive(Default)]
+struct FirstCache {
+    revision: u64,
+    entries: BTreeMap<String, (super::icons::TraySource, Vec<Vec<u8>>)>,
+}
+impl FirstCache {
+    fn store(&mut self, sources: &super::icons::Sources, images: &Batch) {
+        if images.is_empty() {
+            return;
+        }
+        let entries: BTreeMap<_, _> = images
+            .iter()
+            .filter_map(|(name, images)| {
+                Some((name.clone(), (sources.get(name)?.clone(), images.clone())))
+            })
+            .take(64)
+            .collect();
+        if !entries.is_empty() && entries != self.entries {
+            self.entries = entries;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+    fn matching(&self, sources: &super::icons::Sources) -> Batch {
+        self.entries
+            .iter()
+            .filter(|(name, (source, _))| sources.get(*name) == Some(source))
+            .map(|(name, (_, images))| (name.clone(), images.clone()))
+            .collect()
+    }
+}
+fn first_cache() -> &'static std::sync::Mutex<FirstCache> {
+    static CACHE: OnceLock<std::sync::Mutex<FirstCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+pub(super) fn remember_first(sources: &super::icons::Sources, images: &Batch) {
+    first_cache().lock().unwrap().store(sources, images);
+}
+pub fn artwork_revision() -> u64 {
+    first_cache().lock().unwrap().revision
+}
+
+struct Job {
+    names: Vec<String>,
+    evidence: mpsc::Sender<super::icons::Sources>,
+    first: mpsc::SyncSender<(Batch, bool)>,
+    hd: mpsc::Sender<Batch>,
+}
+#[derive(Default)]
+struct Queue {
+    jobs: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    ready: std::sync::Condvar,
+}
+impl Queue {
+    fn push(&self, job: Job) {
+        let mut jobs = self.jobs.lock().unwrap();
+        // Bound outstanding generations, favour the newest catalogue under overload.
+        if jobs.len() >= 8 {
+            jobs.pop_front();
+        }
+        jobs.push_back(job);
+        self.ready.notify_one();
+    }
+    fn pop(&self) -> Job {
+        let jobs = self.jobs.lock().unwrap();
+        self.ready
+            .wait_while(jobs, |q| q.is_empty())
+            .unwrap()
+            .pop_front()
+            .unwrap()
+    }
+    fn submit(&self, names: Vec<String>, wait: Duration) -> (Batch, Option<mpsc::Receiver<Batch>>) {
+        // Rendezvous makes timeout atomic: an unconsumed first batch is
+        // returned to the producer, even at the exact deadline.
+        let (first, rx) = mpsc::sync_channel(0);
+        let (hd, upgrades) = mpsc::channel();
+        let (evidence, sources) = mpsc::channel();
+        self.push(Job {
+            names,
+            evidence,
+            first,
+            hd,
+        });
+        let (mut initial, pending) = match rx.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => (Batch::new(), true),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (Batch::new(), false),
+        };
+        let sources = sources.try_recv().unwrap_or_default();
+        if initial.is_empty() && pending && !sources.is_empty() {
+            initial = first_cache().lock().unwrap().matching(&sources);
+        }
+        if CAPTURE.take().is_some() {
+            CAPTURE.set(Some(sources));
+        }
+        (initial, pending.then_some(upgrades))
+    }
+}
+
 pub fn icon_batch(names: Vec<String>) -> io::Result<(Batch, Option<mpsc::Receiver<Batch>>)> {
     if names.is_empty() {
-        return Ok((BTreeMap::new(), None));
+        return Ok((Batch::new(), None));
     }
-    type Job = (
-        Vec<String>,
-        mpsc::Sender<(Batch, Option<mpsc::Receiver<Batch>>)>,
-    );
-    static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    static WORKER: OnceLock<Option<std::sync::Arc<Queue>>> = OnceLock::new();
     let worker = WORKER
         .get_or_init(|| {
-            let (send, receive) = mpsc::sync_channel::<Job>(1);
+            let queue = std::sync::Arc::new(Queue::default());
+            let worker = queue.clone();
             std::thread::Builder::new()
                 .name("nx-tray-icons".into())
-                .spawn(move || {
-                    use super::icons::RunningArtwork;
-                    for (names, reply) in receive {
-                        let (first, upgrades) = RunningArtwork::tray_upgrades(&names);
-                        let _ = reply.send((first, upgrades));
-                    }
+                .spawn(move || loop {
+                    let job = worker.pop();
+                    super::icons::RunningArtwork::render_batch(
+                        job.names,
+                        job.evidence,
+                        job.first,
+                        job.hd,
+                    );
                 })
                 .ok()?;
-            Some(send)
+            Some(queue)
         })
         .as_ref()
         .ok_or(ErrorKind::Unsupported)?;
-    let (reply, rx) = mpsc::channel();
-    worker
-        .try_send((names, reply))
-        .map_err(|_| ErrorKind::WouldBlock)?;
-    rx.recv_timeout(Duration::from_millis(400))
-        .map_err(|_| ErrorKind::TimedOut.into())
+    Ok(worker.submit(names, Duration::from_millis(400)))
+}
+
+#[test]
+fn cold_busy_batches_keep_independent_late_replies() {
+    let queue = Queue::default();
+    let replies: Vec<_> = (0..3)
+        .map(|_| {
+            let (first, rx) = queue.submit(vec!["Widget".into()], Duration::ZERO);
+            assert!(first.is_empty());
+            rx.unwrap()
+        })
+        .collect();
+    for (version, rx) in replies.into_iter().enumerate() {
+        let job = queue.pop();
+        assert!(job.first.send(Default::default()).is_err());
+        job.hd
+            .send(Batch::from([("Widget".into(), vec![vec![version as u8]])]))
+            .unwrap();
+        assert_eq!(rx.recv().unwrap()["Widget"][0], [version as u8]);
+    }
+}
+
+#[test]
+fn audit_late_first_survives_400ms_without_hd() {
+    let queue = Queue::default();
+    let (initial, rx) = queue.submit(vec!["Widget".into()], Duration::from_millis(400));
+    assert!(initial.is_empty());
+    let job = queue.pop();
+    let images = Batch::from([("Widget".into(), vec![vec![32]])]);
+    let sources = super::icons::Sources::from([("Widget".into(), Default::default())]);
+    let before = artwork_revision();
+    let reply = super::icons::BatchReply::begin(job.first, job.hd, &sources, images.clone(), true);
+    assert!(artwork_revision() > before);
+    assert_eq!(first_cache().lock().unwrap().matching(&sources), images);
+    assert!(first_cache()
+        .lock()
+        .unwrap()
+        .matching(&Default::default())
+        .is_empty());
+    drop(reply);
+    assert_eq!(rx.unwrap().recv().unwrap(), images);
 }
 
 pub fn invoke(name: String, allowed: impl Fn() -> bool + Send + 'static) -> io::Result<()> {
     let (reply, rx) = mpsc::channel();
-    let mut matches = crate::Desktop::hidden_apps().into_iter()
+    let mut matches = crate::Desktop::hidden_apps()
+        .into_iter()
         .filter(|(label, _)| label.eq_ignore_ascii_case(&name));
     if let Some((_, id)) = matches.next() {
         if matches.next().is_some() {

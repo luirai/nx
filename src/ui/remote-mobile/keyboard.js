@@ -321,7 +321,6 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
       if(!ok||!available())return failed();
       flight=null;
       item.accepted?.();
-      if(item.kind==='text'&&item.value==='继续')note(continued);
       pump();
     }})){
       // No packet left the phone. Do not require an uncertain-input
@@ -574,7 +573,6 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     }
     refreshGuard();
   }
-  const continued='已输入「继续」，未提交。可点 Enter 提交';
   function refreshGuard(){
     syncField();
     if(!uncertain||!available()){clearPill('input-review');return}
@@ -582,15 +580,11 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
       onActivate(event){
         if(!uncertain||!available()||flight||pending.length||blocked&&event.detail)return;
         uncertain=false;
-        clearWarning();refreshGuard();
+        refreshGuard();
       }});
-  }
-  function clearWarning(){
-    clearPill('status',continued);
   }
   function clear(){
     interrupt();
-    clearWarning();
   }
   addEventListener('online',refreshGuard);
   addEventListener('focus',refreshGuard);

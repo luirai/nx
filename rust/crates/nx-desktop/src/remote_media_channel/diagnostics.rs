@@ -32,6 +32,11 @@ struct Event {
     input_ready: bool,
     input_paused: Option<&'static str>,
     lease: bool,
+    target_class: &'static str,
+    focused: Option<bool>,
+    cleanup_remaining: usize,
+    #[cfg(windows)]
+    native: nx_win::in_process::input::InputTrace,
     stage: &'static str,
     reason: &'static str,
 }
@@ -39,6 +44,9 @@ struct Event {
 pub(super) fn code(raw: &str) -> &'static str {
     [
         "acquired",
+        "executed",
+        "cleanup_pending",
+        "identity_unknown",
         "pending",
         "rejected",
         "focus_lost",
@@ -78,7 +86,11 @@ impl Ring {
     pub(super) fn snapshot(&self, now: u64) -> Vec<String> {
         let elapsed = now.saturating_sub(self.start.unwrap_or(now));
         let cutoff = elapsed.saturating_sub(WINDOW_US) / 1000;
-        self.events.iter().filter(|e| e.ms >= cutoff).map(|e| format!("{e:?}")).collect()
+        self.events
+            .iter()
+            .filter(|e| e.ms >= cutoff)
+            .map(|e| format!("{e:?}"))
+            .collect()
     }
 }
 
@@ -117,18 +129,36 @@ impl State {
             self.diagnostics.paused = Some((scope.0, scope.1, now));
         }
         let paint = a.and_then(|a| a.presented);
-        let route = self.frames.as_ref().or_else(|| self.control.as_ref().map(|(_, lease)| lease))
+        let route = self
+            .frames
+            .as_ref()
+            .or_else(|| self.control.as_ref().map(|(_, lease)| lease))
             .map_or("none", |lease| lease.route());
         let event = Event {
             ms: now.saturating_sub(*self.diagnostics.start.get_or_insert(now)) / 1000,
-            route: match route { "wifi" | "direct" | "tailscale" | "relay" => route, _ => "none" },
-            target: a.map_or(0, |a| if a.media_epoch != 0 { a.media_epoch } else { a.proof.target_rev }),
+            route: match route {
+                "wifi" | "direct" | "tailscale" | "relay" => route,
+                _ => "none",
+            },
+            target: a.map_or(0, |a| {
+                if a.media_epoch != 0 {
+                    a.media_epoch
+                } else {
+                    a.proof.target_rev
+                }
+            }),
             media_epoch: a.map_or(0, |a| a.media_epoch),
             capture_epoch: a.map_or(0, |a| a.proof.session_epoch),
             capture_reset: a.map_or(0, |a| a.capture_reset),
             status_seq: self.status_seq,
-            claim_id: claim.or_else(|| a.and_then(|a| a.activation.as_ref()
-                .and_then(|p| p.receipt.int_at("claim_id")).or(a.owner_claim.map(|id| id as i64)))),
+            claim_id: claim.or_else(|| {
+                a.and_then(|a| {
+                    a.activation
+                        .as_ref()
+                        .and_then(|p| p.receipt.int_at("claim_id"))
+                        .or(a.owner_claim.map(|id| id as i64))
+                })
+            }),
             scene_rev: self.authority.scene_rev,
             physical: self.backend.input_block() == Some("local_input"),
             frame_delta: paint
@@ -137,17 +167,48 @@ impl State {
             recovery_ms,
             frame: paint.map(|(p, _)| p.seq),
             age_ms: paint.map(|(_, sampled)| now.saturating_sub(sampled) / 1000),
-            kind: if paint.is_none() { "none" } else if a.is_some_and(|a| a.presented_visual_only) {
+            kind: if paint.is_none() {
+                "none"
+            } else if a.is_some_and(|a| a.presented_visual_only) {
                 "retained"
-            } else if stage == "painted" { "fresh" } else { "still" },
+            } else if stage == "painted" {
+                "fresh"
+            } else {
+                "still"
+            },
             input_ready: self.status.as_ref().is_some_and(|s| s.input_ready),
             input_paused: a.and_then(|a| a.input_paused),
             lease: a.is_some_and(|a| a.lease.is_some()),
+            target_class: a.map_or("none", |a| {
+                if a.window.is_display() {
+                    "display"
+                } else {
+                    self.backend.target_block(a.window).unwrap_or("ordinary")
+                }
+            }),
+            focused: a.and_then(|a| self.backend.target_focus(a.window)),
+            cleanup_remaining: self.media.cleanup_remaining(),
+            #[cfg(windows)]
+            native: {
+                let mut trace = nx_win::in_process::input::take_trace();
+                if self.native_clock
+                    && matches!(stage, "activate" | "input" | "denied" | "grant" | "pause")
+                {
+                    trace
+                        .foreground
+                        .get_or_insert_with(nx_win::in_process::input::foreground_class);
+                }
+                trace
+            },
             stage,
             reason,
         };
         let ring = &mut self.diagnostics.events;
-        while ring.len() >= LIMIT || ring.front().is_some_and(|e| event.ms.saturating_sub(e.ms) > 60_000) {
+        while ring.len() >= LIMIT
+            || ring
+                .front()
+                .is_some_and(|e| event.ms.saturating_sub(e.ms) > 60_000)
+        {
             ring.pop_front();
         }
         ring.push_back(event);

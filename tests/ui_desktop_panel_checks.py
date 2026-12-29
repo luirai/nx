@@ -31,7 +31,7 @@ const remote = {
   devices:[{id:'phone',name:'Mate 80 Pro',mode:'wifi',write:false,live:true},
            {id:'pad',name:'iPad Air',mode:'relay',write:true,live:false}],
   continuitySettings:{notifications:true,notificationApps:['ChatGPT','Orca'],
-    tray:true,trayApps:['Orca'],elevated:false}
+    tray:true,trayApps:['Orca']}
 };
 window.pywebview = {api:{
   get_data:async()=>({...await NXDemo.call('get_data',true),resume:seen?null:resume}),
@@ -163,17 +163,10 @@ class PanelChecks(unittest.TestCase):
             expect(p.locator('[data-feature=tray]')).to_have_attribute('aria-checked','true')
             with self.subTest(theme=theme, issue='P1-9'):
                 self.assertTrue(p.locator('[data-action=remote-feature-toggle]').evaluate_all("""nodes=>
-                    nodes.length===3 && nodes.every(e=>e.matches('.switch[role=switch][aria-checked]')) &&
+                    nodes.length===2 && nodes.every(e=>e.matches('.switch[role=switch][aria-checked]')) &&
                     new Set(nodes.map(e=>e.getBoundingClientRect().right)).size===1"""))
             with self.subTest(theme=theme, issue='P1-6'):
-                toggle = p.locator('[data-feature=elevated]')
-                expect(toggle).to_have_attribute('aria-checked', 'false')
-                toggle.click()
-                expect(toggle).to_have_attribute('aria-checked', 'true')
-                self.assertTrue(p.evaluate('remote.continuitySettings.elevationConfirmed'))
-                toggle.click()
-                expect(toggle).to_have_attribute('aria-checked', 'false')
-                self.assertFalse(p.evaluate('remote.continuitySettings.elevationConfirmed'))
+                expect(p.locator('[data-feature=elevated]')).to_have_count(0)
                 p.locator('[data-action=remote-overview]').click()
                 power = p.locator('.sheet-head [data-action=remote-toggle]')
                 power.click()

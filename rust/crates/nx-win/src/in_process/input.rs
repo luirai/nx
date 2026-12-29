@@ -2,7 +2,7 @@
 pub mod elevation;
 pub mod physical;
 
-use super::{WindowId, WindowScene, scene::Rect, verify_window};
+use super::{scene::Rect, verify_window, WindowId, WindowScene};
 use std::io;
 
 #[derive(Clone, Copy, Debug)]
@@ -80,15 +80,26 @@ unsafe extern "system" {
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
 }
 
-fn send(inputs: &[Input]) -> io::Result<()> {
-    #[cfg(target_pointer_width = "64")]
-    if let Some(result) = elevation::route(inputs) {
-        return result;
-    }
-    send_local(inputs)
+// Drained by the control thread after each operation. No native identifiers.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct InputTrace {
+    pub foreground: Option<&'static str>,
+    pub hit: Option<&'static str>,
+    pub foreground_api: bool,
+    pub accepted: Option<bool>,
+    pub sent: u32,
+    pub requested: u32,
 }
 
-fn send_local(inputs: &[Input]) -> io::Result<()> {
+thread_local! {
+    static TRACE: std::cell::RefCell<InputTrace> = Default::default();
+}
+
+pub fn take_trace() -> InputTrace {
+    TRACE.with(|t| t.take())
+}
+
+fn send(inputs: &[Input]) -> io::Result<()> {
     // SAFETY: the contiguous array contains inputs in Win32 INPUT layout.
     let sent = unsafe {
         SendInput(
@@ -97,11 +108,12 @@ fn send_local(inputs: &[Input]) -> io::Result<()> {
             size_of::<Input>() as i32,
         )
     };
-    if sent as usize == inputs.len() {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    let error = (sent as usize != inputs.len()).then(io::Error::last_os_error);
+    TRACE.with_borrow_mut(|trace| {
+        trace.requested = trace.requested.saturating_add(inputs.len() as u32);
+        trace.sent = trace.sent.saturating_add(sent);
+    });
+    error.map_or(Ok(()), Err)
 }
 
 fn mouse(dx: i32, dy: i32, flags: u32, data: u32) -> Input {
@@ -176,7 +188,7 @@ fn can_raise(previous: isize) -> io::Result<()> {
     if physical::blocked() {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    let gui = gui_thread().ok_or(io::ErrorKind::PermissionDenied)?;
+    let gui = gui_thread().ok_or(io::ErrorKind::ResourceBusy)?;
     check_queue(
         previous,
         gui,
@@ -197,65 +209,116 @@ fn check_queue(previous: isize, gui: GuiThreadInfo, key_down: bool) -> io::Resul
     Ok(())
 }
 
-pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
-    if !window.is_display() && super::Desktop::window_visibility(window)? != "ready" {
-        return Err(io::ErrorKind::PermissionDenied.into());
+pub fn foreground_owner() -> isize {
+    unsafe { GetForegroundWindow() }
+}
+
+pub fn foreground_class() -> &'static str {
+    recipient_class(foreground_owner())
+}
+
+fn recipient_class(hwnd: isize) -> &'static str {
+    let mut pid = 0;
+    if hwnd == 0 || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 {
+        return "unknown";
     }
-    if physical::blocked() {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    #[cfg(target_pointer_width = "64")]
+    match elevation::classify_process(pid) {
+        elevation::Elevation::Elevated => "elevated",
+        elevation::Elevation::Unknown => "unknown",
+        elevation::Elevation::Ordinary => "ordinary",
     }
-    // A display handle is not an HWND. Selecting a monitor must not activate
-    // an arbitrary app, click anything or disturb the user's current focus.
-    if automatic || window.is_display() {
-        return foreground(window);
-    }
-    if foreground(window).is_ok() {
-        return Ok(());
-    }
+    #[cfg(not(target_pointer_width = "64"))]
+    "unknown"
+}
+
+fn ordinary_recipient(class: &'static str) -> bool {
+    TRACE.with_borrow_mut(|t| t.hit = Some(class));
+    class == "ordinary"
+}
+
+fn validate_target(window: WindowId) -> io::Result<()> {
     verify_window(window)?;
-    // A disabled owner (for example a modal dialog) cannot be activated.
+    #[cfg(target_pointer_width = "64")]
+    if !elevation::default_desktop()
+        || elevation::classify_window(window) != elevation::Elevation::Ordinary
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if unsafe { IsWindowEnabled(window.hwnd) } == 0 {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    // A relative zero-distance move gives Windows an input-queue event,
-    // without synthesizing a click, keystroke or changing the lock policy.
-    let previous = unsafe { GetForegroundWindow() };
-    can_raise(previous)?;
+    if super::window_capture_protected(window) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub fn check_restore(window: WindowId) -> io::Result<()> {
+    if window.is_display() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let previous = foreground_owner();
+    validate_target(window)?;
+    can_raise(previous)
+}
+
+// The previous owner is diagnostic only. No input is sent to either queue.
+// Interrupted means Windows accepted the request but focus is still in flight.
+fn request_focus(
+    previous_class: &'static str,
+    preflight: impl FnOnce() -> io::Result<()>,
+    request: impl FnOnce() -> bool,
+    confirmed: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    TRACE.with_borrow_mut(|t| t.foreground = Some(previous_class));
+    preflight()?;
+    let accepted = request();
+    TRACE.with_borrow_mut(|t| {
+        t.foreground_api = true;
+        t.accepted = Some(accepted);
+    });
+    if confirmed() {
+        Ok(())
+    } else if accepted {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
+    if physical::blocked() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    if window.is_display() {
+        return foreground(window);
+    }
+    if super::Desktop::window_visibility(window)? != "ready" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     #[cfg(target_pointer_width = "64")]
-    {
-        let mut pid = 0;
-        // SAFETY: the foreground HWND may expire, in which case deny.
-        if unsafe { GetWindowThreadProcessId(previous, &mut pid) } == 0
-            || !elevation::ordinary_process(pid) || elevation::is_elevated_window(window)
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+    if elevation::classify_window(window) != elevation::Elevation::Ordinary {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    send(&[mouse(0, 0, 1, 0)])?;
-    let raise = || -> io::Result<bool> {
-        can_raise(previous)?;
-        verify_window(window)?;
-        if super::Desktop::window_visibility(window)? != "ready"
-            || super::window_capture_protected(window)
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(unsafe { SetForegroundWindow(window.hwnd) } != 0)
-    };
-    let accepted = raise()?;
-    // A foreground transition across input queues can finish asynchronously.
-    for tick in 0..20 {
-        // The zero-distance event may still be queued at the first call.
-        // Never retry over a new foreground owner or a local drag.
-        if foreground(window).is_ok() {
-            return Ok(());
-        }
-        if tick == 2 && !accepted {
-            raise()?;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    let focus = foreground(window);
+
+    if automatic || focus.is_ok() {
+        return focus;
     }
-    foreground(window)
+    let previous = foreground_owner();
+    request_focus(
+        recipient_class(previous),
+        || {
+            validate_target(window)?;
+            if super::Desktop::window_visibility(window)? != "ready" {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            can_raise(previous)
+        },
+        || unsafe { SetForegroundWindow(window.hwnd) != 0 },
+        || foreground(window).is_ok(),
+    )
 }
 
 pub(super) fn monitor(hwnd: isize) -> isize {
@@ -282,19 +345,20 @@ fn display_target(hwnd: isize) -> bool {
     unsafe {
         let root = GetAncestor(hwnd, 2);
         let owner = GetAncestor(hwnd, 3);
-        for window in [root, owner] {
+        for (index, window) in [hwnd, root, owner].into_iter().enumerate() {
+            if (index == 1 && root == hwnd) || (index == 2 && owner == root) {
+                continue;
+            }
             let mut pid = 0;
             let mut mode = 0;
             if window == 0
                 || GetWindowThreadProcessId(window, &mut pid) == 0
                 || pid == 0
+                || !ordinary_recipient(recipient_class(window))
                 || pid == std::process::id()
                 || (GetWindowDisplayAffinity(window, &mut mode) != 0 && mode != 0)
             {
                 return false;
-            }
-            if root == owner {
-                break;
             }
         }
     }
@@ -377,11 +441,17 @@ fn hit(scene: &WindowScene, point: Point) -> bool {
     let leaf = unsafe { WindowFromPoint(point) };
     if !scene.root().is_display() {
         let root = |hwnd| unsafe { GetAncestor(hwnd, 2) };
-        return scene.hit(root(leaf), point.x, point.y)
+        let allowed = |hwnd| {
+            let ancestor = root(hwnd);
+            ordinary_recipient(recipient_class(hwnd))
+                && (ancestor == hwnd || ordinary_recipient(recipient_class(ancestor)))
+                && scene.hit(ancestor, point.x, point.y)
+        };
+        return allowed(leaf)
             && gui_thread().is_some_and(|gui| {
                 [gui.capture, gui.move_size, gui.menu]
                     .into_iter()
-                    .all(|hwnd| hwnd == 0 || scene.hit(root(hwnd), point.x, point.y))
+                    .all(|hwnd| hwnd == 0 || allowed(hwnd))
             });
     }
     let monitor = scene.root().hwnd;
@@ -421,6 +491,15 @@ fn display_recipient(
 fn keyboard_recipient(scene: &WindowScene) -> io::Result<isize> {
     scene.validate(scene.root())?;
     if !scene.root().is_display() {
+        let gui = gui_thread().ok_or(io::ErrorKind::WouldBlock)?;
+        if ![gui.active, gui.focus, gui.menu]
+            .into_iter()
+            .all(|hwnd| hwnd == 0 || ordinary_recipient(recipient_class(hwnd)))
+            || gui.active == 0
+            || gui.active != foreground_owner()
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         return Ok(0);
     }
     let retry = io::ErrorKind::WouldBlock;
@@ -486,7 +565,12 @@ pub(super) fn mapped_hit(scene: &WindowScene, x: i32, y: i32) -> bool {
 /// Only report the cursor inside the validated target's visible bounds.
 pub fn cursor_position(window: WindowId) -> Option<(u16, u16)> {
     let scene = WindowScene::foreground(window).ok()?;
-    let point = cursor_on(&scene).ok()?;
+    cursor_position_on(window, &scene)
+}
+
+pub fn cursor_position_on(window: WindowId, scene: &WindowScene) -> Option<(u16, u16)> {
+    scene.validate(window).ok()?;
+    let point = cursor_on(scene).ok()?;
     scene.validate(window).ok()?;
     relative_position(scene.bounds(), point)
 }
@@ -535,6 +619,19 @@ pub fn move_pointer(scene: &WindowScene, x: u16, y: u16) -> io::Result<()> {
     )])
 }
 
+fn send_press(
+    down: bool,
+    vk: usize,
+    held: impl FnOnce(usize) -> bool,
+    inject: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    // The release remains in the owning ledger until it is safe to deliver.
+    if !down && held(vk) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    inject()
+}
+
 pub fn mouse_button(scene: Option<&WindowScene>, button: u8, down: bool) -> io::Result<()> {
     if let Some(scene) = scene {
         scene.validate(scene.root())?;
@@ -550,10 +647,12 @@ pub fn mouse_button(scene: Option<&WindowScene>, button: u8, down: bool) -> io::
         4 => (0x80, 2),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    if !down && physical::held([1, 4, 2, 5, 6][button as usize]) {
-        return Ok(());
-    }
-    send(&[mouse(0, 0, if down { flag } else { flag << 1 }, data)])
+    send_press(
+        down,
+        [1, 4, 2, 5, 6][button as usize],
+        physical::held,
+        || send(&[mouse(0, 0, if down { flag } else { flag << 1 }, data)]),
+    )
 }
 
 pub fn supported_key(vk: u16) -> bool {
@@ -569,11 +668,10 @@ pub fn keyboard(scene: Option<&WindowScene>, vk: u16, down: bool) -> io::Result<
     if !supported_key(vk) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    if !down && physical::held(vk as usize) {
-        return Ok(());
-    }
     let extended = u32::from(matches!(vk, 0x21..=0x28 | 0x2d..=0x2e | 0x5b | 0x6f | 0xa3 | 0xa5));
-    send(&[key(vk, 0, extended | if down { 0 } else { 2 })])
+    send_press(down, vk as usize, physical::held, || {
+        send(&[key(vk, 0, extended | if down { 0 } else { 2 })])
+    })
 }
 
 pub fn wheel(scene: &WindowScene, delta: i16) -> io::Result<()> {
@@ -673,6 +771,93 @@ fn send_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uipi_ordinary_request_from_admin_is_single_and_never_injects() {
+        for (accepted, focused, expected) in [
+            (true, true, None),
+            (true, false, Some(io::ErrorKind::Interrupted)),
+            (false, false, Some(io::ErrorKind::PermissionDenied)),
+        ] {
+            take_trace();
+            let mut calls = 0;
+            let result = request_focus(
+                "elevated",
+                || Ok(()),
+                || {
+                    calls += 1;
+                    accepted
+                },
+                || focused,
+            );
+            assert_eq!(result.err().map(|e| e.kind()), expected);
+            let trace = take_trace();
+            assert_eq!(calls, 1);
+            assert_eq!(trace.foreground, Some("elevated"));
+            assert_eq!(trace.requested, 0);
+            assert_eq!(trace.accepted, Some(accepted));
+        }
+        for reason in [
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::ResourceBusy,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert_eq!(
+                request_focus("ordinary", || Err(reason.into()), || panic!(), || panic!())
+                    .unwrap_err()
+                    .kind(),
+                reason
+            );
+            assert!(!take_trace().foreground_api);
+        }
+    }
+
+    #[test]
+    fn uipi_physical_hold_never_injects_or_acknowledges_up() {
+        for key in [1, 17] {
+            let blocked = send_press(false, key, |k| k == key, || panic!("physical hold"));
+            assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            let mut sent = 0;
+            send_press(
+                false,
+                key,
+                |_| false,
+                || {
+                    sent += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(sent, 1);
+        }
+    }
+
+    #[test]
+    fn uipi_pointer_and_keyboard_recipients_are_independent() {
+        let mut clicks = 0;
+        for class in ["elevated", "unknown", "ordinary"] {
+            if ordinary_recipient(class) {
+                clicks += 1;
+            }
+            assert_eq!(clicks, i32::from(class == "ordinary"));
+        }
+        let gui = GuiThreadInfo {
+            active: 1,
+            focus: 2,
+            ..Default::default()
+        };
+        for restricted in [1, 2, 3] {
+            let result = display_recipient(1, 1, &gui, |id| {
+                ordinary_recipient(if id == restricted {
+                    "elevated"
+                } else {
+                    "ordinary"
+                })
+            });
+            assert_eq!(result, (restricted == 3).then_some(2));
+        }
+        assert_eq!(take_trace().requested, 0);
+    }
 
     #[test]
     fn r5_busy_foreground_queue_is_not_a_physical_event() {

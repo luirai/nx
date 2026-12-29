@@ -8,12 +8,15 @@ from screen_catalog import CASES, NATIVE_SURFACES
 def js(value):
     return json.dumps(value,ensure_ascii=False).replace('<','\\u003c').replace('\u2028','\\u2028').replace('\u2029','\\u2029')
 
-def build_explorer(output: Path):
+def render_explorer():
     template=(ROOT/'tools/templates/explorer.html').read_text(encoding='utf-8')
     tokens=(UI/'tokens.css').read_text(encoding='utf-8')
     width,height=CONFIG['sizes']['home']
     html=template.replace('__VERSION__',APP_VERSION).replace('__GEOMETRY__',f'{width} × {height}').replace('__PANEL_WIDTH__',str(width)).replace('__PANEL_HEIGHT__',str(height)).replace('__PANEL_RADIUS__',str(CONFIG['radius'])).replace('__SOURCE_DIGEST__',ui_source_digest()).replace('__CATALOG__',js(CASES)).replace('__NATIVE__',js(NATIVE_SURFACES)).replace('__DEMO__',js(panel(demo=True)))
-    html=html.replace('__TOKENS__',tokens)
+    return html.replace('__TOKENS__',tokens)
+
+def build_explorer(output: Path):
+    html=render_explorer()
     output.parent.mkdir(parents=True,exist_ok=True);output.write_text(html,encoding='utf-8')
     if output.resolve() == ROOT / f'ChatGPTnx-v{APP_VERSION}.html':
         (ROOT/'preview.cmd').write_text(

@@ -9,8 +9,8 @@
 pub mod account_switch;
 pub mod assets;
 pub mod bridge;
-pub mod codex_fetch;
 mod codex_cli_resume;
+pub mod codex_fetch;
 mod continuation_exec;
 pub mod continuation_shadow;
 mod desktop_resume;
@@ -64,5 +64,6 @@ pub mod relay_winhttp;
 mod remote_continuity;
 pub mod remote_input;
 pub mod remote_media;
+pub mod remote_notices;
 
 pub mod remote_media_channel;

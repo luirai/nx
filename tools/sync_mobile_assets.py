@@ -14,6 +14,7 @@ import re
 import stat
 import sys
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -121,6 +122,21 @@ def verify_pins(digest):
             raise RuntimeError(f'reviewed pin is stale in {path.relative_to(ROOT)}')
 
 
+def verify_release():
+    from build_explorer import APP_VERSION as desktop_version, render_explorer
+    from nx.version import APP_VERSION
+
+    cargo = tomllib.loads((ROOT / 'rust/Cargo.toml').read_text(encoding='utf-8'))
+    version = cargo['workspace']['package']['version']
+    if not version == APP_VERSION == desktop_version:
+        raise RuntimeError(f'version mismatch: workspace={version}, Python={APP_VERSION}, desktop={desktop_version}')
+    preview = ROOT / f'ChatGPTnx-v{version}.html'
+    if [p.name for p in ROOT.glob('ChatGPTnx-v*.html')] != [preview.name]:
+        raise RuntimeError(f'expected exactly one offline preview named {preview.name}')
+    if preview.read_text(encoding='utf-8') != render_explorer():
+        raise RuntimeError('stale offline preview: run python tools/build_explorer.py')
+
+
 def sync_public(folder):
     folder.mkdir(parents=True, exist_ok=True)
     expected = {}
@@ -138,15 +154,23 @@ def sync_public(folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--check', action='store_true', help='verify pins and delivery copy without writing')
+    parser.add_argument('--check', action='store_true', help='verify versions, offline preview, pins and delivery copy without writing')
     parser.add_argument('--public', type=Path, help='relay public directory to sync or verify')
+    parser.add_argument('--routes', type=Path, help='sync or verify a packaged routes.json outside the public assets')
     args = parser.parse_args()
+    if args.routes:
+        routes = (ROOT / 'contracts/routes.json').read_bytes()
+        if not args.check:
+            args.routes.write_bytes(routes)
+        if not args.routes.is_file() or args.routes.read_bytes() != routes:
+            raise RuntimeError('packaged routes.json differs from source')
     files = source_files()
     verify_manifest(files)
     digest = source_digest(files).encode('ascii')
     print('mobile source digest:', digest.decode('ascii'))
     if args.check:
         verify_pins(digest)
+        verify_release()
     else:
         changed = write_pins(digest)
         print('updated pins:', ', '.join(changed) if changed else 'none (already in sync)')

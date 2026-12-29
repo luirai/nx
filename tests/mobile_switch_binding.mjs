@@ -20,14 +20,18 @@ function fixture(){
       draftSession='',writable=true,privateMode=false,suspended=false,restoring=false,
       lease,target,claimSerial=0,renderedAt=0,now=100,targetGeneration,background=false,
       continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection,
-      pendingVisibility,hostInputReady=true,inputReason='',retryInputAt=0,protectedMedia=false,
+      pendingVisibility,hostInputReady=true,inputReason='',retryInputAt=0,hostLocked=false,localTakeover=false,targetBlocked,exit,retiring=false,
       staleRebindUsed=false,focusRebindUsed=false;
-    let proofExpired=false,viewportKey,viewportTimer;
+    let proofExpired=false,viewportKey,viewportTimer,hostInstance,sessionRev,statusSeq=-1,sceneRev,
+      wirePaused,hostPaused,leaseClaim,activeClaim;
+    const scope=()=>({windowId:active,media_epoch:mediaEpoch,generation:captureEpoch});
+    function retireMedia(){frames=selection=null;resetBinding()}
     function invalidateInput(){attempt=rendered=null}
-    const trayApps=[],switcher={playing:false},updateHostInput=()=>{};
+    const retireInput=invalidateInput;
+    const ratioV1=false,trayApps=[],switcher={playing:false,cancel(){}},updateHostInput=()=>{};
     ${cut('  const focusPause=', '  let presentedFrameId,')}
     const unavailable=()=>false,targetNotice=()=>{},rememberTarget=()=>{};
-    const bound=true,performance={now:()=>now},player={send:m=>sent.push(m)};
+    const bound=true,performance={now:()=>now},player={mask(){},send:m=>sent.push(m)};
     const mediaVersion=()=>({media_epoch:mediaEpoch});
     const syncCapsules=()=>{};
     const versioned=true,choices=[{id:'a',label:'A'},{id:'b',label:'B'},{id:'c',label:'C'}];
@@ -44,10 +48,13 @@ function fixture(){
     ${cut('  function maySelect(', '  function cancelTrayWake(')}
     ${cut('  function selectVersioned(', '  function present(')}
     ${cut('  function select(id,', '  let recent=')}
+    ${cut("  function protectionScope(", "  function scheduleMedia(")}
+    ${cut("  function sameSession(", "  const api=")}
     function reply(m){
-      ${cut("    const protection=m.mediaProtected||", '    if(!status&&versioned&&m.targetGone')}
+      ${cut("    const protection=protectionScope(m);", "    if(['acquired','focus','rejected','released'].includes(m.type))")}
+      ${cut("    if(['mediaPause','mediaResume'].includes(m.type))", '    if(!status&&versioned&&m.targetGone')}
     }
-    ({select,reply,sent,updates,opened,prompts,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
+    ({select,reply,sent,updates,opened,prompts,maySelect,blocked:()=>targetBlocked?.windowId,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
       expire(){now+=10000},
       paint(epoch=captureEpoch){
         renderedAt=now;
@@ -57,12 +64,12 @@ function fixture(){
       removeFromCatalog(){choices.splice(1,1)}})
   `, {
     sent,updates,opened,prompts,document:{hidden:false,addEventListener(){},removeEventListener(){}},page:{},masked:false,
-    $:()=>element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
+    $:selector=>selector==='#hint'?{}:element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
     catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
     clearPill(){},stablePaint:()=>false,record(){},frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
-    consumeStatus:()=>false,protectMedia(){}
+    cancelResume(){}
   });
 }
 
@@ -84,6 +91,22 @@ test('the selected window receives one explicit activation on its fresh capture 
   f.expire();
   f.paint();
   assert.equal(f.sent.at(-1).automatic,true);
+});
+
+test('leave carries only the currently held claim identity',()=>{
+  const departure=cut('  function departure(){','  function leave(');
+  const env={
+    lease:'lease-7',leaseClaim:7,attempt:null,activeClaim:undefined,selection:null,targetBlocked:null,
+    sessionRev:3,hostInstance:'host-1',scope:()=>({windowId:'editor',media_epoch:2,generation:9})
+  };
+  const owner=runInNewContext(`${departure};departure()`,env);
+  assert.equal(owner.claim_id,7);
+  assert.equal(owner.leaseId,'lease-7');
+  env.lease=undefined;
+  env.leaseClaim=7;
+  const unheld=runInNewContext(`${departure};departure()`,env);
+  assert.equal('claim_id' in unheld,false);
+  assert.equal('leaseId' in unheld,false);
 });
 
 test('a failed selection returns to the window list without activating an older committed target',()=>{
@@ -125,7 +148,7 @@ function staticWindow(scene=false,initialScene=1){
       performance={now:()=>now},page={},document={},switcher={},writable=true,
       maySelect=()=>true,command=player.send;
     let now=0,claimSerial=0,activation,privateMode=false,suspended=false,
-      lease,selection,frame,masked=false,control,protectedMedia,fragments,annex,
+      lease,selection,frame,masked=false,control,hostLocked,fragments,annex,
       pendingVisibility,abandonedMediaEpoch=0,restoring=false;
     ${cut('  const isRefinement=', '  function viewportChanged(')}
     ${cut('  let continuity=', '  const scope=')}
@@ -137,9 +160,22 @@ function staticWindow(scene=false,initialScene=1){
     ${cut('  function claimControl(', '  function boundary(')}
     ${cut('  function painted(', '  function authority(')}
     ${cut('  function driveMedia(', '  function requestResume(')}
-    ${cut('  function consumeStatus(', '  const api=')}
+    ${cut('  function sameSession(', '  const api=')}
+    const view={cancel(){}},exit=null;
     const api={heartbeat:()=>({type:'ping'})};
-    function setLease(id){lease=id}
+    function setLease(id,receipt){
+      ${cut('    if(receipt?.claim_id!==undefined)activeClaim=',"    if(id)record('grant'")}
+    }
+    function depart(endRemote=false){
+      const scope=()=>({windowId:active,media_epoch:mediaEpoch,generation:captureEpoch});
+      ${cut('  function departure(){','    closeRatio();resizePending=preference=null;geometry={}')}
+      }
+      if(!endRemote)return leave();
+      let exit;
+      const stop={},ratioV1=true,crypto={getRandomValues:v=>v},finishExit=()=>{};
+      ${cut('  stop.onclick=()=>{','  setLease(null);')}
+      stop.onclick();
+    }
     function deny(){deferInput('stale_frame')}
     function denial(m){
       ${cut("    if(sceneProtocol&&attempt&&!lease&&m.seq===undefined", "    if(ratioV1&&ratioReply(m))")}
@@ -147,7 +183,7 @@ function staticWindow(scene=false,initialScene=1){
     function setTimeout(cb,ms){const t={cb,at:now+ms};timers.push(t);return t}
     const scope={windowId:'a',epoch:1,media_epoch:1,generation:1,protection:1};
     bound=true;
-    ({sent,deny,hostStatus(hostInstanceId,statusSeq,sceneRev){
+    ({sent,deny,depart,reconnect(){hostInstance=sceneRev=undefined;statusSeq=-1},hostStatus(hostInstanceId,statusSeq,sceneRev){
         return consumeStatus({...scope,hostInstanceId,statusSeq,sceneRev,targetState:'ready',inputReady:true});
       },refuse(type,error){
         denial({...scope,type,error,claim_id:attempt.claimId});
@@ -163,10 +199,27 @@ function staticWindow(scene=false,initialScene=1){
       flush(){while(raf.length)raf.shift()()},
       tick(ms){now+=ms;for(const t of timers)if(!t.done&&t.at<=now){t.done=true;t.cb()}},
       touch(){requestForeground({isTrusted:true,target:{closest:()=>null}})},
-      grant(){lease='test';attempt=null;requested=false;activation=null}})
+      grant(receipt={claim_id:attempt.claimId}){setLease('test',receipt);attempt=null;requested=false;activation=null}})
   `,{
     sent,raf,timers,scene,initialScene,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
     takeMove(){},targetNotice(){},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
+  });
+}
+
+for(const state of ['granted','pending','released','missing-claim','end_remote']){
+  test('acquire releases input before leave without a stale lease: '+state,()=>{
+    const f=staticWindow();
+    f.paint(1);f.status(true,1);f.flush();
+    if(state!=='pending')f.grant(state==='missing-claim'?{}:undefined);
+    if(state==='released')f.stop();
+    f.depart(state==='end_remote');
+    assert.deepEqual(f.sent.map(m=>m.type),['acquire','releaseTargetInput',state==='end_remote'?state:'leave']);
+    const [acquire,release,leave]=f.sent;
+    assert.equal(acquire.claim_id,1);
+    assert.equal(release.claim_id,acquire.claim_id);
+    assert.equal(leave.claim_id,acquire.claim_id);
+    assert.equal('leaseId' in leave,false);
+    assert.deepEqual([leave.windowId,leave.media_epoch,leave.generation],['a',1,1]);
   });
 }
 
@@ -185,7 +238,7 @@ for(const order of ['early','late','not-ready','refinement','overtaken','png42']
     assert.deepEqual(f.sent.map(x=>[x.type,x.frameId]),[['acquire',id]]);
     f.grant();f.tick(1250);f.status(false,undefined,'stale_frame');f.tick(60000);
     f.touch();f.touch();
-    assert.deepEqual(f.sent.slice(1).map(x=>[x.type,x.refresh,x.activate]),[['acquire',true,undefined]]);
+    assert.deepEqual(f.sent.slice(1).map(x=>[x.type,x.refresh,x.activate]),[['releaseTargetInput',undefined,undefined],['acquire',true,undefined]]);
   });
 }
 test('no usable sample stays passive until a gesture and expires without replay',()=>{
@@ -199,9 +252,9 @@ test('legacy readiness joins the first paint, but cannot reuse a revoked proof',
   f.status(false);f.paint(1);f.flush();f.status(true);f.grant();
   f.status(false,undefined,'stale_frame');f.status(true,1);
   f.paint(1);f.flush();
-  assert.equal(f.sent.length,1);
+  assert.deepEqual(f.sent.map(m=>m.type),['acquire','releaseTargetInput']);
   f.status(true,2);f.paint(2);f.flush();
-  assert.deepEqual(f.sent.map(m=>m.frameId),[1,2]);
+  assert.deepEqual(f.sent.filter(m=>m.type==='acquire').map(m=>m.frameId),[1,2]);
 });
 test('non-retryable input does not turn into a refresh when waiting expires',()=>{
   const f=staticWindow();
@@ -235,7 +288,7 @@ test('first paint escalates once without dropping the target or enabling input',
   let now=0;
   const jobs=[],notices=[],exits=[],opens=[];
   const f=runInNewContext(`
-    let selected='a',lastSelection,selection,frame,protectedMedia,restoring,suspended,background,resumePending,masked;
+    let selected='a',lastSelection,selection,frame,hostLocked,restoring,suspended,background,resumePending,masked;
     const unavailable=()=>false,page={},document={addEventListener(){},removeEventListener(){}},fragments={clear(){}},annex={reset(){}};
     const endControl=m=>exits.push(m),retireMedia=()=>{},open=()=>opens.push(selected);
     ${cut('  let firstPaint','  function updateCatalog(')}
@@ -261,12 +314,12 @@ test('resume and selection receipt deadlines reattach only the intended target',
     active:'old',selected:'next',mediaEpoch:3,transportGeneration:4,visibilitySeq:5,clearPill(){},
     frames:{},selectionTimer:null,selection:null,activation:null,pendingVisibility:null,
     background:false,wirePaused:true,resumePending:null,unavailable:()=>false,
-    visibilityCommand:()=>true,cancelFirstPaint(){},invalidateInput(){},switcher:{cancel(){}},
+    visibilityCommand:()=>true,cancelFirstPaint(){},retireInput(){},switcher:{cancel(){}},
     command:m=>sent.push(m),retireMedia(){env.frames=null},open:()=>opened.push(env.selected),
     setTimeout(fn,ms){jobs.push({fn,ms})},clearTimeout(){}};
   runInNewContext(cut('  function selectVersioned(', '  function restoreSwitchTarget(')+
     cut('  function cancelResume()', '  function resumeMedia()')+
-    cut('  function requestResume()', '  function consumeStatus('),env);
+    cut('  function requestResume()', '  function sameSession('),env);
   env.selectVersioned('next');
   for(let i=0;i<4;i++)jobs.shift().fn();
   assert.equal(sent.length,4);
@@ -314,7 +367,7 @@ test('background cancels both a pending presentation and silent proof recovery',
     if(denied)f.deny();
     const before=f.sent.length;
     f.stop();f.tick(10000);
-    assert.equal(f.sent.length,before);
+    assert.deepEqual(f.sent.slice(before).map(m=>m.type),denied?[]:['releaseTargetInput']);
   }
 });
 
@@ -353,7 +406,83 @@ test('a restarted media host resets both status and scene ordering',()=>{
   const f=staticWindow(true);
   assert.equal(f.hostStatus('first',9,5),true);
   assert.equal(f.hostStatus('first',10,0),false);
+  assert.equal(f.hostStatus('second',1,0),false);
+  f.reconnect();
   assert.equal(f.hostStatus('second',1,0),true);
   assert.equal(f.hostStatus('second',2,1),true);
   assert.equal(f.hostStatus('second',3,0),false);
+});
+
+test('protection scope keeps host evidence dominant over target flags',()=>{
+  const classify=runInNewContext(cut('  function protectionScope(', '  function protectMedia(')+'protectionScope');
+  for(const payload of [{protection:'elevated_window'},{protectionScope:'target',blockReason:'elevated_window'}]){
+    assert.equal(classify(payload),'target');
+    for(const host of [{mediaProtected:true},{locked:true},{protectionScope:'host'},{inputPaused:'locked'}])
+      assert.equal(classify({...payload,...host}),'host');
+  }
+  assert.equal(classify({targetState:'protected'}),'host');
+  assert.equal(classify({error:'foreground_locked'}),null);
+});
+
+test('pill chord excludes both buttons only within their vertical band',()=>{
+  const surface=readFileSync(new URL('../src/ui/remote-mobile/surface.js',import.meta.url),'utf8');
+  const measure=runInNewContext(surface.slice(surface.indexOf('function pillInterval('),surface.indexOf('function dynamicPill('))+'pillInterval');
+  const panel={left:0,right:390,top:0,bottom:500,start:74,end:74};
+  const buttons=[{left:33.15,right:77.15,top:16,bottom:60},{left:312.85,right:356.85,top:16,bottom:60}];
+  const band={left:0,right:390,center:195,height:31,panel,buttons};
+  assert.equal(measure({...band,top:15}).maxWidth,219);
+  assert.equal(measure({...band,top:69}).maxWidth,292);
+  assert.equal(measure({...band,buttons:[],top:0}).left,82);
+});
+
+test('only the pending selection owns a target block, host lock overrides the retired window',()=>{
+  const f=fixture();
+  f.select('b');
+  const request=f.sent[0];
+  for(const type of ['pong','targetStatus'])for(const statusSeq of [1,5,100]){
+    f.reply({type,statusSeq,windowId:'a',media_epoch:1,epoch:11,generation:11,protection:'elevated_window'});
+  }
+  assert.equal(f.blocked(),undefined);
+  f.reply({...request,type:'targetSelected',epoch:12,generation:12,statusSeq:5,protectionScope:'target',blockReason:'elevated_window'});
+  assert.equal(f.blocked(),'b');
+  assert.equal(f.maySelect(),true);
+  f.select('c');
+  assert.deepEqual(f.opened,['c']);
+  f.reply({type:'pong',windowId:'b',media_epoch:2,statusSeq:6,mediaProtected:true,protection:'elevated_window'});
+  assert.equal(f.maySelect(),false);
+});
+
+test('retirement freezes first, drains the held gesture and cancels every queued input timer',()=>{
+  const events=[],timers=new Set(['hold','move','deadline','resend','scene','proof']);
+  const state=runInNewContext(`
+    let inputFence=4,retiring=false,lease='old',moving=2,leaseClaim=19,mediaEpoch=7,captureEpoch=11,
+      active='a',sessionRev=4,versioned=true,holdRenewal='hold',earlyCursor={},waitingForPaint={},
+      lastIntent={},activation={},requested=true,attempt={claimId:19,deadline:'deadline',resend:'resend'},
+      proofTimer='proof',sceneWait={timer:'scene'},presentedFrameId=1,latestPaint={},rendered={},control,
+      sceneProtocol=true,frame={},fragments,annex,hostLocked=false,targetBlocked=null,
+      inputReason='focus_lost',pendingVisibility={},retryInputAt=1;
+    const mediaVersion=()=>({media_epoch:mediaEpoch}),command=m=>events.push(m),player={send:command},
+      record=()=>{},targetNotice=()=>{},setLease=id=>lease=id;
+    ${cut('  let movement,moveTimer,', '  function flushMove(')}
+    ${cut('  function release(gestureId,','  // The static page')}
+    ${cut('  function releaseTargetInput(', '  // Keep the pixels')}
+    ${cut('  function retireInput(', '  function updateHostInput(')}
+    movement={args:{gestureId:12}};moveTimer='move';
+    const view={cancel(){events.push([retiring,inputFence]);release(12,false)}};
+    retireInput('exit','released');
+    [retiring,lease,movement,attempt,earlyCursor,waitingForPaint,latestPaint,rendered,inputReason]
+  `,{events,clearTimeout:t=>timers.delete(t),clearInterval:t=>timers.delete(t)});
+  assert.deepEqual([...events[0]],[true,5]);
+  assert.deepEqual(events.slice(1).map(m=>[m.type,m.windowId,m.media_epoch]),[
+    ['mouse_up','a',7],['releaseTargetInput','a',7]]);
+  assert.equal(events[1].leaseId,'old');
+  assert.equal(events[2].claim_id,19);
+  assert.equal(timers.size,0);
+  assert.deepEqual([...state],[false,null,null,null,null,null,null,null,'']);
+});
+
+test('desktop does not offer a switch or action for unavailable administrator control',()=>{
+  const desktop=readFileSync(new URL('../src/ui/views/remote.js',import.meta.url),'utf8');
+  assert.doesNotMatch(desktop,/管理员窗口控制|elevated|elevationConfirmed/);
+  assert.match(desktop,/toggle\('托盘常驻应用唤醒','tray'\)/);
 });

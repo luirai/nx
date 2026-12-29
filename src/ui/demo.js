@@ -10,7 +10,7 @@ window.NXDemo = (() => {
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
     preferred_mode:'wifi',auto_path:true,private:null,relay_url:'',registration:'',
     routes:{relay:'relay_empty',tailscale:'unavailable',wifi:'ready'},
-    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],tray:true,trayConfigured:true,trayApps:[],elevated:false},
+    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],tray:true,trayConfigured:true,trayApps:[]},
     devices:[{id:'pad',write:false,ledger:true,name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
              {id:'phone',write:true,ledger:true,name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
   let holdExpiredPair = false;
@@ -270,7 +270,6 @@ window.NXDemo = (() => {
       }
       case 'cancel_update_download':state.update={...state.update,status:'error',failure_stage:'download',progress:null,message:'下载已取消，可重新下载'};return {ok:true};
       case 'install_update':if(state.adding||state.reauth||state.operation)return {ok:false,error:'请完成当前操作后再更新'};state.update={...state.update,status:'installing',message:'正在重启并更新…'};return {ok:true};
-      case 'get_diagnostics':return {ok:true,text:JSON.stringify({version:window.NX_CONFIG.version,monitor:{state:'ok'},accounts:[{account:1,ok:true,paused:false}]},null,2)};
       case 'export_diagnostics':return {ok:true,path:'D:/导出/nx-脱敏体检报告.json'};
       case 'retry_query':return operation('refresh',email,()=>{const a=state.accounts.find(a=>a.email===email);if(a){a.ok=true;a.error_code=null;a.paused=false;a.retry_at=null;delete a.query_warning;a.fetched_at=sec();}});
       case 'codex_capability':return state.codex_missing?{state:'missing',source:null}:{state:'available',source:'system'};

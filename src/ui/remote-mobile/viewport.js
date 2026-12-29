@@ -198,8 +198,8 @@ export function edgeSpeed(position,extent,band=24){
 export function viewport(send,discardMove,release,inputLease,changed,capabilities=()=>({})){
   const area=$('#pad'),plane=$('#plane'),cursor=$('#pointer');
   const split=$('#split');
-  let controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
-  const fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
+  let positioned=false,controlled=false,zoom=1,x=0,y=0,hold,start,multi,moved,meta,px=.5,py=.5;
+  const captures=new Map(),fingers=new Map(),track=$('#trackpad'),stage=$('#screen'),work=$('#work');
   const aspectSurfaces=[$('#stage'),$('#bar'),track];
   const feedback=padFeedback();
   let origin,gestureLease,held,drag,two,swipe;
@@ -274,32 +274,25 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function frameAspect(ratio,smooth){
     if(work.style.getPropertyValue('--frame-aspect')===ratio)return;
     $('#bar').dispatchEvent(new Event('seamcancel'));
-    const flip=smooth&&!reduceMotion.matches&&!full;
+    const flip=smooth&&!reduceMotion.matches&&!full&&work.style.getPropertyValue('--frame-aspect');
     const first=flip&&aspectSurfaces.map(node=>node.getBoundingClientRect());
     stopAspectMotion();
     work.style.setProperty('--frame-aspect',ratio);
     if(!first){$('#bar').dispatchEvent(new Event('seamlayout'));return}
+    const timing={duration:300,easing:'cubic-bezier(.22,1,.36,1)'};
     const running=aspectMotion={pad:area.getBoundingClientRect()};
     const last=aspectSurfaces.map(node=>node.getBoundingClientRect());
     running.animations=aspectSurfaces.map((node,i)=>{
       const a=first[i],b=last[i];
       if(!a.width||!a.height||!b.width||!b.height)return null;
-      const scale=i===0?Math.min(a.width/b.width,a.height/b.height):1;
-      const dx=a.left-b.left+(a.width-b.width*scale)/2;
+      // Preserve both old edges on the first frame. The eyes belong to
+      // the moving bar, so they follow its translation without a second clock.
+      const scale=i===0?(a.width/b.width)+' '+(a.height/b.height):'1';
       return node.animate([
-        {translate:`${dx}px ${a.top-b.top}px`,scale:String(scale),transformOrigin:'0 0'},
+        {translate:`${a.left-b.left}px ${a.top-b.top}px`,scale,transformOrigin:'0 0'},
         {translate:'0px 0px',scale:'1',transformOrigin:'0 0'}
-      ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'});
+      ],timing);
     }).filter(Boolean);
-    // The aspect FLIP fits the stage uniformly. Its initial rendered height
-    // can therefore differ from the old height even at the same width.
-    if(last[1].top>=last[0].bottom&&last[0].width&&last[0].height){
-      const startHeight=Math.min(first[0].height,first[0].width*last[0].height/last[0].width);
-      const gap=first[1].top-first[0].top-startHeight;
-      running.animations.push($('#seamEyes').animate([
-        {height:Math.max(0,gap)+'px'},{height:Math.max(0,last[1].top-last[0].bottom)+'px'}
-      ],{duration:280,easing:'cubic-bezier(.22,.7,.18,1)'}));
-    }
     $('#bar').dispatchEvent(new Event('seamlayout'));
     Promise.allSettled(running.animations.map(animation=>animation.finished)).then(()=>{
       if(aspectMotion===running){stopAspectMotion();resizeView()}
@@ -450,7 +443,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   function visibility(){
     if(!controlled||meta?.overlay)marker.hidden=true;
     // SVG does not reflect the HTML hidden property. Only replace an omitted OS cursor.
-    cursor.toggleAttribute('hidden',!controlled||meta?.overlay!==true);
+    cursor.toggleAttribute('hidden',!positioned||!controlled||meta?.overlay!==true);
   }
   let scrubbed=false,anchor,hideZoom,panFrame,exitZoom;
   let followRaf=0,followGoalX=0,followGoalY=0,followAt=0,followSample=null;
@@ -579,6 +572,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   // Pinch and precision views retain the original edge-only pan.
   function trackPointer(next,travel=next,time=performance.now()){
+    positioned=true;visibility();
     px=next.x;py=next.y;
     const shown=displayZoom();
     if(shown<=1||direct())return drawPointer();
@@ -654,13 +648,13 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function tap(button){
     if(!authorized())return;
-    const pos=direct()?point(start):{x:px,y:py};
+    const pos=direct()?point(start):positioned?{x:px,y:py}:null;
     const binding=gestureLease;
     const seq=pos&&send('tap',button,{...pos,receipt:ok=>{if(ok)acceptedTap(pos,binding)}});
     if(!seq)return;
     if(button==='left')expectEdit(seq);
     else {unfollow();secondaryFeedback()}
-    if(direct()){px=pos.x;py=pos.y;drawPointer()}
+    if(direct())trackPointer(pos)
     if(origin!==track)return;
     const rect=track.getBoundingClientRect(),ripple=$('#padRipple');
     const center='translate3d('+(start.clientX-rect.left)+'px,'+(start.clientY-rect.top)+'px,0)';
@@ -692,12 +686,17 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     clearTimeout(previous?.timeout);
     if(previous?.gestureId)release(previous.gestureId,finished===true);
     fingers.clear();clearTimeout(hold);start=origin=null;
-    const before=discardMove();
-    if(before){[px,py]=before;draw()}
+    const heldPointers=[...captures];
+    captures.clear();
+    for(const [id,node] of heldPointers){
+      if(node.hasPointerCapture(id))node.releasePointerCapture(id);
+    }
+    if(discardMove()){positioned=false;visibility()}
   }
   const views=new Map();
   function remember(){
     if(!meta?.viewId)return;
+    positioned=false;visibility();
     stopPan();stopFollow();
     if(work.classList.contains('split-dragging'))$('#bar').dispatchEvent(new Event('seamcancel'));
     if(scrubbed){
@@ -712,14 +711,14 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     cancel();
     const b=bounds();
     if(views.size>=32)views.delete(views.keys().next().value);
-    views.set(meta.viewId,{zoom,x:x/(b.w||1),y:y/(b.h||1),px,py,depth:meta.depth});
+    views.set(meta.viewId,{zoom,x:x/(b.w||1),y:y/(b.h||1),depth:meta.depth});
     meta=null;
   }
   function reset(clear=true){
     if(clear)views.clear();
     stopPan();stopFollow();scrubbed=false;delete split.dataset.zoom;
     cancelFollow();
-    cancel();zoom=1;x=y=0;meta=null;px=py=.5;
+    cancel();zoom=1;x=y=0;meta=null;positioned=false;px=py=.5;
     stopAspectMotion();work.style.removeProperty('--frame-aspect');
     visibility();draw();
   }
@@ -728,7 +727,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const ticks=Math.max(-4,Math.min(4,Math.trunc((y-state.line)/22)));
     const now=performance.now();
     if(!authorized()||!ticks||now-lastTick<32)return;
-    const pos=direct()?point(start):{x:px,y:py};
+    const pos=direct()?point(start):positioned?{x:px,y:py}:null;
     if(pos&&send('wheel',ticks,pos)){
       lastTick=now;
       state.line=Math.abs(ticks)===4?y:state.line+ticks*22;
@@ -751,6 +750,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(s.edge)feedback?.drawTicks(s.edge,s.y+=amount/5);
   }
   function dispatchScroll(s,seal=false){
+    if(!positioned)return false;
     const unit=s.fine?1:120;
     const pending=Math.trunc((s.total-s.sent)/unit)*unit;
     if(!pending)return false;
@@ -870,7 +870,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!drag){
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const next={x:clamp(px+glide.x*dt*.52/w,1),y:clamp(py+glide.y*dt*.52/h,1)};
-      if(send('move',null,next,[px,py]))trackPointer(next);
+      if(send('move',null,next))trackPointer(next);
     }else if(drag.ready){
       const [,,w,h]=meta.client||[0,0,...meta.size];
       const next={x:clamp(drag.next.x+glide.x*dt*.52/w,1),
@@ -881,14 +881,14 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function dragTo(next){
     if(!authorized()||!capabilities().sustainedMouse)return cancel();
-    const pos=direct()?point(start):{x:px,y:py};
+    const pos=direct()?point(start):positioned?{x:px,y:py}:null;
     if(!pos)return cancel();
     const a=drag??={};
     a.next=next;
     function commit(){
       if(!authorized()||!capabilities().sustainedMouse)return cancel();
       clearTimeout(a.timeout);a.timeout=setTimeout(cancel,8200);
-      if(a.next&&send('move',null,{...a.next,gestureId:a.gestureId},[px,py])){
+      if(a.next&&send('move',null,{...a.next,gestureId:a.gestureId})){
         trackPointer(a.next);
       }
     }
@@ -917,7 +917,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     const pad=node===track&&!full;
     if(fingers.size>=2)return cancel();
     const secondary=e.button===2&&e.pointerType==='mouse';
-    if(!meta||(!fingers.size&&e.isPrimary===false)||(!pad&&(e.clientX<10||e.clientX>innerWidth-10))||(!secondary&&e.button!==0)){
+    if(!meta||(!fingers.size&&e.isPrimary===false)||(!secondary&&e.button!==0)){
       if(fingers.size)cancel();
       return;
     }
@@ -928,7 +928,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
     clearTimeout(focusTimer);awaitingEdit=null;
     origin=node;
-    origin.setPointerCapture(e.pointerId);
+    origin.setPointerCapture(e.pointerId);captures.set(e.pointerId,origin);
     fingers.set(e.pointerId,e);clearTimeout(hold);
     if(fingers.size>1){
       clearPrecision(false);
@@ -945,7 +945,6 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     }
     start=e;moved=multi=held=false;
     const rect=direct()?null:origin.getBoundingClientRect();
-    // The initial contact owns the entire stroke, even outside the visible grip.
     let edge,edgeTop;
     if(pad&&e.pointerType==='touch'&&e.clientY>=rect.top+rect.height*.3&&e.clientY<=rect.bottom){
       const left=track.querySelector('[data-side="left"]').getBoundingClientRect();
@@ -983,15 +982,19 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     if(!fingers.has(e.pointerId))return;
     if(swipe.edge){
       if(!authorized())return cancel();
-      const prev=fingers.get(e.pointerId);
-      fingers.set(e.pointerId,e);
-      const dy=e.clientY-prev.clientY;
-      if(!dy)return;
-    if(!moved&&Math.abs(e.clientY-start.clientY)<5)return;
-      const previous=moved?prev.clientY:start.clientY;
-      moved=true;
-      feedback?.drawTicks(swipe.edge,e.clientY-swipe.edgeTop);
-      return scrollMove(e.clientY,previous,e.timeStamp);
+      const dx=Math.abs(e.clientX-start.clientX),dy=Math.abs(e.clientY-start.clientY);
+      if(!moved&&Math.max(dx,dy)<5)return;
+      if(moved||dy>=dx){
+        const previous=fingers.get(e.pointerId).clientY;
+        fingers.set(e.pointerId,e);
+        moved=true;
+        feedback?.drawTicks(swipe.edge,e.clientY-swipe.edgeTop);
+        if(e.clientY!==previous)scrollMove(e.clientY,previous,e.timeStamp);
+        return;
+      }
+      swipe.edge=null;
+      delete track.dataset.edgeScroll;
+      feedback?.drawTicks();
     }
     if(two?.tap){
       const initial=two.initial.find(t=>t.pointerId===e.pointerId);
@@ -1061,7 +1064,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       const next={x:clamp(travel.x,1),y:clamp(travel.y,1)};
       if(origin===track)edgeGlide(e,dx,dy);
       if(held)return dragTo(next);
-      if(!send('move',null,next,[px,py]))return;
+      if(!send('move',null,next))return;
       trackPointer(next,travel,e.timeStamp);
       aimPrecision(delta.distance,delta.velocity,e.timeStamp);
       if(!meta.overlay){
@@ -1072,9 +1075,10 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   function up(e){
     if(!fingers.delete(e.pointerId))return;
+    captures.delete(e.pointerId);
     stopGlide();
     clearTimeout(hold);
-    if(swipe.edge){
+    if(swipe.edge&&moved){
       liftScroll(e.timeStamp);
       endSwipe();
       gestureLease=origin=start=null;
@@ -1140,7 +1144,8 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }
   addEventListener('resize',()=>{stopAspectMotion();resizeView()});
   function correct(u,v){
-    if(!controlled||drag||fingers.size||meta?.overlay!==true)return;
+    if(!controlled||drag||fingers.size||!meta)return;
+    positioned=true;visibility();
     if(displayZoom()>1&&!anchor&&(u!==px||v!==py))return trackPointer({x:u,y:v});
     px=u;py=v;drawPointer();
   }
@@ -1149,6 +1154,11 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
     // become input when the lease or a fresh safe frame enables control.
     if(value!==controlled)cancel();
     if(!value&&(followed||transition||awaitingEdit)){unfollow(false);draw()}
+    if(!value){
+      positioned=false;px=py=.5;
+      clearTimeout(fade);clearTimeout(tapTimer);tapAnimation?.cancel();
+      clearTimeout(focusTimer);awaitingEdit=null;
+    }
     controlled=value;
     visibility();
   }
@@ -1163,7 +1173,7 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
       cancel();meta=m;
       const b=bounds();
       zoom=saved?.zoom??1;x=(saved?.x??0)*b.w;y=(saved?.y??0)*b.h;
-      px=saved?.px??.5;py=saved?.py??.5;
+      positioned=false;px=py=.5;
 
     }
     meta=m;

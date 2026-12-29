@@ -100,6 +100,12 @@ fn writer_loop(shared: Arc<WsShared>, receiver: mpsc::Receiver<Out>) {
     }
 }
 
+struct Challenge {
+    nonce: Vec<u8>,
+    sent: Instant,
+    probe: Option<Sender<()>>,
+}
+
 pub struct WsConn {
     pub id: u64,
     shared: Arc<WsShared>,
@@ -109,6 +115,7 @@ pub struct WsConn {
     auth_pending: AtomicBool,
     auth_deadline: Mutex<Option<Instant>>,
     alive_ms: AtomicU64,
+    challenges: Mutex<Vec<Challenge>>,
 }
 
 fn now_ms() -> u64 {
@@ -143,7 +150,12 @@ impl WsConn {
             auth_pending: AtomicBool::new(false),
             auth_deadline: Mutex::new(None),
             alive_ms: AtomicU64::new(now_ms()),
+            challenges: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.shared.queued.load(Ordering::Acquire)
     }
 
     pub fn is_open(&self) -> bool {
@@ -159,7 +171,7 @@ impl WsConn {
     }
 
     pub fn alive_expired(&self, milliseconds: u64, timeout: u64) -> bool {
-        milliseconds.saturating_sub(self.alive_ms.load(Ordering::Relaxed)) > timeout
+        milliseconds.saturating_sub(self.alive_ms.load(Ordering::Relaxed)) >= timeout
     }
 
     pub fn begin_auth(&self, deadline: Instant) {
@@ -265,8 +277,69 @@ impl WsConn {
         true
     }
 
-    pub fn send_ping(&self) -> bool {
-        self.send_control(OP_PING, &[])
+    pub fn challenge(&self, probe: Option<Sender<()>>) -> bool {
+        let nonce = crypto::random_bytes(16);
+        let mut pending = self.challenges.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|item| item.sent.elapsed() < Duration::from_secs(15));
+        // Never evict an outstanding takeover proof to make room for another.
+        if pending.len() >= 16 {
+            return false;
+        }
+        pending.push(Challenge {
+            nonce: nonce.clone(),
+            sent: Instant::now(),
+            probe,
+        });
+        self.send_control(OP_PING, &nonce)
+    }
+
+    pub fn receive_pong(&self, payload: &[u8]) {
+        let mut pending = self.challenges.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = pending.iter().position(|item| item.nonce == payload) {
+            let item = pending.swap_remove(index);
+            if item.sent.elapsed() < Duration::from_secs(15) {
+                self.mark_alive(now_ms());
+                if let Some(probe) = item.probe {
+                    let _ = probe.send(());
+                }
+            }
+        }
+    }
+
+    pub fn verified_echo(&self) {
+        let mut pending = self.challenges.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|item| {
+            if let Some(probe) = &item.probe {
+                let _ = probe.send(());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn probe_live(&self, incoming: &WsConn) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        if !self.challenge(Some(tx)) {
+            return self.is_open();
+        }
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while self.is_open() && incoming.is_open() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if rx
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn send_pong(&self, payload: &[u8]) -> bool {
@@ -641,6 +714,7 @@ mod tests {
             auth_pending: AtomicBool::new(false),
             auth_deadline: Mutex::new(None),
             alive_ms: AtomicU64::new(now_ms()),
+            challenges: Mutex::new(Vec::new()),
         });
         (conn, client, receiver)
     }

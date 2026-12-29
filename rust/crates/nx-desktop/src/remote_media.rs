@@ -54,6 +54,13 @@ impl RemoteMedia {
     pub fn attach(&mut self, target: WindowId, now: u64) -> io::Result<Proof> {
         self.revoke();
         self.input_guard()?.retry_cleanup()?;
+        self.attach_view(target, now)
+    }
+
+    // The channel already fenced input. A pending native release may block
+    // control without preventing the owner from viewing another window.
+    pub(super) fn attach_view(&mut self, target: WindowId, now: u64) -> io::Result<Proof> {
+        self.retire();
         let epoch = self
             .epoch
             .checked_add(1)
@@ -194,9 +201,18 @@ impl RemoteMedia {
     }
 
     pub fn acquire_input(&mut self, automatic: bool) -> io::Result<()> {
-        self.input_guard()?.acquire(
+        self.acquire_input_checked(automatic, || Ok(()))
+    }
+
+    pub(super) fn acquire_input_checked(
+        &self,
+        automatic: bool,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.input_guard()?.acquire_checked(
             self.target.ok_or(io::ErrorKind::PermissionDenied)?,
             automatic,
+            check,
         )
     }
 
@@ -206,6 +222,14 @@ impl RemoteMedia {
 
     pub fn release_input(&mut self) -> io::Result<()> {
         self.input_guard()?.release_all()
+    }
+
+    pub(super) fn has_held_input(&self) -> bool {
+        self.input.try_lock().map_or(true, |g| g.has_held_input())
+    }
+
+    pub(super) fn cleanup_remaining(&self) -> usize {
+        self.input.try_lock().map_or(1, |g| g.cleanup_remaining())
     }
 
     pub fn retry_cleanup(&mut self) -> io::Result<()> {
@@ -224,20 +248,41 @@ impl RemoteMedia {
 
     pub fn recover(&mut self) {
         let _ = self.release_input();
+        self.recover_view();
+    }
+
+    pub(super) fn recover_view(&mut self) {
         self.frames = Sender::frames(MAX_AGE_US);
         self.keyframes.request();
         self.presented = None;
     }
 
     pub fn input(&mut self, input: Input, event: Event, now: u64, paused: bool) -> io::Result<()> {
-        self.dispatch_input(input, event, now, paused, false)
+        self.dispatch_input(input, event, now, paused, false, false, || Ok(()))
     }
 
-    pub(super) fn phone_input(&mut self, input: Input, event: Event, now: u64, verified: bool) -> io::Result<()> {
-        self.dispatch_input(input, event, now, false, verified)
+    pub(super) fn channel_input(
+        &mut self,
+        input: Input,
+        event: Event,
+        now: u64,
+        verified: bool,
+        phone: bool,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.dispatch_input(input, event, now, false, verified, phone, check)
     }
 
-    fn dispatch_input(&mut self, input: Input, event: Event, now: u64, paused: bool, verified: bool) -> io::Result<()> {
+    fn dispatch_input(
+        &mut self,
+        input: Input,
+        event: Event,
+        now: u64,
+        paused: bool,
+        verified: bool,
+        channel_owned: bool,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if paused {
             self.revoke();
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -248,13 +293,15 @@ impl RemoteMedia {
             if !self.session.accept_verified_paint(input, now, scene) {
                 return Err(denied.into());
             }
-        } else if scene!=input.proof || !matches!(
-            self.lifecycle(Message::Input(input), now)?,
-            Some(Message::Ack {
-                stage: Stage::InputExecuted,
-                ..
-            })
-        ) {
+        } else if scene != input.proof
+            || !matches!(
+                self.lifecycle(Message::Input(input), now)?,
+                Some(Message::Ack {
+                    stage: Stage::InputExecuted,
+                    ..
+                })
+            )
+        {
             return Err(denied.into());
         }
         let pointer = matches!(event, Event::Move { .. });
@@ -264,8 +311,12 @@ impl RemoteMedia {
             // Refuse an obsolete picker/menu geometry before injecting any
             // part of the command. The next painted frame can resume input.
             guard.select_frame(target, input.proof)?;
-            guard.execute(target, event)
+            guard.execute_checked(target, event, check)
         };
+        // Phone revocation must invalidate its grant before releasing any held input.
+        if channel_owned {
+            return result;
+        }
         #[cfg(windows)]
         if result.as_ref().is_err_and(|error| {
             error

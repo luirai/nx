@@ -166,6 +166,31 @@ impl Store {
         self.data.join("isolated-login")
     }
 
+    // All user exports must stay outside both the entire program tree
+    // (including snapshots, _data and vault.json) and the live login tree.
+    pub(crate) fn export_destination(&self, path: &Path) -> Result<PathBuf> {
+        let unsafe_path = || VaultError::new("请选择程序和账号目录外的位置");
+        let path = atomic::assert_safe_path(path)?;
+        let name = path.file_name().ok_or_else(unsafe_path)?;
+        #[cfg(windows)]
+        if name.to_string_lossy().contains(':') {
+            return Err(unsafe_path());
+        }
+        let parent = path.parent().ok_or_else(unsafe_path)?.canonicalize()?;
+        let folded = PathBuf::from(parent.to_string_lossy().to_lowercase());
+        for root in [self.root(), self.codex_home()] {
+            let root = match root.canonicalize() {
+                Ok(root) => root,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if folded.starts_with(root.to_string_lossy().to_lowercase()) {
+                return Err(unsafe_path());
+            }
+        }
+        Ok(atomic::assert_safe_path(&parent.join(name))?)
+    }
+
     pub fn ensure_layout(&self) -> Result<()> {
         for path in [
             self.root.as_path(),
@@ -630,7 +655,7 @@ impl Store {
         };
         for record in &records {
             let input = PutInput {
-                password: Some(record.password.clone()),
+                password: (!record.password.is_empty()).then(|| record.password.clone()),
                 secret: record.secret.clone(),
                 label: None,
                 exchange_code: record.exchange_code.clone(),
@@ -810,6 +835,38 @@ impl Store {
             ("secret", Json::Int(secret_count as i64)),
         ])
     }
+}
+
+#[test]
+fn vault_import_blank_password_preserves_existing_password() {
+    let root = std::env::temp_dir().join(format!("nx-vault-import-{}", nx_vault::random_hex(8)));
+    let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+    store.ensure_layout().unwrap();
+    let email = "a@example.com";
+    let old = "JBSWY3DPEHPK3PXP";
+    let new = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    for (line, password, secret) in [
+        (format!("{email}|original|{old}"), "original", old),
+        (format!("{email}|"), "original", old),
+        (format!("{email}||{new}"), "original", new),
+        (format!("{email}----updated"), "updated", new),
+    ] {
+        assert_eq!(store.vault_import(&line).bool_at("ok"), Some(true));
+        assert!(store.vault_secret(email, "password").unwrap() == password);
+        assert!(store.vault_secret(email, "secret").unwrap() == secret);
+    }
+    let otp_only = "b@example.com";
+    assert_eq!(
+        store
+            .vault_import(&format!("{otp_only}||{new}"))
+            .bool_at("ok"),
+        Some(true)
+    );
+    let vault = store.vault_open().unwrap();
+    let entry = vault.get(otp_only).unwrap();
+    assert!(entry.password.is_empty());
+    assert!(entry.secret == new);
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn restore_vault_bytes(store: &Store, original: Option<&[u8]>) -> Result<()> {
@@ -1310,6 +1367,72 @@ pub fn unseal_document(raw: &[u8], password: &str) -> Result<Json> {
     validate_backup_document(&document)
 }
 
+// The active roster is keyed by email. Keep additional workspaces in
+// the encrypted, restorable account archive under an independent key.
+pub(crate) fn workspace_key(email: &str, workspace: &str) -> String {
+    let digest = nx_vault::sha256::digest_hex(workspace.as_bytes());
+    format!("{email}.workspace.{}.json", &digest[..32])
+}
+
+fn archive_selection(email: &str, workspace: &str) -> String {
+    format!(
+        "archive:{}",
+        workspace_key(&email.to_lowercase(), workspace)
+    )
+}
+
+fn backup_selection(row: &Json) -> Result<String> {
+    let email = row
+        .str_at("email")
+        .ok_or_else(|| VaultError::new("账号标识不合法"))?;
+    if row.bool_at("archived") != Some(true) {
+        return Ok(format!("active:{}", email.to_lowercase()));
+    }
+    let raw = backup_credential(row.get("credential"), email)?
+        .ok_or_else(|| VaultError::new("归档账号缺少登录资料，请重新导出"))?;
+    let (_, workspace) = strict_login_identity(&raw)?;
+    Ok(archive_selection(email, &workspace))
+}
+
+struct Archive {
+    email: String,
+    key: String,
+    path: PathBuf,
+}
+
+fn backup_archives(store: &Store, require_all: bool) -> Result<Vec<Archive>> {
+    let dir = atomic::assert_safe_path(&store.removed_dir())?;
+    let mut latest = std::collections::BTreeMap::new();
+    if dir.try_exists()? {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some((Some(email), Some(workspace))) = credential::identity(&path) else {
+                if require_all {
+                    return Err(VaultError::new("归档快照损坏，请先检查归档账号"));
+                }
+                continue;
+            };
+            let key = archive_selection(&email, &workspace);
+            // Removal and reimport may leave both timestamped and workspace
+            // files. Keep history on disk, but select one version per key for
+            // preview, export and merge. Break timestamp ties by filename.
+            let modified = entry.metadata()?.modified()?;
+            let version = (modified, path, email);
+            if latest.get(&key).is_none_or(|chosen| version > *chosen) {
+                latest.insert(key, version);
+            }
+        }
+    }
+    Ok(latest
+        .into_iter()
+        .map(|(key, (_, path, email))| Archive { email, key, path })
+        .collect())
+}
+
 pub fn validate_backup_document(document: &Json) -> Result<Json> {
     let Some(entries) = document.as_object() else {
         return Err(VaultError::new("不支持的 nx 备份格式"));
@@ -1353,18 +1476,24 @@ pub fn validate_backup_document(document: &Json) -> Result<Json> {
             .str_at("email")
             .ok_or_else(|| VaultError::new("账号标识不合法"))?;
         accounts::safe_email(email).map_err(|_| VaultError::new("账号标识不合法"))?;
-        let folded = email.to_lowercase();
-        if !seen.insert(folded) {
-            return Err(VaultError::new("备份中有重复账号"));
-        }
         let decoded = backup_credential(raw.get("credential"), email)?;
         let archived = match raw.get("archived") {
             None => false,
             Some(Json::Bool(value)) => *value,
             Some(_) => return Err(VaultError::new("备份归档状态不合法")),
         };
-        if archived && decoded.is_none() {
-            return Err(VaultError::new("归档账号缺少登录资料，请重新导出"));
+        // Only one active snapshot can occupy an email slot. Archived
+        // workspaces are independent even when their email matches it.
+        let workspace = if archived {
+            let bytes = decoded
+                .as_deref()
+                .ok_or_else(|| VaultError::new("归档账号缺少登录资料，请重新导出"))?;
+            Some(strict_login_identity(bytes)?.1)
+        } else {
+            None
+        };
+        if !seen.insert((email.to_lowercase(), workspace)) {
+            return Err(VaultError::new("备份中有重复账号"));
         }
         let mut item = Json::object([("email", Json::from(email))]);
         if let Some(credential) = raw.get("credential") {
@@ -1525,7 +1654,7 @@ impl BackupSession {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.encrypted.is_some()
+        self.encrypted.is_some() || self.unlocked()
     }
 
     pub fn unlocked(&self) -> bool {
@@ -1533,13 +1662,21 @@ impl BackupSession {
     }
 
     pub fn select_bytes(&mut self, raw: Vec<u8>, name: &str) -> Result<()> {
-        self.document = None;
-        self.encrypted = None;
+        self.clear();
         if raw.len() > MAX_BACKUP_SIZE {
             return Err(VaultError::new("备份文件过大"));
         }
         if !raw.starts_with(MAGIC) {
-            return Err(VaultError::new("这个文件不是 nx 备份，请重新选择"));
+            if !name.to_ascii_lowercase().ends_with(".json") {
+                return Err(VaultError::new("这个文件不是 nx 备份，请重新选择"));
+            }
+            let doc = nx_vault::json::parse_unique_keys(
+                raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw),
+            )
+            .map_err(|_| VaultError::new("JSON 格式无效"))?;
+            self.document = Some(validate_backup_document(&doc)?);
+            self.name = name.to_owned();
+            return Ok(());
         }
         self.encrypted = Some(raw);
         self.name = name.to_owned();
@@ -1547,6 +1684,7 @@ impl BackupSession {
     }
 
     pub fn select_path(&mut self, path: &Path) -> Result<()> {
+        self.clear();
         let safe = atomic::assert_safe_path(path)?;
         let info = fs::metadata(&safe)?;
         if info.len() as usize > MAX_BACKUP_SIZE {
@@ -1567,31 +1705,21 @@ impl BackupSession {
             .ok()
             .and_then(|state| state.get("account_meta").cloned())
             .unwrap_or(Json::Object(Vec::new()));
-        if let Ok(entries) = fs::read_dir(store.removed_dir()) {
-            let mut rows: Vec<(String, String)> = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                    continue;
-                }
-                if let Some((Some(email), _)) = credential::identity(&path) {
-                    let alias = meta
-                        .get(&email)
-                        .and_then(|item| item.str_at("alias"))
-                        .unwrap_or("")
-                        .to_owned();
-                    rows.push((email, alias));
-                }
-            }
-            rows.sort();
-            rows.dedup_by(|left, right| left.0.eq_ignore_ascii_case(&right.0));
-            for (email, alias) in rows {
-                archived.push(Json::object([
-                    ("email", Json::from(email)),
-                    ("alias", Json::from(alias)),
-                    ("archived", Json::Bool(true)),
-                ]));
-            }
+        let entries = match backup_archives(store, false) {
+            Ok(entries) => entries,
+            Err(error) => return vault_error_json(&error),
+        };
+        for entry in entries {
+            let alias = meta
+                .get(&entry.email)
+                .and_then(|item| item.str_at("alias"))
+                .unwrap_or("");
+            archived.push(Json::object([
+                ("email", entry.email.into()),
+                ("alias", alias.into()),
+                ("archived", true.into()),
+                ("selection_key", entry.key.into()),
+            ]));
         }
         Json::object([
             ("ok", Json::Bool(true)),
@@ -1608,20 +1736,27 @@ impl BackupSession {
             Ok(document) => document,
             Err(error) => return vault_error_json(&error),
         };
+        self.document = Some(document);
+        self.preview(store)
+    }
+
+    pub fn preview(&self, store: &Store) -> Json {
+        let Some(document) = self.document.as_ref() else {
+            return vault_error_json(&VaultError::new("请先解锁备份"));
+        };
         let active: BTreeSet<String> = store
             .read_accounts()
             .unwrap_or_default()
             .into_iter()
             .map(|email| email.to_lowercase())
             .collect();
-        let mut archived = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir(store.removed_dir()) {
-            for entry in entries.flatten() {
-                if let Some((Some(email), _)) = credential::identity(&entry.path()) {
-                    archived.insert(email.to_lowercase());
-                }
-            }
-        }
+        let archived = match backup_archives(store, false) {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect::<BTreeSet<_>>(),
+            Err(error) => return vault_error_json(&error),
+        };
         let mut rows = Vec::new();
         let mut usage = false;
         for row in document
@@ -1640,6 +1775,15 @@ impl BackupSession {
             {
                 usage = true;
             }
+            let key = match backup_selection(row) {
+                Ok(key) => key,
+                Err(error) => return vault_error_json(&error),
+            };
+            let duplicate = if row.bool_at("archived") == Some(true) {
+                archived.contains(&key)
+            } else {
+                active.contains(&folded)
+            };
             rows.push(Json::object([
                 ("email", Json::from(email)),
                 ("alias", Json::from(alias)),
@@ -1647,10 +1791,8 @@ impl BackupSession {
                     "archived",
                     Json::Bool(row.bool_at("archived").unwrap_or(false)),
                 ),
-                (
-                    "duplicate",
-                    Json::Bool(active.contains(&folded) || archived.contains(&folded)),
-                ),
+                ("duplicate", Json::Bool(duplicate)),
+                ("selection_key", key.into()),
                 (
                     "needsLogin",
                     Json::Bool(row.get("credential").is_none_or(Json::is_null)),
@@ -1660,7 +1802,6 @@ impl BackupSession {
         let preferences = document
             .get("settings")
             .is_some_and(|value| !value.is_null());
-        self.document = Some(document);
         Json::object([
             ("ok", Json::Bool(true)),
             ("accounts", Json::Array(rows)),
@@ -1689,12 +1830,21 @@ impl BackupSession {
             .and_then(Json::as_array)
             .unwrap_or(&[])
             .to_vec();
-        let known: BTreeSet<&str> = document_accounts
+        let keys = match document_accounts
             .iter()
-            .filter_map(|row| row.str_at("email"))
-            .collect();
-        let selected_emails: BTreeSet<&str> = selected.iter().filter_map(Json::as_str).collect();
-        if selected_emails.is_empty() || !selected_emails.is_subset(&known) {
+            .map(backup_selection)
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(keys) => keys,
+            Err(error) => return vault_error_json(&error),
+        };
+        let selected_keys: BTreeSet<_> = selected.iter().filter_map(Json::as_str).collect();
+        if selected_keys.iter().any(|k| {
+            !keys.iter().any(|key| key == k)
+                && !document_accounts
+                    .iter()
+                    .any(|row| row.str_at("email") == Some(*k))
+        }) {
             return vault_error_json(&VaultError::new("请选择备份中的账号"));
         }
         for key in ["usage", "preferences"] {
@@ -1713,22 +1863,10 @@ impl BackupSession {
             .iter()
             .map(|email| (email.to_lowercase(), email.clone()))
             .collect();
-        let mut archived: std::collections::BTreeMap<String, (String, String)> =
-            std::collections::BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(store.removed_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some((Some(email), _)) = credential::identity(&path) {
-                    if !active.contains_key(&email.to_lowercase()) {
-                        if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
-                            archived
-                                .entry(email.to_lowercase())
-                                .or_insert((email, name.to_owned()));
-                        }
-                    }
-                }
-            }
-        }
+        let archived = match backup_archives(store, false) {
+            Ok(entries) => entries,
+            Err(error) => return vault_error_json(&error),
+        };
         let mut state = match settings::read_state(&store.state_path()) {
             Ok(state) => state,
             Err(error) => return vault_error_json(&VaultError::from(error)),
@@ -1743,66 +1881,103 @@ impl BackupSession {
             .duration_since(UNIX_EPOCH)
             .map(|value| value.as_secs())
             .unwrap_or(0);
-        for row in &document_accounts {
+        for (row, key) in document_accounts.iter().zip(&keys) {
             let Some(email) = row.str_at("email") else {
                 continue;
             };
-            if !selected_emails.contains(email) {
+            if !selected_keys.contains(key.as_str()) && !selected_keys.contains(email) {
                 continue;
             }
             let folded = email.to_lowercase();
-            let duplicate = active.contains_key(&folded) || archived.contains_key(&folded);
-            if duplicate && merge == "skip" {
-                continue;
-            }
             let final_email = active
                 .get(&folded)
                 .cloned()
-                .or_else(|| archived.get(&folded).map(|(saved, _)| saved.clone()))
                 .unwrap_or_else(|| email.to_owned());
+            let decoded = match backup_credential(row.get("credential"), email) {
+                Ok(value) => value,
+                Err(error) => return vault_error_json(&error),
+            };
+            let snapshot = match store.snapshot_path(&final_email) {
+                Ok(path) => path,
+                Err(error) => return vault_error_json(&error),
+            };
+            let mut is_archive = row.bool_at("archived") == Some(true);
+            let workspace = decoded
+                .as_deref()
+                .and_then(|raw| strict_login_identity(raw).ok())
+                .map(|(_, workspace)| workspace);
+            // A different active workspace cannot share the email-keyed snapshot.
+            if !is_archive {
+                if let Some((Some(owner), Some(saved))) = credential::identity(&snapshot) {
+                    is_archive = owner.eq_ignore_ascii_case(email)
+                        && workspace.as_ref().is_some_and(|ws| ws != &saved);
+                }
+            }
+            let (target, duplicate) = if is_archive {
+                let Some(workspace) = workspace.as_deref() else {
+                    return vault_error_json(&VaultError::new("归档账号缺少工作区"));
+                };
+                let key = archive_selection(email, workspace);
+                let existing = archived.iter().find(|entry| entry.key == key);
+                let path = existing
+                    .map(|entry| entry.path.clone())
+                    .unwrap_or_else(|| store.removed_dir().join(workspace_key(email, workspace)));
+                (path, existing.is_some())
+            } else {
+                (snapshot, active.contains_key(&folded))
+            };
+            if duplicate && merge == "skip" {
+                continue;
+            }
             if duplicate {
                 merged += 1;
             } else {
                 added += 1;
             }
-            let target = if let Some((_, key)) = archived.get(&folded) {
-                store.removed_dir().join(key)
-            } else if row.bool_at("archived") == Some(true) && !active.contains_key(&folded) {
-                store.removed_dir().join(format!(
-                    "{final_email}.{now}.{}.json",
-                    &nx_vault::random_hex(4)[..8]
-                ))
-            } else {
-                match store.snapshot_path(&final_email) {
-                    Ok(path) => {
-                        if !active.contains_key(&folded) {
-                            emails.push(final_email.clone());
-                            active.insert(folded.clone(), final_email.clone());
-                        }
-                        path
-                    }
-                    Err(error) => return vault_error_json(&error),
+            if !is_archive {
+                if !duplicate {
+                    emails.push(final_email.clone());
+                    active.insert(folded.clone(), final_email.clone());
                 }
-            };
-            if active.contains_key(&folded) {
                 imported_active.insert(folded.clone());
             }
-            let decoded = match backup_credential(row.get("credential"), email) {
+            let exists = match target.try_exists() {
                 Ok(value) => value,
-                Err(error) => return vault_error_json(&error),
+                Err(_) => {
+                    return vault_error_json(&VaultError::new("无法读取已有快照，请检查权限后重试"))
+                }
             };
+            if exists {
+                match credential::read_credential_bytes(&target)
+                    .ok()
+                    .and_then(|raw| strict_login_identity(&raw).ok())
+                {
+                    Some((owner, ws))
+                        if owner.eq_ignore_ascii_case(&final_email)
+                            && workspace.as_ref().is_none_or(|id| id == &ws) => {}
+                    _ => {
+                        return vault_error_json(&VaultError::new(
+                            "已有快照损坏或身份不符，请先移走异常快照再重新导入",
+                        ))
+                    }
+                }
+            }
             let actual_key = credential::account_identity_key(&target, &final_email);
-            let bound = !target.exists()
+            let bound = !exists
                 || row.get("identity_key").and_then(Json::as_str) == Some(actual_key.as_str());
             if let Some(decoded) = decoded {
-                if !target.exists() {
+                if !exists {
                     match Store::encrypt_credential(&decoded) {
                         Ok(envelope) => writes.push((target.clone(), envelope)),
                         Err(error) => return vault_error_json(&error),
                     }
                 }
-            } else if !target.exists() {
+            } else if !exists {
                 needs_login += 1;
+            }
+            if is_archive && active.contains_key(&folded) {
+                // These maps are keyed by active email, not workspace.
+                continue;
             }
             let old_meta = state
                 .get("account_meta")
@@ -1961,6 +2136,20 @@ impl BackupSession {
         ])
     }
 
+    pub fn plaintext(options: &Json, password: &str) -> Result<bool> {
+        match options.get("format") {
+            None => Ok(false),
+            Some(Json::Str(s)) if s == "encrypted" => Ok(false),
+            Some(Json::Str(s))
+                if s == "plaintext"
+                    && options.bool_at("confirm_plaintext") == Some(true)
+                    && password.is_empty() =>
+            {
+                Ok(true)
+            }
+            _ => Err(VaultError::new("请确认明文导出格式及风险")),
+        }
+    }
     pub fn export(
         &self,
         store: &Store,
@@ -1996,7 +2185,7 @@ impl BackupSession {
             .and_then(Json::as_array)
             .ok_or_else(|| VaultError::new("所选账号已变化，请重新选择"))?;
         let selected_set: BTreeSet<&str> = selected.iter().filter_map(Json::as_str).collect();
-        if selected_set.is_empty()
+        if selected_set.len() != selected.len()
             || selected_set
                 .iter()
                 .any(|email| !emails.iter().any(|saved| saved == email))
@@ -2006,25 +2195,73 @@ impl BackupSession {
         let state = settings::read_state(&store.state_path())?;
         let current = store.current_account();
         let mut rows = Vec::new();
+        let mut sources = Vec::new();
         for email in &emails {
-            if !selected_set.contains(email.as_str()) {
-                continue;
+            if selected_set.contains(email.as_str()) {
+                let source =
+                    if current.as_deref() == Some(email.as_str()) && store.auth_path().is_file() {
+                        store.auth_path().to_path_buf()
+                    } else {
+                        store.snapshot_path(email)?
+                    };
+                sources.push((email.clone(), source, None));
             }
-            let source =
-                if current.as_deref() == Some(email.as_str()) && store.auth_path().is_file() {
-                    store.auth_path().to_path_buf()
-                } else {
-                    store.snapshot_path(email)?
-                };
+        }
+        let mut requested: BTreeSet<_> = archived_option
+            .as_array()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Json::as_str)
+            .map(str::to_lowercase)
+            .collect();
+        let all = archived_option == Json::Bool(true);
+        if all || !requested.is_empty() {
+            let archives = backup_archives(store, all)?;
+            for entry in &archives {
+                let folded = entry.email.to_lowercase();
+                let by_email = requested.contains(&folded);
+                if !all && !by_email && !requested.contains(&entry.key) {
+                    continue;
+                }
+                if by_email
+                    && archives.iter().any(|other| {
+                        other.key != entry.key && other.email.eq_ignore_ascii_case(&entry.email)
+                    })
+                {
+                    return Err(VaultError::new("同一账号有多份归档，请先确认归档版本"));
+                }
+                requested.remove(&folded);
+                requested.remove(&entry.key);
+                sources.push((
+                    entry.email.clone(),
+                    entry.path.clone(),
+                    Some(entry.key.clone()),
+                ));
+            }
+        }
+        if sources.is_empty() || !requested.is_empty() {
+            return Err(VaultError::new("所选账号已变化，请重新选择"));
+        }
+        let count = sources.len();
+        for (email, source, archive_key) in &sources {
             let raw = if source.is_file() {
                 Some(credential::read_credential_bytes(&source)?)
             } else {
                 None
             };
+            if let Some(key) = archive_key {
+                let bytes = raw
+                    .as_deref()
+                    .ok_or_else(|| VaultError::new("归档账号已变化，请重新选择"))?;
+                let (owner, workspace) = strict_login_identity(bytes)?;
+                if archive_selection(&owner, &workspace) != *key {
+                    return Err(VaultError::new("归档账号已变化，请重新选择"));
+                }
+            }
             let credential_text = raw.as_ref().map(|bytes| base64::encode(bytes));
             let mut item = Json::object([
                 ("email", Json::from(email)),
-                ("archived", Json::Bool(false)),
+                ("archived", Json::Bool(archive_key.is_some())),
                 ("credential", Json::from(credential_text)),
                 (
                     "meta",
@@ -2039,6 +2276,16 @@ impl BackupSession {
                     Json::from(credential::account_identity_key(&source, email)),
                 ),
             ]);
+            if archive_key.is_some()
+                && emails
+                    .iter()
+                    .any(|active| active.eq_ignore_ascii_case(email))
+            {
+                // Metadata and quota caches are scoped to the active email slot.
+                item.remove("meta");
+                rows.push(item);
+                continue;
+            }
             if let Some(subscription) = state
                 .get("subscriptions")
                 .and_then(|subscriptions| subscriptions.get(email))
@@ -2104,16 +2351,29 @@ impl BackupSession {
             document.set("settings", portable);
         }
         let validated = validate_backup_document(&document)?;
-        let encrypted = seal_document(&validated, password)?;
-        let destination = atomic::assert_safe_path(destination)?;
+        let plain = Self::plaintext(options, password)?;
+        let bytes = if plain {
+            dump_document(&validated)?
+        } else {
+            seal_document(&validated, password)?
+        };
+        if bytes.len() > MAX_BACKUP_SIZE {
+            return Err(VaultError::new("备份文件过大"));
+        }
+        let ext = if plain { "json" } else { "nxbackup" };
+        let destination = store.export_destination(destination)?;
         if destination
             .extension()
             .and_then(|value| value.to_str())
-            .is_none_or(|value| !value.eq_ignore_ascii_case("nxbackup"))
+            .is_none_or(|value| !value.eq_ignore_ascii_case(ext))
         {
-            return Err(VaultError::new("请选择 .nxbackup 文件"));
+            return Err(VaultError::new(if plain {
+                "请选择 .json 文件"
+            } else {
+                "请选择 .nxbackup 文件"
+            }));
         }
-        atomic::atomic_export(&destination, &encrypted)?;
+        atomic::atomic_export(&destination, &bytes)?;
         let name = destination
             .file_name()
             .and_then(|value| value.to_str())
@@ -2122,7 +2382,7 @@ impl BackupSession {
         Ok(Json::object([
             ("ok", Json::Bool(true)),
             ("filename", Json::from(name)),
-            ("count", Json::Int(selected_set.len() as i64)),
+            ("count", Json::Int(count as i64)),
         ]))
     }
 }

@@ -197,7 +197,7 @@ window.NXRemote = (() => {
       </button>${picker?`<div class="relay-account-list remote-app-choices">${choices}</div>`:''}</div>`;
     return settingsGroup('连接',link('连接设置','connection'))+
       settingsGroup('通知',toggle('电脑通知同步到手机','notifications')+apps)+
-      settingsGroup('控制',toggle('托盘常驻应用唤醒','tray')+toggle('管理员窗口控制','elevated'));
+      settingsGroup('控制',toggle('托盘常驻应用唤醒','tray'));
   }
 
   function panel(symbol,title,content,actions='') {
@@ -468,9 +468,8 @@ window.NXRemote = (() => {
       const settings={...state.continuitySettings};
       const {email:name,feature}=button.dataset;
       if(action==='feature-toggle'){
-        if(!['notifications','tray','elevated'].includes(feature))return;
+        if(!['notifications','tray'].includes(feature))return;
         settings[feature]=!settings[feature];
-        if(feature==='elevated')settings.elevationConfirmed=settings.elevated;
         if(feature==='tray')settings.trayConfigured=true;
       }else{
         const selected=settings.notificationApps;

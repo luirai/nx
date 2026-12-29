@@ -279,20 +279,21 @@ test('ledger query crosses only a bound relay slot and preserves desktop authori
   send('bind',slot,60);
   assert.equal((await read())[0],'bound');
   const body=randomBytes(80),cookie=Buffer.alloc(71,4).toString('base64url');
-  const query=(id,method='POST')=>new Promise((resolve,reject)=>{
+  const query=(id,method='POST',payload=body)=>new Promise((resolve,reject)=>{
     const req=request({host:'127.0.0.1',port,method,path:'/h/'+host+'/'+id+'/v2/ledger/query',
       headers:{Host:'fixture.invalid',Origin:origin,Cookie:'__Host-nx_'+host+'='+cookie,
-        'Content-Type':'application/octet-stream','Content-Length':body.length,'User-Agent':'ArkWeb'}},res=>{
+        'Content-Type':'application/octet-stream','Content-Length':payload.length,'User-Agent':'ArkWeb'}},res=>{
       const chunks=[];
       res.on('data',part=>chunks.push(part));
       res.on('end',()=>resolve({status:res.statusCode,body:Buffer.concat(chunks)}));
     });
     req.on('error',reject);
-    req.end(body);
+    req.end(payload);
   });
+  assert.equal((await query(slot,'POST',Buffer.alloc(8233))).status,413);
   assert.equal((await query(Buffer.alloc(16,9).toString('base64url'))).status,503);
   assert.equal((await query(slot,'GET')).status,403);
-  for(const code of [200,403]){
+  for(const code of [200,401,403]){
     const response=query(slot);
     const record=await Promise.race([read(),response]);
     assert.ok(Array.isArray(record),'relay rejected ledger before desktop: '+record.status);

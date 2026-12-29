@@ -6,6 +6,15 @@ import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 
+const packagedRoutes = new URL('./routes.json', import.meta.url);
+const contract = JSON.parse(readFileSync(process.env.NX_ROUTES ||
+  (existsSync(packagedRoutes) ? packagedRoutes : new URL('../../contracts/routes.json', import.meta.url)), 'utf8'));
+const httpRoutes = new Map(contract.http.filter(r => r.carriers.includes('relay')).map(r => [r.path, r]));
+const notificationRead = path => path === 'v2/notifications/query' || path === 'v2/notifications/resolve';
+const wsRoutes = new Set(contract.ws.filter(r => r.carriers.includes('relay')).map(r => r.path));
+if (contract.schema !== 1 || httpRoutes.size !== contract.http.length || wsRoutes.size !== contract.ws.length)
+  throw Error('invalid routes');
+
 const {
   NX_ORIGIN: origin,
   NX_HOSTS = 'hosts.json',
@@ -58,7 +67,7 @@ function loadAssets(folder, reviewed, pin) {
     const bytes = name.endsWith('.png') ? data : data.toString('latin1').replaceAll('\r\n', '\n');
     source.update(name + '\0').update(bytes, 'latin1').update('\0');
   }
-  const complete = reviewed ? source.digest('hex') === '8f53821747c7abdf01c6b05abc002a5a2000c7e193c3b9cfcaf37afc7ed15199' : source.digest('hex') === pin;
+  const complete = reviewed ? source.digest('hex') === '830509c5b19ab36ace6381b9909b59c345df64735d2a1ec1ecc02dc3bcac8349' : source.digest('hex') === pin;
   // One digest per asset generation. The page asks for `?v=` and gets its own
   // build injected here, so a phone cannot keep executing stale modules.
   const version = createHash('sha256')
@@ -208,7 +217,7 @@ function verify(req, upgrade = false) {
   if (!revoked && !(hst?.slots.get(p) > Date.now())) {
     if (!upgrade && path==='v2/session' && req.method==='GET' && !replacement) {
       authorization=hst?'host_reconnecting':'host_offline';
-    } else if (upgrade && ['v2/control', 'v2/frames'].includes(path)) {
+    } else if (upgrade && wsRoutes.has(path)) {
       authorization = hst ? 'host_reconnecting' : 'host_offline';
     } else {
       if (req.method !== 'GET' || path !== 'v2/session' ||
@@ -405,14 +414,11 @@ async function request(req, res) {
       return reply(res, 403, '', 'text/plain', headers);
     }
     const post = req.method === 'POST';
-    check(
-      post
-        ? ['v2/pair', 'v2/ledger/query', 'v2/accounts/switch', 'v2/resume/toggle', 'v2/auto-relay/toggle', 'v2/notifications/toggle', 'v2/providers/refresh', 'v2/files/upload'].includes(path)
-        : req.method === 'GET' && ['v2/session', 'v2/status', 'v2/windows'].includes(path),
-    );
+    const route = httpRoutes.get(path);
+    check(route && route.method === req.method && (!notificationRead(path) || cookie));
     let box = req.headers['x-nx-box'];
     if (post) {
-      const limit = path === 'v2/files/upload' ? 34 * 1024 : 12288;
+      const limit = route.maxRelayHttpBytes;
       if (Number(req.headers['content-length']) > limit) return reply(res, 413, '');
       check(req.headers['content-type'] === 'application/octet-stream');
       let n = 0;
@@ -424,7 +430,9 @@ async function request(req, res) {
       }
       box = Buffer.concat(chunks).toString('base64url');
     }
-    check(bytes(box).length >= 40);
+    const size = bytes(box).length;
+    if (size > route.maxRelayEnvelopeBytes) return reply(res, 413, '');
+    check(size >= 40);
     if (hst.http >= 8 || requests >= 128) {
       observe(hst.ws,'503','busy');
       return reply(res,503,'','text/plain',{'X-NX-Status':'busy'});
@@ -441,7 +449,7 @@ async function request(req, res) {
     const platform = /harmony|arkweb/i.test(ua) ? 'HarmonyOS' : /huawei/i.test(ua) ? 'Huawei' : ua.slice(0, 96);
     record(hst.ws, 'http', s.id, p, path, cookie, box, platform);
   } catch (error) {
-    if (error instanceof RateLimit) return reply(res);
+    if (error instanceof RateLimit) return reply(res, 429, offline, 'text/plain', { 'Retry-After': '1' });
     reply(res, 403, '');
   }
 }
@@ -506,8 +514,9 @@ function hostMessage(h, b) {
   if (s.res) {
     check(
       op === 'result' &&
-        [200, 202, 400, 401, 403, 404, 409, 413, 503].includes(value) &&
-        bytes(data).length <= 32768,
+        contract.relay.allowedResultStatus.includes(value) &&
+        (!notificationRead(s.path) || httpRoutes.get(s.path).allowedStatus.includes(value)) &&
+        bytes(data).length <= contract.relay.maxResponseCiphertextBytes,
     );
     const headers = {};
     if (cookie === '' && s.path === 'v2/session' && value === 403) {
@@ -672,7 +681,7 @@ const sockets = [12288, 131072, 262144].map(
 server.on('upgrade', (req, socket, head) => {
   try {
     const info = verify(req, true);
-    check(info && (info.internal || ['v2/control', 'v2/frames'].includes(info.path)));
+    check(info && (info.internal || wsRoutes.has(info.path)));
     sockets[info.internal ? (req.url.endsWith('host') ? 1 : 2) : 0].handleUpgrade(
       req,
       socket,

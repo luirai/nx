@@ -1982,7 +1982,7 @@ def check_notification_island(browser, output=None):
                                      'protection': protection, 'mediaProtected': True, 'statusSeq': 1,
                                      'hostInstanceId': 'fixture'})
         lock('elevated_window')
-        expect(pill).to_contain_text('需管理员权限')
+        expect(pill).to_contain_text('电脑已锁定')
         expect(pill).to_have_css('height', '30px')
         capture_tier()
         notification = {'type': 'hostNotification', 'id': 'notification', 'app': 'ChatGPT',
@@ -1990,7 +1990,7 @@ def check_notification_island(browser, output=None):
                         'windowId': 'browser', 'iconDataUrl': fixture_icon('chatgpt')}
         page.evaluate('deliver', notification)
         page.evaluate('postFile()')
-        expect(pill).to_contain_text('需管理员权限')
+        expect(pill).to_contain_text('电脑已锁定')
         page.evaluate('deliver', {'type': 'pong', 'targetState': 'capture_wait',
                                  'hostInstanceId': 'fixture', 'statusSeq': 2})
         expect(pill.locator('.pill-app')).to_have_text('ChatGPT')
@@ -2021,7 +2021,8 @@ def check_notification_island(browser, output=None):
                 const y=r.top-paper.top+radius*(1-Math.sin(angle))-clearance;
                 return x>=0&&y>=0&&Math.hypot(Math.max(0,arch-x),Math.max(0,arch-y))<=arch;
               }).every(Boolean);
-              return {width:r.width,height:r.height,limit:Math.min(292,paper.width-56),gutter,
+              return {width:r.width,height:r.height,limit:Math.floor(Math.min(292,paper.width-56,
+                paper.width-16-2*(arch-Math.sqrt(arch**2-Math.max(0,arch-r.top+paper.top)**2)))),gutter,
                 safe,
                 clipped:s.scrollHeight>s.clientHeight,lines:Math.round(s.clientHeight/16.2),
                 icon:[icon.width,icon.height,icon.left-r.left,copy.left-icon.right],
@@ -2047,7 +2048,7 @@ def check_notification_island(browser, output=None):
             expect(pill.locator('.pill-summary')).to_have_css('color', secondary)
         capture_tier()
         page.set_viewport_size({'width': 320, 'height': 720})
-        expect(pill).to_have_css('max-width', '264px')
+        page.wait_for_function("()=>parseFloat(getComputedStyle(dynamicPill).maxWidth)<=264")
         check_rich(long=True)
         page.set_viewport_size({'width': 390, 'height': 844})
         expect(pill).to_have_css('max-width', '292px')

@@ -133,6 +133,11 @@ class AssetTests(unittest.TestCase):
             self.assertEqual(headers['Content-Type'], 'image/png')
             self.assertTrue(body.startswith(b'\x89PNG\r\n\x1a\n'))
 
+    def test_release_versions_pins_and_offline_preview(self):
+        import sync_mobile_assets as sync
+        sync.verify_pins(sync.source_digest(sync.source_files()).encode('ascii'))
+        sync.verify_release()
+
     def test_build_rejects_stale_delivery_or_relay(self):
         from build import check_mobile_assets
         from nx.remote_assets import SOURCE_SHA256

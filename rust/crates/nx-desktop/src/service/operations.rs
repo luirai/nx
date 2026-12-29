@@ -92,6 +92,9 @@ pub(super) fn pending_relay_proof(reason: &str) -> bool {
 }
 
 pub(super) fn clear_invalid_relay_pick(store: &Store, pick: &str, reason: &'static str) -> bool {
+    if pending_relay_proof(reason) {
+        return false;
+    }
     update_state(store, |state| {
         if state.str_at("relay_pick") != Some(pick) {
             return Err("relay_pick_changed");

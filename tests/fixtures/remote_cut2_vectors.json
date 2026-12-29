@@ -1,0 +1,176 @@
+{
+  "auth_403_vectors": [
+    [
+      "v1_session_ended_enc",
+      "session",
+      403,
+      {},
+      {
+        "authorization": "ended"
+      },
+      {
+        "terminal": true
+      }
+    ],
+    [
+      "v1_session_missing_enc",
+      "session",
+      403,
+      {},
+      {
+        "authorization": "missing"
+      },
+      {
+        "unpaired": true,
+        "terminal": false
+      }
+    ],
+    [
+      "v1_session_revoked_hdr",
+      "session",
+      403,
+      {
+        "X-NX-Authorization": "revoked"
+      },
+      null,
+      {
+        "terminal": true
+      }
+    ],
+    [
+      "v1_ledger_bare_403",
+      "ledger/query",
+      403,
+      {},
+      null,
+      {
+        "terminal": false,
+        "status": 403
+      }
+    ],
+    [
+      "v1_ledger_denied_enc",
+      "ledger/query",
+      403,
+      {},
+      {},
+      {
+        "terminal": false,
+        "status": 403
+      }
+    ],
+    [
+      "v1_503_locked",
+      "status",
+      503,
+      {},
+      {
+        "reason": "screen_locked"
+      },
+      {
+        "status": 503
+      }
+    ],
+    [
+      "v1_503_host_offline",
+      "session",
+      503,
+      {
+        "X-NX-Status": "host_offline"
+      },
+      null,
+      {
+        "status": 503,
+        "offline": true
+      }
+    ],
+    [
+      "v1_503_host_reconnecting",
+      "session",
+      503,
+      {
+        "X-NX-Status": "host_reconnecting"
+      },
+      null,
+      {
+        "status": 503,
+        "offline": false
+      }
+    ]
+  ],
+  "restart_cursor_vectors": {
+    "initial": {
+      "hostInstance": "11111111111111111111111111111111",
+      "statusSeq": 12,
+      "sceneRev": 7,
+      "targetGeneration": 4
+    },
+    "message": {
+      "type": "targetStatus",
+      "windowId": "w1",
+      "hostInstanceId": "22222222222222222222222222222222",
+      "media_epoch": 1,
+      "generation": 1,
+      "sceneRev": 0,
+      "statusSeq": 1,
+      "targetState": "ready",
+      "inputReady": false,
+      "epoch": 1,
+      "protection": 1
+    }
+  },
+  "resize_logical_pixel_vectors": {
+    "saved": {
+      "w": 9,
+      "h": 14,
+      "logicalWidth": 810,
+      "logicalHeight": 1260
+    },
+    "sizes": [
+      [
+        540,
+        840,
+        false
+      ],
+      [
+        729,
+        1260,
+        false
+      ],
+      [
+        730,
+        1260,
+        true
+      ],
+      [
+        810,
+        1260,
+        true
+      ]
+    ],
+    "limits": {
+      "resizeWidth": 1000,
+      "resizeHeight": 700,
+      "minWidth": 640,
+      "minHeight": 480,
+      "maxWidth": 2560,
+      "maxHeight": 1440
+    },
+    "ack": {
+      "type": "ack",
+      "windowId": "w1",
+      "leaseId": "1-1",
+      "action": "resize_window",
+      "seq": 5,
+      "leaseRevoked": true,
+      "sceneRev": 2,
+      "geometryRev": 2,
+      "visibleWidth": 900,
+      "visibleHeight": 1400,
+      "logicalWidth": 600,
+      "logicalHeight": 933,
+      "appKey": "a",
+      "ratioSavable": true
+    }
+  }
+}

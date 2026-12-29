@@ -358,6 +358,10 @@ small { font-size: 12px; }
   translate: -50% 0; pointer-events: none; isolation: isolate;
   --island-radius: 999px;
 }
+#island:is([data-kind],[data-folding]):not(.is-search),
+#island:is([data-kind],[data-folding]) :is(#islandShape,#dynamicPill,.pill-mask,.pill-body) {
+  max-width: var(--island-max,292px);
+}
 #island[data-kind="host"] { --island-radius: 22px; }
 #islandShape {
   position: absolute; inset: 0 auto auto 50%; translate: -50% 0;
@@ -389,6 +393,7 @@ small { font-size: 12px; }
 #dynamicPill[hidden] { display: none; }
 #dynamicPill[data-passive] { pointer-events: none; }
 #island .ico { width: 15px; height: 15px; flex: none; }
+#island[data-kind="connection"] .pill-body { padding-inline: 8px; gap: 4px; }
 #dynamicPill * { pointer-events: none; }
 #dynamicPill:enabled:active { background: transparent; color: var(--bar-label); }
 #dynamicPill:focus-visible { outline-color: var(--bar-label); }
@@ -1536,9 +1541,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #homeGrip { position: absolute; left: 50%; top: calc(var(--grip-height) / 2); transform: translate(-50%,-50%); }
 #homeGrip svg { display: block; width: 28px; height: 14px; stroke: var(--bar-ink); stroke-width: 5; stroke-linecap: round; fill: none; }
 #screen:has(#island:is([data-kind],[data-folding])) #homeGrip { visibility: hidden; }
-#screen.landing:has(#island:is([data-kind],[data-folding])) #windowHome .window-search-dock {
-  opacity: 0; visibility: hidden; transition: opacity 170ms var(--ease-standard), visibility 0s 170ms;
-}
 #windowHome.searching #homeGrip { visibility: hidden; }
 
 /* ===== nx v0.1.1 ====================================================== */
@@ -2136,11 +2138,15 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #windowHome > #homeGrip { pointer-events:auto; padding:10px 24px; touch-action:none }
 #splitControl,#split,:is(#resizeArc,#resizeArcLeft) { touch-action:none; pointer-events:auto }
 #splitControl { z-index:30 }
-#split[data-unread]::before,#homeGrip[data-unread]::after {
-  content:""; position:absolute; left:calc(50% + 18px); top:calc(50% - 2px);
-  width:4px;height:4px;border-radius:50%;background:var(--bar-ink);
+/* A single unread marker travels with the visible grip, including its transforms. */
+.grip-unread {
+  position:absolute; left:calc(50% + 18px); top:calc(50% - 2px); pointer-events:none;
+  width:4px; height:4px; border-radius:50%; background:var(--bar-ink);
 }
-#split[data-unread="2"]::before,#homeGrip[data-unread="2"]::after {box-shadow:7px 0 var(--bar-ink)}
+.grip-unread[data-count="2"] { box-shadow:7px 0 var(--bar-ink); }
+#island > .grip-unread { left:calc(100% + 6px); }
+#screen:has(#island:is([data-kind],[data-folding],.is-search)) .grip-unread,
+#split[data-zoom] > .grip-unread { visibility:hidden; }
 .deck-page { font-size:11px;opacity:.62;white-space:nowrap }
 #screen:not(:fullscreen,.immersive) #stage:not([data-magnified]) {
   overflow:visible;border-radius:12px;background:transparent;
@@ -2154,6 +2160,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   padding:0;background:transparent;opacity:.48;transition:opacity 130ms;touch-action:none;
 }
 #stage :is(#resizeArc,#resizeArcLeft) svg {display:block;width:44px;height:44px;pointer-events:none}
+#screen:not(:has(#island[data-ratio=menu])) #stage:not([data-resizing]) :is(#resizeArc,#resizeArcLeft),
 #stage[data-magnified] :is(#resizeArc,#resizeArcLeft),
 #screen:is(:fullscreen,.immersive) :is(#resizeArc,#resizeArcLeft) {display:none}
 #stage #resizeArcLeft {left:calc(50% - var(--corner-x) - 22px);transform:scaleX(-1)}
@@ -2206,11 +2213,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     width:32px; height:22px; bottom:auto;
   }
   #screen.landing:has(#windowHome.searching) #homeGrip {visibility:hidden}
-  #homeGrip[data-unread]::after {top:calc(50% + 19px);left:calc(50% - 2px)}
-  #homeGrip[data-unread="2"]::after {box-shadow:0 7px var(--bar-ink)}
+  :is(#split,#homeGrip) > .grip-unread {top:calc(50% + 19px);left:calc(50% - 2px)}
+  :is(#split,#homeGrip) > .grip-unread[data-count="2"] {box-shadow:0 7px var(--bar-ink)}
   #screen:has(#switchMotion[data-origin="picker"]) #filmstripTray .sh-handle svg {display:none}
-  #split[data-unread]::before {top:calc(50% + 19px);left:calc(50% - 2px)}
-  #split[data-unread="2"]::before {box-shadow:0 7px var(--bar-ink)}
 }
 @media (max-aspect-ratio:23/20){
   #screen:not(.landing,:fullscreen,.immersive):has(#kbdSheet:not([inert])) #bar #seamEyes {
@@ -2221,8 +2226,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #island[data-kind="host"]:has(#dynamicPill[data-deck]) #islandShape {
   box-shadow:0 6px 0 -2px color-mix(in srgb,var(--bar-label) 30%,transparent),0 12px 0 -5px color-mix(in srgb,var(--bar-label) 18%,transparent);
 }
-#split[data-unread]::before {pointer-events:none}
-#screen:has(#island[data-kind]) #split[data-unread]::before {visibility:hidden}
 
 #screen:has(#island:is([data-kind],[data-folding])) .overlay-sheet.is-shown .sh-handle::before,
 #screen:has(#island:is([data-kind],[data-folding])) #split #seamMouth {visibility:hidden}
@@ -2254,9 +2257,13 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen .overlay-sheet > .sh-head h2, #bar :is(#seamFiles,#fullscreenEnter) { transition: none; }
 }
 
+#splitControl > #island { left:50%; top:50%; }
+#splitControl > #island[data-ratio] { top:calc(var(--arc-top) + var(--arc-size) / 2); }
+#bar:has(#island[data-ratio]) #fullscreenEnter { opacity:0; pointer-events:none; }
 #island:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) {
   display:grid;place-items:center;translate:-50% -50%;width:23px;height:5px;
-  transition:width 200ms cubic-bezier(.22,.7,.18,1),height 190ms cubic-bezier(.22,.7,.18,1);
+  --ratio-timing:300ms cubic-bezier(.22,1,.36,1);
+  transition:width var(--ratio-timing),height var(--ratio-timing),top var(--ratio-timing);
 }
 #island[data-ratio]:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) {
   width:min(var(--ratio-width),var(--ratio-max));height:31px;
@@ -2289,13 +2296,11 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #ratioTools [data-action=apply] {padding-inline:4px;opacity:.7;font:500 15px system-ui}
 #ratioTools [aria-pressed=true] {opacity:1;font-weight:680}
 #screen:has(#island[data-ratio=menu]) #bar .seam-tool {opacity:0;pointer-events:none}
-#screen:has(#island[data-ratio]) #split #seamMouth {visibility:hidden}
-#screen:has(#island[data-ratio]) #split[data-unread]::before {left:calc(50% + 66px)}
-#screen:has(#island[data-ratio=menu]) #split[data-unread]::before {left:calc(50% + 141px)}
+#screen:has(#ratioTools:not([hidden])) #split #seamMouth {visibility:hidden}
 #ratioTools.tight > div {padding-inline:2px}
 #ratioTools.tight [data-action=apply] {font-size:13px;padding-inline:2px}
 #ratioTools.tight [data-action=restore] {width:30px}
 @media(prefers-reduced-motion:reduce){
-  #screen #island,#screen #ratioTools {transition:none}
+  #screen #island:has(#ratioTools:not([hidden])),#screen #island #ratioTools {transition:none!important}
   #screen #ratioTools [data-action=save] {animation:none}
 }

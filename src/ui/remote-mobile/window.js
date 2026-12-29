@@ -202,11 +202,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     };
     if(recovering)repairHint=setTimeout(render,400);else render();
   }
-  let hostInstance,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
+  let hostInstance,sessionRev,targetBlocked,retiring=false,earlyCursor,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
   const focusPause=reason=>['focus_lost','occluded','local_input','foreground_locked','activate_failed'].includes(reason);
   const refreshPause=reason=>['input_unavailable','stale_frame'].includes(reason);
   let presentedFrameId,proofTimer,legacyRevoked;
-  let lastIntent,waitingForPaint,leaseClaim;
+  let lastIntent,waitingForPaint,leaseClaim,activeClaim;
   // Store only numeric fields and locally enumerated codes. Never retain a
   // message, a binding string, a lease ID or application content.
   const events=new Array(512),origin=performance.now();
@@ -215,7 +215,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     'elevated_window','protected','locked','occluded','minimized','hidden','destroyed','display_changed','window_too_large',
     'view_only','read_only','media_paused','stale_frame','input_unavailable','disconnected','lease_revoked',
     'foreground_busy','observer_unavailable','scene_changed','claim_pending','stale_claim','invalid_binding','invalid_request','ack_failed','rejected',
-    'paint_wait','reply_wait','send_failed','acquired','focus','released','idr','jpeg','targetStatus','pong']);
+    'proof_wait','paint_wait','reply_wait','send_failed','acquired','focus','released','idr','jpeg','targetStatus','pong']);
   const numeric=value=>Number.isSafeInteger(value)?value:undefined;
   function record(stage,reason,m={},kind){
     const lane=route();
@@ -238,7 +238,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const cutoff=performance.now()-origin-60000,start=nextEvent%events.length;
     return Object.freeze(events.slice(start).concat(events.slice(0,start)).filter(e=>e.ms>=cutoff));
   }})});
-  const unavailable=()=>['destroyed','display_changed','window_too_large','minimized','hidden','protected'].includes(targetState);
+  const unavailable=()=>!!targetBlocked||['destroyed','display_changed','window_too_large','minimized','hidden','protected'].includes(targetState);
   const scope=()=>({windowId:active,...mediaVersion(),generation:targetGeneration??(captureEpoch||undefined)});
   let shownNotice='',restoreRequest,pendingVisibility;
   function clearRestore(){
@@ -264,7 +264,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function syncCharacter(){
     const localInput=!!(localTakeover&&active&&selected===active&&!selection&&writable&&!viewOnly&&
-      !protectedMedia&&!masked&&!suspended&&!restoring&&!background&&!unavailable()&&frames);
+      !hostLocked&&!masked&&!suspended&&!restoring&&!background&&!unavailable()&&frames);
     actor.patch({localInput,resuming:localInput&&!!attempt?.intent});
   }
   function targetNotice(state,elevation,pending,record=true){
@@ -288,7 +288,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     const gone=state==='window_too_large'||state==='destroyed'||state==='display_changed'||state==='hidden';
     const elevated=elevation==='elevated_window';
-    const protectionText=elevated?(pending===true?'电脑正在等待管理员确认':'需管理员权限 · 可在电脑远控设置开启'):'电脑已锁定';
+    const protectionText=elevated?'管理员窗口暂不可控 · 换个窗口':targetBlocked?'此窗口暂不可控 · 换个窗口':'电脑已锁定';
     const text={window_too_large:'窗口尺寸过大，请在电脑端缩小后重试',local_input:'电脑正在操作 · 点击恢复',destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
       viewOnly?'窗口已最小化':'窗口已最小化 · 点此恢复',
       hidden:'窗口暂不可见',protected:protectionText,
@@ -313,15 +313,17 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   let iconTimer,iconPass=0,iconSet='';
   function refreshArtwork(pending){
-    const key=pending?choices.filter(w=>w.kind!=='display').map(w=>w.id).sort().join('|'):'';
+    const ids=pending?choices.filter(w=>w.kind!=='display').map(w=>'window:'+w.id):[];
+    if(pending)for(const app of trayApps)if(!app.iconDataUrl)ids.push('tray:'+app.id);
+    const key=ids.length?JSON.stringify(ids.sort()):'';
     if(key!==iconSet){
       clearTimeout(iconTimer);iconTimer=undefined;iconPass=0;iconSet=key;
     }
-    if(!key||iconPass>=2||iconTimer)return;
+    if(!key||iconPass>=5||iconTimer)return;
     iconTimer=setTimeout(()=>{
       iconTimer=undefined;
       if(!document.hidden&&!page.hidden&&!suspended&&writable&&requestWindows())iconPass++;
-    },iconPass?2100:650);
+    },650*2**iconPass);
   }
   let moving=0,rtcLive=false,annex,offer;
   const videoCapability=capability().then(value=>offer=value);
@@ -369,10 +371,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function flushMove(){
     const batch=takeMove();
-    if(batch){lastMove=performance.now();transmit('move',null,batch.args)}
+    if(batch){lastMove=performance.now();transmit('move',null,batch)}
   }
   function inputLease(){
-    return !sceneWait&&!waitingForPaint&&!selection&&!suspended&&!viewOnly&&hostInputReady&&!resumePending&&!inputReason&&!unavailable()&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
+    return !retiring&&!exit&&!hostLocked&&!sceneWait&&!waitingForPaint&&!selection&&!suspended&&!viewOnly&&hostInputReady&&!resumePending&&!inputReason&&!unavailable()&&lease&&frameReady(frame)&&!screenLease?.paused?lease:null;
   }
   // Count unique browser paint opportunities, not received packets, decoder
   // outputs or animation callbacks for multiple pictures in one refresh.
@@ -397,12 +399,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
     });
   }
-  function send(type,value,extras={},before){
+  function send(type,value,extras={}){
     if(!inputLease())return;
     if(type==='move'){
       if(!movement){
-        // Coalesce the endpoint, but keep the position before the first sample.
-        movement={before,args:extras};
+        movement=extras;
         // Keep room for paint receipts on the ordered socket. Keep the
         // leading sample immediate and coalesce intermediate absolute
         // positions instead of queuing stale moves ahead of taps.
@@ -411,7 +412,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         const delay=cadence-(performance.now()-lastMove);
         if(delay<=0)flushMove();
         else moveTimer=setTimeout(flushMove,delay);
-      }else movement.args=extras;
+      }else movement=extras;
       return true;
     }
     flushMove();return transmit(type,value,extras);
@@ -476,8 +477,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let holdRenewal;
   function release(gestureId,finished){
     clearInterval(holdRenewal);
-    if(finished&&inputLease()&&movement?.args.gestureId===gestureId)flushMove();
-    if(lease)player.send({type:'mouse_up',leaseId:lease,gestureId,moveId:moving,...mediaVersion()});
+    if(finished&&inputLease()&&movement?.gestureId===gestureId)flushMove();
+    if(lease)player.send({type:'mouse_up',leaseId:lease,gestureId,moveId:moving,
+      ...(versioned?{windowId:active,epoch:captureEpoch}:{}),...mediaVersion()});
   }
   // The static page can outlive the host connection. Require proof on each new lease.
   let inputAck=false;
@@ -523,7 +525,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const fileUI=files(upload);
   const keyboardUI=keyboard(send,canEdit,note,fileUI,open=>view.typing(open),canType,requestDraftFrame,actor);
   const shortcutUI=shortcuts(keyboardUI.runShortcut);
-  const view=viewport(send,()=>takeMove()?.before,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
+  const view=viewport(send,takeMove,release,inputLease,viewportChanged,()=>caps),reset=view.reset;
   let previousTarget='';
   const {close}=tools(()=>view.cancel(),()=>{catalog.film();requestWindows()},keyboardUI,catalog.showSearch,
     ()=>{previousTarget=selected;stop.click()},()=>{if(previousTarget)select(previousTarget)},actor);
@@ -610,7 +612,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(intent?.openKeyboard&&canType()&&$('#kbdSheet').inert)keyboardUI.toggle(true);
   }
   function setLease(id,receipt){
-    clearInterval(holdRenewal);
+    earlyCursor=null;clearInterval(holdRenewal);
     if(sceneProtocol&&Number.isSafeInteger(receipt?.sceneRev))sceneRev=receipt.sceneRev;
     keyboardUI.clear();
     view.cancel();
@@ -634,6 +636,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     cancelResize();
     sizeReport(receipt,id);
     clipboardSequence=clipboardRequest=undefined;
+    if(receipt?.claim_id!==undefined)activeClaim=receipt.claim_id;
     lease=id;leaseClaim=id?receipt?.claim_id:undefined;
     if(id)record('grant','acquired',receipt);
     seq=moving=0;sampled=-1;lastMove=-Infinity;
@@ -649,7 +652,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function releaseTargetInput(){
     if(!versioned||!active||!captureEpoch)return;
-    command({type:'releaseTargetInput',claim_id:attempt?.claimId??leaseClaim,windowId:active,epoch:captureEpoch,...mediaVersion()});
+    command({type:'releaseTargetInput',sessionRev,claim_id:attempt?.claimId??leaseClaim??activeClaim,
+      windowId:active,epoch:captureEpoch,...mediaVersion()});
   }
   function clearProofWait(){
     clearTimeout(proofTimer);proofTimer=null;
@@ -667,13 +671,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!sceneProtocol||target||!frame||!canWaitForProof(true))return false;
     const floor=attempt?.frameId??frame.frameId;
     if(sceneWait&&!attempt&&!lease&&sceneWait.scene===sceneRev)return true;
-    if(lease||unknown&&attempt)releaseTargetInput();
-    clearClaimTimers();clearProofWait();cancelSceneWait();
+    retireInput('scene',reason,false,unknown);
     record('pause',reason);
-    requested=false;attempt=activation=null;presentedFrameId=undefined;
     inputReason='stale_frame';retryInputAt=0;
-    if(control)control={...control,state:'VIEWING'};
-    takeMove();setLease(null);targetNotice('',undefined,undefined,false);
+    targetNotice('',undefined,undefined,false);
     const wait=sceneWait={floor,window:active,mediaEpoch,epoch:captureEpoch,protection:frame.protection,
       session:transportGeneration,scene:sceneRev,serial:claimSerial};
     // Probe at 0, 125 and 300 ms. Ask for a new sample at 900 ms,
@@ -700,13 +701,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     record('failed',reason);
     // A slow initial status has no claim to retire. Preserve its actual
     // paint and pending RAF so that a late acknowledgement can still join.
-    if(lease||attempt){releaseTargetInput();invalidateInput()}
+    if(lease||attempt)invalidateInput();
     inputReason='input_unavailable';
     targetNotice(reason,undefined,undefined,false);
   }
   function canWaitForProof(recovering=false){
     return !localTakeover&&continuity&&versioned&&active&&writable&&!viewOnly&&!background&&!selection&&!switcher.blocking&&
-      !document.hidden&&!page.hidden&&!suspended&&!protectedMedia&&
+      !document.hidden&&!page.hidden&&!suspended&&!hostLocked&&
       !unavailable()&&!masked&&!wirePaused&&!hostPaused&&!resumePending&&
       (!inputReason||refreshPause(inputReason)||recovering&&attempt?.intent&&focusPause(inputReason));
   }
@@ -714,11 +715,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(sceneWait||proofTimer||!canWaitForProof())return;
     proofTimer=setTimeout(()=>{
       proofTimer=null;
-      if(sceneProtocol&&lease&&waitingForPaint&&canWaitForProof()){
-        awaitScene('paint_wait',true);
+      if(lease&&waitingForPaint&&canWaitForProof()){
+        if(!sceneProtocol||!awaitScene('paint_wait',true))retryProof('paint_wait');
         return;
       }
       if(attempt||lease&&!waitingForPaint||!canWaitForProof())return;
+      record('wait','proof_wait');
       if(latestPaint&&latestPaint.epoch===captureEpoch&&latestPaint.media_epoch===mediaEpoch)
         command(latestPaint);
       claimControl();
@@ -726,18 +728,37 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     },900);
   }
   function invalidateInput(keepActivation=false){
+    retireInput('binding',inputReason,keepActivation);
+  }
+  function retireInput(scope,reason,keepActivation=false,releaseClaim=true){
+    if(retiring)return;
+    retiring=true;
+    ++inputFence;
+    // Cancel while the old gesture still owns its lease. Only up and release
+    // bypass inputLease(), which is closed until the binding is gone.
+    view.cancel();
+    if(lease||releaseClaim&&attempt)releaseTargetInput();
+    earlyCursor=waitingForPaint=null;
+    if(!keepActivation)lastIntent=null;
+    if(scope!=='binding'&&scope!=='scene'){
+      inputReason='';retryInputAt=0;pendingVisibility=null;
+      if(!hostLocked&&!targetBlocked)targetNotice('');
+    }
+    if(reason)record('retire',reason);
     cancelSceneWait();clearClaimTimers();
     clearProofWait();presentedFrameId=undefined;
-    // Bytes merely queued for decoding have not crossed the paint fence.
-    ++inputFence;
+
     if(!sceneProtocol&&frame)legacyRevoked=frame;
-    latestPaint=null;
+    // A scene rejection may arrive after a newer frame was already drawn.
+    // Only a frame above sceneWait.floor can be presented again.
+    if(scope!=='scene')latestPaint=rendered=null;
     if(!keepActivation||lease||attempt)activation=null;
-    requested=false;attempt=null;rendered=null;
+    requested=false;attempt=null;
     if(control&&!masked&&control.state!=='TERMINATED')
       control={...control,state:'VIEWING',confirm:false};
     setLease(null);takeMove();
-    fragments?.clear();annex?.reset('idr');
+    if(scope!=='scene'){fragments?.clear();annex?.reset('idr')}
+    retiring=false;
   }
   function updateHostInput(ready,reason){
     if(typeof ready!=='boolean'||ready===hostInputReady)return;
@@ -752,6 +773,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(sceneProtocol&&!target&&retryable&&transientProof(reason)&&(!attempt||denied)&&awaitScene(reason))return;
     if(sceneWait&&(!reason||reason==='input_unavailable'&&retryable))return;
     if(reason==='local_input'){
+      preference=resizePending=null;closeRatio();
       if(!localTakeover){activation=null;keyboardUI.localPause()}
       localTakeover=true;
     }else if(localTakeover&&!denied)return;
@@ -773,7 +795,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(reason==='input_unavailable')retryInputAt=performance.now()+1500;
     else if(reason==='stale_frame')retryInputAt=performance.now()+125;
   }
-  let control,masked=false,protectedMedia=false;
+  let control,masked=false,hostLocked=false;
   const mediaVersion=()=>versioned?{media_epoch:mediaEpoch}:{};
   function clearCanvas(){
     scrollRun=null;$('#recentScroll').hidden=true;
@@ -862,7 +884,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   $('#systemText').addEventListener('beforeinput',requestForeground);
 
   function claimControl(){
-    if(selection||lease||suspended||viewOnly||resumePending||unavailable()||!writable||!frame)return;
+    if(retiring||exit||hostLocked||selection||lease||suspended||viewOnly||resumePending||unavailable()||!writable||!frame)return;
     if(activation?.intent&&performance.now()>=activation.until)activation=null;
     const intent=activation?.intent&&activation.id===active&&activation.mediaEpoch===mediaEpoch&&
       activation.epoch===frame.epoch&&(focusPause(inputReason)||refreshPause(inputReason));
@@ -934,6 +956,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
        ...(versioned||automatic?{automatic}:{}),...(refresh?{refresh:true}:intent?{activate:true}:{}),...evidence,...binding(proof),...mediaVersion(),
        ...(versioned?{claim_id:attempt.claimId}:{}),shown:proof.shown};
     const sent=player.send(request);
+    if(versioned&&sent!==false)activeClaim=request.claim_id;
     if(presentClaim)pending.resend=setTimeout(()=>{
       if(attempt===pending&&socket===frames&&!lease&&!background&&!document.hidden&&!viewOnly&&!masked&&!wirePaused&&!hostPaused)
         player.send(request);
@@ -969,6 +992,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         const intent=waitingForPaint;
         waitingForPaint=null;clearProofWait();
         enableInput(!!lease&&!masked&&!screenLease?.paused);
+        if(earlyCursor){const sample=earlyCursor;earlyCursor=null;correct(sample)}
         resumeForeground(intent);
       }
     if(!versioned||!sceneProtocol||latestPaint?.ack===m.frameId)claimControl();
@@ -1023,15 +1047,27 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     claimControl();
     badge();
   }
+  function departure(){
+    const owner=selection||targetBlocked||scope();
+    const claim=selection?undefined:attempt?.claimId??(lease?leaseClaim:undefined)??activeClaim;
+    return {windowId:owner.windowId,media_epoch:owner.media_epoch,request_id:owner.request_id,
+      generation:owner.generation,sessionRev,hostInstanceId:hostInstance,
+      ...(lease?{leaseId:lease}:{}),
+      ...(claim!==undefined?{claim_id:claim}:{})};
+  }
   function leave(disconnected=false,switching=false,keepVisual=false){
+    // retireInput releases the lease before leave reaches the host.
+    const {leaseId,...owner}=departure();
+    retireInput('exit','released');
+    if(versioned&&!disconnected&&owner.windowId)command({type:'leave',...owner});
     closeRatio();resizePending=preference=null;geometry={};
     if(disconnected){resetRatios();clearTimeout(exit?.timer);exit=null}
     cancelTrayWake();cancelSceneWait();clearClaimTimers();clearProofWait();presentedFrameId=undefined;
-    targetNotice('');targetGeneration=undefined;cancelResume();wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
+    targetNotice(hostLocked?'protected':'');targetGeneration=undefined;cancelResume();wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
     stopRecovery();cancelFirstPaint();
     clearInterval(framePing);clearTimeout(selectionTimer);selection=lastSelection=null;
     activation=null;
-    protectedMedia=restoring=false;
+    targetBlocked=null;restoring=false;
     const keepPicker=keepVisual&&(switcher.playing||page.matches(':fullscreen,.immersive'));
     if(!keepVisual){switcher.cancel();close()}
     if(!switching)keyboardUI.toggle(false);
@@ -1052,14 +1088,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       choices=[];catalog.clear();
       command({type:'hideWindows'});
     }
-    if(disconnected)localTakeover=false;
+    if(disconnected){hostInstance=sessionRev=undefined;statusSeq=-1}
     syncCharacter();
     if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];catalog.clear()}
     if(page.hidden||disconnected)finishList('请选择窗口');
     clearTimeout(watch);
     if(frames){
       if(versioned){
-        command({type:'leave',...mediaVersion()});
         const previous=frames;frames=null;
         previous.onclose=previous.onerror=null;previous.close();
       }else{
@@ -1079,7 +1114,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         },3500);
       }
     }
-    frames=frame=null;captureEpoch=0;active=activeTitle='';setLease(null);
+    frames=frame=null;captureEpoch=0;active=activeTitle='';activeClaim=undefined;setLease(null);
     if(!switching)reset(disconnected);
     updateCatalog();
     clearCanvas();fragments=undefined;$('#hint').hidden=!switching;
@@ -1087,7 +1122,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function resetBinding(keepActivation=false){
     const tap=keepActivation?activation:null;
     sceneRev=latestPaint=undefined;
-    view.remember();invalidateInput();
+    invalidateInput();view.remember();
     activation=tap;
     annex?.reset();player.close();rtcLive=false;
     control=target=rendered=frame=attempt=null;requested=false;
@@ -1106,28 +1141,43 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       selection=lastSelection=null;
     }
     const previous=frames;frames=null;
-    if(keep){annex?.reset();fragments?.clear()}
+    if(keep)retireInput('binding','disconnected');
     else resetBinding();
     fragments=undefined;
     if(previous){previous.onerror=previous.onclose=null;previous.close()}
   }
-  function protectMedia(elevation,pending){
-    if(!protectedMedia){
-      protectedMedia=true;cancelResume();wirePaused=hostPaused=false;
-      switcher.cancel();cancelFirstPaint();player.mask(true);retireMedia();
+  function protectionScope(m){
+    const reasons=[m.protection,m.blockReason,m.targetState,m.inputPaused,m.error];
+    if(m.mediaProtected===true||m.locked===true||m.hostLocked===true||m.protectionScope==='host'||
+       reasons.some(r=>['locked','desktop_unavailable','desktop_inaccessible','access_revoked'].includes(r)))return 'host';
+    if(m.protectionScope==='target'||reasons.some(r=>r==='elevated_window'||r==='elevated'))return 'target';
+    return m.targetState==='protected'||m.protection==='protected'||m.error==='protected'?'host':null;
+  }
+  function protectMedia(kind='host',m={}){
+    if(kind==='target'){
+      if(hostLocked||targetBlocked)return;
+      targetBlocked={...scope(),reason:m.blockReason??m.protection};
+    }else{
+      if(hostLocked)return;
+      hostLocked=true;targetBlocked=null;
     }
-    targetNotice('protected',elevation,pending);$('#hint').hidden=true;
+    retireInput(kind,'protected');
+    cancelResume();wirePaused=hostPaused=false;
+    switcher.cancel();cancelFirstPaint();player.mask(true);retireMedia();
+    const admin=[m.blockReason,m.protection,m.error,m.targetState,m.inputPaused].some(r=>['elevated_window','elevated'].includes(r));
+    targetNotice('protected',targetBlocked&&admin?'elevated_window':undefined);
+    $('#hint').hidden=true;
   }
   function scheduleMedia(){
     clearTimeout(reconnectTimer);
-    if(!selected||restoring||protectedMedia||suspended||background||unavailable()||document.hidden||page.hidden)return;
+    if(!selected||restoring||hostLocked||suspended||background||unavailable()||document.hidden||page.hidden)return;
     mediaState(true);
     const delay=Math.min(8000,500*2**Math.min(failures++,4));
     reconnectTimer=setTimeout(open,Math.max(500,Math.min(8000,delay*(.8+Math.random()*.4))));
   }
   function recoverInput(reason){
     if(!versioned||!writable||!active||selected!==active||selection||target||masked||
-       restoring||protectedMedia||suspended||document.hidden||page.hidden)return false;
+       restoring||hostLocked||suspended||document.hidden||page.hidden)return false;
     if(reason==='focus_lost'){
       if(focusRebindUsed)return false;
       focusRebindUsed=true;
@@ -1146,7 +1196,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     clearTimeout(selectionTimer);cancelFirstPaint();clearPill('target');
     selection=request;pendingVisibility=null;$('#hint').hidden=false;
     const choice=activation;
-    invalidateInput();
+    retireInput('switch','released');
+    activeClaim=undefined;
     activation=choice;
     let tries=0;
     function retry(){
@@ -1194,7 +1245,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       type:'recoverCapture',windowId:id,epoch:captureEpoch||undefined,media_epoch:mediaEpoch,
       capture_reset:diagReset,reopen
     });
-    const waiting=()=>firstPaint===wait&&id===selected&&!selection&&!frame&&!protectedMedia&&
+    const waiting=()=>firstPaint===wait&&id===selected&&!selection&&!frame&&!hostLocked&&
       !restoring&&!suspended&&!background&&!resumePending&&!unavailable()&&!masked&&!document.hidden&&!page.hidden;
     const stages=[1500,3500,7000,12000];
     let stage=0,elapsed=0,timer,since;
@@ -1244,6 +1295,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     resetBinding(true);
     lastSelection=binding;
     if(binding.captureRecovery)diagReset=binding.capture_reset??0;
+    if(active!==binding.windowId||mediaEpoch!==binding.media_epoch)activeClaim=undefined;
     active=selected=binding.windowId;
     activeTitle=binding.title??choices.find(w=>w.id===active)?.label??'';
     mediaEpoch=binding.media_epoch;
@@ -1317,10 +1369,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   let probingVideo=false,videoReady=false;
   function layoutFrame(meta){
     if(selection)return;
-    return switcher.layout(active,()=>view.frame(meta,switcher.holding),()=>view.preview(meta));
+    return switcher.layout(active,()=>view.frame(meta,switcher.holding||ratioV1),()=>view.preview(meta));
   }
   function open(){
-    if(closing||leaving||page.hidden||document.hidden||!selected||frames||restoring||protectedMedia||suspended||background||unavailable())return;
+    if(closing||leaving||page.hidden||document.hidden||!selected||frames||restoring||hostLocked||suspended||background||unavailable())return;
     if(versioned&&!videoReady){
       if(!probingVideo){
         probingVideo=true;
@@ -1330,7 +1382,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       return;
     }
-    if(active!==selected)activeTitle='';
+    if(active!==selected){activeTitle='';activeClaim=undefined}
     active=selected;updateCatalog();if(!retaining)$('#hint').hidden=false;
     if(versioned){
       clearTimeout(selectionTimer);selection=null;
@@ -1532,7 +1584,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     };
   }
   function maySelect(){
-    return writable&&!protectedMedia&&!suspended&&!background&&!restoring&&!document.hidden&&!page.hidden;
+    return writable&&!exit&&!hostLocked&&!suspended&&!background&&!restoring&&!document.hidden&&!page.hidden;
   }
   function cancelTrayWake(){
     clearTimeout(trayWake?.timer);
@@ -1598,13 +1650,23 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       saved[row.appKey]=m.ratioPrefs[row.appKey];
     }
   }
+  const islandHome=island.parentNode,islandNext=island.nextSibling;
+  function restoreIsland(){
+    if(island.parentNode===islandHome)return;
+    islandHome.insertBefore(island,islandNext);
+    $('#bar').dispatchEvent(new Event('seamlayout'));
+  }
   function closeRatio(){
     clearTimeout(quickTimer);
+    if(blockedIsland()){
+      clearTimeout(foldTimer);ratioTools.hidden=ratioTools.inert=true;
+      delete island.dataset.ratio;restoreIsland();return;
+    }
     if(!island.dataset.ratio)return;
     delete island.dataset.ratio;
     ratioTools.inert=true;
     clearTimeout(foldTimer);
-    foldTimer=setTimeout(()=>{ratioTools.hidden=true;ratioTools.replaceChildren()},210);
+    foldTimer=setTimeout(()=>{ratioTools.hidden=true;ratioTools.replaceChildren();restoreIsland()},matchMedia('(prefers-reduced-motion: reduce)').matches?0:300);
   }
   function resetRatios(){
     ratioV1=false;geometry={};ratioRevision=-1;saved={};preference=resizePending=null;closeRatio();
@@ -1612,6 +1674,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function layoutRatio(){
     const split=$('#split').getBoundingClientRect(),bounds=page.getBoundingClientRect();
     const wide=getComputedStyle($('#work')).getPropertyValue('--split-horizontal').trim()==='1',base=wide?$('#trackpad').getBoundingClientRect():split;
+    // Portrait follows the grip's actual transform, including interrupted frame transitions.
+    if(!wide){
+      const grip=$('#splitControl');
+      if(island.parentNode!==grip)grip.append(island);
+    }else restoreIsland();
     island.style.setProperty('--island-x',base.left+base.width/2-bounds.left+'px');
     island.style.setProperty('--island-y',(wide?base.top+22:base.top+base.height/2)-bounds.top+'px');
     island.style.setProperty('--ratio-max',Math.max(0,(wide?base.width:bounds.width)-28)+'px');
@@ -1675,7 +1742,11 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     quickTimer=setTimeout(closeRatio,filled?650:Math.max(0,until-performance.now()));
   }
   function menu(){
-    if(resizePending||!ratioV1||geometry.id!==active||!inputLease()||!geometry.ratioResizable||blockedIsland())return;
+    if(resizePending||!inputLease()||blockedIsland())return;
+    if(!ratioV1||geometry.id!==active||!geometry.ratioResizable){
+      if(!arcs[0].hidden)showRatio('menu',[document.createTextNode('拖动底角调整大小')]);
+      return;
+    }
     const current={w:geometry.visibleWidth,h:geometry.visibleHeight,...dimensions(geometry)};
     const favorite=saved[geometry.appKey];
     const nodes=[];
@@ -1709,7 +1780,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     showRatio('menu',nodes);
   }
   function dimensions(row){
-    return row.logicalWidth&&row.logicalHeight?{logicalWidth:row.logicalWidth,logicalHeight:row.logicalHeight}:{};
+    return [row.logicalWidth,row.logicalHeight].every(n=>Number.isSafeInteger(n)&&n>0&&n<=16384)?{logicalWidth:row.logicalWidth,logicalHeight:row.logicalHeight}:{};
   }
   function discardResize(pending){
     if(resizePending!==pending)return;
@@ -1776,7 +1847,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   island.addEventListener('ratio-menu',menu);
   new MutationObserver(()=>{if(blockedIsland())closeRatio()}).observe(island,{attributes:true,attributeFilter:['data-kind','class']});
   document.addEventListener('pointerdown',e=>{
-    if(!ratioTools.contains(e.target)){if(resizePending)resizePending.show=false;closeRatio()}
+    if(!ratioTools.contains(e.target)&&!arcs.includes(e.target)){if(resizePending)resizePending.show=false;closeRatio()}
   },true);
   document.addEventListener('keydown',e=>{if(e.key==='Escape')closeRatio()});
   addEventListener('resize',closeRatio);
@@ -1788,8 +1859,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!owner)resizeSize=null;
     else if(ratioV1)readRatio(m);
     resizeSize={width:m?.resizeWidth,height:m?.resizeHeight,
-      minW:m?.minWidth||resizeSize?.minW||100,minH:m?.minHeight||resizeSize?.minH||80,
-      maxW:m?.maxWidth||resizeSize?.maxW||3840,maxH:m?.maxHeight||resizeSize?.maxH||2160};
+      minW:m?.minWidth||m?.resizeMinWidth||resizeSize?.minW||100,minH:m?.minHeight||m?.resizeMinHeight||resizeSize?.minH||80,
+      maxW:m?.maxWidth||m?.resizeMaxWidth||resizeSize?.maxW||3840,maxH:m?.maxHeight||m?.resizeMaxHeight||resizeSize?.maxH||2160};
     for(const arc of arcs)arc.hidden=!(owner&&resizeSize.width&&resizeSize.height);
     if(!owner){
       resizeReceipt=0;
@@ -1839,7 +1910,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   for(const [index,arc] of arcs.entries()){
     const sign=index?1:-1;
     arc.onpointerdown=e=>{
-      if(!e.isPrimary||e.button!==0||view.lens.zoomed||!inputLease()||resizeDrag)return;
+      if(island.dataset.ratio!=='menu'||!e.isPrimary||e.button!==0||view.lens.zoomed||!inputLease()||resizeDrag)return;
       if(resizePending?.wanted)return;
       resizePending=null;
       arc.setPointerCapture(e.pointerId);
@@ -1949,11 +2020,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(trayApps.some(w=>w.id===id)){wakeTray(id,badge,null,origin,rect);return}
     const choice=choices.find(w=>w.id===id&&w.control!==false);
     if(!choice)return;
-    if(id!==selected)localTakeover=false;
     stopRecovery();
     if(id===selected&&switcher.playing)return;
     if(id===active&&frames&&!selection&&(!versioned||frame)){if(origin!=='notification')close();return}
     cancelFirstPaint();
+    if(targetBlocked)abandonedMediaEpoch=Math.max(abandonedMediaEpoch,targetBlocked.media_epoch);
+    targetBlocked=null;
     targetNotice('');targetGeneration=undefined;
     const switching=!!badge&&(!!selected||page.classList.contains('landing'));
     // Capture the chosen icon before the catalogue can replace it. Starting
@@ -2007,8 +2079,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   stop.onclick=()=>{
     if(exit)return;
     if(ratioV1&&writable&&!viewOnly){
+      const {leaseId,...owner}=departure();
+      retireInput('exit','released');
       const requestId=crypto.getRandomValues(new Uint32Array(2)).join('-');
-      if(command({type:'end_remote',requestId})){
+      if(command({type:'end_remote',requestId,...owner})){
         exit={requestId,timer:setTimeout(finishExit,500)};return;
       }
     }
@@ -2020,12 +2094,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if((!relay&&!versioned)||rtcLive||!lease||screenLease?.paused||!frame||!c||c.protocol!=='cursor-v1'||
        control?.state!=='CONTROLLING'||masked||control.masked||
        c.windowId!==active||c.epoch!==frame.epoch||c.leaseId!==lease||
+       c.media_epoch!==undefined&&c.media_epoch!==mediaEpoch||!sameSession(c)||
        c.generation!==control.generation||c.protection!==control.protection||c.protection!==frame.protection||
        (target?c.followId!==followId||c.targetId!==target.targetId||c.targetRev!==target.targetRev:
           c.targetId!==undefined||c.followId!==undefined||c.targetRev!==undefined))return;
     if(m.type==='acquired'?c.seq!==0||m.leaseId!==lease:
-       m.type!=='ack'||m.seq!==c.seq||c.seq<=0)return;
+       m.type!=='ack'||m.leaseId!==lease||m.seq!==c.seq||c.seq<=0)return;
     if(c.seq!==seq||c.seq<=sampled||![c.x,c.y].every(n=>Number.isFinite(n)&&n>=0&&n<=1))return;
+    if(waitingForPaint&&c.seq===0){
+      if(!earlyCursor&&!movement&&!document.hidden&&!page.hidden)earlyCursor=m;
+      return;
+    }
+    if(!inputLease())return;
     // Discard rather than defer a sample received during a local gesture.
     sampled=c.seq;
     if(!movement&&!document.hidden&&!page.hidden)view.correct(c.x,c.y);
@@ -2037,13 +2117,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!background){
       background=true;
       cancelResume();cancelFirstPaint();stopRecovery();switcher.cancel();
-      if(continuity&&versioned&&captureEpoch&&(lease||attempt)){
-        // Release ordered input while keeping the capture alive through a short hide.
-        view.cancel();
-        releaseTargetInput();
-      }
-      invalidateInput();
-      if(masked||protectedMedia)clearCanvas();
+      retireInput('binding','media_paused');
+      if(masked||hostLocked)clearCanvas();
       else if(!video.hidden&&video.readyState>=2){
         try{
           canvas.width=video.videoWidth;canvas.height=video.videoHeight;
@@ -2068,7 +2143,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     driveMedia();
   }
   function driveMedia(){
-    if(background||document.hidden||page.hidden||restoring||protectedMedia||suspended||unavailable())return;
+    if(background||document.hidden||page.hidden||restoring||hostLocked||suspended||unavailable())return;
     if(!frames){open();return}
     if(wirePaused||hostPaused){
       if(!resumePending)requestResume();
@@ -2093,31 +2168,34 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     return request&&resumePending===request&&request.frames===frames&&request.transportGeneration===transportGeneration&&
       request.mediaEpoch===mediaEpoch&&request.windowId===active;
   }
+  function sameSession(m){
+    return (!m.hostInstanceId||!hostInstance||m.hostInstanceId===hostInstance)&&
+      (m.sessionRev===undefined||sessionRev===undefined||m.sessionRev===sessionRev);
+  }
   function consumeStatus(m,protection){
     if(!Number.isSafeInteger(m.statusSeq)||(!protection&&(!continuity||!m.targetState)))return false;
-    if(!protection&&selection&&m.windowId){
+    if(selection&&m.windowId){
       // Status and selection receipts may be delivered on different carriers.
       if(m.windowId===selection.windowId&&m.media_epoch===selection.media_epoch&&
          (!pendingVisibility||m.statusSeq>=pendingVisibility.statusSeq))pendingVisibility=m;
       return false;
     }
-    if(!protection&&m.windowId&&(m.windowId!==active||m.media_epoch!==mediaEpoch||m.generation<targetGeneration))return false;
-    if(!protection&&m.inputReady===true&&m.presentedFrameId!==undefined&&
+    if(m.windowId&&(m.windowId!==active||m.media_epoch!==mediaEpoch))return false;
+    if(!sameSession(m))return false;
+    if(m.windowId&&m.generation<targetGeneration)return false;
+    if(!protection&&!hostLocked&&m.inputReady===true&&m.presentedFrameId!==undefined&&
        (!Number.isSafeInteger(m.presentedFrameId)||m.presentedFrameId<1||
         m.epoch!==captureEpoch||m.generation!==captureEpoch||m.protection!==captureEpoch))return false;
-    if(hostInstance!==m.hostInstanceId){
-      hostInstance=m.hostInstanceId;statusSeq=-1;sceneRev=undefined;
-    }
-    if(m.statusSeq<statusSeq)return false;
+    if(hostLocked&&m.statusSeq<=statusSeq)return false;
+    if(m.statusSeq<statusSeq||sceneProtocol&&m.sceneRev<sceneRev)return false;
+    hostInstance??=m.hostInstanceId;
+    sessionRev??=m.sessionRev;
     statusSeq=m.statusSeq;
-    if(sceneProtocol&&Number.isSafeInteger(m.sceneRev)){
-      if(m.sceneRev<sceneRev&&!protection)return false;
-      sceneRev=m.sceneRev;
-    }
+    if(sceneProtocol&&Number.isSafeInteger(m.sceneRev))sceneRev=m.sceneRev;
     if(typeof m.viewOnly==='boolean'&&viewOnly!==m.viewOnly){
       viewOnly=m.viewOnly;invalidateInput();
     }
-    if(protection){protectMedia(m.protection,m.elevationPending);return true}
+    if(protection){protectMedia(protection,m);return true}
     if(!background&&m.type==='pong')checkInterrupted(m);
     if(Number.isSafeInteger(m.generation)&&m.windowId===active)
       targetGeneration=Math.max(m.generation,targetGeneration??0);
@@ -2127,9 +2205,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(m.mediaPaused&&!hostPaused&&!background&&!resumePending)invalidateInput();
       hostPaused=m.mediaPaused;
     }
-    const wasProtected=protectedMedia;
+    if(targetBlocked)return true;
+    const wasProtected=hostLocked;
     if(wasProtected){
-      protectedMedia=false;targetNotice('');driveMedia();
+      hostLocked=false;targetNotice('');driveMedia();
     }else if(m.windowId===active&&active){
       const before=targetState;
       const reason=m.inputReady!==true&&focusPause(m.inputPaused)&&['ready','capture_wait','input_unavailable'].includes(m.targetState)
@@ -2201,10 +2280,15 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     actor.recovery('connection',waiting);
   },stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
     resetNotifications(){cancelTrayWake();clearPill('host');clearPill('catalog')},
-    get watching(){return !!active&&(viewOnly||localTakeover||protectedMedia)},
+    get watching(){return !!active&&(viewOnly||localTakeover||hostLocked||!!targetBlocked)},
     get ratioV1(){return ratioV1},get continuity(){return continuity},get needsResume(){return background||wirePaused||hostPaused},
     get staleMedia(){return !!(!stablePaint()&&active&&frames&&frame&&performance.now()-drawnAt>3500)},pauseMedia,resumeMedia,
-    interruptGesture(){view.cancel();takeMove()},
+    interruptGesture(){
+      if(versioned&&(lease||attempt||sceneWait)){
+        retireInput('binding','focus_lost');
+        if(!localTakeover)inputReason='focus_lost';
+      }else{view.cancel();takeMove()}
+    },
     hello:()=>({continuity:'v1',authority:'scene-v1',viewOnly,visibilitySeq,visible:!background}),
     heartbeat:()=>({type:'ping',visibilitySeq,visible:!background&&!document.hidden}),
     get transferring(){return fileUI.transferring},get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){
@@ -2212,9 +2296,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(restoring===!ready)return;
     restoring=!ready;syncCharacter();badge();
     if(!ready){
+      retireInput('transport','disconnected');
       resetRatios();clearTimeout(exit?.timer);exit=null;
-      ++transportGeneration;statusSeq=-1;wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
-      if(!protectedMedia)targetNotice('');
+      ++transportGeneration;hostInstance=sessionRev=undefined;statusSeq=-1;wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
+      if(!hostLocked&&!targetBlocked)targetNotice('');
       stopRecovery();cancelFirstPaint();retireMedia();return;
     }
     driveMedia();
@@ -2223,7 +2308,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     writable=session.write===true;syncCharacter();
     if(!writable||session.csrf!==draftSession){
       activation=null;
-      if(sceneProtocol&&(lease||attempt||sceneWait))invalidateInput();
+      if(lease||attempt||sceneWait)retireInput('session','disconnected');
     }
     catalog.bind(session);fileUI.bind(session);
     draftSession=session.csrf;
@@ -2244,6 +2329,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!value)claimControl();
   },refresh:requestList,listTimeout(){stopRecovery();finishList('读取超时，请刷新重试')},
   open(){requestList();open()},leave,message(m){
+    if(!sameSession(m))return;
     if(m.type==='remote_ended'&&exit&&exit.requestId===m.requestId){finishExit();return}
     if(m.type==='art'){catalog.receive(m);return}
     // Fence late replies before even interpreting attached protection/status
@@ -2262,6 +2348,45 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
            Object.keys(m).length===1)retryProof('rejected');
         return;
       }
+    }
+    const protection=protectionScope(m);
+    if(protection==='host'){
+      if(Number.isSafeInteger(m.statusSeq)){
+        if(m.statusSeq<statusSeq)return;
+        statusSeq=m.statusSeq;
+      }
+      hostInstance??=m.hostInstanceId;sessionRev??=m.sessionRev;
+      protectMedia();return;
+    }
+    if(exit||versioned&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)return;
+    if(m.type==='pong'||m.type==='targetStatus'){
+      if(m.windowId&&(m.windowId!==(selection?.windowId??active)||
+          m.media_epoch!==(selection?.media_epoch??mediaEpoch)))return;
+      if(m.statusSeq<statusSeq)return;
+    }
+    if(m.type==='targetSelected'){
+      const request=selection||(protection==='target'&&lastSelection);
+      if(!request||m.request_id!==request.request_id||m.media_epoch!==request.media_epoch||m.windowId!==request.windowId)return;
+    }
+    if(protection==='target'){
+      if(hostLocked||targetBlocked||m.statusSeq<statusSeq||m.sceneRev<sceneRev||
+         m.statusSeq!==undefined&&!Number.isSafeInteger(m.statusSeq)||
+         m.claim_id!==undefined&&m.claim_id!==(attempt?.claimId??leaseClaim)||
+         m.leaseId!==undefined&&m.leaseId!==lease)return;
+      if(selection){
+        if(m.request_id!==selection.request_id||m.windowId!==selection.windowId||
+           m.media_epoch!==selection.media_epoch||m.generation!==undefined&&m.generation!==m.epoch)return;
+        commitSelection(m);
+      }
+      if(!active||m.windowId!==active||m.media_epoch!==mediaEpoch||
+         captureEpoch&&m.epoch!==undefined&&m.epoch!==captureEpoch||
+         m.generation!==undefined&&m.generation!==(targetGeneration??(captureEpoch||m.epoch)))return;
+      if(m.statusSeq===undefined){
+        hostInstance??=m.hostInstanceId;sessionRev??=m.sessionRev;
+        protectMedia('target',m);
+      }
+      else consumeStatus(m,'target');
+      return;
     }
     if(['acquired','focus','rejected','released'].includes(m.type))record('reply',m.error??m.type,m);
     if(sceneProtocol&&attempt&&!lease&&m.seq===undefined&&['focus','rejected','error'].includes(m.type)&&
@@ -2313,24 +2438,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(continuity&&m.state==='VIEWING'&&m.inputReady===false&&!m.targetState&&focusPause(m.inputPaused))
       m={...m,targetState:m.inputPaused};
-    const hardPause=['locked','elevated','elevated_window'].find(reason=>
-      reason===m.targetState||m.inputReady===false&&reason===m.inputPaused);
-    if(hardPause)m={...m,targetState:'protected',protection:hardPause==='locked'?'locked':'elevated_window'};
-    const protection=m.mediaProtected||m.targetState==='protected'||
-      (['pong','targetStatus'].includes(m.type)&&m.protection==='elevated_window');
-    // A host lock applies to every stream, even when the status names a retired target.
-    const hostProtection=protection&&(m.type==='pong'||m.type==='targetStatus');
-    if(versioned&&!hostProtection&&m.media_epoch>0&&m.media_epoch<=abandonedMediaEpoch)return;
-    if(m.type==='targetSelected'){
-      const request=selection||(protection&&lastSelection);
-      if(!request||m.request_id!==request.request_id||m.media_epoch!==request.media_epoch||m.windowId!==request.windowId)return;
-    }
     if(['mediaPause','mediaResume'].includes(m.type)){
       if(m.visibilitySeq!==visibilitySeq||m.windowId!==active||m.media_epoch!==mediaEpoch||
          (m.type==='mediaResume'&&!currentResume(resumePending)))return;
     }
     // Bind the chosen window before interpreting its first visibility report.
-    if(m.type==='targetSelected'&&!protection&&!m.error){
+    if(m.type==='targetSelected'&&!m.error){
       commitSelection(m);
       if(!consumeStatus(m,false)&&continuity&&m.targetState==='minimized'&&m.statusSeq===undefined&&
          !m.viewOnly&&!m.mediaPaused){
@@ -2339,17 +2452,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       }
       return;
     }
-    if(m.type==='restoreWindow'&&!protection){
+    if(m.type==='restoreWindow'){
       if(!restoreRequest||m.windowId!==active||m.media_epoch!==mediaEpoch||
          m.generation!==restoreRequest.generation)return;
       if(m.error||m.restoreState==='failed'){restoreFailed();return}
     }
     const status=consumeStatus(m,protection);
     if(!status&&Number.isSafeInteger(m.statusSeq)&&['targetStatus','pong','mediaResume','mediaPause'].includes(m.type))return;
-    if(versioned&&protection){
-      if(!status&&!Object.hasOwn(m,'statusSeq'))protectMedia(m.protection,m.elevationPending);
-      return;
-    }
     if(m.type==='targetSelected'){
       if(m.error==='target_pending'){
         return;
@@ -2360,7 +2469,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     if(!status&&versioned&&m.targetGone===mediaEpoch){
       const pending=selection?.windowId;
-      cancelFirstPaint();retireMedia();selected=active=activeTitle='';
+      cancelFirstPaint();retireMedia();selected=active=activeTitle='';activeClaim=undefined;
       if(pending){selected=pending;scheduleMedia();return}
       $('#hint').hidden=true;
       note('共享目标已关闭或屏幕布局已更改，请重新选择');
@@ -2368,8 +2477,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       requestList();
       return;
     }
-    if(!continuity&&versioned&&m.type==='pong'&&protectedMedia){
-      protectedMedia=false;targetNotice('');open();
+    if(!continuity&&versioned&&m.type==='pong'&&hostLocked&&m.mediaProtected===false){
+      hostLocked=false;targetNotice('');open();
     }
     if(versioned&&m.media_epoch!==undefined&&(!accepts(m)||m.epoch!==captureEpoch))return;
     if(versioned&&m.type==='pong'&&m.inputPaused&&lease&&m.media_epoch===mediaEpoch){
@@ -2410,10 +2519,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           invalidateInput();targetNotice(m.error);return;
         }
         if(continuity&&m.error==='disconnected'){retryProof('send_failed');return}
-        if(continuity&&['elevated_window','locked','protected'].includes(m.error)){
-          protectMedia(m.error,m.elevationPending);
-          return;
-        }
         if(continuity&&['foreground_locked','activate_failed'].includes(m.error)){
           deferInput(m.error);return;
         }
@@ -2477,7 +2582,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
        (m.protection===undefined||m.protection===frame?.protection)&&m.seq===undefined){
       if(!continuity)return endControl('未获操控权限，请重新选择窗口');
       if(m.claim_id===undefined)retryProof('rejected');
-      else if(['elevated_window','locked','protected'].includes(m.error))protectMedia(m.error,m.elevationPending);
       else if(focusPause(m.error))deferInput(m.error);
       else if(['minimized','hidden','destroyed','display_changed','window_too_large'].includes(m.error)){
         invalidateInput();targetNotice(m.error);
@@ -2497,7 +2601,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         note('此位置暂时无法操作');
       if(m.error==='display_panel_blocked'&&lease&&m.leaseId===lease&&m.windowId===active&&m.epoch===frame?.epoch)
         note('此操作需在电脑上完成');
-      if(m.error==='cleanup_pending')note('电脑正在释放按键，请稍候');
+      if(m.error==='cleanup_pending'){
+        retireInput('binding','cleanup_pending');
+        inputReason='cleanup_pending';note('电脑正在释放按键，请稍候');
+      }
       view.cancel();
     }
     if(continuity&&m.type==='released'&&!m.left){
@@ -2552,7 +2659,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         if(versioned)protectMedia();
         else {if(active)leave(true);targetNotice('protected')}
       }
-      else if(!protectedMedia&&targetState==='protected')targetNotice('');
+      else if(!hostLocked&&!targetBlocked&&targetState==='protected')targetNotice('');
       refreshArtwork(m.iconsPending&&m.supported);
       if(active&&(!writable||m.note==='readonly'||m.supported===false))
         return endControl(reasons.readonly);

@@ -726,7 +726,7 @@ def icon_resolutions(browser):
     context, page, errors = setup(browser, 'light')
     # An app may have several windows, but the catalogue carries one large PNG.
     # Verify full-resolution decoding, catalogue updates and old-client fallback.
-    small, medium, large, oversized = page.evaluate("""() => [24,64,128,256].map(edge => {
+    small, tray, medium, large, oversized = page.evaluate("""() => [24,32,64,128,512].map(edge => {
       const canvas=document.createElement('canvas');
       canvas.width=canvas.height=edge;
       const ctx=canvas.getContext('2d');
@@ -740,10 +740,20 @@ def icon_resolutions(browser):
     catalog = {**CATALOG, 'windows': windows}
     page.evaluate('deliver', catalog)
     expect(page.locator('.app-slide[aria-pressed=true] canvas')).to_have_attribute('width', '128')
+    page.evaluate('deliver', dict(catalog, trayApps=[
+        dict(id='tray:test', name='Tray test', artId='tray32', artRevision='r')]))
+    req = page.wait_for_function("()=>commands.find(m=>m.type==='art'&&m.artId==='tray32')").json_value()
+    assert req['revision'] == 'r' and req['offset'] == 0
+    page.evaluate('deliver', dict(req, total=page.evaluate("p=>atob(p).length", tray), data=tray))
+    canvas = page.locator('.tray-art[data-source="tray:test"] canvas[width="32"]').first
+    assert canvas.evaluate("c=>Array.from(c.getContext('2d').getImageData(16,16,1,1).data)") == [35, 132, 86, 255]
+    page.evaluate('deliver', catalog)
     stage(page)
     active = page.locator('#activeIcon canvas')
     expect(active).to_have_attribute('width', '128')
     for value, edge in [(medium, 64), (oversized, 24), (large, 128), (large[:40], 24), (None, 24)]:
+        # A smaller replacement only supersedes a cached icon on a new revision.
+        windows[1]['artRevision'] = str(len(value or ''))
         windows[1]['iconPngHd'] = value
         page.evaluate('deliver', catalog)
         expect(active).to_have_attribute('width', str(edge))

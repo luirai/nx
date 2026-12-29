@@ -50,6 +50,14 @@ def run(browser,case):
                     assert p.is_disabled('#openEditor') and p.is_hidden('#systemText')
                     p.evaluate("document.querySelectorAll('#keys button').forEach(b=>b.click())")
                     p.tap('#trackpad')
+                    assert not any(m['type']=='tap' for m in remote.messages)
+                    pad=p.locator('#trackpad').bounding_box()
+                    x,y=pad['x']+pad['width']/2,pad['y']+pad['height']/2
+                    p.mouse.move(x,y)
+                    p.mouse.down()
+                    p.mouse.move(x+30,y,steps=3)
+                    p.mouse.up()
+                    p.tap('#trackpad')
                     p.wait_for_timeout(260)
                     assert [m['type'] for m in remote.messages if m['type'] in ('key','text','tap')]==['tap']
                     assert h.replies[-1]['type']=='ack'

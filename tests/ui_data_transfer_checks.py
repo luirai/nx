@@ -30,10 +30,11 @@ async def equal_footer(page, selector):
         const [left, right] = buttons.map(button => button.getBoundingClientRect());
         const panel = document.querySelector('#app').getBoundingClientRect();
         const footer = getComputedStyle(buttons[0].parentElement);
+        const inset = buttons[0].parentElement.classList.contains('transfer-footer') ? 14 : 20;
         return footer.borderTopWidth === '0px'
             && left.height === 40 && left.top === right.top
-            && left.left - panel.left === 20 && panel.right - right.right === 20
-            && panel.bottom - left.bottom === 20 && right.left - left.right === 8
+            && left.left - panel.left === inset && panel.right - right.right === inset
+            && panel.bottom - left.bottom === inset && right.left - left.right === 8
             && buttons.every(button => button.clientWidth > 0 && button.scrollWidth <= button.clientWidth)
             && JSON.stringify(metrics(buttons[0])) === JSON.stringify(metrics(buttons[1]))
             && buttons[0].classList.contains('secondary') && buttons[1].classList.contains('primary');
@@ -47,6 +48,70 @@ async def add_footer_clear(page):
         return first && second && first.top === second.top && first.right <= second.left
             && first.height === 40 && second.height === 40;
     }''')
+
+async def same_email_workspaces(load,bridge,email):
+    """Model Rust backup_info and preview responses, including active vs archive keys."""
+    left,right=[f'archive:{email}.workspace.{i:032x}.json' for i in (1,2)]
+    archives=[dict(email=email,archived=True,selection_key=k) for k in (left,right)]
+    active='active:'+email
+    preview=dict(ok=True,filename='fixture.json',mode='plaintext',usage=True,preferences=True,
+                 accounts=[dict(email=email,selection_key=active,duplicate=True),*archives])
+
+    async def open_page(action):
+        page=await load(bridge)
+        for step in ('settings','transfer-open',action):
+            await page.locator(f'[data-action="{step}"]').click()
+        return page
+
+    async def selection(rows,expected):
+        actual=await rows.evaluate_all('rows=>rows.map(b=>[b.dataset.email,b.getAttribute("aria-checked")==="true"])')
+        assert actual==[list(item) for item in expected.items()],actual
+
+    with patch.object(bridge,'backup_info',return_value=dict(ok=True,archived_accounts=archives)), \
+         patch.object(bridge,'backup_export',return_value=dict(ok=True,count=1)) as export:
+        page=await open_page('transfer-export')
+        rows=page.locator('[data-action="export-account"]')
+        await page.locator('[data-action="transfer-toggle"][data-email="archived"]:enabled').click()
+        await page.locator('.transfer-line[data-action="export-pick"]').click()
+        await selection(rows,{email:True,left:True,right:True})
+        await page.locator('[data-action="export-all"]').click()
+        await selection(rows,{email:False,left:False,right:False})
+        await page.locator('[data-action="export-scope"][data-value="archived"]').click()
+        await page.locator('[data-action="export-all"]').click()
+        await selection(rows,{left:True,right:True})
+        await rows.first.click()
+        await page.locator('[data-action="export-scope"][data-value="all"]').click()
+        await selection(rows,{email:False,left:False,right:True})
+        await page.locator('.sheet-foot [data-action="export-pick"]').click()
+        for field in ('password','confirm'):
+            await page.locator('#backup-'+field).fill('synthetic-test')
+        await page.locator('[data-action="export-save"]').click()
+        await page.get_by_role('heading',name='备份已导出').wait_for()
+        export.assert_called_once_with(dict(accounts=[],archived=[right],usage=True,preferences=True),'synthetic-test')
+        await page.close()
+
+    for mode,merge in [('plaintext','skip'),('encrypted','merge')]:
+        choice=preview if mode=='plaintext' else dict(ok=True,filename='fixture.nxbackup',mode=mode)
+        with patch.object(bridge,'backup_choose',return_value=choice), \
+             patch.object(bridge,'backup_unlock',return_value=preview), \
+             patch.object(bridge,'backup_import',return_value=dict(ok=True,cancelled=True)) as restore:
+            page=await open_page('transfer-import')
+            await page.locator('[data-action="import-file"]').click()
+            if mode=='encrypted':
+                await page.locator('#backup-unlock').fill('synthetic-test')
+                await page.locator('[data-action="import-unlock"]').click()
+            rows=page.locator('[data-action="import-account"]')
+            await rows.first.wait_for()
+            await selection(rows,{active:True,left:True,right:True})
+            await rows.first.click()
+            await rows.last.click()
+            await selection(rows,{active:False,left:True,right:False})
+            await page.locator(f'[data-action="import-merge"][data-value="{merge}"]').click()
+            await page.get_by_role('button',name='确认导入 1 个账号').click()
+            await rows.first.wait_for()
+            restore.assert_called_once_with(dict(accounts=[left],merge=merge,usage=True,preferences=True))
+            await page.close()
+
 
 async def main(browser,output,screenshots=None):
     checks=[];errors=[];services=[];calls=[]
@@ -89,6 +154,8 @@ async def main(browser,output,screenshots=None):
                 await page.set_content(html);await page.evaluate("window.dispatchEvent(new Event('pywebviewready'))")
                 await page.wait_for_selector('#home .header' if bridge._service.accounts.all() else '#home .onboarding-import')
                 return page
+            await same_email_workspaces(load,first_bridge,email)
+            checks.append({'name':'same-email-workspace-selection','ok':True})
             page=await load(first_bridge)
             await page.locator('[data-action="settings"]').click()
             await page.locator('[data-action="transfer-open"]').click()
@@ -168,32 +235,28 @@ async def main(browser,output,screenshots=None):
             await page.locator('[data-action="settings"]').click()
             await page.locator('[data-action="transfer-open"]').click()
             await page.locator('[data-action="transfer-export"]').click()
-            chooser=page.locator('[data-disclosure="transfer-accounts"]')
-            await chooser.locator('summary').click()
-            await chooser.locator(f'[data-action="export-account"][data-email="{email}"]').click()
-            await chooser.locator('[data-action="export-scope"][data-value="archived"]').click()
-            archive_choice=chooser.locator(f'[data-action="export-account"][data-email="{archived}"]')
+            picker=page.locator('.transfer-line[data-action="export-pick"]')
+            await picker.click()
+            await page.locator(f'[data-action="export-account"][data-email="{email}"]').click()
+            await page.locator('[data-action="export-scope"][data-value="archived"]').click()
+            archive_choice=page.locator(f'[data-action="export-account"][data-email="{archived}"]')
             await archive_choice.click()
             checks.append({'name':'archive-can-be-found-and-selected-individually',
                            'ok':await archive_choice.get_attribute('aria-checked')=='true'
                            and '已归档' in await archive_choice.locator('..').inner_text()
-                           and await chooser.locator('.disclosure-meta').inner_text()=='1 个'})
-            options=page.locator('[data-disclosure="export-data"]')
-            await options.locator('summary').click()
-            bulk=options.get_by_role('checkbox',name='已归档账号')
-            checks.append({'name':'archive-bulk-checkbox-reflects-partial-selection',
-                           'ok':await bulk.get_attribute('aria-checked')=='mixed'})
-            row=options.locator('.transfer-option').filter(has_text='用量与额度')
-            resting_fill=await row.evaluate('row=>getComputedStyle(row).backgroundColor')
+                           and '已选 1 个账号' in await picker.inner_text()})
+            await page.locator('.sheet-foot [data-action="export-pick"]').click()
+            bulk=page.get_by_role('switch',name='已归档账号')
+            checks.append({'name':'archive-switch-reflects-partial-selection',
+                           'ok':await bulk.get_attribute('aria-checked')=='false'
+                           and '已选 1 个' in await bulk.locator('..').inner_text()})
+            row=page.locator('.transfer-option').filter(has_text='用量与额度')
             await row.hover()
-            await page.wait_for_function(
-                "fill=>getComputedStyle(document.querySelector('[data-disclosure=export-data] .transfer-option:hover')).backgroundColor !== fill",
-                arg=resting_fill)
-            checks.append({'name':'attachment-hover-uses-the-shared-row-radius',
+            checks.append({'name':'attachment-hover-stays-in-rounded-group',
                            'ok':await row.evaluate('''row=>{
-                             const style=getComputedStyle(row), radius=style.borderTopLeftRadius;
-                             const header=row.closest('details').querySelector('summary');
-                             return style.boxShadow==='none'&&parseFloat(radius)>0&&radius===getComputedStyle(header).borderTopLeftRadius;
+                             const group=getComputedStyle(row.closest('.transfer-group'));
+                             return getComputedStyle(row).boxShadow==='none'&&group.overflow==='hidden'
+                               &&parseFloat(group.borderTopLeftRadius)>0;
                            }''')})
             save=page.locator('[data-action="export-save"]')
             await page.locator('#backup-password').fill('synthetic-password-2026')

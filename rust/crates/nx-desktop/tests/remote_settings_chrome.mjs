@@ -29,17 +29,15 @@ function page(theme) {
       const state = {
         enabled: false, devices: [], desktop: 'connected', reason: 'ready',
         continuitySettings: {notifications: false, notificationApps: ['ChatGPT', 'Orca'],
-          tray: false, trayApps: [], elevated: false}, elevationState: 'idle'
+          tray: false, trayApps: []}
       };
-      let consent = false, prompt = '';
       const ctx = {
-        confirm: async text => {prompt = text; return consent;},
         active: () => true,
-        render: () => {root.innerHTML = NXRemote.view().body;},
+        render: () => {const view = NXRemote.view(); root.innerHTML = view.headActions + view.body;},
         notify: message => {throw Error(message);},
         api: async (method, action, data) => {
           if (method !== 'remote_connection') throw Error(method);
-          if (action === 'discover-tray') return {apps: ['FlClash', '华为云盘']};
+          if (action === 'discover-tray') return {apps: ['FlClash', '<App>', '华为云盘']};
           if (action === 'configure-continuity') state.continuitySettings = data;
           return structuredClone(state);
         }
@@ -48,37 +46,22 @@ function page(theme) {
       const find = selector => root.querySelector(selector);
       const act = selector => NXRemote.handle(find(selector), ctx, root);
       await NXRemote.enter(ctx);
-      check(root.querySelectorAll('[role="switch"]').length === 3, 'three remote switches');
-      check(find('[data-feature=elevated]').getAttribute('aria-checked') === 'false', 'UAC defaults off');
-      check(getComputedStyle(find('.remote-feature + .remote-feature')).borderTopWidth === '1px', 'row border');
-      const border = getComputedStyle(find('#remote-notice-app')).borderBottomColor;
-      check(getComputedStyle(find('#remote-notice-app')).borderLeftColor === border, 'symmetric input border');
-      check(find('.remote-features').scrollWidth <= find('.remote-features').clientWidth, 'no overflow');
+      await act('[data-action=remote-preferences]');
+      check(root.querySelectorAll('[role="switch"]').length === 2, 'two remote switches');
+      check(!find('[data-feature=elevated]'), 'no elevation control');
+      const color = getComputedStyle(find('.toggle-line')).color;
+      check(root.scrollWidth <= root.clientWidth, 'no overflow');
       await act('[data-feature=notifications]');
       check(state.continuitySettings.notifications, 'notification switch writes');
-      find('#remote-notice-app').value = '<App>';
-      await act('[data-action=remote-notice-add]');
-      check(state.continuitySettings.notificationApps.includes('<App>'), 'adds app');
-      check(find('[data-name="<App>"]').textContent.includes('<App>'), 'escapes app name');
-      await act('[data-name=Orca]');
+      await act('[data-action=remote-picker]');
+      check(find('[data-email="<App>"]').closest('.collection-row').textContent.includes('<App>'), 'escapes app name');
+      await act('[data-email=FlClash]');
+      check(state.continuitySettings.notificationApps.includes('FlClash'), 'adds discovered app');
+      await act('[data-email=Orca]');
       check(!state.continuitySettings.notificationApps.includes('Orca'), 'removes app');
       await act('[data-feature=tray]');
-      check(find('[data-name=FlClash]'), 'tray is discovered on enable');
-      await act('[data-action=remote-tray-scan]');
-      await act('[data-name=FlClash]');
-      check(find('[data-name=FlClash]').getAttribute('aria-pressed') === 'true', 'tray selection');
-      await act('[data-feature=elevated]');
-      check(!state.continuitySettings.elevated, 'switch alone grants no elevation');
-      check(prompt.includes('Windows 可能不再提示'), 'elevation confirmation text');
-      check(document.activeElement === find('[data-feature=elevated]'), 'cancel restores focus');
-      check(!state.continuitySettings.elevated, 'cancel grants no elevation');
-      consent = true;
-      await act('[data-feature=elevated]');
-      check(state.continuitySettings.elevated && state.continuitySettings.elevationConfirmed, 'local consent grants elevation');
-      state.elevationState = 'pending';
-      await NXRemote.tick(ctx, root);
-      check(find('.remote-features [role=status]').textContent.includes('Windows'), 'status');
-      document.getElementById('result').textContent = 'PASS|' + border;
+      check(state.continuitySettings.tray && state.continuitySettings.trayConfigured, 'tray switch writes');
+      document.getElementById('result').textContent = 'PASS|' + color;
     })().catch(error => {document.getElementById('result').textContent = 'FAIL|' + error.message;});
   </script></html>`;
 }
@@ -94,7 +77,7 @@ const server = createServer((req, res) => {
   }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const borders = [];
+const colors = [];
 try {
   for (const theme of ['light', 'dark']) {
     const profile = await mkdtemp(join(temp, 'remote-settings-chrome-'));
@@ -106,13 +89,13 @@ try {
       ], {timeout: 30000, windowsHide: true});
       const result = stdout.match(/<output id="result">([^<]+)<\/output>/)?.[1];
       assert.match(result ?? '', /^PASS\|/, `${theme}: ${result}`);
-      borders.push(result);
+      colors.push(result);
       console.log(`${theme}: ${result}`);
     } finally {
       await rm(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
     }
   }
-  assert.notEqual(...borders, 'light and dark must resolve distinct border colors');
+  assert.notEqual(...colors, 'light and dark must resolve distinct text colors');
 } finally {
   server.close();
 }

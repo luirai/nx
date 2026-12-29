@@ -1129,6 +1129,7 @@
     if(window.NXDataTransfer?.busy(ui.page)||ui.connectionForm?.saving)sheet.querySelector('.sheet-head [data-action="back"]').disabled=true;
     if(!preserve){const body=sheet.querySelector('.sheet-body');if(body)body.scrollTop=0;}
     if(preserve)for(const saved of oldFields){const node=document.getElementById(saved.id);if(node&&sheet.contains(node)){if(node!==saved.node)node.replaceWith(saved.node);const live=saved.node;live.value=saved.value;if(saved.invalid)live.setAttribute('aria-invalid',saved.invalid);if(saved.focused){live.focus({preventScroll:true});try{live.setSelectionRange(saved.start,saved.end);}catch{}}}}
+    window.NXDataTransfer?.syncEyes();
     if(ui.page==='add'&&addDraft)for(const [field,value] of Object.entries(addDraft.fields)){
       const input=sheet.querySelector('#add-'+field);
       if(input&&input.value!==value)input.value=value;
@@ -1676,7 +1677,7 @@
     const ticket=navigation.ticket(),run=(method,...args)=>actionFrom(b,method,...args);
     if(b.dataset.action==='import-credential-open'&&data.login?.phase==='downloading')
       void run(data.login.kind+'_cancel',true);
-    if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,render:()=>renderSheet()}))return;
+    if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,confirm:confirmInPanel,render:()=>renderSheet()}))return;
     if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
       case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError||readHint?'':'已重新检测'});break;}
@@ -1884,6 +1885,7 @@
           }
         }
         break;}
+      case 'vault-value-toggle':
       case 'vault-reveal':{
         const who=target;
         if(ui.vaultReveal?.email===who){ui.vaultReveal=null;renderSheet();break;}
@@ -2230,7 +2232,8 @@
       if(modifiers.length<2){notify('至少同时使用 Ctrl、Alt、Shift 中的两个');return;}
       ui.recording=null;await action('set_account_hotkey',target,[...modifiers,e.key].join('+'));return;
     }
-    const passwordViewport=e.target.closest?.(revealedPasswordSelector);
+    const passwordViewport=e.target.closest?.(revealedPasswordSelector)||
+      e.target.closest?.('[data-action="vault-reveal"]')?.parentElement.querySelector(revealedPasswordSelector);
     if(passwordViewport&&passwordViewport.scrollWidth>passwordViewport.clientWidth&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
       const offsets={ArrowLeft:-32,ArrowRight:32,Home:-passwordViewport.scrollWidth,End:passwordViewport.scrollWidth};
       if(Object.hasOwn(offsets,e.key)){
@@ -2361,7 +2364,7 @@
   applyAppearance(data.settings.appearance);
   setSize('home');renderHome();poll();
   if(config.demo) {
-    window.NXPreview={
+    window.NXPreview={notify,
       async open(params) {
         await poll(true);
         const page=params.get('open');

@@ -7094,3 +7094,340 @@ fn audit_transfer_same_email_other_workspace_is_independent() {
         assert_eq!(fs::read(&snapshot).unwrap(), original);
     }
 }
+
+#[test]
+fn r3_transfer_reimport_after_workspace_restore_exports_latest_archive_once() {
+    let f = build_fixture("r3-reimport", false, false);
+    let email = "a@example.com";
+    f.store.write_snapshot(email, &f.source_raw).unwrap();
+    let dir = TestDir::new("r3-export");
+    let out = dir.path().join("nx.json");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(out.clone()));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let import = |service: &mut Service, workspace, marker| {
+        let raw = make_auth(email, workspace, "sub-source", "user-source", marker);
+        let result = rpc(
+            service,
+            "account_import_credential",
+            &[Json::object([
+                ("email", email.into()),
+                ("text", String::from_utf8(raw).unwrap().into()),
+            ])],
+        );
+        assert_eq!(result.bool_at("archived"), Some(true));
+        result.get("key").unwrap().clone()
+    };
+    // A is live. Import B, leave A so it can be removed, restore B, then import A again.
+    let other = import(&mut service, "ws-other", "other");
+    f.store.write_live_raw(&f.target_raw).unwrap();
+    assert_eq!(
+        rpc(&mut service, "remove", &[email.into()]).bool_at("ok"),
+        Some(true)
+    );
+    assert_eq!(
+        rpc(&mut service, "restore", &[other]).bool_at("ok"),
+        Some(true)
+    );
+    import(&mut service, "ws-source", "new");
+    assert_eq!(
+        fs::read_dir(f.store.removed_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|v| v == "json"))
+            .count(),
+        2
+    );
+    let info = rpc(&mut service, "backup_info", &[]);
+    let rows = info.get("archived_accounts").unwrap().as_array().unwrap();
+    let key = rows[0].get("selection_key").unwrap().clone();
+    for selection in [Json::Bool(true), Json::Array(vec![key])] {
+        let options = Json::object([
+            ("format", "plaintext".into()),
+            ("confirm_plaintext", true.into()),
+            ("accounts", Json::Array(vec![email.into()])),
+            ("archived", selection),
+        ]);
+        let result = rpc(&mut service, "backup_export", &[options, "".into()]);
+        assert_eq!(result.int_at("count"), Some(2), "{result:?}");
+        let doc = Json::parse_bytes(&fs::read(&out).unwrap()).unwrap();
+        let accounts = doc.get("accounts").unwrap().as_array().unwrap();
+        for (archived, workspace, marker) in
+            [(false, "ws-other", "other"), (true, "ws-source", "new")]
+        {
+            let item = accounts
+                .iter()
+                .find(|r| r.bool_at("archived") == Some(archived))
+                .unwrap();
+            let raw = base64::decode(item.str_at("credential").unwrap()).unwrap();
+            let tokens = Json::parse_bytes(&raw)
+                .unwrap()
+                .get("tokens")
+                .unwrap()
+                .clone();
+            assert_eq!(tokens.str_at("account_id"), Some(workspace));
+            assert!(tokens.str_at("refresh_token").unwrap().ends_with(marker));
+        }
+    }
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn r2_same_email_archive_backup_and_restore() {
+    let f = build_fixture("r2-same-email", false, false);
+    let email = "a@example.com";
+    let other = make_auth(email, "ws-other", "sub-source", "user-source", "other");
+    nx_vault::credential::write_credential_bytes(
+        &f.store.removed_dir().join("other.json"),
+        &other,
+        None,
+    )
+    .unwrap();
+    let dir = TestDir::new("r2-restore");
+    let out = dir.path().join("nx.json");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(out.clone()));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let info = rpc(&mut service, "backup_info", &[]);
+    assert_eq!(info.int_at("archived_count"), Some(1));
+    let mut options = Json::object([
+        ("format", "plaintext".into()),
+        ("confirm_plaintext", true.into()),
+        ("accounts", Json::Array(vec![email.into()])),
+        ("archived", true.into()),
+    ]);
+    for selection in [Json::Bool(true), Json::Array(vec![email.into()])] {
+        options.set("archived", selection);
+        let result = rpc(&mut service, "backup_export", &[options.clone(), "".into()]);
+        assert_eq!(result.int_at("count"), Some(2), "{result:?}");
+    }
+    let dest = Store::new(dir.path().join("store"), dir.path().join("home")).unwrap();
+    dest.ensure_layout().unwrap();
+    let mut restore = Service::with_ports(Ports::headless()).with_store(dest.clone());
+    let preview = restore.backup_select_path(&out);
+    let rows = preview.get("accounts").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let keys = rows
+        .iter()
+        .map(|r| r.get("selection_key").unwrap().clone())
+        .collect();
+    let selection = Json::object([("merge", "merge".into()), ("accounts", Json::Array(keys))]);
+    for field in ["added", "merged"] {
+        restore.backup_select_path(&out);
+        assert_eq!(
+            rpc(&mut restore, "backup_import", &[selection.clone()]).int_at(field),
+            Some(2)
+        );
+        assert!(dest.read_snapshot(email).unwrap() == f.source_raw);
+        let archives = rpc(&mut restore, "get_archives", &[]);
+        let archives = archives.as_array().unwrap();
+        assert_eq!(archives.len(), 1);
+        assert!(
+            dest.read_credential_file(&dest.removed_dir().join(archives[0].str_at("key").unwrap()))
+                .unwrap()
+                == other
+        );
+    }
+    options.set("accounts", Json::Array(vec![]));
+    assert_eq!(
+        rpc(&mut service, "backup_export", &[options.clone(), "".into()]).int_at("count"),
+        Some(1)
+    );
+    let third = make_auth(email, "ws-third", "sub-source", "user-source", "third");
+    nx_vault::credential::write_credential_bytes(
+        &f.store.removed_dir().join("third.json"),
+        &third,
+        None,
+    )
+    .unwrap();
+    let info = rpc(&mut service, "backup_info", &[]);
+    assert_eq!(info.int_at("archived_count"), Some(2));
+    let mut workspaces = std::collections::BTreeSet::new();
+    for row in info.get("archived_accounts").unwrap().as_array().unwrap() {
+        options.set(
+            "archived",
+            Json::Array(vec![row.get("selection_key").unwrap().clone()]),
+        );
+        assert_eq!(
+            rpc(&mut service, "backup_export", &[options.clone(), "".into()]).int_at("count"),
+            Some(1)
+        );
+        let doc = Json::parse_bytes(&fs::read(&out).unwrap()).unwrap();
+        let item = &doc.get("accounts").unwrap().as_array().unwrap()[0];
+        assert_eq!(item.bool_at("archived"), Some(true));
+        let raw = base64::decode(item.str_at("credential").unwrap()).unwrap();
+        workspaces.insert(
+            nx_desktop::vault_store::strict_login_identity(&raw)
+                .unwrap()
+                .1,
+        );
+    }
+    assert_eq!(
+        workspaces,
+        ["ws-other".to_owned(), "ws-third".to_owned()].into()
+    );
+}
+
+#[test]
+fn r2_backup_rejects_protected_destinations() {
+    let f = build_fixture("r2-paths", false, false);
+    let backup = nx_desktop::vault_store::BackupSession::default();
+    let options = Json::object([
+        ("format", "plaintext".into()),
+        ("confirm_plaintext", true.into()),
+        ("accounts", Json::Array(vec!["a@example.com".into()])),
+    ]);
+    for path in [
+        f.store.auth_path().to_owned(),
+        f.store.snapshot_path("b@example.com").unwrap(),
+        f.store.state_path(),
+        f.store.vault_path(),
+        f.store.removed_dir().join("sample.json"),
+        f.store.codex_home().join("sample.json"),
+    ] {
+        if !path.exists() {
+            fs::write(&path, b"protected").unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        assert!(backup.export(&f.store, &options, "", &path).is_err());
+        assert!(fs::read(&path).unwrap() == before);
+    }
+    let dir = TestDir::new("r2-out");
+    let link = dir.path().join("link.json");
+    fs::hard_link(f.store.auth_path(), &link).unwrap();
+    assert!(backup.export(&f.store, &options, "", &link).is_err());
+    let linked_dir = dir.path().join("redirect");
+    if std::os::windows::fs::symlink_dir(dir.path(), &linked_dir).is_ok() {
+        assert!(backup
+            .export(&f.store, &options, "", &linked_dir.join("linked.json"))
+            .is_err());
+        fs::remove_dir(&linked_dir).unwrap();
+    }
+    let outside = dir.path().join("outside.json");
+    fs::write(&outside, b"old").unwrap();
+    assert!(backup.export(&f.store, &options, "", &outside).is_ok());
+}
+
+#[test]
+fn unified_plaintext_archive_roundtrip_and_corrupt_merge_recovery() {
+    let f = build_fixture("unified-backup", false, false);
+    let archived = "old@example.com";
+    let archived_raw = make_auth(archived, "ws-old", "old", "old", "archived");
+    nx_vault::credential::write_credential_bytes(
+        &f.store.removed_dir().join("old.json"),
+        &archived_raw,
+        None,
+    )
+    .unwrap();
+    let dir = TestDir::new("unified-restore");
+    let out = dir.path().join("nx.json");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(out.clone()));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let mut options = Json::object([
+        ("format", "plaintext".into()),
+        ("accounts", Json::Array(vec!["a@example.com".into()])),
+        ("archived", Json::Array(vec![archived.into()])),
+    ]);
+    assert_eq!(
+        rpc(&mut service, "backup_export", &[options.clone(), "".into()]).bool_at("ok"),
+        Some(false)
+    );
+    assert!(!out.exists());
+    options.set("confirm_plaintext", true.into());
+    let exported = rpc(&mut service, "backup_export", &[options.clone(), "".into()]);
+    assert_eq!(exported.int_at("count"), Some(2), "{exported:?}");
+    let dest = Store::new(dir.path().join("store"), dir.path().join("codex")).unwrap();
+    dest.ensure_layout().unwrap();
+    let mut restore = Service::with_ports(Ports::headless()).with_store(dest.clone());
+    let preview = restore.backup_select_path(&out);
+    assert_eq!(preview.str_at("mode"), Some("plaintext"));
+    assert_eq!(
+        preview.get("accounts").unwrap().as_array().unwrap().len(),
+        2
+    );
+    assert!(!preview.to_compact().unwrap().contains("credential"));
+    let selection = Json::object([
+        ("merge", "merge".into()),
+        (
+            "accounts",
+            Json::Array(vec!["a@example.com".into(), archived.into()]),
+        ),
+    ]);
+    assert_eq!(
+        rpc(&mut restore, "backup_import", &[selection.clone()]).int_at("added"),
+        Some(2)
+    );
+    assert_eq!(dest.read_accounts().unwrap(), vec!["a@example.com"]);
+    assert_eq!(
+        rpc(&mut restore, "backup_info", &[]).int_at("archived_count"),
+        Some(1)
+    );
+    let path = dest.snapshot_path("a@example.com").unwrap();
+    fs::write(&path, b"broken").unwrap();
+    restore.backup_select_path(&out);
+    let error = rpc(&mut restore, "backup_import", &[selection.clone()]);
+    assert_eq!(error.bool_at("ok"), Some(false));
+    assert!(error.str_at("error").unwrap().contains("快照"));
+    assert!(fs::read(&path).unwrap() == b"broken");
+    fs::rename(&path, dir.path().join("damaged")).unwrap();
+    assert_eq!(
+        rpc(&mut restore, "backup_import", &[selection]).bool_at("ok"),
+        Some(true)
+    );
+    assert!(dest.read_snapshot("a@example.com").unwrap() == f.source_raw);
+    options.set("accounts", Json::Array(vec![]));
+    let backup = nx_desktop::vault_store::BackupSession::default();
+    assert_eq!(
+        backup
+            .export(&f.store, &options, "", &dir.path().join("old.json"))
+            .unwrap()
+            .int_at("count"),
+        Some(1)
+    );
+    options.remove("format");
+    let encrypted = dir.path().join("legacy.nxbackup");
+    assert_eq!(
+        backup
+            .export(&f.store, &options, "password123", &encrypted)
+            .unwrap()
+            .int_at("count"),
+        Some(1)
+    );
+    restore.backup_select_path(&encrypted);
+    let preview = rpc(&mut restore, "backup_unlock", &["password123".into()]);
+    assert_eq!(
+        preview.get("accounts").unwrap().as_array().unwrap()[0].bool_at("archived"),
+        Some(true)
+    );
+}
+
+#[test]
+fn unified_single_credential_text_skips_picker() {
+    let f = build_fixture("unified-paste", false, false);
+    let mut service = Service::with_ports(Ports::headless()).with_store(f.store.clone());
+    let raw = make_auth(
+        "a@example.com",
+        "ws-source",
+        "sub-source",
+        "user-source",
+        "pasted",
+    );
+    let mut submit = |text: &str| {
+        rpc(
+            &mut service,
+            "account_import_credential",
+            &[Json::object([
+                ("email", "a@example.com".into()),
+                ("text", text.into()),
+            ])],
+        )
+    };
+    assert_eq!(submit("bad json").bool_at("ok"), Some(false));
+    assert_eq!(
+        submit(std::str::from_utf8(&raw).unwrap()).bool_at("ok"),
+        Some(true)
+    );
+    assert!(f.store.read_live_raw().unwrap() == f.store.read_snapshot("a@example.com").unwrap());
+    assert!(f.store.read_live_raw().unwrap() != f.source_raw);
+}

@@ -97,12 +97,7 @@ pub(super) fn add_accounts(
     ));
     commit_transaction(s, &writes).map_err(|_| "import_failed")
 }
-// The active roster is keyed by email. Keep additional workspaces in
-// the encrypted, restorable account archive under an independent key.
-pub(super) fn workspace_key(email: &str, workspace: &str) -> String {
-    let digest = nx_vault::sha256::digest_hex(workspace.as_bytes());
-    format!("{email}.workspace.{}.json", &digest[..32])
-}
+pub(super) use crate::vault_store::workspace_key;
 
 fn existing_identity(path: &Path) -> Result<Option<(String, String)>> {
     let path = nx_vault::atomic::assert_safe_path(path).map_err(|_| "凭据路径异常")?;
@@ -117,6 +112,28 @@ fn existing_identity(path: &Path) -> Result<Option<(String, String)>> {
     Ok(Some((email, workspace)))
 }
 
+fn append_documents(rows: &mut Vec<Json>, bytes: &[u8]) -> Result<()> {
+    let raw = bytes.strip_prefix(&[239, 187, 191]).unwrap_or(bytes);
+    let mut doc = nx_vault::json::parse_unique_keys(raw).map_err(|_| "JSON 格式无效")?;
+    if doc.get(nx_vault::credential::FORMAT_KEY).is_some() {
+        let decoded = nx_vault::credential::decode_credential_bytes(raw)
+            .map_err(|_| "无法读取受保护的登录凭据")?;
+        doc = Json::parse_bytes(&decoded).map_err(|_| "JSON 格式无效")?;
+    }
+    match doc {
+        Json::Array(items) => rows.extend(items),
+        Json::Object(_) => match doc.get("accounts") {
+            Some(Json::Array(items)) => rows.extend_from_slice(items),
+            Some(_) => return Err("登录凭据 JSON 格式无效"),
+            None => rows.push(doc),
+        },
+        _ => return Err("登录凭据 JSON 格式无效"),
+    }
+    if rows.len() > 500 {
+        return Err("一次最多导入 500 个账号");
+    }
+    Ok(())
+}
 fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
     let mut rows = vec![];
     let mut total = 0;
@@ -127,47 +144,15 @@ fn documents(paths: Vec<PathBuf>) -> Result<Vec<Json>> {
             return Err("文件过大");
         }
         let bytes = fs::read(path).map_err(|_| "read_failed")?;
-        let raw = bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes);
-        let mut doc = Json::parse_bytes(raw).map_err(|_| "JSON 格式无效")?;
-        if doc.get(nx_vault::credential::FORMAT_KEY).is_some() {
-            let decoded = nx_vault::credential::decode_credential_bytes(raw)
-                .map_err(|_| "无法读取受保护的登录凭据")?;
-            doc = Json::parse_bytes(&decoded).map_err(|_| "JSON 格式无效")?;
-        }
-        match doc {
-            Json::Array(items) => rows.extend(items),
-            Json::Object(_) => match doc.get("accounts") {
-                Some(Json::Array(items)) => rows.extend_from_slice(items),
-                Some(_) => return Err("登录凭据 JSON 格式无效"),
-                None => rows.push(doc),
-            },
-            _ => return Err("登录凭据 JSON 格式无效"),
-        }
-        if rows.len() > 500 {
-            return Err("一次最多导入 500 个账号");
-        }
+        append_documents(&mut rows, &bytes)?;
     }
     Ok(rows)
 }
 pub(in crate::service) fn write_user_export(s: &Store, path: &Path, bytes: &[u8]) -> Result<()> {
-    nx_vault::atomic::assert_safe_path(path).map_err(|_| "unsafe_path")?;
-    let parent = path
-        .parent()
-        .and_then(|p| p.canonicalize().ok())
-        .ok_or("invalid_folder")?;
-    let parent = parent.to_string_lossy().to_lowercase();
-    for root in [s.root(), s.codex_home()] {
-        let root = match root.canonicalize() {
-            Ok(root) => root,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err("unsafe_path"),
-        };
-        let root = root.to_string_lossy().to_lowercase();
-        if Path::new(&parent).starts_with(root) {
-            return Err("请选择程序和账号目录外的位置");
-        }
-    }
-    nx_vault::atomic::atomic_export(path, bytes).map_err(|_| "save_failed")
+    let destination = s
+        .export_destination(path)
+        .map_err(|_| "请选择程序和账号目录外的位置")?;
+    nx_vault::atomic::atomic_export(&destination, bytes).map_err(|_| "save_failed")
 }
 fn save(s: &Store, path: &Path, bytes: &[u8]) -> Result<Json> {
     let filename = path.file_name().ok_or("invalid_filename")?;
@@ -268,11 +253,21 @@ impl Service {
             .as_str();
         match m {
             "account_import_credential" => {
-                let paths = choose("credential", "")?;
-                if paths.is_empty() {
-                    return Ok(cancelled());
-                }
-                let docs = documents(paths)?;
+                let docs = if let Some(text) = p.get("text") {
+                    let text = text
+                        .as_str()
+                        .filter(|s| s.len() <= 2 * 1024 * 1024)
+                        .ok_or("登录凭据 JSON 格式无效")?;
+                    let mut docs = Vec::new();
+                    append_documents(&mut docs, text.trim().as_bytes())?;
+                    docs
+                } else {
+                    let paths = choose("credential", "")?;
+                    if paths.is_empty() {
+                        return Ok(cancelled());
+                    }
+                    documents(paths)?
+                };
                 if docs.len() != 1 {
                     return Err("请选择一个账号");
                 }

@@ -2,6 +2,18 @@
 # Run from a reviewed source archive with Node 22 and npm in PATH.
 set -eu
 cd "$(dirname "$0")"
+stage_release() {
+    install -m 644 server.mjs ../../contracts/routes.json package*.json nx-relay.service "$1/"
+    install -d "$1/public"
+    install -m 644 ../../src/ui/tokens.css ../../src/ui/remote-mobile/index.html ../../src/ui/remote-mobile/mobile.css ../../src/ui/remote-mobile/*.js ../../src/ui/remote-mobile/manifest.webmanifest ../../src/ui/remote-mobile/nx-icon-*.png "$1/public/"
+}
+
+# Stage the same payload without touching system services or requiring root.
+if [ "${1:-}" = --stage ]; then
+    mkdir -- "$2"
+    stage_release "$2"
+    exit 0
+fi
 test "$(id -u)" = 0
 base=/opt/nx-relay
 previous=$(readlink "$base/current" || true)
@@ -37,9 +49,7 @@ else
     target=$(mktemp -d "$base/releases/relay.XXXXXXXX")
     chmod 755 "$target"
     install -m 755 "$(command -v node)" "$target/node"
-    install -m 644 server.mjs package*.json nx-relay.service "$target/"
-    install -d "$target/public"
-    install -m 644 ../../src/ui/tokens.css ../../src/ui/remote-mobile/index.html ../../src/ui/remote-mobile/mobile.css ../../src/ui/remote-mobile/*.js ../../src/ui/remote-mobile/manifest.webmanifest ../../src/ui/remote-mobile/nx-icon-*.png "$target/public/"
+    stage_release "$target"
     if [ -n "$previous" ] && [ -f "$previous/server.mjs" ] && [ -d "$previous/public" ]; then
         previous_pin=$(sed -n "s/.*source.digest('hex') === '\([0-9a-f]\{64\}\)'.*/\1/p" "$previous/server.mjs")
         if [ "${#previous_pin}" -eq 64 ]; then

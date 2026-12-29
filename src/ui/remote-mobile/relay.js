@@ -204,7 +204,7 @@ export async function request(path, data, {csrf, signal, validate} = {}) {
   const credentials = active;
   if (!credentials) throw authorizationError({authorization:'missing'}, path);
   if (path === 'session') return sessionRequest(credentials, {signal});
-  if (!data || path === 'pair') return lockedRequest(credentials, path, data, {csrf, signal});
+  if (!data || path === 'pair' || path === 'ledger/query') return lockedRequest(credentials, path, data, {csrf, signal});
 
   const check = () => {
     if (credentials !== active) throw Error('已断开连接');
@@ -593,6 +593,8 @@ function negotiate(control,csrf,retire,fail){
         const finish=m=>{
           clearTimeout(timeout);pending.delete(id);
           if(m?.code===200)resolve(m.body);
+          else if(m?.code===403)reject(authorizationError(m.body,path));
+          else if(m?.code===503)reject(Object.assign(Error('连接暂未恢复'),{status:503,locked:m.body?.reason==='screen_locked'}));
           else reject(Error(m?.code===409?'状态已变化，请刷新':'操作结果待核实'));
         };
         const timeout=setTimeout(finish,6000);

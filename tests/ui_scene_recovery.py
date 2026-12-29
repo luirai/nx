@@ -17,6 +17,7 @@ def exercise(browser, case):
             statusSeq:seq,targetState:'ready',inputReady:!!id,presentedFrameId:id,...extra});
           window.claims=()=>commands.filter(m=>['acquire','presented'].includes(m.type));
           window.grant=m=>deliver({...base,type:'acquired',state:'CONTROLLING',leaseId:'lease'+m.claim_id,
+            cursor:{...base,protocol:'cursor-v1',leaseId:'lease'+m.claim_id,seq:0,x:.25,y:.7},
             claim_id:m.claim_id,inputAck:'lease-v1',inputReady:true,presentedFrameId:m.frameId,baseFrame:m.frameId});
           window.taps=()=>commands.filter(m=>m.type==='tap');
           window.notices=[];
@@ -28,7 +29,7 @@ def exercise(browser, case):
             p.evaluate("grant(claims()[0]);statusAt(9,41)")
             p.wait_for_function("()=>!keyboard.disabled")
             p.evaluate("statusAt(1,41,{hostInstanceId:'restarted',sceneRev:0,viewOnly:true})")
-            p.wait_for_function("()=>keyboard.disabled",timeout=500)
+            assert p.evaluate("!keyboard.disabled"), "foreign host replaced the live connection"
             return
         if case == 'gesture':
             p.evaluate('grant(claims()[0])')
@@ -77,7 +78,7 @@ def exercise(browser, case):
             }""",case)
             p.wait_for_timeout(240)
             assert not p.evaluate("notices.some(s=>s.includes('操控暂不可用'))"), case
-            assert p.evaluate("!commands.some(m=>m.type==='releaseTargetInput') && !taps().length")
+            assert p.evaluate("!commands.some(m=>m.type==='releaseTargetInput'&&m.claim_id===current.claim_id) && !taps().length")
             if case=='switch':
                 p.locator('#pick').tap()
                 p.locator('#filmstripTray .window-find').tap()
@@ -92,7 +93,7 @@ def exercise(browser, case):
             if case in ('protected', 'local_input', 'elevated', 'viewOnly', 'destroyed'):
                 p.evaluate("""mode=>{
                   const hard=mode==='protected'||mode==='elevated';
-                  statusAt(3,null,hard?{targetState:'protected',mediaProtected:true,
+                  statusAt(3,null,hard?{targetState:'protected',mediaProtected:mode==='protected',
                     protection:mode==='protected'?'locked':'elevated_window'}:
                     mode==='viewOnly'?{viewOnly:true}:mode==='destroyed'?{targetState:mode}:{inputPaused:mode});
                   grant(current);
