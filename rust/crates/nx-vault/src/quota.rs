@@ -128,7 +128,7 @@ impl AccountQuota {
 
     pub fn relay_plan(&self) -> String {
         let plan = self.plan.trim().to_lowercase();
-        if plan == "prolite" {
+        if matches!(plan.as_str(), "prolite" | "pro_lite") {
             "pro".to_owned()
         } else {
             plan
@@ -273,11 +273,11 @@ pub fn balance_target(
         return false;
     }
     // Use the same bottleneck as relay selection, including weekly-only Pro plans.
-    // Keep the source hysteresis so small fluctuations cannot reverse a switch.
-    if origin.relay_plan() != "pro" || target.relay_plan() != "pro" {
+    // Only Pro may initiate balancing. Plus can receive it and waits for exhaustion.
+    if origin.relay_plan() != "pro" {
         return false;
     }
-    let minimum_gap = 10.0;
+    let minimum_gap = 16.0;
     let next = rank_key(target);
     next.floor >= 20.0 && next.floor - rank_key(origin).floor >= minimum_gap
 }
@@ -408,7 +408,7 @@ pub const RELAY_RANK_RULE: &str = "remaining_percent_v2";
 fn relay_plan_type(account: &AccountQuota) -> &'static str {
     match account.plan.trim().to_ascii_lowercase().as_str() {
         "pro" => "pro",
-        "prolite" => "prolite",
+        "prolite" | "pro_lite" => "prolite",
         "plus" => "plus",
         "free" => "free",
         _ => "unknown",
