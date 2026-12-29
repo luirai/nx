@@ -1,66 +1,8 @@
 use super::*;
 use crate::panel_focus::BlurReason;
+pub(in crate::service) use crate::vault_store::portable_login as parse;
 use nx_vault::vault::{looks_like_secret, PutInput};
-pub(in crate::service) fn parse(doc: &Json) -> Result<(String, Vec<u8>)> {
-    if doc.get("auth_mode").is_some() && doc.str_at("auth_mode") != Some("chatgpt") {
-        return Err("需要 ChatGPT 登录凭据");
-    }
-    let tokens = doc.get("tokens").unwrap_or(doc);
-    let mut fields = Json::Object(vec![]);
-    for k in ["access_token", "refresh_token", "id_token"] {
-        let v = tokens
-            .str_at(k)
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
-            .ok_or("缺少完整的登录令牌")?;
-        if k == "id_token" && v.split('.').count() != 3 {
-            return Err("身份令牌格式不合法");
-        }
-        fields.set(k, v.into());
-    }
-    let claims = crate::vault_store::token_claims(&Json::object([("tokens", fields.clone())]));
-    let workspace = tokens
-        .str_at("account_id")
-        .or_else(|| doc.str_at("account_id"))
-        .or_else(|| tokens.str_at("workspace_id"))
-        .or_else(|| doc.str_at("workspace_id"))
-        .or_else(|| {
-            claims
-                .get("https://api.openai.com/auth")?
-                .str_at("chatgpt_account_id")
-        })
-        .ok_or("缺少工作区标识")?;
-    if [tokens, doc].iter().any(|item| {
-        ["account_id", "workspace_id"]
-            .iter()
-            .any(|key| item.str_at(key).is_some_and(|value| value != workspace))
-    }) {
-        return Err("工作区标识不一致");
-    }
-    fields.set("account_id", workspace.into());
-    let raw = Json::object([
-        ("auth_mode", "chatgpt".into()),
-        ("OPENAI_API_KEY", Json::Null),
-        ("tokens", fields),
-        (
-            "last_refresh",
-            doc.str_at("last_refresh")
-                .filter(|value| !value.is_empty())
-                .unwrap_or("1970-01-01T00:00:00Z")
-                .into(),
-        ),
-    ])
-    .to_bytes()
-    .map_err(|_| "凭据无效")?;
-    let (email, _) = strict_login_identity(&raw).map_err(|_| "凭据身份无效")?;
-    if doc.get("email").is_some()
-        && !doc
-            .str_at("email")
-            .is_some_and(|s| s.eq_ignore_ascii_case(&email))
-    {
-        return Err("邮箱与身份令牌不匹配");
-    }
-    Ok((email, raw))
-}
+
 pub(super) fn add_accounts(
     s: &Store,
     accounts: &mut Vec<String>,

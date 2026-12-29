@@ -1204,6 +1204,9 @@ mod relay {
                     | "/v2/resume/toggle"
                     | "/v2/auto-relay/toggle"
                     | "/v2/notifications/toggle"
+                    | "/v2/notifications/query"
+                    | "/v2/notifications/resolve"
+                    | "/v2/providers/refresh"
                     | "/v2/files/upload"
             );
             let mut extra = String::new();
@@ -1349,6 +1352,56 @@ mod relay {
                 assert_eq!(result.bool_at("ok"), Some(true), "{result:?}");
                 seq += 2;
             }
+        }
+    }
+
+    fn notification_reads_and_challenged_writes(carrier: &mut Host, phone: &mut Phone<'_>) {
+        let empty = || Json::object([] as [(&str, Json); 0]);
+        let (code, session) = carrier.call(phone, "/v2/session", 8, payload(empty(), None, None));
+        assert_eq!(code, 200);
+        let csrf = session.str_at("csrf");
+        let query = "/v2/notifications/query";
+        assert_eq!(
+            carrier
+                .call(phone, query, 9, payload(empty(), None, None))
+                .0,
+            403
+        );
+        for (seq, path, body) in [
+            (10, query, empty()),
+            (11, query, empty()),
+            (
+                12,
+                "/v2/notifications/resolve",
+                Json::object([("targetRef", "123".into())]),
+            ),
+        ] {
+            let (code, result) = carrier.call(phone, path, seq, payload(body, csrf, None));
+            assert_eq!(code, 409, "{path}");
+            assert_eq!(result.str_at("reason"), Some("notifications_disabled"));
+        }
+        // Polling must leave the outstanding write challenge intact.
+        let on = || Json::object([("enabled", true.into())]);
+        let request = payload(on(), csrf, session.str_at("challenge"));
+        assert_eq!(carrier.call(phone, "/v2/resume/toggle", 13, request).0, 200);
+        for (i, path) in [
+            "/v2/accounts/switch",
+            "/v2/resume/toggle",
+            "/v2/auto-relay/toggle",
+            "/v2/notifications/toggle",
+            "/v2/providers/refresh",
+            "/v2/files/upload",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                carrier
+                    .call(phone, path, 14 + i as u64, payload(on(), csrf, None))
+                    .0,
+                403,
+                "{path}"
+            );
         }
     }
 
@@ -1794,6 +1847,7 @@ mod relay {
         }
         let mut state = appliance();
         state.load_devices(&dir.0, 100).unwrap();
+        state.observe("fixture-account", 100);
         let ticket = state
             .issue(Mode::Relay, ORIGIN, Some(names[0].clone()), 100)
             .unwrap();
@@ -2066,6 +2120,7 @@ mod relay {
         assert_eq!(code, 200);
         assert_eq!(page.str_at("sourceRef"), session.str_at("sourceRef"));
         assert!(!page.get("rates").unwrap().as_array().unwrap().is_empty());
+        notification_reads_and_challenged_writes(&mut carrier, &mut phone);
         let mut other = Phone {
             addr,
             host: &host,
@@ -2139,7 +2194,7 @@ mod relay {
                     Some("bound")
                 );
             }
-            let seq = if restart { 20 } else { 10 };
+            let seq = if restart { 40 } else { 30 };
             assert_ne!(carrier.exchange(&mut phone, "/v2/status", &replay).0, 200);
             assert_eq!(
                 carrier.call(&mut phone, "/v2/resume/toggle", seq, args()).0,

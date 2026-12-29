@@ -485,8 +485,8 @@ fn details(backend: &dyn MediaBackend, windows: &[WindowEntry]) -> Details {
 }
 
 pub type TrayImages = BTreeMap<String, Vec<Vec<u8>>>;
-/// Inspect final rows after trimming. The publisher must check each key
-/// against its live pending set, excluding completed and unavailable pulls.
+/// Count missing inline icons whose pull is still pending or ready to serve.
+/// Unavailable sources should not cause the client to keep refreshing.
 pub(crate) fn tray_icons_pending(rows: &[Json], pending: impl Fn(&str, &str) -> bool) -> usize {
     rows.iter()
         .filter(|row| {

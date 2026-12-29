@@ -3269,7 +3269,7 @@ impl Service {
                 return Self::vault_unavailable();
             };
             let mut preview = self.backup.preview(store);
-            preview.set("mode", "plaintext".into());
+            preview.set("mode", self.backup.preview_mode().into());
             preview
         } else {
             Json::object([("ok", true.into())])

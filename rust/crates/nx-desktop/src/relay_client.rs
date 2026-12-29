@@ -1331,7 +1331,10 @@ impl<C: Counters> Client<C> {
         let write = post
             && !matches!(
                 path.as_str(),
-                "/v2/pair" | crate::service::mobile_ledger::PATH
+                "/v2/pair"
+                    | crate::service::mobile_ledger::PATH
+                    | "/v2/notifications/query"
+                    | "/v2/notifications/resolve"
             );
         let challenged = !write
             || slot

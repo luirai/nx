@@ -3104,6 +3104,188 @@ fn backup_aes_gcm_pbkdf2_600k_roundtrip_matches_python_backup_format() {
     );
 }
 
+struct BackupPicker(PathBuf);
+
+impl ProcessPort for BackupPicker {
+    fn chatgpt_running(&self) -> Result<bool, PortError> {
+        Ok(false)
+    }
+    fn running_names(&self) -> Result<Vec<String>, PortError> {
+        Ok(vec![])
+    }
+    fn choose_paths(&self, _: &str, _: &str) -> Result<Vec<PathBuf>, PortError> {
+        Ok(vec![self.0.clone()])
+    }
+}
+
+#[test]
+fn backup_picker_previews_and_imports_single_login_through_bridge() {
+    use nx_desktop::bridge::Bridge;
+    let dir = TestDir::new("single-login");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let path = dir.path().join("auth.json");
+    let email = "single@example.com";
+    let raw = make_auth(email, "workspace", "subject", "secret-marker");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(BackupPicker(path.clone()));
+    let mut bridge = Bridge::new(Service::with_ports(ports).with_store(store.clone()));
+    let mut call = |id: &str, method: &str, args: Vec<Json>| {
+        let reply = bridge.dispatch_value(
+            bridge.navigation_generation(),
+            &Json::object([
+                ("id", id.into()),
+                ("method", method.into()),
+                ("args", Json::Array(args)),
+            ]),
+        );
+        reply.get("result").unwrap().clone()
+    };
+    let mut invalid = Json::parse_bytes(&raw).unwrap();
+    invalid.set("email", "wrong@example.com".into());
+    fs::write(&path, invalid.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        call("invalid", "backup_choose", vec![]).bool_at("ok"),
+        Some(false)
+    );
+    fs::write(&path, &raw).unwrap();
+    let preview = call("preview", "backup_choose", vec![]);
+    assert_eq!(preview.str_at("mode"), Some("credential_json"));
+    assert!(!preview.to_compact().unwrap().contains("secret-marker"));
+    let rows = preview.get("accounts").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].str_at("email"), Some(email));
+    assert_eq!(rows[0].bool_at("needsLogin"), Some(false));
+    assert!(!store.snapshot_path(email).unwrap().exists());
+    assert!(store.read_accounts().unwrap().is_empty());
+    let options = Json::object([
+        ("merge", "skip".into()),
+        (
+            "accounts",
+            Json::Array(vec![rows[0].get("selection_key").unwrap().clone()]),
+        ),
+    ]);
+    let result = call("import", "backup_import", vec![options]);
+    assert_eq!(result.int_at("added"), Some(1));
+    assert_eq!(store.read_accounts().unwrap(), [email]);
+    let saved = store.read_snapshot(email).unwrap();
+    assert_eq!(
+        strict_login_identity(&saved).unwrap(),
+        (email.into(), "workspace".into())
+    );
+    assert!(!store.auth_path().exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn backup_import_and_export_refuse_either_lock_without_writing() {
+    let dir = TestDir::new("backup-locks");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let existing = "existing@example.com";
+    let incoming = "new@example.com";
+    write_accounts(&store, &[existing]);
+    store
+        .write_snapshot(existing, &make_auth(existing, "first", "subject", "saved"))
+        .unwrap();
+    fs::write(store.state_path(), br#"{"usage_revision":71}"#).unwrap();
+    let destination = dir.path().join("output.json");
+    let mut ports = Ports::headless();
+    ports.process = Box::new(BackupPicker(destination.clone()));
+    let mut service = Service::with_ports(ports).with_store(store.clone());
+    let doc = Json::object([
+        ("schema", 1.into()),
+        (
+            "accounts",
+            Json::Array(vec![Json::object([
+                ("email", incoming.into()),
+                (
+                    "credential",
+                    base64::encode(&make_auth(incoming, "second", "subject", "new")).into(),
+                ),
+            ])]),
+        ),
+    ]);
+    assert_eq!(
+        service
+            .backup_select_bytes(doc.to_bytes().unwrap(), "test.json")
+            .bool_at("ok"),
+        Some(true)
+    );
+    let import = Json::object([
+        ("merge", "merge".into()),
+        ("accounts", Json::Array(vec![incoming.into()])),
+    ]);
+    let export = Json::object([
+        ("format", "plaintext".into()),
+        ("confirm_plaintext", true.into()),
+        ("accounts", Json::Array(vec![existing.into()])),
+    ]);
+    let files = || {
+        [
+            store.order_path().to_owned(),
+            store.state_path(),
+            store.snapshot_path(existing).unwrap(),
+            store.snapshot_path(incoming).unwrap(),
+            store.data_dir().join("transfer-transaction.json"),
+            destination.clone(),
+        ]
+        .map(|path| {
+            if path.try_exists().unwrap() {
+                Some((
+                    fs::metadata(&path).unwrap().modified().unwrap(),
+                    fs::read(path).unwrap(),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    let before = files();
+    for state_only in [false, true] {
+        let _held = if state_only {
+            nx_vault::atomic::exclusive_file_lock(
+                &store.state_path().with_extension("mobile-settings.lock"),
+            )
+            .unwrap()
+        } else {
+            nx_vault::exclusive_store_lock(store.snapshots_dir()).unwrap()
+        };
+        for (method, options) in [("backup_import", &import), ("backup_export", &export)] {
+            let reply = service
+                .dispatch(method, std::slice::from_ref(options))
+                .unwrap();
+            assert_eq!(
+                reply.bool_at("ok"),
+                Some(false),
+                "{method} state_only={state_only}"
+            );
+            assert!(
+                reply
+                    .str_at("error")
+                    .is_some_and(|e| e.contains("稍后重试")),
+                "{method}"
+            );
+            assert!(files() == before, "{method} wrote while locked");
+        }
+    }
+    assert_eq!(
+        service
+            .dispatch("backup_export", &[export])
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
+    assert!(destination.is_file());
+    assert_eq!(
+        service
+            .dispatch("backup_import", &[import])
+            .unwrap()
+            .int_at("added"),
+        Some(1)
+    );
+}
+
 #[test]
 fn backup_preview_unlock_import_clear_through_service() {
     let dir = TestDir::new("backup-import");

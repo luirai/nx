@@ -1220,6 +1220,67 @@ pub fn strict_login_identity(raw: &[u8]) -> Result<(String, String)> {
     Ok((parsed.email, parsed.workspace))
 }
 
+pub(crate) fn portable_login(doc: &Json) -> std::result::Result<(String, Vec<u8>), &'static str> {
+    if doc.get("auth_mode").is_some() && doc.str_at("auth_mode") != Some("chatgpt") {
+        return Err("需要 ChatGPT 登录凭据");
+    }
+    let tokens = doc.get("tokens").unwrap_or(doc);
+    let mut fields = Json::Object(vec![]);
+    for k in ["access_token", "refresh_token", "id_token"] {
+        let v = tokens
+            .str_at(k)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+            .ok_or("缺少完整的登录令牌")?;
+        if k == "id_token" && v.split('.').count() != 3 {
+            return Err("身份令牌格式不合法");
+        }
+        fields.set(k, v.into());
+    }
+    let claims = token_claims(&Json::object([("tokens", fields.clone())]));
+    let workspace = tokens
+        .str_at("account_id")
+        .or_else(|| doc.str_at("account_id"))
+        .or_else(|| tokens.str_at("workspace_id"))
+        .or_else(|| doc.str_at("workspace_id"))
+        .or_else(|| {
+            claims
+                .get("https://api.openai.com/auth")?
+                .str_at("chatgpt_account_id")
+        })
+        .ok_or("缺少工作区标识")?;
+    if [tokens, doc].iter().any(|item| {
+        ["account_id", "workspace_id"]
+            .iter()
+            .any(|key| item.str_at(key).is_some_and(|value| value != workspace))
+    }) {
+        return Err("工作区标识不一致");
+    }
+    fields.set("account_id", workspace.into());
+    let raw = Json::object([
+        ("auth_mode", "chatgpt".into()),
+        ("OPENAI_API_KEY", Json::Null),
+        ("tokens", fields),
+        (
+            "last_refresh",
+            doc.str_at("last_refresh")
+                .filter(|value| !value.is_empty())
+                .unwrap_or("1970-01-01T00:00:00Z")
+                .into(),
+        ),
+    ])
+    .to_bytes()
+    .map_err(|_| "凭据无效")?;
+    let (email, _) = strict_login_identity(&raw).map_err(|_| "凭据身份无效")?;
+    if doc.get("email").is_some()
+        && !doc
+            .str_at("email")
+            .is_some_and(|s| s.eq_ignore_ascii_case(&email))
+    {
+        return Err("邮箱与身份令牌不匹配");
+    }
+    Ok((email, raw))
+}
+
 /// Validated credential document for quota/login wiring.
 pub fn credential_document(raw: &[u8]) -> Result<TokenDocument> {
     parse_credential_document(raw)
@@ -1637,13 +1698,33 @@ fn backup_credential(value: Option<&Json>, email: &str) -> Result<Option<Vec<u8>
 
 #[derive(Debug, Default, Clone)]
 pub struct BackupSession {
+    single_login: bool,
     encrypted: Option<Vec<u8>>,
     document: Option<Json>,
     name: String,
 }
 
+// All backup readers and writers acquire these in the same order as roster edits.
+fn backup_locks(store: &Store) -> Result<(nx_vault::FileLock, nx_vault::FileLock)> {
+    let credentials = nx_vault::exclusive_store_lock(store.snapshots_dir())
+        .map_err(|_| VaultError::new("账号凭据正在更新，请稍后重试"))?;
+    let state =
+        atomic::exclusive_file_lock(&store.state_path().with_extension("mobile-settings.lock"))
+            .map_err(|_| VaultError::new("账号设置正在更新，请稍后重试"))?;
+    Ok((credentials, state))
+}
+
 impl BackupSession {
+    pub(crate) fn preview_mode(&self) -> &'static str {
+        if self.single_login {
+            "credential_json"
+        } else {
+            "plaintext"
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.single_login = false;
         self.encrypted = None;
         self.document = None;
         self.name.clear();
@@ -1674,7 +1755,22 @@ impl BackupSession {
                 raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw),
             )
             .map_err(|_| VaultError::new("JSON 格式无效"))?;
+            // A malformed backup must never fall back to the login parser.
+            let single = !doc.contains_key("schema")
+                && !doc.contains_key("accounts")
+                && (doc.contains_key("tokens") || doc.contains_key("id_token"));
+            let doc = if single {
+                let (email, credential) = portable_login(&doc).map_err(VaultError::new)?;
+                let row = Json::object([
+                    ("email", email.into()),
+                    ("credential", base64::encode(&credential).into()),
+                ]);
+                Json::object([("schema", 1.into()), ("accounts", Json::Array(vec![row]))])
+            } else {
+                doc
+            };
             self.document = Some(validate_backup_document(&doc)?);
+            self.single_login = single;
             self.name = name.to_owned();
             return Ok(());
         }
@@ -1855,6 +1951,10 @@ impl BackupSession {
                 return vault_error_json(&VaultError::new("导入选项不合法"));
             }
         }
+        let _locks = match backup_locks(store) {
+            Ok(locks) => locks,
+            Err(error) => return vault_error_json(&error),
+        };
         let mut emails = match store.read_accounts() {
             Ok(emails) => emails,
             Err(error) => return vault_error_json(&error),
@@ -2179,6 +2279,7 @@ impl BackupSession {
         {
             return Err(VaultError::new("导出选项不合法"));
         }
+        let locks = backup_locks(store)?;
         let emails = store.read_accounts()?;
         let selected = options
             .get("accounts")
@@ -2350,6 +2451,8 @@ impl BackupSession {
             }
             document.set("settings", portable);
         }
+        // The snapshot is now entirely in memory. Do not block writers during PBKDF2.
+        drop(locks);
         let validated = validate_backup_document(&document)?;
         let plain = Self::plaintext(options, password)?;
         let bytes = if plain {

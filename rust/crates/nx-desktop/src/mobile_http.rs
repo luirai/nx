@@ -689,9 +689,10 @@ impl ArtCache {
             })
         });
         let count = crate::remote_continuity::tray_icons_pending(rows, |id, rev| {
-            self.upgrades.is_some()
-                && self.tray_keys.iter().any(|(k, r, _)| k == id && r == rev)
-                && !self.images.iter().any(|(k, r, _)| k == id && r == rev)
+            // A ready image that did not fit inline still needs a client pull.
+            self.tray_keys.iter().any(|(k, r, _)| k == id && r == rev)
+                && (self.upgrades.is_some()
+                    || self.images.iter().any(|(k, r, _)| k == id && r == rev))
         });
         list.set("iconsPending", (self.window_pending || count > 0).into());
     }
@@ -811,8 +812,9 @@ pub(crate) fn add_windows(
             if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
                 let tray = media.tray_catalogue(&_shown, &mut art.upgrades);
                 art.tray(list, tray);
+            } else {
+                trim_catalogue(list);
             }
-            trim_catalogue(list);
             art.publish(list, &large);
             add_window_details(list, icons, names, large);
         }
@@ -829,13 +831,13 @@ pub(crate) fn add_windows(
         // Pull only from the receiver belonging to this catalogue.
         art.drain_tray();
     }
-    // Budget trimming can strip pull tokens even without a revision change.
+    // Recheck availability after draining any late tray images.
     art.finish_tray(list);
 }
 
 fn trim_catalogue(list: &mut Json) {
-    // Preserve every window and display ID. The duplicated title and tray
-    // pull tokens are optional when labels and preferences share a record.
+    // Preserve every window and display ID, logical dimensions and preferences.
+    // Spend optional window details before dropping any tray entries.
     let mut excess = list
         .to_bytes()
         .map_or(usize::MAX, |b| b.len())
@@ -854,29 +856,6 @@ fn trim_catalogue(list: &mut Json) {
                 }
             }
         }
-    }
-    if let Some(rows) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
-        for row in rows.iter_mut().rev() {
-            for field in ["artId", "artRevision", "name"] {
-                if let Some(v) = row.remove(field) {
-                    excess =
-                        excess.saturating_sub(v.to_bytes().map_or(0, |s| s.len() + field.len() + 4))
-                }
-            }
-            if excess == 0 {
-                return;
-            }
-        }
-        while let Some(row) = rows.pop() {
-            excess = excess.saturating_sub(row.to_bytes().map_or(0, |s| s.len()));
-            if excess == 0 {
-                return;
-            }
-        }
-    }
-    // A full catalogue with saved sizes can exceed the transport limit
-    // even without artwork. Preserve IDs, logical dimensions and prefs.
-    if let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) {
         for row in rows.iter_mut().rev() {
             for field in ["title", "appKind", "visibleWidth", "visibleHeight"] {
                 if let Some(v) = row.remove(field) {
@@ -889,17 +868,51 @@ fn trim_catalogue(list: &mut Json) {
             }
         }
     }
+    if let Some(rows) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
+        for row in rows.iter_mut().rev() {
+            if row.str_at("name") == row.str_at("label") {
+                if let Some(name) = row.remove("name") {
+                    excess = excess.saturating_sub(name.to_bytes().map_or(0, |v| v.len() + 8));
+                    if excess == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        // A pull token is an indivisible pair. Drop a whole row as a last resort.
+        while let Some(row) = rows.pop() {
+            excess = excess.saturating_sub(
+                row.to_bytes()
+                    .map_or(0, |s| s.len() + usize::from(!rows.is_empty())),
+            );
+            if excess == 0 {
+                return;
+            }
+        }
+    }
 }
 
 fn add_tray_details(list: &mut Json, mut tray: Vec<Json>) {
-    let icons: Vec<_> = tray
-        .iter_mut()
-        .map(|entry| {
-            let icon = entry.get("iconDataUrl").cloned();
+    // Only defer images that can be retrieved independently. An inline-only
+    // image is part of its row's minimum cost, even when the record is full.
+    let mut icons = Vec::with_capacity(tray.len());
+    tray.retain_mut(|entry| {
+        let pullable = ["artId", "artRevision"]
+            .iter()
+            .all(|key| entry.str_at(key).is_some_and(|v| !v.is_empty()));
+        if !pullable && entry.str_at("iconDataUrl").is_none_or(str::is_empty) {
+            return false;
+        }
+        let icon = if pullable {
+            let icon = entry.remove("iconDataUrl");
             entry.set("iconDataUrl", Json::Null);
             icon
-        })
-        .collect();
+        } else {
+            None
+        };
+        icons.push(icon);
+        true
+    });
     list.set("trayApps", Json::Array(tray));
     trim_catalogue(list);
     // Leave space for the encrypted record overhead and transport fields.
@@ -994,6 +1007,58 @@ fn full_ratio_catalogue_preserves_windows_and_preferences_within_record_limit() 
 }
 
 #[test]
+fn tight_catalogue_trims_window_details_before_tray_pulls() {
+    let mut list = Json::object([
+        ("trayAllowed", true.into()),
+        (
+            "windows",
+            Json::Array(vec![Json::object([
+                ("id", "window".into()),
+                ("label", "app".into()),
+                ("title", "distinct".repeat(100).into()),
+                ("appKind", "generic".into()),
+                ("visibleWidth", 800.into()),
+                ("visibleHeight", 600.into()),
+            ])]),
+        ),
+        ("reserved", "x".repeat(31_700).into()),
+    ]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut art = ArtCache {
+        upgrades: Some(rx),
+        ..Default::default()
+    };
+    let icon = format!(
+        "data:image/png;base64,{}",
+        base64::encode(&sample_png(32, 600))
+    );
+    let tray = (0..4)
+        .map(|i| {
+            Json::object([
+                ("id", format!("{i:032x}").into()),
+                ("name", format!("tray{i}").into()),
+                ("label", format!("tray{i}").into()),
+                ("iconDataUrl", icon.clone().into()),
+            ])
+        })
+        .collect();
+    art.tray(&mut list, tray);
+    let window = &list.get("windows").unwrap().as_array().unwrap()[0];
+    assert_eq!(window.str_at("id"), Some("window"));
+    assert!(window.get("appKind").is_none());
+    let rows = list.get("trayApps").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| {
+        row.str_at("iconDataUrl").is_none()
+            && row.str_at("artId").is_some_and(|id| id.len() == 24)
+            && row.str_at("artRevision").is_some_and(|rev| rev.len() == 24)
+    }));
+    assert_eq!(art.tray_keys.len(), rows.len());
+    assert_eq!(list.bool_at("iconsPending"), Some(true));
+    assert!(list.to_bytes().unwrap().len() <= 32_720);
+}
+
+#[test]
 fn tray_images_never_displace_window_rows_or_overflow_the_relay_record() {
     let mut list = Json::object([
         (
@@ -1011,9 +1076,9 @@ fn tray_images_never_displace_window_rows_or_overflow_the_relay_record() {
         .collect();
     add_tray_details(&mut list, tray);
     let rows = list.get("trayApps").unwrap().as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].str_at("id"), Some("small"));
     assert!(rows[0].str_at("iconDataUrl").is_some());
-    assert!(rows[1].get("iconDataUrl").unwrap().is_null());
     assert_eq!(
         list.get("windows").unwrap().as_array().unwrap()[0].str_at("id"),
         Some("original-window")
@@ -4340,6 +4405,9 @@ fn unified_tray_pending_and_32px_pull() {
             png_edge(&base64::decode(chunk.str_at("data").unwrap()).unwrap()),
             Some(32)
         );
+        art.finish_tray(&mut list);
+        assert_eq!(list.bool_at("iconsPending"), Some(true));
+        art.inline_first(list.get_mut("trayApps").unwrap().as_array_mut().unwrap());
         art.finish_tray(&mut list);
         assert_eq!(list.bool_at("iconsPending"), Some(window_pending));
     }
