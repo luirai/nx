@@ -2135,14 +2135,14 @@ fn quota_renews_expired_access_and_retries_with_the_rotated_grant() {
 }
 
 #[test]
-fn quota_refresh_denial_and_service_failure_both_deliver_a_relogin_prompt() {
+fn quota_refresh_only_grant_denial_delivers_a_relogin_prompt() {
     for (status, body, expected) in [
         (
             400,
             r#"{"error":"invalid_grant"}"#,
             Json::from("reauth_required"),
         ),
-        (503, "{}", Json::from("reauth_required")),
+        (503, "{}", Json::Int(503)),
     ] {
         let dir = TestDir::new("quota-rotation-error");
         let email = "quota@example.invalid";
@@ -2154,7 +2154,7 @@ fn quota_refresh_denial_and_service_failure_both_deliver_a_relogin_prompt() {
         let net = QuotaNet::new(&http, &clock, &state);
         let result = net.query(email, true, QueryMode::Preflight, None);
         assert_eq!(result.get("error_code"), Some(&expected));
-        assert_eq!(result.bool_at("paused"), Some(true));
+        assert_eq!(result.bool_at("paused"), Some(status == 400));
         assert_eq!(store.read_live_raw().unwrap(), original);
         assert_eq!(http.count(), 2);
     }
