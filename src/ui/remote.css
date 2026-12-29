@@ -348,7 +348,13 @@ button.remote-config-link {
 .private-warning svg { flex:none; width:14px; height:14px; }
 .remote-state-icon.spinner svg { animation:spin 1s linear infinite; }
 
-.remote-app-choices { padding-inline:12px; }
+.remote-app-picker { overflow:hidden; }
+.remote-app-picker > .link-row { width:100%; border:0; border-radius:inherit; outline-offset:-2px; }
+.remote-app-picker > .link-row[aria-expanded="true"] {
+  border-bottom-left-radius:0;
+  border-bottom-right-radius:0;
+}
+.remote-app-choices { padding-inline:12px; border-top:1px solid var(--line); }
 
 [data-action="remote-picker"] .disclosure-meta {
   display:inline-flex;

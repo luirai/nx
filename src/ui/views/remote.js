@@ -191,7 +191,7 @@ window.NXRemote = (() => {
         disabled:!!locked||(!checked&&settings.notificationApps.length>=16)});
       return `<div class="relay-account-row collection-row"><span class="relay-account-name">${esc(name)}</span>${button}</div>`;
     }).join('');
-    const apps=`<div class="surface-card">
+    const apps=`<div class="surface-card remote-app-picker">
       <button type="button" class="link-row" data-action="remote-picker" aria-expanded="${picker}" ${locked}>
         <span>通知应用</span><span class="disclosure-meta">${settings.notificationApps.length} 个应用 ${icon('chevron')}</span>
       </button>${picker?`<div class="relay-account-list remote-app-choices">${choices}</div>`:''}</div>`;
