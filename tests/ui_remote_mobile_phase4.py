@@ -152,12 +152,10 @@ def layout(page, theme):
     result = page.evaluate("""() => {
       const root = getComputedStyle(document.documentElement);
       const visible = [...document.querySelectorAll('button')].filter(el =>
-        el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && !el.closest('[inert]') && !el.matches('.sheet-dismiss:not(:focus-visible)'));
+        el.getClientRects().length && !el.closest('[inert]') && !el.matches('.sheet-dismiss:not(:focus-visible)'));
       const tooSmall = visible.filter(el => {
         const {width,height} = el.getBoundingClientRect();
-        if (el.matches('.btn-sw')) return width < 44 || height < 36;
-        const min = el.matches('.home-actions button, #filesSheet [data-back]') ? 42 : 44;
-        return width < min || height < min;
+        return width < 44 || height < 44;
       }).map(el => el.id || el.textContent);
       return {width: document.documentElement.scrollWidth, viewport: innerWidth,
         tooSmall, appearance: root.colorScheme, canvas: root.getPropertyValue('--bg-canvas').trim()};
@@ -174,8 +172,15 @@ def settings(page):
 
 def files(page):
     # Hold the first upload while both pending entries are inspected and cancelled.
-    page.route('**/v2/files/upload', lambda route: route.fulfill(json={'ok': True}, headers={'X-NX':'2'})
-               if route.request.post_data_json['action'] == 'cancel' else None)
+    pending = []
+
+    def hold_upload(route):
+        if route.request.post_data_json['action'] == 'cancel':
+            route.fulfill(json={'ok': True}, headers={'X-NX': '2'})
+        else:
+            pending.append(route)
+
+    page.route('**/v2/files/upload', hold_upload)
     if page.locator('#kbdSheet').is_hidden():
         page.locator('#keyboard').tap()
     page.locator('#files').tap()
@@ -188,6 +193,7 @@ def files(page):
     expect(page.locator('#attachments .attachment')).to_have_count(2)
     expect(page.locator('#fileStatus')).to_be_hidden()
     expect(page.locator('#transferList .cancel-upload:visible')).to_have_count(2)
+    return pending
 
 
 def screenshot(page, name, theme):
@@ -239,7 +245,7 @@ def visual(browser, theme):
     screenshot(page, '01-remote', theme)
 
     fn_bar(page)
-    assert page.locator('#quickBar').bounding_box()['height'] >= 36
+    assert page.locator('#quickBar').bounding_box()['height'] >= 40
     expect(page.locator('#keys button')).to_have_count(7)
     expect(page.locator('#keys button', has_text='Esc')).to_be_visible()
     page.locator('#fnKey').tap()
@@ -413,11 +419,13 @@ def visual(browser, theme):
         expect(page.locator('#shortcutPreview')).to_have_text('Ctrl + Shift + P')
         screenshot(page, '06-shortcuts-sheet', theme)
         page.keyboard.press('Escape')
-        files(page)
+        pending = files(page)
         screenshot(page, '07-file-sheet', theme)
         for _ in range(2):
             page.locator('#transferList .cancel-upload').first.tap()
         expect(page.locator('#attachments .attachment')).to_have_count(0)
+        for route in pending:
+            route.fulfill(json={'ok': True}, headers={'X-NX': '2'})
     assert not errors, errors
     context.close()
 
@@ -1017,6 +1025,68 @@ def vendor_components(browser):
 
 
 
+def press_edges(browser):
+    context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
+
+    def check(selector, *, activate=False):
+        button = page.locator(selector)
+        button.evaluate("""async button => {
+          const animations = [];
+          for (let el=button; el; el=el.parentElement)
+            animations.push(...el.getAnimations().filter(a => Number.isFinite(a.effect.getComputedTiming().endTime)));
+          await Promise.allSettled(animations.map(a => a.finished));
+        }""")
+        button.hover(trial=True)
+        box = button.bounding_box()
+        assert box['width'] >= 44 and box['height'] >= 44, (selector, box)
+
+        def hits():
+            return button.evaluate("""button => {
+              const r = button.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+              return [[r.left+1,y], [r.right-1,y], [x,r.top+1], [x,r.bottom-1]].map(([u,v]) =>
+                button.contains(document.elementFromPoint(u,v)));
+            }""")
+
+        x, y = box['x'] + box['width']/2, box['y']
+        page.mouse.move(x, y + 1)
+        assert all(hits()), (selector, box, hits())
+        page.mouse.down()
+        page.wait_for_timeout(300)
+        assert button.bounding_box() == box and all(hits()), (selector, box, hits())
+        if activate:
+            page.mouse.up()
+            return
+        # Release just outside to avoid activating the account switch or shortcut.
+        page.mouse.move(x, y - 2)
+        page.mouse.up()
+        assert all(hits()), (selector, box, hits())
+
+    try:
+        check('#homePair')
+        check('#homeSettings')
+        page.locator('.window-find:visible').tap()
+        check('#searchClose', activate=True)
+        expect(page.locator('.window-find:visible')).to_be_visible()
+        stage(page)
+        page.locator('#seamFiles').tap()
+        check('#filesSheet [data-back]')
+        page.keyboard.press('Escape')
+        expect(page.locator('.sheet-backdrop')).to_be_hidden()
+        settings(page)
+        page.locator('[data-open=accountSheet]').tap()
+        check('#panel .btn-sw')
+        page.keyboard.press('Escape')
+        expect(page.locator('#accountSheet')).to_be_hidden()
+        page.keyboard.press('Escape')
+        expect(page.locator('.sheet-backdrop')).to_be_hidden()
+        fresh_editor_frame(page)
+        fn_bar(page)
+        check('#arrowKeys button:first-child')
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 def motions(browser):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
     stage(page)
@@ -1231,6 +1301,7 @@ def main():
     with sync_playwright() as engine:
         executable = os.getenv('NX_BROWSER')
         browser = engine.chromium.launch(channel=None if executable else 'chrome', executable_path=executable)
+        press_edges(browser)
         motions(browser)
         for theme in ('light', 'dark'):
             visual(browser, theme)
