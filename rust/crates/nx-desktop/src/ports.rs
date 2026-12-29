@@ -69,6 +69,9 @@ impl std::error::Error for PortError {}
 
 /// Wall-clock and monotonic time source.
 pub trait Clock {
+    fn unix_ms(&self) -> i64 {
+        self.now_unix().saturating_mul(1000)
+    }
     fn now_unix(&self) -> i64;
     fn monotonic_ms(&self) -> u64;
     fn wait_ms(&self, milliseconds: u64) {
@@ -80,6 +83,9 @@ pub trait Clock {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
+    fn unix_ms(&self) -> i64 {
+        crate::switch_timing::utc_ms(SystemTime::now()) as i64
+    }
     fn now_unix(&self) -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -434,7 +440,7 @@ pub struct FakeProcess {
     desktop: Rc<RefCell<Vec<DesktopProcess>>>,
     stop_script: Rc<RefCell<VecDeque<Result<(), PortError>>>>,
     start_script: Rc<RefCell<VecDeque<bool>>>,
-    wait_script: Rc<RefCell<VecDeque<bool>>>,
+    wait_script: Rc<RefCell<VecDeque<Result<bool, PortError>>>>,
     stopped_pids: Rc<RefCell<Vec<u32>>>,
     launched_pids: Rc<RefCell<Vec<u32>>>,
     stop_calls: Rc<RefCell<usize>>,
@@ -525,7 +531,11 @@ impl FakeProcess {
     }
 
     pub fn push_wait_result(&self, result: bool) {
-        self.wait_script.borrow_mut().push_back(result);
+        self.wait_script.borrow_mut().push_back(Ok(result));
+    }
+
+    pub fn push_wait_error(&self, error: PortError) {
+        self.wait_script.borrow_mut().push_back(Err(error));
     }
 
     pub fn stopped_pids(&self) -> Vec<u32> {
@@ -633,7 +643,7 @@ impl ProcessPort for FakeProcess {
     fn wait_desktop_window(&self, timeout_ms: u64) -> Result<bool, PortError> {
         self.wait_timeouts.borrow_mut().push(timeout_ms);
         if let Some(result) = self.wait_script.borrow_mut().pop_front() {
-            return Ok(result);
+            return result;
         }
         Ok(!self.desktop_processes()?.is_empty())
     }
@@ -1407,6 +1417,13 @@ pub(crate) mod win_desktop {
     }
 
     fn named_processes(executables: &[&str]) -> Result<Vec<(String, u32)>, PortError> {
+        Ok(process_tree()?
+            .into_iter()
+            .filter(|(name, _, _)| executables.iter().any(|exe| name.eq_ignore_ascii_case(exe)))
+            .map(|(name, pid, _)| (name, pid))
+            .collect())
+    }
+    fn process_tree() -> Result<Vec<(String, u32, u32)>, PortError> {
         // SAFETY: snapshot is created with no preconditions and checked below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
@@ -1424,15 +1441,48 @@ pub(crate) mod win_desktop {
         }
         while more {
             let name = wide_name(&entry);
-            if executables.iter().any(|exe| name.eq_ignore_ascii_case(exe)) {
-                entries.push((name, entry.process_id));
-            }
+            entries.push((name, entry.process_id, entry.parent_process_id));
             // SAFETY: snapshot is live and entry is valid writable storage.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
         Ok(entries)
     }
 
+    fn desktop_children(
+        tree: &[(String, u32, u32)],
+        roots: &mut std::collections::HashSet<u32>,
+    ) -> Vec<u32> {
+        loop {
+            let count = roots.len();
+            for (_, pid, parent) in tree {
+                if roots.contains(parent) {
+                    roots.insert(*pid);
+                }
+            }
+            if count == roots.len() {
+                break;
+            }
+        }
+        tree.iter()
+            .filter(|(name, pid, _)| {
+                roots.contains(pid) && CLI_NAMES.iter().any(|cli| name.eq_ignore_ascii_case(cli))
+            })
+            .map(|(_, pid, _)| *pid)
+            .collect()
+    }
+    #[test]
+    fn reliability_stop_tree_excludes_standalone_cli() {
+        let mut roots = std::collections::HashSet::from([1]);
+        let mut tree = vec![
+            ("helper.exe".into(), 2, 1),
+            ("codex.exe".into(), 3, 2),
+            ("codex.exe".into(), 4, 99),
+        ];
+        assert_eq!(desktop_children(&tree, &mut roots), vec![3]);
+        tree.remove(0);
+        tree.push(("codex.exe".into(), 5, 2));
+        assert_eq!(desktop_children(&tree, &mut roots), vec![3, 5]);
+    }
     pub fn stop_desktop() -> Result<(), PortError> {
         let deadline =
             Instant::now() + Duration::from_millis(crate::account_switch::DEFAULT_DESKTOP_STOP_MS);
@@ -1450,21 +1500,44 @@ pub(crate) mod win_desktop {
                 };
             });
         }
-        for process in processes {
-            // SAFETY: process_id came from a live process enumeration; access
-            // requests only terminate/synchronize and a null handle is checked.
-            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process.pid) };
-            if handle.is_null() {
-                continue;
-            }
-            let handle = OwnedHandle(handle);
-            // SAFETY: handle is a live process handle opened for terminate.
-            unsafe { TerminateProcess(handle.0, 1) };
-        }
+        let session = current_session_id()?;
+        let mut roots: std::collections::HashSet<_> = processes.iter().map(|p| p.pid).collect();
+        let mut quiet = false;
         loop {
-            if desktop_processes()?.is_empty() {
+            let tree = process_tree()?;
+            let mut targets = Vec::new();
+            for (name, pid, _) in &tree {
+                if name.eq_ignore_ascii_case("ChatGPT.exe") && process_session(*pid)? == session {
+                    roots.insert(*pid);
+                    targets.push(*pid);
+                }
+            }
+            targets.extend(desktop_children(&tree, &mut roots));
+            let mut found = false;
+            for pid in targets {
+                let handle = unsafe { OpenProcess(PROCESS_TERMINATE | 0x100000, 0, pid) };
+                if handle.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(87) {
+                        continue;
+                    }
+                    return Err(PortError::Io("无权停止桌面进程".into()));
+                }
+                let handle = OwnedHandle(handle);
+                if process_session(pid)? != session {
+                    continue;
+                }
+                found = true;
+                if unsafe { TerminateProcess(handle.0, 1) } == 0
+                    && unsafe { WaitForSingleObject(handle.0, 0) } != 0
+                {
+                    return Err(PortError::Io("无法停止桌面进程".into()));
+                }
+            }
+            if !found && quiet {
                 return Ok(());
             }
+            quiet = !found;
             if Instant::now() >= deadline {
                 return Err(PortError::Timeout);
             }

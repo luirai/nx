@@ -139,6 +139,11 @@ impl OrcaCliRunner for GuardedCli {
         {
             return Err(Self::stopped());
         }
+        drop(_settings);
+        drop(_lock);
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(Self::stopped());
+        }
         self.inner.run(args)
     }
 }
@@ -323,14 +328,7 @@ impl Service {
             return true;
         }
         let options = self.resume_dispatch_options();
-        if options.blocked
-            || self.switching()
-            || self.continuation_paused()
-            || self.remote_input_paused()
-        {
-            #[cfg(windows)]
-            return self.poll_queries();
-            #[cfg(not(windows))]
+        if self.switching() {
             return false;
         }
         #[cfg(windows)]
@@ -339,6 +337,12 @@ impl Service {
             let watching = self.poll_limit();
             querying || watching
         };
+        if options.blocked || self.continuation_paused() || self.remote_input_paused() {
+            #[cfg(windows)]
+            return watching;
+            #[cfg(not(windows))]
+            return false;
+        }
         #[cfg(not(windows))]
         let watching = false;
         if !options.enabled {

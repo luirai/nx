@@ -17,7 +17,7 @@ mod pricing;
 #[cfg(windows)]
 mod quota_jobs;
 mod transfer;
-pub(super) use transfer::write_user_export;
+pub(super) use transfer::{parse as portable_login, write_user_export};
 pub(super) mod usage;
 #[cfg(windows)]
 mod zcode;

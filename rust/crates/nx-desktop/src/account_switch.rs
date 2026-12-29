@@ -29,6 +29,7 @@ pub const SWITCH_JOURNAL_FILE: &str = "switch-journal.json";
 pub const WORKSPACE_RECOVERY_FILE: &str = "desktop-workspace-recovery.json";
 pub const AUTH_RECOVERY_PREFIX: &str = "auth-recovery-";
 pub const DEFAULT_DESKTOP_WAIT_MS: u64 = 25_000;
+const DESKTOP_WINDOW_GRACE_MS: u64 = 15_000;
 pub const DEFAULT_DESKTOP_STOP_MS: u64 = 12_000;
 pub const WORKSPACE_STATE_FILE: &str = ".codex-global-state.json";
 
@@ -86,6 +87,7 @@ pub struct SwitchRequest {
     pub desktop_wait_ms: u64,
     pub continuation_dir: Option<PathBuf>,
     pub(crate) zero_turns: Vec<Json>,
+    pub(crate) expected_current: Option<String>,
     pub(crate) preflight_expiry: Option<std::time::Instant>,
     pub(crate) timing: Option<crate::switch_timing::SwitchTiming>,
     pub(crate) cli_processes: Option<std::sync::Arc<crate::codex_cli_resume::CliProcesses>>,
@@ -121,6 +123,7 @@ impl SwitchRequest {
             timing: None,
             cli_processes: None,
             zero_turns: Vec::new(),
+            expected_current: None,
             preflight_expiry: None,
         }
     }
@@ -158,6 +161,7 @@ impl SwitchRequest {
             timing: None,
             cli_processes: None,
             zero_turns: Vec::new(),
+            expected_current: None,
             preflight_expiry: None,
         }
     }
@@ -211,6 +215,7 @@ impl SwitchRequest {
             timing: None,
             cli_processes: None,
             zero_turns: Vec::new(),
+            expected_current: None,
             preflight_expiry: None,
         }
     }
@@ -1064,6 +1069,48 @@ pub enum FileRead {
     Present(Vec<u8>),
 }
 
+#[derive(Debug)]
+pub enum PublishError {
+    Changed,
+    Expired,
+    Io(String),
+}
+impl From<String> for PublishError {
+    fn from(error: String) -> Self {
+        Self::Io(error)
+    }
+}
+impl From<PublishError> for String {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::Changed => "账号或项目状态已变化".into(),
+            PublishError::Expired => "额度确认已过期".into(),
+            PublishError::Io(message) => message,
+        }
+    }
+}
+impl PublishError {
+    fn failure(self, fallback: &'static str) -> SwitchFailure {
+        let code = match self {
+            Self::Changed => "concurrent_mutation",
+            Self::Expired => "quota_expired",
+            Self::Io(_) => fallback,
+        };
+        SwitchFailure::new(code, String::from(self))
+    }
+}
+pub(crate) const SWITCH_RESERVE: i64 = 15;
+impl SwitchRequest {
+    pub(crate) fn has_budget(&self, now: i64) -> bool {
+        self.automatic
+            .as_ref()
+            .is_none_or(|a| a.quota_valid_until.saturating_sub(now) >= SWITCH_RESERVE)
+            && self.preflight_expiry.is_none_or(|at| {
+                at.saturating_duration_since(std::time::Instant::now())
+                    >= Duration::from_secs(SWITCH_RESERVE as u64)
+            })
+    }
+}
 /// Replaceable file/credential I/O boundary for deterministic failure injection.
 pub trait SwitchIo {
     fn assert_safe(&self, path: &Path) -> Result<(), String>;
@@ -1084,8 +1131,8 @@ pub trait SwitchIo {
         temp: &Path,
         destination: &Path,
         expected: Option<&[u8]>,
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>;
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError>;
     fn remove_temp(&self, path: &Path);
     fn read_live_readback(&self, store: &Store) -> Result<Vec<u8>, String>;
     fn remove_file(&self, path: &Path) -> Result<(), String>;
@@ -1100,8 +1147,8 @@ pub trait SwitchIo {
         path: &Path,
         new_bytes: &[u8],
         expected: &[u8],
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>;
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError>;
     fn restore_workspace(
         &self,
         path: &Path,
@@ -1151,7 +1198,7 @@ pub(crate) fn publish_credential_rotation(
     if result.is_err() {
         io.remove_temp(&temp);
     }
-    result
+    result.map_err(String::from)
 }
 
 fn system_time(nanoseconds: u64) -> SystemTime {
@@ -1237,8 +1284,8 @@ impl StoreSwitchIo {
         temp: &Path,
         destination: &Path,
         expected: Option<&[u8]>,
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError> {
         const DELAYS_MS: [u64; 6] = [0, 10, 20, 40, 80, 160];
         let mut last_error: Option<String> = None;
         for (attempt, delay) in DELAYS_MS.iter().enumerate() {
@@ -1247,25 +1294,9 @@ impl StoreSwitchIo {
             }
             assert_safe_path(destination).map_err(|error| error.to_string())?;
             match Self::read_raw_impl(destination)? {
-                FileRead::Missing => {
-                    if expected.is_some() {
-                        return Err(
-                            "Active credential disappeared during account switch".to_owned()
-                        );
-                    }
-                }
-                FileRead::Present(current) => match expected {
-                    None => {
-                        return Err("Active credential appeared during account switch".to_owned())
-                    }
-                    Some(bytes) if current != bytes => {
-                        return Err(
-                            "Desktop state changed concurrently; no workspace changes made"
-                                .to_owned(),
-                        )
-                    }
-                    Some(_) => {}
-                },
+                FileRead::Missing if expected.is_none() => {}
+                FileRead::Present(current) if expected == Some(current.as_slice()) => {}
+                _ => return Err(PublishError::Changed),
             }
             before_publish()?;
             match fs::rename(temp, destination) {
@@ -1276,10 +1307,12 @@ impl StoreSwitchIo {
                         break;
                     }
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string().into()),
             }
         }
-        Err(last_error.unwrap_or_else(|| "atomic replacement failed".to_owned()))
+        Err(last_error
+            .unwrap_or_else(|| "atomic replacement failed".to_owned())
+            .into())
     }
 }
 
@@ -1328,8 +1361,8 @@ impl SwitchIo for StoreSwitchIo {
         temp: &Path,
         destination: &Path,
         expected: Option<&[u8]>,
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError> {
         Self::publish_temp_impl(temp, destination, expected, before_publish)
     }
 
@@ -1403,8 +1436,8 @@ impl SwitchIo for StoreSwitchIo {
         path: &Path,
         new_bytes: &[u8],
         expected: &[u8],
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError> {
         let parent = path
             .parent()
             .ok_or_else(|| "workspace path has no parent".to_owned())?;
@@ -1431,7 +1464,7 @@ impl SwitchIo for StoreSwitchIo {
         if result.is_err() {
             self.remove_temp(&temp);
         }
-        result
+        result.map_err(String::from)
     }
 
     fn restore_live(
@@ -1454,7 +1487,7 @@ impl SwitchIo for StoreSwitchIo {
                 if result.is_err() {
                     self.remove_temp(&temp);
                 }
-                result
+                result.map_err(String::from)
             }
             None => self.restore_live_removal(store, expected_current),
         }
@@ -1606,7 +1639,10 @@ impl CrashJournal {
 
     fn remember(&mut self, code: &'static str) {
         if self.first_failure == Json::Null {
-            let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
             self.first_failure = Json::object([
                 ("stage", Json::from(self.stage.clone())),
                 ("category", Json::from(code)),
@@ -1636,16 +1672,6 @@ fn is_terminal_journal(journal: &CrashJournal) -> bool {
         journal.stage.as_str(),
         "committed" | "rolled_back" | "recovery_cleared"
     ) && !journal.recovery_needed
-}
-
-fn is_concurrent_switch_error(error: &str) -> bool {
-    error.contains("changed concurrently")
-        || error.contains("changed during account switch")
-        || error.contains("appeared during")
-        || error.contains("disappeared during")
-        || error.contains("Desktop restarted during account switch")
-        || error.contains("Desktop started during account switch")
-        || error.contains("Desktop process state unavailable")
 }
 
 /// Report whether an unfinished or recovery-needed switch journal blocks a
@@ -1980,7 +2006,9 @@ enum LiveState {
     },
 }
 
-type RotationVerifier<'a> = dyn Fn(&CredentialIdentity, &[u8]) -> bool + 'a;
+// None means that the identity service was temporarily unavailable.
+// An explicit rejection must never be overridden by matching local claims.
+type RotationVerifier<'a> = dyn Fn(&CredentialIdentity, &[u8]) -> Option<bool> + 'a;
 
 pub struct AccountSwitch<'a> {
     pub store: &'a Store,
@@ -2067,15 +2095,9 @@ impl<'a> AccountSwitch<'a> {
             }
         };
         request.mark_timing("transaction_lock_acquired");
-        if request
-            .preflight_expiry
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
+        if !request.has_budget(self.clock.now_unix()) {
             request.mark_timing("candidate_preflight_expired");
-            return Err(SwitchFailure::new(
-                "quota_expired",
-                "Candidate preflight expired",
-            ));
+            return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
         }
         self.ensure_no_pending_journal(&journal_path)?;
 
@@ -2147,6 +2169,9 @@ impl<'a> AccountSwitch<'a> {
                 return Err(failure);
             }
         };
+        if request.expected_current.as_deref().is_some_and(|expected| !matches!(&live_state,LiveState::Present{identity,..} if identity.email.eq_ignore_ascii_case(expected))) {
+            return Err(SwitchFailure::new("source_mismatch","当前账号已变化，请重试"));
+        }
         let target = match &target_path {
             Some(path) => match self.read_target(path, &target_email.clone().unwrap_or_default()) {
                 Ok(target) => Some(target),
@@ -2240,13 +2265,8 @@ impl<'a> AccountSwitch<'a> {
             failure.message = "桌面端仍有任务运行或无法确认空闲，请待任务结束后再切换".to_owned();
             return Err(failure);
         }
-        if let Some(automatic) = &request.automatic {
-            if self.clock.now_unix() >= automatic.quota_valid_until {
-                failure.code = "quota_expired";
-                failure.message =
-                    "Quota confirmation expired during automatic account switch".to_owned();
-                return Err(failure);
-            }
+        if !request.has_budget(self.clock.now_unix()) {
+            return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
         }
         self.execute_under_lock(
             request,
@@ -2351,13 +2371,10 @@ impl<'a> AccountSwitch<'a> {
         automatic: &AutoPreconditions,
         live: &LiveState,
         target: &TargetCredential,
-        _request: &SwitchRequest,
+        request: &SwitchRequest,
     ) -> Result<(), (&'static str, String)> {
-        if self.clock.now_unix() >= automatic.quota_valid_until {
-            return Err((
-                "quota_expired",
-                "Quota confirmation expired during automatic account switch".to_owned(),
-            ));
+        if !request.has_budget(self.clock.now_unix()) {
+            return Err(("quota_expired", "额度确认已过期".into()));
         }
         let LiveState::Present { raw, identity, .. } = live else {
             return Err((
@@ -2383,6 +2400,74 @@ impl<'a> AccountSwitch<'a> {
                 "Target credential changed before automatic relay".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    fn restart_desktop(
+        &self,
+        wait_ms: u64,
+        timing: Option<&crate::switch_timing::SwitchTiming>,
+    ) -> Result<(), SwitchFailure> {
+        let timing = timing
+            .cloned()
+            .unwrap_or_else(|| crate::switch_timing::SwitchTiming::new(self.store.data_dir()));
+        let started = std::time::Instant::now();
+        let fail = |reason, message: String| {
+            timing.restart_failure(reason, started);
+            SwitchFailure::new("desktop_restart_failed", message)
+        };
+        timing.mark("desktop_restart_started");
+        self.process
+            .start_desktop()
+            .map_err(|error| fail("launch_failed", format!("无法启动桌面客户端: {error}")))?;
+        // Explorer accepting activation is not evidence of a ready window.
+        // A short-lived renderer may disappear between Toolhelp enumeration
+        // and session lookup. Retry observation only, never launch twice.
+        timing.mark("desktop_launch_requested");
+        let wait = |budget: u64| {
+            let began = self.clock.monotonic_ms();
+            for retry in 0..=3 {
+                let elapsed = || self.clock.monotonic_ms().saturating_sub(began);
+                match self
+                    .process
+                    .wait_desktop_window(budget.saturating_sub(elapsed()))
+                {
+                    Ok(ready) => return Ok(ready),
+                    Err(crate::ports::PortError::Io(_))
+                        if retry < 3 && elapsed().saturating_add(200) < budget =>
+                    {
+                        timing.mark("desktop_window_probe_retry");
+                        self.clock.wait_ms(200);
+                    }
+                    Err(error) => return Err(fail("window_probe_failed", error.to_string())),
+                }
+            }
+            unreachable!()
+        };
+        if !wait(wait_ms)? {
+            let running = || {
+                self.desktop_running()
+                    .map_err(|e| fail("process_probe_failed", e))
+            };
+            if !running()? {
+                return Err(fail("process_missing", "未检测到桌面进程".into()));
+            }
+            // Respect caller-supplied short deadlines. Only a live desktop
+            // in this session qualifies for one bounded cold-start extension.
+            if wait_ms != DEFAULT_DESKTOP_WAIT_MS {
+                return Err(fail("window_timeout", "桌面窗口未就绪".into()));
+            }
+            timing.mark("desktop_process_alive_waiting_window");
+            if !wait(DESKTOP_WINDOW_GRACE_MS)? {
+                let reason = if running()? {
+                    "window_timeout"
+                } else {
+                    "process_exited"
+                };
+                return Err(fail(reason, "桌面窗口未就绪".into()));
+            }
+        }
+        timing.mark("window_ready");
         Ok(())
     }
 
@@ -2716,16 +2801,26 @@ impl<'a> AccountSwitch<'a> {
                         }
                     }
                 }
-                if let Some(identity) = target_identity.as_ref().filter(|_| request.task_continuation) {
+                if let Some(identity) = target_identity
+                    .as_ref()
+                    .filter(|_| request.task_continuation)
+                {
                     crate::desktop_resume::pending_turn::save(
                         &self.store.data_dir().join("pending-desktop-turns.json"),
-                        &desktop_turns, &switch_identity_hash(identity), now,
-                    ).map_err(|_| SwitchFailure::new("continuation_store_failed", "pending turns unavailable"))?;
+                        &desktop_turns,
+                        &switch_identity_hash(identity),
+                        now,
+                    )
+                    .map_err(|_| {
+                        SwitchFailure::new("continuation_store_failed", "pending turns unavailable")
+                    })?;
+                }
+                if !request.has_budget(self.clock.now_unix()) {
+                    return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
                 }
                 self.report(SwitchStage::StoppingDesktop);
                 request.mark_timing("desktop_stop_started");
                 if let Err(error) = self.process.stop_desktop() {
-                    recovery_needed = true;
                     failure_code = "stop_failed";
                     return Err(SwitchFailure::new(
                         "stop_failed",
@@ -2889,8 +2984,9 @@ impl<'a> AccountSwitch<'a> {
                     Ok(temp) => temp,
                     Err(error) => return Err(SwitchFailure::new("publish_failed", error)),
                 };
-                let mut before_publish = || -> Result<(), String> {
-                    self.verify_writers_stopped(desktop_was_running)?;
+                let mut before_publish = || -> Result<(), PublishError> {
+                    self.verify_writers_stopped(desktop_was_running)
+                        .map_err(|_| PublishError::Changed)?;
                     if cli_trigger {
                         let generation = limit_trigger
                             .and_then(|row| row.int_at("origin_auth_mtime_ns"))
@@ -2898,53 +2994,15 @@ impl<'a> AccountSwitch<'a> {
                         if !credential_facts(self.store.auth_path()).is_some_and(|auth| {
                             auth.digest == baseline_sha && Some(auth.mtime_ns) == generation
                         }) {
-                            return Err(
-                                "Active credential changed during account switch".to_owned()
-                            );
+                            return Err(PublishError::Changed);
                         }
                     }
-                    match self.io.read_raw(self.store.auth_path())? {
-                        FileRead::Present(raw) => {
-                            if previous_raw.is_none() {
-                                return Err(
-                                    "Active credential appeared during account switch".to_owned()
-                                );
-                            }
-                            if raw_digest(&raw) != baseline_sha {
-                                return Err(
-                                    "Active credential changed during account switch".to_owned()
-                                );
-                            }
-                        }
-                        FileRead::Missing => {
-                            if previous_raw.is_some() {
-                                return Err("Active credential disappeared during account switch"
-                                    .to_owned());
-                            }
-                        }
+                    if !app_stopped && !request.has_budget(self.clock.now_unix()) {
+                        return Err(PublishError::Expired);
                     }
-                    if let Some(automatic) = &request.automatic {
-                        if self.clock.now_unix() >= automatic.quota_valid_until
-                            || request
-                                .preflight_expiry
-                                .is_some_and(|at| std::time::Instant::now() >= at)
-                        {
-                            return Err(
-                                "Quota confirmation expired during automatic account switch"
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                    let target_now = match self.io.read_raw(&target.path)? {
-                        FileRead::Present(raw) => raw,
-                        FileRead::Missing => {
-                            return Err(
-                                "Target credential disappeared during account switch".to_owned()
-                            )
-                        }
-                    };
-                    if raw_digest(&target_now) != target.raw_file_sha {
-                        return Err("Target credential changed during account switch".to_owned());
+                    if !matches!(self.io.read_raw(&target.path)?,FileRead::Present(raw) if raw_digest(&raw)==target.raw_file_sha)
+                    {
+                        return Err(PublishError::Changed);
                     }
                     Ok(())
                 };
@@ -2973,12 +3031,8 @@ impl<'a> AccountSwitch<'a> {
                             false,
                         );
                     }
-                    if !is_concurrent_switch_error(&error) {
-                        self.io.remove_temp(&temp);
-                        return Err(SwitchFailure::new("publish_failed", error));
-                    }
                     self.io.remove_temp(&temp);
-                    return Err(SwitchFailure::new("concurrent_mutation", error));
+                    return Err(error.failure("publish_failed"));
                 }
                 auth_changed = true;
                 had_auth = previous_raw.is_some();
@@ -3065,8 +3119,10 @@ impl<'a> AccountSwitch<'a> {
                             false,
                         )
                         .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                        let mut before_workspace =
-                            || self.verify_writers_stopped(desktop_was_running);
+                        let mut before_workspace = || {
+                            self.verify_writers_stopped(desktop_was_running)
+                                .map_err(|_| PublishError::Changed)
+                        };
                         if let Err(error) = self.io.replace_workspace(
                             self.store,
                             &workspace_path,
@@ -3088,10 +3144,7 @@ impl<'a> AccountSwitch<'a> {
                                     false,
                                 );
                             }
-                            if is_concurrent_switch_error(&error) {
-                                return Err(SwitchFailure::new("concurrent_mutation", error));
-                            }
-                            return Err(SwitchFailure::new("workspace_replace_failed", error));
+                            return Err(error.failure("workspace_replace_failed"));
                         }
                         workspace_new = Some(updated);
                         workspace_changed = true;
@@ -3113,30 +3166,8 @@ impl<'a> AccountSwitch<'a> {
                 launch_attempted = true;
                 update_journal(self.io, self.store, &mut journal, "desktop_restart", false)
                     .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-                if let Err(error) = self.process.start_desktop() {
-                    return Err(SwitchFailure::new(
-                        "desktop_restart_failed",
-                        format!("无法启动桌面客户端: {error}"),
-                    ));
-                }
-                match self.process.wait_desktop_window(request.desktop_wait_ms) {
-                    Ok(true) => {
-                        desktop_restarted = true;
-                        request.mark_timing("window_ready");
-                    }
-                    Ok(false) => {
-                        return Err(SwitchFailure::new(
-                            "desktop_restart_failed",
-                            "ChatGPT window did not appear after launch".to_owned(),
-                        ))
-                    }
-                    Err(error) => {
-                        return Err(SwitchFailure::new(
-                            "desktop_restart_failed",
-                            error.to_string(),
-                        ))
-                    }
-                }
+                self.restart_desktop(request.desktop_wait_ms, request.timing.as_ref())?;
+                desktop_restarted = true;
             }
 
             if !desktop_was_running {
@@ -3206,7 +3237,19 @@ impl<'a> AccountSwitch<'a> {
                                     .is_some_and(|(actual, expected)| actual == expected)
                                     || self
                                         .verify_rotation
-                                        .is_some_and(|verify| verify(&target.identity, &raw)))
+                                        .and_then(|verify| verify(&target.identity, &raw))
+                                        .unwrap_or_else(|| {
+                                            target
+                                                .identity
+                                                .subject
+                                                .as_deref()
+                                                .is_some_and(|sub| !sub.is_empty())
+                                                && credential_identity(&raw).is_ok_and(|actual| {
+                                                    actual.subject == target.identity.subject
+                                                })
+                                                && crate::vault_store::strict_login_identity(&raw)
+                                                    .is_ok()
+                                        }))
                                 && self
                                     .store
                                     .raw_fingerprint(self.store.auth_path())
@@ -3267,8 +3310,12 @@ impl<'a> AccountSwitch<'a> {
                 let pending = self.store.data_dir().join("pending-desktop-turns.json");
                 if desktop_restarted && request.task_continuation {
                     crate::desktop_resume::pending_turn::recover(
-                        &pending, self.store.codex_home(), &mut desktop_turns, &baseline_sha,
-                        &switch_identity_hash(&target.identity), now as i64,
+                        &pending,
+                        self.store.codex_home(),
+                        &mut desktop_turns,
+                        &baseline_sha,
+                        &switch_identity_hash(&target.identity),
+                        now as i64,
                     );
                 }
                 let before_sha = baseline_sha.clone();
@@ -3339,7 +3386,7 @@ impl<'a> AccountSwitch<'a> {
                     Ok(fact) => {
                         let _ = std::fs::remove_file(&pending);
                         fact
-                    },
+                    }
                     Err(error) => {
                         return Err(SwitchFailure::new("commit_failed", error.to_string()))
                     }
@@ -3376,13 +3423,8 @@ impl<'a> AccountSwitch<'a> {
                 journal.recovery_needed = true;
                 let _ = self.io.write_journal(self.store, &journal.to_json());
                 return Err(failure);
-            },
-            Err(failure) => {
-                if failure.code == "concurrent_mutation" {
-                    recovery_needed = true;
-                }
-                failure
             }
+            Err(failure) => failure,
         };
 
         // Any failure after a side effect must roll back in reverse order:
@@ -3440,6 +3482,13 @@ impl<'a> AccountSwitch<'a> {
                 }
                 if auth_changed {
                     rollback_order.push("live");
+                    if rejected_live.is_some() {
+                        if let Ok(FileRead::Present(current)) =
+                            self.io.read_raw(self.store.auth_path())
+                        {
+                            rejected_live = Some(current);
+                        }
+                    }
                     let rejected_secured = rejected_live.as_deref().is_none_or(|raw| {
                         let path = self
                             .store
@@ -3505,8 +3554,7 @@ impl<'a> AccountSwitch<'a> {
                                 .wait_desktop_window(request.desktop_wait_ms)
                                 .unwrap_or(false);
                         if !started {
-                            rollback_failed = true;
-                            recovery_needed = true;
+                            failure.code = "desktop_restore_pending";
                         }
                     }
                 }
@@ -3806,7 +3854,11 @@ pub fn restore_projects(
         }
         update_journal(io, store, &mut journal, "workspace_backed_up", false)
             .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-        let mut before_workspace = || owner_switch.verify_writers_stopped(desktop_was_running);
+        let mut before_workspace = || {
+            owner_switch
+                .verify_writers_stopped(desktop_was_running)
+                .map_err(|_| PublishError::Changed)
+        };
         if let Err(error) = io.replace_workspace(
             store,
             &workspace_path,
@@ -3820,12 +3872,7 @@ pub fn restore_projects(
             ) {
                 workspace_changed = true;
             }
-            let code = if is_concurrent_switch_error(&error) {
-                "concurrent_mutation"
-            } else {
-                "workspace_replace_failed"
-            };
-            return Err(SwitchFailure::new(code, error));
+            return Err(error.failure("workspace_replace_failed"));
         }
         workspace_changed = true;
         update_journal(io, store, &mut journal, "workspace_replaced", false)
@@ -3833,27 +3880,8 @@ pub fn restore_projects(
         if desktop_was_running {
             update_journal(io, store, &mut journal, "desktop_restart", false)
                 .map_err(|error| SwitchFailure::new("journal_failed", error))?;
-            if let Err(error) = process.start_desktop() {
-                return Err(SwitchFailure::new(
-                    "desktop_restart_failed",
-                    format!("无法启动桌面客户端: {error}"),
-                ));
-            }
-            match process.wait_desktop_window(DEFAULT_DESKTOP_WAIT_MS) {
-                Ok(true) => desktop_restarted = true,
-                Ok(false) => {
-                    return Err(SwitchFailure::new(
-                        "desktop_restart_failed",
-                        "ChatGPT window did not appear after launch".to_owned(),
-                    ))
-                }
-                Err(error) => {
-                    return Err(SwitchFailure::new(
-                        "desktop_restart_failed",
-                        error.to_string(),
-                    ))
-                }
-            }
+            owner_switch.restart_desktop(DEFAULT_DESKTOP_WAIT_MS, None)?;
+            desktop_restarted = true;
         }
         update_journal(io, store, &mut journal, "committed", false)
             .map_err(|error| SwitchFailure::new("journal_failed", error))?;
@@ -3914,9 +3942,7 @@ pub fn restore_projects(
                 }
             }
         }
-        if error.code == "concurrent_mutation" {
-            recovery_needed = true;
-        }
+
         if rollback_failed {
             error.code = "rollback_failed";
         }
@@ -4031,8 +4057,14 @@ fn recovery_retry_keeps_original_category_and_stage() {
     let saved = j.record("recovery_needed", true);
     let mut retry = CrashJournal::from_json(&saved).unwrap();
     retry.remember("stop_failed");
-    assert_eq!(retry.record("recovery_cleared", false).get("first_failure"), saved.get("first_failure"));
+    assert_eq!(
+        retry.record("recovery_cleared", false).get("first_failure"),
+        saved.get("first_failure")
+    );
     assert_eq!(retry.first_failure.str_at("stage"), Some("writers_stopped"));
-    assert_eq!(retry.first_failure.str_at("category"), Some("snapshot_failed"));
-    assert!(retry.first_failure.int_at("at").unwrap()>0);
+    assert_eq!(
+        retry.first_failure.str_at("category"),
+        Some("snapshot_failed")
+    );
+    assert!(retry.first_failure.int_at("at").unwrap() > 0);
 }

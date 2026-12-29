@@ -285,6 +285,12 @@ impl Window {
                 UnregisterClassW(name.as_ptr(), module);
                 return Err(error("Cannot create panel"));
             }
+            windows_sys::Win32::UI::WindowsAndMessaging::ChangeWindowMessageFilterEx(
+                hwnd,
+                shell::WM_TRAY_SHOW,
+                1,
+                null_mut(),
+            );
             let tray = TrayController::new(Win32TrayPort, hwnd as isize, 1, "nx");
             PANEL_BLUR.with(|panel| *panel.borrow_mut() = blur_leases.clone());
             Ok(Self {
@@ -368,9 +374,14 @@ impl Window {
         self.visible = true;
     }
     fn tray_menu(&self) -> u32 {
-        let pinned = [BlurReason::AddAccount, BlurReason::Credentials]
-            .into_iter()
-            .any(|reason| self.blur_leases.holds(reason));
+        let pinned = [
+            BlurReason::Switch,
+            BlurReason::Login,
+            BlurReason::AddAccount,
+            BlurReason::Credentials,
+        ]
+        .into_iter()
+        .any(|reason| self.blur_leases.holds(reason));
         let Some(point) = shell::win32::cursor_pos() else {
             return OPEN;
         };
@@ -432,6 +443,11 @@ impl Window {
             actions |= self.tray_menu();
         }
         self.restyle |= actions & RESTYLE != 0;
+        let guarded = guard_exit(actions, &self.blur_leases);
+        if actions & (CLOSE | STOP) != 0 && guarded & (CLOSE | STOP) == 0 {
+            self.notify("正在处理账号，请完成后再退出");
+        }
+        actions = guarded;
         if actions & STOP != 0
             && allow_exit(connected, || {
                 let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
@@ -506,5 +522,29 @@ impl Drop for Window {
             DestroyWindow(self.hwnd);
             UnregisterClassW(self.name.as_ptr(), self.module);
         }
+    }
+}
+
+fn guard_exit(actions: u32, leases: &BlurLeases) -> u32 {
+    if [BlurReason::Switch, BlurReason::Login]
+        .into_iter()
+        .any(|reason| leases.holds(reason))
+    {
+        actions & !(STOP | CLOSE)
+    } else if actions & CLOSE != 0 && leases.holds(BlurReason::Setup) {
+        (actions & !CLOSE) | STOP
+    } else {
+        actions
+    }
+}
+#[test]
+fn reliability_exit_guards() {
+    let leases = BlurLeases::default();
+    assert_eq!(guard_exit(CLOSE, &leases), CLOSE);
+    let _setup = leases.acquire(BlurReason::Setup);
+    assert_ne!(guard_exit(CLOSE, &leases) & STOP, 0);
+    for reason in [BlurReason::Switch, BlurReason::Login] {
+        let _guard = leases.acquire(reason);
+        assert_eq!(guard_exit(STOP | CLOSE, &leases), 0);
     }
 }

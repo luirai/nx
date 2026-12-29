@@ -20,7 +20,6 @@ pub(crate) struct SwitchTiming {
 }
 
 impl SwitchTiming {
-    #[cfg(windows)]
     pub(crate) fn new(dir: &std::path::Path) -> Self {
         Self {
             id: nx_vault::random_hex(16),
@@ -94,6 +93,54 @@ impl SwitchTiming {
         );
     }
 
+    pub(crate) fn restart_failure(&self, reason: &'static str, started: Instant) {
+        self.append(
+            nx_vault::json::Json::object([
+                ("id", self.id.as_str().into()),
+                ("stage", "desktop_restart_failed".into()),
+                ("reason", reason.into()),
+                ("restart_ms", (started.elapsed().as_millis() as i64).into()),
+                (
+                    "elapsed_ms",
+                    (self.started.elapsed().as_millis() as i64).into(),
+                ),
+                ("utc_ms", (utc_ms(SystemTime::now()) as i64).into()),
+            ])
+            .to_compact()
+            .ok(),
+        );
+    }
+
+    pub(crate) fn failure(
+        &self,
+        operation_id: &str,
+        failure: &crate::account_switch::SwitchFailure,
+    ) {
+        for stage in ["switch_failed", "switch_rolled_back"] {
+            if stage == "switch_rolled_back"
+                && (!failure.rollback_complete || failure.rollback_order.is_empty())
+            {
+                break;
+            }
+            self.append(
+                nx_vault::json::Json::object([
+                    ("id", self.id.as_str().into()),
+                    ("stage", stage.into()),
+                    ("operation_id", operation_id.into()),
+                    ("code", failure.code.into()),
+                    ("recovery_needed", failure.recovery_needed.into()),
+                    ("rollback_complete", failure.rollback_complete.into()),
+                    (
+                        "elapsed_ms",
+                        (self.started.elapsed().as_millis() as i64).into(),
+                    ),
+                    ("utc_ms", (utc_ms(SystemTime::now()) as i64).into()),
+                ])
+                .to_compact()
+                .ok(),
+            );
+        }
+    }
     pub(crate) fn link_operation(&self, operation_id: &str) {
         self.append(
             nx_vault::json::Json::object([
@@ -202,6 +249,11 @@ impl SwitchTiming {
             .to_compact()
             .ok(),
         );
+    }
+
+    pub(crate) fn desktop_stage(&self, mut event: nx_vault::json::Json) {
+        event.set("utc_ms", (utc_ms(SystemTime::now()) as i64).into());
+        self.append(event.to_compact().ok());
     }
 
     fn append(&self, line: Option<String>) {

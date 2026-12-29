@@ -165,9 +165,28 @@ pub(super) fn failure_message(failure: &SwitchFailure) -> &'static str {
         "invalid_target" | "target_missing" | "target_unreadable" | "expected_target_mismatch" => {
             "目标账号凭据不可用，请重新登录"
         }
+        "identity_mismatch" => "目标账号工作区不一致",
+        "process_unavailable" => "无法确认桌面端运行状态",
+        "reparse_point" => "账号文件路径异常，请检查",
         "lock_busy" => "账号正在使用，请稍后重试",
         "desktop_busy" => "桌面端仍有任务，稍后切换",
-        "trigger_changed" | "auth_changed" | "quota_expired" => "状态已变化，切换已取消",
+        "trigger_changed" | "quota_expired" => "额度状态已变化，已取消切换",
+        "expected_auth_mismatch" | "source_mismatch" | "concurrent_mutation" => {
+            "当前账号已变化，请重试"
+        }
+        "live_missing" => "当前账号凭据缺失，请重新登录",
+        "live_unreadable" => "无法读取当前账号凭据",
+        "commit_failed" => "未能确认切换后的账号",
+        "publish_failed" => "无法写入目标账号凭据",
+        "backup_failed" => "无法备份当前账号凭据",
+        "snapshot_failed" => "无法保存账号快照",
+        "readback_failed" => "写入后未能核实账号凭据",
+        "continuation_store_failed" => "无法保存接续任务",
+        "journal_failed" => "无法保存切换记录",
+        "desktop_restore_pending" => "原账号已恢复，请手动打开桌面端",
+        "workspace_not_migratable" => "当前项目无法迁移",
+        "workspace_replace_failed" => "无法写入项目状态",
+        code if code.starts_with("workspace_") => "无法恢复本地项目",
         "desktop_restart_failed" => "桌面端未能重启，切换未完成",
         "stop_failed" => "桌面端未能退出，切换未完成",
         _ => "账号切换未完成",
@@ -179,6 +198,7 @@ pub(super) fn continuation_notice(
     operation: &str,
 ) -> Option<SwitchNotice> {
     let mut waiting = false;
+    let mut timed_out = false;
     let (mut accepted, mut admitted_review, mut desktops) = (0, 0, 0);
     let (mut review, mut started, mut replaced, mut skipped) = (0, 0, 0, 0);
     let mut tracked = HashSet::new();
@@ -204,8 +224,12 @@ pub(super) fn continuation_notice(
         match attempt.presentation_state() {
             State::Started | State::SameTurnResumed | State::Finished => started += 1,
             State::Reconciling | State::Blocked | State::TurnFailed => review += 1,
+            State::Superseded if attempt.desktop_later() => {}
             State::Superseded => replaced += 1,
-            State::Cancelled => skipped += 1,
+            State::Cancelled => {
+                skipped += 1;
+                timed_out |= attempt.desktop_timeout_exhausted();
+            }
             _ => waiting = true,
         }
     }
@@ -239,6 +263,7 @@ pub(super) fn continuation_notice(
     }
     if let Some((reason, thread, count)) =
         crate::desktop_resume::decision::skipped_reason(&ledger.data, operation, &tracked)
+            .filter(|(reason, _, _)| *reason != "origin_changed")
     {
         desktops += count;
         skipped += count;
@@ -287,6 +312,11 @@ pub(super) fn continuation_notice(
         })
     } else if replaced > 0 {
         Some(SwitchNotice::ResumeSuperseded)
+    } else if timed_out {
+        Some(SwitchNotice::ResumeSkippedFor(
+            "桌面校验超时，尚未发送",
+            None,
+        ))
     } else if skipped > 0 {
         Some(SwitchNotice::ResumeSkipped)
     } else if review > 0 {
@@ -367,6 +397,11 @@ mod tests {
         service.set_switch_notice_sink(Some(Arc::new(move |id, notice| {
             send.send((id.map(str::to_owned), notice)).unwrap();
         })));
+        let expired =
+            service.switch_automatic(from, to, &live_hash, &target_hash, 1_736_000_014, false);
+        assert_eq!(expired.str_at("code"), Some("quota_expired"));
+        assert!(expired.str_at("error").is_none());
+        assert!(receive.try_recv().is_err());
         let result =
             service.switch_automatic(from, to, &live_hash, &target_hash, 1_736_000_060, false);
         assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");
@@ -453,6 +488,92 @@ mod tests {
         assert!(notice.display_text().contains("归属未确认"));
         assert!(notice.display_text().ends_with("abcd1234"));
         assert_eq!(continuation_notice(&ledger, "other"), None);
+    }
+
+    #[test]
+    fn native_history_orphan_skip_and_balance_rescan_are_not_new_failures() {
+        use crate::desktop_resume::decision::{append_skipped_details, record};
+        use nx_continuation::SwitchFact;
+        let fixture = Fixture::new(Host::ChatGptDesktop);
+        let mut ledger = fixture.open();
+        let mut facts = SwitchFact::from_switches(&ledger.data);
+        let mut balance = facts[0].clone();
+        balance.operation_id = "balance".into();
+        balance.balance = true;
+        balance.source = "auto".into();
+        facts.push(balance);
+        ledger.data.set(
+            "switches",
+            Json::Array(facts.iter().map(SwitchFact::to_json).collect()),
+        );
+        let mut row = ledger.work_rows().remove(0);
+        record(
+            &mut ledger.data,
+            &row,
+            "switch-1",
+            11,
+            "capture",
+            "none",
+            ("skipped", "owner_unverified"),
+        );
+        row.set("turn_id", "ffff0000-1111-2222-3333-444444444444".into());
+        for (phase, reason) in [("capture", "owner_unverified"), ("bind", "work_conflict")] {
+            record(
+                &mut ledger.data,
+                &row,
+                "switch-1",
+                12,
+                phase,
+                "Finished",
+                ("skipped", reason),
+            );
+        }
+        record(
+            &mut ledger.data,
+            &row,
+            "balance",
+            170,
+            "capture",
+            "none",
+            ("skipped", "origin_changed"),
+        );
+        row.set("thread_id", "ffff2222-1111-2222-3333-444444444444".into());
+        record(
+            &mut ledger.data,
+            &row,
+            "balance",
+            170,
+            "capture",
+            "none",
+            ("skipped", "latest_unavailable"),
+        );
+        assert_eq!(continuation_notice(&ledger, "balance"), None);
+        let mut details = ledger.work_rows();
+        append_skipped_details(&ledger, &facts, &mut details);
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[1].str_at("operation_id"), Some("switch-1"));
+        let item =
+            nx_continuation::presenter::display_item(&details[1], &Json::Null, &|_| true, false);
+        assert_eq!(item.str_at("note"), Some("同一线程已有接续记录，未发送"));
+        assert!(item.str_at("open_target").is_none() && item.str_at("retry_action").is_none());
+        assert_eq!(ledger.attempts().count(), 0);
+        row.set("thread_id", "ffff3333-1111-2222-3333-444444444444".into());
+        record(
+            &mut ledger.data,
+            &row,
+            "balance",
+            170,
+            "bind",
+            "none",
+            ("skipped", "writer_conflict"),
+        );
+        assert_eq!(
+            continuation_notice(&ledger, "balance"),
+            Some(SwitchNotice::ResumeSkippedFor(
+                "账号已切换，写入进程冲突，未接续",
+                Some(0xffff3333)
+            ))
+        );
     }
 
     #[test]
@@ -594,5 +715,30 @@ mod tests {
             continuation_notice(&ledger, "switch-1"),
             Some(SwitchNotice::Resumed)
         );
+    }
+}
+
+#[test]
+fn reliability_failure_messages() {
+    for code in [
+        "expected_auth_mismatch",
+        "live_missing",
+        "commit_failed",
+        "publish_failed",
+        "backup_failed",
+        "readback_failed",
+        "workspace_not_migratable",
+    ] {
+        let e = SwitchFailure {
+            code,
+            message: String::new(),
+            recovery_needed: false,
+            rollback_complete: true,
+            rollback_order: vec![],
+            recovery_file: None,
+            workspace_recovery_file: None,
+            journal_path: None,
+        };
+        assert_ne!(failure_message(&e), "账号切换未完成");
     }
 }

@@ -67,7 +67,7 @@ window.NXSettingsContent = (()=>{
     const phase=i.continuation_state;
     const status=i.state==='done'&&(phase==='Started'||(!phase&&reason==='原线程已启动新回合'))?'已启动':
       i.state==='done'&&(phase==='Finished'||(!phase&&reason==='新回合已完成'))?'已完成':
-      i.state==='unresolved'?'待核实':i.state==='superseded'?'已取代':
+      i.state==='unresolved'?'待核实':i.state==='superseded'?(i.closed_at?'已结案':'已取代'):
       i.status_label||({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
     const shortReason=i.state==='superseded'&&reason==='原接续已受理，随后被新输入取代'?'受理后被新输入取代':
       i.state==='unresolved'&&['结果待核实','待核实'].includes(reason)?'':reason;
@@ -75,13 +75,15 @@ window.NXSettingsContent = (()=>{
     const stateClass=({unresolved:'pending',done:'done',failed:'failed',blocked:'pending',delegated:'done',superseded:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
     const date=new Date((i.updated_at??s.updated_at)*1000),today=date.toDateString()===new Date().toDateString();
     const time=(today?'今天 ':'')+date.toLocaleString('zh-CN',today?{hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
-    const compactTime=time;
+    const closed=i.closed_at?new Date(i.closed_at*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+    const compactTime=i.accepted_at&&closed?'受理 '+time+' · 结案 '+closed:time;
+    const timeText=i.accepted_at&&closed?'受理 '+esc(time)+'<br>结案 '+esc(closed):esc(time);
     const retry=!subagent&&i.retry_action==='retry'&&i.revision;
     const ack=!subagent&&i.can_ack&&i.revision;
     const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对接续结果：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
     const detail=shortReason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(shortReason)}</small>`:'';
     const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
-    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(compactTime)}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':i.state==='unresolved'?'is-pending':''}">${result}</span></div>`;
+    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${timeText}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':i.state==='unresolved'?'is-pending':''}">${result}</span></div>`;
   }
 
   function resumeHistory(c) {

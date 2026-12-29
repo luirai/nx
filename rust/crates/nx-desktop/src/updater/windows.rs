@@ -138,18 +138,20 @@ pub(super) fn check_window(hwnd: isize, pid: u32, deadline: Instant) -> Result<(
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(250) as u32;
-        require(
-            timeout > 0
-                && SendMessageTimeoutW(
-                    window,
-                    WM_NULL,
-                    0,
-                    0,
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    timeout,
-                    null_mut(),
-                ) != 0,
-        )
+        if timeout == 0
+            || SendMessageTimeoutW(
+                window,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                timeout,
+                null_mut(),
+            ) == 0
+        {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
 }
 

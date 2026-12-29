@@ -23,6 +23,7 @@ struct Overlapped {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetNamedPipeServerProcessId(h: Handle, pid: *mut u32) -> i32;
+    fn GetPackagePathByFullName(name: *const u16, size: *mut u32, path: *mut u16) -> i32;
     fn GetSystemWindowsDirectoryW(path: *mut u16, size: u32) -> u32;
     fn CreateEventW(attrs: Handle, manual: i32, state: i32, name: *const u16) -> Handle;
     fn WriteFile(h: Handle, data: *const u8, len: u32, n: *mut u32, op: *mut Overlapped) -> i32;
@@ -72,21 +73,27 @@ fn packaged_image(_pid: u32, path: PathBuf) -> Option<PathBuf> {
     if let Some(image) = lineage_tests::fixture_image(_pid, &path) {
         return Some(image);
     }
-    let apps = PathBuf::from(
-        std::env::var("ProgramW6432")
-            .or_else(|_| std::env::var("ProgramFiles"))
-            .ok()?
-            .to_ascii_lowercase(),
-    )
-    .join("windowsapps");
-    let package = path
-        .strip_prefix(apps)
-        .ok()?
-        .components()
-        .next()?
-        .as_os_str()
-        .to_str()?;
-    (package.starts_with("openai.codex_") && package.ends_with("__2p2nqsd0c76g0")).then_some(path)
+    let package = path.ancestors().find(|p| {
+        p.file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.starts_with("openai.codex_") && v.ends_with("__2p2nqsd0c76g0"))
+    })?;
+    let name: Vec<_> = package
+        .file_name()?
+        .to_str()?
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut buffer = vec![0u16; 32768];
+    let mut len = buffer.len() as u32;
+    // Resolve the registered MSIX installation, including secondary app volumes.
+    if unsafe { GetPackagePathByFullName(name.as_ptr(), &mut len, buffer.as_mut_ptr()) } != 0
+        || len == 0
+    {
+        return None;
+    }
+    let root = String::from_utf16(buffer.get(..len as usize - 1)?).ok()?;
+    (package == std::path::Path::new(&root.to_ascii_lowercase())).then_some(path)
 }
 
 fn local_process(pid: u32) -> Option<(PathBuf, i64)> {
@@ -393,7 +400,8 @@ pub(super) fn bridge_writer(
     lineage(pid, started, commit, &pinned).map(drop)
 }
 
-pub(super) struct Pipe {
+pub(super) struct Pipe<'a> {
+    cancelled: Option<&'a AtomicBool>,
     file: File,
     sequence: i64,
     server: DesktopProcess,
@@ -409,10 +417,12 @@ pub(crate) fn desktop_since() -> Option<i64> {
     let logon = local_logon()?;
     let mut oldest = i64::MAX;
     for row in crate::ports::win_desktop::desktop_processes().ok()? {
-        let server = DesktopProcess::open(row.pid, logon)?;
+        let Some(server) = DesktopProcess::open(row.pid, logon) else {
+            continue;
+        };
         let born = server.birth();
         if !server.image.ends_with("chatgpt.exe") {
-            return None;
+            continue;
         }
         oldest = oldest.min(born / 1000);
     }
@@ -422,12 +432,13 @@ pub(crate) fn desktop_since() -> Option<i64> {
 pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
     standalone_cli(pid, started).is_some()
 }
-impl Pipe {
+impl<'a> Pipe<'a> {
     pub(super) fn generation(&self) -> String {
         self.server.generation()
     }
 
     fn identify(
+        cancelled: Option<&'a AtomicBool>,
         commit: i64,
         deadline: Instant,
         writer: Option<(u32, i64)>,
@@ -448,33 +459,52 @@ impl Pipe {
                     valid_thread_id(id).then(|| Ok(e.path()))
                 }
             });
-        Self::select(paths, commit, deadline, writer)
+        Self::select_until(paths, commit, deadline, writer, cancelled)
     }
 
+    #[cfg(test)]
     fn select(
         paths: impl Iterator<Item = Result<PathBuf, &'static str>>,
         commit: i64,
         deadline: Instant,
         writer: Option<(u32, i64)>,
     ) -> Result<Self, &'static str> {
+        Self::select_until(paths, commit, deadline, writer, None)
+    }
+
+    fn select_until(
+        paths: impl Iterator<Item = Result<PathBuf, &'static str>>,
+        commit: i64,
+        deadline: Instant,
+        writer: Option<(u32, i64)>,
+        cancelled: Option<&'a AtomicBool>,
+    ) -> Result<Self, &'static str> {
         let logon = local_logon().ok_or("server_identity")?;
         let mut found = None;
         let mut reason = "zero_candidates";
         for path in paths {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("cancelled");
+            }
             if Instant::now() >= deadline {
                 return Err("timeout");
             }
             // FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
-            let file = OpenOptions::new()
+            let Ok(path) = path else { continue };
+            let Ok(file) = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .custom_flags(0x4011_0000)
-                .open(path?)
-                .map_err(|_| "pipe_open")?;
+                .open(path)
+            else {
+                reason = "pipe_open";
+                continue;
+            };
             let mut pid = 0;
             // SAFETY: the client handle remains open and the PID output is writable.
             if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
-                return Err("server_identity");
+                reason = "server_identity";
+                continue;
             }
             let Some(server) = DesktopProcess::open(pid, logon) else {
                 reason = "server_identity";
@@ -502,6 +532,7 @@ impl Pipe {
                 return Err("multiple_candidates");
             }
             found = Some(Self {
+                cancelled,
                 file,
                 sequence: 0,
                 server,
@@ -522,7 +553,16 @@ impl Pipe {
         deadline: Instant,
         writer: Option<(u32, i64)>,
     ) -> Result<Self, &'static str> {
-        let mut pipe = Self::identify(commit, deadline, writer)?;
+        Self::discover(commit, deadline, writer, None)
+    }
+
+    pub(super) fn discover(
+        commit: i64,
+        deadline: Instant,
+        writer: Option<(u32, i64)>,
+        cancelled: Option<&'a AtomicBool>,
+    ) -> Result<Self, &'static str> {
+        let mut pipe = Self::identify(cancelled, commit, deadline, writer)?;
         let catalog = pipe
             .request(
                 "tools/list",
@@ -552,10 +592,16 @@ impl Pipe {
         Some(())
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
     fn transfer(&self, mut data: &mut [u8], write: bool, until: Instant) -> Option<()> {
         let h = self.file.as_raw_handle();
         while !data.is_empty() {
-            let ms = until.checked_duration_since(Instant::now())?.as_millis() as u32 + 1;
+            if self.cancelled() || Instant::now() >= until {
+                return None;
+            }
             // SAFETY: neither data nor op is released before completion, including
             // cancellation; the event and pipe remain owned throughout the wait.
             let n = unsafe {
@@ -586,7 +632,16 @@ impl Pipe {
                     if std::io::Error::last_os_error().raw_os_error() != Some(997) {
                         return None;
                     }
-                    if WaitForSingleObject(event, ms) != 0 {
+                    loop {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if !self.cancelled() && !left.is_zero() {
+                            match WaitForSingleObject(event, (left.as_millis() as u32 + 1).min(50))
+                            {
+                                0 => break,
+                                258 => continue, // WAIT_TIMEOUT, check cancellation again
+                                _ => {}
+                            }
+                        }
                         CancelIoEx(h, &mut op);
                         GetOverlappedResult(h, &mut op, &mut n, 1);
                         return None;
@@ -602,9 +657,14 @@ impl Pipe {
         Some(())
     }
 }
-impl Bridge for Pipe {
+impl Bridge for Pipe<'_> {
+    fn set_deadline(&mut self, until: Instant) {
+        self.deadline = until;
+    }
     fn failure(&self) -> &'static str {
-        if Instant::now() >= self.deadline {
+        if self.cancelled() {
+            "cancelled"
+        } else if Instant::now() >= self.deadline {
             "timeout"
         } else {
             self.fault
@@ -612,7 +672,7 @@ impl Bridge for Pipe {
     }
     fn request(&mut self, method: &str, mut params: Json) -> Option<Json> {
         self.check_processes()?;
-        if Instant::now() >= self.deadline {
+        if self.cancelled() || Instant::now() >= self.deadline {
             return None;
         }
         if method == "tools/list" && self.catalog.is_some() {

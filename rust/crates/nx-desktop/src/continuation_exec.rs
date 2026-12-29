@@ -46,10 +46,11 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
         matches!(
             a.action().cut.target.host,
             Host::ChatGptDesktop | Host::CodexCli
-        ) && matches!(
-            a.state(),
-            State::Reserved | State::Dispatching | State::AwaitingStart
-        )
+        ) && (a.desktop_timeout_pending()
+            || matches!(
+                a.state(),
+                State::Reserved | State::Dispatching | State::AwaitingStart
+            ))
     };
     let local_row = |row: &Json| {
         matches!(row.str_at("route"), Some("cli" | "desktop"))
@@ -66,7 +67,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
         .collect::<Vec<_>>();
     for attempt in pending {
         change(&mut ledger, &attempt, now, |a| {
-            if a.state() == State::Reserved {
+            if a.state() == State::Reserved || a.desktop_timeout_pending() {
                 a.stop_before_dispatch(State::Cancelled)
             } else {
                 a.reconcile()

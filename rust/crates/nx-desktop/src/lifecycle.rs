@@ -1088,7 +1088,7 @@ pub fn set_app_user_model_id() -> bool {
 }
 
 #[cfg(windows)]
-pub struct Win32MutexHandle(*mut std::ffi::c_void);
+pub struct Win32MutexHandle(*mut std::ffi::c_void, Option<std::fs::File>);
 
 /// Real named-mutex port. `CreateMutexW` leaves a stale last error on success,
 /// so last error is always cleared first; `ERROR_ALREADY_EXISTS` closes the
@@ -1096,13 +1096,28 @@ pub struct Win32MutexHandle(*mut std::ffi::c_void);
 #[cfg(windows)]
 pub struct Win32SingleInstance {
     name: String,
+    lock: Option<PathBuf>,
 }
 
 #[cfg(windows)]
 impl Win32SingleInstance {
     pub fn new() -> Self {
         Self {
-            name: SINGLE_INSTANCE_NAME.to_owned(),
+            name: format!("Local\\{SINGLE_INSTANCE_NAME}"),
+            lock: None,
+        }
+    }
+    pub fn for_root(root: &Path) -> Self {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let id =
+            nx_vault::sha256::digest_hex(canonical.to_string_lossy().to_lowercase().as_bytes());
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.to_owned())
+            .join("ChatGPTnx");
+        Self {
+            name: format!("Local\\{SINGLE_INSTANCE_NAME}_{id}"),
+            lock: Some(dir.join(format!("{id}.lock"))),
         }
     }
 }
@@ -1119,6 +1134,28 @@ impl SingleInstancePort for Win32SingleInstance {
     type Handle = Win32MutexHandle;
 
     fn try_create(&mut self) -> Result<LockAttempt<Self::Handle>, u32> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = if let Some(path) = &self.lock {
+            std::fs::create_dir_all(path.parent().unwrap())
+                .map_err(|e| e.raw_os_error().unwrap_or(1) as u32)?;
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .custom_flags(0x00200000)
+                .open(path)
+            {
+                Ok(file) => Some(file),
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 5)) => {
+                    return Ok(LockAttempt::AlreadyExists)
+                }
+                Err(e) => return Err(e.raw_os_error().unwrap_or(1) as u32),
+            }
+        } else {
+            None
+        };
         let wide = win32::wide_null(&self.name);
         // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; null
         // attributes and non-owned initial state are allowed by CreateMutexW.
@@ -1127,6 +1164,9 @@ impl SingleInstancePort for Win32SingleInstance {
             let handle = win32::CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             let error = win32::GetLastError();
             if handle.is_null() {
+                if error == 5 {
+                    return Ok(LockAttempt::AlreadyExists);
+                }
                 return Err(if error == 0 { 1 } else { error });
             }
             if error == ERROR_ALREADY_EXISTS {
@@ -1134,7 +1174,7 @@ impl SingleInstancePort for Win32SingleInstance {
                 let _ = win32::CloseHandle(handle);
                 return Ok(LockAttempt::AlreadyExists);
             }
-            Ok(LockAttempt::Acquired(Win32MutexHandle(handle)))
+            Ok(LockAttempt::Acquired(Win32MutexHandle(handle, file)))
         }
     }
 
@@ -1144,6 +1184,7 @@ impl SingleInstancePort for Win32SingleInstance {
         unsafe {
             let _ = win32::CloseHandle(handle.0);
         }
+        drop(handle.1);
     }
 }
 
@@ -1264,4 +1305,30 @@ mod win32 {
             index: u64::from_le_bytes(first),
         })
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn reliability_instance_file_cross_session() {
+    let root = std::env::temp_dir().join(nx_vault::random_hex(12));
+    let mut first = Win32SingleInstance::for_root(&root);
+    assert!(first.name.starts_with("Local\\"));
+    first.lock = Some(root.join("instance.lock"));
+    let mut other = Win32SingleInstance {
+        name: format!("{}-other", first.name),
+        lock: first.lock.clone(),
+    };
+    let LockAttempt::Acquired(handle) = first.try_create().unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        other.try_create().unwrap(),
+        LockAttempt::AlreadyExists
+    ));
+    first.release(handle);
+    let LockAttempt::Acquired(handle) = other.try_create().unwrap() else {
+        panic!()
+    };
+    other.release(handle);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -2,6 +2,7 @@
 use super::operations::{relay_snapshot_digest, RelaySnapshot};
 use super::{Json, QuotaNet, QuotaState, Service, Store};
 use crate::{
+    account_switch::SWITCH_RESERVE,
     codex_cli_resume::CliProcesses,
     desktop_resume,
     login::CancelFlag,
@@ -28,8 +29,11 @@ use std::{
 pub(super) mod db_watch;
 use db_watch::{Database, Schedule, Signal, Wake};
 
-const HOT: Duration = Duration::from_secs(30);
-const FRESH_ZERO_MAX_AGE: i64 = 30;
+const COOLDOWN: Duration = Duration::from_secs(30);
+const HOT: Duration = Duration::from_secs(45);
+const IDLE_WAIT: Duration = Duration::from_secs(18);
+const FRESH_ZERO_MAX_AGE: i64 = 90;
+const ADMIT_ZERO: i64 = 30;
 
 pub(super) struct Watcher {
     home: std::path::PathBuf,
@@ -123,17 +127,11 @@ impl Watcher {
 
     fn cooled(&self, now: Instant) -> bool {
         self.last_switch
-            .is_none_or(|at| now.saturating_duration_since(at) >= HOT)
+            .is_none_or(|at| now.saturating_duration_since(at) >= COOLDOWN)
     }
 
     fn admit_fresh_zero(&mut self, store: &Store, now: i64) {
-        if self.cancelled.is_cancelled()
-            || self.candidate_job.is_some()
-            || self
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.fresh_zero_round.is_some())
-        {
+        if self.cancelled.is_cancelled() || self.candidate_job.is_some() || self.plan.is_some() {
             return;
         }
         if let Some(proof) = self
@@ -244,7 +242,9 @@ struct Candidate {
 impl Candidate {
     fn valid(&self, digest: &str, at: Instant, now: i64) -> bool {
         self.digest == digest
-            && at.saturating_duration_since(self.checked) < HOT
+            && at.saturating_duration_since(self.checked)
+                + Duration::from_secs(SWITCH_RESERVE as u64)
+                <= HOT
             && self.quota.paid_target(now as f64)
     }
 }
@@ -315,7 +315,7 @@ struct CandidateWork {
 struct Plan {
     balance: bool,
     recheck_at: Option<Instant>,
-    rechecks: u8,
+    wait_until: Option<Instant>,
     from: String,
     to: String,
     before: String,
@@ -347,7 +347,7 @@ fn zero_windows(quota: &AccountQuota) -> impl Iterator<Item = &nx_vault::quota::
 fn fresh_zero(value: &Json, email: &str, now: i64, credential: String) -> Option<FreshZero> {
     let round = value.int_at("quota_round").filter(|round| *round > 0)?;
     let stamp = value.int_at("fetched_at")?;
-    if !(0..FRESH_ZERO_MAX_AGE).contains(&now.saturating_sub(stamp))
+    if !(0..ADMIT_ZERO).contains(&now.saturating_sub(stamp))
         || value.bool_at("policy_shortcut") == Some(true)
     {
         return None;
@@ -380,7 +380,7 @@ fn zero_candidate_work(store: &Store, proof: &FreshZero, now: i64) -> Option<Can
         || !list.contains(from)
         || excluded.contains(from)
         || !proof.source.fresh_windows(now as f64, true)
-        || !(0..FRESH_ZERO_MAX_AGE).contains(&now.saturating_sub(proof.stamp))
+        || !(0..ADMIT_ZERO).contains(&now.saturating_sub(proof.stamp))
         || !list
             .iter()
             .any(|target| target != from && !excluded.contains(target))
@@ -682,7 +682,7 @@ fn prepare_source(
         && settings.bool_at("balance_quota") == Some(true)
         && state
             .last_balance_probe
-            .is_none_or(|at| at.elapsed() >= HOT)
+            .is_none_or(|at| at.elapsed() >= COOLDOWN)
         && cached_quota.as_ref().is_some_and(|origin| {
             cached.iter().flatten().any(|row| {
                 let Some(email) = row.str_at("email") else {
@@ -717,7 +717,10 @@ fn prepare_source(
             event.as_ref().unwrap_or(&Json::Null),
         ) {
             Ok(true) => timing.mark("idle_ready"),
-            Ok(false) if balance && settings.bool_at("task_continuation") == Some(true) => {
+            Ok(false)
+                if (balance || cached_exhausted)
+                    && settings.bool_at("task_continuation") == Some(true) =>
+            {
                 timing.mark("handoff_check_pending");
             }
             Ok(false) => {
@@ -834,7 +837,15 @@ fn prepare_candidates<H: HttpPort + Sync>(
         }
     };
     let probe = |email: &str, digest: &str, slot| {
-        probe_candidate(store, &net, email, digest, cancel, timing, slot)
+        let lane = if slot == 0 { Tier::NextUp } else { Tier::Pool };
+        let probe_net = QuotaNet::new(http, &SystemClock, &state)
+            .scheduled(RefreshContext {
+                tier: Tier::NextUp,
+                trigger: "relay_preflight",
+                recovering: false,
+            })
+            .scheduled_slot(lane.index());
+        probe_candidate(store, &probe_net, email, digest, cancel, timing, slot)
     };
     cache.retain(|email, c| work.list.contains(email) && c.valid(&c.digest, Instant::now(), now));
     let known: Vec<_> = cached_accounts(store)
@@ -849,6 +860,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         })
         .collect();
     let ordered = relay_candidates(&known, Some(from), &work.excluded, now as f64, None);
+    let preferred = picked.or_else(|| ordered.first().map(|&index| known[index].email.as_str()));
     let mut trace: HashMap<_, _> = work
         .list
         .iter()
@@ -874,7 +886,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
     let mut ordered_roster = work.list.clone();
     ordered_roster.sort_by_key(|email| {
         (
-            Some(email.as_str()) != picked,
+            Some(email.as_str()) != preferred,
             ordered
                 .iter()
                 .position(|&index| &known[index].email == email)
@@ -895,7 +907,9 @@ fn prepare_candidates<H: HttpPort + Sync>(
     let mut candidates = candidates.into_iter();
     let Some(source) = work.source else {
         candidate_batch(
-            &candidates.take(2).collect::<Vec<_>>(),
+            &candidates
+                .take(if preferred.is_some() { 1 } else { 2 })
+                .collect::<Vec<_>>(),
             cache,
             timing,
             allowed,
@@ -916,16 +930,12 @@ fn prepare_candidates<H: HttpPort + Sync>(
     } else {
         source.relay_exhaustion()
     };
-    let max_age = if work.fresh_zero_round.is_some() {
-        FRESH_ZERO_MAX_AGE
-    } else {
-        90
-    };
+
     let mut until = exhaustion
         .into_iter()
         .map(|w| w.resets_at as i64)
         .min()?
-        .min(work.started + max_age);
+        .min(work.started.saturating_add(FRESH_ZERO_MAX_AGE));
     let mut quotas = vec![source];
     let choose = |rows: &[AccountQuota]| {
         automatic_targets(
@@ -940,18 +950,13 @@ fn prepare_candidates<H: HttpPort + Sync>(
         .into_iter()
         .next()
     };
-    let reserve = work
-        .settings
-        .int_at("query_timeout")
-        .unwrap_or(crate::quota_net::DEFAULT_QUERY_TIMEOUT_SECONDS as i64)
-        .min((crate::quota_net::QUOTA_BUDGET_MS / 1000) as i64)
-        + 1;
+    let reserve = SWITCH_RESERVE + 6;
     while let Some(first) = candidates.next() {
         let now = SystemClock.now_unix();
         if cancel.is_cancelled() {
             return None;
         }
-        if now >= until {
+        if now.saturating_add(SWITCH_RESERVE) > until {
             break;
         }
         if let Some(best) = choose(&quotas).and_then(|email| cache.get(&email)) {
@@ -961,13 +966,9 @@ fn prepare_candidates<H: HttpPort + Sync>(
                 break;
             }
         }
-        let picked_hot = Some(first.0.as_str()) == picked
-            && cache.get(&first.0).is_some_and(|candidate| {
-                candidate.valid(&first.1, Instant::now(), now)
-                    && allowed(&first.0, &first.1).is_ok()
-            });
+        let single = Some(first.0.as_str()) == preferred || cache.contains_key(&first.0);
         let mut batch = vec![first];
-        if !picked_hot {
+        if !single {
             batch.extend(candidates.next());
         }
         for (index, result) in candidate_batch(&batch, cache, timing, allowed, probe)
@@ -990,8 +991,8 @@ fn prepare_candidates<H: HttpPort + Sync>(
                 }
             }
         }
-        if picked.is_some_and(|email| {
-            cache.get(email).is_some() && choose(&quotas).as_deref() == Some(email)
+        if choose(&quotas).is_some_and(|email| {
+            preferred == Some(email.as_str()) || (!balance && work.fresh_zero_round.is_some())
         }) {
             break;
         }
@@ -1057,7 +1058,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
     Some(Plan {
         balance,
         recheck_at: None,
-        rechecks: 0,
+        wait_until: None,
         from: from.clone(),
         to,
         before: work.before.digest,
@@ -1130,6 +1131,10 @@ impl Service {
         let full_refresh_only = active_operations == 1 && self.full_refresh_running();
         let recovering = self.quota_recovering();
         if self.settings.bool_at("auto_relay") != Some(true)
+            || self.recovery_needed
+            || self.desktop_login.is_some()
+            || self.login_flow.borrow().is_some()
+            || self.switching()
             || self.quitting
             || (busy && !full_refresh_only)
             || (recovering
@@ -1178,7 +1183,7 @@ impl Service {
             if let Ok((cache, plan)) = w.candidate_job.take().unwrap().join() {
                 if !w.cancelled.is_cancelled() {
                     w.candidates = cache;
-                    if plan.is_some() {
+                    if plan.is_some() && w.plan.is_none() {
                         w.plan = plan;
                     }
                 }
@@ -1232,7 +1237,6 @@ impl Service {
                     && cooled
                     && now < p.until
                     && p.trigger.is_none()
-                    && (p.fresh_zero_round.is_some() || p.balance)
                     && p.settings.bool_at("task_continuation") == Some(true)
                     && Instant::now() < p.candidate_expiry
                 {
@@ -1247,10 +1251,11 @@ impl Service {
                         zero_turns = rows;
                     }
                 }
-                if now < p.until
+                if now.saturating_add(SWITCH_RESERVE) <= p.until
                     && fresh
                     && cooled
-                    && Instant::now() < p.candidate_expiry
+                    && p.candidate_expiry.saturating_duration_since(Instant::now())
+                        >= Duration::from_secs(SWITCH_RESERVE as u64)
                     && failure_key
                         .as_ref()
                         .is_none_or(|key| !w.dispatched.contains_key(key))
@@ -1300,14 +1305,15 @@ impl Service {
                 // switch or spend another full quota polling interval.
                 if !idle
                     && fresh
-                    && p.fresh_zero_round.is_some()
-                    && p.rechecks < 3
-                    && now < p.until
+                    && now.saturating_add(SWITCH_RESERVE) <= p.until
+                    && Instant::now()
+                        < *p.wait_until
+                            .get_or_insert_with(|| Instant::now() + IDLE_WAIT)
                     && Instant::now() < p.candidate_expiry
                 {
-                    p.recheck_at = Some(Instant::now() + Duration::from_millis(250 << p.rechecks));
-                    p.rechecks += 1;
+                    p.recheck_at = Some(Instant::now() + Duration::from_millis(500));
                     w.plan = Some(p);
+                    return true;
                 }
             }
         }
@@ -1977,6 +1983,19 @@ mod tests {
         watcher.schedule.scan_due = watcher.schedule.due;
         service.auto_limit = Some(watcher);
         if idle {
+            // Repeated busy observations must retain this exact plan. Simulate
+            // twelve seconds of ticks without sleeping or issuing another probe.
+            for _ in 0..24 {
+                assert!(service.poll_limit_with_idle_check(|_, _, _, _| false));
+                let w = service.auto_limit.as_mut().unwrap();
+                let plan = w
+                    .plan
+                    .as_mut()
+                    .expect("keep the plan while finishing a turn");
+                assert_eq!(plan.to, to);
+                assert!(w.candidate_job.is_none());
+                plan.recheck_at = None;
+            }
             assert!(service.poll_limit_with_idle_check(|_, _, _, _| true));
         } else {
             idle_windows::with_desktop(PID, since, || {
@@ -2382,4 +2401,10 @@ mod tests {
         drop(new);
         assert_eq!(refresh.load(Ordering::Acquire), 0);
     }
+}
+
+#[test]
+fn reliability_zero_window() {
+    assert!(FRESH_ZERO_MAX_AGE >= 90);
+    assert!(HOT >= Duration::from_secs(SWITCH_RESERVE as u64 + IDLE_WAIT.as_secs()));
 }

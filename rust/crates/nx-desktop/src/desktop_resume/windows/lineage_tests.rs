@@ -244,7 +244,7 @@ fn connect(
     writer: u32,
     commit: i64,
     reply: Option<Json>,
-) -> (Pipe, std::thread::JoinHandle<usize>) {
+) -> (Pipe<'static>, std::thread::JoinHandle<usize>) {
     let (_path, file) = server();
     let handle = std::thread::spawn(move || serve(file, CATALOG, reply));
     let start = local_process(writer).unwrap().1 / 1000;
@@ -299,6 +299,11 @@ impl Tree {
 #[test]
 fn lineage_pipe_filters_and_deadlines() {
     let tree = Tree::new();
+    let (path, server_handle) = server();
+    let gone = path.with_extension("closed");
+    let selected = Pipe::select([Ok(gone), Ok(path)].into_iter(), 0, bridge_deadline(), None);
+    assert!(selected.is_ok());
+    drop((selected, server_handle));
     let select = |paths: Vec<PathBuf>, commit, until| {
         Pipe::select(paths.into_iter().map(Ok), commit, until, None).err()
     };

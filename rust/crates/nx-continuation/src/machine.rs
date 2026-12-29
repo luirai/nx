@@ -487,6 +487,8 @@ pub struct Attempt {
     pub(crate) resumed_generation: Option<String>,
     pub(crate) evidence_cursor: Option<String>,
     pub(crate) new_input: bool,
+    pub(crate) accepted_at: Option<i64>,
+    pub(crate) timeout_revision: Option<String>,
     pub(crate) host_request: Option<String>,
     pub(crate) dispatched_at: Option<i64>,
     pub(crate) updated_at: i64,
@@ -506,7 +508,7 @@ impl Attempt {
     /// Older adapters closed ambiguous admissions as superseded too.
     /// Keep the durable cut terminal, but never infer competition on replay.
     pub fn presentation_state(&self) -> State {
-        if self.state == State::Superseded && !self.new_input {
+        if self.state == State::Superseded && !self.new_input && !self.desktop_later() {
             State::Reconciling
         } else {
             self.review_state()
@@ -613,8 +615,65 @@ impl Attempt {
         true
     }
 
+    /// The store checks that only the owner of this live Dispatching revision
+    /// can attest non-invocation. Never infer it from a missing receipt.
+    pub fn desktop_read_timeout(&mut self, work_revision: &str) -> bool {
+        if self.action.cut.target.host != Host::ChatGptDesktop
+            || self.action.strategy != Strategy::SendMessage
+            || self.state != State::Dispatching
+            || self.admission.is_some()
+            || work_revision.is_empty()
+            || !self.record_admission(Admission::NotInvoked)
+        {
+            return false;
+        }
+        self.timeout_revision = Some(work_revision.to_owned());
+        true
+    }
+
+    pub fn desktop_timeout_pending(&self) -> bool {
+        self.state == State::Ready
+            && self.action.cut.target.host == Host::ChatGptDesktop
+            && self.action.strategy == Strategy::SendMessage
+            && self.admission == Some(Admission::NotInvoked)
+            && self.timeout_revision.is_some()
+            && self.successor.is_none()
+            && self.host_request.is_none()
+    }
+
+    pub fn desktop_timeout_exhausted(&self) -> bool {
+        self.state == State::Cancelled && self.timeout_revision.is_some()
+    }
+
+    pub fn desktop_retry_at(&self, revision: &str) -> Option<i64> {
+        (self.desktop_timeout_pending()
+            && self.timeout_revision.as_deref() == Some(revision)
+            && (1..3).contains(&self.request.attempt))
+        .then(|| {
+            self.updated_at
+                .saturating_add(i64::from(self.request.attempt))
+        })
+    }
+
+    /// Keep the cut, operation, request and switch. A verified new connection
+    /// may have a new process generation. The old proof is consumed by CAS.
+    pub fn retry_desktop(&mut self, revision: &str, runtime: &str, now: i64) -> bool {
+        if self.desktop_retry_at(revision).is_none_or(|at| at > now) || runtime.is_empty() {
+            return false;
+        }
+        self.request.attempt += 1;
+        self.runtime_generation = runtime.into();
+        self.action.expected.owner_generation = runtime.into();
+        self.dispatched_at = None;
+        self.timeout_revision = None;
+        self.admission = None;
+        self.move_to(State::Reserved);
+        true
+    }
+
     pub fn reserve_fallback(&mut self, action: PreparedAction, request: String) -> bool {
         if self.state != State::Ready
+            || self.timeout_revision.is_some()
             || action.cut != self.action.cut
             || action.expected != self.action.expected
             || action.strategy == self.action.strategy
@@ -666,6 +725,15 @@ impl Attempt {
         true
     }
 
+    pub fn desktop_later(&self) -> bool {
+        self.state == State::Superseded
+            && self.action.cut.target.host == Host::ChatGptDesktop
+            && self
+                .evidence_cursor
+                .as_deref()
+                .is_some_and(|s| s.starts_with("desktop-later:"))
+    }
+
     /// Host history proves a distinct, later failed submission. Retire the
     /// session hold only, without attributing a start or reopening the old cut.
     pub fn supersede_desktop(&mut self, next: &Cut, started_at: i64) -> bool {
@@ -682,7 +750,7 @@ impl Attempt {
             return false;
         }
         self.evidence_cursor = Some(format!("desktop-later:{started_at}:{}", next.old_turn));
-        self.new_input = true;
+        self.new_input = false;
         self.move_to(State::Superseded);
         true
     }
@@ -750,6 +818,10 @@ impl Attempt {
     /// without evidence. Later revisions on the unproven fallback are still
     /// counted so that a new lookup of the original request can be recorded.
     pub(crate) fn replay_reconciliation(&mut self, previous: &Self) {
+        // Older journals only timestamped the Accepted event itself.
+        if matches!(self.admission, Some(Admission::Accepted { .. })) {
+            self.accepted_at = Some(previous.accepted_at.unwrap_or(self.updated_at));
+        }
         let same_call = self.request == previous.request && self.action == previous.action;
         let accepted = matches!(previous.admission, Some(Admission::Accepted { .. }));
         let bound_rejection = self
@@ -768,7 +840,7 @@ impl Attempt {
                     Some(Admission::Accepted { request, operation, .. })
                         if request == &previous.request.request && !operation.is_empty())
                         }
-                        State::Superseded if !accepted => {
+                        State::Superseded if !accepted || self.desktop_later() => {
                             // An ambiguous call can never fall back to Ready via this path.
                             let proof = self
                                 .evidence_cursor
@@ -778,7 +850,8 @@ impl Attempt {
                             proof.is_some_and(|(at, turn)| {
                                 let mut next = previous.action.cut.clone();
                                 next.old_turn = turn.to_owned();
-                                self.new_input
+                                // v1 marked this same evidence as new_input.
+                                self.desktop_later()
                                     && self.successor.is_none()
                                     && self.admission == previous.admission
                                     && previous
@@ -792,6 +865,25 @@ impl Attempt {
                         | State::Cancelled => accepted && self.admission == previous.admission,
                         _ => false,
                     }
+            }
+            _ if self.desktop_timeout_pending() => {
+                let mut expected = previous.clone();
+                expected.desktop_read_timeout(self.timeout_revision.as_deref().unwrap_or_default())
+                    && {
+                        expected.updated_at = self.updated_at;
+                        expected == *self
+                    }
+            }
+            State::Ready if previous.desktop_timeout_pending() && self.state == State::Reserved => {
+                let mut expected = previous.clone();
+                expected.retry_desktop(
+                    previous.timeout_revision.as_deref().unwrap_or_default(),
+                    &self.runtime_generation,
+                    self.updated_at,
+                ) && {
+                    expected.updated_at = self.updated_at;
+                    expected == *self
+                }
             }
             State::Dispatching
                 if self.state == State::Ready
@@ -899,6 +991,23 @@ impl Attempt {
             ),
             ("evidence_cursor", optional_text(&self.evidence_cursor)),
             ("new_input", Json::Bool(self.new_input)),
+            (
+                "accepted_at",
+                self.accepted_at.map_or(Json::Null, Json::Int),
+            ),
+            ("timeout_revision", optional_text(&self.timeout_revision)),
+            (
+                "reason",
+                if self.desktop_later() {
+                    "desktop_later".into()
+                } else if self.timeout_revision.is_some() {
+                    "desktop_read_timeout".into()
+                } else if self.new_input {
+                    "new_input".into()
+                } else {
+                    Json::Null
+                },
+            ),
             ("host_request", optional_text(&self.host_request)),
             (
                 "dispatched_at",
@@ -985,6 +1094,8 @@ impl Attempt {
             successor: string("successor"),
             resumed_generation: string("resumed_generation"),
             evidence_cursor: string("evidence_cursor"),
+            accepted_at: value.int_at("accepted_at"),
+            timeout_revision: string("timeout_revision"),
             new_input: value.bool_at("new_input").unwrap_or(false),
             host_request: string("host_request"),
             dispatched_at: value.int_at("dispatched_at"),

@@ -2444,6 +2444,9 @@ impl OrcaRead {
             }
         }
         let switches = SwitchFact::from_switches(&store.data);
+        if details && !blocked {
+            crate::desktop_resume::decision::append_skipped_details(&store, &switches, &mut rows);
+        }
         Ok((rows, switches, blocked))
     }
 
@@ -3087,6 +3090,18 @@ impl OrcaRead {
         store
             .transaction(now, |store| {
                 store.data.set("history", Json::Array(Vec::new()));
+                if let Some(events) = store
+                    .data
+                    .get_mut("local_decisions")
+                    .and_then(Json::as_array_mut)
+                {
+                    for event in events
+                        .iter_mut()
+                        .filter(|e| e.str_at("result") == Some("skipped"))
+                    {
+                        event.set("hidden", true.into());
+                    }
+                }
                 store.hide_finished_attempts();
                 if let Some(entries) = store.data.get_mut("work").and_then(Json::as_object_mut) {
                     for (_, row) in entries.iter_mut() {

@@ -166,7 +166,7 @@ fn maintenance_start(args: &[String]) -> std::io::Result<i32> {
     )?;
     lifecycle::set_app_user_model_id();
     nx_desktop::shell::set_process_dpi_awareness();
-    let mut port = lifecycle::Win32SingleInstance::new();
+    let mut port = lifecycle::Win32SingleInstance::for_root(root);
     let mut clock = lifecycle::SystemRetryClock::default();
     let lifecycle::AcquireOutcome::Acquired { handle, .. } = lifecycle::acquire_single_instance(
         &mut port,
@@ -235,7 +235,18 @@ fn run(args: &[String]) -> i32 {
                 Ok(true) => {}
                 Ok(false) => return 0,
                 Err(_) => {
-                    eprintln!("nx 更新恢复未完成，请使用已验证的安装包修复。");
+                    let message = "更新恢复未完成，请重新下载并运行安装包修复。";
+                    #[cfg(windows)]
+                    unsafe {
+                        let text: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
+                        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                            std::ptr::null_mut(),
+                            text.as_ptr(),
+                            windows_sys::w!("nx"),
+                            0x10,
+                        );
+                    }
+                    eprintln!("{message}");
                     return 1;
                 }
             }
@@ -247,7 +258,7 @@ fn run(args: &[String]) -> i32 {
     nx_desktop::shell::set_process_dpi_awareness();
 
     if options.once {
-        let mut port = lifecycle::Win32SingleInstance::new();
+        let mut port = lifecycle::Win32SingleInstance::for_root(&root);
         let mut clock = lifecycle::SystemRetryClock::default();
         let identity = lifecycle::SystemFileIdentity;
         let outcome = lifecycle::run_once(
@@ -279,7 +290,7 @@ fn run(args: &[String]) -> i32 {
         StartupRoute::Redirect { executable } => return launch_redirect(executable, args),
         StartupRoute::SetupRequired { mode, .. } | StartupRoute::Launch { mode } => mode.clone(),
     };
-    let mut port = lifecycle::Win32SingleInstance::new();
+    let mut port = lifecycle::Win32SingleInstance::for_root(&root);
     let mut clock = lifecycle::SystemRetryClock::default();
     match lifecycle::acquire_single_instance(&mut port, &mut clock, &options) {
         Ok(lifecycle::AcquireOutcome::Busy { .. }) => {

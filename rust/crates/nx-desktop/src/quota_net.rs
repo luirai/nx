@@ -2,7 +2,6 @@
 //! query policy, in-flight coalescing and the native WinHTTP port.
 
 pub(crate) mod update;
-pub(crate) use update::update_get;
 use crate::assets::PRODUCT_VERSION;
 use crate::login::{CancelFlag, CandidateVerifier};
 use crate::ports::{Clock, HttpPort, HttpRequest, HttpResponse, PortError};
@@ -18,6 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
+pub(crate) use update::update_get;
 
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api";
 pub const PRIMARY_ENDPOINT: &str = "/wham/usage";
@@ -388,7 +388,7 @@ pub struct QuotaNet<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> {
     state: &'a QuotaState,
     context: Option<RefreshContext>,
     foreground_slot: Option<usize>,
-    usage_slot: Option<usize>,
+    flight_slot: Option<usize>,
 }
 
 impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
@@ -399,12 +399,17 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             state,
             context: None,
             foreground_slot: None,
-            usage_slot: None,
+            flight_slot: None,
         }
     }
 
     pub(crate) fn scheduled(mut self, context: RefreshContext) -> Self {
         self.context = Some(context);
+        self
+    }
+
+    pub(crate) fn scheduled_slot(mut self, slot: usize) -> Self {
+        self.flight_slot = Some(slot);
         self
     }
 
@@ -415,7 +420,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
 
     #[cfg(windows)]
     pub(crate) fn usage_slot(mut self, slot: usize) -> Self {
-        self.usage_slot = Some(Tier::ALL.len() + slot);
+        self.flight_slot = Some(Tier::ALL.len() + slot);
         self
     }
 
@@ -678,6 +683,14 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let timeout_ms = self
             .context
             .map_or(timeout_ms, |_| timeout_ms.min(QUOTA_BUDGET_MS));
+        let timeout_ms = if self
+            .context
+            .is_some_and(|ctx| ctx.trigger == "relay_preflight" && ctx.tier == Tier::NextUp)
+        {
+            timeout_ms.min(5000)
+        } else {
+            timeout_ms
+        };
         let deadline_ms = self.clock.monotonic_ms().saturating_add(timeout_ms);
         let mut identity_verified = false;
         let mut quota_round = None;
@@ -689,7 +702,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 path: path.clone(),
             };
             let slot = self
-                .usage_slot
+                .flight_slot
                 .or(self.foreground_slot)
                 .unwrap_or_else(|| tier.index());
             let (raw, _shared) = self.run_flight(&flight_key, slot, deadline_ms, cancel, || {
@@ -1258,12 +1271,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
             body,
         };
-        // A failed or interrupted exchange may have consumed the old grant.
-        // Other paths may reuse it only after a verified exchange leaves it current.
-        spent.insert(grant.clone());
-        let response = self
-            .send_request(&request, RENEWAL_PHASE, deadline_ms)
-            .map_err(renewal_failure)?;
+
+        let response = self.send_request(&request, RENEWAL_PHASE, deadline_ms)?;
         if response.status == 400 && response.body.len() <= 16 * 1024 {
             let rejected = Json::parse_bytes(&response.body).ok().is_some_and(|body| {
                 let code = body
@@ -1280,6 +1289,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 )
             });
             if rejected {
+                spent.insert(grant);
                 return Err(failure("reauth_required"));
             }
         }
@@ -1288,6 +1298,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let rotated_grant = issued
             .str_at("refresh_token")
             .is_some_and(|next| next != token && !next.trim().is_empty());
+        if rotated_grant {
+            spent.insert(grant.clone());
+        }
         let access = issued
             .str_at("access_token")
             .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic()))
@@ -1478,6 +1491,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             );
             let delay = 700 + nx_providers::refresh_schedule::spread(&round, 601);
             if self.context.is_none()
+                || self
+                    .context
+                    .is_some_and(|ctx| ctx.trigger == "relay_preflight" && ctx.tier == Tier::NextUp)
                 || attempt == 2
                 || !retryable_primary(&failure)
                 || self.clock.monotonic_ms().saturating_add(delay + 1) >= deadline_ms
@@ -1761,6 +1777,33 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         raw: &[u8],
         cancel: &CancelFlag,
     ) -> Json {
+        self.verify_with_timeout(
+            email,
+            expected_id,
+            raw,
+            cancel,
+            query_timeout(&self.state.store),
+        )
+    }
+
+    pub(crate) fn verify_rotation(&self, email: &str, expected_id: &str, raw: &[u8]) -> Json {
+        self.verify_with_timeout(
+            email,
+            expected_id,
+            raw,
+            &CancelFlag::new(),
+            query_timeout(&self.state.store).min(3.0),
+        )
+    }
+
+    fn verify_with_timeout(
+        &self,
+        email: &str,
+        expected_id: &str,
+        raw: &[u8],
+        cancel: &CancelFlag,
+        timeout_seconds: f64,
+    ) -> Json {
         let now_i = self.clock.now_unix();
         let Ok((who, workspace)) = strict_login_identity(raw) else {
             return candidate_failure("identity_mismatch", None);
@@ -1777,7 +1820,6 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         if cancel.is_cancelled() {
             return candidate_failure("cancelled", None);
         }
-        let timeout_seconds = query_timeout(&self.state.store);
         let deadline_ms = self
             .clock
             .monotonic_ms()

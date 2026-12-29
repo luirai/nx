@@ -87,6 +87,10 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
     let state = attempt.presentation_state();
     let (legacy_state, note) = match state {
         State::Detected | State::Waiting => ("queued", "等待可用宿主"),
+        State::Ready if attempt.desktop_timeout_pending() => ("queued", "桌面校验超时，尚未发送"),
+        State::Cancelled if attempt.desktop_timeout_exhausted() => {
+            ("skipped", "桌面校验超时，尚未发送")
+        }
         State::Ready | State::Reserved => ("queued", "等待接续"),
         State::Delegated => ("delegated", DELEGATED_NOTE),
         State::AwaitingStart
@@ -112,6 +116,15 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         State::Finished => ("done", "新回合已完成"),
         State::TurnFailed => ("failed", "新回合启动后失败"),
         State::SameTurnResumed => ("done", "原回合已恢复"),
+        State::Superseded
+            if attempt.desktop_later()
+                && matches!(
+                    attempt.admission(),
+                    Some(crate::machine::Admission::Accepted { .. })
+                ) =>
+        {
+            ("superseded", "此前已受理，后续回合已结束该次跟踪")
+        }
         State::Superseded
             if matches!(
                 attempt.admission(),
@@ -148,6 +161,13 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         ("note", Json::from(note)),
         ("updated_at", Json::Int(attempt.updated_at())),
     ]);
+    if attempt.desktop_later() {
+        row.set("closed_at", Json::Int(attempt.updated_at()));
+        if let Some(at) = attempt.accepted_at {
+            row.set("accepted_at", Json::Int(at));
+            row.set("updated_at", Json::Int(at));
+        }
+    }
     if let Some(operation) = &attempt.action().expected.switch_operation {
         row.set("operation_id", Json::from(operation));
     }
@@ -256,6 +276,17 @@ pub fn display_item(
         ("intended_target", intended_target),
         ("verified_account", verified_account),
     ]);
+    if let Some(cut) = row.str_at("audit_cut") {
+        item.set("title", format!("桌面任务 · {cut}").into());
+        item.set("open_target", Json::Null);
+    }
+    if let Some(closed) = row.int_at("closed_at") {
+        item.set("closed_at", Json::Int(closed));
+        item.set("status_label", "已结案".into());
+        if let Some(at) = row.int_at("accepted_at") {
+            item.set("accepted_at", Json::Int(at));
+        }
+    }
     if let Some(state) = row.str_at("continuation_state") {
         item.set("continuation_state", Json::from(state));
     }

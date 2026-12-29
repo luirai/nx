@@ -1,6 +1,48 @@
 //! Proof needed to retire only the session hold of an older desktop dispatch.
 use super::*;
 
+// A queued projection can outlive a Finished attempt. Require the real
+// successor end, not the time the projection happened to be updated.
+pub(super) fn finished_before(old: &Attempt, row: &Json) -> bool {
+    let target = &old.action().cut.target;
+    let Some(turn) = old.successor() else {
+        return false;
+    };
+    if old.state() != State::Finished
+        || old.holds_session()
+        || !matches!(old.admission(),Some(Admission::Accepted{operation,..}) if operation==turn)
+        || target.host != Host::ChatGptDesktop
+        || target.execution_host != "local"
+        || target.session != target.provider_thread
+        || row.str_at("thread_id") != Some(&target.provider_thread)
+        || row.str_at("desktop_cwd") != Some(&target.workspace)
+        || row.str_at("desktop_rollout") != Some(&target.epoch)
+        || row.str_at("failure_kind") != Some("usage_limit")
+        || row.str_at("desktop_writer_sha").and_then(digest).is_none()
+        || independently_captured(row, "desktop", old.dispatched_at()).is_none()
+    {
+        return false;
+    }
+    let home = Path::new(&target.profile);
+    let Some(history) = database(home, "thread_history_") else {
+        return false;
+    };
+    let Ok(rows)=Winsqlite3::system().query(&history,
+        "SELECT status,started_at,completed_at,root_turn_id FROM thread_turns WHERE thread_id=?1 AND turn_id=?2 LIMIT 2",
+        &[text(&target.provider_thread),text(turn)]) else {return false;};
+    let [previous] = rows.as_slice() else {
+        return false;
+    };
+    previous.str("status") == Some("completed")
+        && previous.str("root_turn_id").is_none_or(|root| root == turn)
+        && previous
+            .int("started_at")
+            .zip(previous.int("completed_at"))
+            .is_some_and(|(start, end)| {
+                start >= old.dispatched_at() && end >= start && row.int_at("started_at") > Some(end)
+            })
+}
+
 // Never use an inferred v1 source to credit a successful start. Here the
 // independently captured, failed submission is the authority for a NEW cut.
 pub(super) fn verify(
@@ -29,9 +71,12 @@ pub(super) fn verify(
     let later = operation != Some(turn.as_str());
     let eligible = if later {
         // The second arm is the post-reservation recheck of this same cut.
-        old.successor().is_none()
-            && (old.state() == State::Reconciling
-                || (old.state() == State::Superseded && ledger.consumed(row)))
+        (old.successor().is_none()
+            && (old.state() == State::Reconciling || (old.desktop_later() && ledger.consumed(row))))
+            || (finished_before(old, row)
+                && ledger
+                    .session_conflicts(cut)
+                    .all(|a| a.action().cut == *cut))
     } else {
         old.successor() == Some(turn)
             || (old.successor().is_none()

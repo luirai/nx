@@ -5,7 +5,7 @@ use install::{active, load, persist, require};
 use serde::{Deserialize, Serialize};
 use transaction::{Journal, Phase};
 
-const BUDGET: Duration = Duration::from_secs(15);
+const BUDGET: Duration = Duration::from_secs(40);
 const SURVIVE: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -139,7 +139,10 @@ impl Probe {
         require(safe(&path)? == root.join(&j.next.name))?;
         let ack = ack_path(root, j);
         while !ack.try_exists()? {
-            require(self.child.alive()? && Instant::now() + SURVIVE < self.deadline)?;
+            if Instant::now() + SURVIVE >= self.deadline {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            require(self.child.alive()?)?;
             std::thread::sleep(POLL);
         }
         let value: Ack = load(&ack)?;
@@ -155,9 +158,16 @@ impl Probe {
         }
     }
     pub fn check(&mut self) -> Result<()> {
-        require(self.child.alive()? && Instant::now() < self.deadline)?;
-        windows::check_window(self.hwnd, self.child.id(), self.deadline)?;
-        require(self.child.alive()? && Instant::now() < self.deadline)
+        if Instant::now() >= self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        require(self.child.alive()?)?;
+        let checked = windows::check_window(self.hwnd, self.child.id(), self.deadline);
+        if Instant::now() >= self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        checked?;
+        require(self.child.alive()?)
     }
     pub fn stop(&mut self) -> Result<()> {
         maintenance::stop(&mut self.child)
@@ -212,4 +222,9 @@ pub(super) fn test_proof(j: &Journal) {
     ] {
         assert!(!invalid.valid(j, 91, 123))
     }
+}
+
+#[test]
+fn reliability_health_budget() {
+    assert!(BUDGET >= Duration::from_secs(40));
 }

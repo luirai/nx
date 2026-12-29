@@ -130,6 +130,7 @@ fn send_properties(doc: &mut Json) -> &mut Json {
 }
 
 struct Pipe<'a> {
+    unlocked: Option<&'a Store>,
     schema: Schema,
     calls: &'a std::sync::atomic::AtomicUsize,
     mode: &'a str,
@@ -138,6 +139,14 @@ struct Pipe<'a> {
 }
 impl Bridge for Pipe<'_> {
     fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+        if let Some(store) = self.unlocked {
+            let _account = nx_vault::exclusive_store_lock(store.snapshots_dir())
+                .expect("store lock held across pipe I/O");
+            let _settings = nx_vault::exclusive_file_lock(
+                &store.state_path().with_extension("mobile-settings.lock"),
+            )
+            .expect("settings lock held across pipe I/O");
+        }
         if method == "tools/list" {
             let mut doc = self.schema.catalog();
             if self.mode == "unsupported" {
@@ -215,6 +224,42 @@ impl Bridge for Pipe<'_> {
     }
 }
 
+struct TimedPipe<'a> {
+    inner: Pipe<'a>,
+    reads: usize,
+    timeout: bool,
+    lost: bool,
+    budgets: usize,
+}
+impl Bridge for TimedPipe<'_> {
+    fn set_deadline(&mut self, until: Instant) {
+        let remaining = until.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(4) && remaining <= Duration::from_secs(5));
+        self.budgets += 1;
+    }
+    fn failure(&self) -> &'static str {
+        "timeout"
+    }
+    fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+        if params.str_at("tool") == Some("read_thread") {
+            self.reads += 1;
+            assert_eq!(self.budgets, self.reads + 1);
+            if self.reads == 3 && self.timeout {
+                return None;
+            }
+        }
+        let send = params.str_at("tool") == Some("send_message_to_thread");
+        let result = self.inner.request(method, params);
+        if send {
+            assert_eq!(self.budgets, 5);
+            if self.lost {
+                return None;
+            }
+        }
+        result
+    }
+}
+
 fn auth(store: &Store, key: &str, at: i64) -> CredentialFacts {
     let claims = nx_vault::base64::encode_url_nopad(
         format!(r#"{{"email":"{key}@example.invalid","sub":"{key}"}}"#).as_bytes(),
@@ -247,14 +292,18 @@ fn commit(
             &CommitInput {
                 origin: prior.email.as_deref().unwrap(),
                 target: live.email.as_deref().unwrap(),
-                source,
+                source: match source {
+                    "manual-recovery" => "relay",
+                    "balance" => "auto",
+                    other => other,
+                },
                 before_auth_sha: &prior.digest,
                 expected_content_sha: Some(&live.content),
                 live: Some(&live),
                 wanted_account_key: live.account_key.as_deref(),
                 events: Some(&[]),
                 source_events: None,
-                balance: false,
+                balance: source == "balance",
                 switch_started_at: Some((at - 3) as f64),
                 enabled: true,
                 operation_id: source,
@@ -355,8 +404,34 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         cancelled: &cancelled,
         fact: &first,
     };
+    if mode == "budgets" {
+        let mut ledger = open();
+        // A slow discovery returning at its deadline cannot charge the next row.
+        let mut first_deadline = None;
+        for id in [ID, SOURCE] {
+            let row = Json::object([("thread_id", id.into()), ("turn_id", A.into())]);
+            let outcome = ctx.connect::<Pipe>(&mut ledger, &row, BASE + 37, |until| {
+                if let Some(previous) = first_deadline {
+                    assert!(until > previous);
+                    assert!(until.duration_since(Instant::now()) > Duration::from_secs(4));
+                } else {
+                    first_deadline = Some(until);
+                    std::thread::sleep(Duration::from_millis(15));
+                    clock.set(BASE + 42);
+                }
+                Err("timeout")
+            });
+            assert_eq!(outcome, wait("timeout"));
+        }
+        clock.set(BASE + 299);
+        assert!(ctx.deadline().unwrap().duration_since(Instant::now()) <= Duration::from_secs(1));
+        clock.set(BASE + 300);
+        assert_eq!(ctx.deadline(), Err(skip("expired")));
+        return;
+    }
     let first_calls = std::sync::atomic::AtomicUsize::new(0);
     let mut pipe = Pipe {
+        unlocked: Some(&store),
         schema: first_host,
         calls: &first_calls,
         mode: if mode.starts_with("later_") {
@@ -500,13 +575,22 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         review(START + 23);
         assert_eq!(attempt().successor(), (!legacy).then_some(accepted));
     }
-    if later || mode == "reconcile" {
+    let finished = mode.starts_with("later_finished");
+    let meai = mode.starts_with("later_finished_meai");
+    let recovery = mode.starts_with("later_finished_recover");
+    if finished {
+        review(START + 23);
+        assert_eq!(attempt().state(), State::Started);
+        sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='completed',completed_at={} WHERE turn_id='{PRIOR}'",BASE+80));
+        review(BASE + 81);
+        assert_eq!(attempt().state(), State::Finished);
+    } else if later || mode == "reconcile" {
         review(BASE + 301);
         assert_eq!(attempt().state(), State::Reconciling);
     }
     if later {
         // Reopen a v1 cursor after timeout. A different user turn fails an hour later.
-        if mode == "later_generation" {
+        if mode == "later_generation" || meai || recovery {
             let prior = credential_facts(store.auth_path()).unwrap();
             commit(
                 &store,
@@ -518,13 +602,30 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                 &CaptureAudit::default(),
             );
         }
-        if mode != "later_active" {
-            let completed = if mode == "later_overlap" {
+        if mode == "later_finished_active" {
+            sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='inProgress',completed_at=NULL WHERE turn_id='{PRIOR}'"));
+        } else if mode != "later_active" {
+            let completed = if mode == "later_overlap" || mode == "later_finished_overlap" {
                 BASE + 3600
             } else {
                 BASE + 350
             };
             sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='completed',completed_at={completed} WHERE turn_id='{PRIOR}'"));
+        }
+        if meai || recovery {
+            sql(
+                &home,
+                HISTORY,
+                &format!(
+                    "INSERT INTO thread_turns VALUES
+                ('{ID}','{SOURCE}',3987,{},{},'{SOURCE}','failed',NULL,NULL),
+                ('{ID}','{C}',3989,{},{},'{C}','completed',NULL,NULL)",
+                    BASE + 400,
+                    BASE + 510,
+                    BASE + 700,
+                    BASE + 800
+                ),
+            );
         }
         sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{B}',3992,{},NULL,'{B}','inProgress',NULL,NULL)",BASE+3600));
         writer(&home, B, BASE + 3601, 42);
@@ -535,6 +636,15 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         );
     }
     let end = if later { BASE + 3641 } else { END };
+    if meai || recovery {
+        for i in 0..3 {
+            let child = format!("ffff000{i}-1234-4567-8abc-000000000001");
+            sql(&home,"state_5.sqlite",&format!("INSERT INTO threads VALUES('{child}','','',0,NULL,NULL,NULL,'subagent','vscode')"));
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{child}','{child}',4000,{}, {end},'{B}','failed',NULL,NULL)",BASE+3601));
+        }
+        log+=&format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{B}","item":{{"type":"UserMessage"}}}}}}
+"#).repeat(2);
+    }
     log += &filler.repeat(58);
     log += r#"{"type":"event_msg","payload":{"type":"task_complete","duration_ms":1835530,"error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
     log += "\n";
@@ -562,12 +672,31 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert!(captured.is_empty())
     }
     let pre = attempt();
+    if recovery {
+        // The failed automatic restart has no commit. Only the sealed
+        // pre-stop snapshot survives for a same-target manual recovery.
+        let pending = store.data_dir().join("pending-desktop-turns.json");
+        let recipient = message_sha("one");
+        pending_turn::save(&pending, &captured, &recipient, end + 1).unwrap();
+        captured.clear();
+        audit.events.retain(|(_, reason)| *reason != "captured");
+        audit.add(ID, B, "owner_unverified");
+        pending_turn::recover(
+            &pending,
+            &home,
+            &mut captured,
+            &prior.digest,
+            &recipient,
+            end + 3,
+        );
+        assert_eq!(captured.len(), 1);
+    }
     if matches!(mode, "occupied" | "superseded") {
         exec::change(&mut open(), &pre, end + 1, |a| a.close_shared(B))
             .unwrap()
             .unwrap();
     }
-    if mode == "occupied" {
+    if matches!(mode, "occupied" | "later_finished_occupied") {
         let mut claim = captured[0].clone();
         assert!(open()
             .append(
@@ -590,7 +719,17 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             })
             .unwrap();
     }
-    if mode == "generation" {
+    match mode {
+        "later_finished_owner" => {
+            captured[0].remove("desktop_writer_sha");
+        }
+        "later_finished_target" => {
+            captured[0].set("desktop_cwd", home.join("other").to_str().unwrap().into())
+        }
+        "later_finished_host" => captured[0].set("route", "cli".into()),
+        _ => {}
+    }
+    if matches!(mode, "generation" | "later_finished_generation") {
         captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1))
     }
     let second = commit(
@@ -598,16 +737,71 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         &prior,
         &captured,
         end + 4,
-        "auto-limit",
+        if recovery {
+            "manual-recovery"
+        } else {
+            "auto-limit"
+        },
         "one",
         &audit,
     );
+    if meai || recovery {
+        assert_eq!(
+            open()
+                .data
+                .get("local_decisions")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e.str_at("reason") == Some("latest_unavailable"))
+                .count(),
+            3
+        );
+        if meai {
+            open()
+                .transaction((end + 8) as f64, |l| {
+                    let work = l.data.get_mut("work").unwrap();
+                    for i in 0..4 {
+                        let thread = format!("abcd000{i}-1234-4567-8abc-000000000000");
+                        work.set(
+                            &thread,
+                            Json::object([
+                                ("thread_id", thread.as_str().into()),
+                                ("turn_id", thread.as_str().into()),
+                                ("route", "orca".into()),
+                                ("state", "delegated".into()),
+                                ("reason", "owned_by_orca_native".into()),
+                                ("operation_id", second.operation_id.as_str().into()),
+                            ]),
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
     let human = format!(
         r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{C}"}}}}
 {{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"other"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{C}","content_item_kinds":["user.text"]}}}}}}
 {{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{C}","item":{{"type":"UserMessage"}}}}}}
 "#
     );
+    if finished
+        && !meai
+        && !recovery
+        && !matches!(
+            mode,
+            "later_finished" | "later_finished_cancel" | "later_finished_generation"
+        )
+    {
+        assert_eq!(open().work_rows()[0].str_at("turn_id"), Some(A), "{mode}");
+        assert_eq!(attempt().state(), State::Finished);
+        return;
+    }
+    if mode == "later_finished_cancel" {
+        cancelled.store(true, Ordering::Release);
+    }
     if mode == "later_expired" {
         assert_eq!(open().work_rows()[0].str_at("turn_id"), Some(B));
         assert_eq!(exec::expire_local(store.data_dir(), end + 310).unwrap(), 0);
@@ -644,6 +838,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         clock.set(at);
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let mut pipe = Pipe {
+            unlocked: None,
             schema: second_host,
             calls: &calls,
             mode,
@@ -668,7 +863,175 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         return;
     }
     let mut at = end + 9;
+    if mode.starts_with("later_timeout") || mode == "later_ack_lost" {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let connections = std::sync::atomic::AtomicUsize::new(0);
+        let run = |timeout: bool, barrier: Option<&std::sync::Barrier>| {
+            let local = OrcaRead::with_root(f.folder.join("orca"));
+            poll_with(
+                &store,
+                &local,
+                &settings,
+                &cancelled,
+                &clock,
+                |_, _, _, _| Ok(()),
+                |ctx, l, row, now| {
+                    ctx.connect(l, row, now, |_| {
+                        let index = connections.fetch_add(1, Ordering::SeqCst);
+                        if index < 3 {
+                            return Err("timeout");
+                        }
+                        if let Some(barrier) = barrier {
+                            barrier.wait();
+                        }
+                        // Probing for an unlocked store is meaningful only without
+                        // a competing poller legitimately taking that same lock.
+                        Ok((
+                            TimedPipe {
+                                inner: Pipe {
+                                    unlocked: barrier.is_none().then_some(&store),
+                                    schema: second_host,
+                                    calls: &calls,
+                                    mode,
+                                    turn: B,
+                                    sends: 0,
+                                },
+                                reads: 0,
+                                timeout,
+                                lost: mode == "later_ack_lost",
+                                budgets: 0,
+                            },
+                            format!("pipe-{index}"),
+                        ))
+                    })
+                },
+            )
+        };
+        let current = || {
+            open()
+                .attempts()
+                .find(|a| a.action().cut.old_turn == B)
+                .unwrap()
+                .clone()
+        };
+        for tick in 0..3 {
+            clock.set(at + tick);
+            run(true, None);
+            assert_eq!(open().attempts().count(), 1);
+        }
+        clock.set(at + 3);
+        run(mode != "later_ack_lost", None);
+        assert!(attempt().desktop_later());
+        let a = nx_continuation::presenter::attempt_row(&attempt());
+        assert_eq!(a.str_at("note"), Some("此前已受理，后续回合已结束该次跟踪"));
+        assert_eq!(a.int_at("accepted_at"), Some(BASE + 37));
+        assert_eq!(a.int_at("closed_at"), Some(at + 3));
+        let proof = current();
+        if mode == "later_ack_lost" {
+            assert_eq!(proof.state(), State::Reconciling);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(proof.admission(), Some(&Admission::NotInvoked));
+            assert!(proof.desktop_timeout_pending());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            run(false, None);
+            assert_eq!(connections.load(Ordering::SeqCst), 4);
+            clock.set(at + 5);
+            match mode {
+                "later_timeout_all" => {
+                    run(true, None);
+                    clock.set(at + 8);
+                    run(true, None);
+                    assert_eq!(connections.load(Ordering::SeqCst), 6);
+                }
+                "later_timeout_expired" => {
+                    clock.set(end + 305);
+                    exec::expire_local(store.data_dir(), end + 305).unwrap();
+                }
+                "later_timeout_cancel" => cancelled.store(true, Ordering::Release),
+                "later_timeout_generation" => {
+                    auth(&store, "three", at + 4);
+                }
+                "later_timeout_writer" => writer(&home, B, end - 1, 43),
+                "later_timeout_input" => {
+                    fs::write(&path, format!("{log}{human}")).unwrap();
+                }
+                "later_timeout_race" => {
+                    let gate = std::sync::Barrier::new(2);
+                    std::thread::scope(|scope| {
+                        let other = scope.spawn(|| run(false, Some(&gate)));
+                        run(false, Some(&gate));
+                        other.join().unwrap();
+                    });
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                }
+                "later_timeout_retry" => {
+                    run(false, None);
+                }
+                _ => panic!(),
+            }
+        }
+        run(false, None);
+        run(false, None);
+        assert_eq!(current().request().operation, proof.request().operation);
+        assert_eq!(current().request().request, proof.request().request);
+        let success = matches!(mode, "later_timeout_retry" | "later_timeout_race");
+        if success {
+            assert_eq!(current().state(), State::AwaitingStart);
+            assert_ne!(current().runtime_generation(), proof.runtime_generation());
+        } else if mode != "later_ack_lost" {
+            assert_eq!(current().state(), State::Cancelled, "{mode}");
+            if matches!(mode, "later_timeout_all" | "later_timeout_expired") {
+                assert_eq!(
+                    nx_continuation::presenter::attempt_row(&current()).str_at("note"),
+                    Some("桌面校验超时，尚未发送")
+                );
+            }
+        }
+        clock.set(end + 305);
+        run(false, None);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(success || mode == "later_ack_lost")
+        );
+        let timing = fs::read_to_string(store.data_dir().join("switch-timing.jsonl")).unwrap();
+        assert!(![ID, B, SOURCE, "继续", "pipe-3"]
+            .iter()
+            .any(|s| timing.contains(s)));
+        assert!(timing.contains("desktop_discovery") && timing.contains("desktop_read_final"));
+        let events = timing
+            .lines()
+            .map(|s| Json::parse(s).unwrap())
+            .filter(|e| e.str_at("turn") == Some(&message_sha(B)[..12]))
+            .collect::<Vec<_>>();
+        let sent = events
+            .iter()
+            .filter(|e| e.bool_at("invoked") == Some(true))
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), usize::from(success || mode == "later_ack_lost"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.str_at("stage") == Some("desktop_discovery")
+                    && e.str_at("reason") == Some("timeout"))
+                .count(),
+            3
+        );
+        if mode == "later_ack_lost" {
+            assert_eq!(sent[0].str_at("reason"), Some("timeout"));
+            assert_eq!(sent[0].bool_at("receipt"), Some(false));
+        }
+        return;
+    }
     let reject = match mode {
+        "later_finished_meai" | "later_finished_recover" => None,
+        "later_finished_meai_input" | "later_finished_recover_input" => {
+            log += &human;
+            Some("rollout_changed")
+        }
+        "later_finished" => None,
+        "later_finished_generation" => Some("generation_changed"),
+        "later_finished_cancel" => Some("cancelled"),
         "after_begin_expired" => Some("expired"),
         "after_begin_changed" => Some("turn_changed"),
         "after_begin_input" => Some("competing_input"),
@@ -806,8 +1169,13 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     let second_calls = std::sync::atomic::AtomicUsize::new(0);
     let dispatch = |barrier: Option<&std::sync::Barrier>| {
         let mut l = open();
-        let row = l.work_rows().remove(0);
+        let row = l
+            .work_rows()
+            .into_iter()
+            .find(|r| r.str_at("thread_id") == Some(ID))
+            .unwrap();
         let mut pipe = Pipe {
+            unlocked: None,
             schema: second_host,
             calls: &second_calls,
             mode,
@@ -848,6 +1216,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     };
     for _ in 0..2 {
         let mut retry = Pipe {
+            unlocked: None,
             schema: second_host,
             calls: &second_calls,
             mode,
@@ -867,6 +1236,20 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     }
     let l = open();
     let decisions = l.data.get("local_decisions").unwrap().as_array().unwrap();
+    if meai || recovery {
+        assert_eq!(attempt(), pre);
+        assert_eq!(
+            l.work_rows()
+                .iter()
+                .filter(|r| r.str_at("state") == Some("delegated"))
+                .count(),
+            if meai { 4 } else { 0 }
+        );
+        let mut details = l.work_rows();
+        let count = details.len();
+        decision::append_skipped_details(&l, &SwitchFact::from_switches(&l.data), &mut details);
+        assert_eq!(details.len(), count);
+    }
     let recorded = |phase: &str, reason: &str| {
         decisions.iter().any(|e| {
             e.str_at("turn") == Some(&B[..13])
@@ -875,7 +1258,9 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         })
     };
     if let Some(reason) = reject {
-        if later {
+        if finished {
+            assert_eq!(attempt().state(), State::Finished);
+        } else if later {
             assert_eq!(attempt().state(), State::Reconciling);
             assert!(recorded("bind", "verify_predecessor"));
         }
@@ -909,7 +1294,9 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         }
         return;
     }
-    if later {
+    if finished {
+        assert_eq!(attempt().state(), State::Finished);
+    } else if later {
         assert!(!recorded("bind", "work_conflict"));
         assert_eq!(attempt().state(), State::Superseded);
         assert_eq!(attempt().presentation_state(), State::Superseded);
@@ -918,7 +1305,14 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     }
     assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
     assert_eq!(second_calls.load(Ordering::SeqCst), 1);
-    assert!(recorded("capture", "owner_verified"));
+    assert!(recorded(
+        "capture",
+        if recovery {
+            "owner_unverified"
+        } else {
+            "owner_verified"
+        }
+    ));
     assert!(recorded("bind", "verify_predecessor"));
     let old_state = if mode == "superseded" {
         State::Superseded
@@ -933,10 +1327,115 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     assert!(recorded("dispatch", "turn_claimed"));
     assert_eq!(open().attempts().count(), 2);
     assert!(open().consumed(&old) && open().consumed(&captured[0]));
+    if recovery {
+        let prior = credential_facts(store.auth_path()).unwrap();
+        let mut audit = CaptureAudit::default();
+        let rows = capture_audited(
+            false,
+            &store,
+            &Desktop,
+            end + 165,
+            &prior.digest,
+            &mut audit,
+        );
+        assert!(rows.is_empty());
+        assert!(audit
+            .events
+            .iter()
+            .any(|(r, reason)| r.str_at("turn_id") == Some(B) && *reason == "origin_changed"));
+        let balance = commit(&store, &prior, &rows, end + 168, "balance", "two", &audit);
+        assert!(balance.balance);
+        clock.set(end + 175);
+        poll_with(
+            &store,
+            &reader,
+            &settings,
+            &cancelled,
+            &clock,
+            |_, _, _, _| Ok(()),
+            |_, _, _, _| panic!("cross-generation resend"),
+        );
+        let ledger = open();
+        assert_eq!(ledger.attempts().count(), 2);
+        let mut details = ledger.work_rows();
+        decision::append_skipped_details(
+            &ledger,
+            &SwitchFact::from_switches(&ledger.data),
+            &mut details,
+        );
+        assert!(!details.iter().any(|r| r.contains_key("audit_cut")));
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    }
     assert_eq!(
         attempt().successor(),
-        (!legacy && matches!(mode, "verify" | "started")).then_some(B)
+        if finished {
+            Some(PRIOR)
+        } else {
+            (!legacy && matches!(mode, "verify" | "started")).then_some(B)
+        }
     );
+}
+#[test]
+fn native_two_tasks_receive_fresh_bounded_budgets() {
+    replay(false, "budgets");
+}
+#[test]
+fn native_retry_after_three_discovery_timeouts_and_restart() {
+    replay(false, "later_timeout_retry");
+}
+#[test]
+fn native_retry_exhaustion_and_window_expiry() {
+    for mode in ["later_timeout_all", "later_timeout_expired"] {
+        replay(false, mode);
+    }
+}
+#[test]
+fn native_retry_racing_pollers_share_one_proof() {
+    replay(false, "later_timeout_race");
+}
+#[test]
+fn native_retry_does_not_replay_a_lost_receipt() {
+    replay(false, "later_ack_lost");
+}
+#[test]
+fn native_retry_stops_on_input_cancel_generation_or_ownership_change() {
+    for mode in [
+        "later_timeout_input",
+        "later_timeout_cancel",
+        "later_timeout_generation",
+        "later_timeout_writer",
+    ] {
+        replay(false, mode);
+    }
+}
+#[test]
+fn native_finished_meai_across_switches_and_delegates() {
+    replay(false, "later_finished_meai");
+    replay(false, "later_finished_meai_input");
+}
+#[test]
+fn native_finished_recovered_after_rollback_then_balance() {
+    replay(false, "later_finished_recover");
+    replay(false, "later_finished_recover_input");
+}
+#[test]
+fn native_finished_allows_distinct_later_failure_once() {
+    replay(false, "later_finished");
+}
+#[test]
+fn native_finished_rejects_unsafe_replacement() {
+    for mode in [
+        "active",
+        "overlap",
+        "owner",
+        "target",
+        "host",
+        "occupied",
+        "generation",
+        "cancel",
+    ] {
+        replay(false, &format!("later_finished_{mode}"));
+    }
 }
 #[test]
 fn reconciling_does_not_block_later_user_turn() {

@@ -21,6 +21,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
@@ -766,6 +767,11 @@ pub(crate) fn capture_audited(
                 row.set("desktop_parent", Json::from(parent));
             }
             if let Some((cwd, epoch)) = exec::thread_location(home, id) {
+                if !running {
+                    if let Ok(meta) = std::fs::metadata(&epoch) {
+                        row.set("desktop_failure_offset", Json::Int(meta.len() as i64));
+                    }
+                }
                 row.set("desktop_cwd", cwd.into());
                 row.set("desktop_rollout", epoch.into());
             }
@@ -893,7 +899,12 @@ fn replaceable<'a>(
                 return false;
             }
             match attempt.successor() {
-                Some(turn) => row.str_at("turn_id") == Some(turn),
+                Some(turn) => row.str_at("turn_id") == Some(turn)
+                    || (host == Host::ChatGptDesktop
+                        && old.str_at("state")==Some("queued")
+                        && !["pending_receipt","claim","request_id","receipt"].iter()
+                            .any(|k|old.get(k).is_some_and(Json::truthy))
+                        && predecessor::finished_before(attempt,row)) ,
                 None => {
                     let legacy = attempt.state() == State::Superseded
                         && attempt.presentation_state() == State::Reconciling;
@@ -1067,6 +1078,12 @@ fn bind_one(
             if prior.next().is_some() {
                 return skip("ambiguous_predecessor");
             }
+            if a.state() == State::Finished
+                && a.successor() != row.str_at("turn_id")
+                && ledger.session_conflicts(&a.action().cut).next().is_some()
+            {
+                return skip("work_conflict");
+            }
             // This is only a pending candidate. No attempt or claim is released at bind.
             next.set("desktop_predecessor", a.request().operation.as_str().into());
         }
@@ -1124,6 +1141,7 @@ pub(crate) fn bind(
 }
 
 trait Bridge {
+    fn set_deadline(&mut self, _until: std::time::Instant) {}
     fn failure(&self) -> &'static str {
         "response_shape"
     }
@@ -1970,6 +1988,127 @@ struct Review<'a> {
     fact: &'a SwitchFact,
 }
 impl Review<'_> {
+    fn window_ms(&self) -> i64 {
+        (self.fact.commit_fence / 1000 + WINDOW)
+            .saturating_mul(1000)
+            .saturating_sub(self.clock.unix_ms())
+            .max(0)
+    }
+
+    fn deadline(&self) -> Result<Instant, Outcome> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(skip("cancelled"));
+        }
+        let ms = self.window_ms();
+        if ms == 0 {
+            return Err(skip("expired"));
+        }
+        Ok(Instant::now() + Duration::from_millis(ms.min(5000) as u64))
+    }
+
+    fn trace(
+        &self,
+        row: &Json,
+        poll: i64,
+        runtime: &str,
+        stage: &'static str,
+        start: Instant,
+        until: Instant,
+        result: &'static str,
+    ) {
+        let short = |s: &str| Json::from(&message_sha(s)[..12]);
+        crate::switch_timing::SwitchTiming::new(self.store.data_dir()).desktop_stage(Json::object(
+            [
+                ("id", "desktop".into()),
+                ("stage", stage.into()),
+                ("reason", result.into()),
+                ("switch", short(&self.fact.operation_id)),
+                ("thread", short(row.str_at("thread_id").unwrap_or_default())),
+                ("turn", short(row.str_at("turn_id").unwrap_or_default())),
+                (
+                    "generation",
+                    if runtime.is_empty() {
+                        Json::Null
+                    } else {
+                        short(runtime)
+                    },
+                ),
+                ("poll_started_at", poll.into()),
+                ("elapsed_ms", (start.elapsed().as_millis() as i64).into()),
+                (
+                    "remaining_ms",
+                    (until.saturating_duration_since(Instant::now()).as_millis() as i64).into(),
+                ),
+                ("window_ms", self.window_ms().into()),
+                ("invoked", (stage == "desktop_send").into()),
+                (
+                    "receipt",
+                    (stage == "desktop_send" && result == "accepted").into(),
+                ),
+            ],
+        ));
+    }
+
+    #[cfg(windows)]
+    fn connect<B: Bridge>(
+        &self,
+        ledger: &mut ContinuationStore,
+        row: &Json,
+        now: i64,
+        discover: impl FnOnce(Instant) -> Result<(B, String), &'static str>,
+    ) -> Outcome {
+        let started = Instant::now();
+        let until = match self.deadline() {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        match discover(until) {
+            Ok((mut pipe, runtime)) => {
+                self.trace(
+                    row,
+                    now,
+                    &runtime,
+                    "desktop_discovery",
+                    started,
+                    until,
+                    "ok",
+                );
+                self.dispatch(ledger, row, &mut pipe, &runtime, now)
+            }
+            Err(reason) => {
+                self.trace(row, now, "", "desktop_discovery", started, until, reason);
+                SwitchTiming::pipe_delay(
+                    self.store.data_dir(),
+                    reason,
+                    started,
+                    self.fact.commit_fence,
+                );
+                wait(reason)
+            }
+        }
+    }
+
+    fn retry(&self, ledger: &ContinuationStore, row: &Json) -> Option<Attempt> {
+        let revision = row.str_at("revision")?;
+        let mut matching = ledger.attempts().filter(|a| {
+            let cut = &a.action().cut;
+            Some(cut.target.provider_thread.as_str()) == row.str_at("thread_id")
+                && Some(cut.old_turn.as_str()) == row.str_at("turn_id")
+        });
+        let proof = matching.next()?;
+        (matching.next().is_none()
+            && ledger.attempt_is_visible(proof)
+            && ledger.attempt(&proof.action().cut) == Some(proof)
+            && ledger.consumed(row)
+            && proof.action().expected.switch_operation.as_deref() == Some(&self.fact.operation_id)
+            && proof.account_route() == self.fact.expected_account_key
+            && proof.desktop_retry_at(revision).is_some()
+            && ledger
+                .session_conflicts(&proof.action().cut)
+                .all(|a| a == proof))
+        .then(|| proof.clone())
+    }
+
     fn dispatch(
         &self,
         ledger: &mut ContinuationStore,
@@ -1978,7 +2117,17 @@ impl Review<'_> {
         runtime: &str,
         now: i64,
     ) -> Outcome {
-        let result = self.try_dispatch(ledger, row, pipe, runtime, now);
+        let proof = self.retry(ledger, row);
+        let result = self.try_dispatch(ledger, row, pipe, runtime, now, proof.as_ref());
+        if let (Some(old), Err((kind, reason))) = (proof, result) {
+            if kind != "pending_verify"
+                || matches!(reason, "guard_changed" | "cancelled" | "turn_inactive")
+            {
+                let _ = exec::change(ledger, &old, self.clock.now_unix(), |a| {
+                    a.stop_before_dispatch(State::Cancelled)
+                });
+            }
+        }
         match result {
             Ok(State::AwaitingStart) => ("consumed", "accepted"),
             Ok(_) => wait("admission_unknown"),
@@ -1993,6 +2142,7 @@ impl Review<'_> {
         pipe: &mut dyn Bridge,
         runtime: &str,
         now: i64,
+        retry: Option<&Attempt>,
     ) -> Result<State, Outcome> {
         let Self {
             clock,
@@ -2013,9 +2163,17 @@ impl Review<'_> {
         if !matches_switch(row, fact) || row.str_at("state") != Some("queued") {
             return Err(skip("switch_mismatch"));
         }
-        if occupied(ledger, row) {
+        if let Some(proof) = retry {
+            if proof
+                .desktop_retry_at(row.str_at("revision").unwrap_or_default())
+                .is_none_or(|t| t > self.clock.now_unix())
+            {
+                return Err(wait("retry_backoff"));
+            }
+        } else if occupied(ledger, row) {
             return Err(("consumed", "turn_claimed"));
         }
+        pipe.set_deadline(self.deadline()?);
         let catalog = pipe
             .request(
                 "tools/list",
@@ -2038,13 +2196,33 @@ impl Review<'_> {
                 Check::Quota
             }
         };
-        check_state(pipe, &source, id, turn, check()).map_err(wait)?;
-        let _account = nx_vault::exclusive_store_lock(store.snapshots_dir())
-            .map_err(|_| wait("store_lock"))?;
-        let _settings = nx_vault::exclusive_file_lock(
-            &store.state_path().with_extension("mobile-settings.lock"),
-        )
-        .map_err(|_| wait("settings_lock"))?;
+        let read = |pipe: &mut dyn Bridge, stage| {
+            let started = Instant::now();
+            let until = self.deadline()?;
+            pipe.set_deadline(until);
+            let result = check_state(pipe, &source, id, turn, check());
+            self.trace(
+                row,
+                now,
+                runtime,
+                stage,
+                started,
+                until,
+                result.err().unwrap_or("ok"),
+            );
+            result.map_err(wait)
+        };
+        read(pipe, "desktop_read_initial")?;
+        let admission = || {
+            let _account = nx_vault::exclusive_store_lock(store.snapshots_dir())
+                .map_err(|_| wait("store_lock"))?;
+            let _settings = nx_vault::exclusive_file_lock(
+                &store.state_path().with_extension("mobile-settings.lock"),
+            )
+            .map_err(|_| wait("settings_lock"))?;
+            Ok::<_, Outcome>((_account, _settings))
+        };
+        let locks = admission()?;
         let validate = || {
             if !eligible(row, &latest(home, id).ok_or(wait("history_missing"))?) {
                 return Err(skip("turn_changed"));
@@ -2075,6 +2253,38 @@ impl Review<'_> {
         let mut rollout = File::open(&epoch).map_err(|_| wait("rollout_missing"))?;
         let metadata = rollout.metadata().map_err(|_| wait("rollout_missing"))?;
         let offset = metadata.len();
+        // A later independent failure can have several legitimate inputs
+        // before the capture. Do not fold subsequent input into that baseline.
+        let finished = row.str_at("desktop_predecessor").is_some_and(|op| {
+            ledger
+                .attempts()
+                .any(|a| a.request().operation == op && a.state() == State::Finished)
+        });
+        if finished || row.contains_key("target_identity_sha") {
+            if let Some(saved) = row.int_at("desktop_failure_offset") {
+                let saved = saved as u64;
+                if saved != offset {
+                    if saved > offset
+                        || offset - saved > 1_048_576
+                        || !rollout_boundary(&mut rollout, saved)
+                    {
+                        return Err(skip("rollout_changed"));
+                    }
+                    for line in BufReader::new((&mut rollout).take(offset - saved)).lines() {
+                        let event = line
+                            .ok()
+                            .and_then(|s| Json::parse(&s).ok())
+                            .ok_or(wait("rollout_incomplete"))?;
+                        if event.str_at("type") != Some("event_msg")
+                            || event.get("payload").and_then(|p| p.str_at("type"))
+                                != Some("thread_settings_applied")
+                        {
+                            return Err(skip("rollout_changed"));
+                        }
+                    }
+                }
+            }
+        }
         let modified = metadata.modified().map_err(|_| wait("rollout_missing"))?;
         if !rollout_boundary(&mut rollout, offset) {
             return Err(wait("rollout_incomplete"));
@@ -2101,8 +2311,11 @@ impl Review<'_> {
             old_turn: turn.into(),
             host_item: None,
         };
-        check_state(pipe, &source, id, turn, check()).map_err(wait)?;
+        drop(locks);
+        read(pipe, "desktop_read_reserve")?;
         let clock = || clock.now_unix().max(now);
+        let locks = admission()?;
+        validate()?;
         let verify = |l: &ContinuationStore, at, proof: &Json| {
             if !live(at) {
                 return Err(skip("expired"));
@@ -2149,7 +2362,15 @@ impl Review<'_> {
                 if l.data.get_path(&["work", id]) != Some(row) {
                     return Ok(Err(skip("work_changed")));
                 }
-                if occupied(l, row) {
+                if let Some(old) = retry {
+                    // The journal lock serializes contenders for this exact proof.
+                    if self.retry(l,row).as_ref() != Some(old) {
+                        return Ok(Err(("consumed","turn_claimed")));
+                    }
+                    if old.action().cut != cut || old.action().expected.cursor != cursor {
+                        return Ok(Err(skip("retry_target_changed")));
+                    }
+                } else if occupied(l, row) {
                     return Ok(Err(("consumed", "turn_claimed")));
                 }
                 // An expired queued cut can replace the work row without ever
@@ -2158,7 +2379,7 @@ impl Review<'_> {
                     && row.str_at("failure_kind") == Some("usage_limit")
                 {
                     let mut conflicts = l.session_conflicts(&cut);
-                    if let Some(holder) = conflicts.next() {
+                    if let Some(holder) = conflicts.find(|a| Some(*a) != retry) {
                         if conflicts.next().is_some() {
                             return Ok(Err(skip("ambiguous_predecessor")));
                         }
@@ -2180,7 +2401,7 @@ impl Review<'_> {
                         };
                         exec::confirm(l, &old, now, turn, &start)?
                     } else {
-                        exec::change(l, &old, now, |a| {
+                        exec::change(l, &old, clock(), |a| {
                             if matches!(a.admission(),Some(Admission::Accepted{operation,..}) if operation == turn) {
                                 a.close_shared(turn)
                             } else {
@@ -2191,6 +2412,12 @@ impl Review<'_> {
                     if result.is_none() {
                         return Ok(Err(wait("predecessor_changed")));
                     }
+                }
+                if let Some(old) = retry {
+                    let at=clock();
+                    let revision=row.str_at("revision").unwrap_or_default();
+                    return Ok(exec::change(l, old, at, |a| a.retry_desktop(revision,runtime,at))?
+                        .ok_or(wait("reservation_changed")));
                 }
                 Ok(exec::reserve(
                     l,
@@ -2210,7 +2437,7 @@ impl Review<'_> {
                 .ok_or(wait("reservation_denied")))
             })
             .map_err(|_| wait("ledger_error"))??;
-        let now = clock();
+        let reserved_at = clock();
         // Reopening can add the canonical cut_key. Compare the work revision,
         // restrictions and reservation instead of requiring identical JSON.
         let check_claim = |l: &ContinuationStore, attempt: &Attempt| {
@@ -2228,10 +2455,17 @@ impl Review<'_> {
             verify(l, clock(), &proof).map(|_| ())
         };
         let pending = ledger
-            .transaction(now as f64, |l| {
+            .transaction(reserved_at as f64, |l| {
                 let check = check_claim(l, &reserved);
                 if let Err(reason) = check {
                     let state = if reason == skip("turn_changed")
+                        && exec::competing_submission(
+                            home,
+                            &cut,
+                            turn,
+                            reserved.updated_at(),
+                            clock(),
+                        ) == Some(true)
                         && matches!(
                             exec::single_successor(home, &cut, ordinal),
                             Some(exec::Successor::Only(_))
@@ -2247,19 +2481,25 @@ impl Review<'_> {
                     .ok_or(wait("reservation_changed")))
             })
             .map_err(|_| wait("ledger_error"))??;
+        drop(locks);
         // Dispatching is now durable. Its fsync and the last host read can
         // both stall. No more journal writes between this check and submission.
-        let mut final_check = || -> Result<i64, Outcome> {
+        let mut final_check = || -> Result<(i64, Instant), Outcome> {
             if !live(clock()) {
                 return Err(skip("expired"));
             }
-            check_state(pipe, &source, id, turn, check()).map_err(|reason| {
+            read(pipe, "desktop_read_final").map_err(|(_, reason)| {
+                if reason == "timeout" {
+                    return wait("desktop_read_timeout");
+                }
                 skip(if reason == "turn_inactive" {
                     "bridge_turn_changed"
                 } else {
                     reason
                 })
             })?;
+            let _locks = admission()?;
+            validate()?;
             if !eligible(row, &latest(home, id).ok_or(wait("history_missing"))?) {
                 return Err(skip("turn_changed"));
             }
@@ -2285,30 +2525,75 @@ impl Review<'_> {
             if !live(at) {
                 return Err(skip("expired"));
             }
-            Ok(at)
+            Ok((at, self.deadline()?))
         };
-        let at = match final_check() {
+        let (at, until) = match final_check() {
             Ok(at) => at,
             Err(reason) => {
                 // Only the dispatch owner may attest that the bridge was
-                // never called. Cancel the hold without releasing this cut.
+                // never called. Keep the cut claimed even when retrying.
                 let at = clock();
-                ledger
+                let timeout = reason == wait("desktop_read_timeout");
+                let revision = row.str_at("revision").unwrap_or_default();
+                let outcome = ledger
                     .transaction(at as f64, |l| {
-                        if let Some(ready) = exec::change(l, &pending, at, |a| {
-                            a.record_admission(Admission::NotInvoked)
-                        })? {
-                            exec::change(l, &ready, at, |a| {
-                                a.stop_before_dispatch(State::Cancelled)
-                            })?;
+                        let Some(ready) = exec::change(l, &pending, at, |a| {
+                            if timeout {
+                                a.desktop_read_timeout(revision)
+                            } else {
+                                a.record_admission(Admission::NotInvoked)
+                            }
+                        })?
+                        else {
+                            return Ok(wait("admission_unknown"));
+                        };
+                        if timeout
+                            && ready
+                                .desktop_retry_at(revision)
+                                .is_some_and(|next| live(next))
+                            && check_claim(l, &ready).is_ok()
+                        {
+                            return Ok(reason);
                         }
-                        Ok(())
+                        exec::change(l, &ready, at, |a| a.stop_before_dispatch(State::Cancelled))?;
+                        Ok(if timeout {
+                            skip("desktop_read_timeout")
+                        } else {
+                            reason
+                        })
                     })
                     .map_err(|_| wait("ledger_error"))?;
-                return Err(reason);
+                return Err(outcome);
             }
         };
-        send_pending(ledger, &pending, pipe, &source, message, at, mode)
+        let started = Instant::now();
+        pipe.set_deadline(until);
+        let ack = send(
+            pipe,
+            &source,
+            id,
+            turn,
+            message,
+            &pending.request().request,
+            mode,
+        );
+        let result = if ack.is_some() {
+            "accepted"
+        } else {
+            pipe.failure()
+        };
+        let recorded = exec::admission(
+            ledger,
+            &pending,
+            clock().max(at),
+            ack.as_deref(),
+            None,
+            false,
+        );
+        self.trace(row, now, runtime, "desktop_send", started, until, result);
+        recorded
+            .ok()
+            .flatten()
             .map(|a| a.state())
             .ok_or(wait("admission_unavailable"))
     }
@@ -2337,6 +2622,7 @@ fn dispatch_reserved(
     )
 }
 
+#[cfg(test)]
 fn send_pending(
     ledger: &mut ContinuationStore,
     pending: &Attempt,
@@ -2378,7 +2664,6 @@ pub(crate) fn poll(
     settings: &Json,
     cancelled: &AtomicBool,
 ) -> i64 {
-    let deadline = bridge_deadline();
     poll_with(
         store,
         reader,
@@ -2387,22 +2672,12 @@ pub(crate) fn poll(
         &crate::ports::SystemClock,
         windows::bridge_writer,
         |ctx, ledger, row, now| {
-            let started = std::time::Instant::now();
-            match windows::Pipe::discover_until(ctx.fact.commit_fence, deadline, None) {
-                Ok(mut pipe) => {
-                    let runtime = pipe.generation();
-                    ctx.dispatch(ledger, row, &mut pipe, &runtime, now)
-                }
-                Err(reason) => {
-                    SwitchTiming::pipe_delay(
-                        store.data_dir(),
-                        reason,
-                        started,
-                        ctx.fact.commit_fence,
-                    );
-                    wait(reason)
-                }
-            }
+            ctx.connect(ledger, row, now, |until| {
+                let pipe =
+                    windows::Pipe::discover(ctx.fact.commit_fence, until, None, Some(cancelled))?;
+                let generation = pipe.generation();
+                Ok((pipe, generation))
+            })
         },
     )
 }
@@ -2441,8 +2716,27 @@ fn poll_with(
         .cloned()
         .collect::<Vec<_>>()
     {
+        if attempt.desktop_timeout_pending() {
+            let row = ledger
+                .data
+                .get_path(&["work", &attempt.action().cut.target.provider_thread]);
+            if cancelled.load(Ordering::Acquire)
+                || ctx.window_ms() == 0
+                || !guard(store, fact, settings, cancelled)
+                || row.is_none_or(|w| {
+                    !matches_switch(w, fact)
+                        || w.str_at("state") != Some("queued")
+                        || ctx.retry(&ledger, w).as_ref() != Some(&attempt)
+                })
+            {
+                let _ = exec::change(&mut ledger, &attempt, now, |a| {
+                    a.stop_before_dispatch(State::Cancelled)
+                });
+            }
+            continue;
+        }
         if cancelled.load(Ordering::Acquire) {
-            break;
+            continue;
         }
         deadline = deadline.max(review_attempt(
             &mut ledger,
@@ -2477,9 +2771,11 @@ fn poll_with(
             record(skip("invalid_identity"));
             continue;
         }
-        if ledger
-            .attempts()
-            .any(|a| a.action().cut.target.provider_thread == id && a.action().cut.old_turn == turn)
+        let retry = ctx.retry(&ledger, &row);
+        if retry.is_none()
+            && ledger.attempts().any(|a| {
+                a.action().cut.target.provider_thread == id && a.action().cut.old_turn == turn
+            })
         {
             record(("consumed", "turn_claimed"));
             continue;
@@ -2545,6 +2841,11 @@ fn poll_with(
         if state == Some("queued")
             && (now >= until || current.as_ref().is_some_and(|v| !eligible(&row, v)))
         {
+            if let Some(old) = &retry {
+                let _ = exec::change(&mut ledger, old, now, |a| {
+                    a.stop_before_dispatch(State::Cancelled)
+                });
+            }
             update(
                 &mut ledger,
                 &row,
@@ -2567,6 +2868,14 @@ fn poll_with(
             continue;
         }
         deadline = deadline.max(until);
+        if retry
+            .as_ref()
+            .and_then(|a| a.desktop_retry_at(row.str_at("revision").unwrap_or_default()))
+            .is_some_and(|t| t > clock.now_unix())
+        {
+            record(wait("retry_backoff"));
+            continue;
+        }
         if state == Some("queued") && current.is_some() && guard(store, fact, settings, cancelled) {
             record(dispatch(&ctx, &mut ledger, &row, now));
         } else {

@@ -136,7 +136,12 @@ pub fn try_current_account(
             continue;
         }
         let snapshot = snapshot_path(snapshots, item)?;
-        let (snap_email, snap_id) = try_identity(&snapshot)?;
+        let (snap_email, snap_id) = match try_identity(&snapshot) {
+            Ok(identity) => identity,
+            Err(error) if crate::credential::read_unavailable(&error) => return Err(error),
+            Err(_) if account_id.is_some() => (None, None),
+            Err(error) => return Err(error),
+        };
         if account_id.is_some() && snap_id.is_some() && account_id != snap_id {
             continue;
         }

@@ -23,6 +23,7 @@ struct Fake {
     once: Option<Value>,
     fail: bool,
     early_exit: bool,
+    probe_timeout: bool,
     denied: bool,
     stop_failed: bool,
     edit: bool,
@@ -57,6 +58,9 @@ impl Desktop for Fake {
     fn probe(&mut self, _: &Path, _: &Journal) -> Result<()> {
         if self.edit {
             self.run = Some(text_value("user edit"))
+        }
+        if self.probe_timeout {
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
         require(!self.fail)
     }
@@ -232,7 +236,10 @@ fn b1_three_timeouts_do_not_bar_a_healthy_fourth_launch() {
     assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
     d.timeout = true;
     for attempt in 1..=3 {
-        assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RestartPending);
+        assert_eq!(
+            finish(root, &mut j, &mut d).unwrap(),
+            Outcome::RestartPending
+        );
         j = Journal::read(root).unwrap();
         assert_eq!(d.restarts, attempt);
         assert_eq!(j.touched, 0);
@@ -253,10 +260,16 @@ fn b1_restart_timeout_does_not_authorize_replacing_changed_entries() {
     d.fail = true;
     assert!(forward(root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
     d.timeout = true;
-    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RestartPending);
+    assert_eq!(
+        finish(root, &mut j, &mut d).unwrap(),
+        Outcome::RestartPending
+    );
     d.run = Some(text_value("external edit"));
     d.timeout = false;
-    assert_eq!(finish(root, &mut j, &mut d).unwrap(), Outcome::RecoveryNeeded);
+    assert_eq!(
+        finish(root, &mut j, &mut d).unwrap(),
+        Outcome::RecoveryNeeded
+    );
     assert_eq!(d.restarts, 1);
     assert_eq!(d.run, Some(text_value("external edit")));
 }
@@ -330,6 +343,18 @@ fn every_journal_boundary_recovers_idempotently() {
     }
 }
 
+#[test]
+fn reliability_timeout_allows_retry() {
+    let f = Fixture::new();
+    let (mut j, mut d) = f.prepare("nx.exe", identity("0.1.0", 2, 1), 2);
+    d.probe_timeout = true;
+    assert!(forward(&f.root, &mut j, &image(2), |_| Ok(()), &mut d).is_err());
+    assert_eq!(
+        finish(&f.root, &mut j, &mut d).unwrap(),
+        Outcome::RolledBack
+    );
+    assert!(!f.root.join(".nx-update/rejected.json").exists());
+}
 #[test]
 fn bridge_then_renamed_then_same_name_commit_and_reject_collision() {
     let f = Fixture::new();

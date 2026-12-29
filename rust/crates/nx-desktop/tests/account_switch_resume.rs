@@ -4,8 +4,8 @@ use nx_continuation::policy::ContinuationError;
 use nx_continuation::store::{AppendMode, ContinuationStore};
 use nx_desktop::account_switch::{
     credential_identity, journal_requires_recovery, migrate_workspace_document, restore_projects,
-    AccountSwitch, FileRead, StoreSwitchIo, SwitchIo, SwitchRequest, SWITCH_JOURNAL_FILE,
-    WORKSPACE_RECOVERY_FILE, WORKSPACE_STATE_FILE,
+    AccountSwitch, FileRead, PublishError, StoreSwitchIo, SwitchIo, SwitchRequest,
+    SWITCH_JOURNAL_FILE, WORKSPACE_RECOVERY_FILE, WORKSPACE_STATE_FILE,
 };
 use nx_desktop::orca_read::OrcaRead;
 use nx_desktop::ports::{
@@ -429,11 +429,11 @@ impl HookIo {
         *self.fail_journal_stage.borrow_mut() = Some(stage.to_owned());
     }
 
-    fn run<T>(
+    fn run<T, E: From<String>>(
         &self,
         action: &str,
-        operation: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let action_count = {
             let mut counts = self.action_counts.borrow_mut();
             let entry = counts.entry(action.to_owned()).or_insert(0);
@@ -458,7 +458,7 @@ impl HookIo {
             .iter()
             .any(|(target, after)| target == action && !after);
         if fail_before {
-            return Err(format!("injected failure: {action}"));
+            return Err(format!("injected failure: {action}").into());
         }
         let result = operation();
         let fail_after = self
@@ -467,7 +467,7 @@ impl HookIo {
             .iter()
             .any(|(target, after)| target == action && *after);
         if fail_after {
-            return Err(format!("injected failure: {action}"));
+            return Err(format!("injected failure: {action}").into());
         }
         result
     }
@@ -523,8 +523,8 @@ impl SwitchIo for HookIo {
         temp: &Path,
         destination: &Path,
         expected: Option<&[u8]>,
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError> {
         self.run("temp_publish", || {
             self.inner
                 .publish_temp(temp, destination, expected, before_publish)
@@ -591,8 +591,8 @@ impl SwitchIo for HookIo {
         path: &Path,
         new_bytes: &[u8],
         expected: &[u8],
-        before_publish: &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String> {
+        before_publish: &mut dyn FnMut() -> Result<(), PublishError>,
+    ) -> Result<(), PublishError> {
         self.run("workspace_replace", || {
             self.inner
                 .replace_workspace(store, path, new_bytes, expected, before_publish)
@@ -881,6 +881,20 @@ fn switch_rejects_different_identity_and_restores_origin_after_desktop_stops() {
             .dispatch("switch", &["b@example.com".into()])
             .unwrap();
         assert_eq!(result.str_at("code"), Some("commit_failed"));
+        let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
+        for stage in ["switch_failed", "switch_rolled_back"] {
+            let event = log
+                .lines()
+                .filter_map(|s| Json::parse(s).ok())
+                .find(|v| v.str_at("stage") == Some(stage))
+                .unwrap();
+            assert_eq!(event.str_at("operation_id"), result.str_at("operation_id"));
+            assert_eq!(event.str_at("code"), Some("commit_failed"));
+            assert_eq!(event.bool_at("recovery_needed"), Some(false));
+            assert_eq!(event.bool_at("rollback_complete"), Some(true));
+            assert!(event.int_at("elapsed_ms").is_some());
+            assert!(!event.to_compact().unwrap().contains('@'));
+        }
         assert_eq!(result.bool_at("rollback_complete"), Some(true));
         assert!(!service.remote_input_paused());
         assert!(!service.continuation_paused());
@@ -996,7 +1010,10 @@ fn pending_switch_recovery_requires_its_durable_fact() {
     );
     assert!(service.remote_input_paused());
     assert_eq!(read_journal(&fixture.store), Some(journal));
-    assert_eq!(read_journal(&fixture.store).unwrap().get("first_failure"), Some(&cause));
+    assert_eq!(
+        read_journal(&fixture.store).unwrap().get("first_failure"),
+        Some(&cause)
+    );
     fs::rename(parked, ledger).unwrap();
     assert_eq!(
         service
@@ -1153,6 +1170,64 @@ fn failure_injection_at_every_write_point_rolls_back_in_reverse_order() {
 }
 
 #[test]
+fn desktop_restart_transient_probe_and_slow_window_keep_verified_target() {
+    let fixture = build_fixture("desktop-slow-window", true, false);
+    let process = FakeProcess::new(true);
+    process.push_wait_error(PortError::Io("renderer exited".into()));
+    process.push_wait_result(false);
+    process.push_wait_result(true);
+    let clock = FakeClock::new(1_700_000_000);
+    let request = SwitchRequest::auto(
+        "a@example.com",
+        "b@example.com",
+        &fixture.source_sha,
+        &fixture.target_file_sha,
+        clock.now_unix() + 300,
+    );
+    let outcome = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+        .execute(&request)
+        .unwrap();
+    assert!(outcome.committed && outcome.desktop_restarted);
+    assert_eq!(outcome.target.as_deref(), Some("b@example.com"));
+    assert_eq!(process.start_calls(), 1);
+    assert_eq!(process.stop_calls(), 1);
+    assert_eq!(process.wait_timeouts(), [25_000, 24_800, 15_000]);
+    let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
+    assert!(
+        log.contains("desktop_window_probe_retry")
+            && log.contains("desktop_process_alive_waiting_window")
+            && log.contains("window_ready")
+    );
+    assert!(!log.contains("renderer exited") && !log.contains("example.com"));
+}
+
+#[test]
+fn desktop_restart_failed_probes_and_missing_window_remain_bounded() {
+    for reason in ["window_probe_failed", "window_timeout"] {
+        let fixture = build_fixture(reason, true, false);
+        let process = FakeProcess::new(true);
+        if reason == "window_probe_failed" {
+            for _ in 0..4 {
+                process.push_wait_error(PortError::Io("private error".into()));
+            }
+        } else {
+            process.push_wait_result(false);
+            process.push_wait_result(false);
+        }
+        let clock = FakeClock::new(1_700_000_000);
+        let failure = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+            .execute(&SwitchRequest::manual("b@example.com"))
+            .unwrap_err();
+        assert_eq!(failure.code, "desktop_restart_failed");
+        assert!(failure.rollback_complete);
+        fixture.assert_original_intact();
+        let log = fs::read_to_string(fixture.store.data_dir().join("switch-timing.jsonl")).unwrap();
+        assert!(log.contains("desktop_restart_failed") && log.contains(reason));
+        assert!(!log.contains("private error") && !log.contains("example.com"));
+    }
+}
+
+#[test]
 fn desktop_restart_failure_rolls_back_workspace_live_and_restarts_desktop() {
     let fixture = build_fixture("rollback-desktop-restart", true, false);
     let process = FakeProcess::new(true);
@@ -1183,17 +1258,16 @@ fn desktop_restart_failure_rolls_back_workspace_live_and_restarts_desktop() {
     let error = AccountSwitch::new(&fixture.store, &failing, &clock, &io)
         .execute(&SwitchRequest::manual("b@example.com"))
         .expect_err("desktop restart rollback should fail");
-    assert!(error.recovery_needed);
-    assert!(!error.rollback_complete);
+    assert!(!error.recovery_needed);
+    assert!(error.rollback_complete);
+    assert_eq!(error.code, "desktop_restore_pending");
     fixture.assert_original_intact();
     assert!(continuation_switches(&fixture.store).is_empty());
-    let journal = read_journal(&fixture.store).expect("journal");
-    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
-    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
 }
 
 #[test]
-fn stop_failure_marks_recovery_needed_keeps_evidence_and_blocks_retry() {
+fn stop_failure_preserves_evidence_and_allows_retry() {
     let fixture = build_fixture("stop-failure", true, false);
     let process = FakeProcess::new(true);
     process.push_stop_result(Err(PortError::Io("stop failed".to_owned())));
@@ -1203,40 +1277,15 @@ fn stop_failure_marks_recovery_needed_keeps_evidence_and_blocks_retry() {
         .execute(&SwitchRequest::manual("b@example.com"))
         .expect_err("stop failure");
     assert_eq!(error.code, "stop_failed");
-    assert!(error.recovery_needed);
-    assert!(!error.rollback_complete);
-    assert_eq!(error.rollback_order, Vec::<&str>::new());
+    assert!(!error.recovery_needed);
+    assert!(error.rollback_order.is_empty());
     assert!(error.recovery_file.is_some());
-    assert!(!recovery_files(&fixture.store).is_empty());
     fixture.assert_original_intact();
     assert!(continuation_switches(&fixture.store).is_empty());
-    let journal = read_journal(&fixture.store).expect("journal");
-    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
-    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
-
-    // Restart never blindly replays side effects while recovery is pending.
-    let second_io = HookIo::new();
-    let second = AccountSwitch::new(&fixture.store, &process, &clock, &second_io)
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
+    AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
         .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("journal should block");
-    assert_eq!(second.code, "recovery_needed");
-    assert!(second.recovery_needed);
-    fixture.assert_original_intact();
-    assert_eq!(process.stop_calls(), 1);
-    assert_eq!(process.start_calls(), 0);
-
-    let service = Service::with_ports(Ports {
-        clock: Box::new(clock.clone()),
-        files: Box::new(FakeFiles::new()),
-        process: Box::new(process.clone()),
-        http: Box::new(FakeHttp::new()),
-        orca: Box::new(FakeOrcaRead::new()),
-        ui: Box::new(FakeUi::new()),
-    })
-    .with_store(fixture.store.clone());
-    assert!(service.recovery_needed());
-    assert!(service.continuation_paused());
-    assert_eq!(journal_requires_recovery(&fixture.store), Ok(true));
+        .expect("retry");
 }
 
 #[test]
@@ -1327,7 +1376,7 @@ fn same_email_different_workspace_identity_is_rejected() {
 }
 
 #[test]
-fn concurrent_live_mutation_marks_recovery_needed_and_never_replays() {
+fn concurrent_live_mutation_preserves_external_bytes_and_allows_retry() {
     let fixture = build_fixture("concurrent-live", true, false);
     let mutated = make_auth(
         "a@example.com",
@@ -1348,7 +1397,7 @@ fn concurrent_live_mutation_marks_recovery_needed_and_never_replays() {
         .execute(&SwitchRequest::manual("b@example.com"))
         .expect_err("concurrent live mutation");
     assert_eq!(error.code, "concurrent_mutation");
-    assert!(error.recovery_needed);
+    assert!(!error.recovery_needed);
     assert!(error.recovery_file.is_some());
     assert!(!recovery_files(&fixture.store).is_empty());
     // The external writer's bytes are not overwritten; only the journal and
@@ -1360,27 +1409,11 @@ fn concurrent_live_mutation_marks_recovery_needed_and_never_replays() {
     );
     assert!(continuation_switches(&fixture.store).is_empty());
     let journal = read_journal(&fixture.store).expect("journal");
-    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
-    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
-    let reader = HookIo::new();
-    let blocked = AccountSwitch::new(&fixture.store, &process, &clock, &reader)
+    assert_eq!(journal.str_at("stage"), Some("rolled_back"));
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
+    AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
         .execute(&SwitchRequest::manual("b@example.com"))
-        .expect_err("journal blocks replay");
-    assert_eq!(blocked.code, "recovery_needed");
-    assert_eq!(process.stop_calls(), 0);
-    assert_eq!(process.start_calls(), 0);
-    assert_eq!(fs::read(fixture.store.auth_path()).unwrap(), mutated);
-    let service = Service::with_ports(Ports {
-        clock: Box::new(clock.clone()),
-        files: Box::new(FakeFiles::new()),
-        process: Box::new(process),
-        http: Box::new(FakeHttp::new()),
-        orca: Box::new(FakeOrcaRead::new()),
-        ui: Box::new(FakeUi::new()),
-    })
-    .with_store(fixture.store.clone());
-    assert!(service.recovery_needed());
-    assert!(service.continuation_paused());
+        .expect("retry");
 }
 
 #[test]
@@ -2028,7 +2061,7 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
         fixture.source_raw
     );
 
-    // A stop failure through the service blocks continuation and retry.
+    // A stop failure leaves credentials and continuation intact.
     let fixture = build_fixture("service-stop-failure", true, false);
     let process = FakeProcess::new(true);
     process.push_stop_result(Err(PortError::Io("stop failed".to_owned())));
@@ -2043,21 +2076,16 @@ fn service_switch_wiring_pauses_flags_and_blocks_after_failure() {
     .with_store(fixture.store.clone());
     let result = service.switch_method(&[Json::from("b@example.com")]);
     assert_eq!(result.bool_at("ok"), Some(false));
-    assert_eq!(result.bool_at("recovery_needed"), Some(true));
-    assert!(service.recovery_needed());
-    assert!(service.continuation_paused());
+    assert_eq!(result.bool_at("recovery_needed"), Some(false));
+    assert!(!service.recovery_needed());
+    assert!(!service.continuation_paused());
     assert!(continuation_switches(&fixture.store).is_empty());
-    let blocked_switch = service.switch_method(&[Json::from("b@example.com")]);
-    assert_eq!(blocked_switch.bool_at("ok"), Some(false));
-    assert_eq!(blocked_switch.bool_at("recovery_needed"), Some(true));
-    assert_eq!(blocked_switch.str_at("code"), Some("recovery_needed"));
-    let retry = service.retry_resume_task_method(&[
-        Json::from("rev"),
-        Json::from("0123456789abcdef0123456789abcdef"),
-        Json::Bool(true),
-    ]);
-    assert_eq!(retry.bool_at("ok"), Some(false));
-    assert_eq!(retry.str_at("code"), Some("account_operation_busy"));
+    assert_eq!(
+        service
+            .switch_method(&[Json::from("b@example.com")])
+            .bool_at("committed"),
+        Some(true)
+    );
 }
 
 #[test]
@@ -2461,7 +2489,7 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
             let probes = std::cell::Cell::new(0);
             process.on_probe = Some(Rc::new(move |id, turn| {
                 assert_eq!((id, turn), (ID, TURN));
-                probes.set(probes.get()+1);
+                probes.set(probes.get() + 1);
                 if probes.get() < 2 {
                     return;
                 }
@@ -4091,7 +4119,7 @@ fn mutation_during_stop_is_rejected_for_manual_relay_and_park() {
             .execute(&request)
             .expect_err(name);
         assert_eq!(error.code, "concurrent_mutation", "{name}");
-        assert!(error.recovery_needed, "{name}");
+        assert!(!error.recovery_needed, "{name}");
         assert_eq!(
             fs::read(fixture.store.auth_path()).unwrap(),
             mutated,
@@ -4115,8 +4143,8 @@ fn mutation_during_stop_is_rejected_for_manual_relay_and_park() {
         );
         assert!(continuation_switches(&fixture.store).is_empty(), "{name}");
         let journal = read_journal(&fixture.store).expect("journal");
-        assert_eq!(journal.str_at("stage"), Some("recovery_needed"), "{name}");
-        assert_eq!(journal.bool_at("recovery_needed"), Some(true), "{name}");
+        assert_eq!(journal.str_at("stage"), Some("rolled_back"), "{name}");
+        assert_eq!(journal.bool_at("recovery_needed"), Some(false), "{name}");
     }
 }
 
@@ -4133,7 +4161,7 @@ fn respawned_writer_before_publish_aborts_and_rolls_back() {
         .execute(&SwitchRequest::manual("b@example.com"))
         .expect_err("respawned desktop writer must abort publish");
     assert_eq!(error.code, "concurrent_mutation");
-    assert!(error.recovery_needed);
+    assert!(!error.recovery_needed);
     assert!(error.rollback_complete);
     fixture.assert_original_intact();
     assert_eq!(
@@ -4147,8 +4175,8 @@ fn respawned_writer_before_publish_aborts_and_rolls_back() {
     );
     assert!(continuation_switches(&fixture.store).is_empty());
     let journal = read_journal(&fixture.store).expect("journal");
-    assert_eq!(journal.str_at("stage"), Some("recovery_needed"));
-    assert_eq!(journal.bool_at("recovery_needed"), Some(true));
+    assert_eq!(journal.str_at("stage"), Some("rolled_back"));
+    assert_eq!(journal.bool_at("recovery_needed"), Some(false));
 }
 
 #[test]
@@ -5813,37 +5841,62 @@ fn native_import_cancel_keeps_review_but_invalid_reselection_discards_it() {
     let valid = fixture.store.root().join("valid.json");
     let truncated = fixture.store.root().join("truncated.json");
     let invalid_shape = fixture.store.root().join("invalid-shape.json");
-    fs::write(&valid, make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample")).unwrap();
+    fs::write(
+        &valid,
+        make_auth("c@example.com", "ws-c", "sub-c", "user-c", "sample"),
+    )
+    .unwrap();
     fs::write(&truncated, b"{").unwrap();
     fs::write(&invalid_shape, br#"{"accounts":null}"#).unwrap();
     let mut ports = Ports::headless();
-    ports.process = Box::new(Choices(std::sync::Mutex::new([
-        vec![valid.clone()],
-        vec![],
-        vec![truncated],
-        vec![valid.clone()],
-        vec![invalid_shape],
-        vec![valid],
-        vec![],
-    ].into())));
+    ports.process = Box::new(Choices(std::sync::Mutex::new(
+        [
+            vec![valid.clone()],
+            vec![],
+            vec![truncated],
+            vec![valid.clone()],
+            vec![invalid_shape],
+            vec![valid],
+            vec![],
+        ]
+        .into(),
+    )));
     let mut service = Service::with_ports(ports).with_store(fixture.store.clone());
 
     for expected in ["JSON 格式无效", "登录凭据 JSON 格式无效"] {
         assert_eq!(
-            rpc(&mut service, "credential_import_choose", &[]).get("accounts").and_then(Json::as_array).map(<[Json]>::len),
+            rpc(&mut service, "credential_import_choose", &[])
+                .get("accounts")
+                .and_then(Json::as_array)
+                .map(<[Json]>::len),
             Some(1)
         );
         if expected == "JSON 格式无效" {
-            assert_eq!(rpc(&mut service, "credential_import_choose", &[]).bool_at("cancelled"), Some(true));
+            assert_eq!(
+                rpc(&mut service, "credential_import_choose", &[]).bool_at("cancelled"),
+                Some(true)
+            );
         }
         let invalid = rpc(&mut service, "credential_import_choose", &[]);
         assert_eq!(invalid.bool_at("ok"), Some(false));
         assert_eq!(invalid.str_at("error"), Some(expected));
-        assert_eq!(rpc(&mut service, "credential_import_save", &[]).bool_at("ok"), Some(false));
+        assert_eq!(
+            rpc(&mut service, "credential_import_save", &[]).bool_at("ok"),
+            Some(false)
+        );
     }
-    assert_eq!(rpc(&mut service, "credential_import_choose", &[]).bool_at("ok"), Some(true));
-    assert_eq!(rpc(&mut service, "credential_import_choose", &[]).bool_at("cancelled"), Some(true));
-    assert_eq!(rpc(&mut service, "credential_import_save", &[]).int_at("added"), Some(1));
+    assert_eq!(
+        rpc(&mut service, "credential_import_choose", &[]).bool_at("ok"),
+        Some(true)
+    );
+    assert_eq!(
+        rpc(&mut service, "credential_import_choose", &[]).bool_at("cancelled"),
+        Some(true)
+    );
+    assert_eq!(
+        rpc(&mut service, "credential_import_save", &[]).int_at("added"),
+        Some(1)
+    );
 }
 
 #[test]
@@ -6603,4 +6656,175 @@ fn orca_quota_signal_covers_chat_background_and_managed_worker() {
     f.db.exec("UPDATE agent_session_records SET record_json=json_set(record_json,'$.launchedAccount.route','system',
         '$.launchedAccount.accountHome.path','C:/unrelated-codex-home')");
     assert!(probe().is_none());
+}
+
+#[test]
+fn reliability_budget_before_stop() {
+    let fixture = build_fixture("reserve", false, false);
+    let process = FakeProcess::new(true);
+    let clock = FakeClock::new(1_700_000_000);
+    let io = HookIo::new();
+    let request = SwitchRequest::auto(
+        "a@example.com",
+        "b@example.com",
+        &fixture.source_sha,
+        &fixture.target_file_sha,
+        clock.now_unix() + 14,
+    );
+    assert_eq!(
+        AccountSwitch::new(&fixture.store, &process, &clock, &io)
+            .execute(&request)
+            .err()
+            .unwrap()
+            .code,
+        "quota_expired"
+    );
+    assert_eq!(process.stop_calls(), 0);
+}
+#[test]
+fn reliability_stop_rotation_is_retryable() {
+    let f = build_fixture("retry-stop", true, false);
+    let io = HookIo::new();
+    io.mutate_once_on(
+        "journal",
+        3,
+        f.store.auth_path().to_owned(),
+        make_auth(
+            "a@example.com",
+            "ws-source",
+            "sub-source",
+            "user-source",
+            "new",
+        ),
+    );
+    let e = AccountSwitch::new(
+        &f.store,
+        &FakeProcess::new(true),
+        &FakeClock::new(1_700_000_000),
+        &io,
+    )
+    .execute(&SwitchRequest::manual("b@example.com"))
+    .err()
+    .unwrap();
+    assert!(!e.recovery_needed);
+}
+#[test]
+fn reliability_rotation_offline() {
+    let fixture = build_fixture("restart-credential-rotation", false, false);
+    let process = GateProbeProcess::new(true);
+    let store = fixture.store.clone();
+    let mut rotated = Json::parse_bytes(&fixture.target_raw).unwrap();
+    rotated
+        .get_mut("tokens")
+        .unwrap()
+        .set("access_token", "rotated-fixture".into());
+    let rotated = rotated.to_bytes().unwrap();
+    let rotated_on_start = rotated.clone();
+    *process.on_ready.borrow_mut() = Some(Box::new(move || {
+        store.write_live_raw(&rotated_on_start).unwrap();
+    }));
+    let http = FakeHttp::new();
+    let mut service = Service::with_ports(Ports {
+        process: Box::new(process),
+        clock: Box::new(FakeClock::new(1_736_000_000)),
+        http: Box::new(http),
+        ..Ports::headless()
+    })
+    .with_store(fixture.store.clone());
+    let result = service
+        .dispatch("switch", &["b@example.com".into()])
+        .unwrap();
+    assert_eq!(result.bool_at("committed"), Some(true));
+    assert_eq!(fixture.store.read_live_raw().unwrap(), rotated);
+    assert_eq!(journal_requires_recovery(&fixture.store), Ok(false));
+    assert!(!service.remote_input_paused());
+    assert!(!service.continuation_paused());
+}
+#[test]
+fn reliability_repair_current_import() {
+    let f = build_fixture("repair-import", false, false);
+    let path = f.store.root().join("test.json");
+    let raw = make_auth(
+        "a@example.com",
+        "ws-source",
+        "sub-source",
+        "user-source",
+        "renewed",
+    );
+    fs::write(&path, &raw).unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let result = rpc(
+        &mut service,
+        "account_import_credential",
+        &[Json::object([("email", "A@example.com".into())])],
+    );
+    assert_eq!(result.bool_at("ok"), Some(true));
+    assert_eq!(
+        f.store.read_live_raw().unwrap(),
+        f.store.read_snapshot("a@example.com").unwrap()
+    );
+    assert_ne!(f.store.read_live_raw().unwrap(), f.source_raw);
+}
+
+#[test]
+fn reliability_manual_stale_view() {
+    let f = build_fixture("stale-view", false, false);
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FakeProcess::new(false));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let result = service.switch_method(&[
+        "b@example.com".into(),
+        Json::object([("expected_current", "stale@example.com".into())]),
+    ]);
+    assert_eq!(result.str_at("code"), Some("source_mismatch"));
+    f.assert_original_intact();
+}
+
+#[test]
+fn reliability_quota_expiry_after_stop_does_not_rollback() {
+    let f = build_fixture("stop-expiry", false, false);
+    let process = GateProbeProcess::new(true);
+    let pause = process.pause_holder();
+    let clock = FakeClock::new(1_700_000_000);
+    let during = clock.clone();
+    *process.on_stop().borrow_mut() = Some(Box::new(move |_| during.advance(20)));
+    let mut service = Service::with_ports(Ports {
+        clock: Box::new(clock.clone()),
+        process: Box::new(process),
+        ..Ports::headless()
+    })
+    .with_store(f.store.clone());
+    *pause.borrow_mut() = Some(service.pause_handle());
+    let result = service.switch_automatic(
+        "a@example.com",
+        "b@example.com",
+        &f.source_sha,
+        &f.target_file_sha,
+        clock.now_unix() + 15,
+        false,
+    );
+    assert_eq!(result.bool_at("committed"), Some(true), "{result:?}");
+    assert_eq!(journal_requires_recovery(&f.store), Ok(false));
+}
+
+#[test]
+fn reliability_import_while_signed_out() {
+    let f = build_fixture("import-while-signed-out", false, false);
+    fs::remove_file(f.store.auth_path()).unwrap();
+    fs::remove_file(f.store.snapshot_path("b@example.com").unwrap()).unwrap();
+    let path = f.store.root().join("repair.json");
+    fs::write(&path, &f.target_raw).unwrap();
+    let mut ports = Ports::headless();
+    ports.process = Box::new(FileChoice(path));
+    let mut service = Service::with_ports(ports).with_store(f.store.clone());
+    let result = rpc(
+        &mut service,
+        "account_import_credential",
+        &[Json::object([("email", "b@example.com".into())])],
+    );
+    assert_eq!(result.bool_at("ok"), Some(true), "{result:?}");
+    assert!(!f.store.auth_path().exists());
+    assert!(f.store.read_snapshot("b@example.com").is_ok());
 }

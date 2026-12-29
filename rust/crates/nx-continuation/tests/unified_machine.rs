@@ -260,6 +260,167 @@ fn unresolved_admission_has_its_own_counter_and_label() {
 }
 
 #[test]
+fn native_desktop_retry_proof_has_one_revision_owner_after_reopen() {
+    let fixture = Fixture::new();
+    let mut s = snapshot();
+    s.cut.target.host = Host::ChatGptDesktop;
+    s.cut.host_item = None;
+    let mut ledger = fixture.open();
+    let reserved = ledger
+        .reserve_attempt(&s, action(&s, Strategy::SendMessage), "runtime", 100.)
+        .unwrap()
+        .unwrap();
+    let op = &reserved.request().operation;
+    ledger
+        .update_attempt(op, 0, 101., Attempt::begin)
+        .unwrap()
+        .unwrap();
+    let ready = ledger
+        .update_attempt(op, 1, 102., |a| a.desktop_read_timeout("work"))
+        .unwrap()
+        .unwrap();
+    drop(ledger);
+    assert_eq!(ready.desktop_retry_at("work"), Some(103));
+    assert_eq!(ready.desktop_retry_at("changed"), None);
+    assert!(fixture
+        .open()
+        .update_attempt(op, 2, 102., |a| a.retry_desktop("work", "pipe", 102))
+        .unwrap()
+        .is_none());
+    let gate = Barrier::new(2);
+    let compete = |runtime| {
+        let mut l = fixture.open();
+        assert_eq!(l.attempt(&s.cut), Some(&ready));
+        gate.wait();
+        l.update_attempt(op, 2, 103., |a| a.retry_desktop("work", runtime, 103))
+            .unwrap()
+    };
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| compete("pipe-one"));
+        [compete("pipe-two"), first.join().unwrap()]
+    });
+    assert_ne!(results[0].is_some(), results[1].is_some());
+    let winner = results.into_iter().flatten().next().unwrap();
+    assert_eq!(winner.request().attempt, 2);
+    assert_eq!(fixture.open().attempt(&s.cut), Some(&winner));
+}
+
+#[test]
+fn native_desktop_journal_never_infers_non_invocation_after_crash() {
+    let fixture = Fixture::new();
+    let mut s = snapshot();
+    s.cut.target.host = Host::ChatGptDesktop;
+    s.cut.host_item = None;
+    let mut l = fixture.open();
+    let reserved = l
+        .reserve_attempt(&s, action(&s, Strategy::SendMessage), "runtime", 100.)
+        .unwrap()
+        .unwrap();
+    let op = &reserved.request().operation;
+    l.update_attempt(op, 0, 101., Attempt::begin)
+        .unwrap()
+        .unwrap();
+    drop(l);
+    let mut reopened = fixture.open();
+    let dispatch = reopened.attempt(&s.cut).unwrap();
+    assert_eq!(dispatch.review_state(), State::Reconciling);
+    assert!(!dispatch.desktop_timeout_pending());
+    assert!(reopened
+        .update_attempt(op, 1, 102., |a| a.desktop_read_timeout("work"))
+        .unwrap()
+        .is_none());
+    assert!(reopened
+        .update_attempt(op, 1, 102., |a| a.retry_desktop("work", "pipe", 102))
+        .unwrap()
+        .is_none());
+    reopened
+        .update_attempt(op, 1, 103., Attempt::reconcile)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .open()
+        .update_attempt(op, 2, 104., |a| a.desktop_read_timeout("work"))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn native_desktop_later_replays_both_journals_and_preserves_acceptance_time() {
+    let fixture = Fixture::new();
+    let mut s = snapshot();
+    s.cut.target.host = Host::ChatGptDesktop;
+    s.cut.host_item = None;
+    let mut l = fixture.open();
+    let reserved = l
+        .reserve_attempt(&s, action(&s, Strategy::SendMessage), "runtime", 100.)
+        .unwrap()
+        .unwrap();
+    let op = &reserved.request().operation;
+    l.update_attempt(op, 0, 101., Attempt::begin)
+        .unwrap()
+        .unwrap();
+    l.update_attempt(op, 1, 104., |a| {
+        a.record_admission(Admission::Accepted {
+            request: a.request().request.clone(),
+            operation: "receipt".into(),
+            queued: false,
+        })
+    })
+    .unwrap()
+    .unwrap();
+    l.update_attempt(op, 2, 404., Attempt::reconcile)
+        .unwrap()
+        .unwrap();
+    let mut next = s.cut.clone();
+    next.old_turn = "receipt".into();
+    assert!(l
+        .update_attempt(op, 3, 600., |a| a.supersede_desktop(&next, 500))
+        .unwrap()
+        .is_none());
+    next.old_turn = "later".into();
+    l.update_attempt(op, 3, 600., |a| a.supersede_desktop(&next, 500))
+        .unwrap()
+        .unwrap();
+    drop(l);
+    let path = fixture.0.join("send_once.jsonl");
+    let mut events = ledger_events(&path);
+    let terminal = events.last().unwrap().get("attempt").unwrap();
+    assert_eq!(terminal.bool_at("new_input"), Some(false));
+    assert_eq!(terminal.str_at("reason"), Some("desktop_later"));
+    for legacy in [false, true] {
+        if legacy {
+            for event in &mut events {
+                let a = event.get_mut("attempt").unwrap();
+                a.remove("accepted_at");
+                a.remove("reason");
+                if a.str_at("state") == Some("Superseded") {
+                    a.set("new_input", true.into());
+                }
+            }
+            fs::write(&path, []).unwrap();
+            append_events(&path, &events);
+            let projection = fixture.0.join("continuation.json");
+            let mut data = Json::parse_bytes(&fs::read(&projection).unwrap()).unwrap();
+            data.set("size", 0i64.into());
+            fs::write(projection, data.to_bytes().unwrap()).unwrap();
+        }
+        let reopened = fixture.open();
+        let a = reopened.attempt(&s.cut).unwrap();
+        assert!(a.desktop_later() && !a.holds_session());
+        let row = attempt_row(a);
+        let item = nx_continuation::presenter::display_item(&row, &Json::Null, &|_| false, false);
+        assert_eq!(
+            item.str_at("note"),
+            Some("此前已受理，后续回合已结束该次跟踪")
+        );
+        assert_eq!(item.str_at("status_label"), Some("已结案"));
+        assert_eq!(item.int_at("updated_at"), Some(104));
+        assert_eq!(item.int_at("accepted_at"), Some(104));
+        assert_eq!(item.int_at("closed_at"), Some(600));
+    }
+}
+
+#[test]
 fn desktop_retirement_requires_a_distinct_later_turn_in_the_same_session() {
     let fixture = Fixture::new();
     let mut old = snapshot();

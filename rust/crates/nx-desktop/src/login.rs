@@ -661,21 +661,7 @@ impl<'a> LoginEngine<'a> {
             .cloned()
             .ok_or_else(|| LoginFailure::new("account_missing", "账号不在清单中", false))?;
         let baseline = self.login_target(&existing, true)?;
-        if baseline.existing.is_none()
-            || baseline.raw_digest.is_none()
-            || baseline.identity.1.is_none()
-            || baseline
-                .identity
-                .0
-                .as_deref()
-                .is_none_or(|who| !who.eq_ignore_ascii_case(&existing))
-        {
-            return Err(LoginFailure::new(
-                "snapshot_incomplete",
-                "账号快照不完整，无法安全重新登录",
-                false,
-            ));
-        }
+
         let current = self.store.current_account();
         let live_baseline = if current
             .as_deref()
@@ -696,7 +682,10 @@ impl<'a> LoginEngine<'a> {
                     false,
                 )
             })?;
-            if identity.0.is_none() || identity.1.is_none() || identity != baseline.identity {
+            if identity.0.is_none()
+                || identity.1.is_none()
+                || baseline.identity.1.is_some() && identity != baseline.identity
+            {
                 return Err(LoginFailure::new(
                     "live_incomplete",
                     "当前账号身份不一致，无法安全重新登录",
@@ -1086,6 +1075,15 @@ impl<'a> LoginEngine<'a> {
             identity: (None, None),
         });
         let existing = baseline.existing.clone();
+        if flow
+            .live_baseline
+            .as_ref()
+            .is_some_and(|live| live.identity.1.as_deref() != Some(workspace.as_str()))
+        {
+            flow.cleanup();
+            flow.finished.store(true, Ordering::SeqCst);
+            return LoginFailure::new("identity", "当前账号工作区不一致", false).to_json();
+        }
         if existing.is_some() {
             let email = existing.as_deref().unwrap_or("");
             if !email.eq_ignore_ascii_case(&who) {
@@ -1367,7 +1365,7 @@ impl<'a> LoginEngine<'a> {
             .map_err(|_| LoginFailure::new("snapshot_read", "无法读取账号快照，请重试", false))?
         {
             Some(bytes) => Some(bytes),
-            None if created => None,
+            None if created || baseline.raw_digest.is_none() => None,
             None => {
                 return Err(LoginFailure::new(
                     "snapshot_changed",
@@ -1443,13 +1441,14 @@ impl<'a> LoginEngine<'a> {
             // Delete the snapshot on rollback only when its previous absence
             // was proven (`created` with an explicit NotFound read). A
             // previously existing or unreadable snapshot is never deleted.
-            let snapshot_restore = if previous_snapshot.is_some() || created {
-                self.io
-                    .restore_snapshot(self.store, email, previous_snapshot.as_deref())
-                    .is_err()
-            } else {
-                true
-            };
+            let snapshot_restore =
+                if previous_snapshot.is_some() || created || baseline.raw_digest.is_none() {
+                    self.io
+                        .restore_snapshot(self.store, email, previous_snapshot.as_deref())
+                        .is_err()
+                } else {
+                    true
+                };
             if snapshot_restore {
                 rollback_failed = true;
             }

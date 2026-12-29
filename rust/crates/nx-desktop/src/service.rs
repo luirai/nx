@@ -44,10 +44,10 @@ pub(crate) use operations::usage::day as utc_day;
 mod quota_network;
 #[cfg(windows)]
 pub(crate) use quota_network::{quota_network_online, take_network_change, NetworkChanges};
-mod preferences;
-mod provider_billing;
 #[cfg(all(test, windows))]
 mod media_schedule_tests;
+mod preferences;
+mod provider_billing;
 
 pub const IMPLEMENTED_METHODS: &[&str] = &[
     "retry_query",
@@ -730,7 +730,10 @@ impl crate::mobile_http::Desktop for Service {
             .map(|account| self.billing_savings(account))
             .unwrap_or(Json::Null);
         Json::object([
-            ("syncNotifications", self.remote_continuity.settings().notifications.into()),
+            (
+                "syncNotifications",
+                self.remote_continuity.settings().notifications.into(),
+            ),
             ("resumeUnavailable", resume.is_err().into()),
             ("resume", resume.ok().flatten().unwrap_or(Json::Null)),
             ("accounts", accounts),
@@ -795,7 +798,8 @@ impl Service {
         if self.remote_input_gate().is_err() || self.quitting {
             return None;
         }
-        self.save_preferences("set_preferences", &[Json::object([(name, enabled.into())])]).ok()?;
+        self.save_preferences("set_preferences", &[Json::object([(name, enabled.into())])])
+            .ok()?;
         self.settings.bool_at(name)
     }
 
@@ -957,7 +961,10 @@ impl Service {
             let idle = !self.quitting
                 && !self.switching
                 && self.desktop_login.is_none()
-                && self.login_flow.try_borrow().is_ok_and(|flow| flow.is_none())
+                && self
+                    .login_flow
+                    .try_borrow()
+                    .is_ok_and(|flow| flow.is_none())
                 && !self.recovery_needed
                 && self.active_operations() == 0;
             updates.borrow_mut().tick(self.ports.clock.now_unix(), idle);
@@ -1858,9 +1865,9 @@ impl Service {
                 Ok(self.change_preferences(method, args))
             }
             "get_diagnostics" => Ok(self.get_diagnostics()),
-            "export_diagnostics" => Ok(self.export_diagnostics(
-                args.first().and_then(Json::as_bool).unwrap_or(false),
-            )),
+            "export_diagnostics" => {
+                Ok(self.export_diagnostics(args.first().and_then(Json::as_bool).unwrap_or(false)))
+            }
             "get_resume_details" => Ok(self.get_resume_details()),
             "chatgpt_status" => Ok(self.chatgpt_status()),
             "read_account_clipboard" => Ok(Json::from(
@@ -2253,7 +2260,10 @@ impl Service {
         self.relay_task
             .as_ref()
             .is_some_and(|link| link.client.has_pending_fragments())
-            || self.direct_session.as_ref().is_some_and(|session| session.has_pending_fragments())
+            || self
+                .direct_session
+                .as_ref()
+                .is_some_and(|session| session.has_pending_fragments())
             || self.panel_media().is_some_and(|media| media.scrolling())
     }
 
@@ -2404,7 +2414,8 @@ impl Service {
     fn schedule_relay_retry(&mut self) {
         let ms = [0, 500, 1000, 2000][self.relay_failures.min(3)];
         self.relay_failures = self.relay_failures.saturating_add(1);
-        self.relay_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        self.relay_retry_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
     }
 
     #[cfg(windows)]
@@ -2668,7 +2679,10 @@ impl Service {
         // A phone may connect between the panel's last poll and this command.
         if matches!(action, "stop" | "toggle")
             && data.and_then(|row| row.bool_at("confirmedDisconnect")) != Some(true)
-            && self.mobile.as_ref().is_some_and(|mobile| mobile.connected(now))
+            && self
+                .mobile
+                .as_ref()
+                .is_some_and(|mobile| mobile.connected(now))
         {
             return Json::object([("confirmDisconnect", Json::Bool(true))]);
         }
@@ -2703,7 +2717,10 @@ impl Service {
                 "configure-continuity" => {
                     if let Some(settings) = data.and_then(crate::remote_continuity::Settings::parse)
                     {
-                        let saved = self.store.as_ref().is_some_and(|store| settings.save(store));
+                        let saved = self
+                            .store
+                            .as_ref()
+                            .is_some_and(|store| settings.save(store));
                         if saved {
                             self.remote_continuity.replace(settings);
                         } else {
@@ -4432,9 +4449,17 @@ impl Service {
         }
         let accepted = self.begin_operation("switch", Some(operation_source));
         #[cfg(windows)]
-        if request.kind == account_switch::SwitchKind::Manual && request.timing.is_none() {
+        if !request.kind.is_automatic() {
+            if let Some(watcher) = &mut self.auto_limit {
+                watcher.cancel();
+            }
+        }
+        #[cfg(windows)]
+        if request.timing.is_none() {
             let timing = crate::switch_timing::SwitchTiming::new(store.data_dir());
-            timing.manual_trigger();
+            if !request.kind.is_automatic() {
+                timing.manual_trigger();
+            }
             request.timing = Some(timing);
         }
         let blur = self.blur_leases.acquire(BlurReason::Switch);
@@ -4450,14 +4475,11 @@ impl Service {
         let target = request.target.clone();
 
         self.switch_notice_resume = None;
-        self.show_switch_notice(
-            Some(&operation_id),
-            if request.kind.is_automatic() {
-                SwitchNotice::Relaying
-            } else {
-                SwitchNotice::Switching
-            },
-        );
+        let automatic = request.kind.is_automatic();
+        let announced = std::cell::Cell::new(!automatic);
+        if !automatic {
+            self.show_switch_notice(Some(&operation_id), SwitchNotice::Switching);
+        }
         // Pause continuation and remote input for the whole switch window.
         self.revoke_for_identity_change();
         self.cancel_bot_poll();
@@ -4468,19 +4490,31 @@ impl Service {
             &*self.ports.process,
             &*self.ports.clock,
             &request,
-            &|stage| self.show_switch_notice(Some(&operation_id), SwitchNotice::Stage(stage)),
+            &|stage| {
+                if automatic && matches!(stage, account_switch::SwitchStage::CheckingTarget) {
+                    return;
+                }
+                if !announced.replace(true) {
+                    self.show_switch_notice(Some(&operation_id), SwitchNotice::Relaying);
+                    self.show_switch_notice(
+                        Some(&operation_id),
+                        SwitchNotice::Stage(account_switch::SwitchStage::CheckingTarget),
+                    );
+                }
+                self.show_switch_notice(Some(&operation_id), SwitchNotice::Stage(stage))
+            },
             &|identity, raw| {
-                self.quota_state.as_ref().is_some_and(|state| {
+                let state = self.quota_state.as_ref()?;
+                let reply =
                     crate::quota_net::QuotaNet::new(&*self.ports.http, &*self.ports.clock, state)
-                        .verify_candidate(
-                            &identity.email,
-                            &identity.account_id,
-                            raw,
-                            &crate::login::CancelFlag::new(),
-                        )
-                        .bool_at("identity_verified")
-                        == Some(true)
-                })
+                        .verify_rotation(&identity.email, &identity.account_id, raw);
+                if matches!(reply.str_at("error_code"), Some("network" | "timeout"))
+                    || matches!(reply.int_at("error_code"), Some(429 | 500..=599))
+                {
+                    None
+                } else {
+                    Some(reply.bool_at("identity_verified") == Some(true))
+                }
             },
         );
         self.switching = false;
@@ -4495,7 +4529,10 @@ impl Service {
                 let mut response = Self::switch_outcome_json(&outcome, &operation_id);
                 if outcome.committed {
                     #[cfg(windows)]
-                    self.note_relay_switch();
+                    {
+                        self.note_relay_switch();
+                        self.invalidate_quota_roster();
+                    }
                     let notice = if request.kind.is_automatic() {
                         SwitchNotice::Switched
                     } else if !request.task_continuation {
@@ -4517,7 +4554,10 @@ impl Service {
                             _ => SwitchNotice::NoResume("账号已切换，暂时无法核实接续记录"),
                         }
                     };
-                    if matches!(notice, SwitchNotice::NoResume(_) | SwitchNotice::ResumeSkippedFor(..)) {
+                    if matches!(
+                        notice,
+                        SwitchNotice::NoResume(_) | SwitchNotice::ResumeSkippedFor(..)
+                    ) {
                         response.set("resume_message", notice.display_text().into());
                     }
                     self.show_switch_notice(Some(&operation_id), notice);
@@ -4549,11 +4589,33 @@ impl Service {
                 response
             }
             Err(failure) => {
-                self.show_switch_notice(
-                    Some(&operation_id),
-                    SwitchNotice::Failed(switch_notice::failure_message(&failure)),
-                );
+                if let Some(timing) = &request.timing {
+                    timing.failure(&operation_id, &failure);
+                }
+                let quiet = automatic
+                    && !announced.get()
+                    && !failure.recovery_needed
+                    && matches!(
+                        failure.code,
+                        "quota_expired"
+                            | "expected_auth_mismatch"
+                            | "expected_target_mismatch"
+                            | "trigger_changed"
+                            | "source_mismatch"
+                            | "desktop_busy"
+                            | "concurrent_mutation"
+                            | "lock_busy"
+                    );
+                if !quiet {
+                    self.show_switch_notice(
+                        Some(&operation_id),
+                        SwitchNotice::Failed(switch_notice::failure_message(&failure)),
+                    );
+                }
                 let mut value = Self::switch_failure_json(&failure);
+                if quiet {
+                    value.set("error", Json::Null);
+                }
                 value.set("operation_id", Json::from(operation_id.clone()));
                 value
             }
@@ -4652,7 +4714,11 @@ impl Service {
                 ("error", Json::from("账号不在清单中")),
             ]);
         }
-        let request = SwitchRequest::manual(&email);
+        let mut request = SwitchRequest::manual(&email);
+        request.expected_current = args
+            .get(1)
+            .and_then(|v| v.str_at("expected_current").or_else(|| v.as_str()))
+            .map(str::to_owned);
         let source = request.kind.source();
         self.execute_switch_operation(request, source)
     }
@@ -5064,6 +5130,18 @@ impl Service {
 
     // Resolve the active identity against the same list used to build the
     // rows. A failed read cannot establish that any account was removed.
+    fn portable_credential(store: &Store, email: &str, current: bool) -> Option<Vec<u8>> {
+        let verified = |raw: Vec<u8>| {
+            let doc = Json::parse_bytes(&raw).ok()?;
+            let (who, portable) = operations::portable_login(&doc).ok()?;
+            who.eq_ignore_ascii_case(email).then_some(portable)
+        };
+        current
+            .then(|| store.read_live_raw().ok().and_then(verified))
+            .flatten()
+            .or_else(|| store.read_snapshot(email).ok().and_then(verified))
+    }
+
     fn read_account_rows(&self) -> Option<(Json, Option<String>)> {
         let Some(store) = self.store.as_ref() else {
             let emails = self
@@ -5079,6 +5157,7 @@ impl Service {
                             Json::object([
                                 ("email", email.into()),
                                 ("ok", false.into()),
+                                ("credential_ready", false.into()),
                                 ("error_code", "credential_unreadable".into()),
                                 ("windows", Json::Array(Vec::new())),
                             ])
@@ -5207,10 +5286,16 @@ impl Service {
                             }
                         }
                     }
-                    if current
+                    let active = current
                         .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(email))
-                    {
+                        .is_some_and(|value| value.eq_ignore_ascii_case(email));
+                    row.set(
+                        "credential_ready",
+                        Self::portable_credential(store, email, active)
+                            .is_some()
+                            .into(),
+                    );
+                    if active {
                         row.set("current", Json::Bool(true));
                     }
                     row
@@ -6106,26 +6191,18 @@ mod private_connection_tests {
             origin: format!("http://{address}"),
         };
         let mut listeners = Vec::new();
-        assert!(
-            bind(address, Ipv4Addr::LOCALHOST, 32)
-                .install(&mut listeners)
-                .unwrap()
-        );
-        assert!(
-            !bind(address, Ipv4Addr::LOCALHOST, 32)
-                .install(&mut listeners)
-                .unwrap()
-        );
-        assert!(
-            bind(address, Ipv4Addr::new(127, 0, 0, 0), 24)
-                .install(&mut listeners)
-                .unwrap()
-        );
-        assert!(
-            bind(other, Ipv4Addr::LOCALHOST, 32)
-                .install(&mut listeners)
-                .is_err()
-        );
+        assert!(bind(address, Ipv4Addr::LOCALHOST, 32)
+            .install(&mut listeners)
+            .unwrap());
+        assert!(!bind(address, Ipv4Addr::LOCALHOST, 32)
+            .install(&mut listeners)
+            .unwrap());
+        assert!(bind(address, Ipv4Addr::new(127, 0, 0, 0), 24)
+            .install(&mut listeners)
+            .unwrap());
+        assert!(bind(other, Ipv4Addr::LOCALHOST, 32)
+            .install(&mut listeners)
+            .is_err());
         assert_eq!(listeners.len(), 1);
         assert_eq!(listeners[0].address, address.into());
         assert_eq!(listeners[0].network.unwrap().2.count_ones(), 24);

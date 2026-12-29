@@ -2414,3 +2414,90 @@ fn r6_timeout_keeps_pick_but_cannot_promote_cached_usage() {
         Some(NEXT)
     );
 }
+
+// Existing scheduling fixtures intentionally omit a refresh token.
+fn portable_fixture(names: &[&str]) -> Fixture {
+    let f = Fixture::new(names);
+    for email in names {
+        let mut doc = Json::parse_bytes(&f.store.read_snapshot(email).unwrap()).unwrap();
+        doc.get_mut("tokens")
+            .unwrap()
+            .set("refresh_token", format!("test-{email}").into());
+        let bytes = doc.to_bytes().unwrap();
+        f.store.write_snapshot(email, &bytes).unwrap();
+        if email == &names[0] {
+            f.store.write_live_raw(&bytes).unwrap();
+        }
+    }
+    f
+}
+
+#[test]
+fn reliability_rows() {
+    let mut f = portable_fixture(&[ACTIVE, NEXT]);
+    assert_eq!(f.row(ACTIVE).bool_at("credential_ready"), Some(true));
+    assert_eq!(f.row(NEXT).bool_at("credential_ready"), Some(true));
+}
+#[test]
+fn reliability_panel_age() {
+    assert!(PoolEvent::Panel.due(&1, 0, 1000, Some(460)).is_some());
+}
+
+#[test]
+fn reliability_next_up() {
+    let mut f = portable_fixture(&[ACTIVE, NEXT, POOL, OTHER]);
+    f.bridge
+        .service_mut()
+        .extra
+        .quota_jobs
+        .as_mut()
+        .unwrap()
+        .suspended = true;
+    f.pump();
+    assert_eq!(
+        scheduler(&f).queue[Tier::NextUp.index()].values().count(),
+        2
+    );
+}
+
+#[test]
+fn reliability_parallel_standby() {
+    let mut f = portable_fixture(&[ACTIVE, NEXT, POOL, OTHER]);
+    f.pump();
+    let jobs = scheduler(&f);
+    assert_eq!(
+        jobs.running
+            .iter()
+            .flatten()
+            .filter(|job| job.context.tier == Tier::NextUp)
+            .count(),
+        2
+    );
+    assert!(jobs
+        .running
+        .iter()
+        .flatten()
+        .all(|job| job.context.tier != Tier::Pool));
+    f.until(|f| {
+        f.bridge
+            .service_mut()
+            .get_data(false)
+            .str_at("relay_email")
+            .is_some()
+    });
+    assert_eq!(f.clock.monotonic_ms(), 0);
+}
+#[test]
+fn reliability_missing_and_mismatched_rows() {
+    let mut f = portable_fixture(&[ACTIVE, NEXT, POOL]);
+    for email in [ACTIVE, NEXT] {
+        std::fs::remove_file(f.store.snapshot_path(email).unwrap()).unwrap();
+    }
+    f.store
+        .write_snapshot(POOL, &f.store.read_live_raw().unwrap())
+        .unwrap();
+    assert_eq!(f.row(ACTIVE).bool_at("credential_ready"), Some(true));
+    for email in [NEXT, POOL] {
+        assert_eq!(f.row(email).bool_at("credential_ready"), Some(false));
+    }
+}

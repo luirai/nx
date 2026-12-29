@@ -31,6 +31,102 @@ fn cut_key(thread: &str, turn: &str) -> String {
     message_sha(&format!("{thread}/{turn}"))[..16].to_owned()
 }
 
+/// Project only into details. An audit digest must never become a task ID.
+pub(crate) fn append_skipped_details(
+    ledger: &ContinuationStore,
+    switches: &[SwitchFact],
+    rows: &mut Vec<Json>,
+) {
+    let Some(events) = ledger.data.get(KEY).and_then(Json::as_array) else {
+        return;
+    };
+    let mut represented = std::collections::HashSet::new();
+    let mut cuts = std::collections::HashSet::new();
+    for row in rows.iter().chain(&ledger.work_rows()) {
+        if let (Some(thread), Some(turn)) = (row.str_at("thread_id"), row.str_at("turn_id")) {
+            let cut = cut_key(thread, turn);
+            cuts.insert(cut.clone());
+            for field in ["operation_id", "review_operation"] {
+                if let Some(op) = row.str_at(field) {
+                    represented.insert((op.to_owned(), cut.clone()));
+                }
+            }
+        }
+    }
+    for a in ledger.attempts() {
+        let old = &a.action().cut;
+        let cut = cut_key(&old.target.provider_thread, &old.old_turn);
+        cuts.insert(cut.clone());
+        if let Some(op) = &a.action().expected.switch_operation {
+            represented.insert((op.clone(), cut));
+        }
+    }
+    let operations = switches
+        .iter()
+        .map(|f| (message_sha(&f.operation_id)[..12].to_owned(), f))
+        .collect::<HashMap<_, _>>();
+    let mut latest = std::collections::HashSet::new();
+    let mut missing = Vec::new();
+    for event in events.iter().rev() {
+        if event.str_at("host") != Some("desktop")
+            || !matches!(event.str_at("target"), Some("verified" | "candidate"))
+            || !matches!(event.str_at("phase"), Some("capture" | "bind" | "dispatch"))
+            || event.bool_at("hidden") == Some(true)
+        {
+            continue;
+        }
+        let (Some(switch), Some(cut), Some(at)) = (
+            event.str_at("switch"),
+            event.str_at("cut"),
+            event.int_at("at"),
+        ) else {
+            continue;
+        };
+        let Some(fact) = operations.get(switch) else {
+            continue;
+        };
+        if cut.len() != 16
+            || !cut.bytes().all(|c| c.is_ascii_hexdigit())
+            || !latest.insert((switch, cut))
+            || event.str_at("result") != Some("skipped")
+            || represented.contains(&(fact.operation_id.clone(), cut.to_owned()))
+        {
+            continue;
+        }
+        missing.push((*fact, cut, event, at));
+    }
+    // Link repeated observations of an earlier account's cut to its first row.
+    for (fact, cut, event, at) in missing.into_iter().rev() {
+        let reason = event.str_at("reason").unwrap_or("");
+        if reason == "origin_changed" && cuts.contains(cut) {
+            continue;
+        }
+        cuts.insert(cut.to_owned());
+        let note = match reason {
+            "origin_changed" => "原任务属于上次切换，未重复接续",
+            "work_conflict" | "ambiguous_predecessor" => "同一线程已有接续记录，未发送",
+            "writer_conflict" | "writer_changed" => "写入进程冲突，未接续",
+            "owner_unverified" | "writer_missing" | "writer_unavailable" => {
+                "任务归属未确认，未接续"
+            }
+            "desktop_not_restarted" => "桌面端未重启，未接续",
+            "expired" => "原任务接续已超时",
+            "changed_before_stop" | "turn_changed" => "原轮次已变化，未接续",
+            _ => "原任务未通过接续检查，未发送",
+        };
+        rows.push(Json::object([
+            ("operation_id", fact.operation_id.as_str().into()),
+            ("origin", fact.origin.as_str().into()),
+            ("target", fact.target.as_str().into()),
+            ("audit_cut", cut.into()),
+            ("route", "desktop".into()),
+            ("state", "skipped".into()),
+            ("updated_at", at.into()),
+            ("note", note.into()),
+        ]));
+    }
+}
+
 pub(crate) fn skipped_reason<'a>(
     data: &'a Json,
     operation: &str,
@@ -73,6 +169,13 @@ pub(crate) fn skipped_reason<'a>(
             .and_then(|s| s.get(..8))
             .and_then(|s| u32::from_str_radix(s, 16).ok());
         targets.insert(key, (rank, phase, thread, reason));
+    }
+    // Do not inflate or mask real failures with a rescan of an older account.
+    if targets
+        .values()
+        .any(|(_, _, _, reason)| *reason != "origin_changed")
+    {
+        targets.retain(|_, (_, _, _, reason)| *reason != "origin_changed");
     }
     let (_, _, thread, reason) = targets.values().max()?;
     Some((*reason, *thread, targets.len()))

@@ -42,6 +42,7 @@ pub(super) enum Phase {
     WriteEntry,
     Written,
     Health,
+    HealthTimeout,
     Healthy,
     Commit,
     Committed,
@@ -315,7 +316,12 @@ fn forward(
         j.step(root, Phase::Written)?;
     }
     j.step(root, Phase::Health)?;
-    d.probe(root, j)?;
+    if let Err(error) = d.probe(root, j) {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            j.step(root, Phase::HealthTimeout)?;
+        }
+        return Err(error);
+    }
     j.step(root, Phase::Healthy)?;
     j.next.verify(root)?;
     j.step(root, Phase::Commit)?;
@@ -324,7 +330,12 @@ fn forward(
     }
     require(!j.committed(root)?)?;
     d.check_security(&dest)?;
-    d.alive()?;
+    if let Err(error) = d.alive() {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            j.step(root, Phase::HealthTimeout)?;
+        }
+        return Err(error);
+    }
     persist(&root.join(ACTIVE), &j.next)?;
     #[cfg(test)]
     fault();
@@ -379,7 +390,18 @@ fn settle(root: &Path, j: &mut Journal, d: &mut impl Desktop) -> Result<Outcome>
         restart_restored(root, j, d)?;
     } else if !matches!(j.phase, Phase::RolledBack | Phase::Disarm | Phase::Done) {
         d.stop()?;
-        persist(&root.join(".nx-update/rejected.json"), &j.next.image.hash)?;
+        // The rejection decision precedes the first undo step. Replaying
+        // compensation after a timeout must not change that decision.
+        if !matches!(
+            j.phase,
+            Phase::HealthTimeout
+                | Phase::UndoEntry
+                | Phase::Undone
+                | Phase::Restore
+                | Phase::Restored
+        ) {
+            persist(&root.join(".nx-update/rejected.json"), &j.next.image.hash)?;
+        }
         while j.touched > 0 {
             j.step(root, Phase::UndoEntry)?;
             update_entry(d, &j.entries[j.touched - 1], true)?;

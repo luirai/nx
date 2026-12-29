@@ -368,16 +368,12 @@ impl State {
                 sources: None,
             }
         };
-        require(
-            state.clock > 0
-                && at >= state.clock
-                && local.compare(&state.committed)? != Ordering::Less,
-        )?;
+        require(state.clock > 0 && at > 0 && local.compare(&state.committed)? != Ordering::Less)?;
         if let Some(mark) = &state.latest {
             mark.accepts(mark)?;
             local.compare(&mark.build)?;
         }
-        state.clock = at;
+        state.clock = state.clock.max(at);
         state.committed = local.clone();
         Ok(state)
     }

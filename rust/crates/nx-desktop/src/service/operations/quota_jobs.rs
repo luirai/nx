@@ -313,7 +313,11 @@ impl QuotaJobs {
                 continue;
             };
             let identity = row.str_at("identity_key").unwrap_or(email);
-            let tier = Tier::for_account(email, current, next);
+            let tier = if next.is_none() && row.bool_at("refresh_next") == Some(true) {
+                Tier::NextUp
+            } else {
+                Tier::for_account(email, current, next)
+            };
             let index = tier.index();
             let old = previous.take(&email.to_owned());
             let reassigned = old
@@ -365,6 +369,16 @@ impl QuotaJobs {
                 if reassigned || row.int_at("fetched_at") > item.success_at {
                     item.due = item.due.max(recent.get(identity).copied().unwrap_or(now));
                 }
+            }
+            if reassigned
+                && tier == Tier::NextUp
+                && next.is_none()
+                && item
+                    .sampled
+                    .is_none_or(|last| now.saturating_sub(last) >= cadence)
+            {
+                item.due = now;
+                item.trigger = "candidate";
             }
             item.success_at = row.int_at("fetched_at");
             let resets = row
@@ -554,14 +568,24 @@ impl QuotaJobs {
         Ok(out)
     }
 
+    // A missing recommendation can borrow the idle pool worker without
+    // inheriting its low priority or exceeding the three-flight limit.
+    fn worker_slot(&self, tier: Tier) -> usize {
+        if tier == Tier::NextUp && self.next.is_none() && self.running[tier.index()].is_some() {
+            Tier::Pool.index()
+        } else {
+            tier.index()
+        }
+    }
+
     fn selected(&self, tier: Tier, now: u64) -> Option<String> {
         if self.suspended
-            || self.running[tier.index()].is_some()
+            || self.running[self.worker_slot(tier)].is_some()
             || self
                 .wake
                 .as_ref()
                 .is_some_and(|wake| !wake.ready(tier, now))
-            || (tier == Tier::NextUp && now < self.next_floor)
+            || (tier == Tier::NextUp && self.next.is_some() && now < self.next_floor)
         {
             return None;
         }
@@ -602,10 +626,18 @@ impl QuotaJobs {
             trigger,
             recovering: self.wake.is_some(),
         };
-        let job = self.spawn(service, store, email.clone(), context, false, None);
-        self.running[index] = job;
+        let slot = self.worker_slot(tier);
+        let job = self.spawn(
+            service,
+            store,
+            email.clone(),
+            context,
+            false,
+            (slot != index).then_some(slot),
+        );
+        self.running[slot] = job;
         let item = self.queue[index].get_mut(&email).unwrap();
-        if self.running[index].is_none() {
+        if self.running[slot].is_none() {
             item.due = item.due.max(now + 1_000);
             item.resets.defer_until(now + 1_000);
             return;
@@ -698,7 +730,7 @@ impl QuotaJobs {
         email: String,
         context: RefreshContext,
         details: bool,
-        foreground_slot: Option<usize>,
+        assigned_slot: Option<usize>,
     ) -> Option<Running> {
         let current = store.current_account().as_deref() == Some(&email);
         let identity = usage::key(store, &email).unwrap_or_default();
@@ -719,8 +751,12 @@ impl QuotaJobs {
             .name(format!("nx-quota-{}", context.tier.index()))
             .spawn(move || {
                 let net = QuotaNet::new(&*http, &*clock, &state).scheduled(context);
-                let net = if let Some(slot) = foreground_slot {
-                    net.foreground(slot)
+                let net = if let Some(slot) = assigned_slot {
+                    if context.trigger == "manual_all" {
+                        net.foreground(slot)
+                    } else {
+                        net.scheduled_slot(slot)
+                    }
                 } else {
                     net
                 };
@@ -1132,6 +1168,48 @@ impl Service {
                 .and_then(|row| row.str_at("identity_key"))
         });
         let next = jobs.ranked_candidate(next.as_deref(), identity, keep_previous, now);
+        if next.is_none() {
+            if let Json::Array(rows) = &mut accounts {
+                let mut candidates: Vec<_> = rows
+                    .iter_mut()
+                    .filter(|row| {
+                        row.str_at("email").is_some_and(eligible)
+                            && row.bool_at("credential_ready") == Some(true)
+                            && row.int_at("retry_at").unwrap_or(0) <= unix
+                            && !matches!(
+                                row.str_at("error_code"),
+                                Some("reauth_required" | "identity_mismatch")
+                            )
+                    })
+                    .collect();
+                candidates.sort_by_cached_key(|row| {
+                    let quota = AccountQuota::from_json(row);
+                    let plan = quota.as_ref().map(|q| q.relay_plan()).unwrap_or_default();
+                    let remaining = quota
+                        .as_ref()
+                        .and_then(|q| {
+                            q.windows
+                                .iter()
+                                .filter(|w| w.resets_at > unix as f64)
+                                .map(|w| w.remaining() as i64)
+                                .min()
+                        })
+                        .unwrap_or(1);
+                    std::cmp::Reverse((
+                        remaining,
+                        match plan.as_str() {
+                            "pro" => 3,
+                            "prolite" => 2,
+                            "plus" => 1,
+                            _ => 0,
+                        },
+                    ))
+                });
+                for row in candidates.into_iter().take(2) {
+                    row.set("refresh_next", true.into());
+                }
+            }
+        }
         jobs.reconcile(&accounts, current.as_deref(), next.as_deref(), now, unix);
         jobs.roster.built(&accounts, self.revision, unix);
         jobs.next_roster = jobs
@@ -1192,12 +1270,8 @@ impl Service {
         };
         let now = self.ports.clock.monotonic_ms();
         let unix = self.ports.clock.now_unix();
-        if jobs.last_tick.is_some_and(|(previous, stamp)| {
-            now.saturating_sub(previous) >= 30_000 || unix.saturating_sub(stamp) >= 30
-        }) && !jobs.suspended
-        {
-            jobs.restore(now, unix);
-        }
+        // Resume and network transitions arrive through quota_environment.
+        // A stalled UI event loop is not evidence of system sleep.
         if jobs
             .last_tick
             .is_some_and(|(previous, stamp)| now < previous || unix < stamp)
@@ -1273,9 +1347,14 @@ impl Service {
         }
         if !blocked && !full_batch {
             jobs.fallback(now);
-            for tier in [Tier::Active, Tier::NextUp] {
+            // When no recommendation is available, try both high-priority
+            // candidates within this tick. worker_slot bounds actual concurrency.
+            for tier in [Tier::Active, Tier::NextUp, Tier::NextUp] {
                 if let Some(email) = jobs.selected(tier, now) {
-                    if let Some(low) = &jobs.running[Tier::Pool.index()] {
+                    if let Some(low) = jobs.running[Tier::Pool.index()]
+                        .as_ref()
+                        .filter(|job| job.context.tier == Tier::Pool)
+                    {
                         low.cancel.cancel();
                     }
                     jobs.launch(self, &store, tier, email, now);
@@ -1296,7 +1375,10 @@ impl Service {
                 != 0
                 || self.auto_limit.as_ref().is_some_and(|watch| watch.busy());
             if automatic_busy {
-                if let Some(low) = &jobs.running[Tier::Pool.index()] {
+                if let Some(low) = jobs.running[Tier::Pool.index()]
+                    .as_ref()
+                    .filter(|job| job.context.tier == Tier::Pool)
+                {
                     low.cancel.cancel();
                 }
             }

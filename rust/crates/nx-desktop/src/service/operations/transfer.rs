@@ -1,7 +1,7 @@
 use super::*;
 use crate::panel_focus::BlurReason;
 use nx_vault::vault::{looks_like_secret, PutInput};
-fn parse(doc: &Json) -> Result<(String, Vec<u8>)> {
+pub(in crate::service) fn parse(doc: &Json) -> Result<(String, Vec<u8>)> {
     if doc.get("auth_mode").is_some() && doc.str_at("auth_mode") != Some("chatgpt") {
         return Err("需要 ChatGPT 登录凭据");
     }
@@ -232,9 +232,11 @@ impl Service {
             }
             _ => {}
         }
-        if !accounts.iter().any(|v| v == email) {
-            return Err("账号不存在");
-        }
+        let email = accounts
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(email))
+            .ok_or("账号不存在")?
+            .as_str();
         match m {
             "account_import_credential" => {
                 let paths = choose("credential", "")?;
@@ -248,17 +250,61 @@ impl Service {
                 let (name, raw) = parse(&docs[0])?;
                 let _guard =
                     nx_vault::exclusive_store_lock(s.snapshots_dir()).map_err(|_| "busy")?;
-                let old = s.read_snapshot(email).map_err(|_| "账号不存在")?;
-                if name != email
-                    || strict_login_identity(&old).map_err(|_| "invalid_login")?
-                        != strict_login_identity(&raw).map_err(|_| "invalid_login")?
+                let roster = s.read_accounts().map_err(|_| "账号清单不可用")?;
+                if !name.eq_ignore_ascii_case(email)
+                    || !roster.iter().any(|e| e.eq_ignore_ascii_case(email))
                 {
-                    return Err("账号或工作区不一致");
+                    return Err("账号不一致");
                 }
-                s.write_snapshot(email, &raw).map_err(|_| "save_failed")?;
+                let active = match nx_vault::accounts::try_current_account(
+                    s.snapshots_dir(),
+                    s.auth_path(),
+                    &roster,
+                ) {
+                    Ok(current) => current.is_some_and(|v| v.eq_ignore_ascii_case(email)),
+                    Err(nx_vault::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        false
+                    }
+                    Err(_) => return Err("当前账号正在使用，请稍后重试"),
+                };
+                if active {
+                    let path =
+                        nx_vault::atomic::assert_safe_path(&s.codex_home().join("auth.lock"))
+                            .map_err(|_| "凭据路径异常")?;
+                    let lock = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(path)
+                        .map_err(|_| "账号正在使用")?;
+                    lock.try_lock().map_err(|_| "账号正在使用")?;
+                    let old = s.read_live_raw().map_err(|_| "无法读取当前账号")?;
+                    if !strict_login_identity(&old)
+                        .is_ok_and(|(v, _)| v.eq_ignore_ascii_case(email))
+                    {
+                        return Err("当前账号已变化");
+                    }
+                    crate::account_switch::publish_credential_rotation(s.auth_path(), &old, &raw)
+                        .map_err(|_| "当前账号凭据保存失败")?;
+                    if s.write_snapshot(email, &raw).is_err() {
+                        crate::account_switch::publish_credential_rotation(
+                            s.auth_path(),
+                            &raw,
+                            &old,
+                        )
+                        .map_err(|_| "请检查当前账号凭据")?;
+                        return Err("保存账号快照失败");
+                    }
+                } else {
+                    s.write_snapshot(email, &raw)
+                        .map_err(|_| "保存账号快照失败")?;
+                }
                 self.usage_results.remove(email);
                 self.quota_results.remove(email);
                 self.extra.subscriptions.remove(email);
+                #[cfg(windows)]
+                self.invalidate_quota_roster();
             }
             "account_import_login" => {
                 let text = p.str_at("text").unwrap_or("").trim();
@@ -306,12 +352,11 @@ impl Service {
                 if p.bool_at("confirm_plaintext") != Some(true) {
                     return Err("导出文件包含未加密的登录凭据，请先确认");
                 }
-                let raw = s.read_snapshot(email).map_err(|_| "invalid_login")?;
-                let document = Json::parse_bytes(&raw).map_err(|_| "invalid_login")?;
-                let (account, portable) = parse(&document)?;
-                if !account.eq_ignore_ascii_case(email) {
-                    return Err("identity_changed");
-                }
+                let active = s
+                    .current_account()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(email));
+                let portable =
+                    Self::portable_credential(s, email, active).ok_or("请重新登录后导出")?;
                 let Some(path) = choose("credential", &format!("{email}.json"))?.pop() else {
                     return Ok(cancelled());
                 };

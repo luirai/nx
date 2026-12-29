@@ -903,6 +903,8 @@ impl ContinuationStore {
                 resumed_generation: None,
                 evidence_cursor: None,
                 new_input: false,
+                accepted_at: None,
+                timeout_revision: None,
                 host_request: None,
                 dispatched_at: None,
                 updated_at: now as i64,
@@ -955,6 +957,9 @@ impl ContinuationStore {
                 ));
             }
             attempt.updated_at = now as i64;
+            if attempt.state == State::AwaitingStart && attempt.accepted_at.is_none() {
+                attempt.accepted_at = Some(attempt.updated_at);
+            }
             if attempt.state == State::Dispatching {
                 attempt.dispatched_at = Some(now as i64);
             }

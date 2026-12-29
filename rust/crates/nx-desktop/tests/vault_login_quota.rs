@@ -3825,3 +3825,71 @@ fn new_download_failure_replaces_stale_desktop_fallback_error() {
         .str_at("error")
         .is_some_and(|message| message.contains("SHA-256")));
 }
+
+#[test]
+fn reliability_reauth_missing_snapshot() {
+    check_reauth_repair(false);
+}
+#[test]
+fn reliability_reauth_corrupt_snapshot() {
+    check_reauth_repair(true);
+}
+fn check_reauth_repair(corrupt: bool) {
+    let dir = TestDir::new("missing-reauth");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let email = "current@example.com";
+    write_accounts(&store, &[email]);
+    if corrupt {
+        fs::write(store.snapshot_path(email).unwrap(), b"broken").unwrap();
+    }
+    let process = FakeCodexProcess::new(login_script(
+        "login-1",
+        "https://auth.openai.com/x",
+        "login-1",
+        true,
+    ));
+    let clock = FakeClock::new(1_700_000_000);
+    let engine = LoginEngine::with_io(&store, &process, &clock, &StoreIo);
+    let mut flow = engine.start_reauth(email, false).expect("repair");
+    fs::write(
+        flow.home().join("auth.json"),
+        make_auth(email, "acct-1", "sub-1", "new"),
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .finish(&mut flow, &OkVerifier::default())
+            .bool_at("updated"),
+        Some(true)
+    );
+}
+#[test]
+fn reliability_retry_unanswered_grant() {
+    let dir = TestDir::new("grant-retry");
+    let email = "quota@example.invalid";
+    let (_store, state, clock) = quota_setup(&dir, email, true);
+    use nx_desktop::ports::TransportError;
+    let http = FakeHttp::new();
+    for error in [
+        PortError::Transport(TransportError::Dns),
+        PortError::Transport(TransportError::Refused),
+        PortError::Timeout,
+        PortError::Transport(TransportError::Reset),
+    ] {
+        http.push_response(response(401, b"{}"));
+        http.push_error(error);
+        let result =
+            QuotaNet::new(&http, &clock, &state).query(email, true, QueryMode::Preflight, None);
+        assert_ne!(result.str_at("error_code"), Some("reauth_required"));
+        clock.advance(3600);
+        clock.wait_ms(3_600_000);
+    }
+    assert_eq!(
+        http.requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count(),
+        4
+    );
+}

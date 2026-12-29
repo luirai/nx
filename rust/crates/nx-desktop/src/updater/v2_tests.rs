@@ -182,8 +182,8 @@ impl Fake {
         );
     }
     fn listing(&mut self, id: u64, name: &str, file: &str, bytes: Vec<u8>) {
-    let url = format!("https://github.com/{name}/releases/download/v0.1.7/{file}");
-    let listing = json!({"url":format!("https://api.github.com/repos/{name}/releases/8"),"id":8,"tag_name":"v0.1.7","draft":false,"prerelease":false,"assets":[{"name":file,"size":bytes.len(),"state":"uploaded","browser_download_url":url}]});
+        let url = format!("https://github.com/{name}/releases/download/v0.1.7/{file}");
+        let listing = json!({"url":format!("https://api.github.com/repos/{name}/releases/8"),"id":8,"tag_name":"v0.1.7","draft":false,"prerelease":false,"assets":[{"name":file,"size":bytes.len(),"state":"uploaded","browser_download_url":url}]});
         self.add(
             &format!("https://api.github.com/repositories/{id}/releases/latest"),
             200,
@@ -299,6 +299,17 @@ fn numeric_fallback_checks_id_and_resolved_name() {
         );
         assert_eq!(install.run(&f).is_ok(), id == OLD);
     }
+}
+#[test]
+fn reliability_clock() {
+    let install = Install::new();
+    let local = local_build(&install.0).unwrap();
+    let at = now();
+    State::load(&install.0, &local, at)
+        .unwrap()
+        .save(&install.0)
+        .unwrap();
+    assert_eq!(State::load(&install.0, &local, at - 60).unwrap().clock, at);
 }
 #[test]
 fn persisted_replay_and_dual_source_conflicts() {

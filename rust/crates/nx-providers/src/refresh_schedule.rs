@@ -119,7 +119,7 @@ impl PoolEvent {
     pub fn due(self, key: &impl Hash, now: u64, unix: i64, success_at: Option<i64>) -> Option<u64> {
         let (max_age, delay, jitter) = match self {
             Self::Switch => (180, 3_000, 27_001),
-            Self::Panel => (1_800, 5_000, 25_001),
+            Self::Panel => (540, 5_000, 25_001),
             Self::Recover => (1_800, 60_000, 30_001),
         };
         if success_at.is_some_and(|stamp| (0..max_age).contains(&unix.saturating_sub(stamp))) {
@@ -241,14 +241,14 @@ mod tests {
             .due(&"older", 30, 2_000, Some(100))
             .is_some());
         assert!(PoolEvent::Panel
-            .due(&"newer", 30, 2_000, Some(998))
+            .due(&"newer", 30, 1_537, Some(998))
             .is_none());
         assert_eq!(
             queues.select(Role::Pool, 30, |entry| *entry, |key| *key != "older"),
             Some("newer")
         );
         assert!(PoolEvent::Panel
-            .due(&"newer", 30, 2_798, Some(998))
+            .due(&"newer", 30, 1_538, Some(998))
             .is_some());
     }
 
