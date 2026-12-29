@@ -358,6 +358,37 @@ pub(crate) fn confirm(
     turn: &str,
     started: &StartedTurn,
 ) -> Result<Option<Attempt>, ContinuationError> {
+    confirm_inner(ledger, attempt, now, turn, started, None)
+}
+
+// Only the desktop receipt verifier can opt into a post-window confirmation.
+// No reservation, dispatch or admission transition is reachable here.
+pub(crate) fn confirm_late_desktop(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    now: i64,
+    turn: &str,
+    started: &StartedTurn,
+    fact: &SwitchFact,
+) -> Result<Option<Attempt>, ContinuationError> {
+    if attempt.state() != State::Reconciling
+        || attempt.action().cut.target.host != Host::ChatGptDesktop
+        || !fact.enabled
+        || now < (fact.commit_fence / 1000).saturating_add(LOCAL_WINDOW)
+    {
+        return Ok(None);
+    }
+    confirm_inner(ledger, attempt, now, turn, started, Some(fact))
+}
+
+fn confirm_inner(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    now: i64,
+    turn: &str,
+    started: &StartedTurn,
+    late: Option<&SwitchFact>,
+) -> Result<Option<Attempt>, ContinuationError> {
     let Some(Admission::Accepted { operation, .. }) = attempt.admission() else {
         return Ok(None);
     };
@@ -382,7 +413,18 @@ pub(crate) fn confirm(
         if attempt.action().cut.target.host == Host::Orca {
             change(ledger, attempt, now, |a| a.confirm(&evidence))?
         } else if attempt.state() == State::Reconciling {
-            return Ok(None);
+            let Some(fact) = late else {
+                return Ok(None);
+            };
+            ledger.transaction(now as f64, |l| {
+                if SwitchFact::from_switches(&l.data).last() != Some(fact)
+                    || attempt.action().expected.switch_operation.as_ref()
+                        != Some(&fact.operation_id)
+                {
+                    return Ok(None);
+                }
+                change(l, attempt, now, |a| a.confirm(&evidence))
+            })?
         } else {
             ledger.transaction(now as f64, |l| {
                 let current = SwitchFact::from_switches(&l.data).pop();

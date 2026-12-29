@@ -27,28 +27,55 @@ fn short(id: Option<&str>) -> &str {
 }
 const KEY: &str = "local_decisions";
 
+fn cut_key(thread: &str, turn: &str) -> String {
+    message_sha(&format!("{thread}/{turn}"))[..16].to_owned()
+}
+
 pub(crate) fn skipped_reason<'a>(
     data: &'a Json,
     operation: &str,
-) -> Option<(&'a str, Option<u32>)> {
-    let key = message_sha(operation);
-    data.get(KEY)?.as_array()?.iter().rev().find_map(|item| {
-        let reason = item.str_at("reason")?;
-        (item.str_at("switch") == Some(&key[..12])
-            && (item.str_at("result") == Some("skipped")
-                || item.str_at("phase") == Some("bind") && reason == "turn_claimed")
-            && !matches!(
-                reason,
-                "inactive_work" | "not_limit_failure" | "not_user_thread"
-            ))
-        .then(|| {
-            let thread = item
-                .str_at("thread")
-                .and_then(|s| s.get(..8))
-                .and_then(|s| u32::from_str_radix(s, 16).ok());
-            (reason, thread)
-        })
-    })
+    tracked: &std::collections::HashSet<(&str, &str)>,
+) -> Option<(&'a str, Option<u32>, usize)> {
+    let switch = message_sha(operation);
+    let seen = tracked
+        .iter()
+        .map(|(thread, turn)| cut_key(thread, turn))
+        .collect::<std::collections::HashSet<_>>();
+    let mut targets = HashMap::new();
+    for item in data.get(KEY)?.as_array()? {
+        if item.str_at("switch") != Some(&switch[..12]) || item.str_at("host") != Some("desktop") {
+            continue;
+        }
+        let Some(key) = item.str_at("cut") else {
+            continue;
+        };
+        if seen.contains(key) {
+            continue;
+        }
+        let rank = match item.str_at("target") {
+            Some("verified") => 2,
+            Some("candidate") => 1,
+            _ => continue,
+        };
+        let phase = match item.str_at("phase") {
+            Some("dispatch") => 3,
+            Some("bind") => 2,
+            Some("capture") => 1,
+            _ => continue,
+        };
+        let reason = item.str_at("reason").unwrap_or("");
+        if !(item.str_at("result") == Some("skipped") || phase == 2 && reason == "turn_claimed") {
+            targets.remove(key);
+            continue;
+        }
+        let thread = item
+            .str_at("thread")
+            .and_then(|s| s.get(..8))
+            .and_then(|s| u32::from_str_radix(s, 16).ok());
+        targets.insert(key, (rank, phase, thread, reason));
+    }
+    let (_, _, thread, reason) = targets.values().max()?;
+    Some((*reason, *thread, targets.len()))
 }
 
 fn event(
@@ -59,7 +86,40 @@ fn event(
     old: &'static str,
     (result, reason): Outcome,
 ) -> Json {
+    let host = match row.str_at("route") {
+        Some("orca") => "orca",
+        Some("cli") => "cli",
+        _ if reason == "orca_owner" => "orca",
+        _ => "desktop",
+    };
+    let target = match reason {
+        "inactive_work" | "not_limit_failure" | "not_user_thread" | "latest_unavailable"
+        | "host_unavailable" => "unrelated",
+        "turn_changed" if phase == "capture" => "unrelated",
+        "writer_missing"
+        | "writer_unavailable"
+        | "owner_unverified"
+        | "writer_conflict"
+        | "writer_invalid"
+        | "writer_process_mismatch"
+        | "writer_generation_mismatch"
+            if phase == "capture" =>
+        {
+            "candidate"
+        }
+        _ => "verified",
+    };
     Json::object([
+        ("host", host.into()),
+        ("target", target.into()),
+        (
+            "cut",
+            cut_key(
+                row.str_at("thread_id").unwrap_or(""),
+                row.str_at("turn_id").unwrap_or(""),
+            )
+            .into(),
+        ),
         ("thread", short(row.str_at("thread_id")).into()),
         ("turn", short(row.str_at("turn_id")).into()),
         ("switch", (&message_sha(operation)[..12]).into()),
@@ -72,7 +132,7 @@ fn event(
 }
 
 fn repeated(data: &Json, item: &Json) -> bool {
-    item.str_at("phase") == Some("dispatch")
+    matches!(item.str_at("phase"), Some("dispatch" | "review"))
         && data
             .get(KEY)
             .and_then(Json::as_array)
@@ -80,7 +140,7 @@ fn repeated(data: &Json, item: &Json) -> bool {
             .iter()
             .rev()
             .find(|e| {
-                ["thread", "turn", "switch", "phase"]
+                ["cut", "switch", "phase"]
                     .iter()
                     .all(|k| e.get(k) == item.get(k))
             })
@@ -101,6 +161,39 @@ fn append(data: &mut Json, item: Json) {
     let events = data.get_mut(KEY).unwrap().as_array_mut().unwrap();
     events.push(item);
     events.drain(..events.len().saturating_sub(LIMIT));
+}
+
+pub(super) fn review(
+    ledger: &mut ContinuationStore,
+    attempt: &Attempt,
+    now: i64,
+    reason: &'static str,
+) {
+    let cut = &attempt.action().cut;
+    let row = Json::object([
+        ("thread_id", Json::from(&cut.target.provider_thread)),
+        ("turn_id", Json::from(&cut.old_turn)),
+    ]);
+    let operation = attempt
+        .action()
+        .expected
+        .switch_operation
+        .as_deref()
+        .unwrap_or("");
+    let item = event(
+        &row,
+        operation,
+        now,
+        "review",
+        attempt.state().name(),
+        wait(reason),
+    );
+    if !repeated(&ledger.data, &item) {
+        let _ = ledger.transaction(now as f64, |l| {
+            append(&mut l.data, item);
+            Ok(())
+        });
+    }
 }
 
 pub(crate) fn record(
@@ -126,7 +219,7 @@ pub(super) struct Batch {
 fn signature(item: &Json) -> (String, String) {
     let field = |k| item.str_at(k).unwrap_or("-");
     (
-        format!("{}/{}/{}", field("thread"), field("turn"), field("switch")),
+        format!("{}/{}", field("cut"), field("switch")),
         format!(
             "{}/{}/{}",
             field("old_state"),

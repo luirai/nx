@@ -231,15 +231,25 @@ pub trait ProcessPort {
     fn desktop_turn_active(&self, _thread: &str, _turn: &str) -> bool {
         false
     }
+    // Only an exact submission proves Orca owns this turn. Creation alone
+    // is not enough when the same conversation is resumed on the desktop.
+    fn orca_submission(&self, _thread: &str, _turn: &str) -> Option<bool> {
+        Some(false)
+    }
     fn desktop_turn_live(
         &self,
         thread: &str,
         turn: &str,
-        _writer: Option<u32>,
-        _started: i64,
+        writer: Option<u32>,
+        started: i64,
         _deadline: Instant,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
+        if writer.is_some_and(|pid| !self.desktop_turn_owner(pid, started, thread, turn)) {
+            return Err("owner_unverified");
+        }
         self.desktop_turn_active(thread, turn)
+            .then_some(())
+            .ok_or("turn_inactive")
     }
     fn can_handoff_desktop(
         &self,
@@ -947,6 +957,9 @@ impl ProcessPort for NativeProcess {
     fn desktop_turn_active(&self, thread: &str, turn: &str) -> bool {
         crate::desktop_resume::active(thread, turn)
     }
+    fn orca_submission(&self, thread: &str, turn: &str) -> Option<bool> {
+        crate::desktop_resume::orca_submission(&crate::OrcaRead::system(), thread, turn)
+    }
     #[cfg(windows)]
     fn desktop_turn_live(
         &self,
@@ -955,8 +968,15 @@ impl ProcessPort for NativeProcess {
         writer: Option<u32>,
         started: i64,
         deadline: Instant,
-    ) -> bool {
-        crate::desktop_resume::live_on_bridge(thread, turn, writer, started, deadline)
+    ) -> Result<(), &'static str> {
+        crate::desktop_resume::live_on_bridge(
+            &crate::OrcaRead::system(),
+            thread,
+            turn,
+            writer,
+            started,
+            deadline,
+        )
     }
     #[cfg(windows)]
     fn can_handoff_desktop(
@@ -1293,7 +1313,7 @@ pub(crate) mod win_desktop {
         Ok(session)
     }
 
-    fn process_session(pid: u32) -> Result<u32, PortError> {
+    pub(crate) fn process_session(pid: u32) -> Result<u32, PortError> {
         let mut session = 0u32;
         // SAFETY: session is a valid writable out pointer.
         let ok = unsafe { ProcessIdToSessionId(pid, &mut session) };

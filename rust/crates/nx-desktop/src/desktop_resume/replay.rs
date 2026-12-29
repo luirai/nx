@@ -315,7 +315,14 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         let actual = nx_vault::sha256::digest_hex(recipient.as_bytes());
         pending_turn::save(&path, &rows, &expected, BASE - delay - 2).unwrap();
         rows.clear();
-        sql(&home, HISTORY, &format!("UPDATE thread_turns SET status='interrupted', completed_at={}", BASE - delay));
+        sql(
+            &home,
+            HISTORY,
+            &format!(
+                "UPDATE thread_turns SET status='interrupted', completed_at={}",
+                BASE - delay
+            ),
+        );
         for _ in 0..2 {
             pending_turn::recover(&path, &home, &mut rows, &origin.digest, &actual, BASE);
         }
@@ -443,7 +450,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             &reader,
             std::slice::from_ref(&first),
             at,
-            |pid, _, _, _| pid == 42,
+            |pid, _, _, _| (pid == 42).then_some(()).ok_or("writer_process_mismatch"),
         )
     };
     review(START + 12);
@@ -515,7 +522,15 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     if mode == "generation" {
         captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1))
     }
-    let second = commit(&store, &prior, &captured, END + 4, "auto-limit", "one", &audit);
+    let second = commit(
+        &store,
+        &prior,
+        &captured,
+        END + 4,
+        "auto-limit",
+        "one",
+        &audit,
+    );
     let human = format!(
         r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{C}"}}}}
 {{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"other"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{C}","content_item_kinds":["user.text"]}}}}}}
@@ -713,7 +728,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             &settings,
             &cancelled,
             &clock,
-            |pid, _, _, _| pid == 42,
+            |pid, _, _, _| (pid == 42).then_some(()).ok_or("writer_process_mismatch"),
             |ctx, l, row, at| ctx.dispatch(l, row, &mut retry, "new", at),
         );
         sends += retry.sends;
@@ -1013,9 +1028,13 @@ fn catalog_requires_send_arguments_but_not_a_turn_precondition() {
 }
 
 #[test]
-fn pending_turn_after_recovery() { replay(false,"pending_recovery"); }
+fn pending_turn_after_recovery() {
+    replay(false, "pending_recovery");
+}
 #[test]
-fn pending_turn_after_300_seconds() { replay(false,"pending_long"); }
+fn pending_turn_after_300_seconds() {
+    replay(false, "pending_long");
+}
 
 #[test]
 fn pending_turn_rejects_different_recipient() {
@@ -1025,4 +1044,122 @@ fn pending_turn_rejects_different_recipient() {
 #[test]
 fn pending_turn_rejects_different_recipient_after_300_seconds() {
     replay(false, "pending_cross_long");
+}
+
+#[test]
+fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
+    let fixture = Fixture::new(Host::ChatGptDesktop);
+    let home = fixture.folder.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let store = Store::new(&fixture.folder, &home).unwrap();
+    store.ensure_layout().unwrap();
+    let origin = auth(&store, "one", BASE - 100);
+    sql(&home,"state_5.sqlite","CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source)");
+    sql(&home,HISTORY,"CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,started_at,completed_at,root_turn_id,status,error_json)");
+    sql(
+        &home,
+        LOGS,
+        "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
+    );
+    let fact = SwitchFact::from_switches(&fixture.open().data).remove(0);
+    struct Routed(OrcaRead, windows::lineage_tests::Tree);
+    impl ProcessPort for Routed {
+        fn orca_submission(&self, id: &str, turn: &str) -> Option<bool> {
+            orca_submission(&self.0, id, turn)
+        }
+        fn desktop_turn_live(
+            &self,
+            id: &str,
+            turn: &str,
+            writer: Option<u32>,
+            started: i64,
+            deadline: std::time::Instant,
+        ) -> Result<(), &'static str> {
+            assert_eq!(id, ID);
+            assert_eq!(writer, Some(self.1.writer));
+            self.1.live_turn(&self.0, id, turn, started, deadline)
+        }
+        fn can_handoff_desktop(&self, _: &Store, _: i64, rows: &[Json]) -> bool {
+            rows.len() == 1
+        }
+        fn chatgpt_running(&self) -> Result<bool, PortError> {
+            Ok(true)
+        }
+        fn running_names(&self) -> Result<Vec<String>, PortError> {
+            Ok(vec![])
+        }
+    }
+    sql(&home,"agent-session-domain.db",&format!("CREATE TABLE journal_submission_attempts(codex_thread_id,codex_turn_id);
+        INSERT INTO journal_submission_attempts VALUES('{B}','{A}'),('{C}','{A}'),('{SOURCE}','{A}'),('{ID}','{C}')"));
+    let routed = Routed(
+        OrcaRead::with_root(home.clone()),
+        windows::lineage_tests::Tree::new(),
+    );
+    // Enumerate all 4! orders, including the missing Orca writer last.
+    for index in 0..24 {
+        sql(&home, HISTORY, "DELETE FROM thread_turns");
+        sql(&home, LOGS, "DELETE FROM logs");
+        sql(&home, "state_5.sqlite", "DELETE FROM threads");
+        let mut ids = [B, C, SOURCE, ID];
+        let mut order = index;
+        for size in (2..=4).rev() {
+            ids.swap(size - 1, order % size);
+            order /= size;
+        }
+        for id in ids {
+            let host = if id == ID {
+                "Codex Desktop"
+            } else {
+                "orca_desktop"
+            };
+            sql(
+                &home,
+                "state_5.sqlite",
+                &format!(
+                    "INSERT INTO threads VALUES('{id}','{host}',0,NULL,NULL,NULL,'user','vscode')"
+                ),
+            );
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{id}','{A}',1,{},NULL,'{A}','inProgress',NULL)",BASE-30));
+            if id != SOURCE {
+                let pid = if id == ID { 42 } else { 43 };
+                sql(
+                    &home,
+                    LOGS,
+                    &format!(
+                        r#"INSERT INTO logs VALUES('{id}',{},'codex_core::session::turn','submission.id="{A}"','pid:{pid}:{SOURCE}')"#,
+                        BASE - 29
+                    ),
+                );
+            }
+        }
+        let mut audit = CaptureAudit {
+            deadline: Some(std::time::Instant::now() + Duration::from_secs(2)),
+            ..Default::default()
+        };
+        let rows = capture_audited(true, &store, &Desktop, BASE, &origin.digest, &mut audit);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].str_at("thread_id"), Some(ID));
+        let mut data = Json::Object(vec![]);
+        audit.commit(&mut data, &rows, &fact, BASE as f64, true);
+        assert_eq!(
+            decision::skipped_reason(&data, &fact.operation_id, &Default::default()),
+            None
+        );
+        assert!(!audit.retry);
+        assert_eq!(audit.events.len(), 1);
+        sql(
+            &home,
+            LOGS,
+            &format!(
+                "UPDATE logs SET process_uuid='pid:{}:{SOURCE}' WHERE thread_id='{ID}'",
+                routed.1.writer
+            ),
+        );
+        let clock = crate::ports::FakeClock::new(BASE);
+        let rows =
+            manual_capture(&store, &routed, &clock, &origin.digest, true, &mut audit).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(audit.events.len(), 1);
+        assert_eq!(crate::ports::Clock::monotonic_ms(&clock), 0);
+    }
 }

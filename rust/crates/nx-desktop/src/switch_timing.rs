@@ -8,10 +8,8 @@ use std::{
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) enum ResumeDelay {
-    PipeUnavailable,
     CandidateMismatch,
     MissingInput,
-    LateWriter,
 }
 
 #[derive(Clone, Debug)]
@@ -38,28 +36,41 @@ impl SwitchTiming {
     #[cfg(windows)]
     pub(crate) fn manual_trigger(&self) {
         use nx_vault::json::Json;
-        self.append(Json::object([
-            ("id", self.id.as_str().into()),
-            ("stage", "transaction_requested".into()),
-            ("trigger", "manual".into()),
-            ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
-        ]).to_compact().ok());
+        self.append(
+            Json::object([
+                ("id", self.id.as_str().into()),
+                ("stage", "transaction_requested".into()),
+                ("trigger", "manual".into()),
+                ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
+            ])
+            .to_compact()
+            .ok(),
+        );
     }
 
     #[cfg(windows)]
     pub(crate) fn automatic_source(&self, balance: bool, source: &nx_vault::quota::AccountQuota) {
         use nx_vault::json::Json;
-        let remaining = |minutes| source.quota_window(minutes).map_or(Json::Null, |w| {
-            Json::Int((100.0 - w.used).clamp(0.0, 100.0).round() as i64)
-        });
-        self.append(Json::object([
-            ("id", self.id.as_str().into()),
-            ("stage", "source_checked".into()),
-            ("trigger", Json::from(if balance { "pro_balance" } else { "exhausted" })),
-            ("five_remaining", remaining(300.0)),
-            ("week_remaining", remaining(10080.0)),
-            ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
-        ]).to_compact().ok());
+        let remaining = |minutes| {
+            source.quota_window(minutes).map_or(Json::Null, |w| {
+                Json::Int((100.0 - w.used).clamp(0.0, 100.0).round() as i64)
+            })
+        };
+        self.append(
+            Json::object([
+                ("id", self.id.as_str().into()),
+                ("stage", "source_checked".into()),
+                (
+                    "trigger",
+                    Json::from(if balance { "pro_balance" } else { "exhausted" }),
+                ),
+                ("five_remaining", remaining(300.0)),
+                ("week_remaining", remaining(10080.0)),
+                ("utc_ms", Json::Int(utc_ms(SystemTime::now()) as i64)),
+            ])
+            .to_compact()
+            .ok(),
+        );
     }
 
     #[cfg(windows)]
@@ -101,12 +112,44 @@ impl SwitchTiming {
     }
 
     #[cfg(windows)]
+    pub(crate) fn pipe_delay(
+        dir: &std::path::Path,
+        reason: &'static str,
+        started: Instant,
+        fence_ms: i64,
+    ) {
+        use nx_vault::json::Json;
+        let now = utc_ms(SystemTime::now()) as i64;
+        let log = Self {
+            id: "desktop".into(),
+            path: dir.join("switch-timing.jsonl"),
+            started,
+        };
+        log.append(
+            Json::object([
+                ("id", "desktop".into()),
+                ("stage", "desktop_pipe_unavailable".into()),
+                ("reason", reason.into()),
+                ("utc_ms", Json::Int(now)),
+                (
+                    "elapsed_ms",
+                    Json::Int(started.elapsed().as_millis() as i64),
+                ),
+                (
+                    "since_commit_ms",
+                    Json::Int(now.saturating_sub(fence_ms).max(0)),
+                ),
+            ])
+            .to_compact()
+            .ok(),
+        );
+    }
+
+    #[cfg(windows)]
     pub(crate) fn resume_delay(dir: &std::path::Path, reason: ResumeDelay, since: i64, now: i64) {
         let stage = match reason {
-            ResumeDelay::PipeUnavailable => "desktop_pipe_unavailable",
             ResumeDelay::CandidateMismatch => "desktop_candidate_mismatch",
             ResumeDelay::MissingInput => "desktop_input_pending",
-            ResumeDelay::LateWriter => "desktop_writer_pending",
         };
         let log = Self {
             id: "desktop".into(),

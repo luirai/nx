@@ -10,6 +10,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(test)]
+pub(super) mod lineage_tests;
 type Handle = *mut c_void;
 #[repr(C)]
 struct Overlapped {
@@ -21,7 +23,6 @@ struct Overlapped {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetNamedPipeServerProcessId(h: Handle, pid: *mut u32) -> i32;
-    fn ProcessIdToSessionId(pid: u32, id: *mut u32) -> i32;
     fn GetSystemWindowsDirectoryW(path: *mut u16, size: u32) -> u32;
     fn CreateEventW(attrs: Handle, manual: i32, state: i32, name: *const u16) -> Handle;
     fn WriteFile(h: Handle, data: *const u8, len: u32, n: *mut u32, op: *mut Overlapped) -> i32;
@@ -31,8 +32,46 @@ extern "system" {
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
 }
 
-fn process(pid: u32) -> Option<(PathBuf, i64)> {
-    let (path, start) = local_process(pid)?;
+struct DesktopProcess {
+    handle: crate::maintenance::PlatformProcess,
+    image: PathBuf,
+    pid: u32,
+    ticks: i64,
+}
+
+impl DesktopProcess {
+    fn open(pid: u32, logon: [u32; 2]) -> Option<Self> {
+        let handle = local_process_handle(pid)?;
+        let (path, ticks) = handle.identity().ok()?;
+        let image = packaged_image(pid, PathBuf::from(path.to_str()?.to_ascii_lowercase()))?;
+        let process = Self {
+            handle,
+            image,
+            pid,
+            ticks,
+        };
+        (process.handle.logon_id().ok()? == logon && process.alive()).then_some(process)
+    }
+    fn alive(&self) -> bool {
+        self.handle.exited(Duration::ZERO).ok() == Some(false)
+    }
+    fn birth(&self) -> i64 {
+        self.ticks / 10_000 - 11_644_473_600_000
+    }
+    fn generation(&self) -> String {
+        format!("{}:{}", self.pid, self.birth())
+    }
+}
+
+fn local_logon() -> Option<[u32; 2]> {
+    local_process_handle(std::process::id())?.logon_id().ok()
+}
+
+fn packaged_image(_pid: u32, path: PathBuf) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(image) = lineage_tests::fixture_image(_pid, &path) {
+        return Some(image);
+    }
     let apps = PathBuf::from(
         std::env::var("ProgramW6432")
             .or_else(|_| std::env::var("ProgramFiles"))
@@ -47,8 +86,7 @@ fn process(pid: u32) -> Option<(PathBuf, i64)> {
         .next()?
         .as_os_str()
         .to_str()?;
-    (package.starts_with("openai.codex_") && package.ends_with("__2p2nqsd0c76g0"))
-        .then_some((path, start))
+    (package.starts_with("openai.codex_") && package.ends_with("__2p2nqsd0c76g0")).then_some(path)
 }
 
 fn local_process(pid: u32) -> Option<(PathBuf, i64)> {
@@ -61,17 +99,14 @@ fn local_process(pid: u32) -> Option<(PathBuf, i64)> {
     Some((path, start / 10_000 - 11_644_473_600_000))
 }
 
+fn in_session(pid: u32, session: u32) -> bool {
+    crate::ports::win_desktop::process_session(pid).ok() == Some(session)
+}
+
 fn local_process_handle(pid: u32) -> Option<crate::maintenance::PlatformProcess> {
     let process = crate::maintenance::PlatformProcess::open(pid).ok()?;
-    // SAFETY: each native out pointer is live for the call.
-    unsafe {
-        let (mut local, mut remote) = (0, 0);
-        if ProcessIdToSessionId(std::process::id(), &mut local) == 0
-            || ProcessIdToSessionId(pid, &mut remote) == 0
-            || remote != local
-        {
-            return None;
-        }
+    if !in_session(pid, crate::ports::win_desktop::current_session_id().ok()?) {
+        return None;
     }
     Some(process)
 }
@@ -279,47 +314,102 @@ pub(crate) fn pin_standalone_cli(pid: u32) -> Option<PinnedCli> {
         identity: process,
     })
 }
-pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
-    let Some((path, born)) = process(pid) else {
-        return false;
-    };
-    let Some((parent, created)) = crate::ports::win_desktop::parent_pid(pid).and_then(process)
-    else {
-        return false;
-    };
-    path.ends_with("codex.exe")
-        && born / 1000 <= started
-        && created <= born
-        && parent.ends_with("chatgpt.exe")
-        && parent.parent().is_some_and(|app| path.starts_with(app))
+// Hold every handle until the proof is complete. Compare raw FILETIME values
+// within the chain, using milliseconds only for the persisted pipe generation.
+fn lineage(
+    pid: u32,
+    started: i64,
+    commit: i64,
+    anchor: &DesktopProcess,
+) -> Result<Vec<DesktopProcess>, &'static str> {
+    const INVALID: &str = "writer_process_mismatch";
+    const GENERATION: &str = "writer_generation_mismatch";
+    let logon = local_logon().ok_or(INVALID)?;
+    let writer = DesktopProcess::open(pid, logon).ok_or(INVALID)?;
+    if !writer.image.ends_with("codex.exe") || writer.birth() / 1000 > started {
+        return Err(INVALID);
+    }
+    if writer.birth() < commit || anchor.birth() < commit || anchor.ticks > writer.ticks {
+        return Err(GENERATION);
+    }
+    let mut chain = vec![writer];
+    // A standalone codex is never a desktop writer, even for a self-hosted pipe.
+    for _ in 0..4 {
+        let child = chain.last().unwrap();
+        let parent = crate::ports::win_desktop::parent_pid(child.pid).ok_or(INVALID)?;
+        if chain.iter().any(|p| p.pid == parent) {
+            return Err(INVALID);
+        }
+        let parent = DesktopProcess::open(parent, logon).ok_or(INVALID)?;
+        if parent.ticks > child.ticks
+            || !parent.image.ends_with("chatgpt.exe")
+            || !parent.image.parent().is_some_and(|app| {
+                if chain.len() == 1 {
+                    child.image.starts_with(app)
+                } else {
+                    child.image.parent() == Some(app)
+                }
+            })
+        {
+            return Err(INVALID);
+        }
+        chain.push(parent);
+        if chain
+            .iter()
+            .any(|p| p.pid == anchor.pid && p.ticks == anchor.ticks)
+        {
+            return (anchor.alive() && chain.iter().all(DesktopProcess::alive))
+                .then_some(chain)
+                .ok_or(INVALID);
+        }
+        if chain.last().unwrap().ticks < anchor.ticks {
+            return Err(GENERATION);
+        }
+    }
+    Err(GENERATION)
 }
 
-pub(super) struct Pipe(File, i64, u32, i64, Option<Instant>);
+pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
+    Pipe::identify(0, bridge_deadline(), Some((pid, started))).is_ok()
+}
 
-pub(super) fn bridge_writer(pid: u32, started: i64, commit: i64, generation: &str) -> bool {
-    let Some((_, birth)) = process(pid) else {
-        return false;
-    };
-    if birth < commit || !desktop_runtime(pid, started) {
-        return false;
+pub(super) fn bridge_writer(
+    pid: u32,
+    started: i64,
+    commit: i64,
+    generation: &str,
+) -> Result<(), &'static str> {
+    let server = generation
+        .split_once(':')
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        .ok_or("writer_generation_mismatch")?;
+    let pinned = DesktopProcess::open(server, local_logon().ok_or("writer_process_mismatch")?)
+        .ok_or("writer_process_mismatch")?;
+    if pinned.generation() != generation {
+        return Err("writer_generation_mismatch");
     }
-    if generation == format!("{pid}:{birth}") {
-        return true;
-    }
-    crate::ports::win_desktop::parent_pid(pid).is_some_and(|parent| {
-        process(parent).is_some_and(|(image, birth)| {
-            image.ends_with("chatgpt.exe") && generation == format!("{parent}:{birth}")
-        })
-    })
+    lineage(pid, started, commit, &pinned).map(drop)
+}
+
+pub(super) struct Pipe {
+    file: File,
+    sequence: i64,
+    server: DesktopProcess,
+    chain: Vec<DesktopProcess>,
+    deadline: Instant,
+    catalog: Option<Json>,
+    fault: &'static str,
 }
 
 // Only a live packaged desktop in our session can be stopped by this handoff.
 // Orphaned history entries from a previous application lifetime are not active work.
 pub(crate) fn desktop_since() -> Option<i64> {
+    let logon = local_logon()?;
     let mut oldest = i64::MAX;
     for row in crate::ports::win_desktop::desktop_processes().ok()? {
-        let (path, born) = process(row.pid)?;
-        if !path.ends_with("chatgpt.exe") {
+        let server = DesktopProcess::open(row.pid, logon)?;
+        let born = server.birth();
+        if !server.image.ends_with("chatgpt.exe") {
             return None;
         }
         oldest = oldest.min(born / 1000);
@@ -332,58 +422,138 @@ pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
 }
 impl Pipe {
     pub(super) fn generation(&self) -> String {
-        format!("{}:{}", self.2, self.3)
-    }
-    pub(super) fn connect(commit: i64) -> Option<Self> {
-        let (pipe, catalog) = Self::discover(commit)?;
-        compatible(&catalog).then_some(pipe)
+        self.server.generation()
     }
 
-    pub(super) fn discover(commit: i64) -> Option<(Self, Json)> {
-        Self::discover_until(commit, None)
-    }
-
-    pub(super) fn discover_until(commit: i64, deadline: Option<Instant>) -> Option<(Self, Json)> {
-        let mut paths = std::fs::read_dir(r"\\.\pipe\")
-            .ok()?
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("codex-app-tools-"))
-                    .is_some_and(valid_thread_id)
+    fn identify(
+        commit: i64,
+        deadline: Instant,
+        writer: Option<(u32, i64)>,
+    ) -> Result<Self, &'static str> {
+        let prefix = "codex-app-tools-";
+        let paths = std::fs::read_dir(r"\\.\pipe\")
+            .map_err(|_| "pipe_enumeration")?
+            .filter_map(|entry| match entry {
+                Err(_) => Some(Err("pipe_enumeration")),
+                Ok(e) => {
+                    let name = e.file_name();
+                    let id = name.to_str()?.strip_prefix(prefix)?;
+                    // Never open a real client or a parallel test's pipe.
+                    #[cfg(test)]
+                    if !lineage_tests::private_endpoint(&e.path()) {
+                        return None;
+                    }
+                    valid_thread_id(id).then(|| Ok(e.path()))
+                }
             });
-        let path = paths.next()?.path();
-        if paths.next().is_some() {
+        Self::select(paths, commit, deadline, writer)
+    }
+
+    fn select(
+        paths: impl Iterator<Item = Result<PathBuf, &'static str>>,
+        commit: i64,
+        deadline: Instant,
+        writer: Option<(u32, i64)>,
+    ) -> Result<Self, &'static str> {
+        let logon = local_logon().ok_or("server_identity")?;
+        let mut found = None;
+        let mut reason = "zero_candidates";
+        for path in paths {
+            if Instant::now() >= deadline {
+                return Err("timeout");
+            }
+            // FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(0x4011_0000)
+                .open(path?)
+                .map_err(|_| "pipe_open")?;
+            let mut pid = 0;
+            // SAFETY: the client handle remains open and the PID output is writable.
+            if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+                return Err("server_identity");
+            }
+            let Some(server) = DesktopProcess::open(pid, logon) else {
+                reason = "server_identity";
+                continue;
+            };
+            if !server.image.ends_with("chatgpt.exe") && !server.image.ends_with("codex.exe") {
+                reason = "server_identity";
+                continue;
+            }
+            if server.birth() < commit {
+                reason = "server_generation";
+                continue;
+            }
+            let chain = match writer {
+                Some((pid, started)) => match lineage(pid, started, commit, &server) {
+                    Ok(chain) => chain,
+                    Err(code) => {
+                        reason = code;
+                        continue;
+                    }
+                },
+                None => Vec::new(),
+            };
+            if found.is_some() {
+                return Err("multiple_candidates");
+            }
+            found = Some(Self {
+                file,
+                sequence: 0,
+                server,
+                chain,
+                deadline,
+                catalog: None,
+                fault: "response_shape",
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err("timeout");
+        }
+        found.ok_or(reason)
+    }
+
+    pub(super) fn discover_until(
+        commit: i64,
+        deadline: Instant,
+        writer: Option<(u32, i64)>,
+    ) -> Result<Self, &'static str> {
+        let mut pipe = Self::identify(commit, deadline, writer)?;
+        let catalog = pipe
+            .request(
+                "tools/list",
+                Json::object([("threadStartKind", "all".into())]),
+            )
+            .ok_or_else(|| pipe.failure())?;
+        if read_fields(&catalog).is_none() {
+            return Err("catalog");
+        }
+        pipe.catalog = Some(catalog);
+        Ok(pipe)
+    }
+
+    pub(super) fn catalog(&self) -> &Json {
+        self.catalog.as_ref().unwrap()
+    }
+
+    fn check_processes(&mut self) -> Option<()> {
+        if !self.server.alive() {
+            self.fault = "server_identity";
             return None;
         }
-        // FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(0x4011_0000)
-            .open(path)
-            .ok()?;
-        let mut pid = 0;
-        if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+        if !self.chain.iter().all(DesktopProcess::alive) {
+            self.fault = "writer_process_mismatch";
             return None;
         }
-        let (path, born) = process(pid)?;
-        if born < commit || !(path.ends_with("chatgpt.exe") || path.ends_with("codex.exe")) {
-            return None;
-        }
-        let mut pipe = Self(file, 0, pid, born, deadline);
-        let catalog = pipe.request(
-            "tools/list",
-            Json::object([("threadStartKind", Json::from("all"))]),
-        )?;
-        Some((pipe, catalog))
+        Some(())
     }
 
     fn transfer(&self, mut data: &mut [u8], write: bool, until: Instant) -> Option<()> {
-        let h = self.0.as_raw_handle();
+        let h = self.file.as_raw_handle();
         while !data.is_empty() {
-            let ms = until.checked_duration_since(Instant::now())?.as_millis() as u32;
+            let ms = until.checked_duration_since(Instant::now())?.as_millis() as u32 + 1;
             // SAFETY: neither data nor op is released before completion, including
             // cancellation; the event and pipe remain owned throughout the wait.
             let n = unsafe {
@@ -431,11 +601,49 @@ impl Pipe {
     }
 }
 impl Bridge for Pipe {
-    fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+    fn failure(&self) -> &'static str {
+        if Instant::now() >= self.deadline {
+            "timeout"
+        } else {
+            self.fault
+        }
+    }
+    fn request(&mut self, method: &str, mut params: Json) -> Option<Json> {
+        self.check_processes()?;
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        if method == "tools/list" && self.catalog.is_some() {
+            return self.catalog.clone();
+        }
+        if method == "tools/call" && params.str_at("tool") == Some("read_thread") {
+            let fields = read_fields(self.catalog())?;
+            let args = params.get_mut("arguments")?;
+            for key in [
+                "hostId",
+                "turnLimit",
+                "includeOutputs",
+                "maxOutputCharsPerItem",
+            ] {
+                if !fields.contains_key(key) {
+                    args.remove(key);
+                }
+            }
+            if fields.contains_key("includeTurns") {
+                args.set("includeTurns", true.into());
+            }
+        }
+        if method == "tools/call" && params.str_at("tool") == Some("send_message_to_thread") {
+            let fields = tool_fields(self.catalog(), "send_message_to_thread")?;
+            if !fields.contains_key("hostId") {
+                params.get_mut("arguments")?.remove("hostId");
+            }
+        }
+        self.fault = "response_shape";
         const MAX: usize = 8 * 1024 * 1024;
-        self.1 += 1;
+        self.sequence += 1;
         let body = Json::object([
-            ("id", Json::Int(self.1)),
+            ("id", Json::Int(self.sequence)),
             ("jsonrpc", Json::from("2.0")),
             ("method", Json::from(method)),
             ("params", params),
@@ -447,9 +655,7 @@ impl Bridge for Pipe {
         }
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
         frame.extend(body);
-        let deadline = self
-            .4
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+        let deadline = self.deadline;
         self.transfer(&mut frame, true, deadline)?;
         let mut header = [0; 4];
         self.transfer(&mut header, false, deadline)?;
@@ -459,13 +665,15 @@ impl Bridge for Pipe {
         }
         let mut reply = vec![0; len];
         self.transfer(&mut reply, false, deadline)?;
-        let doc = Json::parse_bytes(&reply).ok()?;
-        if doc.int_at("id") != Some(self.1)
+        let doc = nx_vault::json::parse_unique_keys(&reply).ok()?;
+        if Instant::now() >= deadline
+            || doc.int_at("id") != Some(self.sequence)
             || doc.str_at("jsonrpc") != Some("2.0")
             || doc.contains_key("error")
         {
             return None;
         }
+        self.check_processes()?;
         doc.get("result").cloned()
     }
 }
