@@ -5,6 +5,9 @@ version = "0.1.8"
 publish = false
 build = "build.rs"
 
+[features]
+test-fakes = []
+
 [lib]
 path = "src/lib.rs"
 
@@ -42,5 +45,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 nx-vault = { workspace = true }
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test).
+nx-desktop = { path = ".", features = ["test-fakes"] }
 nx-relay = { path = '../nx-relay' }
 nx-providers = { path = "../nx-providers", features = ["test-loopback"] }

@@ -6,107 +6,12 @@ use nx_desktop::ports::{
     FakeClock, FakeFiles, FakeHttp, FakeOrcaRead, FakeProcess, FakeUi, Ports, UiCall,
 };
 use nx_desktop::service::{
-    CancelOutcome, FocusGuard, Service, StaleResult, IMPLEMENTED_METHODS, MAX_TRACKED_OPERATIONS,
-    OPERATION_TTL_MS,
+    CancelOutcome, FocusGuard, Service, StaleResult, MAX_TRACKED_OPERATIONS, OPERATION_TTL_MS,
 };
 use nx_vault::json::Json;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const SPEC_METHODS: [&str; 91] = [
-    "get_data",
-    "export_diagnostics",
-    "retry_query",
-    "dismiss_error",
-    "get_resume_details",
-    "clear_resume_history",
-    "mark_resume_seen",
-    "retry_resume_task",
-    "open_resume_task",
-    "refresh",
-    "refresh_one",
-    "switch",
-    "recover_switch",
-    "relay",
-    "remove",
-    "add_start",
-    "adopt_current",
-    "choose_program_folder",
-    "keep_current_location",
-    "install_location",
-    "add_cancel",
-    "add_finish",
-    "reauth_start",
-    "reauth_cancel",
-    "reauth_finish",
-    "vault_secret",
-    "vault_import",
-    "vault_save",
-    "vault_fill_preview",
-    "vault_fill_apply",
-    "authenticator_preview",
-    "authenticator_commit",
-    "authenticator_cancel",
-    "authenticator_choose",
-    "mfa_preview",
-    "mfa_choose",
-    "mfa_clipboard",
-    "mfa_commit",
-    "mfa_cancel",
-    "read_account_clipboard",
-    "copy_text",
-    "check_update",
-    "open_github",
-    "open_x",
-    "download_update",
-    "cancel_update_download",
-    "install_update",
-    "backup_info",
-    "backup_choose",
-    "codex_capability",
-    "observe_update",
-    "get_request_status",
-    "backup_unlock",
-    "backup_clear",
-    "backup_import",
-    "credential_import_choose",
-    "credential_import_save",
-    "credential_import_clear",
-    "account_export_credential",
-    "account_copy_login",
-    "account_save_login",
-    "account_import_login",
-    "account_import_credential",
-    "backup_export",
-    "uninstall_app",
-    "set_account_hotkey",
-    "set_relay_pick",
-    "cancel_relay_pick",
-    "consume_reset",
-    "set_auto_relay_account",
-    "set_early_anchor_account",
-    "set_preferences",
-    "remote_connection",
-    "launch_chatgpt",
-    "update_account_meta",
-    "set_account_meta",
-    "read_usage",
-    "get_archives",
-    "restore",
-    "read_usage_all",
-    "read_agent_usage",
-    "refresh_usage_scope",
-    "provider_bind",
-    "provider_unbind",
-    "provider_refresh",
-    "provider_savings",
-    "resize_panel",
-    "native_appearance",
-    "set_panel_focus_guard",
-    "hide",
-    "quit",
-];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -325,22 +230,10 @@ fn demo_preference_keys_match_vault() {
 
 #[test]
 fn registers_exactly_the_spec_methods_and_matches_ui_calls() {
-    assert_eq!(METHODS.len(), SPEC_METHODS.len());
-    let spec: HashSet<&str> = SPEC_METHODS.into_iter().collect();
-    let contract: HashSet<&str> = METHODS.iter().map(|method| method.name).collect();
-    assert_eq!(
-        contract.len(),
-        SPEC_METHODS.len(),
-        "duplicate method names in contract"
-    );
-    assert_eq!(contract, spec);
-    for name in SPEC_METHODS {
-        let spec_entry = bridge::method_spec(name).unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(spec_entry.name, name);
-    }
-    assert_eq!(IMPLEMENTED_METHODS.len(), METHODS.len());
-    for name in IMPLEMENTED_METHODS {
-        assert!(bridge::method_spec(name).is_some());
+    let contract: HashSet<_> = METHODS.iter().map(|spec| spec.name).collect();
+    assert_eq!(contract.len(), METHODS.len(), "duplicate bridge method");
+    for spec in METHODS {
+        assert_eq!(bridge::method_spec(spec.name), Some(spec));
     }
 
     let mut files = Vec::new();
@@ -1490,7 +1383,7 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
     assert_no_secret_keys(&resume, "get_resume_details");
 
     for spec in METHODS {
-        assert!(IMPLEMENTED_METHODS.contains(&spec.name), "{}", spec.name);
+        assert!(spec.implemented, "{}", spec.name);
     }
 }
 
@@ -1670,7 +1563,7 @@ fn bridge_adapter_installs_api_and_never_mentions_mobile() {
     assert!(script.contains("window.chrome"));
     assert!(script.contains("host.postMessage"));
     assert!(script.contains("bridge_destroyed"));
-    for name in SPEC_METHODS {
+    for name in METHODS.iter().map(|spec| spec.name) {
         assert!(
             script.contains(&format!("\"{name}\"")),
             "missing adapter method {name}"

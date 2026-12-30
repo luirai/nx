@@ -1057,6 +1057,7 @@ dependencies = [
  "curl",
  "ed25519-dalek",
  "nx-continuation",
+ "nx-desktop",
  "nx-media",
  "nx-proto",
  "nx-providers",

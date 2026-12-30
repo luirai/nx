@@ -1,4 +1,4 @@
-//! Explicit allow-list desktop bridge contract (all 91 public methods).
+//! Explicit allow-list desktop bridge contract.
 //!
 //! The WebView2 host forwards only main-frame, same-origin messages of the
 //! shape `{id, method, args: []}` for the current navigation generation. This
@@ -7,7 +7,7 @@
 //! explicit `null`, then dispatches to the service. Business failures stay in
 //! `result` as `{ok: false, ...}`; protocol failures use the top-level `error`.
 
-use crate::service::{Service, IMPLEMENTED_METHODS};
+use crate::service::Service;
 use nx_vault::json::Json;
 use std::fmt;
 
@@ -45,6 +45,43 @@ pub struct ParamSpec {
 pub struct MethodSpec {
     pub name: &'static str,
     pub params: &'static [ParamSpec],
+    pub implemented: bool,
+    /// Default timeout and unknown-result semantics for the JS adapter.
+    pub mutating: bool,
+    /// Reject under the remote input pause gate, independently of timeout.
+    pub remote_blocked: bool,
+    dialog: bool,
+    receipt_fields: Option<&'static [&'static str]>,
+}
+
+enum Access {
+    Read,
+    Write,
+    Guarded,
+}
+use Access::*;
+
+const fn method(name: &'static str, access: Access, params: &'static [ParamSpec]) -> MethodSpec {
+    MethodSpec {
+        name,
+        params,
+        implemented: true,
+        mutating: !matches!(access, Read),
+        remote_blocked: matches!(access, Guarded),
+        dialog: false,
+        receipt_fields: None,
+    }
+}
+
+impl MethodSpec {
+    const fn dialog(mut self) -> Self {
+        self.dialog = true;
+        self
+    }
+    const fn tracked(mut self, extras: &'static [&'static str]) -> Self {
+        self.receipt_fields = Some(extras);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,463 +107,259 @@ impl fmt::Display for ArgumentError {
     }
 }
 
-const fn required(name: &'static str, ty: ParamType) -> ParamSpec {
-    ParamSpec {
-        name,
-        ty,
-        default: ParamDefault::Required,
-    }
+const fn param(name: &'static str, ty: ParamType, default: ParamDefault) -> ParamSpec {
+    ParamSpec { name, ty, default }
 }
 
 const fn req_bool(name: &'static str) -> ParamSpec {
-    required(name, ParamType::Bool)
+    param(name, ParamType::Bool, ParamDefault::Required)
 }
 
 const fn req_int(name: &'static str) -> ParamSpec {
-    required(name, ParamType::Int)
+    param(name, ParamType::Int, ParamDefault::Required)
 }
 
 const fn req_str(name: &'static str) -> ParamSpec {
-    required(name, ParamType::Str)
+    param(name, ParamType::Str, ParamDefault::Required)
 }
 
 const fn req_obj(name: &'static str) -> ParamSpec {
-    required(name, ParamType::Object)
+    param(name, ParamType::Object, ParamDefault::Required)
 }
 
 const fn opt_bool(name: &'static str, value: bool) -> ParamSpec {
-    ParamSpec {
-        name,
-        ty: ParamType::Bool,
-        default: ParamDefault::Bool(value),
-    }
+    param(name, ParamType::Bool, ParamDefault::Bool(value))
 }
 
 const fn opt_int(name: &'static str, value: i64) -> ParamSpec {
-    ParamSpec {
-        name,
-        ty: ParamType::Int,
-        default: ParamDefault::Int(value),
-    }
+    param(name, ParamType::Int, ParamDefault::Int(value))
 }
 
 const fn opt_str(name: &'static str, value: &'static str) -> ParamSpec {
-    ParamSpec {
-        name,
-        ty: ParamType::Str,
-        default: ParamDefault::Str(value),
-    }
+    param(name, ParamType::Str, ParamDefault::Str(value))
 }
 
 const fn opt_null_str(name: &'static str) -> ParamSpec {
-    ParamSpec {
-        name,
-        ty: ParamType::NullableStr,
-        default: ParamDefault::Null,
-    }
+    param(name, ParamType::NullableStr, ParamDefault::Null)
 }
 
 const fn opt_null_obj(name: &'static str) -> ParamSpec {
-    ParamSpec {
-        name,
-        ty: ParamType::NullableObject,
-        default: ParamDefault::Null,
-    }
+    param(name, ParamType::NullableObject, ParamDefault::Null)
 }
 
 /// The complete desktop bridge allow-list in specification order.
 pub const METHODS: &[MethodSpec] = &[
     // State, diagnostics, resume records
-    MethodSpec {
-        name: "get_data",
-        params: &[opt_bool("initial", false)],
-    },
-    MethodSpec {
-        name: "export_diagnostics",
-        params: &[opt_bool("poll", false)],
-    },
-    MethodSpec {
-        name: "retry_query",
-        params: &[req_str("email")],
-    },
-    MethodSpec {
-        name: "dismiss_error",
-        params: &[req_str("error_id")],
-    },
-    MethodSpec {
-        name: "get_resume_details",
-        params: &[],
-    },
-    MethodSpec {
-        name: "clear_resume_history",
-        params: &[],
-    },
-    MethodSpec {
-        name: "mark_resume_seen",
-        params: &[req_str("session_id")],
-    },
-    MethodSpec {
-        name: "retry_resume_task",
-        params: &[
+    method("get_data", Read, &[opt_bool("initial", false)]),
+    method("export_diagnostics", Write, &[opt_bool("poll", false)]),
+    method("retry_query", Write, &[req_str("email")]),
+    method("dismiss_error", Write, &[req_str("error_id")]),
+    method("get_resume_details", Read, &[]),
+    method("clear_resume_history", Guarded, &[]),
+    method("mark_resume_seen", Guarded, &[req_str("session_id")]),
+    method(
+        "retry_resume_task",
+        Guarded,
+        &[
             // app.js passes `b.dataset.revision`, a string revision from the
             // continuation row (not a JSON number).
             req_str("revision"),
             req_str("thread_id"),
             opt_bool("confirm", false),
         ],
-    },
-    MethodSpec {
-        name: "open_resume_task",
-        params: &[req_str("thread_id")],
-    },
+    ),
+    method("open_resume_task", Guarded, &[req_str("thread_id")]),
     // Accounts, quota refresh, login, install location
-    MethodSpec {
-        name: "refresh",
-        params: &[],
-    },
-    MethodSpec {
-        name: "refresh_one",
-        params: &[req_str("email"), opt_bool("visible", false)],
-    },
-    MethodSpec {
-        name: "switch",
-        params: &[req_str("email"), opt_null_str("confirm_interrupt")],
-    },
-    MethodSpec {
-        name: "recover_switch",
-        params: &[],
-    },
-    MethodSpec {
-        name: "relay",
-        params: &[opt_null_str("email"), opt_null_str("confirm_interrupt")],
-    },
-    MethodSpec {
-        name: "remove",
-        params: &[req_str("email")],
-    },
-    MethodSpec {
-        name: "add_start",
-        params: &[
+    method("refresh", Guarded, &[]),
+    method(
+        "refresh_one",
+        Guarded,
+        &[req_str("email"), opt_bool("visible", false)],
+    ),
+    method(
+        "switch",
+        Guarded,
+        &[req_str("email"), opt_null_str("confirm_interrupt")],
+    )
+    .tracked(&[]),
+    method("recover_switch", Write, &[]),
+    method(
+        "relay",
+        Guarded,
+        &[opt_null_str("email"), opt_null_str("confirm_interrupt")],
+    )
+    .tracked(&[]),
+    method("remove", Guarded, &[req_str("email")]),
+    method(
+        "add_start",
+        Guarded,
+        &[
             opt_null_str("email"),
             opt_bool("use_existing", false),
             opt_bool("download", false),
             opt_bool("desktop_fallback", false),
         ],
-    },
-    MethodSpec {
-        name: "adopt_current",
-        params: &[],
-    },
-    MethodSpec {
-        name: "choose_program_folder",
-        params: &[],
-    },
-    MethodSpec {
-        name: "keep_current_location",
-        params: &[],
-    },
-    MethodSpec {
-        name: "install_location",
-        params: &[req_str("target")],
-    },
-    MethodSpec {
-        name: "add_cancel",
-        params: &[opt_bool("download_only", false)],
-    },
-    MethodSpec {
-        name: "add_finish",
-        params: &[],
-    },
-    MethodSpec {
-        name: "reauth_start",
-        params: &[
+    ),
+    method("adopt_current", Guarded, &[]),
+    method("choose_program_folder", Guarded, &[]).dialog(),
+    method("keep_current_location", Guarded, &[]),
+    method("install_location", Guarded, &[req_str("target")]).dialog(),
+    method("add_cancel", Guarded, &[opt_bool("download_only", false)]),
+    method("add_finish", Guarded, &[]),
+    method(
+        "reauth_start",
+        Guarded,
+        &[
             req_str("email"),
             opt_bool("use_existing", false),
             opt_bool("download", false),
             opt_bool("desktop_fallback", false),
         ],
-    },
-    MethodSpec {
-        name: "reauth_cancel",
-        params: &[opt_bool("download_only", false)],
-    },
-    MethodSpec {
-        name: "reauth_finish",
-        params: &[],
-    },
+    ),
+    method(
+        "reauth_cancel",
+        Guarded,
+        &[opt_bool("download_only", false)],
+    ),
+    method("reauth_finish", Guarded, &[]),
     // Vault, authenticator, MFA, clipboard
-    MethodSpec {
-        name: "vault_secret",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "vault_import",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "vault_save",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "vault_fill_preview",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "vault_fill_apply",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "authenticator_preview",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "authenticator_commit",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "authenticator_cancel",
-        params: &[opt_null_str("token")],
-    },
-    MethodSpec {
-        name: "authenticator_choose",
-        params: &[],
-    },
-    MethodSpec {
-        name: "mfa_preview",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "mfa_choose",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "mfa_clipboard",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "mfa_commit",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "mfa_cancel",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "read_account_clipboard",
-        params: &[],
-    },
-    MethodSpec {
-        name: "copy_text",
-        params: &[req_str("text")],
-    },
+    method("vault_secret", Write, &[req_obj("payload")]),
+    method("vault_import", Guarded, &[req_obj("payload")]),
+    method("vault_save", Guarded, &[req_obj("payload")]),
+    method("vault_fill_preview", Write, &[req_obj("payload")]),
+    method("vault_fill_apply", Guarded, &[req_obj("payload")]),
+    method("authenticator_preview", Guarded, &[req_obj("payload")]),
+    method("authenticator_commit", Guarded, &[req_obj("payload")]),
+    method("authenticator_cancel", Guarded, &[opt_null_str("token")]),
+    method("authenticator_choose", Guarded, &[]).dialog(),
+    method("mfa_preview", Guarded, &[req_obj("payload")]),
+    method("mfa_choose", Guarded, &[req_obj("payload")]).dialog(),
+    method("mfa_clipboard", Guarded, &[req_obj("payload")]),
+    method("mfa_commit", Guarded, &[req_obj("payload")]),
+    method("mfa_cancel", Guarded, &[req_obj("payload")]),
+    method("read_account_clipboard", Read, &[]),
+    method("copy_text", Guarded, &[req_str("text")]),
     // Updates, backup, migration, uninstall
-    MethodSpec {
-        name: "check_update",
-        params: &[],
-    },
-    MethodSpec {
-        name: "open_github",
-        params: &[],
-    },
-    MethodSpec {
-        name: "open_x",
-        params: &[],
-    },
-    MethodSpec {
-        name: "download_update",
-        params: &[],
-    },
-    MethodSpec {
-        name: "cancel_update_download",
-        params: &[],
-    },
-    MethodSpec {
-        name: "install_update",
-        params: &[],
-    },
-    MethodSpec {
-        name: "backup_info",
-        params: &[],
-    },
-    MethodSpec {
-        name: "codex_capability",
-        params: &[],
-    },
-    MethodSpec {
-        name: "observe_update",
-        params: &[],
-    },
-    MethodSpec {
-        name: "get_request_status",
-        params: &[req_str("request_id")],
-    },
-    MethodSpec {
-        name: "backup_choose",
-        params: &[],
-    },
-    MethodSpec {
-        name: "backup_unlock",
-        params: &[req_str("password")],
-    },
-    MethodSpec {
-        name: "backup_clear",
-        params: &[],
-    },
-    MethodSpec {
-        name: "backup_import",
-        params: &[req_obj("options")],
-    },
-    MethodSpec {
-        name: "credential_import_choose",
-        params: &[],
-    },
-    MethodSpec {
-        name: "credential_import_save",
-        params: &[],
-    },
-    MethodSpec {
-        name: "credential_import_clear",
-        params: &[],
-    },
-    MethodSpec {
-        name: "account_export_credential",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "account_copy_login",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "account_save_login",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "account_import_login",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "account_import_credential",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "backup_export",
-        params: &[req_obj("options"), req_str("password")],
-    },
-    MethodSpec {
-        name: "uninstall_app",
-        params: &[opt_bool("keep", true)],
-    },
+    method("check_update", Guarded, &[]),
+    method("open_github", Write, &[]),
+    method("open_x", Write, &[]),
+    method("download_update", Guarded, &[]),
+    method("cancel_update_download", Guarded, &[]),
+    method("install_update", Guarded, &[]),
+    method("backup_info", Read, &[]),
+    method("codex_capability", Read, &[]),
+    method("observe_update", Read, &[]),
+    method("get_request_status", Read, &[req_str("request_id")]),
+    method("backup_choose", Write, &[]).dialog(),
+    method("backup_unlock", Guarded, &[req_str("password")]),
+    method("backup_clear", Guarded, &[]),
+    method("backup_import", Guarded, &[req_obj("options")]).tracked(&[
+        "added",
+        "merged",
+        "needs_login",
+        "usage_count",
+        "preferences_applied",
+    ]),
+    method("credential_import_choose", Guarded, &[]).dialog(),
+    method("credential_import_save", Guarded, &[]).tracked(&[]),
+    method("credential_import_clear", Guarded, &[]),
+    method("account_export_credential", Guarded, &[req_obj("payload")]).dialog(),
+    method("account_copy_login", Guarded, &[req_obj("payload")]),
+    method("account_save_login", Guarded, &[req_obj("payload")]).dialog(),
+    method("account_import_login", Guarded, &[req_obj("payload")]),
+    method("account_import_credential", Guarded, &[req_obj("payload")]).dialog(),
+    method(
+        "backup_export",
+        Guarded,
+        &[req_obj("options"), req_str("password")],
+    )
+    .dialog()
+    .tracked(&["cancelled", "filename", "count"]),
+    method("uninstall_app", Guarded, &[opt_bool("keep", true)]),
     // Settings, remote connection, account metadata, usage
-    MethodSpec {
-        name: "set_account_hotkey",
-        params: &[req_str("email"), opt_null_str("shortcut")],
-    },
-    MethodSpec {
-        name: "set_relay_pick",
-        params: &[opt_null_str("email")],
-    },
-    MethodSpec {
-        name: "cancel_relay_pick",
-        params: &[req_str("email")],
-    },
-    MethodSpec {
-        name: "consume_reset",
-        params: &[
+    method(
+        "set_account_hotkey",
+        Guarded,
+        &[req_str("email"), opt_null_str("shortcut")],
+    ),
+    method("set_relay_pick", Guarded, &[opt_null_str("email")]),
+    method("cancel_relay_pick", Guarded, &[req_str("email")]),
+    method(
+        "consume_reset",
+        Guarded,
+        &[
             req_str("email"),
             req_str("credit_id"),
             req_str("request_id"),
         ],
-    },
-    MethodSpec {
-        name: "set_auto_relay_account",
-        params: &[req_str("email"), req_bool("enabled")],
-    },
-    MethodSpec {
-        name: "set_early_anchor_account",
-        params: &[req_str("email"), req_bool("enabled")],
-    },
-    MethodSpec {
-        name: "set_preferences",
-        params: &[req_obj("changes")],
-    },
-    MethodSpec {
-        name: "remote_connection",
-        params: &[opt_str("action", "status"), opt_null_obj("payload")],
-    },
-    MethodSpec {
-        name: "launch_chatgpt",
-        params: &[],
-    },
-    MethodSpec {
-        name: "update_account_meta",
-        params: &[req_str("email"), req_obj("changes")],
-    },
-    MethodSpec {
-        name: "set_account_meta",
-        params: &[
+    ),
+    method(
+        "set_auto_relay_account",
+        Guarded,
+        &[req_str("email"), req_bool("enabled")],
+    ),
+    method(
+        "set_early_anchor_account",
+        Guarded,
+        &[req_str("email"), req_bool("enabled")],
+    ),
+    method("set_preferences", Guarded, &[req_obj("changes")]),
+    method(
+        "remote_connection",
+        Guarded,
+        &[opt_str("action", "status"), opt_null_obj("payload")],
+    )
+    .tracked(&[]),
+    method("launch_chatgpt", Guarded, &[]),
+    method(
+        "update_account_meta",
+        Guarded,
+        &[req_str("email"), req_obj("changes")],
+    ),
+    method(
+        "set_account_meta",
+        Guarded,
+        &[
             req_str("email"),
             opt_str("alias", ""),
             opt_null_str("subscription_date"),
         ],
-    },
-    MethodSpec {
-        name: "read_usage",
-        params: &[req_str("email")],
-    },
-    MethodSpec {
-        name: "get_archives",
-        params: &[],
-    },
-    MethodSpec {
-        name: "restore",
-        params: &[req_str("key")],
-    },
-    MethodSpec {
-        name: "read_usage_all",
-        params: &[opt_int("days", 30), opt_bool("warm_active", false)],
-    },
-    MethodSpec {
-        name: "read_agent_usage",
-        params: &[
+    ),
+    method("read_usage", Read, &[req_str("email")]),
+    method("get_archives", Read, &[]),
+    method("restore", Guarded, &[req_str("key")]),
+    method(
+        "read_usage_all",
+        Read,
+        &[opt_int("days", 30), opt_bool("warm_active", false)],
+    ),
+    method(
+        "read_agent_usage",
+        Read,
+        &[
             opt_int("days", 30),
             opt_str("platform", "all"),
             opt_null_str("account"),
             opt_bool("force", false),
             opt_bool("include_activity", true),
         ],
-    },
-    MethodSpec {
-        name: "refresh_usage_scope",
-        params: &[opt_null_str("email")],
-    },
-    MethodSpec {
-        name: "provider_bind",
-        params: &[req_obj("binding")],
-    },
-    MethodSpec {
-        name: "provider_unbind",
-        params: &[req_str("id")],
-    },
-    MethodSpec {
-        name: "provider_refresh",
-        params: &[opt_null_str("id")],
-    },
-    MethodSpec {
-        name: "provider_savings",
-        params: &[req_obj("statement")],
-    },
+    ),
+    method("refresh_usage_scope", Guarded, &[opt_null_str("email")]),
+    method("provider_bind", Write, &[req_obj("binding")]),
+    method("provider_unbind", Write, &[req_str("id")]),
+    method("provider_refresh", Write, &[opt_null_str("id")]),
+    method("provider_savings", Write, &[req_obj("statement")]),
     // Window
-    MethodSpec {
-        name: "resize_panel",
-        params: &[opt_str("view", "home")],
-    },
-    MethodSpec {
-        name: "native_appearance",
-        params: &[req_str("appearance"), opt_str("material", "glass")],
-    },
-    MethodSpec {
-        name: "set_panel_focus_guard",
-        params: &[
+    method("resize_panel", Write, &[opt_str("view", "home")]),
+    method(
+        "native_appearance",
+        Write,
+        &[req_str("appearance"), opt_str("material", "glass")],
+    ),
+    method(
+        "set_panel_focus_guard",
+        Write,
+        &[
             req_bool("add_account_open"),
             req_bool("credentials_expanded"),
             req_int("revision"),
@@ -534,15 +367,9 @@ pub const METHODS: &[MethodSpec] = &[
             opt_bool("modal_open", false),
             opt_bool("browser_dialog", false),
         ],
-    },
-    MethodSpec {
-        name: "hide",
-        params: &[opt_str("reason", "user")],
-    },
-    MethodSpec {
-        name: "quit",
-        params: &[],
-    },
+    ),
+    method("hide", Write, &[opt_str("reason", "user")]),
+    method("quit", Write, &[]),
 ];
 
 pub fn method_spec(name: &str) -> Option<&'static MethodSpec> {
@@ -593,15 +420,10 @@ pub fn resolve_arguments(spec: &MethodSpec, provided: &[Json]) -> Result<Vec<Jso
             }
             value.clone()
         } else {
-            match default_value(param.default) {
-                Some(value) => value,
-                None => {
-                    return Err(ArgumentError::Missing {
-                        index,
-                        name: param.name,
-                    });
-                }
-            }
+            default_value(param.default).ok_or(ArgumentError::Missing {
+                index,
+                name: param.name,
+            })?
         };
         if param.name == "revision"
             && param.ty == ParamType::Str
@@ -839,33 +661,11 @@ impl Bridge {
         }
         let result = self.service.dispatch(&method, &resolved);
         if let Ok(value) = &result {
-            if let Some(ok) = value.bool_at("ok").filter(|_| tracked_request(&method)) {
-                let mut receipt = Json::object([
-                    ("ok", ok.into()),
-                    (
-                        "operation_id",
-                        value.get("operation_id").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "committed",
-                        value.get("committed").cloned().unwrap_or(Json::Null),
-                    ),
-                    (
-                        "already_current",
-                        value.get("already_current").cloned().unwrap_or(Json::Null),
-                    ),
-                ]);
-                let extras: &[&str] = match method.as_str() {
-                    "backup_import" => &[
-                        "added",
-                        "merged",
-                        "needs_login",
-                        "usage_count",
-                        "preferences_applied",
-                    ],
-                    "backup_export" => &["cancelled", "filename", "count"],
-                    _ => &[],
-                };
+            if let (Some(ok), Some(extras)) = (value.bool_at("ok"), spec.receipt_fields) {
+                let mut receipt = Json::object([("ok", ok.into())]);
+                for key in ["operation_id", "committed", "already_current"] {
+                    receipt.set(key, value.get(key).cloned().unwrap_or(Json::Null));
+                }
                 for &key in extras {
                     if let Some(field) = value.get(key) {
                         receipt.set(key, field.clone());
@@ -884,26 +684,17 @@ impl Bridge {
     }
 }
 
-fn tracked_request(method: &str) -> bool {
-    matches!(
-        method,
-        "switch"
-            | "relay"
-            | "backup_import"
-            | "backup_export"
-            | "credential_import_save"
-            | "remote_connection"
-    )
-}
-
 /// Small document-creation adapter for the desktop panel only. It is never
 /// injected into the mobile HTML served by the remote routes.
 pub fn bridge_adapter_js() -> String {
-    let names = METHODS
-        .iter()
-        .map(|method| format!("{:?}", method.name))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = |include: fn(&MethodSpec) -> bool| {
+        METHODS
+            .iter()
+            .filter(|spec| include(spec))
+            .map(|method| format!("{:?}", method.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
         r#"/* {marker} */
 (() => {{
@@ -962,12 +753,9 @@ pub fn bridge_adapter_js() -> String {
         reject(new Error('bridge_busy'));
         return;
       }}
-      const read = /^(get_|read_|poll_)/.test(method)
-        || ['backup_info','codex_capability','observe_update'].includes(method)
+      const read = [{reads}].includes(method)
         || method === 'remote_connection' && args[0] === 'status';
-      const dialog = ['backup_choose','backup_export','credential_import_choose','choose_program_folder',
-        'account_save_login','account_import_credential','authenticator_choose','mfa_choose',
-        'account_export_credential','install_location'].includes(method)
+      const dialog = [{dialogs}].includes(method)
         || method === 'export_diagnostics' && !args[0];
       const timeout = dialog ? 300000 : read ? 12000 : 90000;
       const timer = setTimeout(() => {{
@@ -1050,7 +838,9 @@ pub fn bridge_adapter_js() -> String {
 "#,
         qr_input = include_str!("qr_input.js"),
         marker = BRIDGE_ADAPTER_MARKER,
-        names = names,
+        names = names(|_| true),
+        reads = names(|spec| !spec.mutating),
+        dialogs = names(|spec| spec.dialog),
         max_request_bytes = MAX_REQUEST_BYTES
     )
 }
@@ -1083,7 +873,7 @@ pub fn self_check(bridge: &mut Bridge) -> Result<BridgeCheck, String> {
         let result = response
             .get("result")
             .ok_or_else(|| format!("{}: missing result", spec.name))?;
-        if IMPLEMENTED_METHODS.contains(&spec.name) {
+        if spec.implemented {
             if result.get("error").and_then(Json::as_str) == Some("unavailable_in_stage") {
                 return Err(format!(
                     "{}: implemented method reported unavailable",

@@ -53,166 +53,8 @@ use views::{
     project_resume_details, project_usage_report, view, AccountView, Audience, StatusView,
 };
 
-pub const IMPLEMENTED_METHODS: &[&str] = &[
-    "retry_query",
-    "dismiss_error",
-    "refresh",
-    "remove",
-    "adopt_current",
-    "choose_program_folder",
-    "keep_current_location",
-    "install_location",
-    "authenticator_preview",
-    "authenticator_commit",
-    "authenticator_cancel",
-    "authenticator_choose",
-    "mfa_preview",
-    "mfa_choose",
-    "mfa_clipboard",
-    "mfa_commit",
-    "mfa_cancel",
-    "credential_import_choose",
-    "credential_import_save",
-    "credential_import_clear",
-    "account_export_credential",
-    "account_copy_login",
-    "account_save_login",
-    "account_import_login",
-    "account_import_credential",
-    "set_account_hotkey",
-    "set_relay_pick",
-    "cancel_relay_pick",
-    "read_usage",
-    "get_archives",
-    "restore",
-    "read_usage_all",
-    "read_agent_usage",
-    "refresh_usage_scope",
-    "provider_bind",
-    "provider_unbind",
-    "provider_refresh",
-    "provider_savings",
-    "set_account_meta",
-    "update_account_meta",
-    "read_account_clipboard",
-    "copy_text",
-    "launch_chatgpt",
-    "open_github",
-    "open_x",
-    "set_preferences",
-    "set_auto_relay_account",
-    "set_early_anchor_account",
-    "get_data",
-    "export_diagnostics",
-    "get_resume_details",
-    "remote_connection",
-    "resize_panel",
-    "native_appearance",
-    "set_panel_focus_guard",
-    "hide",
-    "quit",
-    "vault_secret",
-    "vault_import",
-    "vault_save",
-    "vault_fill_preview",
-    "vault_fill_apply",
-    "backup_info",
-    "backup_choose",
-    "codex_capability",
-    "observe_update",
-    "get_request_status",
-    "backup_unlock",
-    "backup_clear",
-    "backup_import",
-    "backup_export",
-    "add_start",
-    "add_cancel",
-    "add_finish",
-    "reauth_start",
-    "reauth_cancel",
-    "reauth_finish",
-    "consume_reset",
-    "refresh_one",
-    "switch",
-    "recover_switch",
-    "relay",
-    "retry_resume_task",
-    "open_resume_task",
-    "mark_resume_seen",
-    "clear_resume_history",
-    "check_update",
-    "download_update",
-    "cancel_update_download",
-    "install_update",
-    "uninstall_app",
-];
-
-/// Bridge API actions that drive remote control or mutate the live session /
-/// account state. They are rejected while the remote-input pause gate is set.
-const REMOTE_CONTROL_METHODS: &[&str] = &[
-    "refresh",
-    "refresh_one",
-    "switch",
-    "relay",
-    "remove",
-    "retry_resume_task",
-    "open_resume_task",
-    "mark_resume_seen",
-    "clear_resume_history",
-    "consume_reset",
-    "adopt_current",
-    "choose_program_folder",
-    "keep_current_location",
-    "install_location",
-    "add_start",
-    "add_cancel",
-    "add_finish",
-    "reauth_start",
-    "reauth_cancel",
-    "reauth_finish",
-    "vault_import",
-    "vault_save",
-    "vault_fill_apply",
-    "authenticator_preview",
-    "authenticator_commit",
-    "authenticator_cancel",
-    "authenticator_choose",
-    "mfa_preview",
-    "mfa_choose",
-    "mfa_clipboard",
-    "mfa_commit",
-    "mfa_cancel",
-    "copy_text",
-    "check_update",
-    "download_update",
-    "cancel_update_download",
-    "install_update",
-    "backup_unlock",
-    "backup_clear",
-    "backup_import",
-    "backup_export",
-    "credential_import_choose",
-    "credential_import_save",
-    "credential_import_clear",
-    "account_export_credential",
-    "account_copy_login",
-    "account_save_login",
-    "account_import_login",
-    "account_import_credential",
-    "uninstall_app",
-    "set_account_hotkey",
-    "set_relay_pick",
-    "cancel_relay_pick",
-    "set_auto_relay_account",
-    "set_early_anchor_account",
-    "set_preferences",
-    "remote_connection",
-    "launch_chatgpt",
-    "update_account_meta",
-    "set_account_meta",
-    "restore",
-    "refresh_usage_scope",
-];
+mod relay_projection;
+mod remote_connection;
 
 pub const MAX_TRACKED_OPERATIONS: usize = 256;
 pub const OPERATION_TTL_MS: u64 = 15 * 60 * 1000;
@@ -989,13 +831,10 @@ impl Service {
         self.poll_updates();
         self.updates.as_ref().map_or_else(
             || {
-                Json::object([
-                    ("status", Json::from("idle")),
-                    ("current", Json::from(PRODUCT_VERSION)),
-                    ("installable", Json::Bool(false)),
-                    ("message", Json::from("")),
-                    ("progress", Json::Int(0)),
-                ])
+                view! {
+                    status: "idle", current: PRODUCT_VERSION, installable: false, message: "",
+                    progress: Json::Int(0),
+                }
             },
             |updates| updates.borrow().snapshot(),
         )
@@ -1058,7 +897,7 @@ impl Service {
                 let clean = !applying || self.shutdown();
                 self.bump_revision();
                 if clean {
-                    Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))])
+                    view! { ok: true, accepted: true }
                 } else {
                     let mut result = error_result("remote_input_cleanup_incomplete");
                     result.set("accepted", Json::Bool(true));
@@ -1421,7 +1260,7 @@ impl Service {
         }
         self.view = view.to_owned();
         self.bump_revision();
-        Ok(Json::object([("ok", Json::Bool(true))]))
+        Ok(view! { ok: true })
     }
 
     fn native_appearance(&mut self, args: &[Json]) -> Result<Json, CommandError> {
@@ -1467,7 +1306,7 @@ impl Service {
         self.appearance = appearance;
         self.material = material;
         self.bump_revision();
-        Ok(Json::object([("ok", Json::Bool(true))]))
+        Ok(view! { ok: true })
     }
 
     fn set_panel_focus_guard(&mut self, args: &[Json]) -> Result<Json, CommandError> {
@@ -1525,11 +1364,9 @@ impl Service {
         let modal_open = optional_flag(4)?;
         let browser_dialog = optional_flag(5)?;
         if revision <= self.focus_guard().revision {
-            return Ok(Json::object([
-                ("ok", Json::Bool(true)),
-                ("applied", Json::Bool(false)),
-                ("revision", Json::Int(self.focus_guard().revision)),
-            ]));
+            return Ok(
+                view! { ok: true, applied: false, revision: Json::Int(self.focus_guard().revision) },
+            );
         }
         let flags = if self.panel.visible() {
             [
@@ -1552,11 +1389,7 @@ impl Service {
         }
         self.panel.publish_focus(revision, flags);
         self.bump_revision();
-        Ok(Json::object([
-            ("ok", Json::Bool(true)),
-            ("applied", Json::Bool(true)),
-            ("revision", Json::Int(revision)),
-        ]))
+        Ok(view! { ok: true, applied: true, revision: Json::Int(revision) })
     }
 
     fn hide(&mut self, args: &[Json]) -> Result<Json, CommandError> {
@@ -1571,10 +1404,7 @@ impl Service {
             }
         };
         if matches!(reason, "blur" | "focus" | "outside") && self.panel.suppressed() {
-            return Ok(Json::object([
-                ("ok", true.into()),
-                ("applied", false.into()),
-            ]));
+            return Ok(view! { ok: true, applied: false });
         }
         if self.ports.ui.hide(reason).is_err() {
             return Ok(error_result("ui_unavailable"));
@@ -1583,7 +1413,7 @@ impl Service {
             .publish_focus(self.focus_guard().revision, [false; 5]);
         self.hidden_reason = Some(reason.to_owned());
         self.bump_revision();
-        Ok(Json::object([("ok", Json::Bool(true))]))
+        Ok(view! { ok: true })
     }
 
     fn quit(&mut self) -> Result<Json, CommandError> {
@@ -1598,7 +1428,7 @@ impl Service {
         let clean = self.shutdown();
         self.bump_revision();
         Ok(if clean {
-            Json::object([("ok", Json::Bool(true))])
+            view! { ok: true }
         } else {
             error_result("remote_input_cleanup_incomplete")
         })
@@ -1718,7 +1548,9 @@ impl Service {
         if method != "quit" {
             self.poll_mobile();
         }
-        if REMOTE_CONTROL_METHODS.contains(&method) && self.remote_input_gate().is_err() {
+        if crate::bridge::method_spec(method).is_some_and(|spec| spec.remote_blocked)
+            && self.remote_input_gate().is_err()
+        {
             return Ok(Self::remote_input_paused_result());
         }
         if self.quitting && self.pauses.continuation_paused() && method != "get_data" {
@@ -1764,22 +1596,22 @@ impl Service {
             "copy_text" => Ok(match args.first().and_then(Json::as_str) {
                 Some(text) if !text.is_empty() && !text.contains('\0') => {
                     match self.ports.process.copy_text(text) {
-                        Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                        Ok(()) => view! { ok: true },
                         Err(_) => error_result("剪贴板暂时无法使用，请重试"),
                     }
                 }
                 _ => error_result("没有可复制的内容"),
             }),
             "launch_chatgpt" => Ok(match self.ports.process.start_desktop() {
-                Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                Ok(()) => view! { ok: true },
                 Err(_) => error_result("无法打开 ChatGPT 桌面端"),
             }),
             "open_github" => Ok(match self.ports.process.open_repository() {
-                Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                Ok(()) => view! { ok: true },
                 Err(_) => error_result("未能打开浏览器，请稍后重试"),
             }),
             "open_x" => Ok(match self.ports.process.open_x() {
-                Ok(()) => Json::object([("ok", Json::Bool(true))]),
+                Ok(()) => view! { ok: true },
                 Err(_) => error_result("未能打开浏览器，请稍后重试"),
             }),
             "vault_secret" => Ok(self.vault_secret(args.first())),
@@ -1797,7 +1629,7 @@ impl Service {
                         updates.get_mut().protect_check(&self.panel);
                     }
                 }
-                Ok(Json::object([("ok", true.into())]))
+                Ok(view! { ok: true })
             }
             "backup_unlock" => Ok(self.backup_unlock(args.first())),
             "backup_clear" => Ok(self.backup_clear()),
@@ -2530,499 +2362,12 @@ impl Service {
         }
     }
 
-    fn remote_connection(&mut self, args: &[Json]) -> Json {
-        use crate::mobile_http::Mode;
-        let action = args.first().and_then(Json::as_str).unwrap_or("status");
-        let data = args.get(1);
-        let text = |name| data.and_then(|row| row.str_at(name)).unwrap_or_default();
-        if action == "discover-tray" {
-            return Json::object([(
-                "apps",
-                Json::Array(
-                    crate::remote_continuity::tray_names()
-                        .into_iter()
-                        .map(Json::from)
-                        .collect(),
-                ),
-            )]);
-        }
-        if action == "interfaces" {
-            return Json::object([(
-                "interfaces",
-                Json::Array(
-                    crate::mobile_adapters::adapters()
-                        .iter()
-                        .map(crate::mobile_adapters::Adapter::json)
-                        .collect(),
-                ),
-            )]);
-        }
-        if action == "test-private" {
-            let result = private_binding(data).and_then(|binding| {
-                if self.mobile_listeners.iter().any(|listener| {
-                    listener.mode == Mode::Private && listener.address == binding.address.into()
-                }) {
-                    Ok(())
-                } else {
-                    binding.listen().map(drop)
-                }
-            });
-            return match result {
-                Ok(_) => Json::object([(
-                    "steps",
-                    Json::Array(vec![Json::from("网卡、端口与网段已验证")]),
-                )]),
-                Err(_) => error_result("invalid_or_unavailable_private_route"),
-            };
-        }
-        if action == "test-relay" {
-            let raw = text("relay_url");
-            let trimmed = if raw.trim().is_empty() && text("profile") == "default" {
-                self.default_relay.as_str()
-            } else {
-                raw.trim()
-            };
-            if trimmed.is_empty() {
-                return Json::object([("error", Json::from("请先配置自建中继地址"))]);
-            }
-            let Some(origin) = crate::relay_client::canonical_origin(trimmed) else {
-                return Json::object([("error", Json::from("请检查 HTTPS 来源及电脑凭据"))]);
-            };
-            let identity = self.relay_identity_for(&origin, false);
-            #[cfg(windows)]
-            let active = self
-                .relay_task
-                .as_ref()
-                .filter(|link| link.origin == origin && link.alive())
-                .map(|link| link.client.is_ready());
-            #[cfg(not(windows))]
-            let active = None;
-            return crate::relay_client::probe_relay(
-                &origin,
-                identity.as_ref(),
-                active,
-                &*self.ports.http,
-            );
-        }
-        if self.ensure_mobile().is_none() {
-            return error_result(if self.mobile_load_retry.is_some() {
-                "无法读取已配对设备，请检查当前 Windows 用户及数据目录权限"
-            } else {
-                "mobile_random_unavailable"
-            });
-        }
-        let now = self.mobile_now();
-        // A phone may connect between the panel's last poll and this command.
-        if matches!(action, "stop" | "toggle")
-            && data.and_then(|row| row.bool_at("confirmedDisconnect")) != Some(true)
-            && self
-                .mobile
-                .as_ref()
-                .is_some_and(|mobile| mobile.connected(now))
-        {
-            return Json::object([("confirmDisconnect", Json::Bool(true))]);
-        }
-        if action == "pair"
-            && text("mode") == "relay"
-            && self.mobile.as_ref().is_some_and(|mobile| mobile.enabled)
-        {
-            #[cfg(windows)]
-            self.ensure_relay_attached();
-        }
-        let mut error = "";
-        let mut persist_state = false;
-        let mut attach_relay = false;
-        let mut restore_routes = false;
-        if matches!(action, "pair" | "clear")
-            && matches!(text("mode"), "relay" | "wifi" | "tailscale")
-            && data.and_then(|d| d.bool_at("automatic")) != Some(true)
-        {
-            self.preferred_route = text("mode").into();
-            persist_state = true;
-        }
-        {
-            let mobile = self.mobile.as_mut().unwrap();
-            #[cfg(windows)]
-            if matches!(action, "pair" | "close" | "clear" | "toggle") {
-                if let Some(task) = self.relay_task.as_mut() {
-                    task.pair_ack = None;
-                }
-            }
-            match action {
-                "status" => (),
-                "configure-continuity" => {
-                    if let Some(settings) = data.and_then(crate::remote_continuity::Settings::parse)
-                    {
-                        let saved = self
-                            .store
-                            .as_ref()
-                            .is_some_and(|store| settings.save(store));
-                        if saved {
-                            self.remote_continuity.replace(settings);
-                        } else {
-                            error = "无法保存远控设置";
-                        }
-                    } else {
-                        error = "请检查应用白名单（每项最多 16 个应用）";
-                    }
-                }
-                "auto-path" => {
-                    if let Some(value) = data.and_then(|v| v.bool_at("enabled")) {
-                        self.auto_path = value;
-                        persist_state = true;
-                    } else {
-                        error = "invalid_auto_path";
-                    }
-                }
-                "recheck" => {
-                    if mobile.enabled {
-                        restore_routes = true;
-                    }
-                }
-                "enter" => {
-                    mobile.enabled = true;
-                    restore_routes = true;
-                    persist_state = true;
-                }
-                "close" | "clear" => {
-                    mobile.cancel();
-                    self.mobile_pair = None;
-                }
-                "toggle" => {
-                    mobile.enabled = !mobile.enabled;
-                    mobile.cancel();
-                    mobile.revoke_control();
-                    self.mobile_pair = None;
-                    if !mobile.enabled {
-                        self.mobile_listeners.clear();
-                        self.wifi_adapter = None;
-                        self.mobile_started = false;
-                        #[cfg(windows)]
-                        {
-                            self.relay_task = None;
-                            self.relay_retry_at = None;
-                        }
-                    } else {
-                        restore_routes = true;
-                    }
-                    persist_state = true;
-                }
-                "stop" => mobile.stop_control(),
-                "pair" => {
-                    mobile.cancel();
-                    self.mobile_pair = None;
-                    #[cfg(windows)]
-                    if text("mode") == "relay" {
-                        let waiting = mobile.enabled
-                            && !self.mobile_relay.is_empty()
-                            && !self
-                                .relay_task
-                                .as_ref()
-                                .is_some_and(|task| task.alive() && task.client.is_ready());
-                        let issuing = waiting
-                            || mobile.available()
-                                && self
-                                    .relay_task
-                                    .as_mut()
-                                    .is_some_and(|link| link.pair(mobile, now).is_ok());
-                        if !issuing {
-                            error = "route_unavailable";
-                        }
-                    }
-                    if let Some(listener) = self
-                        .mobile_listeners
-                        .iter()
-                        .find(|listener| listener.mode.name() == text("mode"))
-                    {
-                        if let Some(secret) =
-                            mobile.issue(listener.mode, &listener.origin, None, now)
-                        {
-                            let url = format!("{}/#pair={secret}", listener.origin);
-                            let Some(qr) = crate::relay_client::pairing_qr(&url) else {
-                                mobile.cancel();
-                                return error_result("qr_unavailable");
-                            };
-                            self.mobile_pair = Some(Json::object([
-                                ("mode", Json::from(listener.mode.name())),
-                                ("url", Json::from(url)),
-                                ("qr", Json::from(qr)),
-                                ("expiresAt", Json::Int(now.saturating_add(120) as i64)),
-                            ]));
-                        }
-                    }
-                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !cfg!(windows)) {
-                        error = "route_unavailable";
-                    }
-                }
-                "allow" | "deny" => {
-                    if !mobile.decide(
-                        text("id"),
-                        action == "allow",
-                        data.and_then(|v| v.bool_at("write")).unwrap_or(true),
-                        now,
-                    ) {
-                        error = "pairing_unavailable";
-                    }
-                }
-                "rename" => {
-                    if !mobile.rename(text("deviceId"), text("name")) {
-                        error = "invalid_device";
-                    }
-                }
-                "revoke" => {
-                    if !mobile.revoke(text("deviceId")) {
-                        error = if mobile.removal_pending() {
-                            "设备已断开，移除尚未保存，请重试后再重启"
-                        } else {
-                            "invalid_device"
-                        };
-                    }
-                }
-                "configure-relay" => {
-                    let url = if text("profile") == "default" {
-                        self.default_relay.as_str()
-                    } else {
-                        text("relay_url").trim().trim_end_matches('/')
-                    };
-                    if url.is_empty() {
-                        self.mobile_relay.clear();
-                        self.relay_identity = None;
-                        #[cfg(windows)]
-                        {
-                            self.relay_task = None;
-                            self.relay_retry_at = None;
-                        }
-                        mobile.revoke_control();
-                        mobile.cancel();
-                        self.mobile_pair = None;
-                        persist_state = true;
-                    } else if let Some(origin) = crate::relay_client::canonical_origin(url) {
-                        if relay_identity_in(
-                            self.store.as_ref(),
-                            &mut self.relay_identity,
-                            &origin,
-                            true,
-                        )
-                        .is_some()
-                        {
-                            self.mobile_relay = origin;
-                            #[cfg(windows)]
-                            {
-                                self.relay_task = None;
-                                self.relay_retry_at = None;
-                            }
-                            mobile.revoke_control();
-                            mobile.cancel();
-                            self.mobile_pair = None;
-                            persist_state = true;
-                            attach_relay = true;
-                        } else {
-                            error = "invalid_relay_url";
-                        }
-                    } else {
-                        error = "invalid_relay_url";
-                    }
-                }
-                "configure-private" if self.mobile_private.is_none() && text("id").is_empty() => (),
-                "configure-private" => {
-                    let result = if text("id").is_empty() {
-                        self.mobile_listeners
-                            .retain(|route| route.mode != Mode::Private);
-                        Ok((None, true))
-                    } else {
-                        private_binding(data).and_then(|binding| {
-                            let changed = if mobile.enabled {
-                                binding.install(&mut self.mobile_listeners)?
-                            } else {
-                                binding.listen()?;
-                                false
-                            };
-                            Ok((data.cloned(), changed))
-                        })
-                    };
-                    match result {
-                        Ok((config, changed)) => {
-                            if changed {
-                                mobile.cancel_mode(Mode::Private);
-                                mobile.revoke_route(Mode::Private);
-                                if self.mobile_pair.as_ref().and_then(|row| row.str_at("mode"))
-                                    == Some("tailscale")
-                                {
-                                    self.mobile_pair = None;
-                                }
-                            }
-                            self.mobile_private = config;
-                            persist_state = true;
-                        }
-                        Err(_) => error = "invalid_or_unavailable_private_route",
-                    }
-                }
-                _ => error = "unknown_remote_action",
-            }
-        }
-        self.mobile_enabled = self.mobile.as_ref().is_some_and(|mobile| mobile.enabled);
-        if restore_routes && self.mobile_enabled {
-            self.mobile_started = false;
-            self.restore_mobile_routes();
-        } else if attach_relay && self.mobile_enabled && !self.mobile_relay.is_empty() {
-            #[cfg(windows)]
-            self.ensure_relay_attached();
-        }
-        if persist_state {
-            self.mobile_save_retry = self
-                .save_mobile_state()
-                .err()
-                .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(10));
-        }
-        if self.mobile_save_retry.is_some() {
-            error = "远程连接设置尚未保存，正在重试，请勿重启";
-        }
-        let registration = self.relay_registration();
-        let (enabled, pending, devices, relay_ready, relay_issuing) = {
-            let mobile = self.mobile.as_mut().unwrap();
-            if self
-                .mobile_pair
-                .as_ref()
-                .and_then(|row| row.int_at("expiresAt"))
-                .is_some_and(|end| end <= now as i64)
-                || !mobile.pairing()
-            {
-                self.mobile_pair = None;
-            }
-            #[cfg(windows)]
-            let (relay_ready, relay_issuing) =
-                self.relay_task.as_ref().map_or((false, false), |link| {
-                    (
-                        link.client.is_ready(),
-                        link.pair_ack
-                            .as_ref()
-                            .is_some_and(|(slot, _)| mobile.awaiting_relay(slot, now)),
-                    )
-                });
-            #[cfg(not(windows))]
-            let (relay_ready, relay_issuing) = (false, false);
-            (
-                mobile.enabled,
-                mobile.pending(now),
-                mobile.devices(now),
-                relay_ready,
-                relay_issuing,
-            )
-        };
-        #[cfg(windows)]
-        let connecting = self.relay_task.as_ref().is_some_and(|task| task.alive());
-        #[cfg(not(windows))]
-        let connecting = false;
-        let preferred_mode = if matches!(
-            self.preferred_route.as_str(),
-            "relay" | "wifi" | "tailscale"
-        ) {
-            self.preferred_route.as_str()
-        } else if !self.mobile_relay.is_empty() {
-            "relay"
-        } else {
-            self.mobile_listeners
-                .first()
-                .map_or("wifi", |listener| listener.mode.name())
-        };
-        let ready = |mode: Mode| {
-            self.mobile_listeners
-                .iter()
-                .any(|listener| listener.mode == mode)
-        };
-        let pair = self.mobile_pair.clone().unwrap_or(Json::Null);
-        Json::object([
-            ("enabled", Json::Bool(enabled)),
-            (
-                "desktop",
-                Json::from(if enabled { "connected" } else { "paused" }),
-            ),
-            ("preferred_mode", Json::from(preferred_mode)),
-            ("auto_path", Json::Bool(self.auto_path)),
-            (
-                "private_direct",
-                Json::Bool(
-                    self.auto_path
-                        && self.mobile_private.is_none()
-                        && self.private_video_ip.is_some(),
-                ),
-            ),
-            (
-                "routes",
-                Json::object([
-                    (
-                        "wifi",
-                        Json::from(if ready(Mode::Wifi) {
-                            "ready"
-                        } else {
-                            "unavailable"
-                        }),
-                    ),
-                    (
-                        "tailscale",
-                        Json::from(if self.mobile_private.is_some() && ready(Mode::Private) {
-                            "ready"
-                        } else {
-                            "unavailable"
-                        }),
-                    ),
-                    (
-                        "relay",
-                        Json::from(if relay_ready {
-                            "ready"
-                        } else if connecting {
-                            "relay_connecting"
-                        } else if self.mobile_relay.is_empty() {
-                            "relay_empty"
-                        } else {
-                            "relay_offline"
-                        }),
-                    ),
-                ]),
-            ),
-            ("private", self.mobile_private.clone().unwrap_or(Json::Null)),
-            ("relay_url", Json::from(self.mobile_relay.as_str())),
-            ("default_relay", Json::Bool(!self.default_relay.is_empty())),
-            (
-                "using_default",
-                Json::Bool(
-                    !self.mobile_relay.is_empty() && self.mobile_relay == self.default_relay,
-                ),
-            ),
-            ("registration", Json::from(registration)),
-            ("issuing", Json::Bool(relay_issuing)),
-            ("pair", pair),
-            ("pending", pending),
-            ("devices", devices),
-            ("sharing", Json::Null),
-            ("alert", Json::Bool(false)),
-            ("error", Json::from(error)),
-            ("stopSave", Json::from("")),
-            (
-                "pairingReady",
-                Json::Bool(enabled && (!self.mobile_listeners.is_empty() || relay_ready)),
-            ),
-            ("deviceManagementReady", Json::Bool(true)),
-            (
-                "continuitySettings",
-                self.remote_continuity.settings().json(),
-            ),
-        ])
-    }
-
     fn vault_unavailable() -> Json {
-        Json::object([
-            ("ok", Json::Bool(false)),
-            ("error", Json::from("账号库不可用")),
-        ])
+        error_result("账号库不可用")
     }
 
     fn remote_input_paused_result() -> Json {
-        Json::object([
-            ("ok", Json::Bool(false)),
-            ("error", Json::from("账号切换或恢复期间已暂停远程控制")),
-            ("code", Json::from("remote_input_paused")),
-        ])
+        view! { ok: false, error: "账号切换或恢复期间已暂停远程控制", code: "remote_input_paused" }
     }
 
     fn payload_object(payload: Option<&Json>) -> Option<&Json> {
@@ -3034,16 +2379,13 @@ impl Service {
             return Self::vault_unavailable();
         };
         let Some(payload) = Self::payload_object(payload) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("没有这个账号的记录")),
-            ]);
+            return error_result("没有这个账号的记录");
         };
         let email = payload.str_at("email").unwrap_or("");
         let field = payload.str_at("field").unwrap_or("password");
         match store.vault_secret(email, field) {
-            Ok(value) => Json::object([("ok", Json::Bool(true)), ("value", Json::from(value))]),
-            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+            Ok(value) => view! { ok: true, value: value },
+            Err(error) => view! { ok: false, error: error.0 },
         }
     }
 
@@ -3062,10 +2404,7 @@ impl Service {
             return Self::vault_unavailable();
         };
         let Some(payload) = Self::payload_object(payload) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号资料格式不正确")),
-            ]);
+            return error_result("账号资料格式不正确");
         };
         store.vault_save(payload)
     }
@@ -3075,10 +2414,7 @@ impl Service {
             return Self::vault_unavailable();
         };
         let Some(payload) = Self::payload_object(payload) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("请粘贴账号资料")),
-            ]);
+            return error_result("请粘贴账号资料");
         };
         let text = payload.str_at("text").unwrap_or("");
         let replace = payload.bool_at("replace") == Some(true);
@@ -3093,7 +2429,7 @@ impl Service {
                 Err(_) => ("missing", Json::Null),
             },
         };
-        Json::object([("state", state.into()), ("source", source)])
+        view! { state: state, source: source }
     }
 
     fn backup_choose(&mut self) -> Json {
@@ -3118,7 +2454,7 @@ impl Service {
 
     fn backup_selection(&self, result: crate::vault_store::Result<()>) -> Json {
         if let Err(error) = result {
-            return Json::object([("ok", false.into()), ("error", error.0.into())]);
+            return view! { ok: false, error: error.0 };
         }
         let mut response = if self.backup.unlocked() {
             let Some(store) = self.store.as_ref() else {
@@ -3128,7 +2464,7 @@ impl Service {
             preview.set("mode", self.backup.preview_mode().into());
             preview
         } else {
-            Json::object([("ok", true.into())])
+            view! { ok: true }
         };
         response.set("filename", self.backup.name().into());
         response
@@ -3137,11 +2473,10 @@ impl Service {
     fn backup_info(&self) -> Json {
         match self.store.as_ref() {
             Some(store) => self.backup.info(store),
-            None => Json::object([
-                ("ok", Json::Bool(true)),
-                ("archived_count", Json::Int(0)),
-                ("archived_accounts", Json::Array(Vec::new())),
-            ]),
+            None => view! {
+                ok: true, archived_count: Json::Int(0),
+                archived_accounts: Json::Array(Vec::new()),
+            },
         }
     }
 
@@ -3155,7 +2490,7 @@ impl Service {
 
     fn backup_clear(&mut self) -> Json {
         self.backup.clear();
-        Json::object([("ok", Json::Bool(true))])
+        view! { ok: true }
     }
 
     fn backup_import(&mut self, payload: Option<&Json>) -> Json {
@@ -3163,10 +2498,7 @@ impl Service {
             return Self::vault_unavailable();
         };
         let Some(options) = Self::payload_object(payload) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("导入选项不合法")),
-            ]);
+            return error_result("导入选项不合法");
         };
         self.backup.import_selected(store, options)
     }
@@ -3175,20 +2507,14 @@ impl Service {
         let Some(store) = self.store.as_ref() else {
             return Self::vault_unavailable();
         };
-        let Some(options) = args
-            .first()
-            .filter(|value| matches!(value, Json::Object(_)))
-        else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("导出选项不合法")),
-            ]);
+        let Some(options) = Self::payload_object(args.first()) else {
+            return error_result("导出选项不合法");
         };
         let password = args.get(1).and_then(Json::as_str).unwrap_or("");
         let picker = match BackupSession::plaintext(options, password) {
             Ok(true) => ("credential", "nx.json"),
             Ok(false) => ("backup", "nx.nxbackup"),
-            Err(error) => return Json::object([("ok", false.into()), ("error", error.0.into())]),
+            Err(error) => return view! { ok: false, error: error.0 },
         };
         let paths = match self.choose_native_paths(picker.0, picker.1) {
             Ok(paths) => paths,
@@ -3199,29 +2525,19 @@ impl Service {
         };
         match self.backup.export(store, options, password, path) {
             Ok(result) => result,
-            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
+            Err(error) => view! { ok: false, error: error.0 },
         }
-    }
-
-    fn login_unavailable() -> Json {
-        Json::object([
-            ("ok", Json::Bool(false)),
-            ("error", Json::from("账号库不可用")),
-        ])
     }
 
     pub fn add_start(&mut self, args: &[Json]) -> Json {
-        if self.store.is_none() {
-            return Self::login_unavailable();
-        }
+        let Some(store) = self.store.clone() else {
+            return Self::vault_unavailable();
+        };
         if self.login_flow.borrow().is_some()
             || self.desktop_login.is_some()
             || self.codex_download.borrow().is_some()
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("已在登录流程中")),
-            ]);
+            return error_result("已在登录流程中");
         }
         let email = args
             .first()
@@ -3232,9 +2548,6 @@ impl Service {
         let use_existing = matches!(args.get(1), Some(Json::Bool(true)));
         let download = matches!(args.get(2), Some(Json::Bool(true)));
         let desktop_fallback = matches!(args.get(3), Some(Json::Bool(true)));
-        let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
-        };
         self.extra.error = None;
         *self.download_error.borrow_mut() = None;
         let available = login::locate_codex(&*self.ports.process, store.data_dir()).is_ok();
@@ -3257,11 +2570,7 @@ impl Service {
                 }
                 return self.start_desktop_login(&store, LoginKind::Add, email);
             }
-            return Json::object([
-                ("ok", Json::Bool(true)),
-                ("accepted", Json::Bool(false)),
-                ("codex_missing", Json::Bool(true)),
-            ]);
+            return view! { ok: true, accepted: false, codex_missing: true };
         }
         let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
         let mut flow = match engine.prepare_add(email.as_deref(), use_existing) {
@@ -3279,30 +2588,21 @@ impl Service {
     }
 
     pub fn reauth_start(&mut self, args: &[Json]) -> Json {
-        if self.store.is_none() {
-            return Self::login_unavailable();
-        }
+        let Some(store) = self.store.clone() else {
+            return Self::vault_unavailable();
+        };
         let Some(email) = args.first().and_then(Json::as_str) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不在清单中")),
-            ]);
+            return error_result("账号不在清单中");
         };
         if self.login_flow.borrow().is_some()
             || self.desktop_login.is_some()
             || self.codex_download.borrow().is_some()
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("已在重新登录流程中")),
-            ]);
+            return error_result("已在重新登录流程中");
         }
         let use_existing = matches!(args.get(1), Some(Json::Bool(true)));
         let download = matches!(args.get(2), Some(Json::Bool(true)));
         let desktop_fallback = matches!(args.get(3), Some(Json::Bool(true)));
-        let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
-        };
         self.extra.error = None;
         *self.download_error.borrow_mut() = None;
         let existing = store
@@ -3311,10 +2611,7 @@ impl Service {
             .into_iter()
             .find(|item| item.eq_ignore_ascii_case(email.trim()));
         let Some(existing) = existing else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不在清单中")),
-            ]);
+            return error_result("账号不在清单中");
         };
         let available = login::locate_codex(&*self.ports.process, store.data_dir()).is_ok();
         if !available && !download {
@@ -3328,18 +2625,11 @@ impl Service {
                             && who.is_some_and(|who| who.eq_ignore_ascii_case(&existing))
                     });
                 if !complete {
-                    return Json::object([
-                        ("ok", Json::Bool(false)),
-                        ("error", Json::from("账号快照不完整，无法安全重新登录")),
-                    ]);
+                    return error_result("账号快照不完整，无法安全重新登录");
                 }
                 return self.start_desktop_login(&store, LoginKind::Reauth, Some(existing));
             }
-            return Json::object([
-                ("ok", Json::Bool(true)),
-                ("accepted", Json::Bool(false)),
-                ("codex_missing", Json::Bool(true)),
-            ]);
+            return view! { ok: true, accepted: false, codex_missing: true };
         }
         let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
         let mut flow = match engine.prepare_reauth(&existing, use_existing) {
@@ -3368,25 +2658,18 @@ impl Service {
         let id = flow.id().to_owned();
         self.login_result = None;
         self.extra.error = None;
-        *self.login_progress.borrow_mut() = Some(Json::object([
-            ("kind", Json::from(kind.as_str())),
-            ("status", Json::from("waiting")),
-            ("message", Json::from("等待登录")),
-        ]));
+        *self.login_progress.borrow_mut() =
+            Some(view! { kind: kind.as_str(), status: "waiting", message: "等待登录" });
         *self.login_flow.borrow_mut() = Some(flow);
         *self.login_blur.borrow_mut() = Some(blur);
         *self.download_error.borrow_mut() = None;
         self.bump_revision();
-        Json::object([
-            ("ok", Json::Bool(true)),
-            ("accepted", Json::Bool(true)),
-            ("id", Json::from(id)),
-        ])
+        view! { ok: true, accepted: true, id: id }
     }
 
     fn begin_download(&mut self, kind: LoginKind, mut flow: LoginFlow, blur: BlurLease) -> Json {
-        let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+        let Some(store) = self.store.as_ref() else {
+            return Self::vault_unavailable();
         };
         self.extra.error = None;
         flow.set_downloading(true);
@@ -3424,22 +2707,16 @@ impl Service {
                 &id,
                 kind,
                 email.as_deref(),
-                Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("无法开始下载官方登录组件")),
-                    ("error_code", Json::from("codex_download")),
-                ]),
+                view! { ok: false, error: "无法开始下载官方登录组件", error_code: "codex_download" },
             );
             *self.download_error.borrow_mut() = Some(result.clone());
             return result;
         }
         *self.login_flow.borrow_mut() = Some(flow);
-        *self.login_progress.borrow_mut() = Some(Json::object([
-            ("kind", Json::from(kind.as_str())),
-            ("status", Json::from("downloading")),
-            ("id", id.as_str().into()),
-            ("message", Json::from("正在下载官方登录组件…")),
-        ]));
+        *self.login_progress.borrow_mut() = Some(view! {
+            kind: kind.as_str(), status: "downloading", id: id.as_str(),
+            message: "正在下载官方登录组件…",
+        });
         self.login_result = None;
         *self.login_blur.borrow_mut() = Some(blur);
         *self.codex_download.borrow_mut() = Some(CodexDownloadJob {
@@ -3453,11 +2730,7 @@ impl Service {
         });
         *self.download_error.borrow_mut() = None;
         self.bump_revision();
-        Json::object([
-            ("ok", Json::Bool(true)),
-            ("accepted", Json::Bool(true)),
-            ("id", Json::from(id)),
-        ])
+        view! { ok: true, accepted: true, id: id }
     }
 
     fn poll_codex_download(&self) {
@@ -3498,11 +2771,9 @@ impl Service {
                 let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
                 match engine.start_prepared(&mut flow) {
                     Ok(()) => {
-                        *self.login_progress.borrow_mut() = Some(Json::object([
-                            ("kind", Json::from(flow.kind().as_str())),
-                            ("status", Json::from("waiting")),
-                            ("message", Json::from("等待登录")),
-                        ]));
+                        *self.login_progress.borrow_mut() = Some(
+                            view! { kind: flow.kind().as_str(), status: "waiting", message: "等待登录" },
+                        );
                         *self.download_error.borrow_mut() = None;
                         *self.login_flow.borrow_mut() = Some(flow);
                     }
@@ -3561,21 +2832,17 @@ impl Service {
                     let kind = login.kind;
                     let result = self.finish_desktop_login(kind);
                     if self.desktop_login.is_some() && result.bool_at("ok") == Some(false) {
-                        *self.login_progress.borrow_mut() = Some(Json::object([
-                            ("kind", kind.as_str().into()),
-                            ("status", "retry".into()),
-                            ("message", "验证未完成，请重试".into()),
-                        ]));
+                        *self.login_progress.borrow_mut() = Some(
+                            view! { kind: kind.as_str(), status: "retry", message: "验证未完成，请重试" },
+                        );
                     }
                 }
             }
             _ => {
                 if retrying && self.desktop_login_observation.is_some() {
-                    *self.login_progress.borrow_mut() = Some(Json::object([
-                        ("kind", login.kind.as_str().into()),
-                        ("status", "waiting".into()),
-                        ("message", "正在验证账号".into()),
-                    ]));
+                    *self.login_progress.borrow_mut() = Some(
+                        view! { kind: login.kind.as_str(), status: "waiting", message: "正在验证账号" },
+                    );
                 }
                 self.desktop_login_observation = Some((signature, now));
             }
@@ -3645,14 +2912,7 @@ impl Service {
             && !nx_vault::credential::identity(store.auth_path())
                 .is_some_and(|(email, workspace)| email.is_some() && workspace.is_some())
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                (
-                    "error",
-                    Json::from("无法验证当前登录凭据，暂不能退出并打开桌面端登录"),
-                ),
-                ("error_code", Json::from("desktop_login")),
-            ]);
+            return view! { ok: false, error: "无法验证当前登录凭据，暂不能退出并打开桌面端登录", error_code: "desktop_login" };
         }
         let previous =
             nx_vault::credential::identity(store.auth_path()).and_then(|(email, _)| email);
@@ -3666,11 +2926,9 @@ impl Service {
             previous,
             phase: DesktopLoginPhase::Parking,
         });
-        *self.login_progress.borrow_mut() = Some(Json::object([
-            ("kind", Json::from(kind.as_str())),
-            ("status", Json::from("parking")),
-            ("message", Json::from("备份当前登录 · 打开桌面端")),
-        ]));
+        *self.login_progress.borrow_mut() = Some(
+            view! { kind: kind.as_str(), status: "parking", message: "备份当前登录 · 打开桌面端" },
+        );
         self.bump_revision();
         let request = SwitchRequest::park();
         let outcome = account_switch::switch_account(
@@ -3694,18 +2952,11 @@ impl Service {
                 } else {
                     "无法打开桌面端登录，请检查 ChatGPT 桌面端后重试"
                 };
-                self.extra.error = Some(Json::object([
-                    ("id", Json::from(id)),
-                    ("kind", Json::from("login")),
-                    ("message", Json::from(message)),
-                    ("error_code", Json::from("desktop_login")),
-                ]));
+                self.extra.error = Some(
+                    view! { id: id, kind: "login", message: message, error_code: "desktop_login" },
+                );
                 self.bump_revision();
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from(message)),
-                    ("error_code", Json::from("desktop_login")),
-                ]);
+                return view! { ok: false, error: message, error_code: "desktop_login" };
             }
         };
         if !outcome.desktop_was_running {
@@ -3734,54 +2985,34 @@ impl Service {
                     "无法打开桌面端登录，请先恢复原账号"
                 };
                 *self.login_progress.borrow_mut() = None;
-                self.extra.error = Some(Json::object([
-                    ("id", Json::from(id)),
-                    ("kind", Json::from("login")),
-                    ("message", Json::from(message)),
-                    ("error_code", Json::from("desktop_login")),
-                ]));
+                self.extra.error = Some(
+                    view! { id: id, kind: "login", message: message, error_code: "desktop_login" },
+                );
                 self.bump_revision();
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from(message)),
-                    ("error_code", Json::from("desktop_login")),
-                ]);
+                return view! { ok: false, error: message, error_code: "desktop_login" };
             }
         }
         if let Some(login) = self.desktop_login.as_mut() {
             login.phase = DesktopLoginPhase::Login;
             login.previous = outcome.origin;
         }
-        *self.login_progress.borrow_mut() = Some(Json::object([
-            ("kind", Json::from(kind.as_str())),
-            ("status", Json::from("waiting")),
-            ("message", Json::from("等待登录")),
-        ]));
+        *self.login_progress.borrow_mut() =
+            Some(view! { kind: kind.as_str(), status: "waiting", message: "等待登录" });
         self.extra.error = None;
         *self.download_error.borrow_mut() = None;
         self.bump_revision();
-        Json::object([
-            ("ok", Json::Bool(true)),
-            ("accepted", Json::Bool(true)),
-            ("id", Json::from(id)),
-        ])
+        view! { ok: true, accepted: true, id: id }
     }
 
     fn finish_desktop_login(&mut self, kind: LoginKind) -> Json {
         let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         let Some(login) = self.desktop_login.as_ref() else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("请先开始登录")),
-            ]);
+            return error_result("请先开始登录");
         };
         if login.phase != DesktopLoginPhase::Login {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("登录窗口尚未准备完成，请先恢复原账号")),
-            ]);
+            return error_result("登录窗口尚未准备完成，请先恢复原账号");
         }
         let login = DesktopLogin {
             id: login.id.clone(),
@@ -3791,34 +3022,15 @@ impl Service {
             phase: login.phase,
         };
         if login.kind != kind {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("请先开始登录")),
-            ]);
+            return error_result("请先开始登录");
         }
         let raw = match store.read_credential_file(&store.auth_path()) {
             Ok(raw) => raw,
-            Err(_) => {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    (
-                        "error",
-                        Json::from("未读取到完整登录凭据，请先在桌面端完成登录"),
-                    ),
-                ])
-            }
+            Err(_) => return error_result("未读取到完整登录凭据，请先在桌面端完成登录"),
         };
         let (email, _workspace) = match crate::vault_store::strict_login_identity(&raw) {
             Ok(identity) => identity,
-            Err(_) => {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    (
-                        "error",
-                        Json::from("未读取到完整登录凭据，请先在桌面端完成登录"),
-                    ),
-                ])
-            }
+            Err(_) => return error_result("未读取到完整登录凭据，请先在桌面端完成登录"),
         };
         match kind {
             LoginKind::Add => {
@@ -3827,23 +3039,14 @@ impl Service {
                     .as_deref()
                     .is_some_and(|target| !target.eq_ignore_ascii_case(&email))
                 {
-                    return Json::object([
-                        ("ok", Json::Bool(false)),
-                        (
-                            "error",
-                            Json::from("登录的账号与所选账号不一致，请确认后重试"),
-                        ),
-                    ]);
+                    return error_result("登录的账号与所选账号不一致，请确认后重试");
                 }
                 if login
                     .previous
                     .as_deref()
                     .is_some_and(|previous| previous.eq_ignore_ascii_case(&email))
                 {
-                    return Json::object([
-                        ("ok", Json::Bool(false)),
-                        ("error", Json::from("当前仍是添加前的账号，请先登录新账号")),
-                    ]);
+                    return error_result("当前仍是添加前的账号，请先登录新账号");
                 }
                 if store
                     .read_accounts()
@@ -3851,10 +3054,7 @@ impl Service {
                     .iter()
                     .any(|saved| saved.eq_ignore_ascii_case(&email))
                 {
-                    return Json::object([
-                        ("ok", Json::Bool(false)),
-                        ("error", Json::from("这个账号已经在清单里，无需重复添加")),
-                    ]);
+                    return error_result("这个账号已经在清单里，无需重复添加");
                 }
             }
             LoginKind::Reauth => {
@@ -3863,13 +3063,7 @@ impl Service {
                     .as_deref()
                     .is_some_and(|target| target.eq_ignore_ascii_case(&email))
                 {
-                    return Json::object([
-                        ("ok", Json::Bool(false)),
-                        (
-                            "error",
-                            Json::from("登录的不是待修复账号；不会覆盖原账号快照"),
-                        ),
-                    ]);
+                    return error_result("登录的不是待修复账号；不会覆盖原账号快照");
                 }
             }
         }
@@ -3889,12 +3083,7 @@ impl Service {
                 let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
                 engine.finish(&mut flow, &net)
             }
-            None => {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("账号库不可用")),
-                ])
-            }
+            None => return error_result("账号库不可用"),
         };
         if result.contains_key("id") && result.contains_key("quota_ok") {
             if let Some(email) = result.str_at("email") {
@@ -3908,11 +3097,8 @@ impl Service {
             return result;
         }
         if result.bool_at("retryable") == Some(true) {
-            *self.login_progress.borrow_mut() = Some(Json::object([
-                ("kind", Json::from(kind.as_str())),
-                ("status", Json::from("retry")),
-                ("message", Json::from("验证未完成，请重试")),
-            ]));
+            *self.login_progress.borrow_mut() =
+                Some(view! { kind: kind.as_str(), status: "retry", message: "验证未完成，请重试" });
         }
         self.bump_revision();
         result
@@ -3920,19 +3106,14 @@ impl Service {
 
     fn cancel_desktop_login(&mut self, kind: LoginKind) -> Json {
         let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         let previous = self
             .desktop_login
             .as_ref()
             .filter(|login| login.kind == kind)
             .and_then(|login| login.previous.clone());
-        let restore_failed = || {
-            Json::object([
-                ("ok", false.into()),
-                ("error", "尚未恢复原账号，请重试取消".into()),
-            ])
-        };
+        let restore_failed = || error_result("尚未恢复原账号，请重试取消");
         if self.recovery_needed
             && account_switch::recover_switch(&store, &*self.ports.process, &*self.ports.clock)
                 .is_err()
@@ -3961,7 +3142,7 @@ impl Service {
         *self.login_blur.borrow_mut() = None;
         self.set_switch_recovery(false);
         self.bump_revision();
-        Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))])
+        view! { ok: true, accepted: true }
     }
 
     fn finish_login(&mut self, kind: LoginKind) -> Json {
@@ -3973,26 +3154,23 @@ impl Service {
             return self.finish_desktop_login(kind);
         }
         let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         let missing = match kind {
             LoginKind::Add => "请先开始添加账号",
             LoginKind::Reauth => "请先开始重新登录",
         };
         let Some(flow) = self.login_flow.borrow_mut().take() else {
-            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+            return view! { ok: false, error: missing };
         };
         if flow.kind() != kind {
             *self.login_flow.borrow_mut() = Some(flow);
-            return Json::object([("ok", Json::Bool(false)), ("error", Json::from(missing))]);
+            return view! { ok: false, error: missing };
         }
         let mut flow = flow;
         if flow.is_downloading() {
             *self.login_flow.borrow_mut() = Some(flow);
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("正在下载官方登录组件，请稍候")),
-            ]);
+            return error_result("正在下载官方登录组件，请稍候");
         }
         let _attempt_blur = self.panel.acquire(BlurReason::Login);
         let result = match self.quota_state.as_ref() {
@@ -4003,10 +3181,7 @@ impl Service {
             }
             None => {
                 *self.login_flow.borrow_mut() = Some(flow);
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("账号库不可用")),
-                ]);
+                return error_result("账号库不可用");
             }
         };
         if result.contains_key("id") && result.contains_key("quota_ok") {
@@ -4021,11 +3196,8 @@ impl Service {
         }
         if result.bool_at("retryable") == Some(true) {
             *self.login_flow.borrow_mut() = Some(flow);
-            *self.login_progress.borrow_mut() = Some(Json::object([
-                ("kind", Json::from(kind.as_str())),
-                ("status", Json::from("retry")),
-                ("message", Json::from("验证未完成，请重试")),
-            ]));
+            *self.login_progress.borrow_mut() =
+                Some(view! { kind: kind.as_str(), status: "retry", message: "验证未完成，请重试" });
             self.bump_revision();
             return result;
         }
@@ -4060,22 +3232,20 @@ impl Service {
             .is_some_and(|login| login.kind == kind)
         {
             if download_only {
-                return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+                return view! { ok: true, accepted: false };
             }
             return self.cancel_desktop_login(kind);
         }
         let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         let mut flow = match self.login_flow.borrow_mut().take() {
             Some(flow) if flow.kind() == kind => flow,
             Some(flow) => {
                 *self.login_flow.borrow_mut() = Some(flow);
-                return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+                return view! { ok: true, accepted: false };
             }
-            None => {
-                return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))])
-            }
+            None => return view! { ok: true, accepted: false },
         };
         if flow.is_downloading() {
             let job_parts = self
@@ -4099,27 +3269,21 @@ impl Service {
             if !accepted {
                 let id = flow.id().to_owned();
                 *self.login_flow.borrow_mut() = Some(flow);
-                return Json::object([
-                    ("ok", Json::Bool(true)),
-                    ("accepted", Json::Bool(false)),
-                    ("download_committed", Json::Bool(true)),
-                    ("id", id.into()),
-                    ("message", Json::from("官方登录组件已安装")),
-                ]);
+                return view! {
+                    ok: true, accepted: false, download_committed: true, id: id,
+                    message: "官方登录组件已安装",
+                };
             }
-            *self.login_progress.borrow_mut() = Some(Json::object([
-                ("kind", Json::from(kind.as_str())),
-                ("status", Json::from("downloading")),
-                ("message", Json::from("正在取消下载…")),
-                ("id", flow.id().into()),
-            ]));
+            *self.login_progress.borrow_mut() = Some(
+                view! { kind: kind.as_str(), status: "downloading", message: "正在取消下载…", id: flow.id() },
+            );
             *self.login_flow.borrow_mut() = Some(flow);
             self.bump_revision();
-            return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(true))]);
+            return view! { ok: true, accepted: true };
         }
         if download_only {
             *self.login_flow.borrow_mut() = Some(flow);
-            return Json::object([("ok", Json::Bool(true)), ("accepted", Json::Bool(false))]);
+            return view! { ok: true, accepted: false };
         }
         let engine = LoginEngine::new(&store, &*self.ports.process, &*self.ports.clock);
         let result = engine.cancel(&mut flow);
@@ -4149,10 +3313,7 @@ impl Service {
             .iter()
             .any(|saved| saved.eq_ignore_ascii_case(email))
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不存在")),
-            ]);
+            return error_result("账号不存在");
         }
         let current = store
             .current_account()
@@ -4169,18 +3330,12 @@ impl Service {
     pub fn refresh_one(&mut self, args: &[Json]) -> Json {
         let Some(store) = self.store.clone() else {
             if self.unreadable_store.is_some() {
-                return Json::object([
-                    ("ok", false.into()),
-                    ("error_code", "credential_unreadable".into()),
-                ]);
+                return view! { ok: false, error_code: "credential_unreadable" };
             }
             return Self::vault_unavailable();
         };
         let Some(email) = args.first().and_then(Json::as_str) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不存在")),
-            ]);
+            return error_result("账号不存在");
         };
         #[cfg(windows)]
         if self.extra.quota_jobs.is_some() {
@@ -4188,7 +3343,7 @@ impl Service {
                 .read_accounts()
                 .is_ok_and(|rows| rows.iter().any(|name| name == email))
             {
-                return Json::object([("ok", false.into()), ("error", "账号不存在".into())]);
+                return error_result("账号不存在");
             }
             return self
                 .enqueue_quota(
@@ -4196,9 +3351,7 @@ impl Service {
                     false,
                     args.get(1).and_then(Json::as_bool) != Some(true),
                 )
-                .unwrap_or_else(|error| {
-                    Json::object([("ok", false.into()), ("error", error.into())])
-                });
+                .unwrap_or_else(|error| error_result(&error));
         }
         let current = store
             .current_account()
@@ -4220,7 +3373,7 @@ impl Service {
             s.read_accounts()
                 .is_ok_and(|rows| rows.iter().any(|e| e == email))
         }) {
-            return Json::object([("ok", false.into()), ("error", "账号不在清单中".into())]);
+            return error_result("账号不在清单中");
         }
         let credit_id = args.get(1).and_then(Json::as_str).unwrap_or("");
         let request_id = args.get(2).and_then(Json::as_str).unwrap_or("");
@@ -4234,52 +3387,20 @@ impl Service {
     }
 
     fn switch_outcome_json(outcome: &SwitchOutcome, operation_id: &str) -> Json {
-        let mut result = Json::object([
-            ("ok", Json::Bool(true)),
-            ("accepted", Json::Bool(!outcome.already_current)),
-            ("already_current", Json::Bool(outcome.already_current)),
-            ("committed", Json::Bool(outcome.committed)),
-            ("source", Json::from(outcome.source.clone())),
-            ("operation_id", Json::from(operation_id)),
-            (
-                "origin",
-                outcome.origin.clone().map_or(Json::Null, Json::from),
-            ),
-            (
-                "target",
-                outcome.target.clone().map_or(Json::Null, Json::from),
-            ),
-            (
-                "origin_auth_sha",
-                outcome
-                    .origin_auth_sha
-                    .clone()
-                    .map_or(Json::Null, Json::from),
-            ),
-            (
-                "target_auth_sha",
-                outcome
-                    .target_auth_sha
-                    .clone()
-                    .map_or(Json::Null, Json::from),
-            ),
-            (
-                "commit_fence",
-                outcome.commit_fence.map_or(Json::Null, Json::Int),
-            ),
-            ("workspace_migrated", Json::Bool(outcome.workspace_migrated)),
-            (
-                "desktop_was_running",
-                Json::Bool(outcome.desktop_was_running),
-            ),
-            ("desktop_restarted", Json::Bool(outcome.desktop_restarted)),
-            ("recovery_needed", Json::Bool(false)),
-        ]);
-        result.set(
-            "recovery_evidence_kept",
-            Json::Bool(outcome.recovery_file.is_some()),
-        );
-        result
+        view! {
+            ok: true, accepted: !outcome.already_current,
+            already_current: outcome.already_current, committed: outcome.committed,
+            source: outcome.source.clone(), operation_id: operation_id,
+            origin: outcome.origin.clone().map_or(Json::Null, Json::from),
+            target: outcome.target.clone().map_or(Json::Null, Json::from),
+            origin_auth_sha: outcome.origin_auth_sha.clone(),
+            target_auth_sha: outcome.target_auth_sha.clone(),
+            commit_fence: outcome.commit_fence.map_or(Json::Null, Json::Int),
+            workspace_migrated: outcome.workspace_migrated,
+            desktop_was_running: outcome.desktop_was_running,
+            desktop_restarted: outcome.desktop_restarted, recovery_needed: false,
+            recovery_evidence_kept: outcome.recovery_file.is_some(),
+        }
     }
 
     fn set_switch_recovery(&mut self, needed: bool) {
@@ -4290,7 +3411,7 @@ impl Service {
 
     fn recover_switch_method(&mut self) -> Json {
         let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
             return error_result("account_operation_busy");
@@ -4307,9 +3428,9 @@ impl Service {
                 {
                     self.extra.error = None;
                 }
-                Json::object([("ok", true.into())])
+                view! { ok: true }
             }
-            Err(message) => Json::object([("ok", false.into()), ("error", message.into())]),
+            Err(message) => view! { ok: false, error: message },
         }
     }
 
@@ -4319,27 +3440,18 @@ impl Service {
         operation_source: &str,
     ) -> Json {
         let Some(store) = self.store.clone() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号操作尚未完成，请稍后重试")),
-                ("code", Json::from("account_operation_busy")),
-            ]);
+            return view! { ok: false, error: "账号操作尚未完成，请稍后重试", code: "account_operation_busy" };
         }
         if self.recovery_needed || account_switch::journal_requires_recovery(&store).unwrap_or(true)
         {
             self.set_switch_recovery(true);
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                (
-                    "error",
-                    Json::from("上次账号切换未完成；已保留恢复记录，请先人工恢复"),
-                ),
-                ("code", Json::from("recovery_needed")),
-                ("recovery_needed", Json::Bool(true)),
-            ]);
+            return view! {
+                ok: false, error: "上次账号切换未完成；已保留恢复记录，请先人工恢复", code: "recovery_needed",
+                recovery_needed: true,
+            };
         }
         let accepted = self.begin_operation("switch", Some(operation_source));
         #[cfg(windows)]
@@ -4516,24 +3628,18 @@ impl Service {
         };
         let committed = result_json.bool_at("committed") == Some(true)
             || result_json.bool_at("already_current") == Some(true);
-        let mut result = Json::object([
-            ("id", operation_id.as_str().into()),
-            ("kind", "switch".into()),
-            ("source", operation_source.into()),
-            ("target", target.map_or(Json::Null, Json::from)),
-            ("ok", committed.into()),
-        ]);
+        let mut result = view! {
+            id: operation_id.as_str(), kind: "switch", source: operation_source,
+            target: target.map_or(Json::Null, Json::from), ok: committed,
+        };
         for key in ["code", "resume_message"] {
             if let Some(value) = result_json.get(key) {
                 result.set(key, value.clone());
             }
         }
         if let Some(message) = result_json.str_at("error") {
-            self.extra.error = Some(Json::object([
-                ("id", operation_id.as_str().into()),
-                ("kind", "switch".into()),
-                ("message", message.into()),
-            ]));
+            self.extra.error =
+                Some(view! { id: operation_id.as_str(), kind: "switch", message: message });
         } else if self
             .extra
             .error
@@ -4584,7 +3690,7 @@ impl Service {
 
     pub fn switch_method(&mut self, args: &[Json]) -> Json {
         let Some(store) = self.store.as_ref() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         let Some(email) = args
             .first()
@@ -4593,20 +3699,14 @@ impl Service {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
         else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不在清单中")),
-            ]);
+            return error_result("账号不在清单中");
         };
         let accounts = store.read_accounts().unwrap_or_default();
         if !accounts
             .iter()
             .any(|saved| saved.eq_ignore_ascii_case(&email))
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不在清单中")),
-            ]);
+            return error_result("账号不在清单中");
         }
         let mut request = SwitchRequest::manual(&email);
         request.expected_current = args
@@ -4619,24 +3719,15 @@ impl Service {
 
     pub fn relay_method(&mut self, args: &[Json]) -> Json {
         let Some(store) = self.store.as_ref() else {
-            return Self::login_unavailable();
+            return Self::vault_unavailable();
         };
         if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号操作尚未完成，请稍后重试")),
-                ("code", Json::from("account_operation_busy")),
-            ]);
+            return view! { ok: false, error: "账号操作尚未完成，请稍后重试", code: "account_operation_busy" };
         }
         let explicit = match args.first() {
             None | Some(Json::Null) => None,
             Some(Json::Str(value)) if !value.is_empty() => Some(value.clone()),
-            Some(_) => {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("下一棒已变化，请重新打开面板")),
-                ])
-            }
+            Some(_) => return error_result("下一棒已变化，请重新打开面板"),
         };
         let recommended = self.relay_view().recommended;
         let target = recommended
@@ -4644,20 +3735,14 @@ impl Service {
             .filter(|v| explicit.as_deref().is_none_or(|e| e == *v))
             .map(str::to_owned);
         let Some(target) = target else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("下一棒已变化，请重新打开面板")),
-            ]);
+            return error_result("下一棒已变化，请重新打开面板");
         };
         let accounts = store.read_accounts().unwrap_or_default();
         if !accounts
             .iter()
             .any(|saved| saved.eq_ignore_ascii_case(&target))
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("下一棒已变化，请重新打开面板")),
-            ]);
+            return error_result("下一棒已变化，请重新打开面板");
         }
         let request = SwitchRequest::relay(&target);
         let source = request.kind.source();
@@ -4694,10 +3779,7 @@ impl Service {
     }
 
     fn resume_unavailable() -> Json {
-        Json::object([
-            ("ok", Json::Bool(false)),
-            ("error", Json::from("orca_unavailable")),
-        ])
+        error_result("orca_unavailable")
     }
 
     pub fn retry_resume_task_method(&mut self, args: &[Json]) -> Json {
@@ -4710,11 +3792,7 @@ impl Service {
             || self.recovery_needed
             || !self.resume_dispatch_options().enabled
         {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号操作尚未完成，请稍后重试")),
-                ("code", Json::from("account_operation_busy")),
-            ]);
+            return view! { ok: false, error: "账号操作尚未完成，请稍后重试", code: "account_operation_busy" };
         }
         match self
             .ports
@@ -4752,16 +3830,10 @@ impl Service {
     pub fn open_resume_task_method(&mut self, args: &[Json]) -> Json {
         let thread_id = args.first().and_then(Json::as_str).unwrap_or("");
         if !Self::valid_resume_thread_id(thread_id) {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("任务编号不合法")),
-            ]);
+            return error_result("任务编号不合法");
         }
         if self.switching || self.login_flow.borrow().is_some() || self.desktop_login.is_some() {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("正在切换或接续，请稍后打开")),
-            ]);
+            return error_result("正在切换或接续，请稍后打开");
         }
         let details = match self.ports.orca.resume_details() {
             Ok(value) => value,
@@ -4792,46 +3864,23 @@ impl Service {
         }
         let matched = match matched.or(subagent_match) {
             Some(item) => item,
-            None => {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("任务记录已过期")),
-                ])
-            }
+            None => return error_result("任务记录已过期"),
         };
         if matched.str_at("route") == Some("orca") {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                (
-                    "error",
-                    Json::from("这是 Orca 会话，请在 Orca 中打开原会话"),
-                ),
-            ]);
+            return error_result("这是 Orca 会话，请在 Orca 中打开原会话");
         }
         let mut open_id = thread_id.to_owned();
         if matched.bool_at("is_subagent") == Some(true) {
             let parent = matched.str_at("parent_thread_id").unwrap_or("");
             if !Self::valid_resume_thread_id(parent) {
-                return Json::object([
-                    ("ok", Json::Bool(false)),
-                    ("error", Json::from("无法确认所属主任务，请在桌面端查看")),
-                ]);
+                return error_result("无法确认所属主任务，请在桌面端查看");
             }
             open_id = parent.to_owned();
         }
         match self.ports.process.open_desktop_task(&open_id) {
-            Ok(true) => Json::object([("ok", Json::Bool(true))]),
-            Ok(false) => Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("未定位到原任务，请在当前桌面端打开")),
-            ]),
-            Err(_) => Json::object([
-                ("ok", Json::Bool(false)),
-                (
-                    "error",
-                    Json::from("当前桌面窗口暂不可操作，请在桌面端打开原任务"),
-                ),
-            ]),
+            Ok(true) => view! { ok: true },
+            Ok(false) => error_result("未定位到原任务，请在当前桌面端打开"),
+            Err(_) => error_result("当前桌面窗口暂不可操作，请在桌面端打开原任务"),
         }
     }
 
@@ -4854,314 +3903,6 @@ impl Service {
             }
             Err(_) => Self::resume_unavailable(),
         }
-    }
-
-    fn relay_view(&self) -> RelayView {
-        self.relay_projection(self.read_account_rows(), true)
-    }
-
-    fn relay_projection(
-        &self,
-        roster: Option<(Json, Option<String>)>,
-        clear_invalid: bool,
-    ) -> RelayView {
-        use nx_vault::quota::{
-            automatic_targets, invalid_relay_pick, relay_candidates, AccountQuota,
-        };
-        use operations::RelaySnapshot;
-        let accounts_readable = roster.is_some();
-        let (accounts, active) = roster.unwrap_or_else(|| (Json::Array(vec![]), None));
-        let current = active.as_deref();
-        let rows = accounts.as_array().unwrap_or_default();
-        let origin_key = self.store.as_ref().and_then(|store| {
-            nx_vault::credential::credential_facts(store.auth_path())?.account_key
-        });
-        let quotas: Vec<_> = rows
-            .iter()
-            .filter(|row| row.bool_at("identity_verified") == Some(true))
-            .filter_map(AccountQuota::from_json)
-            .filter(|quota| {
-                Some(quota.email.as_str()) == current
-                    || origin_key.is_none()
-                    || quota.identity_key.as_deref() != origin_key.as_deref()
-            })
-            .collect();
-        let excluded: Vec<_> = self
-            .settings
-            .get("auto_relay_excluded")
-            .and_then(Json::as_array)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Json::as_str)
-            .map(str::to_owned)
-            .collect();
-        let now = self.ports.clock.now_unix() as f64;
-        let state = self
-            .store
-            .as_ref()
-            .and_then(|store| nx_vault::settings::read_state(&store.state_path()).ok());
-        let mut pending_pick = None;
-        let mut retry_pick = false;
-        let picked = state
-            .as_ref()
-            .and_then(|state| state.get("relay_pick"))
-            .or_else(|| self.settings.get("relay_pick"))
-            .and_then(Json::as_str)
-            .filter(|pick| {
-                let row = rows.iter().find(|row| row.str_at("email") == Some(pick));
-                let reason = match row {
-                    _ if !accounts_readable => {
-                        pending_pick = Some(*pick);
-                        return false;
-                    }
-                    _ if Some(*pick) == current => Some("current_account"),
-                    None => Some("account_removed"),
-                    Some(_) if excluded.iter().any(|email| email == pick) => Some("excluded"),
-                    Some(row) => {
-                        let snapshot =
-                            self.store.as_ref().map_or(RelaySnapshot::Invalid, |store| {
-                                operations::relay_snapshot_digest(
-                                    store,
-                                    pick,
-                                    origin_key.as_deref(),
-                                )
-                            });
-                        match snapshot {
-                            RelaySnapshot::Invalid => Some("credential_unavailable"),
-                            RelaySnapshot::Unreadable => {
-                                pending_pick = Some(*pick);
-                                retry_pick = true;
-                                return false;
-                            }
-                            RelaySnapshot::Ready(_)
-                                if row.str_at("plan").is_some_and(|plan| {
-                                    plan != "unknown"
-                                        && !nx_vault::quota::relay_plan_supported(plan)
-                                }) =>
-                            {
-                                Some("unsupported_plan")
-                            }
-                            RelaySnapshot::Ready(_)
-                                if row.str_at("error_code") == Some("reauth_required")
-                                    || matches!(row.int_at("error_code"), Some(401 | 403)) =>
-                            {
-                                Some("credential_unavailable")
-                            }
-                            RelaySnapshot::Ready(_)
-                                if row.get("fetched_at").is_none()
-                                    && row.get("error_code").is_none()
-                                    && row.bool_at("identity_verified") != Some(true) =>
-                            {
-                                pending_pick = Some(*pick);
-                                return false;
-                            }
-                            RelaySnapshot::Ready(_) => {
-                                invalid_relay_pick(pick, &quotas, current, &excluded, now)
-                            }
-                        }
-                    }
-                };
-                if let Some(reason) = reason {
-                    if operations::pending_relay_proof(reason) {
-                        // Keep the account in the next-up refresh lane, outside
-                        // the verified candidates until a fresh proof arrives.
-                        pending_pick = Some(*pick);
-                        return false;
-                    }
-                    if let Some(store) = self.store.as_ref().filter(|_| clear_invalid) {
-                        operations::clear_invalid_relay_pick(store, pick, reason);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        let mut order = relay_candidates(&quotas, current, &[], now, None);
-        let proactive = nx_vault::settings::RelayPolicy::enabled(&self.settings)
-            .filter(|_| current.is_some_and(|email| !excluded.iter().any(|e| e == email)));
-        let early = proactive.and_then(|policy| {
-            automatic_targets(&quotas, current, &excluded, picked, Some(policy), now, None)
-                .into_iter()
-                .next()
-        });
-        if let Some(i) = order
-            .iter()
-            .position(|&i| Some(&quotas[i].email) == early.as_ref())
-        {
-            order[..=i].rotate_right(1);
-        }
-        if let Some(pick) = picked {
-            if let Some(i) = order.iter().position(|&i| quotas[i].email == pick) {
-                order[..=i].rotate_right(1);
-            }
-        }
-        let recommended = picked.or_else(|| {
-            order
-                .iter()
-                .map(|&i| &quotas[i].email)
-                .find(|e| !excluded.contains(e))
-                .map(String::as_str)
-        });
-        let automatic = current
-            .filter(|e| !excluded.iter().any(|x| x == e))
-            .and_then(|e| {
-                automatic_targets(&quotas, Some(e), &excluded, picked, None, now, None)
-                    .into_iter()
-                    .next()
-            });
-        let automatic = early.clone().or(automatic);
-        let relay_hint = if picked.is_some() {
-            "picked"
-        } else if early.is_some() {
-            "ready"
-        } else if proactive.is_some()
-            && quotas.iter().any(|q| {
-                Some(q.email.as_str()) == current && q.relay_plan() == "pro" && q.paid_target(now)
-            })
-        {
-            "threshold"
-        } else {
-            ""
-        };
-        let updated = rows
-            .iter()
-            .filter_map(|v| v.number_at("fetched_at"))
-            .filter(|&ts| ts > 0.0 && ts <= now + 60.0)
-            .max_by(f64::total_cmp);
-        RelayView {
-            relay_hint: relay_hint.into(),
-            recommended: recommended.map_or(Json::Null, Json::from),
-            automatic: automatic.map_or(Json::Null, Json::from),
-            order: Json::Array(
-                order
-                    .iter()
-                    .map(|&i| Json::from(&quotas[i].email))
-                    .collect(),
-            ),
-            updated: updated.map_or(Json::Null, Json::Float),
-            picked: picked.or(pending_pick).map_or(Json::Null, Json::from),
-            accounts,
-            current: active,
-            accounts_readable,
-            retry_pick,
-        }
-    }
-
-    fn public_accounts(&self) -> Json {
-        self.read_account_rows()
-            .map_or_else(|| Json::Array(vec![]), |(rows, _)| rows)
-    }
-
-    // Resolve the active identity against the same list used to build the
-    // rows. A failed read cannot establish that any account was removed.
-    fn portable_credential(store: &Store, email: &str, current: bool) -> Option<Vec<u8>> {
-        let verified = |raw: Vec<u8>| {
-            let doc = Json::parse_bytes(&raw).ok()?;
-            let (who, portable) = operations::portable_login(&doc).ok()?;
-            who.eq_ignore_ascii_case(email).then_some(portable)
-        };
-        current
-            .then(|| store.read_live_raw().ok().and_then(verified))
-            .flatten()
-            .or_else(|| store.read_snapshot(email).ok().and_then(verified))
-    }
-
-    fn read_account_rows(&self) -> Option<(Json, Option<String>)> {
-        let Some(store) = self.store.as_ref() else {
-            let emails = self
-                .unreadable_store
-                .as_ref()
-                .and_then(|store| store.read_accounts().ok())
-                .unwrap_or_default();
-            return Some((
-                Json::Array(
-                    emails
-                        .into_iter()
-                        .map(|email| {
-                            Json::object([
-                                ("email", email.into()),
-                                ("ok", false.into()),
-                                ("credential_ready", false.into()),
-                                ("error_code", "credential_unreadable".into()),
-                                ("windows", Json::Array(Vec::new())),
-                            ])
-                        })
-                        .collect(),
-                ),
-                None,
-            ));
-        };
-        let emails = store.read_accounts().ok()?;
-        let current = match nx_vault::accounts::try_current_account(
-            store.snapshots_dir(),
-            store.auth_path(),
-            &emails,
-        ) {
-            Ok(current) => current,
-            // Defer the whole roster just as for an unreadable accounts.txt.
-            Err(error) if nx_vault::credential::read_unavailable(&error) => return None,
-            Err(_) => None,
-        };
-        let state = nx_vault::settings::read_state(&store.state_path()).ok();
-        let meta = state
-            .as_ref()
-            .and_then(|value| value.get("account_meta"))
-            .unwrap_or(&Json::Null);
-        let cached_rows = state
-            .as_ref()
-            .and_then(|value| value.get("cache"))
-            .and_then(|cache| cache.get("accounts"))
-            .and_then(Json::as_array)
-            .unwrap_or_default();
-        let rows = Json::Array(
-            emails
-                .iter()
-                .map(|email| {
-                    let source = operations::usage::cached_quota(
-                        store,
-                        cached_rows,
-                        self.quota_results.get(email),
-                        email,
-                        current.as_deref() == Some(email),
-                    );
-
-                    let mut row = AccountView::new(email, source.as_ref().unwrap_or(&Json::Null))
-                        .desktop(self.quota_pending(email));
-                    let account_meta = meta.get(email).unwrap_or(&Json::Null);
-                    if let Some(created_at) = store.account_created_at(email, account_meta) {
-                        row.set("created_at", Json::Float(created_at));
-                    }
-                    row.set(
-                        "membership_expiry",
-                        store.membership_expiry(email, account_meta),
-                    );
-                    if let Some(date) = account_meta.str_at("subscription_date") {
-                        row.set("manual_subscription_date", date.into());
-                    }
-                    for key in ["alias", "subscription_date"] {
-                        if let Some(value) = account_meta.get(key) {
-                            if value.as_str().is_some_and(|text| !text.is_empty()) {
-                                row.set(key, value.clone());
-                            }
-                        }
-                    }
-                    let active = current
-                        .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(email));
-                    row.set(
-                        "credential_ready",
-                        Self::portable_credential(store, email, active)
-                            .is_some()
-                            .into(),
-                    );
-                    if active {
-                        row.set("current", Json::Bool(true));
-                    }
-                    row
-                })
-                .collect(),
-        );
-        Some((rows, current))
     }
 
     fn bump_revision(&mut self) {
@@ -5193,12 +3934,7 @@ impl Service {
         self.last_operation_id = Some(operation_id.clone());
         self.prune_operations();
         let source_value = source.map(Json::from).unwrap_or(Json::Null);
-        Json::object([
-            ("ok", Json::Bool(true)),
-            ("accepted", Json::Bool(true)),
-            ("operation_id", Json::from(operation_id)),
-            ("source", source_value),
-        ])
+        view! { ok: true, accepted: true, operation_id: operation_id, source: source_value }
     }
 
     fn prune_operations(&mut self) {
@@ -5345,34 +4081,19 @@ impl Service {
 }
 
 fn error_result(error: &str) -> Json {
-    Json::object([("ok", Json::Bool(false)), ("error", Json::from(error))])
+    view! { ok: false, error: error }
 }
 
 fn login_flow_json(flow: &LoginFlow) -> Json {
-    Json::object([
-        ("id", Json::from(flow.id())),
-        ("mode", Json::from("isolated")),
-        ("kind", Json::from(flow.kind().as_str())),
-        ("email", flow.target_email().map_or(Json::Null, Json::from)),
-        (
-            "phase",
-            Json::from(if flow.is_downloading() {
-                "downloading"
-            } else if flow.is_retrying() {
-                "retry"
-            } else {
-                "waiting"
-            }),
-        ),
-    ])
+    view! {
+        id: flow.id(), mode: "isolated", kind: flow.kind().as_str(),
+        email: flow.target_email().map_or(Json::Null, Json::from),
+        phase: if flow.is_downloading() { "downloading" } else if flow.is_retrying() { "retry" } else { "waiting" },
+    }
 }
 
 fn monitor_status(state: &str, failures: i64, retry: Option<i64>) -> Json {
-    Json::object([
-        ("state", state.into()),
-        ("failures", failures.into()),
-        ("retry_at", retry.map_or(Json::Null, Json::Int)),
-    ])
+    view! { state: state, failures: failures, retry_at: retry.map_or(Json::Null, Json::Int) }
 }
 
 fn terminal_relay_notice(reason: Option<&str>) -> Json {
@@ -5382,7 +4103,7 @@ fn terminal_relay_notice(reason: Option<&str>) -> Json {
         Some("orca_dispatch_unknown") => "Orca 派工归属待确认，已暂停接续",
         _ => return Json::Object(Vec::new()),
     };
-    Json::object([("notice", notice.into())])
+    view! { notice: notice }
 }
 
 fn download_result(id: &str, kind: LoginKind, email: Option<&str>, mut result: Json) -> Json {
@@ -5404,51 +4125,21 @@ fn download_result(id: &str, kind: LoginKind, email: Option<&str>, mut result: J
 }
 
 fn backup_picker_cancelled() -> Json {
-    Json::object([("ok", true.into()), ("cancelled", true.into())])
+    view! { ok: true, cancelled: true }
 }
 
 fn desktop_login_json(login: &DesktopLogin) -> Json {
-    Json::object([
-        ("id", Json::from(login.id.clone())),
-        ("mode", Json::from("desktop")),
-        ("kind", Json::from(login.kind.as_str())),
-        (
-            "email",
-            login
-                .target_email
-                .as_ref()
-                .map_or(Json::Null, |value| Json::from(value.clone())),
-        ),
-        (
-            "target",
-            login
-                .target_email
-                .as_ref()
-                .map_or(Json::Null, |value| Json::from(value.clone())),
-        ),
-        (
-            "previous",
-            login
-                .previous
-                .as_ref()
-                .map_or(Json::Null, |value| Json::from(value.clone())),
-        ),
-        (
-            "phase",
-            Json::from(match login.phase {
-                DesktopLoginPhase::Parking => "parking",
-                DesktopLoginPhase::Login => "login",
-            }),
-        ),
-    ])
+    view! {
+        id: login.id.clone(), mode: "desktop", kind: login.kind.as_str(),
+        email: login.target_email.clone(),
+        target: login.target_email.clone(),
+        previous: login.previous.clone(),
+        phase: match login.phase { DesktopLoginPhase::Parking => "parking", DesktopLoginPhase::Login => "login", },
+    }
 }
 
 fn error_result_with_method(error: &str, method: &str) -> Json {
-    Json::object([
-        ("ok", Json::Bool(false)),
-        ("error", Json::from(error)),
-        ("method", Json::from(method)),
-    ])
+    view! { ok: false, error: error, method: method }
 }
 
 #[cfg(test)]
@@ -5592,7 +4283,7 @@ mod private_connection_tests {
     #[test]
     fn rechecking_and_clearing_private_settings_keeps_remote_paused() {
         let mut service = Service::new();
-        service.mobile_private = Some(Json::object([("id", Json::from("test-private"))]));
+        service.mobile_private = Some(view! { id: "test-private" });
         let status = service.remote_connection(&[Json::from("recheck")]);
         assert_eq!(status.bool_at("enabled"), Some(false));
         assert_eq!(
