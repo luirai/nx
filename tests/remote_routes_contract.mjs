@@ -126,7 +126,7 @@ test('near fireflies drift through all four edges without reversing',()=>{
   const surface=read('../src/ui/remote-mobile/surface.js');
   const step=Function('list',`
     const {min,max,sin,cos,hypot,exp}=Math,geom={w:300,h:500},fireflyState={list};
-    const worldSDF=()=>null;
+    const landingSDF=()=>null;
     ${part(surface,'  function stepFireflies','  function drawFireflies')}
     stepFireflies(0,.05);`);
   for(const [axis,extent] of [['x',300],['y',500]])for(const sign of [-1,1]){

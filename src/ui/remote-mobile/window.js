@@ -14,6 +14,10 @@ const protocol='annexb-v1',frameBinding='protection-v1';
 const config={codec:'avc1.42401F',codedWidth:1056,codedHeight:704,
   hardwareAcceleration:'prefer-hardware',optimizeForLatency:true};
 const baselineProtocol='annexb-v2',hdCodec='avc1.42C01F',fullHdCodec='avc1.42C028';
+// Permission feedback must be visible even when a connection notice is waiting.
+function notifyNotice(text){
+  announcePill({text,priority:3});
+}
 async function supported(videoConfig){
   try{
     if((await VideoDecoder.isConfigSupported(videoConfig)).supported)return true;
@@ -2109,36 +2113,28 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const notifyButton=$('#systemNotify');
   let supportsNotify=window.isSecureContext&&typeof window.Notification==='function'&&
     typeof Notification.requestPermission==='function';
-  function notifyHint(text){
-    const hint=$('#notifyHint');
-    hint.hidden=!text;hint.textContent=text;
-  }
   function notifyEnabled(){
     if(!supportsNotify||Notification.permission!=='granted')return false;
     try{return localStorage.getItem('nx.notify')==='1'}
-    catch{notifyHint('浏览器禁止保存通知设置');return false}
+    catch{return false}
   }
   function showNotify(){
     const enabled=notifyEnabled();
     notifyButton.hidden=!supportsNotify;
     notifyButton.setAttribute('aria-checked',String(enabled));
-    if(supportsNotify&&Notification.permission==='denied')notifyHint('请在浏览器的网站设置中允许通知');
   }
   showNotify();
-  $('#overlaySheet').addEventListener('sheetopen',()=>{
-    if(supportsNotify)notifyHint('');
-    showNotify();
-  });
+  $('#overlaySheet').addEventListener('sheetopen',showNotify);
   notifyButton.onclick=async()=>{
-    notifyButton.disabled=true;notifyHint('');
+    notifyButton.disabled=true;
     try{
       const on=!notifyEnabled();
       if(on&&await Notification.requestPermission()!=='granted'){
-        notifyHint('未获通知权限，请在浏览器的网站设置中允许通知');
+        notifyNotice('浏览器未允许通知，请在网站设置中开启');
         return;
       }
       localStorage.setItem('nx.notify',on?'1':'0');
-    }catch{notifyHint('无法设置系统通知，请检查通知权限和网站存储设置')}
+    }catch{notifyNotice('无法设置系统通知，请检查通知权限和网站存储设置')}
     finally{notifyButton.disabled=false;showNotify()}
   };
   function hostNotification(m){
@@ -2155,10 +2151,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           if(m.windowId)selectAnnounced(m.windowId,null,details);
           else wakeTray(m.trayAppId,null,details);
         };
-      }catch{
-        supportsNotify=false;notifyButton.hidden=true;
-        notifyHint('当前浏览器无法显示系统通知，仍会在页面内提醒');
-      }
+      }catch{supportsNotify=false;notifyButton.hidden=true}
     }
     announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,artwork:()=>catalog.notificationArt(m,app),onActivate:badge=>{
       if(owner!==draftSession)return;

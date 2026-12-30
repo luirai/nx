@@ -7,6 +7,7 @@ const root=new URL('../src/ui/remote-mobile/',import.meta.url);
 const read=name=>readFileSync(new URL(name,root),'utf8').replaceAll('\r\n','\n');
 const css=read('mobile.css'),surface=read('surface.js'),viewport=read('viewport.js');
 const html=read('index.html'),hand=read('hand-rig.js');
+const night=read('ambience-night.js'),mobileWindow=read('window.js');
 
 test('desktop pause and stop guard live devices, including a connection after polling',async()=>{
   for(const action of ['toggle','stop']){
@@ -249,4 +250,45 @@ test('the single meteor runs along the seam axis with the same down-left tilt',(
   const draw=surface.slice(surface.indexOf('  function drawMeteors'),surface.indexOf('  // 2. SNOW'));
   assert.ok(!draw.includes('flip')&&!draw.includes('tracks'));
   assert.equal((draw.match(/ctx\.quadraticCurveTo/g)||[]).length,1);
+});
+
+test('remaining gap effects ignore lateral window faces and the notify hint is gone',()=>{
+  const fireflies=surface.slice(surface.indexOf('  function buildFireflies'),surface.indexOf('// 5. PETALS'));
+  assert.ok(surface.includes('function landingSDF('));
+  assert.ok(!fireflies.includes('worldSDF('));
+  assert.ok(fireflies.includes('p.ny < -LANDING_NORMAL'));
+  assert.ok(surface.includes('sweepRoundedRect(p.x, p.y, nxPos, nyPos, geom.occluders[k], 1.4, true)'));
+  assert.ok(surface.includes('p.ny > -LANDING_NORMAL || (abs(p.nx) > 0.86 && p.stateAge > 0.35)'));
+  assert.ok(night.includes('const upFacing = v => v.m < -0.08'));
+  assert.ok(night.includes('if(!upFacing(p))continue'));
+  assert.ok(night.includes('if(!upFacing(q))continue'));
+  assert.ok(night.includes('if(b&&!upFacing(o))continue'));
+  assert.ok(!html.includes('notifyHint'));
+  assert.ok(!css.includes('#notifyHint'));
+  assert.ok(!mobileWindow.includes('notifyHint'));
+  assert.ok(mobileWindow.includes("notifyNotice('浏览器未允许通知，请在网站设置中开启')"));
+  assert.ok(mobileWindow.includes('announcePill({text,priority:3})'));
+  assert.ok(surface.includes('(entry.priority??islandPriorities[entry.kind])'));
+  const nebula=surface.slice(surface.indexOf('  function drawNebula'),surface.indexOf('  // Lifecycle'));
+  assert.ok(!nebula.includes('worldSDF('));
+});
+
+test('landing queries choose the nearest upward rim across both windows',()=>{
+  const shapes=surface.slice(surface.indexOf('function normRadii'),surface.indexOf('/**\n * Query signed distance'));
+  const landing=surface.slice(surface.indexOf('  function landingSDF('),surface.indexOf('  function buildFireflies'));
+  const result=runInNewContext(`
+    const LANDING_NORMAL=0.08;
+    const {max,min,abs,hypot}=Math;
+    ${shapes}
+    const geom={occluders:[
+      {id:'upper',x:0,y:-100,w:300,h:101,r:0},
+      {id:'lower',x:0,y:20,w:300,h:200,r:0},
+    ]};
+    ${landing}
+    ({seam:landingSDF(150,6),side:landingSDF(-4,100)});
+  `);
+  assert.equal(result.seam.which,'lower');
+  assert.ok(Math.abs(result.seam.dist-14)<1e-9);
+  assert.ok(result.seam.ny < -0.99);
+  assert.equal(result.side,null);
 });

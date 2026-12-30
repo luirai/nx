@@ -1185,8 +1185,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #aboutSheet a.settings-row { color: var(--ink); text-decoration: none; min-height: 50px; font-size: 15px; font-weight: 400; border-bottom: 1px solid var(--border-subtle); }
 #overlaySheet .settings-row > .ico { width: 18px; height: 18px; }
 #overlaySheet .settings-actions { display: flex; align-items: center; gap: 2px; }
-#notifyHint, #syncHint { padding: 4px 16px 12px; color: var(--muted); line-height: 1.5; }
-#notifyHint + .settings-row { border-top: 1px solid var(--border-subtle); }
+#syncHint { padding: 4px 16px 12px; color: var(--muted); line-height: 1.5; }
 .settings-switch {
   display: inline-flex; align-items: center; flex: none; width: 38px; height: 22px;
   margin-inline-start: auto; padding-inline: 2px; border: 1px solid color-mix(in srgb,currentColor 30%,transparent);

@@ -597,7 +597,8 @@ function dynamicPill(actor){
     position();
     const all=[...entries.values()];
     const highest=items=>items.reduce((top,entry)=>
-      !top||islandPriorities[entry.kind]>=islandPriorities[top.kind]?entry:top,null);
+      !top||(entry.priority??islandPriorities[entry.kind])>=
+        (top.priority??islandPriorities[top.kind])?entry:top,null);
     const next=highest(all);
     status.textContent=next?.text||'';
     if(next===current)return;
@@ -2281,6 +2282,22 @@ export function createSkyEngine(canvas, opts = {}) {
   // -------------------------------------------------------------------------
   // 4. FIREFLIES (流萤) - Full-screen 2-depth roaming + SDF steering/lingering + <=14px warm rim bounce
   // -------------------------------------------------------------------------
+  // Only upward-facing rims take part in steering or glow; vertical walls
+  // simply occlude the background world.
+  function landingSDF(px, py) {
+    let best = null;
+    for (let i = 0; i < geom.occluders.length; i++) {
+      const occ = geom.occluders[i];
+      const hit = sdfRoundedRect(px, py, occ);
+      if (hit.ny < -LANDING_NORMAL && (!best || hit.dist < best.dist)) {
+        hit.which = occ.id;
+        hit.occ = occ;
+        best = hit;
+      }
+    }
+    return best;
+  }
+
   function buildFireflies() {
     const { w, h } = geom;
     const rand = sequence(seed + 21);
@@ -2297,10 +2314,11 @@ export function createSkyEngine(canvas, opts = {}) {
 
       if (isNear && geom.occluders.length > 0 && rand() < 0.58) {
         const occ = geom.occluders[floor(rand() * geom.occluders.length)];
-        if (occ.perimeter.length > 0) {
-          // Prefer visible curved shoulders & side walls so lingering reflections shine naturally
-          const arcPts = occ.perimeter.filter(p => p.isArc || abs(p.nx) > 0.7);
-          const pool = arcPts.length > 4 && rand() < 0.62 ? arcPts : occ.perimeter;
+        const rimPts = occ.perimeter.filter(p => p.ny < -LANDING_NORMAL);
+        if (rimPts.length > 0) {
+          // Prefer upward-facing shoulders so lingering reflections stay on top edges.
+          const arcPts = rimPts.filter(p => p.isArc);
+          const pool = arcPts.length > 4 && rand() < 0.62 ? arcPts : rimPts;
           const pt = pool[floor(rand() * pool.length)];
           const standoff = 4.2 + rand() * 8.5;
           x = pt.x + pt.nx * standoff;
@@ -2308,7 +2326,7 @@ export function createSkyEngine(canvas, opts = {}) {
           lingerOcc = occ.id;
         }
       } else if (isNear && insideAnyOccluder(x, y, geom, 6)) {
-        const sdf = worldSDF(x, y, geom);
+        const sdf = landingSDF(x, y);
         if (sdf) {
           x = sdf.cx + sdf.nx * (8 + rand() * 16);
           y = sdf.cy + sdf.ny * (8 + rand() * 16);
@@ -2360,11 +2378,11 @@ export function createSkyEngine(canvas, opts = {}) {
         continue;
       }
 
-      // Near fireflies: organic wandering + gentle SDF obstacle avoidance + wall-lingering orbit
+      // Near fireflies: organic wandering + upward-rim steering + lingering orbit
       let ax = cos(q * 1.3 + sin(q * 0.5)) * 16;
       let ay = sin(q * 1.1 + cos(q * 0.63)) * 14;
 
-      const sdf = worldSDF(f.x, f.y, geom);
+      const sdf = landingSDF(f.x, f.y);
       if (sdf) {
         const d = sdf.dist;
         const tx = -sdf.ny * f.lingerDir;
@@ -2381,7 +2399,7 @@ export function createSkyEngine(canvas, opts = {}) {
           ax += tx * glide;
           ay += ty * glide;
         } else if (f.lingerOcc && d < 54 && sdf.which === f.lingerOcc) {
-          // Gentle attraction back toward preferred wall-lingering corridor (6..14px)
+          // Gentle attraction back toward the preferred upward-rim corridor (6..14px)
           ax -= sdf.nx * 7.5;
           ay -= sdf.ny * 7.5;
           ax += tx * 8;
@@ -2401,14 +2419,14 @@ export function createSkyEngine(canvas, opts = {}) {
       f.x += f.vx * safeDt;
       f.y += f.vy * safeDt;
 
-      // Wrap beyond the glow radius, preserving velocity and window collisions.
+      // Wrap beyond the glow radius, preserving velocity and upward-rim steering.
       if (f.x < -12) f.x += w + 24;
       if (f.x > w + 12) f.x -= w + 24;
       if (f.y < -12) f.y += h + 24;
       if (f.y > h + 12) f.y -= h + 24;
 
-      // Hard safety projection outside solid window (guarantees crisp physical collision)
-      const post = worldSDF(f.x, f.y, geom);
+      // Keep the same upward-rim contact stable; side walls stay pure occlusion.
+      const post = landingSDF(f.x, f.y);
       if (post && post.dist < 3.0) {
         f.x = post.cx + post.nx * 3.0;
         f.y = post.cy + post.ny * 3.0;
@@ -2447,9 +2465,9 @@ export function createSkyEngine(canvas, opts = {}) {
       point(f.x, f.y, f.d, '#ffd993', a);
       point(f.x, f.y, f.d * 0.82, '#fffbea', a * 1.15);
 
-      // Core Upgrade: Warm breathing rim bounce when near firefly glides within 16px of any solid edge/arch
+      // Warm breathing rim bounce when a near firefly glides above an upward-facing edge/arch.
       if (f.isNear) {
-        const sdf = worldSDF(f.x, f.y, geom);
+        const sdf = landingSDF(f.x, f.y);
         if (sdf && sdf.dist >= 0 && sdf.dist <= 16) {
           const prox = (1 - sdf.dist / 16) ** 1.3;
           const rimA = a * prox * 0.95;
@@ -2555,7 +2573,7 @@ export function createSkyEngine(canvas, opts = {}) {
       // Seed natural initial shoulder/rim population on mount so all 4 stages are alive from frame 1
       if (initialSpread && geom.occluders.length > 0 && rand() < 0.28) {
         const occ = geom.occluders[rand() < 0.55 && geom.lower ? geom.occluders.length - 1 : 0];
-        const rimPts = occ.perimeter.filter(pt => pt.ny < 0.15);
+        const rimPts = occ.perimeter.filter(pt => pt.ny < -LANDING_NORMAL);
         if (rimPts.length > 0) {
           const pt = rimPts[floor(rand() * rimPts.length)];
           p.x = pt.x + pt.nx * 1.6;
@@ -2572,11 +2590,11 @@ export function createSkyEngine(canvas, opts = {}) {
       }
       // If initially spawned inside a solid window, push cleanly to air or onto rim
       if (initialSpread && insideAnyOccluder(p.x, p.y, geom, 2)) {
-        const sdf = worldSDF(p.x, p.y, geom);
+        const sdf = landingSDF(p.x, p.y);
         if (sdf) {
           p.x = sdf.cx + sdf.nx * 2.2;
           p.y = sdf.cy + sdf.ny * 2.2;
-          if (sdf.ny < 0.2 && rand() < 0.65) {
+          if (rand() < 0.65) {
             p.state = rand() < 0.45 ? 'cling' : 'slide';
             p.stateAge = rand() * 0.35;
             p.occ = sdf.occ;
@@ -2629,12 +2647,12 @@ export function createSkyEngine(canvas, opts = {}) {
         let hit = null;
         if (p.cooldown <= 0) {
           for (let k = 0; k < geom.occluders.length; k++) {
-            const c = sweepRoundedRect(p.x, p.y, nxPos, nyPos, geom.occluders[k], 1.4);
+            const c = sweepRoundedRect(p.x, p.y, nxPos, nyPos, geom.occluders[k], 1.4, true);
             if (c && (!hit || c.u < hit.u)) hit = c;
           }
         }
 
-        if (hit && hit.ny < 0.45) {
+        if (hit) {
           // Land softly -> enter CLING (轻贴停顿)
           p.x = hit.x + hit.nx * 0.5;
           p.y = hit.y + hit.ny * 0.5;
@@ -2650,7 +2668,7 @@ export function createSkyEngine(canvas, opts = {}) {
           p.y = nyPos;
         }
       } else if (p.state === 'cling') {
-        // Gentle pause on top edge / windward wall / r=68 arch shoulder with micro-tremor
+        // Gentle pause on upward-facing edges and r=68 arch shoulders with micro-tremor
         if (p.occ) {
           const proj = sdfRoundedRect(p.x, p.y, p.occ);
           p.x = proj.cx + proj.nx * 1.4;
@@ -2688,8 +2706,8 @@ export function createSkyEngine(canvas, opts = {}) {
           p.ny = proj.ny;
           p.surfAngle = atan2(proj.nx, -proj.ny);
 
-          // Peeling liftoff: either finished slide duration, reached steep side shoulder, or breeze lifts it!
-          const pastShoulder = abs(p.nx) > 0.86 && p.stateAge > 0.35;
+          // Peeling liftoff: finished slide, reached a lateral face, or breeze lifts it.
+          const pastShoulder = p.ny > -LANDING_NORMAL || (abs(p.nx) > 0.86 && p.stateAge > 0.35);
           if (p.stateAge >= p.slideDur || pastShoulder) {
             p.state = 'liftoff';
             p.stateAge = 0;
@@ -3014,13 +3032,13 @@ export function createSkyEngine(canvas, opts = {}) {
     }
     ctx.globalAlpha = 1;
 
-    // Depth stardust motes (near motes gently curve around window edges for parallax)
+    // Depth stardust motes (near motes gently curve around upward rims for parallax)
     for (let i = 0; i < nebulaState.stardust.length; i++) {
       const m = nebulaState.stardust[i];
       let x = ((m.x + t * m.vx) % w + w) % w;
       let y = ((m.y + t * m.vy) % h + h) % h;
       if (m.isNear) {
-        const sdf = worldSDF(x, y, geom);
+        const sdf = landingSDF(x, y);
         if (sdf && sdf.dist < 14) {
           // Gentle aerodynamic streamline deflection around the solid contour
           const push = (14 - sdf.dist) * 0.85;

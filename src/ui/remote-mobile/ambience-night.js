@@ -4,6 +4,7 @@ export const nightModes = new Set(['biolum', 'fluff', 'clouds', 'ripples']);
 export function createNight(c,mode) {
  const {sin,cos,PI,exp,min,max,sqrt}=Math, tau=2*PI
  const mod=(x,n)=>x-n*Math.floor(x/n), sat=x=>min(1,max(0,x)), ease=x=>sat(x)**2*(3-2*sat(x))
+ const upFacing = v => v.m < -0.08
  let seed=5871
  const rnd=()=> (seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296
  const bank=Array.from({length:420},()=>Array.from({length:10},rnd))
@@ -142,6 +143,7 @@ export function createNight(c,mode) {
      const [u,v,z,k]=bank[i+270],b=rims[i%3===1?rims.length-1:0],phase=mod(v+t/(6+z*5),1)
      const s=(b.sheet?(.055+.89*u):u)*b.L+32*(phase-.5),crest=sin(PI*phase)**2
      const p=b.at(s,5)
+     if(!upFacing(p))continue
      const wave=cloud[0],ix=Math.floor(mod((p.x-t*2)/W,1)*wave.w)
      const iy=Math.floor(sat((p.y+10-7*sin(t*.13))/(H+20))*(wave.h-1))
      const peak=crest*(.79+wave.a[(iy*wave.w+ix)*4+3]/48)
@@ -183,6 +185,7 @@ export function createNight(c,mode) {
      let slide=dir*(24*ease((p-.32)/.49)-17*(1-ease(p/.31)))
      const lift=ease((p-.64)/.36),d=4.7+24*(1-ease(p/.31))+lift*(13+16*f)
      let q=b.at(s+slide,d)
+     if(!upFacing(q))continue
      tuft(q.x,q.y-lift*max(0,-q.m)*17,.85+.52*z,.94*ease(p*5)*ease((1-p)*5),.48+.7*sin(t*.52+k*29)+dir*lift,i+100)
    }
  }
@@ -253,6 +256,7 @@ export function createNight(c,mode) {
      const o=origin
      if(b)b.at(s,d,o)
      else {o.x=u*W;o.y=v*H}
+     if(b&&!upFacing(o))continue
      const R=phase*(40+31*l),fade=silverGain*ease(phase*12)*(1-ease((phase-.29)/.71))*(b?1-ease((R-d-3)/24):1)
      if(fade===0||(!b&&hidden(o.x,o.y,R+2)))continue
      if(R<.6)continue
@@ -272,6 +276,7 @@ export function createNight(c,mode) {
        for(let a=-r;a<=r;a+=.9){
          if(b.sheet&&(s+a<0||s+a>b.L))continue
          const p=b.at(s+a),dx=p.x-o.x,dy=p.y-o.y,len=sqrt(dx*dx+dy*dy)
+         if(!upFacing(p)){pen=false;continue}
          const proj=dx*p.n+dy*p.m
          if(len>=r||proj>=0){pen=false;continue}
          const m=(r-len)/len,x=(dx+m*(dx-2*proj*p.n))/R,y=(dy+m*(dy-2*proj*p.m))/R

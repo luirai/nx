@@ -317,16 +317,20 @@ def notification_settings(browser):
     ctx,p,errors=setup(browser,'light')
     try:
         p.locator('#homeSettings').tap()
+        p.evaluate("()=>island.dispatchEvent(new CustomEvent('pillannounce',{detail:{kind:'connection',key:'control',text:'电脑连接中断',persistent:true}}))")
+        p.wait_for_function("()=>dynamicPill.textContent.includes('电脑连接中断')")
         p.evaluate("""()=>{window.Notification=class {
           static permission='default';
           static async requestPermission(){return this.permission='denied'}
         }}""")
         p.locator('#systemNotify').tap()
-        assert '允许通知' in p.locator('#notifyHint').inner_text()
+        p.wait_for_function("()=>document.querySelector('#dynamicPill')?.textContent.includes('未允许通知')",timeout=1000)
+        assert not p.locator('#notifyHint').count()
+        assert p.locator('#systemNotify').is_visible()
         assert p.locator('#systemNotify').get_attribute('aria-checked')=='false'
         p.evaluate("Notification.requestPermission=async()=>Notification.permission='granted'")
         p.locator('#systemNotify').tap()
-        p.wait_for_function("()=>systemNotify.getAttribute('aria-checked')==='true'&&notifyHint.hidden")
+        p.wait_for_function("()=>systemNotify.getAttribute('aria-checked')==='true'")
         assert not errors,errors
     finally:
         ctx.close()
