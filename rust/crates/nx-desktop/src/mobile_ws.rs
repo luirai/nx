@@ -85,7 +85,8 @@ impl Listener {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let (network, mask) = if mode == Mode::Wifi {
-            let (net, bits) = crate::mobile_adapters::default_route(*address.ip(), prefix);
+            let (net, bits) = crate::mobile_adapters::default_route(*address.ip(), prefix)
+                .ok_or(io::ErrorKind::InvalidInput)?;
             (net, crate::mobile_adapters::mask(bits))
         } else {
             (network, mask)

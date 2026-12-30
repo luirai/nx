@@ -507,7 +507,7 @@ fn private_binding_for(
             }
             (network, prefix)
         } else {
-            default_route(adapter.ip, adapter.prefix)
+            default_route(adapter.ip, adapter.prefix)?
         };
         Some(PrivateBinding {
             address: std::net::SocketAddrV4::new(adapter.ip, port),
@@ -4348,6 +4348,32 @@ mod private_connection_tests {
         for cidr in ["0.0.0.0/0", "127.0.0.0/8", "224.0.0.0/8", "59.66.33.39/24"] {
             assert!(bind(cidr).is_err());
         }
+    }
+
+    #[test]
+    fn direct_binding_rejects_overbroad_private_prefix_and_public_host_without_cidr() {
+        let bind = |ip: &str, prefix, cidr: &str| {
+            let adapter = crate::mobile_adapters::Adapter {
+                ip: ip.parse().unwrap(),
+                prefix,
+                id: "nic".into(),
+                name: "fixture".into(),
+            };
+            let data = Json::object([
+                ("id", "nic".into()),
+                ("port", Json::Int(8767)),
+                ("cidr", cidr.into()),
+            ]);
+            private_binding_for(Some(&data), vec![adapter])
+        };
+        assert!(bind("192.168.1.2", 8, "").is_err());
+        assert_eq!(bind("192.168.1.2", 24, "").unwrap().prefix, 24);
+        assert_eq!(bind("100.64.1.2", 32, "").unwrap().prefix, 32);
+        for cidr in ["", "  "] {
+            assert!(bind("183.172.20.233", 32, cidr).is_err());
+        }
+        let b = bind("183.172.20.233", 32, "59.66.33.0/24").unwrap();
+        assert_eq!((b.network, b.prefix), (Ipv4Addr::new(59, 66, 33, 0), 24));
     }
 
     #[test]

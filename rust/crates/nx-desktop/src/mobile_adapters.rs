@@ -45,6 +45,7 @@ pub(crate) fn local_address(ip: Ipv4Addr, prefix: u32) -> bool {
     let host = u32::from(ip) & !mask(prefix);
     unicast(ip)
         && (1..=32).contains(&prefix)
+        && (!private_network(ip, 32) || private_network(ip, prefix))
         && (prefix >= 31 || (host != 0 && host != !mask(prefix)))
 }
 
@@ -65,11 +66,14 @@ pub(crate) fn private_network(ip: Ipv4Addr, prefix: u32) -> bool {
 
 // Only implicit routes on public physical adapters may use a zero mask.
 // Explicit CIDRs, private networks and loopback proxies stay scoped.
-pub(crate) fn default_route(ip: Ipv4Addr, prefix: u32) -> (Ipv4Addr, u32) {
-    if private_network(ip, 32) {
-        (Ipv4Addr::from(u32::from(ip) & mask(prefix)), prefix)
+pub(crate) fn default_route(ip: Ipv4Addr, prefix: u32) -> Option<(Ipv4Addr, u32)> {
+    if !local_address(ip, prefix) {
+        return None;
+    }
+    if private_network(ip, prefix) {
+        Some((Ipv4Addr::from(u32::from(ip) & mask(prefix)), prefix))
     } else {
-        (Ipv4Addr::UNSPECIFIED, 0)
+        (prefix < 32).then_some((Ipv4Addr::UNSPECIFIED, 0))
     }
 }
 
@@ -84,6 +88,21 @@ pub(crate) fn allows_peer(local: Ipv4Addr, network: u32, mask: u32, peer: Ipv4Ad
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_prefix_must_stay_inside_its_allocation() {
+        for (ip, bits) in [
+            ("10.1.2.3", 8),
+            ("172.16.0.2", 12),
+            ("192.168.1.2", 16),
+            ("100.64.1.2", 10),
+        ] {
+            let ip = ip.parse().unwrap();
+            assert!(!local_address(ip, bits - 1));
+            assert_eq!(default_route(ip, bits - 1), None);
+            assert_eq!(default_route(ip, bits).unwrap().1, bits);
+        }
+    }
+
     #[test]
     fn direct_adapter_addresses() {
         for (ip, prefix, private) in [

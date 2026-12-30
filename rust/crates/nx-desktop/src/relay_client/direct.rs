@@ -21,7 +21,7 @@ fn allowed_peer((local, network, mask): Network, peer: SocketAddr) -> bool {
 fn campus_direct_peer_filter_preserves_scoped_routes() {
     use crate::mobile_adapters::{default_route, mask};
     let local = Ipv4Addr::new(183, 172, 20, 233);
-    let (net, prefix) = default_route(local, 21);
+    let (net, prefix) = default_route(local, 21).unwrap();
     let route = (local, net.into(), mask(prefix));
     let phone = "59.66.33.39:8767".parse().unwrap();
     assert!(allowed_peer(route, phone));
@@ -38,7 +38,7 @@ fn campus_direct_peer_filter_preserves_scoped_routes() {
     assert!(!allowed_peer((local, 0xb7ac1000, mask(21)), phone));
     for (ip, prefix) in [("192.168.1.2", 24), ("100.64.1.2", 32)] {
         let local = ip.parse().unwrap();
-        let (net, prefix) = default_route(local, prefix);
+        let (net, prefix) = default_route(local, prefix).unwrap();
         assert!(!allowed_peer((local, net.into(), mask(prefix)), phone));
     }
 }
