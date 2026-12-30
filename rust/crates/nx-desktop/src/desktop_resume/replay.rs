@@ -858,12 +858,19 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         writer(&home, B, START + 21, 43);
     }
     let mut audit = CaptureAudit::default();
+    if mode == "later_missing_offset" {
+        fs::remove_file(&path).unwrap();
+    }
     let mut captured = capture_audited(false, &store, &Desktop, end + 1, &prior.digest, &mut audit);
     if mode != "capture_conflict" {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].str_at("turn_id"), Some(B));
     } else {
         assert!(captured.is_empty())
+    }
+    if mode == "later_missing_offset" {
+        assert!(captured[0].get("desktop_failure_offset").is_none());
+        fs::write(&path, &log).unwrap();
     }
     let pre = attempt();
     if recovery {
@@ -1067,10 +1074,10 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     if stale
         || matches!(
             mode,
-            "later_busy" | "later_newer" | "later_input" | "later_orca"
+            "later_busy" | "later_newer" | "later_input" | "later_orca" | "later_missing_offset"
         )
     {
-        if mode == "later_input" {
+        if matches!(mode, "later_input" | "later_missing_offset") {
             fs::write(&path, format!("{log}{human}")).unwrap();
         }
         if mode == "later_orca" {
@@ -1090,6 +1097,10 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                 |_, _, _, _| Ok(()),
                 |ctx, l, row, now| {
                     ctx.connect(l, row, now, |_| {
+                        assert!(
+                            !matches!(mode, "later_input" | "later_orca" | "later_missing_offset"),
+                            "local conflict reached bridge discovery: {mode}"
+                        );
                         let mut pipe = Pipe {
                             unlocked: Some(&store),
                             schema: second_host,
@@ -1187,6 +1198,14 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             run(false, None);
             assert_eq!(connections.load(Ordering::SeqCst), 4);
+            if mode == "later_timeout_backoff_input" {
+                fs::write(&path, format!("{log}{human}")).unwrap();
+                assert_eq!(run(false, None), 0);
+                assert_eq!(current().state(), State::Cancelled);
+                assert_eq!(connections.load(Ordering::SeqCst), 4);
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                return;
+            }
             clock.set(at + 5);
             match mode {
                 "later_timeout_all" => {
@@ -1719,8 +1738,22 @@ fn stale_started_0309_does_not_delay_1132_usage_limit() {
     replay(false, "later_stale_started_other_route");
 }
 #[test]
+fn local_conflict_missing_offset() {
+    replay(false, "later_missing_offset");
+}
+#[test]
+fn local_conflict_during_backoff() {
+    replay(false, "later_timeout_backoff_input");
+}
+#[test]
+fn local_conflict_without_bridge() {
+    for mode in ["later_input", "later_orca"] {
+        replay(false, mode);
+    }
+}
+#[test]
 fn live_conflict_retires_immediately_without_a_claim() {
-    for mode in ["later_busy", "later_newer", "later_input", "later_orca"] {
+    for mode in ["later_busy", "later_newer"] {
         replay(false, mode);
     }
 }

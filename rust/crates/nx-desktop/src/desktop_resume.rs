@@ -2098,6 +2098,43 @@ fn message_sha(message: &str) -> String {
     nx_vault::sha256::hex(&nx_vault::sha256::sha256(message.as_bytes()))
 }
 
+fn rollout_snapshot(row: &Json) -> Result<(u64, std::time::SystemTime), Outcome> {
+    // An interrupted live turn has no failure boundary. Never infer one from a later read.
+    let saved = row.int_at("desktop_failure_offset").map(|v| v as u64);
+    if saved.is_none() && row.str_at("failure_kind") != Some(INTERRUPTED) {
+        return Err(skip("failure_offset_missing"));
+    }
+    let epoch = row
+        .str_at("desktop_rollout")
+        .ok_or(skip("location_missing"))?;
+    let mut rollout = File::open(epoch).map_err(|_| wait("rollout_missing"))?;
+    let metadata = rollout.metadata().map_err(|_| wait("rollout_missing"))?;
+    let offset = metadata.len();
+    // Only changes since this failure was captured can be new input.
+    if let Some(saved) = saved.filter(|&saved| saved != offset) {
+        if saved > offset || offset - saved > 1_048_576 || !rollout_boundary(&mut rollout, saved) {
+            return Err(skip("rollout_changed"));
+        }
+        for line in BufReader::new((&mut rollout).take(offset - saved)).lines() {
+            let event = line
+                .ok()
+                .and_then(|s| Json::parse(&s).ok())
+                .ok_or(wait("rollout_incomplete"))?;
+            if event.str_at("type") != Some("event_msg")
+                || event.get("payload").and_then(|p| p.str_at("type"))
+                    != Some("thread_settings_applied")
+            {
+                return Err(skip("rollout_changed"));
+            }
+        }
+    }
+    let modified = metadata.modified().map_err(|_| wait("rollout_missing"))?;
+    if !rollout_boundary(&mut rollout, offset) {
+        return Err(wait("rollout_incomplete"));
+    }
+    Ok((offset, modified))
+}
+
 fn rollout_boundary(file: &mut File, offset: u64) -> bool {
     offset.checked_sub(1).is_some_and(|end| {
         let mut byte = [0];
@@ -2434,44 +2471,12 @@ impl Review<'_> {
         if row
             .str_at("desktop_cwd")
             .is_some_and(|cwd| cwd != workspace)
-            || row
-                .str_at("desktop_rollout")
-                .is_some_and(|rollout| rollout != epoch)
+            || row.str_at("desktop_rollout") != Some(epoch.as_str())
         {
             return Err(skip("location_changed"));
         }
         let ordinal = exec::turn_ordinal(home, id, turn).ok_or(wait("ordinal_missing"))?;
-        let mut rollout = File::open(&epoch).map_err(|_| wait("rollout_missing"))?;
-        let metadata = rollout.metadata().map_err(|_| wait("rollout_missing"))?;
-        let offset = metadata.len();
-        // Only changes since this failure was captured can be new input.
-        if let Some(saved) = row.int_at("desktop_failure_offset") {
-            let saved = saved as u64;
-            if saved != offset {
-                if saved > offset
-                    || offset - saved > 1_048_576
-                    || !rollout_boundary(&mut rollout, saved)
-                {
-                    return Err(skip("rollout_changed"));
-                }
-                for line in BufReader::new((&mut rollout).take(offset - saved)).lines() {
-                    let event = line
-                        .ok()
-                        .and_then(|s| Json::parse(&s).ok())
-                        .ok_or(wait("rollout_incomplete"))?;
-                    if event.str_at("type") != Some("event_msg")
-                        || event.get("payload").and_then(|p| p.str_at("type"))
-                            != Some("thread_settings_applied")
-                    {
-                        return Err(skip("rollout_changed"));
-                    }
-                }
-            }
-        }
-        let modified = metadata.modified().map_err(|_| wait("rollout_missing"))?;
-        if !rollout_boundary(&mut rollout, offset) {
-            return Err(wait("rollout_incomplete"));
-        }
+        let (offset, modified) = rollout_snapshot(row)?;
         let cursor = format!(
             "v2:{ordinal}:{offset}:{}:{}",
             message_sha(message),
@@ -3012,6 +3017,10 @@ fn poll_with(
             skip("expired")
         } else if current.as_ref().is_some_and(|v| !eligible(&row, v)) {
             skip("turn_changed")
+        } else if orca_submission(reader, id, turn) == Some(true) {
+            ("delegated_other_host", "orca_owner")
+        } else if let Err(outcome) = rollout_snapshot(&row) {
+            outcome
         } else if current.is_none() {
             wait("history_missing")
         } else if retry
