@@ -683,7 +683,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert_eq!(
             ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37),
             if mode == "later_lost" {
-                wait("admission_unknown")
+                ("consumed", "admission_unknown")
             } else {
                 ("consumed", "accepted")
             }
@@ -733,50 +733,23 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     );
     assert_eq!(log.lines().count(), 3992);
     fs::write(&path, &log).unwrap();
-    let review = |at| {
-        review_attempt(
-            &mut open(),
-            &attempt(),
-            &store,
-            &reader,
-            std::slice::from_ref(&first),
-            at,
-            |pid, _, _, _| (pid == 42).then_some(()).ok_or("writer_process_mismatch"),
-        )
+    let terminal = if mode == "later_lost" {
+        State::Cancelled
+    } else {
+        State::Finished
     };
-    review(START + 12);
-    assert_eq!(
-        attempt().state(),
-        if mode == "later_lost" {
-            State::Reconciling
-        } else {
-            State::AwaitingStart
-        }
-    );
+    assert_eq!(attempt().state(), terminal);
+    assert!(open().consumed(&old));
     writer(&home, accepted, START + 20, 42);
-    if matches!(mode, "verify" | "started") {
-        review(START + 23);
-        assert_eq!(attempt().successor(), (!legacy).then_some(accepted));
-    }
     let stale = mode.starts_with("later_stale_started");
     let finished = mode.starts_with("later_finished");
     let meai = mode.starts_with("later_finished_meai");
     let recovery = mode.starts_with("later_finished_recover");
-    if stale {
-        review(START + 23);
-        assert_eq!(attempt().state(), State::Started);
-    } else if finished {
-        review(START + 23);
-        assert_eq!(attempt().state(), State::Started);
+    if finished {
         sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='completed',completed_at={} WHERE turn_id='{PRIOR}'",BASE+80));
-        review(BASE + 81);
-        assert_eq!(attempt().state(), State::Finished);
-    } else if later || mode == "reconcile" {
-        review(BASE + 301);
-        assert_eq!(attempt().state(), State::Reconciling);
     }
     if later {
-        // Reopen a v1 cursor after timeout. A different user turn fails an hour later.
+        // A different user turn fails an hour later.
         if mode == "later_generation" || meai || recovery {
             let prior = credential_facts(store.auth_path()).unwrap();
             commit(
@@ -850,9 +823,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             r#"UPDATE thread_turns SET completed_at={end},duration_ms=1835530,status='failed',error_json='{{"codexErrorInfo":"usageLimitExceeded"}}' WHERE turn_id='{B}'"#
         ),
     );
-    if mode == "verify" {
-        review(end + 1);
-    }
     let prior = credential_facts(store.auth_path()).unwrap();
     if mode == "capture_conflict" {
         writer(&home, B, START + 21, 43);
@@ -891,11 +861,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             end + 3,
         );
         assert_eq!(captured.len(), 1);
-    }
-    if matches!(mode, "occupied" | "superseded") {
-        exec::change(&mut open(), &pre, end + 1, |a| a.close_shared(B))
-            .unwrap()
-            .unwrap();
     }
     if matches!(mode, "occupied" | "later_finished_occupied") {
         let mut claim = captured[0].clone();
@@ -1014,7 +979,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert_eq!(open().work_rows()[0].str_at("turn_id"), Some(B));
         assert_eq!(exec::expire_local(store.data_dir(), end + 310).unwrap(), 0);
         assert_eq!(open().work_rows()[0].str_at("state"), Some("retired"));
-        assert_eq!(attempt().state(), State::Reconciling);
+        assert_eq!(attempt(), pre);
         let start = end + 400;
         let finish = start + 30;
         let ordinal = log.lines().count();
@@ -1094,7 +1059,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                 &settings,
                 &cancelled,
                 &clock,
-                |_, _, _, _| Ok(()),
                 |ctx, l, row, now| {
                     ctx.connect(l, row, now, |_| {
                         assert!(
@@ -1140,7 +1104,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                 &settings,
                 &cancelled,
                 &clock,
-                |_, _, _, _| Ok(()),
                 |ctx, l, row, now| {
                     ctx.connect(l, row, now, |_| {
                         let index = connections.fetch_add(1, Ordering::SeqCst);
@@ -1186,11 +1149,13 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             assert_eq!(open().attempts().count(), 1);
         }
         clock.set(at + 3);
-        run(mode != "later_ack_lost", None);
+        let deadline = run(mode != "later_ack_lost", None);
         assert_eq!(attempt(), pre);
         let proof = current();
         if mode == "later_ack_lost" {
-            assert_eq!(proof.state(), State::Reconciling);
+            assert_eq!(deadline, 0);
+            assert_eq!(proof.state(), State::Cancelled);
+            assert!(matches!(proof.admission(), Some(Admission::Unknown { .. })));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         } else {
             assert_eq!(proof.admission(), Some(&Admission::NotInvoked));
@@ -1239,7 +1204,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                     assert_eq!(calls.load(Ordering::SeqCst), 1);
                 }
                 "later_timeout_retry" => {
-                    run(false, None);
+                    assert_eq!(run(false, None), 0);
                 }
                 _ => panic!(),
             }
@@ -1250,9 +1215,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert_eq!(current().request().request, proof.request().request);
         let success = matches!(mode, "later_timeout_retry" | "later_timeout_race");
         if success {
-            assert_eq!(current().state(), State::AwaitingStart);
+            assert_eq!(current().state(), State::Finished);
             assert_ne!(current().runtime_generation(), proof.runtime_generation());
-        } else if mode != "later_ack_lost" {
+        } else if mode == "later_ack_lost" {
+            assert_eq!(current(), proof);
+        } else {
             assert_eq!(current().state(), State::Cancelled, "{mode}");
             if matches!(mode, "later_timeout_all" | "later_timeout_expired") {
                 assert_eq!(
@@ -1536,7 +1503,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             &settings,
             &cancelled,
             &clock,
-            |pid, _, _, _| (pid == 42).then_some(()).ok_or("writer_process_mismatch"),
             |ctx, l, row, at| ctx.dispatch(l, row, &mut retry, "new", at),
         );
         sends += retry.sends;
@@ -1568,7 +1534,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         if finished {
             assert_eq!(attempt().state(), State::Finished);
         } else if later {
-            assert_eq!(attempt().state(), State::Reconciling);
+            assert_eq!(attempt(), pre);
             assert!(recorded("bind", "bound"));
         }
         assert_eq!(sends, 0, "case={mode}");
@@ -1628,11 +1594,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         }
     ));
     assert!(recorded("bind", "bound"));
-    let old_state = if mode == "superseded" {
-        State::Superseded
-    } else {
-        pre.state()
-    };
+    let old_state = pre.state();
     assert!(decisions.iter().any(|e| e.str_at("turn") == Some(&B[..13])
         && e.str_at("phase") == Some("bind")
         && e.str_at("old_state") == Some(old_state.name())
@@ -1666,7 +1628,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             &settings,
             &cancelled,
             &clock,
-            |_, _, _, _| Ok(()),
             |_, _, _, _| panic!("cross-generation resend"),
         );
         let ledger = open();
@@ -1680,13 +1641,13 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert!(!details.iter().any(|r| r.contains_key("audit_cut")));
         assert_eq!(second_calls.load(Ordering::SeqCst), 1);
     }
+    assert_eq!(attempt(), pre);
     assert_eq!(
-        attempt().successor(),
-        if finished {
-            Some(PRIOR)
-        } else {
-            (!legacy && matches!(mode, "verify" | "started")).then_some(B)
-        }
+        l.attempts()
+            .find(|a| a.action().cut.old_turn == B)
+            .unwrap()
+            .state(),
+        State::Finished
     );
 }
 #[test]
@@ -1777,7 +1738,7 @@ fn native_finished_rejects_unsafe_replacement() {
     }
 }
 #[test]
-fn reconciling_does_not_block_later_user_turn() {
+fn terminal_receipt_does_not_block_later_user_turn() {
     for legacy in [true, false] {
         replay(legacy, "later_done");
         replay(legacy, "later_active");
@@ -1787,11 +1748,11 @@ fn reconciling_does_not_block_later_user_turn() {
     }
 }
 #[test]
-fn awaiting_start_does_not_swallow_next_limit() {
+fn accepted_send_allows_next_limit() {
     replay(false, "await")
 }
 #[test]
-fn reconciling_does_not_swallow_next_limit() {
+fn accepted_send_allows_next_limit_after_reopen() {
     replay(false, "reconcile")
 }
 #[test]
@@ -1805,7 +1766,7 @@ fn sourced_double_switch() {
 }
 
 #[test]
-fn legacy_superseded_keeps_claim() {
+fn legacy_accepted_keeps_claim() {
     replay(true, "superseded")
 }
 #[test]

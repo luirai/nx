@@ -12,8 +12,6 @@ pub enum SwitchNotice {
     AlreadyCurrent,
     Failed(&'static str),
     Resuming,
-    DesktopAccepted(usize),
-    DesktopReview(usize),
     Resumed,
     ResumeNeedsReview,
     ResumeSuperseded,
@@ -46,7 +44,7 @@ impl SwitchNotice {
 
     pub(crate) fn needs_attention(self) -> bool {
         match self {
-            Self::Failed(_) | Self::ResumeNeedsReview | Self::DesktopReview(_) => true,
+            Self::Failed(_) | Self::ResumeNeedsReview => true,
             Self::ResumeMixed { review, .. } => review > 0,
             _ => false,
         }
@@ -60,7 +58,6 @@ impl SwitchNotice {
                 | Self::ResumeSkipped
                 | Self::ResumeMixed { .. }
                 | Self::ResumeNeedsReview
-                | Self::DesktopReview(_)
         )
     }
 
@@ -78,7 +75,6 @@ impl SwitchNotice {
             Self::Failed(_)
             | Self::NoResume(_)
             | Self::ResumeNeedsReview
-            | Self::DesktopReview(_)
             | Self::ResumeSuperseded
             | Self::ResumeSkipped
             | Self::ResumeSkippedFor(..)
@@ -88,13 +84,6 @@ impl SwitchNotice {
     }
 
     pub(crate) fn display_text(self) -> String {
-        match self {
-            Self::DesktopAccepted(n) => {
-                return format!("桌面端已受理 {n} 项任务，正在核实启动情况")
-            }
-            Self::DesktopReview(n) => return format!("桌面端已受理 {n} 项任务，启动情况待核实"),
-            _ => {}
-        }
         if let Self::ResumeSkippedFor(message, Some(thread)) = self {
             return format!("{message} · {thread:08x}");
         }
@@ -139,8 +128,6 @@ impl SwitchNotice {
             Self::AlreadyCurrent => "已是当前账号",
             Self::Failed(message) => message,
             Self::Resuming => "账号已切换，正在接续任务…",
-            Self::DesktopAccepted(_) => "桌面端已受理，正在核实启动情况",
-            Self::DesktopReview(_) => "桌面端已受理，启动情况待核实",
             Self::Resumed => "任务已接续",
             Self::ResumeNeedsReview => "任务接续待核实",
             Self::ResumeSuperseded => "任务已被新输入取代",
@@ -199,7 +186,7 @@ pub(super) fn continuation_notice(
 ) -> Option<SwitchNotice> {
     let mut waiting = false;
     let mut timed_out = false;
-    let (mut accepted, mut admitted_review, mut desktops) = (0, 0, 0);
+    let mut desktops = 0;
     let (mut review, mut started, mut replaced, mut skipped) = (0, 0, 0, 0);
     let mut tracked = HashSet::new();
     for attempt in ledger
@@ -210,16 +197,6 @@ pub(super) fn continuation_notice(
         tracked.insert((cut.target.provider_thread.as_str(), cut.old_turn.as_str()));
         if cut.target.host == nx_continuation::machine::Host::ChatGptDesktop {
             desktops += 1;
-            if matches!(
-                attempt.admission(),
-                Some(nx_continuation::machine::Admission::Accepted { .. })
-            ) {
-                match attempt.state() {
-                    State::AwaitingStart => accepted += 1,
-                    State::Reconciling => admitted_review += 1,
-                    _ => {}
-                }
-            }
         }
         match attempt.presentation_state() {
             State::Started | State::SameTurnResumed | State::Finished => started += 1,
@@ -289,13 +266,8 @@ pub(super) fn continuation_notice(
             ));
         }
     }
-    if waiting && accepted > 0 {
-        Some(SwitchNotice::DesktopAccepted(accepted))
-    } else if waiting {
+    if waiting {
         Some(SwitchNotice::Resuming)
-    } else if admitted_review > 0 && admitted_review == review && started + skipped + replaced == 0
-    {
-        Some(SwitchNotice::DesktopReview(admitted_review))
     } else if desktops > 1 && started + review + replaced + skipped > 1
         || (mixed_attempts || replaced + skipped > 0)
             && [started, review, replaced, skipped]
@@ -352,7 +324,6 @@ mod tests {
             assert!(!notice.needs_attention());
         }
         assert!(SwitchNotice::Failed("切换未完成").needs_attention());
-        assert!(SwitchNotice::DesktopReview(1).needs_attention());
         assert!(SwitchNotice::ResumeNeedsReview.needs_attention());
         assert!(SwitchNotice::ResumeMixed {
             done: 1,
@@ -436,7 +407,7 @@ mod tests {
             SwitchNotice::ResumeSkipped,
             SwitchNotice::ResumeNeedsReview,
         ] {
-            let fixture = Fixture::new(Host::ChatGptDesktop);
+            let fixture = Fixture::new(Host::CodexCli);
             let mut l = fixture.open();
             let r = fixture.reserve(&mut l).unwrap();
             let p = exec::change(&mut l, &r, 12, Attempt::begin)
@@ -615,7 +586,22 @@ mod tests {
     }
 
     #[test]
-    fn an_unverified_operation_is_not_an_active_send() {
+    fn accepted_desktop_send_immediately_reports_success() {
+        let fixture = Fixture::new(Host::ChatGptDesktop);
+        let mut ledger = fixture.open();
+        let reserved = fixture.reserve(&mut ledger).unwrap();
+        let pending = exec::change(&mut ledger, &reserved, 12, Attempt::begin)
+            .unwrap()
+            .unwrap();
+        exec::admission(&mut ledger, &pending, 12, Some("receipt"), None, false)
+            .unwrap()
+            .unwrap();
+        let notice = continuation_notice(&ledger, "switch-1").unwrap();
+        assert_eq!(notice, SwitchNotice::Resumed);
+        assert!(!notice.display_text().contains("正在核实接续结果"));
+    }
+    #[test]
+    fn unknown_desktop_receipt_reports_skipped() {
         let fixture = Fixture::new(Host::ChatGptDesktop);
         let mut ledger = fixture.open();
         let reserved = fixture.reserve(&mut ledger).unwrap();
@@ -627,7 +613,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             continuation_notice(&ledger, "switch-1"),
-            Some(SwitchNotice::ResumeNeedsReview)
+            Some(SwitchNotice::ResumeSkipped)
         );
     }
     #[test]

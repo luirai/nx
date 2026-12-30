@@ -358,7 +358,7 @@ impl Tree {
             .unwrap()
             .unwrap();
         let result = send_pending(ledger, &pending, &mut pipe, source, "继续", now, mode).unwrap();
-        assert_eq!(result.state(), State::AwaitingStart);
+        assert_eq!(result.state(), State::Finished);
         drop(pipe);
         worker.join().unwrap()
     }

@@ -102,17 +102,11 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
             ("sent", "已排队，等待原线程启动")
         }
         State::AwaitingStart => ("sent", "已受理，等待原线程启动"),
-        State::Reconciling
-            if attempt.action().cut.target.host == Host::ChatGptDesktop
-                && matches!(
-                    attempt.admission(),
-                    Some(crate::machine::Admission::Accepted { .. })
-                ) =>
-        {
-            ("unresolved", "桌面端已受理，原线程启动情况待核实")
-        }
         State::Dispatching | State::Reconciling => ("unresolved", "结果待核实"),
         State::Started => ("done", "原线程已启动新回合"),
+        State::Finished if attempt.action().cut.target.host == Host::ChatGptDesktop => {
+            ("done", "已接续")
+        }
         State::Finished => ("done", "新回合已完成"),
         State::TurnFailed => ("failed", "新回合启动后失败"),
         State::SameTurnResumed => ("done", "原回合已恢复"),

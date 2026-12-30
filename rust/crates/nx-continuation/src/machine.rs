@@ -605,7 +605,21 @@ impl Attempt {
             proof if proof.confirms_not_admitted(&self.request) => State::Ready,
             Admission::Accepted {
                 request, operation, ..
-            } if request == &self.request.request && !operation.is_empty() => State::AwaitingStart,
+            } if request == &self.request.request && !operation.is_empty() => {
+                // Desktop acknowledgement is the completion boundary. The
+                // bridge has accepted the exact request, and the durable cut
+                // remains claimed so a replay cannot send it twice.
+                if self.action.cut.target.host == Host::ChatGptDesktop {
+                    State::Finished
+                } else {
+                    State::AwaitingStart
+                }
+            }
+            Admission::Unknown { .. } if self.action.cut.target.host == Host::ChatGptDesktop => {
+                // A lost bridge receipt is a completed send attempt. Keep the
+                // durable claim terminal so recovery cannot send it again.
+                State::Cancelled
+            }
             Admission::Unknown { .. } => State::Reconciling,
             _ => return false,
         };
@@ -861,6 +875,7 @@ impl Attempt {
                         }
                         State::Started
                         | State::SameTurnResumed
+                        | State::Finished
                         | State::Superseded
                         | State::Cancelled => accepted && self.admission == previous.admission,
                         _ => false,

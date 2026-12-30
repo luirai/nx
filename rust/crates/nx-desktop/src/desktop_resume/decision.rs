@@ -266,39 +266,6 @@ fn append(data: &mut Json, item: Json) {
     events.drain(..events.len().saturating_sub(LIMIT));
 }
 
-pub(super) fn review(
-    ledger: &mut ContinuationStore,
-    attempt: &Attempt,
-    now: i64,
-    reason: &'static str,
-) {
-    let cut = &attempt.action().cut;
-    let row = Json::object([
-        ("thread_id", Json::from(&cut.target.provider_thread)),
-        ("turn_id", Json::from(&cut.old_turn)),
-    ]);
-    let operation = attempt
-        .action()
-        .expected
-        .switch_operation
-        .as_deref()
-        .unwrap_or("");
-    let item = event(
-        &row,
-        operation,
-        now,
-        "review",
-        attempt.state().name(),
-        wait(reason),
-    );
-    if !repeated(&ledger.data, &item) {
-        let _ = ledger.transaction(now as f64, |l| {
-            append(&mut l.data, item);
-            Ok(())
-        });
-    }
-}
-
 pub(crate) fn record(
     data: &mut Json,
     row: &Json,

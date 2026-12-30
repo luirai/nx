@@ -79,8 +79,7 @@ window.NXSettingsContent = (()=>{
     const compactTime=i.accepted_at&&closed?'受理 '+time+' · 结案 '+closed:time;
     const timeText=i.accepted_at&&closed?'受理 '+esc(time)+'<br>结案 '+esc(closed):esc(time);
     const retry=!subagent&&i.retry_action==='retry'&&i.revision;
-    const ack=!subagent&&i.can_ack&&i.revision;
-    const result=retry||ack?actionButton({content:ack?'核对':'重试',action:ack?'ack-resume-task':'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:(ack?'核对接续结果：':'重试接续：')+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
+    const result=retry?actionButton({content:'重试',action:'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:'重试接续：'+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
     const detail=shortReason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(shortReason)}</small>`:'';
     const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
     return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${timeText}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':i.state==='unresolved'?'is-pending':''}">${result}</span></div>`;

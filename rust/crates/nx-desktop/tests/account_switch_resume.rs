@@ -2377,30 +2377,16 @@ fn plus_pro_plus_captures_each_failed_successor_once() {
                 .unwrap()
         };
         step(0, &Attempt::begin);
-        step(1, &|a| {
+        let finished = step(1, &|a| {
             a.record_admission(Admission::Accepted {
                 request: request.clone(),
                 operation: next.into(),
                 queued: false,
             })
         });
-        let mut proof = Evidence {
-            cut,
-            cursor: "observed".into(),
-            source: EvidenceSource::NxExclusive,
-            nx_operation: id.clone(),
-            request,
-            host_operation: next.into(),
-            account_route: email.into(),
-            runtime_generation: "runtime".into(),
-            event: HostEvent::Started { turn: next.into() },
-        };
-        step(2, &|a| a.confirm(&proof));
-        proof.event = HostEvent::Finished {
-            turn: next.into(),
-            failed: i == 0,
-        };
-        step(3, &|a| a.confirm(&proof));
+        assert_eq!(finished.state(), State::Finished);
+        let mut l = ContinuationStore::open(f.store.data_dir(), start as f64).unwrap();
+        assert_eq!(l.attempt(&cut), Some(&finished));
         assert!(l
             .reserve_attempt(&snap, action, "runtime", start as f64)
             .unwrap()

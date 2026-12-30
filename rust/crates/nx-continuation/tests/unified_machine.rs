@@ -345,83 +345,66 @@ fn native_desktop_journal_never_infers_non_invocation_after_crash() {
 }
 
 #[test]
-fn native_desktop_later_replays_both_journals_and_preserves_acceptance_time() {
+fn desktop_acceptance_is_terminal_and_replay_deduplicates() {
     let fixture = Fixture::new();
-    let mut s = snapshot();
-    s.cut.target.host = Host::ChatGptDesktop;
-    s.cut.host_item = None;
-    let mut l = fixture.open();
-    let reserved = l
-        .reserve_attempt(&s, action(&s, Strategy::SendMessage), "runtime", 100.)
+    let mut snapshot = snapshot();
+    snapshot.cut.target.host = Host::ChatGptDesktop;
+    snapshot.cut.host_item = None;
+    let mut ledger = fixture.open();
+    let reserved = ledger
+        .reserve_attempt(
+            &snapshot,
+            action(&snapshot, Strategy::SendMessage),
+            "runtime",
+            100.,
+        )
         .unwrap()
         .unwrap();
-    let op = &reserved.request().operation;
-    l.update_attempt(op, 0, 101., Attempt::begin)
+    let operation = reserved.request().operation.clone();
+    ledger
+        .update_attempt(&operation, 0, 101., Attempt::begin)
         .unwrap()
         .unwrap();
-    l.update_attempt(op, 1, 104., |a| {
-        a.record_admission(Admission::Accepted {
-            request: a.request().request.clone(),
-            operation: "receipt".into(),
-            queued: false,
+    let finished = ledger
+        .update_attempt(&operation, 1, 104., |attempt| {
+            attempt.record_admission(Admission::Accepted {
+                request: attempt.request().request.clone(),
+                operation: "receipt".into(),
+                queued: false,
+            })
         })
-    })
-    .unwrap()
-    .unwrap();
-    l.update_attempt(op, 2, 404., Attempt::reconcile)
         .unwrap()
         .unwrap();
-    let mut next = s.cut.clone();
-    next.old_turn = "receipt".into();
-    assert!(l
-        .update_attempt(op, 3, 600., |a| a.supersede_desktop(&next, 500))
+    assert_eq!(finished.state(), State::Finished);
+    assert!(!finished.holds_session());
+    let row = attempt_row(&finished);
+    assert_eq!(row.str_at("note"), Some("已接续"));
+    let groups = nx_continuation::presenter::build_groups(&[row], &[], 104., &Default::default());
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].int_at("done"), Some(1));
+    assert_eq!(groups[0].int_at("waiting"), Some(0));
+    assert_eq!(groups[0].int_at("unresolved"), Some(0));
+    drop(ledger);
+
+    let mut reopened = fixture.open();
+    let replayed = reopened.attempt(&snapshot.cut).unwrap();
+    assert_eq!(replayed, &finished);
+    assert_eq!(replayed.state(), State::Finished);
+    assert!(!replayed.holds_session());
+    assert!(replayed.admission().is_some());
+    assert!(reopened
+        .reserve_attempt(
+            &snapshot,
+            action(&snapshot, Strategy::SendMessage),
+            "other-runtime",
+            110.
+        )
         .unwrap()
         .is_none());
-    next.old_turn = "later".into();
-    l.update_attempt(op, 3, 600., |a| a.supersede_desktop(&next, 500))
-        .unwrap()
-        .unwrap();
-    drop(l);
-    let path = fixture.0.join("send_once.jsonl");
-    let mut events = ledger_events(&path);
-    let terminal = events.last().unwrap().get("attempt").unwrap();
-    assert_eq!(terminal.bool_at("new_input"), Some(false));
-    assert_eq!(terminal.str_at("reason"), Some("desktop_later"));
-    for legacy in [false, true] {
-        if legacy {
-            for event in &mut events {
-                let a = event.get_mut("attempt").unwrap();
-                a.remove("accepted_at");
-                a.remove("reason");
-                if a.str_at("state") == Some("Superseded") {
-                    a.set("new_input", true.into());
-                }
-            }
-            fs::write(&path, []).unwrap();
-            append_events(&path, &events);
-            let projection = fixture.0.join("continuation.json");
-            let mut data = Json::parse_bytes(&fs::read(&projection).unwrap()).unwrap();
-            data.set("size", 0i64.into());
-            fs::write(projection, data.to_bytes().unwrap()).unwrap();
-        }
-        let reopened = fixture.open();
-        let a = reopened.attempt(&s.cut).unwrap();
-        assert!(a.desktop_later() && !a.holds_session());
-        let row = attempt_row(a);
-        let item = nx_continuation::presenter::display_item(&row, &Json::Null, &|_| false, false);
-        assert_eq!(
-            item.str_at("note"),
-            Some("此前已受理，后续回合已结束该次跟踪")
-        );
-        assert_eq!(item.str_at("status_label"), Some("已结案"));
-        assert_eq!(item.int_at("updated_at"), Some(104));
-        assert_eq!(item.int_at("accepted_at"), Some(104));
-        assert_eq!(item.int_at("closed_at"), Some(600));
-    }
 }
 
 #[test]
-fn desktop_retirement_requires_a_distinct_later_turn_in_the_same_session() {
+fn desktop_unknown_receipt_is_terminal_even_with_a_later_turn() {
     let fixture = Fixture::new();
     let mut old = snapshot();
     old.cut.target.host = Host::ChatGptDesktop;
@@ -443,15 +426,11 @@ fn desktop_retirement_requires_a_distinct_later_turn_in_the_same_session() {
     assert!(!attempt.supersede_desktop(&old.cut, 200));
     assert!(!attempt.supersede_desktop(&next, attempt.dispatched_at()));
     assert_eq!(attempt, pending);
-    assert!(attempt.holds_session());
-    assert!(attempt.supersede_desktop(&next, 200));
+    assert_eq!(attempt.state(), State::Cancelled);
     assert!(!attempt.holds_session());
+    assert!(!attempt.supersede_desktop(&next, 200));
     assert!(!attempt.begin());
     assert_eq!(attempt.admission(), pending.admission());
-    assert_eq!(
-        attempt_row(&attempt).str_at("note"),
-        Some("原接续结果未确认，已由后续回合取代")
-    );
 }
 
 #[test]

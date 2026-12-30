@@ -433,7 +433,7 @@
     }else if(r.blocked)text=`未发送 ${r.blocked}/${r.total}`;
     else if(r.failed)text=`任务接续失败 ${r.failed}/${r.total}`;
     else if(r.done)text=`任务接续完成 ${r.done}/${r.total}`;
-    else text='任务接续结果待确认';
+    else text='任务接续已结束';
     const tone=waiting?'neutral':active?'progress':r.unresolved?'warning':r.failed||r.blocked?'error':r.done?'success':'neutral';
     return statusBar({text,detail,compact,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
@@ -1790,10 +1790,6 @@
         if(!session)break;
         disclose(()=>{const set=ui.resumeExpanded;if(set.has(val))set.clear();else {set.clear();set.add(val);}renderSheet();});break;}
       case 'open-resume-task':await run('open_resume_task',val);break;
-      case 'ack-resume-task':
-        if(await confirmInPanel('请先核对原任务和排队消息。确认这条接续从未发送？确认将记入日志，之后仍需手动重试。'))
-          await run('retry_resume_task',b.dataset.revision,val,true);
-        break;
       case 'retry-resume-task':await run('retry_resume_task',b.dataset.revision,val);break;
       case 'home':closeSheet();break;
       case 'detail':{

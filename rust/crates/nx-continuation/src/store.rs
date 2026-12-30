@@ -965,7 +965,9 @@ impl ContinuationStore {
                 ));
             }
             attempt.updated_at = now as i64;
-            if attempt.state == State::AwaitingStart && attempt.accepted_at.is_none() {
+            if matches!(attempt.admission, Some(Admission::Accepted { .. }))
+                && attempt.accepted_at.is_none()
+            {
                 attempt.accepted_at = Some(attempt.updated_at);
             }
             if attempt.state == State::Dispatching {
