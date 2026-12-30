@@ -284,6 +284,51 @@ def rejected_resize(browser, case):
         ctx.close()
 
 
+def connection_and_dock(browser,theme):
+    context,p,errors=setup(browser,theme,window_art=ART)
+    try:
+        p.locator('#homeSettings').tap()
+        p.locator('#overlaySheet [data-open=connectionSheet]').tap()
+        expect(p.locator('.route-heading #routeStatus')).to_have_text('局域网')
+        assert p.evaluate("""()=>{
+            const row=link.parentElement;
+            return getComputedStyle(row).borderBottomWidth==='0px' &&
+              Math.abs(row.getBoundingClientRect().right-routeStatus.getBoundingClientRect().right)<1 &&
+              !routeOptions.contains(routeStatus);
+        }""")
+        p.locator('#connectionSheet .sh-head button').first.tap()
+        p.locator('#overlaySheet .sh-head button').first.tap()
+        p.evaluate('deliver',dict(CATALOG,ratioV1=True,ratioRevision=0,ratioPrefs={}))
+        p.locator('#choices [data-target=editor]').tap()
+        p.wait_for_function('()=>!!window.hello')
+        p.evaluate('async()=>feed(await records({id:1,shape:[900,1400]}))')
+        p.wait_for_function("()=>commands.some(m=>m.type==='acquire')")
+        p.evaluate("""()=>{
+            const claim=commands.find(m=>m.type==='acquire');
+            deliver({...claim,type:'acquired',state:'CONTROLLING',revision:1,inputAck:'lease-v1',
+              leaseId:'fixture',ratioResizable:true,geometryRev:3,visibleWidth:900,visibleHeight:1400});
+            jumpBack.hidden=false;
+        }""")
+        expect(p.locator('#jumpBack')).to_have_css('background-color','rgba(0, 0, 0, 0)')
+        assert p.evaluate("""()=>getComputedStyle(jumpBack).borderWidth==='0px' &&
+            getComputedStyle(jumpBack,'::before').content==='none' &&
+            getComputedStyle(jumpBack,'::after').width==='1px'""")
+        p.locator('#fullscreenEnter').tap()
+        p.locator('#dockGrip').tap()
+        p.wait_for_selector('#bar[data-expanded]')
+        glass="e=>[getComputedStyle(e).backgroundColor,getComputedStyle(e).backdropFilter]"
+        menu=p.locator('#bar').evaluate(glass)
+        p.locator('#fullRatio').tap()
+        p.wait_for_selector('#island[data-ratio=menu]')
+        assert menu==p.locator('#islandShape').evaluate(glass) and 'blur(' in menu[1]
+        expect(p.locator('#ratioTools')).to_have_css('color','rgb(255, 255, 255)')
+        p.locator('#ratioTools [data-action=apply]').last.tap()
+        expect(p.locator('#ratioTools')).to_be_hidden()
+        assert not errors,errors
+    finally:
+        context.close()
+
+
 def exercise(browser,theme):
     context,p,errors=setup(browser,theme,reduced_motion='no-preference',window_art=ART)
     p.set_default_timeout(6000)
@@ -549,6 +594,8 @@ if __name__=='__main__':
         small_desktop(browser)
         account_recovery(browser)
         landscape_grips(browser)
+        for theme in ('dark','light'):
+            connection_and_dock(browser,theme)
         compose([exercise(browser,t) for t in ('dark','light')],OUT/'02-island-ratio-fusion-dark-light.png',vertical=True)
         desktop(browser)
         compose([OUTPUT/f'0{i}-desktop-home-{t}.png' for i,t in enumerate(('light','dark'),1)],OUT/'05-desktop-panel-v015.png')

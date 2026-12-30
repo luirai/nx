@@ -465,7 +465,7 @@
         <div class="connection-line" id="currentComputer" aria-current="true"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><small id="permission" hidden></small><i data-icon="check"></i></div>
         <div id="otherComputers"></div>
       </section>
-      <div class="connection-line"><i data-icon="network"></i>连接方式<span id="link"><span class="dot"></span><span>连接中</span></span></div>
+      <div class="connection-line route-heading"><i data-icon="network"></i>连接方式<span id="link"><span id="routeStatus" role="status">连接中</span></span></div>
       <div id="routeOptions" hidden>
         <div id="routeMode" role="radiogroup" aria-label="连接方式" aria-describedby="routeStatus">
           <button role="radio" data-value="auto" aria-checked="true">自动</button>
@@ -473,7 +473,6 @@
           <button role="radio" data-value="private" aria-checked="false">私网</button>
           <button role="radio" data-value="cloud" aria-checked="false">云中继</button>
         </div>
-        <div id="routeStatus" role="status"></div>
       </div>
       <div id="connectionControls"></div>
       <div id="syncHint" class="target-sub" role="status" hidden></div>

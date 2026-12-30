@@ -477,16 +477,14 @@ small { font-size: 12px; }
 #jumpBack:not([hidden]) {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   position: relative; min-width: 50px; gap: 4px; padding: 0 8px 0 7px;
-  color: var(--ink); border-radius: 24px;
+  color: var(--ink); border: 0; border-radius: 0; background: transparent;
   animation: jump-in var(--dur-ui) var(--ease-spring);
 }
-/* Preserve the full 44px touch target around a compact visual capsule. */
-#jumpBack::before {
-  content: ""; position: absolute; inset: 5px 0; pointer-events: none;
-  border-radius: 999px; border: 1px solid var(--border-subtle);
-  background: color-mix(in srgb,var(--ink) 4%,transparent);
+#jumpBack::after {
+  content: ""; position: absolute; right: 0; width: 1px; height: 16px;
+  background: var(--border-subtle); pointer-events: none;
 }
-#jumpBack:active::before { background: color-mix(in srgb,var(--ink) 10%,transparent); }
+#jumpBack:active > #jumpIcon { transform: none; }
 #jumpBack > svg { width: 9px; height: 15px; stroke: currentColor; fill: none;
   stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
 #jumpIcon, #jumpIcon .win-icon, #jumpIcon .ico { display: grid; place-items: center; width: 20px; height: 20px; }
@@ -636,7 +634,6 @@ small { font-size: 12px; }
 }
 #screen:is(:fullscreen,.immersive) #bar[data-expanded] {
   top: calc(var(--safe-top) + 8px); height: 54px; padding: 5px 7px; border-radius: 28px;
-  background: #101010f2; box-shadow: 0 3px 18px #0004,inset 0 0 0 1px #ffffff26;
   touch-action: pan-x; transform-origin: center top;
 }
 @media(prefers-reduced-motion:no-preference) {
@@ -657,9 +654,12 @@ small { font-size: 12px; }
   border-radius: 50%; color: white;
 }
 #bar[data-expanded] #exitFull { order: 2; }
-#screen:is(:fullscreen,.immersive) #island[data-ratio] #islandShape {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--bar-label) 32%,transparent), 0 3px 14px #0004;
+#screen:is(:fullscreen,.immersive) #bar[data-expanded],
+#screen:is(:fullscreen,.immersive) #island:has(#ratioTools:not([hidden])) #islandShape {
+  background: #101010dc; backdrop-filter: blur(18px) saturate(135%);
+  box-shadow: 0 3px 18px #0004,inset 0 0 0 1px #ffffff26;
 }
+#screen:is(:fullscreen,.immersive) #ratioTools { color: white; }
 .full-app[aria-pressed=true] { background: #ffffff38; }
 #fullApps .win-icon { width: 28px; height: 28px; filter: grayscale(1); }
 #screen:is(:fullscreen,.immersive) #kbdSheet {
@@ -1471,7 +1471,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #connectionSheet .paired-row strong { font-weight: 500; }
 #connectionSheet .paired-row .icon-button { margin: 0 -14px 0 -5px; color: var(--muted); }
 #connectionSheet .paired-row .icon-button .ico { width: 15px; height: 15px; stroke-width: 2.1; }
-#routeOptions { padding: 12px 0 14px; border-bottom: 1px solid var(--border-subtle); }
+#connectionSheet .route-heading { border: 0; flex-wrap: nowrap; }
+#routeOptions { padding: 0 0 14px; border-bottom: 1px solid var(--border-subtle); }
 #routeMode {
   display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); padding: 3px;
   border-radius: 14px; background: var(--sheet-recess); border: 1px solid color-mix(in srgb,var(--ink) 14%,transparent);
@@ -1484,7 +1485,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   color: var(--ink); font-weight: 600; background: var(--key);
   border-color: color-mix(in srgb,var(--ink) 16%,transparent); box-shadow: 0 1px 3px #0001;
 }
-#routeStatus { margin: 9px 2px 0; font-size: 13px; color: var(--muted); }
 #connectionSheet #reconnectStage { border: 0; }
 #panel { gap: 18px; }
 #panel .account-group { min-width: 0; }

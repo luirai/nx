@@ -330,8 +330,8 @@ export function setRouteMode(value){
 }
 export function routeStatus(label){
   const preferred={wifi:'局域网',private:'私网'}[mode];
-  if(preferred&&label==='云中继')return preferred+'不可用，暂走云中继';
-  return '当前：'+label;
+  if(preferred&&label==='云中继')return '暂走云中继';
+  return label;
 }
 function cooldown(lane){
   return Math.max(cloudUntil,failures.get(lane)?.until||0)-Date.now();

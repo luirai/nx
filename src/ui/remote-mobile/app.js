@@ -140,7 +140,6 @@ function showRoute(){
   $('#accountRefresh').disabled=!online||$('#accountRefresh').classList.contains('spin');
   const label=online?(route()||'已连接'):'离线';
   const badge=$('#routeBadge');
-  $('#link span:last-child').textContent=label;
   $('#routeStatus').textContent=routeStatus(label);
   badge.textContent=label.replace(/直连$/,'');
   badge.hidden=false;
@@ -262,7 +261,6 @@ function listComputers(){
 }
 if(relay){
   $('#routeOptions').hidden=false;
-  $('#link').hidden=true;
   const choice=segmentedChoice($('#routeMode'),value=>{
     if(!setRouteMode(value))return;
     if(ws&&!ws.applyRouteMode()){
@@ -483,7 +481,6 @@ function connect(){
       if(reconnected)announcePill({text:'连接已恢复',icon:'check',feel:'smile'});
       if(!stopped)clearPill('control');
       stableAt||=received;
-      $('#link span:last-child').textContent=route()||'已连接';
       $('#link').classList.add('live');
       if(session.write&&m.status.accountsDeferred&&lastGeneration===generation&&
          m.status.revision!=null&&last?.revision===m.status.revision&&!last.accountsDeferred&&
@@ -599,7 +596,7 @@ async function recover(){
         if(e.terminal)clearScan(attempt);
         win.forgetDrafts();
         win.leave(true);
-        session=null;sessionWanted=false;$('#link span:last-child').textContent='离线';
+        session=null;sessionWanted=false;$('#routeStatus').textContent='离线';
       }
     }
   }finally{

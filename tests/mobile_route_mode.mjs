@@ -180,15 +180,15 @@ test('four modes are per host, cloud cancels probes and preferences fall back ho
       const count=f.peers.length;
       await f.tick(700000);
       assert.equal(f.peers.length,count);
-      assert.equal(f.routeStatus('云中继'),'当前：云中继');
+      assert.equal(f.routeStatus('云中继'),'云中继');
       continue;
     }
     await f.tick(1);
     assert.equal(f.offers.at(-1),mode==='private'?'private':'wifi');
-    if(mode!=='auto')assert.equal(f.routeStatus('云中继'),(mode==='private'?'私网':'局域网')+'不可用，暂走云中继');
+    if(mode!=='auto')assert.equal(f.routeStatus('云中继'),'暂走云中继');
   }
   await f.tick(310);
-  assert.equal(f.routeStatus(f.directLabel()),'当前：局域网直连');
+  assert.equal(f.routeStatus(f.directLabel()),'局域网直连');
 });
 
 test('relay overload during negotiation retires the offer without a duplicate failure',async()=>{

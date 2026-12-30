@@ -710,6 +710,7 @@ CASES = [
       const loading = height();
       await new Promise(r => setTimeout(r, 80));
       return before === loading && loading === height() && document.querySelector('.remote-routes .active').dataset.value==='wifi'
+        && document.querySelector('.remote-routes .active').textContent.trim()==='局域网'
         && document.querySelector('.remote-qr-hint').textContent.includes('HTTP 明文')
         && document.querySelector('.remote-address').title==='https://remote.example.invalid/'
         && Math.abs(document.querySelector('.remote-bar').getBoundingClientRect().width
@@ -975,9 +976,11 @@ CASES = [
      r'''async () => {
       await new Promise(r => setTimeout(r, 60));
       const real = NXDemo.call;
+      let rotations = 0;
       NXDemo.call = (method, action, payload) => real(method, action, payload).then(state => {
         if (method !== 'remote_connection') return state;
-        return {...state, pair: null,
+        if (action==='pair' && payload.automatic) rotations++;
+        return {...state, pair: rotations ? state.pair : null,
                 devices: [...state.devices, {id: 'watch', name: '手表', browser:'Safari', mode: 'tailscale'}]};
       });
       await new Promise(r => setTimeout(r, 1200));
@@ -989,7 +992,8 @@ CASES = [
       await new Promise(r => setTimeout(r, 2100));
       const cleared = document.querySelector('.remote-device[data-key="watch"]')?.dataset.new !== 'true';
       NXDemo.call = real;
-      return counted && notice === '已配对：手表' && highlighted && cleared
+      return rotations===1 && !!document.querySelector('.remote-qr-card[data-expired="false"] img')
+        && counted && notice === '已配对 手表' && highlighted && cleared
         && row.querySelector('.remote-identity small').textContent.includes('Safari · 私网');
     }'''),
     ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {

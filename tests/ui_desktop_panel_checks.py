@@ -265,12 +265,21 @@ class PanelChecks(unittest.TestCase):
             for keyword in ('{"fixture":"registration"}','/v2/invite/redeem','X-NX-Client-IP',
                             'SIGHUP','invite.mjs','/healthz','tools/nx-relay/install.sh'):
                 self.assertIn(keyword,prompt)
+            expect(p.locator('.relay-command')).to_have_count(3)
             for block in p.locator('.relay-command').all():
+                self.assertTrue(block.locator('code').evaluate("""e=>{
+                    const s=getComputedStyle(e);
+                    return s.whiteSpace==='nowrap' && s.textOverflow==='ellipsis' && s.overflow==='hidden'
+                      && e.parentElement.scrollWidth<=e.parentElement.clientWidth;
+                }"""))
                 block.locator('button').click()
                 self.assertEqual(p.evaluate('lastCopy'),block.locator('code').inner_text())
                 expect(block.locator('.control-feedback')).to_contain_text('已复制')
+            expect(p.locator('.relay-heading [data-value=reset]')).to_have_text('清除')
+            height=p.locator('.relay-main').bounding_box()['height']
             p.locator('[data-value=reset]').click()
-            expect(p.locator('.inline-confirm')).to_contain_text('确认清除')
+            expect(p.locator('.relay-heading .inline-confirm')).to_contain_text('确认清除')
+            self.assertEqual(height,p.locator('.relay-main').bounding_box()['height'])
             p.locator('[data-value=cancel]').click()
             p.fill('[data-connection=url]','https://other.example.com')
             p.fill('#connection-code','EXAMPLE')

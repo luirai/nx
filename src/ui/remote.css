@@ -301,7 +301,8 @@ button.remote-refresh-btn {
 .relay-deployment { --section-text-inset:0px; margin:0; padding:var(--space-4) 0 var(--space-4) var(--space-8); }
 .relay-deployment li + li { margin-top:var(--space-5); }
 .relay-deployment code {
-  display:block; user-select:text; line-height:1.45; overflow-wrap:anywhere;
+  flex:1; min-width:0; user-select:text; line-height:1.45;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 
 button.remote-config-link {
@@ -400,13 +401,16 @@ button.remote-config-link {
 .connection-page { grid-template-columns:minmax(0,1fr); }
 .connection-page .field { width:100%; min-width:0; border:var(--surface-stroke); }
 .connection-page .control { font-weight:600; }
-.relay-actions,.relay-confirm { display:flex; justify-content:flex-end; padding:var(--space-2) 0; border-top:var(--surface-stroke); }
-.relay-actions .connection-reset { color:var(--danger); background:transparent; box-shadow:none; }
+.relay-main > .relay-confirm { display:flex; justify-content:flex-end; padding:var(--space-2) 0; border-top:var(--surface-stroke); }
+.relay-heading { display:flex; align-items:center; justify-content:space-between; height:30px; }
+.relay-heading .relay-confirm { display:flex; align-items:center; gap:var(--space-2); padding:0; border:0; }
+.relay-heading .connection-reset { color:var(--muted); background:transparent; box-shadow:none; border:0; min-width:0; padding-inline:6px; }
+.relay-heading .connection-reset:hover { color:var(--ink); }
 .relay-confirm > span { flex-basis:100%; }
 .relay-prompt { width:100%; margin-block:var(--space-4) var(--space-2); }
-.relay-command { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:var(--space-2);
+.relay-command { display:flex; min-width:0; align-items:center; gap:var(--space-2);
   padding:var(--space-3); margin-top:var(--space-2); background:var(--surface-field);
   border:var(--surface-stroke); border-radius:var(--radius-control); }
-.relay-command .control { width:60px; font-size:var(--font-small); }
+.relay-command .control { flex:none; width:60px; font-size:var(--font-small); }
 .relay-command .control-feedback { padding:0; gap:3px; font-size:var(--font-small); }
 .relay-command .control-feedback .icon { display:none; }

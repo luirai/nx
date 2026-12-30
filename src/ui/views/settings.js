@@ -220,16 +220,22 @@ ${commands[2]}
       <p class="section-note">电脑和手机需在同一可信网络。使用端口 8767，HTTP 明文传输。</p>
       <div class="connection-row">${button('recheck','重新检测','secondary',attrs)}${button('wifi','前往扫码','primary',attrs)}</div></article>${feedback}</section>`};
     const cloud=page==='connection-relay';
-    const confirmation=d.confirm?`<div class="inline-confirm relay-confirm">
-      <span>${d.confirm==='reset'?'清除后将断开云中继。':d.confirm==='redeem'?'接入将替换本机已有的中继身份。':'保存后将切换中继地址并断开现有连接。'}</span>
-      ${button('cancel','取消','secondary control--small')}${button('confirm',d.confirm==='reset'?'确认清除':'确认替换','danger control--small')}</div>`:'';
+    const clearAction=d.confirm==='reset'?`<div class="inline-confirm relay-confirm">
+      ${button('cancel','取消','connection-reset control--small')}${button('confirm','确认清除','danger control--small')}</div>`:
+      d.savedUrl&&!d.confirm?button('reset','清除','connection-reset control--small',attrs):'';
+    const confirmation=d.confirm&&d.confirm!=='reset'?`<div class="inline-confirm relay-confirm">
+      <span>${d.confirm==='redeem'?'接入将替换本机已有的中继身份。':'保存后将切换中继地址并断开现有连接。'}</span>
+      ${button('cancel','取消','secondary control--small')}${button('confirm','确认替换','danger control--small')}</div>`:'';
     const content=cloud?`<article class="surface-card relay-main">
-      <label class="connection-field">中继地址${field(d,'url','中继地址','https://relay.example.com')}</label>
+      <div class="connection-field">
+        <div class="relay-heading"><label for="connection-url">中继地址</label>${clearAction}</div>
+        ${field(d,'url','中继地址','https://relay.example.com')}
+      </div>
       <div class="connection-invite">
         <input id="connection-code" type="password" class="field field--inline field--regular" aria-label="邀请码" autocomplete="off" maxlength="64" placeholder="邀请码">
         ${button('redeem','邀请码接入','secondary',attrs)}
       </div>
-      ${confirmation||(d.savedUrl?`<div class="relay-actions">${button('reset','清除中继地址','connection-reset control--small',attrs)}</div>`:'')}
+      ${confirmation}
     </article>
     <article class="connection-row connection-registration surface-card"><strong>电脑登记信息</strong>
       ${button('copy',icon('copy')+'复制','secondary','aria-label="复制电脑登记信息"')}</article>

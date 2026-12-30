@@ -112,7 +112,7 @@ window.NXRemote = (() => {
     return 'off';
   }
   function routeChoices(locked) {
-    const options = methods.map(([id,label])=>[id,id==='wifi'&&mode===id?'局域网 · 明文':id==='tailscale'&&state.private?'私网 · 明文':label,routeDot(id)]);
+    const options = methods.map(([id,label])=>[id,id==='tailscale'&&state.private?'私网 · 明文':label,routeDot(id)]);
     const disabled = state.enabled ? locked : 'disabled';
     return segmented({label:'选择连接方式', action:'remote-mode', options,
       value: mode || 'relay', className:'remote-routes', attrs:`data-disabled="${!state.enabled}"`, disabled});
@@ -327,7 +327,7 @@ window.NXRemote = (() => {
   function scan(pair,locked,limit=0,ready=false) {
     const qr = state.enabled && !limit ? pair?.qr || (pendingImage?.mode===mode && pendingImage.qr) : null;
     const left = remainingSeconds();
-    const expired = Boolean(pair && (pair.paired || left<=0));
+    const expired = Boolean(pair && left<=0);
     const failed = !!pair && !qr;
     const warn = !!pair && !expired && left<=30;
     const address = siteAddress(pair?.url);
@@ -345,7 +345,7 @@ window.NXRemote = (() => {
       <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>生成二维码</button>`;
     else if (!overlay && !pair) overlay = `<div class="remote-issuing">${mode==='relay'?'正在连接中继…':'正在生成二维码…'}</div>`;
     else if (!overlay && (expired || failed)) overlay = `
-      <strong>${expired?(pair.paired?'已配对':'二维码已过期'):'二维码生成失败'}</strong>
+      <strong>${expired?'二维码已过期':'二维码生成失败'}</strong>
       ${failed?'<small>请刷新后重新扫码</small>':''}
       <button type="button" class="remote-qr-overlay-btn" data-action="remote-pair" ${locked}>
         ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button>`;
@@ -371,7 +371,7 @@ window.NXRemote = (() => {
   }
 
   function newlyPaired(previous, next) {
-    if (!previous.pair || next.pair) return null;
+    if ((!previous.pair && !previous.pending?.length) || next.pair) return null;
     const known = new Map(previous.devices.map(d=>[d.id,d.grants?.length||0]));
     return next.devices.find(d=>!known.has(d.id)||(d.grants?.length||0)>known.get(d.id)) || null;
   }
@@ -394,10 +394,11 @@ window.NXRemote = (() => {
       editing=removing=null;
     }
     if (!fresh) return;
-    expiredPair = {...previousPair,expiresAt:0,paired:true};
+    expiredPair = pendingImage = null;
+    waitingForRoute = true;
     freshDevice = fresh.id;
     editing = removing = null;
-    if (ctx) ctx.notify('已配对：' + fresh.name, {tone:'success'});
+    if (ctx) ctx.notify('已配对 ' + fresh.name, {tone:'success'});
     clearTimeout(freshTimer);
     freshTimer = setTimeout(()=>{
       freshDevice = '';
