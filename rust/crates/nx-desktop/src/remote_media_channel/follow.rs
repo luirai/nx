@@ -262,6 +262,13 @@ impl State {
             self.follow.candidate = Some((to, now));
             return;
         }
+        let expires = if back {
+            now.saturating_add(CAUSE_US)
+        } else if let Some(cause) = self.follow.cause {
+            cause.expires
+        } else {
+            return;
+        };
         self.follow.cause = None;
         self.follow.candidate = None;
         self.follow.seq += 1;
@@ -270,7 +277,7 @@ impl State {
             to,
             epoch: status.generation,
             back,
-            expires: now.saturating_add(CAUSE_US),
+            expires,
         });
         self.status_seq += 1;
         let (source, target) = if back { (to, from) } else { (from, to) };

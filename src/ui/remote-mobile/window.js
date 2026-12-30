@@ -1165,6 +1165,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function retireMedia(keep=false){
     cancelResume();
     clearTimeout(watch);clearTimeout(selectionTimer);clearInterval(framePing);
+    // A plain frame attach cannot revalidate an unacknowledged followSeq.
+    if(selection?.followSeq){
+      selected=active;
+      selection=pendingJump=pendingVisibility=null;
+      switcher.cancel();updateCatalog();
+    }
     retaining=keep;
     if(!keep){
       mediaState(false);
@@ -1293,8 +1299,6 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(selection!==request)return;
       if(++tries>4){
         // An expired suggestion cannot become an ordinary unverified attach.
-        if(jump?.seq){selected=active;pendingJump=null}
-        // The receipt may have been lost. Reattach only the requested target.
         switcher.cancel();retireMedia();open();return;
       }
       command(request);
@@ -1504,7 +1508,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         const switching=selection;
         clearJumps();
         retireMedia(!!(sceneProtocol&&!switching&&!target&&!masked&&frame&&stablePaint()));
-        if(switching){selection=switching;selected=switching.windowId}
+        if(switching&&!switching.followSeq){selection=switching;selected=switching.windowId}
         scheduleMedia();
         return;
       }
@@ -2634,7 +2638,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       return endControl(m.error==='target_gone'?'所选窗口已关闭，请重新选择':'无法连接该窗口，请重新选择');
     }
     if(!status&&versioned&&m.targetGone===mediaEpoch){
-      const pending=selection?.windowId;
+      const pending=selection?.followSeq?null:selection?.windowId;
       cancelFirstPaint();retireMedia();selected=active=activeTitle='';activeClaim=undefined;
       if(pending){selected=pending;scheduleMedia();return}
       $('#hint').hidden=true;

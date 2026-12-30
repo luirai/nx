@@ -28,7 +28,10 @@ function fixture(sceneProtocol=false){
     let targetState="",proofExpired=false,viewportKey,viewportTimer,hostInstance,sessionRev,selectionRevision,statusSeq=-1,sceneRev,
       wirePaused,hostPaused,leaseClaim,activeClaim;
     const scope=()=>({windowId:active,media_epoch:mediaEpoch,generation:captureEpoch});
-    function retireMedia(){frames=selection=null;resetBinding()}
+    let watch,framePing,retaining,transportGeneration=0;
+    const mediaState=()=>{},scheduleMedia=open,driveMedia=open;
+    frames.close=()=>{};
+    ${cut('  function retireMedia(', '  function protectionScope(')}
     function invalidateInput(){attempt=rendered=null}
     function inputStatus(reason){inputReason=reason}
     const retireInput=invalidateInput;
@@ -47,6 +50,15 @@ function fixture(sceneProtocol=false){
     }
     if(sceneProtocol){continuity=true;hostInstance='host';sessionRev=7}
     function open(){opened.push(selected)}
+    function disconnectFrames(){
+      const ws=frames;
+      ${cut('    const lost=event=>{','      const id=active,count=failures+1')}
+      };
+      lost();
+    }
+    function transport(ready){
+      ${cut('    if(!versioned){if(!ready)leave(true);return}', '  },bind(session){')}
+    }
     ${cut('  function sameAttempt(', '  // Only a rendered frame')}
     ${cut('  function endControl(', '  function requestForeground(')}
     ${cut('  function claimControl(', '  function accepts(')}
@@ -60,6 +72,7 @@ function fixture(sceneProtocol=false){
       ${cut("    if(['mediaPause','mediaResume'].includes(m.type))", '    if(!status&&versioned&&m.targetGone')}
     }
     ({select,reply,sent,updates,opened,prompts,maySelect,stack:()=>jumpStack.map(s=>s.id),
+      disconnectFrames,transport,pending:()=>!!(selection||pendingJump),
       back(){handlers.backclick({stopPropagation(){}})},
       swipe(){recent=['a','b','c'];handlers.pickpointerdown({isPrimary:true,button:0,pointerId:1,clientX:10,clientY:20,timeStamp:1});
         handlers.pickpointerup({pointerId:1,clientX:84,clientY:20,timeStamp:210})},blocked:()=>targetBlocked?.windowId,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
@@ -78,7 +91,7 @@ function fixture(sceneProtocol=false){
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
     clearPill(){},stablePaint:()=>false,record(){},frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
-    cancelResume(){}
+    cancelResume(){},clearInterval(){},diagnose(){},syncCharacter(){},badge(){},resetRatios(){}
   });
 }
 
@@ -92,6 +105,19 @@ function commit(f,epoch){
   const request=f.sent.at(-1);
   assert.equal(request.type,'selectTarget');
   f.reply({...request,type:'targetSelected',epoch,activationHandled:true});
+}
+for(const channel of ['frames','control']){
+  test('unconfirmed autoFollow reconnects only to the confirmed window on '+channel+' loss',()=>{
+    const f=fixture(true);
+    f.reply(jumpStatus(1));
+    assert.equal(f.sent[0].followSeq,1);
+    assert.equal(f.sent[0].windowId,'b');
+    if(channel==='frames')f.disconnectFrames();
+    else{f.transport(false);f.transport(true)}
+    assert.deepEqual(f.opened,['a']);
+    assert.equal(f.pending(),false);
+    assert.deepEqual([...f.stack()],[]);
+  });
 }
 test('autoFollow commits once per session and fresh epoch, jumpBack raises only on click',()=>{
   const f=fixture(true),status=jumpStatus(1);

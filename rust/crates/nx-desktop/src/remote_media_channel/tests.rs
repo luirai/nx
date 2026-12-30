@@ -2236,6 +2236,34 @@ fn follow_probe(hub: &MediaChannels, now: u64) -> Json {
 }
 
 #[test]
+fn follow_rejects_selection_after_original_click_deadline() {
+    let (hub, window, control, _frames, mut tap, _) = r2_scene();
+    hub.lock().test_now = Some(0);
+    tap.set("type", "tap".into());
+    tap.set("value", "left".into());
+    control.reply(&tap).unwrap().unwrap();
+    window.focused.store(false, Ordering::Release);
+    window
+        .foreground
+        .store(SECOND.hwnd as u64, Ordering::Release);
+    follow_probe(&hub, 3_300_000);
+    let status = follow_probe(&hub, 3_460_000);
+    let event = status.get("autoFollow").unwrap();
+    let mut req = select(2, SECOND, "delayed");
+    req.set("followSeq", event.get("seq").unwrap().clone());
+    req.set("sessionRev", status.get("sessionRev").unwrap().clone());
+    req.set("targetRev", status.get("targetRev").unwrap().clone());
+    hub.lock().test_now = Some(3_499_999);
+    assert!(hub.lock().accepts_follow(&req, Some(SECOND)));
+    hub.lock().test_now = Some(3_500_001);
+    assert_eq!(
+        control.reply(&req).unwrap().unwrap().str_at("error"),
+        Some("follow_cancelled")
+    );
+    assert_eq!(hub.lock().active.as_ref().unwrap().window, WINDOW);
+}
+
+#[test]
 fn follow_click_revokes_before_suggestion_and_returns_after_destruction() {
     for destroyed in [false, true] {
         let (hub, window, control, _frames, mut tap, grant) = r2_scene();
