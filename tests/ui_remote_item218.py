@@ -381,8 +381,20 @@ def check(browser):
         expect(canvas).to_have_css('position', 'fixed')
 
         def choose(mode):
-            page.locator(f'#ambience [data-value={mode}]').tap()
-            assert page.evaluate("localStorage.getItem('nx-mobile-ambience')") == mode
+            result = page.evaluate("""mode=>{
+              document.querySelector('#ambience [data-value="'+mode+'"]').click();
+              return {stored:localStorage.getItem('nx-mobile-ambience'),visible:!seamScenery.hidden,
+                animations:seamScenery.getAnimations().map(a=>({
+                  duration:a.effect.getTiming().duration,
+                  opacity:a.effect.getKeyframes().map(k=>k.opacity)}))};
+            }""", mode)
+            assert result['stored'] == mode
+            if mode == 'clean':
+                assert not result['visible'] and not result['animations'], result
+            else:
+                assert result['visible'], result
+                assert any(a['duration'] == 180 and '0' in a['opacity'] and '1' in a['opacity']
+                    for a in result['animations']), result
 
         def stopped():
             expect(canvas).to_be_hidden()
@@ -412,24 +424,27 @@ def check(browser):
             page.locator('[data-open=appearanceSheet]').tap()
         choose('clean')
         stopped()
+        assert page.evaluate('seamScenery.width===0')
         choose('rain')
         page.emulate_media(reduced_motion='reduce')
-        stopped()
+        expect(canvas).to_be_visible()
         page.emulate_media(reduced_motion='no-preference')
         expect(canvas).to_be_visible()
         page.evaluate("""()=>{Object.defineProperty(document,'hidden',{value:true,configurable:true});
           document.dispatchEvent(new Event('visibilitychange'))}""")
         stopped()
+        assert page.evaluate('seamScenery.width>0')
         page.evaluate("""()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))}""")
         expect(canvas).to_be_visible()
         page.locator('#screen').evaluate('el=>el.requestFullscreen()')
         stopped()
+        assert page.evaluate('seamScenery.width>0')
         page.evaluate('()=>document.exitFullscreen()')
         expect(canvas).to_be_visible()
         page.reload()
         expect(page.locator('#ambience [data-value=rain]')).to_have_attribute('aria-checked','true')
         assert not errors, errors
-        print('Fixed layered stars, touch targets, themes, persistence and all four pause paths passed')
+        print('Fixed layered stars, touch targets, themes, persistence and clean/background/fullscreen pause paths passed')
     finally:
         context.close()
 

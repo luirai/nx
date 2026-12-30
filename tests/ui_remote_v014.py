@@ -88,10 +88,13 @@ def run(browser):
           if(box.width>=innerWidth*.8)throw Error('portrait fixture was not shown');
           const ctx=seamScenery.getContext('2d'), orig=ctx.arc;
           window.contacts=[0,0];
+          window.settled=0;
           ctx.arc=function(x,y,r,...args){
             // Count only settled snow cores and sliding water beads.
             const contact=this.fillStyle==='#f6fcff'||this.fillStyle==='#eaf5ff';
-            if(contact&&y>box.top+6&&y<box.bottom-6){
+            if(contact)settled++;
+            // Skip the rounded corner shoulders: only the straight vertical walls remain.
+            if(contact&&y>box.top+20&&y<box.bottom-6){
               if(Math.abs(x-box.left)<4)contacts[0]++;
               if(Math.abs(x-box.right)<4)contacts[1]++;
             }
@@ -99,9 +102,11 @@ def run(browser):
           };
         }''')
         for mode in ('rain','snow'):
-            page.evaluate('mode=>{contacts.fill(0);document.querySelector(`#ambience [data-value=${mode}]`).click()}',mode)
-            page.wait_for_function('()=>contacts.every(n=>n>0)', timeout=8000)
-            shot(page, '03-sidewall-rain-snow.png' if mode=='rain' else '03-sidewall-snow.png')
+            page.evaluate('mode=>{contacts.fill(0);settled=0;document.querySelector(`#ambience [data-value=${mode}]`).click()}',mode)
+            page.wait_for_function('()=>settled>0', timeout=8000)
+            page.wait_for_timeout(450)
+            assert page.evaluate('contacts.every(n=>n===0)'), (mode, page.evaluate('contacts'))
+            shot(page, '03-top-contact-rain.png' if mode=='rain' else '03-top-contact-snow.png')
         page.evaluate('async()=>feed(await records({id:3}))')
         page.wait_for_timeout(650)
         page.locator('#keyboard').tap()

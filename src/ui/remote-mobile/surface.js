@@ -1137,6 +1137,9 @@ function archInset(style){
 
 // Keep a majority of particles moving behind both solid windows.
 const FAR_SHARE = 0.60;
+// Minimum upward component for a surface to accept weather contact.
+const LANDING_NORMAL = 0.08;
+const LANDING_FADE = 0.16;
 const { sin, cos, sqrt, PI, abs, min, max, round, floor, atan2, exp, hypot } = Math;
 const TAU = PI * 2;
 const sat = x => min(1, max(0, x));
@@ -1254,7 +1257,7 @@ function worldSDF(px, py, geom) {
  * Exact swept disc intersection against a rounded rectangle with per-corner radii.
  * Generalizes v0.1.4 `sweepRim` to support asymmetric arch sheets like [68, 68, 0, 0].
  */
-function sweepRoundedRect(x0, y0, x1, y1, rect, pad = 0.6) {
+function sweepRoundedRect(x0, y0, x1, y1, rect, pad = 0.6, topOnly = false) {
   const { x: l, y: t, w, h } = rect;
   const rEdge = l + w, bEdge = t + h;
   if (max(x0, x1) < l - pad || min(x0, x1) > rEdge + pad ||
@@ -1267,6 +1270,9 @@ function sweepRoundedRect(x0, y0, x1, y1, rect, pad = 0.6) {
   const [tl, tr, br, bl] = rect._radii || normRadii(rect);
   let best = null;
   function take(u, nx, ny, edge) {
+    // Weather only lands on upward-facing surfaces. The lateral walls stay
+    // pure occluders, so a side contact is not a hit at all.
+    if (topOnly && ny > -LANDING_NORMAL) return;
     if (u >= 0 && u <= 1 && dx * nx + dy * ny < 0 && (!best || u < best.u)) {
       best = {
         u,
@@ -1653,7 +1659,7 @@ export function createSkyEngine(canvas, opts = {}) {
   const seed = opts.seed ?? 619;
   let mode = opts.mode || 'stars';
   let dpr = min(3, max(1, opts.dpr || (typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 2)));
-  let geom = null, night = null;
+  let geom = null, night = null, lastTime = 0;
 
   // Shared sprite & field caches
   let blueSpark = null;
@@ -1665,7 +1671,6 @@ export function createSkyEngine(canvas, opts = {}) {
   // Fixed-height strips in CSS pixels, independent of the address bar,
   // keyboard and split position. Extending the sky never re-seeds a strip.
   const stripHeight = 512, starStrips = [];
-  let weatherDirty = false;
   let snowState = null;
   let rainState = null;
   let fireflyState = null;
@@ -1875,24 +1880,12 @@ export function createSkyEngine(canvas, opts = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // 2. SNOW (微雪) - 2-depth parallax + 4-edge & r=68 micro-drift / bounce / slide + leeward shadow
+  // 2. SNOW (微雪) - 2-depth parallax + top-edge / r=68 shoulder accumulation and slide
   // -------------------------------------------------------------------------
-  // A small cross-current on either exposed flank feeds collisions even
-  // when the main wind blows away from that side of the upper window.
-  function sideCurrent(i, depth) {
-    const u = geom.upper;
-    if (!u || i % 5 > 1 || u.h < 48) return null;
-    const side = i % 5 ? 1 : -1;
-    const wall = side < 0 ? u.x : u.x + u.w;
-    const room = side < 0 ? wall : geom.w - wall;
-    if (room < 10) return null;
-    return { x: wall + side * min(room - 2, 8 + 12 * depth),
-      y: u.y + 6 + (u.h - 42) * ((i * .618) % 1), direction: -side };
-  }
-
   function buildSnow() {
     const { w, h } = geom;
     const rand = sequence(seed + 191 * 4);
+    const nearRand = sequence(seed + 191 * 4 + 7919);
     const total = min(130, max(45, round((w * h) / 2800))) + min(220, max(85, round((w * h) / 1650)));
     const farCount = round(total * FAR_SHARE), nearCount = total - farCount;
     const wind = -0.22; // Gentle breeze from upper-right to lower-left
@@ -1917,16 +1910,14 @@ export function createSkyEngine(canvas, opts = {}) {
     const near = [];
     const spawnSpanW = w + h * 0.35;
     for (let i = 0; i < nearCount; i++) {
-      const depth = rand();
-      const drift = sideCurrent(i, depth);
-      const origin = rand() * spawnSpanW - 14;
-      const x0 = drift?.x ?? origin;
-      const start = drift?.y ?? -10;
+      const depth = nearRand();
+      const x0 = nearRand() * spawnSpanW - 14;
+      const start = -10;
       const v = 19 + 25 * depth;
-      const wFactor = (drift ? drift.direction * .28 : wind) * (0.85 + 0.32 * depth);
-      const wave = 4.8 + 2.8 * rand();
-      const freq = 0.055 + 0.02 * rand();
-      const phase = rand() * TAU;
+      const wFactor = wind * (0.85 + 0.32 * depth);
+      const wave = 4.8 + 2.8 * nearRand();
+      const freq = 0.055 + 0.02 * nearRand();
+      const phase = nearRand() * TAU;
       const px = z => x0 + wFactor * (z - start) + wave * (sin(z * freq + phase) - sin(start * freq + phase));
 
       // Solve first swept contact against upper and lower solid occluders
@@ -1937,7 +1928,7 @@ export function createSkyEngine(canvas, opts = {}) {
         const ax = px(z), bx = px(Z);
         let best = null;
         for (let k = 0; k < geom.occluders.length; k++) {
-          const c = sweepRoundedRect(ax, z, bx, Z, geom.occluders[k], 0.9);
+          const c = sweepRoundedRect(ax, z, bx, Z, geom.occluders[k], 0.9, true);
           if (c && (!best || c.u < best.u)) best = c;
         }
         if (best) hit = best;
@@ -1945,12 +1936,12 @@ export function createSkyEngine(canvas, opts = {}) {
 
       const endY = hit ? hit.y : h + 14;
       const fallDur = max(0.2, (endY - start) / v);
-      const settleDur = hit ? (abs(hit.nx) > 0.78 ? 1.55 : abs(hit.nx) > 0.24 ? 2.35 : 2.95) : 0;
-      const period = drift ? fallDur + settleDur + .5 : max((h + 36) / v + 2.6, fallDur + settleDur + 0.35 + rand() * 0.55);
+      const settleDur = hit ? (abs(hit.nx) > 0.24 ? 2.35 : 2.95) : 0;
+      const period = max((h + 36) / v + 2.6, fallDur + settleDur + 0.35 + nearRand() * 0.55);
 
       near.push({
         px, start, endY, hit, fallDur, settleDur, period, v, depth, phase,
-        offset: rand() * period,
+        offset: nearRand() * period,
         diam: 0.92 + 1.05 * depth,
         crystal: depth > 0.44,
       });
@@ -1991,7 +1982,7 @@ export function createSkyEngine(canvas, opts = {}) {
       }, 1.45, 4.2, 0.22);
     }
 
-    // 3) Near interactive snow (collision + micro-bounce + arc shoulder glide + wall graze)
+    // 3) Near interactive snow (top-edge bounce + arc shoulder glide)
     for (let i = 0; i < snowState.near.length; i++) {
       const p = snowState.near[i];
       const age = (p.offset + t) % p.period;
@@ -2021,7 +2012,7 @@ export function createSkyEngine(canvas, opts = {}) {
         continue;
       }
 
-      if (weatherDirty || !p.hit || p.settleDur <= 0) continue;
+      if (!p.hit || p.settleDur <= 0) continue;
       const u = (age - p.fallDur) / p.settleDur;
       if (u >= 1) continue;
 
@@ -2029,15 +2020,9 @@ export function createSkyEngine(canvas, opts = {}) {
       const absNx = abs(hInfo.nx);
       let sx = hInfo.x, sy = hInfo.y;
       let fade = (1 - u) ** 1.45;
+      let surfaceFade = 1;
 
-      if (absNx > 0.78) {
-        // Windward side wall: tiny soft bounce + gentle downward slip along wall
-        const bounce = sin(min(1, u * 4.5) * PI) * 2.2 * (1 - u);
-        const slide = (4 * u + 16 * u * u);
-        sx = hInfo.x + hInfo.nx * (0.8 + bounce);
-        sy = hInfo.y + slide;
-        fade = (1 - u) ** 1.3;
-      } else if (absNx > 0.22 && hInfo.occ) {
+      if (absNx > 0.22 && hInfo.occ) {
         // Curved shoulder (r=68 arch or corner): brief cling, then smooth gravity glide along exact arc
         const cling = smooth((u - 0.14) / 0.86);
         const dir = hInfo.nx >= 0 ? 1 : -1;
@@ -2045,6 +2030,9 @@ export function createSkyEngine(canvas, opts = {}) {
         const approxX = hInfo.x + dir * arcTravel * max(0.25, abs(hInfo.ny));
         const approxY = hInfo.y + arcTravel * max(0.35, absNx);
         const proj = sdfRoundedRect(approxX, approxY, hInfo.occ);
+        const clearance = -proj.ny - LANDING_NORMAL;
+        if (clearance <= 0) continue;
+        surfaceFade = smooth(clearance / LANDING_FADE);
         const detach = max(0, (u - 0.72) / 0.28);
         sx = proj.cx + proj.nx * (1.0 + detach * 4.5);
         sy = proj.cy + proj.ny * (1.0 + detach * 2.5) + detach * detach * 10;
@@ -2055,17 +2043,17 @@ export function createSkyEngine(canvas, opts = {}) {
         sy = hInfo.y - 0.65 - hop;
       }
 
-      const a = geom.clearAir(sx, sy) * fade;
+      const a = geom.clearAir(sx, sy) * fade * surfaceFade;
       if (a < 0.01) continue;
       const core = (2.35 + 1.0 * p.depth) * (1 - 0.14 * u);
-      halo(snowSpark, sx, sy, 0.62 * a, core * 1.65);
-      point(sx, sy, core * 1.7, '#cfe7ff', 0.28 * a);
+      halo(snowSpark, sx, sy, 0.42 * a, core * 1.5);
+      point(sx, sy, core * 1.5, '#cfe7ff', 0.17 * a);
       point(sx, sy, core, '#f6fcff', 0.96 * a);
       if (u < 0.38) {
-        ctx.globalAlpha = sat(0.68 * a * (1 - u / 0.38));
+        ctx.globalAlpha = sat(0.48 * a * (1 - u / 0.38));
         ctx.strokeStyle = '#eaf6ff';
         ctx.lineWidth = 0.42;
-        const arm = core * 0.56;
+        const arm = core * 0.48;
         ctx.beginPath();
         ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
         ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm);
@@ -2075,11 +2063,12 @@ export function createSkyEngine(canvas, opts = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // 3. RAIN (微雨) - 2-depth slanted rain + 4-edge/r=68 splash & wall rivulets + authentic rain shadow
+  // 3. RAIN (微雨) - 2-depth slanted rain + top-edge/r=68 splash + authentic rain shadow
   // -------------------------------------------------------------------------
   function buildRain() {
     const { w, h } = geom;
     const rand = sequence(seed + 191 * 5);
+    const nearRand = sequence(seed + 191 * 5 + 7919);
     const windSign = -1; // Consistent upper-right to lower-left slanted rain
     const total = min(140, max(50, round((w * h) / 2500))) + min(280, max(110, round((w * h) / 1280)));
     const farCount = round(total * FAR_SHARE), nearCount = total - farCount;
@@ -2101,13 +2090,11 @@ export function createSkyEngine(canvas, opts = {}) {
     const near = [];
     const spawnSpanW = w + h * 0.36;
     for (let i = 0; i < nearCount; i++) {
-      const depth = rand();
-      const drift = sideCurrent(i, depth);
-      const origin = rand() * spawnSpanW - 12;
-      const x0 = drift?.x ?? origin;
-      const start = drift?.y ?? -14;
+      const depth = nearRand();
+      const x0 = nearRand() * spawnSpanW - 12;
+      const start = -14;
       const v = 185 + 115 * depth;
-      const wSlope = (drift?.direction ?? windSign) * (0.18 + 0.032 * depth);
+      const wSlope = windSign * (0.18 + 0.032 * depth);
       const px = z => x0 + wSlope * (z - start);
 
       // Single exact swept segment from top to bottom against both occluders
@@ -2115,18 +2102,18 @@ export function createSkyEngine(canvas, opts = {}) {
       const endProbeY = h + 18;
       const endProbeX = px(endProbeY);
       for (let k = 0; k < geom.occluders.length; k++) {
-        const c = sweepRoundedRect(x0, start, endProbeX, endProbeY, geom.occluders[k], 0.55);
+        const c = sweepRoundedRect(x0, start, endProbeX, endProbeY, geom.occluders[k], 0.55, true);
         if (c && (!hit || c.u < hit.u)) hit = c;
       }
 
       const endY = hit ? hit.y : endProbeY;
       const fallDur = max(0.08, (endY - start) / v);
-      const splashDur = hit ? (abs(hit.nx) > 0.72 ? 1.05 : 0.88) : 0;
-      const period = drift ? fallDur + splashDur + .5 : max((h + 44) / v + 0.95, fallDur + splashDur + rand() * 0.38);
+      const splashDur = hit ? 0.88 : 0;
+      const period = max((h + 44) / v + 0.95, fallDur + splashDur + nearRand() * 0.38);
 
       near.push({
         x0, start, wSlope, px, endY, hit, fallDur, splashDur, period, v, depth,
-        offset: rand() * period,
+        offset: nearRand() * period,
         tailIdx: min(15, max(0, round(depth * 15))),
       });
     }
@@ -2175,7 +2162,7 @@ export function createSkyEngine(canvas, opts = {}) {
       ctx.drawImage(sprite.canvas, x - sprite.ox, y - sprite.oy, sprite.w, sprite.h);
     }
 
-    // 3) Near foreground rain + full-contour splashes + wall/shoulder gliding beads
+    // 3) Near foreground rain + top splashes + r=68 shoulder gliding beads
     for (let i = 0; i < rainState.near.length; i++) {
       const p = rainState.near[i];
       const age = (p.offset + t) % p.period;
@@ -2192,32 +2179,25 @@ export function createSkyEngine(canvas, opts = {}) {
         continue;
       }
 
-      if (weatherDirty || !p.hit || p.splashDur <= 0) continue;
+      if (!p.hit || p.splashDur <= 0) continue;
       const u = (age - p.fallDur) / p.splashDur;
       if (u >= 1) continue;
 
       const hInfo = p.hit;
       const { nx, ny, angle } = hInfo;
       const fade = (1 - u) ** 1.62;
-      const a = geom.clearAir(hInfo.x, hInfo.y) * fade;
-      if (a < 0.008) continue;
+      let surfaceFade = 1;
 
-      // Compute sliding water bead along wall or r=68 arch shoulder
+      // Compute sliding water bead along the r=68 arch shoulder
       let bx = hInfo.x, by = hInfo.y;
-      if (abs(nx) > 0.72) {
-        // Windward vertical wall: clinging teardrop slides smoothly down the bezel
-        const slide = (4.2 * u + 22 * u * u) * (1 - 0.18 * u);
-        bx = hInfo.x + nx * 0.85;
-        by = hInfo.y + slide;
-        // Stop clamping to wall once past bottom corner -> crisp vertical drip!
-        if (hInfo.occ && by > hInfo.occ.y + hInfo.occ.h) {
-          bx = hInfo.x + nx * (0.85 + (by - (hInfo.occ.y + hInfo.occ.h)) * 0.08);
-        }
-      } else if (abs(nx) > 0.16 && hInfo.occ) {
+      if (abs(nx) > 0.16 && hInfo.occ) {
         // Curved shoulder (r=68 lower arch or corner): bead rolls smoothly along the curve
         const dir = nx >= 0 ? 1 : -1;
         const arcSlide = u * u * (24 + 34 * abs(nx));
         const proj = sdfRoundedRect(hInfo.x + dir * arcSlide * abs(ny), hInfo.y + arcSlide * max(0.35, abs(nx)), hInfo.occ);
+        const clearance = -proj.ny - LANDING_NORMAL;
+        if (clearance <= 0) continue;
+        surfaceFade = smooth(clearance / LANDING_FADE);
         bx = proj.cx + proj.nx * 0.8;
         by = proj.cy + proj.ny * 0.8;
       } else {
@@ -2226,10 +2206,12 @@ export function createSkyEngine(canvas, opts = {}) {
         by = hInfo.y - 0.45 * (1 - u);
       }
 
+      const a = geom.clearAir(hInfo.x, hInfo.y) * fade * surfaceFade;
+      if (a < 0.008) continue;
       const main = (1.55 + 0.85 * p.depth) * (1 - 0.14 * u);
       point(bx, by, main * 1.85, '#9ec3ec', 0.24 * a * (1 - u));
       point(bx, by, main, '#eaf5ff', 0.96 * a);
-      // Elongated water streak tail for sliding wall/shoulder beads
+      // Elongated water streak tail for sliding shoulder beads
       if (abs(nx) > 0.35 && u > 0.12) {
         ctx.strokeStyle = 'rgba(206,230,255,0.42)';
         ctx.globalAlpha = sat(a * 0.72);
@@ -3050,8 +3032,24 @@ export function createSkyEngine(canvas, opts = {}) {
     }
   }
 
-  function setWorld(world, nextMode = mode, moving = false) {
-    const changed = mode !== nextMode;
+  // Window geometry may change every frame during a split drag. Re-solve the
+  // landing contacts for the new geometry, but rotate each particle to the
+  // same point of its life cycle at the last rendered time.
+  function carryWeatherPhase(previous, next, now) {
+    if (!previous || !next || !previous.near || !next.near) return;
+    const count = min(previous.near.length, next.near.length);
+    for (let i = 0; i < count; i++) {
+      const from = previous.near[i], to = next.near[i];
+      if (!(from.period > 0) || !(to.period > 0)) continue;
+      const phase = ((from.offset + now) / from.period) % 1;
+      to.offset = (phase * to.period - now) % to.period;
+      if (to.offset < 0) to.offset += to.period;
+    }
+  }
+
+  function setWorld(world, nextMode = mode) {
+    const previousMode = mode, changed = previousMode !== nextMode;
+    const previousWeather = !changed && (previousMode === 'snow' ? snowState : previousMode === 'rain' ? rainState : null);
     mode = nextMode;
     if (changed) frameTimes.length = 0;
     const nextDpr = min(3, max(1, world.dpr || dpr));
@@ -3073,21 +3071,17 @@ export function createSkyEngine(canvas, opts = {}) {
     ctx.setTransform(pw / geom.w, 0, 0, ph / geom.h, 0, 0);
 
     if (sizeChanged || changed) {
-      weatherDirty=false;
       ensureCaches(sizeChanged);
-    } else if (mode==='rain'||mode==='snow') {
-      // The clip and rim follow every frame. Solve the expensive swept
-      // contacts once at the settled edge, without drawing stale splashes.
-      weatherDirty=moving;
-      if(!moving){
-        if(mode==='snow')snowState=buildSnow();
-        else rainState=buildRain();
-      }
+    } else if (mode === 'rain' || mode === 'snow') {
+      if (mode === 'snow') snowState = buildSnow();
+      else rainState = buildRain();
     }
+    if (previousWeather) carryWeatherPhase(previousWeather, mode === 'snow' ? snowState : rainState, lastTime);
   }
 
   function render(t, dt = 1 / 60) {
     if (!geom) return 0;
+    lastTime = t;
     const t0 = performance.now();
     lastRimSamples = 0;
 
@@ -3152,6 +3146,7 @@ export function createSkyEngine(canvas, opts = {}) {
     snowState = rainState = fireflyState = petalState = auroraState = nebulaState = null;
     night = null;
     geom = null;
+    lastTime = 0;
   }
 
   if (opts.world) setWorld(opts.world);
@@ -3167,12 +3162,15 @@ export function createSkyEngine(canvas, opts = {}) {
 function seamWorld(bar,measure,actor,previewPending,reboundState){
   const canvas=$('#seamScenery'),sky=createSkyEngine(canvas);
   const modes=$('#ambience'),key='nx-mobile-ambience';
-  let mode='stars',layoutBox,box,frame,last=0,time=0,scale;
+  let mode='stars',layoutBox,box,frame,last=0,time=0,scale,fade;
   const choices=segmentedChoice(modes,value=>{
     mode=value;
     try{localStorage.setItem(key,value)}catch{}
     label();time=last=0;
+    fade?.cancel();fade=null;
     layout(layoutBox,true);
+    if(!canvas.hidden&&typeof canvas.animate==='function')
+      fade=canvas.animate([{opacity:0},{opacity:1}],{duration:180,easing:'cubic-bezier(.22,.7,.18,1)'});
   });
   try{
     const saved=localStorage.getItem(key);
@@ -3226,9 +3224,8 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     }
     draw();
   }
-  function layout(next,reset=false){
+  function layout(next,reset=false,stop=false){
     const prev=layoutBox;
-    if(next&&reboundState())next={...next,moving:true};
     layoutBox=next;
     const dpr=min(3,max(1,devicePixelRatio||1));
     const active=next&&mode!=='clean'&&!document.hidden;
@@ -3239,13 +3236,17 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     scale=dpr;
     box=active?geometry(next):null;
     if(!box){
-      actor.drop(frame);frame=last=time=0;
-      sky.destroy();
+      actor.drop(frame);frame=last=0;
+      fade?.cancel();fade=null;
       canvas.hidden=true;
-      if(canvas.width)canvas.width=0;
+      if(reset||stop||mode==='clean'){
+        time=0;
+        sky.destroy();
+        if(canvas.width)canvas.width=0;
+      }
       return;
     }
-    sky.setWorld(box,mode,next.moving);
+    sky.setWorld(box,mode);
     canvas.hidden=false;
     draw();
   }
@@ -3255,7 +3256,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     if(!box||!origin)return;
     const {picture:p,video:v,top}=origin,k=value/base,cx=p.left+p.width/2;
     const paperTop=top+offset+pull,bottom=p.top+p.height*k;
-    layout({...layoutBox,moving:true,paperTop,top:paperTop+layoutBox.inset,
+    layout({...layoutBox,paperTop,top:paperTop+layoutBox.inset,
       centerY:(bottom+paperTop)/2,gap:paperTop-bottom+layoutBox.inset,
       videoLeft:cx+(max(v.left,p.left)-cx)*k,videoRight:cx+(min(v.right,p.right)-cx)*k,
       videoTop:p.top+(max(v.top,p.top)-p.top)*k,videoBottom:p.top+(min(v.bottom,p.bottom)-p.top)*k});
@@ -3391,7 +3392,7 @@ function seamEyes(actor,previewPending,reboundState){
       sky.layout(visible&&$('#appearanceSheet').classList.contains('is-shown')?{
         landing:true,wide:false,viewportWidth:innerWidth,viewportHeight:innerHeight,
         top:paper.top,radius,centerX,centerY,videoTop:0,videoBottom:1,videoLeft:0,videoRight:1
-      }:null);
+      }:null,false,true);
       reflectExpression();return;
     }
     const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=split.getBoundingClientRect();
@@ -3425,7 +3426,7 @@ function seamEyes(actor,previewPending,reboundState){
       !screen.matches(':fullscreen,.immersive')))&&radius>0?{
       videoTop:Math.max(video.top,picture.top),videoLeft:Math.max(video.left,picture.left),
         videoRight:Math.min(video.right,picture.right),paperTop:paper.top,videoBottom:Math.min(video.bottom,picture.bottom),
-      wide,moving:dragging,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
+      wide,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
       left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top+inset
     }:null);
     if(available&&inset>0)queueLayout();

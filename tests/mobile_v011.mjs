@@ -41,6 +41,13 @@ test('weather collisions keep visible mist and snow crystals below the eyes',()=
   assert.ok(surface.includes("point(bx, by, main, '#eaf5ff', 0.96 * a)"));
   assert.ok(surface.includes("point(sx, sy, core, '#f6fcff', 0.96 * a)"));
   assert.ok(surface.includes('const n = p.depth > 0.52 ? 3 : 2;'));
+  assert.ok(!surface.includes('sideCurrent'));
+  assert.ok(surface.includes('sweepRoundedRect(ax, z, bx, Z, geom.occluders[k], 0.9, true)'));
+  assert.ok(surface.includes('sweepRoundedRect(x0, start, endProbeX, endProbeY, geom.occluders[k], 0.55, true)'));
+  assert.ok(!surface.includes('Windward side wall'));
+  assert.ok(!surface.includes('Windward vertical wall'));
+  assert.ok(surface.includes('function carryWeatherPhase('));
+  assert.ok(surface.includes('fade=canvas.animate([{opacity:0},{opacity:1}],{duration:180,easing:\'cubic-bezier(.22,.7,.18,1)\'})'));
 });
 
 test('all top controls share one arc slot and the wide fullscreen action',()=>{
@@ -142,7 +149,7 @@ test('aurora world coordinates do not follow the moving sheet',()=>{
 
 test('far particles cover the hidden area and do not move with a window',()=>{
   const geometry=surface.slice(surface.indexOf('const FAR_SHARE'),surface.indexOf('export function createSkyEngine'));
-  const builders=surface.slice(surface.indexOf('  function sideCurrent'),surface.indexOf('  function stepPetals'));
+  const builders=surface.slice(surface.indexOf('  function buildSnow'),surface.indexOf('  function stepPetals'));
   const build=runInNewContext(geometry+`
     (top)=>{
       const seed=619;
@@ -162,4 +169,30 @@ test('far particles cover the hidden area and do not move with a window',()=>{
     assert.ok(far.some(p=>p.x>60&&p.x<330&&p.y>22&&p.y<372));
     assert.ok(far.some(p=>p.x<390&&p.y>480&&p.y<690));
   });
+});
+
+test('weather near particles keep their identity when the viewport height changes',()=>{
+  const geometry=surface.slice(surface.indexOf('const FAR_SHARE'),surface.indexOf('export function createSkyEngine'));
+  const builders=surface.slice(surface.indexOf('  function buildSnow'),surface.indexOf('  function stepPetals'));
+  const build=runInNewContext(geometry+`(height)=>{
+    const seed=619;
+    const geom=buildGeometry({width:390,height,
+      upper:{active:true,x:60,y:22,w:270,h:350,r:5},
+      lower:{active:true,x:0,y:Math.min(height-40,640),w:390,h:Math.max(40,height-640),radii:[68,68,0,0]}});
+    ${builders}
+    return {snow:buildSnow(),rain:buildRain()};
+  }`,{Path2D:class{rect(){} moveTo(){} lineTo(){} arcTo(){} closePath(){} arc(){} quadraticCurveTo(){}}});
+  const before=build(844),after=build(805);
+  for(const mode of ['snow','rain']){
+    const a=before[mode],b=after[mode];
+    assert.notEqual(a.far.length,b.far.length,`${mode} needs a different far count`);
+    assert.ok(a.near.length>b.near.length,`${mode} needs a different near count`);
+    const first=a.near[0],next=b.near[0];
+    for(const key of ['start','v','depth'])assert.equal(next[key],first[key]);
+    if(mode==='snow'){
+      for(const key of ['phase','diam','crystal'])assert.equal(next[key],first[key]);
+    }else{
+      for(const key of ['wSlope','tailIdx'])assert.equal(next[key],first[key]);
+    }
+  }
 });

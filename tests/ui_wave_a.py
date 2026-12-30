@@ -107,7 +107,7 @@ def mobile(browser):
             print(mode, sample)
             assert sample['leaks'] == 0 and min(sample['upper'], sample['lower']) > 0, (mode, sample)
         page.emulate_media(reduced_motion='reduce')
-        page.wait_for_function('()=>seamScenery.hidden && !seamScenery.width')
+        page.wait_for_function('()=>!seamScenery.hidden && seamScenery.width>0')
         assert not errors, errors
     finally:
         context.close()

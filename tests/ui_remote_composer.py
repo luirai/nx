@@ -396,8 +396,7 @@ def check_ambience(browser, mode):
                 page.wait_for_function('()=>skyStats.hits>0')
                 assert not page.evaluate('skyStats.leaks'), page.evaluate('skyStats.firstLeak')
             page.emulate_media(reduced_motion='reduce')
-            expect(canvas).to_be_hidden()
-            assert page.evaluate('skyStats.pending.size') == 0
+            expect(canvas).to_be_visible()
         expect(page.locator('#systemText')).to_have_value(DRAFT)
         assert not errors, errors
     finally:
