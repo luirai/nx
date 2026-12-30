@@ -2304,11 +2304,6 @@
     }
   }
   systemAppearance.addEventListener('change',()=>applyAppearance(data.settings.appearance));
-  window.nxOpenExit=()=>{
-    panelVisible=true;
-    show('remote',null,false);
-    if(ui.page==='remote')NXRemote.requestExit(remoteContext());
-  };
   window.nxOpenUninstall=(standalone=false)=>{ui.uninstallOnly=standalone;panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
   window.nxShown=()=>{if(ui.uninstallOnly)return window.nxOpenUninstall(true);resetBrowse();panelVisible=true;workflowResume=true;closeSheet(false,true);setSize('home');poll();};

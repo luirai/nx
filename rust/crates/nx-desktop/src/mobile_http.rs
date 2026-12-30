@@ -4143,6 +4143,36 @@ fn unified_notice_http_and_host_instance() {
     assert_eq!(post(&mut mobile, r, &target).code, 403);
 }
 
+#[cfg(test)]
+pub(crate) fn phone_fixture(now: u64) -> Mobile {
+    let mut mobile = Mobile::new([1; 32]);
+    mobile.enabled = true;
+    mobile.sessions.insert(
+        sha256(b"test"),
+        Session {
+            relay: None,
+            saved_seen: now,
+            id: "phone".into(),
+            device_id: "phone".into(),
+            browser: String::new(),
+            name: "fixture".into(),
+            mode: Mode::Relay,
+            csrf: "fixture".into(),
+            write: true,
+            ledger: false,
+            scope: "slot".into(),
+            end: now + 100,
+            seen: now,
+            results: VecDeque::new(),
+            channels: BTreeMap::new(),
+            competing_control: Weak::new(),
+            competing_frames: Weak::new(),
+            receipt: None,
+        },
+    );
+    mobile
+}
+
 #[test]
 fn direct_calls_require_the_original_live_write_lease() {
     struct Stub;
@@ -4157,31 +4187,7 @@ fn direct_calls_require_the_original_live_write_lease() {
             panic!("unexpected mutation")
         }
     }
-    let mut mobile = Mobile::new([1; 32]);
-    mobile.enabled = true;
-    mobile.sessions.insert(
-        sha256(b"test"),
-        Session {
-            relay: None,
-            saved_seen: 100,
-            id: "phone".into(),
-            device_id: "phone".into(),
-            browser: String::new(),
-            name: "fixture".into(),
-            mode: Mode::Relay,
-            csrf: "fixture".into(),
-            write: true,
-            ledger: false,
-            scope: "slot".into(),
-            end: 200,
-            seen: 100,
-            results: VecDeque::new(),
-            channels: BTreeMap::new(),
-            competing_control: Weak::new(),
-            competing_frames: Weak::new(),
-            receipt: None,
-        },
-    );
+    let mut mobile = phone_fixture(100);
     assert!(!mobile.connected(100));
     let control = mobile
         .reserve_channel(Mode::Relay, "slot", "test", "control", 100)

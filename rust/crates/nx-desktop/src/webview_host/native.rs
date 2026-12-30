@@ -346,7 +346,7 @@ impl Panel {
         self.bounds().unwrap();
         self.window.show();
         self.window.check_layers(true);
-        self.pump(&|| false).unwrap();
+        self.pump().unwrap();
         self.window.hide();
         self.window.check_layers(false);
         self.notify_visibility(false).unwrap();
@@ -557,8 +557,8 @@ impl Panel {
         self.window.show();
     }
 
-    pub fn pump(&mut self, connected: &dyn Fn() -> bool) -> Result<bool> {
-        if !self.window.update(connected) {
+    pub fn pump(&mut self) -> Result<bool> {
+        if !self.window.update() {
             return Ok(false);
         }
         if self.isolated {
@@ -570,9 +570,6 @@ impl Panel {
             self.bounds()?;
         }
         self.notify_visibility(visible)?;
-        if std::mem::take(&mut self.window.exit_requested) && visible && self.ready {
-            self.script("window.nxOpenExit()")?;
-        }
         if visible
             && self.clear_pending.is_none()
             && std::mem::take(&mut self.window.focus_requested)

@@ -431,7 +431,7 @@ CASES = [
         if(phase==='paused'||phase==='resume')$('.remote-power').click();
         else await NXPreview.refresh();
         await wait(phase==='paused'||phase==='resume'?500:1400);
-        if(phase==='sharing' && !$('.remote-device:first-child[data-sharing] .remote-sharing-stop'))return false;
+        if(phase==='sharing' && !$('.remote-sharing-text[data-sharing] .remote-sharing-stop'))return false;
         if((phase==='sharing'||phase==='idle') && (!$('.remote-power[data-enabled="true"] .icon-halo')
           || $('.remote-power').title!=='远程连接已开启，点击暂停'))return false;
         if(phase==='pending'){
@@ -1017,6 +1017,20 @@ CASES = [
       const back = actions().dataset.motionIdentity.endsWith(':idle')
         && document.querySelectorAll('.remote-device').length === 2;
       return renameMode && renamed && removeMode && back && !!document.querySelector('.remote-qr-image');
+    }'''),
+    ('remote/device-routes-disclosure', 'open=remote', r'''async () => {
+      const row=document.querySelector('.remote-device');
+      const toggle=row.querySelector('[data-action="remote-manage"]');
+      const collapsed=row.offsetHeight;
+      for(const open of [true,false]){
+        toggle.click();
+        const animation=row.getAnimations().find(a=>a.id==='device-routes');
+        if(!animation||toggle.ariaExpanded!==String(open))return false;
+        await animation.finished;
+        if(!!row.querySelector('.device-details')!==open)return false;
+        if(open?row.offsetHeight<=collapsed:row.offsetHeight!==collapsed)return false;
+      }
+      return true;
     }'''),
     ('remote/inline-empty-and-long-list', 'open=remote', r'''async () => {
       const real=NXDemo.call, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));

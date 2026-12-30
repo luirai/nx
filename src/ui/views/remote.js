@@ -34,7 +34,7 @@ window.NXRemote = (() => {
   let trayDiscovered = null, preferences=false, picker=false;
   const routeNames={cloud:'云中继',private:'私网',lan:'局域网'};
   const routeKeys={relay:'cloud',tailscale:'private',wifi:'lan'};
-  let manage='', target='', confirm=null, exitPending=false;
+  let manage='', target='', confirm=null;
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -127,11 +127,10 @@ window.NXRemote = (() => {
     const routes=device.bound_routes||[routeKeys[device.mode]];
     const labels=routes.map(key=>routeNames[key]).filter(Boolean).join('、');
     const active=routeNames[device.active_route];
-    const direct=device.active_transport==='webrtc';
-    const path=active&&(direct||routes.length>1)?'当前'+active+(direct?'直连':''):'';
-    const line=[device.browser,labels].filter(Boolean).join(' · ');
-    if(!line&&!path)return '';
-    return `<small>${esc(line)}${path?`<span class="remote-active-path">${path}</span>`:''}</small>`;
+    const path=active?active+(device.active_transport==='webrtc'?'直连':''):labels;
+    const line=[device.browser,path].filter(Boolean).join(' · ');
+    const dot=active||device.live?'<i class="remote-live" aria-label="在线"></i>':'';
+    return line?`<small title="${esc(line)}">${dot}${esc(line)}</small>`:'';
   }
   function inlineConfirm(label,action,attrs='',note=''){
     return `<div class="inline-confirm">${note?`<span>${esc(note)}</span>`:''}
@@ -165,16 +164,16 @@ window.NXRemote = (() => {
     const buttons=editing===device.id
       ? tool('check','remote-save','保存设备名称',attr,'save-check')+tool('close','remote-cancel','取消')
       : removing===device.id ? inlineConfirm('移除','confirm',attr)
-      : sharing ? '<button type="button" class="remote-sharing-stop" data-action="remote-stop">停止</button>'
-      : (device.retry?'':tool('plus','remote-manage','添加线路与管理 '+device.name,attr+disabled+` title="添加线路与管理" aria-expanded="${manage===device.id}"`)
-          +tool('edit','remote-rename','重命名 '+device.name,attr+disabled))
+      : (device.retry?'':tool('edit','remote-rename','重命名 '+device.name,attr+disabled))
         +tool('trash','remote-revoke','移除 '+device.name,attr+disabled);
-    const summary=sharing?`<small class="remote-sharing-text"><i></i>正在${sharing.control?'操控':'查看'} ${esc(sharing.window)}</small>`:'';
+    const toggle=!device.retry && stateName==='idle';
+    const tag=toggle?'button':'div';
+    const attrs=toggle?`type="button" data-action="remote-manage" ${attr}${disabled} title="管理线路" aria-expanded="${manage===device.id}"`:'';
     const copy=editing===device.id
       ? `<input class="field" id="remote-name" maxlength="64" aria-label="设备名称" value="${esc(device.name)}">`
-      : `<span class="remote-identity"><span class="remote-heading"><strong title="${esc(device.name)}">${esc(device.name)}</strong>${summary}</span>${deviceMeta(device)}</span>`;
+      : `<span class="remote-identity"><strong title="${esc(device.name)}">${esc(device.name)}</strong>${deviceMeta(device)}</span>`;
     return `<li class="remote-device" data-key="${id}" ${freshDevice===device.id?'data-new="true"':''} ${sharing?'data-sharing="true"':''}>
-      <div class="remote-device-copy"><span class="remote-device-icon">${icon('phone')}</span>${copy}</div>
+      <${tag} class="remote-device-copy" ${attrs}><span class="remote-device-icon">${icon('phone')}</span>${copy}</${tag}>
       <div class="remote-device-actions" data-motion-identity="remote-actions:${id}:${stateName}">${buttons}</div>
       ${deviceDetails(device,attr,usable)}</li>`;
   }
@@ -191,16 +190,18 @@ window.NXRemote = (() => {
       body:continuitySettings(locked)};
     const base = {headActions, cls:'remote-body'};
     const active = sharing?.id && devices.find(d=>d.id===sharing.id||d.grants?.some(g=>g.id===sharing.id));
-    const first = sharing ? deviceRow(active || {...sharing,id:sharing.id || 'live'},false,sharing) : '';
+    const first = active ? deviceRow(active,state.deviceManagementReady&&!locked,sharing) : '';
     const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
-      <h3 id="remote-devices-title" class="section-heading" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
+      <div class="remote-devices-head">
+        <h3 id="remote-devices-title" class="section-heading" tabindex="-1">已配对设备<span>${devices.length} 台</span></h3>
+        ${sharing?`<div class="remote-sharing-text" data-sharing="true"><span>${esc(active?.name||sharing.name)} 正在${sharing.control?'操控':'查看'} ${esc(sharing.window)}</span><button type="button" class="remote-sharing-stop" data-action="remote-stop">停止</button></div>`:''}
+      </div>
       ${state.stopSave==='pending'?'<p class="section-note remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list surface-card">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
     const assigned=devices.find(d=>d.id===target);
-    const context=exitPending?`<div class="surface-card remote-inline">${inlineConfirm('退出','exit','','退出 nx 将断开手机连接。')}</div>`
-      :confirm?.disconnect?`<div class="surface-card remote-inline">${inlineConfirm(confirm.disconnect==='stop'?'停止':'暂停','disconnect','','手机已连接，继续将断开远控。')}</div>`
+    const context=confirm?.disconnect?`<div class="surface-card remote-inline">${inlineConfirm(confirm.disconnect==='stop'?'停止':'暂停','disconnect','','手机已连接，继续将断开远控。')}</div>`
       :assigned?`<div class="surface-card remote-inline">为「${shortName(assigned)}」添加${laneNames[mode]}${command('取消','untarget')}</div>`:'';
     return {...base, title:'远程连接', body:routeChoices(locked)+context+pairingPanel(locked)+list};
   }
@@ -446,7 +447,7 @@ window.NXRemote = (() => {
   }
 
   function leave(api) {
-    exitPending=preferences=picker=false;manage=target='';confirm=null;
+    preferences=picker=false;manage=target='';confirm=null;
     clearTimeout(pollTimer);
     ++generation;
     const close = state.pair || state.pending?.length || state.issuing || running;
@@ -498,22 +499,23 @@ window.NXRemote = (() => {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
-    if(action==='exit'){
-      if(!exitPending)return;
-      exitPending=false;
-      ctx.render();
-      try{
-        const result=await ctx.api('quit');
-        if(!result?.ok)throw Error();
-      }catch{if(ctx.active())ctx.notify('暂时无法退出，请重试',{tone:'error'});}
-      return;
-    }
-    exitPending=false;
     if(action==='manage'||action==='ask-unbind'||action==='ask-merge'){
+      const rows=action==='manage'&&!matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? [...root.querySelectorAll('.remote-device')]
+          .filter(row=>row.dataset.key===id||row.dataset.key===manage)
+          .map(row=>[row,row.offsetHeight]) : [];
+      for(const [row] of rows){
+        for(const animation of row.getAnimations())if(animation.id==='device-routes')animation.cancel();
+      }
       editing=removing=null;
       manage=action==='manage'&&manage===id?'':id;
       confirm=action==='manage'?null:{grant:button.dataset.grant,source:button.dataset.source};
       if(confirm)focusCancel(ctx,root);else ctx.render();
+      for(const [row,height] of rows){
+        if(!row.isConnected||height===row.offsetHeight)continue;
+        row.animate([{height:height+'px'},{height:row.offsetHeight+'px'}],
+          {id:'device-routes',duration:190,easing:'ease-out'});
+      }
       return;
     }
     if(action==='unbind'||action==='merge'){
@@ -665,12 +667,5 @@ window.NXRemote = (() => {
     return !error;
   }
 
-  function requestExit(ctx){
-    exitPending=true;
-    editing=removing=confirm=null;
-    manage='';
-    focusCancel(ctx,document);
-  }
-
-  return {view, requestExit, settings, inSettings, selectWifi:()=>{mode="wifi";}, fadeOut, enter, tick, leave, handle};
+  return {view, settings, inSettings, selectWifi:()=>{mode="wifi";}, fadeOut, enter, tick, leave, handle};
 })();

@@ -184,10 +184,6 @@ pub trait WebViewHost {
     fn pump(&mut self) -> Result<bool, WebViewError> {
         Ok(false)
     }
-
-    fn pump_with_remote(&mut self, _connected: &dyn Fn() -> bool) -> Result<bool, WebViewError> {
-        self.pump()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,7 +442,7 @@ struct PanelState {
 }
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+    atomic::{AtomicIsize, AtomicU64, Ordering},
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -504,7 +500,6 @@ enum Event {
 #[derive(Default)]
 struct Shared {
     hwnd: AtomicIsize,
-    connected: AtomicBool,
     generation: AtomicU64,
     #[cfg(windows)]
     media: std::sync::Mutex<Option<crate::remote_media_channel::MediaChannels>>,
@@ -587,10 +582,6 @@ fn business_loop(
             if let Ok(mut slot) = events.1.media.try_lock() {
                 *slot = service.panel_media();
             }
-            events
-                .1
-                .connected
-                .store(service.remote_connected(), Ordering::Release);
             if leases.session_ended() {
                 break;
             }
@@ -852,11 +843,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         health: bool,
     ) -> Result<bool, WebViewError> {
         let step = (|| {
-            if !self.host.pump_with_remote(&|| {
-                self.resident
-                    .as_ref()
-                    .is_some_and(|r| r.shared.connected.load(Ordering::Acquire))
-            })? {
+            if !self.host.pump()? {
                 return Ok(false);
             }
             if let Some(live) = &mut self.resident {
@@ -1567,13 +1554,9 @@ impl WebViewHost for DynamicWebView2Host {
     }
     #[cfg(windows)]
     fn pump(&mut self) -> Result<bool, WebViewError> {
-        self.pump_with_remote(&|| false)
-    }
-    #[cfg(windows)]
-    fn pump_with_remote(&mut self, connected: &dyn Fn() -> bool) -> Result<bool, WebViewError> {
         match &mut self.panel {
-            Some(p) => p.pump(connected),
-            None => Ok(self.shell.as_mut().is_some_and(|w| w.update(connected))),
+            Some(p) => p.pump(),
+            None => Ok(self.shell.as_mut().is_some_and(|w| w.update())),
         }
     }
     #[cfg(windows)]
@@ -1806,7 +1789,7 @@ fn private_resident_round_trip() {
                 .unwrap();
             let end = Instant::now() + Duration::from_secs(3);
             while !panel.ping_received(&token) {
-                assert!(Instant::now() < end && panel.pump(&|| false).unwrap());
+                assert!(Instant::now() < end && panel.pump().unwrap());
             }
             panel.window.hide();
             panel.notify_visibility(false).unwrap();
@@ -1823,7 +1806,7 @@ fn private_resident_round_trip() {
             let start = Instant::now();
             while !panel.renderer_visible() {
                 assert!(start.elapsed() < Duration::from_secs(3));
-                assert!(panel.pump(&|| false).unwrap());
+                assert!(panel.pump().unwrap());
             }
             acknowledged = true;
             unsafe {

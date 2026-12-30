@@ -2334,10 +2334,22 @@ impl Service {
         }
     }
 
-    pub(crate) fn remote_connected(&self) -> bool {
-        self.mobile
-            .as_ref()
-            .is_some_and(|m| m.connected(self.mobile_now()))
+    #[cfg(all(test, windows))]
+    pub(crate) fn connect_test_phone(&mut self) -> crate::mobile_http::ChannelAuth {
+        let now = self.mobile_now();
+        let mut mobile = crate::mobile_http::phone_fixture(now);
+        let control = mobile
+            .reserve_channel(
+                crate::mobile_http::Mode::Relay,
+                "slot",
+                "test",
+                "control",
+                now,
+            )
+            .unwrap();
+        assert!(mobile.connected(now));
+        self.mobile = Some(mobile);
+        control
     }
 
     fn mobile_now(&self) -> u64 {

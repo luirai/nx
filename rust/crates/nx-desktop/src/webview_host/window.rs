@@ -151,7 +151,6 @@ enum Action {
     Open,
     Close,
     Stop,
-    ConfirmExit,
     Readd,
     Blur(u64),
     Restyle(bool),
@@ -228,26 +227,44 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     0
 }
 
-fn confirm_remote_exit(action: Option<Action>, connected: &dyn Fn() -> bool) -> Option<Action> {
-    match action {
-        Some(Stop) if connected() => Some(ConfirmExit),
-        other => other,
+#[test]
+fn tray_stop_shuts_down_connected_phone_without_confirmation() {
+    use super::{DynamicWebView2Host, PanelState, Service, WebViewConfig, WebViewRuntime};
+    let mut service = Service::new();
+    let phone = service.connect_test_phone();
+    let leases = service.blur_leases().clone();
+    let mut host = DynamicWebView2Host::new();
+    host.shell = Some(Window::new(leases.clone()).unwrap());
+    let mut runtime = WebViewRuntime::new(host, service);
+    enqueue(Stop);
+    let mut state = PanelState::default();
+    assert!(!runtime
+        .pump_panel(&mut state, &WebViewConfig::default(), false)
+        .unwrap());
+    assert!(!runtime.host().shell.as_ref().unwrap().visible());
+    assert!(leases.native_dialog().is_none());
+    runtime.destroy();
+    assert!(runtime.bridge.as_ref().unwrap().service().is_quitting());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while phone.live() {
+        assert!(Instant::now() < deadline, "phone channel still open");
+        std::thread::yield_now();
     }
 }
 
 #[test]
-fn tray_exit_rechecks_remote_after_menu_closes() {
-    use std::sync::atomic::Ordering;
-    let shared = super::Shared::default();
-    let connected = || shared.connected.load(Ordering::Acquire);
-    assert_eq!(confirm_remote_exit(Some(Stop), &connected), Some(Stop));
-    shared.connected.store(true, Ordering::Release);
-    assert_eq!(
-        confirm_remote_exit(Some(Stop), &connected),
-        Some(ConfirmExit)
-    );
-    assert_eq!(confirm_remote_exit(Some(Close), &connected), Some(Close));
-    assert_eq!(confirm_remote_exit(None, &connected), None);
+fn tray_stop_without_webview_exits_on_first_pump() {
+    use super::{DynamicWebView2Host, WebViewHost};
+    let leases = BlurLeases::default();
+    let mut host = DynamicWebView2Host::with_loader_name("nx-missing-loader-test.dll");
+    host.shell = Some(Window::new(leases.clone()).unwrap());
+    host.missing_runtime = true;
+    host.isolate_panel();
+    assert!(host.shell.as_ref().unwrap().dependency_missing);
+    enqueue(Stop);
+    assert!(!host.pump().unwrap());
+    assert!(leases.native_dialog().is_none());
+    assert!(!host.shell.as_ref().unwrap().visible());
 }
 
 #[test]
@@ -318,18 +335,21 @@ pub(super) struct Window {
     pub rect: Option<shell::Rect>,
     pub dpi: u32,
     pub focus_requested: bool,
-    pub(super) exit_requested: bool,
     pub restyle: bool,
     edges: super::corners::Edges,
     _network_changes: Option<crate::service::NetworkChanges>,
 }
 impl Window {
     pub fn new(blur_leases: BlurLeases) -> Result<Self> {
-        let name = wide(if cfg!(test) {
-            "ChatGPTnxIsolatedTestPanel"
+        let name = if cfg!(test) {
+            // Parallel fixtures register and unregister their own Win32 classes.
+            wide(&format!(
+                "ChatGPTnxIsolatedTestPanel{:?}",
+                std::thread::current().id()
+            ))
         } else {
-            shell::TRAY_WINDOW_CLASS
-        });
+            wide(shell::TRAY_WINDOW_CLASS)
+        };
         ACTIONS.with_borrow_mut(|q| q.clear());
         // SAFETY: class data and terminated names are valid through registration;
         // the owned HWND is destroyed before unregistering its class.
@@ -391,7 +411,6 @@ impl Window {
                 rect: None,
                 dpi: 0,
                 focus_requested: false,
-                exit_requested: false,
                 restyle: false,
                 edges: Default::default(),
                 _network_changes: (!cfg!(test)).then(crate::service::NetworkChanges::register),
@@ -576,7 +595,7 @@ impl Window {
         self.focus.activate(leases);
     }
 
-    pub fn update(&mut self, connected: &dyn Fn() -> bool) -> bool {
+    pub fn update(&mut self) -> bool {
         if !dispatch(true) || self.focus.panel.session_ended() {
             return false;
         }
@@ -603,11 +622,7 @@ impl Window {
             })
         });
         let now = shell::observation_now_ms();
-        match confirm_remote_exit(action, connected) {
-            Some(ConfirmExit) => {
-                self.show();
-                self.exit_requested = true;
-            }
+        match action {
             Some(Stop) if self.focus.panel.begin_exit() => return false,
             Some(Open) => self.show(),
             Some(Toggle(_)) if self.visible() => self.hide(),
@@ -827,7 +842,7 @@ fn slow_switch_does_not_block_tray_hwnd() {
             0
         );
         while window.visible() != expected {
-            assert!(window.update(&|| false));
+            assert!(window.update());
             assert!(
                 start.elapsed() < Duration::from_millis(50),
                 "tray dispatch {:?}",
@@ -847,15 +862,15 @@ fn slow_switch_does_not_block_tray_hwnd() {
         ShowWindow(window.hwnd, 0);
     }
     enqueue(Toggle(None));
-    assert!(window.update(&|| false) && window.visible());
+    assert!(window.update() && window.visible());
     unsafe {
         ShowWindow(window.hwnd, 6);
     }
     enqueue(Open);
-    assert!(window.update(&|| false) && window.visible());
+    assert!(window.update() && window.visible());
     let generation = window.generation();
     enqueue(Open);
-    assert!(window.update(&|| false) && window.visible());
+    assert!(window.update() && window.visible());
     assert!(window.generation() > generation);
     window.hide();
     drop(tx);
