@@ -30,7 +30,8 @@ mod windows;
 use crate::switch_timing::SwitchTiming;
 #[cfg(windows)]
 pub(crate) use windows::{
-    desktop_runtime, desktop_since, pin_standalone_cli, writer_generations, PinnedCli,
+    desktop_runtime, desktop_since, pin_standalone_cli, registered_image, writer_generations,
+    PinnedCli,
 };
 #[cfg(not(windows))]
 pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
@@ -116,9 +117,8 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
     let path = database(home, "thread_history_").ok_or(())?;
     let db = Winsqlite3::system();
     let since = windows::desktop_since().ok_or(())?;
-    let active = db.query(&path, "SELECT thread_id,turn_id,started_at,status FROM thread_turns t WHERE (started_at>=?1 OR started_at IS NULL) AND completed_at IS NULL AND NOT EXISTS
+    let active = db.query(&path, "SELECT thread_id,turn_id,started_at,status FROM thread_turns t WHERE started_at>=?1 AND status='inProgress' AND completed_at IS NULL AND NOT EXISTS
  (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id AND n.rollout_ordinal>t.rollout_ordinal)", &[SqlValue::Integer(since)]).map_err(|_| ())?;
-    let logs = database(home, "logs_").ok_or(())?;
     let mut matched = 0;
     for row in active {
         let (id, turn, start) = (
@@ -145,19 +145,11 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
             matched += 1;
             continue;
         }
-        if orca_submission(&OrcaRead::system(), id, turn) == Some(true) {
-            continue;
-        }
-        if start >= now - 2 {
-            return Ok(false);
-        }
-        let rows = db.query(&logs, "SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1 AND ts>=?2 AND target='codex_core::session::turn'
-        AND instr(feedback_log_body,?3)>0 LIMIT 2", &[text(id), SqlValue::Integer(start), text(&format!("submission.id=\"{turn}\""))]).map_err(|_| ())?;
-        let values = rows
+        if exec::exact_writers(home, id, turn, start, now)
+            .unwrap_or_default()
             .iter()
-            .map(|row| row.string_or("process_uuid", ""))
-            .collect::<Vec<_>>();
-        if !owner(&values, start, windows::independent_cli) {
+            .any(|writer| owner(std::slice::from_ref(writer), start, windows::desktop_writer))
+        {
             return Ok(false);
         }
     }
@@ -458,7 +450,6 @@ pub(crate) fn capture_for_switch(
 pub(crate) struct CaptureAudit {
     events: Vec<(Json, &'static str)>,
     deadline: Option<std::time::Instant>,
-    retry: bool,
     origin: Option<(String, String)>,
     pending: Vec<Json>,
 }
@@ -467,46 +458,53 @@ impl CaptureAudit {
         self.origin = Some((email.to_lowercase(), key.to_owned()));
     }
     fn add(&mut self, id: &str, turn: &str, reason: &'static str) {
-        self.retry |= transient(reason);
         self.events.push((
             Json::object([("thread_id", id.into()), ("turn_id", turn.into())]),
             reason,
         ));
     }
-    pub(crate) fn pending(&mut self, process: &dyn ProcessPort, stop: i64) -> Option<Vec<Json>> {
-        let deadline = Instant::now() + Duration::from_millis(500);
-        for row in &mut self.pending {
-            let start = row.int_at("started_at")?;
-            let generations = process.desktop_writer_generations(
-                row.str_at("thread_id")?,
-                row.str_at("turn_id")?,
-                start,
-                row.str_at("failure_kind") == Some(INTERRUPTED),
-                deadline,
-            );
-            if generations.is_empty() {
-                return None;
-            }
-            row.set(
-                "desktop_generations",
-                Json::Array(
-                    generations
-                        .into_iter()
-                        .map(|(pid, birth)| {
-                            Json::object([
-                                ("pid", Json::Int(i64::from(pid))),
-                                ("birth_ms", Json::Int(birth)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            );
-            row.set("desktop_proof", "pending_owner".into());
-            if row.str_at("failure_kind") == Some(INTERRUPTED) {
-                row.set("stop_at", Json::Int(stop));
-            }
-        }
-        Some(std::mem::take(&mut self.pending))
+    pub(crate) fn pending(&mut self, process: &dyn ProcessPort, stop: i64) -> Vec<Json> {
+        let deadline = self
+            .deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+        std::mem::take(&mut self.pending)
+            .into_iter()
+            .filter_map(|mut row| {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let start = row.int_at("started_at")?;
+                let generations = process.desktop_writer_generations(
+                    row.str_at("thread_id")?,
+                    row.str_at("turn_id")?,
+                    start,
+                    row.str_at("failure_kind") == Some(INTERRUPTED),
+                    deadline,
+                );
+                if generations.is_empty() {
+                    return None;
+                }
+                row.set(
+                    "desktop_generations",
+                    Json::Array(
+                        generations
+                            .into_iter()
+                            .map(|(pid, birth)| {
+                                Json::object([
+                                    ("pid", Json::Int(i64::from(pid))),
+                                    ("birth_ms", Json::Int(birth)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                );
+                row.set("desktop_proof", "pending_owner".into());
+                if row.str_at("failure_kind") == Some(INTERRUPTED) {
+                    row.set("stop_at", Json::Int(stop));
+                }
+                Some(row)
+            })
+            .collect()
     }
     pub(crate) fn commit(
         &self,
@@ -668,8 +666,8 @@ fn external_login_fence(
     since
 }
 
-// One shared budget for all live turns, including discovery and bridge reads.
-// Never carry a positive result across passes: ownership or the latest turn can change.
+// Filesystem and SQLite reads can outlive IPC deadlines. Native readers own
+// their inputs and never publish late results or perform a switch themselves.
 pub(crate) fn manual_capture(
     store: &Store,
     process: &dyn ProcessPort,
@@ -677,76 +675,43 @@ pub(crate) fn manual_capture(
     origin: &str,
     enabled: bool,
     audit: &mut CaptureAudit,
-) -> Option<Vec<Json>> {
-    let budget = std::time::Instant::now() + std::time::Duration::from_millis(2250);
-    let start = clock.monotonic_ms();
-    let mut verified = Vec::new();
-    for at in [0, 250, 750, 1250, 2000] {
-        let delay = u64::saturating_sub(at, clock.monotonic_ms().saturating_sub(start));
-        if delay > 0 {
-            clock.wait_ms(delay);
-        }
-        if std::time::Instant::now() >= budget {
-            break;
-        }
-        audit.retry = false;
-        audit.deadline = Some(budget);
-        audit.events.retain(|(_, reason)| transient(reason));
-        let mut previous = std::mem::take(&mut audit.pending);
-        previous.append(&mut verified);
-        let first_event = audit.events.len();
-        let mut rows = if enabled {
-            capture_audited(true, store, process, clock.now_unix(), origin, audit)
-        } else {
-            Vec::new()
-        };
-        let now = clock.now_unix();
-        previous.extend(rows.iter().cloned());
-        before_stop(store.codex_home(), &mut rows, now);
-        // A read gap is not evidence of completion. Keep only a candidate,
-        // never a prior positive, until latest + exact writer are rechecked.
-        for mut old in previous {
-            let id = old.str_at("thread_id")?;
-            let turn = old.str_at("turn_id")?;
-            let same =
-                |r: &Json| r.str_at("thread_id") == Some(id) && r.str_at("turn_id") == Some(turn);
-            if rows.iter().chain(&audit.pending).any(same)
-                || audit.events[first_event..]
-                    .iter()
-                    .any(|(r, reason)| same(r) && !transient(reason) && *reason != "captured")
-                || process.orca_submission(id, turn) == Some(true)
-                || latest(store.codex_home(), id).is_some_and(|v| !eligible(&old, &v))
-            {
-                continue;
-            }
-            audit.add(id, turn, "latest_unavailable");
-            old.remove("desktop_proof");
-            audit.pending.push(old);
-        }
-        let live = rows
-            .iter()
-            .any(|r| r.str_at("failure_kind") == Some(INTERRUPTED));
-        let ready = if audit.retry {
-            false
-        } else if live {
-            process.can_handoff_desktop(store, now, &rows)
-        } else {
-            process.can_stop_desktop(store.codex_home(), now)
-        };
-        if ready {
-            return Some(rows);
-        }
-        verified = rows;
-        if !enabled
-            || audit
-                .events
-                .iter()
-                .any(|(_, reason)| *reason == "writer_conflict")
-        {
-            break;
-        }
+) -> (Vec<Json>, Vec<Json>) {
+    if !enabled {
+        return Default::default();
     }
-    Some(verified)
+    let deadline = Instant::now() + Duration::from_millis(280);
+    let now = clock.now_unix();
+    let mut state = CaptureAudit {
+        origin: audit.origin.clone(),
+        deadline: Some(deadline),
+        ..Default::default()
+    };
+    let read = move |store: &Store, process: &dyn ProcessPort, origin: &str| {
+        let mut rows = capture_audited(true, store, process, now, origin, &mut state);
+        before_stop(store.codex_home(), &mut rows, now);
+        let pending = state.pending(process, now);
+        (state, rows, pending)
+    };
+    let result = if let Some(reader) = process.capture_reader() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = store.clone();
+        let origin = origin.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("desktop-capture".into())
+            .spawn(move || {
+                let _ = tx.send(read(&store, &*reader, &origin));
+            });
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    } else {
+        Some(read(store, process, origin))
+    };
+    if let Some((state, rows, pending)) = result {
+        *audit = state;
+        (rows, pending)
+    } else {
+        Default::default()
+    }
 }
 
 pub(crate) fn capture_audited(
@@ -809,8 +774,10 @@ pub(crate) fn capture_audited(
     };
     // Classify before any bridge read. An unrelated host must never spend
     // the desktop budget ahead of known desktop candidates.
+    let deadline = audit.deadline;
     let mut candidates = rows
         .iter()
+        .take_while(|_| deadline.is_none_or(|until| Instant::now() < until))
         .filter_map(|r| {
             let id = r.str("thread_id")?;
             let candidate = r.str("turn_id")?;
@@ -830,6 +797,7 @@ pub(crate) fn capture_audited(
     candidates.sort_by_key(|(host, _, _)| *host != Creator::Other);
     candidates
         .into_iter()
+        .take_while(|_| deadline.is_none_or(|until| Instant::now() < until))
         .filter_map(|(host, id, candidate)| {
             let cross_host = host != Creator::Other;
             let Some((turn, status, start, end, quota)) = latest(home, id) else {
@@ -846,7 +814,6 @@ pub(crate) fn capture_audited(
                 audit.add(id, candidate, "turn_changed");
                 return None;
             }
-            let deadline = audit.deadline;
             let running = manual && status == "inProgress" && end == 0 && start <= now;
             // An Orca-created conversation can move to Desktop. Demand a
             // positive live read before letting it consume desktop retries.
@@ -862,26 +829,11 @@ pub(crate) fn capture_audited(
                     )
                     .is_err()
             {
-                // If the probe raced completion, refresh the snapshot once.
-                audit.retry |= deadline.is_some()
-                    && latest(home, id).is_some_and(|v| v.0 == turn && v.1 != "inProgress");
                 return None;
             }
             let mut reject = |reason| {
-                // A CLI-created thread can move to desktop, but only an exact
-                // verified writer can promote it to a desktop candidate.
-                if host == Creator::Cli {
-                    return None;
-                }
                 if cross_host {
-                    // A readable conversation alone does not prove a change of host.
-                    // Allow for a delayed log after a positive live probe, but never
-                    // present an unverified Orca-created cut as a desktop failure.
-                    audit.retry |= running && deadline.is_some() && reason == "writer_missing";
                     return None;
-                }
-                if running && deadline.is_some() {
-                    audit.retry = true;
                 }
                 audit.add(id, &turn, reason);
                 None
@@ -2599,8 +2551,11 @@ pub(crate) mod tests {
             )
         }
 
-        pub(crate) fn independent_cli(pid: u32, start: i64) -> bool {
-            DESKTOP.get().is_none() && windows::independent_cli(pid, start)
+        pub(crate) fn desktop_writer(pid: u32, start: i64) -> bool {
+            DESKTOP.get().map_or_else(
+                || windows::desktop_writer(pid, start),
+                |(owner, since)| pid == owner && start >= since,
+            )
         }
     }
 
@@ -3388,20 +3343,36 @@ pub(crate) mod tests {
             "logs_2.sqlite",
             "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
         );
+        idle_windows::with_desktop(42, 900, || {
+            assert!(idle(&home, 1000));
+            sql(
+                &home,
+                "logs_2.sqlite",
+                &format!(
+                    r#"INSERT INTO logs VALUES('{id}',1000,'codex_core::session::turn','submission.id="{turn}"','pid:43:{id}')"#
+                ),
+            );
+            assert!(idle(&home, 1000));
+            sql(
+                &home,
+                "logs_2.sqlite",
+                &format!("UPDATE logs SET process_uuid='pid:42:{id}'"),
+            );
+            assert!(!idle(&home, 1000));
+            sql(&home, "logs_2.sqlite", "DELETE FROM logs");
+        });
         let desktop = Desktop(std::cell::Cell::new(0));
         let mut audit = CaptureAudit::default();
-        assert!(manual_capture(
+        let (rows, mut pending) = manual_capture(
             &store,
             &desktop,
             &FakeClock::new(1010),
             &origin.digest,
             true,
-            &mut audit
-        )
-        .unwrap()
-        .is_empty());
-        assert!(desktop.0.get() >= 5);
-        let mut pending = audit.pending(&desktop, 1012).unwrap();
+            &mut audit,
+        );
+        assert!(rows.is_empty());
+        assert_eq!(desktop.0.get(), 1);
         assert_eq!(pending.len(), 1);
         let row = pending.pop().unwrap();
         // The original process is gone before its submission log is flushed.
@@ -3516,7 +3487,6 @@ pub(crate) mod tests {
         assert!(
             capture_audited(false, &store, &Desktop, 4601, &origin.digest, &mut audit).is_empty()
         );
-        assert!(audit.retry);
         let mut data = f.open().data.clone();
         audit.commit(&mut data, &[], &fact, 4601., true);
         let event = &data.get("local_decisions").unwrap().as_array().unwrap()[0];
@@ -3530,15 +3500,14 @@ pub(crate) mod tests {
             ),
         );
         write("rotated", "one");
-        let rows = manual_capture(
+        let (rows, _) = manual_capture(
             &store,
             &Desktop,
             &FakeClock::new(4603),
             &origin.digest,
             true,
             &mut audit,
-        )
-        .unwrap();
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].str_at("turn_id"), Some(turn));
         write("other", "two");

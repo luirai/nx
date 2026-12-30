@@ -9,7 +9,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use crate::ports::{Clock, DesktopExitCheck, ProcessPort};
+use crate::ports::{Clock, ProcessPort};
 use crate::vault_store::{secure_private_path, Store};
 use nx_continuation::store::ContinuationStore;
 use nx_continuation::switch::{apply_commit, CommitInput};
@@ -1887,13 +1887,12 @@ pub(crate) fn recover_switch(
         } else {
             None
         };
-        let writers = owner.pin_writers().map_err(|_| cannot_confirm())?;
-        let running = writers.is_some();
-        if let Some(check) = writers {
+        let running = owner.desktop_running().map_err(|_| cannot_confirm())?;
+        if running {
             if !process.can_stop_desktop(store.codex_home(), clock.now_unix()) {
                 return Err(cannot_confirm());
             }
-            owner.stop_writers(check).map_err(|_| cannot_confirm())?;
+            process.stop_desktop().map_err(|_| cannot_confirm())?;
         }
         let repair = || -> Result<(), String> {
             owner.verify_writers_stopped(running)?;
@@ -2167,14 +2166,15 @@ impl<'a> AccountSwitch<'a> {
             self.workspace_for_target(&workspace_path, &target.identity)
                 .map_err(|e| SwitchFailure::new("workspace_not_migratable", e))?;
         }
-        let writers = self.pin_writers().map_err(|_| {
+        let running = self.desktop_running().map_err(|_| {
             SwitchFailure::new("process_probe_failed", "无法确认桌面客户端运行状态")
         })?;
 
-        SwitchTxn::new(self, &live_state, &workspace_path, writers.is_some()).run(
-            SwitchPlan::Credential(request, target.as_ref(), operation_id),
-            writers,
-        )
+        SwitchTxn::new(self, &live_state, &workspace_path, running).run(SwitchPlan::Credential(
+            request,
+            target.as_ref(),
+            operation_id,
+        ))
     }
 
     pub(crate) fn desktop(
@@ -2442,20 +2442,9 @@ impl<'a> AccountSwitch<'a> {
         failure
     }
 
-    fn pin_writers(&self) -> Result<Option<DesktopExitCheck>, String> {
-        self.probe_desktop(|| self.process.pin_desktop_writers())
-    }
-
-    fn stop_writers(&self, check: DesktopExitCheck) -> Result<(), crate::ports::PortError> {
-        self.process.stop_desktop()?;
-        // An exited generation cannot restart. Verify every original handle
-        // before recording writers_stopped, then probe for new roots at publish.
-        check()
-    }
-
     fn stop_for_rollback(&self) -> Result<(), String> {
-        if let Some(check) = self.pin_writers()? {
-            self.stop_writers(check).map_err(|e| e.to_string())?;
+        if self.desktop_running()? {
+            self.process.stop_desktop().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -2609,12 +2598,7 @@ impl<'a> SwitchTxn<'a> {
         .map_err(|e| SwitchFailure::new("journal_failed", e))
     }
 
-    fn run(
-        mut self,
-
-        plan: SwitchPlan,
-        writers: Option<DesktopExitCheck>,
-    ) -> Result<SwitchOutcome, SwitchFailure> {
+    fn run(mut self, plan: SwitchPlan) -> Result<SwitchOutcome, SwitchFailure> {
         let (request, target, operation_id, restore) = match plan {
             SwitchPlan::Credential(r, t, id) => (Some(r), t, Some(id), None),
             SwitchPlan::Projects(update) => (None, None, None, Some(update)),
@@ -2653,8 +2637,8 @@ impl<'a> SwitchTxn<'a> {
             } else {
                 Handoff::default()
             };
-            if let Some(check) = writers {
-                self.stop(check, request, wait)?;
+            if self.running {
+                self.stop(request, wait)?;
             }
             let update = if let Some(r) = request {
                 self.snapshot()?;
@@ -2847,17 +2831,14 @@ impl<'a> SwitchTxn<'a> {
         let mut pending_owners = Vec::new();
         if desktop_was_running {
             if request.kind.user_requested() {
-                desktop_turns = crate::desktop_resume::manual_capture(
+                (desktop_turns, pending_owners) = crate::desktop_resume::manual_capture(
                     host.store,
                     host.process,
                     host.clock,
                     baseline_sha,
                     request.task_continuation,
                     &mut capture_audit,
-                )
-                .ok_or_else(|| {
-                    SwitchFailure::new("desktop_busy", "无法确认桌面任务，已取消切换")
-                })?;
+                );
             }
             let now = host.clock.now_unix();
             if !request.kind.user_requested() {
@@ -2907,24 +2888,19 @@ impl<'a> SwitchTxn<'a> {
                 }
             }
             if let Some(identity) = target_identity.filter(|_| request.task_continuation) {
-                crate::desktop_resume::pending_turn::save(
+                let _ = crate::desktop_resume::pending_turn::save(
                     &host.store.data_dir().join("pending-desktop-turns.json"),
                     &desktop_turns,
                     &switch_identity_hash(identity),
                     now,
-                )
-                .map_err(|_| {
-                    SwitchFailure::new("continuation_store_failed", "pending turns unavailable")
-                })?;
+                );
             }
             if !request.has_budget(host.clock.now_unix()) {
                 return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
             }
-            pending_owners = capture_audit
-                .pending(host.process, host.clock.now_unix())
-                .ok_or_else(|| {
-                    SwitchFailure::new("desktop_busy", "无法确认桌面任务归属，已取消切换")
-                })?;
+            if !request.kind.user_requested() {
+                pending_owners = capture_audit.pending(host.process, host.clock.now_unix());
+            }
         }
         Ok(Handoff {
             trigger: limit_trigger,
@@ -2935,12 +2911,7 @@ impl<'a> SwitchTxn<'a> {
             orca_turns: vec![],
         })
     }
-    fn stop(
-        &mut self,
-        check: DesktopExitCheck,
-        request: Option<&SwitchRequest>,
-        wait: u64,
-    ) -> Result<(), SwitchFailure> {
+    fn stop(&mut self, request: Option<&SwitchRequest>, wait: u64) -> Result<(), SwitchFailure> {
         let host = self.host;
         if let Some(r) = request {
             host.report(SwitchStage::StoppingDesktop);
@@ -2954,7 +2925,7 @@ impl<'a> SwitchTxn<'a> {
                 "桌面端仍有任务运行或无法确认空闲",
             ));
         }
-        if let Err(e) = host.stop_writers(check) {
+        if let Err(e) = host.process.stop_desktop() {
             if let Some(r) = request {
                 r.mark_timing("desktop_stop_failed");
             }
@@ -3644,11 +3615,10 @@ pub fn restore_projects(
     else {
         return Ok(noop());
     };
-    let writers = owner_switch
-        .pin_writers()
+    let running = owner_switch
+        .desktop_running()
         .map_err(|e| fail("process_unavailable", e))?;
-    SwitchTxn::new(&owner_switch, &live, &workspace, writers.is_some())
-        .run(SwitchPlan::Projects(update), writers)
+    SwitchTxn::new(&owner_switch, &live, &workspace, running).run(SwitchPlan::Projects(update))
 }
 
 fn restore_noop_outcome(email: &str, journal_path: PathBuf, live_raw: &[u8]) -> SwitchOutcome {

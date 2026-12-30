@@ -195,7 +195,9 @@ fn pool_factory() -> io::Result<Com> {
         let mut module = null_mut();
         // SAFETY: NUL-terminated name and writable output. Other OS versions
         // may implement this factory in a different module. Never load a DLL.
-        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name.as_ptr(), &mut module) } != 0 {
+        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name.as_ptr(), &mut module) }
+            != 0
+        {
             let _ = PINNED.set(());
         }
     }
@@ -635,22 +637,22 @@ impl CaptureSource for WgcSource {
 mod display;
 pub use display::displays;
 
-pub mod input;
 pub mod controls;
+pub mod input;
 pub mod placement;
 
 mod scene;
 pub(crate) use scene::Rect;
-pub use scene::{EditFocus, WindowCapture, WindowScene, window_capture_protected};
+pub use scene::{window_capture_protected, EditFocus, WindowCapture, WindowScene};
 
 mod encoder;
 pub use encoder::MftEncoder;
 
 mod icons;
-pub mod tray;
 pub mod notifications;
+pub mod tray;
 pub use icons::{
-    RunningArtwork, WindowDetails, application_identity, notification_app_name, window_details,
+    application_identity, notification_app_name, window_details, RunningArtwork, WindowDetails,
 };
 
 mod jpeg;
@@ -845,10 +847,7 @@ mod audit_capture {
             frame.payload.len()
         );
         // SAFETY: resize only the non-activating fixture owned by this thread.
-        assert_ne!(
-            unsafe { MoveWindow(window.0, 32, 32, 480, 320, 1) },
-            0
-        );
+        assert_ne!(unsafe { MoveWindow(window.0, 32, 32, 480, 320, 1) }, 0);
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut reopened = false;
         loop {

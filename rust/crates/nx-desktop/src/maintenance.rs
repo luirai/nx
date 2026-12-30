@@ -303,7 +303,10 @@ mod process {
         pub(crate) fn terminate_matching(&self, pid: u32, expected: &(PathBuf, i64)) -> Result<()> {
             // QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE.
             let target = Self::open_with_access(pid, 0x101001)?;
-            if self.exited(Duration::ZERO)? || &target.identity()? != expected {
+            if self.exited(Duration::ZERO)? {
+                return Ok(());
+            }
+            if &target.identity()? != expected {
                 return Err(std::io::Error::other("process identity changed"));
             }
             // SAFETY: terminate through the same handle whose image and creation time were checked.

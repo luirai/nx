@@ -648,6 +648,7 @@ impl SwitchIo for HookIo {
 
 #[derive(Clone)]
 struct ScriptedProcess {
+    pending_checks: std::cell::Cell<u32>,
     on_probe: Option<Rc<dyn Fn(&str, &str)>>,
     owner_started: i64,
     busy: bool,
@@ -665,6 +666,7 @@ struct ScriptedProcess {
 impl ScriptedProcess {
     fn new(chatgpt_running: bool) -> Self {
         Self {
+            pending_checks: Default::default(),
             owner_started: 1_735_689_900,
             on_probe: None,
             busy: false,
@@ -700,8 +702,16 @@ impl ScriptedProcess {
 }
 
 impl ProcessPort for ScriptedProcess {
-    fn can_handoff_desktop(&self, _: &Store, _: i64, rows: &[Json]) -> bool {
-        self.busy && rows.len() == 1
+    fn desktop_writer_generations(
+        &self,
+        _: &str,
+        _: &str,
+        _: i64,
+        _: bool,
+        _: std::time::Instant,
+    ) -> Vec<(u32, i64)> {
+        self.pending_checks.set(self.pending_checks.get() + 1);
+        vec![]
     }
     fn can_stop_desktop(&self, _: &std::path::Path, _: i64) -> bool {
         !self.busy
@@ -2627,27 +2637,15 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         ) {
             assert!(result.as_ref().unwrap().committed, "{case}");
             assert_eq!(process.inner().stop_calls(), 1, "{case}");
-            if case == "missing_6s" {
-                assert_eq!(stopped_at.get(), Some(2000));
-            }
         }
         let result = result.unwrap();
-        if case.starts_with("late_") || case == "finished_during_probe" {
-            assert_eq!(stopped_at.get(), Some(250));
-        }
+        assert_eq!(stopped_at.get(), Some(0), "{case}");
         let store =
             ContinuationStore::open(fixture.store.data_dir(), clock.now_unix() as f64).unwrap();
         let row = store.data.get_path(&["work", ID]);
         if matches!(
             case,
-            "desktop"
-                | "running"
-                | "relay_running"
-                | "side_running"
-                | "side_quota"
-                | "from_side"
-                | "late_6s"
-                | "late_15s"
+            "desktop" | "running" | "relay_running" | "side_running" | "side_quota" | "from_side"
         ) {
             let row = row.expect("desktop turn was skipped");
             assert_eq!(
@@ -2732,6 +2730,46 @@ fn manual_switch_commits_without_confirmation_when_capture_is_missing() {
     let switched = service.switch_method(&["b@example.com".into()]);
     assert_eq!(switched.bool_at("committed"), Some(true));
     assert_eq!(process.inner().stop_calls(), 1);
+}
+
+#[test]
+fn missing_writer_generation_cannot_veto_manual_relay_or_idle_auto_switch() {
+    const ID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
+    const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
+    for kind in ["manual", "relay", "auto"] {
+        let f = build_fixture("missing-generation", true, false);
+        observe_before_first_switch(&f.store);
+        let home = f.store.codex_home();
+        TestDb::open(&home.join("state_5.sqlite")).exec(&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
+            INSERT INTO threads VALUES('{ID}','Codex Desktop',0,NULL,NULL,NULL,'user','vscode')"));
+        TestDb::open(&home.join("thread_history_1.sqlite")).exec(&format!(r#"CREATE TABLE thread_turns(thread_id,turn_id,started_at,completed_at,error_json,status,rollout_ordinal,root_turn_id);
+            INSERT INTO thread_turns VALUES('{ID}','{TURN}',1735689900,1735689970,'{{"codexErrorInfo":"usageLimitExceeded"}}','failed',1,'{TURN}')"#));
+        TestDb::open(&home.join("logs_2.sqlite"))
+            .exec("CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)");
+        let clock = FakeClock::new(1_735_690_000);
+        let mut process = ScriptedProcess::new(true);
+        process.busy = kind != "auto";
+        let mut request = match kind {
+            "manual" => SwitchRequest::manual("b@example.com"),
+            "relay" => SwitchRequest::relay("b@example.com"),
+            _ => SwitchRequest::auto(
+                "a@example.com",
+                "b@example.com",
+                &f.source_sha,
+                &f.target_file_sha,
+                clock.now_unix() + 60,
+            ),
+        };
+        request.task_continuation = true;
+        let switched = AccountSwitch::new(&f.store, &process, &clock, &HookIo::new())
+            .execute(&request)
+            .unwrap();
+        assert!(switched.committed);
+        assert_eq!(process.pending_checks.get(), 1, "{kind}");
+        assert_eq!(process.inner.stop_calls(), 1);
+        let ledger = ContinuationStore::open(f.store.data_dir(), clock.now_unix() as f64).unwrap();
+        assert!(ledger.data.get_path(&["work", ID]).is_none());
+    }
 }
 
 #[test]

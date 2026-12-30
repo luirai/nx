@@ -1,10 +1,9 @@
 //! Bounded local IPC with the existing packaged desktop. No server launch.
 use super::*;
 use std::{
-    ffi::{c_void, OsString},
+    ffi::c_void,
     fs::{File, OpenOptions},
     os::windows::{
-        ffi::OsStringExt,
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -24,7 +23,6 @@ struct Overlapped {
 extern "system" {
     fn GetNamedPipeServerProcessId(h: Handle, pid: *mut u32) -> i32;
     fn GetPackagePathByFullName(name: *const u16, size: *mut u32, path: *mut u16) -> i32;
-    fn GetSystemWindowsDirectoryW(path: *mut u16, size: u32) -> u32;
     fn CreateEventW(attrs: Handle, manual: i32, state: i32, name: *const u16) -> Handle;
     fn WriteFile(h: Handle, data: *const u8, len: u32, n: *mut u32, op: *mut Overlapped) -> i32;
     fn ReadFile(h: Handle, data: Handle, len: u32, n: *mut u32, op: Handle) -> i32;
@@ -73,11 +71,31 @@ fn packaged_image(_pid: u32, path: PathBuf) -> Option<PathBuf> {
     if let Some(image) = lineage_tests::fixture_image(_pid, &path) {
         return Some(image);
     }
+    registered_image(&path).then_some(path)
+}
+
+pub(crate) fn registered_image(path: &Path) -> bool {
+    registered_root(path).is_some()
+}
+
+fn same_image(path: &Path, expected: &Path) -> bool {
+    path.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
+}
+
+fn registered_root(path: &Path) -> Option<()> {
     let package = path.ancestors().find(|p| {
-        p.file_name()
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| v.starts_with("openai.codex_") && v.ends_with("__2p2nqsd0c76g0"))
+        p.file_name().and_then(|v| v.to_str()).is_some_and(|v| {
+            let v = v.to_ascii_lowercase();
+            v.starts_with("openai.codex_") && v.ends_with("__2p2nqsd0c76g0")
+        })
     })?;
+    if !package
+        .parent()?
+        .file_name()?
+        .eq_ignore_ascii_case("WindowsApps")
+    {
+        return None;
+    }
     let name: Vec<_> = package
         .file_name()?
         .to_str()?
@@ -93,7 +111,7 @@ fn packaged_image(_pid: u32, path: PathBuf) -> Option<PathBuf> {
         return None;
     }
     let root = String::from_utf16(buffer.get(..len as usize - 1)?).ok()?;
-    (package == std::path::Path::new(&root.to_ascii_lowercase())).then_some(path)
+    same_image(package, Path::new(&root)).then_some(())
 }
 
 #[cfg(test)]
@@ -126,11 +144,6 @@ struct CliProcess {
     logon: [u32; 2],
 }
 
-fn cli_process(pid: u32) -> Option<CliProcess> {
-    let handle = local_process_handle(pid)?;
-    cli_identity(&handle)
-}
-
 fn cli_identity(handle: &crate::maintenance::PlatformProcess) -> Option<CliProcess> {
     let (image, birth) = handle.identity().ok()?;
     let image = image.canonicalize().ok()?;
@@ -142,106 +155,91 @@ fn cli_identity(handle: &crate::maintenance::PlatformProcess) -> Option<CliProce
     })
 }
 
-fn windows_directory() -> Option<PathBuf> {
-    let mut path = [0u16; 32768];
-    // SAFETY: the buffer is writable UTF-16 storage for the supplied capacity.
-    let size = unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    if size == 0 || size >= path.len() {
-        return None;
-    }
-    PathBuf::from(OsString::from_wide(&path[..size]))
-        .canonicalize()
-        .ok()
+// Busy detection needs a live local writer, not a responsive IPC bridge.
+pub(super) fn desktop_writer(pid: u32, started: i64) -> bool {
+    writer_in_desktop(
+        pid,
+        started,
+        |pid| {
+            let handle = local_process_handle(pid)?;
+            let (path, born) = handle.identity().ok()?;
+            (!handle.exited(Duration::ZERO).ok()?).then_some((path, born))
+        },
+        crate::ports::win_desktop::parent_pid,
+        registered_image,
+    )
 }
 
-fn same_image(path: &Path, expected: &Path) -> bool {
-    path.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
-}
-
-fn standalone_cli_tree(
-    process: &CliProcess,
-    local_logon: [u32; 2],
-    windows: &Path,
-    parents: impl Iterator<Item = CliProcess>,
+fn writer_in_desktop(
+    mut pid: u32,
+    started: i64,
+    inspect: impl Fn(u32) -> Option<(PathBuf, i64)>,
+    parent: impl Fn(u32) -> Option<u32>,
+    registered: impl Fn(&Path) -> bool,
 ) -> bool {
-    if process.logon != local_logon {
-        return false;
-    }
-    let explorer = windows.join("explorer.exe");
-    let system = windows.join("System32");
-    let cmd = system.join("cmd.exe");
-    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let console = system.join("conhost.exe");
-    let mut child_birth = process.birth;
-    let mut shell_seen = false;
-    for parent in parents.take(24) {
-        if parent.birth >= child_birth || parent.logon != local_logon {
+    let mut child = i64::MAX;
+    for _ in 0..32 {
+        let Some((path, birth)) = inspect(pid) else {
+            return false;
+        };
+        if birth > child || birth / 10_000_000 - 11_644_473_600 > started {
             return false;
         }
-        if same_image(&parent.image, &explorer) {
-            return shell_seen;
+        if registered(&path)
+            && (child == i64::MAX
+                || path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ChatGPT.exe")))
+        {
+            return true;
         }
-        if same_image(&parent.image, &cmd) || same_image(&parent.image, &powershell) {
-            shell_seen = true;
-        } else if !shell_seen || !same_image(&parent.image, &console) {
+        let Some(next) = parent(pid) else {
+            return false;
+        };
+        if next == 0 || next == pid {
             return false;
         }
-        child_birth = parent.birth;
+        child = birth;
+        pid = next;
     }
     false
 }
 
-#[cfg(test)]
 #[test]
-fn standalone_cli_requires_known_shell_images_and_one_logon() {
-    let windows = Path::new(r"C:\Windows");
-    let row = |image: &str, birth, logon| CliProcess {
-        image: image.into(),
-        birth,
-        logon,
+fn busy_requires_live_packaged_writer_or_desktop_ancestor() {
+    let package = PathBuf::from(r"D:\WindowsApps\OpenAI.Codex_1__2p2nqsd0c76g0");
+    let check = |pid, started| {
+        writer_in_desktop(
+            pid,
+            started,
+            |p| {
+                let path = match p {
+                    1 => package.join("ChatGPT.exe"),
+                    2 => package.join("resources/codex.exe"),
+                    3 => PathBuf::from("helper.exe"),
+                    4 => PathBuf::from(r"C:\Users\me\AppData\Roaming\npm\codex.exe"),
+                    5 => PathBuf::from("node.exe"),
+                    6 => PathBuf::from("Orca.exe"),
+                    _ => return None,
+                };
+                Some((path, (11_644_473_600 + 10) * 10_000_000))
+            },
+            |p| match p {
+                3 => Some(1),
+                4 => Some(5),
+                5 => Some(6),
+                _ => None,
+            },
+            |p| p.starts_with(&package),
+        )
     };
-    let logon = [1, 2];
-    let cli = row(r"C:\tools\codex.exe", 300, logon);
-    let shell = || row(r"C:\Windows\System32\cmd.exe", 200, logon);
-    let explorer = || row(r"C:\Windows\explorer.exe", 100, logon);
-    let check =
-        |parents: Vec<CliProcess>| standalone_cli_tree(&cli, logon, windows, parents.into_iter());
-    assert!(check(vec![shell(), explorer()]));
-    assert!(!check(vec![explorer()]));
-    assert!(!check(vec![shell()]));
-    assert!(!check(vec![
-        shell(),
-        row(r"C:\Orca\Orca.exe", 150, logon),
-        explorer()
-    ]));
-    assert!(!check(vec![
-        shell(),
-        row(r"C:\tools\explorer.exe", 100, logon)
-    ]));
-    assert!(!check(vec![
-        row(r"C:\orca\cmd.exe", 200, logon),
-        explorer()
-    ]));
-    assert!(!check(vec![
-        row(r"C:\Windows\System32\cmd.exe", 200, [1, 3]),
-        explorer()
-    ]));
-    assert!(!check(vec![
-        row(r"C:\Windows\System32\cmd.exe", 301, logon),
-        explorer()
-    ]));
-    assert!(!standalone_cli_tree(
-        &cli,
-        [2, 1],
-        windows,
-        [shell(), explorer()].into_iter()
-    ));
-}
-
-fn standalone_cli(pid: u32, started: i64) -> Option<(CliProcess, i64)> {
-    let pinned = pin_standalone_cli(pid)?;
-    let birth = pinned.identity.birth / 10_000 - 11_644_473_600_000;
-    (birth < started.checked_mul(1000)?).then_some((pinned.identity, birth))
+    for pid in 1..=3 {
+        assert!(check(pid, 10));
+        assert!(!check(pid, 9));
+    }
+    for pid in 4..=7 {
+        assert!(!check(pid, 10));
+    }
 }
 
 #[derive(Debug)]
@@ -286,13 +284,8 @@ pub(crate) fn pin_standalone_cli(pid: u32) -> Option<PinnedCli> {
     {
         return None;
     }
-    let logon = local_process_handle(std::process::id())?.logon_id().ok()?;
-    let mut child = pid;
-    let parents = std::iter::from_fn(|| {
-        child = crate::ports::win_desktop::parent_pid(child)?;
-        cli_process(child)
-    });
-    if !standalone_cli_tree(&process, logon, &windows_directory()?, parents) {
+    // CLI capture separately checks exact submission, creator, account and Orca ownership.
+    if process.logon != local_logon()? {
         return None;
     }
     Some(PinnedCli {
@@ -426,17 +419,11 @@ pub(crate) fn desktop_since() -> Option<i64> {
             continue;
         };
         let born = server.birth();
-        if !server.image.ends_with("chatgpt.exe") {
-            continue;
-        }
         oldest = oldest.min(born / 1000);
     }
     (oldest != i64::MAX).then_some(oldest)
 }
 
-pub(super) fn independent_cli(pid: u32, started: i64) -> bool {
-    standalone_cli(pid, started).is_some()
-}
 impl<'a> Pipe<'a> {
     fn generations(&self, pids: impl Iterator<Item = u32>, started: i64) -> Vec<(u32, i64)> {
         pids.filter_map(|pid| {

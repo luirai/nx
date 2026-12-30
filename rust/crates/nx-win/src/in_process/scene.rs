@@ -230,7 +230,9 @@ type Geometry = (WindowId, i32, i32, isize, u32);
 fn geometry(scene: &WindowScene) -> Geometry {
     let layer = &scene.base;
     let r = layer.rect;
-    let (monitor, dpi) = if layer.id.is_display() { (0, 0) } else {
+    let (monitor, dpi) = if layer.id.is_display() {
+        (0, 0)
+    } else {
         super::controls::output(layer.id.hwnd)
     };
     (layer.id, r.right - r.left, r.bottom - r.top, monitor, dpi)
@@ -238,7 +240,10 @@ fn geometry(scene: &WindowScene) -> Geometry {
 
 fn encode_size(w: usize, h: usize) -> (usize, usize) {
     let ratio = (3840.0 / w as f64).min(2160.0 / h as f64).min(1.0);
-    ((w as f64 * ratio).round() as usize, (h as f64 * ratio).round() as usize)
+    (
+        (w as f64 * ratio).round() as usize,
+        (h as f64 * ratio).round() as usize,
+    )
 }
 
 #[test]
@@ -306,7 +311,8 @@ impl WindowCapture {
                         Ok(stream) => stream,
                         Err(error) => {
                             old.extend(streams);
-                            self.parked_root = old.into_iter().find(|stream| stream.id == self.root);
+                            self.parked_root =
+                                old.into_iter().find(|stream| stream.id == self.root);
                             return Err(error);
                         }
                     }
@@ -388,7 +394,10 @@ impl CaptureSource for WindowCapture {
             if self.changed.is_none_or(|(last, _)| last != observed) {
                 self.changed = Some((observed, std::time::Instant::now()));
             }
-            if self.changed.is_some_and(|(_, at)| at.elapsed().as_millis() >= 120) {
+            if self
+                .changed
+                .is_some_and(|(_, at)| at.elapsed().as_millis() >= 120)
+            {
                 return Err(ErrorKind::Interrupted.into());
             }
             return Err(ErrorKind::WouldBlock.into());
@@ -397,8 +406,11 @@ impl CaptureSource for WindowCapture {
         let sample = self.sample(&layout, rev, seq);
         if sample.is_ok() {
             self.waiting = None;
-        } else if sample.as_ref().is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
-            && (before.is_none() || before.as_ref() != Some(&layout) || self.waiting.is_some()) {
+        } else if sample
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+            && (before.is_none() || before.as_ref() != Some(&layout) || self.waiting.is_some())
+        {
             let start = self.waiting.get_or_insert_with(std::time::Instant::now);
             if start.elapsed().as_secs() >= 1 {
                 return Err(ErrorKind::Interrupted.into());
@@ -443,13 +455,23 @@ impl CaptureSource for WindowCapture {
         }
         // The input scene retains the signed physical bounds. Only the encoded
         // pixels shrink, so normalized pointer positions map to the original HWND.
-        sample.map_err(|e| transient(self.root, e)).and_then(|frame| {
-            let (width, height) = encode_size(frame.width, frame.height);
-            if (width, height) == (frame.width, frame.height) { return Ok(frame); }
-            if width < 16 || height < 16 { return Err(ErrorKind::Unsupported.into()); }
-            Ok(Surface { width, height, bgra: super::scaled_pixels(&frame, width, height),
-                sample_us: frame.sample_us })
-        })
+        sample
+            .map_err(|e| transient(self.root, e))
+            .and_then(|frame| {
+                let (width, height) = encode_size(frame.width, frame.height);
+                if (width, height) == (frame.width, frame.height) {
+                    return Ok(frame);
+                }
+                if width < 16 || height < 16 {
+                    return Err(ErrorKind::Unsupported.into());
+                }
+                Ok(Surface {
+                    width,
+                    height,
+                    bgra: super::scaled_pixels(&frame, width, height),
+                    sample_us: frame.sample_us,
+                })
+            })
     }
 }
 
@@ -478,11 +500,25 @@ pub use native::focus::EditFocus;
 mod tests {
     #[test]
     fn oversized_capture_has_a_distinct_reason() {
-        for (right,bottom) in [(8193,100),(100,8193),(4096,4097)] {
-            let error = Rect { left:0, top:0, right, bottom }.size().unwrap_err();
+        for (right, bottom) in [(8193, 100), (100, 8193), (4096, 4097)] {
+            let error = Rect {
+                left: 0,
+                top: 0,
+                right,
+                bottom,
+            }
+            .size()
+            .unwrap_err();
             assert_eq!(error.to_string(), "window_too_large");
         }
-        assert!(Rect {left:0,top:0,right:4096,bottom:4096}.size().is_ok());
+        assert!(Rect {
+            left: 0,
+            top: 0,
+            right: 4096,
+            bottom: 4096
+        }
+        .size()
+        .is_ok());
     }
 
     use super::*;

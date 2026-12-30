@@ -196,13 +196,7 @@ pub fn resize_guarded(
         }
         if expected != old
             && unchanged(expected)
-            && fit(
-                old,
-                work,
-                info,
-                old.right - old.left,
-                old.bottom - old.top,
-            ) == Some(old)
+            && fit(old, work, info, old.right - old.left, old.bottom - old.top) == Some(old)
         {
             apply(old);
         }

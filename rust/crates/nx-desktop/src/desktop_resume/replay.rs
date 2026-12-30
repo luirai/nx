@@ -2048,9 +2048,6 @@ fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
             assert_eq!(writer, Some(self.1.writer));
             self.1.live_turn(&self.0, id, turn, started, deadline)
         }
-        fn can_handoff_desktop(&self, _: &Store, _: i64, rows: &[Json]) -> bool {
-            rows.len() == 1
-        }
         fn chatgpt_running(&self) -> Result<bool, PortError> {
             Ok(true)
         }
@@ -2113,7 +2110,6 @@ fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
         assert!(
             decision::skipped_reasons(&data, &fact.operation_id, &Default::default()).is_empty()
         );
-        assert!(!audit.retry);
         assert_eq!(audit.events.len(), 1);
         sql(
             &home,
@@ -2124,8 +2120,7 @@ fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
             ),
         );
         let clock = crate::ports::FakeClock::new(BASE);
-        let rows =
-            manual_capture(&store, &routed, &clock, &origin.digest, true, &mut audit).unwrap();
+        let (rows, _) = manual_capture(&store, &routed, &clock, &origin.digest, true, &mut audit);
         assert_eq!(rows.len(), 1);
         assert_eq!(audit.events.len(), 1);
         assert_eq!(crate::ports::Clock::monotonic_ms(&clock), 0);
@@ -2176,7 +2171,6 @@ fn cli_capture(manual: bool, pid: Option<u32>) {
     };
     let rows = capture_audited(manual, &store, &Desktop, BASE, &origin.digest, &mut audit);
     assert_eq!(rows.len(), usize::from(pid == Some(42)));
-    assert!(!audit.retry);
     assert_eq!(audit.events.len(), rows.len(), "{:?}", audit.events);
 }
 #[test]

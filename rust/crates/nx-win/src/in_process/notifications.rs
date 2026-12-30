@@ -1,6 +1,6 @@
 //! Compatibility polling for hosts on which the already-authorized WinRT
 //! listener is available. The caller never accesses notification visuals.
-use super::{Com, Guid, Hr, Raw, check, guid};
+use super::{check, guid, Com, Guid, Hr, Raw};
 use std::{
     io::{self, ErrorKind},
     ptr::null_mut,

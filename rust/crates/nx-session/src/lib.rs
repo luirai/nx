@@ -151,7 +151,12 @@ impl Session {
 
     /// The in-process host has verified this exact painted scene against the
     /// current capture and foreground. No wire message can set this proof.
-    pub fn accept_verified_paint(&mut self, i: Input, now: u64, paint: Proof) -> Result<(), Denied> {
+    pub fn accept_verified_paint(
+        &mut self,
+        i: Input,
+        now: u64,
+        paint: Proof,
+    ) -> Result<(), Denied> {
         self.check_input(i, now, Some(paint))
     }
 

@@ -8,7 +8,7 @@ use nx_continuation::{
 use nx_desktop::{
     account_switch::{AccountSwitch, StoreSwitchIo, SwitchRequest},
     login::{CancelFlag, CandidateVerifier, LoginEngine},
-    ports::{DesktopExitCheck, FakeClock, FakeProcess, PortError, ProcessPort},
+    ports::{FakeClock, FakeProcess, PortError, ProcessPort},
     vault_store::Store,
 };
 use nx_vault::{credential::credential_facts, json::Json};
@@ -76,17 +76,9 @@ fn ultra_cut1_probe_or_stop_failure_blocks_publication_only_before_commit() {
         fn chatgpt_running(&self) -> Result<bool, PortError> {
             Ok(!self.0.get())
         }
-        fn pin_desktop_writers(&self) -> Result<Option<DesktopExitCheck>, PortError> {
-            let stopped = self.0.clone();
-            assert!(!stopped.get());
-            Ok(Some(Box::new(move || {
-                assert!(stopped.get());
-                Err(PortError::Timeout) // The original child is still alive.
-            })))
-        }
         fn stop_desktop(&self) -> Result<(), PortError> {
             self.0.set(true);
-            Ok(())
+            Err(PortError::Timeout)
         }
     }
     let orphan = Orphan(Default::default());
@@ -332,9 +324,6 @@ impl ProcessPort for Desktop<'_> {
         assert!(!self.stopped.get());
         vec![(42, 1_699_999_980_000)]
     }
-    fn can_handoff_desktop(&self, _: &Store, _: i64, rows: &[Json]) -> bool {
-        rows.len() == 1
-    }
     fn desktop_turn_owner(&self, pid: u32, _: i64, thread: &str, turn: &str) -> bool {
         (pid, thread, turn) == (42, THREAD, TURN)
     }
@@ -349,26 +338,14 @@ impl ProcessPort for Desktop<'_> {
         assert_eq!((thread, turn), (THREAD, TURN));
         self.probes.set(self.probes.get() + 1);
         if self.lag == "writer_missing" && writer.is_none() {
-            if self.probes.get() == 2 {
-                self.log_writer();
-            }
             return Ok(());
         }
         assert_eq!(writer, Some(42));
-        if matches!(self.lag, "response_shape" | "unknown_read") && self.probes.get() < 5 {
-            return Err("owner_unverified");
-        }
-        if self.lag == "persistent" {
-            return Err("owner_unverified");
-        }
-        if self.probes.get() == 1 || self.probes.get() == 5 {
-            return Err(self.lag);
-        }
-        Ok(())
+        Err(self.lag)
     }
 }
 
-fn retry_capture(lag: &'static str) {
+fn single_capture(lag: &'static str) {
     let f = Fixture::new();
     let home = f.1.codex_home();
     sql(home, "state_5.sqlite",&format!("CREATE TABLE threads(id,originator,archived,attached_thread_parent_id,agent_role,agent_nickname,thread_source,source);
@@ -390,23 +367,11 @@ fn retry_capture(lag: &'static str) {
         desktop.log_writer();
     }
     let fact = f.switch(&desktop);
-    assert!(desktop.probes.get() >= 2);
+    assert_eq!(desktop.probes.get(), 1);
     let ledger = ContinuationStore::open(f.1.data_dir(), fact.switch_at).unwrap();
     let row = ledger.data.get_path(&["work", THREAD]).unwrap();
-    let persistent = matches!(lag, "persistent" | "response_shape" | "unknown_read");
-    if persistent {
-        assert_eq!(desktop.probes.get(), 5);
-    }
-    let lag = if persistent { "owner_unverified" } else { lag };
     assert_eq!(row.str_at("state"), Some("queued"));
-    assert_eq!(
-        row.str_at("desktop_proof"),
-        Some(if persistent {
-            "pending_owner"
-        } else {
-            "submission_process_v1"
-        })
-    );
+    assert_eq!(row.str_at("desktop_proof"), Some("pending_owner"));
     assert_eq!(row.str_at("turn_id"), Some(TURN));
     assert_eq!(row.str_at("operation_id"), Some(fact.operation_id.as_str()));
     let events = ledger
@@ -415,6 +380,11 @@ fn retry_capture(lag: &'static str) {
         .unwrap()
         .as_array()
         .unwrap();
+    let lag = if lag == "unknown_read" {
+        "latest_unavailable"
+    } else {
+        lag
+    };
     assert!(events
         .iter()
         .any(|e| e.str_at("reason") == Some(lag) && e.str_at("result") == Some("pending_verify")));
@@ -425,8 +395,8 @@ fn retry_capture(lag: &'static str) {
 
 #[test]
 fn r3_final_read_error_keeps_unverified_owner() {
-    retry_capture("response_shape");
-    retry_capture("unknown_read");
+    single_capture("response_shape");
+    single_capture("unknown_read");
 }
 
 #[test]
@@ -524,16 +494,14 @@ fn preserved_mtime_after_failure(publish_a: bool) {
 }
 
 #[test]
-fn ultra_cut1_delayed_writer_and_unverified_owner_are_retried() {
-    retry_capture("writer_missing");
-    retry_capture("owner_unverified");
-    retry_capture("persistent");
+fn ultra_cut1_delayed_writer_and_unverified_owner_do_not_delay_switch() {
+    single_capture("writer_missing");
+    single_capture("owner_unverified");
+    single_capture("timeout");
 }
 
-// The Windows lineage test exercises real two-pipe discovery. At the switch
-// boundary ambiguity must retry with the same thread, turn and writer.
 #[test]
-fn ultra_cut1_multiple_candidates_retries_the_exact_writer_and_turn() {
-    retry_capture("multiple_candidates");
-    retry_capture("ambiguous_writer");
+fn ultra_cut1_multiple_candidates_defer_verification() {
+    single_capture("multiple_candidates");
+    single_capture("ambiguous_writer");
 }
