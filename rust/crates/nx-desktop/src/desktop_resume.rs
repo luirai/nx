@@ -1624,19 +1624,19 @@ fn check_state(
         .get("status")
         .and_then(|s| s.str_at("type"))
         .ok_or("response_shape")?;
-    if thread.str_at("id").ok_or("response_shape")? != id
-        || thread.str_at("kind").ok_or("response_shape")? != "codex"
+    let incomplete = if state == "notLoaded" {
+        "desktop_not_ready"
+    } else {
+        "response_shape"
+    };
+    if thread.str_at("id").ok_or(incomplete)? != id
+        || thread.str_at("kind").ok_or(incomplete)? != "codex"
         || thread
             .get("hostId")
             .is_some_and(|host| host.as_str() != Some("local"))
     {
         return Err("target_mismatch");
     }
-    let incomplete = if state == "notLoaded" {
-        "desktop_not_ready"
-    } else {
-        "response_shape"
-    };
     let Some([last]) = doc.get("turns").and_then(Json::as_array) else {
         return Err(incomplete);
     };
@@ -2111,7 +2111,7 @@ impl Review<'_> {
         };
         let until = self.deadline()?;
         let started = Instant::now();
-        let checked = self.clock.monotonic_ms();
+        let mut checked = self.clock.monotonic_ms();
         let selected = select_target(pipes, &source, id, turn, check, until);
         let runtime = selected.map(|i| pipes[i].generation()).unwrap_or_default();
         let runtime = runtime.as_str();
@@ -2177,10 +2177,12 @@ impl Review<'_> {
                 return Err(skip("expired"));
             }
             // A stalled journal write can outlive the target probe's freshness budget.
-            if self.clock.monotonic_ms().saturating_sub(checked) >= 500 {
+            let fresh = |since| self.clock.monotonic_ms().saturating_sub(since) < 500;
+            if !fresh(checked) {
                 let started = Instant::now();
                 let until = self.deadline()?;
                 pipe.set_deadline(until);
+                checked = self.clock.monotonic_ms();
                 let result = check_state(pipe, &source, id, turn, check);
                 self.trace(
                     row,
@@ -2224,7 +2226,12 @@ impl Review<'_> {
             if !live(at) {
                 return Err(skip("expired"));
             }
-            Ok((at, self.deadline()?))
+            let until = self.deadline()?;
+            // Never do bridge I/O under the locks. A stale local check needs a fresh poll.
+            if mode == SendMode::LocalChecks && !fresh(checked) {
+                return Err(wait("desktop_read_timeout"));
+            }
+            Ok((at, until))
         };
         let (at, until) = match final_check() {
             Ok(at) => at,

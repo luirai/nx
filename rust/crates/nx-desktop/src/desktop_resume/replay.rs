@@ -51,6 +51,16 @@ struct RaceClock<'a> {
 }
 impl crate::ports::Clock for RaceClock<'_> {
     fn now_unix(&self) -> i64 {
+        if self.mode == "after_begin_lock" {
+            // ERROR_SHARING_VIOLATION marks the transaction under both real locks.
+            if File::open(self.folder.join("state.mobile-settings.lock"))
+                .is_err_and(|e| e.raw_os_error() == Some(32))
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                self.clock.wait_ms(500);
+            }
+            return self.clock.now_unix();
+        }
         if self.mode.starts_with("after_begin_") && !self.fired.load(Ordering::SeqCst) {
             let bytes = fs::read(self.folder.join("continuation.json")).unwrap();
             let data = Json::parse_bytes(&bytes).unwrap();
@@ -181,7 +191,13 @@ impl Bridge for Pipe<'_> {
                 } else {
                     "failed"
                 };
-                let state = if self.turn == B && self.mode == "later_busy" {
+                let missing = self
+                    .mode
+                    .strip_prefix("later_missing_thread_")
+                    .filter(|_| self.turn == B);
+                let state = if missing.is_some() {
+                    "notLoaded"
+                } else if self.turn == B && self.mode == "later_busy" {
                     "active"
                 } else {
                     "idle"
@@ -191,7 +207,11 @@ impl Bridge for Pipe<'_> {
                 } else {
                     self.turn
                 };
-                Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"{state}"}}}},"turns":[{{"id":"{last}","status":"{status}"}}]}}"#)).unwrap()
+                let mut reply = Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"{state}"}}}},"turns":[{{"id":"{last}","status":"{status}"}}]}}"#)).unwrap();
+                if let Some(field) = missing {
+                    reply.get_mut("thread").unwrap().remove(field);
+                }
+                reply
             }
             "send_message_to_thread" => {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1147,6 +1167,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     }
     let mut at = end + 9;
     if stale
+        || mode.starts_with("later_missing_thread_")
         || matches!(
             mode,
             "later_busy" | "later_newer" | "later_input" | "later_orca" | "later_missing_offset"
@@ -1188,6 +1209,12 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             if !stale {
                 assert_eq!(deadline, 0, "{mode}");
                 assert_eq!(open().work_rows()[0].str_at("state"), Some("retired"));
+                if mode.starts_with("later_missing_thread_") {
+                    assert_eq!(
+                        open().work_rows()[0].str_at("reason"),
+                        Some("desktop_not_ready")
+                    );
+                }
             }
         }
         return;
@@ -1367,6 +1394,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         "after_begin_expired" => Some("expired"),
         "after_begin_changed" => Some("turn_changed"),
         "after_begin_input" => Some("rollout_changed"),
+        "after_begin_lock" => Some("desktop_read_timeout"),
         "host_cas" => Some("admission_unknown"),
         "numeric_required" => Some("required_expected_turn_id_not_string"),
         "unsupported" => Some("send_parameters_unavailable"),
@@ -1555,7 +1583,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                         .find(|a| a.action().cut.old_turn == B)
                         .unwrap()
                         .state(),
-                    State::Cancelled
+                    if mode == "after_begin_lock" {
+                        State::Ready
+                    } else {
+                        State::Cancelled
+                    }
                 );
             }
         } else {
@@ -1823,6 +1855,21 @@ fn diagnostics_are_bounded_and_do_not_copy_sensitive_fields() {
     assert!(!encoded.contains(secret) && !encoded.contains(ID));
 }
 
+#[test]
+fn stale_local_probe_under_final_locks_never_sends() {
+    replay_hosts(
+        false,
+        "after_begin_lock",
+        Schema::Installed,
+        Schema::Installed,
+    );
+}
+#[test]
+fn not_loaded_missing_thread_identity_retires_on_first_poll() {
+    for mode in ["later_missing_thread_id", "later_missing_thread_kind"] {
+        replay_hosts(false, mode, Schema::Installed, Schema::Installed);
+    }
+}
 #[test]
 fn dispatching_rechecks_expiry() {
     replay(false, "after_begin_expired")
