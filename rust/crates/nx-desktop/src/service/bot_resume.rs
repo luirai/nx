@@ -99,13 +99,7 @@ impl OrcaCliRunner for GuardedCli {
         // the continuation ledger lock over CLI or filesystem calls.
         let _lock = nx_vault::exclusive_store_lock(self.store.snapshots_dir())
             .map_err(|_| Self::stopped())?;
-        let _settings = nx_vault::exclusive_file_lock(
-            &self
-                .store
-                .state_path()
-                .with_extension("mobile-settings.lock"),
-        )
-        .map_err(|_| Self::stopped())?;
+        let _settings = self.store.lock_state().map_err(|_| Self::stopped())?;
         let facts = nx_vault::credential::credential_facts(self.store.auth_path())
             .ok_or_else(Self::stopped)?;
         let settings = read_settings(&self.store).ok_or_else(Self::stopped)?;
@@ -127,9 +121,7 @@ impl OrcaCliRunner for GuardedCli {
 }
 
 pub(crate) fn read_settings(store: &Store) -> Option<Json> {
-    let path = store.state_path();
-    nx_vault::atomic::assert_safe_path(&path).ok()?;
-    let doc = Json::parse_bytes(&std::fs::read(&path).ok()?).ok()?;
+    let doc = store.raw_state().ok()?;
     let raw = doc.get("settings")?;
     raw.as_object()?;
     if raw

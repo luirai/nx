@@ -140,7 +140,7 @@ impl Service {
                 n.queue.pop_front();
             } else if notify(message) {
                 if let (Some(store), Some((key, expiry))) = (&self.store, reminder) {
-                    let _ = super::operations::update_state(store, |state| {
+                    let _ = store.update_state(|state| {
                         let mut notices = state
                             .get("reset_expiry_notices")
                             .filter(|x| x.as_object().is_some())

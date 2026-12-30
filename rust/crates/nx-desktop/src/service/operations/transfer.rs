@@ -109,7 +109,7 @@ impl Service {
         kind: &str,
         name: &str,
     ) -> Result<Vec<std::path::PathBuf>> {
-        let _blur = self.blur_leases.native_dialog().ok_or("正在退出")?;
+        let _blur = self.blur_leases().native_dialog().ok_or("正在退出")?;
         self.ports
             .process
             .choose_paths(kind, name)

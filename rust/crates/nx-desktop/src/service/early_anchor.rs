@@ -362,17 +362,18 @@ mod tests {
         }
 
         fn enable(&self) {
-            super::super::operations::update_state(&self.store, |state| {
-                state.set(
-                    "settings",
-                    Json::object([
-                        ("early_anchor", true.into()),
-                        ("early_anchor_accounts", Json::Array(vec![STANDBY.into()])),
-                    ]),
-                );
-                Ok(())
-            })
-            .unwrap();
+            self.store
+                .update_state(|state| {
+                    state.set(
+                        "settings",
+                        Json::object([
+                            ("early_anchor", true.into()),
+                            ("early_anchor_accounts", Json::Array(vec![STANDBY.into()])),
+                        ]),
+                    );
+                    Ok(())
+                })
+                .unwrap();
         }
 
         fn status(&self) -> String {

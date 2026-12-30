@@ -6,11 +6,16 @@ async function check(name,run){await run();results.push({name,passed:true});}
 function fixture(initial={a:false,b:false}){const state={...initial},writes=[],errors=[],renders=[];let settled=0;const writer=context.window.NXPreferences.create({read:k=>state[k],project:(k,v,target=state)=>target[k]=v,write:(k,v)=>new Promise((resolve,reject)=>writes.push({k,v,resolve,reject})),changed:()=>renders.push({...state}),failed:e=>errors.push(e.message??e.error),settled:()=>settled++});return {state,writes,errors,renders,writer,get settled(){return settled}};}
 (async()=>{
  await check('demo/material-and-invalid-patches',async()=>{
-   const window={NX_CONFIG:{},NXDemoQR:{reset(){}},NX_PREVIEW_QUERY:''};
+   const source=fs.readFileSync(path.join(__dirname,'../rust/crates/nx-vault/src/settings.rs'),'utf8');
+   const settings=JSON.parse(source.split('const PANEL_SCHEMA: &str = r#"')[1].split('"#;')[0]);
+   const window={NX_CONFIG:{settings},NXDemoQR:{reset(){}},NX_PREVIEW_QUERY:''};
    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/ui/demo.js'),'utf8'),{window,URLSearchParams});
    const save=patch=>window.NXDemo.call('set_preferences',patch);
+   assert.equal((await save(settings.preferences)).ok,true);
    assert.equal((await save({window_material:'solid'})).ok,true);
-   for(const patch of [{window_material:'mist'},{window_material:'glass',unknown:true},{auto_relay_excluded:[]},{notify_low:1},{query_timeout:0},{resume_message:' message '},null]){
+   assert.equal((await window.NXDemo.call('unimplemented')).ok,false);
+   assert.equal((await window.NXDemo.call('set_early_anchor_account','work-01@example.com',1)).ok,false);
+   for(const patch of [{window_material:'mist'},{window_material:'glass',unknown:true},{auto_relay_excluded:[]},{notify_low:1},{query_timeout:0},{query_timeout:181},{resume_source_thread_id:''},{resume_message:'x'.repeat(201)},{resume_message:' message '},null]){
      assert.equal((await save(patch)).ok,false);
      assert.equal(window.NXDemo.state().settings.window_material,'solid');
    }

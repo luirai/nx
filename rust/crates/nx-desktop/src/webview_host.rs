@@ -135,10 +135,6 @@ pub trait WebViewHost {
     }
     fn set_blur_leases(&mut self, _leases: BlurLeases) {}
 
-    fn panel_visible(&self) -> Option<bool> {
-        None
-    }
-
     fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
         None
     }
@@ -460,7 +456,6 @@ enum Command {
     #[cfg(windows)]
     Ready,
     Request(IncomingWebMessage, u64),
-    Visibility(bool),
     Navigate,
     #[cfg(windows)]
     Environment(Option<bool>, bool),
@@ -505,7 +500,6 @@ struct Shared {
     hwnd: AtomicIsize,
     connected: AtomicBool,
     generation: AtomicU64,
-    display: AtomicU64,
     #[cfg(windows)]
     media: std::sync::Mutex<Option<crate::remote_media_channel::MediaChannels>>,
 }
@@ -532,7 +526,6 @@ struct Resident {
     events: mpsc::Receiver<Event>,
     shared: Arc<Shared>,
     setup: Option<Json>,
-    visible: Option<bool>,
     in_flight: usize,
 }
 
@@ -615,9 +608,6 @@ fn business_loop(
             }
             #[cfg(windows)]
             Ok(Command::Ready) => bridge.service().register_installation(),
-            Ok(Command::Visibility(visible)) => {
-                bridge.service_mut().set_panel_focus_visible(visible)
-            }
             Ok(Command::Navigate) => {
                 bridge.begin_navigation();
             }
@@ -638,7 +628,7 @@ fn business_loop(
                     .as_ref()
                     .and_then(|v| v.str_at("method"))
                     .unwrap_or_default();
-                let stale = display != events.1.display.load(Ordering::Acquire);
+                let stale = display != leases.generation();
                 let response = match payload.as_ref() {
                     Some(v) if stale && matches!(method, "hide" | "set_panel_focus_guard") => {
                         Json::object([
@@ -680,18 +670,9 @@ impl Resident {
         generation: u64,
         degraded: bool,
     ) -> Result<bool, WebViewError> {
-        let display = host.display_generation();
-        self.shared.display.store(display, Ordering::Release);
         self.shared
             .hwnd
             .store(host.wake_window(), Ordering::Release);
-        let visible = host.panel_visible();
-        if self.visible != visible {
-            self.visible = visible;
-            let _ = self
-                .commands
-                .send(Command::Visibility(self.visible.unwrap_or(false)));
-        }
         #[cfg(windows)]
         {
             let (power, opened) = window::quota_environment();
@@ -759,13 +740,6 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         self.deliver_mode(false)
     }
     fn deliver_mode(&mut self, health: bool) -> Result<(), WebViewError> {
-        if let Some(visible) = self.host.panel_visible() {
-            self.bridge
-                .as_mut()
-                .unwrap()
-                .service_mut()
-                .set_panel_focus_visible(visible);
-        }
         for _ in 0..32 {
             let Some((request, _)) = self.host.take_message() else {
                 break;
@@ -842,11 +816,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         state.degraded = true;
         state.missing = self.host.dependency_missing();
         state.handshake = None;
-        if let Some(live) = &mut self.resident {
-            let _ = live.commands.send(Command::Visibility(false));
-            live.visible = Some(false);
-        } else if let Some(bridge) = &mut self.bridge {
-            bridge.service_mut().set_panel_focus_visible(false);
+        if let Some(bridge) = &mut self.bridge {
             bridge.service_mut().set_switch_notice_sink(None);
         }
         self.pending_promises.clear();
@@ -991,7 +961,6 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 events,
                 shared,
                 setup,
-                visible: None,
                 in_flight: 0,
             });
             let outcome = (|| {
@@ -1355,7 +1324,7 @@ pub struct DynamicWebView2Host {
     #[cfg(windows)]
     shell: Option<window::Window>,
     profile: Option<PathBuf>,
-    blur_leases: BlurLeases,
+    pending_panel: Option<BlurLeases>,
 }
 
 impl Default for DynamicWebView2Host {
@@ -1377,7 +1346,7 @@ impl DynamicWebView2Host {
             probe,
             missing_runtime: false,
             profile: None,
-            blur_leases: BlurLeases::default(),
+            pending_panel: None,
             #[cfg(windows)]
             panel: None,
             #[cfg(windows)]
@@ -1407,8 +1376,16 @@ impl WebViewHost for DynamicWebView2Host {
         }
     }
     fn switch_in_progress(&self) -> bool {
-        self.blur_leases
-            .holds(crate::panel_focus::BlurReason::Switch)
+        #[cfg(windows)]
+        if let Some(w) = self
+            .panel
+            .as_ref()
+            .map(|p| &p.window)
+            .or(self.shell.as_ref())
+        {
+            return w.lifecycle().holds(crate::panel_focus::BlurReason::Switch);
+        }
+        false
     }
     fn dependency_missing(&self) -> bool {
         self.missing_runtime || !self.probe.loader_present || !self.probe.entrypoint_present
@@ -1426,11 +1403,15 @@ impl WebViewHost for DynamicWebView2Host {
         self.panel.as_ref().map_or(0, |p| p.window.generation())
     }
     fn activate(&mut self, leases: BlurLeases) {
-        self.set_blur_leases(leases.clone());
         #[cfg(windows)]
         if let Some(panel) = self.panel.as_mut() {
             panel.activate(leases);
+            return;
+        } else if let Some(shell) = self.shell.as_mut() {
+            shell.attach(leases);
+            return;
         }
+        self.set_blur_leases(leases);
     }
     fn supports_panel_recovery(&self) -> bool {
         // A loader-only probe has no private profile or resident desktop.
@@ -1466,16 +1447,11 @@ impl WebViewHost for DynamicWebView2Host {
     #[cfg(windows)]
     fn poll_panel(&self, media: &crate::remote_media_channel::MediaChannels) {
         if let Some(panel) = self.panel.as_ref() {
-            panel.poll_input(media, !self.blur_leases.suppressed());
+            panel.poll_input(media, !panel.window.lifecycle().suppressed());
         }
     }
     fn set_blur_leases(&mut self, leases: BlurLeases) {
-        self.blur_leases = leases;
-    }
-
-    #[cfg(windows)]
-    fn panel_visible(&self) -> Option<bool> {
-        self.panel.as_ref().map(native::Panel::visible)
+        self.pending_panel = Some(leases);
     }
 
     #[cfg(windows)]
@@ -1490,7 +1466,7 @@ impl WebViewHost for DynamicWebView2Host {
         #[cfg(windows)]
         if self.profile.is_some() && self.shell.is_none() {
             self.shell = Some(
-                window::Window::new(self.blur_leases.clone())
+                window::Window::new(self.pending_panel.take().unwrap_or_default())
                     .map_err(|e| WebViewError::new("native_shell", e.detail))?,
             );
         }
@@ -1779,7 +1755,7 @@ fn private_resident_round_trip() {
         || Ok(Service::new()),
         Some(|host: &mut DynamicWebView2Host| {
             let panel = host.panel.as_mut().unwrap();
-            assert!(panel.ready && panel.visible());
+            assert!(panel.ready && panel.window.visible());
             // Keep a full batch ahead of Esc in the COM inbox until after reopen.
             let epoch = panel.window.generation();
             let token = crate::updater::random_token().unwrap();

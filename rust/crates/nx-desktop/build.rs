@@ -466,6 +466,7 @@ fn main() {
                 ),
             ]),
         ),
+        ("settings", nx_vault::settings::panel_schema().clone()),
         ("demo", Json::Bool(false)),
         ("version", Json::from(version.clone())),
         ("limits", Json::object([("alias", Json::Int(alias_limit))])),

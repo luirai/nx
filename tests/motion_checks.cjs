@@ -646,7 +646,7 @@ check('add-account demo scenes initialize the expected isolated login',()=>{
     ['adding-credentials','waiting','new@example.com',null],
     ['adding-unchanged','retry',null,null],
   ]){
-    const window={NX_CONFIG:{version:'1.0.0'}};
+    const window={NX_CONFIG:viewCtx.window.NX_CONFIG};
     vm.runInNewContext(demo,{window,location:{search:'?scenario='+scenario},URLSearchParams});
     const state=window.NXDemo.state();
     assert.deepStrictEqual({...state.login},{mode:'isolated',kind:'add',phase,email},scenario);

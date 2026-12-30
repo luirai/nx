@@ -635,7 +635,7 @@ impl Service {
                     ("connected", relay_ready.into()),
                 ]),
             ),
-            ("panel_visible", self.panel_focus_visible.into()),
+            ("panel_visible", self.panel.visible().into()),
             (
                 "providers",
                 self.provider_billing

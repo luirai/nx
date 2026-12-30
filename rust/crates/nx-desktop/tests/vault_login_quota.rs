@@ -3218,7 +3218,11 @@ fn backup_import_and_export_refuse_either_lock_without_writing() {
     store
         .write_snapshot(existing, &make_auth(existing, "first", "subject", "saved"))
         .unwrap();
-    fs::write(store.state_path(), br#"{"usage_revision":71}"#).unwrap();
+    fs::write(
+        store.state_path(),
+        br#"{"usage_revision":71,"future":{"keep":42}}"#,
+    )
+    .unwrap();
     let destination = dir.path().join("output.json");
     let mut ports = Ports::headless();
     ports.process = Box::new(BackupPicker(destination.clone()));
@@ -3271,6 +3275,12 @@ fn backup_import_and_export_refuse_either_lock_without_writing() {
             }
         })
     };
+    let raw = store.read_snapshot(existing).unwrap();
+    let quota = QuotaState::new(store.clone());
+    let http = ScriptedHttp::default();
+    let clock = FakeClock::new(1700000000);
+    let checked = Json::object([("ok", true.into())]);
+    let login = || QuotaNet::new(&http, &clock, &quota).record_login(existing, &raw, &checked);
     let before = files();
     for state_only in [false, true] {
         let _held = if state_only {
@@ -3281,6 +3291,26 @@ fn backup_import_and_export_refuse_either_lock_without_writing() {
         } else {
             nx_vault::exclusive_store_lock(store.snapshots_dir()).unwrap()
         };
+        if state_only {
+            std::thread::scope(|scope| {
+                let store_copy = store.clone();
+                let raw_copy = raw.clone();
+                let concurrent = scope.spawn(move || {
+                    QuotaNet::new(
+                        &ScriptedHttp::default(),
+                        &FakeClock::new(1700000000),
+                        &QuotaState::new(store_copy),
+                    )
+                    .record_login(
+                        existing,
+                        &raw_copy,
+                        &Json::object([("ok", true.into())]),
+                    )
+                });
+                assert!(concurrent.join().unwrap().is_err());
+            });
+            assert_eq!(files(), before);
+        }
         for (method, options) in [("backup_import", &import), ("backup_export", &export)] {
             let reply = service
                 .dispatch(method, std::slice::from_ref(options))
@@ -3307,6 +3337,17 @@ fn backup_import_and_export_refuse_either_lock_without_writing() {
         Some(true)
     );
     assert!(destination.is_file());
+    login().unwrap();
+    assert_eq!(
+        service
+            .dispatch(
+                "set_preferences",
+                &[Json::object([("appearance", "dark".into())])]
+            )
+            .unwrap()
+            .bool_at("ok"),
+        Some(true)
+    );
     assert_eq!(
         service
             .dispatch("backup_import", &[import])
@@ -3314,6 +3355,22 @@ fn backup_import_and_export_refuse_either_lock_without_writing() {
             .int_at("added"),
         Some(1)
     );
+    let state = Json::parse_bytes(&fs::read(store.state_path()).unwrap()).unwrap();
+    assert_eq!(state.get("future").unwrap().int_at("keep"), Some(42));
+    assert_eq!(
+        state.get("settings").unwrap().str_at("appearance"),
+        Some("dark")
+    );
+    assert_eq!(
+        state
+            .get_path(&["cache", "accounts"])
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .str_at("email"),
+        Some(existing)
+    );
+    assert_eq!(state.int_at("usage_revision"), Some(72));
 }
 
 #[test]

@@ -2420,47 +2420,14 @@ impl<H: HttpPort + ?Sized, C: Clock + ?Sized> CandidateVerifier for QuotaNet<'_,
             return Ok(());
         }
         let store = &self.state.store;
-        let mut state =
-            settings::read_state(&store.state_path()).map_err(|_| "配额缓存保存失败".to_owned())?;
-        if !matches!(state.get("cache"), Some(Json::Object(_))) {
-            state.set(
-                "cache",
-                Json::object([
-                    ("updated", Json::Null),
-                    ("current", Json::Null),
-                    ("accounts", Json::Array(Vec::new())),
-                ]),
-            );
-        }
-        if let Some(cache) = state.get_mut("cache") {
-            let mut row = checked.clone();
-            row.set(
-                "identity_key",
-                credential_identity_key(raw, email).map_err(|e| e.0)?.into(),
-            );
-            row.set("email", Json::from(email));
-            cache.set("updated", Json::Int(self.clock.now_unix()));
-            if !matches!(cache.get("accounts"), Some(Json::Array(_))) {
-                cache.set("accounts", Json::Array(Vec::new()));
-            }
-            if let Some(Json::Array(rows)) = cache.get_mut("accounts") {
-                let mut replaced = false;
-                for existing in rows.iter_mut() {
-                    if existing
-                        .str_at("email")
-                        .is_some_and(|value| value.eq_ignore_ascii_case(email))
-                    {
-                        *existing = row.clone();
-                        replaced = true;
-                        break;
-                    }
-                }
-                if !replaced {
-                    rows.push(row);
-                }
-            }
-        }
-        settings::write_state(&store.state_path(), &state)
+        let identity = credential_identity_key(raw, email).map_err(|e| e.0)?;
+        store
+            .update_state(|state| {
+                let mut row = checked.clone();
+                row.set("identity_key", identity.into());
+                crate::vault_store::upsert_quota(state, email, row, Some(self.clock.now_unix()));
+                Ok(())
+            })
             .map_err(|_| "配额缓存保存失败".to_owned())
     }
 }

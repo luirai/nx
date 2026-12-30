@@ -12,7 +12,7 @@ use crate::assets::PRODUCT_VERSION;
 use crate::bridge;
 use crate::codex_fetch;
 use crate::login::{self, LoginEngine, LoginFlow, LoginKind};
-use crate::panel_focus::{BlurLease, BlurLeases, BlurReason};
+use crate::panel_focus::{BlurLease, BlurLeases, BlurReason, PanelLifecycle};
 use crate::ports::{empty_agent_usage_report, Ports};
 use crate::quota_net::{QuotaNet, QuotaState};
 use crate::resume_dispatch::{
@@ -462,10 +462,8 @@ pub struct Service {
     view: String,
     appearance: String,
     material: String,
-    focus_guard: FocusGuard,
-    blur_leases: BlurLeases,
-    panel_blur: [Option<BlurLease>; 5],
-    panel_focus_visible: bool,
+    panel: PanelLifecycle,
+
     hidden_reason: Option<String>,
     quitting: bool,
     shutdown_result: Option<bool>,
@@ -852,10 +850,7 @@ impl Service {
             view: "home".to_owned(),
             appearance: "light".to_owned(),
             material: "glass".to_owned(),
-            focus_guard: FocusGuard::default(),
-            blur_leases: BlurLeases::default(),
-            panel_blur: Default::default(),
-            panel_focus_visible: true,
+            panel: PanelLifecycle::default(),
             hidden_reason: None,
             quitting: false,
             shutdown_result: None,
@@ -973,14 +968,14 @@ impl Service {
             return Ok(());
         };
         if self.quitting
-            || self.blur_leases.holds(BlurReason::NativeDialog)
+            || self.panel.holds(BlurReason::NativeDialog)
             || updates.borrow().executable.parent() != Some(store.root())
         {
             return Ok(());
         }
         let Some(keep) = crate::uninstaller::requested_choice(
             store.root(),
-            &self.blur_leases,
+            &self.panel,
             crate::uninstaller::confirm,
         )?
         else {
@@ -1067,14 +1062,14 @@ impl Service {
             self.pauses.set_remote_input_paused(true);
         }
         let result = match method {
-            "check_update" if updates.protect_check(&self.blur_leases) => Ok(()),
-            "check_update" => updates.start(true, Some(&self.blur_leases)),
-            "download_update" => updates.start(false, Some(&self.blur_leases)),
+            "check_update" if updates.protect_check(&self.panel) => Ok(()),
+            "check_update" => updates.start(true, Some(&self.panel)),
+            "download_update" => updates.start(false, Some(&self.panel)),
             "cancel_update_download" => {
                 updates.cancel();
                 Ok(())
             }
-            "install_update" => updates.install(&self.blur_leases, quit),
+            "install_update" => updates.install(&self.panel, quit),
             "uninstall_app" => crate::uninstaller::prepare(&updates.executable, keep, quit),
             _ => return error_result("unknown_method"),
         };
@@ -1187,31 +1182,13 @@ impl Service {
     }
 
     pub fn focus_guard(&self) -> FocusGuard {
-        self.focus_guard
+        self.panel.focus()
     }
-
     pub fn blur_leases(&self) -> &BlurLeases {
-        &self.blur_leases
+        &self.panel
     }
-
-    pub(crate) fn reset_panel_focus(&mut self) {
-        self.focus_guard = FocusGuard::default();
-        self.panel_blur = Default::default();
-    }
-
-    pub(crate) fn set_panel_focus_visible(&mut self, visible: bool) {
-        if self.panel_focus_visible && !visible {
-            self.clear_panel_focus();
-        }
-        self.panel_focus_visible = visible;
-    }
-
-    fn clear_panel_focus(&mut self) {
-        self.panel_blur = Default::default();
-        self.focus_guard = FocusGuard {
-            revision: self.focus_guard.revision,
-            ..Default::default()
-        };
+    pub(crate) fn reset_panel_focus(&self) {
+        self.panel.publish_focus(0, [false; 5]);
     }
 
     pub fn hidden_reason(&self) -> Option<&str> {
@@ -1604,49 +1581,33 @@ impl Service {
         };
         let modal_open = optional_flag(4)?;
         let browser_dialog = optional_flag(5)?;
-        if revision <= self.focus_guard.revision {
+        if revision <= self.focus_guard().revision {
             return Ok(Json::object([
                 ("ok", Json::Bool(true)),
                 ("applied", Json::Bool(false)),
-                ("revision", Json::Int(self.focus_guard.revision)),
+                ("revision", Json::Int(self.focus_guard().revision)),
             ]));
         }
-        let [add_account_open, credentials_expanded, remote_open, modal_open, browser_dialog] = [
-            add_account_open,
-            credentials_expanded,
-            remote_open,
-            modal_open,
-            browser_dialog,
-        ]
-        .map(|active| self.panel_focus_visible && active);
+        let flags = if self.panel.visible() {
+            [
+                add_account_open,
+                credentials_expanded,
+                remote_open,
+                modal_open,
+                browser_dialog,
+            ]
+        } else {
+            [false; 5]
+        };
         if self
             .ports
             .ui
-            .set_panel_focus_guard(
-                add_account_open,
-                credentials_expanded,
-                revision,
-                remote_open,
-            )
+            .set_panel_focus_guard(flags[0], flags[1], revision, flags[2])
             .is_err()
         {
             return Ok(error_result("ui_unavailable"));
         }
-        self.focus_guard = FocusGuard {
-            add_account_open,
-            credentials_expanded,
-            remote_open,
-            revision,
-        };
-        for (slot, (reason, active)) in self.panel_blur.iter_mut().zip([
-            (BlurReason::AddAccount, add_account_open),
-            (BlurReason::Credentials, credentials_expanded),
-            (BlurReason::Remote, remote_open),
-            (BlurReason::Modal, modal_open),
-            (BlurReason::BrowserDialog, browser_dialog),
-        ]) {
-            self.blur_leases.sync(slot, reason, active);
-        }
+        self.panel.publish_focus(revision, flags);
         self.bump_revision();
         Ok(Json::object([
             ("ok", Json::Bool(true)),
@@ -1666,7 +1627,7 @@ impl Service {
                 ))
             }
         };
-        if matches!(reason, "blur" | "focus" | "outside") && self.blur_leases.suppressed() {
+        if matches!(reason, "blur" | "focus" | "outside") && self.panel.suppressed() {
             return Ok(Json::object([
                 ("ok", true.into()),
                 ("applied", false.into()),
@@ -1675,7 +1636,8 @@ impl Service {
         if self.ports.ui.hide(reason).is_err() {
             return Ok(error_result("ui_unavailable"));
         }
-        self.clear_panel_focus();
+        self.panel
+            .publish_focus(self.focus_guard().revision, [false; 5]);
         self.hidden_reason = Some(reason.to_owned());
         self.bump_revision();
         Ok(Json::object([("ok", Json::Bool(true))]))
@@ -1887,9 +1849,9 @@ impl Service {
             "codex_capability" => Ok(self.codex_capability()),
             "observe_update" => {
                 self.poll_updates();
-                if self.panel_focus_visible {
+                if self.panel.visible() {
                     if let Some(updates) = &mut self.updates {
-                        updates.get_mut().protect_check(&self.blur_leases);
+                        updates.get_mut().protect_check(&self.panel);
                     }
                 }
                 Ok(Json::object([("ok", true.into())]))
@@ -3362,7 +3324,7 @@ impl Service {
             Ok(flow) => flow,
             Err(failure) => return failure.to_json(),
         };
-        let blur = self.blur_leases.acquire(BlurReason::Login);
+        let blur = self.panel.acquire(BlurReason::Login);
         if !available {
             return self.begin_download(LoginKind::Add, flow, blur);
         }
@@ -3440,7 +3402,7 @@ impl Service {
             Ok(flow) => flow,
             Err(failure) => return failure.to_json(),
         };
-        let blur = self.blur_leases.acquire(BlurReason::Login);
+        let blur = self.panel.acquire(BlurReason::Login);
         if !available {
             return self.begin_download(LoginKind::Reauth, flow, blur);
         }
@@ -3752,7 +3714,7 @@ impl Service {
             nx_vault::credential::identity(store.auth_path()).and_then(|(email, _)| email);
         let id = nx_vault::random_hex(16);
         self.desktop_login_observation = None;
-        *self.login_blur.borrow_mut() = Some(self.blur_leases.acquire(BlurReason::Login));
+        *self.login_blur.borrow_mut() = Some(self.panel.acquire(BlurReason::Login));
         self.desktop_login = Some(DesktopLogin {
             id: id.clone(),
             kind,
@@ -3977,7 +3939,7 @@ impl Service {
             Err(failure) => return failure.to_json(),
         };
         flow.set_live_raw(raw);
-        let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
+        let _attempt_blur = self.panel.acquire(BlurReason::Login);
         let result = match self.quota_state.as_ref() {
             Some(state) => {
                 let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
@@ -4088,7 +4050,7 @@ impl Service {
                 ("error", Json::from("正在下载官方登录组件，请稍候")),
             ]);
         }
-        let _attempt_blur = self.blur_leases.acquire(BlurReason::Login);
+        let _attempt_blur = self.panel.acquire(BlurReason::Login);
         let result = match self.quota_state.as_ref() {
             Some(state) => {
                 let net = QuotaNet::new(&*self.ports.http, &*self.ports.clock, state);
@@ -4450,7 +4412,7 @@ impl Service {
             }
             request.timing = Some(timing);
         }
-        let blur = self.blur_leases.acquire(BlurReason::Switch);
+        let blur = self.panel.acquire(BlurReason::Switch);
         let operation_id = accepted.str_at("operation_id").unwrap_or("").to_owned();
         let start_revision = self.revision();
         request.operation_id = Some(operation_id.clone());
@@ -4556,7 +4518,7 @@ impl Service {
                         .as_deref()
                         .filter(|v| Some(*v) == self.settings.str_at("relay_pick"))
                     {
-                        let _ = operations::update_state(&store, |state| {
+                        let _ = store.update_state(|state| {
                             if state.str_at("relay_pick") == Some(target) {
                                 state.set("relay_pick", Json::Null)
                             }
@@ -6080,7 +6042,7 @@ mod login_flow_tests {
         let cancelled = service.cancel_desktop_login(LoginKind::Add);
         assert_eq!(cancelled.bool_at("ok"), Some(true), "{cancelled:?}");
         assert_eq!(store.read_live_raw().unwrap(), original.as_bytes());
-        assert!(!service.blur_leases.holds(BlurReason::Login));
+        assert!(!service.panel.holds(BlurReason::Login));
         drop(service);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -6106,8 +6068,8 @@ mod login_flow_tests {
         let mut service = Service::with_ports(ports).with_store(store.clone());
         let started = service.start_desktop_login(&store, LoginKind::Add, Some(email.into()));
         assert_eq!(started.bool_at("accepted"), Some(true), "{started:?}");
-        assert!(service.blur_leases.holds(BlurReason::Login));
-        service.set_panel_focus_visible(false);
+        assert!(service.panel.holds(BlurReason::Login));
+        service.panel.set_visible(false);
         store.write_live_raw(auth.as_bytes()).unwrap();
         assert!(service.poll_bot_resume());
         clock.set_monotonic(300);
@@ -6122,14 +6084,14 @@ mod login_flow_tests {
                 .and_then(Json::as_str),
             Some("retry")
         );
-        assert!(service.blur_leases.holds(BlurReason::Login));
+        assert!(service.panel.holds(BlurReason::Login));
         http.push_response(HttpResponse {
             status: 200, headers: vec![],
             body: format!(r#"{{"email":"{email}","account_id":"ws","plan_type":"plus","rate_limit":{{"allowed":true,"primary_window":{{"used_percent":1,"limit_window_seconds":18000,"reset_at":18000}}}}}}"#).into_bytes(),
         });
         let completed = service.add_finish();
         assert!(completed.contains_key("quota_ok"), "{completed:?}");
-        assert!(!service.blur_leases.holds(BlurReason::Login));
+        assert!(!service.panel.holds(BlurReason::Login));
         assert!(store.read_accounts().unwrap().contains(&email.to_owned()));
         drop(service);
         let _ = std::fs::remove_dir_all(root);

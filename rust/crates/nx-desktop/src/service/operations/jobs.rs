@@ -243,7 +243,8 @@ impl Service {
         }
         let fresh = |value: &Json| recent_usage(value, &key, now);
         if self.usage_results.values().any(fresh)
-            || raw_state(store)
+            || store
+                .raw_state()
                 .ok()
                 .and_then(|state| state.get("usage").cloned())
                 .and_then(|usage| {
@@ -486,7 +487,7 @@ impl Service {
                     {
                         let _ = self.roster(&s, "cancel_relay_pick", target, None);
                     } else if current != origin {
-                        let _ = update_state(&s, |state| {
+                        let _ = s.update_state(|state| {
                             if let Some(mut row) = state
                                 .get("relay_wait")
                                 .filter(|v| v.str_at("id") == request.str_at("id"))

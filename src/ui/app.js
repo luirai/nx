@@ -35,9 +35,7 @@
   const $ = (q, root = document) => root.querySelector(q);
   const {esc, icon, tool, link, settingsGroup, actionButton, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
          notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, readableQuota, planLabel, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity} = window.NXComponents;
-  const defaults = {appearance:'system', window_material:'glass', autostart:false,
-    auto_relay:false, auto_relay_excluded:[], early_anchor:false, early_anchor_accounts:[], task_continuation:true, resume_message:'继续',
-    notify_credential:true, notify_low:false, notify_reset_expiry:true, relay_pick:null};
+  const defaults = {...config.settings.preferences, ...config.settings.restricted, relay_pick:null};
   let data = {accounts:[], current:null, updated:null, settings:{...defaults}, hotkeys:[], location:window.NX_SETUP||null};
   let workflowResume = false;
   let lastLoginResult = '';

@@ -1551,12 +1551,13 @@ mod tests {
         store.write_snapshot(pick, auth(pick).as_bytes()).unwrap();
         nx_vault::accounts::write_accounts(store.order_path(), &[active.into(), pick.into()])
             .unwrap();
-        super::super::operations::update_state(&store, |state| {
-            state.set("settings", Json::object([("auto_relay", true.into())]));
-            state.set("relay_pick", pick.into());
-            Ok(())
-        })
-        .unwrap();
+        store
+            .update_state(|state| {
+                state.set("settings", Json::object([("auto_relay", true.into())]));
+                state.set("relay_pick", pick.into());
+                Ok(())
+            })
+            .unwrap();
         let now = SystemClock.now_unix();
         let reset = now + 1800;
         let value = Json::parse(&format!(
@@ -1677,18 +1678,19 @@ mod tests {
                 &[active.into(), standby.into(), missing.into()],
             )
             .unwrap();
-            super::super::operations::update_state(&store, |state| {
-                state.set(
-                    "settings",
-                    Json::object([
-                        ("auto_relay", true.into()),
-                        ("task_continuation", false.into()),
-                    ]),
-                );
-                state.set("relay_pick", pick.into());
-                Ok(())
-            })
-            .unwrap();
+            store
+                .update_state(|state| {
+                    state.set(
+                        "settings",
+                        Json::object([
+                            ("auto_relay", true.into()),
+                            ("task_continuation", false.into()),
+                        ]),
+                    );
+                    state.set("relay_pick", pick.into());
+                    Ok(())
+                })
+                .unwrap();
             let now = SystemClock.now_unix();
             let reset = now + 1800;
             let value = Json::parse(&format!(
@@ -1809,11 +1811,12 @@ mod tests {
         store.write_snapshot(next, auth(next).as_bytes()).unwrap();
         nx_vault::accounts::write_accounts(store.order_path(), &[active.into(), next.into()])
             .unwrap();
-        super::super::operations::update_state(&store, |state| {
-            state.set("settings", Json::object([("auto_relay", true.into())]));
-            Ok(())
-        })
-        .unwrap();
+        store
+            .update_state(|state| {
+                state.set("settings", Json::object([("auto_relay", true.into())]));
+                Ok(())
+            })
+            .unwrap();
         let now = SystemClock.now_unix();
         let reset = now + 1800;
         let mut value = Json::parse(&format!(
@@ -1903,11 +1906,12 @@ mod tests {
             "allowed":false,"fetched_at":1000,"windows":[{{"duration_mins":300,"used":100,"resets_at":3000}}]}}"#
         ))
         .unwrap();
-        super::super::operations::update_state(&store, |state| {
-            state.set("settings", Json::object([("auto_relay", true.into())]));
-            Ok(())
-        })
-        .unwrap();
+        store
+            .update_state(|state| {
+                state.set("settings", Json::object([("auto_relay", true.into())]));
+                Ok(())
+            })
+            .unwrap();
         nx_vault::accounts::write_accounts(store.order_path(), &[email.into()]).unwrap();
         let proof = fresh_zero(&value, email, 1000, digest).unwrap();
         assert!(zero_candidate_work(&store, &proof, 1000).is_none());
@@ -2004,19 +2008,20 @@ mod tests {
             store.write_snapshot(email, auth(email).as_bytes()).unwrap();
         }
         nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
-        super::super::operations::update_state(&store, |state| {
-            state.set(
-                "settings",
-                Json::object([
-                    ("auto_relay", true.into()),
-                    ("balance_quota", true.into()),
-                    ("task_continuation", enabled.into()),
-                    ("resume_source_thread_id", CALLER.into()),
-                ]),
-            );
-            Ok(())
-        })
-        .unwrap();
+        store
+            .update_state(|state| {
+                state.set(
+                    "settings",
+                    Json::object([
+                        ("auto_relay", true.into()),
+                        ("balance_quota", true.into()),
+                        ("task_continuation", enabled.into()),
+                        ("resume_source_thread_id", CALLER.into()),
+                    ]),
+                );
+                Ok(())
+            })
+            .unwrap();
         let now = SystemClock.now_unix();
         let reset = now + 1800;
         let value = Json::parse(&format!(

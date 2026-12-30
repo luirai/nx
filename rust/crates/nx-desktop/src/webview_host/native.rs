@@ -370,7 +370,6 @@ impl Panel {
         view.query(iid(0x20d02d59_6df2_42dc_bd06_f98a694b1302))?
             .listen(75, 0xefedc989_c396_41ca_83f7_07f845a55724, |a| set(a, 5, 1))?;
         let inbox = self.inbox.clone();
-        let display = self.window.display_counter();
         let confirmed = self.confirmed.clone();
         let cleared = self.cleared.clone();
         let pong = self.pong.clone();
@@ -412,7 +411,7 @@ impl Panel {
                         navigation_generation: generation,
                         payload,
                     },
-                    display.get(),
+                    super::window::display_generation(),
                 ));
             }
             Ok(())
@@ -525,9 +524,6 @@ impl Panel {
         visible != 0 && self.js_visible && self.clear_pending.is_none()
     }
 
-    pub fn visible(&self) -> bool {
-        self.window.visible()
-    }
     pub(super) fn poll_input(&self, media: &MediaChannels, allowed: bool) {
         let map = if allowed && self.ready && self.clear_pending.is_none() && self.window.visible()
         {
@@ -557,7 +553,8 @@ impl Panel {
         self.window.register_fixture_icon();
     }
     pub(super) fn activate(&mut self, leases: BlurLeases) {
-        self.window.activate(leases);
+        self.window.attach(leases);
+        self.window.show();
     }
 
     pub fn pump(&mut self, connected: &dyn Fn() -> bool) -> Result<bool> {

@@ -632,3 +632,29 @@ pub fn decode_secret(secret: &str) -> Result<Vec<u8>> {
     }
     Ok(output)
 }
+
+// ---- TOTP (RFC 6238 SHA-1, 30s, 6 digits) -----------------------------
+
+pub fn totp_code(secret: &str, unix_seconds: f64) -> Result<String> {
+    let normalized = normalize_secret(secret)?;
+    let key = decode_secret(&normalized)?;
+    let counter = (unix_seconds / 30.0).floor().max(0.0) as u64;
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac =
+        Hmac::<sha1::Sha1>::new_from_slice(&key).map_err(|_| Error::invalid("Invalid TOTP key"))?;
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[19] & 0x0f);
+    let value = u32::from_be_bytes([
+        digest[offset],
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]) & 0x7fff_ffff;
+    Ok(format!("{:06}", value % 1_000_000))
+}
+
+pub fn totp_remaining(unix_seconds: f64) -> i64 {
+    let seconds = unix_seconds.max(0.0) as i64;
+    30 - seconds % 30
+}

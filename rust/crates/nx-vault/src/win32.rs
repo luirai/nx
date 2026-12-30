@@ -14,134 +14,38 @@ mod platform {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const ENTROPY: &[u8] = b"ChatGPTnx credentials v1";
-    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
-    const TOKEN_QUERY: u32 = 8;
-    const SE_FILE_OBJECT: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 4;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    const WRITE_DAC: u32 = 0x0004_0000;
-    const READ_CONTROL: u32 = 0x0002_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-
-    #[repr(C)]
-    struct DataBlob {
-        size: u32,
-        data: *mut u8,
-    }
-
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CryptProtectData(
-            data_in: *const DataBlob,
-            description: *const u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            data_in: *const DataBlob,
-            description: *mut *mut u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-        fn GetFileInformationByHandle(
-            handle: *mut c_void,
-            information: *mut ByHandleFileInformation,
-        ) -> i32;
-    }
-
-    #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        attributes: u32,
-        creation: FileTime,
-        access: FileTime,
-        write: FileTime,
-        volume: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-        fn GetTokenInformation(
-            token: *mut c_void,
-            class: i32,
-            info: *mut c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16,
-            revision: u32,
-            descriptor: *mut *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-        fn GetSecurityDescriptorDacl(
-            descriptor: *mut c_void,
-            present: *mut i32,
-            dacl: *mut *mut c_void,
-            defaulted: *mut i32,
-        ) -> i32;
-        fn SetSecurityInfo(
-            handle: *mut c_void,
-            object_type: u32,
-            security_info: u32,
-            owner: *mut c_void,
-            group: *mut c_void,
-            dacl: *mut c_void,
-            sacl: *mut c_void,
-        ) -> u32;
-    }
-
-    #[link(name = "bcrypt")]
-    extern "system" {
-        fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, length: u32, flags: u32)
-            -> i32;
-    }
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{
+            Authorization::*,
+            Cryptography::{
+                BCryptGenRandom, CryptProtectData, CryptUnprotectData,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG, CRYPTPROTECT_UI_FORBIDDEN,
+                CRYPT_INTEGER_BLOB as DataBlob,
+            },
+            *,
+        },
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION as ByHandleFileInformation,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
 
     fn blob(data: &[u8]) -> Result<DataBlob> {
         let size = u32::try_from(data.len())
             .map_err(|_| Error::credential("Credential data is too large"))?;
         Ok(DataBlob {
-            size,
-            data: data.as_ptr().cast_mut(),
+            cbData: size,
+            pbData: data.as_ptr().cast_mut(),
         })
     }
 
     fn dpapi(data: &[u8], decrypt: bool) -> Result<Vec<u8>> {
         let source = blob(data)?;
         let entropy = blob(ENTROPY)?;
-        let mut output = DataBlob {
-            size: 0,
-            data: null_mut(),
-        };
+        let mut output = DataBlob::default();
         // SAFETY: source and entropy point to live slices for the call; output
         // is a stack DataBlob initialized by CryptProtectData/CryptUnprotectData.
         let ok = unsafe {
@@ -176,12 +80,12 @@ mod platform {
         }
         // SAFETY: DPAPI returned `size` bytes at `data` allocated with LocalAlloc.
         let bytes = unsafe {
-            let result = if output.data.is_null() || output.size == 0 {
+            let result = if output.pbData.is_null() || output.cbData == 0 {
                 Vec::new()
             } else {
-                std::slice::from_raw_parts(output.data, output.size as usize).to_vec()
+                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
             };
-            LocalFree(output.data.cast());
+            LocalFree(output.pbData.cast());
             result
         };
         Ok(bytes)
@@ -253,9 +157,170 @@ mod platform {
         }
     }
 
-    pub fn secure_path(path: &Path) -> Result<()> {
-        // OpenOptions handles ordinary and extended Windows paths. Apply the ACL
-        // to that handle so a second path lookup cannot select another object.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    struct OwnedLocal(*mut c_void);
+
+    impl Drop for OwnedLocal {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: this guard owns memory allocated by LocalAlloc/GetSecurityInfo.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn verify_identity(expected: FileIdentity, actual: FileIdentity) -> Result<()> {
+        if expected == actual {
+            Ok(())
+        } else {
+            Err(Error::credential("Credential file identity changed"))
+        }
+    }
+
+    fn descriptor_dacl(descriptor: *mut c_void) -> Result<*mut ACL> {
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl = null_mut();
+        // SAFETY: descriptor is live and outputs are local storage.
+        let read = unsafe {
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+        };
+        if read == 0 || present == 0 || dacl.is_null() {
+            return Err(Error::credential(
+                "Cannot prepare private credential permissions",
+            ));
+        }
+        Ok(dacl)
+    }
+
+    fn acl_ace_count(dacl: *mut ACL) -> Result<u32> {
+        // SAFETY: ACL_SIZE_INFORMATION is plain-old-data.
+        let mut information: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: dacl is live and information is writable for its size.
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        Ok(information.AceCount)
+    }
+
+    fn ace_signature(ace: *mut c_void) -> Result<(u8, u8, u32, *mut c_void)> {
+        if ace.is_null() {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        let bytes = ace.cast::<u8>();
+        // SAFETY: GetAce returns a pointer to a complete ACE header.
+        let (kind, flags, size) = unsafe {
+            (
+                *bytes,
+                *bytes.add(1),
+                bytes.add(2).cast::<u16>().read_unaligned(),
+            )
+        };
+        // The fields of an ACCESS_ALLOWED_ACE start with ACE_HEADER (4 bytes)
+        // followed by Mask (4 bytes) and SidStart; a SID is at least 8 bytes.
+        if kind != ACCESS_ALLOWED_ACE_TYPE || (size as usize) < 16 {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        // SAFETY: the ACE size covers the mask and SID fields read here.
+        let (mask, sid) = unsafe {
+            (
+                bytes.add(4).cast::<u32>().read_unaligned(),
+                bytes.add(8).cast::<c_void>(),
+            )
+        };
+        Ok((kind, flags, mask, sid))
+    }
+
+    fn verify_private_acl(expected_sd: *mut c_void, actual_sd: *mut c_void) -> Result<()> {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: actual_sd is a valid security descriptor for this call.
+        let ok = unsafe { GetSecurityDescriptorControl(actual_sd, &mut control, &mut revision) };
+        if ok == 0 || control & SE_DACL_PROTECTED == 0 {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        let expected = descriptor_dacl(expected_sd)?;
+        let actual = descriptor_dacl(actual_sd)?;
+        let expected_count = acl_ace_count(expected)?;
+        let actual_count = acl_ace_count(actual)?;
+        if expected_count == 0 || expected_count != actual_count {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        let mut matched = vec![false; expected_count as usize];
+        for index in 0..actual_count {
+            let mut ace = null_mut();
+            // SAFETY: actual DACL is live and ace receives a borrowed ACE pointer.
+            if unsafe { GetAce(actual, index, &mut ace) } == 0 || ace.is_null() {
+                return Err(Error::credential("Cannot verify credential ACL"));
+            }
+            let (kind, flags, mask, sid) = ace_signature(ace)?;
+            let mut found = None;
+            for expected_index in 0..expected_count {
+                if matched[expected_index as usize] {
+                    continue;
+                }
+                let mut expected_ace = null_mut();
+                // SAFETY: expected DACL is live and index is in range.
+                if unsafe { GetAce(expected, expected_index, &mut expected_ace) } == 0
+                    || expected_ace.is_null()
+                {
+                    return Err(Error::credential("Cannot verify credential ACL"));
+                }
+                let (other_kind, other_flags, other_mask, other_sid) = ace_signature(expected_ace)?;
+                // SAFETY: both SID pointers are valid for the duration of the ACL.
+                if kind == other_kind
+                    && flags == other_flags
+                    && mask == other_mask
+                    && unsafe { EqualSid(sid, other_sid) } != 0
+                {
+                    found = Some(expected_index);
+                    break;
+                }
+            }
+            let Some(found) = found else {
+                return Err(Error::credential("Cannot verify credential ACL"));
+            };
+            matched[found as usize] = true;
+        }
+        if !matched.iter().all(|value| *value) {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        Ok(())
+    }
+
+    fn read_verified_acl(handle: *mut c_void, expected_sd: *mut c_void) -> Result<()> {
+        let mut actual_sd_ptr = null_mut();
+        // SAFETY: handle is live and actual_sd_ptr receives an owned descriptor.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut actual_sd_ptr,
+            )
+        };
+        if status != 0 || actual_sd_ptr.is_null() {
+            return Err(Error::credential("Cannot verify credential ACL"));
+        }
+        let actual_sd = OwnedLocal(actual_sd_ptr);
+        verify_private_acl(expected_sd, actual_sd.0)
+    }
+
+    fn open_private(path: &Path) -> Result<File> {
         let file = OpenOptions::new()
             .access_mode(WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -267,63 +332,114 @@ mod platform {
                 "Credential path contains a link or reparse point",
             ));
         }
+        Ok(file)
+    }
+    pub fn secure_path(path: &Path) -> Result<()> {
+        let first = open_private(path)?;
+        let identity_before = file_identity(&first)?;
         let sid = current_sid()?;
-        let inherit = if metadata.is_dir() { "OICI" } else { "" };
+        let inherit = if first.metadata()?.is_dir() {
+            "OICI"
+        } else {
+            ""
+        };
         let sddl = format!("D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)");
         let sddl_wide = wide(&sddl);
-        let mut descriptor = null_mut();
-        // SAFETY: sddl is NUL-terminated and descriptor is local storage.
+        let mut descriptor_ptr = null_mut();
+        // SAFETY: sddl is NUL-terminated and descriptor_ptr is local out storage.
         let converted = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl_wide.as_ptr(),
                 1,
-                &mut descriptor,
+                &mut descriptor_ptr,
                 null_mut(),
             )
         };
-        if converted == 0 || descriptor.is_null() {
+        if converted == 0 || descriptor_ptr.is_null() {
             return Err(Error::credential(
                 "Cannot prepare private credential permissions",
             ));
         }
-        let mut present = 0i32;
-        let mut defaulted = 0i32;
-        let mut dacl = null_mut();
-        // SAFETY: descriptor is valid until the LocalFree below; outputs are locals.
-        let read = unsafe {
-            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
-        };
-        if read == 0 {
-            // SAFETY: descriptor is owned by this function.
-            unsafe {
-                LocalFree(descriptor);
-            }
-            return Err(Error::credential(
-                "Cannot prepare private credential permissions",
-            ));
-        }
-        // SAFETY: the file handle is live and descriptor owns the DACL passed in.
+        let descriptor = OwnedLocal(descriptor_ptr);
+        let expected_dacl = descriptor_dacl(descriptor.0)?;
+        // SAFETY: first owns a live handle and descriptor owns the DACL passed in.
         let status = unsafe {
             SetSecurityInfo(
-                file.as_raw_handle(),
+                first.as_raw_handle(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 null_mut(),
                 null_mut(),
-                dacl,
+                expected_dacl,
                 null_mut(),
             )
         };
-        // SAFETY: descriptor is owned by this function and freed once.
-        unsafe {
-            LocalFree(descriptor);
-        }
         if status != 0 {
             return Err(Error::credential("Cannot restrict credential permissions"));
         }
-        Ok(())
-    }
 
+        verify_identity(identity_before, file_identity(&first)?)?;
+        read_verified_acl(first.as_raw_handle(), descriptor.0)?;
+        let second = open_private(path)?;
+        verify_identity(identity_before, file_identity(&second)?)?;
+        read_verified_acl(second.as_raw_handle(), descriptor.0)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn descriptor(sddl: &str) -> OwnedLocal {
+            let sddl_wide = wide(sddl);
+            let mut pointer = null_mut();
+            // SAFETY: sddl_wide is NUL-terminated and pointer is local storage.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    1,
+                    &mut pointer,
+                    null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            assert!(!pointer.is_null());
+            OwnedLocal(pointer)
+        }
+
+        #[test]
+        fn identity_and_acl_checks_reject_mismatches() {
+            let identity = FileIdentity {
+                volume_serial: 1,
+                creation_time: 2,
+                file_index: 3,
+            };
+            assert!(verify_identity(identity, identity).is_ok());
+            let error = verify_identity(
+                identity,
+                FileIdentity {
+                    file_index: 4,
+                    ..identity
+                },
+            )
+            .expect_err("identity mismatch must fail");
+            assert!(error.to_string().contains("identity"));
+
+            let expected = descriptor("D:P(A;;FA;;;WD)");
+            let same = descriptor("D:P(A;;FA;;;WD)");
+            assert!(verify_private_acl(expected.0, same.0).is_ok());
+            let different = descriptor("D:P(A;;FA;;;WD)(A;;FA;;;SY)");
+            let error =
+                verify_private_acl(expected.0, different.0).expect_err("extra ACE must fail");
+            assert!(error.to_string().contains("ACL"));
+            let unprotected = descriptor("D:(A;;FA;;;WD)");
+            let error = verify_private_acl(expected.0, unprotected.0)
+                .expect_err("unprotected DACL must fail");
+            assert!(error.to_string().contains("ACL"));
+            let wrong_rights = descriptor("D:P(A;;FR;;;WD)");
+            let error =
+                verify_private_acl(expected.0, wrong_rights.0).expect_err("wrong mask must fail");
+            assert!(error.to_string().contains("ACL"));
+        }
+    }
     /// Exclusive, share-none handle used for the credential store and the
     /// continuation ledger. Closing the handle releases the lock.
     pub struct FileLock {
@@ -389,7 +505,7 @@ mod platform {
     }
 
     pub fn hard_link_count(file: &File) -> std::io::Result<u32> {
-        Ok(file_information(file)?.links)
+        Ok(file_information(file)?.nNumberOfLinks)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,10 +519,11 @@ mod platform {
     pub fn file_identity(file: &File) -> std::io::Result<FileIdentity> {
         let information = file_information(file)?;
         Ok(FileIdentity {
-            volume_serial: information.volume,
-            file_index: (u64::from(information.index_high) << 32) | u64::from(information.index_low),
-            creation_time: (u64::from(information.creation.high) << 32)
-                | u64::from(information.creation.low),
+            volume_serial: information.dwVolumeSerialNumber,
+            file_index: (u64::from(information.nFileIndexHigh) << 32)
+                | u64::from(information.nFileIndexLow),
+            creation_time: (u64::from(information.ftCreationTime.dwHighDateTime) << 32)
+                | u64::from(information.ftCreationTime.dwLowDateTime),
         })
     }
 

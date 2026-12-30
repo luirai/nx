@@ -427,9 +427,7 @@ fn dispatch(
         return None;
     }
     let _account = nx_vault::exclusive_store_lock(store.snapshots_dir()).ok()?;
-    let _settings =
-        nx_vault::exclusive_file_lock(&store.state_path().with_extension("mobile-settings.lock"))
-            .ok()?;
+    let _settings = store.lock_state().ok()?;
     #[cfg(windows)]
     let _session = crate::ports::win_desktop::try_codex_session_lock(thread)?;
     let eligible = || {

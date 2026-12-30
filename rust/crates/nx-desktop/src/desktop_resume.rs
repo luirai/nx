@@ -2144,10 +2144,7 @@ impl Review<'_> {
             }
             let _account = nx_vault::exclusive_store_lock(store.snapshots_dir())
                 .map_err(|_| skip("store_lock"))?;
-            let _settings = nx_vault::exclusive_file_lock(
-                &store.state_path().with_extension("mobile-settings.lock"),
-            )
-            .map_err(|_| skip("settings_lock"))?;
+            let _settings = store.lock_state().map_err(|_| skip("settings_lock"))?;
             ledger
                 .transaction(clock() as f64, |l| {
                     Ok(l.data.get_path(&["work", id]) == Some(row)

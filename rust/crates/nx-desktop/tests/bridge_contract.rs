@@ -300,17 +300,25 @@ fn parse_string_constant(source: &str, name: &str) -> String {
 
 #[test]
 fn demo_preference_keys_match_vault() {
-    let demo = fs::read_to_string(src_ui().join("demo.js")).unwrap();
-    let keys = demo
-        .split_once("const preferenceKeys=new Set([")
+    let html = include_str!(concat!(env!("OUT_DIR"), "/panel.html"));
+    let config = Json::parse(
+        html.split_once("window.NX_CONFIG=Object.freeze(")
+            .unwrap()
+            .1
+            .split_once(");")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    let schema = config.get("settings").unwrap();
+    assert_eq!(schema, nx_vault::settings::panel_schema());
+    let actual: HashSet<_> = schema
+        .get("preferences")
         .unwrap()
-        .1
-        .split_once("]);")
+        .as_object()
         .unwrap()
-        .0;
-    let actual: HashSet<_> = keys
-        .split(',')
-        .map(|k| k.trim().trim_matches('\''))
+        .iter()
+        .map(|(k, _)| k.as_str())
         .collect();
     assert_eq!(actual, nx_vault::settings::preference_keys().collect());
 }

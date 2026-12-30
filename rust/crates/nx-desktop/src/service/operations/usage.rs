@@ -316,7 +316,7 @@ fn persist_quota(
     value: &Json,
 ) -> Result<Option<Json>> {
     let mut saved = None;
-    let result = update_state(s, |state| {
+    let result = s.update_state(|state| {
         if !quota_binding_matches(s, email, binding)? {
             return Err("quota_binding_changed");
         }
@@ -601,7 +601,7 @@ impl Service {
         };
         let start = day(now - (days - 1) * 86400);
         let end = day(now);
-        let state = raw_state(s)?;
+        let state = s.raw_state()?;
         let saved = state.get("usage");
         let mut by_identity = HashMap::<&str, &Json>::new();
         for value in saved
@@ -1094,7 +1094,7 @@ impl Service {
                 }
                 // When a continuation holds the settings lock, read the last
                 // atomic snapshot without modifying it. Reject stale replies.
-                if let Ok(state) = raw_state(s) {
+                if let Ok(state) = s.raw_state() {
                     let previous = state
                         .get_path(&["cache", "accounts"])
                         .and_then(Json::as_array)
@@ -1151,7 +1151,7 @@ impl Service {
         }
         let Some(id) = key(s, email) else { return };
         value.set("identity_key", id.into());
-        let _ = update_state(s, |state| {
+        let _ = s.update_state(|state| {
             let mut usage = state.get("usage").cloned().unwrap_or(Json::Object(vec![]));
             usage.set(email, value.clone());
             state.set("usage", usage);
@@ -1167,7 +1167,7 @@ impl Service {
             return false;
         };
         let mut saved = None;
-        let result = update_state(s, |state| {
+        let result = s.update_state(|state| {
             let Some(Json::Array(rows)) = state
                 .get_mut("cache")
                 .and_then(|cache| cache.get_mut("accounts"))

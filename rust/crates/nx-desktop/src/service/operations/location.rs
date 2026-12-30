@@ -20,7 +20,7 @@ impl Service {
             exe,
             recommended,
             restart: None,
-            _blur: service.blur_leases.acquire(BlurReason::Setup),
+            _blur: service.blur_leases().acquire(BlurReason::Setup),
         });
         service
     }

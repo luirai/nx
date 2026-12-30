@@ -7,28 +7,32 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-const LEGACY: [&str; 1] = ["orca_relay"];
-const BOOLEANS: [&str; 8] = [
-    "autostart",
-    "auto_relay",
-    "balance_quota",
-    "early_anchor",
-    "task_continuation",
-    "notify_low",
-    "notify_reset_expiry",
-    "notify_credential",
-];
-const ENUMS: [(&str, &[&str]); 2] = [
-    ("appearance", &["system", "light", "dark"]),
-    ("window_material", &["glass", "solid"]),
-];
-/// Only these keys can be changed through set_preferences. Account lists
-/// and the source thread have separate, restricted write paths.
+// Also embedded in NX_CONFIG by the native and offline panel builders.
+// Only the preferences object is writable through set_preferences.
+const PANEL_SCHEMA: &str = r#"{
+  "preferences": {
+    "appearance":"system", "window_material":"glass", "autostart":false,
+    "auto_relay":false, "balance_quota":true, "early_anchor":false,
+    "task_continuation":true, "resume_message":"继续", "notify_low":false,
+    "notify_reset_expiry":true, "notify_credential":true, "query_timeout":45
+  },
+  "restricted":{"auto_relay_excluded":[], "early_anchor_accounts":[], "resume_source_thread_id":""},
+  "choices":{"appearance":["system","light","dark"], "window_material":["glass","solid"]},
+  "timeout_min":5, "timeout_max":180, "message_max":200
+}"#;
+pub fn panel_schema() -> &'static Json {
+    static SCHEMA: std::sync::LazyLock<Json> =
+        std::sync::LazyLock::new(|| Json::parse(PANEL_SCHEMA).unwrap());
+    &SCHEMA
+}
 pub fn preference_keys() -> impl Iterator<Item = &'static str> {
-    BOOLEANS
-        .into_iter()
-        .chain(ENUMS.map(|(key, _)| key))
-        .chain(["resume_message", "query_timeout"])
+    panel_schema()
+        .get("preferences")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.as_str())
 }
 const LIST_KEYS: [&str; 2] = ["auto_relay_excluded", "early_anchor_accounts"];
 const STATE_KEYS: [&str; 16] = [
@@ -51,32 +55,25 @@ const STATE_KEYS: [&str; 16] = [
 ];
 
 pub fn default_settings() -> Json {
-    Json::object([
-        ("appearance", Json::from("system")),
-        ("window_material", Json::from("glass")),
-        ("autostart", Json::from(false)),
-        ("auto_relay", Json::from(false)),
-        ("balance_quota", Json::from(true)),
-        ("auto_relay_excluded", Json::Array(Vec::new())),
-        ("early_anchor", Json::from(false)),
-        ("early_anchor_accounts", Json::Array(Vec::new())),
-        ("task_continuation", Json::from(true)),
-        ("resume_message", Json::from("继续")),
-        ("resume_source_thread_id", Json::from("")),
-        ("notify_low", Json::from(false)),
-        ("notify_reset_expiry", Json::from(true)),
-        ("notify_credential", Json::from(true)),
-        ("query_timeout", Json::Int(45)),
-    ])
+    let mut defaults = panel_schema().get("preferences").unwrap().clone();
+    for (key, value) in panel_schema()
+        .get("restricted")
+        .unwrap()
+        .as_object()
+        .unwrap()
+    {
+        defaults.set(key, value.clone());
+    }
+    defaults
 }
 
 pub fn valid_setting(key: &str, value: &Json) -> bool {
     if key == "resume_message" {
         return match value {
             Json::Str(text) => {
-                let length = text.chars().count();
+                let length = text.chars().count() as i64;
                 text.trim() == text
-                    && (1..=200).contains(&length)
+                    && (1..=panel_schema().int_at("message_max").unwrap()).contains(&length)
                     && !text.chars().any(char::is_control)
             }
             _ => false,
@@ -94,18 +91,18 @@ pub fn valid_setting(key: &str, value: &Json) -> bool {
             _ => false,
         };
     }
-    if let Some((_, allowed)) = ENUMS.iter().find(|(name, _)| *name == key) {
-        return value.as_str().is_some_and(|text| allowed.contains(&text));
+    let schema = panel_schema();
+    if let Some(Json::Array(allowed)) = schema.get_path(&["choices", key]) {
+        return allowed.contains(value);
     }
     if key == "query_timeout" {
-        return value
-            .as_i64()
-            .is_some_and(|number| (5..=180).contains(&number));
+        return value.as_i64().is_some_and(|n| {
+            (schema.int_at("timeout_min").unwrap()..=schema.int_at("timeout_max").unwrap())
+                .contains(&n)
+        });
     }
-    if BOOLEANS.contains(&key) {
-        return value.as_bool().is_some();
-    }
-    false
+    matches!(schema.get_path(&["preferences", key]), Some(Json::Bool(_)))
+        && value.as_bool().is_some()
 }
 
 fn is_uuid(text: &str) -> bool {
@@ -147,9 +144,6 @@ pub fn normalize_settings(raw: &Json) -> Json {
     let mut settings = default_settings();
     if let Some(entries) = raw.as_object() {
         for (key, value) in entries {
-            if LEGACY.contains(&key.as_str()) {
-                continue;
-            }
             if valid_setting(key, value) {
                 settings.set(key, value.clone());
             } else if matches!(

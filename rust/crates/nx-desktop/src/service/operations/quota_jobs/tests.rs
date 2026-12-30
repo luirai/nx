@@ -331,11 +331,12 @@ impl Fixture {
     }
 
     fn pick_fixture(&self, next: &str) {
-        super::super::update_state(&self.store, |state| {
-            state.set("relay_pick", next.into());
-            Ok(())
-        })
-        .unwrap();
+        self.store
+            .update_state(|state| {
+                state.set("relay_pick", next.into());
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn until(&mut self, ready: impl Fn(&mut Self) -> bool) {
@@ -1217,7 +1218,7 @@ fn next_up_retries_unreadable_delivery_without_overwriting_verified_quota() {
     f.wait_for_delivery();
     f.pump();
     assert_eq!(scheduler(&f).next.as_deref(), Some(NEXT));
-    let before = super::super::raw_state(&f.store).unwrap();
+    let before = f.store.raw_state().unwrap();
     let live = f.bridge.service().quota_results[NEXT].clone();
     let path = f.store.snapshot_path(NEXT).unwrap();
     let bytes = std::fs::read(&path).unwrap();
@@ -1249,7 +1250,7 @@ fn next_up_retries_unreadable_delivery_without_overwriting_verified_quota() {
     ));
     f.pump();
     f.pump();
-    let state = super::super::raw_state(&f.store).unwrap();
+    let state = f.store.raw_state().unwrap();
     assert_eq!(state.str_at("relay_pick_clear_reason"), None);
     assert_eq!(state.str_at("relay_pick"), Some(NEXT));
     assert!(state.get("cache") == before.get("cache"));
@@ -1267,9 +1268,7 @@ fn next_up_retries_unreadable_delivery_without_overwriting_verified_quota() {
     let windows = fresh.get("windows").and_then(Json::as_array).unwrap();
     assert_eq!(windows[0].number_at("used"), Some(35.0));
     assert_eq!(
-        super::super::raw_state(&f.store)
-            .unwrap()
-            .str_at("relay_pick"),
+        f.store.raw_state().unwrap().str_at("relay_pick"),
         Some(NEXT)
     );
 }
@@ -1278,18 +1277,19 @@ fn next_up_retries_unreadable_delivery_without_overwriting_verified_quota() {
 fn settings_contention_does_not_lose_the_verified_zero_switch() {
     let mut f = Fixture::new(&[ACTIVE, NEXT]);
     let now = f.clock.now_unix();
-    super::super::update_state(&f.store, |state| {
-        state.set(
-            "settings",
-            Json::object([
-                ("auto_relay", true.into()),
-                ("task_continuation", false.into()),
-            ]),
-        );
-        state.set("relay_pick", NEXT.into());
-        Ok(())
-    })
-    .unwrap();
+    f.store
+        .update_state(|state| {
+            state.set(
+                "settings",
+                Json::object([
+                    ("auto_relay", true.into()),
+                    ("task_continuation", false.into()),
+                ]),
+            );
+            state.set("relay_pick", NEXT.into());
+            Ok(())
+        })
+        .unwrap();
     let service = f.bridge.service_mut();
     service.settings.set("auto_relay", true.into());
     service.settings.set("task_continuation", false.into());
@@ -1310,7 +1310,7 @@ fn settings_contention_does_not_lose_the_verified_zero_switch() {
     assert_eq!(f.clock.now_unix(), now);
     service.retry_quota_cache(&f.store, f.clock.monotonic_ms() + 500);
     assert!(service.extra.pending_quota.is_empty());
-    let state = super::super::raw_state(&f.store).unwrap();
+    let state = f.store.raw_state().unwrap();
     assert!(state
         .get_path(&["cache", "accounts"])
         .and_then(Json::as_array)
@@ -1336,7 +1336,7 @@ fn pending_quota_retries_are_bounded_and_never_replay_stale_or_replaced_rows() {
     drop(lock);
     service.retry_quota_cache(&f.store, at + 750);
     assert!(service.extra.pending_quota.is_empty());
-    let state = super::super::raw_state(&f.store).unwrap();
+    let state = f.store.raw_state().unwrap();
     let rows = state
         .get_path(&["cache", "accounts"])
         .and_then(Json::as_array)
@@ -1353,7 +1353,7 @@ fn pending_quota_retries_are_bounded_and_never_replay_stale_or_replaced_rows() {
         .unwrap();
     service.retry_quota_cache(&f.store, at + 1_000);
     assert!(service.extra.pending_quota.is_empty());
-    assert_eq!(super::super::raw_state(&f.store).unwrap(), state);
+    assert_eq!(f.store.raw_state().unwrap(), state);
     let _lock = nx_vault::exclusive_file_lock(&path).unwrap();
     service.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 20, now, 13));
     service.retry_quota_cache(&f.store, at + 10_001);
@@ -1385,7 +1385,7 @@ fn pending_live_quota_cannot_overwrite_quota_for_a_replaced_same_email_workspace
     assert_eq!(f.store.read_live_raw().unwrap(), auth(ACTIVE, "active"));
     let mut writer = Service::with_ports(Ports::headless()).with_store(f.store.clone());
     writer.record_quota(&f.store, ACTIVE, verified_reply(ACTIVE, 20, stamp, 24));
-    let saved = super::super::raw_state(&f.store).unwrap();
+    let saved = f.store.raw_state().unwrap();
     let rows = saved
         .get_path(&["cache", "accounts"])
         .and_then(Json::as_array)
@@ -1400,7 +1400,7 @@ fn pending_live_quota_cannot_overwrite_quota_for_a_replaced_same_email_workspace
     service.retry_quota_cache(&f.store, now + 250);
     assert!(service.extra.pending_quota.is_empty());
     assert!(service.extra.error.is_none());
-    let after = super::super::raw_state(&f.store).unwrap();
+    let after = f.store.raw_state().unwrap();
     let rows = after
         .get_path(&["cache", "accounts"])
         .and_then(Json::as_array)
@@ -1442,7 +1442,7 @@ fn pending_quota_retries_when_live_credentials_are_unreadable_under_the_state_lo
 
     service.retry_quota_cache(&f.store, now + 750);
     assert!(service.extra.pending_quota.is_empty());
-    let state = super::super::raw_state(&f.store).unwrap();
+    let state = f.store.raw_state().unwrap();
     assert_eq!(
         state
             .get_path(&["cache", "accounts"])
@@ -1479,7 +1479,7 @@ fn pending_live_quota_does_not_fall_back_to_an_older_snapshot_on_a_read_miss() {
     std::fs::rename(&saved_auth, f.store.auth_path()).unwrap();
     service.retry_quota_cache(&f.store, now + 750);
     assert!(service.extra.pending_quota.is_empty());
-    let state = super::super::raw_state(&f.store).unwrap();
+    let state = f.store.raw_state().unwrap();
     assert_eq!(
         state
             .get_path(&["cache", "accounts"])
@@ -1500,18 +1500,19 @@ fn full_refresh_does_not_delay_fresh_zero_switch_past_its_deadline() {
     let batch_stalled = Arc::new(AtomicBool::new(false));
     f.server.set("active", [Reply::Exhausted]);
     f.server.set("pool", [Reply::Wait(batch_stalled.clone())]);
-    super::super::update_state(&f.store, |state| {
-        state.set(
-            "settings",
-            Json::object([
-                ("auto_relay", true.into()),
-                ("task_continuation", false.into()),
-            ]),
-        );
-        state.set("relay_pick", NEXT.into());
-        Ok(())
-    })
-    .unwrap();
+    f.store
+        .update_state(|state| {
+            state.set(
+                "settings",
+                Json::object([
+                    ("auto_relay", true.into()),
+                    ("task_continuation", false.into()),
+                ]),
+            );
+            state.set("relay_pick", NEXT.into());
+            Ok(())
+        })
+        .unwrap();
     let service = f.bridge.service_mut();
     service.settings.set("auto_relay", true.into());
     service.settings.set("task_continuation", false.into());
@@ -1583,14 +1584,15 @@ fn quota_schedule_reads_legacy_cache_after_restart_and_replaces_it_only_with_rea
     let mut mismatch = legacy.clone();
     mismatch.set("email", OTHER.into());
     mismatch.set("identity_key", "different-account".into());
-    super::super::update_state(&f.store, |state| {
-        state.set(
-            "cache",
-            Json::object([("accounts", Json::Array(vec![legacy.clone(), mismatch]))]),
-        );
-        Ok(())
-    })
-    .unwrap();
+    f.store
+        .update_state(|state| {
+            state.set(
+                "cache",
+                Json::object([("accounts", Json::Array(vec![legacy.clone(), mismatch]))]),
+            );
+            Ok(())
+        })
+        .unwrap();
     let check_display = |row: Json| {
         assert_eq!(row.bool_at("quota_legacy"), Some(true));
         assert_eq!(row.bool_at("ok"), Some(false));
@@ -1635,14 +1637,15 @@ fn quota_schedule_legacy_cache_requires_matching_workspace_or_credential() {
     let fingerprint = f.store.snapshot_raw_fingerprint(POOL).unwrap();
     let store = f.store.clone();
     let install = |legacy| {
-        super::super::update_state(&store, |state| {
-            state.set(
-                "cache",
-                Json::object([("accounts", Json::Array(vec![legacy]))]),
-            );
-            Ok(())
-        })
-        .unwrap();
+        store
+            .update_state(|state| {
+                state.set(
+                    "cache",
+                    Json::object([("accounts", Json::Array(vec![legacy]))]),
+                );
+                Ok(())
+            })
+            .unwrap();
     };
     install(original.clone());
     assert_eq!(
@@ -1698,14 +1701,15 @@ fn quota_schedule_access_denial_blocks_legacy_cache_fallback() {
     let now = f.clock.now_unix();
     let mut legacy = state_row(POOL, now - 30, now + 600);
     legacy.set("account_id", "pool".into());
-    super::super::update_state(&f.store, |state| {
-        state.set(
-            "cache",
-            Json::object([("accounts", Json::Array(vec![legacy]))]),
-        );
-        Ok(())
-    })
-    .unwrap();
+    f.store
+        .update_state(|state| {
+            state.set(
+                "cache",
+                Json::object([("accounts", Json::Array(vec![legacy]))]),
+            );
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(f.row(POOL).bool_at("quota_legacy"), Some(true));
     f.bridge.service_mut().record_quota(
         &f.store,
@@ -2382,12 +2386,7 @@ fn r6_pick_rejects_excluded_and_unsupported_plans() {
             Some(&Json::Bool(true)),
             "{plan}: {result:?}"
         );
-        assert_eq!(
-            super::super::raw_state(&f.store)
-                .unwrap()
-                .str_at("relay_pick"),
-            None
-        );
+        assert_eq!(f.store.raw_state().unwrap().str_at("relay_pick"), None);
     }
 }
 
@@ -2410,9 +2409,7 @@ fn r6_timeout_keeps_pick_but_cannot_promote_cached_usage() {
     let panel = f.bridge.service_mut().get_data(false);
     assert_ne!(panel.str_at("auto_relay_email"), Some(NEXT));
     assert_eq!(
-        super::super::raw_state(&f.store)
-            .unwrap()
-            .str_at("relay_pick"),
+        f.store.raw_state().unwrap().str_at("relay_pick"),
         Some(NEXT)
     );
     f.bridge

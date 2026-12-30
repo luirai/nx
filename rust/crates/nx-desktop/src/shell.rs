@@ -612,9 +612,7 @@ pub struct GuardObservation {
 
 /// Confirm blur only if neither the display nor any protection lease changed.
 pub struct FocusGuardController {
-    visible: bool,
-    display_generation: std::rc::Rc<std::cell::Cell<u64>>,
-    blur_leases: BlurLeases,
+    pub(crate) panel: BlurLeases,
     pending: Option<PendingHide>,
 }
 
@@ -630,30 +628,26 @@ impl FocusGuardController {
     }
 
     pub fn with_blur_leases(blur_leases: BlurLeases) -> Self {
+        blur_leases.set_visible(false);
         Self {
-            visible: false,
-            display_generation: Default::default(),
-            blur_leases,
+            panel: blur_leases,
             pending: None,
         }
     }
 
     pub fn visible(&self) -> bool {
-        self.visible
+        self.panel.visible()
     }
 
     pub fn display_generation(&self) -> u64 {
-        self.display_generation.get()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn display_counter(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
-        self.display_generation.clone()
+        self.panel.generation()
     }
 
     #[cfg(windows)]
     pub(crate) fn activate(&mut self, leases: BlurLeases) {
-        self.blur_leases = leases;
+        leases.set_visible(self.visible());
+        leases.inherit_generation(&self.panel);
+        self.panel = leases;
         self.pending = None;
     }
 
@@ -662,38 +656,34 @@ impl FocusGuardController {
     }
 
     pub fn show(&mut self) {
-        self.visible = true;
-        self.display_generation
-            .set(self.display_generation().wrapping_add(1));
+        self.panel.set_visible(true);
         self.pending = None;
     }
 
     pub fn hide(&mut self) -> bool {
-        if !self.visible {
+        if !self.visible() {
             return false;
         }
-        self.visible = false;
-        self.display_generation
-            .set(self.display_generation().wrapping_add(1));
+        self.panel.set_visible(false);
         self.pending = None;
         true
     }
 
     pub fn is_protected(&self) -> bool {
-        self.blur_leases.suppressed()
+        self.panel.suppressed()
     }
 
     /// Arm the delayed blur hide. Returns false when the panel is hidden or
     /// already protected (switching, login, setup, dialog, add-account,
     /// credentials-expanded or remote-open).
     pub fn arm_blur(&mut self, observation: &GuardObservation) -> bool {
-        if !self.visible || self.is_protected() {
+        if !self.visible() || self.is_protected() {
             return false;
         }
         self.pending = Some(PendingHide {
             display_generation: self.display_generation(),
             due_ms: observation.now_ms.saturating_add(FOCUS_HIDE_DELAY_MS),
-            lease_revision: self.blur_leases.revision(),
+            lease_revision: self.panel.revision(),
         });
         true
     }
@@ -709,11 +699,11 @@ impl FocusGuardController {
             return false;
         }
         self.pending = None;
-        if !self.visible {
+        if !self.visible() {
             return false;
         }
         if pending.display_generation != self.display_generation()
-            || pending.lease_revision != self.blur_leases.revision()
+            || pending.lease_revision != self.panel.revision()
         {
             return false;
         }

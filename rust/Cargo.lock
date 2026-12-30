@@ -1129,6 +1129,11 @@ dependencies = [
 [[package]]
 name = "nx-vault"
 version = "0.1.8"
+dependencies = [
+ "hmac",
+ "sha1",
+ "windows-sys",
+]
 
 [[package]]
 name = "nx-win"

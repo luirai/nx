@@ -55,29 +55,6 @@ fn ok() -> Json {
 fn token() -> Result<String> {
     crate::updater::random_token().map_err(|_| "random_failed")
 }
-fn raw_state(store: &Store) -> Result<Json> {
-    let path = store.state_path();
-    nx_vault::atomic::assert_safe_path(&path).map_err(|_| "unsafe_state")?;
-    match fs::read(path) {
-        Ok(b) => Json::parse_bytes(&b)
-            .ok()
-            .filter(|v| v.as_object().is_some())
-            .ok_or("invalid_state"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Json::Object(vec![])),
-        _ => Err("state_read_failed"),
-    }
-}
-pub(super) fn update_state(store: &Store, f: impl FnOnce(&mut Json) -> Result<()>) -> Result<()> {
-    let path = store.state_path();
-    let _lock = nx_vault::exclusive_file_lock(&path.with_extension("mobile-settings.lock"))
-        .map_err(|_| "busy")?;
-    let mut state = raw_state(store)?;
-    f(&mut state)?;
-    store
-        .write_raw_private(&path, &state.to_bytes().map_err(|_| "invalid_state")?)
-        .map_err(|_| "state_write_failed")
-}
-
 // A missing proof prevents a switch but does not cancel the user's choice.
 pub(super) fn pending_relay_proof(reason: &str) -> bool {
     matches!(
@@ -94,15 +71,16 @@ pub(super) fn clear_invalid_relay_pick(store: &Store, pick: &str, reason: &'stat
     if pending_relay_proof(reason) {
         return false;
     }
-    update_state(store, |state| {
-        if state.str_at("relay_pick") != Some(pick) {
-            return Err("relay_pick_changed");
-        }
-        state.set("relay_pick", Json::Null);
-        state.set("relay_pick_clear_reason", reason.into());
-        Ok(())
-    })
-    .is_ok()
+    store
+        .update_state(|state| {
+            if state.str_at("relay_pick") != Some(pick) {
+                return Err("relay_pick_changed");
+            }
+            state.set("relay_pick", Json::Null);
+            state.set("relay_pick_clear_reason", reason.into());
+            Ok(())
+        })
+        .is_ok()
 }
 
 pub(super) enum RelaySnapshot {
@@ -251,7 +229,7 @@ impl Service {
         let Some(store) = &self.store else {
             return Json::Null;
         };
-        let Ok(state) = raw_state(store) else {
+        let Ok(state) = store.raw_state() else {
             return Json::Null;
         };
         let Some(row) = state
@@ -317,7 +295,7 @@ impl Service {
         let Some(store) = &self.store else {
             return Json::Array(vec![]);
         };
-        let state = raw_state(store).unwrap_or(Json::Null);
+        let state = store.raw_state().unwrap_or(Json::Null);
         Json::Array(
             store
                 .read_accounts()
@@ -411,43 +389,41 @@ impl Service {
             }
             let order = nx_vault::accounts::order_bytes(s.order_path(), &accounts)
                 .map_err(|_| "order_failed")?;
-            let state_path = s.state_path();
-            let _state =
-                nx_vault::exclusive_file_lock(&state_path.with_extension("mobile-settings.lock"))
-                    .map_err(|_| "busy")?;
-            let mut state = raw_state(s)?;
-            if state.str_at("relay_pick") == Some(&name) {
-                state.set("relay_pick", Json::Null);
-                state.set("relay_pick_clear_reason", "account_removed".into());
-            }
-            if state.get("relay_wait").and_then(|w| w.str_at("email")) == Some(&name) {
-                state.set("relay_wait", Json::Null)
-            }
-            let raw = s
-                .read_credential_file(&from)
-                .map_err(|_| "invalid_snapshot")?;
-            if strict_login_identity(&raw)
-                .map_err(|_| "invalid_snapshot")?
-                .0
-                != name
-            {
-                return Err("identity_changed");
-            }
-            let encrypted = Store::encrypt_credential(&raw).map_err(|_| "encrypt_failed")?;
-            crate::vault_store::commit_changes(
-                s,
-                &[
-                    (to, encrypted),
-                    (state_path, state.to_bytes().map_err(|_| "invalid_state")?),
-                    (s.order_path().into(), order),
-                ],
+            let pick = s.update_state_with(
                 Some(&from),
-            )
-            .map_err(|_| "archive_move_failed")?;
-            self.settings.set(
-                "relay_pick",
-                state.get("relay_pick").cloned().unwrap_or(Json::Null),
-            );
+                |state, writes| {
+                    if state.str_at("relay_pick") == Some(&name) {
+                        state.set("relay_pick", Json::Null);
+                        state.set("relay_pick_clear_reason", "account_removed".into());
+                    }
+                    if state.get("relay_wait").and_then(|w| w.str_at("email")) == Some(&name) {
+                        state.set("relay_wait", Json::Null)
+                    }
+                    let raw = s
+                        .read_credential_file(&from)
+                        .map_err(|_| "invalid_snapshot")?;
+                    if strict_login_identity(&raw)
+                        .map_err(|_| "invalid_snapshot")?
+                        .0
+                        != name
+                    {
+                        return Err("identity_changed");
+                    }
+                    let encrypted =
+                        Store::encrypt_credential(&raw).map_err(|_| "encrypt_failed")?;
+                    writes.push((to, encrypted));
+                    writes.push((s.order_path().into(), order));
+                    Ok(state.get("relay_pick").cloned().unwrap_or(Json::Null))
+                },
+                |code| {
+                    if code == "state_write_failed" {
+                        "archive_move_failed"
+                    } else {
+                        code
+                    }
+                },
+            )?;
+            self.settings.set("relay_pick", pick);
             self.extra.otp = None;
             self.usage_results.remove(&name);
             self.quota_results.remove(&name);
@@ -464,7 +440,7 @@ impl Service {
         }
         let rows = self.public_accounts();
         let keys = self.hotkey_rows();
-        update_state(s, |state| {
+        s.update_state(|state| {
             if m == "set_account_hotkey" {
                 let mut map = Json::Object(vec![]);
                 if let Some(k) = shortcut {
@@ -544,7 +520,7 @@ impl Service {
         })?;
         self.settings.set(
             "relay_pick",
-            raw_state(s)?
+            s.raw_state()?
                 .get("relay_pick")
                 .cloned()
                 .unwrap_or(Json::Null),

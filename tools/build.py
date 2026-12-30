@@ -25,14 +25,22 @@ STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css', 'remote.cs
 SCRIPTS = ('material.js', 'usage.js', 'agent-marks.js', 'components.js', 'runtime.js', 'remote-mobile/notifications.js', 'preferences.js', 'feedback.js', 'views/accounts.js', 'views/resume.js', 'views/usage.js', 'views/settings.js', 'views/editors.js', 'views/onboarding.js', 'views/data-transfer.js', 'views/remote.js', 'motion.js', 'range-motion.js', 'local-motion.js', 'disclosure.js', 'vault.js', 'binding.js', 'app.js')
 
 
+SETTINGS = ROOT/'rust/crates/nx-vault/src/settings.rs'
+
+
+def panel_schema():
+    raw = SETTINGS.read_text(encoding='utf-8').split('const PANEL_SCHEMA: &str = r#"', 1)[1]
+    return json.loads(raw.split('"#;', 1)[0])
+
+
 def ui_source_digest():
     """One fingerprint for capture and gallery, including injected native policy."""
     # Path ordering folds case on Windows but not on Linux (jsQR.js vs jsQR.LICENSE).
     sources = sorted((ROOT / 'src/ui').rglob('*'), key=lambda path: path.parts) + [
-        ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
+        SETTINGS, ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
         ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'tools/build.py']
-    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest'}
+    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest', '.rs'}
     digest = hashlib.sha256()
     for path in sources:
         if not path.is_file():
@@ -45,14 +53,12 @@ def ui_source_digest():
 
 
 def panel(*, demo=False, proposal=None):
-    cfg = {**CONFIG, 'demo': demo, 'version': DESKTOP_VERSION if demo else APP_VERSION, 'limits': {'alias': ALIAS_LIMIT}}
+    cfg = {**CONFIG, 'settings':panel_schema(), 'demo': demo, 'version': DESKTOP_VERSION if demo else APP_VERSION, 'limits': {'alias': ALIAS_LIMIT}}
     width,height=CONFIG['sizes']['home']
     if proposal: raise ValueError('Only the maintained product layout is supported')
     css = f':root{{--panel-width:{width}px;--panel-height:{height}px;--list-page-size:{CONFIG["list_page_size"]};}}\n'+ '\n'.join((UI / name).read_text(encoding='utf-8') for name in STYLES)
-    files = (['vendor/jsQR.js', 'demo-qr-images.js', 'demo-authenticator.js', 'demo.js', 'data-preview.js'] if demo else []) + list(SCRIPTS) + (['preview.js'] if demo else [])
+    files = (['demo-qr-images.js', 'demo-authenticator.js', 'demo.js', 'data-preview.js'] if demo else []) + list(SCRIPTS) + (['preview.js'] if demo else [])
     js = '\n'.join((UI / f).read_text(encoding='utf-8') for f in files)
-    if demo:
-        js = '/* jsQR 1.4.0\n' + (UI/'vendor/jsQR.LICENSE').read_text(encoding='utf-8').replace('*/','* /') + '\n*/\n' + js
     if not demo and ('@example.com' in js or 'function seed(' in js):
         raise RuntimeError('demonstration data leaked into production panel')
     brand = 'window.NX_BRAND_MARK='+json.dumps((ROOT/'src/assets/nx-mark.svg').read_text(encoding='utf-8').strip())+';\n'
