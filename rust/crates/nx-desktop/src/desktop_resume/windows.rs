@@ -631,6 +631,10 @@ impl<'a> Pipe<'a> {
                         check,
                     } => {
                         if let Err(code) = check_state(&mut pipe, source, thread, turn, check) {
+                            // A live local target vetoes a stale reply from another pipe.
+                            if code == "turn_inactive" && !matches!(check, Check::Running) {
+                                return Err(code);
+                            }
                             reason = code;
                             continue;
                         }

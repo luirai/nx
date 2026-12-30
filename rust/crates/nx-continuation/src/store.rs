@@ -1,6 +1,6 @@
 //! Process-serialized continuation store. The append-only `send_once.jsonl`
 //! ledger wins over the `continuation.json` projection.
-use crate::machine::{Admission, Attempt, Cut, PreparedAction, Request, Snapshot, State};
+use crate::machine::{Admission, Attempt, Cut, Host, PreparedAction, Request, Snapshot, State};
 use crate::model::{stamp_json, turn_digest};
 use crate::policy::ContinuationError;
 use nx_vault::atomic::{atomic_replace, exclusive_file_lock, preserve_recovery};
@@ -876,11 +876,15 @@ impl ContinuationStore {
         self.transaction(now, |store| {
             store.read_ledger()?;
             let row = Self::cut_row(&action.cut);
+            // Desktop validates the live latest turn. Its durable claim is keyed by
+            // (thread, turn), even when an older receipt never reached a terminal state.
+            let desktop = action.cut.target.host == Host::ChatGptDesktop;
             if store.consumed(&row)
-                || store.session_conflicts(&action.cut).next().is_some()
+                || (!desktop && store.session_conflicts(&action.cut).next().is_some())
                 || store.review_rows().any(|old| {
                     (old.bool_at("unresolved") == Some(true)
                         || matches!(old.str_at("state"), Some("sending" | "sent")))
+                        && (!desktop || old.str_at("turn_id") == Some(&action.cut.old_turn))
                         && store.legacy_row_matches(old, &action.cut)
                         && store
                             .ledger

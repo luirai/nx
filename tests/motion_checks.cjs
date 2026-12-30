@@ -599,6 +599,26 @@ check('personal usage reuses the real account card and refresh action',()=>{
   assert(text.includes('usage-account-details'));
 });
 check('overview uses the shared brand and a single scrolling account list',()=>{const text=viewCtx.window.NXViews.usage({...base,ui:{...base.ui,scope:'all'}});assert(text.includes(C.brandMark('usage-brand')));assert(text.includes('data-motion-identity="all"'));assert(text.includes('分账号用量'));assert(!text.includes('已计入'));assert.equal((text.match(/usage-filter/g)||[]).length,1);assert(!text.includes('usage-account-details'));const css=fs.readFileSync(path.join(root,'src/ui/common.css'),'utf8');assert(/\.all-usage \.account-usage-list\s*\{[^}]*overflow: visible;/.test(css));assert(/\.sheet-body\.all-usage\s*\{[^}]*overflow-y: auto;/.test(css))});
+check('overview counts displayed accounts through cold load, partial results and empty reports',()=>{
+  const accounts=Array.from({length:14},(_,i)=>({...live,email:'test'+i+'@example.test'}));
+  const render=(usage,rows=[])=>viewCtx.window.NXViews.usage({...base,data:{accounts},scopeUsage:()=>usage,
+    ui:{...base.ui,scope:'all',usage,agentUsageDays:30,agentUsage:{available:{claude:true},rows}}});
+  const cold=render(null);
+  assert(!cold.includes('14 个账号'));
+  assert(cold.includes('正在读取账号用量'));
+  assert(!cold.includes('暂无账号记录'));
+  const local=[{id:'claude:a',platform:'claude',name:'Local'}];
+  const partial=render(null,local);
+  assert(partial.includes('1 个账号')&&partial.includes('正在读取账号用量'));
+  const report=M.aggregate(accounts,{},30);
+  report.unique_accounts=9;
+  const ready=render(report,local);
+  assert(ready.includes('15 个账号'));
+  assert.equal((ready.match(/data-action="usage-account"/g)||[]).length,15);
+  assert(!ready.includes('正在读取账号用量'));
+  const empty=render(M.aggregate([],{},30));
+  assert(empty.includes('0 个账号')&&empty.includes('暂无账号记录'));
+});
 check('overview drill-down uses the page back button; direct usage can open all accounts',()=>{const withHistory=viewCtx.window.NXViews.usage({...base,ui:{...base.ui,history:[{page:'usage',scope:'all'}]}});assert(!withHistory.includes('usage-bottom-back'));const fromDetail=viewCtx.window.NXViews.usage({...base,ui:{...base.ui,history:[{page:'detail',scope:'all'}]}});assert(fromDetail.includes('全部账号'));assert(fromDetail.includes('data-action="usage-all"'));});
 check('missing account data renders a safe identity instead of throwing',()=>{const text=viewCtx.window.NXViews.usage({...base,data:{accounts:[],current:null}});assert(text.includes('current-card'));assert(text.includes('未选择账号'));assert(!text.includes('data-action="usage-refresh"'))});
 check('archived usage never offers a live refresh control',()=>{for(const ok of[true,false]){const archived={...live,archived:true,ok,windows:ok?live.windows:[]};const text=viewCtx.window.NXViews.usage({...base,data:{accounts:[],current:null},ui:{...base.ui,usage:{rows:[archived]}}});assert(text.includes('已归档'));assert(!text.includes('data-action="usage-refresh"'));assert(!text.includes('data-action="refresh-one"'));assert(!text.includes('data-action="reauth"'))}});

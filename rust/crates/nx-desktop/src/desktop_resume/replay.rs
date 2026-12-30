@@ -62,7 +62,7 @@ impl crate::ports::Clock for RaceClock<'_> {
                 && !self.fired.swap(true, Ordering::SeqCst)
             {
                 if self.mode == "after_begin_expired" {
-                    self.clock.set(END + 4 + 301);
+                    self.clock.set(END + 4 + BRIDGE_WINDOW);
                 } else {
                     use std::io::Write;
                     File::options()
@@ -173,7 +173,17 @@ impl Bridge for Pipe<'_> {
                 } else {
                     "failed"
                 };
-                Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"idle"}}}},"turns":[{{"id":"{}","status":"{status}"}}]}}"#,self.turn)).unwrap()
+                let state = if self.turn == B && self.mode == "later_busy" {
+                    "active"
+                } else {
+                    "idle"
+                };
+                let last = if self.turn == B && self.mode == "later_newer" {
+                    C
+                } else {
+                    self.turn
+                };
+                Json::parse(&format!(r#"{{"thread":{{"id":"{ID}","kind":"codex","status":{{"type":"{state}"}}}},"turns":[{{"id":"{last}","status":"{status}"}}]}}"#)).unwrap()
             }
             "send_message_to_thread" => {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -244,14 +254,14 @@ impl Bridge for TimedPipe<'_> {
         if params.str_at("tool") == Some("read_thread") {
             self.reads += 1;
             assert_eq!(self.budgets, self.reads + 1);
-            if self.reads == 3 && self.timeout {
+            if self.reads == 1 && self.timeout {
                 return None;
             }
         }
         let send = params.str_at("tool") == Some("send_message_to_thread");
         let result = self.inner.request(method, params);
         if send {
-            assert_eq!(self.budgets, 5);
+            assert_eq!(self.budgets, 3);
             if self.lost {
                 return None;
             }
@@ -596,9 +606,9 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             });
             assert_eq!(outcome, wait("timeout"));
         }
-        clock.set(BASE + 299);
+        clock.set(BASE + BRIDGE_WINDOW - 1);
         assert!(ctx.deadline().unwrap().duration_since(Instant::now()) <= Duration::from_secs(1));
-        clock.set(BASE + 300);
+        clock.set(BASE + BRIDGE_WINDOW);
         assert_eq!(ctx.deadline(), Err(skip("expired")));
         return;
     }
@@ -748,10 +758,14 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         review(START + 23);
         assert_eq!(attempt().successor(), (!legacy).then_some(accepted));
     }
+    let stale = mode.starts_with("later_stale_started");
     let finished = mode.starts_with("later_finished");
     let meai = mode.starts_with("later_finished_meai");
     let recovery = mode.starts_with("later_finished_recover");
-    if finished {
+    if stale {
+        review(START + 23);
+        assert_eq!(attempt().state(), State::Started);
+    } else if finished {
         review(START + 23);
         assert_eq!(attempt().state(), State::Started);
         sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='completed',completed_at={} WHERE turn_id='{PRIOR}'",BASE+80));
@@ -777,7 +791,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         }
         if mode == "later_finished_active" {
             sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='inProgress',completed_at=NULL WHERE turn_id='{PRIOR}'"));
-        } else if mode != "later_active" {
+        } else if mode != "later_active" && !stale {
             let completed = if mode == "later_overlap" || mode == "later_finished_overlap" {
                 BASE + 3600
             } else {
@@ -785,7 +799,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             };
             sql(&home,HISTORY,&format!("UPDATE thread_turns SET status='completed',completed_at={completed} WHERE turn_id='{PRIOR}'"));
         }
-        if meai || recovery {
+        if meai || recovery || stale {
             sql(
                 &home,
                 HISTORY,
@@ -808,7 +822,14 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
 "#
         );
     }
-    let end = if later { BASE + 3641 } else { END };
+    // 03:09 -> 11:32. Leave the old inProgress row without an end timestamp.
+    let end = if stale {
+        START + (8 * 60 + 23) * 60
+    } else if later {
+        BASE + 3641
+    } else {
+        END
+    };
     if meai || recovery {
         for i in 0..3 {
             let child = format!("ffff000{i}-1234-4567-8abc-000000000001");
@@ -903,7 +924,21 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         _ => {}
     }
     if matches!(mode, "generation" | "later_finished_generation") {
-        captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1))
+        captured[0].set("desktop_origin_fence", Json::Int(first.commit_fence + 1));
+        captured[0].set("origin_auth_sha", "f".repeat(64).into());
+    }
+    if mode == "later_stale_started_other_route" {
+        open()
+            .transaction(end as f64, |l| {
+                l.data
+                    .get_mut("work")
+                    .unwrap()
+                    .get_mut(ID)
+                    .unwrap()
+                    .set("route", "orca".into());
+                Ok(())
+            })
+            .unwrap();
     }
     let second = commit(
         &store,
@@ -960,14 +995,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
 {{"type":"event_msg","payload":{{"type":"item_completed","turn_id":"{C}","item":{{"type":"UserMessage"}}}}}}
 "#
     );
-    if finished
-        && !meai
-        && !recovery
-        && !matches!(
-            mode,
-            "later_finished" | "later_finished_cancel" | "later_finished_generation"
-        )
-    {
+    if matches!(mode, "later_finished_host" | "later_finished_occupied") {
         assert_eq!(open().work_rows()[0].str_at("turn_id"), Some(A), "{mode}");
         assert_eq!(attempt().state(), State::Finished);
         return;
@@ -1031,11 +1059,65 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert_eq!(pipe.sends, 1, "{result:?}");
         review.dispatch(&mut open(), &row, &mut pipe, "new", at);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(attempt().state(), State::Superseded);
+        assert_eq!(attempt(), pre);
         assert!(open().consumed(&old) && open().consumed(&rows[0]));
         return;
     }
     let mut at = end + 9;
+    if stale
+        || matches!(
+            mode,
+            "later_busy" | "later_newer" | "later_input" | "later_orca"
+        )
+    {
+        if mode == "later_input" {
+            fs::write(&path, format!("{log}{human}")).unwrap();
+        }
+        if mode == "later_orca" {
+            let root = f.folder.join("orca");
+            fs::create_dir_all(&root).unwrap();
+            sql(&root,"agent-session-domain.db",&format!("CREATE TABLE journal_submission_attempts(codex_thread_id,codex_turn_id); INSERT INTO journal_submission_attempts VALUES('{ID}','{B}')"));
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        clock.set(end + 17);
+        for _ in 0..2 {
+            let deadline = poll_with(
+                &store,
+                &reader,
+                &settings,
+                &cancelled,
+                &clock,
+                |_, _, _, _| Ok(()),
+                |ctx, l, row, now| {
+                    ctx.connect(l, row, now, |_| {
+                        let mut pipe = Pipe {
+                            unlocked: Some(&store),
+                            schema: second_host,
+                            calls: &calls,
+                            mode,
+                            turn: B,
+                            sends: 0,
+                        };
+                        check_state(&mut pipe, SOURCE, ID, B, Check::Quota)?;
+                        Ok((pipe, "new".into()))
+                    })
+                },
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(stale),
+                "send on the first ready poll, never on reopen: {mode}"
+            );
+            assert_eq!(attempt(), pre);
+            assert!(open().consumed(&old));
+            assert_eq!(open().consumed(&captured[0]), stale);
+            if !stale {
+                assert_eq!(deadline, 0, "{mode}");
+                assert_eq!(open().work_rows()[0].str_at("state"), Some("retired"));
+            }
+        }
+        return;
+    }
     if mode.starts_with("later_timeout") || mode == "later_ack_lost" {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let connections = std::sync::atomic::AtomicUsize::new(0);
@@ -1094,11 +1176,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         }
         clock.set(at + 3);
         run(mode != "later_ack_lost", None);
-        assert!(attempt().desktop_later());
-        let a = nx_continuation::presenter::attempt_row(&attempt());
-        assert_eq!(a.str_at("note"), Some("此前已受理，后续回合已结束该次跟踪"));
-        assert_eq!(a.int_at("accepted_at"), Some(BASE + 37));
-        assert_eq!(a.int_at("closed_at"), Some(at + 3));
+        assert_eq!(attempt(), pre);
         let proof = current();
         if mode == "later_ack_lost" {
             assert_eq!(proof.state(), State::Reconciling);
@@ -1118,8 +1196,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                     assert_eq!(connections.load(Ordering::SeqCst), 6);
                 }
                 "later_timeout_expired" => {
-                    clock.set(end + 305);
-                    exec::expire_local(store.data_dir(), end + 305).unwrap();
+                    clock.set(end + 4 + BRIDGE_WINDOW);
+                    assert_eq!(
+                        exec::expire_local(store.data_dir(), end + 4 + BRIDGE_WINDOW).unwrap(),
+                        0
+                    );
                 }
                 "later_timeout_cancel" => cancelled.store(true, Ordering::Release),
                 "later_timeout_generation" => {
@@ -1203,11 +1284,14 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             Some("rollout_changed")
         }
         "later_finished" => None,
-        "later_finished_generation" => Some("generation_changed"),
+        "later_finished_generation" => Some("origin_changed"),
+        "later_finished_target" => Some("location_changed"),
+        "later_finished_owner" => Some("writer_changed"),
+        "later_finished_active" | "later_finished_overlap" => None,
         "later_finished_cancel" => Some("cancelled"),
         "after_begin_expired" => Some("expired"),
         "after_begin_changed" => Some("turn_changed"),
-        "after_begin_input" => Some("competing_input"),
+        "after_begin_input" => Some("rollout_changed"),
         "host_cas" => Some("admission_unknown"),
         "numeric_required" => Some("required_expected_turn_id_not_string"),
         "unsupported" => Some("send_parameters_unavailable"),
@@ -1257,12 +1341,12 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         }
         "input" => {
             log += &human;
-            Some("competing_input")
+            Some("rollout_changed")
         }
         "echo" => {
             log += human.lines().last().unwrap();
             log += "\n";
-            Some("competing_input")
+            Some("rollout_changed")
         }
         "tool" => {
             log = log.replace(
@@ -1292,15 +1376,15 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             Some("invalid_tool")
         }
         "multiple" => {
-            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',3100,{START},NULL,'{C}','inProgress',NULL,NULL)"));
-            Some("successor_conflict")
+            sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',4052,{START},NULL,'{C}','inProgress',NULL,NULL)"));
+            Some("turn_changed")
         }
         "writer" => {
             writer(&home, B, START + 22, 43);
             Some("writer_conflict")
         }
         "capture_conflict" => Some("writer_conflict"),
-        "generation" => Some("generation_changed"),
+        "generation" => Some("origin_changed"),
         "hidden" | "paused" => Some("restricted"),
         "occupied" => Some("turn_claimed"),
         "changed" | "cold" => {
@@ -1324,11 +1408,42 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             at = END + 304;
             Some("expired")
         }
-        "later_active" | "later_overlap" => Some("predecessor_unfinished"),
+        "later_active" | "later_overlap" => None,
         "later_done" | "later_lost" | "later_generation" | "await" | "reconcile" | "verify"
         | "superseded" | "started" => None,
         _ => panic!("unexpected case"),
     };
+    // Validate receipts against the original send. A later failure never needs
+    // to reconstruct a predecessor from this history.
+    if matches!(
+        mode,
+        "other_call"
+            | "echo_id"
+            | "echo_source"
+            | "echo_role"
+            | "output_role"
+            | "tool"
+            | "duplicate"
+            | "forged"
+            | "wrong_tool"
+    ) {
+        let cursor = DesktopCursor::parse(&pre.action().expected.cursor).unwrap();
+        let mut reason = wait("input_unverified");
+        assert_ne!(
+            cursor.scan(
+                &log.as_bytes()[cursor.offset as usize..],
+                B,
+                &mut reason,
+                true
+            ),
+            Some(true),
+            "{mode}"
+        );
+        if !legacy {
+            assert_eq!(reason.1, reject.unwrap(), "{mode}");
+        }
+        return;
+    }
     fs::write(&path, log).unwrap();
     let race = RaceClock {
         clock: &clock,
@@ -1435,7 +1550,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             assert_eq!(attempt().state(), State::Finished);
         } else if later {
             assert_eq!(attempt().state(), State::Reconciling);
-            assert!(recorded("bind", "verify_predecessor"));
+            assert!(recorded("bind", "bound"));
         }
         assert_eq!(sends, 0, "case={mode}");
         assert_eq!(
@@ -1471,12 +1586,19 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert_eq!(attempt().state(), State::Finished);
     } else if later {
         assert!(!recorded("bind", "work_conflict"));
-        assert_eq!(attempt().state(), State::Superseded);
-        assert_eq!(attempt().presentation_state(), State::Superseded);
-        assert_eq!(attempt().admission(), pre.admission());
+        assert_eq!(attempt(), pre);
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);
     }
-    assert_eq!(sends, 1, "B dispatches, legacy={legacy}, mode={mode}");
+    assert_eq!(
+        sends,
+        1,
+        "B dispatches, legacy={legacy}, mode={mode}, reasons={:?}",
+        decisions
+            .iter()
+            .filter(|e| e.str_at("turn") == Some(&B[..13]))
+            .filter_map(|e| e.str_at("reason"))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(second_calls.load(Ordering::SeqCst), 1);
     assert!(recorded(
         "capture",
@@ -1486,7 +1608,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             "owner_verified"
         }
     ));
-    assert!(recorded("bind", "verify_predecessor"));
+    assert!(recorded("bind", "bound"));
     let old_state = if mode == "superseded" {
         State::Superseded
     } else {
@@ -1592,14 +1714,25 @@ fn native_finished_recovered_after_rollback_then_balance() {
     replay(false, "later_finished_recover_input");
 }
 #[test]
+fn stale_started_0309_does_not_delay_1132_usage_limit() {
+    replay(false, "later_stale_started");
+    replay(false, "later_stale_started_other_route");
+}
+#[test]
+fn live_conflict_retires_immediately_without_a_claim() {
+    for mode in ["later_busy", "later_newer", "later_input", "later_orca"] {
+        replay(false, mode);
+    }
+}
+#[test]
 fn native_finished_allows_distinct_later_failure_once() {
     replay(false, "later_finished");
+    replay(false, "later_finished_active");
+    replay(false, "later_finished_overlap");
 }
 #[test]
 fn native_finished_rejects_unsafe_replacement() {
     for mode in [
-        "active",
-        "overlap",
         "owner",
         "target",
         "host",

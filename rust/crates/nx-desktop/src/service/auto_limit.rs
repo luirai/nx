@@ -31,6 +31,8 @@ use db_watch::{Database, Schedule, Signal, Wake};
 
 const COOLDOWN: Duration = Duration::from_secs(30);
 const HOT: Duration = Duration::from_secs(45);
+// Leave time for lock acquisition and the final check before stopping the desktop.
+const CANDIDATE_RESERVE: Duration = Duration::from_secs(SWITCH_RESERVE as u64 + 6);
 const IDLE_WAIT: Duration = Duration::from_secs(18);
 const FRESH_ZERO_MAX_AGE: i64 = 90;
 const ADMIT_ZERO: i64 = 30;
@@ -246,9 +248,7 @@ struct Candidate {
 impl Candidate {
     fn valid(&self, digest: &str, at: Instant, now: i64) -> bool {
         self.digest == digest
-            && at.saturating_duration_since(self.checked)
-                + Duration::from_secs(SWITCH_RESERVE as u64)
-                <= HOT
+            && at.saturating_duration_since(self.checked) + CANDIDATE_RESERVE < HOT
             && self.quota.paid_target(now as f64)
     }
 }
@@ -945,7 +945,6 @@ fn prepare_candidates<H: HttpPort + Sync>(
         .into_iter()
         .next()
     };
-    let reserve = SWITCH_RESERVE + 6;
     while let Some(first) = candidates.next() {
         let now = SystemClock.now_unix();
         if cancel.is_cancelled() {
@@ -955,8 +954,8 @@ fn prepare_candidates<H: HttpPort + Sync>(
             break;
         }
         if let Some(best) = choose(&quotas).and_then(|email| cache.get(&email)) {
-            if now + reserve >= until
-                || best.checked.elapsed() + Duration::from_secs(reserve as u64) >= HOT
+            if now + CANDIDATE_RESERVE.as_secs() as i64 >= until
+                || best.checked.elapsed() + CANDIDATE_RESERVE >= HOT
             {
                 break;
             }
@@ -1250,7 +1249,7 @@ impl Service {
                     && fresh
                     && cooled
                     && p.candidate_expiry.saturating_duration_since(Instant::now())
-                        >= Duration::from_secs(SWITCH_RESERVE as u64)
+                        >= CANDIDATE_RESERVE
                     && failure_key
                         .as_ref()
                         .is_none_or(|key| !w.dispatched.contains_key(key))
@@ -2396,6 +2395,16 @@ mod tests {
         assert!(blocked.iter().all(Result::is_err));
         assert!(cache.is_empty());
         let candidate = hot[0].as_ref().unwrap();
+        assert!(candidate.valid(
+            &candidate.digest,
+            candidate.checked + Duration::from_secs(23),
+            now
+        ));
+        assert!(!candidate.valid(
+            &candidate.digest,
+            candidate.checked + Duration::from_millis(29_862),
+            now
+        ));
         assert!(!candidate.valid("different-generation", candidate.checked, now));
         assert!(!candidate.valid(&candidate.digest, candidate.checked + HOT, now));
         assert!(!candidate.valid(&candidate.digest, candidate.checked, now + 120));

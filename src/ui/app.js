@@ -893,7 +893,7 @@
     return `<div class="detail-reset detail-item control-container" data-disclosure="reset:${esc(a.email)}"><button class="detail-line detail-action reset-summary control-header surface-flat" data-action="toggle-reset-credits" data-email="${esc(a.email)}" aria-expanded="${expanded}" aria-controls="reset-credit-details"><span>重置 · Credits</span><span class="right"><strong>${count===null?'暂不可用':`${count} 次`}${creditValue(a)&&creditValue(a)!=='—'?` · ${esc(creditValue(a))}`:''}</strong>${icon('chevron')}</span></button>${expanded?`<div id="reset-credit-details" class="reset-credit-details" role="region" aria-label="重置次数详情">${content}</div>`:''}</div>`;
   }
   function scopeUsage() {
-    if (!ui.usage) return null;
+    if (ui.usage?.period?.days!==ui.days) return null;
     if(ui.scope==='all')return ui.usage;
     const r=ui.usage.rows.find(r=>r.email===ui.scope), a=data.accounts.find(a=>a.email===ui.scope)||r;
     return a?math.aggregate([a],{[a.email]:r?.usage},ui.days):null;
@@ -1328,11 +1328,11 @@
       const ticket=navigation.ticket(),period=ui.days;
       const usageRevision=Number(value.usage_revision||0);
       try{
-        if(ui.page?.startsWith('usage') && (ui.usage==null || usageRevision!==ui.usageRevision)) {
-          const usage=await api('read_usage_all',ui.days);
+        if(ui.page==='usage' && (ui.usage?.period?.days!==period || usageRevision!==ui.usageRevision)) {
+          const usage=await api('read_usage_all',period);
           if(stale())return;
           const signature=v=>JSON.stringify(v ? {...v,generated_at:0} : v);
-          if(navigation.current(ticket)&&ui.page==='usage'&&ui.days===period){extraChanged=signature(usage)!==signature(ui.usage);ui.usage=usage;ui.usageRevision=usageRevision;}
+          if(navigation.current(ticket)&&ui.page==='usage'&&ui.days===period){extraChanged ||= signature(usage)!==signature(ui.usage);ui.usage=usage;ui.usageRevision=usageRevision;}
         }
         if(ui.page==='usage'&&!ui.agentRefreshing)void loadAgentUsage(ticket,period);
         const archivesVisible=()=>ui.page==='archives'||ui.page==='settings'&&ui.disclosures.has('archives');
@@ -1422,11 +1422,11 @@
     }
   }
   async function loadUsage(animate=false,warmActive=false) {
-    const ticket=navigation.ticket(),period=ui.days;
+    const ticket=navigation.ticket(),period=ui.days,revision=Number(data.usage_revision||0);
     if(!ui.agentRefreshing)void loadAgentUsage(ticket,period);
     try {
       const result=await api('read_usage_all',period,warmActive);
-      if(navigation.current(ticket)&&ui.page==='usage'&&period===ui.days){ui.usage=result;ui.usageRevision=Number(data.usage_revision||0);renderSheet(true,animate);}
+      if(navigation.current(ticket)&&ui.page==='usage'&&period===ui.days){ui.usage=result;ui.usageRevision=revision;renderSheet(true,animate);}
     } catch(error){if(navigation.current(ticket))notifyFailure(error,'用量读取失败');}
   }
   async function openUsage(scope='all',force=false) {

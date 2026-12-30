@@ -450,11 +450,16 @@ mod tests {
                         })
                         .unwrap();
                 }
+                let mut deadline = 10
+                    + if !admitted && host == Host::ChatGptDesktop {
+                        exec::BRIDGE_WINDOW
+                    } else {
+                        exec::LOCAL_WINDOW
+                    };
                 assert_eq!(
-                    crate::continuation_exec::expire_local(store.data_dir(), 309).unwrap(),
-                    310
+                    exec::expire_local(store.data_dir(), deadline - 1).unwrap(),
+                    deadline
                 );
-                let mut deadline = 310;
                 assert!(!review(
                     store,
                     PathBuf::new(),

@@ -69,7 +69,9 @@ window.NXViews.usage = c => {
   const start=lifetime?daily[0]?.date||null:new Date(endMs-(period-1)*86400000).toISOString().slice(0,10);
   const u={daily,period:{start,end,span_days:start?Math.round((endMs-Date.parse(start+'T00:00:00Z'))/86400000)+1:0}};
   const filters=segmented({label:'用量时间范围',action:'usage-period',options:[[7,'7天'],[30,'30天'],[180,'180天'],['all','全部']],value:period,className:'usage-filter quota-slot'});
-  const accountCount=ui.usage?.unique_accounts??data.accounts.length;
+  const codexRows=withCodex?original?.rows||[]:[];
+  const loading=withCodex&&!original;
+  const accountCount=codexRows.length;
   const countAccounts=rows=>rows.filter(r=>!r.device_total&&!r.grant_only).length;
   const platformCount=withCodex?accountCount:countAccounts(selected);
   const platformSummary=platformCount?platformCount+' 个账号':selected.some(r=>r.grant_only)?selected.filter(r=>r.grant_only).length+(platform==='dsh'?' 个钱包授权':' 个套餐授权'):'本机用量';
@@ -81,7 +83,7 @@ window.NXViews.usage = c => {
   const route={tsinghua:'清华',official:'官方',custom:'自定义'}[row?.route];
   const extra=platform==='dsh'&&row?.active!==false&&!row?.stale?(funds!=null&&Number.isFinite(Number(funds))?'余额 ¥'+Number(funds).toFixed(2):route):'';
   const title=all?formal[platform]||platforms[platform][0]:withCodex?name(account):detail?.name||platforms[platform][1];
-  const sub=all ? platform==='all'?`${accountCount+countAccounts(localRows)} 个账号 · ${available.length-1} 个平台` :
+  const sub=all ? loading&&!selected.length?'正在读取账号用量…':platform==='all'?`${accountCount+countAccounts(localRows)} 个账号 · ${available.length-1} 个平台` :
     `${platformSummary}${extra?' · '+extra:''}` :
     withCodex?`${plan(account?.plan)} · Codex${account?.archived?' · 已归档':''}`:device?`Antigravity${detail?.active?' · 当前':''}`:platforms[platform][1]===title?platforms[platform][0]:platforms[platform][1];
   const refreshLabel=platform==='antigravity'&&detail?.active===false?'刷新用量与已保存额度':
@@ -203,12 +205,12 @@ window.NXViews.usage = c => {
   let lower;
   if(all){
     const rows=[
-      ...(withCodex?(ui.usage?.rows||[]).map(r=>{
+      ...codexRows.map(r=>{
         const saved=archivedFallback(r);
         return {account:data.accounts.find(a=>a.email===r.email)||r,id:r.email,
           platform:'codex',archived:r.archived,fallback:saved?.value,note:saved?.note,
           periodValue:lifetime?(r.included?r.tokens:null):r.period_tokens};
-      }):[]),
+      }),
       ...selected.map(r=>({id:'agent:'+r.id,platform:r.platform,label:r.device_total&&!r.quota&&!r.wallets?platforms[r.platform][0]+' · 本机合计':r.name,active:r.active,periodValue:r.tokens,fallback:r.cumulative_only?r.lifetime_tokens:null,
         note:r.wallet_status?(r.wallet_status==='reauth'?'需要授权':r.wallet_status==='failed'?'查询失败':r.stale?'上次查询':r.platform==='zcode'?'查看额度':'查看余额'):r.active!=null?(r.quota?(r.quota.stale?'上次查询':'查看额度'):r.active?'当前账号':'已记录'):r.cumulative_only&&!lifetime?'本机累计':r.tokens==null&&r.quota?'实时额度':''})),
     ].sort((a,b)=>{const diff=(math.count(b.periodValue)??-1n)-(math.count(a.periodValue)??-1n);return diff<0n?-1:diff>0n?1:0;});
@@ -219,7 +221,7 @@ window.NXViews.usage = c => {
       const value=math.count(r.periodValue??r.fallback),share=value!==null&&totalValue>0n?Number(value*1000n/totalValue)/10:null;
       return `<button class="account-usage-row row-standard usage-account${r.archived?' archived':''}" data-platform="${r.platform}" data-action="usage-account" data-email="${esc(r.id)}">${badge(r.platform,'avatar')}<span class="identity-copy"><strong>${esc(label)}${r.archived?' <span class="archive-mark">· 已归档</span>':''}</strong><small>${esc(sub)}</small></span><span class="usage-number mono" data-count-key="${esc(r.id)}" data-count-value="${value??''}" data-count-format="tokens">${countMarkup(value)}<small>${r.note||(share==null?'查看详情':share.toFixed(1)+'%')}</small></span>${icon('chevron')}</button>`;
     }).join('');
-    lower=`<section class="usage-accounts"><div class="section-title"><h3>分账号用量</h3></div><div class="account-usage-list" aria-label="分账号用量列表">${markup||'<div class="inline-empty">暂无账号记录</div>'}</div></section>`;
+    lower=`<section class="usage-accounts"><div class="section-title"><h3>分账号用量</h3></div><div class="account-usage-list" aria-label="分账号用量列表">${markup}${loading?'<div class="inline-empty" role="status">正在读取账号用量…</div>':markup?'':'<div class="inline-empty">暂无账号记录</div>'}</div></section>`;
   } else {
     const legacy=withCodex?metricsRow([
       ['单日峰值','',{value:lifetime?summary.peakDailyTokens:daily.length?daily.reduce((m,d)=>math.count(d.tokens)>m?math.count(d.tokens):m,0n):null,format:'tokens'}],

@@ -14,6 +14,9 @@ use nx_vault::json::Json;
 use std::path::Path;
 
 pub(crate) const LOCAL_WINDOW: i64 = 300;
+// Only opening the desktop bridge has a short budget. A sent request can
+// still receive delayed evidence, without reopening permission to send.
+pub(crate) const BRIDGE_WINDOW: i64 = 60;
 
 /// No host probes or sends here. This also runs on the first tick after sleep.
 pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationError> {
@@ -26,21 +29,35 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
     }
     let switches = SwitchFact::from_switches(&ledger.data);
     let current = switches.last();
-    let live = |operation: Option<&str>| {
-        current.filter(|f| {
-            Some(f.operation_id.as_str()) == operation
-                && f.enabled
-                && f.origin != f.target
-                && now < (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)
-        })
+    let live = |operation: Option<&str>, window: i64| {
+        current
+            .filter(|f| {
+                Some(f.operation_id.as_str()) == operation && f.enabled && f.origin != f.target
+            })
+            .map(|f| (f.commit_fence / 1000).saturating_add(window))
+            .filter(|until| now < *until)
     };
     let live_attempt = |a: &Attempt| {
-        live(a.action().expected.switch_operation.as_deref()).is_some_and(|f| {
-            !f.balance || (f.source == "auto" && a.action().cut.target.host == Host::ChatGptDesktop)
-        })
+        let desktop = a.action().cut.target.host == Host::ChatGptDesktop;
+        let waiting = a.state() == State::Reserved || a.desktop_timeout_pending();
+        live(
+            a.action().expected.switch_operation.as_deref(),
+            if desktop && waiting {
+                BRIDGE_WINDOW
+            } else {
+                LOCAL_WINDOW
+            },
+        )
+        .filter(|_| current.is_some_and(|f| !f.balance || (f.source == "auto" && desktop)))
     };
     let live_row = |row: &Json| {
-        live(row.str_at("operation_id")).is_some_and(|f| !f.balance || f.desktop_handoff(row))
+        let window = if row.str_at("route") == Some("desktop") {
+            BRIDGE_WINDOW
+        } else {
+            LOCAL_WINDOW
+        };
+        live(row.str_at("operation_id"), window)
+            .filter(|_| current.is_some_and(|f| !f.balance || f.desktop_handoff(row)))
     };
     let local_attempt = |a: &Attempt| {
         matches!(
@@ -62,7 +79,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
     };
     let pending = ledger
         .attempts()
-        .filter(|a| local_attempt(a) && !live_attempt(a))
+        .filter(|a| local_attempt(a) && live_attempt(a).is_none())
         .cloned()
         .collect::<Vec<_>>();
     for attempt in pending {
@@ -77,7 +94,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
     let expired = ledger
         .work_rows()
         .into_iter()
-        .filter(|row| local_row(row) && !live_row(row) && !ledger.consumed(row))
+        .filter(|row| local_row(row) && live_row(row).is_none() && !ledger.consumed(row))
         .collect::<Vec<_>>();
     if !expired.is_empty() {
         ledger.transaction(now as f64, |l| {
@@ -91,7 +108,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
                 if row.str_at("route") == Some("desktop") {
                     let reason = if row
                         .int_at("commit_fence")
-                        .is_some_and(|f| now >= (f / 1000).saturating_add(LOCAL_WINDOW))
+                        .is_some_and(|f| now >= (f / 1000).saturating_add(BRIDGE_WINDOW))
                     {
                         "expired"
                     } else {
@@ -124,16 +141,19 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
         })?;
     }
     // An expiry-only tick can race a fresh switch. Keep its first full review.
-    let active = ledger
+    Ok(ledger
         .attempts()
-        .any(|a| local_attempt(a) && live_attempt(a))
-        || ledger
-            .work_rows()
-            .iter()
-            .any(|row| local_row(row) && live_row(row) && !ledger.consumed(row));
-    Ok(current
-        .filter(|_| active)
-        .map_or(0, |f| (f.commit_fence / 1000).saturating_add(LOCAL_WINDOW)))
+        .filter(|a| local_attempt(a))
+        .filter_map(live_attempt)
+        .chain(
+            ledger
+                .work_rows()
+                .iter()
+                .filter(|row| local_row(row) && !ledger.consumed(row))
+                .filter_map(live_row),
+        )
+        .max()
+        .unwrap_or(0))
 }
 
 pub(crate) fn reserve(
