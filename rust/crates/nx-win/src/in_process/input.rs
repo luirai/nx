@@ -3,7 +3,7 @@ pub mod elevation;
 pub mod physical;
 
 use super::{scene::Rect, verify_window, WindowId, WindowScene};
-use std::io;
+use std::{io, os::windows::io::OwnedHandle};
 use windows_sys::Win32::{
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
@@ -486,12 +486,8 @@ impl RaisePlan {
     }
 
     fn supervise(self, live: impl Fn() -> bool, harness: Option<&str>) -> io::Result<()> {
-        use std::{
-            io::Write,
-            os::windows::process::CommandExt,
-            process::{Command, Stdio},
-            time::Duration,
-        };
+        use std::{io::Write, os::windows::io::AsRawHandle, time::Duration};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
         let check = || {
             if crate::monotonic_qpc_us() >= self.deadline {
                 Err(io::Error::from(io::ErrorKind::TimedOut))
@@ -502,33 +498,12 @@ impl RaisePlan {
             }
         };
         check()?;
-        let mut cmd = Command::new(std::env::current_exe()?);
         #[cfg(test)]
         let harness = harness.or(Some("in_process::input::tests::foreground_child"));
-        if let Some(test) = harness {
-            cmd.env("NX_TEST_RAISE_HELPER", "1")
-                .args(["--ignored", "--exact", test]);
-        } else {
-            cmd.arg(RAISE_MODE);
-        }
-        let mut child = cmd
-            .creation_flags(0x08000000)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        // No request bytes are sent until kill-on-close is armed. A crash or
-        // parent exit also tears down the child and Windows' input attachment.
-        let job = match kill_on_close(&child) {
-            Ok(job) => job,
-            Err(error) => {
-                let _ = child.kill();
-                return Err(error);
-            }
-        };
+        // No request bytes are sent until kill-on-close is armed.
+        let (child, job, mut pipe) = spawn_foreground(harness)?;
         check()?;
         let w = self.window;
-        let mut pipe = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
         writeln!(
             pipe,
             "{} {} {} {} {} {}",
@@ -536,21 +511,26 @@ impl RaisePlan {
         )?;
         drop(pipe);
         loop {
-            if let Some(status) = child.try_wait()? {
+            // SAFETY: child owns the process handle throughout supervision.
+            let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) };
+            if wait == windows_sys::Win32::Foundation::WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            if wait == 0 {
                 check()?;
-                return match status.code() {
-                    Some(n) if n == i32::from(RAISED) => Ok(()),
-                    Some(n) if n == i32::from(UNCONFIRMED) => {
-                        Err(io::ErrorKind::Interrupted.into())
-                    }
-                    Some(n) if n == i32::from(ELEVATED) => Err(io::Error::new(
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return match u8::try_from(code) {
+                    Ok(RAISED) => Ok(()),
+                    Ok(UNCONFIRMED) => Err(io::ErrorKind::Interrupted.into()),
+                    Ok(ELEVATED) => Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         ElevatedForeground,
                     )),
-                    Some(n) if n == i32::from(BUSY) => Err(io::ErrorKind::ResourceBusy.into()),
-                    Some(n) if n == i32::from(REFUSED) => {
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    }
+                    Ok(BUSY) => Err(io::ErrorKind::ResourceBusy.into()),
+                    Ok(REFUSED) => Err(io::ErrorKind::PermissionDenied.into()),
                     _ => Err(io::Error::other("foreground helper failed")),
                 };
             }
@@ -558,8 +538,6 @@ impl RaisePlan {
                 drop(job);
                 #[cfg(test)]
                 {
-                    use std::os::windows::io::AsRawHandle;
-                    use windows_sys::Win32::System::Threading::WaitForSingleObject;
                     assert_eq!(
                         unsafe { WaitForSingleObject(child.as_raw_handle(), 200) },
                         0,
@@ -573,8 +551,118 @@ impl RaisePlan {
     }
 }
 
-fn kill_on_close(child: &std::process::Child) -> io::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+fn spawn_foreground(
+    harness: Option<&str>,
+) -> io::Result<(OwnedHandle, OwnedHandle, io::PipeWriter)> {
+    use std::{
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
+        System::Threading::*,
+    };
+
+    let exe: Vec<_> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut command = vec![b'"' as u16];
+    command.extend_from_slice(&exe[..exe.len() - 1]);
+    command.push(b'"' as u16);
+    let mut environment = Vec::<u16>::new();
+    if let Some(test) = harness {
+        // libtest needs a child-only marker. Production inherits the environment.
+        command.extend(format!(" --ignored --exact {test}").encode_utf16());
+        let mut vars: Vec<_> = std::env::vars_os().collect();
+        vars.push(("NX_TEST_RAISE_HELPER".into(), "1".into()));
+        vars.sort_by_key(|(key, _)| key.to_ascii_uppercase());
+        for (key, value) in vars {
+            environment.extend(key.encode_wide());
+            environment.push(b'=' as u16);
+            environment.extend(value.encode_wide());
+            environment.push(0);
+        }
+        environment.push(0);
+    } else {
+        command.push(b' ' as u16);
+        command.extend(RAISE_MODE.encode_utf16());
+    }
+    command.push(0);
+    let (reader, writer) = io::pipe()?;
+    let nul = std::fs::File::options().write(true).open("NUL")?;
+    let handles = [reader.as_raw_handle(), nul.as_raw_handle()];
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of_val(&startup) as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[1];
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: pointer-aligned storage and both owned handles outlive the attribute
+    // list. Only these two handles may cross into the child, never the writer.
+    unsafe {
+        let mut bytes = 0;
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        startup.lpAttributeList = list;
+        let ok = UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+            null_mut(),
+            null(),
+        ) != 0
+            && handles
+                .iter()
+                .all(|&h| SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) != 0)
+            && CreateProcessW(
+                exe.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                if environment.is_empty() {
+                    null()
+                } else {
+                    environment.as_ptr().cast()
+                },
+                null(),
+                &startup.StartupInfo,
+                &mut info,
+            ) != 0;
+        let error = (!ok).then(io::Error::last_os_error);
+        DeleteProcThreadAttributeList(list);
+        drop(reader);
+        drop(nul);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        drop(OwnedHandle::from_raw_handle(info.hThread));
+        let child = OwnedHandle::from_raw_handle(info.hProcess);
+        let job = kill_on_close(&child).inspect_err(|_| {
+            TerminateProcess(child.as_raw_handle(), 1);
+        })?;
+        Ok((child, job, writer))
+    }
+}
+
+fn kill_on_close(child: &OwnedHandle) -> io::Result<OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::System::JobObjects::*;
     // SAFETY: the unnamed job handle is not inheritable. Only our newly
     // created subprocess, still blocked on its private pipe, is assigned.
@@ -1187,6 +1275,74 @@ mod tests {
             assert!(GetActiveWindow().is_null());
         }
         std::process::exit(0)
+    }
+
+    #[test]
+    fn foreground_helper_excludes_unrelated_inheritable_handles() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            Foundation::{
+                CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_INVALID_HANDLE,
+                WAIT_TIMEOUT,
+            },
+            Security::SECURITY_ATTRIBUTES,
+            System::Threading::{
+                CreateEventW, GetCurrentProcess, GetExitCodeProcess, WaitForSingleObject,
+            },
+        };
+
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            bInheritHandle: 1,
+            ..Default::default()
+        };
+        // SAFETY: every successful creation or duplication transfers one owned handle.
+        unsafe {
+            let events: Vec<_> = (0..64)
+                .map(|_| {
+                    let raw = CreateEventW(&attrs, 1, 0, null());
+                    assert!(!raw.is_null());
+                    OwnedHandle::from_raw_handle(raw)
+                })
+                .collect();
+            let (child, _job, writer) =
+                spawn_foreground(Some("in_process::input::tests::foreground_child")).unwrap();
+            let process = child.as_raw_handle();
+            assert_eq!(WaitForSingleObject(process, 0), WAIT_TIMEOUT);
+            let mut leaked = 0;
+            for event in &events {
+                // Inherited handles retain their values. A reused slot can instead
+                // refer to a different object, so compare kernel identities too.
+                let mut copy = null_mut();
+                if DuplicateHandle(
+                    process,
+                    event.as_raw_handle(),
+                    GetCurrentProcess(),
+                    &mut copy,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) == 0
+                {
+                    assert_eq!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(ERROR_INVALID_HANDLE as i32)
+                    );
+                } else {
+                    let copy = OwnedHandle::from_raw_handle(copy);
+                    leaked += usize::from(
+                        CompareObjectHandles(copy.as_raw_handle(), event.as_raw_handle()) != 0,
+                    );
+                }
+            }
+            drop(writer);
+            assert_eq!(WaitForSingleObject(process, 2000), 0);
+            let mut code = 0;
+            assert_ne!(GetExitCodeProcess(process, &mut code), 0);
+            assert_eq!(code, 1, "helper must reject the empty request");
+            assert_eq!(leaked, 0);
+        }
     }
 
     #[test]
