@@ -106,10 +106,14 @@ const hosts = new Map(),
   attachments = new Map(),
   rates = new Map(),
   peers = new Set();
-let pending = 0;
+const pending = new Set(), priority = new Set();
+const incoming = new Set();
+const frameRate = quota('FRAME_RATE', 30, 240);
+const frameBurst = quota('FRAME_BURST', 60, 480);
 const pools = {
-  vip: {online:16, httpLimit:128, videoLimit:4, controlLimit:32, perHost:4, videos:0, controls:0, requests:0},
+  vip: {rates:new Map(), sockets:new Set(), capacity:64, online:16, httpLimit:128, videoLimit:4, controlLimit:32, perHost:4, videos:0, controls:0, requests:0},
   guest: {
+    rates:new Map(), sockets:new Set(), capacity:96,
     online:quota('ONLINE', 8, 16), httpLimit:16, videoLimit:quota('VIDEOS', 2, 16),
     controlLimit:quota('CONTROLS', 16, 32), perHost:quota('HOST_CONTROLS', 2, 4),
     hostVideos:quota('HOST_VIDEOS', 1, 1), videos:0, controls:0, requests:0,
@@ -143,13 +147,13 @@ process.on('SIGHUP', reload);
 watchFile(NX_HOSTS, {persistent:false, interval:500}, reload);
 const revokedSlots = new Map();
 class RateLimit extends Error {}
-function rate(key, limit, burst = limit) {
+function rate(key, limit, burst = limit, table = rates) {
   const now = Date.now();
-  let r = rates.get(key);
+  let r = table.get(key);
   if (!r) {
-    if (rates.size >= 4096) throw new RateLimit();
+    if (table.size >= 4096) throw new RateLimit();
     r = { time: now, left: burst };
-    rates.set(key, r);
+    table.set(key, r);
   }
   r.left = Math.min(burst, r.left + ((now - r.time) * limit) / 1000);
   r.time = now;
@@ -175,20 +179,38 @@ function source(req) {
   }
   return key;
 }
+function charge(key, table) {
+  rate('all', 300, 300, table);
+  rate('ip' + key, 60, 60, table);
+}
 function verify(req, upgrade = false) {
   const h = req.headers, key = source(req);
-  rate('all', 300);
-  rate('ip' + key, 60);
+
   if (upgrade && ['/_relay/host', '/_relay/frames'].includes(req.url)) {
     check(
       !('origin' in h) &&
         !('cookie' in h) &&
-        h['sec-websocket-protocol'] === 'nx.relay.v1' &&
-        pending < 16,
+        h['sec-websocket-protocol'] === 'nx.relay.v1',
     );
-    if (req.url.endsWith('host')) rate('login' + key, 5 / 60, 5);
-    return { internal: true, key };
+
+    // Even when anonymous quotas are exhausted, allow a bounded proof
+    // attempt. Only verified VIP credentials can leave the priority queue.
+    let queue = pending;
+    try {
+      if (pending.size >= 16) throw new RateLimit();
+      charge(key, rates);
+      if (req.url.endsWith('host')) rate('login' + key, 5 / 60, 5);
+    } catch (error) {
+      if (!(error instanceof RateLimit)) throw error;
+      queue = priority;
+    }
+    return { internal:true, key, queue };
   }
+  // A host id alone must not grant access to a reserved bucket.
+  const route = /^\/h\/([\w-]{22})\/([\w-]{22})\//.exec(req.url);
+  const target = route && hosts.get(route[1]);
+  const table = target?.slots.get(route[2]) > Date.now() ? target.pool.rates : rates;
+  charge(key, table);
   check(['none', 'same-origin'].includes(h['sec-fetch-site'] ?? 'none'));
   check(h.origin === origin || (!upgrade && req.method === 'GET' && h.origin === undefined));
   const [url, query, extra] = req.url.split('?');
@@ -247,8 +269,8 @@ function verify(req, upgrade = false) {
   if (authorization?.startsWith('host_') &&
       !(issued.get(sessionTag(id,p,cookie))>Date.now())) return null;
   if (upgrade && authorization && !cookie) return null;
-  if (path === 'v2/pair') rate('pair' + key, 4, 8);
-  if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24);
+  if (path === 'v2/pair') rate('pair' + key, 4, 8, table);
+  if (upgrade || path.startsWith('v2/')) rate('host' + id, 12, 24, table);
   return { hst, p, path, cookie, name, asset, authorization };
 }
 function sessionCookie(name, value, maxAge) {
@@ -520,7 +542,7 @@ function hostMessage(h, b) {
   if (op === 'turn') {
     try {
       bytes(id, 16);
-      rate('turn:'+h.id, 12/60, 6);
+      rate('turn:'+h.id, 12/60, 6, h.pool.rates);
       check(h.slots.get(value) > Date.now() && Number.isInteger(data) &&
             Math.abs(data-Date.now()/1000)<30 && !h.nonces.has(id));
       for (const [nonce,until] of h.nonces) if (until<Date.now()) h.nonces.delete(nonce);
@@ -593,34 +615,48 @@ function forward(s, b) {
   } else check(b.length <= (s.token ? 262144 : 32768));
   send(s.phone, b, Boolean(s.token));
 }
-function authenticate(ws, req, key) {
-  pending++;
+function authenticate(ws, req, {key, queue}) {
+  // Desktop identity arrives in the first binary message. Never let
+  // silent handshakes pin every slot until their timeout.
+  if (queue === priority && queue.size >= 4) {
+    const oldest = queue.values().next().value;
+    queue.delete(oldest);
+    terminate(oldest, 'auth_capacity');
+  }
+  queue.add(ws);
   const timer = setTimeout(() => terminate(ws, 'auth_timeout'), 3000);
   let active = true;
   function done() {
     if (active) {
       clearTimeout(timer);
-      pending--;
+      queue.delete(ws);
       active = false;
     }
   }
   ws.once('close', done);
   ws.once('message', async (b, binary) => {
     done();
+    if (ws.readyState !== 1) return;
     try {
       check(binary && b.length < 256);
       const [op, id, secret, capability] = JSON.parse(b);
       if (req.url === '/_relay/frames') {
         const s = attachments.get(id);
         check(op === 'attach' && s && s.hst.streams.has(s.id));
+        check(queue !== priority || s.hst.pool === pools.vip);
+        charge(key, s.hst.pool.rates);
+        reserve(req.socket, s.hst.pool);
         attachments.delete(id);
         s.frame = ws;
         ws.on('message', (b, bin) => {
           try {
-            check(bin);
+            check(bin && s.hst.streams.has(s.id));
+            // Context is not a frame. Keep the budget across stream reopens.
+            if (s.ready && s.hst.pool === pools.guest)
+              rate('down:' + s.hst.id, frameRate, frameBurst, pools.guest.rates);
             forward(s, b);
-          } catch {
-            finish(s, true, 'frame_invalid');
+          } catch (error) {
+            finish(s, true, error instanceof RateLimit ? 'rate_down' : 'frame_invalid');
           }
         });
         ws.once('close', () => finish(s, true, 'frame_closed'));
@@ -631,8 +667,12 @@ function authenticate(ws, req, key) {
       const hash = createHash('sha256').update(bytes(secret, 32)).digest();
       const sum = hostHash(allowed[id]);
       check(timingSafeEqual(hash, sum ? bytes(sum) : Buffer.alloc(32)) && sum);
-      const bucket = rates.get('login' + key);
+      const pool = pools[allowed[id].tier ?? 'vip'];
+      check(queue !== priority || pool === pools.vip);
+      charge(key, pool.rates);
+      const bucket = queue === pending && rates.get('login' + key);
       if (bucket) bucket.left = Math.min(5, bucket.left + 1);
+      reserve(req.socket, pool);
       const old=hosts.get(id);
       if(old){
         const nonce=randomBytes(16);
@@ -649,8 +689,7 @@ function authenticate(ws, req, key) {
         if(live||hosts.has(id)&&hosts.get(id)!==old)return ws.close(1013);
         if(hosts.get(id)===old){hosts.delete(id);terminate(old.ws,'superseded')}
       }
-      if (hostHash(allowed[id]) !== sum) return ws.close(1008);
-      const pool = pools[allowed[id].tier ?? 'vip'];
+      if (hostHash(allowed[id]) !== sum || pools[allowed[id].tier ?? 'vip'] !== pool) return ws.close(1008);
       if ([...hosts.values()].filter(h => h.pool === pool).length >= pool.online) return ws.close(1013);
       const h = { ws, id, pool, nonces: new Map(), slots: new Map(), streams: new Map(), seq: 0, http: 0 };
       hosts.set(id, h);
@@ -702,7 +741,7 @@ function mobile(ws, info) {
     try {
       check(bin && s.ready && hst.streams.has(s.id));
       // Painted receipts, wheel input and viewport events share one stream.
-      rate('control' + hst.id + ':' + s.id + ':' + p, frames ? 60 : 96, frames ? 120 : 144);
+      rate('control' + hst.id + ':' + s.id + ':' + p, frames ? 60 : 96, frames ? 120 : 144, hst.pool.rates);
       if (frames) send(s.frame, b);
       else record(hst.ws, 'data', s.id, b.toString('base64url'));
     } catch (error) {
@@ -715,8 +754,24 @@ const server = createServer(
   { maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 5000, connectionsCheckingInterval: 1000 },
   request,
 );
-// Leave room for the full VIP pool even at the largest guest settings.
-server.maxConnections = 320;
+// Bound raw TCP (including keep-alive and slow headers) separately from
+// authenticated WebSockets. Leave headroom for closing sockets.
+const incomingLimit = 160;
+server.maxConnections = incomingLimit + pools.vip.capacity + pools.guest.capacity + 16;
+server.on('connection', socket => {
+  if (incoming.size >= incomingLimit) {
+    const oldest = incoming.values().next().value;
+    incoming.delete(oldest);
+    oldest.destroy();
+  }
+  incoming.add(socket);
+  socket.once('close', () => incoming.delete(socket));
+});
+function reserve(socket, pool) {
+  check(pool.sockets.size < pool.capacity && incoming.delete(socket));
+  pool.sockets.add(socket);
+  socket.once('close', () => pool.sockets.delete(socket));
+}
 server.setTimeout(16000);
 const sockets = [12288, 131072, 262144].map(
   (maxPayload) => new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload }),
@@ -753,8 +808,11 @@ server.on('upgrade', (req, socket, head) => {
           ws.emit('verifiedHeartbeat');
         });
         try {
-          if (info.internal) authenticate(ws, req, info.key);
-          else mobile(ws, info);
+          if (info.internal) authenticate(ws, req, info);
+          else {
+            if (!info.authorization) reserve(socket, info.hst.pool);
+            mobile(ws, info);
+          }
         } catch {
           terminate(ws, 'upgrade');
         }
@@ -767,7 +825,8 @@ server.on('upgrade', (req, socket, head) => {
 setInterval(() => {
   const now = Date.now();
   for (const [key, times] of failures) if (now - times.at(-1) >= windowMs) failures.delete(key);
-  for (const [key, r] of rates) if (now - r.time > 60000) rates.delete(key);
+  for (const table of [rates, pools.vip.rates, pools.guest.rates])
+    for (const [key, r] of table) if (now - r.time > 60000) table.delete(key);
   for (const h of hosts.values()) for (const [p, end] of h.slots) if (now >= end) unbind(h, p);
   for (const ws of peers)
     if (now - ws.alive >= 15000) terminate(ws, 'heartbeat');

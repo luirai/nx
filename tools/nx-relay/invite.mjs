@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -31,19 +31,65 @@ export function readHosts() {
   return hosts;
 }
 
-function atomic(path, data) {
+function atomic(path, data, nonce) {
   const temp = path + '.' + random(12) + '.tmp';
   try {
     writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', {flag:'wx', mode:0o600, flush:true});
+    // A paused writer may have lost its lease while flushing the temp file.
+    const owner = inspectLock();
+    if (owner.nonce !== nonce || owner.stale) throw Error('Registry lease lost');
     renameSync(temp, path);
   } finally { rmSync(temp, {force:true}); }
+}
+
+const lock = hostsPath + '.lock';
+const leaseMs = 15000;
+function inspectLock() {
+  const stat = statSync(lock);
+  const directory = stat.isDirectory(); // Pre-upgrade mkdir lock.
+  const raw = directory ? '' : readFileSync(lock, 'utf8');
+  let owner;
+  try { owner = JSON.parse(raw); } catch { /* interrupted creation */ }
+  const created = typeof owner?.createdAt === 'number' ? owner.createdAt : Date.parse(owner?.createdAt);
+  const start = Number.isFinite(created) ? created : stat.mtimeMs;
+  let stale = Date.now() - start >= leaseMs;
+  if (!stale && Number.isInteger(owner?.pid) && owner.pid > 0) {
+    try { process.kill(owner.pid, 0); }
+    catch (err) { stale = err.code === 'ESRCH'; } // EPERM is not evidence of death.
+  }
+  return {directory, stale, nonce:owner?.nonce, key:hash(stat.ino + ':' + stat.birthtimeMs + ':' + raw)};
+}
+
+function acquire() {
+  const nonce = random(16);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      writeFileSync(lock, JSON.stringify({pid:process.pid, createdAt:Date.now(), nonce}), {flag:'wx', mode:0o600});
+      return nonce;
+    } catch (err) {
+      if (!['EEXIST','EISDIR','EPERM'].includes(err.code)) throw err;
+      const old = inspectLock();
+      if (!old.stale) throw err;
+      // Only one reaper may remove this generation. A crashed reaper's
+      // claim expires too, and cannot block any later generation.
+      const claim = lock + '.' + old.key;
+      if (existsSync(claim) && Date.now() - statSync(claim).mtimeMs >= leaseMs) unlinkSync(claim);
+      writeFileSync(claim, nonce, {flag:'wx', mode:0o600});
+      try {
+        if (inspectLock().key === old.key) {
+          if (old.directory) rmdirSync(lock);
+          else unlinkSync(lock);
+        }
+      } finally { unlinkSync(claim); }
+    }
+  }
+  throw Error('Registry busy');
 }
 
 // Serialize CLI and server mutations. Charge the use before publishing a host,
 // so even an interrupted write cannot issue a second single-use credential.
 function transaction(run) {
-  const lock = hostsPath + '.lock';
-  mkdirSync(lock, {mode:0o700});
+  const nonce = acquire();
   try {
     let invites;
     try { invites = JSON.parse(readFileSync(invitesPath, 'utf8')); }
@@ -52,13 +98,15 @@ function transaction(run) {
     const hosts = readHosts();
     const before = JSON.stringify(invites);
     return run(invites, hosts, (publish = false) => {
-      atomic(invitesPath, invites);
+      atomic(invitesPath, invites, nonce);
       if (publish) {
-        try { atomic(hostsPath, hosts); }
-        catch (err) { atomic(invitesPath, JSON.parse(before)); throw err; }
+        try { atomic(hostsPath, hosts, nonce); }
+        catch (err) { atomic(invitesPath, JSON.parse(before), nonce); throw err; }
       }
     });
-  } finally { rmdirSync(lock); }
+  } finally {
+    if (existsSync(lock) && inspectLock().nonce === nonce) unlinkSync(lock);
+  }
 }
 
 export function redeem(code) {

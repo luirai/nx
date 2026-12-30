@@ -3,6 +3,7 @@ import { get, request } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -191,7 +192,7 @@ const serverSource = readFileSync(new URL('./server.mjs', import.meta.url), 'utf
 test('protocol pong tolerates six seconds, expires silent peers and classifies limits', () => {
   let now = 0, tick, terminated = 0;
   const ws = { role:'control', alive:0, started:0, readyState:1, ping(){}, terminate(){terminated++} };
-  const env = { Buffer, randomBytes, performance, peers:[ws], failures:new Map(), rates:new Map(), hosts:new Map(), Date:{now:()=>now},
+  const env = { Buffer, randomBytes, performance, peers:[ws], pools:{vip:{rates:new Map()},guest:{rates:new Map()}}, failures:new Map(), rates:new Map(), hosts:new Map(), Date:{now:()=>now},
     setInterval(fn,ms){assert.equal(ms,5000);tick=fn;return {unref(){}}} };
   const slice = (a,b) => serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));
   runInNewContext(slice('class RateLimit','const slotEntry')+slice('const mediaQueueBytes','function send(')+
@@ -375,8 +376,60 @@ test('expired, revoked, malformed and wrong codes share a rolling failure budget
   assert.equal((await f.redeem(f.cli('create').split(' ')[1])).status,429);
 });
 
+test('redeem and revoke recover dead and expired owners but respect a live lease', {timeout:10000}, async t => {
+  const f = await invited(t);
+  const lock = f.hosts + '.lock';
+  const dead = Number(execFileSync(process.execPath, ['-p','process.pid']));
+  assert.throws(() => process.kill(dead, 0), {code:'ESRCH'});
+  for (const [pid, age] of [[dead,0],[process.pid,20000]]) {
+    const [id,code] = f.cli('create').split(' ');
+    const owner = JSON.stringify({pid:process.pid, createdAt:Date.now(), nonce:'live'});
+    await writeFile(lock, owner);
+    assert.equal((await f.redeem(code)).status,503);
+    assert.equal(await readFile(lock,'utf8'),owner);
+    const stale = () => writeFile(lock, JSON.stringify({pid,createdAt:Date.now()-age,nonce:'old'}));
+    await stale();
+    const guest = await f.redeem(code);
+    assert.equal(guest.status,200);
+    await assert.rejects(readFile(lock), {code:'ENOENT'});
+    await stale();
+    f.cli('revoke', id);
+    assert.equal(JSON.parse(await readFile(f.hosts))[guest.hostId],undefined);
+    await assert.rejects(readFile(lock), {code:'ENOENT'});
+  }
+});
+
+test('a writer losing its nonce cannot publish or remove the replacement lock', async t => {
+  const f = await invited(t);
+  const code = f.cli('create').split(' ')[1];
+  const before = await readFile(f.invites);
+  // Simulate a paused process resuming just after its temp file was flushed.
+  const script = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import assert from 'node:assert/strict';
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (path, ...args) => {
+      write(path, ...args);
+      if (path.endsWith('.tmp')) write(process.env.NX_HOSTS+'.lock',
+        JSON.stringify({pid:process.pid,createdAt:Date.now(),nonce:'replacement'}));
+    };
+    syncBuiltinESMExports();
+    const {redeem} = await import(process.env.INVITE_MODULE);
+    assert.throws(() => redeem(process.env.FIXTURE_CODE), /lease lost/);
+  `;
+  execFileSync(process.execPath, ['--input-type=module','-e',script], {env:{
+    ...process.env, NX_HOSTS:f.hosts, NX_RELAY_INVITES_PATH:f.invites, FIXTURE_CODE:code,
+    INVITE_MODULE:new URL('./invite.mjs',import.meta.url).href,
+  }});
+  assert.deepEqual(await readFile(f.invites),before);
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(f.hosts))),[f.host]);
+  assert.equal(JSON.parse(await readFile(f.hosts+'.lock')).nonce,'replacement');
+});
+
 test('full guest registry, host, control and video pools leave VIP lanes available', {timeout:10000}, async t => {
   const f = await invited(t,{NX_RELAY_GUEST_MAX_HOSTS:'3',NX_RELAY_GUEST_ONLINE:'2',
+    NX_RELAY_GUEST_FRAME_RATE:'1',NX_RELAY_GUEST_FRAME_BURST:'2',
     NX_RELAY_GUEST_CONTROLS:'2',NX_RELAY_GUEST_HOST_CONTROLS:'1',NX_RELAY_GUEST_VIDEOS:'1'});
   const code = f.cli('create','--uses','4').split(' ')[1];
   const guest = await f.redeem(code);
@@ -408,11 +461,47 @@ test('full guest registry, host, control and video pools leave VIP lanes availab
     frames.send(JSON.stringify(['attach',token]));
     frames.send(context);
     assert.deepEqual(await phone.receive(),context);
+    return {phone,frames,control,read,id,base};
   }
-  await video(guest);
+  const stream = await video(guest);
   await video(second);
   assert.equal((await (await f.login(third)).closed)[0],1013);
-  await video({hostId:f.host,secret:f.secret.toString('base64url')});
+  // Same source IP, all pre-auth slots occupied and guest IP bucket exhausted.
+  const statuses = await Promise.all(Array.from({length:96}, () => new Promise((resolve,reject) => {
+    get({host:'127.0.0.1',port:f.port,path:stream.base+'unknown',
+      headers:{Host:'fixture.invalid',Origin:f.origin}}, res => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on('error',reject);
+  })));
+  assert.ok(statuses.includes(429));
+  const slow = [];
+  t.after(() => slow.forEach(socket => socket.destroy()));
+  for (let i=0; i<320; i++) {
+    const socket = createConnection(f.port,'127.0.0.1');
+    slow.push(socket);
+    socket.on('error', () => {});
+    await once(socket,'connect');
+  }
+  const waiting = [];
+  for (let i=0; i<20; i++) waiting.push(await f.connect('/_relay/frames','nx.relay.v1'));
+  assert.ok(slow[0].destroyed);
+  assert.ok(waiting.every(w => w.socket.readyState === WebSocket.OPEN));
+  assert.equal((await (await f.login(third)).closed)[0],1008);
+  const vip = await video({hostId:f.host,secret:f.secret.toString('base64url')});
+  assert.equal(waiting[0].socket.readyState,WebSocket.OPEN);
+  for (const lane of [stream,vip]) {
+    for (let i=0; i<4; i++) lane.frames.send(Buffer.of(i));
+    for (let i=0; i<(lane===vip?4:2); i++) assert.deepEqual(await lane.phone.receive(),Buffer.of(i));
+    if (lane === stream) {
+      const [code,reason] = await lane.phone.closed;
+      assert.equal(code,1013);
+      assert.equal(reason.toString(),'rate_down');
+      assert.equal((await lane.read())[0],'close');
+    }
+    lane.control.send(Buffer.of(7));
+    assert.deepEqual(await lane.read(),['data',lane.id,Buffer.of(7).toString('base64url')]);
+  }
   assert.equal((await f.redeem(f.cli('create','--tier','vip').split(' ')[1])).tier,'vip');
 });
 
