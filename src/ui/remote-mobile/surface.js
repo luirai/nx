@@ -1677,6 +1677,7 @@ export function createSkyEngine(canvas, opts = {}) {
   let petalState = null;
   let auroraState = null;
   let nebulaState = null;
+  let meteorIndex = -1, meteorPath = null;
 
   // Diagnostics / performance stats
   const frameTimes = [];
@@ -1801,80 +1802,84 @@ export function createSkyEngine(canvas, opts = {}) {
   }
 
   /**
-   * Full-screen continuous meteor with exact solid occlusion and restrained 1px cold-silver rim glint.
+   * One seam-anchored meteor with exact solid occlusion and a restrained 1px cold-silver glint.
    */
+  // One straight meteor crosses the exposed seam band along its long axis,
+  // tilted 15 degrees toward the shared down-left wind. The path is chosen at
+  // launch so moving windows can only reveal or occlude it, never steer it.
+  function meteorSeamPath() {
+    const wide = geom.wide;
+    const long = wide ? geom.h : geom.w;
+    let cx = geom.w / 2, cy = geom.h / 2;
+    if (wide) {
+      const start = geom.upper ? geom.upper.x + geom.upper.w : 0;
+      const end = geom.lower ? geom.lower.x : geom.w;
+      if (end > start) cx = (start + end) / 2;
+    } else {
+      const start = geom.upper ? geom.upper.y + geom.upper.h : 0;
+      const end = geom.lower ? geom.lower.y : geom.h;
+      if (end > start) cy = (start + end) / 2;
+    }
+    const tilt = 15 * PI / 180;
+    const dx = wide ? -sin(tilt) : -cos(tilt);
+    const dy = wide ? cos(tilt) : sin(tilt);
+    const span = long * 1.25;
+    return { x: cx - dx * span / 2, y: cy - dy * span / 2, dx: dx * span, dy: dy * span };
+  }
+
   function drawMeteors(t) {
-    const { w, h } = geom;
-    // Two staggered, poetic meteor tracks spanning the full screen:
-    // Track 0 streaks from top-right sky behind upper window, emerging cleanly at its lower-left edge
-    // and grazing the r=68 arch shoulder with a crisp 1px cold-silver glint!
-    const tracks = [
-      { cycle: 5.8, dur: 1.35, phase: 2.18, flip: false, y0: 0.03, y1: 0.50, x0: 0.96, x1: 0.04 },
-      { cycle: 8.5, dur: 1.35, phase: 6.20, flip: true,  y0: 0.08, y1: 0.56, x0: 0.93, x1: 0.07 },
-    ];
+    const local = (t + 2.18) % 5.8;
+    const u = local / 1.35;
+    if (u < 0 || u >= 1) return;
+    const idx = floor((t + 2.18) / 5.8);
+    if (meteorIndex !== idx || !meteorPath) {
+      meteorIndex = idx;
+      meteorPath = meteorSeamPath();
+    }
+    const path = meteorPath;
+    const travel = 1 - (1 - u) ** 1.48;
+    const sweep = min(travel, 0.44) * (0.78 + 0.22 * sin(PI * u));
+    const posAt = k => ({ x: path.x + path.dx * k, y: path.y + path.dy * k });
 
-    for (let m = 0; m < tracks.length; m++) {
-      const cfg = tracks[m];
-      const local = (t + cfg.phase) % cfg.cycle;
-      const u = local / cfg.dur;
-      if (u < 0 || u >= 1) continue;
+    const head = posAt(travel);
+    const tail = posAt(max(0, travel - sweep));
+    const mid = posAt(max(0, travel - sweep * 0.5));
+    const power = smooth(u / 0.16) * smooth((1 - u) / 0.28);
+    if (power < 0.01) return;
 
-      const idx = floor((t + cfg.phase) / cfg.cycle);
-      const flip = ((idx + (cfg.flip ? 1 : 0)) & 1) === 1;
-      const travel = 1 - (1 - u) ** 1.48;
-      const sweep = min(travel, 0.44) * (0.78 + 0.22 * sin(PI * u));
+    // Collinear points keep the streak straight; the existing evenodd air
+    // clip still hides the portion behind either window.
+    const g = ctx.createLinearGradient(head.x, head.y, tail.x, tail.y);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.06, '#e6f7ff');
+    g.addColorStop(0.28, 'rgba(164,218,255,0.68)');
+    g.addColorStop(0.64, 'rgba(116,187,254,0.24)');
+    g.addColorStop(1, 'rgba(102,155,255,0)');
+    ctx.strokeStyle = g;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(head.x, head.y);
+    ctx.quadraticCurveTo(mid.x, mid.y, tail.x, tail.y);
+    for (const [lw, a] of [[4.0, 0.045], [2.0, 0.12], [0.82, 0.96], [0.38, 0.68]]) {
+      ctx.lineWidth = lw;
+      ctx.globalAlpha = a * power;
+      ctx.stroke();
+    }
+    halo(blueSpark, head.x, head.y, 0.56 * power, 4.0);
+    point(head.x, head.y, 1.2, '#ffffff', power);
 
-      const xStart = (flip ? 1 - cfg.x0 : cfg.x0) * w;
-      const xEnd = (flip ? 1 - cfg.x1 : cfg.x1) * w;
-      const yStart = (cfg.y0 + ((idx * 17) % 7) * 0.01) * h;
-      const yEnd = (cfg.y1 + ((idx * 13) % 7) * 0.012) * h;
-
-      // Subtle downward gravity bow
-      const posAt = k => ({
-        x: lerp(xStart, xEnd, k),
-        y: lerp(yStart, yEnd, k) + sin(k * PI) * h * 0.022,
-      });
-
-      const head = posAt(travel);
-      const tail = posAt(max(0, travel - sweep));
-      const mid = posAt(max(0, travel - sweep * 0.5));
-      const power = smooth(u / 0.16) * smooth((1 - u) / 0.28);
-      if (power < 0.01) continue;
-
-      // Draw full-screen meteor streak; evenodd air clip gives pixel-exact
-      // disappearance behind windows and crisp emergence on the opposite side.
-      const g = ctx.createLinearGradient(head.x, head.y, tail.x, tail.y);
-      g.addColorStop(0, '#ffffff');
-      g.addColorStop(0.06, '#e6f7ff');
-      g.addColorStop(0.28, 'rgba(164,218,255,0.68)');
-      g.addColorStop(0.64, 'rgba(116,187,254,0.24)');
-      g.addColorStop(1, 'rgba(102,155,255,0)');
-      ctx.strokeStyle = g;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(head.x, head.y);
-      ctx.quadraticCurveTo(mid.x, mid.y, tail.x, tail.y);
-      for (const [lw, a] of [[4.0, 0.045], [2.0, 0.12], [0.82, 0.96], [0.38, 0.68]]) {
-        ctx.lineWidth = lw;
-        ctx.globalAlpha = a * power;
-        ctx.stroke();
-      }
-      halo(blueSpark, head.x, head.y, 0.56 * power, 4.0);
-      point(head.x, head.y, 1.2, '#ffffff', power);
-
-      // Grazing 1px cold-silver specular glint wherever the meteor crosses or skims a solid edge
-      for (let s = 0; s < 5; s++) {
-        const probe = posAt(max(0, travel - s * sweep * 0.19));
-        const sdf = worldSDF(probe.x, probe.y, geom);
-        if (!sdf) continue;
-        const absD = abs(sdf.dist);
-        if (absD < 26) {
-          const proximity = (1 - absD / 26) ** 1.5;
-          const weight = max(0.25, 1 - s * 0.16);
-          const glintAlpha = power * proximity * weight * 0.82;
-          drawRimGlint(ctx, sdf.cx, sdf.cy, sdf.nx, sdf.ny, 18 + 14 * proximity, 1.05, '228,244,255', glintAlpha, 3.0);
-          lastRimSamples++;
-        }
+    // Grazing 1px cold-silver specular glint wherever the meteor crosses or skims a solid edge
+    for (let s = 0; s < 5; s++) {
+      const probe = posAt(max(0, travel - s * sweep * 0.19));
+      const sdf = worldSDF(probe.x, probe.y, geom);
+      if (!sdf) continue;
+      const absD = abs(sdf.dist);
+      if (absD < 26) {
+        const proximity = (1 - absD / 26) ** 1.5;
+        const weight = max(0.25, 1 - s * 0.16);
+        const glintAlpha = power * proximity * weight * 0.82;
+        drawRimGlint(ctx, sdf.cx, sdf.cy, sdf.nx, sdf.ny, 18 + 14 * proximity, 1.05, '228,244,255', glintAlpha, 3.0);
+        lastRimSamples++;
       }
     }
   }
@@ -1909,10 +1914,17 @@ export function createSkyEngine(canvas, opts = {}) {
 
     const near = [];
     const spawnSpanW = w + h * 0.35;
+    // Every third near flake starts behind the upper window's lower edge,
+    // so the lower sheet still receives top-edge impacts in the horizontal seam.
     for (let i = 0; i < nearCount; i++) {
       const depth = nearRand();
-      const x0 = nearRand() * spawnSpanW - 14;
-      const start = -10;
+      const origin = nearRand();
+      const seamBorn = !geom.wide && geom.upper && i % 3 === 0;
+      const edge = seamBorn ? (geom.upper.r || 0) / 2 : 0;
+      const x0 = seamBorn
+        ? geom.upper.x + edge + origin * max(0, geom.upper.w - edge * 2)
+        : origin * spawnSpanW - 14;
+      const start = seamBorn ? geom.upper.y + geom.upper.h - 6 : -10;
       const v = 19 + 25 * depth;
       const wFactor = wind * (0.85 + 0.32 * depth);
       const wave = 4.8 + 2.8 * nearRand();
@@ -2089,10 +2101,17 @@ export function createSkyEngine(canvas, opts = {}) {
 
     const near = [];
     const spawnSpanW = w + h * 0.36;
+    // Every third near drop starts behind the upper window's lower edge,
+    // so the lower sheet still receives top-edge impacts in the horizontal seam.
     for (let i = 0; i < nearCount; i++) {
       const depth = nearRand();
-      const x0 = nearRand() * spawnSpanW - 12;
-      const start = -14;
+      const origin = nearRand();
+      const seamBorn = !geom.wide && geom.upper && i % 3 === 0;
+      const edge = seamBorn ? (geom.upper.r || 0) / 2 : 0;
+      const x0 = seamBorn
+        ? geom.upper.x + edge + origin * max(0, geom.upper.w - edge * 2)
+        : origin * spawnSpanW - 12;
+      const start = seamBorn ? geom.upper.y + geom.upper.h - 2 : -14;
       const v = 185 + 115 * depth;
       const wSlope = windSign * (0.18 + 0.032 * depth);
       const px = z => x0 + wSlope * (z - start);
@@ -3051,7 +3070,11 @@ export function createSkyEngine(canvas, opts = {}) {
     const previousMode = mode, changed = previousMode !== nextMode;
     const previousWeather = !changed && (previousMode === 'snow' ? snowState : previousMode === 'rain' ? rainState : null);
     mode = nextMode;
-    if (changed) frameTimes.length = 0;
+    if (changed) {
+      frameTimes.length = 0;
+      meteorIndex = -1;
+      meteorPath = null;
+    }
     const nextDpr = min(3, max(1, world.dpr || dpr));
     const gridChanged = !geom || geom.w !== world.width || nextDpr !== dpr;
     const sizeChanged = gridChanged || geom.h !== world.height;
@@ -3147,6 +3170,8 @@ export function createSkyEngine(canvas, opts = {}) {
     night = null;
     geom = null;
     lastTime = 0;
+    meteorIndex = -1;
+    meteorPath = null;
   }
 
   if (opts.world) setWorld(opts.world);

@@ -196,3 +196,48 @@ test('weather near particles keep their identity when the viewport height change
     }
   }
 });
+
+test('some near weather starts behind the upper window and lands below it',()=>{
+  const geometry=surface.slice(surface.indexOf('const FAR_SHARE'),surface.indexOf('export function createSkyEngine'));
+  const builders=surface.slice(surface.indexOf('  function buildSnow'),surface.indexOf('  function stepPetals'));
+  const build=runInNewContext(geometry+`()=>{
+    const seed=619;
+    const geom=buildGeometry({width:390,height:844,
+      upper:{active:true,x:60,y:22,w:270,h:350,r:12},
+      lower:{active:true,x:0,y:420,w:390,h:424,radii:[68,68,0,0]}});
+    ${builders}
+    return {snow:buildSnow(),rain:buildRain()};
+  }`,{Path2D:class{rect(){} moveTo(){} lineTo(){} arcTo(){} closePath(){} arc(){} quadraticCurveTo(){}}});
+  const states=build();
+  for(const mode of ['snow','rain']){
+    const near=states[mode].near;
+    const seamBorn=near.filter(p=>p.start===372-(mode==='snow'?6:2));
+    assert.ok(seamBorn.length>0,`${mode} needs particles behind the upper window`);
+    assert.ok(seamBorn.some(p=>p.hit&&p.hit.which==='lower'),`${mode} must land on the lower sheet`);
+    for(const p of seamBorn){
+      const x=p.px(p.start);
+      assert.ok(x>=66-1e-9&&x<=324+1e-9,`${mode} spawn x=${x} must stay inside the rounded window`);
+    }
+    assert.ok(near.some(p=>p.start<0),`${mode} keeps its screen-edge source`);
+  }
+});
+
+test('the single meteor runs along the seam axis with the same down-left tilt',()=>{
+  const helper=surface.slice(surface.indexOf('  function meteorSeamPath'),surface.indexOf('  function drawMeteors'));
+  const pathFor=runInNewContext('(geom=>{const {sin,cos,PI}=Math;'+helper+';return meteorSeamPath();})');
+  const portrait=pathFor({wide:false,w:390,h:844,
+    upper:{x:24,y:60,w:342,h:400},lower:{x:0,y:520,w:390,h:324}});
+  assert.ok(Math.abs(portrait.x+portrait.dx/2-195)<1e-9);
+  assert.ok(Math.abs(portrait.y+portrait.dy/2-490)<1e-9);
+  assert.ok(portrait.dx<0&&portrait.dy>0);
+  assert.ok(Math.abs(Math.atan2(portrait.dy,-portrait.dx)*180/Math.PI-15)<1e-9);
+  const landscape=pathFor({wide:true,w:844,h:390,
+    upper:{x:20,y:40,w:400,h:310},lower:{x:480,y:0,w:364,h:390}});
+  assert.ok(Math.abs(landscape.x+landscape.dx/2-450)<1e-9);
+  assert.ok(Math.abs(landscape.y+landscape.dy/2-195)<1e-9);
+  assert.ok(landscape.dx<0&&landscape.dy>0);
+  assert.ok(Math.abs(Math.atan2(-landscape.dx,landscape.dy)*180/Math.PI-15)<1e-9);
+  const draw=surface.slice(surface.indexOf('  function drawMeteors'),surface.indexOf('  // 2. SNOW'));
+  assert.ok(!draw.includes('flip')&&!draw.includes('tracks'));
+  assert.equal((draw.match(/ctx\.quadraticCurveTo/g)||[]).length,1);
+});
