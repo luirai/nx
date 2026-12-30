@@ -281,7 +281,7 @@ pub fn balance_target(
         return false;
     }
     let next = rank_key(target);
-    if next.floor < 20.0 || origin.email == target.email {
+    if origin.email == target.email {
         return false;
     }
     if next.plus && policy.prefer_plus_over_pro {

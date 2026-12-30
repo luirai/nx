@@ -367,7 +367,7 @@ fn plus_balance_boundaries_and_reverse_direction() {
     for (from, to, expected) in [
         (99., 20., true),
         (80., 96., true),
-        (3., 19., false),
+        (3., 19., true),
         (4., 20., true),
     ] {
         let mut lite = account("lite", "prolite", 0., 100. - from, 2000., 990.);
@@ -388,7 +388,7 @@ fn plus_balance_boundaries_and_reverse_direction() {
 }
 
 #[test]
-fn weekly_pro_balance_uses_five_points_and_a_twenty_percent_floor() {
+fn weekly_pro_balance_uses_five_points_even_at_low_quota() {
     let weekly = |name, plan, remaining| {
         let mut q = account(name, plan, 0., 100. - remaining, 2000., 990.);
         q.windows.remove(0);
@@ -399,7 +399,7 @@ fn weekly_pro_balance_uses_five_points_and_a_twenty_percent_floor() {
             (66., 100., true),
             (66., 82., true),
             (66., 70., false),
-            (3., 19., false),
+            (3., 19., true),
             (4., 20., true),
         ] {
             let pool = [weekly("active", from, current), weekly("next", to, next)];
@@ -680,6 +680,29 @@ fn default_policy() -> nx_vault::settings::RelayPolicy {
 }
 
 #[test]
+fn plus_preference_waits_for_exhaustion_then_returns_on_recovery() {
+    let lite = account("lite", "pro_lite", 0., 10., 2000., 990.);
+    let mut limited = account("limited", "plus", 0., 0., 2000., 990.);
+    limited.limit_reached = Some(true);
+    let mut pool = [
+        lite,
+        limited,
+        account("plus", "plus", 0., 100., 2000., 990.),
+    ];
+    let choose = |pool: &[AccountQuota], current, policy| {
+        automatic_targets(pool, Some(current), &[], None, policy, 1000., None)
+    };
+    let policy = Some(default_policy());
+    assert_eq!(choose(&pool, "plus", None), ["lite"]);
+    assert!(choose(&pool, "lite", policy).is_empty());
+    for left in [0.01, 1., 5., 12., 19.] {
+        pool[2].windows[1].used = 100. - left;
+        assert_eq!(choose(&pool, "lite", policy), ["plus"]);
+        assert!(choose(&pool, "plus", policy).is_empty());
+    }
+}
+
+#[test]
 fn proactive_policy_orders_plus_and_prevents_cycles() {
     let mut source = account("amazlulu", "pro_lite", 0., 23., 2000., 990.);
     source.windows.remove(0);
@@ -707,7 +730,10 @@ fn proactive_policy_orders_plus_and_prevents_cycles() {
     assert_eq!(choose(Some("pro"), &[]), ["pro"]);
     assert_eq!(choose(None, &["plus".into()]), ["other", "pro"]);
     for left in [0., 19., 19.99] {
-        assert!(!balance_target(policy, &source, &plus(left), 1000., None));
+        assert_eq!(
+            balance_target(policy, &source, &plus(left), 1000., None),
+            left > 0.
+        );
     }
     policy.balance_quota = false;
     assert!(balance_target(policy, &source, &plus(20.), 1000., None));
@@ -715,6 +741,9 @@ fn proactive_policy_orders_plus_and_prevents_cycles() {
     policy.balance_quota = true;
     policy.prefer_plus_over_pro = false;
     for (from, to, expected) in [
+        (10., 18., true),
+        (15., 12., false),
+        (10., 11., true),
         (77., 84., true),
         (85., 88., false),
         (80., 81., true),
@@ -726,12 +755,14 @@ fn proactive_policy_orders_plus_and_prevents_cycles() {
             expected
         );
     }
-    for (a, b) in [(75., 77.), (77., 75.), (75., 75.)] {
+    for (a, b) in [(10., 14.), (14., 10.), (75., 77.), (77., 75.), (75., 75.)] {
         let mut lite = source.clone();
         lite.windows[0].used = 100. - a;
         assert!(!balance_target(policy, &lite, &pro(b), 1000., None));
     }
     policy.pro_reserve_percent = 0;
+    assert!(balance_target(policy, &pro(10.), &plus(18.), 1000., None));
+    assert!(!balance_target(policy, &pro(10.), &plus(14.), 1000., None));
     policy.balance_gap_percent = 8;
     assert!(!balance_target(policy, &source, &plus(84.), 1000., None));
     assert!(balance_target(policy, &source, &plus(85.), 1000., None));

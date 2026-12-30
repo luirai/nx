@@ -141,7 +141,7 @@ window.NXDemo = (() => {
     state.relay_hint=s.relay_pick?'picked':'';
     if(!s.relay_pick&&s.auto_relay&&source&&source.plan!=='plus'&&(s.prefer_plus_over_pro||s.balance_quota)){
       const remaining=a=>Math.min(...a.windows.map(w=>100-w.used)),current=remaining(source);
-      const eligible=ordered.filter(a=>a!==source&&rows.includes(a)&&remaining(a)>=20);
+      const eligible=ordered.filter(a=>a!==source&&rows.includes(a));
       const target=(s.prefer_plus_over_pro&&eligible.find(a=>a.plan==='plus'))||
         (s.balance_quota&&eligible.find(a=>remaining(a)>=current+s.balance_gap_percent||
           (a.plan==='plus'&&current<=s.pro_reserve_percent&&remaining(a)>current)));
