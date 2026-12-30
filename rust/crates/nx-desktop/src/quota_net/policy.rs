@@ -287,8 +287,29 @@ fn read_policy(store: &Store) -> Result<PolicyData, String> {
         return Err("query policy too large".to_owned());
     }
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw);
-    // Decode through Value for the legacy last-key-wins duplicate handling.
-    let doc: Value = serde_json::from_slice(raw).map_err(|_| "invalid query policy")?;
+    parse_policy(raw)
+}
+
+// Keep V1's depth limit, float rounding and last-key-wins semantics.
+fn policy_value(value: Json) -> Value {
+    match value {
+        Json::Null => Value::Null,
+        Json::Bool(v) => v.into(),
+        Json::Int(v) => v.into(),
+        Json::Float(v) => v.into(),
+        Json::Str(v) => v.into(),
+        Json::Array(items) => Value::Array(items.into_iter().map(policy_value).collect()),
+        Json::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k, policy_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn parse_policy(raw: &[u8]) -> Result<PolicyData, String> {
+    let doc = policy_value(Json::parse_bytes(raw).map_err(|_| "invalid query policy")?);
     if !doc.is_object() {
         return Err("invalid query policy".into());
     }
@@ -715,6 +736,31 @@ pub(super) fn legacy_reauth(status: &PolicyStatus, credential: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::ports::{FakeClock, FakeHttp};
+
+    #[test]
+    fn v1_policy_keeps_legacy_depth_limit() {
+        let document = |n| {
+            let (open, close) = ("[".repeat(n), "]".repeat(n));
+            format!(r#"{{"version":1,"accounts":{{}},"unknown":{open}0{close}}}"#)
+        };
+        let raw = document(127);
+        assert_eq!(raw.len(), 293);
+        assert!(parse_policy(raw.as_bytes()).unwrap().accounts.is_empty());
+        assert!(parse_policy(document(255).as_bytes()).is_ok());
+        assert!(parse_policy(document(256).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn v1_policy_round_trips_fractional_timestamp() {
+        let raw = br#"{"version":1,"accounts":{},"service_retry_at":1700000000.0000021}"#;
+        let data = parse_policy(raw).unwrap();
+        assert_eq!(data.service_retry_at, 1700000000.0000021);
+        let wire = serde_json::to_vec(&data).unwrap();
+        assert_eq!(
+            parse_policy(&wire).unwrap().service_retry_at,
+            data.service_retry_at
+        );
+    }
 
     #[test]
     fn v1_policy_preserves_good_entries_and_sanitizes_optional_fields() {
