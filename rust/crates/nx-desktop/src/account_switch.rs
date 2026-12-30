@@ -2816,12 +2816,18 @@ impl<'a> SwitchTxn<'a> {
                         })
                     })
                 })
-                || !crate::desktop_resume::switch_idle(
+                || !crate::desktop_resume::switch_idle_status(
                     host.store.codex_home(),
                     now,
                     host.process,
                     trigger,
                 )
+                .map_err(|()| {
+                    SwitchFailure::new(
+                        "desktop_state_unreadable",
+                        "无法确认桌面任务状态，已取消自动切换",
+                    )
+                })?
             {
                 return Err(SwitchFailure::new(
                     "trigger_changed",

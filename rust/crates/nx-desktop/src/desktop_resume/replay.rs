@@ -443,6 +443,57 @@ fn login_turn(store: &Store, start: i64, running: bool) {
     writer(home, A, start, 42);
 }
 
+#[test]
+fn auto_limit_unknown_turn_after_preflight_keeps_trigger_retryable() {
+    use crate::account_switch::{AccountSwitch, StoreSwitchIo, SwitchRequest};
+    let (fixture, store) = login_fixture(None);
+    let target = "next@example.invalid";
+    let prior = auth(&store, "next", BASE - 20);
+    store
+        .write_snapshot(target, &store.read_live_raw().unwrap())
+        .unwrap();
+    commit(
+        &store,
+        &prior,
+        &[],
+        BASE - 10,
+        "manual",
+        "active",
+        &CaptureAudit::default(),
+    );
+    let source = credential_facts(store.auth_path()).unwrap();
+    login_turn(&store, BASE - 5, false);
+    let trigger = capture(&store, &Desktop, BASE, &source.digest)
+        .pop()
+        .unwrap();
+    let mut request = SwitchRequest::auto_limit(
+        "active@example.invalid",
+        target,
+        &source.digest,
+        &store.snapshot_raw_fingerprint(target).unwrap(),
+        BASE + 60,
+    );
+    request.events = Some(vec![trigger.clone()]);
+    let clock = crate::ports::FakeClock::new(BASE);
+    let home = store.codex_home();
+    tests::idle_windows::with_desktop(42, BASE - 30, || {
+        assert_eq!(switch_idle_status(home, BASE, &Desktop, &trigger), Ok(true));
+        sql(home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{SECOND}','{B}',1,{},NULL,'{B}','inProgress',NULL)",BASE-3));
+        // Desktop has no stop implementation. Any attempt to stop it would fail with stop_failed.
+        for _ in 0..2 {
+            let err = AccountSwitch::new(&store, &Desktop, &clock, &StoreSwitchIo)
+                .execute(&request)
+                .unwrap_err();
+            assert_eq!(err.code, "desktop_state_unreadable");
+            assert!(!fixture.open().consumed(&trigger));
+            assert_eq!(
+                credential_facts(store.auth_path()).unwrap().digest,
+                source.digest
+            );
+        }
+    });
+}
+
 fn check_login_capture(store: &Store, now: i64, accepted: bool) {
     let mut audit = CaptureAudit::default();
     let live = credential_facts(store.auth_path()).unwrap();
