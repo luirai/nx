@@ -585,6 +585,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     permitted=enabled=enabled&&!waitingForPaint&&!selection&&!suspended&&!viewOnly&&hostInputReady&&!resumePending&&!inputReason&&!unavailable();
     view.control(enabled);badge();capabilities();
     $('#keyboard').disabled=$('#floatKeys').disabled=!canEdit();
+    $('#fullRatio').disabled=!enabled;
     $('#seamFiles').disabled=!canEdit()||!fileUI.enabled();
     seamKeys.disabled=!canEdit();
     if(!canEdit()&&!$('#kbdSheet').inert&&!continuity&&!keyboardUI.keepingEditor&&!localTakeover)keyboardUI.toggle(false);
@@ -1065,7 +1066,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     const {leaseId,...owner}=departure();
     retireInput('exit','released');
     if(versioned&&!disconnected&&owner.windowId)command({type:'leave',...owner});
-    closeRatio();resizePending=preference=null;geometry={};
+    closeRatio();resizePending=preference=null;geometry={};fullRatio.hidden=true;
     if(disconnected){resetRatios();clearTimeout(exit?.timer);exit=null}
     cancelTrayWake();cancelSceneWait();clearClaimTimers();clearProofWait();presentedFrameId=undefined;
     targetNotice(hostLocked?'protected':'');targetGeneration=undefined;cancelResume();wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
@@ -1646,8 +1647,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const arcs=[$('#resizeArcLeft'),$('#resizeArc')],outline=$('#resizePreview'),resizeStage=$('#stage');
   const island=$('#island'),ratioTools=$('#ratioTools');
   let ratioV1=false,geometry={},ratioRevision=-1,saved={},quickTimer,resizePending,preference,exit;
+  const fullRatio=$('#fullRatio'),fullscreen=()=>page.matches(':fullscreen,.immersive');
+  const resizable=()=>ratioV1&&geometry.id===active&&geometry.ratioResizable;
   const blockedIsland=()=>island.matches('[data-kind],[data-folding],.is-search')||
-    page.matches('.landing,.choosing,:fullscreen,.immersive')||!$('#kbdSheet').inert||document.hidden;
+    page.matches('.landing,.choosing')||!$('#kbdSheet').inert||document.hidden;
   const sameShape=(a,b)=>a&&b&&Math.abs(a.w*b.h-b.w*a.h)<.02*Math.max(a.w*b.h,b.w*a.h);
   function matchesSaved(a,b){
     if(!sameShape(a,b))return false;
@@ -1659,6 +1662,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!row)return;
     if(Number.isSafeInteger(row.geometryRev)&&(geometry.id!==active||row.geometryRev>=geometry.geometryRev)){
       geometry={...row,id:active};
+      syncFullRatio();
     }
     if(row.appKey&&Number.isSafeInteger(m.ratioRevision)&&m.ratioRevision>=ratioRevision&&m.ratioPrefs){
       ratioRevision=m.ratioRevision;
@@ -1675,9 +1679,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function resetRatios(){
     ratioV1=false;geometry={};ratioRevision=-1;saved={};preference=resizePending=null;closeRatio();
+    fullRatio.hidden=true;
   }
   function showRatio(mode,nodes){
-    if(blockedIsland())return closeRatio();
+    if(blockedIsland()||fullscreen()&&mode!=='menu')return closeRatio();
     clearTimeout(quickTimer);
     island.dispatchEvent(new Event('ratiolayout'));
     ratioTools.inert=mode==='drag'||!island.dataset.ratio;
@@ -1759,8 +1764,8 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   function menu(){
     if(resizePending||!inputLease()||blockedIsland())return;
-    if(!ratioV1||geometry.id!==active||!geometry.ratioResizable){
-      if(!arcs[0].hidden)showRatio('menu',[document.createTextNode('拖动底角调整大小')]);
+    if(!resizable()){
+      if(!fullscreen()&&!arcs[0].hidden)showRatio('menu',[document.createTextNode('拖动底角调整大小')]);
       return;
     }
     const current={w:geometry.visibleWidth,h:geometry.visibleHeight,...dimensions(geometry)};
@@ -1774,8 +1779,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       const back=icon('refresh');back.style.transform='scaleX(-1)';restore.append(back);
       nodes.push(restore);
     }
-    const work=$('#work'),wide=getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
-    const fit=wide?[resizeStage.clientWidth,resizeStage.clientHeight]:
+    const work=$('#work'),full=fullscreen();
+    const wide=full?resizeStage.clientWidth>resizeStage.clientHeight:getComputedStyle(work).getPropertyValue('--split-horizontal').trim()==='1';
+    const fit=full||wide?[resizeStage.clientWidth,resizeStage.clientHeight]:
       [work.clientWidth-24,Math.round(Math.max(40,work.clientHeight-(parseFloat(getComputedStyle(resizeStage).getPropertyValue('--controls-min'))||235)-
         (parseFloat(getComputedStyle(page).getPropertyValue('--safe-bottom'))||0))*(parseFloat(getComputedStyle(work).getPropertyValue('--frame-scale'))||1))];
     for(const {ratio,label} of ratioChoices(favorite,fit,wide)){
@@ -1861,13 +1867,29 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         quick(r,filled,null,pending.until);
     }
   }
-  island.addEventListener('ratio-menu',menu);
+  island.addEventListener('ratio-menu',()=>{if(!fullscreen())menu()});
+  let wasFull=fullscreen();
+  function syncFullRatio(){
+    const full=fullscreen();
+    fullRatio.hidden=!full||!resizable();
+    if(full!==wasFull||full&&fullRatio.hidden)closeRatio();
+    wasFull=full;
+  }
+  fullRatio.onclick=()=>{
+    if(!fullscreen()||!resizable())return;
+    if(island.dataset.ratio)closeRatio();
+    else menu();
+  };
+  document.addEventListener('fullscreenchange',syncFullRatio);
   new MutationObserver(()=>{if(blockedIsland())closeRatio()}).observe(island,{attributes:true,attributeFilter:['data-kind','class']});
-  const blockRatio=new MutationObserver(()=>{if(blockedIsland())closeRatio()});
+  const blockRatio=new MutationObserver(()=>{syncFullRatio();if(blockedIsland())closeRatio()});
   blockRatio.observe(page,{attributeFilter:['class']});
   blockRatio.observe($('#kbdSheet'),{attributeFilter:['inert']});
   document.addEventListener('pointerdown',e=>{
-    if(!ratioTools.contains(e.target)&&!arcs.includes(e.target)){if(resizePending)resizePending.show=false;closeRatio()}
+    if(ratioTools.contains(e.target)||arcs.includes(e.target)||fullRatio.contains(e.target))return;
+    if(fullscreen()&&island.dataset.ratio&&resizeStage.contains(e.target))e.stopPropagation();
+    if(resizePending)resizePending.show=false;
+    closeRatio();
   },true);
   document.addEventListener('keydown',e=>{if(e.key==='Escape')closeRatio()});
   addEventListener('resize',closeRatio);

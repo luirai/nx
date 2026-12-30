@@ -291,7 +291,7 @@ small { font-size: 12px; }
   from { clip-path: inset(var(--landing-arch-offset) 0 0 round var(--tray-radius) var(--tray-radius) 0 0); }
   to { clip-path: inset(0 round var(--tray-radius) var(--tray-radius) 0 0); }
 }
-#dockGrip, #fullApps, #exitFull, #floatKeys, #extras { display: none; }
+#dockGrip, #fullApps, #fullRatio, #exitFull, #floatKeys, #extras { display: none; }
 #splitControl { position: relative; z-index: 1; width: 102px; height: 100%; }
 #split { width: 100%; height: 100%; cursor: ns-resize; }
 .sh-handle::before {
@@ -633,6 +633,13 @@ small { font-size: 12px; }
   border-radius: 50%; color: white;
 }
 #bar[data-expanded] #exitFull { order: 2; }
+#screen:is(:fullscreen,.immersive) #bar[data-expanded] #fullRatio:not([hidden]) {
+  display: block; flex: none; height: 44px; padding: 0 9px; border-radius: 22px;
+  color: white; font: 500 14px system-ui; white-space: nowrap;
+}
+#screen:is(:fullscreen,.immersive) #island[data-ratio] #islandShape {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--bar-label) 32%,transparent), 0 3px 14px #0004;
+}
 .full-app[aria-pressed=true] { background: #ffffff38; }
 #fullApps .win-icon { width: 28px; height: 28px; filter: grayscale(1); }
 #screen:is(:fullscreen,.immersive) #kbdSheet {

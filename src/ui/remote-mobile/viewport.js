@@ -1731,7 +1731,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   });
   bar.addEventListener('pointercancel',()=>press=null);
   bar.addEventListener('click',e=>{
-    if(e.composedPath().includes($('#fullApps'))||e.target.closest('#floatKeys'))expand(false);
+    if(e.composedPath().includes($('#fullApps'))||e.target.closest('#floatKeys,#fullRatio'))expand(false);
   });
   page.addEventListener('pointerdown',e=>{
     if(!fullscreen()||!bar.hasAttribute('data-expanded')||bar.contains(e.target))return;

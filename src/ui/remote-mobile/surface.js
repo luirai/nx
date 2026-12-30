@@ -345,7 +345,11 @@ function dynamicPill(actor){
       reference={left:x-14,width:28,top:y-17,height:34};
       return {box,owner:'home',reference,landing,wide,full,rim,grip,bounds,safe,start,end,x,y};
     }
-    if(!full){
+    if(full){
+      // Keep the resting and expanded pill below the 32px dock grip.
+      return {box,owner,reference,landing,wide,full,rim,grip,bounds,safe,start,end,
+        x:(screen.clientWidth+start-end)/2,y:safe+32+22+6};
+    }else{
       handle=handles.find(node=>node.parentElement.matches('.is-shown:not([hidden],[inert])')&&node.offsetHeight);
       if(handle){owner='panel';reference=box(handle)}
       else if(!landing&&grip.height&&(!work.inert||wide&&screen.matches('.choosing'))&&!work.hasAttribute('data-flight'))owner='split';
@@ -353,7 +357,12 @@ function dynamicPill(actor){
     return {box,owner,reference,handle,landing,wide,full,rim,grip,bounds,safe,start,end,
       x:mid(reference),y:reference.top+reference.height/2};
   }
-  function ratioSlot({wide,box,start,end}){
+  function ratioSlot({wide,box,start,end,full,x:anchorX,y:anchorY}){
+    if(full){
+      const max=Math.max(0,Math.floor(screen.clientWidth-start-end-24));
+      island.style.setProperty('--ratio-max',px(max));
+      return {x:anchorX,y:anchorY,max};
+    }
     const base=box(wide?pad:control),x=mid(base);
     const y=base.top+(wide?22:number(control,'--arc-top')+number(control,'--arc-size')/2);
     const room=Math.min(x-start-8,screen.clientWidth-end-x-19,wide?base.width/2-19:Infinity);
