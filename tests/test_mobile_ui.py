@@ -7,12 +7,34 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src'))
+sys.path.insert(0, str(ROOT / 'tools' / 'build_assets'))
 sys.path.insert(0, str(ROOT / 'tools'))
 
 
 class MobileAssetTests(unittest.TestCase):
-    def pin_fixture(self, rust_digest=b'a' * 64):
+    def test_release_versions_pins_and_offline_preview(self):
+        import sync_mobile_assets as sync
+        sync.verify_pins(sync.source_digest(sync.source_files()).encode('ascii'))
+        sync.verify_release()
+
+    def test_build_rejects_stale_delivery_or_relay(self):
+        from build import check_mobile_assets
+        from remote_assets import SOURCE_SHA256
+        root = Path(__file__).resolve().parents[1]
+        import sync_mobile_assets as sync
+        mobile = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'remote-mobile'
+        sync.sync_public(mobile)
+        relay = root/'tools/nx-relay/server.mjs'
+        check_mobile_assets(mobile,relay)
+        stale = mobile.parent/'server.mjs'
+        stale.write_bytes(relay.read_bytes().replace(SOURCE_SHA256.encode(),b'0'*64))
+        with self.assertRaises(RuntimeError):
+            check_mobile_assets(mobile,stale)
+        (mobile/'viewport.js').write_bytes(b'older content')
+        with self.assertRaises(RuntimeError):
+            check_mobile_assets(mobile,relay)
+
+    def pin_fixture(self):
         import sync_mobile_assets as sync
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -21,16 +43,17 @@ class MobileAssetTests(unittest.TestCase):
         original = (
             b"SOURCE_SHA256 = '" + b'a' * 64 + b"'",
             b"source.digest('hex') === '" + b'a' * 64 + b"'",
-            b'pub const SOURCE_SHA256: &str = "' + rust_digest + b'";',
         )
         for path, content in zip(paths, original):
             path.write_bytes(content)
         self.enterContext(patch.multiple(sync, ROOT=root, PINS=pins))
         return sync, root, paths, original
 
-    def test_sync_rejects_malformed_rust_pin_before_writing(self):
-        sync, _, paths, original = self.pin_fixture(b'invalid')
-        with self.assertRaisesRegex(RuntimeError, 'assets[.]rs'):
+    def test_sync_rejects_malformed_node_pin_before_writing(self):
+        sync, _, paths, original = self.pin_fixture()
+        paths[-1].write_bytes(b'invalid')
+        original = original[:-1] + (b'invalid',)
+        with self.assertRaisesRegex(RuntimeError, 'server[.]mjs'):
             sync.write_pins(b'b' * 64)
         self.assertEqual(tuple(path.read_bytes() for path in paths), original)
 
@@ -39,7 +62,7 @@ class MobileAssetTests(unittest.TestCase):
         write_bytes = Path.write_bytes
 
         def partial_write(path, data):
-            if path.name.startswith('.assets.rs.'):
+            if path.name.startswith('.remote_assets.py.'):
                 write_bytes(path, data[:10])
                 raise OSError('injected partial write')
             return write_bytes(path, data)
@@ -71,7 +94,7 @@ class MobileAssetTests(unittest.TestCase):
         sync.verify_pins(b'b' * 64)
 
     def test_source_pin_matches_desktop_relay_and_offline_explorer(self):
-        from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
+        from remote_assets import FILES, SOURCE_SHA256, source_digest
         from build import ui_source_digest
         from desktop_version import DESKTOP_VERSION
         ui = ROOT / 'src/ui'

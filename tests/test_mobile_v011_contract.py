@@ -8,7 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = json.loads((ROOT / 'version.json').read_bytes())['version']
 PREVIEW = f'ChatGPTnx-v{VERSION}.html'
-sys.path.insert(0, str(ROOT / 'src'))
+sys.path.insert(0, str(ROOT / 'tools' / 'build_assets'))
 sys.path.insert(0, str(ROOT / 'tools'))
 
 
@@ -18,7 +18,7 @@ def read(path):
 
 class MobileV011Contracts(unittest.TestCase):
     def test_release_identity_is_synchronized_everywhere(self):
-        from nx.version import APP_VERSION
+        from version import APP_VERSION
         from desktop_version import DESKTOP_VERSION
         self.assertEqual(APP_VERSION, VERSION)
         self.assertEqual(DESKTOP_VERSION, VERSION)
@@ -37,9 +37,9 @@ class MobileV011Contracts(unittest.TestCase):
         contract = read('rust/crates/nx-desktop/tests/bridge_contract.rs')
         self.assertIn('(env!("CARGO_PKG_VERSION"), 2, 9)', contract)
 
-    def test_mobile_asset_pins_match_all_three_implementations(self):
+    def test_mobile_asset_pins_match_manifest_and_node_relay(self):
         import sync_mobile_assets as sync
-        from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
+        from remote_assets import FILES, SOURCE_SHA256, source_digest
         files = sync.source_files()
         self.assertEqual(set(files), set(FILES))
         digest = source_digest(files)
@@ -47,8 +47,6 @@ class MobileV011Contracts(unittest.TestCase):
         sync.verify_pins(digest.encode('ascii'))
         self.assertIn("source.digest('hex') === '" + digest + "'",
                       read('tools/nx-relay/server.mjs'))
-        self.assertIn('pub const SOURCE_SHA256: &str = "' + digest + '"',
-                      read('rust/crates/nx-relay/src/assets.rs'))
 
     def test_offline_explorer_matches_current_version_and_digest(self):
         from build import ui_source_digest
@@ -112,7 +110,7 @@ class MobileV011Contracts(unittest.TestCase):
         css = read('src/ui/remote-mobile/mobile.css')
         window = read('src/ui/remote-mobile/window.js')
         self.assertIn('#bar #quickBar {', css)
-        self.assertIn("inset: var(--arc-top) calc(var(--arc-inline) + var(--arc-size) + 4px) auto var(--arc-inline);", css)
+        self.assertIn("inset: calc(var(--arc-top) - 5px) calc(var(--arc-inline) + var(--arc-size) + 4px) auto var(--arc-inline);", css)
         self.assertIn('#bar[data-rail] #seamFiles', css)
         rail = '#screen:has(#bar[data-rail]) #island'
         self.assertIn(rail + ' {\n  opacity: 0 !important;\n  pointer-events: none !important;', css)
@@ -191,7 +189,7 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('fn interactive_tray_names(names: Vec<String>) -> Vec<String>', continuity)
         self.assertIn('interactive_tray_names(backend.tray_names())', continuity)
         surface = read('src/ui/remote-mobile/surface.js')
-        self.assertIn("microTray(app.items)", surface)
+        self.assertIn("microTray(badge,app.items)", surface)
         self.assertNotIn("el('tray-heading'", surface)
         self.assertIn("rows.filter(w=>w.kind!=='tray'", surface)
 

@@ -40,20 +40,18 @@ def baseline(read, mobile):
     paths = {r['path'] for r in http + ws}
     check(contract['schema'] == 1 and len(paths) == 15 and len(http) == 13 and len(ws) == 2,
           'v018 route set')
-    server = read('rust/crates/nx-relay/src/server.rs')
-    rows = re.findall(r'\("(GET|POST)", "(v2/[^"]+)", (\d+)\)',
-                      between(server, 'const HTTP_ROUTES:', '];'))
-    check(sorted(rows) == sorted((r['method'], r['path'], str(r['maxRelayEnvelopeBytes']))
-                                 for r in http), 'relay HTTP')
+    server = read('tools/nx-relay/server.mjs')
+    check(all('relay' in r['carriers'] for r in http + ws), 'relay carriers')
+    check(all(key in server for key in ('contract.http', 'contract.ws', 'route.maxRelayHttpBytes',
+                                        'route.maxRelayEnvelopeBytes', 'contract.relay.allowedResultStatus')),
+          'Node route tables')
     for route in http:
         body = 0 if route['method'] == 'GET' else route['maxRelayEnvelopeBytes']
         check(route['maxRelayHttpBytes'] == body, 'relay HTTP body ' + route['path'])
-    sockets = re.findall(r'"(v2/[^"]+)"', between(server, 'const WS_ROUTES:', '];'))
-    check(sorted(sockets) == sorted(r['path'] for r in ws), 'WS')
+    check({r["path"] for r in ws} == {"v2/control", "v2/frames"}, "WS")
     check([r['path'] for r in ws if r.get('requiresControl') is True] == ['v2/frames'],
           'frames requires control')
-    status = json.loads(between(server, 'const ALLOWED_RESULT_STATUS:', '];').split('=')[-1] + ']')
-    check(status == contract['relay']['allowedResultStatus'] and 429 not in status
+    check(429 not in contract['relay']['allowedResultStatus']
           and all(429 not in r['allowedStatus'] for r in http), 'inner status')
 
     desk = read('rust/crates/nx-desktop/src/mobile_http.rs')
@@ -62,10 +60,6 @@ def baseline(read, mobile):
     declared = {r['path'] for r in http if 'direct' in r['carriers']}
     check(len(declared) == 6 and direct - declared == EXCEPTIONS and not declared - direct,
           'direct exception delta')
-    py = read('src/nx/remote_routes.py').partition('def dispatch(')[2]
-    check(set(re.findall(r"'/v2/([^']+)'", py)) == {
-        'pair', 'session', 'status', 'control', 'frames', 'accounts/switch',
-        'resume/toggle', 'auto-relay/toggle'}, 'python subset')
 
     transport = mobile(ETS + 'net/Transport.ets')
     actions = mobile(ETS + 'net/Actions.ts')

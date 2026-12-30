@@ -1483,8 +1483,8 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     assert!(hostile_html.contains("\\u0026"));
     assert!(hostile_html.contains("\\u003c\\u003e"));
 
-    let remote_source =
-        fs::read_to_string(root.join("src/nx/remote_assets.py")).expect("remote_assets.py");
+    let remote_source = fs::read_to_string(root.join("tools/build_assets/remote_assets.py"))
+        .expect("remote_assets.py");
     let files = parse_python_tuple(&remote_source, "FILES");
     let pin = parse_string_constant(&remote_source, "SOURCE_SHA256");
     let manifest = assets::mobile_assets();

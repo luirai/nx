@@ -38,16 +38,12 @@ class Baseline(unittest.TestCase):
             'v2/notifications/query', 'v2/notifications/resolve']
         http = [dict(path=p, method='POST', maxRelayEnvelopeBytes=10, maxRelayHttpBytes=10,
                      allowedStatus=[200], clients=['web', 'nx-hm'] if i < 11 else ['nx-hm'],
-                     carriers=['direct'] if i < 6 else [])
+                     carriers=['direct', 'relay'] if i < 6 else ['relay'])
                 for i, p in enumerate(paths)]
         cls.routes = put(local, 'contracts/routes.json', json.dumps(dict(
-            schema=1, http=http, ws=[dict(path='v2/control'), dict(path='v2/frames', requiresControl=True)],
+            schema=1, http=http, ws=[dict(path='v2/control', carriers=['relay']), dict(path='v2/frames', carriers=['relay'], requiresControl=True)],
             relay=dict(allowedResultStatus=[200]))))
-        rows = ','.join(f'("POST", "{path}", 10)' for path in paths)
-        cls.server = put(local, 'rust/crates/nx-relay/src/server.rs',
-                         f'const HTTP_ROUTES: X = [{rows}];\n'
-                         'const WS_ROUTES: X = ["v2/control","v2/frames"];\n'
-                         'const ALLOWED_RESULT_STATUS: X = [200];')
+        put(local, 'tools/nx-relay/server.mjs', (ROOT / 'tools/nx-relay/server.mjs').read_text(encoding='utf8'))
         dispatch = '\n'.join(f'Some("{p[3:]}") => "/{p}",' for p in paths[:6] + paths[-2:])
         keys = ['noticeFeedV1', 'ledgerV1', 'relayPreviewV1', 'fileUpload', 'uploadResume']
         desktop = keys + ('sustainedMouse extendedKeys customKeys middleButton xButtons '
@@ -55,9 +51,6 @@ class Baseline(unittest.TestCase):
         put(local, 'rust/crates/nx-desktop/src/mobile_http.rs',
             f'fn direct_request() {dispatch} let input = Dispatch\n'
             f'"/v2/session" => {json.dumps(desktop)}\n"/v2/status" =>')
-        put(local, 'src/nx/remote_routes.py', 'def dispatch():\n' + '\n'.join(
-            f"'/v2/{p}'" for p in ('pair', 'session', 'status', 'control', 'frames',
-                                   'accounts/switch', 'resume/toggle', 'auto-relay/toggle')))
         clients = '\n'.join(repr(path[3:]) for path in paths)
         for name in ('app', 'control', 'relay'):
             put(local, f'src/ui/remote-mobile/{name}.js', clients)
@@ -107,13 +100,11 @@ class Baseline(unittest.TestCase):
             self.caps.write_text(caps)
 
     def test_even_matching_inner_429_is_invalid(self):
-        original, server = self.routes.read_text(), self.server.read_text()
+        original = self.routes.read_text()
         data = json.loads(original)
         data['relay']['allowedResultStatus'].append(429)
         self.routes.write_text(json.dumps(data))
-        self.server.write_text(server.replace('[200]', '[200,429]'))
         try:
             self.run_gate(1)
         finally:
             self.routes.write_text(original)
-            self.server.write_text(server)

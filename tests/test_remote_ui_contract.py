@@ -104,38 +104,6 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ("r.phase==='queued'", '暂无可用接力账号', "['switching','resuming','queued','waiting_account']"):
             self.assertIn(marker, app)
 
-    def test_pairing_qr_image_has_four_module_quiet_zone_and_decodes(self):
-        import base64
-        import io
-        from PIL import Image
-        import zxingcpp
-        from nx.remote import qr_image
-        url = 'https://remote.example.invalid/'
-        uri = qr_image(url)
-        self.assertTrue(uri.startswith('data:image/png;base64,'))
-        with Image.open(io.BytesIO(base64.b64decode(uri.split(',', 1)[1]))) as image:
-            gray = image.convert('L')
-        width, height = gray.size
-        pixels = gray.load()
-        xs = [x for y in range(height) for x in range(width) if pixels[x, y] < 128]
-        ys = [y for y in range(height) for x in range(width) if pixels[x, y] < 128]
-        quiet_zone = 4 * 12
-        self.assertEqual((min(xs), min(ys), max(xs), max(ys)),
-                         (quiet_zone, quiet_zone, width - quiet_zone - 1, height - quiet_zone - 1))
-        self.assertEqual(zxingcpp.read_barcodes(gray)[0].text, url)
-
-    def test_pairing_qr_image_rejects_all_white_bitmap(self):
-        from unittest.mock import patch
-        from PIL import Image
-        from nx.remote import qr_image
-
-        def blank(mode, size, data, *args, **kwargs):
-            return Image.new('L', size, 255)
-
-        with patch.object(Image, 'frombytes', side_effect=blank):
-            with self.assertRaisesRegex(ValueError, '^empty qr image$'):
-                qr_image('https://remote.example.invalid/')
-
     def test_offline_explorer_matches_current_sources(self):
         with tempfile.TemporaryDirectory() as folder:
             built = build_explorer(Path(folder) / 'explorer.html')

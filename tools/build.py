@@ -14,11 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / 'src' / 'ui'
 BUILD_ROOT = Path(os.environ.get('NX_BUILD_ROOT', ROOT / '_wip' / 'build')).resolve()
 RESOURCES = BUILD_ROOT / 'resources'
-sys.path.insert(0, str(ROOT / 'src'))
-from nx.design import PANEL_CONFIG as CONFIG
-from nx.version import APP_VERSION
+sys.path.insert(0, str(ROOT / 'tools' / 'build_assets'))
+sys.path.insert(0, str(ROOT / 'tools'))
+from design import PANEL_CONFIG as CONFIG
+from version import APP_VERSION
 from desktop_version import DESKTOP_VERSION
-from nx.account_meta import ALIAS_LIMIT
+from account_meta import ALIAS_LIMIT
 from screen_catalog import CASES
 
 STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css', 'remote.css')
@@ -37,8 +38,8 @@ def ui_source_digest():
     """One fingerprint for capture and gallery, including injected native policy."""
     # Path ordering folds case on Windows but not on Linux (jsQR.js vs jsQR.LICENSE).
     sources = sorted((ROOT / 'src/ui').rglob('*'), key=lambda path: path.parts) + [
-        SETTINGS, ROOT/'tools/screen_catalog.py', ROOT/'src/nx/design.py',
-        ROOT/'src/nx/version.py', ROOT/'src/nx/account_meta.py',
+        SETTINGS, ROOT/'tools/screen_catalog.py', ROOT/'tools/build_assets/design.py',
+        ROOT/'tools/build_assets/version.py', ROOT/'tools/build_assets/account_meta.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'tools/build.py']
     text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest', '.rs'}
     digest = hashlib.sha256()
@@ -112,7 +113,7 @@ def build_update_helper():
 
 
 def check_mobile_assets(folder, relay):
-    from nx.remote_assets import FILES, SOURCE_SHA256, source_digest
+    from remote_assets import FILES, SOURCE_SHA256, source_digest
     if {p.name for p in folder.iterdir()} != set(FILES):
         raise RuntimeError('Unexpected mobile asset set')
     digest = source_digest({n:(folder/n).read_bytes() for n in FILES})
@@ -126,9 +127,7 @@ def build():
     (RESOURCES / 'demo.html').write_text(panel(demo=True), encoding='utf-8')
     (RESOURCES / 'version.txt').write_text(windows_version(), encoding='utf-8')
     (RESOURCES / 'nx.ico').write_bytes((ROOT / 'src' / 'assets' / 'nx.ico').read_bytes())
-    import sys
-    sys.path.insert(0,str(ROOT/'src'))
-    from nx.remote_assets import FILES
+    from remote_assets import FILES
     from build_capture import build_capture
     mobile = RESOURCES/'remote-mobile'
     mobile.mkdir(exist_ok=True)

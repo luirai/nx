@@ -1061,7 +1061,6 @@ dependencies = [
  "nx-media",
  "nx-proto",
  "nx-providers",
- "nx-relay",
  "nx-remote",
  "nx-transport",
  "nx-vault",
@@ -1097,10 +1096,6 @@ dependencies = [
  "curl-sys",
  "nx-vault",
 ]
-
-[[package]]
-name = "nx-relay"
-version = "0.1.8"
 
 [[package]]
 name = "nx-remote"

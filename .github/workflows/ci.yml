@@ -13,10 +13,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-          cache: pip
-          cache-dependency-path: requirements.txt
-      # tools/check_build_dependencies.py imports packaging directly.
-      - run: python -m pip install -r requirements.txt packaging
+      - run: python -m pip install cryptography packaging
       - name: Verify mobile assets and offline preview
         run: python -B tools/sync_mobile_assets.py --check
       - name: Run standalone release and remote contracts
@@ -24,19 +21,17 @@ jobs:
           PYTHONPATH: src:tests:tools
         run: >-
           python -B -m unittest test_release_sync test_remote_contract_baseline
-          test_release_set test_mobile_v011_contract
-      # See docs/test-baseline-2026-12-28.md for each omitted file and reason.
-      # These five modules need no Windows desktop, pywin32 or browser.
-      - name: Run portable unit tests
-        env:
-          PYTHONPATH: src:tests:tools
-        run: >-
-          python -B -m unittest test_build_dependencies test_diagnostics
-          test_mobile_ui test_task_metadata test_totp
+          test_release_set test_mobile_v011_contract test_build_dependencies
+          test_mobile_ui test_nx_release_sign
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --prefix tools/nx-relay
+      - run: node --test tools/nx-relay/*.test.mjs tests/*.mjs
 
   rust:
     # Windows exercises vault DPAPI and providers' Windows HTTP implementation.
-    # Include protocol, session, media, transport, continuation and relay logic.
+    # Include protocol, session, media, transport, continuation and provider logic.
     # Exclude nx-win (GUI/D3D), nx-remote (nx-win and named pipes) and
     # nx-desktop (full GUI/resource build and long-running integration tests).
     # --tests includes unit/integration targets and omits rustdoc (see baseline).
@@ -49,8 +44,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Run eight core crates
+      - name: Run seven core crates
         working-directory: rust
         run: >-
           cargo test --locked --tests -p nx-proto -p nx-session -p nx-media
-          -p nx-transport -p nx-vault -p nx-continuation -p nx-providers -p nx-relay
+          -p nx-transport -p nx-vault -p nx-continuation -p nx-providers

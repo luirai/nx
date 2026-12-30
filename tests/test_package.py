@@ -128,8 +128,8 @@ class PackageTests(unittest.TestCase):
                 for source in (ROOT/'rust/crates').rglob('*'):
                     if source.is_file() and source.suffix in {'.rs','.toml','.js'}:
                         self.assertIn(source.relative_to(ROOT).as_posix(),names)
-                for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','src/nx/settings.py',
-                             'src/nx/quota_policy.py','src/ui/runtime.js',
+                for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','tools/build_assets/design.py',
+                             'tools/build_assets/remote_assets.py','src/ui/runtime.js',
                              'src/ui/views/settings.js','tests/runtime_checks.cjs',
                              'version.json','contracts/routes.json','tests/fixtures/remote_cut2_vectors.json',
                              'tests/remote_routes_contract.mjs','src/ui/remote-mobile/manifest.webmanifest',
@@ -142,7 +142,7 @@ class PackageTests(unittest.TestCase):
                              'preview.cmd','src/ui/views/onboarding.js','src/ui/preview.js',
                              'tools/screen_catalog.py','tools/templates/explorer.html',
                              'tools/build_explorer.py','tools/build_gallery.py',
-                             'tests/ui_final_checks.py','tests/quota_columns_checks.cjs','src/ui/preferences.js','src/ui/views/editors.js','tools/test_resume_priority.ps1','tools/test_automatic_resume.ps1','src/nx/continuation_store.py','src/nx/adapters/orca.py'):
+                             'tests/ui_final_checks.py','tests/quota_columns_checks.cjs','src/ui/preferences.js','src/ui/views/editors.js','tools/test_resume_priority.ps1','tools/test_automatic_resume.ps1','rust/crates/nx-continuation/src/lib.rs','rust/crates/nx-desktop/src/lib.rs'):
                     self.assertIn(name,names)
                 self.assertFalse(any(n.startswith(('_data/','snapshots/','reference/','.git/','_wip/','docs/validation/')) for n in names))
                 for file in ('server.mjs','package.json','package-lock.json','README.md','install.sh',

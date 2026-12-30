@@ -10,6 +10,8 @@ const adapter = rust.match(/r#"\/\* \{marker\} \*\/[\s\S]*?"#,\s*qr_input/)[0]
   .slice(3).split('"#,')[0].replaceAll('{{','{').replaceAll('}}','}')
   .replace('{marker}','fixture').replace('{max_request_bytes}','1000000')
   .replace('{names}',JSON.stringify(['get_data','get_resume_details','get_request_status','switch','authenticator_choose','authenticator_preview','mfa_choose','mfa_clipboard']).slice(1,-1))
+  .replace('{reads}', '"get_data","get_resume_details","get_request_status"')
+  .replace('{dialogs}', '"authenticator_choose","mfa_choose"')
   .replace('{qr_input}',()=>qr);
 
 function fixture(){

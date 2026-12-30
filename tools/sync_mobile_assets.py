@@ -1,8 +1,7 @@
 """Sync reviewed phone asset pins and verify byte-identical delivery copies.
 
 Pure standard-library helper; it never starts a browser, relay server or GUI.
-Default mode rewrites the reviewed pins for the Python loader and both relay
-implementations when the source digest changes. --check verifies them
+Default mode rewrites the reviewed pins for the desktop build and Node relay when the source digest changes. --check verifies them
 without writing. --public copies the reviewed source files byte-for-byte to
 a relay public directory and verifies the delivery copy matches the source.
 """
@@ -17,19 +16,17 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src'))
-from nx.remote_assets import FILES, source_digest
+sys.path.insert(0, str(ROOT / 'tools' / 'build_assets'))
+from remote_assets import FILES, source_digest
 
 UI = ROOT / 'src/ui'
 REMOTE = UI / 'remote-mobile'
-ASSETS = ROOT / 'src/nx/remote_assets.py'
+ASSETS = ROOT / 'tools/build_assets/remote_assets.py'
 RELAY = ROOT / 'tools/nx-relay/server.mjs'
-RUST_RELAY = ROOT / 'rust/crates/nx-relay/src/assets.rs'
 HEX = rb'[0-9a-f]{64}'
 PINS = (
     (ASSETS, rb"SOURCE_SHA256\s*=\s*'", rb"'"),
     (RELAY, rb"source\.digest\('hex'\)\s*===\s*'", rb"'"),
-    (RUST_RELAY, rb'pub const SOURCE_SHA256: &str\s*=\s*"', rb'"'),
 )
 
 
@@ -124,7 +121,7 @@ def verify_pins(digest):
 
 def verify_release():
     from build_explorer import APP_VERSION as desktop_version, render_explorer
-    from nx.version import APP_VERSION
+    from version import APP_VERSION
 
     cargo = tomllib.loads((ROOT / 'rust/Cargo.toml').read_text(encoding='utf-8'))
     version = cargo['workspace']['package']['version']

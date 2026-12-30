@@ -145,17 +145,6 @@ $env:CHATGPTNX_LEGACY_ROOT = 'D:\旧版目录\ChatGPTnx'
 手上已有登录凭据时，可在「添加账号」或「导入备份」中点击「导入已有凭据」。一次选择多个 JSON 文件，核对识别结果后点击「全部导入」。重复账号和无效凭据会列在结果里。
 3. 核对账号。重复账号可合并或跳过。合并保留本机昵称和登录资料，并补充历史用量和会员资料。导入后可刷新额度。
 
-### 恢复旧版账号格式
-
-使用原 Windows 用户，从托盘退出 nx。解压源码包后，在源码目录打开 PowerShell，将程序目录中的快照转换为旧版可读的 JSON。 [源码包](https://github.com/luirai/nx/releases/latest)
-
-```powershell
-$runtimeDir = Read-Host "nx 运行目录的完整路径"
-python -B tools/credential_recovery.py --home "$runtimeDir" --decrypt-for-rollback
-```
-
-命令返回 `restored` 和 `checked` 后可启动保存的旧版程序。恢复出的快照包含明文登录资料，应放在本机程序目录。
-
 ## 外观、快捷键与支持
 
 - 「设置 → 外观」可选择浅色、深色、磨砂玻璃或纯色。面板圆角随 Windows 显示缩放调整。

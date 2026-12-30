@@ -21,7 +21,7 @@
 <p>
   <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>Download nx</b></a>
   &nbsp;·&nbsp;
-  <a href="ChatGPTnx-v0.1.4.html">Offline demo (no install)</a>
+  <a href="ChatGPTnx-v0.1.8.html">Offline demo (no install)</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">User Guide (Chinese)</a>
   &nbsp;·&nbsp;
@@ -181,7 +181,7 @@ nx is built on a design system, not a utilitarian skin — desktop and mobile sh
 - **On the phone**: top-arc dock with dynamic search, two-way fullscreen entry, nebula ambience, and landscape/split layouts shaped around thumb reach.
 - **Measured motion**: 120ms press, 220ms UI, 300ms sheets, one spring curve, honoring reduced-motion settings.
 - **No layout jumps**: toasts, countdowns, and QR-expiry overlays render in place without changing scroll range; returning to a page restores expansion state, scroll position, and focus.
-- **Demo equals product**: the [offline demo](ChatGPTnx-v0.1.4.html) shares the desktop panel's components, so you can try the full interface in light and dark without installing.
+- **Demo equals product**: the [offline demo](ChatGPTnx-v0.1.8.html) shares the desktop panel's components, so you can try the full interface in light and dark without installing.
 
 <div align="center">
 
@@ -230,6 +230,6 @@ See [rust/README.md](rust/README.md) for single-file build instructions and [doc
 
 <div align="center">
 
-[Latest Release](https://github.com/luirai/nx/releases/latest) · [Offline Demo](ChatGPTnx-v0.1.4.html) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/luirai/nx/issues) · [MIT License](LICENSE)
+[Latest Release](https://github.com/luirai/nx/releases/latest) · [Offline Demo](ChatGPTnx-v0.1.8.html) · [User Guide (Chinese)](USAGE.md) · [Self-Hosted Relay](tools/nx-relay/README.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/luirai/nx/issues) · [MIT License](LICENSE)
 
 </div>

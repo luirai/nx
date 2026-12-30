@@ -6,7 +6,7 @@ from queue import Queue, Empty
 
 from PIL import Image
 from ui_remote_mobile_checks import browser_session, fixture
-from nx.remote_stream import packet
+from build_mobile_harness import packet
 
 
 def run(browser, enabled, retry=False, skew=False, continuity=False):

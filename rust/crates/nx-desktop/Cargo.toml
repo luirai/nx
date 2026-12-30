@@ -47,5 +47,4 @@ nx-vault = { workspace = true }
 [dev-dependencies]
 # Integration tests link the library without cfg(test).
 nx-desktop = { path = ".", features = ["test-fakes"] }
-nx-relay = { path = '../nx-relay' }
 nx-providers = { path = "../nx-providers", features = ["test-loopback"] }

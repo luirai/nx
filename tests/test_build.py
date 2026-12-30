@@ -9,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'tools'))
 from build import CONFIG, panel, ui_source_digest, windows_version, APP_VERSION
-from nx.desktop import DEFAULT_CONFIG
 
 
 class BuildTests(unittest.TestCase):
@@ -24,9 +23,6 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(ui_source_digest(), digest)
             manifest.write_bytes(source.replace(b'ChatGPTnx', b'Fixture'))
             self.assertNotEqual(ui_source_digest(), digest)
-
-    def test_native_and_html_share_geometry(self):
-        self.assertEqual(CONFIG, DEFAULT_CONFIG)
 
     def test_windows_file_version_matches_application(self):
         resource = windows_version()
@@ -52,3 +48,18 @@ class BuildTests(unittest.TestCase):
                     self.assertEqual(html.count(marker), 1)
                     self.assertLess(html.index(marker), html.index('const config = window.NX_CONFIG;'))
                 self.assertEqual(html.count('function seed('), int(demo))
+
+    def test_live_outer_css_uses_opaque_fill_and_one_native_outline(self):
+        css = (ROOT / 'src/ui/common.css').read_text(encoding='utf-8')
+        self.assertIn('body.live { background: var(--bg); }', css)
+        rule = css.split('body:not(.demo) #app {', 1)[1].split('}', 1)[0]
+        self.assertIn('border-radius: 0;', rule)
+        self.assertIn('box-shadow: none;', rule)
+        self.assertIn('border-radius: var(--radius-card);', css)
+        self.assertIn('border-radius: var(--radius-control);', css)
+        self.assertIn('background: var(--bg); border-radius: var(--window-r);', css)
+
+    def test_product_geometry_and_release_version(self):
+        self.assertRegex(APP_VERSION, r'^\d+\.\d+\.\d+$')
+        self.assertEqual(CONFIG['radius'], 16)
+        self.assertEqual(CONFIG['sizes'], {'home': [312, 458], 'workspace': [312, 458]})

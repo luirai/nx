@@ -9,8 +9,8 @@
 ## 方法
 
 - **合成测试窗口**：独立进程创建 640×480 可见顶层窗口（标题 `NX-B5 Synthetic Animator`，正常可枚举窗口、非 `WS_EX_TOOLWINDOW`，置顶且不抢焦点），约 30 fps 刷新高对比色块与帧计数。没有采集任何真实应用窗口，基线/候选测试期间使用同一个窗口。动画进程统计帧率 30.02 fps。
-- **基线（v2.3.2 Python/C++ 路径）**：最小 Python worker 子进程，直接使用 v2.3.2 的 `src/nx/remote_h264.py` / `remote_capture.py`（ctypes → WGC / D3D11 / 硬件 MFT），使用与候选相同的逐帧确认（stop-and-wait）节拍。空读采用生产代码 `remote_media.retry_empty` 的约 5 ms 退避；不计入 WSS 发送端的 18 fps 节拍器。启动时加载 DLL 并探测 capability 后进入编码循环。
-- **候选（Rust sidecar native）**：release `nx-remote.exe --private-stdio --backend native --window HWND,PID,FILETIME`，通过 `src/nx/remote_rust.py` 的 `Client` 按完全相同的逐帧确认节拍取帧。
+- **基线（历史 C++ 路径）**：最小 Python worker 子进程，直接使用 v2.3.2 的旧版采集与编码实现（ctypes → WGC / D3D11 / 硬件 MFT），使用与候选相同的逐帧确认（stop-and-wait）节拍。空读采用生产代码 `remote_media.retry_empty` 的约 5 ms 退避；不计入 WSS 发送端的 18 fps 节拍器。启动时加载 DLL 并探测 capability 后进入编码循环。
+- **候选（Rust sidecar native）**：release `nx-remote.exe --private-stdio --backend native --window HWND,PID,FILETIME`，通过 Rust `nx-remote` 客户端按完全相同的逐帧确认节拍取帧。
 - **指标定义**：
   - 冷启动 + 握手：基线为进程 spawn 至 import、DLL 加载和 capability 探测后的就绪信号（基线没有独立管道握手）；候选为进程 spawn 至 AuthEpoch 回显（含 DLL 加载、capability、私有命名管道 bootstrap）。
   - 首 IDR：基线为发送首帧请求（进入 encoder 上下文，打开 WGC/MFT）至收到首个 IDR；候选为发送 `TargetSwitch` 至收到 seq 1。
@@ -42,7 +42,7 @@
 
 ## WebCodecs 解码验证
 
-`python rust/webcodecs_check.py --frames 30` 从 `nx-remote.exe --backend native` 新鲜采集 30 帧（1 IDR + 29 P 帧，Annex B NAL 类型：首帧 `[9,7,8,6,5]`，稳态帧 `[9,8,6,1]`），转换为 avcC/AVCC 描述（codec `avc1.42401e`）后经 `127.0.0.1` 临时 HTTP 服务送入无头 Chromium 官方版 159.0.8154.108 的 `VideoDecoder`：
+从 `nx-remote.exe --backend native` 新鲜采集 30 帧（1 IDR + 29 P 帧，Annex B NAL 类型：首帧 `[9,7,8,6,5]`，稳态帧 `[9,8,6,1]`），转换为 avcC/AVCC 描述（codec `avc1.42401e`）后经 `127.0.0.1` 临时 HTTP 服务送入无头 Chromium 官方版 159.0.8154.108 的 `VideoDecoder`：
 
 - `VideoDecoder.isConfigSupported`：supported = true；配置 `hardwareAcceleration: 'prefer-software'`。
 - 解码结果：30 / 30 帧全部输出，无解码错误；每帧 `displayWidth=640`、`displayHeight=480`，格式 `I420`。
@@ -55,14 +55,3 @@
 **NO-GO：本次不切默认，保持实验状态（`NX_RUST_REMOTE` 默认关闭）。**
 
 候选与 v2.3.2 基线在可见 640×480 30 fps 窗口上吞吐持平（均约 30 fps），稳态延迟和 CPU 没有优势（p50 约慢 1.6 ms、CPU 中位数约高 1.5 个百分点），仅峰值工作集约低 20 MiB、撤销关闭约快 12 ms、sidecar 冷启动握手约快 137 ms，而首 IDR 约慢 21 ms；H.264 码流已在无头 Chromium 软件 WebCodecs 路径 30/30 帧干净解码。当前 native 路径仍只支持单窗口、模拟输入回执，且本次只验证了单机软解，尚不足以支撑 cutover；建议继续优化并补齐非无头/手机硬解与端到端 WSS 验证，再讨论切换。
-
-## 复现
-
-在仓库根目录设置 `PYTHONPATH=src`、`NX_RUST_REMOTE=1`、`NX_CAPTURE_DLL=<绝对路径>/nx_capture.dll`：
-
-```sh
-cargo build --release -p nx-remote --manifest-path rust/Cargo.toml
-python tools/build_capture.py
-python rust/bench_b5.py --frames 100 --trials 3 --json _wip/b5/bench_b5.json
-python rust/webcodecs_check.py --frames 30
-```

@@ -1,3 +1,0 @@
-# Optional developer tooling; not needed to run the app.
--r requirements.txt
-pyinstaller>=6,<7

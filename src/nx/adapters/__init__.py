@@ -1,1 +1,0 @@
-"""Single-channel continuation actions."""

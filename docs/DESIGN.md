@@ -1,6 +1,6 @@
 # 面板与状态设计
 
-原生窗口和 HTML 共用 `src/nx/design.py` 的面板尺寸与列表分页上限。颜色、字体、间距、阴影和控件圆角比例统一由 `src/ui/tokens.css` 提供；磨砂玻璃与纯色只改变材质令牌。
+原生窗口和 HTML 共用 `tools/build_assets/design.py` 的面板尺寸与列表分页上限。颜色、字体、间距、阴影和控件圆角比例统一由 `src/ui/tokens.css` 提供；磨砂玻璃与纯色只改变材质令牌。
 
 应用标识以 `src/assets/nx-mark.svg` 为统一图形源，保留 n× 字形、32 单位网格、R10 圆角与 2.8 单位圆头笔画。浅色背景显示黑底白字，深色背景显示白底黑字；白色底板带细浅灰边。应用内标识跟随面板外观，托盘图标根据 Windows `SystemUsesLightTheme` 读取的任务栏背景选择对应配色。
 
@@ -59,7 +59,7 @@
 
 工作区跟随可见视口的高度，输入条放在触控板下方。全屏时也按可见高度定位输入条。可见高度不足时，暂时收起窗口选择行和画面工具条，保留输入框和顶部键盘入口。底部安全区使用 `env(safe-area-inset-bottom)`。更多菜单由 Floating UI 定位，溢出的快捷键行用 Embla Carousel 滚动，文件进度与低额度百分比使用 NumberFlow。依赖和重建步骤见 [mobile-vendor](../tools/mobile-vendor/README.md)。
 
-修改手机页面后，在仓库根目录运行 `python -B tools/sync_mobile_assets.py` 同步 Python、Rust 和 Node 中继的资源摘要，再运行 `python -B tools/build_explorer.py` 更新离线演示页。用 `python -B tools/sync_mobile_assets.py --check` 验证一致性。
+修改手机页面后，在仓库根目录运行 `python -B tools/sync_mobile_assets.py` 同步 Rust 桌面端与 Node 中继的资源摘要，再运行 `python -B tools/build_explorer.py` 更新离线演示页。用 `python -B tools/sync_mobile_assets.py --check` 验证一致性。
 
 ## 面板与演示
 

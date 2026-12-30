@@ -583,9 +583,9 @@ for item in CASES:
     if item['group']==G:item['expected']=item['route']
 
 NATIVE_SURFACES = [
- {'surface':'托盘菜单与气泡通知','source':'src/nx/desktop.py / src/nx/trayicon.py','verification':'由 Windows 原生绘制，须在本机验收；不以 HTML 模型冒充真实截图。'},
+ {'surface':'托盘菜单与气泡通知','source':'Rust nx-desktop window and tray','verification':'由 Windows 原生绘制，须在本机验收；不以 HTML 模型冒充真实截图。'},
  {'surface':'ChatGPT 登录、继续按钮和系统权限窗口','source':'src/switch_account.ps1 / src/continue_in_desktop.ps1','verification':'外部应用/系统窗口，不由本项目渲染。演示仅模拟外部事件，不操作真实桌面。'},
- {'surface':'热键冲突、自启和 WebView2/DPI','source':'src/nx/desktop.py','verification':'HTML 状态已覆盖；原生结果需 Windows 实测。'},
+ {'surface':'热键冲突、自启和 WebView2/DPI','source':'Rust nx-desktop','verification':'HTML 状态已覆盖；原生结果需 Windows 实测。'},
 ]
 
 if __name__=='__main__':

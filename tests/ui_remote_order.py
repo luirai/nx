@@ -3,72 +3,25 @@ import json
 import os
 import time
 import sys
+from contextlib import closing
 from pathlib import Path
 from ui_remote_mobile_checks import fixture,browser_session
-from nx.remote_stream import packet
-from PIL import Image
-import test_remote_picker as picker_test
 
 
-class FollowHost(picker_test.SingleWindow):
-    def prime(self):
-        picker_test.win.u.SetThreadDpiAwarenessContext=lambda _: -4
-        self.g.wid='fixture'
-        self.g.size,self.g.bounds=picker_test.SIZE,picker_test.win.geometry(picker_test.ROOT,picker_test.SIZE)
-
-    def attach(self,remote):
-        old=remote.control
-        self.replies=[]
-        def control(ws):
-            emit=ws.send
-            def reply(raw):
-                if remote.messages:
-                    m=remote.messages[-1]
-                    if m['type'] in ('acquire','key','text','move','tap'):
-                        with self.r.lock:
-                            result=self.r.command(self.s,m)
-                        self.replies.append(result)
-                        print('command',m['type'],m.get('value'),result['type'],result.get('seq'),result.get('error'),flush=True)
-                        raw=json.dumps(result)
-                return emit(raw)
-            ws.send=reply
-            old(ws)
-        def frames(ws,hello):
-            g=self.g
-            g.follow.channel=hello['followId']
-            image=Image.new('RGB',picker_test.SIZE,'#27344a')
-            i=0
-            while True:
-                i+=1
-                with self.r.lock:
-                    g.frames[i]=time.monotonic()
-                    meta=dict(epoch=g.epoch,frameId=i,size=image.size,overlay=True,
-                              protection=self.a.protection.version,**picker_test.picker.frame_fields(g,i))
-                ws.send(packet(image,meta,960))
-                assert json.loads(ws.recv(timeout=3))=={'ack':i}
-                time.sleep(.09)
-        remote.control=control
-        remote.frames=frames
-
-
-def run(browser,name,follow=False):
-    host=FollowHost()
-    if follow:host.setUp()
-    try:
-        with fixture(True) as remote:
-            if follow:host.attach(remote)
-            if name in ('lease','reconnect'):
-                control=remote.control
-                def renewed(ws):
-                    emit=ws.send
-                    def reply(raw):
-                        m=json.loads(raw)
-                        if m['type']=='acquired':m['leaseId']=str(len(remote.messages))
-                        return emit(json.dumps(m))
-                    ws.send=reply
-                    control(ws)
-                remote.control=renewed
-            p=browser.new_page(viewport=dict(width=844,height=390) if name in ("Ctrl+S","短语","rapid","foldedLandscape") else dict(width=390,height=844),is_mobile=True,has_touch=True)
+def run(browser,name):
+    with fixture(True) as remote:
+        if name in ('lease','reconnect'):
+            control=remote.control
+            def renewed(ws):
+                emit=ws.send
+                def reply(raw):
+                    m=json.loads(raw)
+                    if m['type']=='acquired':m['leaseId']=str(len(remote.messages))
+                    return emit(json.dumps(m))
+                ws.send=reply
+                control(ws)
+            remote.control=renewed
+        with closing(browser.new_page(viewport=dict(width=844,height=390) if name in ("Ctrl+S","短语","rapid","foldedLandscape") else dict(width=390,height=844),is_mobile=True,has_touch=True)) as p:
             p.set_default_timeout(4500)
             p.on('pageerror',lambda e:print('page error',e))
             p.add_init_script("""{
@@ -213,14 +166,6 @@ def run(browser,name,follow=False):
                 # input keeps its draft until ack and blocks another submission.
                 tap('a');tap('b')
                 p.wait_for_function('() => waiting.length === 1')
-                if follow:
-                    # Same sequence but wrong target, lease or revision must not unblock the queue.
-                    p.evaluate("""()=>{
-                      const ack=JSON.parse(waiting[0].data);
-                      inject({...ack,targetId:'other',targetRev:ack.targetRev+1});
-                      inject({...ack,leaseId:'expired'});
-                      inject({...ack,generation:ack.generation+1});
-                    }""")
                 if name=='rapid':
                     # Fn shortcuts now live inside the open keyboard.
                     p.evaluate("()=>{keyboard.click();keyboard.click();keyboard.click();keyboard.click()}")
@@ -287,7 +232,6 @@ def run(browser,name,follow=False):
                     p.wait_for_timeout(240)
                     assert messages()==['a','c','d'] and p.input_value('#systemText')==''
                     print('PASS',name)
-                    p.close()
                     return
                 if name=='switch':
                     fold();p.tap('#pick')
@@ -347,14 +291,8 @@ def run(browser,name,follow=False):
                     tail='继续' if name=='foldedLandscape' else ('Enter' if name in ('rapid','duplicate') else name)
                     assert messages()==['a','b']+([] if name=='fold' else [tail])
                     assert '未提交' not in p.text_content('#dynamicPill')
-                if follow:
-                    for ack in host.replies[1:]:
-                        assert all(k in ack for k in ('seq','windowId','epoch','leaseId','generation','followId','targetId','targetRev'))
             assert not any('未提交' in (text or '') for text in p.evaluate('pills'))
             print("PASS",name,flush=True)
-            p.close()
-    finally:
-        if follow:host.doCleanups()
 
 
 if __name__=='__main__':
@@ -362,7 +300,7 @@ if __name__=='__main__':
         failed=[]
         for name in sys.argv[1:] or ['segments','Enter','继续','Ctrl+S','短语','fold','foldedLandscape','ime','draft','reject','timeout','overflow','blur','focus','revoke','switch','stale','rapid','held','duplicate','lease','reconnect','lateNotice','oldNotice']:
             try:
-                run(browser,name,name in ('Enter','继续','Ctrl+S','短语','fold','foldedLandscape','reject','timeout','rapid','duplicate'))
+                run(browser,name)
             except Exception:
                 import traceback
                 traceback.print_exc()

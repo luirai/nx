@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from build import panel
 from browser_session import browser_session
 from build_mobile_harness import fixture
-from nx.remote_assets import FILES
+from build_assets.remote_assets import FILES
 
 
 def wallet(amount, currency='CNY'):

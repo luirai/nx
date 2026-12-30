@@ -95,8 +95,8 @@ class Rescan(unittest.TestCase):
                         NX_PUBLIC=str(public), NX_HOSTS=str(hosts),
                         NX_FIXTURE_TLS=str(front), NX_FIXTURE_ADDR=f'127.0.0.1:{backend}',
                         NX_FIXTURE_FRESH='1')
-        server = Path(os.environ.get('NX_RESCAN_RELAY', self.debug / 'nx-relay.exe')).resolve()
-        self.start(['node', server] if server.suffix == '.mjs' else [server], self.env)
+        server = Path(os.environ.get('NX_RESCAN_RELAY', ROOT / 'tools/nx-relay/server.mjs')).resolve()
+        self.start(['node', server], self.env)
         self.start(['node', '-e', """
             const tls=require('node:tls'),net=require('node:net'),fs=require('node:fs');
             tls.createServer({key:fs.readFileSync('key'),cert:fs.readFileSync('cert')},a=>{
@@ -175,7 +175,6 @@ class Rescan(unittest.TestCase):
         self.assertEqual(page.url, base)
         self.assertNotEqual(page.context.cookies()[0]['value'], old['value'])
 
-    @unittest.skipUnless(os.environ.get('NX_RESCAN_RELAY', '').endswith('.mjs'), 'requires the Node relay')
     def test_node_missing_assets_shows_chinese_and_retries(self):
         origin, host, backend, pin = self.relay(missing_asset='app.js')
         def unhealthy():

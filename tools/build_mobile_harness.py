@@ -1,9 +1,18 @@
-"""Local-only browser fixture. Uses the production HTTP parser, auth and WS transport."""
+"""Synthetic browser fixture confined to loopback, with no desktop access."""
+import base64
+import hashlib
+import io
+import mimetypes
+import socket
+import struct
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
+from websockets.sync.server import serve
+from websockets.exceptions import ConnectionClosed
+from build_assets.remote_assets import FILES
 from contextlib import contextmanager
 from pathlib import Path
-import ipaddress
 import os
-import sys
 import tempfile
 import threading
 import time
@@ -12,13 +21,23 @@ import json
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/'src'))
-from nx.remote import Remote
-from nx.remote_routes import Listener, Route
-from nx.remote_stream import packet
 
 
-class Demo(Remote):
+def packet(image, header, edge, *, with_status=False):
+    # Leave room for the authentication tag. Never queue a second frame.
+    image = image.copy()
+    for size, quality in ((edge,75), (min(edge,960),60), (720,48), (480,40)):
+        image.thumbnail((size,size))
+        out = io.BytesIO()
+        image.save(out,'JPEG',quality=quality)
+        meta = json.dumps(dict(header,version=2,encoded=image.size)).encode()
+        data = struct.pack('!I',len(meta))+meta+out.getvalue()
+        if len(data)+16 <= 256*1024:
+            return (data,size==edge and quality==75) if with_status else data
+    raise ValueError('frame budget')
+
+
+class Demo:
     def save(self):
         pass
 
@@ -94,27 +113,119 @@ class Demo(Remote):
             time.sleep(.1)
 
 
+def assets():
+    ui = ROOT / 'src/ui'
+    files = {name: (ui / ('' if name == 'tokens.css' else 'remote-mobile') / name).read_bytes()
+             for name in FILES}
+    for name, data in files.items():
+        if not name.endswith('.png'):
+            files[name] = data.replace(b'__NXV__', b'123456789abc')
+    for name in ('app.js', 'mobile.css', 'tokens.css'):
+        digest = base64.b64encode(hashlib.sha256(files[name]).digest())
+        files['index.html'] = files['index.html'].replace(f'__SRI_{name}__'.encode(), digest)
+    return files
+
+
 @contextmanager
 def fixture(approve=False):
-    with tempfile.TemporaryDirectory() as folder:
-        r = Demo(SimpleNamespace(data=Path(folder),resources=Path(os.getenv('NX_BUILD_ROOT', ROOT/'_wip/build'))/'resources'))
-        r.bridge,r.messages,r.now = r,[],int(time.time())
-        sock = Listener('127.0.0.1',0,ipaddress.ip_network('127.0.0.1/32'))
-        origin = 'http://127.0.0.1:'+str(sock.getsockname()[1])
-        route = Route(r,'wifi',sock,origin)
-        route.enabled = r.enabled = True
-        r.routes['wifi']=route
-        r.url = r.auth.issue('wifi',origin)
-        r.origin = origin
-        def confirm():
-            while not r.stop.wait(.05):
-                with r.lock:
-                    if r.auth.pending:
-                        r.auth.decide(next(iter(r.auth.pending)),True,True)
-                        return
-        if approve:
-            threading.Thread(target=confirm,daemon=True).start()
+    files = assets()
+    r = Demo()
+    r.bridge, r.messages, r.now = r, [], int(time.time())
+    r.lock = threading.RLock()
+    session = dict(channels={})
+    approved = threading.Event()
+    if approve:
+        approved.set()
+
+    def decide(ticket, allow, write):
+        if allow:
+            approved.set()
+        r.auth.pending.pop(ticket, None)
+
+    r.auth = SimpleNamespace(pending={}, sessions={'demo': session}, decide=decide)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, data, content='application/json', status=200):
+            self.send_response(status)
+            self.send_header('Content-Type', content)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('X-NX', '2')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            if self.path == '/v2/pair' and not approved.is_set():
+                r.auth.pending['demo'] = True
+                self.reply(b'{"id":"demo","ok":false}')
+            else:
+                self.reply(b'{"ok":true}')
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == '/v2/session':
+                if approved.is_set():
+                    self.reply(b'{"route":"wifi","csrf":"demo","write":true}')
+                else:
+                    self.reply(b'{"authorization":"missing"}', status=403)
+            elif path == '/v2/status':
+                self.reply(json.dumps(r.status()).encode())
+            else:
+                name = path.split('/')[-1] or 'index.html'
+                if name in files:
+                    self.reply(files[name], mimetypes.guess_type(name)[0] or 'application/octet-stream')
+                else:
+                    self.send_error(404)
+
+    def channel(ws):
+        path = ws.request.path
+        if path not in ('/v2/control', '/v2/frames') or not approved.is_set():
+            return
+        ws.session = session
+        try:
+            hello = json.loads(ws.recv(timeout=5))
+            with r.lock:
+                session['channels'][path] = ws
+            if path == '/v2/control':
+                r.control(ws)
+            else:
+                r.frames(ws, hello)
+        except ConnectionClosed:
+            pass
+        finally:
+            with r.lock:
+                if session['channels'].get(path) is ws:
+                    del session['channels'][path]
+
+    with tempfile.TemporaryDirectory() as folder, serve(channel, '127.0.0.1', 0) as server:
+        r.paths = SimpleNamespace(data=Path(folder), resources=Path(os.getenv('NX_BUILD_ROOT', ROOT/'_wip/build'))/'resources')
+        r.origin = 'http://127.0.0.1:' + str(server.socket.getsockname()[1])
+        r.url = r.origin + '/#pair=demo'
+        websocket = server.handler
+
+        def dispatch(sock, addr):
+            with sock:
+                sock.settimeout(5)
+                try:
+                    prefix = sock.recv(128, socket.MSG_PEEK)
+                except TimeoutError:
+                    return
+                if prefix.startswith((b'GET /v2/control ', b'GET /v2/frames ')):
+                    sock.settimeout(None)
+                    websocket(sock, addr)
+                elif prefix:
+                    Handler(sock, addr, server)
+
+        server.handler = dispatch
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         try:
             yield r
         finally:
-            r.close()
+            server.shutdown()
+            thread.join()
+            for ws in list(session['channels'].values()):
+                ws.close()

@@ -20,7 +20,7 @@ WORKSPACE = 'rust/Cargo.toml'
 DESKTOP = 'rust/crates/nx-desktop/Cargo.toml'
 LOCK = 'rust/Cargo.lock'
 FIELDS = {
-    'src/nx/version.py': ('APP_VERSION', r'^APP_VERSION\s*=\s*"([^"]*)"'),
+    'tools/build_assets/version.py': ('APP_VERSION', r'^APP_VERSION\s*=\s*"([^"]*)"'),
     'src/ui/remote-mobile/index.html': ('mobileVersion', r'<span id="mobileVersion">v([^<]*)</span>'),
     'src/ui/demo.js': ('nextVersion', r'if\(window\.NX_CONFIG\.version==="2\.4\.6"\)return "([^"]*)"'),
 }

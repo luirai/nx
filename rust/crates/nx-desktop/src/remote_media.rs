@@ -88,6 +88,8 @@ impl RemoteMedia {
             .checked_add(1)
             .ok_or(io::ErrorKind::NotConnected)?;
         let _ = now;
+        self.epoch = nx_proto::target_switch_epoch(self.epoch, target_rev)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         self.target_rev = target_rev;
         self.target = Some(target);
         Ok(Proof {

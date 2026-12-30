@@ -8,7 +8,7 @@ from unittest.mock import patch
 from playwright.sync_api import expect
 
 from ui_remote_mobile_checks import browser_session, fixture
-from nx.remote_assets import FILES
+from build_assets.remote_assets import FILES
 
 ROOT = Path(__file__).resolve().parents[1]
 

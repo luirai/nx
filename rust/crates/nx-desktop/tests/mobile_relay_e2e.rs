@@ -1169,7 +1169,52 @@ fn loopback_channel_upgrade_requires_csrf_and_revokes_live_connections() {
 mod relay {
     use super::*;
     use nx_desktop::relay_client::{encode, Client, FileCounters, LoopbackWire, Slot, Wire};
-    use nx_relay::{Config, Relay};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct Relay(Child);
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Relay {
+        fn start(allow: &std::path::Path, public: &std::path::Path) -> (Self, SocketAddr) {
+            let server = std::env::var_os("NX_RESCAN_RELAY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../tools/nx-relay/server.mjs")
+                });
+            let mut relay = Self(
+                Command::new("node")
+                    .arg(server)
+                    .env("NX_ORIGIN", ORIGIN)
+                    .env("NX_BIND", "127.0.0.1")
+                    .env("NX_PORT", "0")
+                    .env("NX_HOSTS", allow)
+                    .env("NX_PUBLIC", public)
+                    .env_remove("NX_ROUTES")
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("Node 22+ is required for local relay tests"),
+            );
+            let mut ready = String::new();
+            BufReader::new(relay.0.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            let port: u16 = ready
+                .trim()
+                .strip_prefix("Node relay listening on 127.0.0.1 port ")
+                .expect("run npm ci --ignore-scripts in tools/nx-relay")
+                .parse()
+                .unwrap();
+            (relay, (Ipv4Addr::LOCALHOST, port).into())
+        }
+    }
     use std::{fs, net::SocketAddr, path::PathBuf};
 
     const ORIGIN: &str = "https://relay.example.invalid";
@@ -1214,7 +1259,7 @@ mod relay {
                 extra = format!("Cookie: {}\r\n", self.cookie);
             }
             if post {
-                let body = nx_relay::crypto::base64url_decode(boxed).unwrap();
+                let body = nx_vault::base64::decode_url(boxed).unwrap();
                 write!(stream, "POST {target} HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n", body.len()).unwrap();
                 stream.write_all(&body).unwrap();
             } else {
@@ -1407,10 +1452,10 @@ mod relay {
 
     #[test]
     fn direct_device_grant_survives_restart_but_not_revoke() {
-        let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "nx-direct-{}",
-            nx_relay::crypto::random_base64url(10)
-        )));
+        let dir = Temp(
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("nx-direct-{}", nx_vault::random_hex(10))),
+        );
         fs::create_dir_all(&dir.0).unwrap();
         let mut first = appliance();
         first.load_devices(&dir.0, 100).unwrap();
@@ -1622,7 +1667,7 @@ mod relay {
     }
 
     #[test]
-    fn encrypted_roundtrip_against_nx_relay() {
+    fn encrypted_roundtrip_against_node_relay() {
         encrypted_roundtrip(0, 200);
     }
 
@@ -1795,10 +1840,10 @@ mod relay {
         retained: Option<bool>,
         alias: Option<fn(usize) -> String>,
     ) {
-        let dir = Temp(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "nx-mobile-relay-{}",
-            nx_relay::crypto::random_base64url(10)
-        )));
+        let dir = Temp(
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("nx-mobile-relay-{}", nx_vault::random_hex(10))),
+        );
         let public = dir.0.join("public");
         fs::create_dir_all(&public).unwrap();
         for asset in nx_desktop::assets::mobile_assets() {
@@ -1811,13 +1856,11 @@ mod relay {
             &allow,
             format!(
                 r#"{{"{host}":"{}"}}"#,
-                encode(&nx_relay::crypto::sha256(&secret))
+                encode(&nx_vault::sha256::sha256(&secret))
             ),
         )
         .unwrap();
-        let mut relay =
-            Relay::bind(Config::new(ORIGIN, &allow, &public, "127.0.0.1", 0).unwrap()).unwrap();
-        let addr = relay.local_addr();
+        let (relay, addr) = Relay::start(&allow, &public);
         let counters = dir.0.join("counter.json");
         let mut client = Client::new(ORIGIN.into(), host.clone(), FileCounters(counters.clone()));
         let mut wire = LoopbackWire::connect(addr, ORIGIN).unwrap();
@@ -2148,7 +2191,7 @@ mod relay {
             403
         );
         let epoch = carrier.state.epoch();
-        relay.shutdown();
+        drop(relay);
         assert!(!matches!(
             carrier.client.service_one(
                 &mut carrier.wire,
@@ -2170,9 +2213,8 @@ mod relay {
                 carrier.state.enabled = true;
                 carrier.state.load_devices(&dir.0, 103).unwrap();
             }
-            relay =
-                Relay::bind(Config::new(ORIGIN, &allow, &public, "127.0.0.1", 0).unwrap()).unwrap();
-            phone.addr = relay.local_addr();
+            let (relay, addr) = Relay::start(&allow, &public);
+            phone.addr = addr;
             carrier.wire = LoopbackWire::connect(phone.addr, ORIGIN).unwrap();
             carrier.client =
                 Client::new(ORIGIN.into(), host.clone(), FileCounters(counters.clone()));
@@ -2255,7 +2297,7 @@ mod relay {
                 );
                 assert_eq!(fs::read_dir(&inbox).unwrap().count(), 1);
             }
-            relay.shutdown();
+            drop(relay);
             carrier.client.disconnect(&mut carrier.state);
         }
         let devices = carrier.state.devices(104);

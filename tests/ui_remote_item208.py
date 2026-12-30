@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from character_probe import hold_next_switch, seek, ink, probe_route
 from browser_session import browser_session
 from build_mobile_harness import fixture
-from nx.remote_stream import packet
+from build_mobile_harness import packet
 from sync_mobile_assets import sync_public
 
 

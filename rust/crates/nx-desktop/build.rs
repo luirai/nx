@@ -2,7 +2,7 @@
 //!
 //! The official desktop styles/scripts are read from `tools/build.py` in order
 //! and concatenated into one production HTML document. The mobile asset list
-//! comes from `src/nx/remote_assets.py`; each file is embedded with its raw
+//! comes from `tools/build_assets/remote_assets.py`; each file is embedded with its raw
 //! SHA-256 digest and the reviewed LF-normalized source pin is verified. Any
 //! missing or unsafe asset fails the build.
 
@@ -393,9 +393,9 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let ui_dir = root.join("src/ui");
     let build_py = root.join("tools/build.py");
-    let remote_assets_py = root.join("src/nx/remote_assets.py");
-    let design_py = root.join("src/nx/design.py");
-    let account_meta_py = root.join("src/nx/account_meta.py");
+    let remote_assets_py = root.join("tools/build_assets/remote_assets.py");
+    let design_py = root.join("tools/build_assets/design.py");
+    let account_meta_py = root.join("tools/build_assets/account_meta.py");
 
     for path in [&build_py, &remote_assets_py, &design_py, &account_meta_py] {
         println!("cargo:rerun-if-changed={}", path.display());

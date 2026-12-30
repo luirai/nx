@@ -15,13 +15,12 @@ RELAY = tuple('tools/nx-relay/'+name for name in (
 MOBILE_VENDOR = tuple('tools/mobile-vendor/'+name for name in (
     'package.json', 'package-lock.json', 'build.mjs', 'embla-carousel.LICENSE', 'README.md'))
 TOP = RELAY + MOBILE_VENDOR + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
-       'version.json', 'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd', 'requirements.txt',
+       'version.json', 'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd',
        'contracts/routes.json', 'src/ui/remote-mobile/manifest.webmanifest',
        'tests/fixtures/remote_cut2_vectors.json', 'tests/remote_routes_contract.mjs', 'tests/remote_wss_player.mjs',
-       'requirements-dev.txt', 'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',
-       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/bench.py',
-       'rust/bench_b5.py', 'rust/BENCH_B5.md', 'rust/webcodecs_check.py')
-EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png', '.rs', '.toml'}
+       'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',
+       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/BENCH_B5.md')
+EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.mjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png', '.rs', '.toml'}
 
 def package(output: Path) -> int:
     files = [ROOT/name for name in TOP]

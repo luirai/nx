@@ -59,7 +59,7 @@ function loadAssets(folder, reviewed, pin) {
       if (!existsSync(join(folder, name))) assets.delete(name);
     }
   }
-  // Match the reviewed source pin in src/nx/remote_assets.py, before
+  // Match the reviewed source pin in tools/build_assets/remote_assets.py, before
   // generating versioned URLs or SRI from the local copy.
   const source = createHash('sha256');
   for (const name of [...assets.keys()].sort()) {

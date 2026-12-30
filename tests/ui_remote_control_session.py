@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from browser_session import browser_session
 from build_mobile_harness import fixture
-from nx.remote_assets import FILES
-from nx.remote_stream import packet
+from build_assets.remote_assets import FILES
+from build_mobile_harness import packet
 
 
 def continuity(browser, remote):

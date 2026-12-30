@@ -7,63 +7,6 @@ from ui_remote_mobile_checks import fixture,browser_session
 
 
 def run(browser,case):
-    if case=='server':
-        from ui_remote_order import FollowHost
-        from unittest.mock import patch
-        from nx import remote_stream as stream
-        import time
-        h=FollowHost()
-        h.setUp()
-        try:
-            g=h.g
-            g.follow=None
-            g.frames[1]=time.monotonic()
-            with patch.object(stream.Grant,'check_identity',lambda g:None),patch.object(stream.inputs,'acquire',side_effect=PermissionError):
-                result=h.r.command(h.s,dict(type='acquire',epoch=g.epoch,windowId=g.wid,frameId=1,protection=h.a.protection.version))
-            print('focus response fields',sorted(result))
-            assert result==dict(type='focus',windowId=g.wid,epoch=g.epoch,generation=h.a.generation)
-        finally:h.doCleanups()
-        return
-    if case=='oldFollow':
-        from ui_remote_order import FollowHost
-        h=FollowHost()
-        h.setUp()
-        try:
-            with fixture(True) as remote:
-                h.attach(remote)
-                old=remote.control
-                def legacy(ws):
-                    emit=ws.send
-                    def strip(raw):
-                        m=json.loads(raw)
-                        m.pop('inputAck',None)
-                        return emit(json.dumps(m))
-                    ws.send=strip
-                    old(ws)
-                remote.control=legacy
-                p=browser.new_page(viewport=dict(width=390,height=844),has_touch=True,is_mobile=True)
-                try:
-                    p.goto(remote.url)
-                    p.tap('#screen.landing #choices [data-target=fixture]')
-                    p.wait_for_selector('#dynamicPill:visible:has-text("直输停用")',timeout=4000)
-                    assert p.is_disabled('#keyboard') and p.is_disabled('#floatKeys')
-                    assert p.is_disabled('#openEditor') and p.is_hidden('#systemText')
-                    p.evaluate("document.querySelectorAll('#keys button').forEach(b=>b.click())")
-                    p.tap('#trackpad')
-                    assert not any(m['type']=='tap' for m in remote.messages)
-                    pad=p.locator('#trackpad').bounding_box()
-                    x,y=pad['x']+pad['width']/2,pad['y']+pad['height']/2
-                    p.mouse.move(x,y)
-                    p.mouse.down()
-                    p.mouse.move(x+30,y,steps=3)
-                    p.mouse.up()
-                    p.tap('#trackpad')
-                    p.wait_for_timeout(260)
-                    assert [m['type'] for m in remote.messages if m['type'] in ('key','text','tap')]==['tap']
-                    assert h.replies[-1]['type']=='ack'
-                finally:p.close()
-        finally:h.doCleanups()
-        return
     with fixture(True) as host:
         if case in ('timeout','protected'):
             from unittest.mock import patch as mock_patch
@@ -118,21 +61,24 @@ def run(browser,case):
             p.tap('#screen.landing #choices [data-target=fixture]')
             if case=='protected':
                 back_to_windows(claims=0)
-                assert '操控已中断' in p.inner_text('#notice')
+                assert '操控已中断' in p.inner_text('#dynamicPill')
                 return
             if case=='timeout':
                 back_to_windows()
-                assert '未收到操控确认' in p.inner_text('#notice')
+                assert '未收到操控确认' in p.inner_text('#dynamicPill')
                 return
             if case in ('current','legacy','pending'):
-                p.wait_for_timeout(450)
+                for _ in range(40):
+                    if any(m['type']=='acquire' for m in host.messages):
+                        break
+                    p.wait_for_timeout(50)
                 assert any(m['type']=='acquire' for m in host.messages)
                 if case=='pending':
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'retired',generation:1})")
                     assert p.is_visible('#plane canvas') and p.is_hidden('#choices')
                     p.evaluate("inject({type:'focus',windowId:'fixture',epoch:'demo',generation:1})")
                 back_to_windows()
-                assert '未能激活窗口' in p.inner_text('#notice')
+                assert '未能激活窗口' in p.inner_text('#dynamicPill')
                 return
             p.wait_for_selector('#keyboard:enabled')
             if case=='lost':
@@ -142,7 +88,7 @@ def run(browser,case):
                 assert p.is_enabled('#keyboard')
                 p.evaluate('m=>inject(m)',dict(lost,leaseId='demo'))
                 back_to_windows()
-                assert '失去焦点' in p.inner_text('#notice')
+                assert '失去焦点' in p.inner_text('#dynamicPill')
                 p.tap('#choices [data-target=fixture]')
                 p.wait_for_selector('#keyboard:enabled')
                 p.wait_for_selector('#choices',state='hidden')
@@ -230,7 +176,7 @@ def run(browser,case):
 if __name__=='__main__':
     with browser_session(Path(os.environ['NX_BROWSER'])) as browser:
         failed=[]
-        for case in sys.argv[1:] or ('timeout','protected','lost','uncertain','stalled','async','late','bare','pending','current','legacy','server','oldFollow'):
+        for case in sys.argv[1:] or ('timeout','protected','lost','uncertain','stalled','async','late','bare','pending','current','legacy'):
             try:
                 run(browser,case)
                 print(case,'PASS')

@@ -1,4 +1,4 @@
-"""Refuse a release build when its Python environment violates requirements."""
+"""Refuse a tooling check when its Python environment violates requirements."""
 from importlib import metadata
 from pathlib import Path
 
@@ -38,7 +38,7 @@ def mismatches(lines, lookup=metadata.version):
 
 
 def main():
-    problems = mismatches(requirement_lines(ROOT / 'requirements-dev.txt'))
+    problems = mismatches(requirement_lines(ROOT / 'requirements-browser.txt'))
     if problems:
         print('Build dependencies do not match requirements:\n' + '\n'.join(problems))
         return 1

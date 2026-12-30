@@ -5,27 +5,9 @@ import unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'));sys.path.insert(0,str(ROOT/'tools'))
-from nx.quota import normalize_usage_credits
 from screen_catalog import CASES
 from build import panel
 from build_explorer import build_explorer
-
-class CreditsTests(unittest.TestCase):
-    def test_decimal_precision_and_zero_are_preserved(self):
-        for raw,expected in [('12.50','12.50'),('0.00','0.00'),(0,'0'),('-0.00','0.00'),('123456789012345.6789','123456789012345.6789')]:
-            with self.subTest(raw=raw):self.assertEqual(normalize_usage_credits({'balance':raw}),{'status':'available','balance':expected})
-    def test_absence_is_not_zero(self):
-        for raw in (None,{}, {'hasCredits':False}, {'balance':None}):
-            with self.subTest(raw=raw):self.assertEqual(normalize_usage_credits(raw),{'status':'not_provided','balance':None})
-    def test_unlimited_requires_literal_true(self):
-        self.assertEqual(normalize_usage_credits({'unlimited':True,'balance':None})['status'],'unlimited')
-        self.assertEqual(normalize_usage_credits({'unlimited':'true','balance':None})['status'],'not_provided')
-    def test_invalid_values_never_become_displayable_balances(self):
-        for value in (True,False,{},[],float('nan'),float('inf'),'-1','NaN','Infinity','', '1e50000','1'*81):
-            with self.subTest(value=value):self.assertEqual(normalize_usage_credits({'balance':value}),{'status':'invalid','balance':None})
-    def test_non_dictionary_is_invalid(self):
-        for raw in ('12.50',[],True):
-            with self.subTest(raw=raw):self.assertEqual(normalize_usage_credits(raw)['status'],'invalid')
 
 class CatalogTests(unittest.TestCase):
     def test_unique_catalog_entries_and_required_fields(self):
