@@ -19,7 +19,8 @@ TOP = RELAY + MOBILE_VENDOR + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGEL
        'contracts/routes.json', 'src/ui/remote-mobile/manifest.webmanifest',
        'tests/fixtures/remote_cut2_vectors.json', 'tests/remote_routes_contract.mjs', 'tests/remote_wss_player.mjs',
        'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',
-       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/BENCH_B5.md')
+       'rust/.gitignore', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/README.md', 'rust/BENCH_B5.md',
+       'rust/crates/nx-desktop/src/updater/public-trust.json')
 EXTENSIONS = {'.go', '.mod', '.sum', '.py', '.js', '.cjs', '.mjs', '.css', '.ps1', '.cs', '.cpp', '.ico', '.svg', '.html', '.png', '.rs', '.toml'}
 
 def package(output: Path) -> int:

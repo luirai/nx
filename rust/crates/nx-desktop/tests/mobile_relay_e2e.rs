@@ -6,8 +6,9 @@ use nx_desktop::mobile_http::{handle, Desktop, Direct, Mobile, Mode, Request, Re
 use nx_desktop::mobile_ws::{send, Frames, Listener};
 use nx_vault::json::Json;
 
-const ORIGIN: &str = "http://127.0.0.1:8767";
-const HOST: &str = "127.0.0.1:8767";
+// Simulated routed Wi-Fi requests only. All real sockets still use loopback.
+const ORIGIN: &str = "http://183.172.20.233:8767";
+const HOST: &str = "183.172.20.233:8767";
 
 #[derive(Default)]
 struct FixtureDesktop {
@@ -661,7 +662,7 @@ fn request(state: &mut Mobile, desktop: &mut FixtureDesktop, raw: &str, now: u64
             Direct {
                 mode: Mode::Wifi,
                 origin: ORIGIN,
-                peer: "127.0.0.1",
+                peer: "59.66.33.39",
             },
             now,
         ),

@@ -149,6 +149,7 @@ class PackageTests(unittest.TestCase):
                              'nx-relay.service','Caddyfile.example','nginx.example'):
                     self.assertIn('tools/nx-relay/'+file,names)
                 self.assertFalse(any('node_modules/' in n or n.endswith('/hosts.json') for n in names))
+                self.assertIn('rust/crates/nx-desktop/src/updater/public-trust.json',names)
                 self.assertIn('docs/DESIGN.md',names)
                 self.assertIn('docs/images/nx-mark.png',names)
                 self.assertNotIn('accounts.txt',names)

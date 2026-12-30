@@ -453,12 +453,21 @@ impl PrivateBinding {
 }
 
 fn private_binding(data: Option<&Json>) -> std::io::Result<PrivateBinding> {
-    use crate::mobile_adapters::{adapters, mask, private_network};
+    private_binding_for(data, crate::mobile_adapters::adapters())
+}
+
+fn private_binding_for(
+    data: Option<&Json>,
+    adapters: Vec<crate::mobile_adapters::Adapter>,
+) -> std::io::Result<PrivateBinding> {
+    use crate::mobile_adapters::{default_route, local_address, mask};
     use std::net::{Ipv4Addr, ToSocketAddrs};
     let parse = || {
         let data = data?;
         let id = data.str_at("id")?;
-        let adapter = adapters().into_iter().find(|row| row.id == id)?;
+        let adapter = adapters
+            .into_iter()
+            .find(|row| row.id == id && local_address(row.ip, row.prefix))?;
         let port = data
             .int_at("port")
             .and_then(|port| u16::try_from(port).ok())
@@ -488,16 +497,18 @@ fn private_binding(data: Option<&Json>) -> std::io::Result<PrivateBinding> {
             .filter(|cidr| !cidr.is_empty());
         let (network, prefix) = if let Some(cidr) = cidr {
             let (network, prefix) = cidr.split_once('/')?;
-            (network.parse().ok()?, prefix.parse().ok()?)
+            let network: Ipv4Addr = network.parse().ok()?;
+            let prefix = prefix.parse().ok()?;
+            if !(8..=32).contains(&prefix)
+                || u32::from(network) & !mask(prefix) != 0
+                || !crate::mobile_adapters::valid_network(network, prefix)
+            {
+                return None;
+            }
+            (network, prefix)
         } else {
-            (adapter.network(), adapter.prefix)
+            default_route(adapter.ip, adapter.prefix)
         };
-        if !(16..=32).contains(&prefix)
-            || !private_network(network, prefix)
-            || u32::from(network) & !mask(prefix) != 0
-        {
-            return None;
-        }
         Some(PrivateBinding {
             address: std::net::SocketAddrV4::new(adapter.ip, port),
             network,
@@ -4310,6 +4321,33 @@ mod private_connection_tests {
         assert_eq!(saved.bool_at("enabled"), Some(false));
         assert_eq!(saved.get("private"), Some(&Json::Null));
         assert!(service.mobile_listeners.is_empty());
+    }
+
+    #[test]
+    fn campus_direct_binding_uses_active_address_and_honours_explicit_cidr() {
+        let adapter = crate::mobile_adapters::Adapter {
+            ip: Ipv4Addr::new(183, 172, 20, 233),
+            prefix: 21,
+            id: "wifi".into(),
+            name: "Wi-Fi".into(),
+        };
+        let bind = |cidr: &str| {
+            let data = Json::object([
+                ("id", "wifi".into()),
+                ("port", Json::Int(8767)),
+                ("cidr", cidr.into()),
+            ]);
+            private_binding_for(Some(&data), vec![adapter.clone()])
+        };
+        let b = bind("").unwrap();
+        assert_eq!(b.address, SocketAddrV4::new(adapter.ip, 8767));
+        assert_eq!(b.origin, "http://183.172.20.233:8767");
+        assert_eq!(b.prefix, 0);
+        let b = bind("59.66.33.0/24").unwrap();
+        assert_eq!((b.network, b.prefix), (Ipv4Addr::new(59, 66, 33, 0), 24));
+        for cidr in ["0.0.0.0/0", "127.0.0.0/8", "224.0.0.0/8", "59.66.33.39/24"] {
+            assert!(bind(cidr).is_err());
+        }
     }
 
     #[test]

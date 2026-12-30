@@ -35,6 +35,23 @@ pub(crate) fn mask(prefix: u32) -> u32 {
     }
 }
 
+fn unicast(ip: Ipv4Addr) -> bool {
+    !matches!(ip.octets()[0], 0 | 127 | 224..=255)
+        && !ip.is_link_local()
+        && u32::from(ip) & mask(15) != 0xc6120000 // benchmark / synthetic proxy addresses
+}
+
+pub(crate) fn local_address(ip: Ipv4Addr, prefix: u32) -> bool {
+    let host = u32::from(ip) & !mask(prefix);
+    unicast(ip)
+        && (1..=32).contains(&prefix)
+        && (prefix >= 31 || (host != 0 && host != !mask(prefix)))
+}
+
+pub(crate) fn valid_network(ip: Ipv4Addr, prefix: u32) -> bool {
+    unicast(ip) && (prefix >= 16 || private_network(ip, prefix))
+}
+
 pub(crate) fn private_network(ip: Ipv4Addr, prefix: u32) -> bool {
     [
         (Ipv4Addr::new(10, 0, 0, 0), 8),
@@ -44,6 +61,56 @@ pub(crate) fn private_network(ip: Ipv4Addr, prefix: u32) -> bool {
     ]
     .iter()
     .any(|(bound, bits)| prefix >= *bits && u32::from(ip) & mask(*bits) == u32::from(*bound))
+}
+
+// Only implicit routes on public physical adapters may use a zero mask.
+// Explicit CIDRs, private networks and loopback proxies stay scoped.
+pub(crate) fn default_route(ip: Ipv4Addr, prefix: u32) -> (Ipv4Addr, u32) {
+    if private_network(ip, 32) {
+        (Ipv4Addr::from(u32::from(ip) & mask(prefix)), prefix)
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0)
+    }
+}
+
+pub(crate) fn allows_peer(local: Ipv4Addr, network: u32, mask: u32, peer: Ipv4Addr) -> bool {
+    if mask == 0 {
+        return network == 0 && unicast(local) && !private_network(local, 32) && unicast(peer);
+    }
+    u32::from(peer) & mask == network
+        && (unicast(peer) || (local.is_loopback() && peer.is_loopback()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn direct_adapter_addresses() {
+        for (ip, prefix, private) in [
+            ("183.172.20.233", 21, false),
+            ("59.66.33.39", 24, false),
+            ("10.1.2.3", 8, true),
+            ("172.16.0.2", 12, true),
+            ("192.168.1.2", 24, true),
+            ("100.64.1.2", 32, true),
+        ] {
+            let ip = ip.parse().unwrap();
+            assert!(local_address(ip, prefix));
+            assert_eq!(private_network(ip, 32), private);
+        }
+        for ip in [
+            "127.0.0.1",
+            "169.254.1.2",
+            "224.1.2.3",
+            "0.0.0.0",
+            "255.255.255.255",
+            "59.66.33.255",
+            "59.66.33.0",
+            "198.18.1.2",
+        ] {
+            assert!(!local_address(ip.parse().unwrap(), 24));
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -60,7 +127,7 @@ pub(crate) use windows::{adapters, wifi};
 
 #[cfg(windows)]
 mod windows {
-    use super::{mask, private_network, Adapter};
+    use super::{local_address, mask, private_network, Adapter};
     use std::ffi::c_void;
     use std::net::Ipv4Addr;
     use std::ptr::null_mut;
@@ -146,10 +213,12 @@ mod windows {
     }
 
     pub(crate) fn adapters() -> Vec<Adapter> {
-        ipv4_addresses()
-            .filter(|(_, ip, prefix)| private_network(*ip, *prefix))
-            .filter_map(|(index, ip, prefix)| describe(index, ip, prefix, false))
-            .collect()
+        let mut rows: Vec<_> = ipv4_addresses()
+            .filter(|(_, ip, prefix)| local_address(*ip, *prefix))
+            .filter_map(|(index, ip, prefix)| describe(index, ip, prefix, !private_network(ip, 32)))
+            .collect();
+        rows.sort_by_key(|a| !private_network(a.ip, 32));
+        rows
     }
 
     pub(crate) fn wifi() -> Option<Adapter> {
@@ -158,14 +227,9 @@ mod windows {
         for (index, ip, prefix) in ipv4_addresses() {
             let bits = u32::from(ip);
             let netmask = mask(prefix);
-            let first = ip.octets()[0];
             if !(8..=30).contains(&prefix)
-                || matches!(first, 0 | 224..=255)
-                || ip.is_link_local()
-                || bits & !netmask == 0
-                || bits & !netmask == !netmask
+                || !local_address(ip, prefix)
                 || bits & mask(10) == u32::from(Ipv4Addr::new(100, 64, 0, 0))
-                || bits & mask(15) == u32::from(Ipv4Addr::new(198, 18, 0, 0))
             {
                 continue;
             }

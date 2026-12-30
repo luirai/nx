@@ -50,6 +50,7 @@ pub(crate) fn interactive_desktop() -> bool {
 
 pub struct Listener {
     socket: TcpListener,
+    local: Ipv4Addr,
     network: Ipv4Addr,
     mask: u32,
     pub mode: Mode,
@@ -79,14 +80,16 @@ impl Listener {
         if !valid || prefix > 32 || address.ip().is_unspecified() || address.ip().is_multicast() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        };
+        let mask = crate::mobile_adapters::mask(prefix);
         if mode != Mode::Private && u32::from(*address.ip()) & mask != u32::from(network) & mask {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let (network, mask) = if mode == Mode::Wifi {
+            let (net, bits) = crate::mobile_adapters::default_route(*address.ip(), prefix);
+            (net, crate::mobile_adapters::mask(bits))
+        } else {
+            (network, mask)
+        };
         let socket = TcpListener::bind(address)?;
         let origin = if mode == Mode::Proxy
             || (mode == Mode::Private
@@ -99,6 +102,7 @@ impl Listener {
         };
         Ok(Self {
             socket,
+            local: *address.ip(),
             network,
             mask,
             mode,
@@ -106,11 +110,8 @@ impl Listener {
         })
     }
     pub(crate) fn direct_network(&self) -> Option<(Ipv4Addr, u32, u32)> {
-        let SocketAddr::V4(addr) = self.addr().ok()? else {
-            return None;
-        };
         matches!(self.mode, Mode::Wifi | Mode::Private).then_some((
-            *addr.ip(),
+            self.local,
             u32::from(self.network) & self.mask,
             self.mask,
         ))
@@ -126,7 +127,12 @@ impl Listener {
         let SocketAddr::V4(peer) = peer else {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
-        if u32::from(*peer.ip()) & self.mask != u32::from(self.network) & self.mask {
+        if !crate::mobile_adapters::allows_peer(
+            self.local,
+            u32::from(self.network) & self.mask,
+            self.mask,
+            *peer.ip(),
+        ) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         stream.set_read_timeout(Some(Duration::from_millis(250)))?;

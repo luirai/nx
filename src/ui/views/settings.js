@@ -242,9 +242,9 @@ window.NXConnection=(()=>{
     ${disclosure(d,'private-advanced-fields','高级选项',`
       <label class="connection-field">端口${field(d,'port','端口','8767')}</label>
       <label class="connection-field">公布地址${field(d,'host','公布地址','默认使用所选 IP')}</label>
-      <label class="connection-field">允许的远端 CIDR${field(d,'cidr','远端 CIDR','默认同网段，/32 需指定')}</label>`,
+      <label class="connection-field">允许的远端 CIDR${field(d,'cidr','远端 CIDR','公网默认跨网段，/32 需指定')}</label>`,
       needsRemoteSubnet(d)?'需指定远端 CIDR':'')}
-    <p class="section-note private-warning surface-card">${icon('info')}<span>HTTP 明文传输，仅限可信私网。</span></p>`:''}`;
+    <p class="section-note private-warning surface-card">${icon('info')}<span>HTTP 明文传输，仅限可信网络。公网地址默认允许跨网段连接，可填写远端 CIDR 限制来源。</span></p>`:''}`;
   }
 
   function edit(d,input,phase,root,render){

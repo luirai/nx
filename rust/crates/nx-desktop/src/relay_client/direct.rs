@@ -1,5 +1,5 @@
 //! Transfer the existing pairing to a DTLS channel authenticated by the encrypted SDP exchange.
-//! No STUN server or remote candidates: only answer same-network ICE checks.
+//! No STUN server or remote candidates: use the listener's peer policy for ICE checks.
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
@@ -12,6 +12,59 @@ use str0m::{
 };
 type Network = (Ipv4Addr, u32, u32);
 pub(super) type Routes = [Option<Network>; 2];
+
+fn allowed_peer((local, network, mask): Network, peer: SocketAddr) -> bool {
+    matches!(peer, SocketAddr::V4(p) if p.port() != 0 && crate::mobile_adapters::allows_peer(local, network, mask, *p.ip()))
+}
+
+#[test]
+fn campus_direct_peer_filter_preserves_scoped_routes() {
+    use crate::mobile_adapters::{default_route, mask};
+    let local = Ipv4Addr::new(183, 172, 20, 233);
+    let (net, prefix) = default_route(local, 21);
+    let route = (local, net.into(), mask(prefix));
+    let phone = "59.66.33.39:8767".parse().unwrap();
+    assert!(allowed_peer(route, phone));
+    for bad in [
+        "127.0.0.1:1",
+        "169.254.1.1:1",
+        "224.1.2.3:1",
+        "0.0.0.0:1",
+        "[::1]:1",
+        "59.66.33.39:0",
+    ] {
+        assert!(!allowed_peer(route, bad.parse().unwrap()));
+    }
+    assert!(!allowed_peer((local, 0xb7ac1000, mask(21)), phone));
+    for (ip, prefix) in [("192.168.1.2", 24), ("100.64.1.2", 32)] {
+        let local = ip.parse().unwrap();
+        let (net, prefix) = default_route(local, prefix);
+        assert!(!allowed_peer((local, net.into(), mask(prefix)), phone));
+    }
+}
+
+#[test]
+fn direct_raw_udp_cannot_open_a_control_channel() {
+    let ip = Ipv4Addr::LOCALHOST;
+    let socket = UdpSocket::bind((ip, 0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let target = socket.local_addr().unwrap();
+    let now = Instant::now();
+    let mut peer = Peer {
+        rtc: Rtc::builder().set_ice_lite(true).build(now),
+        socket,
+        network: (ip, ip.into(), u32::MAX),
+        channel: None,
+        media_channel: None,
+        inbox: Default::default(),
+        until: now + Duration::from_secs(8),
+    };
+    let sender = UdpSocket::bind((ip, 0)).unwrap();
+    assert!(peer.allowed(sender.local_addr().unwrap()));
+    sender.send_to(br#"{"op":"take"}"#, target).unwrap();
+    assert!(peer.poll());
+    assert!(peer.channel.is_none() && peer.inbox.is_empty());
+}
 
 pub(super) struct Peer {
     rtc: Rtc,
@@ -52,7 +105,7 @@ impl Peer {
         ))
     }
     fn allowed(&self, peer: SocketAddr) -> bool {
-        matches!(peer,SocketAddr::V4(p) if u32::from(*p.ip()) & self.network.2 == self.network.1)
+        allowed_peer(self.network, peer)
     }
     pub fn poll(&mut self) -> bool {
         if Instant::now() >= self.until {
