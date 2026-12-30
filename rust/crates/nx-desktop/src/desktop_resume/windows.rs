@@ -22,6 +22,7 @@ struct Overlapped {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetNamedPipeServerProcessId(h: Handle, pid: *mut u32) -> i32;
+    fn GetLongPathNameW(short: *const u16, long: *mut u16, size: u32) -> u32;
     fn GetPackagePathByFullName(name: *const u16, size: *mut u32, path: *mut u16) -> i32;
     fn CreateEventW(attrs: Handle, manual: i32, state: i32, name: *const u16) -> Handle;
     fn WriteFile(h: Handle, data: *const u8, len: u32, n: *mut u32, op: *mut Overlapped) -> i32;
@@ -78,24 +79,86 @@ pub(crate) fn registered_image(path: &Path) -> bool {
     registered_root(path).is_some()
 }
 
+fn expand_short(path: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let input: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: input is terminated and size is the writable buffer capacity.
+    let len = unsafe { GetLongPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+        as usize;
+    (len > 0 && len < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..len]).into())
+}
+
+fn normalized(path: &Path, expand: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    let bare = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\??\"));
+    let unc;
+    let path = match bare {
+        Some(p) if p.get(..4).is_some_and(|v| v.eq_ignore_ascii_case(r"UNC\")) => {
+            unc = format!(r"\\{}", &p[4..]);
+            &unc
+        }
+        _ => bare.unwrap_or(raw),
+    };
+    if path.contains('~') {
+        if let Some(long) = expand(path) {
+            return Some(long);
+        }
+    }
+    Some(path.into())
+}
+
+#[cfg(test)]
 fn same_image(path: &Path, expected: &Path) -> bool {
     path.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
 }
 
 fn registered_root(path: &Path) -> Option<()> {
+    matches_package(path, expand_short, package_root)
+}
+
+fn matches_package(
+    path: &Path,
+    expand: impl Fn(&str) -> Option<PathBuf>,
+    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<()> {
+    let path = normalized(path, &expand)?;
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
     let package = path.ancestors().find(|p| {
         p.file_name().and_then(|v| v.to_str()).is_some_and(|v| {
             let v = v.to_ascii_lowercase();
             v.starts_with("openai.codex_") && v.ends_with("__2p2nqsd0c76g0")
         })
     })?;
-    if !package
-        .parent()?
-        .file_name()?
-        .eq_ignore_ascii_case("WindowsApps")
-    {
+    let parent = package.parent()?;
+    // For \\host\WindowsApps the share belongs to the UNC prefix.
+    let directory = parent
+        .file_name()
+        .or_else(|| match parent.components().next()? {
+            std::path::Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::UNC(_, share) => Some(share),
+                _ => None,
+            },
+            _ => None,
+        })?;
+    if !directory.eq_ignore_ascii_case("WindowsApps") {
         return None;
     }
+    let root = normalized(&resolve(package)?, expand)?;
+    package
+        .as_os_str()
+        .eq_ignore_ascii_case(root.as_os_str())
+        .then_some(())
+}
+
+fn package_root(package: &Path) -> Option<PathBuf> {
     let name: Vec<_> = package
         .file_name()?
         .to_str()?
@@ -111,7 +174,34 @@ fn registered_root(path: &Path) -> Option<()> {
         return None;
     }
     let root = String::from_utf16(buffer.get(..len as usize - 1)?).ok()?;
-    same_image(package, Path::new(&root)).then_some(())
+    Some(root.into())
+}
+
+#[test]
+fn package_paths_match_only_the_registered_component() {
+    let root = r"C:\WindowsApps\OpenAI.Codex_1__2p2nqsd0c76g0";
+    let short = r"C:\WINDOW~1\OPENAI~1";
+    let expand = |path: &str| {
+        path.strip_prefix(short)
+            .map(|tail| PathBuf::from(format!("{root}{tail}")))
+    };
+    let matches = |image: &str, registered: &str| {
+        matches_package(Path::new(image), expand, |_| Some(registered.into())).is_some()
+    };
+    assert!(matches(
+        &format!(r"\\?\{}\app\codex.exe", root.to_uppercase()),
+        &format!(r"\??\{short}")
+    ));
+    assert!(matches(&format!(r"\??\{short}\codex.exe"), root));
+    assert!(matches(
+        r"\\?\UNC\host\WindowsApps\OpenAI.Codex_1__2p2nqsd0c76g0\codex.exe",
+        r"\\host\WindowsApps\OpenAI.Codex_1__2p2nqsd0c76g0"
+    ));
+    assert!(!matches(
+        &format!(r"{root}_evil__2p2nqsd0c76g0\codex.exe"),
+        root
+    ));
+    assert!(!matches(r"C:\Users\me\AppData\Roaming\npm\codex.exe", root));
 }
 
 #[cfg(test)]

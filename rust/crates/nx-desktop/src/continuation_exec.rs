@@ -719,7 +719,7 @@ pub(crate) fn exact_writers(
         .query(
             &path,
             "SELECT DISTINCT process_uuid FROM logs WHERE thread_id=?1 AND ts BETWEEN ?2 AND ?3
-          AND target='codex_core::session::turn' AND instr(feedback_log_body,?4)>0 LIMIT 2",
+          AND target='codex_core::session::turn' AND instr(feedback_log_body,?4)>0",
             &[
                 text(thread),
                 SqlValue::Integer(start),
@@ -729,8 +729,11 @@ pub(crate) fn exact_writers(
         )
         .ok()?
         .iter()
-        .map(|row| row.str("process_uuid").map(str::to_owned))
-        .collect()
+        .filter_map(|row| row.str("process_uuid"))
+        .filter(|value| crate::desktop_resume::writer_id(value).is_some())
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+        .into()
 }
 
 pub(crate) fn competing_submission(

@@ -1177,37 +1177,107 @@ pub(crate) mod win_desktop {
     type Image = (PathBuf, i64);
     type Target = (u32, PlatformProcess, Image);
 
-    fn desktop_targets<T>(
-        entries: Vec<(String, u32)>,
-        session: u32,
-        mut inspect: impl FnMut(u32) -> Option<(u32, T, Image)>,
+    enum Candidate<T> {
+        Exited,
+        ConfirmedNotTarget,
+        ConfirmedTarget(T, Image),
+        UnknownAlive,
+    }
+
+    fn classify<T>(
+        name: &str,
+        image: Image,
+        handle: T,
         registered: impl Fn(&std::path::Path) -> bool,
-    ) -> Vec<(u32, T, Image)> {
-        entries
-            .into_iter()
-            .filter_map(|(name, pid)| {
-                // A renderer may already have exited by the time we open it.
-                let (actual, handle, image) = inspect(pid)?;
-                (actual == session
-                    && image.0.file_name()?.eq_ignore_ascii_case(name.as_str())
-                    && registered(&image.0))
-                .then_some((pid, handle, image))
-            })
-            .collect()
+    ) -> Candidate<T> {
+        if image
+            .0
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && (name.eq_ignore_ascii_case("ChatGPT.exe") || registered(&image.0))
+        {
+            Candidate::ConfirmedTarget(handle, image)
+        } else {
+            Candidate::ConfirmedNotTarget
+        }
+    }
+
+    fn inspect_candidate(name: &str, pid: u32, session: u32) -> Candidate<PlatformProcess> {
+        // Pin the PID before checking its session and image.
+        let handle = PlatformProcess::open(pid);
+        match process_session(pid) {
+            Ok(actual) if actual != session => return Candidate::ConfirmedNotTarget,
+            Err(_) => return Candidate::UnknownAlive,
+            _ => {}
+        }
+        let Ok(handle) = handle else {
+            return Candidate::UnknownAlive;
+        };
+        let image = handle.identity();
+        match (handle.exited(Duration::ZERO), image) {
+            (Ok(true), _) => Candidate::Exited,
+            (Ok(false), Ok(image)) => {
+                classify(name, image, handle, crate::desktop_resume::registered_image)
+            }
+            _ => Candidate::UnknownAlive,
+        }
+    }
+
+    fn desktop_targets<T>(
+        mut snapshot: impl FnMut() -> Result<Vec<(String, u32)>, PortError>,
+        mut inspect: impl FnMut(&str, u32) -> Candidate<T>,
+    ) -> Result<Vec<(u32, T, Image)>, PortError> {
+        // Re-snapshot once for the whole batch. A vanished renderer is no longer
+        // a candidate, even if OpenProcess returned ACCESS_DENIED during exit.
+        for retry in [false, true] {
+            let mut targets = Vec::new();
+            let mut unknown = false;
+            for (name, pid) in snapshot()? {
+                match inspect(&name, pid) {
+                    Candidate::Exited | Candidate::ConfirmedNotTarget => (),
+                    Candidate::ConfirmedTarget(handle, image) => targets.push((pid, handle, image)),
+                    Candidate::UnknownAlive if retry => {
+                        return Err(PortError::Io(format!("无法确认桌面进程身份 (PID {pid})")))
+                    }
+                    Candidate::UnknownAlive => unknown = true,
+                }
+            }
+            if !unknown {
+                return Ok(targets);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unreachable!()
     }
 
     fn scan_desktop(session: u32) -> Result<Vec<Target>, PortError> {
-        Ok(desktop_targets(
-            named_processes(&["ChatGPT.exe", "codex.exe"])?,
-            session,
-            |pid| {
-                let handle = PlatformProcess::open(pid).ok()?;
-                let image = handle.identity().ok()?;
-                let actual = process_session(pid).ok()?;
-                (!handle.exited(Duration::ZERO).ok()?).then_some((actual, handle, image))
-            },
-            crate::desktop_resume::registered_image,
-        ))
+        desktop_targets(
+            || named_processes(&["ChatGPT.exe", "codex.exe"]),
+            |name, pid| inspect_candidate(name, pid, session),
+        )
+    }
+
+    #[test]
+    fn inaccessible_candidate_must_disappear_or_be_identified() {
+        for alive in [false, true] {
+            let mut first = true;
+            let result = desktop_targets(
+                || {
+                    let present = std::mem::take(&mut first) || alive;
+                    Ok(if present {
+                        vec![("ChatGPT.exe".into(), 42)]
+                    } else {
+                        vec![]
+                    })
+                },
+                |_, _| Candidate::<()>::UnknownAlive,
+            );
+            if alive {
+                assert!(matches!(result, Err(PortError::Io(_))));
+            } else {
+                assert!(result.unwrap().is_empty());
+            }
+        }
     }
 
     fn stop_batch<T>(
@@ -1274,19 +1344,19 @@ pub(crate) mod win_desktop {
             (5, "codex.exe"),
         ];
         let targets = desktop_targets(
-            entries.into_iter().map(|(p, n)| (n.into(), p)).collect(),
-            7,
-            |pid| {
+            || Ok(entries.into_iter().map(|(p, n)| (n.into(), p)).collect()),
+            |name, pid| {
                 let path = match pid {
-                    1 => return None,
+                    1 => return Candidate::Exited,
+                    5 => return Candidate::ConfirmedNotTarget,
                     3 => PathBuf::from(r"C:\Users\me\AppData\Roaming\npm\codex.exe"),
                     4 => package.join("ChatGPT.exe"),
                     _ => package.join("app/resources/codex.exe"),
                 };
-                Some((if pid == 5 { 9 } else { 7 }, (), (path, 1)))
+                classify(name, (path, 1), (), |path| path.starts_with(&package))
             },
-            |path| path.starts_with(&package),
-        );
+        )
+        .unwrap();
         let stopped = std::cell::RefCell::new(vec![]);
         stop_batch(
             &targets,

@@ -653,6 +653,7 @@ struct ScriptedProcess {
     owner_started: i64,
     busy: bool,
     inner: FakeProcess,
+    denied_after: std::cell::Cell<Option<usize>>,
     desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
     stop_script: Rc<RefCell<VecDeque<StopScriptItem>>>,
     probe_error_after_timeout: std::cell::Cell<bool>,
@@ -671,6 +672,7 @@ impl ScriptedProcess {
             on_probe: None,
             busy: false,
             inner: FakeProcess::new(chatgpt_running),
+            denied_after: std::cell::Cell::new(None),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
             stop_script: Rc::new(RefCell::new(VecDeque::new())),
             probe_error_after_timeout: std::cell::Cell::new(false),
@@ -740,6 +742,12 @@ impl ProcessPort for ScriptedProcess {
     fn desktop_processes(&self) -> Result<Vec<DesktopProcess>, PortError> {
         if !self.inner.wait_timeouts().is_empty() && self.probe_error_after_timeout.replace(false) {
             return Err(PortError::Io("transient enumeration failure".into()));
+        }
+        if let Some(left) = self.denied_after.get() {
+            if left == 0 {
+                return Err(PortError::Io("access denied".into()));
+            }
+            self.denied_after.set(Some(left - 1));
         }
         let scripted = self.desktop_script.borrow_mut().pop_front();
         if let Some(Some(processes)) = scripted {
@@ -2500,6 +2508,7 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
     const TURN: &str = "bbbbbbbb-1111-2222-3333-444444444444";
     for case in [
         "desktop",
+        "auto_save_failed",
         "running",
         "relay_running",
         "missing_6s",
@@ -2588,6 +2597,17 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         } else {
             SwitchRequest::manual("b@example.com")
         };
+        if case == "auto_save_failed" {
+            std::fs::create_dir(fixture.store.data_dir().join("pending-desktop-turns.json"))
+                .unwrap();
+            request = SwitchRequest::auto(
+                "a@example.com",
+                "b@example.com",
+                &fixture.source_sha,
+                &fixture.target_file_sha,
+                1_735_690_060,
+            );
+        }
         request.task_continuation = !matches!(case, "disabled" | "manual_disabled");
         let mut process = ScriptedProcess::new(true);
         process.busy = matches!(
@@ -2631,6 +2651,12 @@ fn desktop_turn_after_orca_creation_is_bound_at_switch_only_with_current_process
         }));
         let result =
             AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new()).execute(&request);
+        if case == "auto_save_failed" {
+            assert_eq!(result.unwrap_err().code, "continuation_store_failed");
+            assert_eq!(process.inner().stop_calls(), 0);
+            fixture.assert_original_intact();
+            continue;
+        }
         if matches!(
             case,
             "missing_6s" | "conflict_15s" | "manual_disabled" | "newer_turn" | "stale_running"
@@ -4299,6 +4325,22 @@ fn workspace_change_during_stop_is_rejected_for_manual_relay_and_park() {
         let journal = read_journal(&fixture.store).expect("journal");
         assert_eq!(journal.str_at("stage"), Some("rolled_back"), "{name}");
         assert_eq!(journal.bool_at("recovery_needed"), Some(false), "{name}");
+    }
+}
+
+#[test]
+fn unknown_alive_blocks_initial_scan_and_final_publication() {
+    for after in [0, 1] {
+        let fixture = build_fixture("unknown-alive", true, false);
+        let process = ScriptedProcess::new(false);
+        process.denied_after.set(Some(after));
+        let clock = FakeClock::new(1_700_000_000);
+        let error = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+            .execute(&SwitchRequest::manual("b@example.com"))
+            .unwrap_err();
+        assert_eq!(error.code, "stop_failed");
+        assert_eq!(process.inner().stop_calls(), 0);
+        fixture.assert_original_intact();
     }
 }
 

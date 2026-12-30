@@ -120,6 +120,7 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
     let active = db.query(&path, "SELECT thread_id,turn_id,started_at,status FROM thread_turns t WHERE started_at>=?1 AND status='inProgress' AND completed_at IS NULL AND NOT EXISTS
  (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id AND n.rollout_ordinal>t.rollout_ordinal)", &[SqlValue::Integer(since)]).map_err(|_| ())?;
     let mut matched = 0;
+    let mut rechecked = false;
     for row in active {
         let (id, turn, start) = (
             row.str("thread_id").ok_or(())?,
@@ -145,10 +146,22 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
             matched += 1;
             continue;
         }
-        if exec::exact_writers(home, id, turn, start, now)
-            .unwrap_or_default()
+        let mut writers = exec::exact_writers(home, id, turn, start, now).ok_or(())?;
+        if writers.is_empty() && now.saturating_sub(start) <= 2 {
+            // Share a single log-flush wait across the scan, including a second boundary.
+            if !rechecked {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                rechecked = true;
+            }
+            writers = exec::exact_writers(home, id, turn, start, now.saturating_add(1)).ok_or(())?;
+            if writers.is_empty() {
+                return Err(());
+            }
+        }
+        if writers
             .iter()
-            .any(|writer| owner(std::slice::from_ref(writer), start, windows::desktop_writer))
+            .filter_map(|writer| writer_id(writer))
+            .any(|pid| windows::desktop_writer(pid, start))
         {
             return Ok(false);
         }
@@ -366,14 +379,14 @@ fn writer_pid(values: Option<&[String]>) -> Result<u32, &'static str> {
         Some([uuid]) => uuid,
         Some(_) => return Err("writer_conflict"),
     };
-    let (pid, token) = uuid
-        .strip_prefix("pid:")
-        .and_then(|s| s.split_once(':'))
-        .ok_or("writer_invalid")?;
+    writer_id(uuid).ok_or("writer_invalid")
+}
+
+pub(crate) fn writer_id(uuid: &str) -> Option<u32> {
+    let (pid, token) = uuid.strip_prefix("pid:").and_then(|s| s.split_once(':'))?;
     pid.parse::<u32>()
         .ok()
         .filter(|p| *p != 0 && valid_thread_id(token))
-        .ok_or("writer_invalid")
 }
 
 pub(super) fn latest(home: &Path, id: &str) -> Option<(String, String, i64, i64, bool)> {
@@ -3344,7 +3357,17 @@ pub(crate) mod tests {
             "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
         );
         idle_windows::with_desktop(42, 900, || {
-            assert!(idle(&home, 1000));
+            assert_eq!(idle_except(&home, 1000, &[]), Err(()));
+            assert!(idle(&home, 1005));
+            sql(
+                &home,
+                "logs_2.sqlite",
+                &format!(
+                    r#"INSERT INTO logs VALUES('{id}',1001,'codex_core::session::turn','submission.id="{turn}"','pid:42:{id}')"#
+                ),
+            );
+            assert_eq!(idle_except(&home, 1000, &[]), Ok(false));
+            sql(&home, "logs_2.sqlite", "DELETE FROM logs");
             sql(
                 &home,
                 "logs_2.sqlite",
@@ -3356,10 +3379,18 @@ pub(crate) mod tests {
             sql(
                 &home,
                 "logs_2.sqlite",
-                &format!("UPDATE logs SET process_uuid='pid:42:{id}'"),
+                &format!("INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,NULL FROM logs;
+                INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,'invalid' FROM logs;
+                INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,'pid:42:{id}' FROM logs;"),
             );
             assert!(!idle(&home, 1000));
-            sql(&home, "logs_2.sqlite", "DELETE FROM logs");
+            sql(&home, "logs_2.sqlite", "ALTER TABLE logs RENAME TO missing");
+            assert_eq!(idle_except(&home, 1010, &[]), Err(()));
+            sql(
+                &home,
+                "logs_2.sqlite",
+                "ALTER TABLE missing RENAME TO logs; DELETE FROM logs",
+            );
         });
         let desktop = Desktop(std::cell::Cell::new(0));
         let mut audit = CaptureAudit::default();

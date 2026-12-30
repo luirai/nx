@@ -1052,6 +1052,7 @@ pub enum FileRead {
 
 #[derive(Debug)]
 pub enum PublishError {
+    StopFailed(String),
     Changed,
     // Only a writer that completed the rename may report this.
     Published(String),
@@ -1068,13 +1069,16 @@ impl From<PublishError> for String {
         match error {
             PublishError::Changed => "账号或项目状态已变化".into(),
             PublishError::Expired => "额度确认已过期".into(),
-            PublishError::Published(message) | PublishError::Io(message) => message,
+            PublishError::StopFailed(message)
+            | PublishError::Published(message)
+            | PublishError::Io(message) => message,
         }
     }
 }
 impl PublishError {
     fn failure(self, fallback: &'static str) -> SwitchFailure {
         let code = match self {
+            Self::StopFailed(_) => "stop_failed",
             Self::Changed => "concurrent_mutation",
             Self::Expired => "quota_expired",
             Self::Published(_) | Self::Io(_) => fallback,
@@ -1895,7 +1899,7 @@ pub(crate) fn recover_switch(
             process.stop_desktop().map_err(|_| cannot_confirm())?;
         }
         let repair = || -> Result<(), String> {
-            owner.verify_writers_stopped(running)?;
+            owner.verify_writers_stopped()?;
             if !matches!(io.read_raw(store.auth_path())?,FileRead::Present(raw) if Some(&raw)==live.as_ref())
             {
                 return Err(cannot_confirm());
@@ -1913,7 +1917,7 @@ pub(crate) fn recover_switch(
             if !workspace_matches("workspace_before") {
                 return Err(cannot_confirm());
             }
-            owner.verify_writers_stopped(running)?;
+            owner.verify_writers_stopped()?;
             if !projects_only {
                 io.restore_live(
                     store,
@@ -2166,9 +2170,9 @@ impl<'a> AccountSwitch<'a> {
             self.workspace_for_target(&workspace_path, &target.identity)
                 .map_err(|e| SwitchFailure::new("workspace_not_migratable", e))?;
         }
-        let running = self.desktop_running().map_err(|_| {
-            SwitchFailure::new("process_probe_failed", "无法确认桌面客户端运行状态")
-        })?;
+        let running = self
+            .desktop_running()
+            .map_err(|_| SwitchFailure::new("stop_failed", "无法确认桌面客户端运行状态"))?;
 
         SwitchTxn::new(self, &live_state, &workspace_path, running).run(SwitchPlan::Credential(
             request,
@@ -2449,14 +2453,11 @@ impl<'a> AccountSwitch<'a> {
         Ok(())
     }
 
-    fn verify_writers_stopped(&self, desktop_was_running: bool) -> Result<(), String> {
+    fn verify_writers_stopped(&self) -> Result<(), PublishError> {
         match self.desktop_running() {
-            Ok(true) if desktop_was_running => {
-                Err("Desktop restarted during account switch".to_owned())
-            }
-            Ok(true) => Err("Desktop started during account switch".to_owned()),
+            Ok(true) => Err(PublishError::Changed),
             Ok(false) => Ok(()),
-            Err(error) => Err(format!("Desktop process state unavailable: {error}")),
+            Err(error) => Err(PublishError::StopFailed(error)),
         }
     }
 
@@ -2888,12 +2889,18 @@ impl<'a> SwitchTxn<'a> {
                 }
             }
             if let Some(identity) = target_identity.filter(|_| request.task_continuation) {
-                let _ = crate::desktop_resume::pending_turn::save(
+                let saved = crate::desktop_resume::pending_turn::save(
                     &host.store.data_dir().join("pending-desktop-turns.json"),
                     &desktop_turns,
                     &switch_identity_hash(identity),
                     now,
                 );
+                if request.kind == SwitchKind::Auto && saved.is_err() {
+                    return Err(SwitchFailure::new(
+                        "continuation_store_failed",
+                        "无法保存桌面接续记录，已取消自动切换",
+                    ));
+                }
             }
             if !request.has_budget(host.clock.now_unix()) {
                 return Err(SwitchFailure::new("quota_expired", "额度确认已过期"));
@@ -3021,8 +3028,8 @@ impl<'a> SwitchTxn<'a> {
         turns.orca_turns = orca_turns;
         // Park moves live out only after the verified backup.
         if request.kind == SwitchKind::Park {
-            if let Err(error) = host.verify_writers_stopped(desktop_was_running) {
-                return Err(SwitchFailure::new("concurrent_mutation", error));
+            if let Err(error) = host.verify_writers_stopped() {
+                return Err(error.failure("stop_failed"));
             }
             if let Some(raw) = self.original.as_ref() {
                 if let Err(error) = host.io.park_remove_live(host.store, raw) {
@@ -3067,8 +3074,7 @@ impl<'a> SwitchTxn<'a> {
                 {
                     return Err(PublishError::Changed);
                 }
-                host.verify_writers_stopped(desktop_was_running)
-                    .map_err(|_| PublishError::Changed)
+                host.verify_writers_stopped()
             };
             let expected = self.original.as_deref();
             if let Err(error) =
@@ -3154,8 +3160,7 @@ impl<'a> SwitchTxn<'a> {
                     if replace_credential {
                         Ok(())
                     } else {
-                        host.verify_writers_stopped(self.running)
-                            .map_err(|_| PublishError::Changed)
+                        host.verify_writers_stopped()
                     }
                 });
         if result.is_ok()
@@ -3471,7 +3476,7 @@ impl<'a> SwitchTxn<'a> {
                             .store
                             .recovery_dir()
                             .join(format!("auth-rejected-{}.json", nx_vault::random_hex(16)));
-                        host.verify_writers_stopped(self.running).is_ok()
+                        host.verify_writers_stopped().is_ok()
                             && matches!(host.io.read_raw(host.store.auth_path()),
                                 Ok(FileRead::Present(current)) if current == raw)
                             && host.io.assert_safe(&path).is_ok()
