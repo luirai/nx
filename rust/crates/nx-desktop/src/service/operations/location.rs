@@ -45,11 +45,8 @@ impl Service {
         }
         let mut out = ok();
         if m == "choose_program_folder" {
-            let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
             let selected = self
-                .ports
-                .process
-                .choose_paths("folder", "")
+                .choose_native_paths("folder", "")
                 .map_err(|_| "无法选择目录")?
                 .pop();
             out.set(

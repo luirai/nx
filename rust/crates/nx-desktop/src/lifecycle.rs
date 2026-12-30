@@ -11,10 +11,9 @@ use crate::assets::PRODUCT_VERSION;
 use nx_vault::json::Json;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const SINGLE_INSTANCE_NAME: &str = "ChatGPTnx_SingleInstance";
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -999,33 +998,9 @@ pub fn write_uninstall_request(root: &Path) -> Result<bool, String> {
     if !data_dir.is_dir() {
         return Ok(false);
     }
-    let target = data_dir.join(UNINSTALL_REQUEST);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temp = data_dir.join(format!(
-        ".{UNINSTALL_REQUEST}.{}.{stamp}.tmp",
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(b"{}")?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, &target)?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            Err(error.to_string())
-        }
-    }
+    crate::updater::write(&data_dir.join(UNINSTALL_REQUEST), b"{}")
+        .map(|()| true)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

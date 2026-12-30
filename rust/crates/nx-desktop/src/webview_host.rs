@@ -210,7 +210,7 @@ pub trait WebViewHost {
     fn retry_requested(&self) -> bool {
         false
     }
-    fn take_message(&mut self) -> Option<IncomingWebMessage> {
+    fn take_message(&mut self) -> Option<(IncomingWebMessage, u64)> {
         None
     }
     fn reply(&mut self, _reply: &PanelReply) -> Result<(), WebViewError> {
@@ -226,7 +226,7 @@ pub trait WebViewHost {
         Ok(false)
     }
 
-    fn pump_with_remote(&mut self, _connected: bool) -> Result<bool, WebViewError> {
+    fn pump_with_remote(&mut self, _connected: &dyn Fn() -> bool) -> Result<bool, WebViewError> {
         self.pump()
     }
 }
@@ -487,7 +487,7 @@ struct PanelState {
 }
 
 use std::sync::{
-    atomic::{AtomicIsize, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -537,13 +537,13 @@ enum Event {
     Reply(u64, u64, PanelReply),
     Switch(u64, Option<String>, SwitchNotice),
     Balloon(String, mpsc::Sender<bool>),
-    Connected(bool),
     Quit,
 }
 
 #[derive(Default)]
 struct Shared {
     hwnd: AtomicIsize,
+    connected: AtomicBool,
     generation: AtomicU64,
     display: AtomicU64,
     #[cfg(windows)]
@@ -553,6 +553,12 @@ struct Shared {
 #[derive(Clone)]
 struct Events(mpsc::Sender<Event>, Arc<Shared>);
 impl Events {
+    fn notify(&self, message: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.post(Event::Balloon(message.into(), tx));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+    }
+
     fn post(&self, event: Event) {
         if self.0.send(event).is_ok() {
             #[cfg(windows)]
@@ -567,7 +573,6 @@ struct Resident {
     shared: Arc<Shared>,
     setup: Option<Json>,
     visible: Option<bool>,
-    connected: bool,
     in_flight: usize,
 }
 
@@ -586,8 +591,8 @@ fn business_loop(
                 notice,
             ));
         })));
-    let mut connected = false;
     let mut deadline = Instant::now();
+    let mut uninstall_check = deadline;
     while events.1.generation.load(Ordering::Acquire) != 0 && !bridge.service().is_quitting() {
         if Instant::now() >= deadline {
             let service = bridge.service_mut();
@@ -601,6 +606,15 @@ fn business_loop(
                     service.quota_environment(None, true, false);
                 }
             }
+            if Instant::now() >= uninstall_check {
+                if service.poll_uninstall().is_err() {
+                    events.notify("卸载未能开始，请完成当前操作后重试。");
+                }
+                if service.is_quitting() {
+                    break;
+                }
+                uninstall_check = Instant::now() + Duration::from_millis(500);
+            }
             service.poll_updates();
             service.poll_agents();
             service.poll_bot_resume();
@@ -609,16 +623,11 @@ fn business_loop(
             if let Ok(mut slot) = events.1.media.try_lock() {
                 *slot = service.panel_media();
             }
-            let remote = service.remote_connected();
-            if connected != remote {
-                connected = remote;
-                events.post(Event::Connected(remote));
-            }
-            service.deliver_notice(|message| {
-                let (tx, rx) = mpsc::channel();
-                events.post(Event::Balloon(message.into(), tx));
-                rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
-            });
+            events
+                .1
+                .connected
+                .store(service.remote_connected(), Ordering::Release);
+            service.deliver_notice(|message| events.notify(message));
             deadline = Instant::now() + Duration::from_millis(12);
             if service.is_quitting() {
                 break;
@@ -744,7 +753,6 @@ impl Resident {
                 Ok(Event::Balloon(text, ack)) => {
                     let _ = ack.send(host.notify(&text));
                 }
-                Ok(Event::Connected(value)) => self.connected = value,
                 Ok(Event::Quit) | Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
                 Err(mpsc::TryRecvError::Empty) => break,
                 _ => {}
@@ -754,7 +762,7 @@ impl Resident {
             }
         }
         while !degraded && self.in_flight < 32 && start.elapsed() < Duration::from_millis(3) {
-            let Some(request) = host.take_message() else {
+            let Some((request, epoch)) = host.take_message() else {
                 break;
             };
             if request.is_main_frame
@@ -765,7 +773,7 @@ impl Resident {
             {
                 if self
                     .commands
-                    .send(Command::Request(request, host.display_generation()))
+                    .send(Command::Request(request, epoch))
                     .is_err()
                 {
                     return Ok(false);
@@ -791,7 +799,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 .set_panel_focus_visible(visible);
         }
         for _ in 0..32 {
-            let Some(request) = self.host.take_message() else {
+            let Some((request, _)) = self.host.take_message() else {
                 break;
             };
             let payload = Json::parse_bytes(&request.payload).ok();
@@ -889,10 +897,11 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         health: bool,
     ) -> Result<bool, WebViewError> {
         let step = (|| {
-            if !self
-                .host
-                .pump_with_remote(self.resident.as_ref().is_some_and(|r| r.connected))?
-            {
+            if !self.host.pump_with_remote(&|| {
+                self.resident
+                    .as_ref()
+                    .is_some_and(|r| r.shared.connected.load(Ordering::Acquire))
+            })? {
                 return Ok(false);
             }
             if let Some(live) = &mut self.resident {
@@ -1008,7 +1017,6 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 shared,
                 setup,
                 visible: None,
-                connected: false,
                 in_flight: 0,
             });
             let outcome = (|| {
@@ -1570,17 +1578,17 @@ impl WebViewHost for DynamicWebView2Host {
     }
     #[cfg(windows)]
     fn pump(&mut self) -> Result<bool, WebViewError> {
-        self.pump_with_remote(false)
+        self.pump_with_remote(&|| false)
     }
     #[cfg(windows)]
-    fn pump_with_remote(&mut self, connected: bool) -> Result<bool, WebViewError> {
+    fn pump_with_remote(&mut self, connected: &dyn Fn() -> bool) -> Result<bool, WebViewError> {
         match &mut self.panel {
             Some(p) => p.pump(connected),
             None => Ok(self.shell.as_mut().is_some_and(|w| w.update(connected))),
         }
     }
     #[cfg(windows)]
-    fn take_message(&mut self) -> Option<IncomingWebMessage> {
+    fn take_message(&mut self) -> Option<(IncomingWebMessage, u64)> {
         self.panel.as_mut()?.take()
     }
     #[cfg(windows)]
@@ -1797,13 +1805,36 @@ fn private_resident_round_trip() {
         Some(|host: &mut DynamicWebView2Host| {
             let panel = host.panel.as_mut().unwrap();
             assert!(panel.ready && panel.visible());
+            // Keep a full batch ahead of Esc in the COM inbox until after reopen.
+            let epoch = panel.window.generation();
+            let token = crate::updater::random_token().unwrap();
+            panel
+                .script(&format!(
+                    "for(let i=0;i<32;i++)window.pywebview.api.chatgpt_status();
+                window.pywebview.api.hide('old_escape');
+                window.chrome.webview.postMessage('nx-health:{token}')"
+                ))
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while !panel.ping_received(&token) {
+                assert!(Instant::now() < end && panel.pump(&|| false).unwrap());
+            }
             panel.window.hide();
             panel.notify_visibility(false).unwrap();
             panel.window.show();
+            let (index, (_, queued)) = std::iter::from_fn(|| panel.take())
+                .enumerate()
+                .find(|(_, (m, _))| {
+                    Json::parse_bytes(&m.payload).unwrap().str_at("method") == Some("hide")
+                })
+                .expect("queued Esc");
+            assert!(index >= 32);
+            assert_eq!(queued, epoch);
+            assert_ne!(queued, panel.window.generation());
             let start = Instant::now();
             while !panel.renderer_visible() {
                 assert!(start.elapsed() < Duration::from_secs(3));
-                assert!(panel.pump(false).unwrap());
+                assert!(panel.pump(&|| false).unwrap());
             }
             acknowledged = true;
             unsafe {

@@ -120,7 +120,7 @@ fn environment(name: &str, dir: &Path) -> Result<(Loader, Com)> {
     }
 }
 
-type Inbox = Rc<RefCell<VecDeque<IncomingWebMessage>>>;
+type Inbox = Rc<RefCell<VecDeque<(IncomingWebMessage, u64)>>>;
 impl Panel {
     pub(super) fn switch_notice(&self, id: Option<&str>, notice: SwitchNotice) {
         let message = Json::object([
@@ -346,7 +346,7 @@ impl Panel {
         self.bounds().unwrap();
         self.window.show();
         self.window.check_layers(true);
-        self.pump(false).unwrap();
+        self.pump(&|| false).unwrap();
         self.window.hide();
         self.window.check_layers(false);
         self.notify_visibility(false).unwrap();
@@ -370,6 +370,7 @@ impl Panel {
         view.query(iid(0x20d02d59_6df2_42dc_bd06_f98a694b1302))?
             .listen(75, 0xefedc989_c396_41ca_83f7_07f845a55724, |a| set(a, 5, 1))?;
         let inbox = self.inbox.clone();
+        let display = self.window.display_counter();
         let confirmed = self.confirmed.clone();
         let cleared = self.cleared.clone();
         let pong = self.pong.clone();
@@ -403,13 +404,16 @@ impl Panel {
             }
             let mut q = inbox.borrow_mut();
             if q.len() < 64 && payload.len() <= MAX_REQUEST_BYTES {
-                q.push_back(IncomingWebMessage {
-                    origin: SYNTHETIC_ORIGIN.into(),
-                    is_main_frame: true,
-                    document_kind: DocumentKind::Desktop,
-                    navigation_generation: generation,
-                    payload,
-                });
+                q.push_back((
+                    IncomingWebMessage {
+                        origin: SYNTHETIC_ORIGIN.into(),
+                        is_main_frame: true,
+                        document_kind: DocumentKind::Desktop,
+                        navigation_generation: generation,
+                        payload,
+                    },
+                    display.get(),
+                ));
             }
             Ok(())
         })?;
@@ -462,7 +466,7 @@ impl Panel {
     pub fn script(&self, code: &str) -> Result<()> {
         check(invoke!(self.view.0,29,i32,*const u16=>wide(code).as_ptr(),Ptr=>null_mut()))
     }
-    pub fn take(&self) -> Option<IncomingWebMessage> {
+    pub fn take(&self) -> Option<(IncomingWebMessage, u64)> {
         self.inbox.borrow_mut().pop_front()
     }
     pub fn reply(&mut self, reply: &PanelReply) -> Result<()> {
@@ -556,7 +560,7 @@ impl Panel {
         self.window.activate(leases);
     }
 
-    pub fn pump(&mut self, connected: bool) -> Result<bool> {
+    pub fn pump(&mut self, connected: &dyn Fn() -> bool) -> Result<bool> {
         if !self.window.update(connected) {
             return Ok(false);
         }

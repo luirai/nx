@@ -613,7 +613,7 @@ pub struct GuardObservation {
 /// Confirm blur only if neither the display nor any protection lease changed.
 pub struct FocusGuardController {
     visible: bool,
-    display_generation: u64,
+    display_generation: std::rc::Rc<std::cell::Cell<u64>>,
     blur_leases: BlurLeases,
     pending: Option<PendingHide>,
 }
@@ -632,7 +632,7 @@ impl FocusGuardController {
     pub fn with_blur_leases(blur_leases: BlurLeases) -> Self {
         Self {
             visible: false,
-            display_generation: 0,
+            display_generation: Default::default(),
             blur_leases,
             pending: None,
         }
@@ -643,7 +643,18 @@ impl FocusGuardController {
     }
 
     pub fn display_generation(&self) -> u64 {
-        self.display_generation
+        self.display_generation.get()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn display_counter(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        self.display_generation.clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn activate(&mut self, leases: BlurLeases) {
+        self.blur_leases = leases;
+        self.pending = None;
     }
 
     pub fn pending_hide(&self) -> Option<PendingHide> {
@@ -652,7 +663,8 @@ impl FocusGuardController {
 
     pub fn show(&mut self) {
         self.visible = true;
-        self.display_generation = self.display_generation.wrapping_add(1);
+        self.display_generation
+            .set(self.display_generation().wrapping_add(1));
         self.pending = None;
     }
 
@@ -661,7 +673,8 @@ impl FocusGuardController {
             return false;
         }
         self.visible = false;
-        self.display_generation = self.display_generation.wrapping_add(1);
+        self.display_generation
+            .set(self.display_generation().wrapping_add(1));
         self.pending = None;
         true
     }
@@ -678,7 +691,7 @@ impl FocusGuardController {
             return false;
         }
         self.pending = Some(PendingHide {
-            display_generation: self.display_generation,
+            display_generation: self.display_generation(),
             due_ms: observation.now_ms.saturating_add(FOCUS_HIDE_DELAY_MS),
             lease_revision: self.blur_leases.revision(),
         });
@@ -699,7 +712,7 @@ impl FocusGuardController {
         if !self.visible {
             return false;
         }
-        if pending.display_generation != self.display_generation
+        if pending.display_generation != self.display_generation()
             || pending.lease_revision != self.blur_leases.revision()
         {
             return false;

@@ -200,6 +200,24 @@ pub fn apply_committed(
     Ok(())
 }
 
+pub(crate) fn requested_choice(
+    root: &Path,
+    leases: &crate::panel_focus::BlurLeases,
+    ask: impl FnOnce() -> Result<Option<bool>>,
+) -> Result<Option<bool>> {
+    let path = root.join("_data").join(crate::lifecycle::UNINSTALL_REQUEST);
+    // A marker can only ask for a prompt. It never specifies the choice.
+    if !path.is_file() || !updater::read(&path, 2).is_ok_and(|b| b == b"{}") {
+        return Ok(None);
+    }
+    let Some(_dialog) = leases.native_dialog() else {
+        return Ok(None);
+    };
+    fs::remove_file(path)?; // Consume once, even on cancellation.
+
+    ask()
+}
+
 pub fn confirm_and_prepare(exe: &Path, root: &Path) -> Result<()> {
     let exe = install_image(exe)?;
     if exe.parent() != Some(safe(root)?.as_path()) {
@@ -212,7 +230,7 @@ pub fn confirm_and_prepare(exe: &Path, root: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn confirm() -> Result<Option<bool>> {
+pub(crate) fn confirm() -> Result<Option<bool>> {
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(
@@ -242,6 +260,41 @@ fn confirm() -> Result<Option<bool>> {
 }
 
 #[cfg(not(windows))]
-fn confirm() -> Result<Option<bool>> {
+pub(crate) fn confirm() -> Result<Option<bool>> {
     Err(err("Windows uninstall confirmation unavailable"))
+}
+
+#[test]
+fn running_uninstall_asks_once_and_never_infers_consent_from_disk() {
+    use crate::{
+        lifecycle,
+        panel_focus::{BlurLeases, BlurReason},
+    };
+    let root = std::env::temp_dir().join(updater::random_token().unwrap());
+    fs::create_dir_all(root.join("_data")).unwrap();
+    let marker = root.join("_data").join(lifecycle::UNINSTALL_REQUEST);
+    let leases = BlurLeases::default();
+    for choice in [None, Some(true), Some(false)] {
+        assert!(lifecycle::write_uninstall_request(&root).unwrap());
+        assert_eq!(
+            requested_choice(&root, &leases, || {
+                assert!(!marker.exists());
+                assert!(leases.holds(BlurReason::NativeDialog));
+                Ok(choice)
+            })
+            .unwrap(),
+            choice
+        );
+        assert!(!leases.suppressed());
+        assert_eq!(
+            requested_choice(&root, &leases, || panic!("duplicate prompt")).unwrap(),
+            None
+        );
+    }
+    fs::write(&marker, br#"{"keep":false}"#).unwrap();
+    assert_eq!(
+        requested_choice(&root, &leases, || panic!("invalid request")).unwrap(),
+        None
+    );
+    fs::remove_dir_all(root).unwrap();
 }

@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
     Arc,
 };
 
@@ -21,6 +21,7 @@ pub enum BlurReason {
 struct State {
     counts: [AtomicUsize; BlurReason::Update as usize + 1],
     revision: AtomicU64,
+    exiting: AtomicBool,
 }
 
 /// The STA checks these counters without waiting for the service or taking a lock.
@@ -42,6 +43,23 @@ impl BlurLeases {
             leases: self.clone(),
             reason,
         }
+    }
+
+    // Publish before checking the other side. Either the STA sees the open
+    // dialog, or the service sees the exit and never enters its modal loop.
+    pub(crate) fn native_dialog(&self) -> Option<BlurLease> {
+        let lease = self.acquire(BlurReason::NativeDialog);
+        (!self.0.exiting.load(SeqCst)).then_some(lease)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn begin_exit(&self) -> bool {
+        self.0.exiting.store(true, SeqCst);
+        if self.holds(BlurReason::NativeDialog) {
+            self.0.exiting.store(false, SeqCst);
+            return false;
+        }
+        true
     }
 
     pub fn holds(&self, reason: BlurReason) -> bool {

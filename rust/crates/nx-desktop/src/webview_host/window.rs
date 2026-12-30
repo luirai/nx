@@ -108,6 +108,7 @@ enum Action {
     Open,
     Close,
     Stop,
+    EndSession,
     Readd,
     Blur(u64),
     Restyle(bool),
@@ -145,6 +146,18 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
         },
         WAKE => return 0,
         shell::WM_TRAY_SHOW => Open,
+        // Windows may cancel a pending logoff. Only a committed end bypasses
+        // normal user-exit guards and goes straight to the shutdown path.
+        0x16 => {
+            // WM_ENDSESSION
+            if w != 0 {
+                ACTIONS.with_borrow_mut(|q| q.push_front(EndSession));
+            }
+            return 0;
+        }
+        shell::WM_STOP | 0x10 if PANEL_BLUR.with_borrow(|l| l.holds(BlurReason::NativeDialog)) => {
+            return 0
+        }
         shell::WM_STOP => Stop,
         0x10 => Close,
         0x218 => {
@@ -175,15 +188,20 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     0
 }
 
-fn allow_exit(connected: bool, confirm: impl FnOnce() -> bool) -> bool {
-    !connected || confirm()
+fn allow_exit(connected: &dyn Fn() -> bool, confirm: impl FnOnce() -> bool) -> bool {
+    !connected() || confirm()
 }
 
 #[test]
 fn remote_exit_requires_explicit_consent_only_when_connected() {
-    assert!(allow_exit(false, || panic!("idle exit prompted")));
-    assert!(!allow_exit(true, || false));
-    assert!(allow_exit(true, || true));
+    use std::sync::atomic::Ordering;
+    let shared = super::Shared::default();
+    let connected = || shared.connected.load(Ordering::Acquire);
+    assert!(allow_exit(&connected, || panic!("idle exit prompted")));
+    // TrackPopupMenu may pump messages while the worker accepts a connection.
+    shared.connected.store(true, Ordering::Release);
+    assert!(!allow_exit(&connected, || false));
+    assert!(allow_exit(&connected, || true));
 }
 
 #[test]
@@ -397,6 +415,10 @@ impl Window {
     pub fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
     }
+    pub(super) fn display_counter(&self) -> std::rc::Rc<Cell<u64>> {
+        self.focus.display_counter()
+    }
+
     pub fn generation(&self) -> u64 {
         self.focus.display_generation()
     }
@@ -435,6 +457,7 @@ impl Window {
         let pinned = [
             BlurReason::Switch,
             BlurReason::Login,
+            BlurReason::NativeDialog,
             BlurReason::AddAccount,
             BlurReason::Credentials,
         ]
@@ -487,22 +510,27 @@ impl Window {
 
     pub(super) fn activate(&mut self, leases: BlurLeases) {
         PANEL_BLUR.with(|panel| *panel.borrow_mut() = leases.clone());
-        self.focus = FocusGuardController::with_blur_leases(leases.clone());
+        self.focus.activate(leases.clone());
         self.blur_leases = leases;
         self.show();
     }
 
-    pub fn update(&mut self, connected: bool) -> bool {
+    pub fn update(&mut self, connected: &dyn Fn() -> bool) -> bool {
         if !dispatch(true) {
             return false;
         }
         let action = match next_action() {
+            Some(EndSession) => {
+                self.hide();
+                self.remove_tray();
+                return false;
+            }
             Some(Menu) => self.track_tray_popup(),
             other => other,
         };
         let action = action.and_then(|a| {
             guard_exit(a, &self.blur_leases).or_else(|| {
-                self.notify("正在处理账号，请完成后再退出");
+                self.notify("请先完成当前操作或关闭对话框，再退出 nx");
                 None
             })
         });
@@ -519,6 +547,8 @@ impl Window {
                     ) == 6
                 }
             })
+            && guard_exit(Stop, &self.blur_leases).is_some()
+            && self.blur_leases.begin_exit()
         {
             return false;
         }
@@ -578,13 +608,17 @@ impl Window {
         }
         true
     }
+
+    fn remove_tray(&mut self) {
+        if self.tray.registered() {
+            self.tray.destroy();
+        }
+    }
 }
 impl Drop for Window {
     fn drop(&mut self) {
         PANEL_BLUR.with(|panel| *panel.borrow_mut() = BlurLeases::default());
-        if self.tray.registered() {
-            self.tray.destroy();
-        }
+        self.remove_tray();
         unsafe {
             self.edges.clear();
             DestroyWindow(self.hwnd);
@@ -595,7 +629,17 @@ impl Drop for Window {
 
 fn guard_exit(action: Action, leases: &BlurLeases) -> Option<Action> {
     match action {
-        Stop | Close if leases.holds(BlurReason::Switch) || leases.holds(BlurReason::Login) => None,
+        Stop | Close
+            if [
+                BlurReason::Switch,
+                BlurReason::Login,
+                BlurReason::NativeDialog,
+            ]
+            .into_iter()
+            .any(|r| leases.holds(r)) =>
+        {
+            None
+        }
         Close if leases.holds(BlurReason::Setup) => Some(Stop),
         _ => Some(action),
     }
@@ -607,11 +651,20 @@ fn reliability_exit_guards() {
     assert_eq!(guard_exit(Close, &leases), Some(Close));
     let _setup = leases.acquire(BlurReason::Setup);
     assert_eq!(guard_exit(Close, &leases), Some(Stop));
-    for reason in [BlurReason::Switch, BlurReason::Login] {
+    for reason in [
+        BlurReason::Switch,
+        BlurReason::Login,
+        BlurReason::NativeDialog,
+    ] {
         let _guard = leases.acquire(reason);
         assert_eq!(guard_exit(Stop, &leases), None);
         assert_eq!(guard_exit(Close, &leases), None);
     }
+    let dialog = leases.native_dialog().unwrap();
+    assert!(!leases.begin_exit());
+    drop(dialog);
+    assert!(leases.begin_exit());
+    assert!(leases.native_dialog().is_none());
 }
 
 #[test]
@@ -668,7 +721,7 @@ fn slow_switch_does_not_block_tray_hwnd() {
             0
         );
         while window.visible() != expected {
-            assert!(window.update(false));
+            assert!(window.update(&|| false));
             assert!(
                 start.elapsed() < Duration::from_millis(50),
                 "tray dispatch {:?}",
@@ -688,17 +741,22 @@ fn slow_switch_does_not_block_tray_hwnd() {
         ShowWindow(window.hwnd, 0);
     }
     enqueue(Toggle(None));
-    assert!(window.update(false) && window.visible());
+    assert!(window.update(&|| false) && window.visible());
     unsafe {
         ShowWindow(window.hwnd, 6);
     }
     enqueue(Open);
-    assert!(window.update(false) && window.visible());
+    assert!(window.update(&|| false) && window.visible());
     let generation = window.generation();
     enqueue(Open);
-    assert!(window.update(false) && window.visible());
+    assert!(window.update(&|| false) && window.visible());
     assert!(window.generation() > generation);
-    window.hide();
+    procedure(window.hwnd, 0x16, 0, 0);
+    assert_eq!(next_action(), None);
+    enqueue(Open);
+    procedure(window.hwnd, 0x16, 1, 0);
+    assert!(!window.update(&|| panic!("session end should not prompt")));
+    assert!(!window.visible());
     drop(tx);
     assert!(worker.join().unwrap().0);
     assert!(!leases.suppressed());

@@ -1,5 +1,4 @@
 use super::*;
-use crate::panel_focus::BlurReason;
 pub(in crate::service) use crate::vault_store::portable_login as parse;
 use nx_vault::vault::{looks_like_secret, PutInput};
 
@@ -110,7 +109,7 @@ impl Service {
         kind: &str,
         name: &str,
     ) -> Result<Vec<std::path::PathBuf>> {
-        let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
+        let _blur = self.blur_leases.native_dialog().ok_or("正在退出")?;
         self.ports
             .process
             .choose_paths(kind, name)
