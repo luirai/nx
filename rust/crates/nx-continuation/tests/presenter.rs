@@ -106,7 +106,7 @@ fn presenter_separates_intended_target_from_verified_account() {
     let item = &group.get("items").unwrap().as_array().unwrap()[0];
     assert!(item.get("verified_account").unwrap().is_null());
     assert_eq!(item.bool_at("account_unverified"), Some(true));
-    assert!(item.str_at("note").unwrap().contains("账号未核实"));
+    assert_eq!(item.str_at("note"), Some("已接续"));
 
     // A blocked row linked to that turn is also marked unverified.
     let blocked = Json::object([
@@ -162,14 +162,11 @@ fn history_orders_events_and_keeps_expired_orphans_below_new_work() {
     assert_eq!(groups[0].int_at("delegated"), Some(1));
     let rows = groups[0].get("items").unwrap().as_array().unwrap();
     assert_eq!(rows[0].str_at("status_label"), Some("已跳过"));
-    assert_eq!(rows[0].str_at("note"), Some("Orca 子任务已结束"));
-    assert_eq!(rows[1].str_at("status_label"), Some("已交 Orca"));
+    assert_eq!(rows[0].str_at("note"), Some("子任务已结束"));
+    assert_eq!(rows[1].str_at("status_label"), Some("已转交"));
     let blocked = &groups[1].get("items").unwrap().as_array().unwrap()[0];
-    assert_eq!(blocked.str_at("status_label"), Some("未发送"));
-    assert_eq!(
-        blocked.str_at("note"),
-        Some("Orca 会话已关闭，请先打开该会话")
-    );
+    assert_eq!(blocked.str_at("status_label"), Some("未接续"));
+    assert_eq!(blocked.str_at("note"), Some("请打开 Orca 会话"));
 }
 
 #[test]
@@ -181,11 +178,14 @@ fn superseded_history_has_a_short_badge_and_keeps_the_explanation() {
         &[row],
         &[],
         2300.0,
-        &PresenterOptions { details: true, ..PresenterOptions::default() },
+        &PresenterOptions {
+            details: true,
+            ..PresenterOptions::default()
+        },
     );
     let item = &groups[0].get("items").unwrap().as_array().unwrap()[0];
-    assert_eq!(item.str_at("status_label"), Some("已取代"));
-    assert_eq!(item.str_at("note"), Some("已被新输入取代"));
+    assert_eq!(item.str_at("status_label"), Some("已跳过"));
+    assert_eq!(item.str_at("note"), Some("对话已继续"));
 }
 
 #[test]
@@ -212,6 +212,8 @@ fn display_item_retry_ack_and_subagent_projection() {
     assert_eq!(item.str_at("open_target"), Some("thread-1"));
     assert!(item.get("retry_action").unwrap().is_null());
     assert_eq!(item.bool_at("can_ack"), Some(true));
+    assert_eq!(item.str_at("status_label"), Some("待查看"));
+    assert_eq!(item.str_at("note"), Some("结果未知"));
     assert_eq!(item.str_at("reason"), Some("orca_state_pending"));
 
     let cli_row = {
@@ -238,7 +240,7 @@ fn display_item_retry_ack_and_subagent_projection() {
     let item = display_item(&unknown_reason, &info, &ready, false);
     assert_eq!(item.str_at("reason"), Some("unknown"));
 
-    // Unverified failed items append the account warning text.
+    // Keep the account flag separate from an unknown send result.
     let failed = {
         let mut copy = cli_row;
         copy.set("state", Json::from("failed"));
@@ -247,7 +249,7 @@ fn display_item_retry_ack_and_subagent_projection() {
     };
     let item = display_item(&failed, &info, &ready, true);
     assert_eq!(item.bool_at("account_unverified"), Some(true));
-    assert_eq!(item.str_at("note"), Some("接续后失败，账号未核实"));
+    assert_eq!(item.str_at("note"), Some("结果未知"));
     let done_unverified = Json::object([
         ("thread_id", Json::from("thread-1")),
         ("revision", Json::from("rev-1")),
@@ -258,14 +260,14 @@ fn display_item_retry_ack_and_subagent_projection() {
     ]);
     let item = display_item(&done_unverified, &info, &ready, true);
     assert_eq!(item.bool_at("start_unverified"), Some(true));
-    assert_eq!(item.str_at("note"), Some("原线程启动情况及账号未核实"));
+    assert_eq!(item.str_at("note"), Some("结果未知"));
     let done_linked = {
         let mut copy = done_unverified;
         copy.set("linked", Json::from("turn-2"));
         copy
     };
     let item = display_item(&done_linked, &info, &ready, true);
-    assert_eq!(item.str_at("note"), Some("原线程已启动，账号未核实"));
+    assert_eq!(item.str_at("note"), Some("已接续"));
 }
 
 #[test]
@@ -293,8 +295,8 @@ fn groups_legacy_native_summary_and_waiting_account() {
     let item = &groups[0].get("items").unwrap().as_array().unwrap()[0];
     assert_eq!(item.str_at("state"), Some("delegated"));
     assert_eq!(item.str_at("reason"), Some("owned_by_orca_native"));
-    assert_eq!(item.str_at("note"), Some("Orca 子任务交由 Orca 调度接力"));
-    assert_eq!(item.str_at("status_label"), Some("已交 Orca"));
+    assert_eq!(item.str_at("note"), Some("交由 Orca"));
+    assert_eq!(item.str_at("status_label"), Some("已转交"));
     let summary = build_summary(&groups, None, 600.0).unwrap();
     assert_eq!(summary.int_at("total"), Some(1));
     assert_eq!(summary.int_at("delegated"), Some(1));
@@ -347,8 +349,8 @@ fn groups_legacy_native_summary_and_waiting_account() {
     // A mixed group reports failure when blocked/failed rows exist.
     let mut failed = done.clone();
     failed.set("state", Json::from("blocked"));
-    failed.set("reason", Json::from("user_stop"));
-    failed.set("note", Json::from("已关闭接续"));
+    failed.set("reason", Json::from("orca_closed"));
+    failed.set("note", Json::from("请打开 Orca 会话"));
     let groups = build_groups(&[done, failed], &[], 600.0, &PresenterOptions::default());
     assert_eq!(groups[0].int_at("total"), Some(2));
     assert_eq!(groups[0].int_at("blocked"), Some(1));
@@ -370,4 +372,75 @@ fn mixed_review_keeps_distinct_counts_and_never_calls_uncertainty_a_failure() {
     }
     assert_eq!(summary.int_at("failed"), Some(0));
     assert_eq!(summary.int_at("total"), Some(4));
+}
+
+#[test]
+fn settled_history_and_summary_use_the_same_outcome() {
+    for (state, reason, counter, note, badge) in [
+        ("retired", "expired", "failed", "等待超时", "未接续"),
+        (
+            "retired",
+            "switch_mismatch",
+            "skipped",
+            "已切新账号",
+            "已跳过",
+        ),
+        (
+            "retired",
+            "bridge_turn_changed",
+            "skipped",
+            "对话已继续",
+            "已跳过",
+        ),
+        ("retired", "orca_owner", "delegated", "交由 Orca", "已转交"),
+        ("retired", "", "skipped", "未发送", "已跳过"),
+        ("expired", "", "failed", "等待超时", "未接续"),
+        ("cancelled", "", "skipped", "未发送", "已跳过"),
+        ("deferred", "", "skipped", "未发送", "已跳过"),
+        (
+            "skipped",
+            "desktop_not_restarted",
+            "failed",
+            "桌面未就绪",
+            "未接续",
+        ),
+        ("failed", "", "failed", "接续失败", "未接续"),
+        (
+            "failed",
+            "desktop_not_ready",
+            "failed",
+            "桌面未就绪",
+            "未接续",
+        ),
+        ("blocked", "user_stop", "skipped", "未发送", "已跳过"),
+        (
+            "blocked",
+            "orca_new_input",
+            "skipped",
+            "对话已继续",
+            "已跳过",
+        ),
+        ("superseded", "", "superseded", "对话已继续", "已跳过"),
+        ("done", "", "done", "已接续", "已完成"),
+        ("queued", "", "waiting", "接续中", "进行中"),
+    ] {
+        let mut row = done_row();
+        row.set("route", "desktop".into());
+        row.set("state", state.into());
+        row.set("reason", reason.into());
+        row.set("note", "旧提示".into());
+        let groups = build_groups(
+            &[row],
+            &[],
+            2000.,
+            &PresenterOptions {
+                details: true,
+                ..Default::default()
+            },
+        );
+        let item = &groups[0].get("items").unwrap().as_array().unwrap()[0];
+        assert_eq!(item.str_at("status_label"), Some(badge), "{state}/{reason}");
+        assert_eq!(item.str_at("note"), Some(note));
+        assert_eq!(groups[0].int_at(counter), Some(1));
+    }
 }

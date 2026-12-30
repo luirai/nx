@@ -5,13 +5,6 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(windows)]
-#[derive(Clone, Copy)]
-pub(crate) enum ResumeDelay {
-    CandidateMismatch,
-    MissingInput,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct SwitchTiming {
     id: String,
@@ -189,37 +182,6 @@ impl SwitchTiming {
             ])
             .to_compact()
             .ok(),
-        );
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn resume_delay(dir: &std::path::Path, reason: ResumeDelay, since: i64, now: i64) {
-        let stage = match reason {
-            ResumeDelay::CandidateMismatch => "desktop_candidate_mismatch",
-            ResumeDelay::MissingInput => "desktop_input_pending",
-        };
-        let log = Self {
-            id: "desktop".into(),
-            path: dir.join("switch-timing.jsonl"),
-            started: Instant::now(),
-        };
-        log.write(
-            stage,
-            utc_ms(SystemTime::now()),
-            Some(now.saturating_sub(since).max(0).saturating_mul(1000)),
-        );
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn target_started(dir: &std::path::Path, operation_id: &str, started_at: i64) {
-        let log = Self {
-            id: operation_id.to_owned(),
-            path: dir.join("switch-timing.jsonl"),
-            started: Instant::now(),
-        };
-        log.external(
-            "desktop_target_started",
-            u128::try_from(started_at).unwrap_or(0) * 1000,
         );
     }
 

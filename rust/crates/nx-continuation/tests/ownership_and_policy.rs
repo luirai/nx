@@ -268,10 +268,7 @@ fn timestamp_helpers_and_reason_codes() {
     assert_eq!(reason_code(Some(&Json::from("user_stop"))), "user_stop");
     assert_eq!(reason_code(Some(&Json::from("made_up"))), "unknown");
     assert_eq!(reason_code(None), "unknown");
-    assert_eq!(
-        ReasonCode::OrcaQueuePending.note(),
-        "Orca 有待处理的队列消息"
-    );
+    assert_eq!(ReasonCode::OrcaQueuePending.note(), "Orca 忙碌");
     assert_eq!(
         ReasonCode::from_code("orca_dispatch_unknown"),
         Some(ReasonCode::OrcaDispatchUnknown)
@@ -348,7 +345,7 @@ fn error_taxonomy_recheck_and_bounded_backoff() {
             &Failure::excluded("orca_state_pending"),
             "orca_state_pending"
         ),
-        "等待 Orca 会话转为空闲"
+        "Orca 忙碌"
     );
 
     let row = Json::object([

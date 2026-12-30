@@ -21,7 +21,7 @@ pub(super) struct BotPoll {
     due: Instant,
     cancelled: Arc<AtomicBool>,
     running: Option<JoinHandle<ReviewResult>>,
-    desktop_retry: DesktopRetry,
+    desktop_retry: Option<Instant>,
     watch_until: i64,
     pending: bool,
     until: Instant,
@@ -39,30 +39,8 @@ enum ReviewMode {
     ExpiryOnly,
 }
 
-/// When the newly launched desktop is still opening its bridge, recheck only
-/// desktop work. Never advance the Orca/CLI clock or reset the retry budget
-/// from a periodic full review.
-#[derive(Default)]
-struct DesktopRetry {
-    round: u8,
-    due: Option<Instant>,
-}
-
-impl DesktopRetry {
-    fn schedule(&mut self, now: Instant, desktop_pending: bool) {
-        self.due = None;
-        if !desktop_pending {
-            return;
-        }
-        let millis = match self.round {
-            0..=5 => 500,
-            6..=10 => 1500,
-            11..=14 => 3000,
-            _ => return,
-        };
-        self.round += 1;
-        self.due = Some(now + Duration::from_millis(millis));
-    }
+fn desktop_retry(now: Instant, pending: bool) -> Option<Instant> {
+    pending.then(|| now + Duration::from_millis(500))
 }
 
 impl BotPoll {
@@ -71,7 +49,7 @@ impl BotPoll {
             return None;
         }
         if now < self.due {
-            return (now < self.until && self.desktop_retry.due.is_some_and(|at| now >= at))
+            return (now < self.until && self.desktop_retry.is_some_and(|at| now >= at))
                 .then_some(ReviewMode::DesktopOnly);
         }
         // The deadline ends host polling. The local expiry sweep still has
@@ -283,7 +261,7 @@ impl Service {
             due: Instant::now(),
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
-            desktop_retry: DesktopRetry::default(),
+            desktop_retry: None,
             watch_until: 0,
             pending: true,
             until: Instant::now() + Duration::from_secs(180),
@@ -297,7 +275,7 @@ impl Service {
         if let Some(task) = &mut self.bot_resume {
             task.cancelled.store(true, Ordering::Release);
             task.due = Instant::now();
-            task.desktop_retry = DesktopRetry::default();
+            task.desktop_retry = None;
             task.pending = true;
             task.watch_until = 0;
             task.until = Instant::now() + Duration::from_secs(180);
@@ -361,8 +339,7 @@ impl Service {
                 if let Ok(result) = result {
                     task.pending = result.pending;
                     task.watch_until = result.deadline;
-                    task.desktop_retry
-                        .schedule(Instant::now(), result.desktop_pending);
+                    task.desktop_retry = desktop_retry(Instant::now(), result.desktop_pending);
                 }
                 self.update_switch_resume_notice();
             }
@@ -372,7 +349,7 @@ impl Service {
         let Some(mode) = task.review_mode(now, SystemClock.now_unix()) else {
             return watching || task.pending;
         };
-        task.desktop_retry.due = None;
+        task.desktop_retry = None;
         if mode != ReviewMode::DesktopOnly {
             task.due = now + Duration::from_secs(15);
         }
@@ -456,9 +433,10 @@ mod tests {
                     } else {
                         exec::LOCAL_WINDOW
                     };
+                let finished = admitted && host == Host::ChatGptDesktop;
                 assert_eq!(
                     exec::expire_local(store.data_dir(), deadline - 1).unwrap(),
-                    deadline
+                    if finished { 0 } else { deadline }
                 );
                 assert!(!review(
                     store,
@@ -473,12 +451,19 @@ mod tests {
                 if admitted {
                     assert_eq!(
                         saved.attempt(&fixture.cut).unwrap().state(),
-                        State::Reconciling
+                        if finished {
+                            State::Finished
+                        } else {
+                            State::Reconciling
+                        }
                     );
                     assert!(fixture.reserve(&mut saved).is_none());
                 } else {
                     assert_eq!(saved.attempts().count(), 0);
-                    assert_eq!(saved.work_rows()[0].str_at("state"), Some("retired"));
+                    let row = &saved.work_rows()[0];
+                    assert_eq!(row.str_at("state"), Some("retired"));
+                    assert_eq!(row.str_at("reason"), Some("expired"));
+                    assert_eq!(row.str_at("note"), Some("等待超时"));
                 }
             }
         }
@@ -491,31 +476,26 @@ mod tests {
             due: start + Duration::from_secs(15),
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
-            desktop_retry: DesktopRetry::default(),
+            desktop_retry: None,
             watch_until: 500,
             pending: true,
             until: start + Duration::from_secs(180),
         };
         let mode = |task: &BotPoll, ms| task.review_mode(start + Duration::from_millis(ms), 200);
         assert_eq!(mode(&task, 1000), None);
-        task.desktop_retry.schedule(start, true);
+        task.desktop_retry = desktop_retry(start, true);
         assert_eq!(mode(&task, 499), None);
         assert_eq!(mode(&task, 500), Some(ReviewMode::DesktopOnly));
         assert_eq!(mode(&task, 15_000), Some(ReviewMode::Full));
         task.pending = false;
         assert_eq!(mode(&task, 500), None);
         task.pending = true;
-        task.desktop_retry.schedule(start, false);
+        task.desktop_retry = desktop_retry(start, false);
         assert_eq!(mode(&task, 1000), None);
-        for _ in 1..15 {
-            task.desktop_retry.schedule(start, true);
-            assert!(task.desktop_retry.due.is_some());
-        }
-        assert_eq!(mode(&task, 2999), None);
-        assert_eq!(mode(&task, 3000), Some(ReviewMode::DesktopOnly));
-        task.desktop_retry.schedule(start, true);
-        assert_eq!(mode(&task, 14_999), None);
+        task.desktop_retry = desktop_retry(start, true);
         assert_eq!(mode(&task, 15_000), Some(ReviewMode::Full));
+        task.until = start;
+        assert_eq!(mode(&task, 500), None);
     }
 
     #[test]
@@ -551,7 +531,7 @@ mod tests {
                 due: start + Duration::from_secs(15),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 running: None,
-                desktop_retry: DesktopRetry::default(),
+                desktop_retry: None,
                 watch_until: deadline,
                 pending: true,
                 until: start + Duration::from_secs(180),
@@ -665,7 +645,7 @@ mod tests {
             due: now,
             cancelled: Arc::new(AtomicBool::new(false)),
             running: None,
-            desktop_retry: DesktopRetry::default(),
+            desktop_retry: None,
             watch_until,
             pending: watch_until > 0,
             until: now,

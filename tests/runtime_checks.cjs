@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const path = require('node:path');
 const context = {window: {NX_CONFIG:require('./ui_config_fixture.cjs')}};
 vm.createContext(context);
-for(const file of ['runtime.js','components.js','vault.js','binding.js']){
+for(const file of ['runtime.js','components.js','vault.js','binding.js','views/resume.js','views/settings.js']){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/ui',file),'utf8'),context);
 }
 const {readEpoch,coalescedRefresh} = context.window.NXRuntime;
@@ -44,6 +44,27 @@ const text=value=>new DomNode('#text',{text:value});
 const node=(tag,attrs={},children=[])=>new DomNode(tag,attrs,children);
 const patch=(root,next,options)=>{dom.next=next;context.window.NXRuntime.patchHTML(root,'fixture',options);};
 (async()=>{
+  await check('resume/settled records cannot look active',()=>{
+    const render=context.window.NXSettingsContent.resumeRecord;
+    for(const [state,note,label] of [
+      ['failed','桌面未就绪','未接续'],['expired','等待超时','未接续'],['blocked','未发送','未接续'],
+      ['delegated','交由 Orca','已转交'],['done','已接续','已完成'],['superseded','对话已继续','已跳过'],
+      ['unresolved','结果未知','待查看'],['skipped','已切新账号','已跳过'],
+      ...['deferred','cancelled','retired','unknown'].map(state=>[state,'未发送','已跳过']),
+      ...['waiting','sending','sent','queued','resuming'].map(state=>[state,'接续中','进行中'])
+    ]){
+      const row=render(components,{updated_at:10},{state,note,status_label:'处理中',title:'任务'});
+      assert.ok(row.includes(`>${label}</span>`)&&row.includes(`>${note}</small>`),state);
+      assert.ok(!row.includes('处理中')&&!row.includes('未发送 · 进行中'));
+    }
+  });
+  await check('resume/summary combines skipped and failed outcomes',()=>{
+    const summary=context.window.NXResumeDisplay.summary;
+    assert.equal(summary({done:2}).text,'已接续 2 个任务');
+    assert.equal(summary({delegated:1}).text,'交由 Orca');
+    assert.equal(summary({failed:1,blocked:1,done:1}).text,'已接续 1 · 未接续 2');
+    assert.equal(summary({superseded:1,skipped:1}).text,'已跳过 2 个任务');
+  });
   await check('vault/expired snapshot cannot show a frozen countdown or supply a code',()=>{
     const {codeWindow,row}=context.window.NXVault;
     const email='fixture@example.invalid';

@@ -228,7 +228,7 @@ fn pre_switch_pending_never_blocks_before_the_switch() {
     let mut retired_known = row;
     retire_row(&mut retired_known, "orca_live_work", 1_003.0);
     assert_eq!(retired_known.str_at("reason"), Some("orca_live_work"));
-    assert_eq!(retired_known.str_at("note"), Some("Orca 仍有工作未结束"));
+    assert_eq!(retired_known.str_at("note"), Some("Orca 忙碌"));
 }
 
 #[test]
@@ -416,7 +416,7 @@ fn apply_commit_delegates_native_and_handles_deferred_and_late_rows() {
     let row = data.get_path(&["work", "thread-1"]).unwrap();
     assert_eq!(row.str_at("state"), Some("delegated"));
     assert_eq!(row.str_at("reason"), Some("owned_by_orca_native"));
-    assert_eq!(row.str_at("note"), Some("Orca 子任务交由 Orca 调度接力"));
+    assert_eq!(row.str_at("note"), Some("交由 Orca"));
     assert_eq!(row.str_at("target"), Some("b@example.com"));
 
     // Non-managed role is queued by the fast path.
@@ -1137,7 +1137,7 @@ fn unknown_dispatch_ownership_is_blocked_and_never_queued() {
             Some("orca_dispatch_unknown"),
             "{role:?}"
         );
-        assert_eq!(row.str_at("note"), Some("未确认 Orca 派工结构"));
+        assert_eq!(row.str_at("note"), Some("未找到对应会话"));
         assert_ne!(row.str_at("state"), Some("queued"));
     }
 }

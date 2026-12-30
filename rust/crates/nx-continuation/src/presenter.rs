@@ -2,7 +2,7 @@
 //!
 //! Intended switch `target` and verified executed account stay separate so the
 //! UI never misrepresents an unverified turn's account.
-use crate::model::{legacy_native, note, reason_code, SwitchFact, ACTIVE, DELEGATED_NOTE};
+use crate::model::{legacy_native, note, reason_code, SwitchFact, DELEGATED_NOTE};
 use nx_vault::json::Json;
 use std::collections::{HashMap, HashSet};
 
@@ -81,59 +81,35 @@ pub fn uncertain_accounts(rows: &[Json], switches: &[SwitchFact]) -> HashSet<Str
     uncertain
 }
 
+pub fn attempt_status(attempt: &crate::machine::Attempt) -> (&'static str, &'static str) {
+    use crate::machine::State;
+    match attempt.presentation_state() {
+        State::Detected | State::Waiting | State::Ready | State::Reserved => ("queued", ""),
+        State::Delegated => ("delegated", "owned_by_orca_native"),
+        State::AwaitingStart => ("sent", ""),
+        State::Dispatching | State::Reconciling => ("unresolved", ""),
+        State::Started | State::Finished | State::SameTurnResumed => ("done", ""),
+        State::TurnFailed => ("failed", ""),
+        State::Superseded => ("superseded", ""),
+        State::Cancelled if attempt.desktop_timeout_exhausted() => ("expired", "expired"),
+        State::Cancelled
+            if matches!(
+                attempt.admission(),
+                Some(crate::machine::Admission::Unknown { .. })
+            ) =>
+        {
+            ("unresolved", "")
+        }
+        State::Cancelled => ("skipped", ""),
+        State::Blocked => ("blocked", ""),
+    }
+}
+
 /// Project one persisted row into a read-only UI item dictionary.
 pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
-    use crate::machine::{Host, State};
+    use crate::machine::Host;
     let state = attempt.presentation_state();
-    let (legacy_state, note) = match state {
-        State::Detected | State::Waiting => ("queued", "等待可用宿主"),
-        State::Ready if attempt.desktop_timeout_pending() => ("queued", "桌面校验超时，尚未发送"),
-        State::Cancelled if attempt.desktop_timeout_exhausted() => {
-            ("skipped", "桌面校验超时，尚未发送")
-        }
-        State::Ready | State::Reserved => ("queued", "等待接续"),
-        State::Delegated => ("delegated", DELEGATED_NOTE),
-        State::AwaitingStart
-            if matches!(
-                attempt.admission(),
-                Some(crate::machine::Admission::Accepted { queued: true, .. })
-            ) =>
-        {
-            ("sent", "已排队，等待原线程启动")
-        }
-        State::AwaitingStart => ("sent", "已受理，等待原线程启动"),
-        State::Dispatching | State::Reconciling => ("unresolved", "结果待核实"),
-        State::Started => ("done", "原线程已启动新回合"),
-        State::Finished if attempt.action().cut.target.host == Host::ChatGptDesktop => {
-            ("done", "已接续")
-        }
-        State::Finished => ("done", "新回合已完成"),
-        State::TurnFailed => ("failed", "新回合启动后失败"),
-        State::SameTurnResumed => ("done", "原回合已恢复"),
-        State::Superseded
-            if attempt.desktop_later()
-                && matches!(
-                    attempt.admission(),
-                    Some(crate::machine::Admission::Accepted { .. })
-                ) =>
-        {
-            ("superseded", "此前已受理，后续回合已结束该次跟踪")
-        }
-        State::Superseded
-            if matches!(
-                attempt.admission(),
-                Some(crate::machine::Admission::Accepted { .. })
-            ) =>
-        {
-            ("superseded", "原接续已受理，随后被新输入取代")
-        }
-        State::Superseded if attempt.evidence_cursor.is_some() => {
-            ("superseded", "原接续结果未确认，已由后续回合取代")
-        }
-        State::Superseded => ("superseded", "发送前发现原回合已有新输入"),
-        State::Cancelled => ("skipped", "已取消接续"),
-        State::Blocked => ("blocked", "接续条件未满足"),
-    };
+    let (legacy_state, reason) = attempt_status(attempt);
     let cut = &attempt.action().cut;
     let route = match cut.target.host {
         Host::ChatGptDesktop => "desktop",
@@ -147,12 +123,10 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
         ("revision", Json::from(&attempt.request().operation)),
         ("state", Json::from(legacy_state)),
         ("continuation_state", Json::from(state.name())),
-        (
-            "unresolved",
-            Json::Bool(matches!(state, State::Dispatching | State::Reconciling)),
-        ),
+        ("unresolved", Json::Bool(legacy_state == "unresolved")),
         ("linked", attempt.successor().map_or(Json::Null, Json::from)),
-        ("note", Json::from(note)),
+        ("reason", Json::from(reason)),
+        ("note", Json::from(outcome(legacy_state, reason).1)),
         ("updated_at", Json::Int(attempt.updated_at())),
     ]);
     if attempt.desktop_later() {
@@ -168,22 +142,52 @@ pub fn attempt_row(attempt: &crate::machine::Attempt) -> Json {
     row
 }
 
-fn status_label(state: &str, retry: bool) -> &'static str {
+/// Group counter, detail and badge share one interpretation of historical rows.
+pub fn outcome(state: &str, reason: &str) -> (&'static str, &'static str, &'static str) {
     match state {
-        "done" => "已接续",
-        "failed" => "需查看",
-        "unresolved" => "待核实",
-        "superseded" => "已取代",
-        "delegated" => "已交 Orca",
-        "skipped" => "已跳过",
-        "blocked" if retry => "待处理",
-        "blocked" => "未发送",
-        "queued" | "waiting" => "等待中",
-        "sent" => "已受理",
-        "sending" => "发送中",
-        "acting" => "接续中",
-        _ => "处理中",
+        "done" => ("done", "已接续", "已完成"),
+        "queued" | "sending" | "sent" | "waiting" | "acting" | "awaiting_start" | "resuming" => {
+            ("waiting", "接续中", "进行中")
+        }
+        "delegated" => ("delegated", DELEGATED_NOTE, "已转交"),
+        "superseded" => ("superseded", "对话已继续", "已跳过"),
+        "unresolved" | "uncertain" => ("unresolved", "结果未知", "待查看"),
+        "expired" => ("failed", "等待超时", "未接续"),
+        _ => match reason {
+            "expired" | "desktop_read_timeout" => ("failed", "等待超时", "未接续"),
+            "desktop_not_restarted" | "desktop_not_ready" | "desktop_bridge_unavailable" => {
+                ("failed", "桌面未就绪", "未接续")
+            }
+            "orca_owner" | "owned_by_orca_native" => ("delegated", DELEGATED_NOTE, "已转交"),
+            "switch_mismatch" | "origin_changed" => ("skipped", "已切新账号", "已跳过"),
+            "turn_changed"
+            | "rollout_changed"
+            | "bridge_turn_changed"
+            | "successor_conflict"
+            | "changed_before_stop"
+            | "turn_inactive"
+            | "orca_new_input"
+            | "orca_turn_not_latest" => ("skipped", "对话已继续", "已跳过"),
+            "orca_dispatch_ended" => ("skipped", "子任务已结束", "已跳过"),
+            "user_stop" | "orca_cancelled" => ("skipped", "未发送", "已跳过"),
+            _ if state == "failed" => ("failed", "接续失败", "未接续"),
+            _ if state == "blocked" => ("blocked", note(reason).unwrap_or("未发送"), "未接续"),
+            _ => ("skipped", "未发送", "已跳过"),
+        },
     }
+}
+
+pub fn row_outcome(row: &Json) -> (&'static str, &'static str, &'static str) {
+    let state = row.str_at("state").unwrap_or("");
+    if legacy_native(row) {
+        return outcome("delegated", "");
+    }
+    if matches!(state, "blocked" | "failed") && row.bool_at("unresolved") == Some(true)
+        || state == "done" && route_of(row) == Some("orca") && truthy_str(row, "linked").is_none()
+    {
+        return outcome("unresolved", "");
+    }
+    outcome(state, row.str_at("reason").unwrap_or(""))
 }
 
 pub fn display_item(
@@ -201,7 +205,14 @@ pub fn display_item(
     } else {
         Json::from(thread)
     };
+    let unconfirmed = uncertain && state == "done" && truthy_str(row, "linked").is_none();
+    let (counter, detail, badge) = if unconfirmed {
+        outcome("unresolved", "")
+    } else {
+        row_outcome(row)
+    };
     let retry = if state == "blocked"
+        && matches!(counter, "blocked" | "unresolved")
         && (row.get("target").is_some_and(Json::truthy)
             || row.get("retry_source").is_some_and(Json::truthy))
         && !sub
@@ -221,27 +232,19 @@ pub fn display_item(
     } else {
         Json::Null
     };
-    let reason = reason_code(row.get("reason"));
-    let detail = if state == "delegated" {
-        DELEGATED_NOTE
-    } else if state == "skipped" && reason != "unknown" {
-        note(&reason).or_else(|| row.str_at("note")).unwrap_or("")
+    let reason = if counter == "delegated" {
+        crate::model::DELEGATED_REASON.to_owned()
     } else {
-        row.str_at("note")
-            .filter(|note| !note.is_empty())
-            .or_else(|| (reason != "unknown").then(|| note(&reason)).flatten())
-            .unwrap_or("")
+        reason_code(row.get("reason"))
     };
+    let state = if counter == "waiting" { state } else { counter };
     let mut item = Json::object([
         ("thread_id", Json::from(thread)),
         ("turn_id", row.get("turn_id").cloned().unwrap_or(Json::Null)),
         ("route", route.map(Json::from).unwrap_or(Json::Null)),
         ("revision", Json::from(row.str_at("revision").unwrap_or(""))),
         ("state", Json::from(state)),
-        (
-            "status_label",
-            Json::from(status_label(state, retry.truthy())),
-        ),
+        ("status_label", badge.into()),
         ("reason", Json::from(reason)),
         ("note", Json::from(detail)),
         (
@@ -276,7 +279,6 @@ pub fn display_item(
     }
     if let Some(closed) = row.int_at("closed_at") {
         item.set("closed_at", Json::Int(closed));
-        item.set("status_label", "已结案".into());
         if let Some(at) = row.int_at("accepted_at") {
             item.set("accepted_at", Json::Int(at));
         }
@@ -286,16 +288,8 @@ pub fn display_item(
     }
     if uncertain {
         item.set("account_unverified", Json::Bool(true));
-        if state == "done" {
-            if row.get("linked").is_some_and(Json::truthy) {
-                item.set("note", Json::from("原线程已启动，账号未核实"));
-            } else {
-                item.set("start_unverified", Json::Bool(true));
-                item.set("note", Json::from("原线程启动情况及账号未核实"));
-            }
-        } else if state == "failed" {
-            let current = item.string_or("note", "");
-            item.set("note", Json::from(format!("{current}，账号未核实")));
+        if unconfirmed {
+            item.set("start_unverified", true.into());
         }
     }
     item
@@ -334,20 +328,7 @@ pub fn build_groups(
     });
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Json> = HashMap::new();
-    for original in sorted {
-        let owned;
-        let row = if legacy_native(original) {
-            owned = {
-                let mut clone = original.clone();
-                clone.set("state", Json::from("delegated"));
-                clone.set("reason", Json::from("owned_by_orca_native"));
-                clone.set("note", Json::from(DELEGATED_NOTE));
-                clone
-            };
-            &owned
-        } else {
-            original
-        };
+    for row in sorted {
         let revision = row.str_at("revision").unwrap_or("");
         let key = truthy_str(row, "operation_id")
             .map(str::to_owned)
@@ -390,12 +371,7 @@ pub fn build_groups(
         let group = grouped.get_mut(&key).expect("inserted group");
         let total = group.int_at("total").unwrap_or(0) + 1;
         group.set("total", Json::Int(total));
-        let state = row.str_at("state").unwrap_or("");
-        let counter = if ACTIVE.contains(&state) {
-            "waiting"
-        } else {
-            state
-        };
+        let counter = row_outcome(row).0;
         if let Some(value) = group.int_at(counter) {
             group.set(counter, Json::Int(value + 1));
         }

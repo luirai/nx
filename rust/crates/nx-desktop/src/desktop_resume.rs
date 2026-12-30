@@ -324,7 +324,7 @@ fn same_target(home: &Path, id: &str, row: &Json) -> bool {
 
 fn resume_text<'a>(row: &Json, configured: &'a str) -> &'a str {
     if row.str_at("desktop_goal").is_some() && configured.trim() == "继续" {
-        "继续当前会话中未完成的目标，沿用已有进度和约束。"
+        "继续完成当前目标。"
     } else {
         configured
     }
@@ -1354,6 +1354,8 @@ pub(crate) fn bind(
 }
 
 trait Bridge {
+    fn generation(&self) -> String;
+    fn mode(&self) -> Result<SendMode, Outcome>;
     fn set_deadline(&mut self, _until: std::time::Instant) {}
     fn failure(&self) -> &'static str {
         "response_shape"
@@ -1441,7 +1443,7 @@ pub(crate) fn shadow_probe(
     caller: Option<&str>,
     cut: &nx_continuation::machine::Cut,
 ) -> nx_continuation::machine::ChannelCapability {
-    let Ok(mut pipe) = windows::Pipe::discover(
+    let Ok(pipe) = windows::Pipe::discover(
         commit,
         bridge_deadline(),
         None,
@@ -1456,17 +1458,8 @@ pub(crate) fn shadow_probe(
         return Default::default();
     };
     let (command, parameters) = bridge_capability(pipe.catalog());
-    let reachable = caller
-        .filter(|id| valid_thread_id(id) && *id != cut.target.provider_thread)
-        .is_some_and(|id| {
-            verify_state(
-                &mut pipe,
-                id,
-                &cut.target.provider_thread,
-                &cut.old_turn,
-                Check::Quota,
-            )
-        });
+    let reachable =
+        caller.is_some_and(|id| valid_thread_id(id) && id != cut.target.provider_thread);
     nx_continuation::machine::ChannelCapability {
         command,
         parameters,
@@ -1565,15 +1558,45 @@ enum Check {
     Restart,
     Quota,
 }
+#[cfg(test)]
 fn verify_state(pipe: &mut dyn Bridge, source: &str, id: &str, turn: &str, check: Check) -> bool {
     check_state(pipe, source, id, turn, check).is_ok()
 }
 fn bridge_error(reason: &'static str) -> Outcome {
     match reason {
         "turn_inactive" => skip("bridge_turn_changed"),
-        "cancelled" => skip(reason),
+        "cancelled" | "desktop_not_ready" => skip(reason),
         _ => wait(reason),
     }
+}
+
+fn select_target<B: Bridge>(
+    pipes: &mut [B],
+    source: &str,
+    id: &str,
+    turn: &str,
+    check: Check,
+    until: Instant,
+) -> Result<usize, &'static str> {
+    let mut found = None;
+    let mut reason = "zero_candidates";
+    for (index, pipe) in pipes.iter_mut().enumerate() {
+        pipe.set_deadline(until.min(Instant::now() + Duration::from_millis(500)));
+        match check_state(pipe, source, id, turn, check) {
+            Ok(()) if found.is_some() => return Err("ambiguous_writer"),
+            Ok(()) => found = Some(index),
+            // A live local target vetoes a stale reply from another pipe.
+            Err("turn_inactive") if !matches!(check, Check::Running) => {
+                return Err("turn_inactive")
+            }
+            Err(code) if reason != "desktop_not_ready" => reason = code,
+            Err(_) => {}
+        }
+        if Instant::now() >= until {
+            return Err("timeout");
+        }
+    }
+    found.ok_or(reason)
 }
 
 fn check_state(
@@ -1597,46 +1620,40 @@ fn check_state(
     )
     .ok_or_else(|| pipe.failure())?;
     let thread = doc.get("thread").ok_or("response_shape")?;
-    let Some([last]) = doc.get("turns").and_then(Json::as_array) else {
-        return Err("response_shape");
-    };
-    let state = thread.get("status").and_then(|s| s.str_at("type"));
-    if state.is_none()
-        || thread.str_at("id").is_none()
-        || thread.str_at("kind").is_none()
-        || last.str_at("id").is_none()
-        || last.str_at("status").is_none()
+    let state = thread
+        .get("status")
+        .and_then(|s| s.str_at("type"))
+        .ok_or("response_shape")?;
+    if thread.str_at("id").ok_or("response_shape")? != id
+        || thread.str_at("kind").ok_or("response_shape")? != "codex"
         || thread
             .get("hostId")
-            .is_some_and(|host| host.as_str().is_none())
-    {
-        return Err("response_shape");
-    }
-    if thread.str_at("id") != Some(id)
-        || thread.str_at("kind") != Some("codex")
-        || thread.str_at("hostId").is_some_and(|host| host != "local")
+            .is_some_and(|host| host.as_str() != Some("local"))
     {
         return Err("target_mismatch");
     }
-    if matches!(check, Check::Quota)
-        && state == Some("notLoaded")
-        && last.str_at("id") == Some(turn)
-    {
-        return Err("thread_not_loaded");
-    }
-    let idle = matches!(state, Some("idle" | "notLoaded"));
+    let incomplete = if state == "notLoaded" {
+        "desktop_not_ready"
+    } else {
+        "response_shape"
+    };
+    let Some([last]) = doc.get("turns").and_then(Json::as_array) else {
+        return Err(incomplete);
+    };
+    let last_id = last.str_at("id").ok_or(incomplete)?;
+    let status = last.str_at("status").ok_or(incomplete)?;
+    // Desktop 26.1218.14179: send_message_to_thread calls sendFollowUpMessage,
+    // which awaits resumeConversation before starting the turn.
+    // An unloaded local thread still reports the exact last turn and flags.
+    let idle = matches!(state, "idle" | "notLoaded");
     (thread
         .get_path(&["status", "activeFlags"])
         .is_none_or(|flags| flags.as_array().is_some_and(|a| a.is_empty()))
-        && last.str_at("id") == Some(turn)
+        && last_id == turn
         && match check {
-            Check::Running => {
-                state == Some("active") && last.str_at("status") == Some("inProgress")
-            }
-            Check::Quota => idle && last.str_at("status") == Some("failed"),
-            Check::Restart => {
-                idle && matches!(last.str_at("status"), Some("interrupted" | "inProgress"))
-            }
+            Check::Running => state == "active" && status == "inProgress",
+            Check::Quota => idle && status == "failed",
+            Check::Restart => idle && matches!(status, "interrupted" | "inProgress"),
         })
     .then_some(())
     .ok_or("turn_inactive")
@@ -1671,427 +1688,8 @@ fn send(
         .then(|| next.to_owned())
 }
 
-/// Durable checkpoint for the input log before the bridge could send.
-struct DesktopCursor<'a> {
-    ordinal: i64,
-    offset: u64,
-    message_sha: &'a str,
-    source_sha: Option<&'a str>,
-}
-
 fn digest(value: &str) -> Option<&str> {
     (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
-}
-
-// Decode only character data. Tags, attributes, comments and nested markup
-// cannot supply evidence, even if they contain an otherwise valid envelope.
-fn delegation(output: &str) -> Option<(&str, String)> {
-    let body = output
-        .trim()
-        .strip_prefix("<codex_delegation>")?
-        .strip_suffix("</codex_delegation>")?
-        .trim();
-    let (source, rest) = body
-        .strip_prefix("<source_thread_id>")?
-        .split_once("</source_thread_id>")?;
-    if !valid_thread_id(source) {
-        return None;
-    }
-    let text = rest
-        .trim()
-        .strip_prefix("<input>")?
-        .strip_suffix("</input>")?;
-    if text.contains('<') {
-        return None;
-    }
-    let mut parts = text.split('&');
-    let mut input = parts.next()?.to_owned();
-    for part in parts {
-        let (entity, tail) = part.split_once(';')?;
-        input.push(match entity {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "apos" => '\'',
-            "quot" => '"',
-            _ if entity.starts_with("#x") => {
-                char::from_u32(u32::from_str_radix(&entity[2..], 16).ok()?)?
-            }
-            _ => char::from_u32(entity.strip_prefix('#')?.parse().ok()?)?,
-        });
-        input.push_str(tail);
-    }
-    Some((source, input))
-}
-
-// Keep only the identity and content digests until the corresponding
-// item_completed event. An echo is never a second source of admission.
-struct DelegatedOutput {
-    output: String,
-    source: String,
-    call: Option<String>,
-    item: Option<String>,
-    echoed: bool,
-}
-
-fn output_id(doc: &Json, keys: &[&str]) -> Result<Option<String>, Outcome> {
-    let mut result = None;
-    for value in keys.iter().filter_map(|key| doc.get(key)) {
-        let id = value
-            .as_str()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or(skip("echo_id_mismatch"))?;
-        let digest = message_sha(id);
-        if result.as_ref().is_some_and(|r| r != &digest) {
-            return Err(skip("echo_id_mismatch"));
-        }
-        result = Some(digest);
-    }
-    Ok(result)
-}
-
-impl DelegatedOutput {
-    fn check_fields(&self, doc: &Json, turn: &str) -> Result<(), Outcome> {
-        if doc.contains_key("role") {
-            return Err(skip("invalid_delegation_role"));
-        }
-        if doc
-            .get("namespace")
-            .is_some_and(|v| v.as_str() != Some("codex_app"))
-            || doc
-                .get("name")
-                .is_some_and(|v| v.as_str() != Some("send_message_to_thread"))
-        {
-            return Err(skip("invalid_tool"));
-        }
-        if ["turn_id", "turnId"]
-            .iter()
-            .filter_map(|k| doc.get(k))
-            .any(|v| v.as_str() != Some(turn))
-        {
-            return Err(skip("echo_id_mismatch"));
-        }
-        if output_id(doc, &["source_thread_id", "sourceThreadId"])?
-            .is_some_and(|s| s != self.source)
-        {
-            return Err(skip("source_mismatch"));
-        }
-        Ok(())
-    }
-
-    fn check_echo(&mut self, payload: &Json, item: &Json, turn: &str) -> Result<(), Outcome> {
-        if self.echoed {
-            return Err(skip("duplicate_output"));
-        }
-        for doc in [payload, item] {
-            self.check_fields(doc, turn)?;
-            if let Some(meta) = doc.get("internal_chat_message_metadata_passthrough") {
-                self.check_fields(meta, turn)?
-            }
-        }
-        if output_id(item, &["call_id", "callId"])? != self.call
-            || output_id(item, &["id", "item_id", "itemId"])? != self.item
-            || output_id(payload, &["call_id", "callId"])?
-                .is_some_and(|id| Some(&id) != self.call.as_ref())
-        {
-            return Err(skip("echo_id_mismatch"));
-        }
-        if !item
-            .str_at("output")
-            .is_some_and(|s| message_sha(s) == self.output)
-        {
-            return Err(skip("echo_output_mismatch"));
-        }
-        self.echoed = true;
-        Ok(())
-    }
-}
-
-impl<'a> DesktopCursor<'a> {
-    fn parse(value: &'a str) -> Option<Self> {
-        let (fields, versioned) = value
-            .strip_prefix("v2:")
-            .map_or((value, false), |s| (s, true));
-        let mut fields = fields.split(':');
-        let ordinal = fields.next()?.parse().ok()?;
-        let offset = fields.next()?.parse().ok()?;
-        let message_sha = digest(fields.next()?)?;
-        let source_sha = if versioned {
-            Some(digest(fields.next()?)?)
-        } else {
-            None
-        };
-        if fields.next().is_some() || ordinal < 0 || offset == 0 {
-            return None;
-        }
-        Some(Self {
-            ordinal,
-            offset,
-            message_sha,
-            source_sha,
-        })
-    }
-
-    #[cfg(test)]
-    fn input(&self, path: &Path, turn: &str) -> Option<bool> {
-        self.inspect_receipt(path, turn, &mut wait("input_unverified"), false)
-    }
-
-    fn inspect_receipt(
-        &self,
-        path: &Path,
-        turn: &str,
-        reason: &mut Outcome,
-        require_delegation: bool,
-    ) -> Option<bool> {
-        let mut file = File::open(path).ok()?;
-        let before = file.metadata().ok()?;
-        let delta = before.len().checked_sub(self.offset)?;
-        if !rollout_boundary(&mut file, self.offset) {
-            return None;
-        }
-        let mut reader = BufReader::new((&mut file).take(delta));
-        let result = self.scan(&mut reader, turn, reason, require_delegation)?;
-        if reader.get_ref().limit() != 0 || !reader.buffer().is_empty() {
-            return None;
-        }
-        drop(reader);
-        let after = std::fs::metadata(path).ok()?;
-        if before.len() != after.len()
-            || before.modified().ok()? != after.modified().ok()?
-            || !rollout_boundary(&mut file, self.offset)
-            || !rollout_boundary(&mut file, after.len())
-        {
-            return None;
-        }
-        Some(result)
-    }
-
-    // Some(false) is reserved for positive evidence of another submission.
-    // Scan through the final newline before adopting either conclusion.
-    #[cfg(test)]
-    fn exclusive_input(&self, input: impl BufRead, turn: &str) -> Option<bool> {
-        self.scan(input, turn, &mut wait("input_unverified"), false)
-    }
-
-    fn scan(
-        &self,
-        mut input: impl BufRead,
-        turn: &str,
-        reason: &mut Outcome,
-        require_delegation: bool,
-    ) -> Option<bool> {
-        let mut started = false;
-        let mut task_started = false;
-        let mut submitted = false;
-        let mut delegated: Option<DelegatedOutput> = None;
-        let mut ordinary_call = false;
-        let mut user_event = false;
-        let mut user_item = false;
-        let mut competing = false;
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if input
-                .by_ref()
-                .take(64 * 1024 * 1024)
-                .read_until(b'\n', &mut line)
-                .ok()?
-                == 0
-            {
-                break;
-            }
-            if line.pop() != Some(b'\n') {
-                return None;
-            }
-            let record = nx_vault::json::parse_unique_keys(&line).ok()?;
-            let payload = record.get("payload")?;
-            match record.str_at("type")? {
-                "event_msg"
-                    if matches!(
-                        payload.str_at("type"),
-                        Some("task_started" | "turn_started")
-                    ) =>
-                {
-                    let id = payload.str_at("turn_id")?;
-                    if !valid_thread_id(id) {
-                        return None;
-                    }
-                    if id != turn {
-                        competing = true;
-                    } else if started {
-                        return None;
-                    } else {
-                        started = true;
-                        task_started = payload.str_at("type") == Some("task_started");
-                    }
-                }
-                "event_msg"
-                    if payload.str_at("type") == Some("item_completed")
-                        && payload.get("item").and_then(|i| i.str_at("type"))
-                            == Some("FunctionCallOutput") =>
-                {
-                    let item = payload.get("item")?;
-                    let envelope = item
-                        .str_at("output")
-                        .is_some_and(|s| s.contains("<codex_delegation"));
-                    match delegated.as_mut() {
-                        Some(d) if !d.echoed || envelope => {
-                            if let Err(outcome) = d.check_echo(payload, item, turn) {
-                                *reason = outcome;
-                                return None;
-                            }
-                        }
-                        None if envelope => {
-                            *reason = skip("orphan_echo");
-                            return None;
-                        }
-                        _ => {}
-                    }
-                }
-                "response_item"
-                    if payload.str_at("type") == Some("function_call_output")
-                        && payload.contains_key("role")
-                        && payload
-                            .str_at("output")
-                            .is_some_and(|s| s.contains("<codex_delegation")) =>
-                {
-                    *reason = skip("invalid_delegation_role");
-                    return None;
-                }
-                "event_msg"
-                    if payload.str_at("type") == Some("item_completed")
-                        && payload.get("item").and_then(|item| item.str_at("type"))
-                            == Some("UserMessage") =>
-                {
-                    competing |= user_item
-                        || !started
-                        || payload.str_at("turn_id").is_some_and(|t| t != turn);
-                    user_item = true;
-                }
-                "event_msg" if payload.str_at("type") == Some("user_message") => {
-                    // A user.text response can have one matching event echo. A
-                    // delegation is a tool output and cannot own a user event.
-                    competing |= user_event
-                        || !started
-                        || payload
-                            .str_at("message")
-                            .is_none_or(|text| message_sha(text) != self.message_sha)
-                        || payload
-                            .get("turn_id")
-                            .is_some_and(|id| id.as_str() != Some(turn));
-                    user_event = true;
-                }
-                "response_item" if payload.str_at("type") == Some("function_call") => {
-                    let id = payload.str_at("call_id")?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    // A normal tool call cannot authenticate a delegation,
-                    // even with another id. Only a completed id-less handoff
-                    // can be followed by the new turn's own tool activity.
-                    ordinary_call |= !delegated
-                        .as_ref()
-                        .is_some_and(|d| d.echoed && d.call.is_none());
-                }
-                "response_item" if payload.str_at("role") == Some("user") => {
-                    if payload.str_at("type").is_some_and(|kind| kind != "message") {
-                        return None;
-                    }
-                    let meta = payload.get("internal_chat_message_metadata_passthrough")?;
-                    let kinds = meta.get("content_item_kinds")?.as_array()?;
-                    if !kinds.is_empty()
-                        && kinds.iter().all(|kind| {
-                            matches!(
-                                kind.as_str(),
-                                Some("agents_md.instructions" | "environments.environment_context")
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    let [kind] = kinds else {
-                        return None;
-                    };
-                    let [item] = payload.get("content")?.as_array()? else {
-                        return None;
-                    };
-                    if kind.as_str() != Some("user.text")
-                        || item.str_at("type") != Some("input_text")
-                    {
-                        return None;
-                    }
-                    let id = meta.str_at("turn_id")?;
-                    if !valid_thread_id(id) {
-                        return None;
-                    }
-                    if !started && !competing {
-                        return None;
-                    }
-                    competing |= submitted
-                        || id != turn
-                        || message_sha(item.str_at("text")?) != self.message_sha;
-                    submitted = true;
-                }
-                "response_item" if payload.str_at("type") == Some("function_call_output") => {
-                    let Some(output) = payload.str_at("output") else {
-                        continue;
-                    };
-                    if !output.contains("<codex_delegation") {
-                        continue;
-                    }
-                    if delegated.is_some() {
-                        *reason = skip("duplicate_output");
-                        return None;
-                    }
-                    let (source, message) = delegation(output)?;
-                    let meta = payload.get("internal_chat_message_metadata_passthrough")?;
-                    if message_sha(source) != self.source_sha? {
-                        *reason = skip("source_mismatch");
-                        return None;
-                    }
-                    if !task_started
-                        || meta.str_at("turn_id")? != turn
-                        || message_sha(&message) != self.message_sha
-                    {
-                        return None;
-                    }
-                    let identity = || -> Result<DelegatedOutput, Outcome> {
-                        let d = DelegatedOutput {
-                            output: message_sha(output),
-                            source: message_sha(source),
-                            call: output_id(payload, &["call_id", "callId"])?,
-                            item: output_id(payload, &["id", "item_id", "itemId"])?,
-                            echoed: false,
-                        };
-                        d.check_fields(payload, turn)?;
-                        d.check_fields(meta, turn)?;
-                        Ok(d)
-                    };
-                    delegated = match identity() {
-                        Ok(d) => Some(d),
-                        Err(outcome) => {
-                            *reason = outcome;
-                            return None;
-                        }
-                    };
-                    competing |= submitted;
-                    submitted = true;
-                }
-                _ => {}
-            }
-        }
-        let unpaired_event = (user_item || user_event) && (delegated.is_some() || !submitted);
-        if unpaired_event || (competing && submitted) {
-            Some(false)
-        } else if delegated.is_some() && ordinary_call {
-            // Check after scanning both orders of the call/output pair.
-            *reason = skip("ordinary_tool_call");
-            None
-        } else {
-            (submitted && (!require_delegation || delegated.is_some())).then_some(true)
-        }
-    }
 }
 
 fn message_sha(message: &str) -> String {
@@ -2325,42 +1923,33 @@ impl Review<'_> {
     }
 
     #[cfg(windows)]
-    fn connect<B: Bridge>(
+    fn discover<B>(
         &self,
-        ledger: &mut ContinuationStore,
         row: &Json,
         now: i64,
-        discover: impl FnOnce(Instant) -> Result<(B, String), &'static str>,
-    ) -> Outcome {
+        discover: impl FnOnce(Instant) -> Result<B, &'static str>,
+    ) -> Result<B, Outcome> {
         let started = Instant::now();
-        let until = match self.deadline() {
-            Ok(t) => t,
-            Err(e) => return e,
-        };
-        match discover(until) {
-            Ok((mut pipe, runtime)) => {
-                self.trace(
-                    row,
-                    now,
-                    &runtime,
-                    "desktop_discovery",
-                    started,
-                    until,
-                    "ok",
-                );
-                self.dispatch(ledger, row, &mut pipe, &runtime, now)
-            }
-            Err(reason) => {
-                self.trace(row, now, "", "desktop_discovery", started, until, reason);
-                SwitchTiming::pipe_delay(
-                    self.store.data_dir(),
-                    reason,
-                    started,
-                    self.fact.commit_fence,
-                );
-                bridge_error(reason)
-            }
-        }
+        let until = self.deadline()?;
+        let result = discover(until);
+        self.trace(
+            row,
+            now,
+            "",
+            "desktop_discovery",
+            started,
+            until,
+            result.as_ref().err().copied().unwrap_or("ok"),
+        );
+        result.map_err(|reason| {
+            SwitchTiming::pipe_delay(
+                self.store.data_dir(),
+                reason,
+                started,
+                self.fact.commit_fence,
+            );
+            bridge_error(reason)
+        })
     }
 
     fn retry(&self, ledger: &ContinuationStore, row: &Json) -> Option<Attempt> {
@@ -2385,11 +1974,10 @@ impl Review<'_> {
         &self,
         ledger: &mut ContinuationStore,
         row: &Json,
-        pipe: &mut dyn Bridge,
-        runtime: &str,
+        pipes: &mut [impl Bridge],
         now: i64,
     ) -> Outcome {
-        match self.try_dispatch(ledger, row, pipe, runtime, now) {
+        match self.try_dispatch(ledger, row, pipes, now) {
             Ok(State::Finished) => ("consumed", "accepted"),
             Ok(State::Cancelled) => ("consumed", "admission_unknown"),
             Ok(_) => wait("admission_unknown"),
@@ -2401,8 +1989,7 @@ impl Review<'_> {
         &self,
         ledger: &mut ContinuationStore,
         row: &Json,
-        pipe: &mut dyn Bridge,
-        runtime: &str,
+        pipes: &mut [impl Bridge],
         now: i64,
     ) -> Result<State, Outcome> {
         let Self {
@@ -2435,14 +2022,6 @@ impl Review<'_> {
         } else if occupied(ledger, row) {
             return Err(("consumed", "turn_claimed"));
         }
-        pipe.set_deadline(self.deadline()?);
-        let catalog = pipe
-            .request(
-                "tools/list",
-                Json::object([("threadStartKind", "all".into())]),
-            )
-            .ok_or_else(|| wait(pipe.failure()))?;
-        let mode = send_mode(&catalog)?;
         let source = caller(home, settings, id, ledger).ok_or(wait("caller_unavailable"))?;
         let message = resume_text(
             row,
@@ -2525,6 +2104,28 @@ impl Review<'_> {
         };
         // Only the journal owner needs the account locks at the final check.
         verify()?;
+        let check = if interrupted {
+            Check::Restart
+        } else {
+            Check::Quota
+        };
+        let until = self.deadline()?;
+        let started = Instant::now();
+        let checked = self.clock.monotonic_ms();
+        let selected = select_target(pipes, &source, id, turn, check, until);
+        let runtime = selected.map(|i| pipes[i].generation()).unwrap_or_default();
+        let runtime = runtime.as_str();
+        self.trace(
+            row,
+            now,
+            runtime,
+            "desktop_read",
+            started,
+            until,
+            selected.err().unwrap_or("ok"),
+        );
+        let pipe = &mut pipes[selected.map_err(bridge_error)?];
+        let mode = pipe.mode()?;
         let pending = ledger
             .transaction(now as f64, |l| {
                 if l.data.get_path(&["work", id]) != Some(row) {
@@ -2575,30 +2176,27 @@ impl Review<'_> {
             if !live(clock()) {
                 return Err(skip("expired"));
             }
-            // Discovery already checked this exact target. Re-read once after fsync.
-            let started = Instant::now();
-            let until = self.deadline()?;
-            pipe.set_deadline(until);
-            let check = if interrupted {
-                Check::Restart
-            } else {
-                Check::Quota
-            };
-            let result = check_state(pipe, &source, id, turn, check);
-            self.trace(
-                row,
-                now,
-                runtime,
-                "desktop_read_final",
-                started,
-                until,
-                result.err().unwrap_or("ok"),
-            );
-            result.map_err(|reason| match reason {
-                "timeout" => wait("desktop_read_timeout"),
-                "turn_inactive" => skip("bridge_turn_changed"),
-                _ => skip(reason),
-            })?;
+            // A stalled journal write can outlive the target probe's freshness budget.
+            if self.clock.monotonic_ms().saturating_sub(checked) >= 500 {
+                let started = Instant::now();
+                let until = self.deadline()?;
+                pipe.set_deadline(until);
+                let result = check_state(pipe, &source, id, turn, check);
+                self.trace(
+                    row,
+                    now,
+                    runtime,
+                    "desktop_read_refresh",
+                    started,
+                    until,
+                    result.err().unwrap_or("ok"),
+                );
+                result.map_err(|reason| match reason {
+                    "timeout" => wait("desktop_read_timeout"),
+                    "turn_inactive" => skip("bridge_turn_changed"),
+                    _ => skip(reason),
+                })?;
+            }
             let _account = nx_vault::exclusive_store_lock(store.snapshots_dir())
                 .map_err(|_| skip("store_lock"))?;
             let _settings = nx_vault::exclusive_file_lock(
@@ -2753,7 +2351,7 @@ fn uncertain() -> Json {
         ("reason", Json::from("action_outcome_unknown")),
         ("pending_receipt", Json::Bool(false)),
         ("unresolved", Json::Bool(true)),
-        ("note", Json::from("请核对原线程，接续结果未确认")),
+        ("note", Json::from("结果未知")),
     ])
 }
 
@@ -2804,52 +2402,26 @@ pub(crate) fn poll(
     settings: &Json,
     cancelled: &AtomicBool,
 ) -> i64 {
-    poll_with(
+    poll_bridges(
         store,
         reader,
         settings,
         cancelled,
         &crate::ports::SystemClock,
-        |ctx, ledger, row, now| {
-            let Some(id) = row.str_at("thread_id") else {
-                return skip("invalid_thread");
-            };
-            let Some(source) = caller(store.codex_home(), settings, id, ledger) else {
-                return wait("caller_unavailable");
-            };
-            ctx.connect(ledger, row, now, |until| {
-                let pipe = windows::Pipe::discover(
-                    ctx.fact.commit_fence,
-                    until,
-                    None,
-                    Some(cancelled),
-                    windows::Probe::Target {
-                        source: &source,
-                        thread: id,
-                        turn: row.str_at("turn_id").ok_or("invalid_turn")?,
-                        check: if row.str_at("failure_kind") == Some(INTERRUPTED) {
-                            Check::Restart
-                        } else {
-                            Check::Quota
-                        },
-                    },
-                )?;
-                let generation = pipe.generation();
-                Ok((pipe, generation))
-            })
-        },
+        |commit, until| windows::Pipe::catalogs(commit, until, cancelled),
     )
 }
 
 #[cfg(windows)]
-fn poll_with(
+fn poll_bridges<B: Bridge>(
     store: &Store,
     reader: &OrcaRead,
     settings: &Json,
     cancelled: &AtomicBool,
     clock: &dyn crate::ports::Clock,
-    mut dispatch: impl FnMut(&Review<'_>, &mut ContinuationStore, &Json, i64) -> Outcome,
+    mut discover: impl FnMut(i64, Instant) -> Result<Vec<B>, &'static str>,
 ) -> i64 {
+    let mut round = None;
     let now = clock.now_unix();
     let Ok(mut ledger) = ContinuationStore::open(store.data_dir(), now as f64) else {
         return 0;
@@ -2945,15 +2517,7 @@ fn poll_with(
                 "switch_mismatch"
             }));
             if row.str_at("desktop_switch") != Some(&fact.operation_id) && !ledger.consumed(&row) {
-                update(
-                    &mut ledger,
-                    &row,
-                    Json::object([
-                        ("state", Json::from("retired")),
-                        ("note", Json::from("账号再次变化，未发送")),
-                    ]),
-                    now,
-                );
+                update(&mut ledger, &row, exec::retired("switch_mismatch"), now);
             }
             continue;
         }
@@ -2974,7 +2538,7 @@ fn poll_with(
                         Json::object([
                             ("state", Json::from("done")),
                             ("linked", Json::from(next)),
-                            ("note", Json::from("已在桌面端接续")),
+                            ("note", Json::from("已接续")),
                         ]),
                         now,
                     );
@@ -3018,7 +2582,12 @@ fn poll_with(
                 Err(reason) => wait(reason),
             }
         } else {
-            dispatch(&ctx, &mut ledger, &row, now)
+            match round.get_or_insert_with(|| {
+                ctx.discover(&row, now, |until| discover(fact.commit_fence, until))
+            }) {
+                Ok(pipes) => ctx.dispatch(&mut ledger, &row, pipes, now),
+                Err(outcome) => *outcome,
+            }
         };
         record(outcome);
         if outcome.0 == "consumed" {
@@ -3031,24 +2600,7 @@ fn poll_with(
                 });
             }
             if !ledger.consumed(&row) {
-                let note = match outcome.1 {
-                    "expired" => "桌面接续等待超时，未发送",
-                    "turn_changed" | "rollout_changed" | "bridge_turn_changed" => {
-                        "原轮次已变化或有新输入，未发送"
-                    }
-                    "orca_owner" => "任务由 Orca 接管，未发送",
-                    _ => "当前轮次不再符合接续条件，未发送",
-                };
-                update(
-                    &mut ledger,
-                    &row,
-                    Json::object([
-                        ("state", "retired".into()),
-                        ("reason", outcome.1.into()),
-                        ("note", note.into()),
-                    ]),
-                    now,
-                );
+                update(&mut ledger, &row, exec::retired(outcome.1), now);
             }
             continue;
         }
@@ -3326,6 +2878,12 @@ pub(crate) mod tests {
 
     pub(super) struct Reply(pub(super) Option<Json>);
     impl Bridge for Reply {
+        fn mode(&self) -> Result<SendMode, Outcome> {
+            Err(skip("no_catalog"))
+        }
+        fn generation(&self) -> String {
+            "reply".into()
+        }
         fn request(&mut self, _: &str, _: Json) -> Option<Json> {
             let value = self.0.take()?;
             Some(Json::object([
@@ -3448,6 +3006,30 @@ pub(crate) mod tests {
             "other",
             "failed"
         ));
+        for (flags, status, allowed) in [
+            ("[]", "failed", true),
+            ("[]", "inProgress", false),
+            (r#"["waitingOnApproval"]"#, "failed", false),
+        ] {
+            let reply=Json::parse(&format!(r#"{{"thread":{{"id":"target","kind":"codex","status":{{"type":"notLoaded","activeFlags":{flags}}}}},"turns":[{{"id":"failed","status":"{status}"}}]}}"#)).unwrap();
+            assert_eq!(
+                verify(&mut Reply(Some(reply)), "source", "target", "failed"),
+                allowed
+            );
+        }
+        let unloaded = Json::parse(
+            r#"{"thread":{"id":"target","kind":"codex","status":{"type":"notLoaded"}},"turns":[]}"#,
+        )
+        .unwrap();
+        let error = check_state(
+            &mut Reply(Some(unloaded)),
+            "source",
+            "target",
+            "failed",
+            Check::Quota,
+        )
+        .unwrap_err();
+        assert_eq!(bridge_error(error), skip("desktop_not_ready"));
         let mut active = doc;
         active
             .get_mut("thread")
@@ -3747,13 +3329,13 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(
-                poll_with(
+                poll_bridges::<Reply>(
                     &store,
                     &reader,
                     &Json::Null,
                     &AtomicBool::new(false),
                     &crate::ports::FakeClock::new(base + at),
-                    |_, _, _, _| panic!("an admitted cut must not be dispatched twice")
+                    |_, _| panic!("an admitted cut must not be dispatched twice")
                 ),
                 0
             );
@@ -3771,177 +3353,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn large_stream_requires_stable_newline_and_scans_past_eight_mib() {
+    fn new_input_after_capture_blocks_send_even_if_it_looks_like_a_receipt() {
         use crate::continuation_exec::tests::Fixture;
         let f = Fixture::new(Host::ChatGptDesktop);
         let path = f.folder.join("rollout");
-        let source = &f.cut.target.provider_thread;
-        let turn = "cccccccc-1111-2222-3333-444444444444";
-        let expanded = resume_text(&Json::object([("desktop_goal", "goal".into())]), "继续");
-        let key = format!("v2:1:1:{}:{}", message_sha(expanded), message_sha(source));
-        let cursor = DesktopCursor::parse(&key).unwrap();
-        let start=format!("\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{turn}\"}}}}\n");
-        let mut bytes = start + &delegated(turn, source, expanded);
-        bytes += &format!(
-            "{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{}\"}}}}\n",
-            "x".repeat(8 * 1024 * 1024)
-        );
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(cursor.input(&path, turn), Some(true));
-        std::fs::write(&path, bytes.trim_end()).unwrap();
-        assert_eq!(cursor.input(&path, turn), None);
-        std::fs::write(&path, bytes + &delegated(turn, source, expanded)).unwrap();
-        assert_ne!(cursor.input(&path, turn), Some(true));
-    }
-    #[test]
-    fn delegation_requires_a_bound_source_and_one_exact_input() {
-        let source = "dddddddd-1111-2222-3333-444444444444";
-        let turn = "cccccccc-1111-2222-3333-444444444444";
-        let start=format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{turn}\"}}}}\n");
-        let encoded = "继续\n&amp;&lt;ok&gt;&quot;&apos;";
-        let message = message_sha("继续\n&<ok>\"'");
-        let key = format!("v2:2730:1:{message}:{}", message_sha(source));
-        let cursor = DesktopCursor::parse(&key).unwrap();
-        let output = delegated(turn, source, encoded);
-        let valid = start.clone() + &output;
-        assert_eq!(cursor.exclusive_input(valid.as_bytes(), turn), Some(true));
-        assert_eq!(
-            DesktopCursor::parse(&format!("2730:1:{message}"))
-                .unwrap()
-                .exclusive_input(valid.as_bytes(), turn),
-            None
-        );
-        for invalid in [
-            output.clone(), valid.trim_end().into(), valid.clone()+&output,start.clone()+&valid,
-            valid.replace("task_started","turn_started"),
-            start.clone()+&delegated(source,source,encoded),start.clone()+&delegated(turn,turn,encoded),
-            start.clone()+&delegated(turn,source,"继续"),
-            valid.replace("\"output\":","\"output\":\"other\",\"output\":"),
-            valid.replace("\"turn_id\":","\"turn_id\":\"bad\",\"turn_id\":"),
-            valid.replace("<input>","<input>x</input><input>"),
-            valid.replace("<source_thread_id>","<source_thread_id>x</source_thread_id><source_thread_id>"),
-            valid.replace("<input>","<input><input>"),
-            valid.replace("<codex_delegation>","tool <codex_delegation>"),
-            valid.replace("</codex_delegation>","</codex_delegation> text"),
-            valid.replace("codex_delegation","example"),
-            valid.clone()+&format!("{{\"type\":\"response_item\",\"payload\":{{\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"manual\"}}],\"internal_chat_message_metadata_passthrough\":{{\"turn_id\":\"{turn}\",\"content_item_kinds\":[\"user.text\"]}}}}}}\n"),
-        ] {assert_ne!(cursor.exclusive_input(invalid.as_bytes(),turn),Some(true));}
-    }
-
-    fn check_delegated_receipt(before: &str, fields: &str, after: &str, expected: Option<bool>) {
-        use crate::continuation_exec::tests::Fixture;
-        let fixture = Fixture::new(Host::ChatGptDesktop);
-        let mut ledger = fixture.open();
-        let reserved = fixture.reserve(&mut ledger).unwrap();
-        let source = "dddddddd-1111-2222-3333-444444444444";
+        let row = Json::object([
+            ("desktop_rollout", path.to_str().unwrap().into()),
+            ("desktop_failure_offset", 1.into()),
+        ]);
         let next = "cccccccc-1111-2222-3333-444444444444";
-        let mut bridge = Reply(Some(Json::object([
-            (
-                "threadId",
-                fixture.cut.target.provider_thread.as_str().into(),
-            ),
-            ("turnId", next.into()),
-        ])));
-        let receipt =
-            dispatch_reserved(&mut ledger, &reserved, &mut bridge, source, "continue", 12).unwrap();
-        let key = format!("v2:1:1:{}:{}", message_sha("continue"), message_sha(source));
-        let cursor = DesktopCursor::parse(&key).unwrap();
-        let output = delegated(next, source, "continue")
-            .replace("\"output\":", &format!("{fields}\"output\":"));
-        let rollout = format!(
-            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{next}\"}}}}\n{before}{output}{after}"
-        );
-        let input = cursor.exclusive_input(rollout.as_bytes(), next);
-        assert_eq!(input, expected);
-        let mut reopened = fixture.open();
-        let saved = reopened.attempt(&fixture.cut).unwrap();
-        assert_eq!(saved, &receipt);
-        assert_eq!(saved.state(), State::Finished);
-        assert!(fixture.reserve(&mut reopened).is_none());
-    }
-
-    #[test]
-    fn receipt_rejects_ordinary_function_output_even_with_exact_envelope() {
-        let call = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"call_id\":\"tool-1\"}}\n";
-        let fields = "\"call_id\":\"tool-1\",";
-        check_delegated_receipt(call, fields, "", None);
-        check_delegated_receipt("", fields, call, None);
-        check_delegated_receipt(call, "\"call_id\":\"other\",", "", None);
-    }
-
-    #[test]
-    fn receipt_rejects_contradictory_output_role() {
-        check_delegated_receipt("", "\"role\":\"assistant\",", "", None);
-    }
-
-    #[test]
-    fn receipt_rejects_manual_event_alongside_delegation() {
-        let manual = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"manual\"}}\n";
-        check_delegated_receipt("", "", manual, Some(false));
-        check_delegated_receipt(manual, "", "", Some(false));
-        check_delegated_receipt("", "", &manual.replace("manual", "continue"), Some(false));
-    }
-
-    #[test]
-    fn desktop_manual_input_racing_bridge_ack_never_confirms_start() {
-        use crate::continuation_exec::tests::Fixture;
-        let next = "cccccccc-1111-2222-3333-444444444444";
-        let human = "dddddddd-1111-2222-3333-444444444444";
-        let start_line = |turn: &str| {
-            format!(
-                r#"{{"type":"event_msg","payload":{{"type":"task_started","turn_id":"{turn}"}}}}"#
-            ) + "\n"
-        };
-        let input_line = |turn: &str, message: &str| {
-            format!(
-                r#"{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{message}"}}],"internal_chat_message_metadata_passthrough":{{"turn_id":"{turn}","content_item_kinds":["user.text"]}}}}}}"#
-            ) + "\n"
-        };
-        let expected_sha = message_sha("continue");
-        let cursor = DesktopCursor {
-            ordinal: 1,
-            offset: 1,
-            message_sha: &expected_sha,
-            source_sha: None,
-        };
-        let automatic = start_line(next) + &input_line(next, "continue");
-        for (rollout, expected) in [
-            (
-                start_line(human) + &input_line(human, "manual") + &automatic,
-                Some(false),
-            ),
-            (
-                start_line(next) + &input_line(next, "manual") + &input_line(next, "continue"),
-                Some(false),
-            ),
-            (start_line(next), None),
-            (automatic.clone(), Some(true)),
-            (automatic.clone() + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"continue\"}}\n", Some(true)),
-            (automatic + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"manual\"}}\n", Some(false)),
+        let output = delegated(next, &f.cut.target.provider_thread, "继续");
+        let manual = r#"{"type":"event_msg","payload":{"type":"user_message","message":"继续"}}"#;
+        for tail in [
+            output.clone(),
+            output.clone() + &output,
+            format!("{manual}\n{output}"),
+            output + manual,
+            "x".repeat(8 * 1024 * 1024) + "\n",
         ] {
-            let fixture = Fixture::new(Host::ChatGptDesktop);
-            let mut ledger = fixture.open();
-            let reserved = fixture.reserve(&mut ledger).unwrap();
-            let target = &reserved.action().cut.target.provider_thread;
-            let mut bridge = Reply(Some(Json::object([
-                ("threadId", target.into()),
-                ("turnId", next.into()),
-            ])));
-            let receipt = dispatch_reserved(
-                &mut ledger,
-                &reserved,
-                &mut bridge,
-                "source",
-                "continue",
-                12,
-            )
-            .unwrap();
-            assert_eq!(cursor.exclusive_input(rollout.as_bytes(), next),expected);
-            assert_eq!(receipt.state(),State::Finished);
-            assert_eq!(fixture.open().attempt(&fixture.cut),Some(&receipt));
-            assert!(fixture.reserve(&mut fixture.open()).is_none());
+            std::fs::write(&path, format!("\n{tail}")).unwrap();
+            assert_eq!(rollout_snapshot(&row), Err(skip("rollout_changed")));
         }
     }
+
     #[test]
     #[cfg(windows)]
     fn ultra_cut1_late_log_uses_pre_stop_generation_even_when_last_host_probe_is_missing() {

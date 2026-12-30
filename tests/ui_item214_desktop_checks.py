@@ -177,8 +177,8 @@ class DesktopChecks(unittest.TestCase):
             page.evaluate("NXPreview.open(new URLSearchParams('open=settings&expand=resume-history'))")
             row = page.locator('[data-disclosure="resume-history"] .resume-inline-row')
             badge = row.locator(".resume-inline-result")
-            expect(badge).to_have_text("已取代")
-            expect(row.locator(".resume-inline-reason")).to_have_text("已被新输入取代")
+            expect(badge).to_have_text("已跳过")
+            expect(row.locator(".resume-inline-reason")).to_have_text("对话已继续")
             self.assertTrue(badge.evaluate("""badge => {
                 const range = document.createRange();
                 range.selectNodeContents(badge);

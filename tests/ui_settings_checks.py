@@ -192,11 +192,11 @@ CASES = [
       const reason=row?.querySelector('.resume-inline-reason');
       const retry=row?.querySelector('[data-action="retry-resume-task"]');
       return NXPreview.info().page==='settings'&&history.open
-        &&reason.textContent.includes('存在多个桌面桥接')
+        &&reason.textContent.includes('桌面未就绪')
         &&row.querySelector('.resume-inline-dot').classList.contains('state-failed')
         &&!retry;
     }'''),
-('resume/bridge-ambiguity-home-error', 'scenario=resume-bridge-ambiguous', r'''()=>document.querySelector('.resume-notice').textContent.includes('失败')&&document.querySelector('.resume-notice').classList.contains('error')'''),
+('resume/bridge-ambiguity-home-error', 'scenario=resume-bridge-ambiguous', r'''()=>document.querySelector('.resume-notice').textContent.includes('未接续')&&document.querySelector('.resume-notice').classList.contains('error')'''),
 ]
 
 def main(browser,output):

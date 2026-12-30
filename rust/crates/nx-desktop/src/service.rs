@@ -4601,7 +4601,7 @@ impl Service {
                     let notice = if request.kind.is_automatic() {
                         SwitchNotice::Switched
                     } else if !request.task_continuation {
-                        SwitchNotice::NoResume("账号已切换，任务接续已关闭")
+                        SwitchNotice::NoResume("接续已关闭")
                     } else {
                         match nx_continuation::store::ContinuationStore::open(
                             store.data_dir(),
@@ -4611,12 +4611,10 @@ impl Service {
                                 match switch_notice::continuation_notice(&ledger, &operation_id) {
                                     Some(reason @ SwitchNotice::ResumeSkippedFor(..)) => reason,
                                     Some(_) => SwitchNotice::Switched,
-                                    None => {
-                                        SwitchNotice::NoResume("账号已切换，没有需要接续的任务")
-                                    }
+                                    None => SwitchNotice::NoResume("无需接续"),
                                 }
                             }
-                            _ => SwitchNotice::NoResume("账号已切换，暂时无法核实接续记录"),
+                            _ => SwitchNotice::NoResume("接续记录不可用"),
                         }
                     };
                     if matches!(

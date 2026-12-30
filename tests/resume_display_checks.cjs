@@ -37,7 +37,7 @@ fs.mkdirSync(output, {recursive:true});
           const rows=[
             {...make('旧会话','blocked','Orca 会话已关闭，请先打开该会话',session.updated_at+5),history_expired:true},
             make('已结束派工','skipped','Orca 子任务已结束',session.updated_at+1),
-            make('在途派工','delegated','Orca 子任务交由 Orca 调度接力',session.updated_at+4),
+            make('在途派工','delegated','交由 Orca',session.updated_at+4),
             make('新输入','superseded','原接续已受理，随后被新输入取代',session.updated_at+3),
             make('等待位置','blocked','Orca 会话位置不唯一或不一致',session.updated_at+2),
           ];
@@ -47,16 +47,16 @@ fs.mkdirSync(output, {recursive:true});
         assert.deepEqual(await page.locator('.resume-inline-title').allTextContents(),
           ['在途派工','新输入','等待位置','已结束派工','旧会话']);
         assert.deepEqual(await page.locator('.resume-inline-result').allTextContents(),
-          ['已交 Orca','已取代','未发送','已跳过','未发送']);
-        assert((await page.locator('.resume-inline-reason').first().innerText()).includes('Orca 子任务交由 Orca 调度接力'));
-        assert.match(await page.locator('.resume-inline-reason').nth(1).innerText(),/新输入取代/);
+          ['已转交','已跳过','未接续','已跳过','未接续']);
+        assert((await page.locator('.resume-inline-reason').first().innerText()).includes('交由 Orca'));
+        assert.match(await page.locator('.resume-inline-reason').nth(1).innerText(),/对话已继续/);
         await page.evaluate(async()=>{
           const call=NXDemo.call, [session]=await call('get_resume_details');
           const item={...session.items[0],state:'unresolved',status_label:null,note:'结果待核实',history_expired:false};
           NXDemo.call=(key,...args)=>key==='get_resume_details'?[{...session,items:[item]}]:call(key,...args);
           await NXPreview.refresh();
         });
-        assert.equal(await page.locator('.resume-inline-result').innerText(),'待核实');
+        assert.equal(await page.locator('.resume-inline-result').innerText(),'待查看');
       });
       await load('resume-subagent-history',appearance);
       await check(name('orca-retry-only-before-dispatch'),async()=>{
@@ -72,7 +72,7 @@ fs.mkdirSync(output, {recursive:true});
         const enabled=page.locator('[data-action="retry-resume-task"]');
         assert.equal(await enabled.count(),1);
         assert((await enabled.getAttribute('aria-label')).includes('orca_cli_missing'));
-        assert((await page.locator('.resume-inline-list').innerText()).includes('消息正在排队'));
+        assert((await page.locator('.resume-inline-list').innerText()).includes('接续中'));
       });
       await load('resume-subagent-history',appearance);
       await check(name('compact-progress-and-retained-task-history'),async()=>{
@@ -90,8 +90,8 @@ fs.mkdirSync(output, {recursive:true});
         const children=page.locator('.is-subagent');
         assert.equal(await children.count(),4);
         assert((await children.locator('.resume-inline-title').allTextContents()).every(text=>text.startsWith('后台子任务：')));
-        assert((await children.nth(0).locator('.resume-inline-reason').getAttribute('title')).includes('该回合已处理，未重复操作'));
-        assert((await children.nth(3).locator('.resume-inline-reason').getAttribute('title')).includes('结果未确认；已停止自动接续，请查看原任务'));
+        assert((await children.nth(0).locator('.resume-inline-reason').getAttribute('title')).includes('对话已继续'));
+        assert((await children.nth(3).locator('.resume-inline-reason').getAttribute('title')).includes('结果未知'));
         assert.equal(await children.locator('[data-action="retry-resume-task"]').count(),0);
       });
       await page.evaluate(()=>{
@@ -145,12 +145,12 @@ fs.mkdirSync(output, {recursive:true});
       await check(name('child-cannot-inherit-manual-retry'),async()=>{
         await page.evaluate(async()=>{
           const call=NXDemo.call,details=await call('get_resume_details');
-          details[0].items[0].state='failed';details[0].items[0].note='等待桌面连接恢复';
+          details[0].items[0].state='failed';details[0].items[0].note='桌面未就绪';
           NXDemo.call=(method,...args)=>method==='get_resume_details'?structuredClone(details):call(method,...args);
           await NXPreview.refresh();
         });
         assert.equal(await page.locator('.is-subagent [data-action="retry-resume-task"]').count(),0);
-        assert((await page.locator('.is-subagent .resume-inline-reason').first().getAttribute('title')).includes('等待桌面连接恢复'));
+        assert((await page.locator('.is-subagent .resume-inline-reason').first().getAttribute('title')).includes('桌面未就绪'));
       });
       await check(name('newly-skipped-child-has-specific-reason'),async()=>{
         await page.evaluate(async()=>{
@@ -171,12 +171,12 @@ fs.mkdirSync(output, {recursive:true});
         await page.evaluate(async()=>{
           const call=NXDemo.call,details=await call('get_resume_details');
           details[0].items[0].state='waiting';
-          details[0].items[0].note='等待桌面连接恢复';
+          details[0].items[0].note='桌面未就绪';
           NXDemo.call=(method,...args)=>method==='get_resume_details'?structuredClone(details):call(method,...args);
           await NXPreview.refresh();
         });
         const reason=page.locator('.resume-inline-reason').first();
-        assert.equal(await reason.innerText(),'等待桌面连接恢复');
+        assert.equal(await reason.innerText(),'接续中');
         assert.equal(await reason.isVisible(),true);
         assert(await reason.evaluate(element=>{
           const row=element.closest('.resume-inline-row').getBoundingClientRect(),box=element.getBoundingClientRect();

@@ -405,37 +405,9 @@
     const r=data.resume;if(!r)return '';
     const active=['switching','resuming'].includes(r.phase),waiting=r.phase==='waiting_account';
     if(r.phase==='queued'||(waiting&&((!ui.page&&data.accounts.length&&!data.adding&&!relay())||data.auto_relay_email||data.relay_email||data.operation||data.background_refreshing||!data.settings.auto_relay)))return '';
-    let text, detail, compact;
-    if(waiting)text='暂无可用接力账号';
-    else if(active)text=`任务接续中 ${r.done}/${r.total-(r.delegated||0)}`;
-    else if(r.unresolved||r.delegated||r.superseded||r.skipped||[r.done,r.failed,r.blocked].filter(Boolean).length>1){
-      const outcomes=[
-        [r.unresolved,'待核实','任务接续待核实'],
-        [r.failed,'接续失败','任务接续失败'],
-        [r.blocked,'未发送','任务接续未发送'],
-        [r.done,'已接续','任务已接续'],
-        [r.delegated,'已交 Orca','已交由 Orca 调度接力'],
-        [r.superseded,'已取代','任务已被新输入取代','已被新输入取代'],
-        [r.skipped,'已跳过','任务已跳过']
-      ].filter(([count])=>count>0);
-      if(outcomes.length===1)text=outcomes[0][2];
-      else{
-        detail=outcomes.map(([count,label,,full])=>`${full||label} ${count}`).join(' · ');
-        const summary=limit=>{
-          const parts=outcomes.slice(0,limit).map(([count,label])=>`${label} ${count}`);
-          const rest=outcomes.slice(limit).reduce((sum,[count])=>sum+count,0);
-          if(rest)parts.push(`另 ${rest} 项`);
-          return parts.join(' · ');
-        };
-        text=summary(outcomes.length>3?2:3);
-        compact=summary(1);
-      }
-    }else if(r.blocked)text=`未发送 ${r.blocked}/${r.total}`;
-    else if(r.failed)text=`任务接续失败 ${r.failed}/${r.total}`;
-    else if(r.done)text=`任务接续完成 ${r.done}/${r.total}`;
-    else text='任务接续已结束';
+    const result=waiting?{text:'暂无可用接力账号'}:active?{text:`接续中 ${r.done}/${r.total-(r.delegated||0)}`}:window.NXResumeDisplay.summary(r);
     const tone=waiting?'neutral':active?'progress':r.unresolved?'warning':r.failed||r.blocked?'error':r.done?'success':'neutral';
-    return statusBar({text,detail,compact,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
+    return statusBar({...result,tone,symbol:waiting?'clock':'',action:'resume-details',className:'resume-notice'});
   }
   function notice() {
     const entry=(key,bar,temporary=false)=>({key,bar,
@@ -1104,7 +1076,7 @@
         break;
       }
       case 'scenarios':
-        title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','任务接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','任务接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口已到重置时间'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
+        title='演示场景';body=`<div class="menu-list">${[['default','正常 · 含 1 个失败账号'],['detail-dense','详情含双额度与 Credits'],['banked-partial','重置次数有部分详情'],['banked-unknown','重置次数未提供'],['resume-progress','接续中'],['resume-waiting','等待可用接力账号'],['resume-failed','接续失败'],['reauth','账号需要重新登录'],['chatgpt-off','ChatGPT 桌面端未运行'],['complete','所有账号用量可读'],['usage-empty','所有用量均未提供'],['stale','额度缓存过期'],['expired','窗口已到重置时间'],['fail-switch','下一次接力失败'],['many','14 个账号'],['empty','空账号清单'],['member-none','会员日期未提供']].map(([key,label])=>`<button class="control control--large secondary" data-action="scenario" data-value="${key}">${label}</button>`).join('')}</div>`;break;
       case 'error':
         closeSheet();return;
       default:{
@@ -1757,7 +1729,7 @@
         if(acting||ui.resumeClearPending)break;
         if(!ui.resumeClearConfirm){
           ui.resumeClearConfirm=true;paintResumeClearControl();
-          $('#announcer').textContent='再次点击确认，清理已结束的接续记录。';break;
+          $('#announcer').textContent='再次点击清理已结束记录';break;
         }
         holdContentScroll(sheet.querySelector('.sheet-body'));
         ui.resumeClearConfirm=false;ui.resumeClearPending=true;
@@ -1766,7 +1738,7 @@
             ui.resumePage=1;
             renderSheet();
             (sheet.querySelector('[data-disclosure="resume-history"] > summary')||$('#sheet-title'))?.focus({preventScroll:true});
-            $('#announcer').textContent='已清理已结束的接续记录，进行中的接续已保留。';
+            $('#announcer').textContent='已清理结束记录';
           }
         } finally {
           ui.resumeClearPending=false;

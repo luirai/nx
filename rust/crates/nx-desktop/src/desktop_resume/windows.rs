@@ -382,26 +382,9 @@ pub(crate) fn desktop_runtime(pid: u32, started: i64) -> bool {
         .is_ok_and(|pipe| send_mode(pipe.catalog()).is_ok())
 }
 
-pub(super) fn bridge_writer(
-    pid: u32,
-    started: i64,
-    commit: i64,
-    generation: &str,
-) -> Result<(), &'static str> {
-    let server = generation
-        .split_once(':')
-        .and_then(|(pid, _)| pid.parse::<u32>().ok())
-        .ok_or("writer_generation_mismatch")?;
-    let pinned = DesktopProcess::open(server, local_logon().ok_or("writer_process_mismatch")?)
-        .ok_or("writer_process_mismatch")?;
-    if pinned.generation() != generation {
-        return Err("writer_generation_mismatch");
-    }
-    lineage(pid, started, commit, &pinned).map(drop)
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Probe<'a> {
+    Catalogs,
     Health,
     Unique,
     Target {
@@ -484,17 +467,13 @@ impl<'a> Pipe<'a> {
         .collect()
     }
 
-    pub(super) fn generation(&self) -> String {
-        self.server.generation()
-    }
-
     fn identify(
         cancelled: Option<&'a AtomicBool>,
         commit: i64,
         deadline: Instant,
         writer: Option<(u32, i64)>,
         probe: Probe<'_>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Vec<Self>, &'static str> {
         let prefix = "codex-app-tools-";
         let mut paths: Vec<_> = std::fs::read_dir(r"\\.\pipe\")
             .map_err(|_| "pipe_enumeration")?
@@ -538,6 +517,7 @@ impl<'a> Pipe<'a> {
         writer: Option<(u32, i64)>,
     ) -> Result<Self, &'static str> {
         Self::select_until(paths, commit, deadline, writer, None, Probe::Unique)
+            .map(|mut pipes| pipes.remove(0))
     }
 
     fn select_until(
@@ -547,9 +527,9 @@ impl<'a> Pipe<'a> {
         writer: Option<(u32, i64)>,
         cancelled: Option<&'a AtomicBool>,
         probe: Probe<'_>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Vec<Self>, &'static str> {
         let logon = local_logon().ok_or("server_identity")?;
-        let mut found = None;
+        let mut found = Vec::new();
         let mut reason = "zero_candidates";
         for path in paths {
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -615,47 +595,34 @@ impl<'a> Pipe<'a> {
                     reason = code;
                     continue;
                 }
-                match probe {
-                    Probe::Health if send_mode(pipe.catalog()).is_ok() => {
-                        pipe.deadline = deadline;
-                        return Ok(pipe);
-                    }
-                    Probe::Health => {
-                        reason = "catalog";
-                        continue;
-                    }
-                    Probe::Target {
-                        source,
-                        thread,
-                        turn,
-                        check,
-                    } => {
-                        if let Err(code) = check_state(&mut pipe, source, thread, turn, check) {
-                            // A live local target vetoes a stale reply from another pipe.
-                            if code == "turn_inactive" && !matches!(check, Check::Running) {
-                                return Err(code);
-                            }
-                            reason = code;
-                            continue;
-                        }
-                    }
-                    Probe::Unique => unreachable!(),
-                }
                 pipe.deadline = deadline;
+                if matches!(probe, Probe::Health) {
+                    if send_mode(pipe.catalog()).is_ok() {
+                        return Ok(vec![pipe]);
+                    }
+                    reason = "catalog";
+                    continue;
+                }
+            } else if !found.is_empty() {
+                return Err("multiple_candidates");
             }
-            if found.is_some() {
-                return Err(if matches!(probe, Probe::Target { .. }) {
-                    "ambiguous_writer"
-                } else {
-                    "multiple_candidates"
-                });
-            }
-            found = Some(pipe);
+            found.push(pipe);
         }
         if Instant::now() >= deadline {
             return Err("timeout");
         }
-        found.ok_or(reason)
+        if found.is_empty() {
+            return Err(reason);
+        }
+        Ok(found)
+    }
+
+    pub(super) fn catalogs(
+        commit: i64,
+        deadline: Instant,
+        cancelled: &'a AtomicBool,
+    ) -> Result<Vec<Self>, &'static str> {
+        Self::identify(Some(cancelled), commit, deadline, None, Probe::Catalogs)
     }
 
     pub(super) fn discover_until(
@@ -683,7 +650,18 @@ impl<'a> Pipe<'a> {
         cancelled: Option<&'a AtomicBool>,
         probe: Probe<'_>,
     ) -> Result<Self, &'static str> {
-        let mut pipe = Self::identify(cancelled, commit, deadline, writer, probe)?;
+        let mut pipes = Self::identify(cancelled, commit, deadline, writer, probe)?;
+        let index = match probe {
+            Probe::Target {
+                source,
+                thread,
+                turn,
+                check,
+            } => select_target(&mut pipes, source, thread, turn, check, deadline)?,
+            _ => 0,
+        };
+        let mut pipe = pipes.swap_remove(index);
+        pipe.deadline = deadline;
         if pipe.catalog.is_none() {
             pipe.load_catalog()?;
         }
@@ -785,6 +763,12 @@ impl<'a> Pipe<'a> {
     }
 }
 impl Bridge for Pipe<'_> {
+    fn mode(&self) -> Result<SendMode, Outcome> {
+        send_mode(self.catalog())
+    }
+    fn generation(&self) -> String {
+        self.server.generation()
+    }
     fn set_deadline(&mut self, until: Instant) {
         self.deadline = until;
     }
@@ -798,12 +782,13 @@ impl Bridge for Pipe<'_> {
         }
     }
     fn request(&mut self, method: &str, mut params: Json) -> Option<Json> {
+        // A partial frame makes this stream unusable for the rest of the batch.
+        if self.fault == "pipe_io" {
+            return None;
+        }
         self.check_processes()?;
         if self.cancelled() || Instant::now() >= self.deadline {
             return None;
-        }
-        if method == "tools/list" && self.catalog.is_some() {
-            return self.catalog.clone();
         }
         if method == "tools/call" && params.str_at("tool") == Some("read_thread") {
             let fields = read_fields(self.catalog())?;
@@ -845,6 +830,7 @@ impl Bridge for Pipe<'_> {
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
         frame.extend(body);
         let deadline = self.deadline;
+        self.fault = "pipe_io";
         self.transfer(&mut frame, true, deadline)?;
         let mut header = [0; 4];
         self.transfer(&mut header, false, deadline)?;
@@ -854,6 +840,7 @@ impl Bridge for Pipe<'_> {
         }
         let mut reply = vec![0; len];
         self.transfer(&mut reply, false, deadline)?;
+        self.fault = "response_shape";
         let doc = nx_vault::json::parse_unique_keys(&reply).ok()?;
         if Instant::now() >= deadline
             || doc.int_at("id") != Some(self.sequence)

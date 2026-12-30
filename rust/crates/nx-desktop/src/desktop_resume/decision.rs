@@ -102,18 +102,6 @@ pub(crate) fn append_skipped_details(
             continue;
         }
         cuts.insert(cut.to_owned());
-        let note = match reason {
-            "origin_changed" => "原任务属于上次切换，未重复接续",
-            "work_conflict" | "ambiguous_predecessor" => "同一线程已有接续记录，未发送",
-            "writer_conflict" | "writer_changed" => "写入进程冲突，未接续",
-            "owner_unverified" | "writer_missing" | "writer_unavailable" => {
-                "任务归属未确认，未接续"
-            }
-            "desktop_not_restarted" => "桌面端未重启，未接续",
-            "expired" => "原任务接续已超时",
-            "changed_before_stop" | "turn_changed" => "原轮次已变化，未接续",
-            _ => "原任务未通过接续检查，未发送",
-        };
         rows.push(Json::object([
             ("operation_id", fact.operation_id.as_str().into()),
             ("origin", fact.origin.as_str().into()),
@@ -122,23 +110,23 @@ pub(crate) fn append_skipped_details(
             ("route", "desktop".into()),
             ("state", "skipped".into()),
             ("updated_at", at.into()),
-            ("note", note.into()),
+            ("reason", reason.into()),
         ]));
     }
 }
 
-pub(crate) fn skipped_reason<'a>(
+pub(crate) fn skipped_reasons<'a>(
     data: &'a Json,
     operation: &str,
     tracked: &std::collections::HashSet<(&str, &str)>,
-) -> Option<(&'a str, Option<u32>, usize)> {
+) -> Vec<&'a str> {
     let switch = message_sha(operation);
     let seen = tracked
         .iter()
         .map(|(thread, turn)| cut_key(thread, turn))
         .collect::<std::collections::HashSet<_>>();
     let mut targets = HashMap::new();
-    for item in data.get(KEY)?.as_array()? {
+    for item in data.get(KEY).and_then(Json::as_array).unwrap_or_default() {
         if item.str_at("switch") != Some(&switch[..12]) || item.str_at("host") != Some("desktop") {
             continue;
         }
@@ -148,37 +136,24 @@ pub(crate) fn skipped_reason<'a>(
         if seen.contains(key) {
             continue;
         }
-        let rank = match item.str_at("target") {
-            Some("verified") => 2,
-            Some("candidate") => 1,
-            _ => continue,
-        };
-        let phase = match item.str_at("phase") {
-            Some("dispatch") => 3,
-            Some("bind") => 2,
-            Some("capture") => 1,
-            _ => continue,
-        };
+        if !matches!(item.str_at("target"), Some("candidate" | "verified"))
+            || !matches!(item.str_at("phase"), Some("capture" | "bind" | "dispatch"))
+        {
+            continue;
+        }
         let reason = item.str_at("reason").unwrap_or("");
-        if !(item.str_at("result") == Some("skipped") || phase == 2 && reason == "turn_claimed") {
+        if !(item.str_at("result") == Some("skipped")
+            || item.str_at("phase") == Some("bind") && reason == "turn_claimed")
+        {
             targets.remove(key);
             continue;
         }
-        let thread = item
-            .str_at("thread")
-            .and_then(|s| s.get(..8))
-            .and_then(|s| u32::from_str_radix(s, 16).ok());
-        targets.insert(key, (rank, phase, thread, reason));
+        targets.insert(key, reason);
     }
-    // Do not inflate or mask real failures with a rescan of an older account.
-    if targets
-        .values()
-        .any(|(_, _, _, reason)| *reason != "origin_changed")
-    {
-        targets.retain(|_, (_, _, _, reason)| *reason != "origin_changed");
-    }
-    let (_, _, thread, reason) = targets.values().max()?;
-    Some((*reason, *thread, targets.len()))
+    targets
+        .into_values()
+        .filter(|r| *r != "origin_changed")
+        .collect()
 }
 
 fn event(

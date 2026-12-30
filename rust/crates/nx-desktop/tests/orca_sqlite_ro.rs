@@ -1762,8 +1762,8 @@ fn external_databases_are_never_mutated_and_continuation_survives_restart() {
         .get("items")
         .and_then(Json::as_array)
         .expect("items")[0];
-    assert_eq!(item_view.str_at("state"), Some("failed"));
-    assert_eq!(item_view.str_at("note"), Some("发送结果待核实"));
+    assert_eq!(item_view.str_at("state"), Some("unresolved"));
+    assert_eq!(item_view.str_at("note"), Some("结果未知"));
     assert_eq!(item_view.bool_at("can_ack"), Some(true));
     let mut second_row = continuation_item("thread-1", "turn-1", "op-1", "queued", now);
     let second = restarted.claim_once(&mut second_row).expect("second claim");

@@ -63,26 +63,15 @@ window.NXSettingsContent = (()=>{
     const suffix=/^[0-9a-f-]{36}$/i.test(i.thread_id||'')?i.thread_id.slice(-6):'';
     const rawTitle=i.title||(suffix?'历史任务 · '+suffix:'未命名任务');
     const title=subagent&&!rawTitle.startsWith('后台子任务：')?'后台子任务：'+rawTitle:rawTitle;
-    const reason=window.NXResumeDisplay.reason(i);
-    const phase=i.continuation_state;
-    const status=i.state==='done'&&(phase==='Started'||(!phase&&reason==='原线程已启动新回合'))?'已启动':
-      i.state==='done'&&(phase==='Finished'||(!phase&&reason==='新回合已完成'))?'已完成':
-      i.state==='unresolved'?'待核实':i.state==='superseded'?(i.closed_at?'已结案':'已取代'):
-      i.status_label||({done:'已接续',failed:'需查看',blocked:'未发送',delegated:'已交 Orca',queued:'等待中',sending:'发送中',sent:'已受理',skipped:'已跳过',acting:'接续中',waiting:'等待中'})[i.state]||'处理中';
-    const shortReason=i.state==='superseded'&&reason==='原接续已受理，随后被新输入取代'?'受理后被新输入取代':
-      i.state==='unresolved'&&['结果待核实','待核实'].includes(reason)?'':reason;
+    const [stateClass,status,reason]=window.NXResumeDisplay.item(i);
     const navigation=subagent?(target?'打开所属主任务'+(i.parent_title?'：'+i.parent_title:''):'所属主任务未确认，不能独立打开'):target?'打开原任务':'任务编号未确认';
-    const stateClass=({unresolved:'pending',done:'done',failed:'failed',blocked:'pending',delegated:'done',superseded:'skipped',queued:'waiting',sent:'active',sending:'active',skipped:'skipped',acting:'active',waiting:'waiting'})[i.state]||'pending';
     const date=new Date((i.updated_at??s.updated_at)*1000),today=date.toDateString()===new Date().toDateString();
     const time=(today?'今天 ':'')+date.toLocaleString('zh-CN',today?{hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
-    const closed=i.closed_at?new Date(i.closed_at*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
-    const compactTime=i.accepted_at&&closed?'受理 '+time+' · 结案 '+closed:time;
-    const timeText=i.accepted_at&&closed?'受理 '+esc(time)+'<br>结案 '+esc(closed):esc(time);
     const retry=!subagent&&i.retry_action==='retry'&&i.revision;
     const result=retry?actionButton({content:'重试',action:'retry-resume-task',size:'small',tone:'danger',className:'resume-inline-retry',label:'重试接续：'+title,attrs:`data-revision="${esc(i.revision)}" data-value="${esc(i.thread_id)}"`}):esc(status);
-    const detail=shortReason?`<small class="resume-inline-reason" title="${esc(reason)}">${esc(shortReason)}</small>`:'';
-    const hint=[title,i.state==='failed'?'接续失败':status,reason,compactTime,navigation].filter(Boolean).join(' · ');
-    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${timeText}</span></button><span class="resume-inline-result ${i.state==='failed'?'is-failed':i.state==='unresolved'?'is-pending':''}">${result}</span></div>`;
+    const detail=`<small class="resume-inline-reason" title="${esc(reason)}">${esc(reason)}</small>`;
+    const hint=[title,status,reason,time,navigation].join(' · ');
+    return `<div class="resume-inline-row interaction-row${collection?' collection-row':''}${subagent?' is-subagent':''}"><button class="resume-inline-task control--embedded" ${target?`data-action="open-resume-task" data-value="${esc(target)}"`:'disabled'} aria-label="${esc(hint)}"${!target?` title="${subagent?'所属主任务未确认':'任务编号未确认'}"`:''}><i class="resume-inline-dot state-${stateClass}" aria-hidden="true"></i><span class="resume-inline-copy"><span class="resume-inline-title" title="${esc(title)}">${esc(title)}</span>${detail}</span><span class="resume-inline-time">${esc(time)}</span></button><span class="resume-inline-result ${stateClass==='failed'?'is-failed':stateClass==='pending'?'is-pending':''}">${result}</span></div>`;
   }
 
   function resumeHistory(c) {

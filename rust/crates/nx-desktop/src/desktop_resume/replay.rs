@@ -1,7 +1,10 @@
 //! Synthetic, offline dual-switch regression. No native process or pipe.
 use super::tests::{sql, Reply};
 use super::*;
-use crate::{continuation_exec::tests::Fixture, ports::PortError};
+use crate::{
+    continuation_exec::tests::Fixture,
+    ports::{Clock, PortError},
+};
 use nx_continuation::switch::{apply_commit, CommitInput};
 use nx_vault::credential::CredentialFacts;
 use std::{
@@ -10,6 +13,7 @@ use std::{
 };
 
 const ID: &str = "abcdefff-1234-4567-8abc-000000000000";
+const SECOND: &str = "fedcba98-1234-4567-8abc-000000000000";
 const A: &str = "aaaa0001-1234-4567-8abc-000000000001";
 const B: &str = "bbbb0002-1234-4567-8abc-000000000002";
 const PRIOR: &str = "eeee0005-1234-4567-8abc-000000000005";
@@ -23,7 +27,7 @@ const END: i64 = START + 1836;
 struct Desktop;
 impl ProcessPort for Desktop {
     fn desktop_turn_owner(&self, pid: u32, _: i64, id: &str, _: &str) -> bool {
-        pid == 42 && id == ID
+        pid == 42 && matches!(id, ID | SECOND)
     }
     fn desktop_turn_active(&self, id: &str, turn: &str) -> bool {
         id == ID && turn == A
@@ -138,6 +142,22 @@ struct Pipe<'a> {
     sends: usize,
 }
 impl Bridge for Pipe<'_> {
+    fn mode(&self) -> Result<SendMode, Outcome> {
+        let mut doc = self.schema.catalog();
+        if self.mode == "unsupported" {
+            send_properties(&mut doc).remove("prompt");
+        }
+        if self.mode == "numeric_required" {
+            send_properties(&mut doc)
+                .set("expectedTurnId", Json::object([("type", "number".into())]));
+            require_turn(&mut doc);
+        }
+        send_mode(&doc)
+    }
+
+    fn generation(&self) -> String {
+        "new".into()
+    }
     fn request(&mut self, method: &str, params: Json) -> Option<Json> {
         if let Some(store) = self.unlocked {
             let _account = nx_vault::exclusive_store_lock(store.snapshots_dir())
@@ -146,18 +166,6 @@ impl Bridge for Pipe<'_> {
                 &store.state_path().with_extension("mobile-settings.lock"),
             )
             .expect("settings lock held across pipe I/O");
-        }
-        if method == "tools/list" {
-            let mut doc = self.schema.catalog();
-            if self.mode == "unsupported" {
-                send_properties(&mut doc).remove("prompt");
-            }
-            if self.mode == "numeric_required" {
-                send_properties(&mut doc)
-                    .set("expectedTurnId", Json::object([("type", "number".into())]));
-                require_turn(&mut doc);
-            }
-            return Some(doc);
         }
         assert_eq!(params.str_at("threadId"), Some(SOURCE));
         assert_eq!(
@@ -235,6 +243,8 @@ impl Bridge for Pipe<'_> {
 }
 
 struct TimedPipe<'a> {
+    clock: &'a crate::ports::FakeClock,
+    index: usize,
     inner: Pipe<'a>,
     reads: usize,
     timeout: bool,
@@ -242,9 +252,19 @@ struct TimedPipe<'a> {
     budgets: usize,
 }
 impl Bridge for TimedPipe<'_> {
+    fn mode(&self) -> Result<SendMode, Outcome> {
+        self.inner.mode()
+    }
+    fn generation(&self) -> String {
+        format!("pipe-{}", self.index)
+    }
     fn set_deadline(&mut self, until: Instant) {
         let remaining = until.saturating_duration_since(Instant::now());
-        assert!(remaining > Duration::from_secs(4) && remaining <= Duration::from_secs(5));
+        if self.budgets == 0 {
+            assert!(remaining <= Duration::from_millis(500));
+        } else {
+            assert!(remaining > Duration::from_secs(4) && remaining <= Duration::from_secs(5));
+        }
         self.budgets += 1;
     }
     fn failure(&self) -> &'static str {
@@ -253,8 +273,10 @@ impl Bridge for TimedPipe<'_> {
     fn request(&mut self, method: &str, params: Json) -> Option<Json> {
         if params.str_at("tool") == Some("read_thread") {
             self.reads += 1;
-            assert_eq!(self.budgets, self.reads + 1);
-            if self.reads == 1 && self.timeout {
+            assert_eq!(self.budgets, self.reads);
+            if self.reads == 1 {
+                self.clock.wait_ms(501);
+            } else if self.timeout {
                 return None;
             }
         }
@@ -588,12 +610,11 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         fact: &first,
     };
     if mode == "budgets" {
-        let mut ledger = open();
         // A slow discovery returning at its deadline cannot charge the next row.
         let mut first_deadline = None;
         for id in [ID, SOURCE] {
             let row = Json::object([("thread_id", id.into()), ("turn_id", A.into())]);
-            let outcome = ctx.connect::<Pipe>(&mut ledger, &row, BASE + 37, |until| {
+            let outcome = ctx.discover::<()>(&row, BASE + 37, |until| {
                 if let Some(previous) = first_deadline {
                     assert!(until > previous);
                     assert!(until.duration_since(Instant::now()) > Duration::from_secs(4));
@@ -604,7 +625,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                 }
                 Err("timeout")
             });
-            assert_eq!(outcome, wait("timeout"));
+            assert_eq!(outcome, Err(wait("timeout")));
         }
         clock.set(BASE + BRIDGE_WINDOW - 1);
         assert!(ctx.deadline().unwrap().duration_since(Instant::now()) <= Duration::from_secs(1));
@@ -627,7 +648,12 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     };
     if cross_target {
         for row in open().work_rows() {
-            let _ = ctx.dispatch(&mut open(), &row, &mut pipe, "runtime", BASE + 37);
+            let _ = ctx.dispatch(
+                &mut open(),
+                &row,
+                std::slice::from_mut(&mut pipe),
+                BASE + 37,
+            );
         }
         assert_eq!(pipe.sends, 0);
         assert!(open().work_rows().is_empty());
@@ -644,7 +670,12 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             "manual_finished" => sql(&home, HISTORY, &format!("UPDATE thread_turns SET status='completed', completed_at={BASE}")),
             _ => sql(&home, HISTORY, &format!("UPDATE thread_turns SET status='interrupted', completed_at={}",BASE-3)),
         }
-        let result = ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37);
+        let result = ctx.dispatch(
+            &mut open(),
+            &old,
+            std::slice::from_mut(&mut pipe),
+            BASE + 37,
+        );
         assert_eq!(result.0, "skipped", "{mode}: {result:?}");
         assert_eq!(first_calls.load(Ordering::SeqCst), 0);
         assert_eq!(open().attempts().count(), 0);
@@ -681,7 +712,12 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         dispatch_reserved(&mut l, &reserved, &mut pipe, SOURCE, "继续", BASE + 37).unwrap();
     } else {
         assert_eq!(
-            ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 37),
+            ctx.dispatch(
+                &mut open(),
+                &old,
+                std::slice::from_mut(&mut pipe),
+                BASE + 37
+            ),
             if mode == "later_lost" {
                 ("consumed", "admission_unknown")
             } else {
@@ -691,7 +727,12 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     }
     assert_eq!(pipe.sends, 1);
     if mode.starts_with("pending_") {
-        let _ = ctx.dispatch(&mut open(), &old, &mut pipe, "runtime", BASE + 38);
+        let _ = ctx.dispatch(
+            &mut open(),
+            &old,
+            std::slice::from_mut(&mut pipe),
+            BASE + 38,
+        );
         assert_eq!(pipe.sends, 1);
         return;
     }
@@ -831,8 +872,17 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
     if mode == "later_missing_offset" {
         fs::remove_file(&path).unwrap();
     }
+    if mode == "later_pair" {
+        let other = home.join("other.jsonl");
+        fs::write(&other, log.replace(B, C).replace(ID, SECOND)).unwrap();
+        sql(&home,"state_5.sqlite",&format!("INSERT INTO threads SELECT '{SECOND}',cwd,'{}',0,NULL,NULL,NULL,'user','vscode' FROM threads WHERE id='{ID}'",other.display()));
+        sql(&home,HISTORY,&format!("INSERT INTO thread_turns SELECT '{SECOND}','{C}',rollout_ordinal,started_at,completed_at,'{C}',status,error_json,duration_ms FROM thread_turns WHERE turn_id='{B}'"));
+        sql(&home,LOGS,&format!("INSERT INTO logs SELECT '{SECOND}',ts,target,replace(feedback_log_body,'{B}','{C}'),process_uuid FROM logs WHERE thread_id='{ID}' AND feedback_log_body LIKE '%{B}%'"));
+    }
     let mut captured = capture_audited(false, &store, &Desktop, end + 1, &prior.digest, &mut audit);
-    if mode != "capture_conflict" {
+    if mode == "later_pair" {
+        assert_eq!(captured.len(), 2);
+    } else if mode != "capture_conflict" {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].str_at("turn_id"), Some(B));
     } else {
@@ -925,6 +975,66 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         "one",
         &audit,
     );
+    if mode == "later_pair" {
+        use std::cell::Cell;
+        struct Pair<'a>(&'a Cell<[u8; 2]>, &'a Cell<[u8; 2]>);
+        impl Bridge for Pair<'_> {
+            fn mode(&self) -> Result<SendMode, Outcome> {
+                Ok(SendMode::LocalChecks)
+            }
+            fn generation(&self) -> String {
+                "pair".into()
+            }
+            fn request(&mut self, method: &str, params: Json) -> Option<Json> {
+                assert_eq!(method, "tools/call");
+                assert_eq!(params.str_at("threadId"), Some(SOURCE));
+                let id = params.get("arguments")?.str_at("threadId")?;
+                let (i, turn, state, next) = match id {
+                    ID => (0, B, "idle", A),
+                    SECOND => (1, C, "notLoaded", PRIOR),
+                    _ => panic!("unexpected target"),
+                };
+                let read = params.str_at("tool") == Some("read_thread");
+                let counts = if read { self.0 } else { self.1 };
+                let mut n = counts.get();
+                n[i] += 1;
+                counts.set(n);
+                let reply = if read {
+                    Json::parse(&format!(r#"{{"thread":{{"id":"{id}","kind":"codex","status":{{"type":"{state}"}}}},"turns":[{{"id":"{turn}","status":"failed"}}]}}"#)).unwrap()
+                } else {
+                    assert_eq!(params.str_at("tool"), Some("send_message_to_thread"));
+                    Json::object([("threadId", id.into()), ("turnId", next.into())])
+                };
+                Reply(Some(reply)).request(method, params)
+            }
+        }
+        let (reads, sends) = (Cell::new([0; 2]), Cell::new([0; 2]));
+        for tick in 0..=21 {
+            clock.set(end + 5 + tick);
+            let mut probes = 0;
+            let deadline = poll_bridges(&store, &reader, &settings, &cancelled, &clock, |_, _| {
+                probes += 1;
+                if tick < 20 {
+                    Err("timeout")
+                } else {
+                    Ok(vec![Pair(&reads, &sends)])
+                }
+            });
+            assert_eq!(probes, usize::from(tick <= 20));
+            assert_eq!(deadline > 0, tick < 20);
+            assert_eq!(reads.get(), [u8::from(tick >= 20); 2]);
+            assert_eq!(sends.get(), reads.get());
+        }
+        assert!(captured.iter().all(|row| open().consumed(row)));
+        assert_eq!(
+            open()
+                .attempts()
+                .filter(|a| a.state() == State::Finished)
+                .count(),
+            3
+        );
+        return;
+    }
     if meai || recovery {
         assert_eq!(
             open()
@@ -1027,9 +1137,9 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             fact: &third,
         };
         let row = open().work_rows().remove(0);
-        let result = review.dispatch(&mut open(), &row, &mut pipe, "new", at);
+        let result = review.dispatch(&mut open(), &row, std::slice::from_mut(&mut pipe), at);
         assert_eq!(pipe.sends, 1, "{result:?}");
-        review.dispatch(&mut open(), &row, &mut pipe, "new", at);
+        review.dispatch(&mut open(), &row, std::slice::from_mut(&mut pipe), at);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(attempt(), pre);
         assert!(open().consumed(&old) && open().consumed(&rows[0]));
@@ -1053,31 +1163,20 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         let calls = std::sync::atomic::AtomicUsize::new(0);
         clock.set(end + 17);
         for _ in 0..2 {
-            let deadline = poll_with(
-                &store,
-                &reader,
-                &settings,
-                &cancelled,
-                &clock,
-                |ctx, l, row, now| {
-                    ctx.connect(l, row, now, |_| {
-                        assert!(
-                            !matches!(mode, "later_input" | "later_orca" | "later_missing_offset"),
-                            "local conflict reached bridge discovery: {mode}"
-                        );
-                        let mut pipe = Pipe {
-                            unlocked: Some(&store),
-                            schema: second_host,
-                            calls: &calls,
-                            mode,
-                            turn: B,
-                            sends: 0,
-                        };
-                        check_state(&mut pipe, SOURCE, ID, B, Check::Quota)?;
-                        Ok((pipe, "new".into()))
-                    })
-                },
-            );
+            let deadline = poll_bridges(&store, &reader, &settings, &cancelled, &clock, |_, _| {
+                assert!(
+                    !matches!(mode, "later_input" | "later_orca" | "later_missing_offset"),
+                    "local conflict reached bridge discovery: {mode}"
+                );
+                Ok(vec![Pipe {
+                    unlocked: Some(&store),
+                    schema: second_host,
+                    calls: &calls,
+                    mode,
+                    turn: B,
+                    sends: 0,
+                }])
+            });
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 usize::from(stale),
@@ -1098,43 +1197,33 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         let connections = std::sync::atomic::AtomicUsize::new(0);
         let run = |timeout: bool, barrier: Option<&std::sync::Barrier>| {
             let local = OrcaRead::with_root(f.folder.join("orca"));
-            poll_with(
-                &store,
-                &local,
-                &settings,
-                &cancelled,
-                &clock,
-                |ctx, l, row, now| {
-                    ctx.connect(l, row, now, |_| {
-                        let index = connections.fetch_add(1, Ordering::SeqCst);
-                        if index < 3 {
-                            return Err("timeout");
-                        }
-                        if let Some(barrier) = barrier {
-                            barrier.wait();
-                        }
-                        // Probing for an unlocked store is meaningful only without
-                        // a competing poller legitimately taking that same lock.
-                        Ok((
-                            TimedPipe {
-                                inner: Pipe {
-                                    unlocked: barrier.is_none().then_some(&store),
-                                    schema: second_host,
-                                    calls: &calls,
-                                    mode,
-                                    turn: B,
-                                    sends: 0,
-                                },
-                                reads: 0,
-                                timeout,
-                                lost: mode == "later_ack_lost",
-                                budgets: 0,
-                            },
-                            format!("pipe-{index}"),
-                        ))
-                    })
-                },
-            )
+            poll_bridges(&store, &local, &settings, &cancelled, &clock, |_, _| {
+                let index = connections.fetch_add(1, Ordering::SeqCst);
+                if index < 3 {
+                    return Err("timeout");
+                }
+                if let Some(barrier) = barrier {
+                    barrier.wait();
+                }
+                // Probing for an unlocked store is meaningful only without
+                // a competing poller legitimately taking that same lock.
+                Ok(vec![TimedPipe {
+                    clock: &clock,
+                    index,
+                    inner: Pipe {
+                        unlocked: barrier.is_none().then_some(&store),
+                        schema: second_host,
+                        calls: &calls,
+                        mode,
+                        turn: B,
+                        sends: 0,
+                    },
+                    reads: 0,
+                    timeout,
+                    lost: mode == "later_ack_lost",
+                    budgets: 0,
+                }])
+            })
         };
         let current = || {
             open()
@@ -1224,7 +1313,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             if matches!(mode, "later_timeout_all" | "later_timeout_expired") {
                 assert_eq!(
                     nx_continuation::presenter::attempt_row(&current()).str_at("note"),
-                    Some("桌面校验超时，尚未发送")
+                    Some("等待超时")
                 );
             }
         }
@@ -1238,7 +1327,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         assert!(![ID, B, SOURCE, "继续", "pipe-3"]
             .iter()
             .any(|s| timing.contains(s)));
-        assert!(timing.contains("desktop_discovery") && timing.contains("desktop_read_final"));
+        assert!(timing.contains("desktop_discovery") && timing.contains("desktop_read_refresh"));
         let events = timing
             .lines()
             .map(|s| Json::parse(s).unwrap())
@@ -1281,49 +1370,19 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         "host_cas" => Some("admission_unknown"),
         "numeric_required" => Some("required_expected_turn_id_not_string"),
         "unsupported" => Some("send_parameters_unavailable"),
-        "other_call" => {
-            log = log.replace(
-                r#""name":"send_message_to_thread""#,
-                r#""name":"send_message_to_thread","call_id":"delegated""#,
-            );
-            log = log.replace(
-                r#""type":"FunctionCallOutput""#,
-                r#""type":"FunctionCallOutput","call_id":"delegated""#,
-            );
-            log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"other"}}"#;
-            log += "\n";
-            Some("ordinary_tool_call")
-        }
-        "echo_id" => {
-            log = log
-                .replace(
-                    r#""name":"send_message_to_thread""#,
-                    r#""name":"send_message_to_thread","call_id":"delegated""#,
-                )
-                .replace(
-                    r#""type":"FunctionCallOutput""#,
-                    r#""type":"FunctionCallOutput","call_id":"other""#,
-                );
-            Some("echo_id_mismatch")
-        }
-        "echo_source" => {
-            let index = log.find("FunctionCallOutput").unwrap();
-            log = log[..index].to_owned() + &log[index..].replace(SOURCE, C);
-            Some("echo_output_mismatch")
-        }
-        "echo_role" => {
-            log = log.replace(
-                r#""type":"FunctionCallOutput""#,
-                r#""type":"FunctionCallOutput","role":"user""#,
-            );
-            Some("invalid_delegation_role")
-        }
-        "output_role" => {
-            log = log.replace(
-                r#""type":"function_call_output""#,
-                r#""type":"function_call_output","role":"user""#,
-            );
-            Some("invalid_delegation_role")
+        "forged" | "delegation" | "duplicate" => {
+            let output = log
+                .lines()
+                .find(|l| l.contains("function_call_output"))
+                .unwrap()
+                .to_owned();
+            let output = if mode == "forged" {
+                output.replace(SOURCE, C)
+            } else {
+                output
+            };
+            log += &(output + "\n").repeat(if mode == "duplicate" { 2 } else { 1 });
+            Some("rollout_changed")
         }
         "input" => {
             log += &human;
@@ -1333,33 +1392,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             log += human.lines().last().unwrap();
             log += "\n";
             Some("rollout_changed")
-        }
-        "tool" => {
-            log = log.replace(
-                r#""name":"send_message_to_thread""#,
-                r#""name":"send_message_to_thread","call_id":"ordinary""#,
-            );
-            log = log.replace(
-                r#""type":"FunctionCallOutput""#,
-                r#""type":"FunctionCallOutput","call_id":"ordinary""#,
-            );
-            log += r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"ordinary"}}"#;
-            log += "\n";
-            Some("ordinary_tool_call")
-        }
-        "duplicate" => {
-            let line = log.lines().nth(3990).unwrap().to_owned();
-            log += &line;
-            log += "\n";
-            Some("duplicate_output")
-        }
-        "forged" => {
-            log = log.replace(SOURCE, C);
-            Some("source_mismatch")
-        }
-        "wrong_tool" => {
-            log = log.replace("codex_app", "other");
-            Some("invalid_tool")
         }
         "multiple" => {
             sql(&home,HISTORY,&format!("INSERT INTO thread_turns VALUES('{ID}','{C}',4052,{START},NULL,'{C}','inProgress',NULL,NULL)"));
@@ -1399,37 +1431,6 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         | "superseded" | "started" => None,
         _ => panic!("unexpected case"),
     };
-    // Validate receipts against the original send. A later failure never needs
-    // to reconstruct a predecessor from this history.
-    if matches!(
-        mode,
-        "other_call"
-            | "echo_id"
-            | "echo_source"
-            | "echo_role"
-            | "output_role"
-            | "tool"
-            | "duplicate"
-            | "forged"
-            | "wrong_tool"
-    ) {
-        let cursor = DesktopCursor::parse(&pre.action().expected.cursor).unwrap();
-        let mut reason = wait("input_unverified");
-        assert_ne!(
-            cursor.scan(
-                &log.as_bytes()[cursor.offset as usize..],
-                B,
-                &mut reason,
-                true
-            ),
-            Some(true),
-            "{mode}"
-        );
-        if !legacy {
-            assert_eq!(reason.1, reject.unwrap(), "{mode}");
-        }
-        return;
-    }
     fs::write(&path, log).unwrap();
     let race = RaceClock {
         clock: &clock,
@@ -1469,7 +1470,7 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
                 cancelled: &cancelled,
                 fact: &second,
             }
-            .dispatch(&mut l, &row, &mut pipe, "new", at);
+            .dispatch(&mut l, &row, std::slice::from_mut(&mut pipe), at);
             let mut batch = decision::Batch::new(&l.data);
             batch.push(&row, at, outcome);
             batch.flush(&mut l, at);
@@ -1489,23 +1490,18 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         })
     };
     for _ in 0..2 {
-        let mut retry = Pipe {
-            unlocked: None,
-            schema: second_host,
-            calls: &second_calls,
-            mode,
-            turn: B,
-            sends: 0,
-        };
-        poll_with(
-            &store,
-            &reader,
-            &settings,
-            &cancelled,
-            &clock,
-            |ctx, l, row, at| ctx.dispatch(l, row, &mut retry, "new", at),
-        );
-        sends += retry.sends;
+        let before = second_calls.load(Ordering::SeqCst);
+        poll_bridges(&store, &reader, &settings, &cancelled, &clock, |_, _| {
+            Ok(vec![Pipe {
+                unlocked: None,
+                schema: second_host,
+                calls: &second_calls,
+                mode,
+                turn: B,
+                sends: 0,
+            }])
+        });
+        sends += second_calls.load(Ordering::SeqCst) - before;
     }
     let l = open();
     let decisions = l.data.get("local_decisions").unwrap().as_array().unwrap();
@@ -1622,14 +1618,9 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
         let balance = commit(&store, &prior, &rows, end + 168, "balance", "two", &audit);
         assert!(balance.balance);
         clock.set(end + 175);
-        poll_with(
-            &store,
-            &reader,
-            &settings,
-            &cancelled,
-            &clock,
-            |_, _, _, _| panic!("cross-generation resend"),
-        );
+        poll_bridges::<Reply>(&store, &reader, &settings, &cancelled, &clock, |_, _| {
+            panic!("cross-generation resend")
+        });
         let ledger = open();
         assert_eq!(ledger.attempts().count(), 2);
         let mut details = ledger.work_rows();
@@ -1649,6 +1640,10 @@ fn replay_hosts(legacy: bool, mode: &str, first_host: Schema, second_host: Schem
             .state(),
         State::Finished
     );
+}
+#[test]
+fn thread_not_loaded_and_foreground_share_one_discovery_and_send_on_first_ready_poll() {
+    replay(false, "later_pair")
 }
 #[test]
 fn native_two_tasks_receive_fresh_bounded_budgets() {
@@ -1774,12 +1769,11 @@ fn independent_failure_rejects_conflicting_inputs() {
     for case in [
         "input",
         "echo",
-        "tool",
-        "forged",
-        "wrong_tool",
-        "duplicate",
         "multiple",
         "changed",
+        "delegation",
+        "forged",
+        "duplicate",
     ] {
         replay(false, case);
     }
@@ -1884,27 +1878,6 @@ fn required_numeric_turn_does_not_reserve() {
 fn unsupported_host_does_not_reserve() {
     replay(false, "unsupported")
 }
-#[test]
-fn conflicting_tool_with_different_id() {
-    replay(false, "other_call")
-}
-#[test]
-fn echo_id_must_match() {
-    replay(false, "echo_id")
-}
-#[test]
-fn echo_source_must_match() {
-    replay(false, "echo_source")
-}
-#[test]
-fn echo_role_must_be_absent() {
-    replay(false, "echo_role")
-}
-#[test]
-fn invalid_role_is_explained() {
-    replay(false, "output_role")
-}
-
 #[test]
 fn repeated_257_decisions_do_not_rewrite_projection() {
     let f = Fixture::new(Host::ChatGptDesktop);
@@ -2090,9 +2063,8 @@ fn lineage_mixed_hosts_do_not_retry_or_report_orca() {
         assert_eq!(rows[0].str_at("thread_id"), Some(ID));
         let mut data = Json::Object(vec![]);
         audit.commit(&mut data, &rows, &fact, BASE as f64, true);
-        assert_eq!(
-            decision::skipped_reason(&data, &fact.operation_id, &Default::default()),
-            None
+        assert!(
+            decision::skipped_reasons(&data, &fact.operation_id, &Default::default()).is_empty()
         );
         assert!(!audit.retry);
         assert_eq!(audit.events.len(), 1);

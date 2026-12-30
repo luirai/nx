@@ -232,6 +232,24 @@ fn ultra_cut1_two_pipes_health_and_exact_target() {
     }
 }
 
+fn bridge_writer(
+    pid: u32,
+    started: i64,
+    commit: i64,
+    generation: &str,
+) -> Result<(), &'static str> {
+    let server = generation
+        .split_once(':')
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        .ok_or("writer_generation_mismatch")?;
+    let pinned = DesktopProcess::open(server, local_logon().ok_or("writer_process_mismatch")?)
+        .ok_or("writer_process_mismatch")?;
+    if pinned.generation() != generation {
+        return Err("writer_generation_mismatch");
+    }
+    lineage(pid, started, commit, &pinned).map(drop)
+}
+
 #[test]
 fn lineage_three_levels() {
     let tree = Tree::new();
@@ -256,7 +274,11 @@ const CATALOG: &str = r#"{"tools":[
     {"namespace":"codex_app","name":"send_message_to_thread","inputSchema":{"properties":{"threadId":{},"prompt":{},"hostId":{}}}}
 ]}"#;
 
-fn serve(mut file: File, catalog: &str, ack: Option<Json>) -> usize {
+fn serve(file: File, catalog: &str, ack: Option<Json>) -> usize {
+    serve_replies(file, catalog, ack.into_iter())
+}
+
+fn serve_replies(mut file: File, catalog: &str, mut replies: impl Iterator<Item = Json>) -> usize {
     // SAFETY: synchronous server handle. The client can win the connect race.
     if unsafe { ConnectNamedPipe(file.as_raw_handle(), std::ptr::null_mut()) } == 0 {
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(535));
@@ -270,8 +292,12 @@ fn serve(mut file: File, catalog: &str, ack: Option<Json>) -> usize {
         file.read_exact(&mut body).unwrap();
         let rpc = Json::parse_bytes(&body).unwrap();
         let result = match rpc.str_at("method").unwrap() {
-            "tools/list" => Json::parse(catalog).unwrap(),
+            "tools/list" => {
+                assert_eq!(rpc.int_at("id"), Some(1));
+                Json::parse(catalog).unwrap()
+            }
             "tools/call" => {
+                let ack = replies.next().expect("unexpected additional tool call");
                 let params = rpc.get("params").unwrap();
                 let args = params.get("arguments").unwrap();
                 match params.str_at("tool").unwrap() {
@@ -281,15 +307,12 @@ fn serve(mut file: File, catalog: &str, ack: Option<Json>) -> usize {
                     }
                     "send_message_to_thread" => {
                         sends += 1;
-                        assert_eq!(
-                            args.str_at("threadId"),
-                            ack.as_ref().unwrap().str_at("threadId")
-                        );
+                        assert_eq!(args.str_at("threadId"), ack.str_at("threadId"));
                         assert!(!args.contains_key("expectedTurnId"));
                     }
                     _ => panic!("unexpected tool"),
                 }
-                super::super::tests::Reply(ack.clone())
+                super::super::tests::Reply(Some(ack))
                     .request("tools/call", Json::Null)
                     .unwrap()
             }
@@ -362,6 +385,45 @@ impl Tree {
         drop(pipe);
         worker.join().unwrap()
     }
+}
+
+#[test]
+fn foreground_and_not_loaded_share_one_private_pipe() {
+    let tree = Tree::new();
+    let (_, file) = server();
+    let targets = [("front", "idle"), ("back", "notLoaded")];
+    let next = "bbbbbbbb-1111-2222-3333-444444444444";
+    let worker = std::thread::spawn(move || {
+        let replies=targets.into_iter().flat_map(|(id,state)|[
+            Json::parse(&format!(r#"{{"thread":{{"id":"{id}","kind":"codex","hostId":"local","status":{{"type":"{state}"}}}},"turns":[{{"id":"old","status":"failed"}}]}}"#)).unwrap(),
+            Json::object([("threadId",id.into()),("turnId",next.into())]),
+        ]);
+        serve_replies(file, CATALOG, replies)
+    });
+    let cancel = AtomicBool::new(false);
+    let mut pipes = Pipe::catalogs(tree.birth, bridge_deadline(), &cancel).unwrap();
+    assert_eq!(pipes.len(), 1);
+    for (id, _) in targets {
+        let index = select_target(
+            &mut pipes,
+            "source",
+            id,
+            "old",
+            Check::Quota,
+            bridge_deadline(),
+        )
+        .unwrap();
+        let pipe = &mut pipes[index];
+        let mode = pipe.mode().unwrap();
+        pipe.set_deadline(bridge_deadline());
+        assert_eq!(
+            send(pipe, "source", id, "old", "继续", id, mode).as_deref(),
+            Some(next)
+        );
+    }
+    assert_eq!(pipes[0].sequence, 5);
+    drop(pipes);
+    assert_eq!(worker.join().unwrap(), 2);
 }
 
 #[test]

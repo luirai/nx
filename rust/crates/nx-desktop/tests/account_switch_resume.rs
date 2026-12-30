@@ -2206,7 +2206,7 @@ fn switch_notice_and_panel_result_use_the_same_transaction() {
             SwitchNotice::Stage(SwitchStage::ReplacingCredential),
             SwitchNotice::Stage(SwitchStage::VerifyingCredential),
             SwitchNotice::Stage(SwitchStage::RestartingDesktop),
-            SwitchNotice::NoResume("账号已切换，没有需要接续的任务"),
+            SwitchNotice::NoResume("无需接续"),
         ]
     );
 

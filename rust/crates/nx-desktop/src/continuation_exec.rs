@@ -18,6 +18,15 @@ pub(crate) const LOCAL_WINDOW: i64 = 300;
 // still receive delayed evidence, without reopening permission to send.
 pub(crate) const BRIDGE_WINDOW: i64 = 60;
 
+pub(crate) fn retired(reason: &str) -> Json {
+    let (_, note, _) = nx_continuation::presenter::outcome("retired", reason);
+    Json::object([
+        ("state", "retired".into()),
+        ("reason", reason.into()),
+        ("note", note.into()),
+    ])
+}
+
 /// No host probes or sends here. This also runs on the first tick after sleep.
 pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationError> {
     if !folder.join("continuation.json").is_file() {
@@ -105,15 +114,24 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
                 if l.data.get_path(&["work", id]) != Some(&row) || l.consumed(&row) {
                     continue;
                 }
-                if row.str_at("route") == Some("desktop") {
-                    let reason = if row
-                        .int_at("commit_fence")
-                        .is_some_and(|f| now >= (f / 1000).saturating_add(BRIDGE_WINDOW))
+                let desktop = row.str_at("route") == Some("desktop");
+                let reason = match current {
+                    Some(f) if row.str_at("operation_id") != Some(&f.operation_id) => {
+                        "switch_mismatch"
+                    }
+                    Some(f)
+                        if now
+                            >= (f.commit_fence / 1000).saturating_add(if desktop {
+                                BRIDGE_WINDOW
+                            } else {
+                                LOCAL_WINDOW
+                            }) =>
                     {
                         "expired"
-                    } else {
-                        "switch_mismatch"
-                    };
+                    }
+                    _ => "cancelled",
+                };
+                if desktop {
                     crate::desktop_resume::decision::record(
                         &mut l.data,
                         &row,
@@ -125,14 +143,7 @@ pub(crate) fn expire_local(folder: &Path, now: i64) -> Result<i64, ContinuationE
                     );
                 }
                 let mut next = row.clone();
-                nx_continuation::model::stamp_json(
-                    &mut next,
-                    &Json::object([
-                        ("state", "retired".into()),
-                        ("note", "账号已变化或等待超时，未发送".into()),
-                    ]),
-                    now as f64,
-                );
+                nx_continuation::model::stamp_json(&mut next, &retired(reason), now as f64);
                 if let Some(work) = l.data.get_mut("work") {
                     work.set(id, next);
                 }

@@ -1,5 +1,8 @@
 use crate::account_switch::{SwitchFailure, SwitchStage};
-use nx_continuation::{machine::State, store::ContinuationStore};
+use nx_continuation::{
+    presenter::{attempt_status, outcome, row_outcome},
+    store::ContinuationStore,
+};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,16 +15,17 @@ pub enum SwitchNotice {
     AlreadyCurrent,
     Failed(&'static str),
     Resuming,
-    Resumed,
-    ResumeNeedsReview,
-    ResumeSuperseded,
-    ResumeSkipped,
-    ResumeSkippedFor(&'static str, Option<u32>),
+    ResumeSkippedFor(&'static str),
+    ResumeResult {
+        message: &'static str,
+        attention: bool,
+    },
     ResumeMixed {
         done: usize,
-        review: usize,
-        replaced: usize,
+        failed: usize,
+        unknown: usize,
         skipped: usize,
+        delegated: usize,
     },
 }
 
@@ -44,8 +48,11 @@ impl SwitchNotice {
 
     pub(crate) fn needs_attention(self) -> bool {
         match self {
-            Self::Failed(_) | Self::ResumeNeedsReview => true,
-            Self::ResumeMixed { review, .. } => review > 0,
+            Self::Failed(_) => true,
+            Self::ResumeResult { attention, .. } => attention,
+            Self::ResumeMixed {
+                failed, unknown, ..
+            } => failed + unknown > 0,
             _ => false,
         }
     }
@@ -53,93 +60,80 @@ impl SwitchNotice {
     pub(crate) fn resume_outcome(self) -> bool {
         matches!(
             self,
-            Self::Resumed
-                | Self::ResumeSuperseded
-                | Self::ResumeSkipped
-                | Self::ResumeMixed { .. }
-                | Self::ResumeNeedsReview
+            Self::ResumeResult { .. } | Self::ResumeMixed { .. } | Self::ResumeSkippedFor(_)
         )
     }
 
     pub(crate) fn tone(self) -> &'static str {
         match self {
             Self::Switched
-            | Self::Resumed
             | Self::AlreadyCurrent
+            | Self::ResumeResult {
+                attention: false, ..
+            }
             | Self::ResumeMixed {
-                review: 0,
-                replaced: 0,
+                failed: 0,
+                unknown: 0,
                 skipped: 0,
                 ..
             } => "success",
             Self::Failed(_)
             | Self::NoResume(_)
-            | Self::ResumeNeedsReview
-            | Self::ResumeSuperseded
-            | Self::ResumeSkipped
-            | Self::ResumeSkippedFor(..)
+            | Self::ResumeResult { .. }
+            | Self::ResumeSkippedFor(_)
             | Self::ResumeMixed { .. } => "warning",
             _ => "progress",
         }
     }
 
     pub(crate) fn display_text(self) -> String {
-        if let Self::ResumeSkippedFor(message, Some(thread)) = self {
-            return format!("{message} · {thread:08x}");
-        }
         if let Self::ResumeMixed {
             done,
-            review,
-            replaced,
+            failed,
+            unknown,
             skipped,
+            delegated,
         } = self
         {
-            return [
+            let parts = [
                 ("已接续", done),
-                ("待核实", review),
-                ("已被新输入取代", replaced),
+                ("未接续", failed),
+                ("结果未知", unknown),
+                ("交由 Orca", delegated),
                 ("已跳过", skipped),
-            ]
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(label, n)| format!("{label} {n}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
+            ];
+            if let Some((label, count)) = parts
+                .iter()
+                .find(|(_, n)| *n == done + failed + unknown + skipped + delegated)
+            {
+                return format!("{label} {count} 个任务");
+            }
+            return parts
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(label, n)| format!("{label} {n}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
         }
         self.text().to_owned()
     }
 
     pub fn text(self) -> &'static str {
         match self {
-            Self::Switching => "正在准备切换账号…",
-            Self::Relaying => "正在准备自动接力…",
+            Self::Switching => "切换账号中",
+            Self::Relaying => "自动接力中",
             Self::Stage(stage) => match stage {
-                SwitchStage::CheckingTarget => "正在核验目标账号凭据…",
-                SwitchStage::StoppingDesktop => "正在停止客户端…",
-                SwitchStage::SavingCredential => "正在保存当前账号凭据…",
-                SwitchStage::ReplacingCredential => "正在更换账号凭据…",
-                SwitchStage::VerifyingCredential => "正在核验新账号凭据…",
-                SwitchStage::RestoringProjects => "正在恢复本地项目…",
-                SwitchStage::RestartingDesktop => "正在重启客户端…",
-                SwitchStage::RollingBack => "正在恢复切换前的账号…",
+                SwitchStage::RestartingDesktop => "重启桌面中",
+                SwitchStage::RollingBack => "恢复原账号中",
+                _ => "切换账号中",
             },
             Self::Switched => "账号已切换",
             Self::NoResume(message) => message,
             Self::AlreadyCurrent => "已是当前账号",
             Self::Failed(message) => message,
-            Self::Resuming => "账号已切换，正在接续任务…",
-            Self::Resumed => "任务已接续",
-            Self::ResumeNeedsReview => "任务接续待核实",
-            Self::ResumeSuperseded => "任务已被新输入取代",
-            Self::ResumeSkipped => "任务已跳过",
-            Self::ResumeSkippedFor(message, _) => message,
-            Self::ResumeMixed {
-                review: 0,
-                replaced: 0,
-                skipped: 0,
-                ..
-            } => "任务已接续",
-            Self::ResumeMixed { .. } => "部分任务需要查看",
+            Self::Resuming => "接续中",
+            Self::ResumeResult { message, .. } | Self::ResumeSkippedFor(message) => message,
+            Self::ResumeMixed { .. } => "接续结果",
         }
     }
 }
@@ -158,16 +152,14 @@ pub(super) fn failure_message(failure: &SwitchFailure) -> &'static str {
         "lock_busy" => "账号正在使用，请稍后重试",
         "desktop_busy" => "桌面端仍有任务，稍后切换",
         "trigger_changed" | "quota_expired" => "额度状态已变化，已取消切换",
-        "expected_auth_mismatch" | "source_mismatch" | "concurrent_mutation" => {
-            "当前账号已变化，请重试"
-        }
+        "expected_auth_mismatch" | "source_mismatch" | "concurrent_mutation" => "请重新切换账号",
         "live_missing" => "当前账号凭据缺失，请重新登录",
         "live_unreadable" => "无法读取当前账号凭据",
         "commit_failed" => "未能确认切换后的账号",
         "publish_failed" => "无法写入目标账号凭据",
         "backup_failed" => "无法备份当前账号凭据",
         "snapshot_failed" => "无法保存账号快照",
-        "readback_failed" => "写入后未能核实账号凭据",
+        "readback_failed" => "账号保存失败",
         "continuation_store_failed" => "无法保存接续任务",
         "journal_failed" => "无法保存切换记录",
         "desktop_restore_pending" => "原账号已恢复，请手动打开桌面端",
@@ -184,119 +176,69 @@ pub(super) fn continuation_notice(
     ledger: &ContinuationStore,
     operation: &str,
 ) -> Option<SwitchNotice> {
-    let mut waiting = false;
-    let mut timed_out = false;
-    let mut desktops = 0;
-    let (mut review, mut started, mut replaced, mut skipped) = (0, 0, 0, 0);
     let mut tracked = HashSet::new();
+    let (mut done, mut failed, mut unknown, mut skipped, mut delegated) = (0, 0, 0, 0, 0);
+    let mut single = None;
+    let mut add = |(group, message, _): (&str, &'static str, &str)| {
+        match group {
+            "waiting" => return false,
+            "done" => done += 1,
+            "blocked" | "failed" => failed += 1,
+            "unresolved" => unknown += 1,
+            "delegated" => delegated += 1,
+            _ => skipped += 1,
+        }
+        single = Some(match group {
+            "skipped" | "superseded" => SwitchNotice::ResumeSkippedFor(message),
+            _ => SwitchNotice::ResumeResult {
+                message,
+                attention: matches!(group, "blocked" | "failed" | "unresolved"),
+            },
+        });
+        true
+    };
     for attempt in ledger
         .attempts()
         .filter(|a| a.action().expected.switch_operation.as_deref() == Some(operation))
     {
         let cut = &attempt.action().cut;
         tracked.insert((cut.target.provider_thread.as_str(), cut.old_turn.as_str()));
-        if cut.target.host == nx_continuation::machine::Host::ChatGptDesktop {
-            desktops += 1;
-        }
-        match attempt.presentation_state() {
-            State::Started | State::SameTurnResumed | State::Finished => started += 1,
-            State::Reconciling | State::Blocked | State::TurnFailed => review += 1,
-            State::Superseded if attempt.desktop_later() => {}
-            State::Superseded => replaced += 1,
-            State::Cancelled => {
-                skipped += 1;
-                timed_out |= attempt.desktop_timeout_exhausted();
-            }
-            _ => waiting = true,
+        let (state, reason) = attempt_status(attempt);
+        if !add(outcome(state, reason)) {
+            return Some(SwitchNotice::Resuming);
         }
     }
-    let mixed_attempts = review > 0 && started > 0;
     let work = ledger.work_rows();
     for row in work.iter().filter(|r| {
         r.str_at("operation_id") == Some(operation)
             || r.str_at("review_operation") == Some(operation)
     }) {
-        let cut = row.str_at("thread_id").zip(row.str_at("turn_id"));
-        // The attempt is authoritative for this exact turn. Other work for
-        // the same switch still participates before it has an attempt.
-        if cut.is_some_and(|key| tracked.contains(&key)) {
+        if row
+            .str_at("thread_id")
+            .zip(row.str_at("turn_id"))
+            .is_some_and(|key| !tracked.insert(key))
+        {
             continue;
         }
-        if let Some(key) = cut {
-            tracked.insert(key);
-        }
-        if row.str_at("route") == Some("desktop") {
-            desktops += 1;
-        }
-        match row.str_at("state") {
-            Some("queued" | "sending" | "sent" | "awaiting_start" | "resuming") => waiting = true,
-            Some("blocked" | "failed" | "uncertain") => review += 1,
-            Some("done") if row.str_at("linked").is_some() => started += 1,
-            Some("superseded") => replaced += 1,
-            Some("skipped" | "retired") => skipped += 1,
-            Some("unresolved") => review += 1,
-            _ => {}
+        if !add(row_outcome(row)) {
+            return Some(SwitchNotice::Resuming);
         }
     }
-    if let Some((reason, thread, count)) =
-        crate::desktop_resume::decision::skipped_reason(&ledger.data, operation, &tracked)
-            .filter(|(reason, _, _)| *reason != "origin_changed")
+    for reason in
+        crate::desktop_resume::decision::skipped_reasons(&ledger.data, operation, &tracked)
     {
-        desktops += count;
-        skipped += count;
-        if !waiting && started + review + replaced == 0 && skipped == 1 {
-            return Some(SwitchNotice::ResumeSkippedFor(
-                match reason {
-                    "expired" => "账号已切换，原任务接续已超时",
-                    "turn_changed"
-                    | "changed_before_stop"
-                    | "bridge_turn_changed"
-                    | "successor_conflict" => "账号已切换，原轮次已结束或有新输入，未接续",
-                    "writer_conflict" | "writer_changed" => "账号已切换，写入进程冲突，未接续",
-                    "writer_missing" | "writer_unavailable" | "owner_unverified" => {
-                        "账号已切换，任务归属未确认，未接续"
-                    }
-                    "work_conflict" | "turn_claimed" | "restricted" => {
-                        "账号已切换，任务已受保护，未重复接续"
-                    }
-                    "desktop_not_restarted" => "账号已切换，桌面端未重启，未接续",
-                    _ => "账号已切换，原任务未通过接续检查",
-                },
-                thread,
-            ));
-        }
+        add(outcome("skipped", reason));
     }
-    if waiting {
-        Some(SwitchNotice::Resuming)
-    } else if desktops > 1 && started + review + replaced + skipped > 1
-        || (mixed_attempts || replaced + skipped > 0)
-            && [started, review, replaced, skipped]
-                .into_iter()
-                .filter(|n| *n > 0)
-                .count()
-                > 1
-    {
+    if done + failed + unknown + skipped + delegated > 1 {
         Some(SwitchNotice::ResumeMixed {
-            done: started,
-            review,
-            replaced,
+            done,
+            failed,
+            unknown,
             skipped,
+            delegated,
         })
-    } else if replaced > 0 {
-        Some(SwitchNotice::ResumeSuperseded)
-    } else if timed_out {
-        Some(SwitchNotice::ResumeSkippedFor(
-            "桌面校验超时，尚未发送",
-            None,
-        ))
-    } else if skipped > 0 {
-        Some(SwitchNotice::ResumeSkipped)
-    } else if review > 0 {
-        Some(SwitchNotice::ResumeNeedsReview)
-    } else if started > 0 {
-        Some(SwitchNotice::Resumed)
     } else {
-        None
+        single
     }
 }
 
@@ -304,19 +246,31 @@ pub(super) fn continuation_notice(
 mod tests {
     use super::*;
     use crate::continuation_exec::{self as exec, tests::Fixture};
-    use nx_continuation::machine::{Attempt, Host};
+    use nx_continuation::machine::{Attempt, Host, State};
     use nx_vault::json::Json;
+
+    const DONE: SwitchNotice = SwitchNotice::ResumeResult {
+        message: "已接续",
+        attention: false,
+    };
+    const UNKNOWN: SwitchNotice = SwitchNotice::ResumeResult {
+        message: "结果未知",
+        attention: true,
+    };
+    const SKIP: SwitchNotice = SwitchNotice::ResumeSkippedFor("未发送");
+    const CONTINUED: SwitchNotice = SwitchNotice::ResumeSkippedFor("对话已继续");
 
     #[test]
     fn attention_is_independent_of_warning_color() {
         for notice in [
-            SwitchNotice::ResumeSuperseded,
-            SwitchNotice::ResumeSkipped,
+            SKIP,
+            CONTINUED,
             SwitchNotice::ResumeMixed {
                 done: 1,
-                review: 0,
-                replaced: 1,
-                skipped: 0,
+                failed: 0,
+                unknown: 0,
+                skipped: 1,
+                delegated: 0,
             },
         ] {
             assert!(notice.resume_outcome());
@@ -324,14 +278,7 @@ mod tests {
             assert!(!notice.needs_attention());
         }
         assert!(SwitchNotice::Failed("切换未完成").needs_attention());
-        assert!(SwitchNotice::ResumeNeedsReview.needs_attention());
-        assert!(SwitchNotice::ResumeMixed {
-            done: 1,
-            review: 1,
-            replaced: 0,
-            skipped: 0
-        }
-        .needs_attention());
+        assert!(UNKNOWN.needs_attention());
     }
 
     #[test]
@@ -402,11 +349,7 @@ mod tests {
 
     #[test]
     fn settled_notice_separates_verified_competition_from_cancelled_and_shared() {
-        for status in [
-            SwitchNotice::ResumeSuperseded,
-            SwitchNotice::ResumeSkipped,
-            SwitchNotice::ResumeNeedsReview,
-        ] {
+        for status in [CONTINUED, SKIP, UNKNOWN] {
             let fixture = Fixture::new(Host::CodexCli);
             let mut l = fixture.open();
             let r = fixture.reserve(&mut l).unwrap();
@@ -417,8 +360,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             exec::change(&mut l, &accepted, 13, |a| match status {
-                SwitchNotice::ResumeSuperseded => a.close_admitted("receipt", State::Superseded),
-                SwitchNotice::ResumeSkipped => a.close_admitted("receipt", State::Cancelled),
+                CONTINUED => a.close_admitted("receipt", State::Superseded),
+                SKIP => a.close_admitted("receipt", State::Cancelled),
                 _ => a.close_shared("receipt"),
             })
             .unwrap()
@@ -431,17 +374,18 @@ mod tests {
         assert_eq!(
             SwitchNotice::ResumeMixed {
                 done: 1,
-                review: 2,
-                replaced: 1,
-                skipped: 0
+                failed: 0,
+                unknown: 2,
+                skipped: 1,
+                delegated: 0
             }
             .display_text(),
-            "已接续 1 · 待核实 2 · 已被新输入取代 1"
+            "已接续 1 · 结果未知 2 · 已跳过 1"
         );
     }
 
     #[test]
-    fn skipped_desktop_turn_reports_only_this_switch_and_a_short_thread() {
+    fn skipped_desktop_turn_reports_only_this_switch_without_identifiers() {
         let fixture = Fixture::new(Host::ChatGptDesktop);
         let mut ledger = fixture.open();
         let row = Json::object([("thread_id", "abcd1234-1111-2222-3333-444444444444".into())]);
@@ -456,8 +400,7 @@ mod tests {
         );
         let notice = continuation_notice(&ledger, "blocked").unwrap();
         assert!(!notice.is_result());
-        assert!(notice.display_text().contains("归属未确认"));
-        assert!(notice.display_text().ends_with("abcd1234"));
+        assert_eq!(notice.display_text(), "未发送");
         assert_eq!(continuation_notice(&ledger, "other"), None);
     }
 
@@ -525,7 +468,7 @@ mod tests {
         assert_eq!(details[1].str_at("operation_id"), Some("switch-1"));
         let item =
             nx_continuation::presenter::display_item(&details[1], &Json::Null, &|_| true, false);
-        assert_eq!(item.str_at("note"), Some("同一线程已有接续记录，未发送"));
+        assert_eq!(item.str_at("note"), Some("未发送"));
         assert!(item.str_at("open_target").is_none() && item.str_at("retry_action").is_none());
         assert_eq!(ledger.attempts().count(), 0);
         row.set("thread_id", "ffff3333-1111-2222-3333-444444444444".into());
@@ -538,13 +481,7 @@ mod tests {
             "none",
             ("skipped", "writer_conflict"),
         );
-        assert_eq!(
-            continuation_notice(&ledger, "balance"),
-            Some(SwitchNotice::ResumeSkippedFor(
-                "账号已切换，写入进程冲突，未接续",
-                Some(0xffff3333)
-            ))
-        );
+        assert_eq!(continuation_notice(&ledger, "balance"), Some(SKIP));
     }
 
     #[test]
@@ -578,9 +515,9 @@ mod tests {
                 .unwrap()
                 .display_text();
             if thread == "abcd5678" {
-                assert_eq!(message, "已跳过 2");
+                assert_eq!(message, "已跳过 2 个任务");
             } else {
-                assert!(message.ends_with("abcd1234"));
+                assert_eq!(message, "对话已继续");
             }
         }
     }
@@ -597,11 +534,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let notice = continuation_notice(&ledger, "switch-1").unwrap();
-        assert_eq!(notice, SwitchNotice::Resumed);
-        assert!(!notice.display_text().contains("正在核实接续结果"));
+        assert_eq!(notice, DONE);
+        assert_eq!(notice.display_text(), "已接续");
     }
     #[test]
-    fn unknown_desktop_receipt_reports_skipped() {
+    fn unknown_desktop_receipt_never_claims_success() {
         let fixture = Fixture::new(Host::ChatGptDesktop);
         let mut ledger = fixture.open();
         let reserved = fixture.reserve(&mut ledger).unwrap();
@@ -611,10 +548,7 @@ mod tests {
         exec::admission(&mut ledger, &pending, 12, None, None, false)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            continuation_notice(&ledger, "switch-1"),
-            Some(SwitchNotice::ResumeSkipped)
-        );
+        assert_eq!(continuation_notice(&ledger, "switch-1"), Some(UNKNOWN));
     }
     #[test]
     fn switch_notice_accounts_for_all_work_before_reporting_completion() {
@@ -648,10 +582,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(started.state(), State::Started);
-        assert_eq!(
-            continuation_notice(&ledger, "switch-1"),
-            Some(SwitchNotice::Resumed)
-        );
+        assert_eq!(continuation_notice(&ledger, "switch-1"), Some(DONE));
 
         let other_thread = "eeeeeeee-1111-2222-3333-444444444444";
         let mut row = ledger.work_rows().into_iter().next().unwrap();
@@ -660,16 +591,41 @@ mod tests {
             "turn_id",
             Json::from("ffffffff-1111-2222-3333-444444444444"),
         );
+        let mixed = SwitchNotice::ResumeMixed {
+            done: 1,
+            failed: 1,
+            unknown: 0,
+            skipped: 0,
+            delegated: 0,
+        };
         for (state, notice) in [
             ("queued", SwitchNotice::Resuming),
             ("sending", SwitchNotice::Resuming),
             ("sent", SwitchNotice::Resuming),
             ("resuming", SwitchNotice::Resuming),
             ("awaiting_start", SwitchNotice::Resuming),
-            ("blocked", SwitchNotice::ResumeNeedsReview),
-            ("failed", SwitchNotice::ResumeNeedsReview),
-            ("uncertain", SwitchNotice::ResumeNeedsReview),
-            ("done", SwitchNotice::Resumed),
+            ("blocked", mixed),
+            ("failed", mixed),
+            (
+                "uncertain",
+                SwitchNotice::ResumeMixed {
+                    done: 1,
+                    failed: 0,
+                    unknown: 1,
+                    skipped: 0,
+                    delegated: 0,
+                },
+            ),
+            (
+                "done",
+                SwitchNotice::ResumeMixed {
+                    done: 2,
+                    failed: 0,
+                    unknown: 0,
+                    skipped: 0,
+                    delegated: 0,
+                },
+            ),
         ] {
             row.set("state", state.into());
             ledger
@@ -689,18 +645,12 @@ mod tests {
             .get_mut("work")
             .unwrap()
             .set(other_thread, row.clone());
-        assert_eq!(
-            continuation_notice(&ledger, "switch-1"),
-            Some(SwitchNotice::ResumeNeedsReview)
-        );
+        assert_eq!(continuation_notice(&ledger, "switch-1"), Some(mixed));
         row.set("state", "queued".into());
         row.set("operation_id", "switch-2".into());
         row.set("review_operation", Json::Null);
         ledger.data.get_mut("work").unwrap().set(other_thread, row);
-        assert_eq!(
-            continuation_notice(&ledger, "switch-1"),
-            Some(SwitchNotice::Resumed)
-        );
+        assert_eq!(continuation_notice(&ledger, "switch-1"), Some(DONE));
     }
 }
 

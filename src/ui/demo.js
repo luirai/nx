@@ -655,7 +655,7 @@ window.NXDemo = (() => {
       const failed=which==='resume-failed';
       state.resume={id:'demo-resume',phase:failed?'failed':'resuming',done:failed?1:1,failed:failed?1:0,total:3};
       resumeDetails=[{id:'demo-resume',target:state.accounts[1].email,phase:state.resume.phase,updated_at:sec(),items:[
-        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'研究任务 A',state:'done',note:'已在原任务启动新回合'},
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'研究任务 A',state:'done',note:'已接续'},
         {thread_id:'ea10a953-d3a4-53b9-b010-6361794c2a22',title:'研究任务 B',state:failed?'failed':'acting',note:failed?'无法确认原任务页面':''},
         {thread_id:'c6145efd-1ac7-5980-869c-909481558def',title:'研究任务 C',state:'waiting',reason:''}
       ]}];
@@ -674,20 +674,20 @@ window.NXDemo = (() => {
       const item=(thread_id,title,state,reason)=>({thread_id,title,state,note:reason});
       resumeDetails=[
         {id:'history-today',target:state.accounts[1].email,phase:'done',updated_at:sec(),items:[
-          item('67cc833f-6330-5bae-a638-9232b5ddfa21','今天的任务','done','已在原任务启动新回合'),
-          item('10000000-0000-4000-8000-000000000001','继续整理资料','done','已在原任务启动新回合')]},
+          item('67cc833f-6330-5bae-a638-9232b5ddfa21','今天的任务','done','已接续'),
+          item('10000000-0000-4000-8000-000000000001','继续整理资料','done','已接续')]},
         {id:'history-old',target:state.accounts[2].email,phase:'failed',updated_at:sec()-2*86400,items:[
           item('ea10a953-d3a4-53b9-b010-6361794c2a22','较早的任务','failed','账号切换未完成'),
-          item('10000000-0000-4000-8000-000000000002','补充实验记录','done','已在原任务启动新回合')]},
+          item('10000000-0000-4000-8000-000000000002','补充实验记录','done','已接续')]},
         {id:'history-draft',target:state.accounts[1].email,phase:'failed',updated_at:sec()-86400,items:[
-          item('c6145efd-1ac7-5980-869c-909481558def','桥接不可用的任务','failed','等待桌面连接恢复'),
-          item('10000000-0000-4000-8000-000000000003','检查未完成部分','done','已在原任务启动新回合'),
-          item('10000000-0000-4000-8000-000000000004','归纳当前结果','done','已在原任务启动新回合')]}
+          item('c6145efd-1ac7-5980-869c-909481558def','整理桌面资料','failed','桌面未就绪'),
+          item('10000000-0000-4000-8000-000000000003','检查未完成部分','done','已接续'),
+          item('10000000-0000-4000-8000-000000000004','归纳当前结果','done','已接续')]}
       ];
       if(which==='resume-history-many')resumeDetails=Array.from({length:57},(_,index)=>{
         const failed=index%8===2;
         return {id:`history-many-${index}`,target:state.accounts[1].email,phase:failed?'failed':'done',updated_at:sec()-index*1800,
-          items:[item(`20000000-0000-4000-8000-${String(index+1).padStart(12,'0')}`,index%5===0?`核对实验数据并整理本周所有任务的接续结果 ${index+1}`:`任务记录 ${index+1}`,failed?'failed':'done',failed?'等待桌面连接恢复':'已在原任务启动新回合')]};
+          items:[item(`20000000-0000-4000-8000-${String(index+1).padStart(12,'0')}`,index%5===0?`核对实验数据并整理本周所有任务的接续结果 ${index+1}`:`任务记录 ${index+1}`,failed?'failed':'done',failed?'桌面未就绪':'已接续')]};
       });
     }
     if(which==='resume-terminal-channels'){
@@ -832,40 +832,40 @@ window.NXDemo = (() => {
     if(which==='usage-zero')Object.values(usages).forEach(u=>{if(u.ok){Object.keys(u.summary).forEach(k=>u.summary[k]=0);u.dailyUsageBuckets.forEach(b=>b.tokens=0);}});
     if(which==='usage-refreshing')state.operation={kind:'usage',phase:'正在更新个人用量'};
     const specialResume={
-      'resume-unknown':['结果未确认；已停止自动接续，请查看原任务','failed'],
-      'resume-bridge-unavailable':['等待桌面连接恢复','failed'],
-      'resume-bridge-ambiguous':['存在多个桌面桥接，未发送消息','failed'],
-      'resume-native-missing':['未找到原生继续按钮','failed'],
-      'resume-no-window':['桌面端未运行，未执行接续','failed'],
-      'resume-ambiguous':['多个任务入口冲突，无法确定窗口','failed'],
-      'resume-success':['已在原任务启动新回合','done'],
-      'resume-skipped':['任务已在运行','skipped'],
+      'resume-unknown':['结果未知','unresolved'],
+      'resume-bridge-unavailable':['桌面未就绪','failed'],
+      'resume-bridge-ambiguous':['桌面未就绪','failed'],
+      'resume-native-missing':['未发送','failed'],
+      'resume-no-window':['桌面未就绪','failed'],
+      'resume-ambiguous':['桌面未就绪','failed'],
+      'resume-success':['已接续','done'],
+      'resume-skipped':['对话已继续','skipped'],
       'resume-switching':['','waiting']
     };
     if(specialResume[which]){
-      const [reason,status]=specialResume[which],phase=which==='resume-switching'?'switching':status==='failed'?'failed':'done';
+      const [reason,status]=specialResume[which],phase=which==='resume-switching'?'switching':status==='skipped'?'done':status;
       resumeDetails=[{id:'single-resume',target:state.accounts[1].email,phase,updated_at:sec(),items:[{thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'继续处理项目中的任务',state:status,note:reason,can_ack:which==='resume-unknown'}]}];
-      state.resume={id:'single-resume',phase,done:status==='done'?1:0,failed:status==='failed'?1:0,skipped:status==='skipped'?1:0,attention:0,total:1};
+      state.resume={id:'single-resume',phase,done:status==='done'?1:0,failed:status==='failed'?1:0,unresolved:status==='unresolved'?1:0,skipped:status==='skipped'?1:0,attention:0,total:1};
     }
     if(which==='resume-delegated'){
       state.resume={id:'mixed',phase:'done',done:1,delegated:1,failed:0,blocked:0,waiting:0,total:2};
       resumeDetails=[{...state.resume,total:2,target:state.current,updated_at:sec(),items:[
-        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'后台资料核对',state:'delegated',note:'已换号，等待 Orca 原生自动继续'},
-        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa22',title:'整理研究资料',state:'done',note:'已在原任务启动新回合'}
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa21',title:'后台资料核对',state:'delegated',note:'交由 Orca'},
+        {thread_id:'67cc833f-6330-5bae-a638-9232b5ddfa22',title:'整理研究资料',state:'done',note:'已接续'}
       ]}];
     }
     if(which==='resume-subagent-history'){
       const parents=['67cc833f-6330-5bae-a638-9232b5ddfa21','ea10a953-d3a4-53b9-b010-6361794c2a22'];
       const child=(suffix,label,state,reason,parent=parents[0])=>({thread_id:`10000000-0000-4000-8000-0000${suffix}`,title:'后台子任务：'+label,is_subagent:true,parent_thread_id:parent,parent_title:parent?'整理研究资料':null,state,note:reason});
-      resumeDetails=[{id:'subagent-history',target:state.accounts[1].email,phase:'failed',updated_at:sec(),items:[
-        child('00000001','资料核对','skipped','该回合已处理，未重复操作'),
-        child('00000002','规则检查','skipped','该回合已处理，未重复操作'),
-        child('00000003','来源复核','skipped','该回合已处理，未重复操作',null),
-        child('00000004','历史检查','failed','结果未确认；已停止自动接续，请查看原任务'),
-        {thread_id:parents[0],title:'整理研究资料',state:'done',note:'已在原任务启动新回合'},
-        {thread_id:parents[1],title:'检查桌面应用',state:'done',note:'已在原任务启动新回合'}
+      resumeDetails=[{id:'subagent-history',target:state.accounts[1].email,phase:'unresolved',updated_at:sec(),items:[
+        child('00000001','资料核对','skipped','对话已继续'),
+        child('00000002','规则检查','skipped','对话已继续'),
+        child('00000003','来源复核','skipped','对话已继续',null),
+        child('00000004','历史检查','unresolved','结果未知'),
+        {thread_id:parents[0],title:'整理研究资料',state:'done',note:'已接续'},
+        {thread_id:parents[1],title:'检查桌面应用',state:'done',note:'已接续'}
       ]}];
-      state.resume={id:'subagent-history',phase:'failed',done:2,failed:1,total:6};
+      state.resume={id:'subagent-history',phase:'unresolved',done:2,unresolved:1,skipped:3,total:6};
     }
     if(which==='archives-many')archives=Array.from({length:12},(_,i)=>{const email=`archived-${i+1}@example.com`;return {key:`archived-demo-${i+1}`,email,archived_at:sec()-i*86400,account:{...clone(state.accounts[1]),email,alias:`归档账号 ${i+1}`,identity_key:`archived-${i+1}`}};});
     if(which==='account-no-credential')state.accounts[0].credential_ready=false;

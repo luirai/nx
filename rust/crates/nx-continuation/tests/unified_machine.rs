@@ -255,7 +255,7 @@ fn unresolved_admission_has_its_own_counter_and_label() {
     assert!(attempt.begin());
     let row = attempt_row(&attempt);
     let item = nx_continuation::presenter::display_item(&row, &Json::Null, &|_| true, false);
-    assert_eq!(item.str_at("status_label"), Some("待核实"));
+    assert_eq!(item.str_at("status_label"), Some("待查看"));
     assert_eq!(row.bool_at("unresolved"), Some(true));
 }
 
@@ -456,8 +456,8 @@ fn accepted_input_replaced_by_a_new_turn_has_a_distinct_history_status() {
     assert!(attempt.close_admitted("host-operation", State::Superseded));
     let row = attempt_row(&attempt);
     let item = nx_continuation::presenter::display_item(&row, &Json::Null, &|_| true, false);
-    assert_eq!(item.str_at("status_label"), Some("已取代"));
-    assert_eq!(item.str_at("note"), Some("原接续已受理，随后被新输入取代"));
+    assert_eq!(item.str_at("status_label"), Some("已跳过"));
+    assert_eq!(item.str_at("note"), Some("对话已继续"));
     assert!(item.get("retry_action").unwrap().is_null());
     assert_eq!(row.str_at("operation_id"), Some("switch-a"));
 }

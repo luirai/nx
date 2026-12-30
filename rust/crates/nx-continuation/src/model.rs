@@ -184,53 +184,44 @@ impl std::fmt::Display for ReasonCode {
 
 pub fn note(code: &str) -> Option<&'static str> {
     Some(match code {
-        "source_unavailable" => "暂时无法读取任务来源，等待复核",
-        "source_schema_drift" => "任务来源数据结构不兼容",
-        "source_unverified" => "未确认任务来源",
-        "review_expired" => "未确认原限额任务的检测时间",
-        "source_changed" => "任务来源已变化",
-        "orca_no_binding" => "未找到对应的 Orca 会话绑定",
-        "orca_ambiguous_place" => "Orca 会话位置不唯一或不一致",
-        "orca_dispatch_ended" => "Orca 子任务已结束",
-        "orca_no_active_place" => "Orca 会话已关闭，请先打开该会话",
-        "orca_account_home" => "Orca 凭据目录与系统账号不符",
-        "orca_no_death_evidence" => "Orca 进程交接中，尚未确认原进程退出",
-        "orca_launch_unknown" => "未确认 Orca 进程启动时的账号",
-        "orca_unconfirmed" => "Orca 发送结果待核实",
-        "orca_state_pending" => "等待 Orca 会话转为空闲",
-        "orca_unavailable" => "未能核实 Orca 状态，恢复后可重试",
-        "orca_closed" => "未在 Orca 中打开，请先打开该会话",
-        "orca_submission_unverified" => "未确认 Orca 原提交或结束状态",
-        "orca_turn_not_latest" | "orca_new_input" => "已有后续输入",
-        "orca_prior_in_progress" => "该会话已有接续正在处理",
-        "orca_provider_changed" => "Orca 会话正在更换提供方",
-        "orca_queue_review" => "队列已变化，请核对撤回和原生接续状态后再决定是否重试",
-        "orca_queue_pending" => "Orca 有待处理的队列消息",
-        "orca_sleeping" => "Orca 工作区已睡眠，等待唤醒",
-        "orca_dispatch_unknown" => "未确认 Orca 派工结构",
-        "orca_live_work" => "Orca 仍有工作未结束",
-        "orca_end_pending" => "Orca 尚未确认回合结束",
-        "orca_limit_unverified" => "未确认同一 Orca 进程的限额记录",
-        "orca_reset_pending" => "额度重置时间未到，等待 Orca 接续",
-        "orca_cancelled" => "已取消 Orca 本条待续，可手动重试",
-        "orca_native_unknown" => "无法排除 Orca 已在接续，未重复发送",
-        "orca_native_pending" => "等待 Orca 自动继续状态明确",
-        "orca_schema_drift" => "Orca 接口或数据结构不兼容",
-        "orca_adapter_error" => "Orca 接续出错",
-        "orca_credentials_unconfirmed" => "未确认 Orca 进程使用的账号",
+        "source_unavailable" | "source_unverified" | "source_changed" => "来源未确认",
+        "source_schema_drift" | "orca_schema_drift" => "版本不兼容",
+        "review_expired" => "等待超时",
+        "orca_no_binding" | "orca_ambiguous_place" | "orca_dispatch_unknown" | "unknown" => {
+            "未找到对应会话"
+        }
+        "orca_dispatch_ended" => "子任务已结束",
+        "orca_no_active_place" | "orca_closed" => "请打开 Orca 会话",
+        "orca_account_home" | "orca_launch_unknown" | "orca_credentials_unconfirmed" => {
+            "请检查 Orca 账号"
+        }
+        "orca_unconfirmed" | "orca_queue_review" | "orca_native_unknown" => "结果未知",
+        "orca_turn_not_latest" | "orca_new_input" => "对话已继续",
+        "orca_state_pending"
+        | "orca_queue_pending"
+        | "orca_prior_in_progress"
+        | "orca_live_work"
+        | "orca_end_pending" => "Orca 忙碌",
+        "orca_no_death_evidence"
+        | "orca_unavailable"
+        | "orca_submission_unverified"
+        | "orca_provider_changed"
+        | "orca_native_pending"
+        | "orca_limit_unverified" => "Orca 未就绪",
+        "orca_sleeping" => "请唤醒 Orca 工作区",
+        "orca_reset_pending" => "等待额度重置",
+        "orca_cancelled" | "user_stop" => "未发送",
+        "orca_adapter_error" => "Orca 接续失败",
         "orca_cli_missing" => "未找到 Orca CLI",
-        "user_stop" => "用户已停止任务",
-        "model_unknown" => "未确认被拒绝的模型",
-        "model_no_candidate" => "暂无可用的模型接力账号",
-        "model_switch_limit" => "任务已达模型接力次数上限",
-        "model_switch_limit_global" => "已达模型接力次数上限",
+        "model_unknown" => "模型未知",
+        "model_no_candidate" => "暂无可用账号",
+        "model_switch_limit" | "model_switch_limit_global" => "已达接力上限",
         "owned_by_orca_native" => DELEGATED_NOTE,
         "external_managed" => "由外部工具管理",
         "system_credential_shared" => "系统凭据由其他工具管理",
         "resumed_turn_limit" => "接续后额度不足",
         "model_not_supported" => "接续后模型不可用",
-        "desktop_bridge_unavailable" => "桌面连接不可用",
-        "unknown" => "未确认 Orca 会话归属",
+        "desktop_bridge_unavailable" => "桌面未就绪",
         _ => return None,
     })
 }
@@ -272,7 +263,7 @@ pub const TIMING_STAGES: [(&str, &str, &str); 4] = [
 
 pub const DELEGATED_STATE: &str = "delegated";
 pub const DELEGATED_REASON: &str = "owned_by_orca_native";
-pub const DELEGATED_NOTE: &str = "Orca 子任务交由 Orca 调度接力";
+pub const DELEGATED_NOTE: &str = "交由 Orca";
 pub const LEGACY_NATIVE_NOTE: &str = "已换号，等待 Orca 原生接续";
 pub const STALE_CODE: &str = "orca_credentials_unconfirmed";
 

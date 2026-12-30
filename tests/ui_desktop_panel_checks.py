@@ -18,7 +18,7 @@ const items = [
   ['核对周报数据','done','Started','原线程已启动新回合'],
   ['整理日报结果','done','Finished','新回合已完成'],
   ['导出用量明细','unresolved','Reconciling','结果待核实'],
-  ['更新对照表','superseded','Superseded','原接续已受理，随后被新输入取代']
+  ['更新对照表','superseded','Superseded','对话已继续']
 ].map(([title,state,continuation_state,note],i)=>({
   title,state,continuation_state,note,updated_at:Date.now()/1000-i*60,
   open_target:'00000000-0000-4000-8000-00000000000'+i
@@ -114,11 +114,11 @@ class PanelChecks(unittest.TestCase):
             self.capture(p, f'{n+2:02}-resume-detail-{theme}.png')
             with self.subTest(theme=theme, issue='P1-8'):
                 self.assertEqual(rows.locator('.resume-inline-result').all_inner_texts(),
-                                 ['已启动', '已完成', '待核实', '已取代'])
-                expect(rows.nth(2).locator('.resume-inline-reason')).to_have_count(0)
+                                 ['已完成', '已完成', '待查看', '已跳过'])
+                expect(rows.nth(2).locator('.resume-inline-reason')).to_have_text('结果未知')
                 reason = rows.last.locator('.resume-inline-reason')
-                expect(reason).to_have_text('受理后被新输入取代')
-                expect(reason).to_have_attribute('title', '原接续已受理，随后被新输入取代')
+                expect(reason).to_have_text('对话已继续')
+                expect(reason).to_have_attribute('title', '对话已继续')
                 self.assertTrue(reason.evaluate('e=>e.scrollWidth<=e.clientWidth'))
             p.keyboard.press('Escape')
             p.evaluate("""seen=false;nxShown();items.push({title:'重试样本',state:'blocked',note:'接续条件未满足',
@@ -241,17 +241,17 @@ class PanelChecks(unittest.TestCase):
                 with self.subTest(width=width, theme=theme, issue='P1-7'):
                     text = p.locator('.resume-notice .status-text')
                     self.assertTrue(text.evaluate('e=>e.scrollWidth<=e.clientWidth'))
-                    self.assertEqual(text.inner_text(), '待核实 1 · 已接续 2 · 已取代 1')
+                    self.assertEqual(text.inner_text(), '已接续 2 · 结果未知 1 · 已跳过 1')
                     p.evaluate("""Object.assign(resume,{id:'many',done:29,failed:4,blocked:3,
                         skipped:5,delegated:2,total:45});nxShown()""")
-                    expect(text).to_have_text('待核实 1 · 接续失败 4 · 另 40 项')
+                    expect(text).to_have_text('已接续 29 · 未接续 7 · 另 9 项')
                     self.assertTrue(text.evaluate('e=>e.scrollWidth<=e.clientWidth'))
                     bar = p.locator('.resume-notice')
                     self.assertIn('已接续 29', bar.get_attribute('title'))
                     self.assertEqual(bar.get_attribute('title'), bar.get_attribute('aria-label'))
                     p.evaluate("""Object.assign(resume,{id:'digits',done:0,failed:99,blocked:0,
                         skipped:0,delegated:99,unresolved:0,superseded:99,total:297});nxShown()""")
-                    expect(bar).to_have_attribute('title', '接续失败 99 · 已交 Orca 99 · 已被新输入取代 99')
+                    expect(bar).to_have_attribute('title', '未接续 99 · 交由 Orca 99 · 已跳过 99')
                     self.assertTrue(text.evaluate('e=>e.scrollWidth<=e.clientWidth'))
                 p.locator('.status-dismiss').click()
                 p.locator('#home [data-action=remote]').click()
