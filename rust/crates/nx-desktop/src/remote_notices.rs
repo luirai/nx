@@ -244,8 +244,18 @@ pub struct NoticeHub {
     after: (i64, i64),
     seen: VecDeque<i64>,
     next_poll: i64,
+    web: std::sync::Weak<remote_continuity::WebInbox>,
 }
 impl NoticeHub {
+    pub(crate) fn subscribe_web(&mut self, inbox: &std::sync::Arc<remote_continuity::WebInbox>) {
+        if !self.feeds.values().any(|feed| feed.floor_seq.is_some()) {
+            self.restart(inbox.since_ms);
+        }
+        self.web = std::sync::Arc::downgrade(inbox);
+    }
+    pub(crate) fn web_active(&self) -> bool {
+        self.web.strong_count() > 0
+    }
     pub(crate) fn subscribed(&self, device: &str) -> bool {
         self.enabled
             && self
@@ -257,11 +267,17 @@ impl NoticeHub {
         self.feeds.retain(|s, _| live(&s.device));
     }
     pub(crate) fn poll_request(&self, now: i64) -> Option<((i64, i64), Vec<String>)> {
-        (self.enabled
-            && !self.apps.is_empty()
-            && now >= self.next_poll
-            && self.feeds.values().any(|f| f.floor_seq.is_some()))
-        .then(|| (self.after, self.apps.clone()))
+        if !self.enabled || now < self.next_poll {
+            return None;
+        }
+        let apps = if let Some(web) = self.web.upgrade() {
+            web.settings.notification_apps.clone()
+        } else if self.feeds.values().any(|f| f.floor_seq.is_some()) {
+            self.apps.clone()
+        } else {
+            return None;
+        };
+        (!apps.is_empty()).then_some((self.after, apps))
     }
     pub(crate) fn grant(&self) -> Option<Grant> {
         (self.enabled && !self.apps.is_empty()).then(|| Grant {
@@ -287,6 +303,9 @@ impl NoticeHub {
         for feed in self.feeds.values_mut() {
             *feed = Feed::new(feed.grant.clone(), now);
         }
+        if let Some(web) = self.web.upgrade() {
+            web.clear();
+        }
         self.enabled = enabled;
         self.apps = apps;
         self.restart(now);
@@ -304,7 +323,7 @@ impl NoticeHub {
         if self.feeds.get(&scope).is_some_and(|f| f.grant == grant) {
             return;
         }
-        if self.feeds.is_empty() {
+        if self.feeds.is_empty() && !self.web_active() {
             self.restart(now);
         }
         if self.feeds.len() >= MAX_FEEDS && !self.feeds.contains_key(&scope) {
@@ -325,7 +344,12 @@ impl NoticeHub {
 
     /// Called periodically on the service worker even with no media session.
     pub fn tick(&mut self, now: i64, visible: &[Visible]) {
-        self.tick_with(now, visible, remote_continuity::notice_metadata)
+        self.tick_with(now, visible, |after, apps| {
+            remote_continuity::read_batch(after, apps, false)
+                .into_iter()
+                .map(|r| r.split().0)
+                .collect()
+        })
     }
     pub fn tick_with(
         &mut self,
@@ -344,20 +368,45 @@ impl NoticeHub {
         watched: impl Fn(&Scope) -> Option<WindowId>,
         read: impl FnOnce((i64, i64), &[String]) -> Vec<Metadata>,
     ) {
+        self.ingest(now, visible, watched, |after, apps| {
+            read(after, apps).into_iter().map(|m| (m, None)).collect()
+        })
+    }
+    pub(crate) fn ingest_batch(
+        &mut self,
+        now: i64,
+        visible: &[Visible],
+        watched: impl Fn(&Scope) -> Option<WindowId>,
+        rows: Vec<remote_continuity::Notice>,
+    ) {
+        self.ingest(now, visible, watched, |_, _| {
+            rows.into_iter()
+                .map(remote_continuity::Notice::split)
+                .collect()
+        })
+    }
+    fn ingest(
+        &mut self,
+        now: i64,
+        visible: &[Visible],
+        watched: impl Fn(&Scope) -> Option<WindowId>,
+        read: impl FnOnce((i64, i64), &[String]) -> Vec<(Metadata, Option<String>)>,
+    ) {
         if !self.enabled
             || now < self.next_poll
-            || !self.feeds.values().any(|f| {
-                self.apps
-                    .iter()
-                    .any(|a| f.grant.apps.iter().any(|g| g.eq_ignore_ascii_case(a)))
-            })
+            || !self.web_active()
+                && !self.feeds.values().any(|f| {
+                    self.apps
+                        .iter()
+                        .any(|a| f.grant.apps.iter().any(|g| g.eq_ignore_ascii_case(a)))
+                })
         {
             return;
         }
         self.next_poll = now.saturating_add(1000);
         let mut rows = read(self.after, &self.apps);
-        rows.sort_by_key(|row| (row.arrival, row.id));
-        for row in rows.into_iter().take(BATCH) {
+        rows.sort_by_key(|(row, _)| (row.arrival, row.id));
+        for (row, icon) in rows.into_iter().take(BATCH) {
             let cursor = (row.arrival, row.id);
             if cursor <= self.after || row.arrival.saturating_sub(FILETIME_EPOCH) / 10000 > now {
                 continue;
@@ -374,6 +423,9 @@ impl NoticeHub {
             self.seen.push_back(row.id);
             if self.seen.len() > HISTORY {
                 self.seen.pop_front();
+            }
+            if let Some(web) = self.web.upgrade() {
+                web.deliver(&row, icon);
             }
             let Some(app) = remote_continuity::allowed_app(
                 &row.handler,
@@ -535,4 +587,5 @@ impl NoticeHub {
 }
 
 pub(crate) type SharedHub = std::sync::Arc<std::sync::Mutex<NoticeHub>>;
-pub(crate) type PendingRead = std::thread::JoinHandle<(Vec<Metadata>, Vec<Visible>)>;
+pub(crate) type PendingRead =
+    std::thread::JoinHandle<(Vec<remote_continuity::Notice>, Vec<Visible>)>;

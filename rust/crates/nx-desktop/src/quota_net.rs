@@ -5,6 +5,7 @@ pub(crate) mod update;
 use crate::assets::PRODUCT_VERSION;
 use crate::login::{CancelFlag, CandidateVerifier};
 use crate::ports::{Clock, HttpPort, HttpRequest, HttpResponse, PortError};
+use crate::service::views::view;
 use crate::vault_store::{
     credential_document, credential_fingerprint, credential_identity_key, strict_login_identity,
     Store,
@@ -85,7 +86,6 @@ struct FlightKey {
 }
 
 pub(crate) use nx_providers::refresh_schedule::Role as Tier;
-pub(crate) const USAGE_FLIGHT_SLOTS: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RefreshContext {
@@ -94,30 +94,90 @@ pub(crate) struct RefreshContext {
     pub recovering: bool,
 }
 
-#[derive(Default)]
-struct FlightState {
-    finished: bool,
-    result: Option<Result<Json, Failure>>,
-}
+type Answer = Result<Json, Failure>;
+type SharedAnswer = Arc<OnceLock<Answer>>;
 
-struct Flight {
-    state: Mutex<FlightState>,
-    condvar: Condvar,
-}
-
+// One admission point for every caller, including relay probes and usage
+// workers which do not run through the desktop refresh queue.
 #[derive(Default)]
-struct FlightTable {
-    requests: HashMap<FlightKey, Arc<Flight>>,
-    occupied: [bool; Tier::ALL.len() + USAGE_FLIGHT_SLOTS],
+struct Schedule {
+    lanes: [Option<(FlightKey, SharedAnswer)>; Tier::ALL.len()],
     low_sends: VecDeque<u64>,
     accounts: HashMap<String, usize>,
 }
-
 #[derive(Default)]
 struct SharedQueries {
-    flights: Mutex<FlightTable>,
-    available: Condvar,
+    schedule: Mutex<Schedule>,
+    changed: Condvar,
     spent_grants: Mutex<HashSet<String>>,
+    probes: Mutex<HashSet<String>>,
+}
+impl SharedQueries {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Schedule> {
+        self.schedule.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn query<C: Clock + ?Sized>(
+        &self,
+        key: FlightKey,
+        preferred: usize,
+        clock: &C,
+        deadline: u64,
+        cancel: Option<&CancelFlag>,
+        work: impl FnOnce() -> Answer,
+    ) -> Answer {
+        let mut state = self.lock();
+        let mut joined: Option<SharedAnswer> = None;
+        loop {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                return Err(Failure::code_str("cancelled").with_phase("policy"));
+            }
+            let budget = deadline.saturating_sub(clock.monotonic_ms());
+            if budget == 0 {
+                return Err(Failure::code_str("deferred").with_phase("policy"));
+            }
+
+            if let Some(answer) = joined.as_ref().and_then(|a| a.get()) {
+                match answer {
+                    Err(e) if e.is_cancelled() || e.code.as_str() == Some("deferred") => {
+                        joined = None
+                    }
+                    _ => return answer.clone(),
+                }
+            }
+            if joined.is_none() {
+                if let Some((_, answer)) = state.lanes.iter().flatten().find(|(k, _)| k == &key) {
+                    joined = Some(answer.clone());
+                } else if let Some(i) = (0..state.lanes.len())
+                    .map(|n| (preferred + n) % state.lanes.len())
+                    .find(|&i| state.lanes[i].is_none())
+                {
+                    let answer = SharedAnswer::default();
+                    state.lanes[i] = Some((key, answer.clone()));
+                    drop(state);
+                    let result = work();
+                    let mut state = self.lock();
+                    let _ = answer.set(result.clone());
+                    state.lanes[i] = None;
+                    self.changed.notify_all();
+                    return result;
+                }
+            }
+            // Completion wakes all waiters. Bound cancellation latency for ports
+            // whose cancel flag is set independently of the store.
+            (state, _) = self
+                .changed
+                .wait_timeout(
+                    state,
+                    Duration::from_millis(if cancel.is_some() {
+                        budget.min(15)
+                    } else {
+                        budget
+                    }),
+                )
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 fn shared_queries(store: &Store) -> Arc<SharedQueries> {
@@ -136,15 +196,6 @@ fn shared_queries(store: &Store) -> Arc<SharedQueries> {
     shared
 }
 
-impl Flight {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(FlightState::default()),
-            condvar: Condvar::new(),
-        }
-    }
-}
-
 /// Shared, thread-safe quota query state. A fresh `QuotaNet` borrows the
 /// injected HTTP/clock ports and this state, so in-flight coalescing and
 /// policy cooldowns are shared across callers.
@@ -154,7 +205,6 @@ pub type ResetSyncHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct QuotaState {
     store: Store,
     shared: Arc<SharedQueries>,
-    probes: Mutex<HashSet<String>>,
     reset_sync_hook: Mutex<Option<ResetSyncHook>>,
 }
 
@@ -163,17 +213,12 @@ impl QuotaState {
         Self {
             shared: shared_queries(&store),
             store,
-            probes: Mutex::new(HashSet::new()),
             reset_sync_hook: Mutex::new(None),
         }
     }
 
     pub(crate) fn low_ready_at(&self, now: u64) -> u64 {
-        let table = self
-            .shared
-            .flights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let table = self.shared.lock();
         if table.low_sends.len() < 5 {
             return now;
         }
@@ -184,11 +229,7 @@ impl QuotaState {
     }
 
     fn reserve_low_send(&self, now: u64) -> bool {
-        let mut table = self
-            .shared
-            .flights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut table = self.shared.lock();
         table
             .low_sends
             .retain(|stamp| now.saturating_sub(*stamp) < 600_000);
@@ -201,11 +242,7 @@ impl QuotaState {
 
     pub(crate) fn diagnose(&self, email: &str, context: RefreshContext, mut row: Json) {
         let account = {
-            let mut table = self
-                .shared
-                .flights
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut table = self.shared.lock();
             let next = table.accounts.len() + 1;
             *table.accounts.entry(email.to_owned()).or_insert(next)
         };
@@ -345,17 +382,11 @@ impl Failure {
     }
 
     fn to_json(&self, email: &str, now: i64, identity_verified: bool) -> Json {
-        let mut object = Json::object([
-            ("email", Json::from(email)),
-            ("ok", Json::Bool(false)),
-            ("err", Json::from(message_for(&self.code))),
-            ("error_code", self.code.clone()),
-            ("unsupported", Json::Bool(false)),
-            ("attempted_at", Json::Int(now)),
-            ("paused", Json::Bool(self.paused)),
-            ("retry_at", optional_number(self.retry_at)),
-            ("identity_verified", Json::Bool(identity_verified)),
-        ]);
+        let mut object = view! {
+            email: email, ok: false, err: message_for(&self.code), error_code: self.code.clone(),
+            unsupported: false, attempted_at: now, paused: self.paused,
+            retry_at: optional_number(self.retry_at), identity_verified: identity_verified
+        };
         for key in [
             "http_status",
             "request_id",
@@ -387,7 +418,6 @@ pub struct QuotaNet<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> {
     clock: &'a C,
     state: &'a QuotaState,
     context: Option<RefreshContext>,
-    foreground_slot: Option<usize>,
     flight_slot: Option<usize>,
 }
 
@@ -398,7 +428,6 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             clock,
             state,
             context: None,
-            foreground_slot: None,
             flight_slot: None,
         }
     }
@@ -413,17 +442,10 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         self
     }
 
-    pub(crate) fn foreground(mut self, slot: usize) -> Self {
-        self.foreground_slot = Some(slot);
-        self
+    fn manual(&self) -> bool {
+        self.context
+            .is_some_and(|c| matches!(c.trigger, "manual_one" | "manual_all"))
     }
-
-    #[cfg(windows)]
-    pub(crate) fn usage_slot(mut self, slot: usize) -> Self {
-        self.flight_slot = Some(Tier::ALL.len() + slot);
-        self
-    }
-
     pub fn refresh(&self, email: &str, current: bool, cancel: Option<&CancelFlag>) -> Json {
         self.query(email, current, QueryMode::Quota, cancel)
     }
@@ -501,10 +523,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             })?;
             Ok(Json::object([
                 ("ok", true.into()),
-                (
-                    "banked_resets",
-                    normalize_banked_resets(Some(&reset_payload(&detail))),
-                ),
+                ("banked_resets", banked_resets(&detail)),
                 ("reset_details_fetched_at", self.clock.now_unix().into()),
             ]))
         })();
@@ -581,32 +600,50 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         {
             return None;
         }
-        let result = self.primary_work(
-            email,
-            path,
-            before,
-            &document.access_token,
-            &document.account_id,
-            Some(cancel),
-            self.clock.monotonic_ms().saturating_add(15_000),
-            next_round(),
-        );
-        match result {
-            Ok(value) => {
-                policy_succeeded(self.state, email, &fingerprint).ok()?;
-                Some(value)
-            }
-            Err(failure) => {
-                self.record_failure(
-                    email,
-                    &fingerprint,
-                    &failure,
-                    "account",
-                    self.clock.now_unix() as f64,
-                );
-                None
-            }
-        }
+
+        let deadline = self.clock.monotonic_ms().saturating_add(QUOTA_BUDGET_MS);
+        let key = FlightKey {
+            credential: fingerprint.clone(),
+            path: path.to_owned(),
+        };
+        self.state
+            .shared
+            .query(
+                key,
+                Tier::Pool.index(),
+                self.clock,
+                deadline,
+                Some(cancel),
+                || {
+                    let round = next_round();
+                    let mut value = self
+                        .primary_work(
+                            email,
+                            path,
+                            before,
+                            &document.access_token,
+                            &document.account_id,
+                            Some(cancel),
+                            deadline,
+                            round,
+                        )
+                        .map_err(|failure| {
+                            self.record_failure(
+                                email,
+                                &fingerprint,
+                                &failure,
+                                "account",
+                                self.clock.now_unix() as f64,
+                            )
+                        })?;
+                    policy_succeeded(self.state, email, &fingerprint)
+                        .map_err(|_| Failure::policy_unavailable(true))?;
+                    value.set("delivery_fingerprint", before.into());
+                    value.set("quota_round", round.into());
+                    Ok(value)
+                },
+            )
+            .ok()
     }
 
     pub(crate) fn query_with_delivery(
@@ -620,55 +657,39 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         let now_i = self.clock.now_unix();
         let now = now_i as f64;
         let store = &self.state.store;
+
+        let error = |code| {
+            Failure::code_str(code)
+                .with_phase("credentials")
+                .to_json(email, now_i, false)
+        };
+        let unreadable = || error("credential_unreadable");
         let path = if current {
-            store.auth_path().to_path_buf()
+            store.auth_path().to_owned()
         } else {
-            match store.snapshot_path(email) {
-                Ok(path) => path,
-                Err(_) => {
-                    return Failure::code_str("credential_unreadable")
-                        .with_phase("credentials")
-                        .to_json(email, now_i, false)
-                }
-            }
+            let Ok(path) = store.snapshot_path(email) else {
+                return unreadable();
+            };
+            path
         };
         if !path.is_file() {
-            return Failure::code_str("missing_snapshot")
-                .with_phase("credentials")
-                .to_json(email, now_i, false);
+            return error("missing_snapshot");
         }
-        let (raw_bytes, before) = match store.read_credential_file_with_fingerprint(&path) {
-            Ok(value) => value,
-            Err(_) => {
-                return Failure::code_str("credential_unreadable")
-                    .with_phase("credentials")
-                    .to_json(email, now_i, false)
-            }
+        let Ok((raw_bytes, before)) = store.read_credential_file_with_fingerprint(&path) else {
+            return unreadable();
         };
         *delivered_credential = Some(before.clone());
-        let credential_fp = match credential_fingerprint(&raw_bytes) {
-            Ok(value) => value,
-            Err(_) => {
-                return Failure::code_str("credential_unreadable")
-                    .with_phase("credentials")
-                    .to_json(email, now_i, false)
-            }
+        let Ok(credential_fp) = credential_fingerprint(&raw_bytes) else {
+            return unreadable();
         };
-        let document = match credential_document(&raw_bytes) {
-            Ok(document) => document,
-            Err(_) => {
-                return Failure::code_str("credential_unreadable")
-                    .with_phase("credentials")
-                    .to_json(email, now_i, false)
-            }
+        let Ok(document) = credential_document(&raw_bytes) else {
+            return unreadable();
         };
         if !document.email.eq_ignore_ascii_case(email)
             || document.workspace != document.account_id
             || document.account_id.trim().is_empty()
         {
-            return Failure::code_str("identity_mismatch")
-                .with_phase("credentials")
-                .to_json(email, now_i, false);
+            return error("identity_mismatch");
         }
         let tier = self
             .context
@@ -676,11 +697,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 ctx.tier
             });
         let scope = match self.context.map(|ctx| ctx.tier) {
-            _ if self.foreground_slot.is_some()
-                || self.context.is_some_and(|ctx| ctx.trigger == "manual_one") =>
-            {
-                "quota_manual"
-            }
+            _ if self.manual() => "quota_manual",
             Some(Tier::Pool) => "quota_low",
             Some(_) => "quota_high",
             None => "account",
@@ -707,130 +724,129 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 credential: credential_fp.clone(),
                 path: path.clone(),
             };
-            let slot = self
-                .flight_slot
-                .or(self.foreground_slot)
-                .unwrap_or_else(|| tier.index());
-            let (raw, _shared) = self.run_flight(&flight_key, slot, deadline_ms, cancel, || {
-                let round = next_round();
-                let protection_scope = if self
-                    .context
-                    .is_some_and(|context| context.recovering && context.tier == Tier::Active)
-                    && scope != "quota_manual"
-                {
-                    "quota_probe"
-                } else {
-                    scope
-                };
-                let recovering = pending_exists(store, email);
-                let status = policy_status(
-                    self.state,
-                    self.clock.now_unix() as f64,
-                    email,
-                    &credential_fp,
-                    true,
-                    protection_scope,
-                )
-                .map_err(|_| Failure::policy_unavailable(true))?;
-                let has_refresh = refresh_token(&document.document).is_some();
-                let legacy_reauth = legacy_reauth(&status, &raw_bytes);
-                let retry_paused = recovering
-                    && status.paused
-                    && status.error_code.as_ref().and_then(Json::as_str) == Some("reauth_required");
-                if !status.ready && !legacy_reauth && !retry_paused {
-                    let mut details = status.details_json();
-                    details.set("policy_shortcut", true.into());
-                    details.set("request_sent", false.into());
-                    details.set("quota_round", round.into());
-                    return Err(Failure {
-                        code: status.error_code.unwrap_or_else(|| "unexpected".into()),
-                        details,
-                        paused: status.paused,
-                        retry_at: status.retry_at,
-                        recorded: true,
-                        delivery_fingerprint: None,
-                        delivery_policy_fingerprint: None,
-                    });
-                }
-                let query = |fingerprint: &str, token: &str| {
-                    self.primary_work(
+
+            let raw = self.state.shared.query(
+                flight_key,
+                self.flight_slot.unwrap_or(tier.index()),
+                self.clock,
+                deadline_ms,
+                cancel,
+                || {
+                    let round = next_round();
+                    let protection_scope = if self
+                        .context
+                        .is_some_and(|context| context.recovering && context.tier == Tier::Active)
+                        && scope != "quota_manual"
+                    {
+                        "quota_probe"
+                    } else {
+                        scope
+                    };
+                    let recovering = pending_exists(store, email);
+                    let status = policy_status(
+                        self.state,
+                        self.clock.now_unix() as f64,
                         email,
-                        &path,
-                        fingerprint,
-                        token,
-                        &document.account_id,
-                        cancel,
-                        deadline_ms,
-                        round,
+                        &credential_fp,
+                        true,
+                        protection_scope,
                     )
-                };
-                let result = (|| {
-                    if !legacy_reauth && !recovering {
-                        match query(&before, &document.access_token) {
-                            Err(failure)
-                                if has_refresh
-                                    && failure.code.as_str() == Some("reauth_required") => {}
-                            Err(failure)
-                                if failure.code.as_str() == Some("identity_mismatch")
-                                    && refresh_token(&document.document).is_some_and(|token| {
-                                        store.raw_fingerprint(&path).as_deref()
-                                            != Some(before.as_str())
-                                            && self
-                                                .state
-                                                .shared
-                                                .spent_grants
-                                                .lock()
-                                                .unwrap_or_else(|error| error.into_inner())
-                                                .contains(&nx_vault::sha256::digest_hex(
-                                                    token.as_bytes(),
-                                                ))
-                                    }) => {}
-                            other => return other.map(|value| (value, before.clone())),
+                    .map_err(|_| Failure::policy_unavailable(true))?;
+                    let has_refresh = refresh_token(&document.document).is_some();
+                    let legacy_reauth = legacy_reauth(&status, &raw_bytes);
+                    let retry_paused = recovering
+                        && status.paused
+                        && status.error_code.as_ref().and_then(Json::as_str)
+                            == Some("reauth_required");
+                    if !status.ready && !legacy_reauth && !retry_paused {
+                        let mut failure = status.failure();
+                        failure.details.set("policy_shortcut", true.into());
+                        failure.details.set("request_sent", false.into());
+                        failure.details.set("quota_round", round.into());
+                        return Err(failure);
+                    }
+                    let query = |fingerprint: &str, token: &str| {
+                        self.primary_work(
+                            email,
+                            &path,
+                            fingerprint,
+                            token,
+                            &document.account_id,
+                            cancel,
+                            deadline_ms,
+                            round,
+                        )
+                    };
+                    let result = (|| {
+                        if !legacy_reauth && !recovering {
+                            match query(&before, &document.access_token) {
+                                Err(failure)
+                                    if has_refresh
+                                        && failure.code.as_str() == Some("reauth_required") => {}
+                                Err(failure)
+                                    if failure.code.as_str() == Some("identity_mismatch")
+                                        && refresh_token(&document.document).is_some_and(
+                                            |token| {
+                                                store.raw_fingerprint(&path).as_deref()
+                                                    != Some(before.as_str())
+                                                    && self
+                                                        .state
+                                                        .shared
+                                                        .spent_grants
+                                                        .lock()
+                                                        .unwrap_or_else(|error| error.into_inner())
+                                                        .contains(&nx_vault::sha256::digest_hex(
+                                                            token.as_bytes(),
+                                                        ))
+                                            },
+                                        ) => {}
+                                other => return other.map(|value| (value, before.clone())),
+                            }
+                        }
+                        self.renew_credential(
+                            &path,
+                            &before,
+                            &raw_bytes,
+                            cancel,
+                            deadline_ms,
+                            round,
+                            recovering,
+                        )
+                    })();
+                    match result {
+                        Ok((mut value, delivery_fp)) => {
+                            value.set("quota_round", round.into());
+                            value.set("delivery_fingerprint", delivery_fp.into());
+                            Ok(value)
+                        }
+                        Err(mut failure) => {
+                            failure.details.set("quota_round", round.into());
+                            let policy_fingerprint = failure
+                                .delivery_policy_fingerprint
+                                .as_deref()
+                                .unwrap_or(&credential_fp);
+                            let scope = if failure.code == Json::Int(429)
+                                || failure.code.as_str() == Some("reauth_required")
+                                || failure.details.str_at("phase") == Some(RENEWAL_PHASE)
+                                    && (legacy_reauth
+                                        || retry_paused
+                                        || failure.code.as_str() == Some("identity_mismatch"))
+                            {
+                                "account"
+                            } else {
+                                scope
+                            };
+                            Err(self.record_failure(
+                                email,
+                                policy_fingerprint,
+                                &failure,
+                                scope,
+                                self.clock.now_unix() as f64,
+                            ))
                         }
                     }
-                    self.renew_credential(
-                        &path,
-                        &before,
-                        &raw_bytes,
-                        cancel,
-                        deadline_ms,
-                        round,
-                        recovering,
-                    )
-                })();
-                match result {
-                    Ok((mut value, delivery_fp)) => {
-                        value.set("quota_round", round.into());
-                        value.set("delivery_fingerprint", delivery_fp.into());
-                        Ok(value)
-                    }
-                    Err(mut failure) => {
-                        failure.details.set("quota_round", round.into());
-                        let policy_fingerprint = failure
-                            .delivery_policy_fingerprint
-                            .as_deref()
-                            .unwrap_or(&credential_fp);
-                        let scope = if failure.code == Json::Int(429)
-                            || failure.code.as_str() == Some("reauth_required")
-                            || failure.details.str_at("phase") == Some(RENEWAL_PHASE)
-                                && (legacy_reauth
-                                    || retry_paused
-                                    || failure.code.as_str() == Some("identity_mismatch"))
-                        {
-                            "account"
-                        } else {
-                            scope
-                        };
-                        Err(self.record_failure(
-                            email,
-                            policy_fingerprint,
-                            &failure,
-                            scope,
-                            self.clock.now_unix() as f64,
-                        ))
-                    }
-                }
-            })?;
+                },
+            )?;
             let delivery_fp = raw.str_at("delivery_fingerprint").unwrap_or(&before);
             let renewed;
             let renewal = delivery_fp != before;
@@ -894,9 +910,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                                 failure.with_phase("usage")
                             }
                         })?;
-                    let payload =
-                        usage_payload(&usage_raw).map_err(|failure| failure.with_phase("usage"))?;
-                    let mut result = normalize_usage(&payload, now_i)?;
+                    let mut result = normalize_usage(&usage_raw, now_i)?;
                     check_delivery(&path, &before, cancel)?;
                     if policy_succeeded(self.state, email, &credential_fp).is_err() {
                         return Err(Failure::policy_unavailable(false));
@@ -905,9 +919,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     result.set("retry_at", Json::Null);
                     result.set("identity_verified", Json::Bool(true));
                     if mode == QueryMode::UsageWithQuota {
-                        if let Ok(mut quota) = limits_payload(&raw)
-                            .and_then(|payload| normalize_limits(&payload, email, quota_read_at))
-                        {
+                        if let Ok(mut quota) = normalize_limits(&raw, email, quota_read_at) {
                             quota.set("identity_verified", true.into());
                             quota.set("reset_details_skipped", true.into());
                             if let Some(round) = quota_round {
@@ -923,10 +935,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     Ok(result)
                 }
                 QueryMode::Subscription => {
-                    let payload =
-                        limits_payload(&raw).map_err(|failure| failure.with_phase("quota"))?;
-                    let mut value = normalize_limits(&payload, email, quota_read_at)
-                        .map_err(|failure| failure.with_phase("quota"))?;
+                    let mut value = normalize_limits(&raw, email, quota_read_at)?;
                     let plan = value.str_at("plan").unwrap_or("unknown").to_owned();
                     let mut result = subscription_from_credential(&document.document, email);
                     result.set("ok", Json::Bool(true));
@@ -943,8 +952,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     Ok(result)
                 }
                 QueryMode::Preflight | QueryMode::Quota => {
-                    let mut payload =
-                        limits_payload(&raw).map_err(|failure| failure.with_phase("quota"))?;
+                    let mut result = normalize_limits(&raw, email, quota_read_at)?;
                     let preflight = mode == QueryMode::Preflight;
                     let mut warning: Option<Json> = None;
                     let mut details_at: Option<i64> = None;
@@ -958,29 +966,13 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                             "reset_credits",
                         )
                         .map_err(|_| Failure::policy_unavailable(false))?;
-                        if !optional.ready {
-                            let code = optional
-                                .error_code
-                                .clone()
-                                .unwrap_or_else(|| Json::from("unexpected"));
-                            let mut warning_json = Failure {
-                                code,
-                                details: optional.details_json(),
-                                paused: optional.paused,
-                                retry_at: optional.retry_at,
-                                recorded: true,
-                                delivery_fingerprint: None,
-                                delivery_policy_fingerprint: None,
-                            }
-                            .to_json(email, now_i, identity_verified);
-                            warning_json.remove("email");
-                            warning_json.set("scope", Json::from("reset_credits"));
-                            warning = Some(warning_json);
+
+                        let problem = if !optional.ready {
+                            Some((optional.failure(), false))
                         } else {
                             check_delivery(&path, &before, cancel)
-                                .map_err(|failure| failure.with_phase("reset_credits"))?;
-                            check_deadline(self.clock, deadline_ms)
-                                .map_err(|failure| failure.with_phase("reset_credits"))?;
+                                .and_then(|_| check_deadline(self.clock, deadline_ms))
+                                .map_err(|e| e.with_phase("reset_credits"))?;
                             match self.http_get_json(
                                 RESET_DETAIL_ENDPOINT,
                                 &document.access_token,
@@ -988,9 +980,9 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                                 deadline_ms,
                             ) {
                                 Ok(detail) => {
-                                    let reset = reset_payload(&detail);
-                                    payload.set("rateLimitResetCredits", reset);
+                                    result.set("banked_resets", banked_resets(&detail));
                                     details_at = Some(self.clock.now_unix());
+                                    None
                                 }
                                 Err(failure) => {
                                     let failure = failure.with_phase("reset_credits");
@@ -1007,53 +999,37 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                                     if recorded.code.as_str() == Some("query_policy_unavailable") {
                                         return Err(recorded);
                                     }
-                                    let mut warning_json =
-                                        recorded.to_json(email, now_i, identity_verified);
-                                    warning_json.remove("email");
-                                    warning_json.set("scope", Json::from("reset_credits"));
-                                    if recorded.code == Json::Int(403) {
-                                        warning_json.set(
-                                            "err",
-                                            Json::from(
-                                                "额度重置详情不可用，已暂停该接口；主额度查询继续",
-                                            ),
-                                        );
-                                    }
-                                    warning = Some(warning_json);
+                                    Some((recorded, true))
                                 }
                             }
+                        };
+                        if let Some((failure, attempted)) = problem {
+                            let mut row = failure.to_json(email, now_i, identity_verified);
+                            row.remove("email");
+                            row.set("scope", "reset_credits".into());
+                            if attempted && failure.code == Json::Int(403) {
+                                row.set(
+                                    "err",
+                                    "额度重置详情不可用，已暂停该接口；主额度查询继续".into(),
+                                );
+                            }
+                            warning = Some(row);
                         }
                     }
-                    let mut result = normalize_limits(&payload, email, quota_read_at)
-                        .map_err(|failure| failure.with_phase("quota"))?;
                     if let Some(details_at) = details_at {
                         result.set("reset_details_fetched_at", Json::Int(details_at));
                     } else {
                         result.set("reset_details_skipped", Json::Bool(true));
                     }
+
                     if let Some(warning) = warning {
-                        let paused = warning.bool_at("paused").unwrap_or(false);
-                        let retry_at = warning.get("retry_at").cloned().unwrap_or(Json::Null);
                         result.set("query_warning", warning);
-                        result.set("paused", Json::Bool(paused));
-                        result.set("retry_at", retry_at);
-                    } else {
-                        result.set("paused", Json::Bool(false));
-                        result.set("retry_at", Json::Null);
                     }
                     check_delivery(&path, &before, cancel)?;
-                    let warning_scope = result
-                        .get_path(&["query_warning", "scope"])
-                        .and_then(Json::as_str);
-                    if warning_scope.is_none_or(|scope| scope == "reset_credits") {
-                        if policy_primary_succeeded(self.state, email, &credential_fp, scope)
-                            .is_err()
-                        {
-                            return Err(Failure::policy_unavailable(false));
-                        }
-                        result.set("paused", Json::Bool(false));
-                        result.set("retry_at", Json::Null);
-                    }
+                    policy_primary_succeeded(self.state, email, &credential_fp, scope)
+                        .map_err(|_| Failure::policy_unavailable(false))?;
+                    result.set("paused", false.into());
+                    result.set("retry_at", Json::Null);
                     result.set("identity_verified", Json::Bool(true));
                     Ok(result)
                 }
@@ -1609,10 +1585,8 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             check_delivery(path, before, cancel)?;
             check_deadline(self.clock, deadline_ms)?;
             let start = self.clock.monotonic_ms();
-            if self.foreground_slot.is_none()
-                && self
-                    .context
-                    .is_some_and(|ctx| ctx.tier == Tier::Pool && ctx.trigger != "manual_one")
+            if !self.manual()
+                && self.context.is_some_and(|ctx| ctx.tier == Tier::Pool)
                 && !self.state.reserve_low_send(start)
             {
                 return Err(first_failure.unwrap_or_else(|| Failure::code_str("deferred")));
@@ -1655,9 +1629,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     if response_email.is_none() || response_id.is_none() {
                         return Err(Failure::code_str("schema").with_phase("quota"));
                     }
-                    limits_payload(&raw).and_then(|payload| {
-                        normalize_limits(&payload, email, self.clock.now_unix())
-                    })?;
+                    normalize_limits(&raw, email, self.clock.now_unix())?;
                     Ok(raw)
                 });
             check_delivery(path, before, cancel)?;
@@ -1707,124 +1679,6 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             first_failure = Some(failure);
         }
         unreachable!("primary query uses at most two attempts")
-    }
-
-    fn run_flight<F>(
-        &self,
-        key: &FlightKey,
-        slot: usize,
-        deadline_ms: u64,
-        cancel: Option<&CancelFlag>,
-        work: F,
-    ) -> Result<(Json, bool), Failure>
-    where
-        F: FnOnce() -> Result<Json, Failure>,
-    {
-        if cancel.is_some_and(CancelFlag::is_cancelled) {
-            return Err(Failure::code_str("cancelled").with_phase("policy"));
-        }
-        loop {
-            let (entry, leader) = {
-                let mut table = self
-                    .state
-                    .shared
-                    .flights
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = table.requests.get(key) {
-                    (entry.clone(), false)
-                } else if table.occupied[slot] {
-                    if cancel.is_some_and(CancelFlag::is_cancelled) {
-                        return Err(Failure::code_str("cancelled").with_phase("policy"));
-                    }
-                    if self.clock.monotonic_ms() >= deadline_ms {
-                        return Err(Failure::code_str("deferred").with_phase("policy"));
-                    }
-                    drop(
-                        self.state
-                            .shared
-                            .available
-                            .wait_timeout(table, Duration::from_millis(15))
-                            .unwrap_or_else(|e| e.into_inner()),
-                    );
-                    continue;
-                } else {
-                    let entry = Arc::new(Flight::new());
-                    table.occupied[slot] = true;
-                    table.requests.insert(key.clone(), entry.clone());
-                    (entry, true)
-                }
-            };
-            if leader {
-                let result = work();
-                {
-                    let mut state = entry
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.result = Some(result.clone());
-                    state.finished = true;
-                }
-                {
-                    let mut table = self
-                        .state
-                        .shared
-                        .flights
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if table
-                        .requests
-                        .get(key)
-                        .is_some_and(|existing| Arc::ptr_eq(existing, &entry))
-                    {
-                        table.requests.remove(key);
-                    }
-                    table.occupied[slot] = false;
-                }
-                self.state.shared.available.notify_all();
-                entry.condvar.notify_all();
-                return result.map(|value| (value, false));
-            }
-            let result = loop {
-                if cancel.is_some_and(CancelFlag::is_cancelled) {
-                    return Err(Failure::code_str("cancelled").with_phase("policy"));
-                }
-                let now = self.clock.monotonic_ms();
-                if now >= deadline_ms {
-                    return Err(Failure::code_str("deferred").with_phase("policy"));
-                }
-                let mut state = entry
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.finished {
-                    break state.result.clone().unwrap_or_else(|| {
-                        Err(Failure::code_str("unexpected").with_phase("quota"))
-                    });
-                }
-                let remaining = deadline_ms.saturating_sub(now).clamp(1, 50);
-                let (next, _) = entry
-                    .condvar
-                    .wait_timeout(state, std::time::Duration::from_millis(remaining))
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state = next;
-                if state.finished {
-                    break state.result.clone().unwrap_or_else(|| {
-                        Err(Failure::code_str("unexpected").with_phase("quota"))
-                    });
-                }
-            };
-            match result {
-                Ok(value) => return Ok((value, true)),
-                Err(failure)
-                    if (failure.is_cancelled() || failure.code.as_str() == Some("deferred"))
-                        && !cancel.is_some_and(CancelFlag::is_cancelled) =>
-                {
-                    continue;
-                }
-                Err(failure) => return Err(failure),
-            }
-        }
     }
 
     fn http_get_json(
@@ -2032,7 +1886,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                     .details
                     .get("retry_after_at")
                     .and_then(Json::as_number);
-                return candidate_failure_from_json(failure.code.clone(), retry_at);
+                return candidate_failure(failure.code.clone(), retry_at);
             }
         };
         if cancel.is_cancelled() {
@@ -2045,17 +1899,13 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
         {
             return candidate_failure("identity_mismatch", None);
         }
-        let payload = match limits_payload(&response) {
-            Ok(payload) => payload,
-            Err(failure) => return candidate_failure_from_json(failure.code, None),
-        };
-        match normalize_limits(&payload, email, now_i) {
+        match normalize_limits(&response, email, now_i) {
             Ok(mut result) => {
                 result.set("identity_verified", Json::Bool(true));
                 result.set("retry_at", Json::Null);
                 result
             }
-            Err(failure) => candidate_failure_from_json(failure.code, None),
+            Err(failure) => candidate_failure(failure.code, None),
         }
     }
 
@@ -2167,7 +2017,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             Err(failure) => {
                 let code = failure.error_code.clone();
                 let message = failure.message;
-                return reset_error_json(code, &message);
+                return reset_error(code, &message);
             }
         };
         self.state.notify_reset_sync("reset_read_done");
@@ -2314,7 +2164,7 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
             now_i,
         ) {
             if failure.error_code.as_str() == Some("identity_mismatch") {
-                return reset_error_json(failure.error_code, &failure.message);
+                return reset_error(failure.error_code, &failure.message);
             }
         }
         if store.raw_fingerprint(&path).as_deref() != Some(original_fp.as_str()) {
@@ -2371,24 +2221,17 @@ impl<'a, H: HttpPort + ?Sized, C: Clock + ?Sized> QuotaNet<'a, H, C> {
                 message: "账号信息已变化，请重新打开详情".to_owned(),
             });
         }
-        let payload = limits_payload(&usage).map_err(|failure| ResetReadError {
+
+        let changed = |failure: Failure| ResetReadError {
             error_code: failure.code,
             message: "账号信息已变化，请重新打开详情".to_owned(),
-        })?;
-        let bank_raw = self
+        };
+        rate_limit(&usage).map_err(changed)?;
+
+        let bank = self
             .http_get_json(RESET_DETAIL_ENDPOINT, token, account_id, deadline_ms)
-            .map_err(|failure| ResetReadError {
-                error_code: failure.code,
-                message: "账号信息已变化，请重新打开详情".to_owned(),
-            })?;
-        let bank = reset_payload(&bank_raw);
-        let mut with_bank = payload;
-        with_bank.set("rateLimitResetCredits", bank.clone());
-        let value =
-            normalize_limits(&with_bank, email, now_i).map_err(|failure| ResetReadError {
-                error_code: failure.code,
-                message: "账号信息已变化，请重新打开详情".to_owned(),
-            })?;
+            .map_err(changed)?;
+        let value = normalize_limits(&usage, email, now_i).map_err(changed)?;
         if value.bool_at("ok") != Some(true)
             || self.state.store.raw_fingerprint(path).as_deref() != Some(expected_fingerprint)
         {
@@ -2476,31 +2319,65 @@ struct PolicyStatus {
     details: PolicyEntry,
 }
 
+impl PolicyEntry {
+    fn diagnostics(record: &Json) -> Self {
+        Self {
+            phase: allowed_phase(record.str_at("phase")).map(str::to_owned),
+            http_status: record
+                .int_at("http_status")
+                .filter(|value| (100..=599).contains(value)),
+            request_id: record
+                .str_at("request_id")
+                .filter(|value| valid_request_id(value))
+                .map(str::to_owned),
+            server_error_code: record
+                .str_at("server_error_code")
+                .filter(|value| SERVER_CODES.contains(value))
+                .map(str::to_owned),
+            transport_error: record
+                .str_at("transport_error")
+                .filter(|value| valid_transport_error(value))
+                .map(str::to_owned),
+            timeout_ms: record
+                .int_at("timeout_ms")
+                .filter(|value| (0..=600_000).contains(value)),
+            elapsed_ms: record
+                .int_at("elapsed_ms")
+                .filter(|value| (0..=600_000).contains(value)),
+
+            ..Default::default()
+        }
+    }
+    fn append_details(&self, out: &mut Json) {
+        for (key, text) in [
+            ("phase", &self.phase),
+            ("request_id", &self.request_id),
+            ("server_error_code", &self.server_error_code),
+            ("transport_error", &self.transport_error),
+        ] {
+            if let Some(value) = text {
+                out.set(key, value.into());
+            }
+        }
+        for (key, value) in [
+            ("http_status", self.http_status),
+            ("timeout_ms", self.timeout_ms),
+            ("elapsed_ms", self.elapsed_ms),
+        ] {
+            if let Some(value) = value {
+                out.set(key, value.into());
+            }
+        }
+    }
+}
 impl PolicyStatus {
-    fn details_json(&self) -> Json {
-        let mut object = Json::Object(Vec::new());
-        if let Some(phase) = self.details.phase.as_deref() {
-            object.set("phase", Json::from(phase));
-        }
-        if let Some(status) = self.details.http_status {
-            object.set("http_status", Json::Int(status));
-        }
-        if let Some(request) = self.details.request_id.as_deref() {
-            object.set("request_id", Json::from(request));
-        }
-        if let Some(code) = self.details.server_error_code.as_deref() {
-            object.set("server_error_code", Json::from(code));
-        }
-        if let Some(transport) = self.details.transport_error.as_deref() {
-            object.set("transport_error", Json::from(transport));
-        }
-        if let Some(timeout) = self.details.timeout_ms {
-            object.set("timeout_ms", Json::Int(timeout));
-        }
-        if let Some(elapsed) = self.details.elapsed_ms {
-            object.set("elapsed_ms", Json::Int(elapsed));
-        }
-        object
+    fn failure(self) -> Failure {
+        let mut failure = Failure::new(self.error_code.unwrap_or_else(|| "unexpected".into()));
+        self.details.append_details(&mut failure.details);
+        failure.paused = self.paused;
+        failure.retry_at = self.retry_at;
+        failure.recorded = true;
+        failure
     }
 }
 
@@ -2586,28 +2463,7 @@ fn read_policy(store: &Store) -> Result<PolicyData, String> {
             attempts: number_or_zero(record.get("attempts")).clamp(0.0, 20.0) as i64,
             retry_at: number_or_zero(record.get("retry_at")),
             updated_at: number_or_zero(record.get("updated_at")),
-            phase: allowed_phase(record.str_at("phase")).map(str::to_owned),
-            http_status: record
-                .int_at("http_status")
-                .filter(|value| (100..=599).contains(value)),
-            request_id: record
-                .str_at("request_id")
-                .filter(|value| valid_request_id(value))
-                .map(str::to_owned),
-            server_error_code: record
-                .str_at("server_error_code")
-                .filter(|value| SERVER_CODES.contains(value))
-                .map(str::to_owned),
-            transport_error: record
-                .str_at("transport_error")
-                .filter(|value| valid_transport_error(value))
-                .map(str::to_owned),
-            timeout_ms: record
-                .int_at("timeout_ms")
-                .filter(|value| (0..=600_000).contains(value)),
-            elapsed_ms: record
-                .int_at("elapsed_ms")
-                .filter(|value| (0..=600_000).contains(value)),
+            ..PolicyEntry::diagnostics(record)
         };
         if matches!(code.as_str(), Some("network" | "timeout")) {
             entry.retry_at = entry.retry_at.min(entry.updated_at + NETWORK_RETRY_SECONDS);
@@ -2615,8 +2471,7 @@ fn read_policy(store: &Store) -> Result<PolicyData, String> {
         data.accounts.insert(key.clone(), entry);
     }
     let mut network = NetworkPolicy::default();
-    if let Some(source) = document.get("network").and_then(Json::as_object) {
-        let mut raw_network = Json::Object(source.to_vec());
+    if let Some(raw_network) = document.get("network") {
         let recent = raw_network
             .get("recent")
             .and_then(Json::as_object)
@@ -2633,7 +2488,6 @@ fn read_policy(store: &Store) -> Result<PolicyData, String> {
             .min((recent_max + NETWORK_RETRY_SECONDS).ceil());
         network.attempts = number_or_zero(raw_network.get("attempts")).clamp(0.0, 20.0) as i64;
         network.recent = recent;
-        raw_network.remove("recent");
     }
     data.network = network;
     data.service_retry_at = number_or_zero(document.get("service_retry_at"));
@@ -2682,62 +2536,27 @@ fn write_policy(store: &Store, data: &PolicyData) -> Result<(), String> {
     }
     let mut accounts = Json::Object(Vec::new());
     for (key, entry) in rows {
-        let mut object = Json::object([
-            ("credential", Json::from(entry.credential.clone())),
-            (
-                "error_code",
-                entry
-                    .error_code
-                    .clone()
-                    .unwrap_or_else(|| Json::from("unexpected")),
-            ),
-            ("paused", Json::Bool(entry.paused)),
-            ("attempts", Json::Int(entry.attempts)),
-            ("retry_at", number_json(entry.retry_at)),
-            ("updated_at", number_json(entry.updated_at)),
-        ]);
-        if let Some(phase) = entry.phase.as_deref() {
-            object.set("phase", Json::from(phase));
-        }
-        if let Some(http_status) = entry.http_status {
-            object.set("http_status", Json::Int(http_status));
-        }
-        if let Some(request_id) = entry.request_id.as_deref() {
-            object.set("request_id", Json::from(request_id));
-        }
-        if let Some(code) = entry.server_error_code.as_deref() {
-            object.set("server_error_code", Json::from(code));
-        }
-        if let Some(transport) = entry.transport_error.as_deref() {
-            object.set("transport_error", Json::from(transport));
-        }
-        if let Some(timeout) = entry.timeout_ms {
-            object.set("timeout_ms", Json::Int(timeout));
-        }
-        if let Some(elapsed) = entry.elapsed_ms {
-            object.set("elapsed_ms", Json::Int(elapsed));
-        }
+        let mut object = view! {
+            credential: &entry.credential, error_code: entry.error_code.clone().unwrap_or_else(|| "unexpected".into()),
+            paused: entry.paused, attempts: entry.attempts,
+            retry_at: number_json(entry.retry_at), updated_at: number_json(entry.updated_at)
+        };
+        entry.append_details(&mut object);
         accounts.set(key, object);
     }
-    let recent = data
-        .network
-        .recent
-        .iter()
-        .map(|(key, value)| (key.clone(), number_json(*value)))
-        .collect::<Vec<_>>();
-    let document = Json::object([
-        ("version", Json::Int(1)),
-        ("service_retry_at", number_json(data.service_retry_at)),
-        ("accounts", accounts),
-        (
-            "network",
-            Json::object([
-                ("retry_at", number_json(data.network.retry_at)),
-                ("attempts", Json::Int(data.network.attempts)),
-                ("recent", Json::object(recent)),
-            ]),
-        ),
-    ]);
+
+    let recent = Json::object(
+        data.network
+            .recent
+            .iter()
+            .map(|(key, n)| (key.clone(), number_json(*n))),
+    );
+    let document = view! {
+        version: 1, service_retry_at: number_json(data.service_retry_at), accounts: accounts,
+        network: view! {
+            retry_at: number_json(data.network.retry_at), attempts: data.network.attempts, recent: recent
+        }
+    };
     let bytes = document
         .to_compact()
         .map_err(|_| "query policy unavailable".to_owned())?;
@@ -2815,6 +2634,7 @@ fn policy_status_from_data(
     };
     if global_retry > now && ready {
         let mut probes = state
+            .shared
             .probes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2874,63 +2694,37 @@ pub(crate) fn diagnostic_policy(
         );
     };
     let remaining = |retry: f64| (retry - now as f64).ceil().max(0.0) as i64;
-    let summary = Json::object([
-        ("present", present.into()),
-        ("readable", true.into()),
-        ("entry_count", (data.accounts.len() as i64).into()),
-        (
-            "service_retry_in_seconds",
-            remaining(data.service_retry_at).into(),
-        ),
-        (
-            "network_retry_in_seconds",
-            remaining(data.network.retry_at).into(),
-        ),
-    ]);
+
+    let summary = view! {
+        present: present, readable: true, entry_count: data.accounts.len(),
+        service_retry_in_seconds: remaining(data.service_retry_at),
+        network_retry_in_seconds: remaining(data.network.retry_at)
+    };
     let rows = accounts
         .iter()
-        .map(|(email, fingerprint)| {
-            let Some(fingerprint) = fingerprint else {
+        .map(|(email, fp)| {
+            let Some(fp) = fp else {
                 return Json::Null;
             };
-            Json::object(
-                [
-                    ("high", "quota_high"),
-                    ("low", "quota_low"),
-                    ("manual", "quota_manual"),
-                ]
-                .map(|(label, scope)| {
-                    let status = policy_status_from_data(
-                        state,
-                        &data,
-                        now as f64,
-                        email,
-                        fingerprint,
-                        false,
-                        scope,
-                    );
-                    (
-                        label,
-                        Json::object([
-                            ("paused", status.paused.into()),
-                            ("policy_short_circuit", (!status.ready).into()),
-                            (
-                                "reason",
-                                status
-                                    .error_code
-                                    .as_ref()
-                                    .map_or(Json::Null, |code| valid_safe_code(Some(code))),
-                            ),
-                            (
-                                "retry_in_seconds",
-                                status
-                                    .retry_at
-                                    .map_or(Json::Null, |time| remaining(time).into()),
-                            ),
-                        ]),
-                    )
-                }),
-            )
+            let channel = |scope| {
+                let status =
+                    policy_status_from_data(state, &data, now as f64, email, fp, false, scope);
+                let reason = status
+                    .error_code
+                    .as_ref()
+                    .map_or(Json::Null, |c| valid_safe_code(Some(c)));
+                let retry = status
+                    .retry_at
+                    .map_or(Json::Null, |time| remaining(time).into());
+                view! {
+                    paused: status.paused, policy_short_circuit: !status.ready,
+                    reason: reason, retry_in_seconds: retry
+                }
+            };
+            view! {
+                high: channel("quota_high"), low: channel("quota_low"),
+                manual: channel("quota_manual")
+            }
         })
         .collect();
     (summary, rows)
@@ -2976,29 +2770,20 @@ fn policy_failed(
     let paused = code.as_str() == Some("reauth_required") || code == &Json::Int(403);
     let transient = is_transient_code(code);
     if !paused && !transient {
-        let mut entry = PolicyEntry {
-            credential: credential.to_owned(),
-            error_code: Some(code.clone()),
+        return Ok(PolicyStatus {
+            ready: true,
             paused: false,
-            attempts,
-            retry_at: 0.0,
-            updated_at: now,
-            ..PolicyEntry::default()
-        };
-        entry.phase = details
-            .str_at("phase")
-            .and_then(|value| allowed_phase(Some(value)))
-            .map(str::to_owned);
-        let phase = entry.phase.clone();
-        let mut status =
-            policy_status_from_data(state, &data, now, email, credential, false, scope);
-        status.ready = true;
-        status.paused = false;
-        status.retry_at = None;
-        status.error_code = Some(code.clone());
-        status.details = entry;
-        status.details.phase = phase;
-        return Ok(status);
+            retry_at: None,
+            error_code: Some(code.clone()),
+            details: PolicyEntry {
+                credential: credential.to_owned(),
+                attempts,
+                updated_at: now,
+                error_code: Some(code.clone()),
+                phase: allowed_phase(details.str_at("phase")).map(str::to_owned),
+                ..Default::default()
+            },
+        });
     }
     let mut retry_at = 0.0f64;
     if transient {
@@ -3026,31 +2811,7 @@ fn policy_failed(
         attempts,
         retry_at,
         updated_at: now,
-        phase: details
-            .str_at("phase")
-            .and_then(|value| allowed_phase(Some(value)))
-            .map(str::to_owned),
-        http_status: details
-            .int_at("http_status")
-            .filter(|value| (100..=599).contains(value)),
-        request_id: details
-            .str_at("request_id")
-            .filter(|value| valid_request_id(value))
-            .map(str::to_owned),
-        server_error_code: details
-            .str_at("server_error_code")
-            .filter(|value| SERVER_CODES.contains(value))
-            .map(str::to_owned),
-        transport_error: details
-            .str_at("transport_error")
-            .filter(|value| valid_transport_error(value))
-            .map(str::to_owned),
-        timeout_ms: details
-            .int_at("timeout_ms")
-            .filter(|value| (0..=600_000).contains(value)),
-        elapsed_ms: details
-            .int_at("elapsed_ms")
-            .filter(|value| (0..=600_000).contains(value)),
+        ..PolicyEntry::diagnostics(details)
     };
     data.accounts.insert(key.clone(), entry);
     if code == &Json::Int(429) {
@@ -3107,7 +2868,7 @@ fn policy_succeeded(state: &QuotaState, email: &str, _credential: &str) -> Resul
     let mut data = read_policy(&state.store)?;
     let key = account_key(email, "account");
     let before_accounts = data.accounts.len();
-    let before_network = (data.network.retry_at, data.network.recent.clone());
+
     data.accounts.retain(|candidate, entry| {
         candidate != &key
             && (entry.error_code.as_ref().is_some_and(|code| {
@@ -3120,17 +2881,12 @@ fn policy_succeeded(state: &QuotaState, email: &str, _credential: &str) -> Resul
     {
         data.network = NetworkPolicy::default();
         state
+            .shared
             .probes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        if data.accounts.len() != before_accounts
-            || before_network != (data.network.retry_at, data.network.recent.clone())
-            || before_network.0 > 0.0
-            || !before_network.1.is_empty()
-        {
-            write_policy(&state.store, &data)?;
-        }
+        write_policy(&state.store, &data)?;
     }
     Ok(())
 }
@@ -3160,6 +2916,7 @@ pub fn resume_policy_at(state: &QuotaState, email: &str, now: f64) -> Result<boo
     data.accounts.remove(&account_key(email, "quota_manual"));
     if data.network.retry_at > now {
         state
+            .shared
             .probes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3654,84 +3411,10 @@ fn availability(rate: &Json) -> (Json, Json, Json) {
     (allowed, reached, reason)
 }
 
-fn limits_payload(raw: &Json) -> Result<Json, Failure> {
-    let Some(rate) = raw
-        .get("rate_limit")
-        .filter(|value| matches!(value, Json::Object(_)))
-    else {
-        return Err(Failure::code_str("schema").with_phase("quota"));
-    };
-    let window = |value: Option<&Json>| -> Json {
-        let Some(value) = value.filter(|v| !v.is_null()) else {
-            return Json::Null;
-        };
-        if !matches!(value, Json::Object(_)) {
-            return Json::Object(Vec::new());
-        }
-        Json::object([
-            (
-                "usedPercent",
-                value.get("used_percent").cloned().unwrap_or(Json::Null),
-            ),
-            (
-                "windowDurationMins",
-                value
-                    .get("limit_window_seconds")
-                    .and_then(Json::as_number)
-                    .map_or(Json::Null, |seconds| number_json(seconds / 60.0)),
-            ),
-            (
-                "resetsAt",
-                value.get("reset_at").cloned().unwrap_or(Json::Null),
-            ),
-        ])
-    };
-    let credits = match raw.get("credits") {
-        Some(value) if matches!(value, Json::Object(_)) => Json::object([
-            (
-                "hasCredits",
-                value.get("has_credits").cloned().unwrap_or(Json::Null),
-            ),
-            (
-                "unlimited",
-                value.get("unlimited").cloned().unwrap_or(Json::Null),
-            ),
-            (
-                "balance",
-                value.get("balance").cloned().unwrap_or(Json::Null),
-            ),
-        ]),
-        Some(value) => value.clone(),
-        None => Json::Null,
-    };
-    let resets = raw
-        .get("rate_limit_reset_credits")
-        .filter(|value| matches!(value, Json::Object(_)))
-        .map(|value| {
-            Json::object([(
-                "availableCount",
-                value.get("available_count").cloned().unwrap_or(Json::Null),
-            )])
-        })
-        .unwrap_or(Json::Null);
-    let (allowed, reached, reason) = availability(rate);
-    let rate_limits = Json::object([
-        ("limitId", Json::from("codex")),
-        (
-            "planType",
-            raw.get("plan_type").cloned().unwrap_or(Json::Null),
-        ),
-        ("primary", window(rate.get("primary_window"))),
-        ("secondary", window(rate.get("secondary_window"))),
-        ("credits", credits),
-        ("allowed", allowed),
-        ("limitReached", reached),
-        ("rejectReason", reason),
-    ]);
-    Ok(Json::object([
-        ("rateLimits", rate_limits),
-        ("rateLimitResetCredits", resets),
-    ]))
+fn rate_limit(raw: &Json) -> Result<&Json, Failure> {
+    raw.get("rate_limit")
+        .filter(|v| v.as_object().is_some())
+        .ok_or_else(|| Failure::code_str("schema").with_phase("quota"))
 }
 
 fn numeric(value: Option<&Json>, minimum: f64, maximum: Option<f64>) -> Option<f64> {
@@ -3761,150 +3444,82 @@ fn duration_label(minutes: f64) -> String {
     }
 }
 
-fn normalize_usage_credits(raw: Option<&Json>) -> Json {
-    let Some(raw) = raw else {
-        return Json::object([
-            ("status", Json::from("not_provided")),
-            ("balance", Json::Null),
-        ]);
-    };
-    if !matches!(raw, Json::Object(_)) {
-        return Json::object([("status", Json::from("invalid")), ("balance", Json::Null)]);
+fn normalize_usage_credits(raw: &Json) -> Json {
+    let empty = |status: &str| view! {status: status, balance: Json::Null};
+    if raw.as_object().is_none() {
+        return empty("invalid");
     }
     if raw.bool_at("unlimited") == Some(true) {
-        return Json::object([("status", Json::from("unlimited")), ("balance", Json::Null)]);
+        return empty("unlimited");
     }
-    let Some(balance) = raw.get("balance") else {
-        return Json::object([
-            ("status", Json::from("not_provided")),
-            ("balance", Json::Null),
-        ]);
+    let text = match raw.get("balance") {
+        None | Some(Json::Null) => return empty("not_provided"),
+        Some(Json::Str(s)) => s.trim().to_owned(),
+        Some(Json::Int(n)) => n.to_string(),
+        Some(Json::Float(n)) if n.is_finite() => n.to_string(),
+        _ => return empty("invalid"),
     };
-    if balance.is_null() {
-        return Json::object([
-            ("status", Json::from("not_provided")),
-            ("balance", Json::Null),
-        ]);
-    }
-    let text = match balance {
-        Json::Str(value) => value.trim().to_owned(),
-        Json::Int(value) => value.to_string(),
-        Json::Float(value) if value.is_finite() => value.to_string(),
-        _ => return Json::object([("status", Json::from("invalid")), ("balance", Json::Null)]),
+    let Some(n) = text
+        .parse::<f64>()
+        .ok()
+        .filter(|n| text.len() <= 80 && n.is_finite() && *n >= 0.0)
+    else {
+        return empty("invalid");
     };
-    if text.len() > 80 {
-        return Json::object([("status", Json::from("invalid")), ("balance", Json::Null)]);
-    }
-    let parsed = text.parse::<f64>();
-    let Some(number) = parsed.ok() else {
-        return Json::object([("status", Json::from("invalid")), ("balance", Json::Null)]);
-    };
-    if !number.is_finite() || number < 0.0 {
-        return Json::object([("status", Json::from("invalid")), ("balance", Json::Null)]);
-    }
-    let formatted = if text.contains(['e', 'E']) {
-        let mut rendered = format!("{number:.12}");
-        while rendered.contains('.') && rendered.ends_with('0') {
-            rendered.pop();
-        }
-        if rendered.ends_with('.') {
-            rendered.pop();
-        }
-        rendered
+    let balance = if text.contains(['e', 'E']) {
+        format!("{n:.12}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
     } else {
         text
     };
-    Json::object([
-        ("status", Json::from("available")),
-        ("balance", Json::from(formatted)),
-    ])
+    view! {status: "available", balance: balance}
 }
 
-fn normalize_banked_resets(raw: Option<&Json>) -> Json {
-    let Some(raw) = raw.filter(|value| matches!(value, Json::Object(_))) else {
+fn banked_resets(raw: &Json) -> Json {
+    let Some(count) = raw.int_at("available_count").filter(|n| *n >= 0) else {
         return Json::Null;
     };
-    let Some(count) = raw.get("availableCount").and_then(Json::as_i64) else {
-        return Json::Null;
-    };
-    if count < 0 {
-        return Json::Null;
-    }
-    let rows = match raw.get("credits") {
-        None | Some(Json::Null) => None,
-        Some(Json::Array(items)) => Some(items.clone()),
-        Some(_) => None,
-    };
-    let items = match rows {
-        None => Json::Null,
-        Some(rows) => {
-            let mut items = Vec::new();
-            for row in rows.iter().take(50) {
-                if !matches!(row, Json::Object(_)) {
-                    continue;
-                }
-                let expiry = row.get("expiresAt").and_then(timestamp_value);
-                let expires_known = row.contains_key("expiresAt")
-                    && (row.get("expiresAt").is_some_and(Json::is_null) || expiry.is_some());
-                items.push(Json::object([
-                    (
-                        "id",
-                        row.str_at("id")
-                            .filter(|value| !value.is_empty() && value.len() <= 256)
-                            .map_or(Json::Null, Json::from),
-                    ),
-                    (
-                        "title",
-                        row.str_at("title")
-                            .map(|value| Json::from(value.chars().take(100).collect::<String>()))
-                            .unwrap_or(Json::Null),
-                    ),
-                    (
-                        "description",
-                        row.str_at("description")
-                            .map(|value| Json::from(value.chars().take(300).collect::<String>()))
-                            .unwrap_or(Json::Null),
-                    ),
-                    (
-                        "reset_type",
-                        Json::from(
-                            if matches!(
-                                row.str_at("resetType"),
-                                Some("codexRateLimits" | "unknown")
-                            ) {
-                                row.str_at("resetType").unwrap_or("unknown")
-                            } else {
-                                "unknown"
-                            },
-                        ),
-                    ),
-                    (
-                        "status",
-                        Json::from(
-                            if matches!(
-                                row.str_at("status"),
-                                Some("available" | "redeeming" | "redeemed")
-                            ) {
-                                row.str_at("status").unwrap_or("unknown")
-                            } else {
-                                "unknown"
-                            },
-                        ),
-                    ),
-                    (
-                        "granted_at",
-                        row.get("grantedAt")
-                            .and_then(timestamp_value)
-                            .map_or(Json::Null, number_json),
-                    ),
-                    ("expires_at", expiry.map_or(Json::Null, number_json)),
-                    ("expires_known", Json::Bool(expires_known)),
-                ]));
-            }
-            Json::Array(items)
+
+    let project = |r: &Json| {
+        let label = |key: &str, limit| {
+            r.str_at(key)
+                .map(|v| v.chars().take(limit).collect::<String>())
+        };
+        let reset_type = match r.str_at("reset_type") {
+            Some("codex" | "codex_rate_limits" | "codexRateLimits") => "codexRateLimits",
+            _ => "unknown",
+        };
+        let status = r
+            .str_at("status")
+            .filter(|s| matches!(*s, "available" | "redeeming" | "redeemed"))
+            .unwrap_or("unknown");
+        let id = r
+            .str_at("id")
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map_or(Json::Null, Json::from);
+        view! {
+            id: id, title: label("title", 100), description: label("description", 300),
+            reset_type: reset_type, status: status,
+            granted_at: optional_number(r.get("granted_at").and_then(timestamp_value)),
+            expires_at: optional_number(r.get("expires_at").and_then(timestamp_value)),
+            expires_known: r.contains_key("expires_at")
         }
     };
-    Json::object([("available_count", Json::Int(count)), ("items", items)])
+    let items = raw
+        .get("credits")
+        .and_then(Json::as_array)
+        .map_or(Json::Null, |rows| {
+            Json::Array(
+                rows.iter()
+                    .filter(|r| r.as_object().is_some())
+                    .take(50)
+                    .map(project)
+                    .collect(),
+            )
+        });
+    view! {available_count: count, items: items}
 }
 
 fn timestamp_value(value: &Json) -> Option<f64> {
@@ -3916,226 +3531,58 @@ fn timestamp_value(value: &Json) -> Option<f64> {
     }
 }
 
-fn normalize_limits(value: &Json, email: &str, fetched_at: i64) -> Result<Json, Failure> {
-    if !matches!(value, Json::Object(_)) {
-        return Err(Failure::code_str("schema").with_phase("quota"));
-    }
-    let primary = value
-        .get("rateLimits")
-        .filter(|item| matches!(item, Json::Object(_)))
-        .cloned()
-        .unwrap_or(Json::Object(Vec::new()));
-    let by_id = value
-        .get("rateLimitsByLimitId")
-        .filter(|item| matches!(item, Json::Object(_)))
-        .cloned()
-        .unwrap_or(Json::Object(Vec::new()));
-    let limit = by_id
-        .get("codex")
-        .filter(|item| matches!(item, Json::Object(_)))
-        .cloned()
-        .unwrap_or_else(|| primary.clone());
+// Project from the HTTP schema directly. The primary endpoint provides
+// only the reset count, the optional detail request supplies the items.
+fn normalize_limits(raw: &Json, email: &str, fetched_at: i64) -> Result<Json, Failure> {
+    let schema = || Failure::code_str("schema").with_phase("quota");
+    let rate = rate_limit(raw)?;
     let mut windows = Vec::new();
-    let mut malformed = false;
-    for raw in [limit.get("primary"), limit.get("secondary")] {
-        let Some(raw) = raw else {
-            continue;
-        };
-        if raw.is_null() {
-            continue;
-        }
-        if !matches!(raw, Json::Object(_)) {
-            malformed = true;
-            continue;
-        }
-        let used = numeric(raw.get("usedPercent"), 0.0, Some(100.0));
-        let duration = numeric(raw.get("windowDurationMins"), 1.0, None);
-        let resets = numeric(raw.get("resetsAt"), 1.0, None);
-        let (Some(used), Some(duration), Some(resets)) = (used, duration, resets) else {
-            malformed = true;
-            continue;
-        };
-        windows.push(Json::object([
-            ("label", Json::from(duration_label(duration))),
-            ("duration_mins", number_json(duration)),
-            ("used", number_json(used)),
-            ("resets_at", number_json(resets)),
-        ]));
+    for w in ["primary_window", "secondary_window"]
+        .into_iter()
+        .filter_map(|k| rate.get(k))
+        .filter(|w| !w.is_null())
+    {
+        let used = numeric(w.get("used_percent"), 0.0, Some(100.0)).ok_or_else(schema)?;
+        let duration = w
+            .number_at("limit_window_seconds")
+            .map(|s| s / 60.0)
+            .filter(|d| d.is_finite() && *d >= 1.0)
+            .ok_or_else(schema)?;
+        let reset = numeric(w.get("reset_at"), 1.0, None)
+            .filter(|n| *n < 253402300800.0)
+            .ok_or_else(schema)?;
+        windows.push(view! {
+            label: duration_label(duration), duration_mins: number_json(duration),
+            used: number_json(used), resets_at: number_json(reset)
+        });
     }
-    if windows.is_empty() || malformed {
-        return Err(Failure::code_str("schema").with_phase("quota"));
+    if windows.is_empty() {
+        return Err(schema());
     }
-    let raw_credits = limit.get("credits");
-    let credit = normalize_usage_credits(raw_credits);
-    let credits_declared = raw_credits
-        .filter(|item| matches!(item, Json::Object(_)))
-        .and_then(|item| item.bool_at("hasCredits"))
-        .map_or(Json::Null, Json::Bool);
-    let allowed = limit.bool_at("allowed").map_or(Json::Null, Json::Bool);
-    let limit_reached = limit.bool_at("limitReached").map_or(Json::Null, Json::Bool);
-    let reject_reason = safe_reason(limit.get("rejectReason")).map_or(Json::Null, Json::from);
-    let bucket = limit
-        .str_at("limitId")
-        .filter(|item| !item.is_empty())
-        .unwrap_or("codex")
-        .to_owned();
-    let mut other_buckets: Vec<String> = by_id
-        .as_object()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter(|(key, _)| key != &bucket)
-                .map(|(key, _)| key.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    other_buckets.sort();
-    let plan = limit
-        .str_at("planType")
-        .filter(|item| !item.is_empty())
-        .or_else(|| primary.str_at("planType").filter(|item| !item.is_empty()))
-        .unwrap_or("unknown")
-        .to_owned();
-    let result = Json::object([
-        ("email", Json::from(email)),
-        ("ok", Json::Bool(true)),
-        ("err", Json::Null),
-        ("error_code", Json::Null),
-        ("plan", Json::from(plan)),
-        ("windows", Json::Array(windows)),
-        (
-            "credits",
-            credit.get("balance").cloned().unwrap_or(Json::Null),
-        ),
-        ("credit_info", credit),
-        ("credits_declared", credits_declared),
-        ("allowed", allowed),
-        ("limit_reached", limit_reached),
-        ("reject_reason", reject_reason),
-        (
-            "banked_resets",
-            normalize_banked_resets(value.get("rateLimitResetCredits")),
-        ),
-        ("bucket", Json::from(bucket)),
-        (
-            "other_buckets",
-            Json::Array(other_buckets.into_iter().map(Json::from).collect()),
-        ),
-        ("fetched_at", Json::Int(fetched_at)),
-    ]);
-    let account = nx_vault::quota::AccountQuota::from_json(&result)
-        .ok_or_else(|| Failure::code_str("schema").with_phase("quota"))?;
-    if !account.windows_complete {
-        return Err(Failure::code_str("schema").with_phase("quota"));
-    }
-    let _ = nx_vault::quota::normalize_quota(&account);
-    Ok(result)
+    let credits = raw.get("credits").unwrap_or(&Json::Null);
+    let credit = normalize_usage_credits(credits);
+    let (allowed, reached, reason) = availability(rate);
+    let resets = raw
+        .get("rate_limit_reset_credits")
+        .and_then(|v| v.int_at("available_count"))
+        .filter(|n| *n >= 0)
+        .map_or(
+            Json::Null,
+            |count| view! {available_count: count, items: Json::Null},
+        );
+    Ok(view! {
+        email: email, ok: true, err: Json::Null, error_code: Json::Null,
+        plan: raw.str_at("plan_type").filter(|p|!p.is_empty()).unwrap_or("unknown"),
+        windows: windows, credits: credit.get("balance").cloned().unwrap_or(Json::Null),
+        credit_info: credit, credits_declared: credits.bool_at("has_credits").map_or(Json::Null,Json::Bool),
+        allowed: allowed, limit_reached: reached, reject_reason: reason, banked_resets: resets,
+        bucket: "codex", other_buckets: Vec::<Json>::new(), fetched_at: fetched_at
+    })
 }
 
 pub fn quota_snapshot(result: &Json) -> Option<nx_vault::quota::QuotaSnapshot> {
     nx_vault::quota::AccountQuota::from_json(result)
         .map(|account| nx_vault::quota::normalize_quota(&account))
-}
-
-fn reset_payload(raw: &Json) -> Json {
-    let rows = raw.get("credits").and_then(Json::as_array);
-    let credits = rows
-        .map(|rows| {
-            Json::Array(
-                rows.iter()
-                    .filter(|row| matches!(row, Json::Object(_)))
-                    .map(|row| {
-                        let reset_type = if matches!(
-                            row.str_at("reset_type"),
-                            Some("codex" | "codex_rate_limits" | "codexRateLimits")
-                        ) {
-                            "codexRateLimits"
-                        } else {
-                            "unknown"
-                        };
-                        let mut item = Json::object([
-                            ("id", row.get("id").cloned().unwrap_or(Json::Null)),
-                            ("title", row.get("title").cloned().unwrap_or(Json::Null)),
-                            (
-                                "description",
-                                row.get("description").cloned().unwrap_or(Json::Null),
-                            ),
-                            ("resetType", Json::from(reset_type)),
-                            ("status", row.get("status").cloned().unwrap_or(Json::Null)),
-                            (
-                                "grantedAt",
-                                row.get("granted_at")
-                                    .and_then(timestamp_value)
-                                    .map_or(Json::Null, number_json),
-                            ),
-                        ]);
-                        if let Some(expires) = row.get("expires_at") {
-                            item.set(
-                                "expiresAt",
-                                timestamp_value(expires).map_or(Json::Null, number_json),
-                            );
-                        }
-                        item
-                    })
-                    .collect(),
-            )
-        })
-        .unwrap_or(Json::Null);
-    Json::object([
-        (
-            "availableCount",
-            raw.get("available_count").cloned().unwrap_or(Json::Null),
-        ),
-        ("credits", credits),
-    ])
-}
-
-fn usage_payload(raw: &Json) -> Result<Json, Failure> {
-    let Some(stats) = raw
-        .get("stats")
-        .filter(|value| matches!(value, Json::Object(_)))
-    else {
-        return Err(Failure::code_str("schema").with_phase("usage"));
-    };
-    let stats_error = raw
-        .get("metadata")
-        .and_then(|metadata| metadata.get("stats_error"))
-        .is_some_and(Json::truthy);
-    if stats_error {
-        return Err(Failure::code_str("schema").with_phase("usage"));
-    }
-    let mut summary = Json::Object(Vec::new());
-    for (camel, snake) in [
-        ("lifetimeTokens", "lifetime_tokens"),
-        ("peakDailyTokens", "peak_daily_tokens"),
-        ("longestRunningTurnSec", "longest_running_turn_sec"),
-        ("currentStreakDays", "current_streak_days"),
-        ("longestStreakDays", "longest_streak_days"),
-    ] {
-        summary.set(camel, stats.get(snake).cloned().unwrap_or(Json::Null));
-    }
-    let buckets = stats
-        .get("daily_usage_buckets")
-        .and_then(Json::as_array)
-        .map(|rows| {
-            Json::Array(
-                rows.iter()
-                    .filter(|row| matches!(row, Json::Object(_)))
-                    .map(|row| {
-                        Json::object([
-                            (
-                                "startDate",
-                                row.get("start_date").cloned().unwrap_or(Json::Null),
-                            ),
-                            ("tokens", row.get("tokens").cloned().unwrap_or(Json::Null)),
-                        ])
-                    })
-                    .collect(),
-            )
-        });
-    let mut payload = Json::object([("summary", summary)]);
-    payload.set("dailyUsageBuckets", buckets.unwrap_or(Json::Null));
-    Ok(payload)
 }
 
 fn usage_count(value: Option<&Json>) -> Option<i64> {
@@ -4181,30 +3628,33 @@ fn valid_iso_date(text: &str) -> bool {
     day <= max_day
 }
 
-fn normalize_usage(payload: &Json, fetched_at: i64) -> Result<Json, Failure> {
-    let Some(summary) = payload
-        .get("summary")
-        .filter(|value| matches!(value, Json::Object(_)))
-    else {
-        return Err(Failure::code_str("schema").with_phase("usage"));
-    };
-    let mut clean_summary = Json::Object(Vec::new());
-    for key in [
-        "lifetimeTokens",
-        "peakDailyTokens",
-        "longestRunningTurnSec",
-        "currentStreakDays",
-        "longestStreakDays",
-    ] {
-        clean_summary.set(key, usage_wire(usage_count(summary.get(key))));
-    }
+pub(crate) const USAGE_COUNTERS: [(&str, &str); 5] = [
+    ("lifetimeTokens", "lifetime_tokens"),
+    ("peakDailyTokens", "peak_daily_tokens"),
+    ("longestRunningTurnSec", "longest_running_turn_sec"),
+    ("currentStreakDays", "current_streak_days"),
+    ("longestStreakDays", "longest_streak_days"),
+];
+fn normalize_usage(raw: &Json, fetched_at: i64) -> Result<Json, Failure> {
+    let stats = raw
+        .get("stats")
+        .filter(|v| {
+            v.as_object().is_some()
+                && !raw
+                    .get_path(&["metadata", "stats_error"])
+                    .is_some_and(Json::truthy)
+        })
+        .ok_or_else(|| Failure::code_str("schema").with_phase("usage"))?;
+    let clean_summary = Json::object(
+        USAGE_COUNTERS.map(|(name, key)| (name, usage_wire(usage_count(stats.get(key))))),
+    );
     let mut buckets = Json::Null;
     let mut conflicts: BTreeSet<String> = BTreeSet::new();
-    if let Some(raw) = payload.get("dailyUsageBuckets").and_then(Json::as_array) {
+    if let Some(raw) = stats.get("daily_usage_buckets").and_then(Json::as_array) {
         let mut days: BTreeMap<String, i64> = BTreeMap::new();
-        let mut conflicted: HashSet<String> = HashSet::new();
+
         for item in raw {
-            let Some(day) = item.str_at("startDate") else {
+            let Some(day) = item.str_at("start_date") else {
                 continue;
             };
             if !valid_iso_date(day) {
@@ -4213,15 +3663,13 @@ fn normalize_usage(payload: &Json, fetched_at: i64) -> Result<Json, Failure> {
             let Some(tokens) = usage_count(item.get("tokens")) else {
                 continue;
             };
-            if let Some(existing) = days.get(day) {
-                if *existing != tokens {
-                    conflicted.insert(day.to_owned());
-                }
+
+            if days
+                .insert(day.to_owned(), tokens)
+                .is_some_and(|n| n != tokens)
+            {
+                conflicts.insert(day.to_owned());
             }
-            days.insert(day.to_owned(), tokens);
-        }
-        for day in conflicted {
-            conflicts.insert(day);
         }
         let rows = days
             .into_iter()
@@ -4235,18 +3683,12 @@ fn normalize_usage(payload: &Json, fetched_at: i64) -> Result<Json, Failure> {
             .collect();
         buckets = Json::Array(rows);
     }
-    Ok(Json::object([
-        ("ok", Json::Bool(true)),
-        ("source", Json::from("account/usage/read")),
-        ("scope", Json::from("chatgpt_account_activity")),
-        ("fetched_at", Json::Int(fetched_at)),
-        ("summary", clean_summary),
-        ("dailyUsageBuckets", buckets),
-        (
-            "conflicting_dates",
-            Json::Array(conflicts.into_iter().map(Json::from).collect()),
-        ),
-    ]))
+
+    Ok(view! {
+        ok: true, source: "account/usage/read", scope: "chatgpt_account_activity",
+        fetched_at: fetched_at, summary: clean_summary, dailyUsageBuckets: buckets,
+        conflicting_dates: Json::Array(conflicts.into_iter().map(Json::from).collect())
+    })
 }
 
 fn subscription_from_credential(document: &Json, email: &str) -> Json {
@@ -4257,74 +3699,27 @@ fn subscription_from_credential(document: &Json, email: &str) -> Json {
             "chatgpt_subscription_active_until",
         ])
         .and_then(timestamp_value);
-    let has_until = until.is_some();
-    Json::object([
-        ("ok", Json::Bool(true)),
-        (
-            "status",
-            Json::from(if has_until {
-                "cached_hint"
-            } else {
-                "not_provided"
-            }),
-        ),
-        ("date", until.map_or(Json::Null, number_json)),
-        (
-            "date_kind",
-            Json::from(if has_until {
-                "entitlement_hint"
-            } else {
-                "not_available"
-            }),
-        ),
-        (
-            "source",
-            Json::from(if has_until {
-                "credential_claim"
-            } else {
-                "not_available"
-            }),
-        ),
-        ("verified", Json::Bool(false)),
-        ("observed_at", Json::Null),
-        ("checked_at", Json::Null),
-        ("account_read_ok", Json::Bool(false)),
-        ("account_checked_online", Json::Bool(false)),
-        ("error", Json::Null),
-        ("billing_date_supported", Json::Bool(false)),
-        ("identity_key", Json::Null),
-        ("email", Json::from(email)),
-    ])
+
+    let (status, kind, source) = if until.is_some() {
+        ("cached_hint", "entitlement_hint", "credential_claim")
+    } else {
+        ("not_provided", "not_available", "not_available")
+    };
+    view! {
+        ok: true, status: status, date: optional_number(until), date_kind: kind, source: source,
+        verified: false, observed_at: Json::Null, checked_at: Json::Null,
+        account_read_ok: false, account_checked_online: false, error: Json::Null,
+        billing_date_supported: false, identity_key: Json::Null, email: email
+    }
 }
 
-fn candidate_failure(code: &str, retry_at: Option<f64>) -> Json {
-    Json::object([
-        ("ok", Json::Bool(false)),
-        ("identity_verified", Json::Bool(false)),
-        ("error_code", Json::from(code)),
-        ("retry_at", optional_number(retry_at)),
-    ])
+fn candidate_failure(code: impl Into<Json>, retry_at: Option<f64>) -> Json {
+    let code = code.into();
+    view! {ok: false, identity_verified: false, error_code: code, retry_at: optional_number(retry_at)}
 }
-
-fn candidate_failure_from_json(code: Json, retry_at: Option<f64>) -> Json {
-    Json::object([
-        ("ok", Json::Bool(false)),
-        ("identity_verified", Json::Bool(false)),
-        ("error_code", code),
-        ("retry_at", optional_number(retry_at)),
-    ])
-}
-
-fn reset_error(code: &str, message: &str) -> Json {
-    reset_error_json(Json::from(code), message)
-}
-
-fn reset_error_json(code: Json, message: &str) -> Json {
-    Json::object([
-        ("ok", Json::Bool(false)),
-        ("error_code", code),
-        ("error", Json::from(message)),
-    ])
+fn reset_error(code: impl Into<Json>, message: &str) -> Json {
+    let code = code.into();
+    view! {ok: false, error_code: code, error: message}
 }
 
 fn reset_success(outcome: &str) -> Json {
@@ -5521,14 +4916,48 @@ mod winhttp_impl {
 }
 
 #[test]
+fn quota_jobs_all_callers_share_three_lanes() {
+    use crate::ports::SystemClock;
+    let queue = SharedQueries::default();
+    let key = |n: usize| FlightKey {
+        credential: n.to_string(),
+        path: PathBuf::new(),
+    };
+    let (started, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut releases = Vec::new();
+        for i in 0..3 {
+            let (tx, release) = std::sync::mpsc::channel();
+            releases.push(tx);
+            let (queue, started) = (&queue, started.clone());
+            scope.spawn(move || {
+                let result = queue.query(key(i), i, &SystemClock, u64::MAX, None, || {
+                    started.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(Json::Null)
+                });
+                assert!(result.is_ok());
+            });
+        }
+        for _ in 0..3 {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let deadline = SystemClock.monotonic_ms() + 20;
+        let fourth = queue.query(key(3), 0, &SystemClock, deadline, None, || Ok(Json::Null));
+        for tx in releases {
+            tx.send(()).unwrap();
+        }
+        assert!(matches!(fourth,Err(e) if e.code.as_str()==Some("deferred")));
+    });
+}
+
+#[test]
 fn single_window_allows_null_but_rejects_broken_secondary() {
     for (secondary, valid) in [("null", true), ("{}", false), ("42", false)] {
         let body=r#"{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000,"reset_at":1900000000},"secondary_window":SECONDARY},"plan_type":"plus"}"#.replace("SECONDARY",secondary);
         let raw = Json::parse_bytes(body.as_bytes()).unwrap();
         assert_eq!(
-            limits_payload(&raw)
-                .and_then(|v| normalize_limits(&v, "a@example.com", 1800000000))
-                .is_ok(),
+            normalize_limits(&raw, "a@example.com", 1800000000).is_ok(),
             valid
         );
     }

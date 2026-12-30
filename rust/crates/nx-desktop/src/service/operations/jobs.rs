@@ -2,9 +2,7 @@ use super::*;
 use crate::{
     login::CancelFlag,
     ports::SystemClock,
-    quota_net::{
-        QueryMode, QuotaNet, QuotaState, RefreshContext, Tier, WinHttpPort, USAGE_FLIGHT_SLOTS,
-    },
+    quota_net::{QueryMode, QuotaNet, QuotaState, RefreshContext, Tier, WinHttpPort},
 };
 use nx_vault::{credential::credential_facts, quota::AccountQuota};
 use std::{
@@ -15,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 const USAGE_TTL_SECS: i64 = 600;
-const USAGE_WORKERS: usize = USAGE_FLIGHT_SLOTS - 1;
+const USAGE_WORKERS: usize = Tier::ALL.len() - 1;
 
 fn recent_usage(value: &Json, key: &str, now: i64) -> bool {
     value.bool_at("ok") == Some(true)
@@ -196,7 +194,7 @@ impl Service {
                 let current = store.current_account().as_deref() == Some(name);
                 let mut fingerprint = None;
                 let data = QuotaNet::new(&*http, &*clock, &state)
-                    .usage_slot(slot)
+                    .scheduled_slot(slot)
                     .query_with_delivery(
                         name,
                         current,

@@ -1555,6 +1555,26 @@ fn park_removes_live_only_after_verified_backup() {
 }
 
 #[test]
+fn projects_only_late_failure_unwinds_workspace_and_desktop_without_auth() {
+    let fixture = build_fixture("restore-late", true, false);
+    let io = HookIo::new();
+    io.fail_after("workspace_replace");
+    let process = FakeProcess::new(true);
+    let failure = restore_projects(
+        &fixture.store,
+        &process,
+        &FakeClock::new(1_700_000_000),
+        &io,
+    )
+    .unwrap_err();
+    assert!(failure.rollback_complete);
+    assert_eq!(failure.rollback_order, ["workspace", "desktop"]);
+    assert!(failure.recovery_file.is_none());
+    assert!(continuation_switches(&fixture.store).is_empty());
+    fixture.assert_original_intact();
+}
+
+#[test]
 fn restore_projects_migrates_live_workspace_without_replacing_live() {
     let fixture = build_fixture("restore-projects", true, false);
     let process = FakeProcess::new(true);

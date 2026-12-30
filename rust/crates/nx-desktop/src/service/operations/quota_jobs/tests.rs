@@ -367,8 +367,7 @@ impl Fixture {
                 .as_ref()
                 .unwrap()
                 .running
-                .iter()
-                .all(Option::is_none)
+                .is_empty()
         });
     }
 }
@@ -502,7 +501,7 @@ fn roster_retries_locked_accounts_until_readable_and_honors_real_empty_list() {
         .unwrap()
         .suspended = false;
     f.pump();
-    assert!(scheduler(&f).running.iter().all(Option::is_none));
+    assert!(scheduler(&f).running.is_empty());
     f.clock.set_monotonic(2_500);
     f.pump();
     assert_eq!(scheduler(&f).current.as_deref(), Some(NEXT));
@@ -554,7 +553,7 @@ fn check_locked_switch(lock_login: bool) {
         f.pump();
         assert_eq!(scheduler(&f).current.as_deref(), Some(ACTIVE));
         assert_eq!(scheduler(&f).next.as_deref(), Some(POOL));
-        assert!(scheduler(&f).running.iter().all(Option::is_none));
+        assert!(scheduler(&f).running.is_empty());
     }
     f.clock.set_monotonic(2_300);
     drop(lock);
@@ -920,7 +919,11 @@ fn quota_schedule_delivers_relogin_when_a_mirrored_grant_is_rejected() {
         });
     }
     let result = QuotaNet::new(&snapshot, &fixture.clock, &state)
-        .foreground(Tier::Pool.index())
+        .scheduled(RefreshContext {
+            tier: Tier::Pool,
+            trigger: "manual_all",
+            recovering: false,
+        })
         .query(ACTIVE, false, QueryMode::Preflight, None);
     release.send(()).unwrap();
     assert_eq!(result.bool_at("ok"), Some(true));
@@ -1026,13 +1029,11 @@ fn manual_refresh_rechecks_a_persisted_403_and_restores_background_queries() {
         trigger: "periodic",
         recovering: false,
     });
-    let manual = QuotaNet::new(&http, &f.clock, state)
-        .scheduled(RefreshContext {
-            tier: Tier::Active,
-            trigger: "manual_all",
-            recovering: false,
-        })
-        .foreground(0);
+    let manual = QuotaNet::new(&http, &f.clock, state).scheduled(RefreshContext {
+        tier: Tier::Active,
+        trigger: "manual_all",
+        recovering: false,
+    });
     let query = |net: &QuotaNet<'_, FakeHttp, FakeClock>| {
         net.query(ACTIVE, true, QueryMode::Preflight, None)
     };
@@ -1232,7 +1233,11 @@ fn next_up_retries_unreadable_delivery_without_overwriting_verified_quota() {
     // Hold the lock through the worker's final fingerprint check, then
     // deliver that exact result to the service only after the lock is gone.
     let jobs = f.bridge.service_mut().extra.quota_jobs.as_mut().unwrap();
-    let job = jobs.running[Tier::NextUp.index()].as_mut().unwrap();
+    let job = jobs
+        .running
+        .iter_mut()
+        .find(|j| j.context.tier == Tier::NextUp)
+        .unwrap();
     let delivery = job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         delivery.data.str_at("error_code"),
@@ -1553,7 +1558,6 @@ fn full_refresh_does_not_delay_fresh_zero_switch_past_its_deadline() {
         .unwrap()
         .running
         .iter()
-        .flatten()
         .any(|job| job.email == POOL && job.cancel.is_cancelled()));
 
     // The original request remains held until the fixture clock has advanced past the proof.
@@ -1849,7 +1853,7 @@ fn quota_schedule_reset_survives_worker_start_failure_and_policy_shortcut() {
     let service = f.bridge.service_mut();
     let state = service.quota_state.take().unwrap();
     jobs.launch(service, &f.store, Tier::Pool, POOL.into(), due);
-    assert!(jobs.running[Tier::Pool.index()].is_none());
+    assert!(jobs.running.iter().all(|j| j.context.tier != Tier::Pool));
     assert_eq!(
         jobs.queue[Tier::Pool.index()][POOL].resets.due(),
         Some(due + 1_000)
@@ -2474,7 +2478,6 @@ fn reliability_parallel_standby() {
     assert_eq!(
         jobs.running
             .iter()
-            .flatten()
             .filter(|job| job.context.tier == Tier::NextUp)
             .count(),
         2
@@ -2482,7 +2485,6 @@ fn reliability_parallel_standby() {
     assert!(jobs
         .running
         .iter()
-        .flatten()
         .all(|job| job.context.tier != Tier::Pool));
     f.until(|f| {
         f.bridge

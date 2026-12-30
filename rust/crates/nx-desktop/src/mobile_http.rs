@@ -1,5 +1,6 @@
 use crate::remote_media_channel::{window_id, ChannelLease, MediaChannels};
 use crate::service::mobile_ledger as ledger;
+use crate::service::views::{view, AccountView, Audience, StatusView};
 use nx_vault::{base64, json::Json, sha256::sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -2570,239 +2571,181 @@ fn compact_list_status(status: &mut Json) {
     status.set("accountsDeferred", true.into());
 }
 
-fn compact_large_status(status: &mut Json) {
-    if status
-        .to_bytes()
-        .is_ok_and(|bytes| bytes.len() <= 30 * 1024)
-    {
-        return;
+// Slot::answer adds a 12-byte nonce and a 16-byte GCM tag.
+const RELAY_STATUS_LIMIT: usize = 32720 - 12 - 16;
+#[derive(Clone, Copy)]
+enum Trim {
+    Defaults,
+    Sample(Option<i64>),
+    Labels,
+    Unavailable,
+    ShortNames,
+    Resets,
+    WebNames,
+}
+
+fn short_label(name: &str) -> String {
+    let short = name.strip_suffix("...").unwrap_or(name);
+    if short.len() <= 8 {
+        return short.into();
     }
-    fn compact(account: &mut Json) {
-        if account.bool_at("current") == Some(false) {
-            account.remove("current");
-        }
-        // Large pools carry the same sample time in updatedAt (or capturedAt).
-        if account.get("collectedAt") == account.get("updatedAt") {
-            account.remove("collectedAt");
-        }
-        if account.bool_at("stale") == Some(false) {
-            account.remove("stale");
-        }
-        if account.bool_at("available") == Some(true) {
-            account.remove("available");
-        }
-        if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
-            for window in windows {
-                if let Some(fields) = window.as_object_mut() {
-                    fields.retain(|(key, _)| {
-                        !matches!(
-                            key.as_str(),
-                            "windowKind" | "windowKey" | "capturedAt" | "used" | "resetIn"
-                        )
-                    });
-                }
-            }
-        }
-    }
-    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-        accounts.iter_mut().for_each(compact);
-    }
-    if let Some(current) = status.get_mut("current") {
-        compact(current);
+    let head: String = short.chars().take(2).collect();
+    let tail: String = short.chars().rev().take(3).collect();
+    if tail.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{head}…{}", tail.chars().rev().collect::<String>())
+    } else if short.is_ascii() {
+        short[..8].into()
+    } else {
+        head
     }
 }
 
-// Slot::answer adds a 12-byte nonce and a 16-byte GCM tag. Measure the
-// complete status, including capabilities, before applying the relay limit.
-const RELAY_STATUS_LIMIT: usize = 32_720 - 12 - 16;
-
-// Keep both ends of a long Web label, including three full-width or
-// supplementary characters at the end. Action IDs are never shortened.
-fn compact_web_names(status: &mut Json) {
-    const BYTES: usize = 32;
-    const TAIL: usize = 12;
-    let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) else {
+fn trim_account(row: &mut Json, step: Trim, web: bool, card: bool) {
+    let current = row.bool_at("current") == Some(true);
+    let remove = |r: &mut Json, names: &str| {
+        for k in names.split_ascii_whitespace() {
+            r.remove(k);
+        }
+    };
+    match step {
+        Trim::Defaults => {
+            if row.bool_at("current") == Some(false) {
+                row.remove("current");
+            }
+            if row.get("collectedAt") == row.get("updatedAt") {
+                row.remove("collectedAt");
+            }
+            if row.bool_at("stale") == Some(false) {
+                row.remove("stale");
+            }
+            if row.bool_at("available") == Some(true) {
+                row.remove("available");
+            }
+        }
+        Trim::Sample(captured) => {
+            row.remove("plan");
+            if row.int_at("updatedAt") == captured {
+                row.remove("updatedAt");
+            }
+            if card {
+                remove(row, "accountRef current available");
+            }
+        }
+        Trim::Resets => {
+            if web {
+                remove(row, "accountRef available");
+            }
+            if current {
+                return;
+            }
+        }
+        _ if current => return,
+        Trim::Labels => {
+            if !web {
+                if let Some(name) = row.str_at("name") {
+                    row.set("name", name[..name.floor_char_boundary(12)].into());
+                }
+            }
+        }
+        Trim::Unavailable => {
+            if row.bool_at("available") == Some(false) {
+                row.remove("windows");
+            }
+        }
+        Trim::ShortNames => {
+            if let Some(name) = row.str_at("name") {
+                row.set("name", short_label(name).into());
+            }
+        }
+        Trim::WebNames => {
+            if let Some(name) = row.str_at("name").filter(|n| n.len() > 32) {
+                let suffix = &name[name.ceil_char_boundary(name.len() - 12)..];
+                let head = &name[..name.floor_char_boundary(32 - "…".len() - suffix.len())];
+                row.set("name", format!("{head}…{suffix}").into());
+            }
+        }
+    }
+    let Some(windows) = row.get_mut("windows").and_then(Json::as_array_mut) else {
         return;
     };
-    for row in rows {
-        if row.bool_at("current") == Some(true) {
-            continue;
+    for w in windows {
+        match step {
+            Trim::Defaults => remove(w, "windowKind windowKey capturedAt used resetIn"),
+            Trim::Sample(_) => {
+                if let Some(n) = w.number_at("remaining").filter(|n| n.fract() == 0.0) {
+                    w.set("remaining", (n as i64).into());
+                }
+            }
+            Trim::Labels if !web => {
+                w.remove("label");
+            }
+            Trim::Labels if matches!(w.int_at("durationMins"), Some(300 | 10080)) => {
+                w.remove("durationMins");
+            }
+            Trim::Resets => {
+                w.remove("resetsAt");
+            }
+            _ => {}
         }
-        if let Some(name) = row.str_at("name").filter(|name| name.len() > BYTES) {
-            let suffix = &name[name.ceil_char_boundary(name.len() - TAIL)..];
-            let head = &name[..name.floor_char_boundary(BYTES - "…".len() - suffix.len())];
-            row.set("name", format!("{head}…{suffix}").into());
+    }
+}
+
+fn trim_status(status: &mut Json, step: Trim, web: bool) {
+    if matches!(step, Trim::Sample(_) | Trim::Defaults) {
+        if let Some(card) = status.get_mut("current") {
+            trim_account(card, step, web, true);
+        }
+    }
+    if matches!(step, Trim::Labels) {
+        for k in ["usage", "lastSwitch", "provider_savings"] {
+            if status.get(k) == Some(&Json::Null) {
+                status.remove(k);
+            }
+        }
+    }
+    if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
+        for row in rows {
+            trim_account(row, step, web, false);
         }
     }
 }
 
 fn status_response(input: &Dispatch<'_>, mut status: Json) -> Response {
-    let Ok(body) = status.to_bytes() else {
-        return Response::error(500);
-    };
-    if input.mode != Mode::Relay || body.len() < RELAY_STATUS_LIMIT {
-        return Response::json_bytes(200, body);
-    }
-
-    // Web renders current directly and needs a name and labelled windows
-    // on every candidate. Preserve the display label used for confirmation.
-    let captured = status.int_at("capturedAt");
-    let compact = |account: &mut Json| {
-        account.remove("plan");
-        // Projection inherits capturedAt only for an identical sample.
-        if account.int_at("updatedAt") == captured {
-            account.remove("updatedAt");
-        }
-        // Json::Float serializes a full window as 100.0 rather than 100.
-        if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
-            for window in windows {
-                if let Some(n) = window.number_at("remaining").filter(|n| n.fract() == 0.0) {
-                    window.set("remaining", Json::Int(n as i64));
-                }
-            }
-        }
-    };
-    if let Some(current) = status.get_mut("current") {
-        compact(current);
-        for field in ["accountRef", "current", "available"] {
-            current.remove(field);
-        }
-    }
-    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-        accounts.iter_mut().for_each(compact);
-    }
-    let Ok(body) = status.to_bytes() else {
-        return Response::error(500);
-    };
-    if body.len() < RELAY_STATUS_LIMIT {
-        return Response::json_bytes(200, body);
-    }
-    // The Web status GET includes csrf and renders the supplied labels.
-    // Native ledger reads omit it and derive labels from durationMins and
-    // use shortened display names. This selects presentation only, not access.
+    // The Web card needs labels, the native ledger derives them from duration.
+    // Test the complete envelope after each lossless or optional reduction.
     let web = input.csrf.is_some();
-    for field in ["usage", "lastSwitch", "provider_savings"] {
-        if status.get(field) == Some(&Json::Null) {
-            status.remove(field);
+    let steps = [
+        Trim::Sample(status.int_at("capturedAt")),
+        Trim::Labels,
+        Trim::Unavailable,
+        Trim::ShortNames,
+        Trim::Resets,
+        Trim::WebNames,
+    ];
+    for step in steps {
+        if web && matches!(step, Trim::Unavailable | Trim::ShortNames)
+            || !web && matches!(step, Trim::WebNames)
+        {
+            continue;
         }
-    }
-    if let Some(accounts) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-        for account in accounts {
-            if account.bool_at("current") == Some(true) {
-                continue;
-            }
-            if !web {
-                if let Some(name) = account.str_at("name") {
-                    let mut short = String::new();
-                    for c in name.chars() {
-                        if short.len() + c.len_utf8() > 12 {
-                            break;
-                        }
-                        short.push(c);
-                    }
-                    account.set("name", short.into());
-                }
-            }
-            if let Some(windows) = account.get_mut("windows").and_then(Json::as_array_mut) {
-                for window in windows {
-                    if !web {
-                        window.remove("label");
-                    } else if matches!(window.int_at("durationMins"), Some(300 | 10080)) {
-                        window.remove("durationMins");
-                    }
-                }
-            }
+        let Ok(body) = status.to_bytes() else {
+            return Response::error(500);
+        };
+        if input.mode != Mode::Relay || body.len() < RELAY_STATUS_LIMIT {
+            return Response::json_bytes(200, body);
         }
-    }
-    if !web
-        && status
-            .to_bytes()
-            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
-    {
-        // Native projection ignores windows for unavailable accounts. Keep
-        // their identity, exact sample time and flags, and the current card.
-        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-            for row in rows {
-                if row.bool_at("current") != Some(true) && row.bool_at("available") == Some(false) {
-                    row.remove("windows");
-                }
-            }
-        }
-    }
-    if !web
-        && status
-            .to_bytes()
-            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
-    {
-        // Preserve distinguishing suffixes when provider snapshots share the frame.
-        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-            for row in rows
-                .iter_mut()
-                .filter(|r| r.bool_at("current") != Some(true))
-            {
-                if let Some(name) = row.str_at("name") {
-                    let short = name.strip_suffix("...").unwrap_or(name);
-                    let label = if short.len() > 8 {
-                        let head: String = short.chars().take(2).collect();
-                        let tail: String = short.chars().rev().take(3).collect();
-                        let suffix: String = tail.chars().rev().collect();
-                        if suffix.bytes().all(|c| c.is_ascii_digit()) {
-                            format!("{head}…{suffix}")
-                        } else if short.is_ascii() {
-                            short[..8].to_owned()
-                        } else {
-                            head
-                        }
-                    } else {
-                        short.to_owned()
-                    };
-                    row.set("name", label.into());
-                }
-            }
-        }
-    }
-    if status
-        .to_bytes()
-        .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
-    {
-        // Only the native ledger consumes accountRef and available. The web
-        // candidate bars read stale directly. Reset times are optional for
-        // candidates, but the current card must keep them.
-        if let Some(rows) = status.get_mut("accounts").and_then(Json::as_array_mut) {
-            for row in rows {
-                if web {
-                    row.remove("accountRef");
-                    row.remove("available");
-                }
-                if row.bool_at("current") != Some(true) {
-                    if let Some(windows) = row.get_mut("windows").and_then(Json::as_array_mut) {
-                        for window in windows {
-                            window.remove("resetsAt");
-                        }
-                    }
-                }
-            }
-        }
+        trim_status(&mut status, step, web);
     }
     if web
         && status
             .to_bytes()
-            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
+            .is_ok_and(|b| b.len() >= RELAY_STATUS_LIMIT)
     {
-        compact_web_names(&mut status);
-        if status
-            .to_bytes()
-            .is_ok_and(|body| body.len() >= RELAY_STATUS_LIMIT)
-        {
-            compact_list_status(&mut status);
-        }
+        compact_list_status(&mut status);
     }
     let response = Response::json(200, status);
     if response.body.len() >= RELAY_STATUS_LIMIT {
-        return Response::json(
-            413,
-            Json::object([("ok", false.into()), ("error", "status_too_large".into())]),
-        );
+        return Response::json(413, view! {ok: false, error: "status_too_large"});
     }
     response
 }
@@ -2822,149 +2765,79 @@ fn plan_label(plan: &str) -> &'static str {
     }
 }
 
+impl AccountView<'_> {
+    fn mobile(&self, mobile: &Mobile, status: &StatusView, now: u64) -> Json {
+        let project = |w: nx_vault::quota::QuotaWindow| {
+            if !(now as f64..253402300800.0).contains(&w.resets_at) || !w.used.is_finite() {
+                return None;
+            }
+            let reset = w.resets_at as i64;
+            let used = (w.used.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+            let duration = w.duration().unwrap_or_default() as i64;
+            let label = match duration {
+                300 => "5h",
+                10080 => "周",
+                _ => "额度",
+            };
+            Some(view! {
+                durationMins: duration, windowKind: ledger::window_kind(duration),
+                windowKey: format!("duration-{duration}"), capturedAt: self.collected, label: label,
+                remaining: (1000.0 - used * 10.0).round() / 10.0, used: used,
+                resetsAt: reset, resetIn: reset.saturating_sub(now as i64).max(0)
+            })
+        };
+        let windows: Vec<_> = self.windows().filter_map(project).collect();
+        let stale = self.stale(now);
+        view! {
+            id: mobile.id(self.email), accountRef: ledger::account_ref(&mobile.key, self.row, self.email),
+            name: display_name(self.row, matches!(status.audience, Audience::Controller)),
+            plan: plan_label(self.plan), current: self.email == status.current.unwrap_or(""),
+            available: !stale && !windows.is_empty(), stale: stale, collectedAt: self.collected,
+            windows: windows, updatedAt: self.collected
+        }
+    }
+}
+
 pub(crate) fn snapshot(mobile: &mut Mobile, source: &Json, now: u64) -> Json {
     snapshot_with(mobile, source, now, true)
 }
 
 fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool) -> Json {
-    let current_email = source.str_at("current").unwrap_or("");
-    let current_id = mobile.id(current_email);
-    let accounts: Vec<_> = source
-        .get("accounts")
-        .and_then(Json::as_array)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|account| {
-            let email = account.str_at("email")?;
-            let windows: Vec<_> = account
-                .get("windows")
-                .and_then(Json::as_array)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|window| {
-                    let reset = window.number_at("resets_at")?;
-                    if !(now as f64..253402300800.0).contains(&reset) {
-                        return None;
-                    }
-                    let reset = reset as i64;
-                    let used = window.number_at("used")?;
-                    if !used.is_finite() {
-                        return None;
-                    }
-                    let used = (used.clamp(0.0, 100.0) * 10.0).round() / 10.0;
-                    let duration = nx_vault::quota::QuotaWindow::from_json(window)?
-                        .duration()
-                        .unwrap_or_default() as i64;
-                    Some(Json::object([
-                        ("durationMins", Json::Int(duration)),
-                        ("windowKind", ledger::window_kind(duration).into()),
-                        ("windowKey", format!("duration-{duration}").into()),
-                        ("capturedAt", ledger::captured(account).into()),
-                        (
-                            "label",
-                            Json::from(match duration {
-                                300 => "5h",
-                                10080 => "周",
-                                _ => "额度",
-                            }),
-                        ),
-                        (
-                            "remaining",
-                            Json::Float((1000.0 - used * 10.0).round() / 10.0),
-                        ),
-                        ("used", Json::Float(used)),
-                        ("resetsAt", Json::Int(reset)),
-                        (
-                            "resetIn",
-                            Json::Int(reset.saturating_sub(now as i64).max(0)),
-                        ),
-                    ]))
-                })
-                .collect();
-            let id = mobile.id(email);
-            let collected = ledger::captured(account);
-            let stale = account.bool_at("quota_retained") == Some(true)
-                || account.bool_at("quota_legacy") == Some(true)
-                || account.bool_at("identity_verified") == Some(false)
-                || account.bool_at("ok") == Some(false)
-                || now.saturating_sub(collected as u64) > 600
-                || collected <= 0
-                || (account.bool_at("ok") == Some(true)
-                    && collected as u64 > now.saturating_add(60));
-            Some(Json::object([
-                ("id", Json::from(&id)),
-                (
-                    "accountRef",
-                    ledger::account_ref(&mobile.key, account, email).into(),
-                ),
-                ("name", Json::from(display_name(account, allow_alias))),
-                (
-                    "plan",
-                    Json::from(plan_label(account.str_at("plan").unwrap_or_default())),
-                ),
-                ("current", Json::Bool(email == current_email)),
-                ("available", Json::Bool(!stale && !windows.is_empty())),
-                ("stale", Json::Bool(stale)),
-                ("collectedAt", Json::Int(collected)),
-                ("windows", Json::Array(windows)),
-                ("updatedAt", Json::Int(collected)),
-            ]))
-        })
+    let audience = if allow_alias {
+        Audience::Controller
+    } else {
+        Audience::Viewer
+    };
+    let status = StatusView::read(source, audience);
+    let current_email = status.current.unwrap_or("");
+    let accounts: Vec<_> = status
+        .rows()
+        .map(|account| account.mobile(mobile, &status, now))
         .collect();
     let current = accounts
         .iter()
-        .find(|row| row.bool_at("current") == Some(true))
+        .find(|r| r.bool_at("current") == Some(true))
         .cloned()
         .unwrap_or(Json::Null);
     let quota = accounts
         .iter()
-        .filter_map(|row| row.int_at("updatedAt"))
+        .filter_map(|r| r.int_at("updatedAt"))
         .max()
         .unwrap_or_default();
-    let switching = source.bool_at("switching").unwrap_or_default();
-    let setting = |name| {
-        source
-            .get_path(&["settings", name])
-            .and_then(Json::as_bool)
-            .unwrap_or_default()
+    let switching = status.switching;
+    let setting = |name| status.setting(name);
+
+    let mut result = view! {
+        ok: true, readAt: now as i64, usage: Json::Null, lastSwitch: Json::Null, quotaUpdatedAt: quota,
+        nextId: "", autoNextId: "", currentId: mobile.id(current_email), accounts: accounts, current: current,
+        switching: view! {active: switching, phase: if switching { "正在切号" } else { "" }, target: Json::Null},
+        wifiListening: source.bool_at("wifiListening").unwrap_or_default(),
+        resume: view! {
+            enabled: setting("task_continuation"), autoRelay: setting("auto_relay"),
+            latest: mobile_resume(source), active: Json::Null,
+            unavailable: source.bool_at("resumeUnavailable").unwrap_or(false)
+        }
     };
-    let mut result = Json::object([
-        ("ok", Json::Bool(true)),
-        ("readAt", Json::Int(now as i64)),
-        ("usage", Json::Null),
-        ("lastSwitch", Json::Null),
-        ("quotaUpdatedAt", Json::Int(quota)),
-        ("nextId", Json::from("")),
-        ("autoNextId", Json::from("")),
-        ("currentId", Json::from(current_id)),
-        ("accounts", Json::Array(accounts)),
-        ("current", current),
-        (
-            "switching",
-            Json::object([
-                ("active", Json::Bool(switching)),
-                ("phase", Json::from(if switching { "正在切号" } else { "" })),
-                ("target", Json::Null),
-            ]),
-        ),
-        (
-            "wifiListening",
-            Json::Bool(source.bool_at("wifiListening").unwrap_or_default()),
-        ),
-        (
-            "resume",
-            Json::object([
-                ("enabled", Json::Bool(setting("task_continuation"))),
-                ("autoRelay", Json::Bool(setting("auto_relay"))),
-                ("latest", mobile_resume(source)),
-                ("active", Json::Null),
-                (
-                    "unavailable",
-                    Json::Bool(source.bool_at("resumeUnavailable").unwrap_or(false)),
-                ),
-            ]),
-        ),
-    ]);
     let mut controls = Json::object([("autoRelay", setting("auto_relay").into())]);
     if let Some(enabled) = source.bool_at("syncNotifications") {
         controls.set("notifications", enabled.into());
@@ -2986,7 +2859,9 @@ fn snapshot_with(mobile: &mut Mobile, source: &Json, now: u64, allow_alias: bool
     // Billing updates do not invalidate a pending account-switch confirmation.
     result.set("provider_accounts", ledger::providers(&mobile.key, source));
     result.set("provider_savings", ledger::savings(source));
-    compact_large_status(&mut result);
+    if !result.to_bytes().is_ok_and(|b| b.len() <= 30 * 1024) {
+        trim_status(&mut result, Trim::Defaults, false);
+    }
     result
 }
 // Session metadata only. Do not put the machine name in the public relay URL.

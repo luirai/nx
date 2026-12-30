@@ -4104,7 +4104,7 @@ pub(crate) struct Connection {
     hub: MediaChannels,
     lease: Arc<ChannelLease>,
     control: bool,
-    notices: Mutex<crate::remote_continuity::NoticePoll>,
+    notices: Mutex<Option<Arc<crate::remote_continuity::WebInbox>>>,
 }
 
 impl Connection {
@@ -4129,24 +4129,27 @@ impl Connection {
 
     pub(crate) fn pending_notification(&self) -> Option<Json> {
         if !self.control || self.uses_notice_feed() {
+            *self.notices.lock().ok()? = None;
             return None;
         }
-        let backend = {
+
+        let (backend, hub) = {
             let state = self.hub.lock();
             if !state.control_live(&self.lease)
                 || state.viewer.paused
                 || state.viewer.deadline.is_some_and(|at| state.now() >= at)
             {
-                *self.notices.lock().ok()? = Default::default();
+                *self.notices.lock().ok()? = None;
                 return None;
             }
-            state.backend.clone()
+            (state.backend.clone(), state.notice_hub.clone())
         };
-        let notice = self
-            .notices
-            .lock()
-            .ok()?
-            .take(&self.hub.continuity, backend.as_ref())?;
+        let notice = crate::remote_continuity::WebInbox::take(
+            &mut *self.notices.lock().ok()?,
+            &hub,
+            &self.hub.continuity,
+            backend.as_ref(),
+        )?;
         (!self.uses_notice_feed() && self.hub.lock().control_live(&self.lease)).then_some(notice)
     }
 

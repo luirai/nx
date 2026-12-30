@@ -515,13 +515,7 @@ fn cached(v: &Json) -> Json {
         }
     }
     let mut summary = Json::Object(vec![]);
-    for k in [
-        "lifetimeTokens",
-        "peakDailyTokens",
-        "longestRunningTurnSec",
-        "currentStreakDays",
-        "longestStreakDays",
-    ] {
+    for (k, _) in crate::quota_net::USAGE_COUNTERS {
         if let Some(n) = v.get("summary").and_then(|s| s.get(k)).and_then(count) {
             summary.set(k, n.to_string().into())
         }

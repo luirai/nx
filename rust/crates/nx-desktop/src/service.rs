@@ -48,6 +48,10 @@ pub(crate) use quota_network::{quota_network_online, take_network_change, Networ
 mod media_schedule_tests;
 mod preferences;
 mod provider_billing;
+pub(crate) mod views;
+use views::{
+    project_resume_details, project_usage_report, view, AccountView, Audience, StatusView,
+};
 
 pub const IMPLEMENTED_METHODS: &[&str] = &[
     "retry_query",
@@ -706,46 +710,21 @@ impl crate::mobile_http::Desktop for Service {
 
     fn snapshot(&mut self) -> Json {
         self.drain_provider_billing();
-        let RelayView {
-            accounts,
-            current,
-            recommended: next,
-            automatic: auto,
-            picked: pick,
-            ..
-        } = self.relay_projection(self.read_account_rows(), false);
-        let current = current.map_or(Json::Null, Json::from);
-        let resume = self.ports.orca.resume_summary();
-        let provider_accounts = self.billing_accounts();
-        let provider_savings = current
-            .as_str()
-            .map(|account| self.billing_savings(account))
-            .unwrap_or(Json::Null);
-        Json::object([
-            (
-                "syncNotifications",
-                self.remote_continuity.settings().notifications.into(),
-            ),
-            ("resumeUnavailable", resume.is_err().into()),
-            ("resume", resume.ok().flatten().unwrap_or(Json::Null)),
-            ("accounts", accounts),
-            ("next", next),
-            ("autoNext", auto),
-            ("pick", pick),
-            ("provider_accounts", provider_accounts),
-            ("provider_savings", provider_savings),
-            ("current", current),
-            ("settings", self.settings.clone()),
-            ("switching", Json::Bool(self.switching)),
-            (
-                "wifiListening",
-                Json::Bool(
-                    self.mobile_listeners
-                        .iter()
-                        .any(|listener| listener.mode == crate::mobile_http::Mode::Wifi),
-                ),
-            ),
-        ])
+
+        let view = self.relay_projection(self.read_account_rows(), false);
+        let mut data = self.status(view, Audience::Controller);
+        data.set(
+            "syncNotifications",
+            self.remote_continuity.settings().notifications.into(),
+        );
+        data.set(
+            "wifiListening",
+            self.mobile_listeners
+                .iter()
+                .any(|l| l.mode == crate::mobile_http::Mode::Wifi)
+                .into(),
+        );
+        data
     }
 
     fn refresh_provider(&mut self, id: &str) -> Json {
@@ -1230,7 +1209,44 @@ impl Service {
     }
 
     /// Public state snapshot shared with the UI. Only allow-listed fields are
-    /// copied; no vault secret, login token, or raw credential can appear.
+    /// copied to the desktop and mobile source snapshots.
+    fn status(&self, relay: RelayView, audience: Audience) -> Json {
+        let resume = self.ports.orca.resume_summary();
+        let unavailable = resume.is_err();
+
+        let status = StatusView {
+            current: relay.current.as_deref(),
+            accounts: relay.accounts,
+            switching: self.switching,
+            settings: &self.settings,
+            audience,
+        };
+        let mut data = status.common(
+            resume.ok().flatten().unwrap_or(Json::Null),
+            self.billing_accounts(),
+        );
+        let extra = match audience {
+            Audience::Desktop => {
+                data.get_mut("settings")
+                    .unwrap()
+                    .set("relay_pick", relay.picked);
+                view! {
+                    updated: relay.updated, relay_email: relay.recommended, relay_hint: relay.relay_hint,
+                    auto_relay_email: relay.automatic, relay_order: relay.order
+                }
+            }
+            _ => view! {
+                next: relay.recommended, autoNext: relay.automatic, pick: relay.picked,
+                resumeUnavailable: unavailable,
+                provider_savings: relay.current.as_deref().map_or(Json::Null, |a| self.billing_savings(a))
+            },
+        };
+        if let Json::Object(extra) = extra {
+            data.as_object_mut().unwrap().extend(extra);
+        }
+        data
+    }
+
     pub fn get_data(&self, initial: bool) -> Json {
         self.poll_codex_download();
         let (vault, vault_error) = match &self.store {
@@ -1240,20 +1256,7 @@ impl Service {
             },
             None => (Json::Array(Vec::new()), Json::Null),
         };
-        let RelayView {
-            accounts,
-            current,
-            recommended,
-            relay_hint,
-            automatic,
-            order,
-            updated,
-            picked,
-            ..
-        } = self.relay_view();
-        let current = current.map_or(Json::Null, Json::from);
-        let mut settings = self.settings.clone();
-        settings.set("relay_pick", picked);
+        let mut data = self.status(self.relay_view(), Audience::Desktop);
         #[cfg(windows)]
         let background = self.quota_refreshing();
         #[cfg(not(windows))]
@@ -1286,101 +1289,38 @@ impl Service {
         };
         let adding_active = flow_kind == Some(LoginKind::Add) || desktop_add.is_some();
         let add_state = desktop_add.map_or(Json::Null, desktop_login_json);
-        let login_json = if flow_kind.is_some() {
+
+        let reauth_json = if flow_kind == Some(LoginKind::Reauth) {
             flow_json.clone()
         } else {
-            Json::Null
+            desktop_reauth.map_or(Json::Null, desktop_login_json)
         };
-        let reauth_json = if flow_kind == Some(LoginKind::Reauth) {
-            flow_json
-        } else if let Some(login) = desktop_reauth {
-            desktop_login_json(login)
-        } else {
-            Json::Null
+        let download = self.download_error.borrow().clone();
+        let last_error = self.extra.error.clone().or_else(|| {
+            download
+                .clone()
+                .filter(|item| item.bool_at("cancelled") != Some(true))
+        });
+
+        let desktop = view! {
+            version: PRODUCT_VERSION, snapshot_notice: self.snapshot_notice.map_or(Json::Null, Json::from),
+            operation: self.extra.operation.clone().unwrap_or(Json::Null),
+            switch_recovery_needed: self.recovery_needed, refreshing: refreshing, background_refreshing: background,
+            login: flow_json, adding: adding_active, add_state: add_state,
+            add_login_status: add_login_status, reauth: reauth_json,
+            login_progress: self.login_progress.borrow().clone().unwrap_or(Json::Null),
+            login_result: self.login_result.clone().unwrap_or(Json::Null), update: self.update_snapshot(),
+            codex_download_result: download.unwrap_or(Json::Null), last_error: last_error.unwrap_or(Json::Null),
+            last_result: self.extra.result.clone().unwrap_or(Json::Null),
+            recent_results: self.switch_result.iter().cloned().collect::<Vec<_>>(),
+            hotkeys: self.hotkey_rows(), relay_wait: self.relay_wait(), terminal_relay: self.terminal_relay(),
+            chatgpt_running: self.chatgpt_running(), pending: Json::Null,
+            location: self.setup_data().unwrap_or(Json::Null), usage_revision: self.extra.usage_revision,
+            vault: vault, vault_error: vault_error, mfa_pending: self.pending_codes(), monitor_health: self.monitor_health()
         };
-        let mut data = Json::object([
-            ("version", Json::from(PRODUCT_VERSION)),
-            (
-                "snapshot_notice",
-                self.snapshot_notice.map_or(Json::Null, Json::from),
-            ),
-            ("updated", updated),
-            ("accounts", accounts),
-            ("current", current),
-            (
-                "operation",
-                self.extra.operation.clone().unwrap_or(Json::Null),
-            ),
-            ("switching", self.switching.into()),
-            ("switch_recovery_needed", self.recovery_needed.into()),
-            ("refreshing", Json::Bool(refreshing)),
-            ("background_refreshing", Json::Bool(background)),
-            ("login", login_json),
-            ("adding", Json::Bool(adding_active)),
-            ("add_state", add_state),
-            ("add_login_status", Json::from(add_login_status)),
-            ("reauth", reauth_json),
-            (
-                "login_progress",
-                self.login_progress.borrow().clone().unwrap_or(Json::Null),
-            ),
-            (
-                "login_result",
-                self.login_result.clone().unwrap_or(Json::Null),
-            ),
-            ("update", self.update_snapshot()),
-            (
-                "codex_download_result",
-                self.download_error.borrow().clone().unwrap_or(Json::Null),
-            ),
-            (
-                "last_error",
-                self.extra
-                    .error
-                    .clone()
-                    .or_else(|| {
-                        self.download_error
-                            .borrow()
-                            .clone()
-                            .filter(|item| item.bool_at("cancelled") != Some(true))
-                    })
-                    .unwrap_or(Json::Null),
-            ),
-            (
-                "last_result",
-                self.extra.result.clone().unwrap_or(Json::Null),
-            ),
-            (
-                "recent_results",
-                Json::Array(self.switch_result.iter().cloned().collect()),
-            ),
-            ("hotkeys", self.hotkey_rows()),
-            ("settings", settings),
-            ("relay_wait", self.relay_wait()),
-            ("terminal_relay", self.terminal_relay()),
-            ("relay_email", recommended),
-            ("relay_hint", relay_hint),
-            ("auto_relay_email", automatic),
-            ("relay_order", order),
-            ("chatgpt_running", Json::Bool(self.chatgpt_running())),
-            ("pending", Json::Null),
-            ("location", self.setup_data().unwrap_or(Json::Null)),
-            ("usage_revision", Json::Int(self.extra.usage_revision)),
-            ("vault", vault),
-            ("vault_error", vault_error),
-            ("mfa_pending", self.pending_codes()),
-            (
-                "resume",
-                self.ports
-                    .orca
-                    .resume_summary()
-                    .ok()
-                    .flatten()
-                    .unwrap_or(Json::Null),
-            ),
-            ("monitor_health", self.monitor_health()),
-        ]);
-        data.set("provider_accounts", self.billing_accounts());
+        if let Json::Object(extra) = desktop {
+            data.as_object_mut().unwrap().extend(extra);
+        }
         if initial {
             let mut report = self.cached_agent_usage();
             if report
@@ -2240,12 +2180,13 @@ impl Service {
         let Some((after, apps)) = hub.poll_request(now) else {
             return;
         };
+        let artwork = hub.web_active();
         drop(hub);
         let media = mobile.media();
         if let Some((rows, visible)) = ready {
             let watching = media.as_ref().and_then(|m| m.watching());
             if let Ok(mut hub) = self.notice_hub.lock() {
-                hub.tick_watching(
+                hub.ingest_batch(
                     now,
                     &visible,
                     |scope| {
@@ -2254,7 +2195,7 @@ impl Service {
                             .filter(|(owner, _)| owner == &scope.device)
                             .map(|(_, id)| *id)
                     },
-                    |_, _| rows,
+                    rows,
                 );
             }
             return;
@@ -2263,7 +2204,7 @@ impl Service {
         self.notice_read = std::thread::Builder::new()
             .name("nx-notice-feed".into())
             .spawn(move || {
-                let rows = crate::remote_continuity::notice_metadata(after, &apps);
+                let rows = crate::remote_continuity::read_batch(after, &apps, artwork);
                 let visible = if rows.is_empty() {
                     vec![]
                 } else {
@@ -4438,11 +4379,12 @@ impl Service {
         self.cancel_bot_poll();
         self.pauses.begin_switch();
         self.switching = true;
-        let result = account_switch::switch_account_with_progress(
+        let result = account_switch::AccountSwitch::desktop(
             &store,
             &*self.ports.process,
             &*self.ports.clock,
-            &request,
+        )
+        .observing(
             &|stage| {
                 if automatic && matches!(stage, account_switch::SwitchStage::CheckingTarget) {
                     return;
@@ -4469,7 +4411,8 @@ impl Service {
                     Some(reply.bool_at("identity_verified") == Some(true))
                 }
             },
-        );
+        )
+        .execute(&request);
         self.switching = false;
         drop(blur);
         self.set_switch_recovery(
@@ -5181,74 +5124,9 @@ impl Service {
                         email,
                         current.as_deref() == Some(email),
                     );
-                    let mut row = Json::object([
-                        ("email", Json::from(email)),
-                        ("ok", Json::Bool(false)),
-                        ("err", Json::from("等待首次查询")),
-                        ("windows", Json::Array(Vec::new())),
-                        ("plan", Json::from("unknown")),
-                    ]);
-                    if self.quota_pending(email) {
-                        row.set("quota_pending", true.into());
-                    }
-                    if let Some(source) = source {
-                        for key in [
-                            "ok",
-                            "err",
-                            "error_code",
-                            "plan",
-                            "windows",
-                            "credits",
-                            "credit_info",
-                            "credits_declared",
-                            "allowed",
-                            "limit_reached",
-                            "reject_reason",
-                            "banked_resets",
-                            "bucket",
-                            "other_buckets",
-                            "fetched_at",
-                            "attempted_at",
-                            "quota_sent_at",
-                            "paused",
-                            "locked",
-                            "retry_at",
-                            "identity_verified",
-                            "identity_key",
-                            "quota_credential",
-                            "quota_retained",
-                            "quota_failures",
-                            "quota_legacy",
-                        ] {
-                            if let Some(value) = source.get(key) {
-                                if matches!(
-                                    value,
-                                    Json::Null
-                                        | Json::Bool(_)
-                                        | Json::Int(_)
-                                        | Json::Float(_)
-                                        | Json::Str(_)
-                                ) || matches!(key, "windows" | "banked_resets" | "credit_info")
-                                {
-                                    row.set(key, value.clone());
-                                } else if key == "other_buckets" {
-                                    if let Some(items) = value.as_array() {
-                                        row.set(
-                                            key,
-                                            Json::Array(
-                                                items
-                                                    .iter()
-                                                    .filter_map(|item| {
-                                                        item.as_str().map(Json::from)
-                                                    })
-                                                    .collect(),
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+
+                    let mut row = AccountView::new(email, source.as_ref().unwrap_or(&Json::Null))
+                        .desktop(self.quota_pending(email));
                     let account_meta = meta.get(email).unwrap_or(&Json::Null);
                     if let Some(created_at) = store.account_created_at(email, account_meta) {
                         row.set("created_at", Json::Float(created_at));
@@ -5563,431 +5441,6 @@ fn desktop_login_json(login: &DesktopLogin) -> Json {
             }),
         ),
     ])
-}
-
-fn field<'a>(entries: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
-    entries
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value)
-}
-
-fn scalar_copy(value: &Json) -> Option<Json> {
-    match value {
-        Json::Null | Json::Bool(_) | Json::Int(_) | Json::Float(_) | Json::Str(_) => {
-            Some(value.clone())
-        }
-        _ => None,
-    }
-}
-
-fn push_scalar(out: &mut Vec<(String, Json)>, entries: &[(String, Json)], name: &str) {
-    if let Some(value) = field(entries, name).and_then(scalar_copy) {
-        out.push((name.to_owned(), value));
-    }
-}
-
-fn push_scalar_fields(out: &mut Vec<(String, Json)>, entries: &[(String, Json)], names: &[&str]) {
-    for name in names {
-        push_scalar(out, entries, name);
-    }
-}
-
-fn project_array(value: &Json, project: fn(&Json) -> Option<Json>) -> Json {
-    Json::Array(
-        value
-            .as_array()
-            .map(|items| items.iter().filter_map(project).collect())
-            .unwrap_or_default(),
-    )
-}
-
-const USAGE_PLATFORMS: &[&str] = &[
-    "codex",
-    "antigravity",
-    "dsh",
-    "claude",
-    "zcode",
-    "opencode",
-    "copilot",
-    "gemini",
-];
-const USAGE_SUMMARY_SCALARS: &[&str] = &[
-    "tokens",
-    "reasoning",
-    "input",
-    "cached",
-    "output",
-    "undated",
-    "cache_rate",
-];
-const USAGE_ROW_SCALARS: &[&str] = &[
-    "id",
-    "name",
-    "label",
-    "platform",
-    "active",
-    "archived",
-    "included",
-    "device_total",
-    "grant_only",
-    "cumulative_only",
-    "route",
-    "wallet_status",
-    "wallet_at",
-    "updated_at",
-    "stale",
-    "lifetime_tokens",
-    "period_tokens",
-];
-const RESUME_GROUP_SCALARS: &[&str] = &[
-    "id",
-    "origin",
-    "target",
-    "intended_target",
-    "verified_account",
-    "scheduled_at",
-    "updated_at",
-    "phase",
-    "total",
-    "done",
-    "failed",
-    "blocked",
-    "delegated",
-    "skipped",
-    "superseded",
-    "waiting",
-    "seen",
-];
-const RESUME_ITEM_SCALARS: &[&str] = &[
-    "continuation_state",
-    "thread_id",
-    "turn_id",
-    "route",
-    "revision",
-    "state",
-    "status_label",
-    "reason",
-    "note",
-    "updated_at",
-    "history_expired",
-    "title",
-    "is_subagent",
-    "parent_thread_id",
-    "open_target",
-    "retry_action",
-    "can_ack",
-    "intended_target",
-    "verified_account",
-    "account_unverified",
-    "start_unverified",
-];
-
-fn is_identity_key(key: &str) -> bool {
-    key.len() == 64
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn project_usage_report(value: &Json) -> Json {
-    let Some(entries) = value.as_object() else {
-        return empty_agent_usage_report();
-    };
-    let mut out = Vec::new();
-    if let Some(available) = field(entries, "available").and_then(Json::as_object) {
-        let mut projected = Vec::new();
-        for platform in USAGE_PLATFORMS {
-            if let Some(value) = field(available, platform).and_then(Json::as_bool) {
-                projected.push(((*platform).to_owned(), Json::Bool(value)));
-            }
-        }
-        out.push(("available".to_owned(), Json::Object(projected)));
-    }
-    if let Some(rows) = field(entries, "rows") {
-        out.push(("rows".to_owned(), project_array(rows, project_usage_row)));
-    }
-    if let Some(stats) = field(entries, "stats") {
-        if let Some(projected) = project_usage_stats(stats) {
-            out.push(("stats".to_owned(), projected));
-        }
-    }
-    if let Some(costs) = field(entries, "costs") {
-        out.push(("costs".to_owned(), project_costs(costs)));
-    }
-    if let Some(pending) = field(entries, "pending").and_then(Json::as_bool) {
-        out.push(("pending".to_owned(), Json::Bool(pending)));
-    }
-    push_scalar(&mut out, entries, "total_tokens");
-    if let Some(daily) = field(entries, "daily") {
-        out.push(("daily".to_owned(), project_daily(daily)));
-    }
-    if let Some(period) = field(entries, "period").and_then(project_period) {
-        out.push(("period".to_owned(), period));
-    }
-    if let Some(device) = field(entries, "device_usage").and_then(project_usage_row) {
-        out.push(("device_usage".to_owned(), device));
-    }
-    Json::Object(out)
-}
-
-fn append_usage_summary_fields(out: &mut Vec<(String, Json)>, entries: &[(String, Json)]) {
-    push_scalar_fields(out, entries, USAGE_SUMMARY_SCALARS);
-    for (name, projector) in [
-        ("models", project_models as fn(&Json) -> Json),
-        ("daily", project_daily),
-        ("costs", project_costs),
-    ] {
-        if let Some(value) = field(entries, name) {
-            out.push((name.to_owned(), projector(value)));
-        }
-    }
-    if let Some(period) = field(entries, "period").and_then(project_period) {
-        out.push(("period".to_owned(), period));
-    }
-}
-
-fn project_usage_summary(value: &Json) -> Option<Json> {
-    let entries = value.as_object()?;
-    let mut out = Vec::new();
-    append_usage_summary_fields(&mut out, entries);
-    Some(Json::Object(out))
-}
-
-fn project_usage_row(value: &Json) -> Option<Json> {
-    let entries = value.as_object()?;
-    let mut out = Vec::new();
-    push_scalar_fields(&mut out, entries, USAGE_ROW_SCALARS);
-    append_usage_summary_fields(&mut out, entries);
-    if let Some(quota) = field(entries, "quota").and_then(project_quota) {
-        out.push(("quota".to_owned(), quota));
-    }
-    if let Some(cumulative) = field(entries, "cumulative").and_then(project_usage_summary) {
-        out.push(("cumulative".to_owned(), cumulative));
-    }
-    if let Some(balances) = field(entries, "balances") {
-        out.push(("balances".to_owned(), project_balances(balances)));
-    }
-    if let Some(wallets) = field(entries, "wallets") {
-        out.push(("wallets".to_owned(), project_wallets(wallets)));
-    }
-    Some(Json::Object(out))
-}
-
-fn project_usage_stats(value: &Json) -> Option<Json> {
-    let entries = value.as_object()?;
-    let mut out = Vec::new();
-    for platform in USAGE_PLATFORMS {
-        if let Some(summary) = field(entries, platform).and_then(project_usage_summary) {
-            out.push(((*platform).to_owned(), summary));
-        }
-    }
-    if let Some(accounts) = field(entries, "codex_accounts").and_then(Json::as_object) {
-        let mut projected = Vec::new();
-        for (key, value) in accounts {
-            if is_identity_key(key) {
-                if let Some(summary) = project_usage_summary(value) {
-                    projected.push((key.clone(), summary));
-                }
-            }
-        }
-        out.push(("codex_accounts".to_owned(), Json::Object(projected)));
-    }
-    if let Some(models) = field(entries, "models") {
-        out.push(("models".to_owned(), project_models(models)));
-    }
-    Some(Json::Object(out))
-}
-
-fn project_quota(value: &Json) -> Option<Json> {
-    let entries = value.as_object()?;
-    let mut out = Vec::new();
-    if let Some(groups) = field(entries, "groups").and_then(Json::as_array) {
-        let projected = groups
-            .iter()
-            .filter_map(|group| {
-                let group = group.as_object()?;
-                let mut out = Vec::new();
-                push_scalar(&mut out, group, "name");
-                if let Some(buckets) = field(group, "buckets").and_then(Json::as_array) {
-                    let buckets = buckets
-                        .iter()
-                        .filter_map(|bucket| {
-                            let bucket = bucket.as_object()?;
-                            let mut out = Vec::new();
-                            push_scalar_fields(
-                                &mut out,
-                                bucket,
-                                &["window", "remaining_fraction", "reset_time"],
-                            );
-                            Some(Json::Object(out))
-                        })
-                        .collect();
-                    out.push(("buckets".to_owned(), Json::Array(buckets)));
-                }
-                Some(Json::Object(out))
-            })
-            .collect();
-        out.push(("groups".to_owned(), Json::Array(projected)));
-    }
-    push_scalar_fields(&mut out, entries, &["updated_at", "stale"]);
-    if matches!(value.str_at("source"), Some("agy" | "orca")) {
-        push_scalar(&mut out, entries, "source");
-    }
-    Some(Json::Object(out))
-}
-
-fn project_costs(value: &Json) -> Json {
-    let Some(items) = value.as_array() else {
-        return Json::Array(Vec::new());
-    };
-    Json::Array(
-        items
-            .iter()
-            .filter_map(|item| {
-                let entries = item.as_object()?;
-                let mut out = Vec::new();
-                push_scalar_fields(
-                    &mut out,
-                    entries,
-                    &[
-                        "currency",
-                        "price_version",
-                        "millionth_amount",
-                        "millionth_min",
-                        "amount",
-                        "amount_min",
-                        "amount_max",
-                        "pricing_status",
-                    ],
-                );
-                if let Some(models) = field(entries, "unpriced_models").and_then(Json::as_array) {
-                    out.push((
-                        "unpriced_models".to_owned(),
-                        Json::Array(
-                            models
-                                .iter()
-                                .filter_map(|model| model.as_str().map(Json::from))
-                                .collect(),
-                        ),
-                    ));
-                }
-                Some(Json::Object(out))
-            })
-            .collect(),
-    )
-}
-
-fn project_models(value: &Json) -> Json {
-    let Some(items) = value.as_array() else {
-        return Json::Array(Vec::new());
-    };
-    Json::Array(
-        items
-            .iter()
-            .filter_map(|item| {
-                let entries = item.as_object()?;
-                let mut out = Vec::new();
-                push_scalar_fields(&mut out, entries, &["name", "tokens"]);
-                Some(Json::Object(out))
-            })
-            .collect(),
-    )
-}
-
-fn project_daily(value: &Json) -> Json {
-    let Some(items) = value.as_array() else {
-        return Json::Array(Vec::new());
-    };
-    Json::Array(
-        items
-            .iter()
-            .filter_map(|item| {
-                let entries = item.as_object()?;
-                let mut out = Vec::new();
-                push_scalar_fields(&mut out, entries, &["date", "tokens", "complete"]);
-                Some(Json::Object(out))
-            })
-            .collect(),
-    )
-}
-
-fn project_period(value: &Json) -> Option<Json> {
-    let entries = value.as_object()?;
-    let mut out = Vec::new();
-    push_scalar_fields(
-        &mut out,
-        entries,
-        &["start", "end", "span_days", "recorded_tokens", "days"],
-    );
-    Some(Json::Object(out))
-}
-
-fn project_balances(value: &Json) -> Json {
-    let Some(items) = value.as_array() else {
-        return Json::Array(Vec::new());
-    };
-    Json::Array(
-        items
-            .iter()
-            .filter_map(|item| {
-                let entries = item.as_object()?;
-                let mut out = Vec::new();
-                push_scalar_fields(&mut out, entries, &["currency", "amount"]);
-                Some(Json::Object(out))
-            })
-            .collect(),
-    )
-}
-
-fn project_wallets(value: &Json) -> Json {
-    let Some(items) = value.as_array() else {
-        return Json::Array(Vec::new());
-    };
-    Json::Array(
-        items
-            .iter()
-            .filter_map(|item| {
-                let entries = item.as_object()?;
-                let mut out = Vec::new();
-                push_scalar_fields(
-                    &mut out,
-                    entries,
-                    &["kind", "currency", "amount", "status", "updated_at"],
-                );
-                Some(Json::Object(out))
-            })
-            .collect(),
-    )
-}
-
-fn project_resume_item(value: &Json) -> Option<Json> {
-    let entries = value.as_object()?;
-    let mut out = Vec::new();
-    push_scalar_fields(&mut out, entries, RESUME_ITEM_SCALARS);
-    Some(Json::Object(out))
-}
-
-fn project_resume_details(value: &Json) -> Json {
-    let Some(groups) = value.as_array() else {
-        return Json::Array(Vec::new());
-    };
-    Json::Array(
-        groups
-            .iter()
-            .filter_map(|group| {
-                let entries = group.as_object()?;
-                let mut out = Vec::new();
-                push_scalar_fields(&mut out, entries, RESUME_GROUP_SCALARS);
-                let items = field(entries, "items")
-                    .and_then(Json::as_array)
-                    .map(|items| items.iter().filter_map(project_resume_item).collect())
-                    .unwrap_or_default();
-                out.push(("items".to_owned(), Json::Array(items)));
-                Some(Json::Object(out))
-            })
-            .collect(),
-    )
 }
 
 fn error_result_with_method(error: &str, method: &str) -> Json {

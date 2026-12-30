@@ -3,8 +3,8 @@ use nx_vault::{base64, json::Json};
 use nx_win::{WindowEntry, WindowId};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{mpsc, Arc, Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -535,13 +535,6 @@ fn locate(name: &str, details: &Details) -> Option<WindowId> {
 
 pub(crate) const FILETIME_EPOCH: i64 = 116_444_736_000_000_000;
 
-fn filetime() -> i64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    FILETIME_EPOCH + (now.as_nanos() / 100) as i64
-}
-
 fn notification_app<'a>(handler: &str, allowed: &'a [String]) -> Option<&'a str> {
     let identity = handler.to_lowercase();
     let basename = identity.rsplit(['\\', '/']).next().unwrap_or_default();
@@ -565,7 +558,7 @@ fn notification_app<'a>(handler: &str, allowed: &'a [String]) -> Option<&'a str>
         .map(String::as_str)
 }
 
-struct Notice {
+pub(crate) struct Notice {
     id: i64,
     arrival: i64,
     handler: String,
@@ -601,108 +594,33 @@ fn notice_rows(after: (i64, i64)) -> Vec<Notice> {
         {
             vec![]
         }
-        Err(_) => compatibility_notices(after),
+        Err(_) => windows_history(after),
     }
 }
 
-pub(crate) fn notice_metadata(
-    after: (i64, i64),
-    allowed: &[String],
-) -> Vec<crate::remote_notices::Metadata> {
-    notice_rows(after)
-        .into_iter()
-        .map(|row| {
-            #[cfg(windows)]
-            let display_name = if row.app(allowed).is_none() {
-                row.display_name
-                    .or_else(|| nx_win::in_process::notification_app_name(&row.handler))
-            } else {
-                row.display_name
-            };
-            #[cfg(not(windows))]
-            let display_name = {
-                let _ = allowed;
-                row.display_name
-            };
-            crate::remote_notices::Metadata {
-                arrival: row.arrival,
-                id: row.id,
-                handler: row.handler,
-                display_name,
-                origin: None,
+// Both the feed and the Web control channel consume this one metadata read.
+// Artwork stays local to the Web adapter and is never included in Metadata.
+pub(crate) fn read_batch(after: (i64, i64), allowed: &[String], artwork: bool) -> Vec<Notice> {
+    let mut rows = notice_rows(after);
+    #[cfg(windows)]
+    {
+        let mut icons = nx_win::in_process::RunningArtwork::default();
+        for row in &mut rows {
+            if row.display_name.is_none() && row.app(allowed).is_none() {
+                row.display_name = nx_win::in_process::notification_app_name(&row.handler);
             }
-        })
-        .collect()
+            if artwork && row.app(allowed).is_some() {
+                row.icon = best_png_url(&icons.notification(&row.handler), 16 * 1024);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (allowed, artwork);
+    rows
 }
 
-struct NoticeJob {
-    after: (i64, i64),
-    allowed: Vec<String>,
-    reply: mpsc::Sender<Vec<Notice>>,
-}
-
-fn schedule_notices(job: NoticeJob) -> bool {
-    static WORKER: OnceLock<Option<mpsc::SyncSender<NoticeJob>>> = OnceLock::new();
-    WORKER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<NoticeJob>(1);
-            std::thread::Builder::new()
-                .name("nx-notices".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    let mut names = BTreeMap::new();
-                    #[cfg(windows)]
-                    let mut icons = BTreeMap::new();
-                    #[cfg(windows)]
-                    let mut artwork = nx_win::in_process::RunningArtwork::default();
-                    #[cfg(windows)]
-                    let mut refreshed = Instant::now();
-                    for job in rx {
-                        let mut rows = notice_rows(job.after);
-                        #[cfg(windows)]
-                        if refreshed.elapsed() >= Duration::from_secs(120)
-                            || names.len() >= 128
-                            || icons.len() >= 128
-                        {
-                            names.clear();
-                            icons.clear();
-                            refreshed = Instant::now();
-                        }
-                        for row in &mut rows {
-                            #[cfg(windows)]
-                            {
-                                if row.display_name.is_none() && row.app(&job.allowed).is_none() {
-                                    row.display_name = names
-                                        .entry(row.handler.clone())
-                                        .or_insert_with(|| {
-                                            nx_win::in_process::notification_app_name(&row.handler)
-                                        })
-                                        .clone();
-                                }
-                                if row.app(&job.allowed).is_some() {
-                                    row.icon = icons
-                                        .entry(row.handler.clone())
-                                        .or_insert_with(|| {
-                                            let images = artwork.notification(&row.handler);
-                                            best_png_url(&images, 16 * 1024)
-                                        })
-                                        .clone();
-                                }
-                            }
-                            #[cfg(not(windows))]
-                            let _ = (&row, &job.allowed);
-                        }
-                        let _ = job.reply.send(rows);
-                    }
-                })
-                .ok()?;
-            Some(tx)
-        })
-        .as_ref()
-        .is_some_and(|worker| worker.try_send(job).is_ok())
-}
-
-fn compatibility_notices(after: (i64, i64)) -> Vec<Notice> {
+// Windows history is the shared source fallback when a live WAL is unavailable.
+fn windows_history(after: (i64, i64)) -> Vec<Notice> {
     #[cfg(windows)]
     return nx_win::in_process::notifications::recent(after)
         .unwrap_or_default()
@@ -798,100 +716,88 @@ fn notification(
     ]))
 }
 
-pub(crate) struct NoticePoll {
-    settings: Option<Settings>,
-    after: (i64, i64),
-    worker: Option<mpsc::Receiver<Vec<Notice>>>,
-    ready: VecDeque<Notice>,
-    seen: VecDeque<i64>,
-    next: Instant,
-}
-
-impl Default for NoticePoll {
-    fn default() -> Self {
-        Self {
-            settings: None,
-            after: (filetime(), i64::MAX),
-            worker: None,
-            ready: VecDeque::new(),
-            seen: VecDeque::new(),
-            next: Instant::now(),
-        }
+use crate::remote_notices::{Metadata, SharedHub};
+impl Notice {
+    pub(crate) fn split(self) -> (Metadata, Option<String>) {
+        (
+            Metadata {
+                arrival: self.arrival,
+                id: self.id,
+                handler: self.handler,
+                display_name: self.display_name,
+                origin: None,
+            },
+            self.icon,
+        )
     }
 }
 
-impl NoticePoll {
-    fn ingest(&mut self, rows: Vec<Notice>) {
-        for row in rows {
-            let cursor = (row.arrival, row.id);
-            if cursor <= self.after {
-                continue;
+// One active Web controller. The hub keeps a weak subscription so dropping
+// the connection (or suspending control) also drops its unread events.
+pub(crate) struct WebInbox {
+    pub(crate) settings: Settings,
+    pub(crate) since_ms: i64,
+    ready: Mutex<VecDeque<Notice>>,
+}
+impl WebInbox {
+    pub(crate) fn clear(&self) {
+        self.ready.lock().unwrap().clear();
+    }
+    pub(crate) fn deliver(&self, row: &Metadata, icon: Option<String>) {
+        if row.arrival <= FILETIME_EPOCH + self.since_ms * 10000 {
+            return;
+        }
+        if let Some(app) = allowed_app(
+            &row.handler,
+            row.display_name.as_deref(),
+            &self.settings.notification_apps,
+        ) {
+            let mut ready = self.ready.lock().unwrap();
+            if ready.len() == 64 {
+                ready.pop_front();
             }
-            self.after = cursor;
-            if !self.seen.contains(&row.id) {
-                self.seen.push_back(row.id);
-                if self.seen.len() > 256 {
-                    self.seen.pop_front();
-                }
-                self.ready.push_back(row);
-            }
+            ready.push_back(Notice {
+                arrival: row.arrival,
+                id: row.id,
+                handler: app.to_owned(),
+                display_name: Some(app.to_owned()),
+                icon,
+            });
         }
     }
-
     pub(crate) fn take(
-        &mut self,
+        slot: &mut Option<Arc<Self>>,
+        hub: &SharedHub,
         runtime: &Continuity,
         backend: &dyn MediaBackend,
     ) -> Option<Json> {
         let settings = runtime.settings();
         if !settings.notifications {
-            if self.settings.is_some() {
-                *self = Self::default();
-            }
+            *slot = None;
             return None;
         }
-        if self.settings.as_ref() != Some(&settings) {
-            *self = Self::default();
-            self.settings = Some(settings.clone());
+        if slot.as_ref().is_none_or(|s| s.settings != settings) {
+            let inbox = Arc::new(Self {
+                settings,
+                since_ms: crate::mobile_http::notice_now(),
+                ready: Default::default(),
+            });
+            hub.lock().ok()?.subscribe_web(&inbox);
+            *slot = Some(inbox);
+            return None;
         }
-        if let Some(worker) = &self.worker {
-            match worker.try_recv() {
-                Ok(rows) => {
-                    self.worker = None;
-                    self.ingest(rows);
-                }
-                Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => self.worker = None,
-            }
+        let row = slot.as_ref()?.ready.lock().ok()?.pop_front()?;
+        let app = row.app(&settings.notification_apps)?;
+        let details = details(backend, &backend.windows().unwrap_or_default());
+        let tray = if settings.tray && locate(app, &details).is_none() {
+            runtime.tray_catalogue(backend)
+        } else {
+            vec![]
+        };
+        if runtime.settings() != settings {
+            return None;
         }
-        while let Some(row) = self.ready.pop_front() {
-            if let Some(app) = row.app(&settings.notification_apps) {
-                let details = details(backend, &backend.windows().unwrap_or_default());
-                let tray = if settings.tray && locate(app, &details).is_none() {
-                    runtime.tray_catalogue(backend)
-                } else {
-                    vec![]
-                };
-                if runtime.settings() != settings {
-                    return None;
-                }
-                return notification(row, &settings, &details, &tray);
-            }
-        }
-        let now = Instant::now();
-        if now >= self.next {
-            self.next = now + Duration::from_secs(2);
-            let after = self.after;
-            let (send, recv) = mpsc::channel();
-            if schedule_notices(NoticeJob {
-                after,
-                allowed: settings.notification_apps,
-                reply: send,
-            }) {
-                self.worker = Some(recv);
-            }
-        }
-        None
+        notification(row, &settings, &details, &tray)
     }
 }
 
@@ -1179,10 +1085,19 @@ mod tests {
 
     #[test]
     fn notices_are_incremental_deduplicated_and_serialized_without_raw_content() {
-        let mut state = NoticePoll {
-            after: (FILETIME_EPOCH, 0),
-            ..NoticePoll::default()
+        let mut hub = crate::remote_notices::NoticeHub::default();
+        let options = Settings {
+            notifications: true,
+            ..Default::default()
         };
+        hub.configure(true, options.notification_apps.clone(), 0);
+        let inbox = Arc::new(WebInbox {
+            settings: options.clone(),
+            since_ms: 0,
+            ready: Default::default(),
+        });
+        hub.subscribe_web(&inbox);
+        assert!(hub.poll_request(150).is_some());
         let row = |id, timestamp: i64, handler: &str| Notice {
             id,
             arrival: FILETIME_EPOCH + timestamp * 10_000,
@@ -1190,22 +1105,32 @@ mod tests {
             display_name: None,
             icon: None,
         };
-        state.ingest(vec![
-            row(1, 123, "C:\\Private\\Orca.exe"),
-            row(1, 125, "Orca"),
-            row(2, 130, "ImpersonatorOrca.exe"),
-        ]);
-        state.ingest(vec![
-            row(1, 125, "Orca"),
-            row(2, 130, "ImpersonatorOrca.exe"),
-        ]);
-        let options = Settings::default();
+        hub.ingest_batch(
+            150,
+            &[],
+            |_| None,
+            vec![
+                row(1, 123, "C:\\Private\\Orca.exe"),
+                row(1, 125, "Orca"),
+                row(2, 130, "ImpersonatorOrca.exe"),
+            ],
+        );
+        hub.ingest_batch(
+            1200,
+            &[],
+            |_| None,
+            vec![row(1, 125, "Orca"), row(2, 130, "ImpersonatorOrca.exe")],
+        );
         let details = vec![(WINDOW, "Orca".into())];
-        let messages: Vec<_> = state
+        let messages: Vec<_> = inbox
             .ready
+            .lock()
+            .unwrap()
             .drain(..)
             .filter_map(|notice| notification(notice, &options, &details, &[]))
             .collect();
+        drop(inbox);
+        assert!(hub.poll_request(2400).is_none());
         assert_eq!(messages.len(), 1);
         let bytes = messages[0].to_bytes().unwrap();
         let parsed = Json::parse_bytes(&bytes).unwrap();
