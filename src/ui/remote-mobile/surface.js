@@ -3954,6 +3954,9 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   const native=new Map(),lastGood=new Map(),failed=new Set();
   let pull,scheduled,queued;
   const sourceKey=w=>JSON.stringify([w.id,w.kind,w.artSource||w.appKey||w.app]);
+  // A carousel tile represents the live appKey, while each request and
+  // every individual window badge still belongs to its own window ID.
+  const tileSource=w=>w.appKey?groupKey(w):sourceKey(w);
   const artKey=w=>JSON.stringify([w.kind==='tray'?sourceKey(w):w.artId,w.artRevision]);
   const pullable=w=>w?.artId&&w.artRevision&&command;
   function cancelArt(){
@@ -4002,10 +4005,15 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   }
   function paintBadge(badge,image){
     if(!image||badge.painted===image)return;
+    // Keep the full-size vector while only a thumbnail is available, even
+    // before a later catalogue advertises the pull. Inline HD tops out at 128.
+    if(badge.tile&&image.canvas.width<128){
+      const edge=badge.clientWidth;
+      if(!edge||image.canvas.width<edge*devicePixelRatio)return;
+    }
     const canvas=image.canvas.cloneNode();
     canvas.getContext('2d').drawImage(image.canvas,0,0);
-    // Never stretch a thumbnail across the large carousel tile.
-    canvas.style.maxWidth=canvas.style.maxHeight=canvas.width+'px';
+    if(!badge.tile)canvas.style.maxWidth=canvas.style.maxHeight=canvas.width+'px';
     badge.classList.remove('fallback','pale','ink');
     badge.classList.add('has-artwork');
     if(image.contrast)badge.classList.add(image.contrast);
@@ -4032,16 +4040,17 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     return symbols.get(key);
   }
   function refreshBadge(badge,w){
-    const source=sourceKey(w),key=artKey(w);
+    const source=badge.tile?tileSource(w):sourceKey(w),key=artKey(w);
+    badge.dataset.source=w.id;
     if(badge.source!==source){
-      badge.source=source;badge.dataset.source=w.id;
+      badge.source=source;
       badge.className='win-icon '+(w.kind==='tray'?'tray-art ':'')+'fallback';
       badge.replaceChildren(icon('window'));
       badge.painted=null;
     }
     badge.row=w;
     const hd=native.get(key);
-    if(hd)lastGood.set(source,hd);
+    if(hd&&(!badge.tile||hd.canvas.width>=(lastGood.get(source)?.canvas.width??0)))lastGood.set(source,hd);
     paintBadge(badge,lastGood.get(source));
     if(hd||pullable(w)&&!failed.has(key))return;
     const tray=w.kind==='tray';
@@ -4059,8 +4068,9 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     }
     if(large||small)decode();
   }
-  function identity(w){
+  function identity(w,tile=false){
     const badge=el('win-icon');
+    badge.tile=tile;
     badge.setAttribute('aria-hidden','true');
     if(isScreen(w)){
       badge.classList.add('windows');
@@ -4209,7 +4219,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
         if(slide.getAttribute('aria-pressed')==='true'&&group.key!=='tray'&&group.items.length===1)enter(group.items[0],slide);
         else carousel?.scrollTo(slide.index);
       });
-      slide.append(app.key==='tray'?el('win-icon micro-tray'):identity(app.items[0]));
+      slide.append(app.key==='tray'?el('win-icon micro-tray'):identity(app.items[0],true));
       return slide;
     },(slide,app,i)=>{
       slide.index=i;
@@ -4314,6 +4324,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     rows=items.sort((a,b)=>Number(a.kind==='tray')-Number(b.kind==='tray')||priority(a)-priority(b));
     current=selected;
     const keys=new Set(rows.map(artKey)),sources=new Set(rows.map(sourceKey));
+    for(const w of rows)if(w.appKey)sources.add(tileSource(w));
     for(const key of native.keys())if(!keys.has(key))native.delete(key);
     for(const source of lastGood.keys())if(!sources.has(source))lastGood.delete(source);
     failed.clear();scheduleArt();

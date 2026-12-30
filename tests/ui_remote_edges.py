@@ -7,12 +7,12 @@ def picker(browser):
     try:
         rows=CATALOG['windows']
         copies=[dict(rows[0],id=f'doc{i}') for i in range(18)]
-        png=p.evaluate("""()=>{
+        png,hd=p.evaluate("""()=>[32,128].map(n=>{
           const canvas=document.createElement('canvas');
-          canvas.width=canvas.height=32;
-          canvas.getContext('2d').fillRect(0,0,32,32);
+          canvas.width=canvas.height=n;
+          canvas.getContext('2d').fillRect(0,0,n,n);
           return canvas.toDataURL().split(',')[1];
-        }""")
+        })""")
         for count in (3,4,5,4,3):
             items=[rows[0],*copies,*rows[1:count]]
             if count==5:
@@ -32,7 +32,7 @@ def picker(browser):
                 title=f'renamed {count}/{revision}'
                 items[0]=dict(items[0],title=title)
                 if revision:
-                    items[0]['iconPng']=png
+                    items[0].update(iconPng=png,iconPngHd=hd)
                 p.evaluate('deliver',dict(CATALOG,windows=items))
                 assert p.evaluate("""([n,title])=>{
                   const nodes=snapshot();
@@ -76,7 +76,7 @@ def picker(browser):
           window.bareTop=list.scrollTop;
           window.bareTrack=document.querySelector('.app-track').style.transform;
         }""")
-        updated=[dict(w) for w in bare_items]; updated[0]['iconPng']=png
+        updated=[dict(w) for w in bare_items]; updated[0].update(iconPng=png,iconPngHd=hd)
         p.evaluate('deliver',dict(CATALOG,windows=updated))
         p.wait_for_selector('.win-icon[data-source=bare0].has-artwork canvas')
         assert p.evaluate("""()=>{
@@ -87,6 +87,60 @@ def picker(browser):
             document.querySelector('.app-track').style.transform===bareTrack&&
             document.querySelector('.win-icon[data-source=bare0]').classList.contains('has-artwork')
         }""")
+        assert not errors,errors
+    finally:
+        ctx.close()
+
+
+def group_artwork(browser):
+    ctx,p,errors=setup(browser,'light')
+    try:
+        assert p.evaluate('devicePixelRatio')==2
+        small,medium,hd,large=p.evaluate("""()=>[24,96,128,192].map(n=>{
+          const c=document.createElement('canvas');c.width=c.height=n;
+          c.getContext('2d').fillRect(0,0,n,n);
+          return c.toDataURL().split(',')[1];
+        })""")
+        def show(*rows):
+            p.evaluate('deliver',dict(CATALOG,windows=rows))
+        def serve(key,data,edge):
+            req=p.wait_for_function("key=>commands.find(m=>m.type==='art'&&m.artId===key)",arg=key).json_value()
+            p.evaluate('deliver',dict(req,data=data,total=p.evaluate("s=>atob(s).length",data)))
+            p.wait_for_selector(f'.app-slide canvas[width="{edge}"]')
+
+        first,second=[dict(CATALOG['windows'][0],id=i,appKey='a'*32) for i in ('first','second')]
+        show(dict(first,artId='leader',artRevision='v1'),second)
+        serve('leader',hd,128)
+        p.evaluate("window.savedArt=document.querySelector('.app-slide canvas')")
+        show(second)
+        assert p.evaluate("""()=>savedArt.isConnected&&savedArt.parentNode.dataset.source==='second'&&
+          document.querySelector('.app-slide canvas')===savedArt""")
+        # The surviving group owns the pixels, never the closed window's pull token.
+        p.locator('.window-find:visible').tap()
+        p.locator('#searchClose').tap()
+        p.wait_for_selector('.app-slide [data-source=second] canvas[width="128"]')
+        assert p.evaluate("commands.filter(m=>m.artId==='leader').length===1")
+
+        cold=dict(first,id='cold',appKey='c'*32,iconPng=small)
+        show(cold)
+        p.wait_for_selector('.full-app [data-source=cold] canvas[width="24"]',state='attached')
+        tile=p.locator('.app-slide [data-source=cold]')
+        assert tile.evaluate("""b=>{
+          window.slot=b;window.edge=b.clientWidth;window.paints=[];
+          new MutationObserver(records=>records.forEach(r=>r.addedNodes.forEach(n=>
+            paints.push(n.width)))).observe(b,{childList:true});
+          return edge>24&&b.firstElementChild.matches('svg')&&b.firstElementChild.clientWidth===edge;
+        }""")
+        # 96 device pixels exceed the CSS edge but still undersample a DPR 2 tile.
+        show(dict(cold,iconPngHd=medium))
+        p.wait_for_selector('.full-app [data-source=cold] canvas[width="96"]',state='attached')
+        assert tile.evaluate("b=>b.firstElementChild.matches('svg')&&paints.length===0")
+        show(dict(cold,artId='later',artRevision='v2'))
+        serve('later',large,192)
+        assert tile.evaluate("""b=>b===slot&&b.firstElementChild.clientWidth===edge&&
+          b.firstElementChild.width>=edge*devicePixelRatio&&paints.join(',')==='192'""")
+        show(second)
+        assert p.locator('.app-slide canvas').count()==0
         assert not errors,errors
     finally:
         ctx.close()
@@ -264,6 +318,6 @@ def gestures(browser):
 
 if __name__=='__main__':
     with browser_session(CHROME) as browser:
-        for check in (picker,artwork_refresh,gestures):
+        for check in (picker,group_artwork,artwork_refresh,gestures):
             check(browser)
             print('PASS',check.__name__)
