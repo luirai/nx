@@ -46,7 +46,6 @@ pub(super) struct Pending {
     pub(super) error: Option<Json>,
     imports: Vec<(String, Vec<u8>)>,
     otp: Option<otp::Preview>,
-    subscriptions: HashMap<String, Json>,
     setup: Option<location::Setup>,
     folder: Option<PathBuf>,
 }
@@ -216,11 +215,9 @@ impl Service {
             | "retry_query"
             | "dismiss_error"
             | "read_usage"
-            | "get_usage_all"
             | "read_usage_all"
             | "read_agent_usage"
-            | "refresh_usage_scope"
-            | "get_subscription" => self.usage_operation(&store, m, args, email),
+            | "refresh_usage_scope" => self.usage_operation(&store, m, args, email),
             _ if m.starts_with("mfa_") || m.starts_with("authenticator_") => {
                 self.otp_operation(&store, m, first, email)
             }
@@ -456,7 +453,6 @@ impl Service {
             self.quota_results.remove(&name);
             #[cfg(windows)]
             self.extra.pending_quota.remove(&name);
-            self.extra.subscriptions.remove(&name);
             out.set("email", name.into());
             return Ok(out);
         }

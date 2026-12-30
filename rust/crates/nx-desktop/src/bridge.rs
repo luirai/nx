@@ -1,4 +1,4 @@
-//! Explicit allow-list desktop bridge contract (all 88 public methods).
+//! Explicit allow-list desktop bridge contract (all 91 public methods).
 //!
 //! The WebView2 host forwards only main-frame, same-origin messages of the
 //! shape `{id, method, args: []}` for the current navigation generation. This
@@ -142,10 +142,6 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[opt_bool("initial", false)],
     },
     MethodSpec {
-        name: "get_diagnostics",
-        params: &[],
-    },
-    MethodSpec {
         name: "export_diagnostics",
         params: &[opt_bool("poll", false)],
     },
@@ -268,10 +264,6 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[req_obj("payload")],
     },
     MethodSpec {
-        name: "vault_forget",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
         name: "vault_save",
         params: &[req_obj("payload")],
     },
@@ -281,10 +273,6 @@ pub const METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "vault_fill_apply",
-        params: &[req_obj("payload")],
-    },
-    MethodSpec {
-        name: "vault_open_exchange",
         params: &[req_obj("payload")],
     },
     MethodSpec {
@@ -470,10 +458,6 @@ pub const METHODS: &[MethodSpec] = &[
         params: &[],
     },
     MethodSpec {
-        name: "chatgpt_status",
-        params: &[],
-    },
-    MethodSpec {
         name: "update_account_meta",
         params: &[req_str("email"), req_obj("changes")],
     },
@@ -486,10 +470,6 @@ pub const METHODS: &[MethodSpec] = &[
         ],
     },
     MethodSpec {
-        name: "get_usage",
-        params: &[req_str("email"), opt_bool("force", false)],
-    },
-    MethodSpec {
         name: "read_usage",
         params: &[req_str("email")],
     },
@@ -500,10 +480,6 @@ pub const METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "restore",
         params: &[req_str("key")],
-    },
-    MethodSpec {
-        name: "get_usage_all",
-        params: &[opt_bool("force", false)],
     },
     MethodSpec {
         name: "read_usage_all",
@@ -522,10 +498,6 @@ pub const METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "refresh_usage_scope",
         params: &[opt_null_str("email")],
-    },
-    MethodSpec {
-        name: "get_subscription",
-        params: &[req_str("email"), opt_bool("force", false)],
     },
     MethodSpec {
         name: "provider_bind",
@@ -575,10 +547,6 @@ pub const METHODS: &[MethodSpec] = &[
 
 pub fn method_spec(name: &str) -> Option<&'static MethodSpec> {
     METHODS.iter().find(|method| method.name == name)
-}
-
-pub fn is_known_method(name: &str) -> bool {
-    method_spec(name).is_some()
 }
 
 fn default_value(default: ParamDefault) -> Option<Json> {
@@ -697,182 +665,6 @@ fn safe_scalar_id(value: &Json) -> Json {
     }
 }
 
-fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    index
-}
-
-fn skip_json_string(bytes: &[u8], index: usize) -> Option<usize> {
-    if bytes.get(index) != Some(&b'"') {
-        return None;
-    }
-    let mut cursor = index + 1;
-    let mut escaped = false;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if escaped {
-            escaped = false;
-            cursor += 1;
-        } else if byte == b'\\' {
-            escaped = true;
-            cursor += 1;
-        } else if byte == b'"' {
-            return Some(cursor + 1);
-        } else {
-            cursor += 1;
-        }
-    }
-    None
-}
-
-fn skip_json_value(bytes: &[u8], index: usize) -> Option<usize> {
-    let mut cursor = skip_ws(bytes, index);
-    let byte = *bytes.get(cursor)?;
-    match byte {
-        b'"' => skip_json_string(bytes, cursor),
-        b'{' | b'[' => {
-            let mut stack: Vec<u8> = Vec::new();
-            while cursor < bytes.len() {
-                match bytes[cursor] {
-                    b'"' => {
-                        cursor = skip_json_string(bytes, cursor)?;
-                    }
-                    b'{' => {
-                        stack.push(b'}');
-                        cursor += 1;
-                    }
-                    b'[' => {
-                        stack.push(b']');
-                        cursor += 1;
-                    }
-                    b'}' | b']' => {
-                        let expected = stack.pop()?;
-                        if expected != bytes[cursor] {
-                            return None;
-                        }
-                        cursor += 1;
-                        if stack.is_empty() {
-                            return Some(cursor);
-                        }
-                    }
-                    _ => cursor += 1,
-                }
-            }
-            None
-        }
-        _ => {
-            while cursor < bytes.len()
-                && !matches!(
-                    bytes[cursor],
-                    b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
-                )
-            {
-                cursor += 1;
-            }
-            Some(cursor)
-        }
-    }
-}
-
-fn scalar_id_at(text: &str, index: usize) -> Json {
-    let bytes = text.as_bytes();
-    let Some(&byte) = bytes.get(index) else {
-        return Json::Null;
-    };
-    if byte == b'"' {
-        let Some(end) = skip_json_string(bytes, index) else {
-            return Json::Null;
-        };
-        if let Ok(parsed @ Json::Str(_)) = Json::parse(&text[index..end]) {
-            return safe_scalar_id(&parsed);
-        }
-        return Json::Null;
-    }
-    if byte == b'-' || byte.is_ascii_digit() {
-        let mut cursor = index;
-        while cursor < bytes.len()
-            && !matches!(
-                bytes[cursor],
-                b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'
-            )
-        {
-            cursor += 1;
-        }
-        if let Ok(parsed @ Json::Int(_)) = Json::parse(&text[index..cursor]) {
-            return safe_scalar_id(&parsed);
-        }
-    }
-    Json::Null
-}
-
-/// Best-effort extraction of a valid scalar top-level `id` property from a
-/// rejected request so the caller's pending Promise can still be settled.
-/// Nested objects (for example a decoy `id` inside `args`) are never read.
-fn extract_safe_id(text: &str) -> Json {
-    let bytes = text.as_bytes();
-    let mut cursor = skip_ws(bytes, 0);
-    if bytes.get(cursor) != Some(&b'{') {
-        return Json::Null;
-    }
-    cursor += 1;
-    loop {
-        cursor = skip_ws(bytes, cursor);
-        match bytes.get(cursor) {
-            Some(b'}') | None => return Json::Null,
-            Some(b',') => {
-                cursor += 1;
-            }
-            Some(b'"') => {
-                let Some(end) = skip_json_string(bytes, cursor) else {
-                    return Json::Null;
-                };
-                let key = match Json::parse(&text[cursor..end]) {
-                    Ok(Json::Str(key)) => key,
-                    _ => return Json::Null,
-                };
-                cursor = skip_ws(bytes, end);
-                if bytes.get(cursor) != Some(&b':') {
-                    return Json::Null;
-                }
-                cursor = skip_ws(bytes, cursor + 1);
-                if key == "id" {
-                    return scalar_id_at(text, cursor);
-                }
-                let Some(next) = skip_json_value(bytes, cursor) else {
-                    return Json::Null;
-                };
-                cursor = next;
-            }
-            _ => return Json::Null,
-        }
-    }
-}
-
-fn reflection_attempt(method: &str) -> bool {
-    method.starts_with('_')
-        || method.contains('.')
-        || method.contains(':')
-        || method.contains('/')
-        || method.contains('\\')
-        || method.contains('[')
-        || method.contains(']')
-        || matches!(
-            method,
-            "constructor"
-                | "prototype"
-                | "__proto__"
-                | "toString"
-                | "valueOf"
-                | "hasOwnProperty"
-                | "then"
-                | "apply"
-                | "call"
-                | "bind"
-        )
-}
-
 fn argument_error_code(error: &ArgumentError) -> &'static str {
     match error {
         ArgumentError::TooMany { .. } | ArgumentError::Missing { .. } => "invalid_argument_count",
@@ -923,41 +715,16 @@ impl Bridge {
     /// Dispatch a raw main-frame WebMessage payload with the navigation
     /// generation reported by the host.
     pub fn dispatch_bytes(&mut self, navigation_generation: u64, request: &[u8]) -> Vec<u8> {
-        if request.len() > MAX_REQUEST_BYTES {
-            let id = std::str::from_utf8(request)
-                .map(extract_safe_id)
-                .unwrap_or(Json::Null);
-            return error_envelope(
-                id,
-                "request_too_large",
-                "bridge request exceeds the maximum size",
-            )
-            .to_compact()
-            .unwrap_or_else(|_| {
-                "{\"id\":null,\"error\":{\"code\":\"request_too_large\"}}".to_owned()
-            })
-            .into_bytes();
-        }
-        let Ok(text) = std::str::from_utf8(request) else {
-            return error_envelope(
-                Json::Null,
-                "invalid_utf8",
-                "bridge request is not valid UTF-8",
-            )
-            .to_compact()
-            .unwrap_or_else(|_| "{\"id\":null,\"error\":{\"code\":\"invalid_utf8\"}}".to_owned())
-            .into_bytes();
-        };
-        self.dispatch_str(navigation_generation, text)
-            .to_compact()
-            .unwrap_or_else(|_| {
-                "{\"id\":null,\"error\":{\"code\":\"serialization_failed\"}}".to_owned()
-            })
+        self.dispatch_raw(navigation_generation, request)
             .into_bytes()
     }
 
     pub fn dispatch(&mut self, navigation_generation: u64, request: &str) -> String {
-        self.dispatch_str(navigation_generation, request)
+        self.dispatch_raw(navigation_generation, request.as_bytes())
+    }
+
+    fn dispatch_raw(&mut self, generation: u64, request: &[u8]) -> String {
+        self.parse_and_dispatch(generation, request)
             .to_compact()
             .unwrap_or_else(|_| {
                 "{\"id\":null,\"error\":{\"code\":\"serialization_failed\"}}".to_owned()
@@ -965,18 +732,29 @@ impl Bridge {
     }
 
     pub fn dispatch_str(&mut self, navigation_generation: u64, request: &str) -> Json {
+        self.parse_and_dispatch(navigation_generation, request.as_bytes())
+    }
+
+    fn parse_and_dispatch(&mut self, navigation_generation: u64, request: &[u8]) -> Json {
         if request.len() > MAX_REQUEST_BYTES {
             return error_envelope(
-                extract_safe_id(request),
+                Json::Null,
                 "request_too_large",
                 "bridge request exceeds the maximum size",
             );
         }
+        let Ok(request) = std::str::from_utf8(request) else {
+            return error_envelope(
+                Json::Null,
+                "invalid_utf8",
+                "bridge request is not valid UTF-8",
+            );
+        };
         let message = match Json::parse(request) {
             Ok(message) => message,
             Err(_) => {
                 return error_envelope(
-                    extract_safe_id(request),
+                    Json::Null,
                     "invalid_json",
                     "bridge request is not valid JSON",
                 )
@@ -1028,7 +806,7 @@ impl Bridge {
             }
         };
         let args = match message.get("args") {
-            Some(Json::Array(values)) => values.clone(),
+            Some(Json::Array(values)) => values,
             _ => {
                 return error_envelope(id, "invalid_envelope", "bridge args must be an array");
             }
@@ -1040,20 +818,10 @@ impl Bridge {
                 "bridge request belongs to a stale navigation generation",
             );
         }
-        if args.len() > 64 {
-            return error_envelope(id, "invalid_argument_count", "too many bridge arguments");
-        }
-        if reflection_attempt(&method) {
-            return error_envelope(
-                id,
-                "reflection_rejected",
-                "internal method reflection is not allowed",
-            );
-        }
         let Some(spec) = method_spec(&method) else {
             return error_envelope(id, "unknown_method", "bridge method is not allow-listed");
         };
-        let resolved = match resolve_arguments(spec, &args) {
+        let resolved = match resolve_arguments(spec, args) {
             Ok(values) => values,
             Err(error) => {
                 return error_envelope(id, argument_error_code(&error), &error.to_string())

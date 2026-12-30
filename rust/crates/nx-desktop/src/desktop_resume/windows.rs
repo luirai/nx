@@ -96,6 +96,7 @@ fn packaged_image(_pid: u32, path: PathBuf) -> Option<PathBuf> {
     (package == std::path::Path::new(&root.to_ascii_lowercase())).then_some(path)
 }
 
+#[cfg(test)]
 fn local_process(pid: u32) -> Option<(PathBuf, i64)> {
     let handle = local_process_handle(pid)?;
     let (path, start) = handle.identity().ok()?;
@@ -235,28 +236,6 @@ fn standalone_cli_requires_known_shell_images_and_one_logon() {
         windows,
         [shell(), explorer()].into_iter()
     ));
-}
-
-pub(super) fn shadow_process(
-    pid: u32,
-    started: i64,
-) -> Option<crate::continuation_shadow::ProcessOwner> {
-    use crate::continuation_shadow::ProcessOwner;
-    let (image, birth) = local_process(pid)?;
-    if birth >= started.checked_mul(1000)? || !image.ends_with("codex.exe") {
-        return None;
-    }
-    if desktop_runtime(pid, started) {
-        return Some(ProcessOwner::Desktop { birth });
-    }
-    let (process, cli_birth) = standalone_cli(pid, started)?;
-    if cli_birth != birth {
-        return None;
-    }
-    Some(ProcessOwner::Cli {
-        birth,
-        image: process.image,
-    })
 }
 
 fn standalone_cli(pid: u32, started: i64) -> Option<(CliProcess, i64)> {

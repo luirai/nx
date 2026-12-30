@@ -289,7 +289,6 @@ impl Service {
                 }
                 self.usage_results.remove(email);
                 self.quota_results.remove(email);
-                self.extra.subscriptions.remove(email);
                 #[cfg(windows)]
                 self.invalidate_quota_roster();
             }
@@ -349,16 +348,9 @@ impl Service {
                 };
                 return save(s, &path, &portable);
             }
-            "account_save_login" | "account_copy_login" | "vault_open_exchange" => {
+            "account_save_login" | "account_copy_login" => {
                 let vault = s.vault_open().map_err(|_| "vault_unavailable")?;
                 let v = vault.get(email).ok_or("账号库未录入")?;
-                if m == "vault_open_exchange" {
-                    self.ports
-                        .process
-                        .open_exchange(&v.exchange_url)
-                        .map_err(|_| "无法打开兑换链接")?;
-                    return Ok(out);
-                }
                 let line = match (v.password.is_empty(), v.secret.is_empty()) {
                     (true, true) => return Err("尚未录入密码与 2FA"),
                     (true, false) => format!("{email}||{}", v.secret),

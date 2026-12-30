@@ -83,7 +83,7 @@ fn imports_portable_and_flat_profiles_then_reads_native_settings() {
         let config = settings::settings_from_state(&state);
         assert_eq!(config.str_at("appearance"), Some("dark"));
         assert_eq!(config.int_at("query_timeout"), Some(61));
-        assert_eq!(config.int_at("poll_minutes"), Some(17));
+        assert!(!config.contains_key("poll_minutes"));
         assert!(state.get("login").unwrap().is_null());
         assert!(state
             .get_path(&["usage_archive", "legacy@example.com", "old"])

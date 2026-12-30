@@ -200,10 +200,6 @@ impl RemoteMedia {
             .handle(message, now, &mut SyntheticSource, &mut SyntheticEncoder)
     }
 
-    pub fn acquire_input(&mut self, automatic: bool) -> io::Result<()> {
-        self.acquire_input_checked(automatic, || Ok(()))
-    }
-
     pub(super) fn acquire_input_checked(
         &self,
         automatic: bool,

@@ -449,10 +449,9 @@ fn create_domain(path: &Path) -> TestDb {
 }
 
 #[test]
-fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
-    use nx_continuation::machine::{Host, Ineligible, State, TurnCondition};
-    use nx_desktop::continuation_shadow::{Context, ProcessOwner, Watcher};
-    use nx_desktop::resume_dispatch::{CliFailure, OrcaCliRunner};
+fn orca_journal_binding_roles_and_reconciling_attempt_are_read_only() {
+    use nx_continuation::machine::{Cut, Host, Revision, Snapshot, Target, TurnCondition};
+    use nx_continuation::Ownership;
 
     const THREADS: [&str; 3] = [
         "11111111-1111-4111-8111-111111111111",
@@ -460,121 +459,12 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
         "33333333-3333-4333-8333-333333333333",
     ];
     const TURN: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    const TOKEN: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     const SESSION: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
     const NOW: i64 = 1_700_000_020;
 
-    struct Cli {
-        send: Cell<bool>,
-        params: Cell<bool>,
-        reachable: Cell<bool>,
-        writes: Cell<usize>,
-    }
-    impl OrcaCliRunner for Cli {
-        fn run(&self, args: &[&str]) -> Result<Json, CliFailure> {
-            let value = match args {
-                ["agent-context"] => {
-                    let entry = |name, args: &[&str]| {
-                        Json::object([
-                            ("command", Json::from(name)),
-                            (
-                                "flags",
-                                Json::Array(if name == "agent send" {
-                                    vec![Json::from("json"), Json::from("retry-request")]
-                                } else {
-                                    vec![Json::from("json")]
-                                }),
-                            ),
-                            (
-                                "positionalArgs",
-                                Json::Array(args.iter().copied().map(Json::from).collect()),
-                            ),
-                        ])
-                    };
-                    let mut commands = vec![
-                        entry("agent show", &["id"]),
-                        entry("agent wait", &["request-id"]),
-                    ];
-                    if self.send.get() {
-                        let args: &[_] = if self.params.get() {
-                            &["id", "text"]
-                        } else {
-                            &["id"]
-                        };
-                        commands.push(entry("agent send", args));
-                    }
-                    Json::object([("commands", Json::Array(commands))])
-                }
-                ["agent", "show", id] => {
-                    assert_eq!(*id, format!("orca_session_id:{SESSION}"));
-                    Json::object([
-                        (
-                            "orcaSessionId",
-                            Json::from(if self.reachable.get() {
-                                SESSION
-                            } else {
-                                "other"
-                            }),
-                        ),
-                        ("kind", Json::from("chat")),
-                        (
-                            "places",
-                            Json::Array(vec![Json::object([
-                                ("orcaSessionId", Json::from(SESSION)),
-                                ("hostId", Json::from("local")),
-                                ("kind", Json::from("chat")),
-                                ("agent", Json::from("codex")),
-                                ("state", Json::from("done")),
-                            ])]),
-                        ),
-                    ])
-                }
-                _ => {
-                    self.writes.set(self.writes.get() + 1);
-                    panic!("shadow invoked an unexpected command");
-                }
-            };
-            Ok(Json::object([("ok", Json::Bool(true)), ("result", value)]))
-        }
-    }
-
-    let temp = TempDir::new("unified-shadow");
+    let temp = TempDir::new("orca-journal-binding");
     let home = temp.path().join("codex");
     fs::create_dir(&home).unwrap();
-    let history = TestDb::open(&home.join("thread_history_1.sqlite"));
-    history.exec(
-        "CREATE TABLE thread_turns(thread_id, turn_id, root_turn_id, status, started_at INTEGER,
-        completed_at INTEGER, rollout_ordinal INTEGER, error_json);",
-    );
-    let logs = TestDb::open(&home.join("logs_1.sqlite"));
-    logs.exec("CREATE TABLE logs(thread_id, ts INTEGER, target, process_uuid, feedback_log_body);");
-    let threads = TestDb::open(&home.join("state_1.sqlite"));
-    threads.exec(
-        "CREATE TABLE threads(id, title, cwd, rollout_path, attached_thread_parent_id,
-        archived INTEGER, agent_role, agent_nickname, thread_source);",
-    );
-    for (index, thread) in THREADS.iter().enumerate() {
-        let error = sql_text(r#"{"codexErrorInfo":"usageLimitExceeded"}"#);
-        history.exec(&format!(
-            "INSERT INTO thread_turns VALUES ('{thread}', '{TURN}', '{TURN}',
-            'failed', {}, {}, 1, {error});",
-            NOW - 21,
-            NOW - 1
-        ));
-        logs.exec(&format!(
-            r#"INSERT INTO logs VALUES ('{thread}', {}, 'codex_core::session::turn',
-            'pid:{}:{TOKEN}', 'submission.id="{TURN}"');"#,
-            NOW - 21,
-            index + 10
-        ));
-        threads.exec(&format!(
-            "INSERT INTO threads VALUES ('{thread}', 'same title', {}, {},
-            NULL, 0, NULL, NULL, 'user');",
-            sql_text(home.to_str().unwrap()),
-            sql_text(home.join(format!("rollout-{index}")).to_str().unwrap())
-        ));
-    }
-
     write_profile_index(temp.path(), "alpha", false);
     write_profile(temp.path(), "alpha", "{}", "[]", "[]", "{}");
     write_orchestration(temp.path(), "another-session", "completed", Some(1));
@@ -586,85 +476,19 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
         "INSERT INTO agent_session_background SELECT session_id FROM agent_session_tabs;
              DELETE FROM agent_session_tabs;",
     );
-    let cli = Cli {
-        send: Cell::new(true),
-        params: Cell::new(true),
-        reachable: Cell::new(true),
-        writes: Cell::new(0),
-    };
     let reader = OrcaRead::at(temp.path());
-    let sqlite = Winsqlite3::system();
-    let reused = Cell::new(false);
-    let running_cli = home.join("codex.exe");
-    fs::write(&running_cli, b"fixture process image").unwrap();
-    let running_cli = running_cli.canonicalize().unwrap();
-    let process = |pid, start| {
-        let birth = if reused.get() {
-            start * 1000 + 1
-        } else {
-            (start - 1) * 1000
-        };
-        match pid {
-            10 => Some(ProcessOwner::Desktop { birth }),
-            11 | 12 => Some(ProcessOwner::Cli {
-                birth,
-                image: running_cli.clone(),
-            }),
-            _ => None,
-        }
-    };
-    let watcher = Watcher {
-        codex_home: &home,
-        sqlite: &sqlite,
-        orca: &reader,
-        orca_cli: Some(&cli),
-        codex_cli: None,
-        process_owner: &process,
-    };
-    let context = Context {
-        now: NOW,
-        switch_operation: Some("switch-fixture"),
-        account_route: "system",
-        ..Default::default()
-    };
     let before = snapshot_file(&domain_path);
-    let found = watcher.scan(NOW - 60, &context);
-    assert_eq!(found.len(), 3);
-    assert_eq!(
-        found
-            .iter()
-            .map(|d| d.snapshot.as_ref().unwrap().cut.target.host)
-            .collect::<Vec<_>>(),
-        [Host::ChatGptDesktop, Host::CodexCli, Host::Orca]
-    );
-    let orca_target = &found[2].snapshot.as_ref().unwrap().cut;
-    assert_eq!(
-        orca_target.target.workspace,
-        found[0].snapshot.as_ref().unwrap().cut.target.workspace
-    );
-    assert_eq!(orca_target.host_item, Some(("turn1".into(), 2)));
-    assert_eq!(found[2].role.as_deref(), Some("ordinary_chat"));
+    for thread in &THREADS[..2] {
+        assert!(reader.submission_session(thread, TURN).is_err());
+    }
+    let binding = reader
+        .submission_binding(THREADS[2], TURN, None, None)
+        .unwrap();
+    assert_eq!(binding.session_id, SESSION);
+    assert_eq!(binding.epoch, "ep");
+    assert!(binding.background && binding.latest_submission);
+    assert_eq!(binding.fence, 2);
     assert_eq!(snapshot_file(&domain_path), before);
-
-    let unbound_cli = temp.path().join("codex.exe");
-    fs::write(&unbound_cli, b"another executable path").unwrap();
-    let conflicting = Watcher {
-        codex_cli: Some(&unbound_cli),
-        ..watcher
-    }
-    .inspect(THREADS[1], TURN, &context);
-    assert_eq!(
-        conflicting.assessment.reason,
-        Some(Ineligible::IdentityUnknown)
-    );
-    assert!(conflicting.capabilities.is_none());
-    let matching = Watcher {
-        codex_cli: Some(&running_cli),
-        ..watcher
-    }
-    .inspect(THREADS[1], TURN, &context);
-    let local_cap = matching.capabilities.unwrap().send_message;
-    assert!(local_cap.reachable && !local_cap.command && !local_cap.attributable_confirmation);
 
     let vault = nx_desktop::vault_store::Store::new(temp.path().join("nx"), &home).unwrap();
     let review_reader = reader.clone().with_store_dir(vault.data_dir());
@@ -677,17 +501,36 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
         ui: Box::new(HeadlessUi),
     })
     .with_store(vault.clone());
-    // The production service uses the same reader. The fixture has no live
-    // Codex PID, so its local submission logs cannot authorize either host.
-    let service_scan =
-        service.scan_continuation_shadow(&reader, Some(&cli), None, NOW - 60, &context);
-    assert_eq!(service_scan[2].snapshot.as_ref().unwrap().cut, *orca_target);
-    assert!(service_scan[..2].iter().all(|d| d.snapshot.is_none()));
-
     use nx_continuation::machine::{Attempt, PreparedAction, Strategy};
     let mut store = ContinuationStore::open(vault.data_dir(), NOW as f64).unwrap();
-    let mut verified = found[2].snapshot.clone().unwrap();
-    verified.competing_writer = false; // isolated reservation with no external writer
+    let verified = Snapshot {
+        cut: Cut {
+            target: Target {
+                host: Host::Orca,
+                execution_host: "local".into(),
+                profile: reader.active_profile_id().unwrap(),
+                session: binding.session_id,
+                epoch: binding.epoch,
+                provider_thread: THREADS[2].into(),
+                workspace: home.display().to_string(),
+            },
+            old_turn: TURN.into(),
+            host_item: Some(("turn1".into(), binding.fence)),
+        },
+        revision: Revision {
+            cursor: binding.ordinal.to_string(),
+            owner_generation: binding.fence.to_string(),
+            switch_operation: Some("switch-fixture".into()),
+            configuration: 0,
+        },
+        instance: "fixture-runtime".into(),
+        account_route: "system".into(),
+        ownership: Ownership::Nx,
+        condition: TurnCondition::UsageLimit,
+        competing_writer: false,
+        account_ready: true,
+        cancelled: false,
+    };
     let attempt = store
         .reserve_attempt(
             &verified,
@@ -713,102 +556,33 @@ fn unified_shadow_scans_exact_same_name_hosts_and_orca_roles_without_writes() {
     assert_eq!(items[0].bool_at("can_ack"), Some(false));
     assert_eq!(snapshot_file(&domain_path), before);
 
-    let inspect_orca = || watcher.inspect(THREADS[2], TURN, &context);
-    let cap = || inspect_orca().capabilities.unwrap().send_message;
-    assert!(!cap().eligible());
-    assert!(cap().command && cap().parameters && cap().reachable);
-    let surface = inspect_orca().orca_receipt_surface.unwrap();
-    assert!(surface.wait_command && surface.retry_request_option && surface.journal_columns);
-    assert!(!cap().attributable_confirmation && !cap().lookup_original);
-    cli.send.set(false);
-    assert!(!cap().command && cap().reachable && !cap().attributable_confirmation);
-    cli.send.set(true);
-    cli.params.set(false);
-    assert!(cap().command && !cap().parameters && cap().reachable);
-    cli.params.set(true);
-    cli.reachable.set(false);
-    assert!(
-        cap().command && cap().parameters && !cap().reachable && !cap().attributable_confirmation
-    );
-    cli.reachable.set(true);
-    db.exec("ALTER TABLE journal_queue_cards RENAME COLUMN payload_json TO old_payload;");
-    assert!(cap().reachable && !cap().attributable_confirmation);
-    assert!(!inspect_orca().orca_receipt_surface.unwrap().journal_columns);
-    db.exec("ALTER TABLE journal_queue_cards RENAME COLUMN old_payload TO payload_json;");
-    db.exec(
-        "UPDATE agent_session_records SET record_json =
-        json_set(record_json,'$.location.wslDistro','fixture-wsl');",
-    );
-    assert!(!cap().reachable);
-    assert_eq!(
-        inspect_orca().snapshot.unwrap().cut.target.execution_host,
-        "local/wsl/fixture-wsl",
-    );
-    db.exec(
-        "UPDATE agent_session_records SET record_json =
-        json_remove(record_json,'$.location.wslDistro');",
-    );
-
+    let role = || {
+        reader
+            .submission_binding(THREADS[2], TURN, None, None)
+            .unwrap()
+            .role
+    };
     let orch = TestDb::open(&temp.path().join("orchestration.db"));
     orch.exec(&format!(
         "INSERT INTO bot_conversation_acts_for VALUES ('{SESSION}');"
     ));
-    assert_eq!(inspect_orca().role.as_deref(), Some("bot_thread"));
+    assert_eq!(role(), "bot_thread");
     let bots = format!(r#"[{{"chatSessionId":"{SESSION}","hostId":"local","id":"bot-a"}}]"#);
     write_profile(temp.path(), "alpha", "{}", &bots, "[]", "{}");
-    assert_eq!(inspect_orca().role.as_deref(), Some("local_bot_home"));
+    assert_eq!(role(), "local_bot_home");
     orch.exec(&format!(
         "INSERT INTO dispatch_contexts VALUES ('{SESSION}','stopped',1);"
     ));
-    let stopped = inspect_orca();
-    assert_eq!(stopped.role.as_deref(), Some("terminated_structworker"));
-    assert_eq!(stopped.assessment.state, State::Cancelled);
+    assert_eq!(role(), "terminated_structworker");
     orch.exec("UPDATE dispatch_contexts SET status='dispatched',completed_at=NULL WHERE status='stopped';");
-    let worker = inspect_orca();
-    assert_eq!(worker.role.as_deref(), Some("structworker"));
-    assert_eq!(worker.assessment.state, State::Delegated);
+    assert_eq!(role(), "structworker");
+    assert_eq!(snapshot_file(&domain_path), before);
+    db.exec("UPDATE agent_session_records SET record_json = json_set(record_json,'$.location.wslDistro','fixture-wsl');");
+    assert!(reader
+        .submission_binding(THREADS[2], TURN, None, None)
+        .is_err());
     db.exec("UPDATE journal_chat_state SET epoch='after-clear';");
-    assert_eq!(
-        inspect_orca().assessment.reason,
-        Some(Ineligible::StaleTarget)
-    );
-
-    let inspect_cli = || watcher.inspect(THREADS[1], TURN, &context);
-    reused.set(true);
-    assert_eq!(
-        inspect_cli().assessment.reason,
-        Some(Ineligible::IdentityUnknown)
-    );
-    reused.set(false);
-    logs.exec(&format!(
-        "INSERT INTO logs SELECT thread_id, ts, target, 'pid:55:{TOKEN}', feedback_log_body
-        FROM logs WHERE thread_id='{}';",
-        THREADS[1]
-    ));
-    assert_eq!(
-        inspect_cli().assessment.reason,
-        Some(Ineligible::CompetingWriter)
-    );
-    history.exec(&format!(
-        "UPDATE thread_turns SET status='awaitingApproval' WHERE thread_id='{}';",
-        THREADS[0]
-    ));
-    let desktop = || watcher.inspect(THREADS[0], TURN, &context);
-    assert_eq!(
-        desktop().snapshot.unwrap().condition,
-        TurnCondition::AwaitingApproval
-    );
-    history.exec(&format!(
-        "UPDATE thread_turns SET status='aborted' WHERE thread_id='{}';",
-        THREADS[0]
-    ));
-    assert_eq!(desktop().assessment.state, State::Cancelled);
-    threads.exec("ALTER TABLE threads RENAME COLUMN cwd TO old_cwd;");
-    assert_eq!(
-        desktop().assessment.reason,
-        Some(Ineligible::IdentityUnknown)
-    );
-    assert_eq!(cli.writes.get(), 0);
+    assert!(reader.submission_session(THREADS[2], TURN).is_err());
 }
 
 fn session_record(session_id: &str, thread_id: &str, fence: i64, owner_start_ms: i64) -> String {

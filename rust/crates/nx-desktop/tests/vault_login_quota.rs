@@ -2903,6 +2903,41 @@ fn vault_get_data_projects_schema_v1_totp_across_windows() {
 }
 
 #[test]
+fn window_material_persists_across_reopen_and_rejects_invalid_updates() {
+    let dir = TestDir::new("window-material");
+    let store = dir.store();
+    store.ensure_layout().unwrap();
+    let reopen = || {
+        Service::with_ports(login_ports(
+            FakeCodexProcess::new(Vec::new()),
+            FakeClock::new(1_700_000_000),
+        ))
+        .with_store(store.clone())
+    };
+    for (material, ok, expected) in [
+        ("solid", true, "solid"),
+        ("unknown", false, "solid"),
+        ("glass", true, "glass"),
+    ] {
+        let result = reopen()
+            .dispatch(
+                "set_preferences",
+                &[Json::object([("window_material", material.into())])],
+            )
+            .unwrap();
+        assert_eq!(result.bool_at("ok"), Some(ok));
+        assert_eq!(
+            reopen()
+                .get_data(false)
+                .get("settings")
+                .unwrap()
+                .str_at("window_material"),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn vault_get_data_never_leaks_secrets_and_secret_returns_only_requested_field() {
     let dir = TestDir::new("vault-secret");
     let store = dir.store();
@@ -3002,11 +3037,11 @@ fn vault_get_data_never_leaks_secrets_and_secret_returns_only_requested_field() 
             .str_at("value"),
         Some("JBSWY3DPEHPK3PXP")
     );
-    let removed = service.vault_forget(Some(&Json::object([(
-        "email",
-        Json::from("imported@example.com"),
-    )])));
-    assert_eq!(removed.bool_at("removed"), Some(true));
+    assert!(store
+        .vault_open()
+        .unwrap()
+        .forget("imported@example.com")
+        .unwrap());
 
     let parsed = parse_line("some@example.com|pw|JBSWY3DPEHPK3PXP|https://example.com/x").unwrap();
     assert_eq!(parsed.email, "some@example.com");
@@ -3081,12 +3116,7 @@ fn backup_aes_gcm_pbkdf2_600k_roundtrip_matches_python_backup_format() {
         account.str_at("identity_key"),
         Some("2fe5d35cd82a3132df78b1c369bc0298bc5364271c5189907439382c73f25d48")
     );
-    assert_eq!(
-        unlocked
-            .get_path(&["settings", "poll_minutes"])
-            .and_then(Json::as_i64),
-        Some(15)
-    );
+    assert!(unlocked.get_path(&["settings", "poll_minutes"]).is_none());
     assert!(unseal_document(&fixture, "wrong password").is_err());
     let mut tampered = fixture.clone();
     *tampered.last_mut().unwrap() ^= 0x01;

@@ -5,6 +5,16 @@ const tick=()=>new Promise(r=>setImmediate(r));const results=[];
 async function check(name,run){await run();results.push({name,passed:true});}
 function fixture(initial={a:false,b:false}){const state={...initial},writes=[],errors=[],renders=[];let settled=0;const writer=context.window.NXPreferences.create({read:k=>state[k],project:(k,v,target=state)=>target[k]=v,write:(k,v)=>new Promise((resolve,reject)=>writes.push({k,v,resolve,reject})),changed:()=>renders.push({...state}),failed:e=>errors.push(e.message??e.error),settled:()=>settled++});return {state,writes,errors,renders,writer,get settled(){return settled}};}
 (async()=>{
+ await check('demo/material-and-invalid-patches',async()=>{
+   const window={NX_CONFIG:{},NXDemoQR:{reset(){}},NX_PREVIEW_QUERY:''};
+   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/ui/demo.js'),'utf8'),{window,URLSearchParams});
+   const save=patch=>window.NXDemo.call('set_preferences',patch);
+   assert.equal((await save({window_material:'solid'})).ok,true);
+   for(const patch of [{window_material:'mist'},{window_material:'glass',unknown:true},{auto_relay_excluded:[]},{notify_low:1},{query_timeout:0},{resume_message:' message '},null]){
+     assert.equal((await save(patch)).ok,false);
+     assert.equal(window.NXDemo.state().settings.window_material,'solid');
+   }
+ });
  await check('click/changes-state-synchronously',()=>{const f=fixture();f.writer.set('a',true);assert.equal(f.state.a,true);assert.equal(f.writes.length,0);assert.equal(f.renders.length,1);});
  await check('click/rapid-double-click-is-last-intent',async()=>{const f=fixture();f.writer.set('a',true);f.writer.set('a',false);await tick();assert.equal(f.writes.length,1);assert.equal(f.writes[0].v,false);f.writes[0].resolve({ok:true});await tick();assert.equal(f.state.a,false);assert.equal(f.writer.pending(),false);});
  await check('queue/inflight-write-serializes-newer-choice',async()=>{const f=fixture();f.writer.set('a',true);await tick();f.writer.set('a',false);assert.equal(f.state.a,false);assert.equal(f.writes.length,1);f.writes[0].resolve({ok:true});await tick();assert.equal(f.writes.length,2);assert.equal(f.state.a,false);f.writes[1].resolve({ok:true});await tick();assert.equal(f.writer.pending(),false);});

@@ -37,21 +37,6 @@ pub(crate) fn desktop_runtime(_: u32, _: i64) -> bool {
     false
 }
 
-pub(crate) fn shadow_process(
-    pid: u32,
-    started: i64,
-) -> Option<crate::continuation_shadow::ProcessOwner> {
-    #[cfg(windows)]
-    {
-        windows::shadow_process(pid, started)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (pid, started);
-        None
-    }
-}
-
 pub(crate) mod decision;
 use decision::{skip, wait, Outcome};
 use exec::{BRIDGE_WINDOW, LOCAL_WINDOW as WINDOW};
@@ -1426,6 +1411,7 @@ fn read_fields(catalog: &Json) -> Option<&Json> {
     .then_some(fields)
 }
 
+#[cfg(test)]
 fn bridge_capability(doc: &Json) -> (bool, bool) {
     let Some(tools) = doc.get("tools").and_then(Json::as_array) else {
         return (false, false);
@@ -1435,49 +1421,6 @@ fn bridge_capability(doc: &Json) -> (bool, bool) {
             && tool.str_at("name") == Some("send_message_to_thread")
     });
     (send, read_fields(doc).is_some() && send_mode(doc).is_ok())
-}
-
-#[cfg(windows)]
-pub(crate) fn shadow_probe(
-    commit: i64,
-    caller: Option<&str>,
-    cut: &nx_continuation::machine::Cut,
-) -> nx_continuation::machine::ChannelCapability {
-    let Ok(pipe) = windows::Pipe::discover(
-        commit,
-        bridge_deadline(),
-        None,
-        None,
-        windows::Probe::Target {
-            source: caller.unwrap_or(&cut.target.provider_thread),
-            thread: &cut.target.provider_thread,
-            turn: &cut.old_turn,
-            check: Check::Quota,
-        },
-    ) else {
-        return Default::default();
-    };
-    let (command, parameters) = bridge_capability(pipe.catalog());
-    let reachable =
-        caller.is_some_and(|id| valid_thread_id(id) && id != cut.target.provider_thread);
-    nx_continuation::machine::ChannelCapability {
-        command,
-        parameters,
-        reachable,
-        preserves_context: reachable,
-        // The bridge can return a successor ID, but does not publish a
-        // durable admission/operation lookup contract in its tool catalog.
-        ..Default::default()
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn shadow_probe(
-    _: i64,
-    _: Option<&str>,
-    _: &nx_continuation::machine::Cut,
-) -> nx_continuation::machine::ChannelCapability {
-    Default::default()
 }
 
 fn call(pipe: &mut dyn Bridge, source: &str, tool: &str, args: Json) -> Option<Json> {

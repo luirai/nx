@@ -482,7 +482,7 @@ pub(in crate::service) fn project_quota(mut row: Json) -> Json {
     }
     row
 }
-use crate::quota_net::{resume_policy_at, QueryMode};
+use crate::quota_net::resume_policy_at;
 use crate::service::project_usage_report;
 pub(crate) use nx_vault::account_date::day;
 use std::collections::{BTreeMap, HashSet};
@@ -943,7 +943,7 @@ impl Service {
             if accounts.is_empty() {
                 return Err("账号不存在");
             }
-        } else if matches!(m, "retry_query" | "get_subscription" | "read_usage") {
+        } else if matches!(m, "retry_query" | "read_usage") {
             return Err("账号不存在");
         }
         accounts.sort_by_key(|e| Some(e) != current.as_ref());
@@ -965,47 +965,9 @@ impl Service {
             )
             .map_err(|_| "policy_unavailable")?;
         }
-        if m == "get_subscription" {
-            let id = key(s, email).ok_or("invalid_login")?;
-            let previous = self.extra.subscriptions.get(email).filter(|v| {
-                v.str_at("identity_key") == Some(&id)
-                    && v.int_at("checked_at")
-                        .is_some_and(|t| (0..21600).contains(&now.saturating_sub(t)))
-            });
-            let mut value =
-                if let Some(v) = previous.filter(|_| args.get(1) != Some(&Json::Bool(true))) {
-                    v.clone()
-                } else {
-                    self.quota_net_result(|n| {
-                        n.query(
-                            email,
-                            current.as_deref() == Some(email),
-                            QueryMode::Subscription,
-                            None,
-                        )
-                    })
-                    .ok_or("network_unavailable")?
-                };
-            if value.bool_at("ok") != Some(true) {
-                return Ok(value);
-            }
-            value.set("identity_key", id.into());
-            self.extra
-                .subscriptions
-                .insert(email.to_owned(), value.clone());
-            out.set("subscription", value);
-            out.set("accepted", false.into());
-            return Ok(out);
-        }
-        if m == "get_usage_all" && args.first() != Some(&Json::Bool(true)) {
-            #[cfg(windows)]
-            self.warm_active_usage(s);
-            out.set("accepted", false.into());
-            return Ok(out);
-        }
         #[cfg(windows)]
         if self.extra.quota_jobs.is_some() {
-            if m == "get_usage_all" || m == "refresh_usage_scope" {
+            if m == "refresh_usage_scope" {
                 return self.start_usage_queries(s, accounts);
             }
             return self.enqueue_quota(accounts, email.is_empty(), true);
@@ -1033,23 +995,20 @@ impl Service {
         let mut failed = 0usize;
         let count = accounts.len() * if m == "refresh_usage_scope" { 2 } else { 1 };
         for name in accounts {
-            if matches!(m, "get_usage_all" | "refresh_usage_scope") {
-                let force = m == "refresh_usage_scope" || args.first() == Some(&Json::Bool(true));
-                let v = self.get_usage(&[Json::from(&name), force.into()]);
+            if m == "refresh_usage_scope" {
+                let v = self.refresh_account_usage(s, &name);
                 if v.bool_at("ok") == Some(false) {
                     failed += 1
                 }
             }
-            if m != "get_usage_all" {
-                let result = self.refresh_one(&[Json::from(&name)]);
-                if result.bool_at("ok") == Some(false) && !transient(&result) {
-                    failed += 1;
-                    self.extra.error = Some(Json::object([
-                        ("id", token()?.into()),
-                        ("email", name.into()),
-                        ("message", "额度查询失败".into()),
-                    ]))
-                }
+            let result = self.refresh_one(&[Json::from(&name)]);
+            if result.bool_at("ok") == Some(false) && !transient(&result) {
+                failed += 1;
+                self.extra.error = Some(Json::object([
+                    ("id", token()?.into()),
+                    ("email", name.into()),
+                    ("message", "额度查询失败".into()),
+                ]))
             }
         }
         out.set("accepted", false.into());

@@ -72,65 +72,25 @@ impl std::error::Error for WebViewError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebViewConfig {
-    pub title: String,
     pub width: i32,
     pub height: i32,
-    pub min_width: i32,
-    pub min_height: i32,
     pub hidden: bool,
-    pub private_mode: bool,
-    pub debug: bool,
-    pub frameless: bool,
-    pub shadow: bool,
-    pub resizable: bool,
-    pub topmost: bool,
-    pub transparent: bool,
-    pub easy_drag: bool,
-    pub background_color: String,
-    pub origin: String,
 }
 
 impl Default for WebViewConfig {
     fn default() -> Self {
         Self {
-            title: "nx".to_owned(),
             width: 312,
             height: 458,
-            min_width: 300,
-            min_height: 96,
             hidden: true,
-            private_mode: true,
-            debug: false,
-            frameless: true,
-            shadow: false,
-            resizable: false,
-            topmost: true,
-            transparent: false,
-            easy_drag: false,
-            background_color: "#ffffff".to_owned(),
-            origin: SYNTHETIC_ORIGIN.to_owned(),
         }
     }
 }
 
 pub fn validate_webview_config(config: &WebViewConfig) -> Result<(), WebViewError> {
-    if config.origin != SYNTHETIC_ORIGIN {
-        return Err(WebViewError::invalid_config(
-            "webview origin must be the synthetic panel origin",
-        ));
-    }
-    if config.debug {
-        return Err(WebViewError::invalid_config("debug mode is disabled"));
-    }
-    if !config.private_mode {
-        return Err(WebViewError::invalid_config("private mode is required"));
-    }
-    if config.transparent || config.easy_drag || config.resizable || config.shadow {
-        return Err(WebViewError::invalid_config(
-            "panel window must be opaque, fixed-size, frameless and non-draggable",
-        ));
-    }
-    if config.width < config.min_width || config.height < config.min_height {
+    const MIN_WIDTH: i32 = 300;
+    const MIN_HEIGHT: i32 = 96;
+    if config.width < MIN_WIDTH || config.height < MIN_HEIGHT {
         return Err(WebViewError::invalid_config(
             "panel size is below the minimum size",
         ));
@@ -1825,7 +1785,7 @@ fn private_resident_round_trip() {
             let token = crate::updater::random_token().unwrap();
             panel
                 .script(&format!(
-                    "for(let i=0;i<32;i++)window.pywebview.api.chatgpt_status();
+                    "for(let i=0;i<32;i++)window.pywebview.api.get_request_status('probe');
                 window.pywebview.api.hide('old_escape');
                 window.chrome.webview.postMessage('nx-health:{token}')"
                 ))
@@ -2038,7 +1998,7 @@ fn private_panel_round_trip() {
         }
         const data=await api.get_data(false);
         if(!Array.isArray(data.accounts)||location.origin!=='https://panel.invalid')return;
-        const batch=await Promise.allSettled(Array.from({length:65},()=>api.chatgpt_status()));
+        const batch=await Promise.allSettled(Array.from({length:65},()=>api.get_request_status('probe')));
         if(!batch.some(r=>r.status==='rejected'&&r.reason.message==='bridge_busy'))return;
         if(!batch.some(r=>r.status==='fulfilled'))return;
         await api.hide('round_trip');

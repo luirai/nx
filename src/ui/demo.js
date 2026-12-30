@@ -170,6 +170,7 @@ window.NXDemo = (() => {
       update:{status:'idle',current:window.NX_CONFIG.version,installable:true,message:'检查是否有新版本',progress:0},
       hotkeys:accounts.map((a,i)=>({email:a.email,shortcut:`ctrl+alt+${i+1}`,registered:true})),
       settings:{appearance:'system',window_material:'glass',autostart:false,auto_relay:false,auto_relay_excluded:[],
+        balance_quota:true,query_timeout:45,
         early_anchor:false,early_anchor_accounts:accounts.filter(a=>a.plan==='plus').map(a=>a.email),
         task_continuation:true,resume_message:'继续',notify_credential:true,
         notify_low:false,notify_reset_expiry:true,relay_pick:null},
@@ -194,7 +195,7 @@ window.NXDemo = (() => {
     if(state.operation)return {ok:false,error:'当前操作尚未完成'};
     if(state.adding&&!['add_cancel','add_finish'].includes(kind))return {ok:false,error:'请先完成或取消添加'};
     const ticket=generation, id='demo-'+(++serial);state.last_error=null;state.last_result=null;
-    state.operation={id,kind,target,phase:kind==='switch'?'保存当前快照 · 正在接力':kind==='usage'?'读取用量…':kind==='subscription'?'自动读取会员信息':kind==='refresh'?'准备中':'正在处理…',started_at:sec()};
+    state.operation={id,kind,target,phase:kind==='switch'?'保存当前快照 · 正在接力':kind==='usage'?'读取用量…':kind==='refresh'?'准备中':'正在处理…',started_at:sec()};
     if(kind==='switch')state.switching=target;
     setTimeout(()=>{
       if(ticket!==generation)return;
@@ -211,6 +212,10 @@ window.NXDemo = (() => {
     if(state.relay_wait?.email===email)state.relay_wait=null;
     else if(state.relay_wait)state.relay_wait.origin=email;
   }
+  const preferenceKeys=new Set([
+    'autostart','auto_relay','balance_quota','early_anchor','task_continuation','notify_low',
+    'notify_reset_expiry','notify_credential','appearance','window_material','resume_message','query_timeout'
+  ]);
   async function call(method,...args){
     if(window.NXDataDemo?.handles(method))return window.NXDataDemo.call(method,...args);
     const [email,force]=args;
@@ -303,7 +308,6 @@ window.NXDemo = (() => {
         const values={password,exchange_code:'demo-redemption',exchange_url:'https://example.com/redeem',recovery_codes:'DEMO-RECOVERY'};
         return values[payload.field]?{ok:true,value:values[payload.field]}:{ok:false,error:'没有保存这项资料'};
       }
-      case 'vault_open_exchange':return {ok:true};
       case 'vault_import':{
         const payload=email&&typeof email==='object'?email:{};
         const lines=String(payload.text||'').split(/\r?\n/).filter(line=>line.trim());
@@ -416,13 +420,6 @@ window.NXDemo = (() => {
         Object.assign(entry,{has_secret:true,secret_source:item.source,migrated_at:item.source==='enrolled'?sec():0,code:item.code,remain:item.remain,demo_code_offset:0});
         state.mfa_pending=[];return {ok:true};}
       case 'mfa_cancel':NXDemoQR.cancel(email?.token);state.mfa_pending=state.mfa_pending.filter(v=>v.email!==email?.email||email?.token&&v.token!==email.token);return {ok:true};
-      case 'vault_forget':{
-        const payload=email&&typeof email==='object'?email:{};
-        const before=state.vault.length;
-        state.vault=state.vault.filter(v=>v.email!==payload.email);
-        if(state.vault.length!==before)recordedPasswords.delete(payload.email.toLowerCase());
-        return {ok:true,removed:before-state.vault.length};
-      }
       case 'dismiss_error':if(state.last_error?.id===email)state.last_error=null;return {ok:true};
       case 'clear_resume_history':resumeDetails=resumeDetails.filter(s=>['switching','resuming','queued','waiting_account'].includes(s.phase));if(state.resume&&!['switching','resuming','queued','waiting_account'].includes(state.resume.phase))state.resume=null;return {ok:true};
       case 'get_resume_details':return clone(resumeDetails).map(s=>{
@@ -475,17 +472,10 @@ window.NXDemo = (() => {
         state.provider_accounts=(state.provider_accounts||[]).filter(row=>row.id!==args[0]);
         return {ok:true};
       case 'read_usage':return clone(usages[email]||null);
-      case 'refresh_usage_scope':return call(email?'get_usage':'get_usage_all',...(email?[email,true]:[true]));
-      case 'get_usage_all':
-        if(!args[0])return {ok:true,accepted:false};
-        return operation('usage',null,()=>state.accounts.forEach(a=>{if(usages[a.email]?.ok)usages[a.email].fetched_at=sec();}));
-      case 'get_usage':
-        if(!force&&usages[email])return clone(usages[email]);
-        return operation('usage',email,()=>{if(usages[email]?.ok)usages[email].fetched_at=sec();});
-      case 'get_subscription':{
-        const a=state.accounts.find(a=>a.email===email);if(!a)return {ok:false,error:'账号不存在'};
-        if(!force&&a.membership.checked_at)return {ok:true,accepted:false};
-        return operation('subscription',email,()=>{a.membership.checked_at=sec();a.membership.account_read_ok=a.ok;a.membership.error=a.ok?null:'网络或凭据暂不可用';});}
+      case 'refresh_usage_scope':
+        return operation('usage',email||null,()=>{
+          for(const a of state.accounts)if((!email||a.email===email)&&usages[a.email]?.ok)usages[a.email].fetched_at=sec();
+        });
       case 'refresh':return operation('refresh',null,()=>{state.updated=sec();state.accounts.forEach(a=>{if(a.ok){a.fetched_at=sec();a.windows.forEach(w=>{if(w.resets_at<=sec())w.resets_at=sec()+600;});}});});
       case 'refresh_one':return operation('refresh',email,()=>{const a=state.accounts.find(a=>a.email===email);if(a?.ok)a.fetched_at=sec();});
       case 'switch':
@@ -524,13 +514,18 @@ window.NXDemo = (() => {
         finishLogin();
       });
       case 'set_preferences':{
-        const update={...args[0]};
+        const update=args[0];
+        if(!update||typeof update!=='object'||Array.isArray(update))return {ok:false,error:'设置格式不合法'};
         if(state.demo_preference_error)return {ok:false,error:'设置写入失败，请重试'};
         if(state.demo_hold_preference)return new Promise(()=>{});
-        if(Object.hasOwn(update,'resume_message')){
-          const message=String(update.resume_message).trim();
-          if(!message||Array.from(message).length>200||/[\r\n]/.test(message))return {ok:false,error:'接续消息须为 1–200 个字符的单行文本'};
-          update.resume_message=message;
+        for(const [key,value] of Object.entries(update)){
+          if(!preferenceKeys.has(key))return {ok:false,error:'设置项或值不合法'};
+          const valid=key==='appearance'?['system','light','dark'].includes(value):
+            key==='window_material'?['glass','solid'].includes(value):
+            key==='query_timeout'?Number.isInteger(value)&&value>=5&&value<=180:
+            key==='resume_message'?typeof value==='string'&&value.length>0&&value.trim()===value&&Array.from(value).length<=200&&!/\p{Cc}/u.test(value):
+            typeof value==='boolean';
+          if(!valid)return {ok:false,error:'设置项或值不合法'};
         }
         Object.assign(state.settings,update);return {ok:true};}
 
@@ -579,7 +574,6 @@ window.NXDemo = (() => {
         if(ticket!==generation)return {ok:false,error:'演示场景已更换'};
         if(state.demo_launch_error)return {ok:false,error:'未能打开 ChatGPT，请检查桌面端是否可用'};
         state.chatgpt_running=true;return {ok:true};}
-      case 'chatgpt_status':return {running:state.chatgpt_running};
       case 'set_account_hotkey':{
         const item=state.hotkeys.find(item=>item.email===email);if(!item)return {ok:false,error:'账号不存在'};
         if(args[1]&&state.hotkeys.some(other=>other.email!==email&&other.shortcut===args[1]))return {ok:false,error:'这个快捷键已分配给其他账号'};

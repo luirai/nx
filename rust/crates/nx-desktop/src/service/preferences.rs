@@ -1,7 +1,7 @@
 use super::Service;
 use nx_vault::account_date::valid_date;
 use nx_vault::json::Json;
-use nx_vault::settings::{settings_from_state, valid_setting, write_state};
+use nx_vault::settings::{preference_keys, settings_from_state, valid_setting, write_state};
 const STORE_ERROR: &str = "无法保存设置，请检查数据目录";
 
 impl Service {
@@ -117,46 +117,8 @@ impl Service {
                 .and_then(Json::as_object)
                 .ok_or("设置格式不合法")?
             {
-                if !matches!(
-                    key.as_str(),
-                    "appearance"
-                        | "autostart"
-                        | "poll_minutes"
-                        | "query_timeout"
-                        | "query_workers"
-                        | "notify_low"
-                        | "notify_reset_expiry"
-                        | "notify_credential"
-                        | "auto_relay"
-                        | "balance_quota"
-                        | "early_anchor"
-                        | "task_continuation"
-                        | "resume_message"
-                        | "terminal_profiles"
-                ) || !valid_setting(key, value)
-                {
+                if !preference_keys().any(|allowed| allowed == key) || !valid_setting(key, value) {
                     return Err("设置项或值不合法");
-                }
-                if key == "terminal_profiles" {
-                    if let Some(dir) = value.as_str().filter(|s| !s.is_empty()) {
-                        let folder = std::path::Path::new(dir);
-                        let resolved = folder.canonicalize().map_err(|_| "终端配置目录无效")?;
-                        let home = store
-                            .codex_home()
-                            .canonicalize()
-                            .map_err(|_| "无法核对登录目录")?;
-                        if !folder.is_absolute()
-                            || !resolved.is_dir()
-                            || resolved.starts_with(&home)
-                            || resolved.ancestors().any(|p| {
-                                p.as_os_str()
-                                    .to_string_lossy()
-                                    .eq_ignore_ascii_case(&home.to_string_lossy())
-                            })
-                        {
-                            return Err("请选择桌面端登录目录以外的终端配置目录");
-                        }
-                    }
                 }
                 settings.set(key, value.clone());
             }

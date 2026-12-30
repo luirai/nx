@@ -473,7 +473,7 @@ fn settings_schema_normalizes_and_drops_unknown_or_legacy_keys() {
           "appearance":"dark","window_material":"bogus","autostart":true,
           "auto_relay":"yes","task_continuation":false,"early_anchor":1,
           "resume_message":"  spaced  ","resume_source_thread_id":"not-a-uuid",
-          "poll_minutes":0,"query_timeout":60,"query_workers":9,
+          "poll_minutes":17,"query_timeout":60,"query_workers":2,"resume_transport":"desktop_ui",
           "auto_relay_excluded":["b@example.com","", "b@example.com","a@example.com"],
           "terminal_profiles":"pwsh","orca_relay":true,"unknown_key":1,
           "notify_low":true
@@ -488,9 +488,16 @@ fn settings_schema_normalizes_and_drops_unknown_or_legacy_keys() {
     assert_eq!(settings.bool_at("task_continuation"), Some(false));
     assert_eq!(settings.bool_at("early_anchor"), Some(false));
     assert_eq!(settings.str_at("resume_message"), Some("继续"));
-    assert_eq!(settings.int_at("poll_minutes"), Some(10));
+    for key in [
+        "poll_minutes",
+        "query_workers",
+        "terminal_profiles",
+        "resume_transport",
+    ] {
+        assert!(!settings.contains_key(key));
+        assert!(!valid_setting(key, raw.get(key).unwrap()));
+    }
     assert_eq!(settings.int_at("query_timeout"), Some(60));
-    assert_eq!(settings.int_at("query_workers"), Some(2));
     assert_eq!(settings.str_at("resume_source_thread_id"), Some(""));
     assert_eq!(
         settings
@@ -510,7 +517,6 @@ fn settings_schema_normalizes_and_drops_unknown_or_legacy_keys() {
     ));
     assert!(!valid_setting("resume_message", &Json::from(" bad")));
     assert!(!valid_setting("resume_message", &Json::from("")));
-    assert!(!valid_setting("poll_minutes", &Json::Bool(true)));
     assert!(!valid_setting("query_timeout", &Json::Int(181)));
 }
 

@@ -1361,15 +1361,11 @@ fn appearance_validation_and_hotkey_registration_results() {
 #[test]
 fn webview_policy_origin_navigation_subframe_popup_and_remote_resources() {
     let config = WebViewConfig::default();
-    assert_eq!(config.origin, SYNTHETIC_ORIGIN);
     assert_eq!((config.width, config.height), (312, 458));
-    assert_eq!((config.min_width, config.min_height), (300, 96));
-    assert!(config.hidden && config.private_mode && !config.debug);
-    assert!(config.frameless && !config.shadow && !config.resizable);
-    assert!(config.topmost && !config.transparent && !config.easy_drag);
+    assert!(config.hidden);
     webview_host::validate_webview_config(&config).expect("secure defaults");
     let mut bad = config.clone();
-    bad.origin = "https://example.com".to_owned();
+    bad.width = 299;
     assert_eq!(
         webview_host::validate_webview_config(&bad)
             .err()
@@ -1377,13 +1373,7 @@ fn webview_policy_origin_navigation_subframe_popup_and_remote_resources() {
         Some("invalid_config")
     );
     let mut bad = config.clone();
-    bad.debug = true;
-    assert!(webview_host::validate_webview_config(&bad).is_err());
-    let mut bad = config.clone();
-    bad.private_mode = false;
-    assert!(webview_host::validate_webview_config(&bad).is_err());
-    let mut bad = config.clone();
-    bad.resizable = true;
+    bad.height = 95;
     assert!(webview_host::validate_webview_config(&bad).is_err());
 
     for url in [

@@ -18,16 +18,18 @@ const BOOLEANS: [&str; 8] = [
     "notify_reset_expiry",
     "notify_credential",
 ];
-const ENUMS: [(&str, &[&str]); 3] = [
+const ENUMS: [(&str, &[&str]); 2] = [
     ("appearance", &["system", "light", "dark"]),
     ("window_material", &["glass", "solid"]),
-    ("resume_transport", &["desktop_bridge", "desktop_ui"]),
 ];
-const RANGES: [(&str, i64, i64); 3] = [
-    ("poll_minutes", 1, 1440),
-    ("query_timeout", 5, 180),
-    ("query_workers", 1, 2),
-];
+/// Only these keys can be changed through set_preferences. Account lists
+/// and the source thread have separate, restricted write paths.
+pub fn preference_keys() -> impl Iterator<Item = &'static str> {
+    BOOLEANS
+        .into_iter()
+        .chain(ENUMS.map(|(key, _)| key))
+        .chain(["resume_message", "query_timeout"])
+}
 const LIST_KEYS: [&str; 2] = ["auto_relay_excluded", "early_anchor_accounts"];
 const STATE_KEYS: [&str; 16] = [
     "settings",
@@ -56,19 +58,15 @@ pub fn default_settings() -> Json {
         ("auto_relay", Json::from(false)),
         ("balance_quota", Json::from(true)),
         ("auto_relay_excluded", Json::Array(Vec::new())),
-        ("terminal_profiles", Json::from("")),
         ("early_anchor", Json::from(false)),
         ("early_anchor_accounts", Json::Array(Vec::new())),
         ("task_continuation", Json::from(true)),
         ("resume_message", Json::from("继续")),
-        ("resume_transport", Json::from("desktop_ui")),
         ("resume_source_thread_id", Json::from("")),
         ("notify_low", Json::from(false)),
         ("notify_reset_expiry", Json::from(true)),
         ("notify_credential", Json::from(true)),
-        ("poll_minutes", Json::Int(10)),
         ("query_timeout", Json::Int(45)),
-        ("query_workers", Json::Int(2)),
     ])
 }
 
@@ -80,15 +78,6 @@ pub fn valid_setting(key: &str, value: &Json) -> bool {
                 text.trim() == text
                     && (1..=200).contains(&length)
                     && !text.chars().any(char::is_control)
-            }
-            _ => false,
-        };
-    }
-    if key == "terminal_profiles" {
-        return match value {
-            Json::Str(text) => {
-                text.chars().count() <= 2048
-                    && (text.is_empty() || !text.chars().any(char::is_control))
             }
             _ => false,
         };
@@ -108,12 +97,12 @@ pub fn valid_setting(key: &str, value: &Json) -> bool {
     if let Some((_, allowed)) = ENUMS.iter().find(|(name, _)| *name == key) {
         return value.as_str().is_some_and(|text| allowed.contains(&text));
     }
-    if let Some((_, low, high)) = RANGES.iter().find(|(name, _, _)| *name == key) {
+    if key == "query_timeout" {
         return value
             .as_i64()
-            .is_some_and(|number| (*low..=*high).contains(&number));
+            .is_some_and(|number| (5..=180).contains(&number));
     }
-    if BOOLEANS.contains(&key) || matches!(default_settings().get(key), Some(Json::Bool(_))) {
+    if BOOLEANS.contains(&key) {
         return value.as_bool().is_some();
     }
     false

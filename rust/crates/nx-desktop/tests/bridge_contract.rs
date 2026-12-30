@@ -14,9 +14,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SPEC_METHODS: [&str; 98] = [
+const SPEC_METHODS: [&str; 91] = [
     "get_data",
-    "get_diagnostics",
     "export_diagnostics",
     "retry_query",
     "dismiss_error",
@@ -43,11 +42,9 @@ const SPEC_METHODS: [&str; 98] = [
     "reauth_finish",
     "vault_secret",
     "vault_import",
-    "vault_forget",
     "vault_save",
     "vault_fill_preview",
     "vault_fill_apply",
-    "vault_open_exchange",
     "authenticator_preview",
     "authenticator_commit",
     "authenticator_cancel",
@@ -92,18 +89,14 @@ const SPEC_METHODS: [&str; 98] = [
     "set_preferences",
     "remote_connection",
     "launch_chatgpt",
-    "chatgpt_status",
     "update_account_meta",
     "set_account_meta",
-    "get_usage",
     "read_usage",
     "get_archives",
     "restore",
-    "get_usage_all",
     "read_usage_all",
     "read_agent_usage",
     "refresh_usage_scope",
-    "get_subscription",
     "provider_bind",
     "provider_unbind",
     "provider_refresh",
@@ -306,6 +299,23 @@ fn parse_string_constant(source: &str, name: &str) -> String {
 }
 
 #[test]
+fn demo_preference_keys_match_vault() {
+    let demo = fs::read_to_string(src_ui().join("demo.js")).unwrap();
+    let keys = demo
+        .split_once("const preferenceKeys=new Set([")
+        .unwrap()
+        .1
+        .split_once("]);")
+        .unwrap()
+        .0;
+    let actual: HashSet<_> = keys
+        .split(',')
+        .map(|k| k.trim().trim_matches('\''))
+        .collect();
+    assert_eq!(actual, nx_vault::settings::preference_keys().collect());
+}
+
+#[test]
 fn registers_exactly_the_spec_methods_and_matches_ui_calls() {
     assert_eq!(METHODS.len(), SPEC_METHODS.len());
     let spec: HashSet<&str> = SPEC_METHODS.into_iter().collect();
@@ -322,7 +332,7 @@ fn registers_exactly_the_spec_methods_and_matches_ui_calls() {
     }
     assert_eq!(IMPLEMENTED_METHODS.len(), METHODS.len());
     for name in IMPLEMENTED_METHODS {
-        assert!(bridge::is_known_method(name));
+        assert!(bridge::method_spec(name).is_some());
     }
 
     let mut files = Vec::new();
@@ -374,9 +384,7 @@ fn registers_exactly_the_spec_methods_and_matches_ui_calls() {
     }
     for name in [
         "get_data",
-        "get_diagnostics",
         "get_resume_details",
-        "chatgpt_status",
         "resize_panel",
         "native_appearance",
         "set_panel_focus_guard",
@@ -407,7 +415,7 @@ fn unknown_reflection_and_malformed_envelopes_are_rejected() {
         "get_data/../../x",
     ] {
         let response = call(&mut bridge, name, vec![]);
-        assert_eq!(error_code(&response), "reflection_rejected", "{name}");
+        assert_eq!(error_code(&response), "unknown_method", "{name}");
     }
 
     for malformed in [
@@ -631,50 +639,8 @@ fn oversized_and_invalid_requests_are_rejected() {
         std::str::from_utf8(&bridge.dispatch_bytes(generation, huge.as_bytes())).expect("utf8"),
     );
     assert_eq!(error_code(&response), "request_too_large");
-    assert_eq!(
-        response.get("id").and_then(Json::as_str),
-        Some("big"),
-        "oversized request must echo a valid scalar id to settle the JS Promise"
-    );
-    let via_string = parse(&bridge.dispatch(generation, &huge));
-    assert_eq!(error_code(&via_string), "request_too_large");
-    assert_eq!(via_string.get("id").and_then(Json::as_str), Some("big"));
-
-    let numeric_id_huge = format!(
-        "{{\"id\":99,\"method\":\"set_preferences\",\"args\":[{{\"resume_message\":\"{}\"}}]}}",
-        "x".repeat(MAX_REQUEST_BYTES)
-    );
-    let numeric_response = parse(
-        std::str::from_utf8(&bridge.dispatch_bytes(generation, numeric_id_huge.as_bytes()))
-            .expect("utf8"),
-    );
-    assert_eq!(error_code(&numeric_response), "request_too_large");
-    assert_eq!(numeric_response.get("id").and_then(Json::as_i64), Some(99));
-
-    let unsafe_id_huge = format!(
-        "{{\"id\":{{\"nested\":1}},\"method\":\"set_preferences\",\"args\":[{{\"resume_message\":\"{}\"}}]}}",
-        "x".repeat(MAX_REQUEST_BYTES)
-    );
-    let unsafe_response = parse(
-        std::str::from_utf8(&bridge.dispatch_bytes(generation, unsafe_id_huge.as_bytes()))
-            .expect("utf8"),
-    );
-    assert_eq!(error_code(&unsafe_response), "request_too_large");
-    assert!(unsafe_response.get("id").is_some_and(Json::is_null));
-
-    let invalid_json_huge = format!(
-        "{{\"id\":\"broken-1\",\"method\":\"get_data\",\"args\":[{{}}{}",
-        "x".repeat(MAX_REQUEST_BYTES)
-    );
-    let invalid_response = parse(
-        std::str::from_utf8(&bridge.dispatch_bytes(generation, invalid_json_huge.as_bytes()))
-            .expect("utf8"),
-    );
-    assert_eq!(error_code(&invalid_response), "request_too_large");
-    assert_eq!(
-        invalid_response.get("id").and_then(Json::as_str),
-        Some("broken-1")
-    );
+    assert_eq!(response.get("id"), Some(&Json::Null));
+    assert_eq!(parse(&bridge.dispatch(generation, &huge)), response);
 
     let invalid_utf8 = bridge.dispatch_bytes(generation, &[0xff, 0xfe]);
     let response = parse(std::str::from_utf8(&invalid_utf8).expect("utf8"));
@@ -682,60 +648,7 @@ fn oversized_and_invalid_requests_are_rejected() {
 
     let malformed = parse(&bridge.dispatch(generation, "{\"id\":\"bad-json\","));
     assert_eq!(error_code(&malformed), "invalid_json");
-    assert_eq!(malformed.get("id").and_then(Json::as_str), Some("bad-json"));
-
-    let decoy_before_top_level = format!(
-        "{{\"method\":\"set_preferences\",\"args\":[{{\"id\":\"decoy-id\",\"resume_message\":\"{}\"}}],\"id\":\"real-top-level\"}}",
-        "x".repeat(MAX_REQUEST_BYTES)
-    );
-    let decoy_response = parse(
-        std::str::from_utf8(&bridge.dispatch_bytes(generation, decoy_before_top_level.as_bytes()))
-            .expect("utf8"),
-    );
-    assert_eq!(error_code(&decoy_response), "request_too_large");
-    assert_eq!(
-        decoy_response.get("id").and_then(Json::as_str),
-        Some("real-top-level"),
-        "nested args id must not be mistaken for the top-level id"
-    );
-
-    let nested_only = format!(
-        "{{\"method\":\"set_preferences\",\"args\":[{{\"id\":\"decoy-only\",\"resume_message\":\"{}\"}}]}}",
-        "x".repeat(MAX_REQUEST_BYTES)
-    );
-    let nested_response = parse(
-        std::str::from_utf8(&bridge.dispatch_bytes(generation, nested_only.as_bytes()))
-            .expect("utf8"),
-    );
-    assert_eq!(error_code(&nested_response), "request_too_large");
-    assert!(
-        nested_response.get("id").is_some_and(Json::is_null),
-        "missing top-level id must return null, not a nested decoy"
-    );
-
-    for malformed_delimiter in [
-        format!(
-            "{{\"method\":\"set_preferences\",\"args\":[{{\"pad\":\"{}\"}},}},\"id\":\"decoy-after-mismatch\"]}}",
-            "x".repeat(MAX_REQUEST_BYTES)
-        ),
-        format!(
-            "{{\"method\":\"set_preferences\",\"args\":[{{\"pad\":\"{}\"]}},\"id\":\"decoy-after-mismatch-2\"}}",
-            "x".repeat(MAX_REQUEST_BYTES)
-        ),
-    ] {
-        let malformed_response = parse(
-            std::str::from_utf8(&bridge.dispatch_bytes(
-                generation,
-                malformed_delimiter.as_bytes(),
-            ))
-            .expect("utf8"),
-        );
-        assert_eq!(error_code(&malformed_response), "request_too_large");
-        assert!(
-            malformed_response.get("id").is_some_and(Json::is_null),
-            "mismatched delimiter must abort id scanning instead of accepting nested decoy"
-        );
-    }
+    assert_eq!(malformed.get("id"), Some(&Json::Null));
 }
 
 #[test]
@@ -1530,30 +1443,8 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
     assert!(initial.get("agent_usage").is_some());
     assert!(initial.get("agent_usage").unwrap().get("rows").is_some());
 
-    let diagnostics = call_result(&mut bridge, "get_diagnostics", vec![]);
-    assert_eq!(diagnostics.get("ok").and_then(Json::as_bool), Some(true));
-    let diagnostics_text = diagnostics
-        .get("text")
-        .and_then(Json::as_str)
-        .expect("diagnostics text");
-    let diagnostics_json = parse(diagnostics_text);
-    assert_eq!(
-        diagnostics_json.get("version").and_then(Json::as_str),
-        Some(PRODUCT_VERSION)
-    );
-    assert_eq!(
-        diagnostics_json.get("generated_at").and_then(Json::as_i64),
-        Some(1_700_000_123)
-    );
-    assert!(diagnostics_json
-        .get("accounts")
-        .and_then(Json::as_array)
-        .is_some());
-
     let resume = call_result(&mut bridge, "get_resume_details", vec![]);
     assert_eq!(resume, expected_resume);
-    let status = call_result(&mut bridge, "chatgpt_status", vec![]);
-    assert_eq!(status.get("running").and_then(Json::as_bool), Some(true));
 
     // Public snapshots never expose secret-bearing keys.
     fn assert_no_secret_keys(value: &Json, path: &str) {
@@ -1588,7 +1479,6 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
     }
     assert_no_secret_keys(&data, "get_data");
     assert_no_secret_keys(&initial, "get_data(initial)");
-    assert_no_secret_keys(&diagnostics, "get_diagnostics");
     assert_no_secret_keys(&resume, "get_resume_details");
 
     for spec in METHODS {

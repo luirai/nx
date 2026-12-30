@@ -1124,32 +1124,6 @@ impl OrcaRead {
         })
     }
 
-    // The shadow classifier must distinguish a positively absent Orca
-    // submission from an old epoch or an unreadable journal.
-    pub(crate) fn shadow_submission_seen(
-        &self,
-        thread: &str,
-        turn: &str,
-    ) -> Result<bool, OrcaReadError> {
-        let db = self.root()?.join("agent-session-domain.db");
-        if !db
-            .try_exists()
-            .map_err(|e| OrcaReadError::Io(e.to_string()))?
-        {
-            return Ok(false);
-        }
-        self.with_session(&db, |session| {
-            Ok(!self
-                .query_in(
-                    session,
-                    "SELECT 1 FROM journal_submission_attempts
-                 WHERE codex_thread_id=?1 AND codex_turn_id=?2 LIMIT 1",
-                    &[SqlValue::Text(thread.into()), SqlValue::Text(turn.into())],
-                )?
-                .is_empty())
-        })
-    }
-
     pub(crate) fn shadow_submissions_since(
         &self,
         since_ms: i64,

@@ -58,7 +58,6 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "choose_program_folder",
     "keep_current_location",
     "install_location",
-    "vault_open_exchange",
     "authenticator_preview",
     "authenticator_commit",
     "authenticator_cancel",
@@ -82,11 +81,9 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "read_usage",
     "get_archives",
     "restore",
-    "get_usage_all",
     "read_usage_all",
     "read_agent_usage",
     "refresh_usage_scope",
-    "get_subscription",
     "provider_bind",
     "provider_unbind",
     "provider_refresh",
@@ -102,11 +99,9 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "set_auto_relay_account",
     "set_early_anchor_account",
     "get_data",
-    "get_diagnostics",
     "export_diagnostics",
     "get_resume_details",
     "remote_connection",
-    "chatgpt_status",
     "resize_panel",
     "native_appearance",
     "set_panel_focus_guard",
@@ -114,7 +109,6 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "quit",
     "vault_secret",
     "vault_import",
-    "vault_forget",
     "vault_save",
     "vault_fill_preview",
     "vault_fill_apply",
@@ -134,7 +128,6 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "reauth_cancel",
     "reauth_finish",
     "consume_reset",
-    "get_usage",
     "refresh_one",
     "switch",
     "recover_switch",
@@ -175,9 +168,7 @@ const REMOTE_CONTROL_METHODS: &[&str] = &[
     "reauth_finish",
     "vault_import",
     "vault_save",
-    "vault_forget",
     "vault_fill_apply",
-    "vault_open_exchange",
     "authenticator_preview",
     "authenticator_commit",
     "authenticator_cancel",
@@ -1427,33 +1418,6 @@ impl Service {
         data
     }
 
-    /// Diagnostics mirror the production payload: pretty JSON text with only
-    /// safe summaries, never credential, snapshot, or log bodies.
-    pub fn get_diagnostics(&self) -> Json {
-        let auto_relay = self
-            .settings
-            .get("auto_relay")
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-        let task_continuation = self
-            .settings
-            .get("task_continuation")
-            .and_then(Json::as_bool)
-            .unwrap_or(true);
-        let report = Json::object([
-            ("version", Json::from(PRODUCT_VERSION)),
-            ("generated_at", Json::Int(self.ports.clock.now_unix())),
-            ("auto_relay", Json::Bool(auto_relay)),
-            ("task_continuation", Json::Bool(task_continuation)),
-            ("monitor", self.monitor_health()),
-            ("accounts", Json::Array(Vec::new())),
-        ]);
-        let text = report
-            .to_pretty()
-            .unwrap_or_else(|_| "{\"error\":\"serialization_failed\"}".to_owned());
-        Json::object([("ok", Json::Bool(true)), ("text", Json::from(text))])
-    }
-
     /// Resume groups are returned as an array directly, as the UI expects.
     pub fn get_resume_details(&self) -> Json {
         self.ports
@@ -1513,34 +1477,6 @@ impl Service {
                     })
             });
         terminal_relay_notice(recent.as_ref().and_then(|row| row.str_at("reason")))
-    }
-
-    /// Explicit shadow entry point for diagnostics. Scheduling and host
-    /// admission remain on the existing background paths.
-    pub fn scan_continuation_shadow(
-        &self,
-        orca: &crate::OrcaRead,
-        orca_cli: Option<&dyn crate::resume_dispatch::OrcaCliRunner>,
-        codex_cli: Option<&std::path::Path>,
-        since: i64,
-        context: &crate::continuation_shadow::Context<'_>,
-    ) -> Vec<crate::continuation_shadow::Detection> {
-        let Some(store) = self.store.as_ref() else {
-            return Vec::new();
-        };
-        crate::continuation_shadow::Watcher {
-            codex_home: store.codex_home(),
-            sqlite: &crate::Winsqlite3::system(),
-            orca,
-            orca_cli,
-            codex_cli,
-            process_owner: &crate::desktop_resume::shadow_process,
-        }
-        .scan(since, context)
-    }
-
-    pub fn chatgpt_status(&self) -> Json {
-        Json::object([("running", Json::Bool(self.chatgpt_running()))])
     }
 
     fn resize_panel(&mut self, args: &[Json]) -> Result<Json, CommandError> {
@@ -1880,10 +1816,7 @@ impl Service {
         if REMOTE_CONTROL_METHODS.contains(&method) && self.remote_input_gate().is_err() {
             return Ok(Self::remote_input_paused_result());
         }
-        if self.quitting
-            && self.pauses.continuation_paused()
-            && !matches!(method, "get_data" | "get_diagnostics")
-        {
+        if self.quitting && self.pauses.continuation_paused() && method != "get_data" {
             return Ok(error_result("maintenance_in_progress"));
         }
         match method {
@@ -1911,12 +1844,10 @@ impl Service {
             "set_preferences" | "set_auto_relay_account" | "set_early_anchor_account" => {
                 Ok(self.change_preferences(method, args))
             }
-            "get_diagnostics" => Ok(self.get_diagnostics()),
             "export_diagnostics" => {
                 Ok(self.export_diagnostics(args.first().and_then(Json::as_bool).unwrap_or(false)))
             }
             "get_resume_details" => Ok(self.get_resume_details()),
-            "chatgpt_status" => Ok(self.chatgpt_status()),
             "read_account_clipboard" => Ok(Json::from(
                 self.ports
                     .process
@@ -1949,13 +1880,11 @@ impl Service {
             "vault_secret" => Ok(self.vault_secret(args.first())),
             "vault_import" => Ok(self.vault_import(args.first())),
             "vault_save" => Ok(self.vault_save(args.first())),
-            "vault_forget" => Ok(self.vault_forget(args.first())),
             "vault_fill_preview" => Ok(self.vault_fill(args.first(), false)),
             "vault_fill_apply" => Ok(self.vault_fill(args.first(), true)),
             "backup_info" => Ok(self.backup_info()),
             "backup_choose" => Ok(self.backup_choose()),
             "codex_capability" => Ok(self.codex_capability()),
-            "get_request_status" => Ok(Json::Null),
             "observe_update" => {
                 self.poll_updates();
                 if self.panel_focus_visible {
@@ -1976,7 +1905,6 @@ impl Service {
             "reauth_cancel" => Ok(self.reauth_cancel_args(args)),
             "reauth_finish" => Ok(self.reauth_finish()),
             "consume_reset" => Ok(self.consume_reset(args)),
-            "get_usage" => Ok(self.get_usage(args)),
             "provider_bind" | "provider_unbind" | "provider_refresh" | "provider_savings" => {
                 Ok(self.provider_operation(method, args))
             }
@@ -3236,21 +3164,6 @@ impl Service {
         store.vault_save(payload)
     }
 
-    pub fn vault_forget(&self, payload: Option<&Json>) -> Json {
-        let Some(store) = self.store.as_ref() else {
-            return Self::vault_unavailable();
-        };
-        let email = Self::payload_object(payload)
-            .and_then(|value| value.str_at("email"))
-            .unwrap_or("");
-        match store.vault_forget(email) {
-            Ok(removed) => {
-                Json::object([("ok", Json::Bool(true)), ("removed", Json::Bool(removed))])
-            }
-            Err(error) => Json::object([("ok", Json::Bool(false)), ("error", Json::from(error.0))]),
-        }
-    }
-
     pub fn vault_fill(&self, payload: Option<&Json>, commit: bool) -> Json {
         let Some(store) = self.store.as_ref() else {
             return Self::vault_unavailable();
@@ -4324,17 +4237,7 @@ impl Service {
         Some(work(&net))
     }
 
-    pub fn get_usage(&mut self, args: &[Json]) -> Json {
-        let Some(store) = self.store.clone() else {
-            return Self::vault_unavailable();
-        };
-        let Some(email) = args.first().and_then(Json::as_str) else {
-            return Json::object([
-                ("ok", Json::Bool(false)),
-                ("error", Json::from("账号不存在")),
-            ]);
-        };
-        let force = matches!(args.get(1), Some(Json::Bool(true)));
+    fn refresh_account_usage(&mut self, store: &Store, email: &str) -> Json {
         let accounts = store.read_accounts().unwrap_or_default();
         if !accounts
             .iter()
@@ -4345,23 +4248,6 @@ impl Service {
                 ("error", Json::from("账号不存在")),
             ]);
         }
-        if !force {
-            if let Some(previous) = self.usage_results.get(email) {
-                if previous.bool_at("ok") == Some(true) {
-                    let fresh = previous.int_at("fetched_at").is_some_and(|stamp| {
-                        let age = self.ports.clock.now_unix() - stamp;
-                        (0..600).contains(&age)
-                    });
-                    if fresh
-                        && previous.str_at("identity_key").is_some_and(|id| {
-                            operations::usage::key(&store, email).as_deref() == Some(id)
-                        })
-                    {
-                        return previous.clone();
-                    }
-                }
-            }
-        }
         let current = store
             .current_account()
             .is_some_and(|value| value.eq_ignore_ascii_case(email));
@@ -4369,7 +4255,7 @@ impl Service {
         else {
             return Self::vault_unavailable();
         };
-        self.record_usage(&store, email, result.clone());
+        self.record_usage(store, email, result.clone());
         self.bump_revision();
         result
     }

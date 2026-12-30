@@ -277,9 +277,6 @@ pub trait ProcessPort {
     fn choose_paths(&self, _kind: &str, _name: &str) -> Result<Vec<std::path::PathBuf>, PortError> {
         Err(PortError::Unavailable)
     }
-    fn open_exchange(&self, _url: &str) -> Result<(), PortError> {
-        Err(PortError::Unavailable)
-    }
     /// Verified desktop writer PID and creation time (Unix ms) before stop.
     fn desktop_writer_generations(
         &self,
@@ -1067,13 +1064,6 @@ impl ProcessPort for NativeProcess {
     #[cfg(windows)]
     fn choose_paths(&self, kind: &str, name: &str) -> Result<Vec<std::path::PathBuf>, PortError> {
         dialogs::choose(kind, name)
-    }
-    #[cfg(windows)]
-    fn open_exchange(&self, url: &str) -> Result<(), PortError> {
-        if !url.starts_with("https://") || url.contains(['"', '\r', '\n', '\0']) {
-            return Err(PortError::Unavailable);
-        }
-        open_default_browser_url(url)
     }
     #[cfg(windows)]
     fn desktop_writer_generations(

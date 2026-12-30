@@ -12,7 +12,6 @@ pub mod bridge;
 mod codex_cli_resume;
 pub mod codex_fetch;
 mod continuation_exec;
-pub mod continuation_shadow;
 mod desktop_resume;
 pub mod legacy_profile;
 pub mod lifecycle;

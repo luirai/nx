@@ -26,7 +26,7 @@ pub const MAGIC: &[u8; 8] = b"NXBACK1\0";
 pub const MAX_BACKUP_SIZE: usize = 32 * 1024 * 1024;
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 pub const MAX_CREDENTIAL_BYTES: usize = 2 * 1024 * 1024;
-pub const PORTABLE_SETTINGS: [&str; 14] = [
+pub const PORTABLE_SETTINGS: [&str; 12] = [
     "appearance",
     "window_material",
     "notify_low",
@@ -38,9 +38,7 @@ pub const PORTABLE_SETTINGS: [&str; 14] = [
     "early_anchor_accounts",
     "task_continuation",
     "resume_message",
-    "poll_minutes",
     "query_timeout",
-    "query_workers",
 ];
 pub const ACCOUNT_SETTINGS: [&str; 2] = ["auto_relay_excluded", "early_anchor_accounts"];
 
@@ -621,11 +619,6 @@ impl Store {
             Ok(_) => Json::object([("ok", Json::Bool(true))]),
             Err(error) => vault_error_json(&VaultError::from(error)),
         }
-    }
-
-    pub fn vault_forget(&self, email: &str) -> Result<bool> {
-        let mut vault = self.vault_open()?;
-        Ok(vault.forget(email)?)
     }
 
     pub fn vault_import(&self, text: &str) -> Json {
@@ -1607,6 +1600,10 @@ pub fn validate_backup_document(document: &Json) -> Result<Json> {
         }
         let mut portable = Vec::new();
         for (key, value) in settings_value.as_object().unwrap_or(&[]) {
+            // Older NXBACK1 exports included these retired scheduling options.
+            if matches!(key.as_str(), "poll_minutes" | "query_workers") {
+                continue;
+            }
             if !PORTABLE_SETTINGS.contains(&key.as_str()) {
                 return Err(VaultError::new("备份设置不合法"));
             }
