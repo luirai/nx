@@ -634,15 +634,22 @@ impl ArtCache {
     }
 
     fn tray(&mut self, list: &mut Json, mut rows: Vec<Json>) {
-        // Tie each pull to this batch, even if a process with the same label restarts.
+        // Only the pull handle rotates. Presentation uses the stable source
+        // and content revision, independently of this receiver's lifetime.
         if self.upgrades.is_some() {
             if let Ok(nonce) = crate::relay_client::entropy::<12>() {
-                let rev = hex(&nonce);
                 for row in &mut rows {
                     let Some(name) = row.str_at("name").map(str::to_owned) else {
                         continue;
                     };
-                    let id = hex(&sha256(name.as_bytes())[..12]);
+                    let id = hex(&sha256(&[nonce.as_slice(), name.as_bytes()].concat())[..12]);
+                    let rev = row
+                        .str_at("artRevision")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let source = row.str_at("iconDataUrl").unwrap_or(&name);
+                            hex(&sha256(source.as_bytes())[..12])
+                        });
                     row.set("artId", id.as_str().into());
                     row.set("artRevision", rev.as_str().into());
                     self.tray_keys.push((id, rev.clone(), name));
@@ -893,26 +900,13 @@ fn trim_catalogue(list: &mut Json) {
 }
 
 fn add_tray_details(list: &mut Json, mut tray: Vec<Json>) {
-    // Only defer images that can be retrieved independently. An inline-only
-    // image is part of its row's minimum cost, even when the record is full.
+    // Reserve identity and action rows first. Missing or oversized artwork
+    // must never change membership or push other applications out.
     let mut icons = Vec::with_capacity(tray.len());
-    tray.retain_mut(|entry| {
-        let pullable = ["artId", "artRevision"]
-            .iter()
-            .all(|key| entry.str_at(key).is_some_and(|v| !v.is_empty()));
-        if !pullable && entry.str_at("iconDataUrl").is_none_or(str::is_empty) {
-            return false;
-        }
-        let icon = if pullable {
-            let icon = entry.remove("iconDataUrl");
-            entry.set("iconDataUrl", Json::Null);
-            icon
-        } else {
-            None
-        };
-        icons.push(icon);
-        true
-    });
+    for entry in &mut tray {
+        icons.push(entry.remove("iconDataUrl"));
+        entry.set("iconDataUrl", Json::Null);
+    }
     list.set("trayApps", Json::Array(tray));
     trim_catalogue(list);
     // Leave space for the encrypted record overhead and transport fields.
@@ -1076,7 +1070,9 @@ fn tray_images_never_displace_window_rows_or_overflow_the_relay_record() {
         .collect();
     add_tray_details(&mut list, tray);
     let rows = list.get("trayApps").unwrap().as_array().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].str_at("id"), Some("too-large"));
+    assert!(rows[1].str_at("iconDataUrl").is_none());
     assert_eq!(rows[0].str_at("id"), Some("small"));
     assert!(rows[0].str_at("iconDataUrl").is_some());
     assert_eq!(
@@ -1267,6 +1263,43 @@ fn sample_png(edge: u32, size: usize) -> Vec<u8> {
     png[16..20].copy_from_slice(&edge.to_be_bytes());
     png[20..24].copy_from_slice(&edge.to_be_bytes());
     png
+}
+
+#[test]
+fn tray_content_survives_batch_rotation_and_missing_art() {
+    let mut list = object();
+    let mut art = ArtCache::default();
+    let row = |url: &str| Json::object([("name", "widget".into()), ("iconDataUrl", url.into())]);
+    let mut publish = |url: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        art = ArtCache {
+            upgrades: Some(rx),
+            ..Default::default()
+        };
+        art.tray(&mut list, vec![row(url)]);
+        drop(tx);
+        list.get("trayApps").unwrap().as_array().unwrap()[0].clone()
+    };
+    let first = publish("same");
+    let second = publish("same");
+    assert_ne!(first.str_at("artId"), second.str_at("artId"));
+    assert_eq!(first.str_at("artRevision"), second.str_at("artRevision"));
+    assert_ne!(
+        first.str_at("artRevision"),
+        publish("new").str_at("artRevision")
+    );
+    assert!(art
+        .chunk(&Json::object([
+            ("artId", first.get("artId").unwrap().clone()),
+            ("revision", first.get("artRevision").unwrap().clone()),
+            ("offset", 0.into())
+        ]))
+        .is_none());
+    add_tray_details(&mut list, vec![Json::object([("id", "widget".into())])]);
+    assert_eq!(
+        list.get("trayApps").unwrap().as_array().unwrap()[0].str_at("id"),
+        Some("widget")
+    );
 }
 
 #[test]

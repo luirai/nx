@@ -3701,7 +3701,8 @@ export function windowSwitch(close,restoreTarget,enter){
 function createWheel(wheel,track,slides,initial,settle,actor){
   let owner;
   const release=()=>{actor.cancel(owner);owner=null};
-  const count=slides.length,loop=count>=5,events=new AbortController(),signal=events.signal;
+  const events=new AbortController(),signal=events.signal;
+  let count=slides.length,loop=count>=5;
   let step=slides[0].getBoundingClientRect().width,center=(wheel.clientWidth-step)/2;
   let x=initial,target=x,v=0,last=0,frame=0,drag,blockClick=false,visible=new Set();
   const index=n=>loop?(n%count+count)%count:Math.max(0,Math.min(count-1,n));
@@ -3816,6 +3817,11 @@ function createWheel(wheel,track,slides,initial,settle,actor){
   observer.observe(wheel);
   slides.forEach(s=>s.style.visibility='hidden');draw();
   return {scrollTo,scrollPrev:()=>scrollTo(target-1),scrollNext:()=>scrollTo(target+1),
+    reset(next,at){
+      slides=next;count=slides.length;loop=count>=5;
+      x=target=at;visible.clear();
+      slides.forEach(s=>s.style.visibility='hidden');draw();
+    },
     selectedScrollSnap:()=>index(target),get busy(){return !!(drag||frame)},
     destroy(){events.abort();observer.disconnect();actor.drop(frame);release();track.style.transform=''}};
 }
@@ -3943,11 +3949,13 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   // Decode only bounded icons supplied with this computer's authenticated list.
   // Reuse decoded pixels on search and when a window moves into the header.
   const symbols=new Map();
-  // A larger status packet can leave less space for PNGs on the next list.
-  // Keep a better image only for the same approved target and unchanged icon.
-  const native=new Map(),failed=new Set();
+  // Tray pull handles rotate with the approved batch. Neither decoded pixels
+  // nor the last good image for a source depend on that handle.
+  const native=new Map(),lastGood=new Map(),failed=new Set();
   let pull,scheduled,queued;
-  const artKey=w=>w.artId+':'+w.artRevision;
+  const sourceKey=w=>JSON.stringify([w.id,w.kind,w.artSource||w.appKey||w.app]);
+  const artKey=w=>JSON.stringify([w.kind==='tray'?sourceKey(w):w.artId,w.artRevision]);
+  const pullable=w=>w?.artId&&w.artRevision&&command;
   function cancelArt(){
     clearTimeout(pull?.timer);clearTimeout(scheduled);scheduled=pull=null;
   }
@@ -3958,8 +3966,8 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       if(pull||carousel?.busy||document.hidden)return;
       const apps=[...new Set(rows.map(groupKey))],at=Math.max(0,apps.indexOf(focusedKey));
       const near=[0,-1,1,-2,2].map(n=>apps[(at+n+apps.length)%apps.length]);
-      const eligible=w=>w?.artId&&w.artRevision&&!native.has(artKey(w))&&!failed.has(artKey(w));
-      const row=[rows.find(w=>w.id===current),...rows.filter(w=>w.kind==='tray'),...near.map(k=>rows.find(w=>groupKey(w)===k))].find(eligible);
+      const eligible=w=>pullable(w)&&!native.has(artKey(w))&&!failed.has(artKey(w));
+      const row=[rows.find(w=>w.id===current),...rows.filter(w=>w.kind==='tray'),...near.map(k=>rows.find(w=>groupKey(w)===k)),...rows].find(eligible);
       if(!row)return;
       pull={artId:row.artId,revision:row.artRevision,key:artKey(row),tray:row.kind==='tray',offset:0,data:''};
       nextChunk();
@@ -3967,7 +3975,7 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   }
   function abandon(){
     if(pull)failed.add(pull.key);
-    cancelArt();scheduleArt();
+    cancelArt();publish();scheduleArt();
   }
   function nextChunk(){
     if(!pull)return;
@@ -3990,79 +3998,94 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     const image=await artwork(job.data,437000);
     if(job!==pull)return;
     if(!image)return abandon();
-    if(native.size>=24)native.delete(native.keys().next().value);
     native.set(job.key,image);pull=null;publish();scheduleArt();
   }
   function paintBadge(badge,image){
-    if(!image||!badge.isConnected||carousel?.busy)return;
+    if(!image||badge.painted===image)return;
     const canvas=image.canvas.cloneNode();
     canvas.getContext('2d').drawImage(image.canvas,0,0);
+    // Never stretch a thumbnail across the large carousel tile.
+    canvas.style.maxWidth=canvas.style.maxHeight=canvas.width+'px';
     badge.classList.remove('fallback','pale','ink');
     badge.classList.add('has-artwork');
     if(image.contrast)badge.classList.add(image.contrast);
     badge.replaceChildren(canvas);
+    badge.painted=image;
   }
   function publish(){
     if(carousel?.busy)return;
     for(const badge of page.querySelectorAll('.win-icon[data-source]')){
       const row=rows.find(w=>w.id===badge.dataset.source);
-      if(!row)continue;
-      const image=native.get(artKey(row))||badge.pendingArt;
-      if(image&&badge.painted!==image){paintBadge(badge,image);badge.painted=image}
-      badge.pendingArt=null;
+      if(row)refreshBadge(badge,row);
     }
   }
   document.addEventListener('visibilitychange',()=>document.hidden?cancelArt():scheduleArt());
-  function artwork(data,limit){
+  function artwork(data,limit,tray=false){
     if(typeof data!=='string'||data.length>limit||!data.startsWith('iVBORw0KGgo'))return;
-    if(!symbols.has(data)){
-      // Up to 48 decoded PNGs (at most 12 MiB of RGBA). Release bitmap handles
-      // and object URLs in decode, retaining just the rendered source canvas.
+    const key=tray?'tray:'+data:data;
+    if(!symbols.has(key)){
+      // Share in-flight decodes. Only live catalogue sources hold on to
+      // their last good canvas independently of this bounded cache.
       if(symbols.size>=48)symbols.delete(symbols.keys().next().value);
-      symbols.set(data,decodeIcon(data).catch(()=>null));
+      symbols.set(key,decodeIcon(data,tray).catch(()=>null));
     }
-    return symbols.get(data);
+    return symbols.get(key);
   }
-  function microTray(items){
-    const box=el('win-icon micro-tray');
-    box.dataset.cells=Math.min(items.length,4);
-    for(const row of items.slice(0,4))box.append(identity(row));
-    return box;
+  function refreshBadge(badge,w){
+    const source=sourceKey(w),key=artKey(w);
+    if(badge.source!==source){
+      badge.source=source;badge.dataset.source=w.id;
+      badge.className='win-icon '+(w.kind==='tray'?'tray-art ':'')+'fallback';
+      badge.replaceChildren(icon('window'));
+      badge.painted=null;
+    }
+    badge.row=w;
+    const hd=native.get(key);
+    if(hd)lastGood.set(source,hd);
+    paintBadge(badge,lastGood.get(source));
+    if(hd||pullable(w)&&!failed.has(key))return;
+    const tray=w.kind==='tray';
+    const shared=!tray&&groupKey(w)!=='other'&&rows.find(r=>r.iconPngHd&&groupKey(r)===groupKey(w)&&
+      (!r.iconPng||!w.iconPng||r.iconPng===w.iconPng));
+    const large=tray?typeof w.iconDataUrl==='string'&&w.iconDataUrl.startsWith('data:image/png;base64,')&&
+      w.iconDataUrl.slice(22):w.iconPngHd||shared?.iconPngHd;
+    const small=tray?null:w.iconPng;
+    async function decode(){
+      const image=await artwork(large,tray?100000:16384,tray)||await artwork(small,3200);
+      if(!image||badge.row!==w||!rows.includes(w)||carousel?.busy||native.has(key))return;
+      if(lastGood.get(source)?.canvas.width>image.canvas.width)return;
+      lastGood.set(source,image);
+      paintBadge(badge,image);
+    }
+    if(large||small)decode();
   }
   function identity(w){
-    if(w.kind==='tray'){
-      const badge=appArtwork(title(w),w.iconDataUrl,'win-icon tray-art');
-      badge.dataset.source=w.id;
-      const hd=native.get(artKey(w));
-      if(hd)queueMicrotask(()=>{badge.pendingArt=hd;publish()});
-      return badge;
-    }
     const badge=el('win-icon');
     badge.setAttribute('aria-hidden','true');
     if(isScreen(w)){
       badge.classList.add('windows');
       badge.append(icon('windows'));
-      return badge;
-    }
-    badge.dataset.source=w.id;
-    badge.classList.add('fallback');
-    badge.textContent=Array.from((w.app||w.label||w.title||'').trim())[0]?.toUpperCase()||'·';
-    // The desktop sends a single larger image per app. Keep the original
-    // per-window PNG as fallback for old computers and damaged artwork.
-    const key=groupKey(w);
-    const shared=key!=='other'&&rows.find(row=>row.iconPngHd&&groupKey(row)===key);
-    const large=artwork(shared?.iconPngHd,16384);
-    const small=()=>artwork(w.iconPng||(key!=='other'&&rows.find(r=>r.iconPng&&groupKey(r)===key)?.iconPng),3200);
-    const picture=large?large.then(image=>image||small()):small();
-    Promise.resolve(native.get(artKey(w))||picture).then(image=>{
-      if(!badge.isConnected)return;
-      badge.pendingArt=native.get(artKey(w))||image;
-      if(!carousel?.busy&&badge.pendingArt){
-        paintBadge(badge,badge.pendingArt);
-        badge.painted=badge.pendingArt;badge.pendingArt=null;
-      }
-    });
+    }else refreshBadge(badge,w);
     return badge;
+  }
+  // Preserve nodes, pointer targets and scroll anchors even across insertions.
+  function reconcile(parent,items,key,create,patch){
+    const old=new Map(Array.from(parent.children,node=>[node.itemKey,node]));
+    const nodes=items.map((item,i)=>{
+      const id=key(item),node=old.get(id)||create(item);
+      old.delete(id);node.itemKey=id;
+      patch(node,item,i);
+      return node;
+    });
+    for(const node of old.values())node.remove();
+    nodes.forEach((node,i)=>{
+      if(parent.children[i]!==node)parent.insertBefore(node,parent.children[i]||null);
+    });
+    return nodes;
+  }
+  function microTray(box,items){
+    box.dataset.cells=Math.min(items.length,4);
+    reconcile(box,items.slice(0,4),w=>w.id,identity,refreshBadge);
   }
   function markArtwork(button,key){
     button.dataset.artworkKey=key;
@@ -4086,26 +4109,37 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       if(size)name.after(el('resolution',size,'small'));
     }
   }
-  function showRows(items,withIcons,animate=false){
-    const content=document.createDocumentFragment();
-    for(const w of items){
-      const active=w.id===current,b=button('target-item fs-card win-row','',event=>enter(w,event.currentTarget));
+  function showRows(items,withIcons,animate=false,refresh=false){
+    const top=results.scrollTop;
+    const first=results.firstElementChild;
+    const origin=first?.offsetTop||0;
+    const anchor=refresh&&top&&Array.from(results.children).find(b=>
+      b.offsetTop-origin+b.offsetHeight>top&&items.some(w=>w.id===b.dataset.target));
+    const offset=anchor&&anchor.offsetTop-origin-top;
+    reconcile(results,items,w=>w.id,w=>{
+      const b=button('target-item fs-card win-row','',event=>enter(b.row,event.currentTarget));
       b.dataset.target=w.id;
-      if(w.kind==='tray')b.classList.add('tray-row');
+      b.append(el('target-name','','span'),icon('launch'));
+      return b;
+    },(b,w)=>{
+      const old=b.row,active=w.id===current;
+      b.row=w;
+      b.classList.toggle('tray-row',w.kind==='tray');
       b.disabled=w.control===false;
-      if(active)b.setAttribute('aria-current','true');
+      if(active!==b.hasAttribute('aria-current')){
+        if(active)b.setAttribute('aria-current','true');
+        else b.removeAttribute('aria-current');
+        b.lastElementChild.replaceWith(icon(active?'check':'launch'));
+      }
+      const badge=b.querySelector('.win-icon');
       if(withIcons){
         markArtwork(b,'window:'+w.id);
-        b.append(identity(w));
-      }
-      b.append(el('target-name','','span'));
-      updateTitle(b,w,withIcons);
-      b.append(icon(active?'check':'launch'));
-      content.append(b);
-    }
-    if(!items.length)
-      content.append(el('empty-windows',search.value.trim()?'没有匹配的窗口':'暂无可选窗口'));
-    results.replaceChildren(content);
+        if(!badge)b.prepend(identity(w));
+        else if(!isScreen(w))refreshBadge(badge,w);
+      }else badge?.remove();
+      if(!old||title(old)!==title(w)||old.app!==w.app||!!badge!==withIcons)updateTitle(b,w,withIcons);
+    });
+    if(!items.length)results.append(el('empty-windows',search.value.trim()?'没有匹配的窗口':'暂无可选窗口'));
     if(animate&&!reducedMotion.matches){
       // Measure the new list only after the snap frame has committed.
       caption.style.opacity=results.style.opacity='0';
@@ -4113,31 +4147,42 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     }else{
       actor.drop(revealRows);
       caption.style.opacity=results.style.opacity='';
-      results.scrollTop=0;
+      results.scrollTop=anchor?anchor.offsetTop-results.firstElementChild.offsetTop-offset:refresh?top:0;
     }
   }
   function matches(refresh=false){
     const query=search.value.trim().toLocaleLowerCase();
-    const matchesRow=w=>[title(w),w.label,w.app,w.kind==='tray'?'托盘':'']
-      .join(' ').toLocaleLowerCase().includes(query);
-    const found=rows.filter(matchesRow);
-    if(refresh&&found.length===results.childElementCount&&found.every((w,i)=>results.children[i].dataset.target===w.id))return;
-    const top=refresh?results.scrollTop:0;
-    showRows(found,true);
-    results.scrollTop=top;
+    const found=rows.filter(w=>[title(w),w.label,w.app,w.kind==='tray'?'托盘':'']
+      .join(' ').toLocaleLowerCase().includes(query));
+    showRows(found,true,false,refresh);
   }
-  function film(){
+  let groupsInWheel=[],slides=[],focused;
+  function tabStops(){
+    if(!track.contains(slides[focused]))return;
+    for(const [i,item] of slides.entries())if(item.tabIndex!==(i===focused?0:-1))item.tabIndex=i===focused?0:-1;
+  }
+  function focusGroup(index,animate,refresh=false){
+    const app=groupsInWheel[index];
+    focusedKey=app.key;focused=index;
+    if(animate)actor.queue(tabStops,true);
+    else tabStops();
+    slides.forEach((item,i)=>item.setAttribute('aria-pressed',String(i===index)));
+    caption.textContent=app.name;
+    showRows(app.items,app.key==='other'||app.key==='tray',animate,refresh);
+  }
+  function film(refresh=false){
     if(carousel?.busy)return;
-    carousel?.destroy();
-    carousel=null;
-    track.replaceChildren();
     const searching=(landing?home:tray).classList.contains('searching');
     controls.hidden=!!rows.length;
     find.disabled=!rows.length;
     const windowRows=rows.filter(w=>w.kind!=='tray'),trayRows=rows.filter(w=>w.kind==='tray');
     wheel.hidden=caption.hidden=searching||!rows.length||!window.ResizeObserver||!window.IntersectionObserver;
     $('#appCount').textContent=String(windowRows.length);
-    if(wheel.hidden){matches();return}
+    if(wheel.hidden){
+      carousel?.destroy();carousel=null;
+      track.replaceChildren();slides=groupsInWheel=[];
+      matches(refresh);return;
+    }
 
     // A desktop lacking app metadata still exposes every window in one group.
     const groups=new Map();
@@ -4148,50 +4193,49 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     }
     if(trayRows.length)groups.set('tray',{key:'tray',name:'托盘应用',items:trayRows});
     const ordered=[...groups.values()].sort((a,b)=>Number(a.key==='display')-Number(b.key==='display'));
-    if(!ordered.length){wheel.hidden=caption.hidden=true;matches();return}
     const count=ordered.length;
     const activeKey=groups.has(focusedKey)?focusedKey:ordered[0].key;
     // With too few applications for continuous looping, give the first
     // application a visible neighbour on each side wherever possible.
     const apps=count===3||count===4?[ordered.at(-1),...ordered.slice(0,-1)]:ordered;
     const initial=apps.findIndex(app=>app.key===activeKey);
-    const slides=apps.map((app,i)=>{
+    const sameGroup=groupsInWheel[focused]?.key===activeKey;
+    const reposition=!sameGroup||focused!==initial||apps.length!==slides.length||
+      apps.some((app,i)=>app.key!==slides[i].itemKey);
+    groupsInWheel=apps;
+    slides=reconcile(track,apps,app=>app.key,app=>{
       const slide=button('app-slide','',()=>{
-        if(slide.getAttribute('aria-pressed')==='true'&&app.key!=='tray'&&app.items.length===1)enter(app.items[0],slide);
-        else carousel?.scrollTo(i);
+        const group=groupsInWheel[slide.index];
+        if(slide.getAttribute('aria-pressed')==='true'&&group.key!=='tray'&&group.items.length===1)enter(group.items[0],slide);
+        else carousel?.scrollTo(slide.index);
       });
+      slide.append(app.key==='tray'?el('win-icon micro-tray'):identity(app.items[0]));
+      return slide;
+    },(slide,app,i)=>{
+      slide.index=i;
       markArtwork(slide,app.key);
       slide.setAttribute('aria-label',app.name+'，'+app.items.length+(app.key==='display'?' 个屏幕':' 个窗口'));
-      slide.append(app.key==='tray'?microTray(app.items):identity(app.items.find(w=>w.iconPng)||app.items[0]));
-      track.append(slide);
-      return slide;
+      const badge=slide.firstElementChild;
+      if(app.key==='tray')microTray(badge,app.items);
+      else if(app.key!=='display')refreshBadge(badge,app.items[0]);
     });
-    let focused;
-    function tabStops(){
-      if(!track.contains(slides[focused]))return;
-      for(const [i,item] of slides.entries())if(item.tabIndex!==(i===focused?0:-1))item.tabIndex=i===focused?0:-1;
+    focusGroup(initial,false,refresh&&sameGroup);
+    if(count<2||(!landing&&tray.hidden)||!wheel.clientWidth){
+      carousel?.destroy();carousel=null;
+      for(const slide of slides){
+        slide.style.visibility=slide.style.transform=slide.firstElementChild.style.transform='';
+      }
+      return;
     }
-    function focusGroup(index,animate){
-      const app=apps[index];
-      focusedKey=app.key;
-      focused=index;
-      if(animate)actor.queue(tabStops,true);
-      else tabStops();
-      slides.forEach((item,i)=>item.setAttribute('aria-pressed',String(i===index)));
-      caption.textContent=app.name;
-      showRows(rows.filter(w=>groupKey(w)===app.key),app.key==='other'||app.key==='tray',animate);
-    }
-    focusGroup(initial,false);
-    if(count<2||(!landing&&tray.hidden)||!wheel.clientWidth)return;
+    if(carousel){if(reposition)carousel.reset(slides,initial);return}
     const tokens=getComputedStyle(document.documentElement);
     const timing=ease=>({duration:parseFloat(tokens.getPropertyValue('--dur-ui')),
       easing:tokens.getPropertyValue(ease).trim()});
     rowTiming={caption:timing('--ease-standard'),results:timing('--ease-spring')};
     carousel=createWheel(wheel,track,slides,initial,index=>{
       if(queued){
-        const fresh=queued;queued=null;focusedKey=apps[index].key;
-        update(...fresh);
-        if(!slides[index].isConnected)return;
+        const fresh=queued;queued=null;focusedKey=groupsInWheel[index].key;
+        update(...fresh);return;
       }
       if(slides[index].getAttribute('aria-pressed')!=='true')focusGroup(index,true);
       publish();scheduleArt();
@@ -4231,85 +4275,70 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       (message.appKey&&w.appKey===message.appKey)||[w.app,w.process,w.label].some(v=>names.includes(normalize(v))));
     const sources=[...new Set([exact,...matches].filter(Boolean))];
     for(const row of sources){
-      const image=native.get(artKey(row))||await artwork(row.iconPngHd,16384);
+      const image=native.get(artKey(row))||lastGood.get(sourceKey(row))||await artwork(row.iconPngHd,16384);
       if(image)return image;
     }
     for(const row of sources){
       const png=row.iconDataUrl?.startsWith('data:image/png;base64,')?row.iconDataUrl.slice(22):row.iconPng;
-      const image=await artwork(png,100000);
+      const image=await artwork(png,100000,row.kind==='tray');
       if(image)return image;
     }
   }
   return {notificationArt,clear,film,showSearch,identity,receive,update,bind(next){
-    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName){clear();symbols.clear();native.clear();failed.clear();cancelArt();queued=null;rows=[]}
+    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName||session?.sourceRef!==next.sourceRef){
+      clear();symbols.clear();native.clear();lastGood.clear();failed.clear();cancelArt();queued=null;rows=[];
+      carousel?.destroy();carousel=null;track.replaceChildren();results.replaceChildren();
+      $('#fullApps').replaceChildren();$('#activeIcon').replaceChildren();groupsInWheel=slides=[];
+    }
     session={hostName:next.hostName,csrf:next.csrf,sourceRef:next.sourceRef};
   }};
   function update(items,selected,fallbackTitle=''){
-    if(pull&&!items.some(w=>artKey(w)===pull.key))cancelArt();
     if(carousel?.busy){
       if(selected===current&&items.length&&(!current||items.some(w=>w.id===current&&w.control!==false))){
         queued=[items,selected,fallbackTitle];return;
       }
       queued=null;carousel.destroy();carousel=null;
     }
-    if(failed.size>48)failed.clear();
-    scheduleArt();
     const changed=selected&&selected!==current;
+    const previous=new Map(rows.map((w,i)=>[w.id,i]));
+    const priority=w=>previous.get(w.id)??rows.length;
     items=items.map(w=>{
-      if(!w.iconPng||isScreen(w))return w;
-      const old=rows.find(r=>r.id===w.id&&r.app===w.app&&r.artRevision===w.artRevision&&r.iconPng===w.iconPng);
-      return old?.iconPngHd&&iconEdge(old.iconPngHd)>iconEdge(w.iconPngHd)?{...w,iconPngHd:old.iconPngHd}:w;
+      const old=rows[previous.get(w.id)];
+      if(!old||old.kind!==w.kind||old.app!==w.app)return w;
+      if(w.kind==='tray'&&!w.artSource&&old.artSource)return {...w,artSource:old.artSource};
+      if(w.kind==='window'&&!w.appKey&&old.appKey)return {...w,appKey:old.appKey};
+      return w;
     });
-    const sameRows=selected===current&&items.length===rows.length&&items.every((w,i)=>
-      ['id','kind','app','control','primary'].every(k=>w[k]===rows[i][k])&&groupKey(w)===groupKey(rows[i]));
-    const titles=new Map(items.filter((w,i)=>sameRows&&(w.title!==rows[i].title||w.label!==rows[i].label)).map(w=>[w.id,w]));
-    const changedIcons=new Set(items.filter((w,i)=>!sameRows||w.iconDataUrl!==rows[i].iconDataUrl||w.iconPng!==rows[i].iconPng||
-      w.iconPngHd!==rows[i].iconPngHd||w.artRevision!==rows[i].artRevision).map(groupKey));
-    const same=sameRows&&!changedIcons.size&&!titles.size;
-    rows=items;current=selected;
+    if(pull&&!items.some(w=>w.artId===pull.artId&&artKey(w)===pull.key))cancelArt();
+    // Enumeration order may follow Windows z-order or UIA timing.
+    rows=items.sort((a,b)=>Number(a.kind==='tray')-Number(b.kind==='tray')||priority(a)-priority(b));
+    current=selected;
+    const keys=new Set(rows.map(artKey)),sources=new Set(rows.map(sourceKey));
+    for(const key of native.keys())if(!keys.has(key))native.delete(key);
+    for(const source of lastGood.keys())if(!sources.has(source))lastGood.delete(source);
+    failed.clear();scheduleArt();
     mount(!current);
     const target=rows.find(w=>w.id===selected);
-    if(target&&(!sameRows||!focusedKey)&&(changed||!page.classList.contains('choosing')))focusedKey=groupKey(target);
-    const apps=$('#fullApps');
-    if(!sameRows){
-      apps.replaceChildren(...rows.filter(w=>w.control!==false).map(w=>{
-        const item=button('full-app','',()=>select(w.id,item.firstElementChild,'fullscreen'));
-        item.dataset.target=w.id;
-        item.setAttribute('aria-label',title(w));
-        item.setAttribute('aria-pressed',String(w.id===current));
-        item.append(identity(w));
-        return item;
-      }));
-    }
+    if(target&&(changed||!focusedKey))focusedKey=groupKey(target);
+    reconcile($('#fullApps'),rows.filter(w=>w.control!==false),w=>w.id,w=>{
+      const item=button('full-app','',()=>select(w.id,item.firstElementChild,'fullscreen'));
+      item.dataset.target=w.id;
+      item.append(identity(w));
+      return item;
+    },(item,w)=>{
+      item.setAttribute('aria-label',title(w));
+      item.setAttribute('aria-pressed',String(w.id===current));
+      if(!isScreen(w))refreshBadge(item.firstElementChild,w);
+    });
     const mark=$('#activeIcon');
-    if(!same)mark.replaceChildren(...(target?[identity(target)]:[]));
+    if(!target)mark.replaceChildren();
+    else if(!mark.firstElementChild||changed)mark.replaceChildren(identity(target));
+    else if(!isScreen(target))refreshBadge(mark.firstElementChild,target);
     $('#cTargetName').textContent=target?title(target):fallbackTitle||'选择窗口';
     if(changed)motion($('#pick .target-face'),[
       {opacity:.55,transform:'translateY(3px) scale(.96)'},{opacity:1,transform:'none'}
     ],'--dur-ui','--ease-spring');
-    if(!sameRows||!results.childElementCount)film();
-    else if(!same){
-      if(titles.size){
-        if(searchOpen()||wheel.hidden)matches(true);
-        for(const b of results.querySelectorAll('.win-row')){
-          const w=titles.get(b.dataset.target);
-          if(w)updateTitle(b,w,!!b.querySelector('.win-icon'));
-        }
-        for(const b of apps.children){
-          const w=titles.get(b.dataset.target);
-          if(w)b.setAttribute('aria-label',title(w));
-        }
-      }
-      // Shell artwork may arrive after the first list. Preserve the live
-      // carousel, scale and scroll position underneath a moving finger.
-      for(const badge of document.querySelectorAll('#choices .win-icon[data-source],#fullApps .win-icon[data-source]')){
-        const row=rows.find(w=>w.id===badge.dataset.source);
-        if(!row||!changedIcons.has(groupKey(row)))continue;
-        const replacement=identity(row);
-        replacement.style.transform=badge.style.transform;
-        badge.replaceWith(replacement);
-      }
-    }
+    film(true);
   }
 }
 

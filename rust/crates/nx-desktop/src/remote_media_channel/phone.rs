@@ -533,8 +533,9 @@ mod tests {
         }
         for (fragmented, focus) in [(true, Some([393, 782])), (true, None), (false, None)] {
             let packet = phone_packet((frame(&jpeg), source)).unwrap();
-            let bound =
-                metadata(bind_packet(packet, 1, fragmented, false, 0, false, Some((37, focus))).unwrap());
+            let bound = metadata(
+                bind_packet(packet, 1, fragmented, false, 0, false, Some((37, focus))).unwrap(),
+            );
             assert_eq!(bound.int_at("editFocusSeq"), fragmented.then_some(37));
             match (fragmented, focus) {
                 (true, Some([x, y])) => assert_eq!(

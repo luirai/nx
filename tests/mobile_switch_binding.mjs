@@ -93,6 +93,24 @@ test('the selected window receives one explicit activation on its fresh capture 
   assert.equal(f.sent.at(-1).automatic,true);
 });
 
+test('foreground denial retries from the pill while target protection opens the picker',()=>{
+  let pill,action;
+  const env={sceneProtocol:false,frame:{},localTakeover:false,shownNotice:'',viewOnly:false,
+    targetBlocked:null,restoreRequest:null,clearRestore(){},syncCharacter(){},
+    $:()=>({click(){action='pick'}}),announcePill:p=>pill=p,requestForeground:()=>action='retry'};
+  runInNewContext(cut('  function targetNotice(', '  const video='),env);
+  for(const code of ['foreground_locked','activate_failed']){
+    env.targetNotice(code);
+    assert.equal(pill.text,'未能激活窗口 · 点此重试');
+    assert.equal(pill.onActivate,env.requestForeground);
+  }
+  env.targetBlocked={reason:'elevated_window'};
+  env.targetNotice('protected','elevated_window');
+  assert.equal(pill.text,'管理员窗口受系统保护 · 换个窗口');
+  pill.onActivate();
+  assert.equal(action,'pick');
+});
+
 test('leave carries only the currently held claim identity',()=>{
   const departure=cut('  function departure(){','  function leave(');
   const env={

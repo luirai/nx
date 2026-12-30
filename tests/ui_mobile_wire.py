@@ -198,13 +198,22 @@ def rejected_resize(browser, case):
                                       arg=frame).json_value()
             p.evaluate('deliver',dict(editor,**{**claim,'type':'acquired','state':'CONTROLLING',
                 'inputAck':'lease-v1','leaseId':lease,'revision':frame,'ratioRevision':0,'ratioPrefs':{}}))
-            expect(p.locator('#resizeArc')).to_be_hidden()
+            for arc in ('#resizeArc', '#resizeArcLeft'):
+                expect(p.locator(arc)).to_be_visible()
         def drag(side):
-            p.locator("#split").tap()
             p.wait_for_selector(side)
             x,y=mid(p,side)
-            p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5);p.mouse.up()
+            p.mouse.move(x,y);p.mouse.down();p.mouse.move(x-28,y-28,steps=5)
+            other='#resizeArcLeft' if side=='#resizeArc' else '#resizeArc'
+            expect(p.locator(side)).to_have_css('opacity','1')
+            expect(p.locator(other)).to_have_css('pointer-events','none')
+            p.mouse.up()
         grant(41,'initial')
+        for mode in ('magnified','immersive'):
+            p.evaluate("m=>m==='magnified'?stage.dataset.magnified='':document.querySelector('#screen').classList.add(m)",mode)
+            for side in ('#resizeArc','#resizeArcLeft'):
+                expect(p.locator(side)).to_be_hidden()
+            p.evaluate("()=>{delete stage.dataset.magnified;document.querySelector('#screen').classList.remove('immersive')}")
         p.wait_for_timeout(400)
         drag('#resizeArc')
         p.locator('#ratioTools [data-action=save]').tap()

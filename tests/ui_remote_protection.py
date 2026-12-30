@@ -18,8 +18,8 @@ def switch(browser, modern):
         p.wait_for_function("()=>claims().length")
         p.evaluate("grant(claims()[0]);deliver(block)")
         assert p.evaluate("media.readyState===3&&keyboard.disabled&&videoCanvas.hidden")
-        assert p.locator("#dynamicPill").text_content() == "管理员窗口暂不可控 · 换个窗口"
-        p.locator("#pick").tap()
+        assert p.locator("#dynamicPill").text_content() == "管理员窗口受系统保护 · 换个窗口"
+        p.locator("#dynamicPill").tap()
         p.locator("#filmstripTray .window-find").tap()
         p.locator("#windowSearch").fill("项目文档")
         p.locator("#choices [data-target=browser]").tap()
@@ -171,7 +171,7 @@ def geometry(browser, width, height, output):
                 assert p.evaluate("ratioTools.hidden&&!island.closest('#splitControl')")
             for large in [False, True]:
                 p.evaluate("large=>dynamicPill.style.fontSize=large?'22px':'13px'", large)
-                text = "管理员窗口暂不可控 · 换个窗口" + ("（请切换普通窗口）" if large else "")
+                text = "管理员窗口受系统保护 · 换个窗口" + ("（请切换普通窗口）" if large else "")
                 result = p.evaluate("check", text)
                 print(width, height, 'tray' if tray else 'home', large, result, flush=True)
                 assert result['hits'] and result['label'] and result['min'] >= 8 and result['width'] >= 96

@@ -373,8 +373,26 @@ impl Continuity {
                 let icon = icons
                     .get(&name)
                     .and_then(|images| best_png_url(images, per_app));
+                // Fingerprint the source before the inline byte budget chooses
+                // a smaller PNG or omits it. Never expose paths or package IDs.
+                let id = tray_id(&name)?;
+                let source = identities
+                    .get(&name)
+                    .map_or(id.as_str(), |v| v.app_key.as_str());
+                let bytes = icons
+                    .get(&name)
+                    .and_then(|images| images.first())
+                    .map_or(source.as_bytes(), Vec::as_slice);
+                let revision = nx_vault::sha256::hex(&nx_vault::sha256::sha256(bytes)[..12]);
                 Some(Json::object([
-                    ("id", tray_id(&name)?.into()),
+                    ("id", id.as_str().into()),
+                    (
+                        "artSource",
+                        identities
+                            .get(&name)
+                            .map_or(Json::Null, |v| v.app_key.as_str().into()),
+                    ),
+                    ("artRevision", revision.into()),
                     ("name", name.as_str().into()),
                     ("label", name.as_str().into()),
                     ("kind", "tray".into()),
@@ -1026,6 +1044,13 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].str_at("id"), Some(id.as_str()));
         assert_eq!(list[0].str_at("kind"), Some("tray"));
+        let revision = nx_vault::sha256::hex(&nx_vault::sha256::sha256(&[1, 2, 3])[..12]);
+        assert_eq!(list[0].str_at("artRevision"), Some(revision.as_str()));
+        assert_eq!(list[1].str_at("iconDataUrl"), None);
+        assert_eq!(
+            list[1].str_at("artRevision"),
+            runtime.tray_catalogue(&tray)[1].str_at("artRevision")
+        );
         assert_eq!(
             list[0].str_at("iconDataUrl"),
             Some("data:image/png;base64,AQID")

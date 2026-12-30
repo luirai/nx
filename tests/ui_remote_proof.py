@@ -106,7 +106,7 @@ def claim_receipts(browser, scenario):
                               dict(statusSeq=seq, protection="elevated_window",
                                    targetState="protected", elevationAvailable=True, **extra))
                 message = pill.text_content()
-                assert message == "管理员窗口暂不可控 · 换个窗口", message
+                assert message == "管理员窗口受系统保护 · 换个窗口", message
                 assert keyboard.is_disabled()
         else:
             # Same serial on a retired stream must be ignored before status or protection.
@@ -123,6 +123,21 @@ def claim_receipts(browser, scenario):
             assert keyboard.is_disabled()
         assert not errors, errors
         print("receipt", scenario, "passed")
+    finally:
+        ctx.close()
+
+
+def background_selection(browser):
+    ctx, page, errors = session(browser)
+    try:
+        page.evaluate("async()=>{statusAt(2,null,{targetState:'focus_lost'});await draw(1)}")
+        page.wait_for_function("()=>claims().length===1")
+        assert page.evaluate("claims()[0].automatic===false")
+        page.evaluate("deliver({...base,type:'focus',error:'activate_failed',claim_id:claims()[0].claim_id})")
+        page.wait_for_function("()=>dynamicPill.textContent.includes('未能激活窗口')")
+        page.locator('#dynamicPill').tap()
+        page.wait_for_function("()=>claims().length===2 && claims()[1].activate")
+        assert not errors, errors
     finally:
         ctx.close()
 
@@ -180,7 +195,10 @@ def recovery(browser, scenario):
             assert page.evaluate("claims()[1].activate===true")
             if scenario == "foreground-locked":
                 page.evaluate("deliver({...base,type:'focus',error:'foreground_locked',claim_id:claims()[1].claim_id})")
-                page.wait_for_function("()=>dynamicPill.textContent.includes('请在电脑将目标切到前台')")
+                page.wait_for_function("()=>dynamicPill.textContent.includes('未能激活窗口 · 点此重试')")
+                page.locator('#dynamicPill').tap()
+                wait_claim(3)
+                assert page.evaluate("claims()[2].activate===true && !claims()[2].automatic")
             else:
                 wait_reason("reply_wait")
                 assert page.evaluate("commands.some(m=>m.type==='releaseTargetInput'&&m.claim_id===claims()[1].claim_id)")
@@ -271,6 +289,7 @@ def late_picture(browser):
 
 if __name__ == "__main__":
     with browser_session(sys.argv[1]) as chrome:
+        background_selection(chrome)
         late_picture(chrome)
         for case in ("late-rejection", "ordinary-local", "elevation", "pending-scope"):
             claim_receipts(chrome, case)

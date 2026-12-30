@@ -42,6 +42,14 @@ test('paint confirmations survive encrypted queue pressure',async()=>{
 });
 test('two resize corners and one display authority',()=>{
   assert.match(src('index.html'),/id="resizeArcLeft"/);
+  const arcs=section('mobile.css','#stage :is(#resizeArc,','#stage[data-resizing] #plane');
+  assert.doesNotMatch(arcs,/data-ratio/);
+  assert.match(arcs,/data-magnified/);
+  assert.match(arcs,/:fullscreen,.immersive/);
+  assert.match(arcs,/data-resizing=left.*data-resizing=right.*pointer-events:none/);
+  const press=section('window.js','arc.onpointerdown=', 'arc.onpointermove=');
+  assert.doesNotMatch(press,/menu/);
+  assert.match(press,/arc.hidden.*view.lens.zoomed.*inputLease/);
   assert.doesNotMatch(src('window.js'),/proofExpired|proofGrace|proofFloor/);
 });
 test('scroll direction, cadence, rebound and endpoint',()=>{

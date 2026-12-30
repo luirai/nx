@@ -69,9 +69,8 @@ def controls(browser):
           revision:1,leaseId:'fixture',inputAck:'lease-v1',resizeWidth:1024,resizeHeight:640})''',select_editor(page))
         page.wait_for_timeout(480)
         arc=page.locator('#resizeArc')
-        expect(arc).to_be_hidden()
-        page.locator('#split').tap()
         expect(arc).to_be_visible()
+        expect(page.locator('#resizeArcLeft')).to_be_visible()
         path=arc.locator('path')
         expect(path).to_have_css('stroke-linecap','round')
         assert 3.2<=path.evaluate('p=>parseFloat(getComputedStyle(p).strokeWidth)')<=3.5

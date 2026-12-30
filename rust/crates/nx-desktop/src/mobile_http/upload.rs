@@ -555,7 +555,12 @@ mod tests {
             Json::parse_bytes(&locked.body).unwrap().str_at("reason"),
             Some("screen_locked")
         );
-        assert_eq!(fixture.call(Some("owner"), "wrong", start("test.txt", 1)).code, 403);
+        assert_eq!(
+            fixture
+                .call(Some("owner"), "wrong", start("test.txt", 1))
+                .code,
+            403
+        );
         assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
     }
 

@@ -288,19 +288,20 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }
     const gone=state==='window_too_large'||state==='destroyed'||state==='display_changed'||state==='hidden';
     const elevated=elevation==='elevated_window';
-    const protectionText=elevated?'管理员窗口暂不可控 · 换个窗口':targetBlocked?'此窗口暂不可控 · 换个窗口':'电脑已锁定';
+    const protectionText=elevated?'管理员窗口受系统保护 · 换个窗口':targetBlocked?'此窗口暂不可控 · 换个窗口':'电脑已锁定';
     const text={window_too_large:'窗口尺寸过大，请在电脑端缩小后重试',local_input:'电脑正在操作 · 点击恢复',destroyed:'窗口已关闭',display_changed:'屏幕布局已更改',minimized:restoreRequest?.failed?'恢复窗口失败 · 点此重试':
       viewOnly?'窗口已最小化':'窗口已最小化 · 点此恢复',
       hidden:'窗口暂不可见',protected:protectionText,
       input_unavailable:'正在恢复窗口操控',
       paint_wait:'等待新画面 · 点此重试',reply_wait:'电脑未响应 · 点此重试',
       send_failed:'操控未恢复 · 点此重试',rejected:'操控被拒 · 点此重试',
-      observer_unavailable:'电脑输入监测不可用，已暂停操控',stale_frame:'操控暂不可用 · 点此重试',foreground_locked:'请在电脑将目标切到前台',
-      activate_failed:'请在电脑将目标切到前台',read_only:'当前仅可观看',input_blocked:'窗口暂未就绪'}[state];
+      observer_unavailable:'电脑输入监测不可用，已暂停操控',stale_frame:'操控暂不可用 · 点此重试',foreground_locked:'未能激活窗口 · 点此重试',
+      activate_failed:'未能激活窗口 · 点此重试',read_only:'当前仅可观看',input_blocked:'窗口暂未就绪'}[state];
     if(!text){clearPill('target');return}
-    const onActivate=state==='minimized'&&canRestore()
-      ?restoreWindow
-      :['local_input','paint_wait','reply_wait','send_failed','rejected','stale_frame'].includes(state)?requestForeground:gone?()=>$('#pick').click():undefined;
+    const retry=['local_input','paint_wait','reply_wait','send_failed','rejected','stale_frame',
+      'foreground_locked','activate_failed'].includes(state);
+    const onActivate=gone||targetBlocked?()=>$('#pick').click():
+      state==='minimized'&&canRestore()?restoreWindow:retry?requestForeground:undefined;
     announcePill({text,kind:'connection',key:'target',persistent:true,
       icon:state==='protected'?'desktop':'window',feel:state==='protected'?'lock':undefined,onActivate});
     $('#hint').hidden=true;
@@ -853,7 +854,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
        unavailable()||masked||wirePaused||hostPaused||resumePending||lease||attempt||
        control?.confirm||frame.confirm||control?.state==='TERMINATED')return;
     const now=performance.now();
-    if(lastIntent?.mediaEpoch===mediaEpoch&&lastIntent.epoch===captureEpoch&&now-lastIntent.at<300)return;
+    if(!event.target.closest('#dynamicPill')&&lastIntent?.mediaEpoch===mediaEpoch&&lastIntent.epoch===captureEpoch&&now-lastIntent.at<300)return;
     clearProofWait();record('intent',inputReason);
     if(refreshPause(inputReason))targetNotice('input_unavailable',undefined,undefined,false);
     lastIntent={mediaEpoch,epoch:captureEpoch,at:now,
@@ -1863,7 +1864,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     resizeSize={width:m?.resizeWidth,height:m?.resizeHeight,
       minW:m?.minWidth||m?.resizeMinWidth||resizeSize?.minW||100,minH:m?.minHeight||m?.resizeMinHeight||resizeSize?.minH||80,
       maxW:m?.maxWidth||m?.resizeMaxWidth||resizeSize?.maxW||3840,maxH:m?.maxHeight||m?.resizeMaxHeight||resizeSize?.maxH||2160};
-    for(const arc of arcs)arc.hidden=!(owner&&resizeSize.width&&resizeSize.height);
+    for(const arc of arcs)arc.hidden=!(owner&&resizeSize.width>0&&resizeSize.height>0);
     if(!owner){
       resizeReceipt=0;
       if(island.dataset.ratio==='menu')closeRatio();
@@ -1912,7 +1913,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   for(const [index,arc] of arcs.entries()){
     const sign=index?1:-1;
     arc.onpointerdown=e=>{
-      if(island.dataset.ratio!=='menu'||!e.isPrimary||e.button!==0||view.lens.zoomed||!inputLease()||resizeDrag)return;
+      if(arc.hidden||page.matches(':fullscreen,.immersive')||!e.isPrimary||e.button!==0||view.lens.zoomed||!inputLease()||resizeDrag)return;
       if(resizePending?.wanted)return;
       resizePending=null;
       arc.setPointerCapture(e.pointerId);
@@ -2655,7 +2656,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         const label=[row.label,row.name].find(text=>typeof text==='string'&&text.trim())?.trim();
         if(!label||names.has(label.toLowerCase()))return [];
         names.add(label.toLowerCase());seen.add(row.id);
-        return [{id:row.id,label,app:label,kind:'tray',iconDataUrl:row.iconDataUrl,artId:row.artId,artRevision:row.artRevision}];
+        return [{id:row.id,label,app:label,kind:'tray',iconDataUrl:row.iconDataUrl,artId:row.artId,artSource:row.artSource,artRevision:row.artRevision}];
       }):[];
       if(m.note==='locked'){
         if(versioned)protectMedia();

@@ -699,8 +699,8 @@ small { font-size: 12px; }
 .window-filters #refresh .ico { width: 20px; height: 20px; stroke-width: 2.4; }
 #screen #choices { container: catalogue / size; --window-action-size: 23px; }
 /* Only transparent, nearly monochrome artwork can disappear into the paper. */
-:root[data-appearance="light"] .win-icon.pale > canvas,
-:root[data-appearance="dark"] .win-icon.ink > canvas {
+:root[data-appearance="light"] .win-icon.pale,
+:root[data-appearance="dark"] .win-icon.ink {
   filter: drop-shadow(0 0 1px var(--ink));
 }
 .win-icon.windows .ico { width: 88%; height: 88%; }
@@ -838,10 +838,10 @@ small { font-size: 12px; }
 .win-row { min-height: 60px; }
 .win-icon {
   width: 28px; height: 28px; display: grid; place-items: center; flex: none;
-  overflow: hidden; border-radius: 25%;
+  overflow: visible; border-radius: 25%;
 }
 .win-icon.has-artwork { background: transparent; border: 0; box-shadow: none; }
-.win-icon > :is(canvas,img) { display: block; width: 100%; height: 100%; object-fit: cover; }
+.win-icon > :is(canvas,img) { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
 .win-row .win-icon .ico { width: 23px; height: 23px; color: var(--muted); }
 .win-row[aria-current="true"] { background: transparent; font-weight: 650; }
 .win-row > .ico { color: var(--ink); stroke-width: 2; }
@@ -1324,8 +1324,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     grid-template-columns: 44px minmax(0,1fr) 44px;
   }
   #inputBar .icon-button { width: 44px; min-width: 0; }
-  #inputBar #pick { overflow: hidden; padding-inline: 5px; gap: 6px; }
-  #inputBar #pick .target-face { overflow: hidden; }
+  #inputBar #pick { padding-inline: 5px; gap: 6px; }
   #inputBar #cTargetName { min-width: 0;
   }
   #screen:not(:fullscreen,.immersive) #kbdSheet {
@@ -1427,7 +1426,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #screen #quickBar button { flex: none; height: 39px; min-height: 39px; min-width: 38px; }
 #screen #systemBar #quickBar {
-  flex: 1 1 0; min-width: 0; height: 44px; padding-block: 0; margin-right: 4px;
+  flex: 1 1 0; min-width: 0; height: 54px; padding-block: 5px; margin-block: -5px; margin-right: 4px;
 }
 #screen #systemBar #quickBar button { height: 44px; min-height: 44px; min-width: 44px; }
 #screen #systemBar #quickBar :is(.quick-cap,#manageShortcuts)::before { inset-block: 6px; }
@@ -1787,10 +1786,10 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 /* Normal-mode shortcut rail: springs left from the top-right command key. */
 #bar #quickBar {
   position: absolute;
-  inset: var(--arc-top) calc(var(--arc-inline) + var(--arc-size) + 4px) auto var(--arc-inline);
+  inset: calc(var(--arc-top) - 5px) calc(var(--arc-inline) + var(--arc-size) + 4px) auto var(--arc-inline);
   width: auto;
-  height: var(--arc-size);
-  padding: 0 2px;
+  height: calc(var(--arc-size) + 10px);
+  padding: 5px 2px;
   align-items: center;
   z-index: 6;
   mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
@@ -2171,7 +2170,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   padding:0;background:transparent;opacity:.48;transition:opacity 130ms;touch-action:none;
 }
 #stage :is(#resizeArc,#resizeArcLeft) svg {display:block;width:44px;height:44px;pointer-events:none}
-#screen:not(:has(#island[data-ratio=menu])) #stage:not([data-resizing]) :is(#resizeArc,#resizeArcLeft),
 #stage[data-magnified] :is(#resizeArc,#resizeArcLeft),
 #screen:is(:fullscreen,.immersive) :is(#resizeArc,#resizeArcLeft) {display:none}
 #stage #resizeArcLeft {left:calc(50% - var(--corner-x) - 22px);transform:scaleX(-1)}

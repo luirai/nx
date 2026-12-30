@@ -92,6 +92,71 @@ def picker(browser):
         ctx.close()
 
 
+def artwork_refresh(browser):
+    ctx,p,errors=setup(browser,'light')
+    try:
+        small,hd=p.evaluate("""()=>[24,128].map(edge=>{
+          const c=document.createElement('canvas');c.width=c.height=edge;
+          const ctx=c.getContext('2d');ctx.fillStyle='white';ctx.fillRect(3,4,edge/2,edge/2);
+          return c.toDataURL().split(',')[1];
+        })""")
+        windows=[dict(CATALOG['windows'][0],iconPng=small,artId='editor',artRevision='v1')]
+        tray=[dict(id=f'tray:{i}',name=f'app{i}') for i in range(24)]
+        def publish():
+            p.evaluate('deliver',dict(CATALOG,windows=windows,trayApps=tray))
+        def request(key):
+            return p.wait_for_function("k=>commands.find(m=>m.type==='art'&&m.artId===k)",arg=key).json_value()
+        def serve(req):
+            p.evaluate('deliver',dict(req,data=hd,total=p.evaluate("s=>atob(s).length",hd)))
+        publish()
+        req=request('editor')
+        badge=p.locator('.app-slide [data-source=editor]')
+        assert badge.locator('svg').count()==1 and not badge.locator('canvas').count()
+        serve(req)
+        p.wait_for_selector('.app-slide [data-source=editor] canvas[width="128"]')
+        assert badge.evaluate("""b=>getComputedStyle(b).overflow==='visible'&&
+          getComputedStyle(b).filter.includes('drop-shadow')&&
+          getComputedStyle(b.firstChild).filter==='none'&&getComputedStyle(b.firstChild).borderRadius==='25%'""")
+        tray[0].update(artId='batch1',artRevision='same',artSource='app')
+        publish()
+        serve(request('batch1'))
+        p.locator('.app-slide[data-artwork-key=tray]').tap()
+        p.wait_for_selector('.tray-row canvas')
+        p.evaluate("""()=>{
+          window.listBox=document.querySelector('.win-index');
+          listBox.scrollTop=271;window.savedTop=listBox.scrollTop;
+          window.stable=[...document.querySelectorAll('.tray-row,.app-slide,.app-slide canvas,.tray-row canvas')];
+          window.steady=()=>savedTop>0&&listBox.scrollTop===savedTop&&stable.every(e=>e.isConnected)&&
+            listBox.firstElementChild.dataset.target==='tray:0'&&listBox.querySelectorAll('canvas').length===1;
+        }""")
+        row=tray[0]
+        tray.reverse()
+        row.update(artId='batch2')
+        windows.append(CATALOG['windows'][1])
+        publish()
+        p.wait_for_timeout(120)
+        assert p.evaluate("steady()&&!commands.some(m=>m.artId==='batch2')")
+        windows.pop()
+        row.pop('artId');row.pop('artSource');row.pop('artRevision')
+        publish()
+        assert p.evaluate('steady()')
+        row.update(artId='batch3',artRevision='changed',artSource='app')
+        publish()
+        req=request('batch3')
+        assert p.evaluate('steady()')
+        p.evaluate('deliver',dict(req,pending=False))
+        assert p.evaluate('steady()')
+        row.update(artSource='other',artId='batch4')
+        publish()
+        assert not p.locator('.tray-row canvas').count()
+        tray.clear()
+        publish()
+        assert not p.locator('.tray-row,.micro-tray').count()
+        assert not errors,errors
+    finally:
+        ctx.close()
+
+
 def gestures(browser):
     ctx,p,errors=setup(browser,'light')
     try:
@@ -116,6 +181,14 @@ def gestures(browser):
             for u,v in ((0,0),(1,0),(0,1),(1,1),(.5,0),(.5,1),(0,.5),(1,.5)):
                 x=box['x']+7+(box['width']-14)*u
                 y=box['y']+7+(box['height']-14)*v
+                if v==1 and u!=.5:
+                    # The two lower corners now belong to the visible resize handles.
+                    expected='resizeArc' if u else 'resizeArcLeft'
+                    assert p.evaluate("([x,y])=>document.elementFromPoint(x,y).id",[x,y])==expected
+                    before=packets()
+                    p.touchscreen.tap(x,y)
+                    assert packets()==before
+                    x+=-30 if u else 30
                 assert p.evaluate("([x,y])=>document.elementFromPoint(x,y)===pad",[x,y]),(x,y)
                 tap(x,y)
         edges()
@@ -175,7 +248,6 @@ def gestures(browser):
         before=len(packets())
         p.touchscreen.tap(35,600)
         assert len(packets())==before
-        p.locator('#split').tap()
         p.wait_for_selector('#resizeArc')
         b=p.locator('#resizeArc').bounding_box()
         before=len(packets())
@@ -192,6 +264,6 @@ def gestures(browser):
 
 if __name__=='__main__':
     with browser_session(CHROME) as browser:
-        for check in (picker,gestures):
+        for check in (picker,artwork_refresh,gestures):
             check(browser)
             print('PASS',check.__name__)

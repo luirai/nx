@@ -32,14 +32,16 @@ def assert_app_icon(badge, radius='25%'):
     expect(artwork).to_be_visible()
     expect(badge).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
     expect(badge).to_have_css('border-radius', radius)
-    expect(badge).to_have_css('overflow', 'hidden')
+    expect(badge).to_have_css('overflow', 'visible')
+    expect(artwork).to_have_css('border-radius', radius)
     expect(badge).to_have_css('border-width', '0px')
     expect(badge).to_have_css('box-shadow', 'none')
     expect(artwork).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
     expect(artwork).to_have_css('object-fit', 'cover')
     assert badge.evaluate("""el=>{
       const image=el.querySelector('canvas');
-      return el.clientWidth===image.clientWidth&&el.clientHeight===image.clientHeight;
+      return Math.min(el.clientWidth,image.width)===image.clientWidth&&
+        Math.min(el.clientHeight,image.height)===image.clientHeight;
     }""")
 
 

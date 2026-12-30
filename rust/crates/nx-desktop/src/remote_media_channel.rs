@@ -588,8 +588,8 @@ fn wire_reason_for_client(negotiated_scene: bool, reason: &str) -> &str {
 fn activation_failure(error: &io::Error) -> &'static str {
     match error.kind() {
         ErrorKind::WouldBlock | ErrorKind::ResourceBusy => "foreground_busy",
-        ErrorKind::Unsupported => "activate_failed",
-        _ => "foreground_locked",
+        ErrorKind::PermissionDenied => "foreground_locked",
+        _ => "activate_failed",
     }
 }
 
@@ -1542,9 +1542,10 @@ impl State {
             .verify_target(window)
             .map_err(|_| "identity_unknown")?;
         check_input_channels(&self.control, &self.frames).map_err(|_| "invalid_binding")?;
-        self.backend
-            .restore_window(window)
-            .map_err(|error| activation_failure(&error))
+        self.backend.restore_window(window).map_err(|error| {
+            self.activation_block(window)
+                .unwrap_or_else(|| activation_failure(&error))
+        })
     }
 
     fn restore_selected_window(&mut self, now: u64) {
@@ -2337,7 +2338,7 @@ impl State {
         let visibility = self.backend.target_visibility(window);
         if now >= claim.deadline {
             let reason = if matches!(claim.phase, ActivationPhase::AwaitFocus(_)) {
-                "foreground_locked"
+                "activate_failed"
             } else if visibility == "minimized" {
                 "minimized"
             } else if self.authority.negotiated {
@@ -2394,7 +2395,7 @@ impl State {
                 }) {
                     if error.kind() == ErrorKind::Interrupted {
                         claim.phase = ActivationPhase::AwaitFocus(previous);
-                        claim.deadline = now.saturating_add(250_000);
+                        claim.deadline = now.saturating_add(600_000);
                         self.record("activate", "pending", claim.receipt.int_at("claim_id"));
                         self.active.as_mut().unwrap().activation = Some(claim);
                         return Ok(None);
@@ -7866,16 +7867,38 @@ pub(crate) mod tests {
         let (hub, window, control, _frames, claim) = activation_fixture();
         window.delayed.store(true, Ordering::Release);
         assert!(control.reply(&claim).unwrap().is_none());
-        hub.lock().test_now = Some(460_000);
+        hub.lock().test_now = Some(800_000);
         let result = control.pending_status().unwrap();
-        assert_eq!(result.str_at("blockReason"), Some("foreground_locked"));
+        assert_eq!(result.str_at("blockReason"), Some("activate_failed"));
         window.focused.store(true, Ordering::Release);
         control.pending_status();
-        paint_phone_sample(&hub, &control, 500_000, 500_000, false);
+        paint_phone_sample(&hub, &control, 850_000, 850_000, false);
         control.pending_status();
         let state = hub.lock();
         let active = state.active.as_ref().unwrap();
         assert!(active.lease.is_none() && active.activation.is_none());
+        assert_eq!(window.activations.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn first_selection_confirms_late_foreground_without_another_raise() {
+        let (hub, window, control, _frames, mut claim) = activation_fixture();
+        hub.lock().active.as_mut().unwrap().next_lease = 0;
+        claim.remove("activate");
+        claim.set("automatic", false.into());
+        window.delayed.store(true, Ordering::Release);
+        assert!(control.reply(&claim).unwrap().is_none());
+        hub.lock().test_now = Some(550_000);
+        control.pending_status();
+        assert!(hub.lock().active.as_ref().unwrap().activation.is_some());
+        window.focused.store(true, Ordering::Release);
+        control.pending_status();
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        paint_phone_sample(&hub, &control, 600_000, 600_000, false);
+        assert_eq!(
+            control.pending_status().unwrap().str_at("type"),
+            Some("acquired")
+        );
         assert_eq!(window.activations.load(Ordering::Acquire), 1);
     }
 

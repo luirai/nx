@@ -42,7 +42,7 @@ pub fn content_type(name: &str) -> &'static str {
 
 /// Reviewed source pin shared with the desktop asset loader. It is never
 /// refreshed from deployment files at startup.
-pub const SOURCE_SHA256: &str = "c4e3eced306489d5f6d8149361de10dcaff7afd7d797d189be71923ea165d574";
+pub const SOURCE_SHA256: &str = "a3ce0119886ac837bda66cf44efcfb3dcac1caa1dd29a1501979dc5b295d1f10";
 
 fn replace_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {

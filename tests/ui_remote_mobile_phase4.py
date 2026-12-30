@@ -126,6 +126,28 @@ def fn_bar(page):
         page.locator('#fnKey').tap()
     expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'true')
     expect(page.locator('#quickBar')).to_be_visible()
+    check_bar_padding(page)
+
+
+def check_bar_padding(page):
+    assert page.locator('#quickBar').evaluate("""bar=>{
+      const box=bar.getBoundingClientRect(),key=bar.querySelector('button').getBoundingClientRect();
+      return key.height>=44&&key.top-box.top>=4&&box.bottom-key.bottom>=4;
+    }""")
+
+
+def shortcut_layout(browser):
+    for size in [(390, 844), (360, 640), (844, 390)]:
+        context, page, errors = setup(browser, 'dark', *size)
+        try:
+            stage(page)
+            page.locator('#seamKeys').tap()
+            check_bar_padding(page)
+            page.locator('#seamKeys').tap()
+            fn_bar(page)
+            assert not errors, errors
+        finally:
+            context.close()
 
 
 def fresh_editor_frame(page):
@@ -778,12 +800,14 @@ def icon_resolutions(browser):
     stage(page)
     active = page.locator('#activeIcon canvas')
     expect(active).to_have_attribute('width', '128')
-    for value, edge in [(medium, 64), (oversized, 24), (large, 128), (large[:40], 24), (None, 24)]:
-        # A smaller replacement only supersedes a cached icon on a new revision.
+    # A smaller or damaged inline candidate must not downgrade a valid HD badge.
+    page.evaluate("window.originalIcon=document.querySelector('#activeIcon canvas')")
+    for value in (medium, oversized, large, large[:40], None):
         windows[1]['artRevision'] = str(len(value or ''))
         windows[1]['iconPngHd'] = value
         page.evaluate('deliver', catalog)
-        expect(active).to_have_attribute('width', str(edge))
+        page.evaluate("()=>new Promise(requestAnimationFrame)")
+        assert active.evaluate("node=>node===originalIcon&&node.width===128")
     assert not errors, errors
     context.close()
 
@@ -1308,6 +1332,7 @@ def main():
         narrow(browser)
         local_pointer(browser)
         gestures(browser)
+        shortcut_layout(browser)
         shortcuts_and_quality(browser)
         shortcut_phrases(browser)
         icon_resolutions(browser)

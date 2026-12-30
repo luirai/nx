@@ -264,7 +264,8 @@ pub fn check_restore(window: WindowId) -> io::Result<()> {
 }
 
 // The previous owner is diagnostic only. No input is sent to either queue.
-// Interrupted means Windows accepted the request but focus is still in flight.
+// Let the channel recheck actual focus on later ticks, even when Windows
+// returned zero during a restore. Never reissue the raise or wait under lock.
 fn request_focus(
     previous_class: &'static str,
     preflight: impl FnOnce() -> io::Result<()>,
@@ -280,10 +281,8 @@ fn request_focus(
     });
     if confirmed() {
         Ok(())
-    } else if accepted {
-        Err(io::ErrorKind::Interrupted.into())
     } else {
-        Err(io::ErrorKind::PermissionDenied.into())
+        Err(io::ErrorKind::Interrupted.into())
     }
 }
 
@@ -777,7 +776,8 @@ mod tests {
         for (accepted, focused, expected) in [
             (true, true, None),
             (true, false, Some(io::ErrorKind::Interrupted)),
-            (false, false, Some(io::ErrorKind::PermissionDenied)),
+            (false, true, None),
+            (false, false, Some(io::ErrorKind::Interrupted)),
         ] {
             take_trace();
             let mut calls = 0;
