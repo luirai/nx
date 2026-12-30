@@ -1135,6 +1135,7 @@ name = "nx-win"
 version = "0.1.8"
 dependencies = [
  "nx-proto",
+ "windows-sys",
 ]
 
 [[package]]

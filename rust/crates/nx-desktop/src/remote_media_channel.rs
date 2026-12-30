@@ -1354,7 +1354,7 @@ impl State {
             }
             active.parked_frame = active
                 .presented
-                .filter(|_| matches!(reason, "minimized" | "occluded"))
+                .filter(|_| matches!(reason, "minimized" | "hidden" | "occluded"))
                 .map(|(proof, _)| proof.seq);
             active.presented = None;
             active.captured_at = None;
@@ -2291,7 +2291,9 @@ impl State {
         {
             return self.phone_control(message, now).map(Some);
         }
-        if !matches!(active.target_visibility, "ready" | "minimized" | "occluded") {
+        let show_hidden =
+            active.target_visibility == "hidden" && message.bool_at("activate") == Some(true);
+        if !show_hidden && !matches!(active.target_visibility, "ready" | "minimized" | "occluded") {
             return Ok(Some(
                 self.reject_activation(receipt, active.target_visibility),
             ));
@@ -2309,7 +2311,7 @@ impl State {
         let minimized = active.target_visibility == "minimized";
         let previous = self.backend.foreground_owner();
         self.active.as_mut().unwrap().last_activation = claim_id;
-        if minimized {
+        if minimized || show_hidden {
             if let Err(reason) = self.restore_checked(window, now) {
                 return Ok(Some(self.reject_activation(receipt, reason)));
             }
@@ -2332,6 +2334,7 @@ impl State {
             return Ok(None);
         };
         let window = active.window;
+        let was_hidden = active.target_visibility == "hidden";
         if let Some(reason) = self.activation_block(window) {
             return Ok(Some(self.reject_activation(claim.receipt, reason)));
         }
@@ -2339,8 +2342,8 @@ impl State {
         if now >= claim.deadline {
             let reason = if matches!(claim.phase, ActivationPhase::AwaitFocus(_)) {
                 "activate_failed"
-            } else if visibility == "minimized" {
-                "minimized"
+            } else if matches!(visibility, "minimized" | "hidden") {
+                visibility
             } else if self.authority.negotiated {
                 "capture_wait"
             } else {
@@ -2357,7 +2360,12 @@ impl State {
                 return Ok(Some(self.reject_activation(claim.receipt, "focus_lost")));
             }
         }
-        if claim.awaiting_focus() && visibility == "minimized" {
+        if claim.awaiting_focus()
+            && (visibility == "minimized"
+                || (visibility == "hidden"
+                    && matches!(claim.phase, ActivationPhase::Restore(_))
+                    && was_hidden))
+        {
             self.active.as_mut().unwrap().activation = Some(claim);
             return Ok(None);
         }
@@ -2395,7 +2403,8 @@ impl State {
                 }) {
                     if error.kind() == ErrorKind::Interrupted {
                         claim.phase = ActivationPhase::AwaitFocus(previous);
-                        claim.deadline = now.saturating_add(600_000);
+                        // Start confirmation after the native operation returns.
+                        claim.deadline = self.now().saturating_add(600_000);
                         self.record("activate", "pending", claim.receipt.int_at("claim_id"));
                         self.active.as_mut().unwrap().activation = Some(claim);
                         return Ok(None);
@@ -7242,6 +7251,7 @@ pub(crate) mod tests {
     struct ActivationWindow {
         focused: Arc<AtomicBool>,
         minimized: Arc<AtomicBool>,
+        hidden: Arc<AtomicBool>,
         restoring: Arc<AtomicBool>,
         elevated: Arc<AtomicBool>,
         local: Arc<AtomicBool>,
@@ -7277,6 +7287,8 @@ pub(crate) mod tests {
         fn target_visibility(&self, _: WindowId) -> &'static str {
             if self.minimized.load(Ordering::Acquire) {
                 "minimized"
+            } else if self.hidden.load(Ordering::Acquire) {
+                "hidden"
             } else {
                 "ready"
             }
@@ -7841,6 +7853,44 @@ pub(crate) mod tests {
             assert_eq!(active.capture_reset, u64::from(focused));
             assert_eq!(window.activations.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn explicit_activation_waits_for_hidden_target_to_reappear() {
+        let (hub, w, control, _frames, claim) = activation_fixture();
+        w.hidden.store(true, Ordering::Release);
+        w.restoring.store(true, Ordering::Release);
+        assert!(control.reply(&claim).unwrap().is_none());
+        assert_eq!(w.restores.load(Ordering::Acquire), 1);
+        assert_eq!(w.activations.load(Ordering::Acquire), 0);
+        w.hidden.store(false, Ordering::Release);
+        hub.lock().test_now = Some(300_000);
+        control.pending_status();
+        assert_eq!(w.activations.load(Ordering::Acquire), 1);
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn covered_window_handoff_waits_for_real_focus_and_a_fresh_frame() {
+        let (hub, w, control, _frames, claim) = activation_fixture();
+        w.foreground.store(10, Ordering::Release);
+        w.delayed.store(true, Ordering::Release);
+        assert!(control.reply(&claim).unwrap().is_none());
+        w.foreground.store(0, Ordering::Release);
+        w.focused.store(true, Ordering::Release); // heartbeat tolerates a NULL foreground
+        hub.lock().test_now = Some(250_000);
+        control.pending_status();
+        assert_eq!(hub.lock().active.as_ref().unwrap().capture_reset, 0);
+        w.foreground.store(WINDOW.hwnd as u64, Ordering::Release);
+        control.pending_status();
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        paint_phone_sample(&hub, &control, 300_000, 300_000, false);
+        assert_eq!(
+            control.pending_status().unwrap().str_at("type"),
+            Some("acquired")
+        );
+        assert_eq!(w.restores.load(Ordering::Acquire), 0);
+        assert_eq!(w.activations.load(Ordering::Acquire), 1);
     }
 
     #[test]

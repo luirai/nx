@@ -123,6 +123,23 @@ impl Desktop {
 
     pub fn restore_window(window: WindowId) -> io::Result<&'static str> {
         let status = Self::window_visibility(window)?;
+        if status == "hidden" {
+            // A cloaked window may belong to another virtual desktop. Only
+            // reveal an actually hidden, previously selected top-level window.
+            let mut cloak = 0u32;
+            unsafe {
+                if IsWindowVisible(window.hwnd) != 0
+                    || GetAncestor(window.hwnd, 2) != window.hwnd
+                    || DwmGetWindowAttribute(window.hwnd, 14, (&mut cloak as *mut u32).cast(), 4)
+                        < 0
+                    || cloak != 0
+                {
+                    return Ok(status);
+                }
+            }
+            Self::show_hidden(window)?;
+            return Self::window_visibility(window);
+        }
         if status == "minimized" {
             // SW_RESTORE is an explicit user action. The receiver can finish
             // asynchronously, so report the observed state after the request.

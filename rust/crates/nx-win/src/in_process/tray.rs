@@ -102,7 +102,7 @@ fn queue(request: Request) -> io::Result<()> {
         .map_err(|_| ErrorKind::WouldBlock.into())
 }
 
-fn short_label(label: &str) -> &str {
+pub(super) fn short_label(label: &str) -> &str {
     label
         .split([':', '：', '·', '\n', '\r'])
         .next()
@@ -349,6 +349,34 @@ struct Scan {
     _apartment: Apartment,
 }
 
+pub(super) fn hidden_labels(mut visit: impl FnMut(&str, u32)) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetClassNameW, GetWindowTextW, IsWindowVisible, HWND_MESSAGE,
+    };
+    // A bounded walk also covers message-only windows. Do not send WM_GETTEXT
+    // to our own UI thread or retain arbitrary captions in the icon cache.
+    for parent in [null_mut(), HWND_MESSAGE] {
+        let mut hwnd = null_mut();
+        for _ in 0..2048 {
+            hwnd = unsafe { FindWindowExW(parent, hwnd, std::ptr::null(), std::ptr::null()) };
+            if hwnd.is_null() {
+                break;
+            }
+            let pid = process(hwnd as isize);
+            if pid == 0 || pid == std::process::id() || unsafe { IsWindowVisible(hwnd) } != 0 {
+                continue;
+            }
+            for read in [GetClassNameW, GetWindowTextW] {
+                let mut buf = [0u16; 128];
+                let len = unsafe { read(hwnd, buf.as_mut_ptr(), 128) };
+                if (1..127).contains(&len) {
+                    visit(&String::from_utf16_lossy(&buf[..len as usize]), pid);
+                }
+            }
+        }
+    }
+}
+
 fn process(hwnd: isize) -> u32 {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -357,6 +385,19 @@ fn process(hwnd: isize) -> u32 {
 
 fn shell_pid() -> u32 {
     process(unsafe { GetShellWindow() })
+}
+
+// A non-shell UIA provider can identify artwork only. Never route an Invoke
+// through it or transfer its COM object outside this apartment.
+type Providers = BTreeMap<String, Option<u32>>;
+static PROVIDERS: std::sync::Mutex<Option<(Instant, Providers)>> = std::sync::Mutex::new(None);
+pub(super) fn provider(label: &str) -> Option<u32> {
+    let scan = PROVIDERS.lock().ok()?;
+    let (at, providers) = scan.as_ref()?;
+    if at.elapsed() > Duration::from_secs(5) {
+        return None;
+    }
+    providers.get(label).copied().flatten()
 }
 
 fn buttons() -> Option<Scan> {
@@ -379,6 +420,7 @@ fn buttons() -> Option<Scan> {
     let ui = Com::take(raw).ok()?;
     let walker = object(|out| unsafe { com!(ui.raw(),16,(*mut Raw)->Hr,out) })?;
     let mut entries = Vec::new();
+    let mut providers = Providers::new();
     for class in [
         "Shell_TrayWnd",
         "NotifyIconOverflowWindow",
@@ -392,9 +434,18 @@ fn buttons() -> Option<Scan> {
         }
         if let Some(root) = object(|out| unsafe { com!(ui.raw(),6,(isize,*mut Raw)->Hr,hwnd,out) })
         {
-            visit(&walker, root, pid, 0, &mut remaining, &mut entries);
+            visit(
+                &walker,
+                root,
+                pid,
+                0,
+                &mut remaining,
+                &mut entries,
+                &mut providers,
+            );
         }
     }
+    *PROVIDERS.lock().ok()? = Some((Instant::now(), providers));
     Some(Scan {
         entries,
         pid,
@@ -409,6 +460,7 @@ fn visit(
     depth: usize,
     remaining: &mut usize,
     entries: &mut Vec<(String, Com)>,
+    providers: &mut Providers,
 ) {
     if *remaining == 0 || depth == 18 || entries.len() == 64 {
         return;
@@ -418,15 +470,44 @@ fn visit(
         let mut v = 0;
         (unsafe { com!(element.raw(),slot,(*mut i32)->Hr,&mut v) } >= 0).then_some(v)
     };
-    if int(20) == Some(pid as i32)
-        && int(21) == Some(50000)
+    if int(21) == Some(50000)
         && int(28) == Some(1)
         // Collapsed overflow items are offscreen but remain invokable.
         && string(&element, 29).as_deref() == Some("NotifyItemIcon")
         && invoke_pattern(&element).is_some()
     {
         if let Some(name) = string(&element, 23) {
-            entries.push((name, element));
+            if let Some(owner) = int(20).filter(|&id| id > 0).map(|id| id as u32) {
+                let label = short_label(&name).to_lowercase();
+                // A delegated element can also appear below the shell button.
+                // Keep the Explorer button as the only action endpoint.
+                if owner != pid {
+                    providers
+                        .entry(label)
+                        .and_modify(|old| {
+                            if *old != Some(owner) {
+                                *old = None;
+                            }
+                        })
+                        .or_insert(Some(owner));
+                } else {
+                    if let Some(child) = object(|out| unsafe {
+                        com!(walker.raw(),4,(Raw,*mut Raw)->Hr,element.raw(),out)
+                    }) {
+                        let mut child_pid = 0i32;
+                        if unsafe { com!(child.raw(),20,(*mut i32)->Hr,&mut child_pid) } >= 0
+                            && child_pid > 0
+                            && child_pid as u32 != pid
+                        {
+                            providers
+                                .entry(label)
+                                .and_modify(|old| *old = None)
+                                .or_insert(Some(child_pid as u32));
+                        }
+                    }
+                    entries.push((name, element));
+                }
+            }
         }
         return;
     }
@@ -437,7 +518,15 @@ fn visit(
             break;
         }
         child = object(|out| unsafe { com!(walker.raw(),6,(Raw,*mut Raw)->Hr,current.raw(),out) });
-        visit(walker, current, pid, depth + 1, remaining, entries);
+        visit(
+            walker,
+            current,
+            pid,
+            depth + 1,
+            remaining,
+            entries,
+            providers,
+        );
     }
 }
 

@@ -1,5 +1,5 @@
 //! Application names and transparent icons for the authenticated mobile window list.
-//! Lookup runs off the desktop/UI thread; no window capture or title inspection.
+//! Lookup runs off the desktop/UI thread. Hidden-window labels stay local to tray lookup.
 
 use super::{guid, Apartment, Com, Desktop, Guid, Hr, JpegEncoder, Raw, Size, WindowId};
 use std::{
@@ -1320,6 +1320,7 @@ fn encode(encoder: &JpegEncoder, data: &mut [u8]) -> Option<Vec<u8>> {
 
 #[derive(Default)]
 pub struct RunningArtwork {
+    live: HashMap<u32, (u32, String)>,
     expires: Option<Instant>,
     paths: HashMap<String, Option<Vec<u16>>>,
     images: HashMap<Vec<u16>, Vec<Vec<u8>>>,
@@ -1544,7 +1545,8 @@ impl RunningArtwork {
         let now = Instant::now();
         if self.expires.is_none_or(|until| until <= now) {
             self.packages.clear();
-            self.paths = running_images(&mut self.packages);
+            self.live.clear();
+            self.paths = running_images(&mut self.packages, &mut self.live);
             self.images.clear();
             self.expires = Some(now + Duration::from_secs(30));
         }
@@ -1777,15 +1779,31 @@ impl RunningArtwork {
     }
 
     fn sources(&self, names: &[String], registrations: &[(String, String)]) -> Sources {
-        self.resolve(names, registrations, registered_startup_exe)
+        self.resolve_with_aliases(
+            names,
+            registrations,
+            registered_startup_exe,
+            &aliases::matches(self, names),
+        )
     }
 
-    // Resolve conflicts before using a unique classic path as an artwork fallback.
+    #[cfg(test)]
     fn resolve(
         &self,
         names: &[String],
         registrations: &[(String, String)],
         startup: impl Fn(&str) -> Result<Option<Vec<u16>>, ()>,
+    ) -> Sources {
+        self.resolve_with_aliases(names, registrations, startup, &HashMap::new())
+    }
+
+    // Resolve conflicts before using a unique classic path as an artwork fallback.
+    fn resolve_with_aliases(
+        &self,
+        names: &[String],
+        registrations: &[(String, String)],
+        startup: impl Fn(&str) -> Result<Option<Vec<u16>>, ()>,
+        aliases: &HashMap<String, Option<String>>,
     ) -> Sources {
         names
             .iter()
@@ -1808,7 +1826,18 @@ impl RunningArtwork {
                 if let Some(active) = active {
                     source.merge_path(active.clone()?, &self.packages)?;
                 }
-                let mut registered = false;
+                let alias = aliases.get(&label);
+                if let Some(candidate) = alias {
+                    source.merge_path(
+                        candidate.as_ref()?.encode_utf16().chain([0]).collect(),
+                        &self.packages,
+                    )?;
+                }
+                let start = startup(name).ok()?;
+                if let Some(path) = &start {
+                    source.merge_path(path.clone(), &self.packages)?;
+                }
+                let mut registered = alias.is_some() || start.is_some();
                 for (label, id) in registrations {
                     if exact_label(label) != key && !label.eq_ignore_ascii_case(name) {
                         // A differently named registered executable can still
@@ -1842,15 +1871,20 @@ impl RunningArtwork {
                             return None;
                         }
                     } else if let Some(path) = registered_exe(id) {
+                        // An inactive second installation in AppsFolder cannot
+                        // displace a live image confirmed by both Run and the tray.
+                        if active.is_some() && alias.is_some() && start.is_some() {
+                            let file = id.to_lowercase();
+                            if file != source.exe()? && !self.live.values().any(|(_, p)| p == &file)
+                            {
+                                continue;
+                            }
+                        }
                         source.merge_path(path, &self.packages)?;
                     } else {
                         let item = app_item(&id.encode_utf16().chain([0]).collect::<Vec<_>>())?;
                         source.merge_item(item)?;
                     }
-                    registered = true;
-                }
-                if let Some(path) = startup(name).ok()? {
-                    source.merge_path(path, &self.packages)?;
                     registered = true;
                 }
                 // A cold Shell snapshot may still have a unique classic process.
@@ -2133,6 +2167,11 @@ fn installed_apps() -> Option<Vec<(String, String)>> {
                     shell_bstr(|out| unsafe { com!(item.raw(),9,(*mut *mut u16)->Hr,out) })?;
                 let identity =
                     shell_bstr(|out| unsafe { com!(item.raw(),11,(*mut *mut u16)->Hr,out) })?;
+                let identity = if identity.to_ascii_lowercase().ends_with(".exe") {
+                    aliases::normalize(&identity).unwrap_or(identity)
+                } else {
+                    identity
+                };
                 Some((label, identity))
             })
             .collect(),
@@ -2157,31 +2196,574 @@ fn associate(paths: &mut HashMap<String, Option<Vec<u16>>>, identity: String, pa
         .or_insert_with(|| Some(path.to_vec()));
 }
 
+// Local aliases are artwork evidence only. Never select a process for control,
+// launch a shortcut or read an icon from an unverified registry path.
+mod aliases {
+    use super::*;
+    use std::{
+        collections::HashSet,
+        path::{Path, PathBuf},
+        ptr::null,
+        sync::{Arc, Mutex},
+    };
+    use windows_sys::Win32::{
+        System::{Com::CLSIDFromString, Environment::ExpandEnvironmentStringsW, Registry::*},
+        UI::Shell::{
+            FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+            SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY,
+        },
+    };
+
+    #[derive(Default)]
+    struct Metadata {
+        tips: Vec<(String, String)>,
+        icons: Vec<(String, String)>,
+        folders: Vec<(String, String)>,
+        links: OnceLock<Vec<(String, PathBuf)>>,
+        resolved: Mutex<HashMap<PathBuf, Option<String>>>,
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn folder(id: &windows_sys::core::GUID) -> Option<String> {
+        let mut out = null_mut();
+        unsafe {
+            if SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut out) < 0
+                || out.is_null()
+            {
+                return None;
+            }
+            let mut n = 0;
+            while *out.add(n) != 0 {
+                n += 1;
+            }
+            let path = String::from_utf16(std::slice::from_raw_parts(out, n)).ok();
+            CoTaskMemFree(out.cast());
+            path
+        }
+    }
+
+    pub(super) fn normalize(value: &str) -> Option<String> {
+        let raw = value.trim();
+        let raw = raw
+            .rsplit_once(',')
+            .filter(|(_, suffix)| suffix.trim().parse::<i32>().is_ok())
+            .map_or(raw, |(file, _)| file)
+            .trim()
+            .trim_matches('"');
+        let mut path = raw
+            .strip_prefix(r"\??\")
+            .or_else(|| raw.strip_prefix(r"\\?\"))
+            .unwrap_or(raw)
+            .to_owned();
+        if path.starts_with('{') {
+            let (prefix, suffix) = path.split_once('\\')?;
+            if prefix.len() != 38
+                || !prefix.ends_with('}')
+                || !prefix[1..37]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'-')
+            {
+                return None;
+            }
+            let mut id = windows_sys::core::GUID::default();
+            if unsafe { CLSIDFromString(wide(prefix).as_ptr(), &mut id) } < 0 {
+                return None;
+            }
+            path = format!(r"{}\{}", folder(&id)?, suffix);
+        } else if path.contains('%') {
+            let mut buf = [0u16; 4096];
+            let len = unsafe {
+                ExpandEnvironmentStringsW(wide(&path).as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+            } as usize;
+            path = wide_text(buf.get(..len)?)?;
+        }
+        let path = path.to_lowercase();
+        (path.as_bytes().get(1..3) == Some(b":\\") && !path.contains('\0')).then_some(path)
+    }
+
+    fn children(hive: HKEY, sub: &str, mut visit: impl FnMut(&dyn Fn(&str) -> Option<String>)) {
+        let mut key = null_mut();
+        // SAFETY: subkey names and registry data use independent bounded buffers.
+        unsafe {
+            if RegOpenKeyExW(
+                hive,
+                wide(sub).as_ptr(),
+                0,
+                KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                &mut key,
+            ) != 0
+            {
+                return;
+            }
+            for i in 0..4096 {
+                let mut name = [0u16; 256];
+                let mut count = name.len() as u32;
+                if RegEnumKeyExW(
+                    key,
+                    i,
+                    name.as_mut_ptr(),
+                    &mut count,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                ) != 0
+                {
+                    break;
+                }
+                visit(&|field| {
+                    let mut buf = [0u16; 4096];
+                    let mut len = size_of_val(&buf) as u32;
+                    if super::RegGetValueW(
+                        key as isize,
+                        name.as_ptr(),
+                        wide(field).as_ptr(),
+                        6,
+                        null_mut(),
+                        buf.as_mut_ptr().cast(),
+                        &mut len,
+                    ) != 0
+                    {
+                        return None;
+                    }
+                    wide_text(buf.get(..len as usize / 2)?)
+                });
+            }
+            RegCloseKey(key);
+        }
+    }
+
+    fn shortcuts(dir: &Path, depth: usize, links: &mut Vec<(String, PathBuf)>) {
+        use std::os::windows::fs::MetadataExt;
+        if depth > 6 || links.len() >= 4096 {
+            return;
+        }
+        let Ok(entries) = dir.read_dir() else { return };
+        for entry in entries.flatten().take(4096) {
+            let Ok(info) = entry.metadata() else { continue };
+            if info.file_attributes() & 0x400 != 0 {
+                continue;
+            } // no reparse points
+            let path = entry.path();
+            if info.is_dir() {
+                shortcuts(&path, depth + 1, links)
+            } else if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+            {
+                if let Some(label) = path.file_stem().and_then(|s| s.to_str()) {
+                    links.push((exact_label(label), path));
+                }
+            }
+        }
+    }
+
+    fn link_target(path: &Path) -> Option<String> {
+        let _apt = Apartment::open().ok()?;
+        let clsid = guid(0x0002140100000000c000000000000046);
+        let iid = guid(0x000214f900000000c000000000000046);
+        let link =
+            shell_object(|out| unsafe { CoCreateInstance(&clsid, null_mut(), 1, &iid, out) })?;
+        let file = link.query(guid(0x0000010b00000000c000000000000046)).ok()?;
+        let mut buf = [0u16; 4096];
+        let name = wide(path.to_str()?);
+        // IPersistFile::Load(STGM_READ), IShellLinkW::GetPath(SLGP_RAWPATH).
+        // Do not call Resolve (which can search drives or display UI).
+        unsafe {
+            if com!(file.raw(),5,(*const u16,u32)->Hr,name.as_ptr(),0) < 0
+                || com!(link.raw(),3,(*mut u16,i32,Raw,u32)->Hr,buf.as_mut_ptr(),buf.len() as i32,null_mut(),4)
+                    != 0
+            {
+                return None;
+            }
+        }
+        normalize(&String::from_utf16(&buf[..buf.iter().position(|&v| v == 0)?]).ok()?)
+    }
+
+    fn metadata() -> Arc<Metadata> {
+        static CACHE: Mutex<Option<(Instant, Arc<Metadata>)>> = Mutex::new(None);
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, data)) = &*cache {
+            if at.elapsed() < Duration::from_secs(120) {
+                return data.clone();
+            }
+        }
+        let mut data = Metadata::default();
+        children(
+            HKEY_CURRENT_USER,
+            r"Control Panel\NotifyIconSettings",
+            |get| {
+                if let (Some(tip), Some(path)) = (
+                    get("InitialTooltip"),
+                    get("ExecutablePath").as_deref().and_then(normalize),
+                ) {
+                    let label = exact_label(super::super::tray::short_label(&tip));
+                    if !label.is_empty() {
+                        data.tips.push((label, path));
+                    }
+                }
+            },
+        );
+        for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for key in [
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ] {
+                children(hive, key, |get| {
+                    let Some(label) = get("DisplayName") else {
+                        return;
+                    };
+                    if let Some(path) = get("DisplayIcon")
+                        .as_deref()
+                        .and_then(normalize)
+                        .filter(|p| RunningArtwork::is_tray_executable(p))
+                    {
+                        data.icons.push((exact_label(&label), path));
+                    } else if let Some(path) = get("InstallLocation").as_deref().and_then(normalize)
+                    {
+                        data.folders.push((exact_label(&label), path));
+                    }
+                });
+            }
+        }
+        let data = Arc::new(data);
+        *cache = Some((Instant::now(), data.clone()));
+        data
+    }
+
+    fn link_index() -> Vec<(String, PathBuf)> {
+        let mut links = Vec::new();
+        for id in [
+            FOLDERID_Programs,
+            FOLDERID_CommonPrograms,
+            FOLDERID_Desktop,
+            FOLDERID_PublicDesktop,
+        ] {
+            if let Some(root) = folder(&id).and_then(|p| normalize(&p)) {
+                let drive = [root.as_bytes()[0] as u16, 58, 92, 0];
+                if unsafe { GetDriveTypeW(drive.as_ptr()) } == 3 {
+                    shortcuts(Path::new(&root), 0, &mut links)
+                }
+            }
+        }
+        links
+    }
+    type Matches = HashMap<String, Option<String>>;
+    fn add(result: &mut Matches, key: &str, path: &str) {
+        result
+            .entry(key.to_owned())
+            .and_modify(|old| {
+                if old.as_deref() != Some(path) {
+                    *old = None;
+                }
+            })
+            .or_insert_with(|| Some(path.to_owned()));
+    }
+
+    // Promote a helper only when its running parent is also the registered
+    // main icon and the helper lives in that installation's directory tree.
+    fn main_image<'a>(index: &'a RunningArtwork, data: &Metadata, file: &'a str) -> &'a str {
+        let mut parent = None;
+        for (id, _) in index.live.values().filter(|(_, path)| path == file) {
+            let Some((_, image)) = index.live.get(id) else {
+                return file;
+            };
+            if parent
+                .replace(image.as_str())
+                .is_some_and(|prior| prior != image)
+            {
+                return file;
+            }
+        }
+        if let Some(image) = parent {
+            if data.icons.iter().any(|(_, icon)| icon == image)
+                && Path::new(image).parent().is_some_and(|dir| {
+                    dir.components().count() > 2 && Path::new(file).starts_with(dir)
+                })
+            {
+                return image;
+            }
+        }
+        file
+    }
+
+    pub(super) fn matches(index: &RunningArtwork, names: &[String]) -> Matches {
+        let mut result = Matches::new();
+        let keys: HashSet<_> = names
+            .iter()
+            .map(|s| exact_label(s))
+            .filter(|k| !k.is_empty() && !is_nx_identity(k) && !tray_host(k))
+            .collect();
+        if keys.is_empty() {
+            return result;
+        }
+        let data = metadata();
+        let live: HashSet<_> = index.live.values().map(|(_, p)| p.as_str()).collect();
+        let mut missing = HashSet::new();
+        for key in &keys {
+            if let Some((_, file)) =
+                super::super::tray::provider(key).and_then(|id| index.live.get(&id))
+            {
+                add(&mut result, key, main_image(index, &data, file));
+            }
+            for (_, file) in data
+                .tips
+                .iter()
+                .filter(|(k, p)| k == key && live.contains(p.as_str()))
+            {
+                add(&mut result, key, main_image(index, &data, file));
+            }
+            if result.contains_key(key)
+                || index.paths.contains_key(&format!("tray-exe:{key}"))
+                || index.paths.contains_key(&format!("tray-product:{key}"))
+            {
+                continue;
+            }
+            for (_, file) in data
+                .icons
+                .iter()
+                .filter(|(k, p)| k == key && live.contains(p.as_str()))
+            {
+                add(&mut result, key, file);
+            }
+            for (_, dir) in data.folders.iter().filter(|(k, _)| k == key) {
+                for file in &live {
+                    if Path::new(file).parent() == Some(Path::new(dir)) {
+                        add(&mut result, key, file);
+                    }
+                }
+            }
+            for (_, path) in data
+                .links
+                .get_or_init(link_index)
+                .iter()
+                .filter(|(k, _)| k == key)
+            {
+                if let Ok(mut cache) = data.resolved.lock() {
+                    if let Some(file) = cache
+                        .entry(path.clone())
+                        .or_insert_with(|| link_target(path))
+                    {
+                        if live.contains(file.as_str()) {
+                            add(&mut result, key, file);
+                        }
+                    }
+                }
+            }
+            if !result.contains_key(key) {
+                missing.insert(key.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            super::super::tray::hidden_labels(|label, pid| {
+                let key = exact_label(label);
+                if missing.contains(key.as_str()) {
+                    if let Some((_, file)) = index.live.get(&pid) {
+                        add(&mut result, &key, main_image(index, &data, file));
+                    }
+                }
+            });
+        }
+        result
+    }
+
+    #[test]
+    fn second_install_requires_run_and_tray_agreement() {
+        let mut index = RunningArtwork::default();
+        let live = r"c:\active\widget.exe";
+        let other = r"d:\old\widget.exe";
+        index.live.insert(1, (0, live.into()));
+        index
+            .paths
+            .insert("tray-exe:widget".into(), Some(wide(live)));
+        let aliases = Matches::from([("widget".into(), Some(live.into()))]);
+        let resolve = |i: &RunningArtwork, run: Option<&str>| {
+            i.resolve_with_aliases(
+                &["Widget".into()],
+                &[("Widget".into(), other.into())],
+                |_| Ok(run.map(wide)),
+                &aliases,
+            )
+        };
+        assert!(resolve(&index, None).is_empty());
+        assert_eq!(resolve(&index, Some(live))["Widget"].exe().unwrap(), live);
+        assert!(resolve(&index, Some(other)).is_empty());
+        index.live.insert(2, (0, other.into()));
+        assert!(resolve(&index, Some(live)).is_empty());
+    }
+
+    #[test]
+    fn conflicting_live_paths_do_not_supply_aliases() {
+        let mut result = Matches::new();
+        add(&mut result, "示例", r"c:\one\example.exe");
+        add(&mut result, "示例", r"d:\two\example.exe");
+        add(&mut result, "示例", r"c:\one\example.exe");
+        assert_eq!(result["示例"], None);
+        assert_eq!(super::super::tray::short_label("示例\r\n最新"), "示例");
+        assert_eq!(
+            normalize(r"%SystemRoot%\app.exe").unwrap(),
+            format!(
+                r"{}\app.exe",
+                std::env::var("SystemRoot").unwrap().to_lowercase()
+            )
+        );
+    }
+
+    #[test]
+    fn helper_needs_matching_install_and_live_parent() {
+        let mut index = RunningArtwork::default();
+        let app = r"c:\suite\app.exe";
+        let helper = r"c:\suite\tools\helper.exe";
+        index.live.insert(1, (0, app.into()));
+        index.live.insert(2, (1, helper.into()));
+        let mut data = Metadata::default();
+        assert_eq!(main_image(&index, &data, helper), helper);
+        data.icons.push(("suite".into(), app.into()));
+        assert_eq!(main_image(&index, &data, helper), app);
+        index.live.insert(3, (0, helper.into()));
+        assert_eq!(main_image(&index, &data, helper), helper);
+        assert_eq!(
+            normalize(r#""\??\C:\Program Files\WindowsApps\Pkg\App.exe",-2"#).unwrap(),
+            r"c:\program files\windowsapps\pkg\app.exe"
+        );
+        assert!(normalize(r"\\server\share\app.exe").is_none());
+    }
+
+    #[test]
+    #[ignore = "read-only installed tray application probe"]
+    fn installed_tray_aliases() {
+        let cases = std::env::var("NX_TRAY_CASES").unwrap();
+        let pairs: Vec<_> = cases
+            .split(';')
+            .map(|v| v.split_once('|').unwrap())
+            .collect();
+        let names: Vec<String> = pairs.iter().map(|(n, _)| n.to_string()).collect();
+        let start = Instant::now();
+        let sources = RunningArtwork::tray_sources(&names);
+        eprintln!("cold source lookup {:?}", start.elapsed());
+        let first = metadata();
+        let listed = super::super::tray::names().unwrap();
+        eprintln!(
+            "live catalogue {} names, requested {:?}",
+            listed.len(),
+            names.iter().map(|n| listed.contains(n)).collect::<Vec<_>>()
+        );
+        let start = Instant::now();
+        assert_eq!(sources, RunningArtwork::tray_sources(&names));
+        eprintln!("warm source lookup {:?}", start.elapsed());
+        let start = Instant::now();
+        let ((initial, updates), bound) =
+            super::super::tray::with_sources(|| RunningArtwork::tray_upgrades(&names));
+        assert_eq!(sources, bound);
+        eprintln!("first batch {:?}", start.elapsed());
+        let hd = updates
+            .unwrap()
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &metadata()));
+        let start = Instant::now();
+        let (catalogue, late) = RunningArtwork::tray_upgrades(&listed);
+        eprintln!(
+            "full catalogue first batch {:?}, {} initial icons",
+            start.elapsed(),
+            catalogue.len()
+        );
+        let late = late.unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+        for name in names.iter().filter(|name| listed.contains(name)) {
+            assert!(
+                late[name].iter().any(|png| png[19] >= 64),
+                "missing catalogue HD for {name}"
+            );
+        }
+        for (name, path) in pairs {
+            let source = sources
+                .get(name)
+                .unwrap_or_else(|| panic!("missing source {name}"));
+            assert_eq!(source.exe().unwrap(), path.to_lowercase());
+            let art = source.high().unwrap();
+            assert!(art.edge() >= 64);
+            assert!(initial.contains_key(name), "missing first icon for {name}");
+            assert!(!generic_badge(&art.small));
+            let png = hd[name].iter().find(|p| p[19] >= 64).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(png[25], 6);
+            eprintln!(
+                "{name}: {} native {}px, first {}, HD {}px {} bytes",
+                source.exe().unwrap(),
+                art.edge(),
+                initial.contains_key(name),
+                png[19],
+                png.len()
+            );
+        }
+    }
+}
+
+// Catalogue and HD passes require fresh process and package membership. Keep
+// the multilingual PE names separately so they are not reread for every pass.
+fn version_labels(file: &str, path: &[u16]) -> Vec<String> {
+    type Cache = HashMap<String, (Instant, Vec<String>)>;
+    static CACHE: OnceLock<std::sync::Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(cache) = cache.lock() {
+        if let Some((until, names)) = cache.get(file) {
+            if *until > Instant::now() {
+                return names.clone();
+            }
+        }
+    }
+    let names = application_names(path).unwrap_or_default();
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= 1024 {
+            cache.retain(|_, (until, _)| *until > Instant::now())
+        }
+        if cache.len() < 1024 {
+            cache.insert(
+                file.to_owned(),
+                (Instant::now() + Duration::from_secs(30), names.clone()),
+            );
+        }
+    }
+    names
+}
+
 fn running_images(
     packages: &mut HashMap<String, Option<Vec<u16>>>,
+    live: &mut HashMap<u32, (u32, String)>,
 ) -> HashMap<String, Option<Vec<u16>>> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn K32EnumProcesses(pids: *mut u32, bytes: u32, needed: *mut u32) -> i32;
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
     }
     let mut paths = HashMap::new();
     let mut session = 0;
-    let mut processes = [0u32; 8192];
-    let mut written = 0;
-    if unsafe {
-        ProcessIdToSessionId(std::process::id(), &mut session) == 0
-            || K32EnumProcesses(
-                processes.as_mut_ptr(),
-                size_of_val(&processes) as u32,
-                &mut written,
-            ) == 0
-            || written as usize >= size_of_val(&processes)
-    } {
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
         return paths;
     }
+    // Retain the parent only for this same-session snapshot. Some applications
+    // delegate their notification area icon to a separate helper executable.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return paths;
+    }
+    let mut processes = Vec::new();
+    unsafe {
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snapshot, &mut entry);
+        while ok != 0 {
+            processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            ok = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
     let mut scanned = std::collections::HashSet::new();
-    for &pid in processes.iter().take(written as usize / size_of::<u32>()) {
+    for (pid, parent) in processes {
         let mut other = 0;
         if unsafe { ProcessIdToSessionId(pid, &mut other) } == 0 || other != session {
             continue;
@@ -2199,6 +2781,7 @@ fn running_images(
         if tray_host(stem) || is_nx_identity(&file) {
             continue;
         }
+        live.insert(pid, (parent, file.clone()));
         if let Some(id) = process_app_id(pid) {
             if let Some(item) = app_item(&id) {
                 associate(packages, file.clone(), &item);
@@ -2219,7 +2802,7 @@ fn running_images(
                 format!("tray-exe:{}", exact_label(stem)),
                 &canonical,
             );
-            for label in application_names(&path).unwrap_or_default() {
+            for label in version_labels(&file, &path) {
                 if !is_nx_identity(&label) {
                     associate(
                         &mut paths,

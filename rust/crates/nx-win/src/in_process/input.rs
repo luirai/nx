@@ -4,6 +4,13 @@ pub mod physical;
 
 use super::{scene::Rect, verify_window, WindowId, WindowScene};
 use std::io;
+use windows_sys::Win32::{
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
+    UI::{
+        Input::KeyboardAndMouse::GetActiveWindow,
+        WindowsAndMessaging::{BringWindowToTop, IsHungAppWindow, PeekMessageW, MSG, PM_NOREMOVE},
+    },
+};
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -263,7 +270,51 @@ pub fn check_restore(window: WindowId) -> io::Result<()> {
     can_raise(previous)
 }
 
-// The previous owner is diagnostic only. No input is sent to either queue.
+// Join the previous foreground queue only. Do not separately attach to the target.
+// No sleeps, synthetic keys, message pump or policy changes while joined.
+struct JoinedQueue(u32, u32);
+impl Drop for JoinedQueue {
+    fn drop(&mut self) {
+        unsafe {
+            AttachThreadInput(self.0, self.1, 0);
+        }
+    }
+}
+
+fn raise_from_queue(
+    previous: isize,
+    window: WindowId,
+    still_current: impl FnOnce() -> bool,
+) -> bool {
+    // SAFETY: PeekMessage creates a queue on a non-GUI worker. It can dispatch
+    // sent messages, so validate the request again after creating the queue.
+    unsafe {
+        let current = GetCurrentThreadId();
+        let owner = GetWindowThreadProcessId(previous, std::ptr::null_mut());
+        if owner == 0
+            || current == owner
+            || IsHungAppWindow(previous as _) != 0
+            || IsHungAppWindow(window.hwnd as _) != 0
+        {
+            return false;
+        }
+        PeekMessageW(&mut MSG::default(), std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        if !still_current() || AttachThreadInput(current, owner, 1) == 0 {
+            return false;
+        }
+        let _joined = JoinedQueue(current, owner);
+        if GetActiveWindow() as isize != previous || physical::blocked() {
+            return false;
+        }
+        // Activation alone can leave an overlapped window behind its cover.
+        BringWindowToTop(window.hwnd as _);
+        let now = foreground_owner();
+        now == window.hwnd
+            || (now == previous && !physical::blocked() && SetForegroundWindow(window.hwnd) != 0)
+    }
+}
+
+// One bounded operation per explicit claim. No input is sent to either queue.
 // Let the channel recheck actual focus on later ticks, even when Windows
 // returned zero during a restore. Never reissue the raise or wait under lock.
 fn request_focus(
@@ -306,16 +357,32 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
         return focus;
     }
     let previous = foreground_owner();
+    let class = recipient_class(previous);
+    let generation = physical::generation();
+    let preflight = || {
+        validate_target(window)?;
+        if super::Desktop::window_visibility(window)? != "ready" {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        can_raise(previous)
+    };
     request_focus(
-        recipient_class(previous),
+        class,
+        preflight,
         || {
-            validate_target(window)?;
-            if super::Desktop::window_visibility(window)? != "ready" {
-                return Err(io::ErrorKind::PermissionDenied.into());
+            if unsafe { SetForegroundWindow(window.hwnd) } != 0 {
+                return true;
             }
-            can_raise(previous)
+            // A zero return can also mean that hand-off is already underway.
+            class == "ordinary"
+                && foreground_owner() == previous
+                && raise_from_queue(previous, window, || {
+                    recipient_class(previous) == "ordinary"
+                        && preflight().is_ok()
+                        && physical::generation() == generation
+                        && foreground_owner() == previous
+                })
         },
-        || unsafe { SetForegroundWindow(window.hwnd) != 0 },
         || foreground(window).is_ok(),
     )
 }
@@ -770,6 +837,79 @@ fn send_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_queue_raises_covered_window_on_private_desktop() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindow, GW_HWNDPREV,
+                PM_REMOVE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            },
+        };
+        // Never switch the input desktop. Windows reports NULL foreground on
+        // inactive desktops, so check the real queue's active HWND and z-order.
+        unsafe {
+            let name: Vec<_> = format!("nx-raise-{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let desktop = CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x1ff, null()) as isize;
+            assert_ne!(desktop, 0);
+            let result = std::thread::spawn(move || {
+                assert_ne!(SetThreadDesktop(desktop as _), 0);
+                let make = || {
+                    let hwnd = CreateWindowExW(
+                        0,
+                        windows_sys::core::w!("STATIC"),
+                        null(),
+                        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                        10,
+                        10,
+                        320,
+                        240,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null(),
+                    );
+                    super::super::Desktop::identity(hwnd as isize).unwrap()
+                };
+                let mut target = make();
+                let mut cover = make();
+                for _ in 0..20 {
+                    assert_eq!(GetActiveWindow() as isize, cover.hwnd);
+                    let thread = std::thread::spawn(move || {
+                        assert_ne!(SetThreadDesktop(desktop as _), 0);
+                        assert!(GetActiveWindow().is_null());
+                        assert_eq!(SetForegroundWindow(target.hwnd), 0);
+                        raise_from_queue(cover.hwnd, target, || true);
+                        assert!(GetActiveWindow().is_null());
+                    });
+                    while !thread.is_finished() {
+                        let mut msg = MSG::default();
+                        if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            DispatchMessageW(&msg);
+                        }
+                        std::thread::yield_now();
+                    }
+                    thread.join().unwrap();
+                    assert_eq!(GetActiveWindow() as isize, target.hwnd);
+                    let mut above = GetWindow(cover.hwnd as _, GW_HWNDPREV);
+                    while !above.is_null() && above as isize != target.hwnd {
+                        above = GetWindow(above, GW_HWNDPREV);
+                    }
+                    assert_eq!(above as isize, target.hwnd);
+                    std::mem::swap(&mut target, &mut cover);
+                }
+                DestroyWindow(target.hwnd as _);
+                DestroyWindow(cover.hwnd as _);
+            })
+            .join();
+            CloseDesktop(desktop as _);
+            result.unwrap();
+        }
+    }
 
     #[test]
     fn uipi_ordinary_request_from_admin_is_single_and_never_injects() {
