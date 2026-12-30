@@ -1148,7 +1148,6 @@ fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread
                 Ok(())
             })
             .unwrap();
-        assert!(store.legacy_review(&next.cut).unwrap().1);
         assert!(store
             .reserve_attempt(
                 &next,
@@ -1160,7 +1159,6 @@ fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread
             .is_none());
         next.cut.target.epoch = "new-epoch".into();
         next.cut.host_item = Some(("different-item".into(), 20));
-        assert!(store.legacy_review(&next.cut).unwrap().1);
         assert!(store
             .reserve_attempt(
                 &next,
@@ -1181,61 +1179,6 @@ fn legacy_unresolved_blocks_cut_aliases_and_new_epochs_without_relying_on_thread
             .unwrap()
             .is_some());
     }
-}
-
-#[test]
-fn old_orca_claim_and_hidden_unresolved_row_remain_reviewable() {
-    let fixture = Fixture::new();
-    let mut store = fixture.open();
-    let observation = snapshot();
-    let mut old = Json::object([
-        ("thread_id", Json::from("older-provider-alias")),
-        ("turn_id", Json::from("older-turn-alias")),
-        ("failure_kind", Json::from("usage_limit")),
-        ("state", Json::from("failed")),
-        ("hidden", Json::Bool(true)),
-        ("unresolved", Json::Bool(true)),
-        (
-            "cut_key",
-            Json::Array(
-                [
-                    "fixture/profile",
-                    "same-session",
-                    "epoch-a",
-                    "failed-host-item",
-                ]
-                .into_iter()
-                .map(Json::from)
-                .collect(),
-            ),
-        ),
-    ]);
-    assert!(store.append(&mut old, AppendMode::Claim, 90.0).unwrap());
-    let claim = old.str_at("claim").unwrap().to_owned();
-    store
-        .transaction(90.0, |store| {
-            store
-                .data
-                .get_mut("work")
-                .unwrap()
-                .set("older-provider-alias", old);
-            Ok(())
-        })
-        .unwrap();
-    let mut restarted = fixture.open();
-    assert_eq!(
-        restarted.legacy_review(&observation.cut),
-        Some((Some(claim.as_str()), true))
-    );
-    assert!(restarted
-        .reserve_attempt(
-            &observation,
-            action(&observation, Strategy::SendMessage),
-            "runtime",
-            100.0
-        )
-        .unwrap()
-        .is_none());
 }
 
 #[test]

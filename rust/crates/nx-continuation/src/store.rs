@@ -1039,19 +1039,6 @@ impl ContinuationStore {
         }
     }
 
-    /// Includes legacy claims without a projected row and manually hidden rows.
-    pub fn legacy_review(&self, cut: &Cut) -> Option<(Option<&str>, bool)> {
-        let key = self.ledger.claimed_identity(&Self::cut_row(cut));
-        let claim = key.as_ref().and_then(|key| self.ledger.claims.get(key));
-        if claim.is_some_and(|claim| self.ledger.attempts.contains_key(claim)) {
-            return None;
-        }
-        let unresolved = self.review_rows().any(|row| {
-            row.bool_at("unresolved") == Some(true) && self.legacy_row_matches(row, cut)
-        });
-        (claim.is_some() || unresolved).then_some((claim.map(String::as_str), unresolved))
-    }
-
     fn legacy_row_matches(&self, row: &Json, cut: &Cut) -> bool {
         let target = &cut.target;
         let cut_key = cut.key();

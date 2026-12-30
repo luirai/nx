@@ -36,40 +36,27 @@ pub struct Lifecycle<C = PipeCapture> {
     queue: Option<FrameQueue>,
     pending: Option<Proof>,
     closed: bool,
-    external: bool,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
-        Self::new(
-            PipeCapture::default(),
-            |capture, proof, idr| {
-                #[cfg(all(windows, target_pointer_width = "64"))]
-                if let Some(native) = &mut capture.native {
-                    return native.frame(proof, idr).map(Some);
-                }
-                let _ = (capture, proof, idr);
-                Ok(None)
-            },
-            false,
-        )
-    }
-}
-
-impl Lifecycle<()> {
-    /// Capture and pacing are owned by the embedding host.
-    pub fn in_process() -> Self {
-        Self::new((), |_, _, _| Ok(None), true)
+        Self::new(PipeCapture::default(), |capture, proof, idr| {
+            #[cfg(all(windows, target_pointer_width = "64"))]
+            if let Some(native) = &mut capture.native {
+                return native.frame(proof, idr).map(Some);
+            }
+            let _ = (capture, proof, idr);
+            Ok(None)
+        })
     }
 }
 
 type CaptureFrame<C> = fn(&mut C, Proof, bool) -> io::Result<Option<(Frame, u64)>>;
 
 impl<C: Default> Lifecycle<C> {
-    fn new(capture: C, capture_frame: CaptureFrame<C>, external: bool) -> Self {
+    fn new(capture: C, capture_frame: CaptureFrame<C>) -> Self {
         Self {
             capture,
             capture_frame,
-            external,
             offered: None,
             caps: None,
             session: None,
@@ -77,33 +64,6 @@ impl<C: Default> Lifecycle<C> {
             pending: None,
             closed: false,
         }
-    }
-
-    /// Only the local external-capture host owns painted-scene validation.
-    pub fn accept_verified_paint(&mut self, input: nx_proto::Input, now: u64, paint: Proof) -> bool {
-        self.external && !self.closed && self.session.as_mut().is_some_and(|session|
-            session.accept_verified_paint(input, now, paint).is_ok())
-    }
-
-    pub fn pin_displayed(&mut self, proof: Proof) -> bool {
-        self.external
-            && !self.closed
-            && self
-                .session
-                .as_mut()
-                .is_some_and(|s| s.pin_displayed(proof))
-    }
-
-    pub fn record_external_frame(&mut self, frame: &Frame, now: u64) -> io::Result<()> {
-        if !self.external || frame.payload.len() > self.caps.ok_or_else(invalid)?.max_frame as usize
-        {
-            return Err(invalid());
-        }
-        self.session
-            .as_mut()
-            .ok_or_else(invalid)?
-            .record_frame(frame, now)
-            .map_err(|_| invalid())
     }
 
     pub fn epoch(&self) -> Option<u64> {
@@ -121,7 +81,7 @@ impl<C: Default> Lifecycle<C> {
         if let Some(mut session) = self.session.take() {
             session.revoke()
         }
-        *self = Self::new(C::default(), self.capture_frame, self.external);
+        *self = Self::new(C::default(), self.capture_frame);
         self.closed = true;
     }
     /// None terminates the connection. Rejected input gets no execution receipt.
@@ -188,9 +148,6 @@ impl<C: Default> Lifecycle<C> {
                     .rotate_target(e, target_rev, now)
                     .map_err(|_| invalid())?;
                 self.pending = None;
-                if self.external {
-                    return Ok(Some(msg));
-                }
                 self.queue = Some(FrameQueue::new(1, AGE));
                 1
             }
