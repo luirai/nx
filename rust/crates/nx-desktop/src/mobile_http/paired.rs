@@ -26,6 +26,8 @@ impl Session {
         Json::object([
             ("digest", Json::from(encode(digest))),
             ("device", Json::from(self.id.as_str())),
+            ("device_id", self.device_id.as_str().into()),
+            ("browser", self.browser.as_str().into()),
             ("name", Json::from(self.name.as_str())),
             (
                 "mode",
@@ -59,6 +61,18 @@ impl Session {
         let digest = decode(row.str_at("digest")?).ok()?.try_into().ok()?;
         let id = row.str_at("device")?;
         let name = row.str_at("name")?;
+        // A legacy grant is always its own device, including identical names.
+        let device_id = match row.get("device_id") {
+            None => id,
+            Some(value) => value.as_str()?,
+        };
+        let browser = row.str_at("browser").unwrap_or("");
+        if decode(device_id).ok()?.len() != 32
+            || browser.len() > 64
+            || browser.chars().any(char::is_control)
+        {
+            return None;
+        }
         let scope = row.str_at("scope")?;
         if decode(id).ok()?.len() != 32
             || name.is_empty()
@@ -118,6 +132,8 @@ impl Session {
             Self {
                 id: id.into(),
                 name: name.into(),
+                device_id: device_id.into(),
+                browser: browser.into(),
                 scope: scope.into(),
                 mode,
                 relay,
@@ -137,7 +153,201 @@ impl Session {
     }
 }
 
+impl Session {
+    fn active_path(&self) -> Option<(bool, &'static str, &'static str)> {
+        for lease in self
+            .channels
+            .get("control")
+            .into_iter()
+            .chain([&self.competing_control])
+            .filter_map(Weak::upgrade)
+            .filter(|l| l.live())
+        {
+            match lease
+                .direct_private
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                1 => return Some((true, "lan", "webrtc")),
+                2 => return Some((true, "private", "webrtc")),
+                _ => return Some((true, self.mode.route(), self.transport())),
+            }
+        }
+        self.connected()
+            .then(|| (false, self.mode.route(), self.transport()))
+    }
+    fn transport(&self) -> &'static str {
+        match self.mode {
+            Mode::Relay => "relay",
+            Mode::Proxy => "https",
+            _ => "http",
+        }
+    }
+}
+
 impl Mobile {
+    pub fn devices(&mut self, now: u64) -> Json {
+        self.expire(now);
+        let mut groups = BTreeMap::<&str, Vec<&Session>>::new();
+        for row in self.sessions.values() {
+            groups.entry(&row.device_id).or_default().push(row);
+        }
+        let rows = groups.into_iter().map(|(device_id, mut grants)| {
+            grants.sort_by_key(|r| (r.mode.route(), &r.id));
+            let mut bound = Vec::new();
+            let mut paths = Vec::new();
+            let mut primary = grants[0];
+            let mut active = None;
+            for row in grants {
+                let route = Json::from(row.mode.route());
+                if bound.last() != Some(&route) {
+                    bound.push(route.clone());
+                }
+                let path = row.active_path();
+                if (path.map(|p| p.0), row.seen)
+                    > (active.map(|p: (bool, &str, &str)| p.0), primary.seen)
+                {
+                    primary = row;
+                    active = path;
+                }
+                paths.push(Json::object([
+                    ("id", row.id.as_str().into()),
+                    ("route", route),
+                    ("browser", row.browser.as_str().into()),
+                    ("write", row.write.into()),
+                    ("ledger", row.ledger.into()),
+                    ("live", path.is_some().into()),
+                ]));
+            }
+            // Legacy scalar fields describe just the selected grant. Never combine privileges.
+            Json::object([
+                ("id", device_id.into()),
+                ("device_id", device_id.into()),
+                ("name", primary.name.as_str().into()),
+                ("mode", primary.mode.name().into()),
+                ("browser", primary.browser.as_str().into()),
+                ("write", primary.write.into()),
+                ("ledger", primary.ledger.into()),
+                ("live", active.is_some().into()),
+                ("retry", false.into()),
+                ("bound_routes", Json::Array(bound)),
+                ("grants", Json::Array(paths)),
+                (
+                    "active_grant",
+                    active.map_or(Json::Null, |_| primary.id.as_str().into()),
+                ),
+                ("active_route", active.map_or(Json::Null, |p| p.1.into())),
+                (
+                    "active_transport",
+                    active.map_or(Json::Null, |p| p.2.into()),
+                ),
+            ])
+        });
+        Json::Array(
+            rows.chain(self.pending_removals.values().cloned())
+                .collect(),
+        )
+    }
+
+    pub fn rename(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return false;
+        }
+        self.regroup(id, id, name)
+    }
+    pub(crate) fn merge(&mut self, source: &str, target: &str) -> bool {
+        if source == target {
+            return false;
+        }
+        let Some(name) = self
+            .sessions
+            .values()
+            .find(|r| r.device_id == target)
+            .map(|r| r.name.clone())
+        else {
+            return false;
+        };
+        self.regroup(source, target, &name)
+    }
+    fn regroup(&mut self, source: &str, target: &str, name: &str) -> bool {
+        let mut old = Vec::new();
+        for (key, row) in self
+            .sessions
+            .iter_mut()
+            .filter(|(_, r)| r.device_id == source)
+        {
+            old.push((*key, std::mem::replace(&mut row.name, name.into())));
+            row.device_id = target.into();
+        }
+        if old.is_empty() {
+            return false;
+        }
+        if self.save_devices() {
+            self.cancel_missing_target();
+            return true;
+        }
+        for (key, name) in old {
+            let row = self.sessions.get_mut(&key).unwrap();
+            row.name = name;
+            row.device_id = source.into();
+        }
+        false
+    }
+    pub(super) fn cancel_missing_target(&mut self) {
+        if self
+            .ticket
+            .as_ref()
+            .and_then(|t| t.target.as_ref())
+            .is_some_and(|id| !self.sessions.values().any(|r| &r.device_id == id))
+        {
+            self.cancel();
+        }
+    }
+    pub(crate) fn removal_pending(&self) -> bool {
+        !self.pending_removals.is_empty()
+    }
+    pub fn revoke(&mut self, id: &str) -> bool {
+        self.remove_grants(id, None)
+    }
+    pub(crate) fn remove_grants(&mut self, id: &str, grant: Option<&str>) -> bool {
+        if grant.is_none() && self.pending_removals.contains_key(id) {
+            return self.save_devices();
+        }
+        let matches = |row: &Session| row.device_id == id && grant.is_none_or(|key| key == row.id);
+        let Some(row) = self.sessions.values().find(|r| matches(r)) else {
+            return false;
+        };
+        let name = row.name.clone();
+        let mode = row.mode.name();
+        // Dropping just these grants revokes their leases. Keep unrelated sessions alive.
+        self.sessions.retain(|_, r| !matches(r));
+        self.cancel_missing_target();
+        self.uploads
+            .expire(0, |key| self.sessions.contains_key(key));
+        if let Ok(mut hub) = self.notice_hub.lock() {
+            hub.retain_devices(|owner| self.sessions.values().any(|s| s.id == owner && s.write));
+        }
+        if let Some(media) = &self.media {
+            media.revoke_expired();
+        }
+        if self.save_devices() {
+            return true;
+        }
+        // Do not revive withdrawn grants, even if disk persistence failed.
+        let retry = grant.map_or_else(|| id.to_owned(), |g| format!("retry-{g}"));
+        self.pending_removals.insert(
+            retry.clone(),
+            Json::object([
+                ("id", retry.into()),
+                ("name", name.into()),
+                ("mode", mode.into()),
+                ("live", false.into()),
+                ("retry", true.into()),
+            ]),
+        );
+        false
+    }
+
     #[cfg(windows)]
     pub fn load_devices(&mut self, dir: &Path, now: u64) -> io::Result<()> {
         self.load_grants(dir, now)
@@ -281,6 +491,126 @@ mod tests {
         }
     }
     #[test]
+    fn browser_precedence_and_model_fallback() {
+        for (ua, device, browser) in [
+            (
+                "Android HarmonyOS Chrome Safari HuaweiBrowser MicroMessenger",
+                "鸿蒙手机",
+                "微信",
+            ),
+            (
+                "Android Chrome HuaweiBrowser Safari",
+                "鸿蒙手机",
+                "华为浏览器",
+            ),
+            ("iPhone CriOS Safari EdgiOS/1", "iPhone", "Edge"),
+            ("iPad FxiOS Safari", "iPad", "Firefox"),
+            ("Windows Chrome Safari", "Windows", "Chrome"),
+            ("Macintosh Safari", "Mac", "Safari"),
+            ("Android \"Chromium\"\n\"Pixel 9\"", "Pixel 9", "Chrome"),
+            ("Android\n\"<b>\"", "Android", ""),
+        ] {
+            assert_eq!(client_label(ua), (device.into(), browser));
+        }
+    }
+
+    #[test]
+    fn explicit_grouping_never_shares_authority_and_active_transport_follows_control() {
+        let mut mobile = Mobile::new([1; 32]);
+        mobile.enabled = true;
+        let grant = |mobile: &mut Mobile,
+                     mode: Mode,
+                     scope: &str,
+                     target: &str,
+                     choose: &str,
+                     write: bool| {
+            let ticket = mobile
+                .issue(mode, scope, (mode == Mode::Relay).then(|| scope.into()), 10)
+                .unwrap();
+            if !target.is_empty() {
+                assert!(mobile.target_ticket(target));
+            }
+            let call = |m: &mut Mobile, data: &Json| {
+                m.pair(
+                    &Dispatch {
+                        mode,
+                        origin: scope,
+                        path: "/v2/pair",
+                        post: true,
+                        data,
+                        secret: None,
+                        csrf: None,
+                        peer: scope,
+                        ua: "Android Chrome",
+                    },
+                    10,
+                    None,
+                )
+            };
+            let pending = call(mobile, &Json::object([("ticket", ticket.into())]));
+            let poll = Json::parse_bytes(&pending.body).unwrap();
+            let request = poll.str_at("id").unwrap();
+            assert!(!mobile.decide_for(request, true, true, "missing", 10));
+            assert!(mobile.decide_for(request, true, write, choose, 10));
+            assert!(!mobile.decide(request, true, !write, 10));
+            let secret = call(mobile, &poll).secret.unwrap();
+            let id = mobile.sessions[&sha256(secret.as_bytes())].id.clone();
+            (id, secret)
+        };
+        let (phone, lan) = grant(&mut mobile, Mode::Wifi, "lan", "", "", false);
+        let (legacy, _) = grant(&mut mobile, Mode::Private, "private", "", "", true);
+        assert_eq!(mobile.devices(10).as_array().unwrap().len(), 2);
+        assert!(mobile.rename(&phone, "90pro"));
+        let (cloud, secret) = grant(&mut mobile, Mode::Relay, "slot", &phone, "", true);
+        let (extra, _) = grant(&mut mobile, Mode::Wifi, "other", "", &phone, false);
+        assert!(!mobile.remove_grants(&legacy, Some(&extra)));
+        assert!(mobile.merge(&legacy, &phone));
+        assert!(!mobile.merge(&legacy, &phone));
+        let control = mobile
+            .reserve_channel(Mode::Relay, "slot", &secret, "control", 11)
+            .unwrap();
+        let view = |mobile: &mut Mobile| {
+            let rows = mobile.devices(11);
+            let rows = rows.as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].clone()
+        };
+        let row = view(&mut mobile);
+        assert_eq!(row.str_at("name"), Some("90pro"));
+        assert_eq!(row.str_at("active_route"), Some("cloud"));
+        assert_eq!(
+            row.get("bound_routes").unwrap().as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(row.get("grants").unwrap().as_array().unwrap().len(), 4);
+        control.direct_lane(false);
+        assert_eq!(view(&mut mobile).str_at("active_route"), Some("lan"));
+        assert_eq!(view(&mut mobile).str_at("active_transport"), Some("webrtc"));
+        control.direct_lane(true);
+        assert_eq!(view(&mut mobile).str_at("active_route"), Some("private"));
+        let readonly = mobile
+            .reserve_channel(Mode::Wifi, "lan", &lan, "control", 11)
+            .unwrap();
+        assert!(!readonly.write);
+        assert!(mobile.remove_grants(&phone, Some(&cloud)));
+        assert!(!control.live() && readonly.live());
+        assert_eq!(view(&mut mobile).bool_at("write"), Some(false));
+        let row = mobile.sessions.values().find(|r| r.id == legacy).unwrap();
+        assert!(Session::restore(&row.document(&[0; 32])).is_none()); // Receipt digest must still match.
+        for (key, row) in &mobile.sessions {
+            let (_, restored) = Session::restore(&row.document(key)).unwrap();
+            assert_eq!(restored.device_id, phone);
+            assert_eq!(restored.write, row.write);
+            assert_eq!(restored.browser, "Chrome");
+        }
+        mobile.issue(Mode::Wifi, "lan", None, 12).unwrap();
+        assert!(mobile.target_ticket(&phone));
+        assert!(!mobile.target_ticket(&phone));
+        assert!(mobile.revoke(&phone));
+        assert!(!mobile.pairing() && !readonly.live() && mobile.sessions.is_empty());
+    }
+
+    #[test]
     fn pairing_replays_one_grant_across_tabs_delivery_loss_and_restore() {
         let origin = "http://127.0.0.1:8767";
         let mut mobile = Mobile::new([1; 32]);
@@ -364,6 +694,7 @@ mod tests {
         ]);
         let (_, row) = Session::restore(&legacy).unwrap();
         assert_eq!(row.id, token);
+        assert_eq!(row.device_id, token);
         assert!(row.receipt.is_none());
         assert!(!row.ledger);
         legacy.set("receipt", Json::Null);
@@ -398,6 +729,8 @@ mod tests {
             Session {
                 name: "test".into(),
                 id: "one".into(),
+                device_id: "one".into(),
+                browser: String::new(),
                 scope: origin.into(),
                 mode: Mode::Wifi,
                 relay: None,

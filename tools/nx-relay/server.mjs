@@ -324,6 +324,7 @@ function reply(res, status = 503, data = offline, type = 'text/plain', extra = {
     }),
     'Referrer-Policy': 'no-referrer',
     'Permissions-Policy': 'microphone=()',
+    'Accept-CH': 'Sec-CH-UA, Sec-CH-UA-Model',
     'X-Content-Type-Options': 'nosniff',
     'X-NX': '2',
     'Content-Security-Policy':
@@ -506,10 +507,12 @@ async function request(req, res) {
     hst.http++;
     hst.pool.requests++;
     res.once('close', () => finish(s));
-    // Android compatibility tokens can precede the platform marker by hundreds of bytes.
-    const ua = req.headers['user-agent'] || '';
-    const platform = /harmony|arkweb/i.test(ua) ? 'HarmonyOS' : /huawei/i.test(ua) ? 'Huawei' : ua.slice(0, 96);
-    record(hst.ws, 'http', s.id, p, path, cookie, box, platform);
+    // Keep the existing record shape. Forward only display markers, not a full UA.
+    const agent = (req.headers['user-agent'] || '') + ' ' + (req.headers['sec-ch-ua'] || '');
+    const labels = agent.match(/ipad|iphone|macintosh|mobile\/|mac os|harmony|arkweb|huaweibrowser|huawei browser|huawei|android|windows|micromessenger|wechat|edg(?:e|a|ios)?\/|microsoft edge|firefox|fxios|chrome|crios|chromium|safari/gi) || [];
+    const hints = [...new Set(labels.map(s => s.toLowerCase()))].join(' ');
+    const model = (req.headers['sec-ch-ua-model'] || '').slice(0, 64);
+    record(hst.ws, 'http', s.id, p, path, cookie, box, hints + '\n' + model);
   } catch (error) {
     if (error instanceof RateLimit) return reply(res, 429, offline, 'text/plain', { 'Retry-After': '1' });
     reply(res, 403, '');

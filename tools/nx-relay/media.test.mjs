@@ -283,7 +283,9 @@ test('ledger query crosses only a bound relay slot and preserves desktop authori
   const query=(id,method='POST',payload=body)=>new Promise((resolve,reject)=>{
     const req=request({host:'127.0.0.1',port,method,path:'/h/'+host+'/'+id+'/v2/ledger/query',
       headers:{Host:'fixture.invalid',Origin:origin,Cookie:'__Host-nx_'+host+'='+cookie,
-        'Content-Type':'application/octet-stream','Content-Length':payload.length,'User-Agent':'ArkWeb'}},res=>{
+        'Content-Type':'application/octet-stream','Content-Length':payload.length,'User-Agent':'Android ArkWeb/5.0 Unrelated/1.0',
+        'Sec-CH-UA':'"Chromium";v="134", "Huawei Browser";v="5"','Sec-CH-UA-Model':'"Mate 80"'}},res=>{
+      assert.equal(res.headers['accept-ch'], 'Sec-CH-UA, Sec-CH-UA-Model');
       const chunks=[];
       res.on('data',part=>chunks.push(part));
       res.on('end',()=>resolve({status:res.statusCode,body:Buffer.concat(chunks)}));
@@ -300,7 +302,7 @@ test('ledger query crosses only a bound relay slot and preserves desktop authori
     assert.ok(Array.isArray(record),'relay rejected ledger before desktop: '+record.status);
     const [op,id,...fields]=record;
     assert.equal(op,'http');
-    assert.deepEqual(fields,[slot,'v2/ledger/query',cookie,body.toString('base64url'),'HarmonyOS']);
+    assert.deepEqual(fields,[slot,'v2/ledger/query',cookie,body.toString('base64url'),'android arkweb chromium huawei browser\n"Mate 80"']);
     const answer=randomBytes(96);
     send('result',id,code,answer.toString('base64url'));
     assert.deepEqual(await response,{status:code,body:answer});

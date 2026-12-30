@@ -196,7 +196,7 @@ mod service_regressions {
             assert_eq!(host.set_auto_relay(enabled), Some(enabled));
             assert_eq!(host.set_notifications(enabled), Some(enabled));
             settings.set("notifications", enabled.into());
-            settings.set("trayConfigured", true.into());
+            settings.remove("tray");
             assert_eq!(
                 Json::parse_bytes(&fs::read(&path).unwrap()).unwrap(),
                 settings
@@ -219,7 +219,7 @@ mod service_regressions {
             "test-relay",
             Json::parse(r#"{"relay_url":"   "}"#).unwrap(),
         );
-        assert_eq!(empty.str_at("error"), Some("请先配置自建中继地址"));
+        assert_eq!(empty.str_at("error"), Some("请先配置中继地址"));
         assert_ne!(empty.str_at("error"), Some("unknown_remote_action"));
         let invalid = remote(
             &mut service,
@@ -692,8 +692,8 @@ fn pairing_prefers_platform_markers_over_android_compatibility() {
     for (ua, expected) in [
         ("Android 12 Huawei OpenHarmony", "鸿蒙手机"),
         ("Android HuaweiBrowser ArkWeb/4", "鸿蒙手机"),
-        ("Android HUAWEI", "华为手机"),
-        ("Android 14", "安卓手机"),
+        ("Android HUAWEI", "鸿蒙手机"),
+        ("Android 14", "Android"),
         ("unknown", "手机"),
     ] {
         let mut state = appliance();

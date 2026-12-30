@@ -421,6 +421,8 @@ mod tests {
                         relay: None,
                         saved_seen: 100,
                         id: secret.into(),
+                        device_id: secret.into(),
+                        browser: String::new(),
                         name: secret.into(),
                         mode: Mode::Wifi,
                         csrf: "csrf".into(),

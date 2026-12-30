@@ -36,6 +36,7 @@ pub(crate) struct ChannelLease {
     taken_over: AtomicBool,
     close_status: OnceLock<Json>,
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) direct_private: std::sync::atomic::AtomicU8,
     route: OnceLock<&'static str>,
     media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
@@ -48,6 +49,7 @@ impl ChannelLease {
             taken_over: AtomicBool::new(false),
             close_status: OnceLock::new(),
             wake: OnceLock::new(),
+            direct_private: Default::default(),
             route: OnceLock::new(),
             media_slot: Mutex::default(),
         }

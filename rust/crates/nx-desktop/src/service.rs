@@ -800,31 +800,17 @@ impl Service {
         self
     }
 
-    pub(crate) fn poll_uninstall(&mut self) -> std::io::Result<()> {
+    pub(crate) fn poll_uninstall(&mut self) -> std::io::Result<bool> {
         let (Some(store), Some(updates)) = (&self.store, &self.updates) else {
-            return Ok(());
+            return Ok(false);
         };
         if self.quitting
             || self.panel.holds(BlurReason::NativeDialog)
             || updates.borrow().executable.parent() != Some(store.root())
         {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(keep) = crate::uninstaller::requested_choice(
-            store.root(),
-            &self.panel,
-            crate::uninstaller::confirm,
-        )?
-        else {
-            return Ok(());
-        };
-        // Reuse the panel's operation guards, pause, two-phase handoff and shutdown.
-        let result = self.maintenance_action("uninstall_app", &[keep.into()]);
-        if result.bool_at("accepted") == Some(true) {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("uninstall not accepted"))
-        }
+        crate::uninstaller::take_request(store.root())
     }
 
     pub(crate) fn poll_updates(&self) {

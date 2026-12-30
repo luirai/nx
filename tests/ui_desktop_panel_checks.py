@@ -28,16 +28,20 @@ const remote = {
   preferred_mode:'relay',routes:{wifi:'ready',relay:'ready',tailscale:'unavailable'},
   pair:{mode:'relay',expiresAt:Date.now()/1000+120,url:'https://example.invalid/',qr:NX_DEMO_IMAGES['remote:relay']},
   pending:[{id:'DEMO12Ab3XQ9',ua:'鸿蒙手机',mode:'relay'}],
-  devices:[{id:'phone',name:'Mate 80 Pro',mode:'wifi',write:false,live:true},
-           {id:'pad',name:'iPad Air',mode:'relay',write:true,live:false}],
+  devices:[{id:'phone',name:'Mate 80 Pro',browser:'华为浏览器',mode:'wifi',write:false,live:true},
+           {id:'pad',name:'iPad Air',browser:'Safari',mode:'relay',write:true,live:false}],
   continuitySettings:{notifications:true,notificationApps:['ChatGPT','Orca'],
     tray:true,trayApps:['Orca']}
 };
 window.pywebview = {api:{
   get_data:async()=>({...await NXDemo.call('get_data',true),resume:seen?null:resume}),
+  quit:async()=>{window.quitRequested=true;return {ok:true};},
   mark_resume_seen:async()=>{seen=true;},
   get_resume_details:async()=>[{...resume,updated_at:Date.now()/1000,items}],
+  copy_text:async text=>{window.lastCopy=text;return {ok:true};},
+  redeem_relay_invite:async(url,code)=>{window.redeemed=[url,code];return structuredClone(remote);},
   remote_connection:async(action,data)=>{
+    if(action!=='status')window.lastRemote={action,data};
     if(action==='discover-tray')return {apps:['Orca','微信','Microsoft Teams','X','X'.repeat(32),'X'.repeat(96)]};
     if(action==='configure-continuity'){
       if(window.failSave)return {...remote,error:'无法保存远控设置'};
@@ -148,10 +152,10 @@ class PanelChecks(unittest.TestCase):
                   const [a,b]=buttons.map(e=>e.getBoundingClientRect());
                   return buttons.length===2 && a.top===b.top &&
                     buttons.every(e=>e.scrollWidth<=e.clientWidth) &&
-                    buttons[0].textContent==='拒绝' && buttons[1].textContent==='允许配对';
+                    buttons[0].textContent==='拒绝' && buttons[1].textContent==='批准为新设备';
                 }"""))
-                expect(p.locator('.remote-device').first).to_contain_text('只读账本')
-                expect(p.locator('.remote-device').last).to_contain_text('可远控')
+                expect(p.locator('.remote-device').first).to_contain_text('华为浏览器 · 局域网')
+                expect(p.locator('.remote-device').last).to_contain_text('Safari · 云中继')
                 expect(p.locator('.remote-time-left svg')).to_have_attribute('viewBox', '0 0 18 18')
                 self.assertEqual(p.locator('.remote-qr-card').bounding_box()['height'], 176)
                 devices = p.locator('.remote-device-list')
@@ -160,9 +164,9 @@ class PanelChecks(unittest.TestCase):
                 expect(p.locator('.remote-confirmation')).not_to_be_visible()
                 self.assertEqual(devices.bounding_box(), before)
             p.locator('[data-action=remote-preferences]').click()
-            expect(p.locator('[data-feature=tray]')).to_have_attribute('aria-checked','true')
+            expect(p.locator('[data-feature=tray]')).to_have_count(0)
             with self.subTest(theme=theme, issue='P1-9'):
-                self.assertTrue(p.locator('[data-action=remote-feature-toggle]').evaluate_all("""nodes=>
+                self.assertTrue(p.locator('.toggle-line .switch').evaluate_all("""nodes=>
                     nodes.length===2 && nodes.every(e=>e.matches('.switch[role=switch][aria-checked]')) &&
                     new Set(nodes.map(e=>e.getBoundingClientRect().right)).size===1"""))
             with self.subTest(theme=theme, issue='P1-6'):
@@ -170,10 +174,120 @@ class PanelChecks(unittest.TestCase):
                 p.locator('[data-action=remote-overview]').click()
                 power = p.locator('.sheet-head [data-action=remote-toggle]')
                 power.click()
-                expect(p.locator('.panel-confirm [value=cancel]')).to_be_focused()
+                expect(p.locator('.inline-confirm [data-action=remote-cancel]')).to_be_focused()
                 p.keyboard.press('Escape')
                 expect(power).to_be_focused()
-                expect(p.locator('.panel-confirm')).not_to_be_visible()
+                expect(p.locator('.inline-confirm')).not_to_be_visible()
+
+    def test_grouped_routes_and_cloud(self):
+        for offset, theme in enumerate(('dark','light')):
+            p = self.start(theme)
+            p.set_viewport_size({'width': 352, 'height': 546})
+            p.set_default_timeout(5000)
+            p.evaluate("""()=>{
+                remote.pending=[];
+                remote.pair.url='https://example.invalid/#pair=demo&k=demo';
+                remote.relay_url='https://relay.example.com';
+                remote.default_relay=remote.using_default=true;
+                remote.registration='{"fixture":"registration"}';
+                Object.assign(remote.devices[0],{name:'90pro',mode:'relay',bound_routes:['cloud','lan'],
+                  active_route:'lan',active_transport:'webrtc',grants:[
+                    {id:'first',browser:'华为浏览器',route:'cloud',write:true},
+                    {id:'second',browser:'Chrome',route:'lan',write:false,ledger:true}]});
+                Object.assign(remote.devices[1],{name:'iPhone',bound_routes:['cloud']});
+            }""")
+            def click(action):
+                p.locator('[data-action="'+action+'"]').first.click()
+
+            def shot(index, name):
+                if not getattr(self, 'redesign', None):
+                    return
+                p.mouse.move(0, 0)
+                p.wait_for_timeout(350)
+                assert p.locator('.sheet-body').evaluate('n=>n.scrollWidth<=n.clientWidth')
+                p.screenshot(path=self.redesign / f'{index+offset:02}-{name}-{theme}.png')
+
+            p.locator('.status-dismiss').click()
+            click('remote')
+            expect(p.locator('.remote-identity strong').first).to_have_text('90pro')
+            expect(p.locator('.remote-identity small').first).to_have_text('华为浏览器 · 云中继、局域网当前局域网直连')
+            p.locator('[data-action=remote-revoke]').last.click()
+            shot(1,'remote-devices')
+            click('remote-cancel')
+            click('remote-manage')
+            click('remote-ask-unbind')
+            click('remote-unbind')
+            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'phone','grantId':'first'})
+            click('remote-ask-merge')
+            click('remote-merge')
+            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'phone','sourceId':'pad'})
+            p.locator('[data-action=remote-manage]').last.click()
+            p.locator('[data-action=remote-add-route][data-value=wifi]').click()
+            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'pad','mode':'wifi'})
+            p.evaluate("remote.pending=[{id:'directed',mode:'wifi',ua:'Android',device_id:'pad'}]")
+            expect(p.locator('.remote-confirmation')).to_contain_text('添加至「iPhone」')
+            expect(p.locator('.remote-targets')).to_have_count(0)
+            click('remote-allow')
+            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'pad','id':'directed'})
+            p.evaluate("remote.pending=[]")
+            click('remote-untarget')
+            p.evaluate("remote.pending=[{id:'request',mode:'wifi',ua:'Android'}]")
+            p.locator('.remote-targets button').first.click()
+            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'phone','id':'request'})
+            p.evaluate('remote.pending=[]')
+            click('remote-preferences')
+            expect(p.locator('.connection-lane')).to_have_count(3)
+            p.locator('.status-notification').wait_for(state='hidden',timeout=6500)
+            shot(3,'remote-settings')
+            click('connection-relay')
+            expect(p.locator('[data-connection=url]')).to_have_value('https://relay.example.com')
+            p.locator('[data-value=disclosure]').click()
+            p.set_viewport_size({'width':352,'height':770})
+            shot(5,'cloud-relay')
+            p.locator('[data-value=prompt]').click()
+            prompt=p.evaluate('lastCopy')
+            for keyword in ('{"fixture":"registration"}','/v2/invite/redeem','X-NX-Client-IP',
+                            'SIGHUP','invite.mjs','/healthz','tools/nx-relay/install.sh'):
+                self.assertIn(keyword,prompt)
+            for block in p.locator('.relay-command').all():
+                block.locator('button').click()
+                self.assertEqual(p.evaluate('lastCopy'),block.locator('code').inner_text())
+                expect(block.locator('.control-feedback')).to_contain_text('已复制')
+            p.locator('[data-value=reset]').click()
+            expect(p.locator('.inline-confirm')).to_contain_text('确认清除')
+            p.locator('[data-value=cancel]').click()
+            p.fill('[data-connection=url]','https://other.example.com')
+            p.fill('#connection-code','EXAMPLE')
+            p.locator('[data-value=redeem]').click()
+            expect(p.locator('.inline-confirm')).to_contain_text('确认替换')
+            self.assertFalse(p.evaluate('!!window.redeemed'))
+            click('back')
+            expect(p.locator('.connection-lanes')).to_be_visible()
+            expect(p.locator('dialog')).to_have_count(0)
+            click('connection-relay')
+            p.fill('[data-connection=url]','https://other.example.com')
+            p.fill('#connection-code','EXAMPLE')
+            p.locator('[data-value=redeem]').click()
+            p.locator('[data-value=confirm]').click()
+            expect(p.locator('.connection-lanes')).to_be_visible()
+            self.assertEqual(p.evaluate('window.redeemed'),['https://other.example.com','EXAMPLE'])
+            p.set_viewport_size({'width':352,'height':546})
+            click('remote-overview')
+            click('remote-rename')
+            p.fill('#remote-name','90pro')
+            click('remote-save')
+            expect(p.locator('.status-notification')).to_be_visible()
+            self.assertEqual(p.locator('.status-notification').evaluate('n=>getComputedStyle(n).borderRadius'),'16px')
+            shot(7,'toast-radius')
+            p.evaluate("remote.sharing={id:'second',name:'phone',window:'Orca',control:true};nxOpenExit()")
+            expect(p.locator('.remote-device[data-sharing]')).to_contain_text('当前局域网直连')
+            expect(p.locator('.remote-device[data-sharing]')).to_contain_text('正在操控 Orca')
+            expect(p.locator('.remote-device')).to_have_count(2)
+            click('remote-cancel')
+            self.assertFalse(p.evaluate('!!window.quitRequested'))
+            p.evaluate('nxOpenExit()')
+            click('remote-exit')
+            self.assertTrue(p.evaluate('window.quitRequested'))
 
     def test_notification_app_scroll(self):
         from io import BytesIO
@@ -309,7 +423,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--browser', required=True, type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--redesign', type=Path)
     args = parser.parse_args()
+    PanelChecks.redesign = args.redesign
+    if args.redesign:
+        args.redesign.mkdir(parents=True, exist_ok=True)
     PanelChecks.output = args.output
     PanelChecks.html = panel()
     with browser_session(args.browser) as browser:

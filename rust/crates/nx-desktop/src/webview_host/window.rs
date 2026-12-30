@@ -151,6 +151,7 @@ enum Action {
     Open,
     Close,
     Stop,
+    ConfirmExit,
     Readd,
     Blur(u64),
     Restyle(bool),
@@ -227,20 +228,26 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     0
 }
 
-fn allow_exit(connected: &dyn Fn() -> bool, confirm: impl FnOnce() -> bool) -> bool {
-    !connected() || confirm()
+fn confirm_remote_exit(action: Option<Action>, connected: &dyn Fn() -> bool) -> Option<Action> {
+    match action {
+        Some(Stop) if connected() => Some(ConfirmExit),
+        other => other,
+    }
 }
 
 #[test]
-fn remote_exit_requires_explicit_consent_only_when_connected() {
+fn tray_exit_rechecks_remote_after_menu_closes() {
     use std::sync::atomic::Ordering;
     let shared = super::Shared::default();
     let connected = || shared.connected.load(Ordering::Acquire);
-    assert!(allow_exit(&connected, || panic!("idle exit prompted")));
-    // TrackPopupMenu may pump messages while the worker accepts a connection.
+    assert_eq!(confirm_remote_exit(Some(Stop), &connected), Some(Stop));
     shared.connected.store(true, Ordering::Release);
-    assert!(!allow_exit(&connected, || false));
-    assert!(allow_exit(&connected, || true));
+    assert_eq!(
+        confirm_remote_exit(Some(Stop), &connected),
+        Some(ConfirmExit)
+    );
+    assert_eq!(confirm_remote_exit(Some(Close), &connected), Some(Close));
+    assert_eq!(confirm_remote_exit(None, &connected), None);
 }
 
 #[test]
@@ -311,6 +318,7 @@ pub(super) struct Window {
     pub rect: Option<shell::Rect>,
     pub dpi: u32,
     pub focus_requested: bool,
+    pub(super) exit_requested: bool,
     pub restyle: bool,
     edges: super::corners::Edges,
     _network_changes: Option<crate::service::NetworkChanges>,
@@ -383,6 +391,7 @@ impl Window {
                 rect: None,
                 dpi: 0,
                 focus_requested: false,
+                exit_requested: false,
                 restyle: false,
                 edges: Default::default(),
                 _network_changes: (!cfg!(test)).then(crate::service::NetworkChanges::register),
@@ -593,28 +602,13 @@ impl Window {
                 None
             })
         });
-        if action == Some(Stop)
-            && allow_exit(connected, || {
-                let Some(_blur) = self.focus.panel.native_dialog() else {
-                    return false;
-                };
-                // MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND. Only IDYES exits.
-                unsafe {
-                    MessageBoxW(
-                        self.hwnd,
-                        wide("手机正在连接，退出将断开远控。确认退出 nx？").as_ptr(),
-                        wide("退出 nx").as_ptr(),
-                        0x10104,
-                    ) == 6
-                }
-            })
-            && guard_exit(Stop, &self.focus.panel).is_some()
-            && self.focus.panel.begin_exit()
-        {
-            return false;
-        }
         let now = shell::observation_now_ms();
-        match action {
+        match confirm_remote_exit(action, connected) {
+            Some(ConfirmExit) => {
+                self.show();
+                self.exit_requested = true;
+            }
+            Some(Stop) if self.focus.panel.begin_exit() => return false,
             Some(Open) => self.show(),
             Some(Toggle(_)) if self.visible() => self.hide(),
             Some(Toggle(point)) => {

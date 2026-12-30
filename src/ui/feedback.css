@@ -3,7 +3,7 @@
   width:100%; height:var(--status-height); min-height:var(--status-height); flex:0 0 var(--status-height);
   display: flex; align-items: center; gap: 8px; margin: 0;
   padding: 7px 10px; border: var(--surface-stroke);
-  border-radius: var(--radius-control); background: var(--surface); color: var(--muted);
+  border-radius: var(--radius-status); background: var(--surface); color: var(--muted);
   text-align: left; font-size:var(--font-control); font-weight:inherit; line-height: 20px;
 }
 .status-bar > .icon { width: 16px; height: 16px; }
@@ -17,8 +17,9 @@
   z-index:12; pointer-events:none;
 }
 .sheet:has(.login-browser-menu:not([inert])) > .status-dock { visibility:hidden; }
-.status-notification { --status-radius:calc(var(--status-height) * var(--control-radius-ratio));
-  position:relative; height:auto; border-radius:var(--detail-row-radius,var(--status-radius));
+.status-notification {
+  position:relative; height:auto; border-radius:var(--radius-status);
+  corner-shape:round;
   pointer-events:auto; }
 .status-notification > .status-bar { height:auto; min-height:calc(var(--status-height) - 2px); padding:6px 42px 6px 12px; border-radius:inherit; border:0; background:transparent; }
 .status-notification:has(> .refresh-result) { height:auto; }

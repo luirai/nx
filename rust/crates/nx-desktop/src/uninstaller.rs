@@ -11,9 +11,6 @@ use std::fs;
 use std::io::{ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
-pub const CONFIRM_PROMPT: &str =
-    "卸载 nx？\n\n是：保留账号与数据。\n否：删除此设备保存的账号与数据。\n取消：返回。";
-
 pub trait UninstallFiles {
     fn validate_tree(&self, path: &Path) -> Result<()>;
     fn remove_tree(&self, path: &Path) -> Result<()>;
@@ -200,101 +197,33 @@ pub fn apply_committed(
     Ok(())
 }
 
-pub(crate) fn requested_choice(
-    root: &Path,
-    leases: &crate::panel_focus::BlurLeases,
-    ask: impl FnOnce() -> Result<Option<bool>>,
-) -> Result<Option<bool>> {
+// An external marker can open the panel once. It cannot authorize removal.
+pub(crate) fn take_request(root: &Path) -> Result<bool> {
     let path = root.join("_data").join(crate::lifecycle::UNINSTALL_REQUEST);
-    // A marker can only ask for a prompt. It never specifies the choice.
     if !path.is_file() || !updater::read(&path, 2).is_ok_and(|b| b == b"{}") {
-        return Ok(None);
+        return Ok(false);
     }
-    let Some(_dialog) = leases.native_dialog() else {
-        return Ok(None);
-    };
-    fs::remove_file(path)?; // Consume once, even on cancellation.
-
-    ask()
+    fs::remove_file(path)?;
+    Ok(true)
 }
 
-pub fn confirm_and_prepare(exe: &Path, root: &Path) -> Result<()> {
-    let exe = install_image(exe)?;
-    if exe.parent() != Some(safe(root)?.as_path()) {
+pub fn validate_launch(exe: &Path, root: &Path) -> Result<()> {
+    if install_image(exe)?.parent() != Some(safe(root)?.as_path()) {
         return Err(err("uninstall root does not match executable"));
     }
-    match confirm()? {
-        Some(keep) => prepare(&exe, keep, || Ok(())),
-        None => Ok(()),
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn confirm() -> Result<Option<bool>> {
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(
-            window: *mut std::ffi::c_void,
-            text: *const u16,
-            caption: *const u16,
-            flags: u32,
-        ) -> i32;
-    }
-    let caption: Vec<u16> = "nx".encode_utf16().chain([0]).collect();
-    let prompt: Vec<u16> = CONFIRM_PROMPT.encode_utf16().chain([0]).collect();
-    // SAFETY: Both strings are NUL-terminated UTF-16 buffers that live through
-    // the call. A null window requests an unowned message box.
-    match unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            prompt.as_ptr(),
-            caption.as_ptr(),
-            0x0233,
-        )
-    } {
-        6 => Ok(Some(true)),
-        7 => Ok(Some(false)),
-        2 => Ok(None),
-        _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn confirm() -> Result<Option<bool>> {
-    Err(err("Windows uninstall confirmation unavailable"))
+    Ok(())
 }
 
 #[test]
 fn running_uninstall_asks_once_and_never_infers_consent_from_disk() {
-    use crate::{
-        lifecycle,
-        panel_focus::{BlurLeases, BlurReason},
-    };
+    use crate::lifecycle;
     let root = std::env::temp_dir().join(updater::random_token().unwrap());
     fs::create_dir_all(root.join("_data")).unwrap();
     let marker = root.join("_data").join(lifecycle::UNINSTALL_REQUEST);
-    let leases = BlurLeases::default();
-    for choice in [None, Some(true), Some(false)] {
-        assert!(lifecycle::write_uninstall_request(&root).unwrap());
-        assert_eq!(
-            requested_choice(&root, &leases, || {
-                assert!(!marker.exists());
-                assert!(leases.holds(BlurReason::NativeDialog));
-                Ok(choice)
-            })
-            .unwrap(),
-            choice
-        );
-        assert!(!leases.suppressed());
-        assert_eq!(
-            requested_choice(&root, &leases, || panic!("duplicate prompt")).unwrap(),
-            None
-        );
-    }
+    assert!(lifecycle::write_uninstall_request(&root).unwrap());
+    assert!(take_request(&root).unwrap());
+    assert!(!take_request(&root).unwrap());
     fs::write(&marker, br#"{"keep":false}"#).unwrap();
-    assert_eq!(
-        requested_choice(&root, &leases, || panic!("invalid request")).unwrap(),
-        None
-    );
+    assert!(!take_request(&root).unwrap());
     fs::remove_dir_all(root).unwrap();
 }

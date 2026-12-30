@@ -89,8 +89,8 @@ add(G,'usage-identity-changed','个人用量 · 身份变化',route='usage',scen
 
 G='06 · 设置与参与账号'
 add(G,'settings','设置 · 三个一级分组',route='settings')
-add(G,'settings-connection','设置 · 连接设置',route='connection')
-add(G,'settings-connection-relay','连接设置 · 云中继',route='connection-relay')
+add(G,'settings-connection','设置 · 远控设置',route='connection')
+add(G,'settings-connection-relay','远控设置 · 云中继',route='connection-relay')
 add(G,'settings-relay-deployment','云中继 · 展开部署说明',route='connection-relay',
     steps=[selector('[data-value="disclosure"]')])
 add(G,'settings-private-auto','私网 · 自动直连',route='connection-private')

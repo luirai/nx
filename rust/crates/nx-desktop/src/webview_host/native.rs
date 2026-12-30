@@ -570,6 +570,9 @@ impl Panel {
             self.bounds()?;
         }
         self.notify_visibility(visible)?;
+        if std::mem::take(&mut self.window.exit_requested) && visible && self.ready {
+            self.script("window.nxOpenExit()")?;
+        }
         if visible
             && self.clear_pending.is_none()
             && std::mem::take(&mut self.window.focus_requested)

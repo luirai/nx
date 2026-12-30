@@ -11,7 +11,6 @@ use std::{
 pub(crate) struct Settings {
     pub(crate) notifications: bool,
     pub(crate) notification_apps: Vec<String>,
-    tray: bool,
     tray_apps: Vec<String>,
 }
 
@@ -20,7 +19,6 @@ impl Default for Settings {
         Self {
             notifications: false,
             notification_apps: vec!["ChatGPT".into(), "Orca".into()],
-            tray: true,
             tray_apps: vec![],
         }
     }
@@ -57,9 +55,6 @@ impl Settings {
         Some(Self {
             notifications: value.bool_at("notifications")?,
             notification_apps: names(value, "notificationApps")?,
-            tray: value.bool_at("tray")?
-                || (value.get("trayConfigured").is_none()
-                    && value.get("trayApps")?.as_array()?.is_empty()),
             tray_apps: names(value, "trayApps")?,
         })
     }
@@ -84,8 +79,6 @@ impl Settings {
                         .collect(),
                 ),
             ),
-            ("tray", self.tray.into()),
-            ("trayConfigured", true.into()),
             (
                 "trayApps",
                 Json::Array(self.tray_apps.iter().map(|s| s.as_str().into()).collect()),
@@ -319,9 +312,6 @@ impl Continuity {
         backend: &dyn MediaBackend,
         shown: Option<&[WindowId]>,
     ) -> Vec<Json> {
-        if !self.settings().tray {
-            return vec![];
-        }
         #[cfg(windows)]
         let identities: Vec<_> = shown
             .unwrap_or_default()
@@ -343,9 +333,6 @@ impl Continuity {
         shown: &[CatalogueIdentity],
         upgrades: &mut Option<std::sync::mpsc::Receiver<TrayImages>>,
     ) -> Vec<Json> {
-        if !self.settings().tray {
-            return vec![];
-        }
         let names = interactive_tray_names(backend.tray_names());
         #[cfg(windows)]
         let ((mut icons, pending), sources) =
@@ -421,9 +408,8 @@ impl Continuity {
         id: &str,
         active: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Json {
-        let permitted = |settings: &Settings| settings.tray;
         let result = (|| {
-            if !active() || !permitted(&self.settings()) {
+            if !active() {
                 return Err("not_allowed");
             }
             let name = interactive_tray_names(backend.tray_names())
@@ -433,7 +419,7 @@ impl Continuity {
             let before = backend.windows().map_err(|_| "tray_unavailable")?;
             let known = details(backend, &before);
             if let Some(window) = locate(&name, &known) {
-                if !active() || !permitted(&self.settings()) {
+                if !active() {
                     return Err("not_allowed");
                 }
                 match backend.target_visibility(window) {
@@ -450,17 +436,13 @@ impl Continuity {
             if known.iter().any(|(_, label)| key(label) == key(&name)) {
                 return Err("tray_unavailable");
             }
-            let continuity = self.clone();
             let active = Arc::new(active);
             let live = active.clone();
             backend
-                .invoke_tray(
-                    name.clone(),
-                    Box::new(move || live() && continuity.settings().tray),
-                )
+                .invoke_tray(name.clone(), Box::new(move || live()))
                 .map_err(|_| "tray_unavailable")?;
             let deadline = Instant::now() + Duration::from_millis(1400);
-            while active() && permitted(&self.settings()) && Instant::now() < deadline {
+            while active() && Instant::now() < deadline {
                 let after = backend.windows().unwrap_or_default();
                 let fresh: Vec<_> = after
                     .into_iter()
@@ -790,7 +772,7 @@ impl WebInbox {
         let row = slot.as_ref()?.ready.lock().ok()?.pop_front()?;
         let app = row.app(&settings.notification_apps)?;
         let details = details(backend, &backend.windows().unwrap_or_default());
-        let tray = if settings.tray && locate(app, &details).is_none() {
+        let tray = if locate(app, &details).is_none() {
             runtime.tray_catalogue(backend)
         } else {
             vec![]
@@ -873,7 +855,7 @@ mod tests {
     fn whitelist_round_trips_and_rejects_bad_names() {
         let mut settings = Settings::default().json();
         let loaded = Settings::parse(&settings).unwrap();
-        assert!(!loaded.notifications && loaded.tray);
+        assert!(!loaded.notifications);
         assert_eq!(loaded.notification_apps, ["ChatGPT", "Orca"]);
         for enabled in [false, true] {
             settings.set("elevated", enabled.into());
@@ -918,32 +900,26 @@ mod tests {
     }
 
     #[test]
-    fn tray_merges_sources_and_respects_explicit_disable() {
+    fn tray_ignores_legacy_toggle_but_requires_live_control() {
         let runtime = Arc::new(Continuity::default());
         let mut legacy = Settings::default().json();
         legacy.set("tray", false.into());
-        assert!(!Settings::parse(&legacy).unwrap().tray);
-        legacy.remove("trayConfigured");
-        assert!(Settings::parse(&legacy).unwrap().tray);
-        runtime.replace(Settings {
-            tray: false,
-            ..Settings::default()
-        });
+        legacy.set("trayConfigured", true.into());
+        runtime.replace(Settings::parse(&legacy).unwrap());
         let tray = Tray::default();
-        assert!(runtime.tray_catalogue(&tray).is_empty());
+        assert_eq!(runtime.tray_catalogue(&tray).len(), 2);
         let id = tray_id("FlClash").unwrap();
         let msg = Json::object([("requestId", "hm:9".into())]);
-        let denied = runtime.wake_request(&tray, &id, &msg, || true).unwrap();
+        let denied = runtime.wake_request(&tray, &id, &msg, || false).unwrap();
         assert_eq!(denied.str_at("requestId"), Some("hm:9"));
         assert!(runtime
-            .wake_request(&tray, &id, &Json::Null, || true)
+            .wake_request(&tray, &id, &Json::Null, || false)
             .unwrap()
             .get("requestId")
             .is_none());
         assert_eq!(denied.str_at("type"), Some("trayWakeResult"));
         assert_eq!(denied.str_at("reason"), Some("not_allowed"));
         runtime.replace(Settings {
-            tray: true,
             tray_apps: vec!["flclash".into()],
             ..Settings::default()
         });

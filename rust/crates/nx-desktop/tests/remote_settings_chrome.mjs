@@ -29,7 +29,7 @@ function page(theme) {
       const state = {
         enabled: false, devices: [], desktop: 'connected', reason: 'ready',
         continuitySettings: {notifications: false, notificationApps: ['ChatGPT', 'Orca'],
-          tray: false, trayApps: []}
+          trayApps: []}
       };
       const ctx = {
         active: () => true,
@@ -38,6 +38,7 @@ function page(theme) {
         api: async (method, action, data) => {
           if (method !== 'remote_connection') throw Error(method);
           if (action === 'discover-tray') return {apps: ['FlClash', '<App>', '华为云盘']};
+          if (action === 'auto-path') state.auto_path=data.enabled;
           if (action === 'configure-continuity') state.continuitySettings = data;
           return structuredClone(state);
         }
@@ -59,8 +60,9 @@ function page(theme) {
       check(state.continuitySettings.notificationApps.includes('FlClash'), 'adds discovered app');
       await act('[data-email=Orca]');
       check(!state.continuitySettings.notificationApps.includes('Orca'), 'removes app');
-      await act('[data-feature=tray]');
-      check(state.continuitySettings.tray && state.continuitySettings.trayConfigured, 'tray switch writes');
+      check(!find('[data-feature=tray]') && root.querySelectorAll('.connection-lane button').length===3,'flat routes');
+      await act('[data-action=remote-auto-path]');
+      check(state.auto_path===false, 'automatic routing writes');
       document.getElementById('result').textContent = 'PASS|' + color;
     })().catch(error => {document.getElementById('result').textContent = 'FAIL|' + error.message;});
   </script></html>`;

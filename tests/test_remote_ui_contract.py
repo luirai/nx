@@ -25,7 +25,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         self.assertIn("tool('sliders','remote-preferences','远控设置'", main)
         self.assertIn("content:'配置私网',action:'connection-private'", main)
         settings = (ROOT/'src/ui/views/settings.js').read_text(encoding='utf-8')
-        for marker in ('复制电脑登记信息','连接设置','手动扫码直连','测试连接','高级选项'):
+        for marker in ('复制电脑登记信息','复制 AI 部署提示词','invite.mjs','X-NX-Client-IP','/v2/invite/redeem','手动扫码直连','测试连接','高级选项'):
             self.assertIn(marker,settings)
         self.assertNotIn('<select', settings[settings.index('window.NXConnection='):])
 
@@ -33,7 +33,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in ('remote-qr-meta', 'remote-qr-timer', 'remote-qr-overlay', 'remote-power',
                        'remote-glass-panel', 'remote-devices', '暂无已配对设备',
-                       'remote-device-list', '允许配对', 'remote-sharing-stop', 'remote-confirmation', 'aria-describedby="remote-permissions"'):
+                       'remote-device-list', '批准为新设备','归并到已有设备','确认','添加线路', 'remote-sharing-stop', 'remote-confirmation', 'aria-describedby="remote-permissions"'):
             self.assertIn(marker, source)
         for marker in ('remote-pin-code', 'remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)

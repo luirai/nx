@@ -292,6 +292,9 @@ impl<C: super::Counters> super::Client<C> {
         peer.write(br#"{"op":"ready"}"#).ok()?;
         let control = self.channels.remove(&id)?;
         self.channels.retain(|_, c| c.control || c.slot != slot);
+        control
+            .auth
+            .direct_lane(self.routes[1] == Some(peer.network));
         self.transferred = Some(id);
         Some(Session {
             origin: self.origin.clone(),
@@ -350,6 +353,9 @@ impl Session {
                                 "route_replaced route=direct reason=standby_take"
                             ));
                             self.frames = None;
+                            self.control
+                                .auth
+                                .direct_lane(routes[1] == Some(backup.network));
                             self.peer = backup;
                             self.retiring = None;
                         }

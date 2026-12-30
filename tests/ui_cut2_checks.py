@@ -13,21 +13,10 @@ from ui_mobile_wire import setup, ART, CATALOG, KEY, mid
 
 
 def check_confirmation(p, theme, material):
-    assert p.locator('.panel-confirm[open]').evaluate("""(dialog,[theme,material])=>{
-        const root=document.documentElement;
-        const ref=document.createElement('div');
-        ref.className='floating-surface';
-        dialog.parentElement.append(ref);
-        const actual=getComputedStyle(dialog), expected=getComputedStyle(ref);
-        const ok=root.dataset.appearance===theme && root.dataset.material===material &&
-            actual.backgroundColor===expected.backgroundColor &&
-            actual.borderTopColor===expected.borderTopColor &&
-            actual.borderTopWidth==='1px' && actual.borderTopStyle==='solid' &&
-            actual.backdropFilter===expected.backdropFilter &&
-            (actual.backdropFilter!=='none')===(material==='glass');
-        ref.remove();
-        return ok;
-    }""",[theme,material]),(theme,material)
+    assert p.locator('.inline-confirm').is_visible()
+    assert not p.locator('dialog').count()
+    assert p.evaluate("""([theme,material])=>document.documentElement.dataset.appearance===theme &&
+        document.documentElement.dataset.material===material""",[theme,material])
 
 
 def desktop(b, out):
@@ -80,19 +69,19 @@ def desktop(b, out):
         assert not p.input_value('#backup-password')
         click('export-save');snap('confirm')
         check_confirmation(p,theme,'glass')
-        p.locator('.panel-confirm [value=cancel]').click()
+        p.locator('.inline-confirm [data-action=export-cancel]').click()
         assert p.locator('.transfer-passwords').evaluate('n=>!!n.closest("[inert]")')
         click('export-pick');snap('pick')
         p.locator('.sheet-foot [data-action=export-pick]').click()
         click('export-save')
-        p.locator('.panel-confirm [value=confirm]').click()
+        p.locator('.inline-confirm [data-action=export-confirm]').click()
         p.get_by_text('nx.json',exact=True).wait_for()
         show('account-transfer&scenario=account-no-credential')
         assert not p.locator('[data-action=account-transfer-credential]').count()
         snap('missing')
         show('account-transfer');snap('single')
         click('account-transfer-credential');snap('credential')
-        p.locator('.panel-confirm [value=cancel]').click()
+        p.locator('.inline-confirm [data-action=export-cancel]').click()
         click('account-transfer-update');snap('update')
         p.fill('#account-json','{}')
         click('account-fill-open');snap('edit')
@@ -130,7 +119,7 @@ def desktop(b, out):
             if name=='plain':
                 click('export-save')
                 check_confirmation(p,theme,'solid')
-                p.locator('.panel-confirm [value=cancel]').click()
+                p.locator('.inline-confirm [data-action=export-cancel]').click()
         assert not errors,errors
         print(theme,'desktop passed')
 

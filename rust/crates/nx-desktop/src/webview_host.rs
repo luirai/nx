@@ -129,6 +129,9 @@ pub trait WebViewHost {
     fn dependency_missing(&self) -> bool {
         false
     }
+    fn open_uninstall(&mut self) -> Result<(), WebViewError> {
+        self.run_script("window.nxOpenUninstall()")
+    }
     fn show_dependency_error(&mut self) {}
     fn activate(&mut self, leases: BlurLeases) {
         self.set_blur_leases(leases);
@@ -494,6 +497,7 @@ enum Event {
     Reply(u64, u64, PanelReply),
     Switch(u64, Option<String>, SwitchNotice),
     Balloon(String, mpsc::Sender<bool>),
+    Uninstall,
     Quit,
 }
 
@@ -566,11 +570,12 @@ fn business_loop(
                 }
             }
             if Instant::now() >= uninstall_check {
-                if service.poll_uninstall().is_err() {
-                    events.notify("卸载未能开始，请完成当前操作后重试。");
-                }
-                if service.is_quitting() {
-                    break;
+                match service.poll_uninstall() {
+                    Ok(true) => events.post(Event::Uninstall),
+                    Err(_) => {
+                        events.notify("卸载未能开始，请完成当前操作后重试。");
+                    }
+                    Ok(false) => {}
                 }
                 uninstall_check = Instant::now() + Duration::from_millis(500);
             }
@@ -705,6 +710,11 @@ impl Resident {
                 }
                 Ok(Event::Switch(nav, id, notice)) if !degraded && nav == generation => {
                     host.switch_notice(id.as_deref(), notice);
+                }
+                Ok(Event::Uninstall) => {
+                    if degraded || host.needs_handshake() || host.open_uninstall().is_err() {
+                        host.notify("请在设置中打开卸载页。");
+                    }
                 }
                 Ok(Event::Balloon(text, ack)) => {
                     let _ = ack.send(host.notify(&text));
@@ -1522,6 +1532,16 @@ impl WebViewHost for DynamicWebView2Host {
         ))
     }
 
+    #[cfg(windows)]
+    fn open_uninstall(&mut self) -> Result<(), WebViewError> {
+        let panel = self
+            .panel
+            .as_mut()
+            .ok_or_else(|| com::error("Panel closed"))?;
+        panel.window.show();
+        panel.notify_visibility(true)?;
+        panel.script("window.nxOpenUninstall()")
+    }
     fn run_script(&mut self, _script: &str) -> Result<(), WebViewError> {
         #[cfg(windows)]
         if let Some(panel) = &mut self.panel {

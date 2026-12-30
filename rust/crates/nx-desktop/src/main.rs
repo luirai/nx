@@ -10,7 +10,7 @@ use nx_desktop::lifecycle::{self, Environment, OnceStatus, SingleInstancePort, S
 use nx_desktop::ports::Ports;
 use nx_desktop::service::Service;
 use nx_desktop::shell::Win32TraySignal;
-use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewRuntime};
+use nx_desktop::webview_host::{DynamicWebView2Host, WebViewConfig, WebViewHost, WebViewRuntime};
 use nx_vault::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -381,18 +381,33 @@ fn run(args: &[String]) -> i32 {
                     }
                 }
                 lifecycle::StartupMode::Uninstall => {
-                    let result = current_exe
-                        .as_deref()
-                        .ok_or_else(|| std::io::Error::other("missing executable"))
-                        .and_then(|exe| nx_desktop::uninstaller::confirm_and_prepare(exe, &root));
-                    port.release(handle);
-                    return match result {
-                        Ok(()) => 0,
-                        Err(error) => {
-                            eprintln!("{error}");
-                            1
-                        }
+                    let Some(exe) = current_exe
+                        .as_ref()
+                        .filter(|exe| nx_desktop::uninstaller::validate_launch(exe, &root).is_ok())
+                    else {
+                        port.release(handle);
+                        return 1;
                     };
+                    // Open only the maintenance UI. Never start the resident account or remote services.
+                    let host = DynamicWebView2Host::new().with_profile(root.join("_wip/webview2"));
+                    let result = WebViewRuntime::shell(host).start_for_cli(
+                        &WebViewConfig {
+                            hidden: false,
+                            ..Default::default()
+                        },
+                        || {
+                            Ok(Service::new().with_maintenance(
+                                exe.clone(),
+                                std::sync::Arc::new(nx_desktop::updater::SystemReleaseSource),
+                            ))
+                        },
+                        Some(|host: &mut DynamicWebView2Host| {
+                            host.run_script("window.nxOpenUninstall(true)")
+                                .map_err(|e| std::io::Error::other(e.detail))
+                        }),
+                    );
+                    port.release(handle);
+                    return result.unwrap_or(1);
                 }
                 _ => None,
             };

@@ -19,8 +19,8 @@ PROBE=r'''()=>{
  if(visible&&[...f.children].some(n=>r(n).height&&(n.matches('.update-preserve')
    ? r(n).top<r(f).bottom-sy : Math.abs(r(n).top-d.bottom-12*sy)>sy)))problems.push('button-gap');
  if(surface.querySelector('.status-runway,.dock-scroll-target'))problems.push('runway');
- const h=r(note).height/sy,radius=parseFloat(getComputedStyle(note).borderTopLeftRadius);
- if(!near(radius,h*.375))problems.push('radius-scale-mismatch');
+ const card=parseFloat(getComputedStyle(note).getPropertyValue("--radius-card")),radius=parseFloat(getComputedStyle(note).borderTopLeftRadius);
+ if(!near(radius,card))problems.push('radius-scale-mismatch');
  return {problems,box:{x:d.x,y:d.y,width:d.width,height:d.height},footer:f?r(f).height:0};
 }'''
 

@@ -1,4 +1,5 @@
 /* Shared controls, then single-panel page layouts. Tokens live in tokens.css. */
+:root { --radius-status:var(--radius-card); }
 * { box-sizing: border-box; }
 html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
 /* Windows shapes the live panel. The browser demo draws its own backdrop. */
@@ -25,12 +26,14 @@ input, select, .field, .detail-line, .quota-failure, .mark { border-radius: var(
 @supports (corner-shape: squircle) {
   .floating-surface,.detail-compact .account-editor .field-feedback { corner-shape:squircle; }
 }
-.panel-confirm {
-  width:min(260px, calc(100% - 32px)); margin:auto; padding:16px;
-  border-radius:var(--radius-card); font-size:var(--font-control); line-height:var(--line-normal);
+.inline-confirm { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:var(--space-2); }
+.inline-confirm > span { flex:1; min-width:80px; overflow-wrap:anywhere; font-size:var(--font-body); }
+.inline-confirm.export-confirm { width:100%; padding:var(--space-4); }
+.export-confirm > span { flex:1 0 100%; color:var(--danger); line-height:var(--line-normal); }
+@media (prefers-reduced-motion:no-preference) {
+  .inline-confirm { animation:inline-confirm-in 160ms var(--ease); }
 }
-.panel-confirm::backdrop { background:rgb(10 16 28 / .14); }
-.panel-confirm form { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
+@keyframes inline-confirm-in { from {opacity:0; transform:translateY(2px);} }
 .icon { width: 19px; height: 19px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
 .icon--status { fill:currentColor; stroke:none; }
 .icon--status-muted { color:var(--muted); }

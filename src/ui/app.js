@@ -53,14 +53,8 @@
   const browserDialogs=new Set();
   const app = $('#app');
   app.innerHTML = `<main id="home"></main><section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden></section>
-    <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-    <dialog class="panel-confirm floating-surface" aria-labelledby="panel-confirm-text">
-      <p id="panel-confirm-text"></p><form method="dialog">
-        <button class="control secondary" value="cancel" autofocus>取消</button>
-        <button class="control primary" value="confirm">确认</button>
-      </form>
-    </dialog>`;
-  const home = $('#home'), sheet = $('#sheet'), panelConfirm = app.querySelector('.panel-confirm');
+    <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>`;
+  const home = $('#home'), sheet = $('#sheet');
   for(const phase of ['input','change'])sheet.addEventListener(phase,event=>
     NXConnection.edit(ui.connectionForm,event.target,phase,sheet,()=>renderSheet()));
   window.NXRuntime.installScrollFades(app);
@@ -109,7 +103,7 @@
   }
   const statusDock=window.NXFeedback.createDock();
   const expiry=window.NXFeedback.createExpiry(statusDock.host,
-    ()=>panelVisible&&!panelConfirm.open&&!ui.loginBrowserMenuOpen);
+    ()=>panelVisible&&!ui.loginBrowserMenuOpen);
   function settingValue(key,source=data) {
     if(key.startsWith('anchor:'))return (source.settings.early_anchor_accounts||[]).includes(key.slice(7));
     return key.startsWith('account:')?!(source.settings.auto_relay_excluded||[]).includes(key.slice(8)):source.settings[key];
@@ -525,7 +519,10 @@
       saved.collectionPages={...ui.collectionPages};
     }
     if(ui.page==='settings')saved.settingsScrollFloor=ui.settingsScrollFloor;
-    if(ui.page==='connection-relay')saved.connectionForm=ui.connectionForm;
+    if(ui.page==='remote'){
+      saved.remoteSettings=NXRemote.inSettings();
+      saved.globalRemote=ui.globalRemote;
+    }
     if(credentialPages.has(ui.page))saved.vaultOpen=ui.vaultExpanded.has(ui.email);
     if(ui.page==='detail'){
       saved.resetOpen=ui.resetExpanded.has(ui.email);
@@ -568,7 +565,7 @@
     const addOpen=sheetVisible&&ui.page==='add';
     const expanded=sheetVisible&&!!details&&!details.closest('[hidden]');
     const remote=sheetVisible&&(ui.page==='remote'||Object.hasOwn(NXConnection.titles,ui.page));
-    const modal=panelVisible&&panelConfirm.open||sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
+    const modal=sheetVisible&&(['confirm','remove','reauth','data-export','data-import','account-transfer',
       'account-fill','credential-import','credential-fill','uninstall','authenticator-import'].includes(ui.page)||
       (ui.page==='detail'&&ui.disclosures.has('meta:'+ui.email))||!!(sheet.querySelector('#provider-bind-form')||ui.providerConfirm||ui.binding||ui.resumeClearConfirm||resetConfirmation)||
       Boolean(sheet.contains(focused)&&focused?.matches(panelEditorSelector)&&!focused.closest('[hidden]')));
@@ -608,20 +605,6 @@
     }
   }
 
-  async function confirmInPanel(text,cancel='取消',confirm='确认'){
-    if(panelConfirm.open)return false;
-    $('#panel-confirm-text').textContent=text;
-    panelConfirm.querySelector('[value="cancel"]').textContent=cancel;
-    panelConfirm.querySelector('[value="confirm"]').textContent=confirm;
-    panelConfirm.returnValue='';
-    panelConfirm.showModal();
-    expiry.sync();
-    publishPanelFocus();
-    await new Promise(resolve=>panelConfirm.addEventListener('close',resolve,{once:true}));
-    expiry.sync();
-    publishPanelFocus();
-    return panelConfirm.returnValue==='confirm';
-  }
   function revealCredentialActions(selector,isActive) {
     const reveal=()=>{
       if(!isActive())return;
@@ -678,7 +661,7 @@
   }
   function show(page, target=null, push=true, saved=null, expand='') {
     if(window.NXDataTransfer?.busy(ui.page))return;
-    if(panelConfirm.open)panelConfirm.close();
+
     const previous=push&&ui.page?sheetHistory():null;
     resetConfirmation=null;ui.resumeClearConfirm=false;
     clearCredentialForms();
@@ -718,6 +701,11 @@
     if (!ui.page) {previousFocus=document.activeElement;previousFocusKey=focusKey(previousFocus);}
     if (previous) ui.history.push(previous);
     navigation.invalidate();ui.recording=null;
+    if(page==='connection')page='remote';
+    if(page==='remote'){
+      ui.globalRemote=initial==='connection'||!!saved?.globalRemote;
+      NXRemote.settings(ui.globalRemote||!!saved?.remoteSettings);
+    }
     ui.page=page;ui.email=target;
     if(page==='add'){
       ui.addPlatform=window.NXViews.addPlatforms.includes(expand)&&!data.adding&&data.login?.kind!=='add'?expand:'codex';
@@ -749,7 +737,7 @@
   }
   function closeSheet(animate=true,keepNotification=false) {
     if(window.NXDataTransfer?.busy(ui.page))return;
-    if(panelConfirm.open)panelConfirm.close();
+
     ui.codexPrompt=null;
     ui.codexCapability=config.demo?'available':'unknown';
     resetLoginBrowser();
@@ -767,15 +755,11 @@
     restoreFocus(home,previousFocusKey);
     if(previousFocusKey&&!home.contains(document.activeElement))home.querySelector('button')?.focus({preventScroll:true});
   }
-  let confirmingConnectionBack=false;
   async function back() {
-    if(window.NXDataTransfer?.busy(ui.page)||ui.connectionForm?.saving||confirmingConnectionBack)return;
-    const form=ui.connectionForm;
-    if(NXConnection.dirty(form)){
-      confirmingConnectionBack=true;
-      try{
-        if(!await confirmInPanel('放弃未保存的连接设置？')||ui.connectionForm!==form)return;
-      }finally{confirmingConnectionBack=false;}
+    if(window.NXDataTransfer?.busy(ui.page)||ui.connectionForm?.saving)return;
+    if(ui.page==='uninstall'&&ui.uninstallOnly){await api('quit');return;}
+    if(ui.page==='remote'&&NXRemote.inSettings()&&!ui.globalRemote){
+      NXRemote.settings(false);renderSheet();return;
     }
     const saved=ui.history.pop();if(!saved){closeSheet();return;}
     ui.scope=saved.scope;ui.usagePlatform=saved.usagePlatform||'all';show(saved.page,saved.email,false,saved);
@@ -889,7 +873,7 @@
       notificationSettings,quotaSummary,accountChoice,statusBar,statusRegion,hotkeyLabel,dt,resumeContent,
       accountCard,accountRow,header,footer,relayButton,current,relay,age,creditValue,brandMark,avatar,accountIdentity};
   }
-  function remoteContext(){return {api,confirm:confirmInPanel,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
+  function remoteContext(){return {api,active:()=>ui.page==='remote'&&panelVisible,render:()=>renderSheet(),
     copy:(node,value)=>copyValue(node,value,{duration:1500}),
     notify:(message,options)=>notify(message,options)};}
   let composingField=null, deferredSheet=false, localQuotaFreshness=0;
@@ -970,12 +954,12 @@
         title=ui.switchKind==='relay'?'账号接力':'切换账号';body=`<div class="confirm-mark">${icon('baton')}</div><h3 class="confirm-title">${ui.switchKind==='relay'?'下一棒，交给':'切换到'}<br>${esc(name(a))}</h3><p class="note">${esc(scope)}</p><button class="confirm-account surface-card" data-action="detail" ${attr} aria-label="查看 ${esc(name(a))} 的账号详情">${avatar(a)}<span class="confirm-account-copy"><span class="identity-title"><strong title="${esc(name(a))}">${esc(name(a))}</strong><span class="badge">${esc(plan(a?.plan))}</span></span><span class="confirm-account-quota">${quota}</span></span><span class="confirm-account-more">详情 ${icon('chevron')}</span></button>${data.operation?statusRegion(statusBar({text:progressText(data.operation.phase,'操作进行中'),tone:'progress',className:'operation-notice'})):''}`;
         foot=`<button class="control control--large secondary" data-action="back" ${data.switching?'disabled':''}>返回</button>${data.switch_recovery_needed?recoveryButton():`<button class="control control--large primary control--confirmation" data-action="execute-switch" ${attr} ${disabled()}>${ui.switchKind==='relay'?'开始接力':'确认切换'} ${icon('arrow')}</button>`}`;break;
       }
-      case 'connection':
+      case 'connection-wifi':
       case 'connection-private':
       case 'connection-relay':
         ({title,body,foot}=NXConnection.view(ui.page,ui.connectionForm));break;
       case 'remote':
-        ({title,body,cls,headActions,backAction}=window.NXRemote.view());break;
+        ({title,body,cls,headActions,backAction}=window.NXRemote.view(ui.globalRemote));break;
       case 'settings':
         ({title,body,cls}=window.NXViews.settings(viewContext()));break;
       case 'update':({title,body,cls,foot,footClass}=window.NXViews.update(viewContext()));break;
@@ -1652,7 +1636,7 @@
     const ticket=navigation.ticket(),run=(method,...args)=>actionFrom(b,method,...args);
     if(b.dataset.action==='import-credential-open'&&data.login?.phase==='downloading')
       void run(data.login.kind+'_cancel',true);
-    if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,confirm:confirmInPanel,render:()=>renderSheet()}))return;
+    if(window.NXDataTransfer?.handle(b,{...viewContext(),show,back,disclose,render:()=>renderSheet()}))return;
     if(ui.page==='remote'&&b.dataset.action.startsWith('remote-')){await window.NXRemote.handle(b,remoteContext(),sheet);return;}
     try { switch(b.dataset.action){
       case 'refresh-state':{const token=feedback.begin(b,'正在检测…');await poll(true);feedback.finish(token,{text:bridgeError||readHint?'':'已重新检测'});break;}
@@ -1702,14 +1686,19 @@
       case 'dismiss-feedback':clearNotification();break;
       case 'feedback-details':{clearNotification();break;}
       case 'connection':
+      case 'connection-wifi':
       case 'connection-private':
       case 'connection-relay':show(b.dataset.action);break;
       case 'connection-action':{
         const form=ui.connectionForm;
         await NXConnection.act(form,val,{api,copy:remoteContext().copy,
           render:()=>{if(ui.connectionForm===form)renderSheet();},
-          saved:()=>{
+          saved:lane=>{
             if(ui.connectionForm!==form)return;
+            if(lane==='wifi'){
+              if(ui.history.at(-1)?.page==='remote')ui.history.pop();
+              NXRemote.selectWifi();show('remote',null,false);return;
+            }
             form.saving=false;
             void back();
             notify('连接设置已保存',{tone:'success'});
@@ -2153,7 +2142,6 @@
   for(const event of ['mouseout','focusout'])app.addEventListener(event,e=>{if(e.target.closest('[data-float-tip]')){const tip=$('#float-tip');if(tip){if(window.NXDisclosure)window.NXDisclosure.popup(tip,'');else tip.hidden=true;}}});
   document.addEventListener('keydown',async e=>{
     if(e.key==='Tab'||e.key.startsWith('Arrow'))app.setAttribute('data-keyboard','');
-    if(panelConfirm.open)return;
     const radio=e.target.closest?.('[role="radio"]');
     if(e.key==='Escape'&&ui.page==='add'&&ui.addPlatformOpen){
       e.preventDefault();
@@ -2191,6 +2179,12 @@
         return;
       }
       if(e.key==='Tab')closeLoginBrowserMenu(true);
+    }
+    if(e.key==='Escape'&&sheet.querySelector('.inline-confirm')){
+      e.preventDefault();
+      const cancel=sheet.querySelector('.inline-confirm button');
+      const toggle=cancel.closest('.remote-inline')&&sheet.querySelector('[data-action="remote-toggle"]');
+      cancel.click();toggle?.focus();return;
     }
     if(e.key==='Escape'&&ui.resumeClearConfirm){e.preventDefault();cancelResumeClear();return;}
     if(ui.recording){
@@ -2231,11 +2225,12 @@
   if(window.chrome?.webview?.postMessage){
     let revision=0,snapshot='',scheduled=false;
     function canBrowse(){
-      return panelVisible&&!document.hidden&&!busy()&&!panelConfirm.open&&!browserDialogs.size;
+      return panelVisible&&!document.hidden&&!busy()&&!browserDialogs.size;
     }
     function destination(button){
       if(!button||button.disabled||button.closest('[hidden],[inert]'))return;
-      if(['quit','remote-stop','remote-toggle'].includes(button.dataset.action))return;
+      if(['quit','remote-stop','remote-toggle','remote-disconnect','remote-exit','remote-allow',
+          'remote-merge','remote-unbind','remote-confirm','uninstall-start'].includes(button.dataset.action))return;
       return ()=>button.click();
     }
     function publish(){
@@ -2309,10 +2304,15 @@
     }
   }
   systemAppearance.addEventListener('change',()=>applyAppearance(data.settings.appearance));
-  window.nxOpenUninstall=()=>{panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
+  window.nxOpenExit=()=>{
+    panelVisible=true;
+    show('remote',null,false);
+    if(ui.page==='remote')NXRemote.requestExit(remoteContext());
+  };
+  window.nxOpenUninstall=(standalone=false)=>{ui.uninstallOnly=standalone;panelVisible=true;window.NXDataTransfer.handle({dataset:{action:"uninstall-open"}},{...viewContext(),show,back,render:()=>renderSheet()});poll();};
   window.nxOpenUpdate=()=>{panelVisible=true;show('update');poll();};
-  window.nxShown=()=>{resetBrowse();panelVisible=true;workflowResume=true;closeSheet(false,true);setSize('home');poll();};
-  window.nxHidden=()=>{resetBrowse();clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;expiry.sync();if(panelConfirm.open)panelConfirm.close();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
+  window.nxShown=()=>{if(ui.uninstallOnly)return window.nxOpenUninstall(true);resetBrowse();panelVisible=true;workflowResume=true;closeSheet(false,true);setSize('home');poll();};
+  window.nxHidden=()=>{resetBrowse();clearCredentialForms();resetLoginBrowser();ui.vaultReveal=null;ui.vaultDraft='';window.NXDataTransfer?.hidden(ui.page,{api});if(ui.page==='remote')window.NXRemote.leave(api);window.NXMotion?.stop();panelVisible=false;expiry.sync();closeStatementDialog();publishPanelFocus();resetConfirmation=null;ui.resumeClearConfirm=false;clearTimeout(pollTimer);pollTimer=null;};
   window.addEventListener('pywebviewready',poll);
   window.addEventListener('resize',()=>{window.NXMotion?.stop();if(config.demo)setSize(ui.page?'workspace':'home');});
   setInterval(()=>{

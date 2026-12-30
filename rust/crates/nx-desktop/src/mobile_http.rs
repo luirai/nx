@@ -27,6 +27,13 @@ impl Mode {
             Self::Relay => "relay",
         }
     }
+    fn route(self) -> &'static str {
+        match self {
+            Self::Wifi => "lan",
+            Self::Private | Self::Proxy => "private",
+            Self::Relay => "cloud",
+        }
+    }
     fn cookie(self) -> &'static str {
         match self {
             Self::Wifi => "nx_lan",
@@ -255,6 +262,9 @@ impl Response {
             self.mime,
             self.body.len()
         )?;
+        if mode == Mode::Proxy {
+            output.write_all(b"Accept-CH: Sec-CH-UA, Sec-CH-UA-Model\r\n")?;
+        }
         if self.secret.is_some() || self.clear_cookie {
             let secret = self.secret.as_deref().unwrap_or("");
             let max_age = if self.clear_cookie { 0 } else { MAX_AGE };
@@ -269,7 +279,52 @@ impl Response {
         output.write_all(&self.body)
     }
 }
+// Untrusted display metadata only. Neither hints nor UA are identity evidence.
+fn client_label(ua: &str) -> (String, &'static str) {
+    let (agent, model) = ua.split_once('\n').unwrap_or((ua, ""));
+    let agent = agent.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| agent.contains(word));
+    let device = if has(&["ipad"]) || has(&["macintosh"]) && has(&["mobile/"]) {
+        "iPad"
+    } else if has(&["iphone"]) {
+        "iPhone"
+    } else if has(&["harmony", "arkweb", "huawei"]) {
+        "鸿蒙手机"
+    } else if has(&["android"]) {
+        "Android"
+    } else if has(&["windows"]) {
+        "Windows"
+    } else if has(&["macintosh", "mac os"]) {
+        "Mac"
+    } else {
+        "手机"
+    };
+    let browser = if has(&["micromessenger", "wechat"]) {
+        "微信"
+    } else if has(&["huaweibrowser", "huawei browser", "arkweb"]) {
+        "华为浏览器"
+    } else if has(&["edg/", "edge/", "edga/", "edgios/", "microsoft edge"]) {
+        "Edge"
+    } else if has(&["firefox", "fxios"]) {
+        "Firefox"
+    } else if has(&["chrome", "crios", "chromium"]) {
+        "Chrome"
+    } else if has(&["safari"]) {
+        "Safari"
+    } else {
+        ""
+    };
+    let model = model.trim().trim_matches('"').trim();
+    let safe = !model.is_empty()
+        && model.chars().count() <= 32
+        && model
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._+-()".contains(c));
+    (if safe { model } else { device }.to_owned(), browser)
+}
+
 struct Ticket {
+    target: Option<String>,
     mode: Mode,
     origin: String,
     slot: Option<String>,
@@ -277,6 +332,7 @@ struct Ticket {
     digest: [u8; 32],
 }
 struct Pending {
+    browser: String,
     peer: String,
     scope: String,
     name: String,
@@ -291,6 +347,9 @@ struct PairReceipt {
     until: u64,
 }
 struct Session {
+    // Only id owns grants, leases, uploads and subscriptions. device_id groups the UI.
+    device_id: String,
+    browser: String,
     relay: Option<Json>,
     saved_seen: u64,
     id: String,
@@ -384,6 +443,12 @@ impl ChannelAuth {
         ));
     }
 
+    pub(crate) fn direct_lane(&self, private: bool) {
+        self.lease.direct_private.store(
+            if private { 2 } else { 1 },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
     pub fn live(&self) -> bool {
         self.lease.live()
     }
@@ -2317,6 +2382,7 @@ impl Mobile {
         self.cancel();
         let secret = token::<32>()?;
         self.ticket = Some(Ticket {
+            target: None,
             mode,
             origin: origin.into(),
             slot,
@@ -2325,17 +2391,51 @@ impl Mobile {
         });
         Some(secret)
     }
-    pub fn decide(&mut self, id: &str, allow: bool, write: bool, now: u64) -> bool {
-        self.expire(now);
-        if !self.pending.contains_key(id) {
+    pub(crate) fn target_ticket(&mut self, target: &str) -> bool {
+        if !self.sessions.values().any(|r| r.device_id == target) || !self.pending.is_empty() {
             return false;
         }
-        if allow {
-            self.pending.retain(|key, _| key == id);
-            self.pending.get_mut(id).unwrap().approved = Some(write);
-        } else {
-            self.pending.remove(id);
+        let Some(ticket) = self.ticket.as_mut() else {
+            return false;
+        };
+        if ticket.target.is_some() {
+            return false;
         }
+        ticket.target = Some(target.into());
+        true
+    }
+    pub fn decide(&mut self, id: &str, allow: bool, write: bool, now: u64) -> bool {
+        self.decide_for(id, allow, write, "", now)
+    }
+    pub(crate) fn decide_for(
+        &mut self,
+        id: &str,
+        allow: bool,
+        write: bool,
+        target: &str,
+        now: u64,
+    ) -> bool {
+        self.expire(now);
+        let Some(ticket) = self.ticket.as_mut() else {
+            return false;
+        };
+        if !self.pending.get(id).is_some_and(|r| r.approved.is_none()) {
+            return false;
+        }
+        if !allow {
+            self.pending.remove(id);
+            return true;
+        }
+        if !target.is_empty() {
+            if ticket.target.as_deref().is_some_and(|t| t != target)
+                || !self.sessions.values().any(|r| r.device_id == target)
+            {
+                return false;
+            }
+            ticket.target = Some(target.into());
+        }
+        self.pending.retain(|key, _| key == id);
+        self.pending.get_mut(id).unwrap().approved = Some(write);
         true
     }
     pub fn pending(&mut self, now: u64) -> Json {
@@ -2351,83 +2451,19 @@ impl Mobile {
                         ("id", Json::from(id.as_str())),
                         ("ip", Json::from(row.peer.as_str())),
                         ("ua", Json::from(row.name.as_str())),
+                        ("browser", row.browser.as_str().into()),
+                        (
+                            "device_id",
+                            ticket.target.as_deref().map_or(Json::Null, Json::from),
+                        ),
+                        ("approved", row.approved.is_some().into()),
                         ("mode", Json::from(ticket.mode.name())),
                     ])
                 })
                 .collect(),
         )
     }
-    pub fn devices(&mut self, now: u64) -> Json {
-        self.expire(now);
-        Json::Array(
-            self.sessions
-                .values()
-                .map(|row| {
-                    Json::object([
-                        ("id", Json::from(row.id.as_str())),
-                        ("name", Json::from(row.name.as_str())),
-                        ("mode", Json::from(row.mode.name())),
-                        ("write", Json::Bool(row.write)),
-                        ("ledger", Json::Bool(row.ledger)),
-                        ("live", Json::Bool(row.connected())),
-                        ("retry", Json::Bool(false)),
-                    ])
-                })
-                .chain(self.pending_removals.values().cloned())
-                .collect(),
-        )
-    }
-    pub fn rename(&mut self, id: &str, name: &str) -> bool {
-        let Some(row) = self.sessions.values_mut().find(|row| row.id == id) else {
-            return false;
-        };
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-            return false;
-        }
-        let old = std::mem::replace(&mut row.name, name.into());
-        if self.save_devices() {
-            return true;
-        }
-        if let Some(row) = self.sessions.values_mut().find(|row| row.id == id) {
-            row.name = old;
-        }
-        false
-    }
-    pub(crate) fn removal_pending(&self) -> bool {
-        !self.pending_removals.is_empty()
-    }
-    pub fn revoke(&mut self, id: &str) -> bool {
-        if self.pending_removals.contains_key(id) {
-            return self.save_devices();
-        }
-        let Some(key) = self
-            .sessions
-            .iter()
-            .find_map(|(key, row)| (row.id == id).then_some(*key))
-        else {
-            return false;
-        };
-        self.revoke_control();
-        let row = self.sessions.remove(&key).unwrap();
-        if self.save_devices() {
-            return true;
-        }
-        // Never restore a credential after the user has withdrawn consent.
-        // Keep only the display row for retrying a failed disk write.
-        self.pending_removals.insert(
-            id.into(),
-            Json::object([
-                ("id", Json::from(id)),
-                ("name", Json::from(row.name.as_str())),
-                ("mode", Json::from(row.mode.name())),
-                ("live", Json::Bool(false)),
-                ("retry", Json::Bool(true)),
-            ]),
-        );
-        false
-    }
-    fn expire(&mut self, now: u64) {
+    pub(crate) fn expire(&mut self, now: u64) {
         if self.ticket.as_ref().is_some_and(|ticket| ticket.end <= now) {
             self.cancel();
         }
@@ -2438,6 +2474,7 @@ impl Mobile {
             .expire(now, |key| self.sessions.contains_key(key));
         let mut cleaned = before != self.sessions.len();
         if cleaned {
+            self.cancel_missing_target();
             if let Ok(mut hub) = self.notice_hub.lock() {
                 hub.retain_devices(|id| self.sessions.values().any(|s| s.id == id && s.write));
             }
@@ -2556,24 +2593,14 @@ impl Mobile {
             let Some(id) = token::<8>() else {
                 return Response::error(503);
             };
-            let agent = input.ua.to_ascii_lowercase();
-            let name = [
-                ("iphone", "iPhone"),
-                ("ipad", "iPad"),
-                ("harmony", "鸿蒙手机"),
-                ("arkweb", "鸿蒙手机"),
-                ("huawei", "华为手机"),
-                ("android", "安卓手机"),
-            ]
-            .into_iter()
-            .find_map(|(key, name)| agent.contains(key).then_some(name))
-            .unwrap_or("手机");
+            let (name, browser) = client_label(input.ua);
             self.pending.insert(
                 id.clone(),
                 Pending {
                     peer: input.peer.into(),
                     scope: input.scope().into(),
-                    name: name.into(),
+                    name,
+                    browser: browser.into(),
                     proof: digest,
                     approved: None,
                 },
@@ -2603,6 +2630,14 @@ impl Mobile {
         {
             return Response::error(503);
         }
+        let (device_id, name) = if let Some(target) = &ticket.target {
+            let Some(existing) = self.sessions.values().find(|r| &r.device_id == target) else {
+                return authorization("ended");
+            };
+            (target.clone(), existing.name.clone())
+        } else {
+            (id.clone(), row.name.clone())
+        };
         let digest = sha256(secret.as_bytes());
         self.sessions.insert(
             digest,
@@ -2610,7 +2645,9 @@ impl Mobile {
                 relay: slot.map(|s| s.pairing_data()),
                 saved_seen: now,
                 id,
-                name: row.name.clone(),
+                device_id,
+                browser: row.browser.clone(),
+                name,
                 mode: input.mode,
                 csrf,
                 write,
@@ -3438,6 +3475,9 @@ fn dispatch_authenticated(
         trim_catalogue(&mut list);
         return Response::json(200, list);
     }
+    if session.browser.is_empty() && !input.ua.is_empty() {
+        session.browser = client_label(input.ua).1.into();
+    }
     session.seen = now;
     if matches!(
         input.path,
@@ -3837,7 +3877,12 @@ pub fn handle(
             secret,
             csrf: request.header("x-nx-csrf"),
             peer,
-            ua: request.header("user-agent").unwrap_or(""),
+            ua: &format!(
+                "{} {}\n{}",
+                request.header("user-agent").unwrap_or(""),
+                request.header("sec-ch-ua").unwrap_or(""),
+                request.header("sec-ch-ua-model").unwrap_or("")
+            ),
         },
         now,
     )
@@ -3933,6 +3978,8 @@ fn unified_notice_http_and_host_instance() {
             relay: None,
             saved_seen: 100,
             id: "phone".into(),
+            device_id: "phone".into(),
+            browser: String::new(),
             name: "fixture".into(),
             mode: Mode::Relay,
             csrf: "fixture".into(),
@@ -4118,6 +4165,8 @@ fn direct_calls_require_the_original_live_write_lease() {
             relay: None,
             saved_seen: 100,
             id: "phone".into(),
+            device_id: "phone".into(),
+            browser: String::new(),
             name: "fixture".into(),
             mode: Mode::Relay,
             csrf: "fixture".into(),

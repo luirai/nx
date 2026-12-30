@@ -148,7 +148,7 @@ impl Service {
                 raw.trim()
             };
             if trimmed.is_empty() {
-                return view! { error: "请先配置自建中继地址" };
+                return view! { error: "请先配置中继地址" };
             }
             let Some(origin) = crate::relay_client::canonical_origin(trimmed) else {
                 return view! { error: "请检查 HTTPS 来源及电脑凭据" };
@@ -212,6 +212,9 @@ impl Service {
                 if let Some(task) = self.relay_task.as_mut() {
                     task.pair_ack = None;
                 }
+            }
+            if matches!(action, "pair" | "merge" | "rename" | "revoke" | "unbind") {
+                mobile.expire(now);
             }
             match action {
                 "status" => (),
@@ -313,15 +316,25 @@ impl Service {
                             });
                         }
                     }
-                    if self.mobile_pair.is_none() && (text("mode") != "relay" || !cfg!(windows)) {
+                    if !text("deviceId").is_empty()
+                        && mobile.pairing()
+                        && !mobile.target_ticket(text("deviceId"))
+                    {
+                        mobile.cancel();
+                        self.mobile_pair = None;
+                        error = "invalid_device";
+                    } else if self.mobile_pair.is_none()
+                        && (text("mode") != "relay" || !cfg!(windows))
+                    {
                         error = "route_unavailable";
                     }
                 }
                 "allow" | "deny" => {
-                    if !mobile.decide(
+                    if !mobile.decide_for(
                         text("id"),
                         action == "allow",
                         data.and_then(|v| v.bool_at("write")).unwrap_or(true),
+                        text("deviceId"),
                         now,
                     ) {
                         error = "pairing_unavailable";
@@ -332,8 +345,18 @@ impl Service {
                         error = "invalid_device";
                     }
                 }
-                "revoke" => {
-                    if !mobile.revoke(text("deviceId")) {
+                "merge" => {
+                    if !mobile.merge(text("sourceId"), text("deviceId")) {
+                        error = "invalid_device";
+                    }
+                }
+                "revoke" | "unbind" => {
+                    let ok = if action == "unbind" {
+                        mobile.remove_grants(text("deviceId"), Some(text("grantId")))
+                    } else {
+                        mobile.revoke(text("deviceId"))
+                    };
+                    if !ok {
                         error = if mobile.removal_pending() {
                             "设备已断开，移除尚未保存，请重试后再重启"
                         } else {

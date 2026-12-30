@@ -186,7 +186,8 @@ def desktop(browser):
             page.keyboard.press('Enter')
             page.wait_for_timeout(340)
             assert page.evaluate('document.activeElement.dataset.action') == 'remote-'+target, target
-        page.wait_for_selector('[data-feature=tray][aria-checked=true]')
+        page.wait_for_selector('[data-action=remote-auto-path][aria-checked=true]')
+        assert not page.locator('[data-feature=tray]').count()
         shot(page, '06-desktop-remote-settings.png')
         page.click('[data-action=remote-picker]')
         page.wait_for_selector('[data-action=remote-notice-select]:enabled')

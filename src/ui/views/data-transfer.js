@@ -149,6 +149,11 @@ window.NXDataTransfer = (() => {
   function outcome(c,heading,description,details='',working=false){
     return `<div class="transfer-outcome"><div class="confirm-mark">${c.icon(working?'refresh':'check',working?'spinner':'')}</div><h3>${c.esc(heading)}</h3><p>${c.esc(description)}</p></div>${details}`;
   }
+  function exportConfirm(c,single){
+    return `<div class="inline-confirm export-confirm surface-card"><span>明文 JSON 含登录令牌，持有文件的人可能登录这些账号。请仅存于可信位置。</span>
+      ${button(c,'取消','export-cancel',{secondary:true,small:true})}
+      ${button(c,single?'确认导出凭据':'确认导出明文',single?'account-transfer-confirm':'export-confirm',{danger:true,small:true})}</div>`;
+  }
   function exportView(c){
     let body='',foot='';
     if(state.exportStage==='working'){
@@ -185,7 +190,7 @@ window.NXDataTransfer = (() => {
         ${drawer(!plain,`<div class="transfer-passwords">${field(c,'backup-password','备份密码',state.password)}${field(c,'backup-confirm','确认密码',state.confirm)}</div>`)}
         <p class="transfer-tip">${c.icon(plain?'info':'shield')}${plain?'明文 JSON 含登录令牌，请仅存于可信位置。':'密码需 8–128 位，导入备份时使用。'}</p>`)}
       </div>${error()}`;
-      foot=picking?button(c,'完成选择','export-pick'):button(c,plain?'导出明文 JSON':'导出加密备份','export-save',{disabled:!chosen.length||(!plain&&!validPassword())});
+      foot=plain&&state.confirmExport?exportConfirm(c,false):picking?button(c,'完成选择','export-pick'):button(c,plain?'导出明文 JSON':'导出加密备份','export-save',{disabled:!chosen.length||(!plain&&!validPassword())});
     }
     return {title:'导出数据',body,foot,cls:'transfer-body',footClass:'transfer-footer'};
   }
@@ -461,7 +466,7 @@ window.NXDataTransfer = (() => {
       ${accountTarget(c,a)}
       <section class="surface-card transfer-group">
         <h3>登录凭据<span>${status}</span></h3>
-        ${ready?accountRow(c,'account-transfer-credential','导出凭据 JSON','download'):''}
+        ${ready?state.confirmExport?exportConfirm(c,true):accountRow(c,'account-transfer-credential','导出凭据 JSON','download'):''}
         ${accountRow(c,'account-transfer-update','更新登录凭据','refresh',false,update)}
         ${drawer(update,`<div class="transfer-form">
           <textarea id="account-json" class="field" aria-label="登录凭据 JSON" placeholder="粘贴登录凭据 JSON" spellcheck="false">${c.esc(draft.json||'')}</textarea>
@@ -549,7 +554,7 @@ window.NXDataTransfer = (() => {
       foot=button(c,'关闭','uninstall-finish');
     }else{
       const blocked=state.blocked||!!(c.data.operation||c.data.adding||c.data.reauth||['switching','resuming'].includes(c.data.resume?.phase));
-      body=`<section class="update-identity uninstall-identity">${c.brandMark('update-mark')}<h3 class="update-brand">nx</h3><p class="update-version">当前版本 ${c.esc(c.config.version)}</p></section><p class="section-note">卸载后将退出程序，清理应用文件、旧版本与开机启动项。</p><div class="transfer-card surface-card">${option(c,'保留账号与数据','再次安装时可继续使用','keep',state.keep)}</div><p class="section-note ${state.keep?'':'transfer-danger'}">${state.keep?'保留账号、用量记录及设置。':`将删除此设备保存的 ${c.data.accounts.length} 个账号、用量记录及设置。`}</p>${error()}${blocked?'<p class="transfer-error" role="status">请先完成当前的切号、登录或更新。</p>':''}`;
+      body=`<section class="update-identity uninstall-identity">${c.brandMark('update-mark')}<h3 class="update-brand">nx</h3><p class="update-version">当前版本 ${c.esc(c.config.version)}</p></section><p class="section-note">卸载后将退出程序，清理应用文件、旧版本与开机启动项。</p><div class="transfer-card surface-card">${option(c,'保留账号与数据','再次安装时可继续使用','keep',state.keep)}</div><p class="section-note ${state.keep?'':'transfer-danger'}">${state.keep?'保留账号、用量记录及设置。':`将删除此设备保存的${c.ui.uninstallOnly?'全部':' '+c.data.accounts.length+' 个'}账号、用量记录及设置。`}</p>${error()}${blocked?'<p class="transfer-error" role="status">请先完成当前的切号、登录或更新。</p>':''}`;
       foot=button(c,'取消','back',{secondary:true})+button(c,state.keep?'确认卸载':'卸载并删除数据','uninstall-start',{confirm:true,danger:!state.keep,disabled:blocked});
     }
     return {title:'卸载 nx',body,foot,cls:'transfer-body uninstall-body',footClass:'transfer-footer'};
@@ -599,6 +604,7 @@ window.NXDataTransfer = (() => {
   }
   function leave(page,next,c){
     if(!pages.has(page)||page===next||!state)return;
+    state.confirmExport=null;
     clearPasswords();
     if(page==='data-transfer')resetAuthenticator(c);
     if(page==='credential-import')credentialClear=c.api('credential_import_clear').catch(()=>{});
@@ -695,6 +701,9 @@ window.NXDataTransfer = (() => {
       return true;
     }
     context=c;if(!state)reset(c);
+    const confirmed=state.confirmExport;
+    state.confirmExport=null;
+    if(action==='export-cancel'){c.render();return true;}
     if((action.startsWith('account-transfer-')||action.startsWith('account-fill-'))&&action!=='account-transfer-open'){
       if(!accountPages.has(c.ui.page)||!targetAccount(c))return true;
     }
@@ -729,14 +738,14 @@ window.NXDataTransfer = (() => {
         state.account=blankAccount();
         c.show('account-transfer',c.ui.email);break;
       }
-      case 'account-transfer-credential':{
-        if(!targetAccount(c)?.credential_ready)break;
+      case 'account-transfer-credential':
+        if(targetAccount(c)?.credential_ready){state.confirmExport=c.ui.email;c.render();}
+        break;
+      case 'account-transfer-confirm':{
         const draft=accountDraft(c),email=c.ui.email;
-        c.confirm('JSON 含未加密的登录令牌，请仅存于可信位置。','取消','导出凭据').then(ok=>{
-          if(ok&&draft===state.account&&email===c.ui.email&&targetAccount(c)?.credential_ready)
-            accountRun(c,'account_export_credential',{email,confirm_plaintext:true},
-              async result=>{draft.notice=`已保存 ${result.filename||'登录凭据'}`;});
-        });
+        if(confirmed===email&&targetAccount(c)?.credential_ready)
+          accountRun(c,'account_export_credential',{email,confirm_plaintext:true},
+            async result=>{draft.notice=`已保存 ${result.filename||'登录凭据'}`;});
         break;
       }
       case 'account-transfer-copy':
@@ -822,20 +831,21 @@ window.NXDataTransfer = (() => {
         state.mode=b.dataset.value;state.error='';
         if(state.mode==='plaintext')clearPasswords();
         c.render();break;
+      case 'export-confirm':
       case 'export-save':{
         const rows=selectedAccounts(c);
         const plain=state.mode==='plaintext';
         if(!rows.length||state.openAccounts||(!plain&&!validPassword()))break;
-        const model=state,epoch=ticket;
+        const selection=JSON.stringify([rows.map(selectionKey),state.usage,state.preferences]);
+        if(plain&&(action!=='export-confirm'||confirmed!==selection)){
+          state.confirmExport=selection;c.render();break;
+        }
         const save=()=>perform(c,'exportStage','data-export','backup_export',[{
           ...(plain?{format:'plaintext',confirm_plaintext:true}:{}),
           accounts:rows.filter(a=>!a.archived).map(a=>a.email),archived:rows.filter(a=>a.archived).map(selectionKey),
           usage:state.usage,preferences:state.preferences
         },plain?'':state.password],result=>{state.exportFilename=result.filename;state.exportCount=result.count;clearPasswords();});
-        if(!plain)save();
-        else c.confirm('明文 JSON 含登录令牌，持有文件的人可能登录这些账号。','取消','导出明文').then(ok=>{
-          if(ok&&state===model&&ticket===epoch&&c.ui.page==='data-export'&&state.mode==='plaintext')save();
-        });
+        save();
         break;
       }
       case 'import-file':choose(c);break;

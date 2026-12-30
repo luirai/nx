@@ -517,5 +517,5 @@ test('retirement freezes first, drains the held gesture and cancels every queued
 test('desktop does not offer a switch or action for unavailable administrator control',()=>{
   const desktop=readFileSync(new URL('../src/ui/views/remote.js',import.meta.url),'utf8');
   assert.doesNotMatch(desktop,/管理员窗口控制|elevated|elevationConfirmed/);
-  assert.match(desktop,/toggle\('托盘常驻应用唤醒','tray'\)/);
+  assert.doesNotMatch(desktop,/托盘常驻应用唤醒|trayConfigured/);
 });

@@ -99,7 +99,7 @@ window.NXViews.settings = c => {
   const x=window.NXSettingsContent,n=data.accounts.filter(a=>window.NXComponents.relayEligible(a,data.settings)).length;
   const options=[['system','系统'],['light','浅色'],['dark','深色']];
   const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options,value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:[['glass','磨砂玻璃'],['solid','纯色']],value:data.settings.window_material||'glass',className:'compact'}),options.find(([v])=>v===data.settings.appearance)?.[1]||'系统');
-  const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('连接设置','connection')+x.disclosure(c,'notifications','本机提醒',notificationSettings(data.settings)))
+  const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('远控设置','connection')+x.disclosure(c,'notifications','本机提醒',notificationSettings(data.settings)))
     +settingsGroup('接力与接续',x.disclosure(c,'relay','自动接力',autoRelaySetting(data.settings)+x.relayNotice(c)+x.relay(c),data.settings.auto_relay?`${n} 个账号`:'未开启')
       +x.disclosure(c,'early-anchor','接力预热',x.earlyAnchor(c),data.settings.early_anchor?`${data.accounts.filter(a=>a.plan==='plus'&&(data.settings.early_anchor_accounts||[]).includes(a.email)).length} 个账号`:'未开启')
       +x.disclosure(c,'message','任务接续',taskContinuationSetting(data.settings)+x.message(c),data.settings.task_continuation?'已开启':'未开启')
@@ -149,7 +149,7 @@ window.NXViews.update = c => {
 
 window.NXConnection=(()=>{
   const {esc,icon}=window.NXComponents;
-  const titles={connection:'连接设置','connection-relay':'云中继','connection-private':'私网'};
+  const titles={'connection-wifi':'局域网','connection-relay':'云中继','connection-private':'私网'};
   const button=(value,label,style='secondary',attrs='')=>`<button class="control ${style}" data-action="connection-action" data-value="${value}" ${attrs}>${label}</button>`;
   const field=(d,key,label,placeholder)=>`<input id="connection-${key}" class="field field--inline field--regular" data-connection="${key}" aria-label="${label}" maxlength="267" value="${esc(String(d[key]))}" placeholder="${placeholder}">`;
   const option=(group,value,checked,title,detail)=>`<label class="connection-choice surface-card">
@@ -157,8 +157,7 @@ window.NXConnection=(()=>{
     <span><strong>${esc(title)}</strong><small>${esc(detail)}</small></span></label>`;
   const privatePayload=d=>d.manual?{id:d.id,port:String(d.port),host:d.host.trim(),cidr:d.cidr.trim()}:{};
   const needsRemoteSubnet=d=>!d.cidr.trim()&&d.rows.some(r=>r.id===d.id&&r.network.endsWith('/32'));
-  const relayPayload=d=>({relay_url:d.custom?d.url.trim():'',profile:!d.custom&&d.hasDefault?'default':'custom'});
-  const fingerprint=d=>JSON.stringify(d.page==='connection-private'?privatePayload(d):relayPayload(d));
+  const relayPayload=d=>({relay_url:d.url.trim()});
   function disclosure(d,id,label,content,note='') {
     return `<article class="connection-disclosure control-container">
       <button type="button" class="remote-config-link control-header" data-action="connection-action" data-value="disclosure" aria-expanded="${!!d.disclosureOpen}" aria-controls="${id}">
@@ -166,14 +165,33 @@ window.NXConnection=(()=>{
       <div id="${id}" class="connection-disclosure-body" ${d.disclosureOpen?'':'hidden'}>${content}</div>
     </article>`;
   }
-  const deploymentSteps=`<ol class="relay-deployment">
-    <li><strong class="section-heading">安装中继</strong><p class="section-note">在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>
-      <code>sudo sh tools/nx-relay/install.sh https://relay.example.com</code></li>
-    <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 nx-relay:nx-relay、0600。</p>
-      <code>sudo systemctl kill --kill-whom=main --signal=HUP nx-relay</code></li>
-    <li><strong class="section-heading">配置入口</strong><p class="section-note">设置 DNS 和可信证书，按 nginx.example 配置 443 反代，仅开放 443。在中继主机运行下列命令，返回 ok 后扫码配对。</p>
-      <code>curl -fsS http://127.0.0.1:18767/healthz</code></li>
+  const commands=[
+    'sudo sh tools/nx-relay/install.sh https://relay.example.com',
+    'sudo systemctl kill --kill-whom=main --signal=HUP nx-relay',
+    'curl -fsS http://127.0.0.1:18767/healthz'
+  ];
+  const snippet=i=>`<div class="relay-command"><code>${commands[i]}</code>${button('command-'+i,'复制','secondary control--small',`aria-label="复制第 ${i+1} 步命令"`)}</div>`;
+  const deploymentSteps=`${button('prompt',icon('copy')+'复制 AI 部署提示词','primary relay-prompt')}
+    <ol class="relay-deployment">
+    <li><strong class="section-heading">安装中继</strong><p class="section-note">在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>${snippet(0)}</li>
+    <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 nx-relay:nx-relay、0600。</p>${snippet(1)}</li>
+    <li><strong class="section-heading">配置入口</strong><p class="section-note">设置 DNS 和可信证书，按 nginx.example 配置 443 反代，仅开放 443。在中继主机运行下列命令，返回 ok 后扫码配对。</p>${snippet(2)}</li>
   </ol>`;
+  function prompt(d){
+    return `请在我授权的 Linux（systemd）主机上部署 nx 云中继，站点为 ${d.savedUrl}。先检查 DNS、证书、现有站点与端口，备份配置，不覆盖其他站点和已有登记。缺少权限或域名解析不符时停止并说明。
+一、从 https://github.com/luirai/nx.git 获取与桌面版本兼容的完整源码，阅读 tools/nx-relay/README.md，准备受信的 Node 22、npm、curl、ss 和 runuser。在源码根目录运行：
+sudo sh tools/nx-relay/install.sh ${d.savedUrl}
+二、避开邀请码兑换写入，将以下本机登记条目合并到 /opt/nx-relay/etc/hosts.json 的顶层对象，校验 JSON，保持属主 nx-relay:nx-relay、权限 0600。不要索取登录令牌或私钥。
+${d.registration}
+向主进程发送 SIGHUP 重载：
+${commands[1]}
+三、按 tools/nx-relay/Caddyfile.example 或 nginx.example 配置 Caddy 或 Nginx，使用可信 TLS 证书，仅开放 443。反代至 127.0.0.1:18767，放行 /、/h/ 前缀、/_relay/host、/_relay/frames 和 POST /v2/invite/redeem，支持 WebSocket 升级。用实际客户端 IP 覆盖 X-NX-Client-IP，清除外部转发头，关闭缓存、访问日志和请求体落盘，禁止公网访问 /healthz。检查配置后平滑重载。
+四、仅在我要求邀请其他电脑时，进入 /opt/nx-relay/current，运行以下命令创建一次性访客码，仅私密交付，避免写入日志：
+sudo -u nx-relay env NX_HOSTS=/opt/nx-relay/etc/hosts.json ./node invite.mjs create --label visitor --uses 1 --expires 7d --tier guest
+五、检查 systemctl is-active nx-relay，在主机运行以下命令，预期返回 ok：
+${commands[2]}
+验证公网 HTTPS、WSS、邀请码路由与本机登记，确认外网无法直连 18767 或健康页。报告每项结果和回滚步骤，最后提醒我在桌面扫码批准。`;
+  }
 
   async function load(d,api,render){
     try{
@@ -185,9 +203,9 @@ window.NXConnection=(()=>{
       const savedPrivate=status.private;
       Object.assign(d,{loaded:true,autoPath:status.auto_path!==false,routes:status.routes||{},
         manual:!!savedPrivate,savedManual:!!savedPrivate,rows:adapters?.interfaces||[],url:status.relay_url||'',savedUrl:status.relay_url||'',
-        registration:status.registration,hasDefault:!!status.default_relay,custom:!status.default_relay||!!status.relay_url&&!status.using_default,
+        registration:status.registration,
         id:savedPrivate?.id||'',port:savedPrivate?.port??8767,host:savedPrivate?.host||'',cidr:savedPrivate?.cidr||''});
-      d.saved=fingerprint(d);
+
     }catch{d.result='无法读取连接设置';}
     render();
   }
@@ -196,35 +214,26 @@ window.NXConnection=(()=>{
     const title=titles[page];
     if(!d?.loaded)return {title,body:`<p class="section-note" role="status">${esc(d?.result||'正在读取连接设置…')}</p>`};
     const feedback=`<output class="connection-note surface-card" data-ok="${!!d.ok}" aria-live="polite">${esc(d.result||'')}</output>`;
-    if(page==='connection'){
-      const row=(route,name,summary)=>`<div class="connection-lane"><button class="remote-config-link" data-action="${route}"><strong>${name}</strong><small>${summary}</small>${icon('chevron')}</button></div>`;
-      return {title,body:`<section class="connection-page connection-overview">
-        <section><h3 class="section-heading">远程控制</h3><article class="surface-card"><div class="connection-row"><div><strong>自动切换线路</strong><small>局域网优先，其次私网，最后云中继</small></div>
-        <button class="switch" role="switch" aria-label="自动切换线路" aria-checked="${d.autoPath}" data-action="connection-action" data-value="auto-path" ${d.saving?'disabled':''}><i></i></button></div></article></section>
-        <p class="section-note">云中继配对后，切换到直连可继续操控。</p>
-        <section><h3 class="section-heading">配对线路</h3><article class="connection-lanes surface-card">
-          ${row('connection-relay','云中继',d.routes.relay==='ready'?'已连接':d.savedUrl?'已配置':'未配置')}
-          ${row('connection-private','私网',d.manual?'手动扫码监听':'自动直连')}
-          <div class="connection-lane"><div class="connection-row"><strong>局域网</strong><small>${d.routes.wifi==='ready'?'可直连':'未就绪'}</small></div></div>
-        </article></section>
-        ${feedback}
-      </section>`};
-    }
     const attrs=d.saving?'disabled':'';
+    if(page==='connection-wifi')return {title,body:`<section class="connection-page">
+      <article class="surface-card"><div class="connection-row"><strong>局域网扫码</strong><small>${d.routes.wifi==='ready'?'已就绪':'未就绪'}</small></div>
+      <p class="section-note">电脑和手机需在同一可信网络。使用端口 8767，HTTP 明文传输。</p>
+      <div class="connection-row">${button('recheck','重新检测','secondary',attrs)}${button('wifi','前往扫码','primary',attrs)}</div></article>${feedback}</section>`};
     const cloud=page==='connection-relay';
-    const content=cloud?`<article class="surface-card">
-      ${d.hasDefault?`<div class="connection-row"><strong>自建中继</strong>
-        <button class="switch" role="switch" aria-label="自建中继" aria-checked="${d.custom}" data-action="connection-action" data-value="custom"><i></i></button></div>`:''}
-      ${d.custom?`<label class="connection-field">中继地址${field(d,'url','中继地址','https://relay.example.com')}</label>
+    const confirmation=d.confirm?`<div class="inline-confirm relay-confirm">
+      <span>${d.confirm==='reset'?'清除后将断开云中继。':d.confirm==='redeem'?'接入将替换本机已有的中继身份。':'保存后将切换中继地址并断开现有连接。'}</span>
+      ${button('cancel','取消','secondary control--small')}${button('confirm',d.confirm==='reset'?'确认清除':'确认替换','danger control--small')}</div>`:'';
+    const content=cloud?`<article class="surface-card relay-main">
+      <label class="connection-field">中继地址${field(d,'url','中继地址','https://relay.example.com')}</label>
       <div class="connection-invite">
-        <input type="password" class="field field--inline field--regular" aria-label="邀请码" autocomplete="off" maxlength="64" placeholder="邀请码">
+        <input id="connection-code" type="password" class="field field--inline field--regular" aria-label="邀请码" autocomplete="off" maxlength="64" placeholder="邀请码">
         ${button('redeem','邀请码接入','secondary',attrs)}
-      </div>`:''}
+      </div>
+      ${confirmation||(d.savedUrl?`<div class="relay-actions">${button('reset','清除中继地址','connection-reset control--small',attrs)}</div>`:'')}
     </article>
     <article class="connection-row connection-registration surface-card"><strong>电脑登记信息</strong>
       ${button('copy',icon('copy')+'复制','secondary','aria-label="复制电脑登记信息"')}</article>
-    ${disclosure(d,'relay-deployment-steps','部署说明',deploymentSteps)}
-    ${d.savedUrl?button('reset','清除中继地址','connection-reset'):''}`:privateContent(d);
+    ${disclosure(d,'relay-deployment-steps','部署说明',deploymentSteps)}`:privateContent(d);
     return {title,body:`<section class="connection-page ${cloud?'':'private-settings'}" ${d.saving?'inert':''}>${content}</section>`,
       foot:`${feedback}${cloud||d.manual?button('test','测试连接','secondary',d.testing?'disabled':attrs):''}${button('save',d.saving?'正在保存…':'保存','primary',attrs)}`};
   }
@@ -237,7 +246,7 @@ window.NXConnection=(()=>{
       <small>${detected?esc(detected.name+' · '+address(detected)):'连接私网后重新打开此页。'}</small></div>
       <span class="private-status-mode">${d.savedManual!==d.manual?'已保存 · ':''}${d.savedManual?'手动监听':'自动直连'}</span></article>
     <fieldset class="private-choices"><legend class="section-heading">私网连接模式</legend>
-      ${option('mode','auto',!d.manual,'自动直连',d.autoPath?'云中继配对后，自动切换到可用私网。':'在连接设置中开启自动切换线路后生效。')}
+      ${option('mode','auto',!d.manual,'自动直连',d.autoPath?'云中继配对后，自动切换到可用私网。':'在远控设置中开启自动切换线路后生效。')}
       ${option('mode','manual',d.manual,'手动扫码直连','在所选私网网卡上监听，通过二维码配对。')}
     </fieldset>
     ${d.manual?`<fieldset class="private-choices"><legend class="section-heading">私网网卡</legend>
@@ -253,9 +262,11 @@ window.NXConnection=(()=>{
 
   function edit(d,input,phase,root,render){
     const key=input.dataset.connection;
+    if(input.id==='connection-code'&&phase==='input'&&d?.confirm){d.confirm=null;render();return;}
     if(!d?.loaded||d.saving||!key||(input.type==='radio')!==(phase==='change'))return;
     d.revision=(d.revision||0)+1;
     d.result='';d.ok=false;d.testing=false;
+    d.confirm=null;
     if(key==='mode')d.manual=input.value==='manual';
     else if(key==='id'){
       if(input.value!==d.id){
@@ -270,34 +281,49 @@ window.NXConnection=(()=>{
   async function act(d,value,{api,copy,render,saved},node){
     if(!d?.loaded||d.saving)return;
     if(value==='disclosure'){d.disclosureOpen=!d.disclosureOpen;render();return;}
+    if(value.startsWith('command-'))return copy(node,commands[Number(value.slice(8))]);
+    if(value==='copy'||value==='prompt'){
+      if(d.registration&&d.url.trim().replace(/\/+$/,'')===d.savedUrl)return copy(node,value==='copy'?d.registration:prompt(d));
+      d.result='请先保存中继地址，生成本机登记信息';d.ok=false;render();return;
+    }
+    if(value==='wifi'){saved('wifi');return;}
+    if(value==='recheck'){
+      d.saving=true;render();
+      try{const state=await api('remote_connection','recheck');d.routes=state.routes||{};d.result=d.routes.wifi==='ready'?'局域网已就绪':'请检查网络和远程连接开关';d.ok=d.routes.wifi==='ready';}
+      catch{d.result='无法检测局域网';d.ok=false;}
+      finally{d.saving=false;render();}
+      return;
+    }
+    const confirmed=value==='confirm'&&d.confirm;
+    if(value==='confirm'&&!confirmed)return;
+    if(confirmed)value=d.confirm;
+    d.confirm=null;
     const rev=d.revision=(d.revision||0)+1;
     d.result='';d.ok=false;d.testing=false;
-    if(value==='custom'){d.custom=!d.custom;render();return;}
-    if(value==='copy'){
-      if(d.registration&&d.url.trim()===d.savedUrl)return copy(node,d.registration);
-      d.result='请先保存自建中继地址';render();return;
-    }
-    const cloud=d.page==='connection-relay',test=value==='test',autoPath=value==='auto-path';
+    if(value==='cancel'){render();return;}
+    const cloud=d.page==='connection-relay',test=value==='test';
     const redeem=cloud&&value==='redeem';
-    const input=redeem&&node.closest('.connection-invite').querySelector('input');
+    const input=redeem&&node.closest('.relay-main').querySelector('#connection-code');
     const code=input?input.value.trim():'';
-    if(input)input.value='';
     const reset=value==='reset';
-    const payload=autoPath?{enabled:!d.autoPath}:cloud?(reset?{relay_url:'',profile:'custom'}:relayPayload(d)):privatePayload(d);
-    if(!reset&&cloud&&d.custom&&!payload.relay_url)d.result='请输入 HTTPS 来源';
+    const payload=cloud?(reset?{relay_url:''}:relayPayload(d)):privatePayload(d);
+    if(!reset&&cloud&&!payload.relay_url)d.result='请输入 HTTPS 来源';
     else if(redeem&&!code)d.result='请输入邀请码';
-    else if(test&&cloud&&!d.custom&&!d.hasDefault)d.result='请先开启自建中继并填写地址';
-    else if(!autoPath&&!cloud&&d.manual&&!d.rows.some(r=>r.id===d.id))d.result='请选择私网网卡';
-    else if(!autoPath&&!cloud&&d.manual&&(!/^\d+$/.test(payload.port)||+payload.port<1||+payload.port>65535))
+    else if(!confirmed&&cloud&&!test&&d.savedUrl&&(reset||redeem||payload.relay_url.replace(/\/+$/,'')!==d.savedUrl)){
+      d.confirm=value;render();document.querySelector('.relay-confirm button')?.focus();return;
+    }
+    else if(!cloud&&d.manual&&!d.rows.some(r=>r.id===d.id))d.result='请选择私网网卡';
+    else if(!cloud&&d.manual&&(!/^\d+$/.test(payload.port)||+payload.port<1||+payload.port>65535))
       d.result='端口须为 1–65535 的整数';
-    else if(!autoPath&&!cloud&&d.manual&&needsRemoteSubnet(d)){
+    else if(!cloud&&d.manual&&needsRemoteSubnet(d)){
       d.disclosureOpen=true;
       d.result='所选网卡为 /32，请填写允许的远端 CIDR';
     }
+    if(input&&!d.result)input.value='';
     if(d.result){render();return;}
     d.saving=!test;d.testing=test;
     d.result=test?'正在测试…':'正在保存…';render();
-    const action=autoPath?'auto-path':(test?'test-':'configure-')+(cloud?'relay':'private');
+    const action=(test?'test-':'configure-')+(cloud?'relay':'private');
     try{
       const state=redeem?await api('redeem_relay_invite',payload.relay_url,code):await api('remote_connection',action,payload);
       if(rev!==d.revision)return;
@@ -305,13 +331,11 @@ window.NXConnection=(()=>{
       else if(state.error)d.result=state.error==='invalid_or_unavailable_private_route'||state.error==='private_route_unavailable'
         ?'请检查私网网卡、端口、公布地址与远端 CIDR'
         :window.NXNotifications.failure(state,'连接设置失败');
-      else if(autoPath&&typeof state.auto_path==='boolean'){
-        d.autoPath=state.auto_path;d.result='';
-      }else if(test){
+      else if(test){
         d.ok=true;
         d.result=cloud?'中继连接正常':'私网配置正常';
-      }else if(!autoPath&&typeof state.enabled==='boolean'){
-        d.saved=fingerprint(d);
+      }else if(typeof state.enabled==='boolean'){
+
         saved();
         return;
       }else d.result='连接设置暂不可用';
@@ -319,6 +343,5 @@ window.NXConnection=(()=>{
     finally{if(!test)d.saving=false;else if(rev===d.revision)d.testing=false;}
     render();
   }
-  const dirty=d=>!!d?.loaded&&d.page!=='connection'&&d.saved!==fingerprint(d);
-  return {titles,load,view,edit,act,dirty};
+  return {titles,load,view,edit,act};
 })();

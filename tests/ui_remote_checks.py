@@ -21,7 +21,7 @@ def connection_checks(engine, palette, material='glass'):
                            color_scheme=palette, reduced_motion='reduce')
     page.set_default_timeout(4000)
     shots = os.getenv('NX_CONNECTION_SHOTS') if material == 'glass' else None
-    back = page.locator('.sheet-head [data-action=back]')
+    back = page.locator('.sheet-head :is([data-action=back],[data-action=remote-overview])')
     save = page.locator('.sheet-foot [data-value=save]')
     test = page.locator('.sheet-foot [data-value=test]')
     warning = page.locator('.private-warning')
@@ -32,6 +32,10 @@ def connection_checks(engine, palette, material='glass'):
     settings = page.locator('.sheet-head .remote-power + [data-action=remote-preferences]')
 
     def on(route):
+        if route=='connection':
+            page.wait_for_selector('.sheet[data-page=remote] .connection-lanes')
+            assert page.locator('#sheet-title').inner_text()=='远控设置'
+            return
         page.wait_for_selector(f'.sheet[data-page="{route}"]')
         if route.startswith('connection'):
             content = page.locator(f'.sheet[data-page="{route}"] .connection-page')
@@ -145,10 +149,9 @@ def connection_checks(engine, palette, material='glass'):
     page.click('.settings-body [data-action=connection]')
     on('connection')
     lanes = page.locator('.connection-lanes')
-    check_section_text('.connection-overview section:first-child > .section-heading',
-                       page.locator('.connection-overview article').first)
-    check_section_text('.connection-overview section:last-of-type > .section-heading', lanes)
-    check_section_text('.connection-overview > .section-note', lanes)
+    check_section_text('.settings-section:first-child > .section-heading',lanes)
+    assert not page.locator('.settings-body .section-note').count()
+    assert lanes.locator('button').count()==3
     assert lanes.evaluate("""n=>[...n.children].slice(1).every(row=>{
         const divider=getComputedStyle(row,'::before');
         return divider.borderTopWidth==='1px' && divider.borderTopLeftRadius==='0px'
@@ -239,7 +242,6 @@ def connection_checks(engine, palette, material='glass'):
 
     # The top-bar button opens the overview on the ordinary back stack.
     settings.click()
-    page.click('.settings-body [data-action=connection]')
     on('connection')
     back.click()
     on('remote')
@@ -311,17 +313,6 @@ def connection_checks(engine, palette, material='glass'):
     disclosure.click()
     assert port.input_value() == '8767'
 
-    # Escape opens the discard prompt and then dismisses it without leaving the form.
-    page.keyboard.press('Escape')
-    discard = page.get_by_role('dialog', name='放弃未保存的连接设置？')
-    discard.wait_for()
-    assert discard.get_by_role('button', name='取消').evaluate('node=>node===document.activeElement')
-    assert discard.evaluate("""(node,glass)=>getComputedStyle(node).backdropFilter===
-        (glass?'blur(20px) saturate(1.6)':'none')""", material == 'glass')
-    page.keyboard.press('Escape')
-    discard.wait_for(state='hidden')
-    assert page.locator('.sheet[data-page=connection-private]').is_visible()
-    assert port.input_value() == '8767'
     save.click()
     on('remote')
     page.wait_for_selector('.remote-qr-image')
@@ -337,14 +328,12 @@ def connection_checks(engine, palette, material='glass'):
     page.wait_for_selector('.remote-qr-overlay [data-action=remote-toggle]')
     capture('07-remote-paused')
     settings.click()
-    page.click('.settings-body [data-action=connection]')
     on('connection')
     back.click()
     on('remote')
     assert power.get_attribute('data-enabled') == 'false'
     assert private.is_disabled() and 'active' in private.get_attribute('class').split()
     settings.click()
-    page.click('.settings-body [data-action=connection]')
     on('connection')
     page.click('.connection-lanes [data-action=connection-private]')
     on('connection-private')
@@ -369,8 +358,8 @@ def connection_checks(engine, palette, material='glass'):
     page.click('.remote-actions-row [data-action=connection-private]')
     on('connection-private')
     page.get_by_role('radio', name='手动扫码直连', exact=False).check()
-    back.click()
-    page.get_by_role('dialog', name='放弃未保存的连接设置？').get_by_role('button', name='确认').click()
+    page.keyboard.press('Escape')
+    assert not page.locator('dialog').count()
     on('remote')
     assert 'active' in private.get_attribute('class').split()
     assert private.locator('.segment-dot').get_attribute('data-state') == 'off'
@@ -500,12 +489,12 @@ CASES = [
       if(document.querySelector('.remote-qr-card')?.offsetWidth!==176)return false;
       for(const action of ['toggle','stop']){
         document.querySelector('[data-action="remote-'+action+'"]').click();await wait(100);
-        if(!document.querySelector('.panel-confirm[open]'))return false;
-        document.querySelector('.panel-confirm [value=cancel]').click();await wait(100);
+        if(!document.querySelector('.remote-inline .inline-confirm'))return false;
+        document.querySelector('.inline-confirm [data-action=remote-cancel]').click();await wait(100);
         if(phase!=='sharing'||!document.querySelector('[data-sharing=true]'))return false;
       }
       document.querySelector('[data-sharing=true] [data-action="remote-stop"]').click();await wait(100);
-      document.querySelector('.panel-confirm [value=confirm]').click();await wait(250);
+      document.querySelector('.inline-confirm [data-action=remote-disconnect]').click();await wait(250);
       return phase==='stopped'&&!document.querySelector('[data-sharing=true]');
     }'''),
     ('remote/no-per-app-approval', 'open=remote', r'''async () => {
@@ -965,7 +954,7 @@ CASES = [
       await new Promise(r => setTimeout(r, 1200));
       const kept = document.querySelector('.remote-qr-card')?.dataset.expired === 'true';
       const refreshable = !document.querySelector('[data-action="remote-pair"]').disabled;
-      return shown && frosted && text.includes('配对码已过期') && text.includes('刷新二维码')
+      return shown && frosted && text.includes('二维码已过期') && text.includes('刷新二维码')
         && copy.disabled && kept && refreshable
         && document.querySelectorAll('[data-action="remote-pair"]').length===1 && document.querySelector('[data-remote-seconds]').textContent === '00:00';
     }'''),
@@ -989,7 +978,7 @@ CASES = [
       NXDemo.call = (method, action, payload) => real(method, action, payload).then(state => {
         if (method !== 'remote_connection') return state;
         return {...state, pair: null,
-                devices: [...state.devices, {id: 'watch', name: '手表', lastActive: '刚刚', mode: 'tailscale'}]};
+                devices: [...state.devices, {id: 'watch', name: '手表', browser:'Safari', mode: 'tailscale'}]};
       });
       await new Promise(r => setTimeout(r, 1200));
       const counted = document.querySelector('.remote-devices h3 span').textContent === '3 台';
@@ -1001,7 +990,7 @@ CASES = [
       const cleared = document.querySelector('.remote-device[data-key="watch"]')?.dataset.new !== 'true';
       NXDemo.call = real;
       return counted && notice === '已配对：手表' && highlighted && cleared
-        && row.querySelector('.remote-identity small').textContent.includes('最近活跃 刚刚');
+        && row.querySelector('.remote-identity small').textContent.includes('Safari · 私网');
     }'''),
     ('remote/rename-and-remove-swap-inline', 'open=remote', r'''async () => {
       const sheet = document.querySelector('#sheet');
@@ -1260,7 +1249,7 @@ def main(browser_path: Path, output: Path) -> int:
                 page.keyboard.press('Tab')
                 assert page.evaluate('document.activeElement.dataset.action') == 'remote-allow'
                 page.keyboard.press('Tab')
-                assert not page.evaluate("!!document.activeElement.closest('.remote-confirmation')")
+                assert page.evaluate("!!document.activeElement.closest('.remote-targets')")
                 page.click('[data-action=remote-deny]')
                 page.wait_for_selector('.remote-confirmation',state='detached')
                 assert before==bounds()

@@ -126,22 +126,8 @@ def check(browser, theme, output):
     page.evaluate("NXPreview.open(new URLSearchParams('open=connection-private'))")
     page.get_by_role('radio', name='手动扫码直连', exact=False).check()
     page.keyboard.press('Escape')
-    capture('dialog', '.panel-confirm')
-    # Reuse the native dialog and its real prompt on a dense account list.
-    page.evaluate('nxShown()')
-    page.locator('[data-action=quota-overview]').click()
-    page.locator('.quota-overview-row').first.wait_for()
-    page.wait_for_timeout(400)
-    page.evaluate("document.querySelector('.panel-confirm').showModal()")
-    assert page.locator('.panel-confirm').evaluate("""n=>{
-      const box=n.getBoundingClientRect();
-      return [...document.querySelectorAll('.quota-overview-row')].some(row=>{
-        const r=row.getBoundingClientRect();return r.y<box.bottom&&r.bottom>box.y;
-      });
-    }""")
-    capture('dialog-list', '.panel-confirm')
+    assert not page.locator('dialog').count()
     page.evaluate("""async()=>{
-      document.querySelector('.panel-confirm').close();
       receipt=null;
       NXDemo.scenario('update-available');
       nxShown();

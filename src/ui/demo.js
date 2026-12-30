@@ -10,9 +10,11 @@ window.NXDemo = (() => {
   let remote = {enabled:true,reason:'ready',desktop:'connected',pairingReady:true,deviceManagementReady:true,
     preferred_mode:'wifi',auto_path:true,private:null,relay_url:'',registration:'',
     routes:{relay:'relay_empty',tailscale:'unavailable',wifi:'ready'},
-    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],tray:true,trayConfigured:true,trayApps:[]},
-    devices:[{id:'pad',write:false,ledger:true,name:'iPhone 16 Pro · Safari',lastActive:'2 分钟前',mode:'relay'},
-             {id:'phone',write:true,ledger:true,name:'iPad Air · 浏览器',lastActive:'昨天',mode:'tailscale'}],pair:null};
+    continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],trayApps:[]},
+    devices:[{id:'pad',device_id:'pad',write:false,ledger:true,name:'90pro',browser:'华为浏览器',mode:'relay',
+      bound_routes:['cloud','lan'],grants:[{id:'a',route:'cloud',browser:'华为浏览器',write:false,ledger:true},{id:'b',route:'lan',browser:'Chrome',write:true}]},
+      {id:'phone',device_id:'phone',write:true,ledger:true,name:'iPad',browser:'Safari',mode:'tailscale',
+      bound_routes:['private'],grants:[{id:'c',route:'private',browser:'Safari',write:true}]}],pair:null};
   let holdExpiredPair = false;
   const schema=window.NX_CONFIG.settings;
   let state, usages, archives, resumeDetails, serial=0, generation=0;
@@ -166,7 +168,7 @@ window.NXDemo = (() => {
     if(email==='configure-continuity')remote.continuitySettings=clone(force);
     if(email==='auto-path')remote.auto_path=force.enabled;
     if(email==='interfaces')return {interfaces:clone(privateAdapters)};
-    if(email==='test-relay')return force.relay_url?{steps:['公网连接正常','证书有效','WSS 正常','电脑待登记']}:{error:'请先配置自建中继地址'};
+    if(email==='test-relay')return force.relay_url?{steps:['公网连接正常','证书有效','WSS 正常','电脑待登记']}:{error:'请先配置中继地址'};
     if(email==='test-private'||email==='configure-private'){
       const valid=privateAdapters.some(row=>row.id===force.id)&&/^\d+$/.test(force.port)&&+force.port>0&&+force.port<=65535;
       if((email==='test-private'||force.id)&&!valid)return {error:'invalid_or_unavailable_private_route'};
@@ -176,7 +178,7 @@ window.NXDemo = (() => {
     }
     if(email==='configure-relay'){
       remote.relay_url=force.relay_url;
-      remote.registration=remote.relay_url?'demo':'';
+      remote.registration=remote.relay_url?JSON.stringify({'demo-host':'demo-registration'}):'';
       remote.pair=null;
     }
     Object.assign(remote,{pairingReady:remote.enabled,reason:remote.enabled?'ready':'paused',
@@ -197,6 +199,17 @@ window.NXDemo = (() => {
     }
     if((email==='clear'||email==='pair')&&!force.automatic)remote.preferred_mode=force.mode;
     if (email==='close' || email==='clear' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
+    if(email==='merge'||email==='unbind'){
+      const row=remote.devices.find(d=>d.id===force.deviceId);
+      if(email==='merge'){
+        const source=remote.devices.find(d=>d.id===force.sourceId);
+        row.grants.push(...source.grants);
+        remote.devices=remote.devices.filter(d=>d!==source);
+      }else row.grants=row.grants.filter(g=>g.id!==force.grantId);
+      row.bound_routes=[...new Set(row.grants.map(g=>g.route))];
+      if(!row.grants.length)remote.devices=remote.devices.filter(d=>d!==row);
+      else row.browser=row.grants[0].browser;
+    }
     if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
     if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);
     return clone(remote);

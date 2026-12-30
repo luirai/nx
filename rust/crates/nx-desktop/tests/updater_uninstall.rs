@@ -300,13 +300,11 @@ fn successful_update_ack_returns_exit_zero() {
 }
 
 #[test]
-fn uninstall_confirmation_uses_utf8_chinese() {
-    let prompt = nx_desktop::uninstaller::CONFIRM_PROMPT;
-    assert!(prompt.starts_with("卸载 nx？"));
-    assert!(prompt.contains("是：保留账号与数据。"));
-    assert!(prompt.contains("否：删除此设备保存的账号与数据。"));
-    assert!(prompt.contains("取消：返回。"));
-    assert!(!prompt.contains(['?', '\u{fffd}']));
+fn uninstall_requires_the_desktop_confirmation_page() {
+    let source = include_str!("../src/uninstaller.rs");
+    assert!(!source.contains("MessageBoxW"));
+    assert!(include_str!("../src/main.rs").contains("window.nxOpenUninstall(true)"));
+    assert!(include_str!("../../../../src/ui/views/data-transfer.js").contains("确认卸载"));
 }
 
 #[test]
