@@ -652,6 +652,7 @@ struct ScriptedProcess {
     on_probe: Option<Rc<dyn Fn(&str, &str)>>,
     owner_started: i64,
     busy: bool,
+    unknown: bool,
     inner: FakeProcess,
     denied_after: std::cell::Cell<Option<usize>>,
     desktop_script: Rc<RefCell<VecDeque<Option<Vec<DesktopProcess>>>>>,
@@ -671,6 +672,7 @@ impl ScriptedProcess {
             owner_started: 1_735_689_900,
             on_probe: None,
             busy: false,
+            unknown: false,
             inner: FakeProcess::new(chatgpt_running),
             denied_after: std::cell::Cell::new(None),
             desktop_script: Rc::new(RefCell::new(VecDeque::new())),
@@ -714,6 +716,16 @@ impl ProcessPort for ScriptedProcess {
     ) -> Vec<(u32, i64)> {
         self.pending_checks.set(self.pending_checks.get() + 1);
         vec![]
+    }
+    fn desktop_activity(&self, _: &std::path::Path, _: i64) -> nx_desktop::ports::DesktopActivity {
+        use nx_desktop::ports::DesktopActivity;
+        if self.unknown {
+            DesktopActivity::EvidenceUnknown
+        } else if self.busy {
+            DesktopActivity::DesktopBusy
+        } else {
+            DesktopActivity::Idle
+        }
     }
     fn can_stop_desktop(&self, _: &std::path::Path, _: i64) -> bool {
         !self.busy
@@ -2795,6 +2807,40 @@ fn missing_writer_generation_cannot_veto_manual_relay_or_idle_auto_switch() {
         assert_eq!(process.inner.stop_calls(), 1);
         let ledger = ContinuationStore::open(f.store.data_dir(), clock.now_unix() as f64).unwrap();
         assert!(ledger.data.get_path(&["work", ID]).is_none());
+    }
+}
+
+#[test]
+fn unknown_desktop_evidence_only_defers_automatic_switches_with_a_live_desktop() {
+    for running in [false, true] {
+        for kind in ["manual", "relay", "auto"] {
+            let fixture = build_fixture("unknown-evidence", true, false);
+            let mut process = ScriptedProcess::new(running);
+            process.unknown = true;
+            let clock = FakeClock::new(1_735_690_000);
+            let mut request = match kind {
+                "manual" => SwitchRequest::manual("b@example.com"),
+                "relay" => SwitchRequest::relay("b@example.com"),
+                _ => SwitchRequest::auto(
+                    "a@example.com",
+                    "b@example.com",
+                    &fixture.source_sha,
+                    &fixture.target_file_sha,
+                    clock.now_unix() + 60,
+                ),
+            };
+            request.task_continuation = true;
+            let result = AccountSwitch::new(&fixture.store, &process, &clock, &HookIo::new())
+                .execute(&request);
+            if running && kind == "auto" {
+                assert_eq!(result.unwrap_err().code, "desktop_state_unreadable");
+                assert_eq!(process.inner().stop_calls(), 0);
+                fixture.assert_original_intact();
+            } else {
+                assert!(result.unwrap().committed);
+                assert_eq!(process.inner().stop_calls(), usize::from(running));
+            }
+        }
     }
 }
 

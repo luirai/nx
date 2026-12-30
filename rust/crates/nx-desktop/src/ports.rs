@@ -126,6 +126,13 @@ impl Files for UnavailableFiles {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopActivity {
+    Idle,
+    DesktopBusy,
+    EvidenceUnknown,
+}
+
 /// Process observation boundary (no shell or script launcher in this stage).
 ///
 /// `locate_codex`, `spawn_app_server` and `open_login_browser` have unavailable
@@ -162,6 +169,13 @@ pub trait ProcessPort {
         self.desktop_turn_active(thread, turn)
             .then_some(())
             .ok_or("turn_inactive")
+    }
+    fn desktop_activity(&self, home: &std::path::Path, now: i64) -> DesktopActivity {
+        if self.can_stop_desktop(home, now) {
+            DesktopActivity::Idle
+        } else {
+            DesktopActivity::DesktopBusy
+        }
     }
     fn can_stop_desktop(&self, _home: &std::path::Path, _now: i64) -> bool {
         true
@@ -705,7 +719,20 @@ impl ProcessPort for NativeProcess {
     }
     #[cfg(windows)]
     fn can_stop_desktop(&self, home: &std::path::Path, now: i64) -> bool {
-        crate::desktop_resume::idle(home, now)
+        self.desktop_activity(home, now) == DesktopActivity::Idle
+    }
+    #[cfg(windows)]
+    fn desktop_activity(&self, home: &std::path::Path, now: i64) -> DesktopActivity {
+        match crate::desktop_resume::switch_idle_status(
+            home,
+            now,
+            self,
+            &nx_vault::json::Json::Null,
+        ) {
+            Ok(true) => DesktopActivity::Idle,
+            Ok(false) => DesktopActivity::DesktopBusy,
+            Err(()) => DesktopActivity::EvidenceUnknown,
+        }
     }
     fn usage_home(&self) -> Option<std::path::PathBuf> {
         std::env::var_os("USERPROFILE").map(Into::into)
@@ -1188,18 +1215,38 @@ pub(crate) mod win_desktop {
         name: &str,
         image: Image,
         handle: T,
-        registered: impl Fn(&std::path::Path) -> bool,
+        registered: impl Fn(&std::path::Path) -> Result<bool, ()>,
     ) -> Candidate<T> {
-        if image
+        if !image
             .0
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            && (name.eq_ignore_ascii_case("ChatGPT.exe") || registered(&image.0))
         {
-            Candidate::ConfirmedTarget(handle, image)
-        } else {
-            Candidate::ConfirmedNotTarget
+            return Candidate::ConfirmedNotTarget;
         }
+        match registered(&image.0) {
+            Ok(true) => Candidate::ConfirmedTarget(handle, image),
+            Ok(false) => Candidate::ConfirmedNotTarget,
+            Err(()) => Candidate::UnknownAlive,
+        }
+    }
+
+    #[test]
+    fn unrelated_chatgpt_is_never_a_stop_target() {
+        let image = (PathBuf::from(r"C:\Other\ChatGPT.exe"), 1);
+        assert!(matches!(
+            classify(
+                "ChatGPT.exe",
+                image.clone(),
+                (),
+                crate::desktop_resume::registered_image
+            ),
+            Candidate::ConfirmedNotTarget
+        ));
+        assert!(matches!(
+            classify("ChatGPT.exe", image, (), |_| Err(())),
+            Candidate::UnknownAlive
+        ));
     }
 
     fn inspect_candidate(name: &str, pid: u32, session: u32) -> Candidate<PlatformProcess> {
@@ -1353,7 +1400,7 @@ pub(crate) mod win_desktop {
                     4 => package.join("ChatGPT.exe"),
                     _ => package.join("app/resources/codex.exe"),
                 };
-                classify(name, (path, 1), (), |path| path.starts_with(&package))
+                classify(name, (path, 1), (), |path| Ok(path.starts_with(&package)))
             },
         )
         .unwrap();

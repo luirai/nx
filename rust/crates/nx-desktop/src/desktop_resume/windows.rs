@@ -72,11 +72,11 @@ fn packaged_image(_pid: u32, path: PathBuf) -> Option<PathBuf> {
     if let Some(image) = lineage_tests::fixture_image(_pid, &path) {
         return Some(image);
     }
-    registered_image(&path).then_some(path)
+    registered_image(&path).ok()?.then_some(path)
 }
 
-pub(crate) fn registered_image(path: &Path) -> bool {
-    registered_root(path).is_some()
+pub(crate) fn registered_image(path: &Path) -> Result<bool, ()> {
+    matches_package(path, expand_short, package_root)
 }
 
 fn expand_short(path: &str) -> Option<PathBuf> {
@@ -103,9 +103,7 @@ fn normalized(path: &Path, expand: impl Fn(&str) -> Option<PathBuf>) -> Option<P
         _ => bare.unwrap_or(raw),
     };
     if path.contains('~') {
-        if let Some(long) = expand(path) {
-            return Some(long);
-        }
+        return expand(path);
     }
     Some(path.into())
 }
@@ -115,66 +113,80 @@ fn same_image(path: &Path, expected: &Path) -> bool {
     path.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
 }
 
-fn registered_root(path: &Path) -> Option<()> {
-    matches_package(path, expand_short, package_root)
-}
-
 fn matches_package(
     path: &Path,
     expand: impl Fn(&str) -> Option<PathBuf>,
-    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
-) -> Option<()> {
-    let path = normalized(path, &expand)?;
+    resolve: impl FnOnce(&Path) -> Result<Option<PathBuf>, ()>,
+) -> Result<bool, ()> {
+    let path = normalized(path, &expand).ok_or(())?;
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return None;
+        return Err(());
     }
-    let package = path.ancestors().find(|p| {
+    let Some(package) = path.ancestors().find(|p| {
         p.file_name().and_then(|v| v.to_str()).is_some_and(|v| {
             let v = v.to_ascii_lowercase();
-            v.starts_with("openai.codex_") && v.ends_with("__2p2nqsd0c76g0")
+            (v.starts_with("openai.codex_") || v.starts_with("openai.chatgpt_"))
+                && v.ends_with("__2p2nqsd0c76g0")
         })
-    })?;
-    let parent = package.parent()?;
-    // For \\host\WindowsApps the share belongs to the UNC prefix.
-    let directory = parent
-        .file_name()
-        .or_else(|| match parent.components().next()? {
-            std::path::Component::Prefix(prefix) => match prefix.kind() {
-                std::path::Prefix::UNC(_, share) => Some(share),
-                _ => None,
-            },
-            _ => None,
-        })?;
-    if !directory.eq_ignore_ascii_case("WindowsApps") {
-        return None;
-    }
-    let root = normalized(&resolve(package)?, expand)?;
-    package
-        .as_os_str()
-        .eq_ignore_ascii_case(root.as_os_str())
-        .then_some(())
+    }) else {
+        return Ok(false);
+    };
+    // The registered root is authoritative, including secondary volumes.
+    let Some(root) = resolve(package)? else {
+        return Ok(false);
+    };
+    let root = normalized(&root, expand).ok_or(())?;
+    Ok(package.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
 }
 
-fn package_root(package: &Path) -> Option<PathBuf> {
+fn package_root(package: &Path) -> Result<Option<PathBuf>, ()> {
     let name: Vec<_> = package
-        .file_name()?
-        .to_str()?
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or(())?
         .encode_utf16()
         .chain(Some(0))
         .collect();
     let mut buffer = vec![0u16; 32768];
     let mut len = buffer.len() as u32;
-    // Resolve the registered MSIX installation, including secondary app volumes.
-    if unsafe { GetPackagePathByFullName(name.as_ptr(), &mut len, buffer.as_mut_ptr()) } != 0
-        || len == 0
-    {
-        return None;
+    // SAFETY: name is terminated, len is the writable capacity in UTF-16 units.
+    match unsafe { GetPackagePathByFullName(name.as_ptr(), &mut len, buffer.as_mut_ptr()) } {
+        1168 => Ok(None), // ERROR_NOT_FOUND
+        0 if len > 1 && len as usize <= buffer.len() => {
+            let root = String::from_utf16(&buffer[..len as usize - 1]).map_err(|_| ())?;
+            Ok(Some(root.into()))
+        }
+        _ => Err(()),
     }
-    let root = String::from_utf16(buffer.get(..len as usize - 1)?).ok()?;
-    Some(root.into())
+}
+
+#[test]
+fn failed_expansion_or_package_query_is_not_a_negative_match() {
+    let root = Path::new(r"C:\WindowsApps\OpenAI.ChatGPT_1__2p2nqsd0c76g0");
+    let image = root.join("ChatGPT.exe");
+    let short = Path::new(r"C:\WINDOW~1\OPENAI~1\ChatGPT.exe");
+    assert_eq!(matches_package(short, |_| None, |_| Ok(None)), Err(()));
+    assert_eq!(matches_package(&image, |_| None, |_| Err(())), Err(()));
+    assert_eq!(matches_package(&image, |_| None, |_| Ok(None)), Ok(false));
+    assert_eq!(
+        matches_package(&image, |_| None, |_| Ok(Some(root.into()))),
+        Ok(true)
+    );
+    assert_eq!(
+        matches_package(&image, |_| None, |_| Ok(Some(short.into()))),
+        Err(())
+    );
+    assert_eq!(
+        matches_package(
+            Path::new(r"C:\AppData\Roaming\npm\codex.exe"),
+            |_| None,
+            |_| panic!()
+        ),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -186,7 +198,7 @@ fn package_paths_match_only_the_registered_component() {
             .map(|tail| PathBuf::from(format!("{root}{tail}")))
     };
     let matches = |image: &str, registered: &str| {
-        matches_package(Path::new(image), expand, |_| Some(registered.into())).is_some()
+        matches_package(Path::new(image), expand, |_| Ok(Some(registered.into()))).unwrap()
     };
     assert!(matches(
         &format!(r"\\?\{}\app\codex.exe", root.to_uppercase()),
@@ -246,7 +258,7 @@ fn cli_identity(handle: &crate::maintenance::PlatformProcess) -> Option<CliProce
 }
 
 // Busy detection needs a live local writer, not a responsive IPC bridge.
-pub(super) fn desktop_writer(pid: u32, started: i64) -> bool {
+pub(super) fn desktop_writer(pid: u32, started: i64) -> Result<bool, ()> {
     writer_in_desktop(
         pid,
         started,
@@ -265,34 +277,49 @@ fn writer_in_desktop(
     started: i64,
     inspect: impl Fn(u32) -> Option<(PathBuf, i64)>,
     parent: impl Fn(u32) -> Option<u32>,
-    registered: impl Fn(&Path) -> bool,
-) -> bool {
+    registered: impl Fn(&Path) -> Result<bool, ()>,
+) -> Result<bool, ()> {
     let mut child = i64::MAX;
     for _ in 0..32 {
         let Some((path, birth)) = inspect(pid) else {
-            return false;
+            return Err(());
         };
         if birth > child || birth / 10_000_000 - 11_644_473_600 > started {
-            return false;
+            return Err(());
         }
-        if registered(&path)
+        if registered(&path)?
             && (child == i64::MAX
                 || path
                     .file_name()
                     .is_some_and(|n| n.eq_ignore_ascii_case("ChatGPT.exe")))
         {
-            return true;
+            return Ok(true);
+        }
+        // A standalone Codex executable outside the registered package
+        // is independent of the desktop, even if launched from its terminal.
+        if child == i64::MAX
+            && path.file_name().is_some_and(|n| {
+                [
+                    "codex.exe",
+                    "codex-x86_64-pc-windows-msvc.exe",
+                    "codex-aarch64-pc-windows-msvc.exe",
+                ]
+                .iter()
+                .any(|name| n.eq_ignore_ascii_case(*name))
+            })
+        {
+            return Ok(false);
         }
         let Some(next) = parent(pid) else {
-            return false;
+            return Err(());
         };
         if next == 0 || next == pid {
-            return false;
+            return Err(());
         }
         child = birth;
         pid = next;
     }
-    false
+    Err(())
 }
 
 #[test]
@@ -320,15 +347,16 @@ fn busy_requires_live_packaged_writer_or_desktop_ancestor() {
                 5 => Some(6),
                 _ => None,
             },
-            |p| p.starts_with(&package),
+            |p| Ok(p.starts_with(&package)),
         )
     };
     for pid in 1..=3 {
-        assert!(check(pid, 10));
-        assert!(!check(pid, 9));
+        assert_eq!(check(pid, 10), Ok(true));
+        assert_eq!(check(pid, 9), Err(()));
     }
-    for pid in 4..=7 {
-        assert!(!check(pid, 10));
+    assert_eq!(check(4, 10), Ok(false));
+    for pid in 5..=7 {
+        assert_eq!(check(pid, 10), Err(()));
     }
 }
 

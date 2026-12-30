@@ -82,23 +82,18 @@ pub(crate) fn switch_idle_status(
     home: &Path,
     now: i64,
     process: &dyn ProcessPort,
-    trigger: &Json,
+    _trigger: &Json,
 ) -> Result<bool, ()> {
-    if trigger.str_at("orca_proof") == Some("live_system_v1")
-        || crate::codex_cli_resume::is_limit_proof(trigger)
+    let session = process.current_session_id().map_err(|_| ())?;
+    if !process
+        .desktop_processes()
+        .map_err(|_| ())?
+        .iter()
+        .any(|p| p.session_id == session)
     {
-        match process.desktop_processes() {
-            Ok(list) if list.is_empty() => return Ok(true),
-            Err(_) => return Err(()),
-            _ => {}
-        }
+        return Ok(true);
     }
-    idle_except(home, now, &[])
-}
-
-#[cfg(windows)]
-pub(crate) fn idle(home: &Path, now: i64) -> bool {
-    idle_except(home, now, &[]).is_ok_and(|idle| idle)
+    idle_except(home, now, &[], &OrcaRead::system())
 }
 
 fn captured(row: &Json, id: &str, turn: &str, start: i64) -> bool {
@@ -110,8 +105,41 @@ fn captured(row: &Json, id: &str, turn: &str, start: i64) -> bool {
         && row.int_at("completed_at") == Some(0)
 }
 
+// Reuse only an exact, previously verified CLI submission across a transient
+// log read failure. Recheck the live PID and its birth against the same turn.
+// A successful log read always supersedes this hint, including a conflict.
 #[cfg(windows)]
-fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
+fn cli_hint(
+    home: &Path,
+    id: &str,
+    turn: &str,
+    start: i64,
+    update: Option<Option<u32>>,
+) -> Option<u32> {
+    use std::{collections::VecDeque, sync::Mutex};
+    type Hint = (std::path::PathBuf, String, String, i64, u32);
+    static HINTS: Mutex<VecDeque<Hint>> = Mutex::new(VecDeque::new());
+    let mut hints = HINTS.lock().ok()?;
+    let pos = hints
+        .iter()
+        .position(|h| h.0 == home && h.1 == id && h.2 == turn && h.3 == start);
+    let Some(value) = update else {
+        return Some(hints[pos?].4);
+    };
+    if let Some(pos) = pos {
+        hints.remove(pos);
+    }
+    if let Some(pid) = value {
+        if hints.len() >= 128 {
+            hints.pop_front();
+        }
+        hints.push_back((home.into(), id.into(), turn.into(), start, pid));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn idle_except(home: &Path, now: i64, saved: &[Json], reader: &OrcaRead) -> Result<bool, ()> {
     #[cfg(test)]
     use tests::idle_windows as windows;
     let path = database(home, "thread_history_").ok_or(())?;
@@ -138,7 +166,7 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
             };
             if row.str("status") != Some("inProgress")
                 || saved.str_at("desktop_writer_sha") != Some(&message_sha(writer))
-                || !no_orca(&OrcaRead::system(), id, turn)
+                || !no_orca(reader, id, turn)
                 || !owner(&writers, start, windows::desktop_runtime)
             {
                 return Ok(false);
@@ -146,24 +174,42 @@ fn idle_except(home: &Path, now: i64, saved: &[Json]) -> Result<bool, ()> {
             matched += 1;
             continue;
         }
-        let mut writers = exec::exact_writers(home, id, turn, start, now).ok_or(())?;
+        if orca_submission(reader, id, turn) == Some(true) {
+            continue;
+        }
+        let Some(mut writers) = exec::exact_writers(home, id, turn, start, now) else {
+            if cli_hint(home, id, turn, start, None)
+                .is_some_and(|pid| windows::desktop_writer(pid, start) == Ok(false))
+            {
+                continue;
+            }
+            return Err(());
+        };
+        cli_hint(home, id, turn, start, Some(None));
         if writers.is_empty() && now.saturating_sub(start) <= 2 {
             // Share a single log-flush wait across the scan, including a second boundary.
             if !rechecked {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 rechecked = true;
             }
+            if orca_submission(reader, id, turn) == Some(true) {
+                continue;
+            }
             writers = exec::exact_writers(home, id, turn, start, now.saturating_add(1)).ok_or(())?;
-            if writers.is_empty() {
-                return Err(());
+        }
+        let mut unknown = writers.is_empty();
+        for pid in writers.iter().filter_map(|writer| writer_id(writer)) {
+            match windows::desktop_writer(pid, start) {
+                Ok(true) => return Ok(false),
+                Ok(false) => (),
+                Err(()) => unknown = true,
             }
         }
-        if writers
-            .iter()
-            .filter_map(|writer| writer_id(writer))
-            .any(|pid| windows::desktop_writer(pid, start))
-        {
-            return Ok(false);
+        if unknown {
+            return Err(());
+        }
+        if let [writer] = writers.as_slice() {
+            cli_hint(home, id, turn, start, Some(writer_id(writer)));
         }
     }
     Ok(matched
@@ -1141,7 +1187,7 @@ pub(crate) fn resumable_zero(store: &Store, now: i64, rows: &[Json], settings: &
         }
         any = true;
     }
-    any && idle_except(home, now, rows).is_ok_and(|idle| idle)
+    any && idle_except(home, now, rows, &OrcaRead::system()).is_ok_and(|idle| idle)
 }
 
 pub(crate) fn same_handoff(rows: &[Json], allowed: &[Json]) -> bool {
@@ -2564,24 +2610,24 @@ pub(crate) mod tests {
             )
         }
 
-        pub(crate) fn desktop_writer(pid: u32, start: i64) -> bool {
+        pub(crate) fn desktop_writer(pid: u32, start: i64) -> Result<bool, ()> {
             DESKTOP.get().map_or_else(
                 || windows::desktop_writer(pid, start),
-                |(owner, since)| pid == owner && start >= since,
+                |(owner, since)| Ok(pid == owner && start >= since),
             )
         }
     }
 
     #[cfg(windows)]
     #[test]
-    fn only_bot_may_switch_when_desktop_is_confirmed_absent() {
+    fn every_trigger_may_switch_when_desktop_is_confirmed_absent() {
         use crate::ports::{FakeProcess, UnavailableProcess};
         let bot = Json::object([("orca_proof", "live_system_v1".into())]);
         let absent = FakeProcess::new(false);
         let home = Path::new("missing-test-home");
         assert!(switch_idle(home, 1, &absent, &bot));
         assert!(!switch_idle(home, 1, &UnavailableProcess, &bot));
-        assert!(!switch_idle(home, 1, &absent, &Json::Null));
+        assert!(switch_idle(home, 1, &absent, &Json::Null));
         assert!(!switch_idle(home, 1, &FakeProcess::new(true), &bot));
     }
     #[cfg(windows)]
@@ -3357,8 +3403,19 @@ pub(crate) mod tests {
             "CREATE TABLE logs(thread_id,ts,target,feedback_log_body,process_uuid)",
         );
         idle_windows::with_desktop(42, 900, || {
-            assert_eq!(idle_except(&home, 1000, &[]), Err(()));
-            assert!(idle(&home, 1005));
+            let reader = OrcaRead::with_root(&home);
+            let status = |now| idle_except(&home, now, &[], &reader);
+            let absent = crate::ports::FakeProcess::new(false);
+            assert!(switch_idle(&home, 1000, &absent, &Json::Null));
+            assert_eq!(status(1000), Err(()));
+            assert_eq!(status(1005), Err(()));
+            sql(&home,"agent-session-domain.db",&format!("CREATE TABLE journal_submission_attempts(codex_thread_id,codex_turn_id); INSERT INTO journal_submission_attempts VALUES('{id}','{turn}')"));
+            assert_eq!(status(1000), Ok(true));
+            sql(
+                &home,
+                "agent-session-domain.db",
+                "DELETE FROM journal_submission_attempts",
+            );
             sql(
                 &home,
                 "logs_2.sqlite",
@@ -3366,7 +3423,7 @@ pub(crate) mod tests {
                     r#"INSERT INTO logs VALUES('{id}',1001,'codex_core::session::turn','submission.id="{turn}"','pid:42:{id}')"#
                 ),
             );
-            assert_eq!(idle_except(&home, 1000, &[]), Ok(false));
+            assert_eq!(status(1000), Ok(false));
             sql(&home, "logs_2.sqlite", "DELETE FROM logs");
             sql(
                 &home,
@@ -3375,7 +3432,10 @@ pub(crate) mod tests {
                     r#"INSERT INTO logs VALUES('{id}',1000,'codex_core::session::turn','submission.id="{turn}"','pid:43:{id}')"#
                 ),
             );
-            assert!(idle(&home, 1000));
+            assert_eq!(status(1000), Ok(true));
+            sql(&home, "logs_2.sqlite", "ALTER TABLE logs RENAME TO missing");
+            assert_eq!(status(1000), Ok(true));
+            sql(&home, "logs_2.sqlite", "ALTER TABLE missing RENAME TO logs");
             sql(
                 &home,
                 "logs_2.sqlite",
@@ -3383,9 +3443,21 @@ pub(crate) mod tests {
                 INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,'invalid' FROM logs;
                 INSERT INTO logs SELECT thread_id,ts,target,feedback_log_body,'pid:42:{id}' FROM logs;"),
             );
-            assert!(!idle(&home, 1000));
+            assert_eq!(status(1000), Ok(false));
             sql(&home, "logs_2.sqlite", "ALTER TABLE logs RENAME TO missing");
-            assert_eq!(idle_except(&home, 1010, &[]), Err(()));
+            assert_eq!(status(1010), Err(()));
+            assert!(switch_idle(&home, 1000, &absent, &Json::Null));
+            sql(
+                &home,
+                "agent-session-domain.db",
+                &format!("INSERT INTO journal_submission_attempts VALUES('{id}','{turn}')"),
+            );
+            assert_eq!(status(1000), Ok(true));
+            sql(
+                &home,
+                "agent-session-domain.db",
+                "DELETE FROM journal_submission_attempts",
+            );
             sql(
                 &home,
                 "logs_2.sqlite",

@@ -2869,17 +2869,32 @@ impl<'a> SwitchTxn<'a> {
                     });
             #[cfg(not(windows))]
             let handoff = false;
-            if !request.kind.user_requested()
-                && !handoff
-                && (request.balance && request.live_handoff()
-                    || !host
-                        .process
-                        .can_stop_desktop(host.store.codex_home(), host.clock.now_unix()))
-            {
-                return Err(SwitchFailure::new(
-                    "desktop_busy",
-                    "桌面端出现新任务，已取消切换",
-                ));
+            if !request.kind.user_requested() && !handoff {
+                use crate::ports::DesktopActivity;
+                match host
+                    .process
+                    .desktop_activity(host.store.codex_home(), host.clock.now_unix())
+                {
+                    DesktopActivity::EvidenceUnknown => {
+                        return Err(SwitchFailure::new(
+                            "desktop_state_unreadable",
+                            "无法确认桌面任务状态，已取消自动切换",
+                        ))
+                    }
+                    DesktopActivity::DesktopBusy => {
+                        return Err(SwitchFailure::new(
+                            "desktop_busy",
+                            "桌面端出现新任务，已取消切换",
+                        ))
+                    }
+                    DesktopActivity::Idle if request.balance && request.live_handoff() => {
+                        return Err(SwitchFailure::new(
+                            "trigger_changed",
+                            "原接续任务已变化，已取消自动切换",
+                        ))
+                    }
+                    DesktopActivity::Idle => {}
+                }
             }
             if handoff {
                 for row in &mut desktop_turns {

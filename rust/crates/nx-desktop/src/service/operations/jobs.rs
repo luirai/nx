@@ -458,7 +458,12 @@ impl Service {
                 let now = self.ports.clock.now_unix();
                 if now < v.until
                     && self.relay_wait() == v.request
-                    && crate::desktop_resume::idle(s.codex_home(), now)
+                    && crate::desktop_resume::switch_idle(
+                        s.codex_home(),
+                        now,
+                        &*self.ports.process,
+                        &v.request,
+                    )
                 {
                     let from = v.request.str_at("origin").unwrap_or_default();
                     let to = v.request.str_at("email").unwrap_or_default();
