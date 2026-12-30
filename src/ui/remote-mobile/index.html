@@ -297,11 +297,17 @@
       </button>
       <div class="home-actions"><button id="homePair" class="icon-button" type="button" data-open="pairSheet" aria-label="添加电脑" aria-haspopup="dialog" aria-expanded="false" aria-controls="pairSheet"><i data-icon="scan"></i></button>
       <button id="homeSettings" class="icon-button" type="button" data-open="overlaySheet" aria-label="设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i></button></div>
+      <div id="windowDock">
+      <button id="jumpBack" type="button" aria-label="返回上一应用" hidden>
+        <svg viewBox="0 0 12 20" aria-hidden="true"><path d="M9 3 2 10l7 7"/></svg>
+        <span id="jumpIcon" aria-hidden="true"></span>
+      </button>
       <button id="pick" aria-label="选择窗口" aria-controls="filmstripTray" aria-haspopup="dialog" aria-expanded="false">
         <span id="activeIcon" aria-hidden="true"></span>
         <strong class="target-face"><span id="cTargetName">选择窗口</span><i data-icon="down"></i></strong>
         <small><span id="computerName">电脑</span><span id="quotaBadge" hidden></span></small>
       </button>
+      </div>
     </header>
     <section id="windowHome" aria-labelledby="appsTitle">
       <div id="appList">

@@ -17,6 +17,7 @@ mod activation;
 mod capture;
 mod delivery;
 mod diagnostics;
+mod follow;
 mod input;
 #[cfg(windows)]
 pub(crate) mod panel;
@@ -214,6 +215,15 @@ pub trait MediaBackend: Send + Sync {
     }
     fn target_block(&self, _: WindowId) -> Option<&'static str> {
         None
+    }
+    fn physical_generation(&self) -> u64 {
+        0
+    }
+    fn follow_candidate(&self, hwnd: isize) -> Option<WindowEntry> {
+        self.windows()
+            .ok()?
+            .into_iter()
+            .find(|e| !e.id.is_display() && e.id.hwnd == hwnd)
     }
     fn foreground_owner(&self) -> isize {
         0
@@ -663,6 +673,7 @@ struct TargetBinding {
     grant: Option<Json>,
     wheel: Option<WheelSample>,
     held_until: Option<u64>,
+    primary_down: bool,
 }
 #[derive(Default)]
 struct MediaDelivery {
@@ -1088,6 +1099,7 @@ struct State {
     frames: Option<Arc<ChannelLease>>,
     active: Option<Active>,
     selection: Option<Selection>,
+    follow: follow::Follow,
     target_gone: Option<u64>,
     selected_window: Option<(String, WindowEntry)>,
     clock: Instant,
@@ -1159,6 +1171,7 @@ impl State {
 
     fn stop(&mut self) {
         self.delivery_generation.invalidate();
+        self.follow.stop(self.active.as_ref(), self.target_gone);
         self.revoke_input("disconnected");
         self.release_capture("binding_retired");
         self.active = None;
@@ -1196,6 +1209,7 @@ impl State {
             .is_some_and(|active| active.local_pointer);
 
         let title: String = title.chars().take(96).collect();
+        self.follow.rebind(window);
         self.target_gone = None;
         self.selected_window = self.control.as_ref().map(|(owner, _)| {
             (
@@ -1863,6 +1877,8 @@ impl State {
             self.revoke_input(reason);
             pause_reason = Some(reason);
         }
+        // Only a suggestion. The old grant must already have been retired.
+        self.follow_status(&status, reply, now, decision.is_none());
         let authority = self.active.as_ref().and_then(|active| active.lease.clone());
         // Publish each eligible proof while the viewer is waiting. Avoid
         // pushing per-frame control traffic once a lease has been issued.
@@ -2764,6 +2780,8 @@ impl State {
             receipt.set("error", wire_error(reason));
             return Ok(receipt);
         }
+        let physical = self.backend.physical_generation();
+        let mut trigger = false;
         if kind == "mouse_up" && owns_lease {
             let token = active.gesture.as_ref().ok_or(denied)?;
             if message.str_at("gestureId") != Some(token) {
@@ -2772,6 +2790,7 @@ impl State {
             receipt.set("gestureId", Json::from(token.as_str()));
             active.gesture = None;
             active.binding.held_until = None;
+            trigger = std::mem::take(&mut active.binding.primary_down);
             if self.media.release_input().is_err() {
                 active.lease = None;
                 self.cleanup_retry_at = now.saturating_add(250_000);
@@ -2999,7 +3018,7 @@ impl State {
                 if active.gesture.is_some() {
                     return Err(denied.into());
                 }
-                phone_button(message.str_at("button"))?;
+                active.binding.primary_down = phone_button(message.str_at("button"))? == 0;
                 active.gesture = Some(token.into());
                 active.binding.held_until = Some(now + 3_000_000);
                 receipt.set("gestureId", Json::from(token));
@@ -3049,6 +3068,9 @@ impl State {
                         tail -= i64::from(step);
                     }
                 }
+                trigger = events
+                    .iter()
+                    .any(|e| matches!(e, Event::Click(0) | Event::Down(Held::Key(0x0d))));
                 let point = match events.as_slice() {
                     [Event::Move { x, y }, Event::Click(0)]
                         if active.media_epoch != 0
@@ -3202,6 +3224,18 @@ impl State {
         receipt.set("type", Json::from("ack"));
         if matches!(kind, "move" | "mouse_up") {
             active.sample_pointer(self.backend.as_ref(), &mut receipt);
+        }
+        if trigger
+            && active.phone
+            && active.media_epoch != 0
+            && !active.window.is_display()
+            && self.authority.negotiated
+            && !active.local_takeover
+            && physical == self.backend.physical_generation()
+            && self.backend.input_block().is_none()
+        {
+            let (source, epoch) = (active.window, active.proof.session_epoch);
+            self.follow.arm(source, epoch, physical, self.now());
         }
         Ok(receipt)
     }
@@ -3390,6 +3424,12 @@ impl State {
     }
 
     fn revoke_input(&mut self, reason: &'static str) {
+        if matches!(
+            reason,
+            "local_input" | "media_paused" | "view_only" | "protected"
+        ) {
+            self.follow.cancel();
+        }
         let Some(active) = &mut self.active else {
             return;
         };
@@ -3751,6 +3791,7 @@ impl MediaChannels {
                 frames: None,
                 active: None,
                 selection: None,
+                follow: Default::default(),
                 target_gone: None,
                 selected_window: None,
                 clock: Instant::now(),
@@ -4107,6 +4148,7 @@ impl MediaChannels {
             }
             #[cfg(windows)]
             state.disconnect_geometry();
+            state.follow = Default::default();
             state.authority.session_rev += 1;
             state.ratios = false;
             state.remote_ended = false;
@@ -4580,7 +4622,32 @@ impl Connection {
             reply.set("error", "target_pending".into());
             return Ok(Some(state.selection_reply(reply)));
         }
-        let Some(active) = &mut state.active else {
+        let automatic = message.contains_key("followSeq");
+        if automatic && !state.accepts_follow(message, target) {
+            reply.set("error", "follow_cancelled".into());
+            return Ok(Some(state.selection_reply(reply)));
+        }
+        // Destruction retires capture immediately. Only the negotiated carrier
+        // settings survive, so a verified return can still use selectTarget.
+        let gone = state.follow.gone;
+        let (annex, ordered) = if let Some(active) = &state.active {
+            if active.media_epoch == 0 || epoch <= active.media_epoch {
+                return Ok(None);
+            }
+            if target.is_some_and(|id| id.is_display())
+                && (!active.phone || active.viewport.is_none())
+            {
+                reply.set("error", "target_invalid".into());
+                return Ok(Some(state.selection_reply(reply)));
+            }
+            (active.annex, active.ordered)
+        } else if let Some(route) = gone.filter(|_| {
+            state.target_gone.is_some_and(|e| epoch > e)
+                && (automatic || message.bool_at("jumpBack") == Some(true))
+                && target.is_some_and(|id| !id.is_display())
+        }) {
+            (route.annex, route.ordered)
+        } else {
             let error = if protected {
                 "capture_unavailable"
             } else if target.is_none() {
@@ -4596,18 +4663,15 @@ impl Connection {
             reply.set("error", error.into());
             return Ok(Some(state.selection_reply(reply)));
         };
-        if active.media_epoch == 0 || epoch <= active.media_epoch {
-            return Ok(None);
-        }
-        if target.is_some_and(|id| id.is_display()) && (!active.phone || active.viewport.is_none())
-        {
-            reply.set("error", "target_invalid".into());
-            return Ok(Some(state.selection_reply(reply)));
-        }
-        let (annex, ordered) = (active.annex, active.ordered);
         if message.bool_at("activate") == Some(true) && !state.current_selection(message) {
             reply.set("error", "target_invalid".into());
             return Ok(Some(state.selection_reply(reply)));
+        }
+        if gone.is_some() && state.worker.is_none() && listed.is_some() {
+            state.worker = Some(Worker::start(
+                state.backend.clone(),
+                state.worker_gate.clone(),
+            )?);
         }
         state.revoke_input("switching");
         let now = state.now();
@@ -4616,8 +4680,17 @@ impl Connection {
                 Ok(proof) => {
                     let raise =
                         message.bool_at("activate") == Some(true) && !target.id.is_display();
+                    state.follow.selected(message, target.id);
                     state.rebind(target, proof, now, true, annex, ordered, epoch);
-                    if raise {
+                    if let Some(route) = gone {
+                        let active = state.active.as_mut().unwrap();
+                        active.viewport = route.viewport;
+                        active.local_pointer = route.local_pointer;
+                        active.paint_window = route.paint_window;
+                    }
+                    if automatic {
+                        reply.set("activationHandled", true.into());
+                    } else if raise {
                         state.input_authorized(&self.lease, |state, now| {
                             state.raise_selection(now, &mut reply)
                         })?;
@@ -6005,6 +6078,12 @@ impl MediaBackend for Native {
             Elevation::Elevated => Some("elevated_window"),
             Elevation::Unknown => Some("identity_unknown"),
         }
+    }
+    fn physical_generation(&self) -> u64 {
+        nx_win::in_process::input::physical::generation()
+    }
+    fn follow_candidate(&self, hwnd: isize) -> Option<WindowEntry> {
+        nx_win::Desktop::follow_candidate(hwnd)
     }
     fn foreground_owner(&self) -> isize {
         nx_win::in_process::input::foreground_owner()

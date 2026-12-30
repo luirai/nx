@@ -1229,7 +1229,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     for(const node of homePanel.querySelectorAll(':scope > #appList,:scope > .window-search-dock'))
       node.inert=!!home&&!!dialog;
   }
-  const selector=$('#pick'),dockRow=$('#inputBar');
+  const selector=$('#windowDock'),dockRow=$('#inputBar');
   function placeControls(){
     if(selector.parentNode!==dockRow)$('#more').after(selector);
   }

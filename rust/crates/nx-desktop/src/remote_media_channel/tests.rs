@@ -795,12 +795,17 @@ struct ActivationWindow {
     injections: Arc<AtomicU64>,
     foreground: Arc<AtomicU64>,
     elevated_owner: Arc<AtomicBool>,
+    activity: Arc<AtomicU64>,
+    destroyed_second: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     restores: Arc<AtomicU64>,
     activations: Arc<AtomicU64>,
 }
 
 impl MediaBackend for ActivationWindow {
+    fn physical_generation(&self) -> u64 {
+        self.activity.load(Ordering::Acquire)
+    }
     fn cursor_position(&self, window: WindowId, proof: Proof) -> Option<(u16, u16)> {
         self.samples.lock().unwrap().push(proof);
         Fixture.cursor_position(window, proof)
@@ -820,7 +825,10 @@ impl MediaBackend for ActivationWindow {
     fn open(&self, window: WindowId) -> io::Result<Box<dyn CapturePipeline>> {
         Fixture.open(window)
     }
-    fn target_visibility(&self, _: WindowId) -> &'static str {
+    fn target_visibility(&self, id: WindowId) -> &'static str {
+        if id == SECOND && self.destroyed_second.load(Ordering::Acquire) {
+            return "destroyed";
+        }
         if self.minimized.load(Ordering::Acquire) {
             "minimized"
         } else if self.hidden.load(Ordering::Acquire) {
@@ -2216,6 +2224,176 @@ fn r2_scene() -> (
     packet.set("x", Json::Int(0));
     packet.set("y", Json::Int(1));
     (hub, window, control, frames, packet, grant)
+}
+
+fn follow_probe(hub: &MediaChannels, now: u64) -> Json {
+    let mut state = hub.lock();
+    state.test_now = Some(now);
+    state.refresh_target(now);
+    let mut reply = response("targetStatus");
+    state.target_status(&mut reply, false, now);
+    reply
+}
+
+#[test]
+fn follow_click_revokes_before_suggestion_and_returns_after_destruction() {
+    for destroyed in [false, true] {
+        let (hub, window, control, _frames, mut tap, grant) = r2_scene();
+        tap.set("type", "tap".into());
+        tap.set("value", "left".into());
+        assert_eq!(
+            control.reply(&tap).unwrap().unwrap().str_at("type"),
+            Some("ack")
+        );
+        window.focused.store(false, Ordering::Release);
+        window
+            .foreground
+            .store(SECOND.hwnd as u64, Ordering::Release);
+        let lost = follow_probe(&hub, 3_300_000);
+        assert_eq!(lost.str_at("targetState"), Some("focus_lost"));
+        assert!(lost.get("autoFollow").is_none());
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        let status = follow_probe(&hub, 3_460_000);
+        let event = status.get("autoFollow").unwrap();
+        assert_eq!(event.str_at("sourceId"), Some(window_id(WINDOW).as_str()));
+        assert_eq!(event.str_at("targetId"), Some(window_id(SECOND).as_str()));
+        assert_eq!(event.int_at("epoch"), grant.int_at("epoch"));
+        assert!(status.int_at("statusSeq") > lost.int_at("statusSeq"));
+        assert!(follow_probe(&hub, 3_470_000).get("autoFollow").is_none());
+        let mut req = select(2, SECOND, "follow");
+        req.set("followSeq", event.get("seq").unwrap().clone());
+        assert!(!hub.lock().accepts_follow(&req, Some(SECOND)));
+        req.set("sessionRev", status.get("sessionRev").unwrap().clone());
+        req.set("targetRev", status.get("targetRev").unwrap().clone());
+        let selected = control.reply(&req).unwrap().unwrap();
+        assert!(selected.get("error").is_none(), "{selected:?}");
+        assert_ne!(selected.int_at("epoch"), grant.int_at("epoch"));
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        assert_eq!(window.activations.load(Ordering::Acquire), 0);
+        window.destroyed_second.store(destroyed, Ordering::Release);
+        window.foreground.store(27, Ordering::Release);
+        assert!(follow_probe(&hub, 3_700_000).get("sourceReady").is_none());
+        assert!(follow_probe(&hub, 3_900_000).get("sourceReady").is_none());
+        window
+            .foreground
+            .store(WINDOW.hwnd as u64, Ordering::Release);
+        assert!(follow_probe(&hub, 4_000_000).get("sourceReady").is_none());
+        let status = follow_probe(&hub, 4_200_000);
+        let back = status.get("sourceReady").unwrap();
+        assert_eq!(back.str_at("sourceId"), Some(window_id(WINDOW).as_str()));
+        assert_eq!(back.str_at("targetId"), Some(window_id(SECOND).as_str()));
+        assert_eq!(back.int_at("epoch"), selected.int_at("epoch"));
+        let mut req = select(3, WINDOW, "back");
+        req.set("followSeq", back.get("seq").unwrap().clone());
+        req.set("sessionRev", status.get("sessionRev").unwrap().clone());
+        req.set("targetRev", status.get("targetRev").unwrap().clone());
+        let returned = control.reply(&req).unwrap().unwrap();
+        assert!(returned.get("error").is_none(), "{returned:?}");
+        assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        assert_eq!(window.activations.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn follow_requires_primary_click_or_enter_and_expires_at_3500ms() {
+    for (kind, value, eligible) in [
+        ("tap", "left", true),
+        ("tap", "right", false),
+        ("key", "Tab", false),
+        ("key", "Enter", true),
+        ("move", "", false),
+        ("mouse_down", "left", true),
+        ("mouse_down", "right", false),
+    ] {
+        for delay in [500_000, 3_500_000, 3_600_000] {
+            let (hub, window, control, _frames, mut packet, _) = r2_scene();
+            packet.set("type", kind.into());
+            packet.set("value", value.into());
+            if kind == "mouse_down" {
+                packet.set("gestureId", "hold".into());
+                packet.set("button", value.into());
+            }
+            let ack = control.reply(&packet).unwrap().unwrap();
+            assert_eq!(ack.str_at("type"), Some("ack"), "{kind} {ack:?}");
+            if kind == "mouse_down" {
+                packet.set("type", "mouse_up".into());
+                packet.set("seq", Json::Int(2));
+                assert_eq!(
+                    control.reply(&packet).unwrap().unwrap().str_at("type"),
+                    Some("ack")
+                );
+            }
+            window.focused.store(false, Ordering::Release);
+            window
+                .foreground
+                .store(SECOND.hwnd as u64, Ordering::Release);
+            follow_probe(&hub, delay - 150_000);
+            assert_eq!(
+                follow_probe(&hub, delay).get("autoFollow").is_some(),
+                eligible && delay < 3_500_000,
+                "{kind} {value} {delay}"
+            );
+        }
+    }
+}
+
+#[test]
+fn follow_cancels_on_physical_takeover_or_elevated_foreground() {
+    for cause in [
+        "local",
+        "between_probes",
+        "elevated",
+        "minimized",
+        "before_select",
+        "third",
+    ] {
+        let (hub, window, control, _frames, mut tap, _) = r2_scene();
+        tap.set("type", "tap".into());
+        tap.set("value", "left".into());
+        control.reply(&tap).unwrap().unwrap();
+        window
+            .foreground
+            .store(SECOND.hwnd as u64, Ordering::Release);
+        window.focused.store(false, Ordering::Release);
+        follow_probe(&hub, 150_000);
+        match cause {
+            "local" => window.local.store(true, Ordering::Release),
+            "between_probes" => window.activity.store(1, Ordering::Release),
+            "elevated" => window.elevated_owner.store(true, Ordering::Release),
+            "minimized" => window.minimized.store(true, Ordering::Release),
+            _ => {}
+        }
+        let status = follow_probe(&hub, 300_000);
+        if matches!(cause, "before_select" | "third") {
+            let mut request = select(2, SECOND, "race");
+            request.set("sessionRev", status.get("sessionRev").unwrap().clone());
+            request.set("targetRev", status.get("targetRev").unwrap().clone());
+            request.set(
+                "followSeq",
+                status
+                    .get("autoFollow")
+                    .unwrap()
+                    .get("seq")
+                    .unwrap()
+                    .clone(),
+            );
+            if cause == "third" {
+                window.foreground.store(27, Ordering::Release)
+            } else {
+                window.activity.store(1, Ordering::Release)
+            }
+            assert_eq!(
+                control.reply(&request).unwrap().unwrap().str_at("error"),
+                Some("follow_cancelled")
+            );
+            assert_eq!(hub.lock().active.as_ref().unwrap().window, WINDOW);
+        } else {
+            assert!(status.get("autoFollow").is_none());
+            window.local.store(false, Ordering::Release);
+            assert!(follow_probe(&hub, 500_000).get("autoFollow").is_none());
+            assert!(follow_probe(&hub, 700_000).get("autoFollow").is_none());
+        }
+    }
 }
 
 #[test]

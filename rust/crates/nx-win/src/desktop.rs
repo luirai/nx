@@ -27,6 +27,7 @@ extern "system" {
     fn GetShellWindow() -> isize;
     fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetDesktopWindow() -> isize;
+    fn IsWindowEnabled(hwnd: isize) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn ShowWindowAsync(hwnd: isize, command: i32) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
@@ -55,7 +56,23 @@ fn visible_application(visible: bool, style: i32, cloaked: bool, bounds: [i32; 4
 fn shell_overlay(class: &str, title: &str, image: Option<&str>) -> bool {
     if matches!(
         class,
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "TrayNotifyWnd"
+            | "Windows.UI.NotificationWindow"
+            | "ToastWnd"
+            | "ToastWindow"
+            | "Windows.UI.ToastNotification"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Xaml_WindowedPopupClass"
+            | "Microsoft.UI.Content.PopupWindowSiteBridge"
+            | "IME"
+            | "MSCTFIME UI"
+            | "CiceroUIWndFrame"
     ) {
         return true;
     }
@@ -74,6 +91,10 @@ fn shell_overlay(class: &str, title: &str, image: Option<&str>) -> bool {
         name.as_str(),
         "textinputhost.exe"
             | "inputapp.exe"
+            | "sihost.exe"
+            | "shellhost.exe"
+            | "ctfmon.exe"
+            | "notificationux.exe"
             | "tabtip.exe"
             | "shellexperiencehost.exe"
             | "startmenuexperiencehost.exe"
@@ -87,6 +108,38 @@ fn shell_overlay(class: &str, title: &str, image: Option<&str>) -> bool {
             "applicationframehost.exe" | "runtimebroker.exe" | "explorer.exe"
         )
 }
+fn follow_application(pid: u32, path: &str) -> bool {
+    pid != std::process::id()
+        && !path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("ChatGPTnx.exe")
+}
+
+#[test]
+fn follow_excludes_toast_tray_ime_and_self() {
+    for class in [
+        "Shell_TrayWnd",
+        "TrayNotifyWnd",
+        "NotifyIconOverflowWindow",
+        "Windows.UI.NotificationWindow",
+        "ToastWnd",
+        "IME",
+        "MSCTFIME UI",
+    ] {
+        assert!(shell_overlay(class, "message", Some("explorer.exe")));
+    }
+    assert!(shell_overlay(
+        "Windows.UI.Core.CoreWindow",
+        "notification",
+        Some("ShellExperienceHost.exe")
+    ));
+    assert!(!follow_application(std::process::id(), "test.exe"));
+    assert!(!follow_application(0, r"D:\Tools\CHATGPTnx.exe"));
+    assert!(follow_application(1, "chrome.exe"));
+}
+
 pub fn monotonic_qpc_us() -> u64 {
     static HZ: OnceLock<i64> = OnceLock::new();
     let hz = *HZ.get_or_init(|| {
@@ -258,7 +311,21 @@ impl Desktop {
         }
     }
 
-    #[cfg(test)]
+    // Probe just the foreground HWND with the same filters as EnumWindows.
+    // Manual selection may also list disabled owners and minimized windows.
+    pub fn follow_candidate(hwnd: isize) -> Option<WindowEntry> {
+        let entry = Self::entry(hwnd)?;
+        let (id, image) = Self::inspect(hwnd, true).ok()?;
+        if entry.id != id || !follow_application(id.pid, &image?) {
+            return None;
+        }
+        // SAFETY: User32 accepts an opaque HWND. Reject owned dialogs too.
+        unsafe {
+            (GetAncestor(hwnd, 3) == hwnd && IsWindowEnabled(hwnd) != 0 && IsIconic(hwnd) == 0)
+                .then_some(entry)
+        }
+    }
+
     pub(crate) fn entry(hwnd: isize) -> Option<WindowEntry> {
         let mut entries = Vec::<WindowEntry>::new();
         // SAFETY: restrict lookup to one top-level HWND and pass the same

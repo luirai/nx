@@ -10,9 +10,12 @@ function cut(start,end){
   return source.slice(a,b);
 }
 
-function fixture(){
+function fixture(sceneProtocol=false){
   const sent=[],updates=[],opened=[],prompts=[];
-  const element={classList:{contains:()=>false},click(){prompts.push('pick')}};
+  const handlers={};
+  const button=name=>({dataset:{},addEventListener(type,fn){handlers[name+type]=fn}});
+  const back=button('back'),pick=button('pick');
+  const element={getBoundingClientRect(){return {}},classList:{contains:()=>false},click(){prompts.push('pick')}};
   return runInNewContext(`
     let active='a',activeTitle='A',selected='a',selection,selectionTimer,
       mediaEpoch=1,nextMediaEpoch=1,captureEpoch=11,frames={},activation,
@@ -21,40 +24,45 @@ function fixture(){
       lease,target,claimSerial=0,renderedAt=0,now=100,targetGeneration,background=false,
       continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection,
       pendingVisibility,hostInputReady=true,inputReason='',retryInputAt=0,hostLocked=false,localTakeover=false,targetBlocked,exit,retiring=false,
-      staleRebindUsed=false,focusRebindUsed=false;
-    let proofExpired=false,viewportKey,viewportTimer,hostInstance,sessionRev,selectionRevision,statusSeq=-1,sceneRev,
+      staleRebindUsed=false;
+    let targetState="",proofExpired=false,viewportKey,viewportTimer,hostInstance,sessionRev,selectionRevision,statusSeq=-1,sceneRev,
       wirePaused,hostPaused,leaseClaim,activeClaim;
     const scope=()=>({windowId:active,media_epoch:mediaEpoch,generation:captureEpoch});
     function retireMedia(){frames=selection=null;resetBinding()}
     function invalidateInput(){attempt=rendered=null}
+    function inputStatus(reason){inputReason=reason}
     const retireInput=invalidateInput;
-    const ratioV1=false,trayApps=[],switcher={playing:false,cancel(){}},updateHostInput=()=>{};
+    const ratioV1=false,trayApps=[],switcher={playing:false,cancel(){},play(){}},updateHostInput=()=>{};
     ${cut('  const focusPause=', '  let presentedFrameId,')}
-    const unavailable=()=>false,targetNotice=()=>{},rememberTarget=()=>{};
+    const unavailable=()=>false,targetNotice=()=>{};
     const bound=true,performance={now:()=>now},player={mask(){},send:m=>sent.push(m)};
     const mediaVersion=()=>({media_epoch:mediaEpoch});
     const syncCapsules=()=>{};
-    const versioned=true,choices=[{id:'a',label:'A'},{id:'b',label:'B'},{id:'c',label:'C'}];
+    const versioned=true;let choices=[{id:'a',label:'A'},{id:'b',label:'B'},{id:'c',label:'C'}];
     function resetBinding(){captureEpoch=0;frame=null}
     function leave(){
       active=activeTitle=selected='';
       activation=frames=selection=null;
       resetBinding();updateCatalog();
     }
-    const sceneProtocol=false; function open(){opened.push(selected)}
+    if(sceneProtocol){continuity=true;hostInstance='host';sessionRev=7}
+    function open(){opened.push(selected)}
     ${cut('  function sameAttempt(', '  // Only a rendered frame')}
     ${cut('  function endControl(', '  function requestForeground(')}
     ${cut('  function claimControl(', '  function accepts(')}
     ${cut('  function maySelect(', '  function cancelTrayWake(')}
-    ${cut('  function selectVersioned(', '  function present(')}
-    ${cut('  function select(id,', '  let recent=')}
+    ${cut('  let jumpStack=', '  function present(')}
+    ${cut('  function select(id,', '  refresh.onclick=requestList;')}
     ${cut("  function protectionScope(", "  function scheduleMedia(")}
     ${cut("  function sameSession(", "  const api=")}
     function reply(m){
       ${cut("    const protection=protectionScope(m);", "    if(['acquired','focus','rejected','released'].includes(m.type))")}
       ${cut("    if(['mediaPause','mediaResume'].includes(m.type))", '    if(!status&&versioned&&m.targetGone')}
     }
-    ({select,reply,sent,updates,opened,prompts,maySelect,blocked:()=>targetBlocked?.windowId,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
+    ({select,reply,sent,updates,opened,prompts,maySelect,stack:()=>jumpStack.map(s=>s.id),
+      back(){handlers.backclick({stopPropagation(){}})},
+      swipe(){recent=['a','b','c'];handlers.pickpointerdown({isPrimary:true,button:0,pointerId:1,clientX:10,clientY:20,timeStamp:1});
+        handlers.pickpointerup({pointerId:1,clientX:84,clientY:20,timeStamp:210})},blocked:()=>targetBlocked?.windowId,state:()=>[active,mediaEpoch,captureEpoch,frame===null],
       expire(){now+=10000},
       paint(epoch=captureEpoch){
         renderedAt=now;
@@ -63,15 +71,87 @@ function fixture(){
       },
       removeFromCatalog(){choices.splice(1,1)}})
   `, {
-    sent,updates,opened,prompts,document:{hidden:false,addEventListener(){},removeEventListener(){}},page:{},masked:false,
-    $:selector=>selector==='#hint'?{}:element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
-    catalog:{clear(){},update:(_,id,title)=>updates.push([id,title])},
+    sent,updates,opened,prompts,document:{hidden:false,addEventListener(){},removeEventListener(){}},masked:false,
+    sceneProtocol,handlers,driveMedia(){},checkInterrupted(){},requestWindows(){},sceneWait:null,diagReset:0,numeric:v=>v,transientProof:()=>false,
+    $:selector=>selector==='#jumpBack'?back:selector==='#pick'?pick:selector==='#hint'?{}:element,page:element,crypto:{randomUUID:()=>String(sent.length)},command:m=>sent.push(m),
+    catalog:{clear(){},jumpBack(){},identity:w=>w.id,update:(_,id,title)=>updates.push([id,title])},
     keyboardUI:{targetDraft(){}},
     setTimeout(){},clearTimeout(){},setLease(){},takeMove(){},
     clearPill(){},stablePaint:()=>false,record(){},frameReady:()=>true,note(){},requestList(){},stopRecovery(){},cancelFirstPaint(){},close(){},
     cancelResume(){}
   });
 }
+
+function jumpStatus(seq,sourceId='a',targetId='b',back=false,reason='focus_lost'){
+  const epoch=10+seq;
+  return {type:'targetStatus',targetState:reason,hostInstanceId:'host',sessionRev:7,targetRev:seq,
+    windowId:back?targetId:sourceId,media_epoch:seq,epoch,generation:epoch,statusSeq:seq,
+    inputReady:false,[back?'sourceReady':'autoFollow']:{seq,sourceId,targetId,epoch}};
+}
+function commit(f,epoch){
+  const request=f.sent.at(-1);
+  assert.equal(request.type,'selectTarget');
+  f.reply({...request,type:'targetSelected',epoch,activationHandled:true});
+}
+test('autoFollow commits once per session and fresh epoch, jumpBack raises only on click',()=>{
+  const f=fixture(true),status=jumpStatus(1);
+  for(const stale of [{sessionRev:5},{hostInstanceId:'other'},{epoch:10},{media_epoch:99},
+    {inputPaused:'local_input'},{autoFollow:{...status.autoFollow,epoch:12}}]){
+    const g=fixture(true);
+    g.reply({...status,...stale,targetState:stale.inputPaused||status.targetState});
+    assert.equal(g.sent.length,0);
+  }
+  f.reply(status);f.reply(status);
+  assert.equal(f.sent.length,1);
+  assert.deepEqual([...f.stack()],[]);
+  assert.equal(f.sent[0].activate,undefined);
+  assert.equal(f.sent[0].followSeq,1);
+  assert.equal(f.sent[0].sessionRev,status.sessionRev);
+  assert.equal(f.sent[0].targetRev,status.targetRev);
+  commit(f,12);
+  assert.deepEqual([...f.stack()],['a']);
+  f.reply(jumpStatus(2,'b','c'));commit(f,13);
+  assert.deepEqual([...f.stack()],['a','b']);
+  f.back();
+  assert.equal(f.sent.at(-1).windowId,'b');
+  assert.equal(f.sent.at(-1).activate,true);
+  commit(f,14);
+  assert.deepEqual([...f.stack()],['a']);
+});
+for(const reason of ['destroyed','focus_lost']){
+  test('only verified stack top returns passively on '+reason,()=>{
+    const f=fixture(true);
+    f.reply(jumpStatus(1));commit(f,12);
+    const back=jumpStatus(2,'a','b',true,reason);
+    f.reply({...back,sourceReady:{...back.sourceReady,sourceId:'c',seq:5}});
+    assert.equal(f.sent.length,1);
+    f.reply({...back,sourceReady:{...back.sourceReady,seq:6}});
+    assert.equal(f.sent.at(-1).activate,undefined);
+    assert.equal(f.sent.at(-1).windowId,'a');
+    commit(f,13);
+    assert.deepEqual([...f.stack()],[]);
+  });
+}
+test('a new app outside the cached list and a cycle keep only connected return edges',()=>{
+  const f=fixture(true);
+  for(const [i,from,to] of [[1,'a','b'],[2,'b','c'],[3,'c','d'],[4,'d','b']]){
+    f.reply(jumpStatus(i,from,to));commit(f,i+11);
+  }
+  assert.deepEqual([...f.stack()],['c','d']);
+  f.back();commit(f,16);
+  assert.deepEqual([...f.stack()],['c']);
+  f.back();commit(f,17);
+  assert.deepEqual([...f.stack()],[]);
+});
+test('picker and dock flick both discard jump history',()=>{
+  for(const action of [f=>f.select('c'),f=>f.swipe()]){
+    const f=fixture(true);
+    f.reply(jumpStatus(1));commit(f,12);
+    action(f);
+    assert.deepEqual([...f.stack()],[]);
+    assert.equal(f.sent.at(-1).activate,true);
+  }
+});
 
 test('selection requests foreground immediately, then only claims passively after paint',()=>{
   const f=fixture();
@@ -174,7 +254,7 @@ test('an empty authoritative binding clears the stale target so it can be opened
 
 // Run the production status and render callbacks with independently ordered RAFs.
 function staticWindow(scene=false,initialScene=1){
-  const sent=[],raf=[],timers=[];
+  const sent=[],raf=[],timers=[],notices=[];
   return runInNewContext(`
     const active='a',selected=active,mediaEpoch=1,captureEpoch=1,versioned=true,
       player={send:m=>sent.push(m)},frames={},frameBinding=1,frameLifetime=2000,
@@ -216,7 +296,7 @@ function staticWindow(scene=false,initialScene=1){
     function setTimeout(cb,ms){const t={cb,at:now+ms};timers.push(t);return t}
     const scope={windowId:'a',epoch:1,media_epoch:1,generation:1,protection:1};
     bound=true;
-    ({sent,deny,depart,reconnect(){hostInstance=sceneRev=undefined;statusSeq=-1},hostStatus(hostInstanceId,statusSeq,sceneRev){
+    ({sent,deny,depart,notices,reason:()=>inputReason,reconnect(){hostInstance=sceneRev=undefined;statusSeq=-1},hostStatus(hostInstanceId,statusSeq,sceneRev){
         return consumeStatus({...scope,hostInstanceId,statusSeq,sceneRev,targetState:'ready',inputReady:true});
       },refuse(type,error){
         denial({...scope,type,error,claim_id:attempt.claimId});
@@ -234,8 +314,8 @@ function staticWindow(scene=false,initialScene=1){
       touch(){requestForeground({isTrusted:true,target:{closest:()=>null}})},
       grant(receipt={claim_id:attempt.claimId}){setLease('test',receipt);attempt=null;requested=false;activation=null}})
   `,{
-    sent,raf,timers,scene,initialScene,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
-    takeMove(){},targetNotice(){},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
+    sent,raf,timers,notices,scene,initialScene,window:{},route:()=>'wifi',clearTimeout(t){if(t)t.done=true},requestAnimationFrame:fn=>raf.push(fn),
+    takeMove(){},targetNotice(state){notices.push(state)},clearPill(){notices.push('clear')},expectFirstPaint(){},mediaVersion:()=>({media_epoch:1})
   });
 }
 
@@ -274,6 +354,23 @@ for(const order of ['early','late','not-ready','refinement','overtaken','png42']
     assert.deepEqual(f.sent.slice(1).map(x=>[x.type,x.refresh,x.activate]),[['releaseTargetInput',undefined,undefined],['acquire',true,undefined]]);
   });
 }
+test('2 s idle pongs and late denials keep focus loss silent until one trusted recovery',()=>{
+  for(const quick of [true,false]){
+    const f=staticWindow(true);
+    f.status(false,undefined,'focus_lost');f.paint(1);f.flush();
+    for(let i=0;i<6;i++){f.tick(2000);f.status(false);f.deny();f.paint(2+i);f.flush()}
+    assert.equal(f.reason(),'focus_lost');
+    assert.equal(f.sent.length,0);
+    const hints=()=>f.notices.filter(x=>x==='input_unavailable').length;
+    assert.equal(hints(),0);
+    f.touch();f.touch();f.tick(399);assert.equal(hints(),0);
+    assert.equal(f.sent.at(-1).activate,true);
+    if(!quick){f.tick(2);f.status(false);f.tick(2000);assert.equal(hints(),1)}
+    f.status(true,7);f.tick(2000);
+    assert.equal(hints(),quick?0:1);
+    if(!quick)assert.ok(f.notices.includes('clear'));
+  }
+});
 test('no usable sample stays passive until a gesture and expires without replay',()=>{
   const f=staticWindow();f.status(false);f.paint(1,'png');f.flush();f.tick(60000);
   assert.equal(f.sent.length,0);f.touch();f.tick(5100);

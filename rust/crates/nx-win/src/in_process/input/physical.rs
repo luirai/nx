@@ -124,7 +124,7 @@ fn activity(key: Option<(usize, bool)>, wheel: bool) {
     }
 }
 
-pub(super) fn generation() -> u64 {
+pub fn generation() -> u64 {
     ACTIVITY.load(Ordering::Acquire)
 }
 
