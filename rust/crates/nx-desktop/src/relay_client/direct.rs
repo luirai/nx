@@ -56,6 +56,7 @@ fn direct_raw_udp_cannot_open_a_control_channel() {
         network: (ip, ip.into(), u32::MAX),
         channel: None,
         media_channel: None,
+        beats: Beats::default(),
         inbox: Default::default(),
         until: now + Duration::from_secs(8),
     };
@@ -66,7 +67,67 @@ fn direct_raw_udp_cannot_open_a_control_channel() {
     assert!(peer.channel.is_none() && peer.inbox.is_empty());
 }
 
+// The ordered control channel carries only numbered probes and commands.
+// A take echoes the last acknowledged probe, never an unconfirmed send.
+#[derive(Default)]
+struct Beats {
+    latest: Option<(i64, Instant)>,
+    previous: Option<(i64, Instant)>,
+}
+impl Beats {
+    fn record(&mut self, n: i64, now: Instant) {
+        if self.latest.is_none_or(|(last, _)| n > last) {
+            self.previous = self.latest.replace((n, now));
+        }
+    }
+    fn fresh(&self, ack: Option<i64>, now: Instant) -> bool {
+        self.previous
+            .is_some_and(|(_, at)| now.duration_since(at) < Duration::from_secs(4))
+            && [self.latest, self.previous]
+                .into_iter()
+                .flatten()
+                .any(|(seq, at)| {
+                    Some(seq) == ack && now.duration_since(at) < Duration::from_secs(3)
+                })
+    }
+}
+
+fn media_budget(buffered: Option<usize>, bytes: usize) -> std::io::Result<()> {
+    // Permit one large keyframe on an empty media queue. Never borrow control.
+    if buffered.is_some_and(|n| n == 0 || n.saturating_add(bytes) <= 257 * 1024) {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+}
+
+#[test]
+fn direct_media_backpressure_drops_without_control_fallback() {
+    for queue in [None, Some(257 * 1024)] {
+        assert_eq!(
+            media_budget(queue, 14007).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    assert!(media_budget(Some(0), 524288 + 38 * 7).is_ok());
+}
+
+#[test]
+fn direct_take_requires_two_recent_beats_and_echo() {
+    let now = Instant::now();
+    let mut beats = Beats::default();
+    beats.record(4, now);
+    beats.record(4, now);
+    assert!(!beats.fresh(Some(4), now));
+    beats.record(5, now);
+    assert!(beats.fresh(Some(5), now));
+    assert!(!beats.fresh(None, now));
+    assert!(!beats.fresh(Some(3), now));
+    assert!(!beats.fresh(Some(5), now + Duration::from_secs(3)));
+}
+
 pub(super) struct Peer {
+    beats: Beats,
     rtc: Rtc,
     socket: UdpSocket,
     network: Network,
@@ -98,6 +159,7 @@ impl Peer {
                 network,
                 channel: None,
                 media_channel: None,
+                beats: Beats::default(),
                 inbox: Default::default(),
                 until: now + Duration::from_secs(8),
             },
@@ -151,17 +213,20 @@ impl Peer {
                         return false;
                     };
                     if message.str_at("op") == Some("beat") {
-                        self.until = Instant::now() + Duration::from_secs(11);
                         if let Some(n) = message.int_at("probe").filter(|n| *n > 0) {
-                            if self.media_channel.is_some()
-                                && self
+                            if self.media_channel.is_some() {
+                                if self
                                     .reply(Json::object([
                                         ("op", Json::from("beat")),
                                         ("probe", Json::Int(n)),
                                     ]))
                                     .is_err()
-                            {
-                                return false;
+                                {
+                                    return false;
+                                }
+                                let now = Instant::now();
+                                self.beats.record(n, now);
+                                self.until = now + Duration::from_secs(11);
                             }
                         }
                     } else {
@@ -224,19 +289,12 @@ impl Peer {
         }
         let parts = data.chunks(14000);
         let n = parts.len();
-        let budget = if self.media_channel.is_some() {
-            256 * 1024 + 1024
-        } else {
-            768 * 1024
-        };
-        let mut channel = self
-            .media_channel
-            .or(self.channel)
-            .and_then(|id| self.rtc.channel(id))
-            .ok_or(std::io::ErrorKind::WouldBlock)?;
-        if channel.buffered_amount().saturating_add(data.len() + n * 7) > budget {
-            return Err(std::io::ErrorKind::WouldBlock.into());
-        }
+        let mut media = self.media_channel.and_then(|id| self.rtc.channel(id));
+        media_budget(
+            media.as_mut().map(|ch| ch.buffered_amount()),
+            data.len() + n * 7,
+        )?;
+        let mut channel = media.ok_or(std::io::ErrorKind::WouldBlock)?;
         let packets: Vec<_> = parts
             .enumerate()
             .map(|(i, part)| {
@@ -283,7 +341,11 @@ impl<C: super::Counters> super::Client<C> {
         let request = peer.inbox.pop_front()?;
         let (id, mut peer) = self.direct.take()?;
         let control = self.channels.get(&id)?;
-        if request.str_at("op") != Some("take") || !control.auth.verify(&request) {
+        if request.str_at("op") != Some("take")
+            || peer.media_channel.is_none()
+            || !peer.beats.fresh(request.int_at("ack"), Instant::now())
+            || !control.auth.verify(&request)
+        {
             return None;
         }
         // No replay of outstanding input. An existing frame socket is retired
@@ -345,7 +407,11 @@ impl Session {
         if let Some(mut backup) = self.standby.take() {
             if routes.contains(&Some(backup.network)) && backup.poll() {
                 if let Some(take) = backup.inbox.pop_front() {
-                    if take.str_at("op") == Some("take") && self.control.auth.verify(&take) {
+                    if take.str_at("op") == Some("take")
+                        && backup.media_channel.is_some()
+                        && backup.beats.fresh(take.int_at("ack"), Instant::now())
+                        && self.control.auth.verify(&take)
+                    {
                         // Never replay gestures or queued input across a route change.
                         backup.inbox.clear();
                         if backup.write(br#"{"op":"switched"}"#).is_ok() {

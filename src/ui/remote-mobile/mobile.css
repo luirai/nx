@@ -1472,6 +1472,20 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #connectionSheet .paired-row strong { font-weight: 500; }
 #connectionSheet .paired-row .icon-button { margin: 0 -14px 0 -5px; color: var(--muted); }
 #connectionSheet .paired-row .icon-button .ico { width: 15px; height: 15px; stroke-width: 2.1; }
+#routeOptions { padding: 12px 0 14px; border-bottom: 1px solid var(--border-subtle); }
+#routeMode {
+  display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); padding: 3px;
+  border-radius: 14px; background: var(--sheet-recess); border: 1px solid color-mix(in srgb,var(--ink) 14%,transparent);
+}
+#routeMode [role=radio] {
+  min-width: 0; min-height: 40px; padding: 0; border: 1px solid transparent; border-radius: 10px;
+  color: var(--muted); background: transparent; font-size: 14px; white-space: nowrap;
+}
+#routeMode [aria-checked=true] {
+  color: var(--ink); font-weight: 600; background: var(--key);
+  border-color: color-mix(in srgb,var(--ink) 16%,transparent); box-shadow: 0 1px 3px #0001;
+}
+#routeStatus { margin: 9px 2px 0; font-size: 13px; color: var(--muted); }
 #connectionSheet #reconnectStage { border: 0; }
 #panel { gap: 18px; }
 #panel .account-group { min-width: 0; }

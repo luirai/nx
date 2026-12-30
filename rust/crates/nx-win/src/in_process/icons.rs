@@ -623,8 +623,72 @@ fn app_item(id: &[u16]) -> Option<Vec<u16>> {
     )
 }
 
+// A full-trust packaged executable may have no process AUMID. Match
+// the installation directory against the registered package family, not
+// a dotted PE stem or a guessed application entry point.
+fn package_family(file: &str) -> Option<String> {
+    let path = file.to_ascii_lowercase();
+    let (root, tail) = path.split_once(r"\windowsapps\")?;
+    if root.as_bytes().get(1) != Some(&b':')
+        || tail.split('\\').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let full = tail.split_once('\\')?.0;
+    let mut fields = full.split('_');
+    let (name, version, architecture, _resource, publisher) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    if fields.next().is_some()
+        || architecture.is_empty()
+        || version.split('.').count() != 4
+        || !version.split('.').all(|v| v.parse::<u16>().is_ok())
+    {
+        return None;
+    }
+    let family = format!("{name}_{publisher}");
+    app_item(
+        &format!("{family}!App")
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>(),
+    )?;
+    Some(family)
+}
+
+fn registered_package(file: &str, entries: &[(String, String)]) -> Option<(String, Vec<u16>)> {
+    let family = package_family(file)?;
+    let mut found = None;
+    for (label, id) in entries {
+        if !id
+            .split_once('!')
+            .is_some_and(|(f, _)| f.eq_ignore_ascii_case(&family))
+        {
+            continue;
+        }
+        let item = app_item(&id.encode_utf16().chain([0]).collect::<Vec<_>>())?;
+        if found.as_ref().is_some_and(|(_, old)| old != &item) {
+            return None;
+        }
+        found = Some((label.clone(), item));
+    }
+    found
+}
+
+fn package_registration(path: &[u16]) -> Option<(String, Vec<u16>)> {
+    let file = wide_text(path)?;
+    package_family(&file)?;
+    registered_package(&file, &registered_apps(Duration::from_millis(80), false))
+}
+
 fn process_item(window: WindowId) -> Option<Vec<u16>> {
-    app_item(&process_app_id(window.pid)?)
+    process_app_id(window.pid)
+        .and_then(|id| app_item(&id))
+        .or_else(|| package_registration(&local_image(window.pid)?).map(|(_, item)| item))
 }
 
 fn process_app_id(pid: u32) -> Option<Vec<u16>> {
@@ -1186,15 +1250,7 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
                 exe = Some(shell);
             }
         }
-        if let Some(exe) = exe {
-            if let Some(w) = &mut image {
-                if exe.edge() >= w.edge() && same_icon(&w.small, &exe.small) {
-                    w.large = exe.large;
-                }
-            } else {
-                image = Some(exe);
-            }
-        }
+        image = better_icon(image, exe);
     }
     let stem = path.as_ref().and_then(|path| {
         let exe = String::from_utf16_lossy(&path[..path.len() - 1]);
@@ -1209,10 +1265,24 @@ fn render(window: WindowId, encoder: &JpegEncoder) -> Option<Cached> {
     if Desktop::identity(window.hwnd).ok()? != window {
         return None;
     }
-    let items = [window_item(window), process_item(window)];
+    let registration = path.as_deref().and_then(package_registration);
+    let items = [
+        window_item(window),
+        process_app_id(window.pid)
+            .and_then(|id| app_item(&id))
+            .or_else(|| registration.as_ref().map(|r| r.1.clone())),
+    ];
     let has_shell_item = items.iter().any(Option::is_some);
-    let upgrade = upgrade(window, items, image.as_ref(), app.clone());
-    let initial = if has_shell_item {
+    let registered_name = registration.and_then(|(label, _)| short_name(&label));
+    let upgrade = upgrade(
+        window,
+        items,
+        image.as_ref(),
+        registered_name.clone().or_else(|| app.clone()),
+    );
+    let initial = if let Some(name) = registered_name {
+        Some(name)
+    } else if has_shell_item {
         stem.as_deref().and_then(|stem| fallback_name(stem, None))
     } else {
         app
@@ -1434,15 +1504,21 @@ impl TraySource {
 }
 
 fn first_art(exe: Option<Artwork>, package: impl FnOnce() -> Option<Artwork>) -> Option<Artwork> {
-    exe.filter(|a| !generic_badge(&a.small))
-        .or_else(|| package().filter(|a| !generic_badge(&a.small)))
+    let exe = exe.filter(|a| !generic_badge(&a.small));
+    if exe.as_ref().is_some_and(|a| a.edge() > 32) {
+        exe
+    } else {
+        better_icon(exe, package())
+    }
 }
 
 fn better_icon(current: Option<Artwork>, next: Option<Artwork>) -> Option<Artwork> {
     next.filter(|candidate| {
         !generic_badge(&candidate.small)
             && current.as_ref().is_none_or(|base| {
-                candidate.edge() > base.edge() && same_icon(&base.small, &candidate.small)
+                candidate.edge() > base.edge()
+                    && ((base.edge() <= 32 && candidate.edge() >= 64)
+                        || same_icon(&base.small, &candidate.small))
             })
     })
     .or(current)
@@ -1783,7 +1859,13 @@ impl RunningArtwork {
             names,
             registrations,
             registered_startup_exe,
-            &aliases::matches(self, names),
+            &aliases::matches(
+                self,
+                &names
+                    .iter()
+                    .map(|name| super::tray::display_label(name).to_owned())
+                    .collect::<Vec<_>>(),
+            ),
         )
     }
 
@@ -1808,7 +1890,7 @@ impl RunningArtwork {
         names
             .iter()
             .filter_map(|name| {
-                let label = exact_label(name);
+                let label = exact_label(super::tray::display_label(name));
                 let key = label.strip_suffix(".exe").unwrap_or(&label);
                 if key.is_empty() || is_nx_identity(name) || tray_host(key) {
                     return None;
@@ -1833,7 +1915,7 @@ impl RunningArtwork {
                         &self.packages,
                     )?;
                 }
-                let start = startup(name).ok()?;
+                let start = startup(super::tray::display_label(name)).ok()?;
                 if let Some(path) = &start {
                     source.merge_path(path.clone(), &self.packages)?;
                 }
@@ -1883,6 +1965,14 @@ impl RunningArtwork {
                         source.merge_path(path, &self.packages)?;
                     } else {
                         let item = app_item(&id.encode_utf16().chain([0]).collect::<Vec<_>>())?;
+                        if source.path.is_some() && source.item.is_none() {
+                            let (_, registered) =
+                                registered_package(&source.exe()?, registrations)?;
+                            if registered != item {
+                                return None;
+                            }
+                            source.item = Some(registered);
+                        }
                         source.merge_item(item)?;
                     }
                     registered = true;
@@ -3218,6 +3308,35 @@ mod tests {
             .all(|png| png[19] <= 32));
         assert!(TraySource::default().high().is_none());
         assert!(badge_pngs(&encoder, Artwork::raster(128, vec![0; 128 * 128 * 4])).is_empty());
+    }
+
+    #[test]
+    fn packaged_full_trust_registration_binds_dotted_exe_and_repeated_tray() {
+        let file = r"d:\windowsapps\vendor.example_1.2.3.4_x64__123456789abcd\example.root.exe";
+        let id = "Vendor.Example_123456789abcd!Desktop";
+        let mut entries = vec![("Example".into(), id.into())];
+        let (name, item) = registered_package(file, &entries).unwrap();
+        assert_eq!(name, "Example");
+        assert_eq!(item, app_item(&wide(id)).unwrap());
+        let mut index = RunningArtwork::default();
+        associate(&mut index.paths, "tray-product:example".into(), &wide(file));
+        let names = ["Example - Example".into()];
+        let matched = index.resolve(&names, &entries, |_| Ok(None));
+        assert_eq!(matched[&names[0]].aumid(), Some(id.to_lowercase()));
+        entries.push((
+            "Second".into(),
+            "Vendor.Example_123456789abcd!Second".into(),
+        ));
+        assert!(registered_package(file, &entries).is_none());
+        assert!(index.resolve(&names, &entries, |_| Ok(None)).is_empty());
+    }
+
+    #[test]
+    fn hd_package_logo_wins_over_small_window_art() {
+        let low = || Artwork::raster(32, [12, 55, 91, 255].repeat(32 * 32));
+        let hd = || Some(Artwork::raster(128, [230, 90, 1, 255].repeat(128 * 128)));
+        assert_eq!(better_icon(Some(low()), hd()).unwrap().edge(), 128);
+        assert_eq!(first_art(Some(low()), hd).unwrap().edge(), 128);
     }
 
     #[test]

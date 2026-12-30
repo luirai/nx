@@ -661,7 +661,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     command({type:'releaseTargetInput',sessionRev,claim_id:attempt?.claimId??leaseClaim??activeClaim,
       windowId:active,epoch:captureEpoch,...mediaVersion()});
   }
-  let recoveryHint;
+  let recoveryHint,routeQuietUntil=0;
   function clearRecoveryHint(){
     if(!recoveryHint)return;
     clearTimeout(recoveryHint.timer);
@@ -676,7 +676,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
          lease||localTakeover||!attempt?.intent||!maySelect()||unavailable())return;
       hint.shown=true;
       targetNotice('input_unavailable',undefined,undefined,false);
-    },400);
+    },Math.max(400,routeQuietUntil-performance.now()));
   }
   function clearProofWait(){
     clearTimeout(proofTimer);proofTimer=null;
@@ -2452,6 +2452,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         if(!localTakeover)inputReason='focus_lost';
       }else{view.cancel();takeMove()}
     },
+    protectRoute(){clearRecoveryHint();routeQuietUntil=performance.now()+2400},
     hello:()=>({continuity:'v1',authority:'scene-v1',viewOnly,visibilitySeq,visible:!background}),
     heartbeat:()=>({type:'ping',visibilitySeq,visible:!background&&!document.hidden}),
     get transferring(){return fileUI.transferring},get choosingFile(){return keyboardUI.choosingFile},get mediaSessions(){return versioned},transport(ready){

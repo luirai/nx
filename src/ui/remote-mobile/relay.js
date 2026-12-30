@@ -76,6 +76,7 @@ export function forgetComputer(id) {
   store.remove('nx-key:' + location.origin + path);
   store.remove(desktopPrefix + id);
   store.remove(hostLabel(id));
+  store.remove('nx-route:'+id);
   if (store.get(lastSlot) === path) {
     if (relay && validKey(store.get(keyName))) store.set(lastSlot, location.pathname);
     else store.remove(lastSlot);
@@ -312,7 +313,44 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
 }
 // The relay authenticates the SDP fingerprints. Move the control lease only
 // after the desktop confirms the transfer on the ordered DTLS channel.
-let live,cloudFrames,retryAt=0,nextLane='wifi';
+let live,cloudFrames;
+const preference='nx-route:'+route?.[1];
+const modes=['auto','wifi','private','cloud'];
+const savedMode=relay&&store.get(preference);
+let mode=modes.includes(savedMode)?savedMode:'auto';
+const failures=new Map();
+let cloudUntil=0,lastExit;
+export const routeMode=()=>mode;
+export const routeExit=()=>lastExit&&{...lastExit};
+export function setRouteMode(value){
+  if(!modes.includes(value)||value===mode)return false;
+  mode=value;store.set(preference,value);
+  failures.clear();cloudUntil=0;
+  return true;
+}
+export function routeStatus(label){
+  const preferred={wifi:'局域网',private:'私网'}[mode];
+  if(preferred&&label==='云中继')return preferred+'不可用，暂走云中继';
+  return '当前：'+label;
+}
+function cooldown(lane){
+  return Math.max(cloudUntil,failures.get(lane)?.until||0)-Date.now();
+}
+function failedLane(lane,reason,active){
+  const at=Date.now(),old=failures.get(lane);
+  // An expired breaker admits one half-open attempt. A failed attempt
+  // reopens it even after ten minutes on a perfectly healthy relay.
+  const consecutive=old&&(old.count>=2||at-old.at<=180000);
+  const count=consecutive?Math.min(3,old.count+1):1;
+  const until=at+[0,30000,120000,600000][count];
+  failures.set(lane,{count,at,until});
+  // Failure of an unused standby must not displace a healthy primary.
+  if(active&&count===3)cloudUntil=until;
+  lastExit={lane,reason,count,at,until};
+}
+function candidates(){
+  return mode==='cloud'?[]:mode==='auto'?['wifi','private']:[mode];
+}
 const lifecycle=body=>['mediaPause','mediaResume'].includes(body?.type)||body?.type==='ping'&&body.nonce!==undefined;
 const lowPriority=type=>type==='framePing';
 const releases=type=>['leave','release','releaseTargetInput','mouse_up'].includes(type);
@@ -325,37 +363,61 @@ export function directLabel(){
 }
 function negotiate(control,csrf,retire,fail){
   const pending=new Map();
-  let taking=false,peer,dc,timer,beat,closed=false,lane,frame,serial=0,parts=[];
+  let taking=false,peer,dc,timer,closed=false,lane,frame,serial=0,parts=[];
   let backup,probeTimer,changing=false,leaving,grace;
   // Probe before take: the desktop moves the single lease on receipt of take.
   // Both channels must stay open across two distinct ordered round trips.
   const health=new WeakMap(),mediaChannels=new WeakMap();
+  const disconnected=pc=>[pc.connectionState,pc.iceConnectionState]
+    .some(state=>['failed','disconnected','closed'].includes(state));
   function healthy(pc){
-    return pc&&health.get(pc)?.confirmed===2&&mediaChannels.get(pc)?.readyState==='open'&&
-      !['failed','disconnected','closed'].includes(pc.connectionState);
+    const state=health.get(pc);
+    return state?.confirmed===2&&Date.now()-state.last<2700&&
+      mediaChannels.get(pc)?.readyState==='open'&&!disconnected(pc);
   }
-  function qualify(pc,ch,media,ready,failed){
+  function qualify(pc,ch,media,ready){
+    const target=pc===peer?lane:backup.lane;
+    const halfOpen=failures.get(target)?.count===3;
     const state={confirmed:0};
     health.set(pc,state);
+    const fail=reason=>{
+      if(pc===peer)retry(reason);
+      else if(pc===backup?.pc)later(reason);
+    };
     function check(){
-      if(health.get(pc)!==state||state.pending||state.confirmed>=2||
-         ch.readyState!=='open'||media.readyState!=='open')return;
+      if(health.get(pc)!==state||state.pending||ch.readyState!=='open'||
+         mediaChannels.get(pc)?.readyState!=='open')return;
       state.pending=++serial;
-      // DCEP opens can reach the answerer in the opposite order.
-      state.timer=setTimeout(()=>{
-        if(state.pending&&health.get(pc)===state){
-          state.pending=state.confirmed=0;check();
-        }
-      },1000);
-      try{ch.send(JSON.stringify({op:'beat',probe:state.pending}))}catch{failed()}
+      state.sent=Date.now();
+      state.timer=setTimeout(()=>fail('beat_timeout'),state.confirmed===2?2000:1500);
+      try{ch.send(JSON.stringify({op:'beat',probe:state.pending}))}catch{fail('beat_send')}
     }
     state.ack=m=>{
-      if(!state.pending||m.probe!==state.pending||media.readyState!=='open')return;
-      clearTimeout(state.timer);state.pending=0;
-      if(++state.confirmed===2){if(healthy(pc))ready();else failed()}
-      else state.timer=setTimeout(check,300);
+      if(!state.pending||m.probe!==state.pending||health.get(pc)!==state)return;
+      const now=Date.now();
+      if(now-state.sent>=2000)return fail('beat_stale');
+      clearTimeout(state.timer);
+      state.echo=state.pending;state.pending=0;
+      if(now-state.last>=2700||disconnected(pc))state.since=null;
+      state.last=now;
+      // After a trip, insist on sustained replies before moving the lease.
+      state.first??=now;
+      if(state.confirmed<2&&(!halfOpen||now-state.first>=2400)){
+        state.confirmed++;
+        if(state.confirmed===2){
+          if(!healthy(pc))return fail('unhealthy');
+          ready();
+        }
+      }
+      if(health.get(pc)!==state)return;
+      if(pc===peer&&live===api&&!changing&&healthy(pc)){
+        state.since??=now;
+        if(now-state.since>=60000)failures.delete(lane);
+      }
+      state.timer=setTimeout(check,state.confirmed===2?900:300);
     };
     ch.onopen=media.onopen=check;
+    state.check=check;
   }
   function discard(pc){
     if(!pc)return;
@@ -365,41 +427,52 @@ function negotiate(control,csrf,retire,fail){
   function clearBackup(){
     clearTimeout(probeTimer);
     const old=backup;backup=null;
-    if(old){clearInterval(old.beat);discard(old.pc)}
+    if(old)discard(old.pc);
   }
-  function later(){
+  function later(reason){
+    if(reason&&backup)failedLane(backup.lane,reason,changing);
     clearBackup();
-    if(!closed&&live===api&&!changing)probeTimer=setTimeout(probe,30000);
+    if(changing)return fallback();
+    if(!closed&&live===api&&mode==='auto'){
+      const other=lane==='wifi'?'private':'wifi';
+      probeTimer=setTimeout(probe,Math.max(300,cooldown(other)));
+    }
   }
   async function probe(){
-    if(closed||live!==api||backup||changing)return;
+    if(closed||live!==api||backup||changing||mode!=='auto')return;
+    const other=lane==='wifi'?'private':'wifi';
+    if(cooldown(other)>0)return later();
     clearTimeout(probeTimer);
+    let b;
     try{
       const pc=new RTCPeerConnection({iceServers:[]});
-      const b=backup={pc,lane:lane==='wifi'?'private':'wifi',id:++serial};
+      b=backup={pc,lane:other,id:++serial};
       const ch=b.ch=pc.createDataChannel('nx-control-v2');
       b.media=wireMedia(pc);
       ch.binaryType='arraybuffer';
       qualify(pc,ch,b.media,()=>{
         if(backup!==b)return;
         clearTimeout(probeTimer);
-        b.beat=setInterval(()=>{
-          try{if(ch.readyState==='open')ch.send('{"op":"beat"}')}catch{if(backup===b)later()}
-        },900);
-      },()=>{if(backup===b)later()});
-      ch.onclose=ch.onerror=()=>{if(backup===b)later()};
+        if(b.lane==='wifi')retry('preferred',true);
+      });
+      ch.onclose=ch.onerror=()=>{if(backup===b)later('standby_dc')};
+      pc.oniceconnectionstatechange=pc.onconnectionstatechange=()=>{
+        if(backup===b&&disconnected(pc))later('standby_ice');
+      };
       ch.onmessage=e=>{
         if(backup!==b)return;
-        const m=JSON.parse(text.decode(e.data));
+        let m;
+        try{m=JSON.parse(text.decode(e.data))}catch{return later('standby_data')}
         if(m.op==='beat')return health.get(pc)?.ack(m);
-        if(m.op==='switch'&&!changing)retry();
+        if(m.op==='switch'&&!changing)return retry('switch');
         if(m.op==='switched'&&changing){
-          clearTimeout(timer);clearInterval(b.beat);clearInterval(beat);
+          if(!healthy(pc))return later('switch_stale');
+          clearTimeout(timer);
           const old=peer;
           peer=pc;dc=ch;lane=b.lane;backup=null;changing=false;
           discard(old);
           wire(pc,ch);
-          beat=setInterval(()=>send({op:'beat'}),900);
+          health.get(pc).since=Date.now();
           if(leaving)send({op:'control',body:leaving});
           frame?.close({reason:'route_change'});
           control.routeChanged();
@@ -407,63 +480,78 @@ function negotiate(control,csrf,retire,fail){
           later();
         }
       };
-      probeTimer=setTimeout(later,6000);
+      probeTimer=setTimeout(()=>later('standby_timeout'),6000);
       const offer=await pc.createOffer();
       await pc.setLocalDescription(offer);
       if(backup===b)send({op:'standby',lane:b.lane,id:b.id,sdp:offer.sdp});
-    }catch{later()}
+    }catch{
+      if(b&&backup===b)later('standby_offer');
+      else if(!b&&!closed){failedLane(other,'standby_create',false);later()}
+    }
   }
   function stop(){
     clearBackup();
-    clearTimeout(timer);clearInterval(beat);
+    clearTimeout(timer);
     clearTimeout(grace);grace=null;
     const old=peer;peer=dc=null;discard(old);
     if(live===api)live=null;
     for(const item of pending.values())item.finish();
     pending.clear();
   }
-  function retry(){
+  function schedule(){
+    const lanes=candidates();
+    if(closed||!lanes.length||!window.RTCPeerConnection)return;
+    const delay=Math.min(...lanes.map(cooldown));
+    timer=setTimeout(()=>{
+      const next=candidates().find(name=>cooldown(name)<=0);
+      if(next)start(next);else schedule();
+    },Math.max(0,delay));
+  }
+  function fallback(){
+    api.close();fail('direct_control');
+  }
+  function retry(reason='direct_error',planned=false){
     if(closed||changing)return;
     clearTimeout(grace);grace=null;
-    if(live===api&&backup?.ch.readyState==='open'&&healthy(backup.pc)){
+    if(!planned)failedLane(lane,reason,true);
+    if(live===api&&backup?.ch.readyState==='open'&&healthy(backup.pc)&&cooldown(backup.lane)<=0){
       changing=true;
       control.onroutesuspend?.();
-      clearInterval(beat);
+      clearTimeout(health.get(peer)?.timer);
       // Keep the frame facade until the replacement can acknowledge leave.
       // Discard incomplete bytes and never replay an input on the new route.
       parts=[];
       for(const item of pending.values())item.finish();
       pending.clear();
-      timer=setTimeout(()=>{changing=false;clearBackup();retry()},2200);
-      try{backup.ch.send(JSON.stringify({op:'take',csrf}))}catch{clearBackup()}
+      timer=setTimeout(()=>later('switch_timeout'),2200);
+      try{backup.ch.send(JSON.stringify({op:'take',csrf,ack:health.get(backup.pc).echo}))}
+      catch{later('switch_send')}
       return;
     }
-    if(live===api||taking){
-      retryAt=Date.now()+30000;nextLane=lane==='wifi'?'private':'wifi';
-      api.close();fail('direct_control');return;
-    }
+    if(live===api||taking)return fallback();
     stop();
     control.send(JSON.stringify({type:'direct-stop'}));
-    timer=setTimeout(()=>start(lane==='wifi'?'private':'wifi'),lane==='wifi'?300:30000);
+    if(planned)timer=setTimeout(schedule,3000);
+    else schedule();
   }
   function send(msg){
     if(changing)return false;
     try{
       if(dc?.readyState!=='open')throw Error();
-      if(dc.bufferedAmount>65536&&(lowPriority(msg.body?.type)||input(msg.body)))return false;
       if(dc.bufferedAmount>1024*1024)throw Error();
+      if(dc.bufferedAmount>65536&&(lowPriority(msg.body?.type)||input(msg.body)))return false;
       dc.send(JSON.stringify(msg));
       return true;
-    }catch{retry();return false}
+    }catch{retry('send');return false}
   }
   function receive(bytes){
     if(bytes[0]!==0){
       const data=text.decode(bytes),m=JSON.parse(data);
       if(m.op==='beat')return health.get(peer)?.ack(m);
       if(m.op==='ready'){
-        if(live||control.readyState!==1)return retry();
+        if(live||!taking||!healthy(peer)||control.readyState!==1)return retry('ready');
         clearTimeout(timer);
-        taking=false;live=api;
+        taking=false;live=api;health.get(peer).since=Date.now();
         retire();probe();
         cloudFrames?.close();
         control.routeChanged();
@@ -472,8 +560,8 @@ function negotiate(control,csrf,retire,fail){
         if(m.op==='standby'){
           const b=backup;
           if(b&&m.id===b.id){
-            if(!m.sdp)return later();
-            b.pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{if(backup===b)later()});
+            if(!m.sdp)return later('standby_missing');
+            b.pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{if(backup===b)later('standby_answer')});
           }
         }else if(m.op==='result'){pending.get(m.id)?.finish(m)}
         else if(m.op==='closed'){if(frame?.id===m.id)frame.close()}
@@ -503,19 +591,19 @@ function negotiate(control,csrf,retire,fail){
         const bytes=new Uint8Array(e.data);
         try{receive(bytes)}catch{if(bytes[0]===0)loseFrame();else retry()}
       };
-      ch.onclose=ch.onerror=()=>{if(pc===peer)retry()};
-      pc.onconnectionstatechange=()=>{
+      ch.onclose=ch.onerror=()=>{if(pc===peer)retry('control_dc')};
+      pc.oniceconnectionstatechange=pc.onconnectionstatechange=()=>{
         if(pc!==peer||changing)return;
-        if(pc.connectionState==='disconnected'){
+        if(disconnected(pc))health.get(pc).since=null;
+        if([pc.connectionState,pc.iceConnectionState].some(s=>s==='failed'||s==='closed'))return retry('ice_failed');
+        if(disconnected(pc)){
           if(grace)return;
           grace=setTimeout(()=>{
             grace=null;
-            if(pc===peer&&pc.connectionState==='disconnected')retry();
+            if(pc===peer&&disconnected(pc))retry('ice_disconnected');
           },1200);
-          if(live===api)send({op:'beat'});
         }else{
           clearTimeout(grace);grace=null;
-          if(['failed','closed'].includes(pc.connectionState))retry();
         }
       };
   }
@@ -536,17 +624,22 @@ function negotiate(control,csrf,retire,fail){
       if(mediaChannels.get(pc)!==media)return;
       mediaChannels.delete(pc);
       try{media.close()}catch{}
-      if(pc===backup?.pc){if(!changing)later();return}
+      if(pc===backup?.pc)return later('standby_media');
       if(pc!==peer||changing)return;
       if(live!==api&&!taking){retry();return}
-      // Existing desktops can also carry frames on the ordered channel.
-      // Recreate the dedicated channel once per new frame binding.
+      // Rebind a lost media channel without routing video over control.
+      // A failed rebind is a lane failure, even if control still works.
+      const state=health.get(pc);
+      state.since=null;
+      clearTimeout(state.timer);state.pending=0;
+      state.timer=setTimeout(()=>retry('media_timeout'),2500);
       loseFrame();
     };
     return media;
   }
   async function start(next){
     if(closed||peer||!window.RTCPeerConnection)return;
+    if(document.hidden){timer=setTimeout(schedule,3000);return}
     lane=next;
     let pc;
     try{
@@ -556,31 +649,38 @@ function negotiate(control,csrf,retire,fail){
       ch.binaryType='arraybuffer';
       qualify(pc,ch,media,()=>{
         if(pc!==peer||taking||ch.readyState!=='open'||media.readyState!=='open')return;
-        if(document.hidden)return retry();
-        taking=true;send({op:'take',csrf});
-        if(pc===peer)beat=setInterval(()=>send({op:'beat'}),900);
-      },retry);
+        if(document.hidden)return retry('hidden',true);
+        taking=true;send({op:'take',csrf,ack:health.get(pc).echo});
+      });
       wire(pc,ch);
-      timer=setTimeout(retry,5500);
+      timer=setTimeout(()=>retry('offer_timeout'),5500);
       const offer=await pc.createOffer();
       await pc.setLocalDescription(offer);
-      if(pc===peer)control.send(JSON.stringify({type:'direct-offer',version:2,lane,sdp:offer.sdp}));
-    }catch{if(pc===peer)retry()}
+      if(pc===peer&&control.send(JSON.stringify({type:'direct-offer',version:2,lane,sdp:offer.sdp}))===false)
+        retry('offer_send');
+    }catch{if(!closed&&(!pc||pc===peer))retry('offer')}
   }
   const api={
     get lane(){return lane},
+    restart(){
+      if(closed)return;
+      const probing=!!peer;
+      stop();
+      if(probing)control.send(JSON.stringify({type:'direct-stop'}));
+      schedule();
+    },
     prepare(){if(live===api&&!backup&&!changing)probe()},
     recover(){
       if(changing)return true;
-      if(backup?.ch.readyState!=='open'||!healthy(backup.pc))return false;
-      retry();return true;
+      if(live!==api)return false;
+      retry('timeout');return true;
     },
     get taking(){return taking&&!closed},
     answer(m){
       if(!peer||m.lane!==lane)return;
-      if(!m.sdp)return retry();
+      if(!m.sdp)return retry('no_answer');
       const pc=peer;
-      pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{if(peer===pc)retry()});
+      pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{if(peer===pc)retry('answer')});
     },
     command(value){
       const body=JSON.parse(value);
@@ -606,7 +706,14 @@ function negotiate(control,csrf,retire,fail){
     frames(){
       frame?.close();
       if(peer&&!changing&&!mediaChannels.has(peer)){
-        try{wireMedia(peer)}catch{} // ordered fallback until the next attach
+        const pc=peer,state=health.get(pc);
+        try{
+          const media=wireMedia(pc);
+          media.onopen=()=>{
+            if(pc!==peer||mediaChannels.get(pc)!==media)return;
+            clearTimeout(state.timer);state.check();
+          };
+        }catch{retry('media_create')}
       }
       let first=true;
       const id=++serial;
@@ -626,13 +733,16 @@ function negotiate(control,csrf,retire,fail){
       queueMicrotask(()=>{if(frame===f&&live===api){f.readyState=1;f.onopen?.()}});
       return f;
     },
-    close(){
+    close(reason){
+      if(closed)return;
+      if(reason&&peer&&!changing)failedLane(lane,reason,true);
+      if(reason&&changing&&backup)failedLane(backup.lane,reason,true);
       closed=true;
       if(live===api&&dc?.readyState==='open'){try{dc.send(JSON.stringify({op:'bye'}))}catch{}}
       stop();frame?.close()
     }
   };
-  timer=setTimeout(()=>start(nextLane),Math.max(0,retryAt-Date.now()));
+  schedule();
   return api;
 }
 // Separate cipher sequences. Yield between media decryptions when control
@@ -653,6 +763,7 @@ export function channel(path) {
   const fail = reason => {
     if(client.readyState===3||retired&&reason!=='direct_control')return;
     if(!['direct_control','receive_overload','send_overload'].includes(reason))reason='transport';
+    direct?.close(reason);
     client.close();
     client.onclose?.({code:1006,side:path,routeGeneration:client.routeGeneration,reason});
   };
@@ -677,8 +788,15 @@ export function channel(path) {
       ++client.routeGeneration;
       client.onroutechange?.({routeGeneration:client.routeGeneration});
     },
+    applyRouteMode(){
+      if(!direct)return true;
+      if(retired||direct.taking)return false;
+      direct.restart();
+      return true;
+    },
     prepareDirect(){direct?.prepare()},
     recoverDirect(){return retired&&direct?.recover()},
+    markFailure(){direct?.close('disconnect')},
     close() {
       direct?.close();
       client.readyState = 3;
@@ -717,7 +835,7 @@ export function channel(path) {
     if(client.readyState===3||retired||direct?.taking&&event.code!==4009)return;
     if(cloudFrames===client)cloudFrames=null;
     closing=true;
-    direct?.close();
+    direct?.close(event.code===4009?null:'transport');
     const finish=()=>{
       if(client.readyState===3)return;
       client.readyState=3;
@@ -760,7 +878,7 @@ export function channel(path) {
           }
           if(m.type==='released'&&m.left)waitingLeave=null;
           if(m.type==='direct-answer'){direct?.answer(m);return}
-          if(m.directControl===false&&direct){direct.close();direct=null}
+          if(m.directControl===false&&direct){direct.close('disabled');direct=null}
           if(m.directControl&&csrf&&!direct){
             direct=negotiate(client,csrf,()=>{
               retired=true;ws.close();

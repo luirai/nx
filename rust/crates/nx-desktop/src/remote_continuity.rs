@@ -87,8 +87,28 @@ impl Settings {
     }
 }
 
+fn tray_label(name: &str) -> &str {
+    #[cfg(windows)]
+    {
+        nx_win::in_process::tray::display_label(name)
+    }
+    #[cfg(not(windows))]
+    {
+        name
+    }
+}
+
+fn tray_key(name: &str) -> Option<String> {
+    // Keep repeated multiline UIA keys distinct from the display label.
+    if name.contains(['\r', '\n']) && tray_label(name) != name.trim() {
+        key(&name.replace(['\r', '\n'], " "))?;
+        return Some(name.trim().to_lowercase());
+    }
+    key(name)
+}
+
 fn tray_id(name: &str) -> Option<String> {
-    let name = key(name)?;
+    let name = tray_key(name)?;
     let digest = nx_vault::sha256::sha256(name.as_bytes());
     Some(format!("tray:{}", nx_vault::sha256::hex(&digest[..16])))
 }
@@ -96,7 +116,7 @@ fn tray_id(name: &str) -> Option<String> {
 fn unique_names(names: Vec<String>) -> Vec<String> {
     let mut entries = BTreeMap::new();
     for name in names {
-        if let Some(key) = key(&name) {
+        if let Some(key) = tray_key(&name) {
             entries.entry(key).or_insert(name);
         }
     }
@@ -183,7 +203,7 @@ fn system_tray_noise(name: &str) -> bool {
 fn interactive_tray_names(names: Vec<String>) -> Vec<String> {
     unique_names(names)
         .into_iter()
-        .filter(|name| !system_tray_noise(name))
+        .filter(|name| !system_tray_noise(tray_label(name)))
         .collect()
 }
 
@@ -379,7 +399,7 @@ impl Continuity {
                     ),
                     ("artRevision", revision.into()),
                     ("name", name.as_str().into()),
-                    ("label", name.as_str().into()),
+                    ("label", tray_label(&name).into()),
                     ("kind", "tray".into()),
                     ("iconDataUrl", icon.map_or(Json::Null, Json::from)),
                 ]))
@@ -418,7 +438,8 @@ impl Continuity {
                 .ok_or("tray_unavailable")?;
             let before = backend.windows().map_err(|_| "tray_unavailable")?;
             let known = details(backend, &before);
-            if let Some(window) = locate(&name, &known) {
+            let label = tray_label(&name);
+            if let Some(window) = locate(label, &known) {
                 if !active() {
                     return Err("not_allowed");
                 }
@@ -433,7 +454,7 @@ impl Continuity {
                     _ => return Err("tray_unavailable"),
                 }
             }
-            if known.iter().any(|(_, label)| key(label) == key(&name)) {
+            if known.iter().any(|(_, other)| key(other) == key(label)) {
                 return Err("tray_unavailable");
             }
             let active = Arc::new(active);
@@ -448,7 +469,7 @@ impl Continuity {
                     .into_iter()
                     .filter(|row| !before.iter().any(|old| old.id == row.id))
                     .collect();
-                if let Some(window) = locate(&name, &details(backend, &fresh)) {
+                if let Some(window) = locate(label, &details(backend, &fresh)) {
                     if backend.target_visibility(window) == "ready"
                         && backend.target_focus(window) != Some(false)
                     {
@@ -670,8 +691,12 @@ fn notification(
     let tray_item = window
         .is_none()
         .then(|| {
-            tray.iter()
-                .find(|row| row.str_at("name").and_then(key) == key(app))
+            tray.iter().find(|row| {
+                row.str_at("label")
+                    .or_else(|| row.str_at("name"))
+                    .and_then(key)
+                    == key(app)
+            })
         })
         .flatten();
     Some(Json::object([
@@ -1002,6 +1027,28 @@ mod tests {
         assert_eq!(refresh(&[minimized]), ["Unknown"]);
         assert_eq!(refresh(&[]), ["Registered alias", "Unknown"]);
         assert_eq!(refresh(&[app]), ["Unknown"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn msix_external_window_hides_repeated_tray_but_preserves_action_key() {
+        let id = "vendor.example_123456789abcd!desktop";
+        let window = identity(
+            Some(id),
+            r"d:\windowsapps\vendor.example_1.2.3.4_x64__123456789abcd\example.root.exe",
+        );
+        for name in ["Example Example", "Example\nExample", "Example - Example"] {
+            assert_eq!(tray_label(name), "Example");
+            assert!(tray_id(name).is_some());
+            assert_ne!(tray_id(name), tray_id("Example"));
+            let sources = BTreeMap::from([(
+                name.to_owned(),
+                CatalogueIdentity::new(Some(id.into()), None).unwrap(),
+            )]);
+            assert!(
+                filter_tray(vec![name.into()], std::slice::from_ref(&window), &sources).is_empty()
+            );
+        }
     }
 
     #[test]

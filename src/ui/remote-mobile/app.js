@@ -4,7 +4,7 @@ import {character,announcePill,clearPill,surface,scanPairing,motion,segmentedCho
 import {render,el,button} from './control.js?v=__NXV__';
 import {windows} from './window.js?v=__NXV__';
 import {relay,request,channel,directLabel,directRequest,savedRoute,recoverSavedRoute,useScanGrant,authorizationError,
-  pairedComputers,computerPath,forgetComputer} from './relay.js?v=__NXV__';
+  pairedComputers,computerPath,forgetComputer,routeMode,setRouteMode,routeStatus} from './relay.js?v=__NXV__';
 const boot=window.NXBoot;
 let scan=readScan(),pairing=false;
 function readScan(){
@@ -141,6 +141,7 @@ function showRoute(){
   const label=online?(route()||'已连接'):'离线';
   const badge=$('#routeBadge');
   $('#link span:last-child').textContent=label;
+  $('#routeStatus').textContent=routeStatus(label);
   badge.textContent=label.replace(/直连$/,'');
   badge.hidden=false;
   $('#hubTitle').textContent=$('#computerName').textContent;
@@ -259,6 +260,20 @@ function listComputers(){
     list.append(row);
   }
 }
+if(relay){
+  $('#routeOptions').hidden=false;
+  $('#link').hidden=true;
+  const choice=segmentedChoice($('#routeMode'),value=>{
+    if(!setRouteMode(value))return;
+    if(ws&&!ws.applyRouteMode()){
+      win.protectRoute();
+      disconnect(ws,false,true);
+      recover();
+    }
+    showRoute();
+  });
+  choice.set(routeMode());
+}
 $('#connectionSheet').addEventListener('sheetopen',()=>{
   showRoute();listComputers();showPermission();refreshStatus();
 });
@@ -350,6 +365,7 @@ function listRecovery(current){
 }
 function disconnect(s,again,preserve=again){
   if(s!==ws)return;
+  if(again)s?.markFailure?.();
   win.stopFiles();
   win.resetNotifications();
   cancelProbe();cancelRecovery();
@@ -389,6 +405,7 @@ function connect(){
     if(!current()||event?.routeGeneration!==undefined&&event.routeGeneration!==s.routeGeneration)return;
     cancelProbe();
     received=Date.now();
+    win.protectRoute?.();
     win.transport(false);win.transport(true);
     showRoute();
     scheduleLifecycle();
@@ -675,7 +692,7 @@ addEventListener('online',scheduleLifecycle);
 navigator.connection?.addEventListener?.('change',scheduleLifecycle);
 addEventListener('offline',()=>{
   scheduleLifecycle();
-  if(ws)disconnect(ws,false,true);
+  if(ws){ws.markFailure?.();disconnect(ws,false,true)}
   if(sessionWanted&&!busy)note('正在重连电脑…',true);
 });
 document.addEventListener('nx-picker-pause',()=>{pickerOpen=true;scheduleLifecycle()});

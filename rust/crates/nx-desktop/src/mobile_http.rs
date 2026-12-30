@@ -761,6 +761,12 @@ impl ArtCache {
                 }
             }
         }
+        // The raw key is local to the batch and the invocation hash.
+        for row in &mut rows {
+            if let Some(label) = row.str_at("label").map(str::to_owned) {
+                row.set("name", label.into());
+            }
+        }
         // Resolve a ready/disconnected batch before deciding which rows
         // can still be pulled. Never bind a late reply by name across batches.
         self.window_pending = list.bool_at("iconsPending") == Some(true);
@@ -4580,6 +4586,42 @@ fn unified_catalogue_order_precedes_both_budgets() {
             assert_eq!(run(&order, true), expected);
         }
     }
+}
+
+#[test]
+fn repeated_tray_label_retains_hd_pull_when_preview_does_not_fit() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut art = ArtCache {
+        upgrades: Some(rx),
+        ..Default::default()
+    };
+    tx.send(BTreeMap::from([(
+        "Example Example".into(),
+        vec![sample_png(128, 5000)],
+    )]))
+    .unwrap();
+    let mut list = object();
+    art.tray(
+        &mut list,
+        vec![Json::object([
+            ("name", "Example Example".into()),
+            ("label", "Example".into()),
+        ])],
+    );
+    let row = &list.get("trayApps").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.str_at("name"), Some("Example"));
+    assert!(row.str_at("iconDataUrl").is_none());
+    let chunk = art
+        .chunk(&Json::object([
+            ("artId", row.get("artId").unwrap().clone()),
+            ("revision", row.get("artRevision").unwrap().clone()),
+            ("offset", 0.into()),
+        ]))
+        .unwrap();
+    assert_eq!(
+        png_edge(&base64::decode(chunk.str_at("data").unwrap()).unwrap()),
+        Some(128)
+    );
 }
 
 #[test]

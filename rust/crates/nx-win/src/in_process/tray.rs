@@ -56,7 +56,7 @@ fn queue(request: Request) -> io::Result<()> {
                                 let _ = reply.send(buttons().map_or_else(Vec::new, |scan| {
                                     scan.entries
                                         .into_iter()
-                                        .map(|(name, _)| short_label(&name).to_owned())
+                                        .map(|(name, _)| action_key(&name).to_owned())
                                         .collect()
                                 }));
                             }
@@ -71,7 +71,7 @@ fn queue(request: Request) -> io::Result<()> {
                                     && buttons().is_some_and(|scan| {
                                         let mut candidates =
                                             scan.entries.iter().filter(|(label, _)| {
-                                                short_label(label).eq_ignore_ascii_case(&name)
+                                                action_key(label).eq_ignore_ascii_case(&name)
                                             });
                                         let Some((_, element)) = candidates.next() else {
                                             return false;
@@ -100,6 +100,56 @@ fn queue(request: Request) -> io::Result<()> {
         .ok_or(ErrorKind::Unsupported)?
         .try_send(request)
         .map_err(|_| ErrorKind::WouldBlock.into())
+}
+
+// Keep the original key for UIA invocation, including repeated tooltips.
+pub fn display_label(name: &str) -> &str {
+    let name = name.trim();
+    for (i, c) in name.char_indices() {
+        if i == 0 || !(c.is_whitespace() || matches!(c, '-' | '–' | '—')) {
+            continue;
+        }
+        let first = &name[..i];
+        let mut rest = &name[i..];
+        while !rest.is_empty() {
+            let next = rest
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—'));
+            if next.len() == rest.len() {
+                break;
+            }
+            let Some(tail) = next.strip_prefix(first) else {
+                break;
+            };
+            if tail.is_empty() {
+                return first;
+            }
+            rest = tail;
+        }
+    }
+    name
+}
+
+#[test]
+fn repeated_tray_segments_only_fold_for_display() {
+    for name in [
+        "Example Example",
+        "Example\nExample",
+        "Example - Example",
+        "Example Example Example",
+    ] {
+        assert_eq!(display_label(name), "Example");
+        assert_eq!(action_key(name), name);
+    }
+    assert_eq!(display_label("Two Words - Two Words"), "Two Words");
+    assert_eq!(display_label("Two Words - Two"), "Two Words - Two");
+}
+
+fn action_key(label: &str) -> &str {
+    if display_label(label) != label.trim() {
+        label.trim()
+    } else {
+        short_label(label)
+    }
 }
 
 pub(super) fn short_label(label: &str) -> &str {
@@ -478,7 +528,7 @@ fn visit(
     {
         if let Some(name) = string(&element, 23) {
             if let Some(owner) = int(20).filter(|&id| id > 0).map(|id| id as u32) {
-                let label = short_label(&name).to_lowercase();
+                let label = display_label(short_label(&name)).to_lowercase();
                 // A delegated element can also appear below the shell button.
                 // Keep the Explorer button as the only action endpoint.
                 if owner != pid {

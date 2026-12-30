@@ -46,7 +46,7 @@ function fixture(){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};
   const env={$,socket,showWorkspace(){},boot:{show(){}},ws:null,online:false,session:{csrf:'view-1',write:true},last:null,
-    document:{hidden:false},navigator:{onLine:true},performance:{now:()=>now},win:view,route:()=>'',directLabel:()=>'',
+    document:{hidden:false},navigator:{onLine:true},performance:{now:()=>now},win:view,route:()=>'',directLabel:()=>'',routeStatus:label=>label,
     status(){},note(){},announcePill(){},clearPill(){},resumeLifecycle(){},clearInterval(){},ping:null,retry:null,
     page:$('#screen'),refresh:$('#refresh'),choices:[],trayApps:[],Date:{now:()=>now},
     clearTimeout:k=>jobs.delete(k),setTimeout(fn,ms){

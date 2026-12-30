@@ -204,7 +204,15 @@ pub trait MediaBackend: Send + Sync {
         crate::remote_continuity::TrayImages,
         Option<std::sync::mpsc::Receiver<crate::remote_continuity::TrayImages>>,
     ) {
-        (self.tray_icons(names), None)
+        let icons = self.tray_icons(names);
+        // A synchronous provider still needs a pull handle when the final
+        // encrypted catalogue cannot fit the inline preview.
+        let pending = (!icons.is_empty()).then(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(icons.clone());
+            rx
+        });
+        (icons, pending)
     }
     fn tray_icons(&self, _: Vec<String>) -> std::collections::BTreeMap<String, Vec<Vec<u8>>> {
         Default::default()
