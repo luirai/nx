@@ -452,7 +452,16 @@ impl RaisePlan {
         previous: isize,
         live: impl Fn() -> bool + Send + 'static,
     ) -> io::Result<PendingRaise> {
-        self.launch(previous, live, None)
+        self.start_notifying(previous, live, || {})
+    }
+
+    pub fn start_notifying(
+        self,
+        previous: isize,
+        live: impl Fn() -> bool + Send + 'static,
+        ready: impl FnOnce() + Send + 'static,
+    ) -> io::Result<PendingRaise> {
+        self.launch(previous, live, None, ready)
     }
 
     fn launch(
@@ -460,6 +469,7 @@ impl RaisePlan {
         previous: isize,
         live: impl Fn() -> bool + Send + 'static,
         harness: Option<&'static str>,
+        ready: impl FnOnce() + Send + 'static,
     ) -> io::Result<PendingRaise> {
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -480,7 +490,9 @@ impl RaisePlan {
                         && physical::generation() == self.generation
                         && !physical::blocked()
                 };
-                let _ = tx.send(self.supervise(allowed, harness));
+                if tx.send(self.supervise(allowed, harness)).is_ok() {
+                    ready();
+                }
             })?;
         Ok(PendingRaise { cancel, result })
     }
@@ -780,7 +792,7 @@ pub fn probe_acquire(
     let Some(plan) = error.get_ref().and_then(|e| e.downcast_ref::<RaisePlan>()) else {
         return Err(error);
     };
-    let pending = plan.launch(plan.previous, || true, Some(child_test))?;
+    let pending = plan.launch(plan.previous, || true, Some(child_test), || {})?;
     pending
         .result
         .recv_timeout(std::time::Duration::from_millis(550))

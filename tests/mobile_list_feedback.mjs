@@ -27,7 +27,7 @@ function view(write=true,initial=null){
     stoppedSession:null,session:{write,csrf:'local-view'},route:()=>'',showRoute(){},status(row){state.panel=env.last=row;env.lastGeneration=env.generation;return true},
     refreshStatus(){state.refetch=true},
     note(text){if(text){state.hint=text;state.renders++}},
-    win:{forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
+    win:{forgetArt(){state.artCleared=true},forgetDrafts(){},leave(){state.rows=0;state.clears++},bind(){},open(){state.opens++},
          message(m){state.renders++;state.hint=m.note||'';state.rows=m.windows.length}}};
   runInNewContext(permission+source.slice(start,end),env,{timeout:500});
   if(initial)$('#accountSheet').classList.contains=()=>true;
@@ -54,7 +54,7 @@ test('a minute of repeated failures has bounded redraws and no refresh loop',()=
 });
 test('stop survives late errors and lists',()=>{
   const v=view();v.emit(large);v.emit(stop);v.advance(10000);v.emit(ready);v.emit(large);
-  assert.ok(v.disabled());assert.equal(v.state.hint,'stopped');
+  assert.ok(v.disabled());assert.equal(v.state.hint,'stopped');assert.equal(v.state.artCleared,true);
 });
 test('read-only failure preserves read-only feedback',()=>{
   const v=view(false);v.emit(ready);assert.equal(v.state.hint,'readonly');

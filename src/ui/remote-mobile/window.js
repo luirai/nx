@@ -128,16 +128,16 @@ export function ratioLabel({w,h}){
   const x=w/h;
   const common=standards.filter(([a,b])=>Math.abs(x*b/a-1)<=.02000001)
     .sort(([a,b],[c,d])=>Math.abs(x*b/a-1)-Math.abs(x*d/c-1))[0];
-  if(common)return common.join(' : ');
+  if(common)return common.join(':');
   let best,error=Infinity;
   for(let d=1;d<=24;d++){
     const n=Math.round(x*d),e=Math.abs(n/d-x);
     if(n>0&&n<=99&&e<error){best=[n,d];error=e}
   }
-  return best&&error<=.015*x?best.join(' : '):decimalRatio(x);
+  return best&&error<=.015*x?best.join(':'):decimalRatio(x);
 }
 function decimalRatio(x){
-  return x>=1?x.toFixed(2)+' : 1':'1 : '+(1/x).toFixed(2);
+  return x>=1?x.toFixed(2)+':1':'1:'+(1/x).toFixed(2);
 }
 export function ratioChoices(favorite,[w,h],wide){
   const out=[],apart=(a,b)=>Math.abs(a-b)>=.05*Math.max(a,b);
@@ -149,7 +149,7 @@ export function ratioChoices(favorite,[w,h],wide){
     if(out.some(a=>!apart(a.shown,shown())))label=decimalRatio(value);
     if(out.some(a=>!apart(a.shown,shown())))continue;
     out.push({ratio,label,shown:shown(),value});
-    if(out.length===(favorite?3:2))break;
+    if(out.length===3)break;
   }
   return out;
 }
@@ -179,7 +179,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   }
   let closing,leaving=false,frames,frame,lease,seq=0,choices=[],active='',watch;
   let activeTitle='';
-  let versioned=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
+  let versioned=false,activateSelection=false,mediaEpoch=0,nextMediaEpoch=0,captureEpoch=0,selection,selectionTimer,framePing,restoring=false;
   let abandonedMediaEpoch=0,lastSelection;
   let claimSerial=0,staleRebindUsed=false,focusRebindUsed=false;
   let reconnectTimer,recoverTarget='',failures=0,stableSince=0;
@@ -202,7 +202,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     };
     if(recovering)repairHint=setTimeout(render,400);else render();
   }
-  let hostInstance,sessionRev,targetBlocked,retiring=false,earlyCursor,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
+  let hostInstance,sessionRev,selectionRevision,targetBlocked,retiring=false,earlyCursor,statusSeq=-1,targetState='',targetGeneration,lastInputRefresh=-Infinity;
   const focusPause=reason=>['focus_lost','occluded','local_input','foreground_locked','activate_failed'].includes(reason);
   const refreshPause=reason=>['input_unavailable','stale_frame'].includes(reason);
   let presentedFrameId,proofTimer,legacyRevoked;
@@ -313,9 +313,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     syncCapsules();
   }
   let iconTimer,iconPass=0,iconSet='';
-  function refreshArtwork(pending){
-    const ids=pending?choices.filter(w=>w.kind!=='display').map(w=>'window:'+w.id):[];
-    if(pending)for(const app of trayApps)if(!app.iconDataUrl)ids.push('tray:'+app.id);
+  function refreshArtwork({supported,iconsPending,windowIconsPending}){
+    // Modern tray batches resolve through artVersions. Re-enumerating them
+    // would rotate the handles while their transfers are still in flight.
+    const ids=supported&&(windowIconsPending??iconsPending)?
+      choices.filter(w=>w.kind!=='display').map(w=>'window:'+w.id):[];
+    if(supported&&iconsPending&&windowIconsPending===undefined)
+      for(const app of trayApps)if(!app.iconDataUrl)ids.push('tray:'+app.id);
     const key=ids.length?JSON.stringify(ids.sort()):'';
     if(key!==iconSet){
       clearTimeout(iconTimer);iconTimer=undefined;iconPass=0;iconSet=key;
@@ -1075,7 +1079,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     view.remember();
     if(!switching){selected='';actor.recovery('restored',false,false)}
     if(disconnected){
-      refreshArtwork(false);
+      refreshArtwork({});
       catalog.clear();choices=[];keyboardUI.targetDraft('','');
     }
     annex?.reset();annex=null;
@@ -1089,7 +1093,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       choices=[];catalog.clear();
       command({type:'hideWindows'});
     }
-    if(disconnected){hostInstance=sessionRev=undefined;statusSeq=-1}
+    if(disconnected){hostInstance=sessionRev=selectionRevision=undefined;statusSeq=-1}
     syncCharacter();
     if(disconnected){closing?.close();closing=null;frames?.close();frames=null;leaving=false;choices=[];catalog.clear()}
     if(page.hidden||disconnected)finishList('请选择窗口');
@@ -1192,7 +1196,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     return true;
   }
   function selectVersioned(id){
-    const request={type:'selectTarget',windowId:id,request_id:crypto.randomUUID?.()??
+    const raise=activation?.id===id&&activation.mediaEpoch===nextMediaEpoch+1&&performance.now()<activation.until;
+    const request={type:'selectTarget',windowId:id,
+      ...(raise?{activate:true,sessionRev,targetRev:selection?undefined:selectionRevision}:{}),
+      request_id:crypto.randomUUID?.()??
       crypto.getRandomValues(new Uint32Array(4)).join('-'),media_epoch:++nextMediaEpoch};
     clearTimeout(selectionTimer);cancelFirstPaint();clearPill('target');
     selection=request;pendingVisibility=null;$('#hint').hidden=false;
@@ -1304,7 +1311,9 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     targetGeneration=captureEpoch;inputReason='';targetNotice('');
     hostInputReady=true;
     updateHostInput(binding.inputReady,binding.targetState);
-    if(activation)activation.epoch=captureEpoch;
+    selectionRevision=binding.targetRev;
+    if(binding.activationHandled)activation=null;
+    else if(activation)activation.epoch=captureEpoch;
     expectFirstPaint();
     viewportKey=undefined;clearTimeout(viewportTimer);
     updateCatalog();
@@ -1387,15 +1396,20 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     active=selected;updateCatalog();if(!retaining)$('#hint').hidden=false;
     if(versioned){
       clearTimeout(selectionTimer);selection=null;
-    if(!retaining){mediaEpoch=++nextMediaEpoch;diagReset=0;hostInputReady=true}
+      if(!retaining){mediaEpoch=++nextMediaEpoch;diagReset=0;hostInputReady=true;selectionRevision=undefined}
     }
+    // A first choice has no existing frame carrier for selectTarget. Only a
+    // desktop advertising immediate selection may consume the tap on attach.
+    const raise=activateSelection&&!retaining&&activation?.id===active&&
+      activation.mediaEpoch===mediaEpoch&&performance.now()<activation.until;
+    if(raise)activation=null;
     const selectedOffer=offer;
     viewportChanged(view.geometry());
     // A hidden or just-mounted stage can have a zero layout until the next paint.
     const initialViewport=viewportReport??{cssWidth:Math.max(1,innerWidth),cssHeight:Math.max(1,innerHeight),
       dpr:Math.round(Math.max(1,Math.min(8,devicePixelRatio||1))*100),zoom:100,orientation:viewportOrientation(),preset:'auto',stillJpeg:true,revision:++viewportRevision};
     followId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-    const ws=frames=socket('frames',{...selectedOffer,paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay||versioned?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
+    const ws=frames=socket('frames',{...selectedOffer,...(raise?{activate:true,sessionRev}:{}),paintOrder:relay||versioned?'control-v1':undefined,frameBinding,follow:'picker-v1',followId,pointer:'overlay-v1',cursor:relay||versioned?'cursor-v1':undefined,windowId:active,rtc:!versioned&&window.RTCPeerConnection?'rtc-v1':undefined,...mediaVersion(),
       ...(versioned?{mediaFragments:fragmentsProtocol,paintWindow:'ordered-v1',viewport:initialViewport}:{})});
     ws.binaryType='arraybuffer';
     const lost=event=>{
@@ -1672,15 +1686,17 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     ratioTools.replaceChildren(...nodes);
     island.dataset.ratio=mode;
     const max=parseFloat(island.style.getPropertyValue('--ratio-max'));
-    if(mode==='menu'&&ratioTools.offsetWidth+16>Math.min(268,max)){
+    if(mode==='menu'&&ratioTools.offsetWidth+16>max){
       ratioTools.classList.add('tight');
       // Keep every saved action reachable without overlapping touch targets.
       if(ratioTools.offsetWidth+12>max&&nodes.length>1){
+        const star=nodes.at(-1).dataset?.action==='save'?nodes.pop():null;
         let start=0;
         const more=controlButton('…','more',page);
         more.setAttribute('aria-label','下一组比例');
         function page(){
           ratioTools.replaceChildren(more);
+          if(star)ratioTools.append(star);
           for(let i=0;i<nodes.length;i++){
             const node=nodes[start];
             more.before(node);
@@ -1731,13 +1747,13 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   function quick(r,filled=false,pending=null,until=performance.now()+3000){
     const label=document.createElement('span');label.textContent=ratioLabel(r);
     const star=controlButton(filled?'★':'☆','save',()=>{
-      if(filled)return;
+      if(filled)return prefer(null);
       // A tap before the resize receipt reserves this exact transaction.
       // Dismissing the pill never cancels a requested write.
       if(pending){pending.wanted=true;star.disabled=true}
       else prefer(r);
     });
-    star.setAttribute('aria-label',filled?'已收藏':'收藏比例和尺寸');
+    star.setAttribute('aria-label',filled?'取消收藏':'收藏比例和尺寸');
     showRatio('quick',[label,star]);
     quickTimer=setTimeout(closeRatio,filled?650:Math.max(0,until-performance.now()));
   }
@@ -1765,17 +1781,18 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     for(const {ratio,label} of ratioChoices(favorite,fit,wide)){
       const chosen=matchesSaved(current,ratio);
       const b=controlButton(label,'apply',()=>{
-        if(favorite===ratio&&chosen)return prefer(null);
         const {w,h}=ratio;
         send('apply_ratio',null,{w,h,geometryRev:geometry.geometryRev});closeRatio();
       });
       b.setAttribute('aria-pressed',String(!!chosen));
-      const pair=document.createElement('div');pair.append(b);
-      if(favorite===ratio){
-        const star=controlButton('★','delete',()=>prefer(null));
-        star.setAttribute('aria-label','取消收藏');pair.append(star);
-      }
-      nodes.push(pair);
+      b.toggleAttribute('data-favorite',favorite===ratio);
+      nodes.push(b);
+    }
+    if(geometry.ratioSavable&&geometry.appKey&&ratioRevision>=0){
+      const filled=matchesSaved(current,favorite);
+      const star=controlButton(filled?'★':'☆','save',()=>prefer(filled?null:current));
+      star.setAttribute('aria-label',filled?'取消收藏':'收藏比例和尺寸');
+      nodes.push(star);
     }
     showRatio('menu',nodes);
   }
@@ -1979,20 +1996,39 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     }catch{note('无法访问剪贴板')}
   };
   const notifyButton=$('#systemNotify');
+  let supportsNotify=window.isSecureContext&&typeof window.Notification==='function'&&
+    typeof Notification.requestPermission==='function';
+  function notifyHint(text){
+    const hint=$('#notifyHint');
+    hint.hidden=!text;hint.textContent=text;
+  }
   function notifyEnabled(){
-    try{return window.Notification?.permission==='granted'&&localStorage.getItem('nx.notify')==='1'}catch{return false}
+    if(!supportsNotify||Notification.permission!=='granted')return false;
+    try{return localStorage.getItem('nx.notify')==='1'}
+    catch{notifyHint('浏览器禁止保存通知设置');return false}
   }
   function showNotify(){
-    notifyButton.setAttribute('aria-checked',String(notifyEnabled()));
-    notifyButton.lastElementChild.textContent=notifyEnabled()?'开':'关';
+    const enabled=notifyEnabled();
+    notifyButton.hidden=!supportsNotify;
+    notifyButton.setAttribute('aria-checked',String(enabled));
+    if(supportsNotify&&Notification.permission==='denied')notifyHint('请在浏览器的网站设置中允许通知');
   }
   showNotify();
-  notifyButton.onclick=async()=>{
-    try{
-      const on=!notifyEnabled()&&await Notification.requestPermission()==='granted';
-      localStorage.setItem('nx.notify',on?'1':'0');
-    }catch{}
+  $('#overlaySheet').addEventListener('sheetopen',()=>{
+    if(supportsNotify)notifyHint('');
     showNotify();
+  });
+  notifyButton.onclick=async()=>{
+    notifyButton.disabled=true;notifyHint('');
+    try{
+      const on=!notifyEnabled();
+      if(on&&await Notification.requestPermission()!=='granted'){
+        notifyHint('未获通知权限，请在浏览器的网站设置中允许通知');
+        return;
+      }
+      localStorage.setItem('nx.notify',on?'1':'0');
+    }catch{notifyHint('无法设置系统通知，请检查通知权限和网站存储设置')}
+    finally{notifyButton.disabled=false;showNotify()}
   };
   function hostNotification(m){
     if(!writable)return;
@@ -2008,7 +2044,10 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
           if(m.windowId)selectAnnounced(m.windowId,null,details);
           else wakeTray(m.trayAppId,null,details);
         };
-      }catch{}
+      }catch{
+        supportsNotify=false;notifyButton.hidden=true;
+        notifyHint('当前浏览器无法显示系统通知，仍会在页面内提醒');
+      }
     }
     announcePill({kind:'host',app,text,iconDataUrl:m.iconDataUrl,artwork:()=>catalog.notificationArt(m,app),onActivate:badge=>{
       if(owner!==draftSession)return;
@@ -2193,6 +2232,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(m.statusSeq<statusSeq||sceneProtocol&&m.sceneRev<sceneRev)return false;
     hostInstance??=m.hostInstanceId;
     sessionRev??=m.sessionRev;
+    if(m.windowId===active&&Number.isSafeInteger(m.targetRev))selectionRevision=m.targetRev;
     statusSeq=m.statusSeq;
     if(sceneProtocol&&Number.isSafeInteger(m.sceneRev))sceneRev=m.sceneRev;
     if(typeof m.viewOnly==='boolean'&&viewOnly!==m.viewOnly){
@@ -2281,7 +2321,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   const api={lens:view.lens,diagnose,connection(waiting){
     if(waiting&&active)actor.recovery('restored',true);
     actor.recovery('connection',waiting);
-  },stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
+  },preloadArt:catalog.bind,forgetArt:catalog.forgetArt,stopFiles:fileUI.stop,forgetDrafts(){unresolved.clear();keyboardUI.forgetDrafts()},
     resetNotifications(){cancelTrayWake();clearPill('host');clearPill('catalog')},
     get watching(){return !!active&&(viewOnly||localTakeover||hostLocked||!!targetBlocked)},
     get ratioV1(){return ratioV1},get continuity(){return continuity},get needsResume(){return background||wirePaused||hostPaused},
@@ -2301,7 +2341,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(!ready){
       retireInput('transport','disconnected');
       resetRatios();clearTimeout(exit?.timer);exit=null;
-      ++transportGeneration;hostInstance=sessionRev=undefined;statusSeq=-1;wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
+      ++transportGeneration;hostInstance=sessionRev=selectionRevision=undefined;statusSeq=-1;wirePaused=hostPaused=false;hostInputReady=true;inputReason='';
       if(!hostLocked&&!targetBlocked)targetNotice('');
       stopRecovery();cancelFirstPaint();retireMedia();return;
     }
@@ -2334,7 +2374,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   open(){requestList();open()},leave,message(m){
     if(!sameSession(m))return;
     if(m.type==='remote_ended'&&exit&&exit.requestId===m.requestId){finishExit();return}
-    if(m.type==='art'){catalog.receive(m);return}
+    if(m.type==='art'||m.type==='artVersions'){catalog.receive(m);return}
     // Fence late replies before even interpreting attached protection/status
     // fields. Independent host revocations and input ACKs use their own scope.
     if(versioned){
@@ -2637,6 +2677,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
       if(page.hidden||m.note==='unknown')return;
       if(!Array.isArray(m.windows))return finishList(reasons.error);
       if(m.mediaSessions===true)versioned=true;
+      activateSelection=versioned&&m.activateSelection===true;
       if(m.continuity==='v1')continuity=true;
       const negotiated=versioned&&continuity&&m.authority==='scene-v1';
       if(sceneProtocol&&!negotiated)invalidateInput();
@@ -2663,7 +2704,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         else {if(active)leave(true);targetNotice('protected')}
       }
       else if(!hostLocked&&!targetBlocked&&targetState==='protected')targetNotice('');
-      refreshArtwork(m.iconsPending&&m.supported);
+      refreshArtwork(m);
       if(active&&(!writable||m.note==='readonly'||m.supported===false))
         return endControl(reasons.readonly);
       if(m.stopped||!m.supported||['readonly','stopped','locked','busy','error'].includes(m.note))stopRecovery();

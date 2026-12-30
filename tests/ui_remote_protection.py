@@ -327,7 +327,7 @@ TRACE = """()=>{
         for(let j=0;j<2;j++){
           check('lip '+j,m[j],a[j]);
           const ref=scene==='home'?h:scene==='panel'?l:
-            ['split','drag','cancel','bounce','double','rotated','reduced'].includes(scene)?b:null;
+            ['split','drag','cancel','bounce','keyboardSplit','rotated','reduced'].includes(scene)?b:null;
           if(ref){
             check('grip '+j,a[j],ref[j]);
             (positions[scene]??=new Set()).add(ref.slice(0,2).map(Math.round).join(','));
@@ -424,9 +424,9 @@ def coanchor(browser, width, height, reduced):
         p.wait_for_timeout(750)
         scene('split')
         settle(80)
-        scene('double')
-        for value in [84, 100]:
-            p.locator('#split').dblclick(delay=35)
+        scene('keyboardSplit')
+        for key,value in [('ArrowUp',95),('End',100)]:
+            p.locator('#split').press(key)
             p.wait_for_function("v=>+split.getAttribute('aria-valuenow')===v", arg=value)
             settle()
         scene('cancel')
@@ -566,7 +566,7 @@ def coanchor(browser, width, height, reduced):
                 'search'} <= set(result['seen']), result
         for name in ['cancel', 'drag'] + ([] if wide else ['home', 'panel']):
             assert result['positions'].get(name, 0) >= 5, result
-        assert result['positions']['double'] >= (2 if reduced else 5), result
+        assert result['positions']['keyboardSplit'] >= 2, result
         assert result['positions'].get('rotated') and result['samples']['rotated'] >= 3, result
         assert reduced or sum(n >= 3 for n in result['intermediate'].values()) >= 3, result
     finally:

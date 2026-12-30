@@ -41,7 +41,7 @@ function fixture(){
       }};
     return channel;
   }
-  const view={hello:()=>({}),pauseMedia(){},stopFiles(){},resetNotifications(){},forgetDrafts(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
+  const view={hello:()=>({}),pauseMedia(){},stopFiles(){},resetNotifications(){},forgetArt(){},forgetDrafts(){},leave(){state.rows=0;env.finishList('')},open(){state.opens++;env.requestList()},
     listTimeout(){env.finishList('timeout')},refresh(){env.requestList()},bind(){},message(m){
       if(m.type==='list'){state.rows=m.windows.length;state.hint=m.note||'';env.finishList('')}
     }};
@@ -189,8 +189,8 @@ test('resume probes tolerate jitter and disconnect once only for sustained silen
 });
 
 test('one abortable session covers lock wait, repeated focus and obsolete results',async()=>{
-  const calls=[],jobs=[],connected=[];
-  const env={AbortController,scan:{},generation:0,recovery:null,retry:null,
+  const calls=[],jobs=[],connected=[],preloads=[];
+  const env={AbortController,scan:{},generation:0,recovery:null,retry:null,win:{preloadArt:s=>preloads.push(s)},
     busy:false,pairing:false,ws:null,sessionWanted:true,session:null,
     lifecycleHidden:()=>false,currentScan:()=>true,clearScan(){},connect(){connected.push(env.session)},
     api(path,data,signal){return new Promise(resolve=>calls.push({path,signal,resolve}))},
@@ -216,6 +216,7 @@ test('one abortable session covers lock wait, repeated focus and obsolete result
   calls[2].resolve({csrf:'current'});
   await Promise.all([second,third]);
   assert.deepEqual(connected,[{csrf:'current'}]);
+  assert.deepEqual(preloads,connected);
   assert.ok(jobs.every(t=>t.off));
 });
 

@@ -222,10 +222,12 @@ export function iconEdge(encoded){
   }catch{return 0}
 }
 async function decodeIcon(encoded,small=false){
-  const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
-  const edge=iconEdge(encoded);
+  const data=encoded instanceof Blob?encoded:
+    new Blob([Uint8Array.from(atob(encoded),c=>c.charCodeAt(0))],{type:'image/png'});
+  if(data.size>320*1024||data.type!=='image/png')return;
+  const edge=iconEdge(encoded instanceof Blob?
+    btoa(String.fromCharCode(...new Uint8Array(await data.slice(0,33).arrayBuffer()))):encoded);
   if(edge>(small?512:256)||edge<(small?1:24)||(!small&&edge!==24&&edge<32))return;
-  const data=new Blob([bytes],{type:'image/png'});
   let image,uri;
   try{
     if(typeof createImageBitmap==='function'){
@@ -253,7 +255,7 @@ async function decodeIcon(encoded,small=false){
     }
     if(!covered)return;
     const contrast=covered>=edge*edge*128?'':pale>covered*.8?'pale':ink>covered*.8?'ink':'';
-    return {canvas,contrast};
+    return {canvas,contrast,data};
   }finally{
     image?.close?.();
     if(uri)URL.revokeObjectURL(uri);
@@ -439,7 +441,7 @@ function dynamicPill(actor){
     const frames=mode?expand(initial,Math.min(slot.max,number(island,'--ratio-width')),mode==='menu'?36:31,'999px',slot.max):collapse(initial);
     ratioMotion=island.animate(frames,{duration:mode?360:260});
     ratioFade=tools.animate(mode?[{opacity:0},{opacity:1}]:[{opacity},{opacity:0}],
-      {duration:mode?125:95,delay:mode?65:0,fill:'backwards'});
+      {duration:mode?125:95,fill:'backwards'});
     ratioMotion.finished.then(position,()=>{});
   }
   function moving(nodes){
@@ -465,7 +467,7 @@ function dynamicPill(actor){
     else if(island.dataset.owner!==owner)island.dataset.owner=owner;
     island.toggleAttribute('data-muted',owner==='split'&&(split.hasAttribute('data-zoom')||composing()));
     const pulling=handle?.parentElement.hasAttribute('data-pulling');
-    island.toggleAttribute('data-stretched',!!pulling||owner==='split'&&work.classList.contains('split-dragging'));
+    island.toggleAttribute('data-stretched',!!pulling||!wide&&owner==='split'&&work.classList.contains('split-dragging'));
     if(pulling)island.style.setProperty('--bar-stretch',number(handle,'--bar-stretch'));
     else if(!work.classList.contains('split-dragging'))island.style.removeProperty('--bar-stretch');
 
@@ -888,8 +890,7 @@ export function surface(lens){
     const height=entry.target.offsetHeight;
     if(height)work.style.setProperty('--editor-height',height+'px');
   }).observe(editor,{box:'border-box'});
-  const balancedScale=.84;
-  let drag,lastTap,scale=1,rebound=[],paint;
+  let drag,scale=1,rebound=[],paint;
   const pad=$('trackpad'),mouth=$('seamMouth');
   function stable(){
     bar.dispatchEvent(new Event('seamlayout'));
@@ -899,6 +900,7 @@ export function surface(lens){
     for(const animation of rebound)animation.cancel();
     rebound=[];bounce=null;
     if(drag?.axis==='zoom')lens.finish();
+    if(drag?.wide)work.style.setProperty('--frame-scale',scale);
     drag=null;
     work.classList.remove('split-dragging');
     for(const key of ['--seam-pull','--split-preview-scale','--split-preview-offset'])work.style.removeProperty(key);
@@ -910,26 +912,18 @@ export function surface(lens){
   document.addEventListener('visibilitychange',interrupt);
   reducedMotion.addEventListener('change',interrupt);
   const locked=()=>$('island').matches('.is-search,[data-kind]');
-  function cancelSplit(){lastTap=null;interrupt()}
-  bar.addEventListener('seamcancel',cancelSplit);
-  $('island').addEventListener('searchchange',cancelSplit);
+  bar.addEventListener('seamcancel',interrupt);
+  $('island').addEventListener('searchchange',interrupt);
   const horizontal=()=>isHorizontalSplit(work);
   const orient=()=>split.setAttribute('aria-orientation',horizontal()?'vertical':'horizontal');
   if(window.ResizeObserver)new ResizeObserver(orient).observe(work);
   else {orient();addEventListener('resize',orient)}
   const clampScale=value=>Math.min(1,Math.max(.55,value));
-  function setScale(value,smooth=false){
+  function setScale(value){
     actor.positionIsland();
     scale=clampScale(value);
-    work.classList.toggle('split-toggling',smooth);
     work.style.setProperty('--frame-scale',scale);
     split.setAttribute('aria-valuenow',Math.round(scale*100));
-  }
-  function toggleScale(){
-    setScale(scale===1?balancedScale:1,true);
-    motion(mouth,[{'--bar-pulse':1},{'--bar-pulse':.8,offset:.22},
-      {'--bar-pulse':1.37,offset:.57},{'--bar-pulse':.94,offset:.82},{'--bar-pulse':1}],'--dur-sheet');
-    actor.send({type:'gaze',value:0});
   }
   split.setAttribute('aria-valuemin','55');
   window.nxPullPanel($('homeGrip'),$('windowHome'),$('seamEyes'),
@@ -947,8 +941,6 @@ export function surface(lens){
     interrupt();
     split.setPointerCapture(event.pointerId);
     const wide=horizontal(),rect=picture.getBoundingClientRect(),length=wide?rect.width:rect.height;
-    if(work.classList.contains('split-toggling'))
-      setScale(Number(getComputedStyle(work).getPropertyValue('--frame-scale'))||scale);
     const limit=Math.max(0,Math.min(72,work.clientHeight*.1,pad.clientHeight-96-length*(1/scale-1)));
     const start=limit?-limit*Math.log(Math.max(.001,1-carry/limit))/.38:0;
     const normal=!page.matches('.landing,:fullscreen,.immersive')&&!work.inert&&editor.inert&&
@@ -958,9 +950,8 @@ export function surface(lens){
       x:event.clientX,y:event.clientY,at:event.timeStamp,
       value:scale,pull:carry,offset:0,velocity:0,stretch:0};
     const video=$('plane').getBoundingClientRect(),paper=bar.getBoundingClientRect();
-    drag.origin={picture:rect,video,top:paper.top,left:paper.left};
+    drag.origin={picture:rect,video,top:paper.top};
     work.style.setProperty('--seam-pull',carry+'px');
-    work.classList.add('split-dragging');
     stable();
   };
   function sample(event){
@@ -975,8 +966,7 @@ export function surface(lens){
       }
       if(d.axis==='zoom')d.initial=lens.start();
     }
-    if(!d.moved&&Math.hypot(dx,dy)<=4)return;
-    d.moved=true;lastTap=null;
+    d.moved=true;
     if(d.axis==='zoom'){
       lens.set(scrubZoom(d.initial,dx),dx);
       if(!reducedMotion.matches&&['idle','gaze'].includes(actor.mode))actor.send({type:'gaze',value:Math.tanh(dx/150),vertical:0});
@@ -998,6 +988,14 @@ export function surface(lens){
   function preview(){
     paint=0;
     if(!drag)return;
+    work.classList.add('split-dragging');
+    if(drag.wide){
+      // One grid boundary positions the mask, controls and grip, including on release.
+      work.style.setProperty('--frame-scale',drag.value);
+      actor.positionIsland();
+      scenery.measure();
+      return;
+    }
     drag.serial=actor.send({type:'sheet_drag',value:(drag.offset+drag.pull)/72});
     $('island').style.setProperty('--bar-stretch',drag.stretch);
     work.style.setProperty('--seam-pull',drag.pull+'px');
@@ -1007,17 +1005,17 @@ export function surface(lens){
   }
   split.onpointermove=event=>{
     if(drag?.id!==event.pointerId)return;
-    if(locked())return cancelSplit();
+    if(locked())return interrupt();
     sample(event);
     if(drag.moved&&drag.axis==='resize'&&!paint)paint=actor.queue(preview);
   };
   split.onpointerup=split.onpointercancel=split.onlostpointercapture=event=>{
     if(drag?.id!==event.pointerId)return;
-    if(locked())return cancelSplit();
-    if(event.type!=='pointerup'||drag.wide!==horizontal()){lastTap=null;reset();return}
+    if(locked())return interrupt();
+    if(event.type!=='pointerup'||drag.wide!==horizontal()){reset();return}
     sample(event);
     const d=drag;
-    if(d.axis==='zoom'||(!d.moved&&d.slop)){lastTap=null;reset();return}
+    if(d.axis==='zoom'||(!d.moved&&d.slop)){reset();return}
     if(d.moved&&d.expand){
       reset();
       work.dispatchEvent(new CustomEvent('expandview',{detail:()=>setScale(d.base)}));
@@ -1027,22 +1025,15 @@ export function surface(lens){
     else if(event.timeStamp-d.at<=280){
       if(d.normal&&!lens.zoomed&&split.dataset.unread){reset();$('island').dispatchEvent(new Event('reopen'));return}
       if(d.normal&&(lens.zoomed||split.dataset.activity)){
-        lastTap=null;reset();
+        reset();
         if(lens.zoomed)lens.restore();
         else announcePill({key:'activity',text:split.dataset.activity});
         return;
       }
-      const {clientX:x,clientY:y,timeStamp:at,pointerType:type}=event;
-      if(lastTap&&type===lastTap.type&&at-lastTap.at<=320&&Math.hypot(x-lastTap.x,y-lastTap.y)<=16){
-        lastTap=null;toggleScale();
-      }else{
-        const tap=lastTap={x,y,at,type};
-        if(d.normal)setTimeout(()=>{
-          if(tap===lastTap&&!drag&&!locked()&&!lens.zoomed&&!split.dataset.activity&&!split.dataset.unread)
-            $('island').dispatchEvent(new Event('ratio-menu'));
-        },325);
-      }
-    }else lastTap=null;
+      reset();
+      if(d.normal)$('island').dispatchEvent(new Event('ratio-menu'));
+      return;
+    }
     reset();
     if(d.wide||reducedMotion.matches||!d.pull&&!d.moved)return;
     const speed=event.timeStamp-d.lastAt<70?Math.max(-26*d.pull,Math.min(800,d.velocity)):0;
@@ -1071,12 +1062,12 @@ export function surface(lens){
     }
     if(event.key==='Enter'||event.key===' '){
       event.preventDefault();
-      if(!event.repeat){lastTap=null;toggleScale()}
+      if(!event.repeat)$('island').dispatchEvent(new Event('ratio-menu'));
       return;
     }
     const value={ArrowUp:scale-.05,ArrowDown:scale+.05,ArrowLeft:scale-.05,ArrowRight:scale+.05,Home:.55,End:1}[event.key];
     if(value===undefined)return;
-    event.preventDefault();lastTap=null;setScale(value);
+    event.preventDefault();setScale(value);
   };
   return status=>{
     const text=taskActivity(status);
@@ -1662,7 +1653,7 @@ export function createSkyEngine(canvas, opts = {}) {
   const seed = opts.seed ?? 619;
   let mode = opts.mode || 'stars';
   let dpr = min(3, max(1, opts.dpr || (typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 2)));
-  let geom = null, night = null, frozen = false;
+  let geom = null, night = null;
 
   // Shared sprite & field caches
   let blueSpark = null;
@@ -1674,6 +1665,7 @@ export function createSkyEngine(canvas, opts = {}) {
   // Fixed-height strips in CSS pixels, independent of the address bar,
   // keyboard and split position. Extending the sky never re-seeds a strip.
   const stripHeight = 512, starStrips = [];
+  let weatherDirty = false;
   let snowState = null;
   let rainState = null;
   let fireflyState = null;
@@ -2029,7 +2021,7 @@ export function createSkyEngine(canvas, opts = {}) {
         continue;
       }
 
-      if (!p.hit || p.settleDur <= 0) continue;
+      if (weatherDirty || !p.hit || p.settleDur <= 0) continue;
       const u = (age - p.fallDur) / p.settleDur;
       if (u >= 1) continue;
 
@@ -2200,7 +2192,7 @@ export function createSkyEngine(canvas, opts = {}) {
         continue;
       }
 
-      if (!p.hit || p.splashDur <= 0) continue;
+      if (weatherDirty || !p.hit || p.splashDur <= 0) continue;
       const u = (age - p.fallDur) / p.splashDur;
       if (u >= 1) continue;
 
@@ -3058,7 +3050,7 @@ export function createSkyEngine(canvas, opts = {}) {
     }
   }
 
-  function setWorld(world, nextMode = mode) {
+  function setWorld(world, nextMode = mode, moving = false) {
     const changed = mode !== nextMode;
     mode = nextMode;
     if (changed) frameTimes.length = 0;
@@ -3071,7 +3063,6 @@ export function createSkyEngine(canvas, opts = {}) {
     if (nightModes.has(mode)) night ??= createNight(ctx, mode);
     geom = buildGeometry(world, night ? 1.85 / dpr : 0);
     night?.setWorld(geom);
-    frozen = false;
 
     const pw = round(geom.w * dpr);
     const ph = round(geom.h * dpr);
@@ -3082,19 +3073,21 @@ export function createSkyEngine(canvas, opts = {}) {
     ctx.setTransform(pw / geom.w, 0, 0, ph / geom.h, 0, 0);
 
     if (sizeChanged || changed) {
+      weatherDirty=false;
       ensureCaches(sizeChanged);
-    } else {
-      // Rebuild geometry-dependent collision caches cleanly without recreating sprites
-      if (mode === 'snow') snowState = buildSnow();
-      else if (mode === 'rain') rainState = buildRain();
-      else if (mode === 'fireflies' && !fireflyState) fireflyState = buildFireflies();
-      else if (mode === 'petals' && !petalState) petalState = buildPetals();
+    } else if (mode==='rain'||mode==='snow') {
+      // The clip and rim follow every frame. Solve the expensive swept
+      // contacts once at the settled edge, without drawing stale splashes.
+      weatherDirty=moving;
+      if(!moving){
+        if(mode==='snow')snowState=buildSnow();
+        else rainState=buildRain();
+      }
     }
   }
 
-  function render(t, dt = 1 / 60, reduced = false) {
-    if (!geom || (night && reduced && frozen)) return 0;
-    frozen = reduced;
+  function render(t, dt = 1 / 60) {
+    if (!geom) return 0;
     const t0 = performance.now();
     lastRimSamples = 0;
 
@@ -3111,7 +3104,7 @@ export function createSkyEngine(canvas, opts = {}) {
     ctx.globalCompositeOperation = 'lighter';
 
     if (night) {
-      night.draw(reduced ? 5.75 : t);
+      night.draw(t);
     } else if (mode === 'stars') {
       drawFirmament(t, 1);
       drawMeteors(t);
@@ -3133,10 +3126,6 @@ export function createSkyEngine(canvas, opts = {}) {
 
     ctx.restore();
 
-    if (night && reduced) {
-      // Resolve deferred rasterization once before retaining the static frame.
-      ctx.putImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), 0, 0);
-    }
     const elapsed = performance.now() - t0;
     frameTimes.push(elapsed);
     if (frameTimes.length > 240) frameTimes.shift();
@@ -3214,7 +3203,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   function paintSeam(){
     frame=0;
     if(!box)return;
-    if(document.hidden||reducedMotion.matches)return layout(null);
+    if(document.hidden)return layout(null);
     if(layoutBox.landing)return draw();
     // The queued preview projects this frame from the pointer-down bounds.
     // Avoid drawing the previous frame or reading animated styles first.
@@ -3239,10 +3228,14 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   }
   function layout(next,reset=false){
     const prev=layoutBox;
+    if(next&&reboundState())next={...next,moving:true};
     layoutBox=next;
     const dpr=min(3,max(1,devicePixelRatio||1));
-    const active=next&&mode!=='clean'&&!document.hidden&&!reducedMotion.matches;
-    if(active&&box&&!reset&&scale===dpr&&Object.keys(next).every(k=>next[k]===prev[k]))return;
+    const active=next&&mode!=='clean'&&!document.hidden;
+    if(active&&box&&!reset&&scale===dpr&&Object.keys(next).every(k=>next[k]===prev[k])){
+      if(!frame)draw();
+      return;
+    }
     scale=dpr;
     box=active?geometry(next):null;
     if(!box){
@@ -3252,7 +3245,7 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
       if(canvas.width)canvas.width=0;
       return;
     }
-    sky.setWorld(box,mode);
+    sky.setWorld(box,mode,next.moving);
     canvas.hidden=false;
     draw();
   }
@@ -3260,18 +3253,9 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   // clipped video and lip together without layout reads after CSS writes.
   function preview({origin,value,base,offset,pull}){
     if(!box||!origin)return;
-    const {picture:p,video:v,top,left}=origin,k=value/base,cx=p.left+p.width/2;
-    if(box.wide){
-      const cy=p.top+p.height/2,edge=left+offset;
-      layout({...layoutBox,top:edge,centerX:edge-layoutBox.gap/2,
-        videoLeft:p.left+(max(v.left,p.left)-p.left)*k,
-        videoRight:p.left+(min(v.right,p.right)-p.left)*k,
-        videoTop:cy+(max(v.top,p.top)-cy)*k,videoBottom:cy+(min(v.bottom,p.bottom)-cy)*k});
-      if(box&&!frame)draw();
-      return;
-    }
+    const {picture:p,video:v,top}=origin,k=value/base,cx=p.left+p.width/2;
     const paperTop=top+offset+pull,bottom=p.top+p.height*k;
-    layout({...layoutBox,paperTop,top:paperTop+layoutBox.inset,
+    layout({...layoutBox,moving:true,paperTop,top:paperTop+layoutBox.inset,
       centerY:(bottom+paperTop)/2,gap:paperTop-bottom+layoutBox.inset,
       videoLeft:cx+(max(v.left,p.left)-cx)*k,videoRight:cx+(min(v.right,p.right)-cx)*k,
       videoTop:p.top+(max(v.top,p.top)-p.top)*k,videoBottom:p.top+(min(v.bottom,p.bottom)-p.top)*k});
@@ -3441,7 +3425,7 @@ function seamEyes(actor,previewPending,reboundState){
       !screen.matches(':fullscreen,.immersive')))&&radius>0?{
       videoTop:Math.max(video.top,picture.top),videoLeft:Math.max(video.left,picture.left),
         videoRight:Math.min(video.right,picture.right),paperTop:paper.top,videoBottom:Math.min(video.bottom,picture.bottom),
-      wide,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
+      wide,moving:dragging,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
       left:wide?picture.bottom:paper.left,top:wide?paper.left:paper.top+inset
     }:null);
     if(available&&inset>0)queueLayout();
@@ -3514,7 +3498,7 @@ function seamEyes(actor,previewPending,reboundState){
   });
   trackpad.addEventListener('zoomrestore',()=>react('wink'));
   actor.mount({render:draw,react,reset,measure:queueLayout,hide:()=>sky.layout(null)});
-  return sky;
+  return {measure,preview:sky.preview};
 }
 
 export function windowSwitch(close,restoreTarget,enter){
@@ -3826,6 +3810,79 @@ function createWheel(wheel,track,slides,initial,settle,actor){
     destroy(){events.abort();observer.disconnect();actor.drop(frame);release();track.style.transform=''}};
 }
 
+// Only PNGs and opaque source keys are persisted. A session preloads its
+// own bounded set before the control handshake, never rendering from it until
+// the authenticated catalogue confirms both source and content.
+let artDatabase;
+function artTransaction(run){
+  return new Promise((resolve,reject)=>{
+    artDatabase??=new Promise((ready,fail)=>{
+      const req=indexedDB.open('nx-mobile-art',1);
+      req.onupgradeneeded=()=>req.result.createObjectStore('png',{keyPath:['host','key']}).createIndex('used','used');
+      req.onerror=req.onblocked=fail;
+      req.onsuccess=()=>ready(req.result);
+    });
+    artDatabase.then(db=>{
+      const tx=db.transaction('png','readwrite');
+      const result=run(tx.objectStore('png'));
+      tx.oncomplete=()=>resolve(result);
+      tx.onabort=tx.onerror=reject;
+    }).catch(reject);
+  }).catch(()=>null); // Private browsing or quota denial: retain the live catalogue only.
+}
+function iconCache(){
+  const limit=96;
+  let host,loading;
+  const entries=new Map();
+  function forget(id=host){
+    if(id===host){entries.clear();host=loading=null}
+    return artTransaction(store=>id?store.delete(IDBKeyRange.bound([id],[id,[]])):store.clear());
+  }
+  function preload(session){
+    const id=session.write&&(session.computerId||session.sourceRef);
+    if(!id){if(host)forget();return}
+    if(host===id)return;
+    host=id;entries.clear();
+    const task=loading=artTransaction(store=>{
+      // The browser may also switch hosts via a bookmark or a fresh scan.
+      const keys=store.getAllKeys();
+      keys.onsuccess=()=>{
+        for(const key of keys.result)if(key[0]!==id)store.delete(key);
+      };
+      const request=store.getAll(IDBKeyRange.bound([id],[id,[]]),limit);
+      request.onsuccess=()=>{
+        if(task!==loading)return;
+        for(const row of request.result)if(!entries.has(row.key))entries.set(row.key,row.data);
+      };
+    });
+  }
+  function put(key,data){
+    if(!host||!data)return;
+    entries.delete(key);entries.set(key,data);
+    if(entries.size>limit)entries.delete(entries.keys().next().value);
+    const row={host,key,data,used:Date.now()};
+    artTransaction(store=>{
+      store.put(row);
+      // Count and evict inside the writer transaction to bound concurrent tabs.
+      const count=store.count();
+      count.onsuccess=()=>{
+        let extra=count.result-limit;
+        if(extra<=0)return;
+        const oldest=store.index('used').openCursor();
+        oldest.onsuccess=()=>{
+          const cursor=oldest.result;
+          if(cursor&&extra-- > 0){cursor.delete();cursor.continue()}
+        };
+      };
+    });
+  }
+  return {preload,forget,put,async get(key){
+    await loading;
+    const blob=entries.get(key);
+    if(blob instanceof Blob)return decodeIcon(blob).catch(()=>null);
+  }};
+}
+
 export function directory(select,command,actor,refreshCatalog=()=>{}){
   const list=$('#choices'),search=$('#windowSearch');
   let rows=[],current='',session,landing,carousel,focusedKey;
@@ -3952,65 +4009,107 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
   // Tray pull handles rotate with the approved batch. Neither decoded pixels
   // nor the last good image for a source depend on that handle.
   const native=new Map(),lastGood=new Map(),failed=new Set();
-  let pull,scheduled,queued;
+  const cache=iconCache(),pulls=new Map(),checked=new Set(),checking=new Map();
+  let scheduled,queued,versions;
   const sourceKey=w=>JSON.stringify([w.id,w.kind,w.artSource||w.appKey||w.app]);
-  // A carousel tile represents the live appKey, while each request and
-  // every individual window badge still belongs to its own window ID.
   const tileSource=w=>w.appKey?groupKey(w):sourceKey(w);
-  const artKey=w=>JSON.stringify([w.kind==='tray'?sourceKey(w):w.artId,w.artRevision]);
-  const pullable=w=>w?.artId&&w.artRevision&&command;
+  const artKey=w=>JSON.stringify([w.kind,w.artSource||w.appKey||w.id,w.artRevision]);
+  const pending=w=>w.kind==='tray'&&/^p(?:[0-9a-f]{23}|missing)$/.test(w.artRevision);
+  const persistent=revision=>/^[0-9a-f]{24}$/.test(revision);
+  function cancel(job){
+    clearTimeout(job.timer);pulls.delete(job.artId);
+  }
   function cancelArt(){
-    clearTimeout(pull?.timer);clearTimeout(scheduled);scheduled=pull=null;
+    for(const job of pulls.values())cancel(job);
+    clearTimeout(versions?.timer);versions=null;
+  }
+  function resolveVersions(){
+    const tray=rows.find(w=>w.artId&&pending(w));
+    if(!tray||versions||document.hidden)return;
+    const task=versions={batch:tray.artId,tries:0};
+    function request(){
+      if(versions!==task)return;
+      if(++task.tries>12||!command({type:'artVersions',batch:task.batch})){
+        versions=null;
+        for(const row of rows)if(pending(row))failed.add(artKey(row));
+        return;
+      }
+      task.timer=setTimeout(request,Math.min(1000,75*2**task.tries));
+    }
+    request();
   }
   function scheduleArt(){
-    if(pull||scheduled||document.hidden||carousel?.busy||!command)return;
-    scheduled=setTimeout(()=>{
-      scheduled=null;
-      if(pull||carousel?.busy||document.hidden)return;
+    if(scheduled||document.hidden||carousel?.busy||!command)return;
+    scheduled=true;
+    queueMicrotask(()=>{
+      scheduled=false;
+      if(carousel?.busy||document.hidden)return;
       const apps=[...new Set(rows.map(groupKey))],at=Math.max(0,apps.indexOf(focusedKey));
       const near=[0,-1,1,-2,2].map(n=>apps[(at+n+apps.length)%apps.length]);
-      const eligible=w=>pullable(w)&&!native.has(artKey(w))&&!failed.has(artKey(w));
-      const row=[rows.find(w=>w.id===current),...rows.filter(w=>w.kind==='tray'),...near.map(k=>rows.find(w=>groupKey(w)===k)),...rows].find(eligible);
-      if(!row)return;
-      pull={artId:row.artId,revision:row.artRevision,key:artKey(row),tray:row.kind==='tray',offset:0,data:''};
-      nextChunk();
-    },40);
+      const order=[rows.find(w=>w.id===current),...near.map(k=>rows.find(w=>groupKey(w)===k)),...rows];
+      const busy=new Set(Array.from(pulls.values(),j=>j.key));
+      for(const row of order){
+        if(!row?.artRevision)continue;
+        const key=artKey(row);
+        if(native.has(key)||failed.has(key)||busy.has(key)||checking.has(key))continue;
+        if(pending(row)){resolveVersions();continue}
+        if(persistent(row.artRevision)&&!checked.has(key)){
+          const task=cache.get(key);
+          checking.set(key,task);
+          task.then(image=>{
+            if(checking.get(key)!==task)return;
+            checking.delete(key);checked.add(key);
+            if(image){native.set(key,image);cache.put(key,image.data);publish()}
+            scheduleArt();
+          });
+          continue;
+        }
+        if(!row.artId||pulls.size>=3||pulls.has(row.artId))continue;
+        const job={artId:row.artId,revision:row.artRevision,key,tray:row.kind==='tray',offset:0,data:''};
+        pulls.set(job.artId,job);busy.add(key);nextChunk(job);
+      }
+    });
   }
-  function abandon(){
-    if(pull)failed.add(pull.key);
-    cancelArt();publish();scheduleArt();
+  function abandon(job){
+    failed.add(job.key);cancel(job);publish();scheduleArt();
   }
-  function nextChunk(){
-    if(!pull)return;
-    const {artId,revision,offset}=pull;
-    if(!command({type:'art',artId,revision,offset}))return abandon();
-    pull.timer=setTimeout(abandon,4000);
+  function nextChunk(job){
+    const {artId,revision,offset}=job;
+    job.timer=setTimeout(()=>abandon(job),4000);
+    if(!command({type:'art',artId,revision,offset}))abandon(job);
   }
   async function receive(m){
-    const job=pull;
-    if(!job||m.artId!==job.artId||m.revision!==job.revision||m.offset!==job.offset)return;
+    if(m.type==='artVersions'){
+      if(!versions||m.batch!==versions.batch||m.pending)return;
+      clearTimeout(versions.timer);versions=null;
+      for(const row of rows)if(pending(row)){
+        const revision=m.versions?.[row.artId];
+        if(/^[0-9a-f]{24}$/.test(revision))row.artRevision=revision;
+        else failed.add(artKey(row));
+      }
+      scheduleArt();return;
+    }
+    const job=pulls.get(m.artId);
+    if(!job||m.revision!==job.revision||m.offset!==job.offset)return;
     clearTimeout(job.timer);
-    if(m.pending&&((job.polls=(job.polls||0)+1)<=30)){job.timer=setTimeout(nextChunk,160);return}
+    if(m.pending&&((job.polls=(job.polls||0)+1)<=30)){job.timer=setTimeout(()=>nextChunk(job),160);return}
     const size=Math.min(12288,m.total-m.offset);
     if(!Number.isInteger(m.total)||m.total>320*1024||size<=0||job.total&&job.total!==m.total||
-       typeof m.data!=='string'||m.data.length!==4*Math.ceil(size/3))return abandon();
+       typeof m.data!=='string'||m.data.length!==4*Math.ceil(size/3))return abandon(job);
     job.total=m.total;job.data+=m.data;job.offset+=size;
-    if(job.offset<job.total){job.timer=setTimeout(nextChunk,12);return}
-    const edge=iconEdge(job.data);
-    if(!(job.tray&&edge===32)&&![64,96,128,192,256].includes(edge))return abandon();
+    if(job.offset<job.total)return nextChunk(job);
+    if(![24,32,48,64,96,128,192,256].includes(iconEdge(job.data)))return abandon(job);
     const image=await artwork(job.data,437000);
-    if(job!==pull)return;
-    if(!image)return abandon();
-    native.set(job.key,image);pull=null;publish();scheduleArt();
+    if(job!==pulls.get(job.artId))return;
+    if(!image)return abandon(job);
+    native.set(job.key,image);cancel(job);
+    // Legacy tray revisions fingerprinted only the preview.
+    if(persistent(job.revision)&&(!job.tray||m.contentRevision===job.revision))
+      cache.put(job.key,image.data);
+    publish();scheduleArt();
   }
   function paintBadge(badge,image){
     if(!image||badge.painted===image)return;
-    // Keep the full-size vector while only a thumbnail is available, even
-    // before a later catalogue advertises the pull. Inline HD tops out at 128.
-    if(badge.tile&&image.canvas.width<128){
-      const edge=badge.clientWidth;
-      if(!edge||image.canvas.width<edge*devicePixelRatio)return;
-    }
     const canvas=image.canvas.cloneNode();
     canvas.getContext('2d').drawImage(image.canvas,0,0);
     if(!badge.tile)canvas.style.maxWidth=canvas.style.maxHeight=canvas.width+'px';
@@ -4050,19 +4149,26 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
     }
     badge.row=w;
     const hd=native.get(key);
-    if(hd&&(!badge.tile||hd.canvas.width>=(lastGood.get(source)?.canvas.width??0)))lastGood.set(source,hd);
+    if(hd)lastGood.set(source,hd);
     paintBadge(badge,lastGood.get(source));
-    if(hd||pullable(w)&&!failed.has(key))return;
+    if(hd||lastGood.has(source)&&w.artId&&!failed.has(key))return;
     const tray=w.kind==='tray';
-    const shared=!tray&&groupKey(w)!=='other'&&rows.find(r=>r.iconPngHd&&groupKey(r)===groupKey(w)&&
+    const finalInline=!w.artId&&persistent(w.artRevision);
+    const shared=!tray&&!finalInline&&!w.iconPngHd&&groupKey(w)!=='other'&&rows.find(r=>r.iconPngHd&&groupKey(r)===groupKey(w)&&
       (!r.iconPng||!w.iconPng||r.iconPng===w.iconPng));
     const large=tray?typeof w.iconDataUrl==='string'&&w.iconDataUrl.startsWith('data:image/png;base64,')&&
       w.iconDataUrl.slice(22):w.iconPngHd||shared?.iconPngHd;
     const small=tray?null:w.iconPng;
     async function decode(){
       const image=await artwork(large,tray?100000:16384,tray)||await artwork(small,3200);
-      if(!image||badge.row!==w||!rows.includes(w)||carousel?.busy||native.has(key))return;
-      if(lastGood.get(source)?.canvas.width>image.canvas.width)return;
+      if(!image||badge.row!==w||!rows.includes(w)||carousel?.busy)return;
+      // Every badge sharing this decode needs a paint, even if a sibling
+      // already published its thumbnail or the final PNG won the race.
+      const latest=native.get(key)||(w.artId&&!failed.has(key)&&lastGood.get(source));
+      if(latest)return paintBadge(badge,latest);
+      if(finalInline){
+        native.set(key,image);cache.put(key,image.data);
+      }
       lastGood.set(source,image);
       paintBadge(badge,image);
     }
@@ -4294,13 +4400,14 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       if(image)return image;
     }
   }
-  return {notificationArt,clear,film,showSearch,identity,receive,update,bind(next){
-    if(session?.csrf!==next.csrf||session?.hostName!==next.hostName||session?.sourceRef!==next.sourceRef){
-      clear();symbols.clear();native.clear();lastGood.clear();failed.clear();cancelArt();queued=null;rows=[];
+  return {notificationArt,clear,film,showSearch,identity,receive,update,forgetArt:cache.forget,bind(next){
+    cache.preload(next);
+    if(session?.csrf!==next.csrf||session?.computerId!==next.computerId||session?.sourceRef!==next.sourceRef||session?.write!==next.write){
+      clear();checked.clear();checking.clear();symbols.clear();native.clear();lastGood.clear();failed.clear();cancelArt();queued=null;rows=[];
       carousel?.destroy();carousel=null;track.replaceChildren();results.replaceChildren();
       $('#fullApps').replaceChildren();$('#activeIcon').replaceChildren();groupsInWheel=slides=[];
     }
-    session={hostName:next.hostName,csrf:next.csrf,sourceRef:next.sourceRef};
+    session={computerId:next.computerId,csrf:next.csrf,sourceRef:next.sourceRef,write:next.write};
   }};
   function update(items,selected,fallbackTitle=''){
     if(carousel?.busy){
@@ -4319,13 +4426,14 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
       if(w.kind==='window'&&!w.appKey&&old.appKey)return {...w,appKey:old.appKey};
       return w;
     });
-    if(pull&&!items.some(w=>w.artId===pull.artId&&artKey(w)===pull.key))cancelArt();
+    for(const job of pulls.values())if(!items.some(w=>w.artId===job.artId&&artKey(w)===job.key))cancel(job);
+    if(versions&&!items.some(w=>w.artId===versions.batch)){clearTimeout(versions.timer);versions=null}
     // Enumeration order may follow Windows z-order or UIA timing.
     rows=items.sort((a,b)=>Number(a.kind==='tray')-Number(b.kind==='tray')||priority(a)-priority(b));
     current=selected;
     const keys=new Set(rows.map(artKey)),sources=new Set(rows.map(sourceKey));
     for(const w of rows)if(w.appKey)sources.add(tileSource(w));
-    for(const key of native.keys())if(!keys.has(key))native.delete(key);
+    for(const map of [native,checked,checking])for(const key of map.keys())if(!keys.has(key))map.delete(key);
     for(const source of lastGood.keys())if(!sources.has(source))lastGood.delete(source);
     failed.clear();scheduleArt();
     mount(!current);

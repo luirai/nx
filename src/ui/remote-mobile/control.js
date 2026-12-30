@@ -185,25 +185,6 @@ function relayOptions({resume,desktopControls},write,post){
   option(connection,'settingsNotifications','电脑通知同步到手机','notifications/toggle',desktopControls?.notifications,'bell');
   return section;
 }
-function activity(s){
-  const body=el('relay-body'),last=s.lastSwitch;
-  if(last){
-    const target=s.accounts.find(o=>o.id===last.target);
-    const label=last.ok?'最近切换成功':'最近切换未完成';
-    body.append(description(label,[target?.name,stamp(last.at)].filter(Boolean).join(' · ')));
-  }
-  const r=s.resume;
-  for(const [title,group] of [['最近接续',r.latest],['此前待接续',r.active]]){
-    if(!group)continue;
-    const summary=[['unresolved','待核实'],['waiting','等待'],['failed','失败'],['blocked','未发送'],
-      ['done','完成'],['skipped','跳过'],['superseded','被取代'],['delegated','已委派']]
-      .filter(([key])=>Number.isSafeInteger(group[key])&&group[key]>0)
-      .map(([key,label])=>label+' '+group[key]);
-    body.append(description(title+' · '+group.label,[stamp(group.updatedAt),...summary].filter(Boolean).join(' · ')));
-  }
-  if(r.unavailable||!body.childElementCount)body.append(el('target-sub',r.unavailable?'暂时无法读取接续状态':'暂无接续记录'));
-  return body;
-}
 function candidate(other,next,write,revision,pending,post){
   const item=el(next?'pool-item relay-next':'pool-item'),row=el('pool-main'),bars=el('pool-bars');
   const box=description((next?'下一棒 · ':'')+other.name);
@@ -283,7 +264,7 @@ export function render(s,write,post,connection=0){
   if(s.provider_accounts?.length)pool.append(providerAccounts(s.provider_accounts,write,post));
   if(s.provider_savings?.ok)pool.append(subscriptionCard(s.provider_savings));
   if(pool.childElementCount)accounts.append(detail('accounts',count?'更多账号（'+count+'）':s.provider_accounts?.length?'更多账号':'用量详情',pool));
-  relay.append(relayOptions(s,write&&!s.switching.active,post),detail('resume','接续记录',activity(s)));
+  relay.append(relayOptions(s,write&&!s.switching.active,post));
   panel.dataset.scope=scope;
   panel.dataset.revision=String(s.revision);
   panel.replaceChildren(accounts,relay);

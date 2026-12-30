@@ -681,6 +681,11 @@ impl<C: Counters> Client<C> {
             }
             if channel.control {
                 if let Some(connection) = &channel.connection {
+                    #[cfg(windows)]
+                    {
+                        let wake = self.wake.clone();
+                        channel.auth.on_ready(move || wake.notify());
+                    }
                     connection.viewer_hello(&message);
                 }
                 let mut list = control_list(mobile, desktop, now, &channel.auth);
@@ -707,7 +712,7 @@ impl<C: Counters> Client<C> {
             }
         } else if channel.control
             && channel.connection.is_some()
-            && message.str_at("type") == Some("art")
+            && matches!(message.str_at("type"), Some("art" | "artVersions"))
         {
             channel.art.chunk(&message)
         } else if channel.control && message.str_at("type") == Some("windows") {
@@ -1143,6 +1148,8 @@ impl Slot {
 }
 
 pub struct Client<C> {
+    #[cfg(windows)]
+    pub(crate) wake: crate::relay_winhttp::MobileWake,
     origin: String,
     host: String,
     slots: BTreeMap<String, Slot>,
@@ -1162,6 +1169,8 @@ impl<C: Counters> Client<C> {
         Self {
             origin,
             host,
+            #[cfg(windows)]
+            wake: Default::default(),
             slots: BTreeMap::new(),
             counters,
             generation: 0,

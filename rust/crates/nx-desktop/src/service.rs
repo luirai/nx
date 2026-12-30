@@ -300,6 +300,8 @@ pub struct Service {
     #[cfg(windows)]
     relay_task: Option<crate::relay_winhttp::RelayTask>,
     #[cfg(windows)]
+    pub(crate) mobile_wake: crate::relay_winhttp::MobileWake,
+    #[cfg(windows)]
     relay_retry_at: Option<std::time::Instant>,
     #[cfg(windows)]
     relay_failures: usize,
@@ -663,6 +665,8 @@ impl Service {
             direct_session: None,
             #[cfg(windows)]
             relay_task: None,
+            #[cfg(windows)]
+            mobile_wake: Default::default(),
             #[cfg(windows)]
             relay_retry_at: None,
             #[cfg(windows)]
@@ -1939,6 +1943,11 @@ impl Service {
     pub fn run_background_until(&mut self, mut stop: impl FnMut() -> bool) {
         use std::time::{Duration, Instant};
 
+        #[cfg(windows)]
+        {
+            let owner = std::thread::current();
+            self.mobile_wake.set(move || owner.unpark());
+        }
         let idle = Duration::from_millis(50);
         let mut next_bot_poll = Instant::now();
         while !self.quitting && !stop() {
@@ -1955,10 +1964,10 @@ impl Service {
                 // A scrolling stream needs timely capture and paint receipts
                 // even between fragments. The idle loop sleeps longer again
                 // once the interaction and its last fragment have settled.
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::park_timeout(Duration::from_millis(4));
                 continue;
             }
-            std::thread::sleep(idle);
+            std::thread::park_timeout(idle);
         }
         self.shutdown();
     }
@@ -2170,8 +2179,13 @@ impl Service {
             return Err(std::io::Error::other("mobile state unavailable"));
         }
         self.prepare_relay(&origin, &host);
-        let task =
-            crate::relay_winhttp::RelayTask::start(origin.clone(), host, credential, counters)?;
+        let task = crate::relay_winhttp::RelayTask::start(
+            origin.clone(),
+            host,
+            credential,
+            counters,
+            self.mobile_wake.clone(),
+        )?;
         self.relay_task = Some(task);
         self.mobile_relay = origin;
         self.relay_retry_at = None;

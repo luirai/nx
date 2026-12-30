@@ -155,7 +155,7 @@ def landscape_grips(browser):
         try:
             if width==932:
                 p.set_viewport_size({'width':height,'height':width})
-                expect(p.locator('#windowHome > #homeGrip')).to_be_visible()
+                expect(p.locator('#screen > #homeGrip')).to_be_visible()
                 p.set_viewport_size({'width':width,'height':height})
             for mode in ('home','remote','picker'):
                 if mode=='remote':
@@ -165,7 +165,7 @@ def landscape_grips(browser):
                 p.wait_for_timeout(660)
                 metrics=p.evaluate("""mode=>{
                     const e=s=>document.querySelector(s),r=s=>e(s).getBoundingClientRect();
-                    const home=mode==='home', grip=home?'#homeGrip svg':'#seamMouth';
+                    const home=mode==='home', grip='#island #seamMouth';
                     const left=r(home?'.c-top':'#stage').right,right=r(home?'#windowHome':'#bar').left;
                     const b=r(grip), eyes=r('#seamEyes');
                     return {x:b.x+b.width/2,y:b.y+b.height/2,target:(left+right)/2,
@@ -176,6 +176,27 @@ def landscape_grips(browser):
                 assert metrics['dpr']==2 and metrics['visible']=='visible' and metrics['height']==28
                 assert abs(metrics['x']-metrics['target'])<=.5 and abs(metrics['y']-height/2)<=.5
                 assert metrics['gap']>=24 and metrics['eyesBottom']<metrics['y']-14
+                if mode=='remote':
+                    x,y=mid(p,'#split')
+                    p.mouse.move(x,y)
+                    p.mouse.down()
+                    samples=[]
+                    for dx in range(0,101,10):
+                        p.mouse.move(x-dx,y)
+                        samples.append(p.evaluate("""async()=>{
+                          await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+                          const rect=e=>e.getBoundingClientRect(),edge=rect(bar).left,grip=rect(seamMouth);
+                          return [edge,edge-rect(stage).right,edge-grip.left-grip.width/2,grip.height,
+                            rect(more).left-edge,rect(seamFiles).left-edge,rect(plane).width,
+                            getComputedStyle(work,'::before').borderBottomLeftRadius];
+                        }"""))
+                    p.mouse.up()
+                    for i,(edge,gap,center,grip,setting,files,video,radius) in enumerate(samples):
+                        assert abs(edge-samples[0][0]+10*i)<.6 and abs(center-gap/2)<.5,samples
+                        assert grip==28 and radius=='64px' and min(setting,files)>=29,samples
+                        if i:
+                            assert video<=samples[i-1][6]+.1 and abs(files-samples[i-1][5])<=1,samples
+                    assert samples[-1][6]<samples[0][6],samples
             assert not errors,errors
         finally:
             ctx.close()
@@ -250,7 +271,7 @@ def rejected_resize(browser, case):
         assert not p.evaluate("commands.some(m=>m.type==='save_app_ratio')")
         p.locator('#split').tap()
         p.wait_for_function("()=>island.dataset.ratio==='menu'",timeout=1800)
-        expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(0)
+        expect(p.locator('#ratioTools [data-action=save][aria-label=取消收藏]')).to_have_count(0)
         p.mouse.click(15,40);p.wait_for_timeout(350)
         drag('#resizeArcLeft')
         assert p.evaluate("""owner=>{
@@ -372,11 +393,16 @@ def exercise(browser,theme):
           })
         }""")
         def menu():
+            p.evaluate("""()=>split.addEventListener('pointerup',()=>{
+              window.menuInstant=false;
+              queueMicrotask(()=>requestAnimationFrame(()=>window.menuInstant=island.dataset.ratio==='menu'));
+            },{once:true,capture:true})""")
             p.locator('#split').tap()
             p.wait_for_function("()=>island.dataset.ratio==='menu'")
             p.wait_for_timeout(310)
+            assert p.evaluate("menuInstant")
             assert p.evaluate(r"""()=>[...ratioTools.querySelectorAll('[data-action=apply]')].every(
-              b=>/^\d+(\.\d+)? : \d+(\.\d+)?$/.test(b.textContent))&&ratioTools.scrollWidth<=island.clientWidth+1""")
+              b=>/^\d+(\.\d+)?:\d+(\.\d+)?$/.test(b.textContent))&&ratioTools.scrollWidth<=island.clientWidth+1""")
         assert not p.locator('#ratioTools [data-action=restore]').count()
         dual=[take(p)]
         for side in ('#resizeArcLeft','#resizeArc'):
@@ -409,9 +435,18 @@ def exercise(browser,theme):
         assert restore.evaluate("e=>getComputedStyle(e).transform==='matrix(-1, 0, 0, 1, 0, 0)' && getComputedStyle(e).strokeWidth==='1.55px'")
         expect(p.locator('#ratioTools [data-action=apply]')).to_have_count(3)
         ratio.append(take(p))
-        p.locator('#ratioTools [data-action=delete]').tap()
+        assert p.evaluate("""()=>ratioTools.lastElementChild.dataset.action==='save'&&
+            [...ratioTools.children].every(e=>e.offsetWidth>=44&&e.offsetHeight>=44)&&
+            new Set([...ratioTools.querySelectorAll('[data-action=apply]')].map(e=>e.offsetWidth)).size===1""")
+        p.locator('#ratioTools [data-favorite][aria-pressed=true]').tap()
+        assert p.evaluate("""()=>commands.some(m=>m.type==='apply_ratio')&&
+                              !commands.some(m=>m.type==='delete_app_ratio')""")
+        p.evaluate("()=>reply('apply_ratio',{geometryRev:4})")
+        p.wait_for_timeout(430)
+        menu()
+        p.locator('#ratioTools [data-action=save][aria-label=取消收藏]').tap()
         p.evaluate("()=>reply('delete_app_ratio',{ratioRevision:2,ratioPrefs:{}})")
-        expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(0)
+        expect(p.locator('#ratioTools [data-action=save][aria-label=取消收藏]')).to_have_count(0)
         p.locator('#ratioTools [data-action=apply]').last.tap()
         p.evaluate("()=>reply('apply_ratio',{geometryRev:5})")
         p.wait_for_timeout(430);menu()
@@ -485,7 +520,7 @@ def exercise(browser,theme):
         assert p.evaluate('writes.length')==1
         p.keyboard.press('Escape');p.wait_for_timeout(520)
         menu()
-        expect(p.locator('#ratioTools [data-action=delete]')).to_have_count(1)
+        expect(p.locator('#ratioTools [data-action=save][aria-label=取消收藏]')).to_have_count(1)
         p.mouse.click(16,40);p.wait_for_timeout(280)
         p.locator('#more').tap()
         p.locator('#control').tap()

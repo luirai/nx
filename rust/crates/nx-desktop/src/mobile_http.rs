@@ -361,6 +361,11 @@ pub(crate) struct ChannelAuth {
 }
 
 impl ChannelAuth {
+    #[cfg(windows)]
+    pub(crate) fn on_ready(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.lease.on_ready(wake);
+    }
+
     pub(crate) fn unavailable(&self, message: &Json) -> Json {
         crate::remote_media_channel::rejected(
             message,
@@ -584,36 +589,66 @@ pub(crate) struct ArtCache {
 
 impl ArtCache {
     #[cfg(any(windows, test))]
-    fn publish(&mut self, list: &mut Json, large: &[Vec<Vec<u8>>]) {
-        let mut room = 32_720usize.saturating_sub(list.to_bytes().map_or(usize::MAX, |v| v.len()));
+    fn publish(&mut self, list: &mut Json, large: &[Vec<Vec<u8>>], small: &[Option<Vec<u8>>]) {
         let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else {
             return;
         };
-        for (row, icons) in rows.iter_mut().zip(large).take(12) {
+        // Reserve the entire version directory before budgeting optional
+        // labels and pixels. Even a late window must be able to reuse its PNG.
+        for (index, (row, icons)) in rows.iter_mut().zip(large).enumerate() {
             let Some(id) = row.str_at("id") else { continue };
             let Some(png) = icons
                 .iter()
-                .find(|v| v.len() <= 320 * 1024 && matches!(png_edge(v), Some(256 | 192)))
+                .filter(|v| {
+                    v.len() <= 320 * 1024
+                        && matches!(png_edge(v), Some(32 | 48 | 64 | 96 | 128 | 192 | 256))
+                })
+                .max_by_key(|v| (png_edge(v), v.len()))
+                .or_else(|| {
+                    small
+                        .get(index)?
+                        .as_ref()
+                        .filter(|v| png_edge(v) == Some(24))
+                })
             else {
+                row.set("artRevision", "missing".into());
                 continue;
             };
             let key = hex(&sha256(id.as_bytes())[..12]);
             let revision = hex(&sha256(png)[..12]);
-            if room < 82 {
-                break;
-            }
-            room -= 82;
             row.set("artId", key.as_str().into());
             row.set("artRevision", revision.as_str().into());
             self.images.push((key, revision, png.clone()));
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn omit_inline_pulls(&mut self, list: &mut Json) {
+        let Some(rows) = list.get_mut("windows").and_then(Json::as_array_mut) else {
+            return;
+        };
+        // Do not ask for a second copy of an exact final PNG. A grouped
+        // preview from a sibling window must never become the content key.
+        self.images.retain(|(id, _, png)| {
+            let Some(row) = rows.iter_mut().find(|r| r.str_at("artId") == Some(id)) else {
+                return true; // Tray rows have separate, rotating pull handles.
+            };
+            let inline = row.str_at("iconPngHd").or_else(|| row.str_at("iconPng"));
+            if inline
+                .is_some_and(|s| s.len() == png.len().div_ceil(3) * 4 && s == base64::encode(png))
+            {
+                row.remove("artId");
+                return false;
+            }
+            true
+        });
+    }
+
     fn drain_tray(&mut self) {
         if let Some(rx) = self.upgrades.take() {
             match rx.try_recv() {
                 Ok(images) => {
-                    for (id, version, name) in &self.tray_keys {
+                    for (id, _, name) in &self.tray_keys {
                         if let Some(png) = images
                             .get(name)
                             .into_iter()
@@ -624,7 +659,8 @@ impl ArtCache {
                             })
                             .max_by_key(|p| png_edge(p))
                         {
-                            self.images.push((id.clone(), version.clone(), png.clone()));
+                            let content = hex(&sha256(png)[..12]);
+                            self.images.push((id.clone(), content, png.clone()));
                         }
                     }
                 }
@@ -651,6 +687,9 @@ impl ArtCache {
                             let source = row.str_at("iconDataUrl").unwrap_or(&name);
                             hex(&sha256(source.as_bytes())[..12])
                         });
+                    // A preview is never a final content key, even when the same
+                    // first PNG is followed by a different high resolution image.
+                    let rev = format!("p{}", rev.chars().take(23).collect::<String>());
                     row.set("artId", id.as_str().into());
                     row.set("artRevision", rev.as_str().into());
                     self.tray_keys.push((id, rev.clone(), name));
@@ -662,9 +701,24 @@ impl ArtCache {
         self.window_pending = list.bool_at("iconsPending") == Some(true);
         list.set("iconsPending", self.window_pending.into());
         self.drain_tray();
+        self.resolve_tray(&mut rows);
         self.inline_first(&mut rows);
         add_tray_details(list, rows);
         self.finish_tray(list);
+    }
+
+    fn resolve_tray(&mut self, rows: &mut [Json]) {
+        for (id, version, _) in &mut self.tray_keys {
+            if let Some((_, content, _)) = self.images.iter().find(|(key, _, _)| key == id) {
+                if let Some(row) = rows
+                    .iter_mut()
+                    .find(|r| r.str_at("artId") == Some(id.as_str()))
+                {
+                    version.clone_from(content);
+                    row.set("artRevision", content.as_str().into());
+                }
+            }
+        }
     }
 
     fn inline_first(&self, rows: &mut [Json]) {
@@ -672,10 +726,11 @@ impl ArtCache {
             if row.str_at("iconDataUrl").is_some_and(|url| !url.is_empty()) {
                 continue;
             }
-            if let Some((_, _, png)) = self.images.iter().find(|(id, rev, _)| {
-                row.str_at("artId") == Some(id.as_str())
-                    && row.str_at("artRevision") == Some(rev.as_str())
-            }) {
+            if let Some((_, _, png)) = self
+                .images
+                .iter()
+                .find(|(id, _, _)| row.str_at("artId") == Some(id.as_str()))
+            {
                 if png.len() <= 2400 {
                     row.set(
                         "iconDataUrl",
@@ -699,22 +754,41 @@ impl ArtCache {
         let count = crate::remote_continuity::tray_icons_pending(rows, |id, rev| {
             // A ready image that did not fit inline still needs a client pull.
             self.tray_keys.iter().any(|(k, r, _)| k == id && r == rev)
-                && (self.upgrades.is_some()
-                    || self.images.iter().any(|(k, r, _)| k == id && r == rev))
+                && (self.upgrades.is_some() || self.images.iter().any(|(k, _, _)| k == id))
         });
         list.set("iconsPending", (self.window_pending || count > 0).into());
     }
 
     pub(crate) fn chunk(&mut self, msg: &Json) -> Option<Json> {
+        if msg.str_at("type") == Some("artVersions") {
+            let batch = msg.str_at("batch")?;
+            if !self.tray_keys.iter().any(|(id, _, _)| id == batch) {
+                return None;
+            }
+            self.drain_tray();
+            let mut versions = object();
+            for (id, _, _) in &self.tray_keys {
+                if let Some((_, rev, _)) = self.images.iter().find(|(key, _, _)| key == id) {
+                    versions.set(id, rev.as_str().into());
+                }
+            }
+            return Some(Json::object([
+                ("type", "artVersions".into()),
+                ("versions", versions),
+                ("batch", batch.into()),
+                ("pending", self.upgrades.is_some().into()),
+            ]));
+        }
         let key = msg.str_at("artId")?;
         let rev = msg.str_at("revision")?;
-        if self
+        // Legacy clients echo the provisional version for the whole transfer.
+        let preview = self
             .tray_keys
             .iter()
-            .any(|(id, r, _)| id == key && r == rev)
-        {
+            .any(|(id, r, _)| id == key && r == rev);
+        if preview {
             self.drain_tray();
-            if !self.images.iter().any(|(k, r, _)| k == key && r == rev) {
+            if !self.images.iter().any(|(k, _, _)| k == key) {
                 return Some(Json::object([
                     ("type", "art".into()),
                     ("artId", key.into()),
@@ -724,7 +798,10 @@ impl ArtCache {
                 ]));
             }
         }
-        let (_, _, data) = self.images.iter().find(|(k, r, _)| k == key && r == rev)?;
+        let (_, content, data) = self
+            .images
+            .iter()
+            .find(|(k, r, _)| k == key && (preview || r == rev))?;
         let offset = usize::try_from(msg.int_at("offset")?).ok()?;
         const CHUNK: usize = 12 * 1024;
         if offset >= data.len() || offset % CHUNK != 0 {
@@ -735,6 +812,7 @@ impl ArtCache {
             ("artId", key.into()),
             ("revision", rev.into()),
             ("offset", Json::Int(offset as i64)),
+            ("contentRevision", content.as_str().into()),
             ("total", Json::Int(data.len() as i64)),
             (
                 "data",
@@ -778,12 +856,14 @@ pub(crate) fn add_windows(
         "ratioPrefs",
         "trayApps",
         "iconsPending",
+        "windowIconsPending",
     ] {
         list.remove(key);
     }
     list.set("windows", Json::Array(vec![]));
     list.set("supported", false.into());
     list.set("mediaSessions", Json::Bool(media.is_some()));
+    list.set("activateSelection", Json::Bool(media.is_some()));
     if media.is_some() {
         list.set("continuity", Json::from("v1"));
         list.set("authority", "scene-v1".into());
@@ -815,7 +895,9 @@ pub(crate) fn add_windows(
                         .iter()
                         .any(|png| png_edge(png).is_some_and(|edge| edge >= 64))
                 });
+            art.publish(list, &large, &icons);
             art.window_pending = pending;
+            list.set("windowIconsPending", Json::Bool(pending));
             list.set("iconsPending", Json::Bool(pending));
             if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
                 let tray = media.tray_catalogue(&_shown, &mut art.upgrades);
@@ -823,8 +905,8 @@ pub(crate) fn add_windows(
             } else {
                 trim_catalogue(list);
             }
-            art.publish(list, &large);
             add_window_details(list, icons, names, large);
+            art.omit_inline_pulls(list);
         }
     } else if let Some(media) = media.filter(|_| list.bool_at("trayAllowed") == Some(true)) {
         let tray = media.tray_catalogue(&[], &mut art.upgrades);
@@ -838,6 +920,9 @@ pub(crate) fn add_windows(
         // The first image may have landed while window labels were encoded.
         // Pull only from the receiver belonging to this catalogue.
         art.drain_tray();
+        if let Some(rows) = list.get_mut("trayApps").and_then(Json::as_array_mut) {
+            art.resolve_tray(rows);
+        }
     }
     // Recheck availability after draining any late tray images.
     art.finish_tray(list);
@@ -990,12 +1075,15 @@ fn full_ratio_catalogue_preserves_windows_and_preferences_within_record_limit() 
         ("reserved", "x".repeat(1024).into()),
     ]);
     assert!(list.to_bytes().unwrap().len() > 32720);
+    let mut art = ArtCache::default();
+    art.publish(&mut list, &vec![vec![sample_png(192, 80)]; 48], &[]);
     trim_catalogue(&mut list);
     let rows = list.get("windows").unwrap().as_array().unwrap();
     assert_eq!(rows.len(), 56);
     for (id, row) in ids.iter().zip(rows) {
         assert_eq!(row.str_at("id"), Some(window_id(*id).as_str()));
         assert_eq!(row.int_at("logicalWidth"), Some(10000));
+        assert!(row.str_at("artRevision").is_some());
     }
     assert_eq!(list.get("ratioPrefs"), Some(&prefs));
     assert!(list.to_bytes().unwrap().len() <= 32720);
@@ -1330,7 +1418,26 @@ fn tray_upgrade_is_scoped_to_one_catalogue_and_does_not_replace_missing_images()
         vec![sample_png(64, 120), sample_png(128, 215)],
     )]))
     .unwrap();
+    let versions = cache
+        .chunk(&Json::object([
+            ("type", "artVersions".into()),
+            ("batch", first.get("artId").unwrap().clone()),
+        ]))
+        .unwrap();
+    let content = hex(&sha256(&sample_png(128, 215))[..12]);
+    assert_eq!(
+        versions
+            .get("versions")
+            .unwrap()
+            .str_at(first.str_at("artId").unwrap()),
+        Some(content.as_str())
+    );
+    assert_ne!(first.str_at("revision"), Some(content.as_str()));
+    let mut by_content = first.clone();
+    by_content.set("revision", content.as_str().into());
+    assert!(cache.chunk(&by_content).is_some());
     let chunk = cache.chunk(&first).unwrap();
+    assert_eq!(chunk.str_at("contentRevision"), Some(content.as_str()));
     assert_eq!(
         png_edge(&base64::decode(chunk.str_at("data").unwrap()).unwrap()),
         Some(128)
@@ -1346,6 +1453,36 @@ fn tray_upgrade_is_scoped_to_one_catalogue_and_does_not_replace_missing_images()
 }
 
 #[test]
+fn window_art_versions_cover_the_entire_catalogue_and_follow_bytes() {
+    let mut cache = ArtCache::default();
+    let mut list = Json::object([(
+        "windows",
+        Json::Array(
+            (0..20)
+                .map(|i| Json::object([("id", i.to_string().into())]))
+                .collect(),
+        ),
+    )]);
+    let mut pictures = vec![vec![sample_png(192, 128)]; 20];
+    pictures[18][0][90] ^= 1;
+    pictures[19].clear();
+    cache.publish(&mut list, &pictures, &vec![Some(sample_png(24, 80)); 20]);
+    let rows = list.get("windows").unwrap().as_array().unwrap();
+    assert_eq!(cache.images.len(), 20);
+    assert_eq!(rows[0].get("artRevision"), rows[17].get("artRevision"));
+    assert_ne!(rows[0].get("artRevision"), rows[18].get("artRevision"));
+    assert_ne!(rows[0].get("artRevision"), rows[19].get("artRevision"));
+    let small = vec![Some(sample_png(24, 80)); 20];
+    add_window_details(&mut list, small, vec![], pictures);
+    cache.omit_inline_pulls(&mut list);
+    let rows = list.get("windows").unwrap().as_array().unwrap();
+    assert_eq!(cache.images.len(), 19);
+    assert!(rows[18].get("artId").is_some());
+    assert!(rows[19].get("artId").is_none());
+    assert!(rows[19].get("artRevision").is_some());
+}
+
+#[test]
 fn native_art_is_scoped_chunked_and_not_inline() {
     let mut png = sample_png(256, 20000);
     assert_eq!(png_edge(&png), Some(256));
@@ -1354,7 +1491,7 @@ fn native_art_is_scoped_chunked_and_not_inline() {
         "windows",
         Json::Array(vec![Json::object([("id", "app".into())])]),
     )]);
-    cache.publish(&mut list, &[vec![png.clone()]]);
+    cache.publish(&mut list, &[vec![png.clone()]], &[]);
     assert!(list.to_bytes().unwrap().len() < 200);
     let (key, revision, _) = &cache.images[0];
     let mut req = Json::object([
@@ -1511,6 +1648,96 @@ fn direct_frame_bursts_yield_and_reset_at_frame_boundaries() {
     assert_eq!(skipped, 0);
 }
 
+// Control packets, revocations and foreground completion share one bounded
+// queue. Only the control owner handles messages or writes to the socket.
+// Closing the read half and receiver unblocks either wait before joining.
+type ControlEvent = io::Result<Option<crate::mobile_ws::Frame>>;
+struct ControlInbox {
+    socket: std::net::TcpStream,
+    receiver: Option<std::sync::mpsc::Receiver<ControlEvent>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlInbox {
+    fn start(
+        stream: &std::net::TcpStream,
+        mut frames: crate::mobile_ws::Frames,
+        lease: &ChannelLease,
+    ) -> io::Result<Self> {
+        let socket = stream.try_clone()?;
+        let mut input = socket.try_clone()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let wake = tx.clone();
+        lease.on_ready(move || {
+            let _ = wake.try_send(Ok(None));
+        });
+        let reader = std::thread::Builder::new()
+            .name("nx-control-read".into())
+            .spawn(move || loop {
+                let packet = frames.recv(&mut input, Instant::now() + Duration::from_secs(10));
+                if matches!(&packet, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+                    continue;
+                }
+                let closed = packet.is_err();
+                if tx.send(packet.map(Some)).is_err() || closed {
+                    break;
+                }
+            })?;
+        Ok(Self {
+            socket,
+            receiver: Some(rx),
+            reader: Some(reader),
+        })
+    }
+
+    fn receive(&self) -> io::Result<Option<crate::mobile_ws::Frame>> {
+        // A quiet session still needs desktop lock and visibility checks.
+        match self
+            .receiver
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_millis(100))
+        {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+    }
+}
+impl Drop for ControlInbox {
+    fn drop(&mut self) {
+        self.receiver.take();
+        let _ = self.socket.shutdown(std::net::Shutdown::Read);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[test]
+fn control_inbox_delivers_packet_and_wakes_for_revocation_without_traffic() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let lease = ChannelLease::new();
+    let inbox =
+        ControlInbox::start(&stream, crate::mobile_ws::Frames::new(false, LIMIT), &lease).unwrap();
+    crate::mobile_ws::send(&mut peer, 1, b"select", false).unwrap();
+    let rx = inbox.receiver.as_ref().unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .body,
+        b"select"
+    );
+    lease.revoke();
+    assert!(rx.try_recv().unwrap().unwrap().is_none());
+    drop(inbox);
+}
+
 impl Channel {
     fn run(self, stream: &mut std::net::TcpStream) -> io::Result<()> {
         use crate::mobile_ws::{send, Frames};
@@ -1587,6 +1814,15 @@ impl Channel {
                 false,
             )?;
         }
+        let inbox = if control {
+            Some(ControlInbox::start(
+                stream,
+                std::mem::replace(&mut frames, Frames::new(true, LIMIT)),
+                &self.auth.lease,
+            )?)
+        } else {
+            None
+        };
         let mut ping_at = Instant::now() + Duration::from_secs(2);
         let mut expired = None;
         let mut counter = 0u64;
@@ -1641,15 +1877,20 @@ impl Channel {
                     continue;
                 }
             }
-            let poll_ms = if control {
-                100
-            } else if connection.as_ref().is_some_and(|c| c.scrolling()) {
-                4
+            let packet = if let Some(inbox) = &inbox {
+                let Some(packet) = inbox.receive()? else {
+                    continue;
+                };
+                Ok(packet)
             } else {
-                16
+                let interval = if connection.as_ref().is_some_and(|c| c.scrolling()) {
+                    4
+                } else {
+                    16
+                };
+                frames.recv(stream, now + Duration::from_millis(interval))
             };
-            let deadline = now + Duration::from_millis(poll_ms);
-            match frames.recv(stream, deadline) {
+            match packet {
                 Ok(packet) => match packet.opcode {
                     8 => {
                         let code = packet
@@ -1673,7 +1914,10 @@ impl Channel {
                             (Some(message), _)
                                 if control
                                     && self.auth.write
-                                    && message.str_at("type") == Some("art") =>
+                                    && matches!(
+                                        message.str_at("type"),
+                                        Some("art" | "artVersions")
+                                    ) =>
                             {
                                 art.chunk(message)
                             }

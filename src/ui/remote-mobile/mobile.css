@@ -41,7 +41,6 @@
   --switch-track: #949494;
   --surface-inset: #f4f4f4;
   --border-subtle: rgb(16 16 16 / 10%);
-  --search-focus-border: rgb(16 16 16 / 26%);
   --ink: var(--label);
   --muted: var(--secondary);
   --accent: var(--ink);
@@ -68,7 +67,6 @@
   --switch-track: #707070;
   --surface-inset: #343434;
   --border-subtle: rgb(255 255 255 / 13%);
-  --search-focus-border: rgb(255 255 255 / 28%);
   --ink: var(--label);
   --muted: var(--secondary);
   --accent-ink: #121212;
@@ -308,7 +306,6 @@ small { font-size: 12px; }
 #seamMouth {
   position: absolute; inset: 50% auto auto 50%; translate: -50% -50%;
 }
-@property --bar-pulse { syntax: '<number>'; inherits: true; initial-value: 1; }
 .sh-handle:active, .overlay-sheet[data-pulling] .sh-handle {
   --bar-length-current: calc(38px + 18px * var(--bar-stretch,0));
   --bar-thickness-current: calc(5.5px + 1.5px * var(--bar-stretch,0));
@@ -316,7 +313,7 @@ small { font-size: 12px; }
   --bar-ease: ease-out;
 }
 #seamMouth {
-  width: 28px; height: 14px; overflow: visible; pointer-events: none; scale: var(--bar-pulse);
+  width: 28px; height: 14px; overflow: visible; pointer-events: none;
 }
 #island[data-stretched] #seamMouth {
   transform: scaleX(calc(1.652174 + .782609 * var(--bar-stretch,0))) scaleY(calc(1.1 + .3 * var(--bar-stretch,0)));
@@ -423,8 +420,6 @@ small { font-size: 12px; }
   overflow: hidden; overflow-wrap: anywhere; margin-top: 2px;
   font-size: 12px; line-height: 1.35; font-weight: 400; color: var(--bar-secondary);
 }
-.tray-label { width: fit-content; color: var(--muted); }
-.split-toggling { transition: --frame-scale 240ms var(--ease-standard); }
 .split-dragging :is(.stage,#trackpad) { pointer-events: none; }
 .split-dragging .stage { transform-origin: center top; transform: scale(var(--split-preview-scale,1)); }
 /* The grip and the entire curved sheet share one surface in every frame.
@@ -676,19 +671,7 @@ small { font-size: 12px; }
 .window-find {
   grid-column: 2; z-index: 1; pointer-events: auto; transition: opacity 170ms var(--ease-standard);
 }
-.window-search-panel {
-  position: absolute; inset: 0 0 0 auto; width: var(--sheet-header-size); overflow: hidden; opacity: 0;
-  border: 1px solid var(--border-subtle); border-radius: calc(var(--sheet-header-size) / 2); background: var(--sheet-recess);
-  transition: width var(--dur-ui) var(--ease-standard), opacity 170ms var(--ease-standard);
-}
-.searching .window-search-panel { width: 100%; opacity: 1; pointer-events: auto; }
-.window-search-panel:focus-within { border-color: var(--search-focus-border); }
-.window-search-panel input {
-  display: block; width: max(0px,calc(100% - var(--sheet-header-size))); min-width: 0; height: 100%; min-height: 0;
-  padding: 0 8px 0 17px; border-radius: 0; background: transparent;
-}
-.window-search-panel input:focus { outline: none; }
-#filmstripTray:not(.is-shown) :is(.window-find,.window-search-panel) {
+#filmstripTray:not(.is-shown) .window-find {
   opacity: 0; pointer-events: none;
 }
 #filmstripTray:not(.is-shown) .window-find { transition-duration: 100ms; }
@@ -813,22 +796,21 @@ small { font-size: 12px; }
   background: transparent; border: 0;
   border-radius: 12px; padding: 12px;
 }
-.win-list, .settings-list { padding: 0; overflow: hidden; }
+.settings-list { padding: 0; overflow: hidden; }
 .win-row, .settings-row, .connection-line {
   display: flex; align-items: center; width: 100%; text-align: start; gap: 11px;
 }
 .win-row, .settings-row {
   min-height: 52px; padding: 0 14px; border-radius: 0; font-size: 15px; font-weight: 500;
 }
-.win-row + .win-row, .settings-row + .settings-row,
-.history-row + .history-row {
+.win-row + .win-row, .settings-row + .settings-row {
   border-top: 1px solid var(--border-subtle);
 }
 .sec-title, .section-label { margin: 0 4px 6px; color: var(--muted); font-size: 13px; }
 .empty-windows {
   text-align: center; padding: 32px 8px; color: var(--muted); font-size: 14px;
 }
-.overlay-sheet :is(.settings-row,.win-row,.history-row):enabled:active {
+.overlay-sheet :is(.settings-row,.win-row):enabled:active {
   background: transparent; opacity: .58;
 }
 
@@ -849,15 +831,6 @@ small { font-size: 12px; }
 .target-name, .window-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .target-name { flex: 1; min-width: 0; }
 .window-title { display: block; margin-top: 2px; font-size: 12px; font-weight: 550; color: var(--muted); }
-.search-field {
-  flex: none; display: flex; align-items: center; gap: 4px; border-radius: 15px;
-  padding-inline: 12px; color: var(--muted); background: var(--sheet-recess);
-
-}
-.search-field input { flex: 1; min-width: 0; background: transparent; padding: 0 4px; color: var(--ink); }
-.search-field:focus-within { outline: 1px solid var(--muted); outline-offset: -1px; }
-.search-field input:focus { outline: none; }
-
 /* Shared actions, settings, connection and pairing. */
 .btn-brand, .btn-cfm-ok { background: var(--accent); color: var(--accent-ink); border-radius: var(--radius-pill); font-weight: 650; padding-inline: 16px; }
 .btn-brand:enabled:active, .btn-cfm-ok:enabled:active { background: var(--muted); color: var(--accent-ink); }
@@ -865,7 +838,7 @@ small { font-size: 12px; }
 .overlay-sheet :is(.btn-soft,.btn-sw) {
   flex: none; padding-inline: 13px; background: var(--sheet-recess); font-size: 14px; font-weight: 550;
 }
-.settings-row > :is(.choice-seg,.settings-value) { margin-inline-start: auto; }
+.settings-row > .settings-value { margin-inline-start: auto; }
 .settings-value {
   display: inline-flex; align-items: center; gap: 4px; color: var(--muted); min-width: 0;
   font-size: 13px; font-weight: 550; white-space: nowrap;
@@ -873,7 +846,6 @@ small { font-size: 12px; }
 .settings-value .ico { width: 18px; height: 18px; flex: none; }
 #accountBadge { overflow: hidden; text-overflow: ellipsis; }
 #overlaySheet button.settings-row > span:first-of-type { flex: none; }
-.settings-choice-row { flex-wrap: wrap; row-gap: 0; }
 .connection-line { flex-wrap: wrap; gap: 6px 10px; min-height: 52px; }
 .connection-line strong, #fileStatus, .inline-error { overflow-wrap: anywhere; }
 .connection-line strong { flex: 1; min-width: 70px; font-weight: 600; }
@@ -883,7 +855,7 @@ small { font-size: 12px; }
 .scan-form input { min-width: 0; flex: 1; }
 #pairSheet p { font-size: 14px; line-height: 1.55; }
 #scanPreview { width: 100%; max-height: 200px; object-fit: cover; border-radius: 14px; }
-.inline-error, #clearHistory { color: var(--danger); }
+.inline-error { color: var(--danger); }
 
 /* Account and relay details. Nested summaries use dividers inside their group. */
 .acct-top, .pool-main, .q-head, .usage-summary > div, .confirm-btns, .form-actions {
@@ -928,21 +900,21 @@ small { font-size: 12px; }
   .confirm-bar:not([hidden]) { transform: translateY(6px); opacity: 0; }
 }
 /* Single-choice segments share a recessed track and one raised selection. */
-.choice-seg, .shortcut-kinds { position: relative; display: flex; padding-inline: 3px; isolation: isolate; }
-.choice-seg::before, .shortcut-kinds::before {
+.shortcut-kinds { position: relative; display: flex; padding-inline: 3px; isolation: isolate; }
+.shortcut-kinds::before {
   content: ""; position: absolute; inset: 4px 0; z-index: -1;
   background: var(--sheet-recess); border-radius: 13px;
 }
-:is(.choice-seg,.shortcut-kinds) button {
+.shortcut-kinds button {
   flex: 1 0 auto; position: relative; padding-inline: 9px; border-radius: 12px; font-size: 13px;
   font-weight: 550; white-space: nowrap; color: var(--muted);
 }
-:is(.choice-seg,.shortcut-kinds) button:is([aria-checked="true"],[aria-pressed="true"]) { color: var(--ink); }
-:is(.choice-seg,.shortcut-kinds) button:is([aria-checked="true"],[aria-pressed="true"])::before {
+.shortcut-kinds button:is([aria-checked="true"],[aria-pressed="true"]) { color: var(--ink); }
+.shortcut-kinds button:is([aria-checked="true"],[aria-pressed="true"])::before {
   content: ""; position: absolute; inset: 7px 0; z-index: -1; border-radius: 10px;
   background: var(--key);
 }
-:is(.choice-seg,.shortcut-kinds) button:enabled:active { background: transparent; }
+.shortcut-kinds button:enabled:active { background: transparent; }
 #addShortcut { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
 .shortcut-kinds button { flex-basis: 0; font-size: 14px; }
 #shortcutModifiers { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
@@ -1001,12 +973,7 @@ small { font-size: 12px; }
 .shortcut-actions button:last-child { color: var(--danger); }
 #restore, .empty-shortcuts { font-size: 14px; color: var(--muted); justify-self: center; }
 #items:has(.empty-shortcuts) { display: grid; }
-@media (min-width: 346px) and (max-width: 380px) {
-  #overlaySheet .settings-choice-row { padding-inline: 14px; column-gap: 11px; font-size: 15px; }
-}
 @media (max-width: 345px) {
-  .settings-list .settings-choice-row { display: grid; grid-template-columns: 1fr; row-gap: 1px; padding-block: 9px 4px; }
-  .settings-choice-row > .choice-seg { margin: 0; }
   .shortcut-fields { grid-template-columns: minmax(0,1fr); }
   #comboLabel { min-width: 36px; }
   #addShortcut .form-actions { flex-wrap: wrap; }
@@ -1078,10 +1045,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @keyframes rotate { to { transform: rotate(360deg); } }
 @media(max-width: 380px) {
   #quickBar .quick-cap { font-size: 13px; }
-  .settings-list .settings-choice-row { padding-inline: 10px; gap: 6px; font-size: 14px; }
-}
-@media(max-width: 345px) {
-  .settings-choice-row > .ico { display: none; }
 }
 @container (max-height: 420px) {
   .stage { --controls-min: 166px; }
@@ -1123,10 +1086,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #inputBar { grid-area: 4/2; padding-block: 0 max(6px,var(--safe-bottom)); }
   #work:has(#kbdSheet:is(:not([inert]),[data-folding])) { padding-top: 0; }
   #work[data-flight] #splitControl { visibility: hidden; }
-  #work.split-dragging .stage { transform-origin:left center; }
-  #work.split-dragging :is(#bar,#trackpad) {
-    transform:translate3d(var(--split-preview-offset,0px),0,0);
-  }
+  #work.split-dragging :is(.stage,#bar,#trackpad) { transform:none; }
 }
 @media (min-aspect-ratio: 23/20) and (min-width: 900px) {
   .c-main {
@@ -1198,6 +1158,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #aboutSheet a.settings-row { color: var(--ink); text-decoration: none; min-height: 50px; font-size: 15px; font-weight: 400; border-bottom: 1px solid var(--border-subtle); }
 #overlaySheet .settings-row > .ico { width: 18px; height: 18px; }
 #overlaySheet .settings-actions { display: flex; align-items: center; gap: 2px; }
+#notifyHint, #syncHint { padding: 4px 16px 12px; color: var(--muted); line-height: 1.5; }
+#notifyHint + .settings-row { border-top: 1px solid var(--border-subtle); }
 .settings-switch {
   display: inline-flex; align-items: center; flex: none; width: 38px; height: 22px;
   margin-inline-start: auto; padding-inline: 2px; border: 1px solid color-mix(in srgb,currentColor 30%,transparent);
@@ -1210,8 +1172,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 [aria-checked="true"] .settings-switch { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 [aria-checked="true"] .settings-switch::before { transform: translateX(16px); }
 #screen .settings-row .ico { stroke-width: 2.2; }
-#screen :is(.choice-seg,.shortcut-kinds)::before { background: none; }
-#screen :is(.choice-seg,.shortcut-kinds) button:is([aria-checked="true"],[aria-pressed="true"])::before {
+#screen .shortcut-kinds::before { background: none; }
+#screen .shortcut-kinds button:is([aria-checked="true"],[aria-pressed="true"])::before {
   inset: auto calc(50% - 10px) 0; height: 4px; background: var(--accent);
   animation: mark-in .32s var(--ease-spring);
 }
@@ -1305,9 +1267,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 #screen #commitText:not(:disabled) { background: var(--accent); color: var(--accent-ink); }
 #screen .sheet-content { overscroll-behavior: contain; }
-@media (max-width: 345px) {
-  #screen .settings-choice-row .choice-seg button { padding-inline: 6px; }
-}
 @media (min-aspect-ratio: 23/20) {
   #screen { --arch: 64px; --side-radius: var(--arch); }
   #screen:not(:fullscreen,.immersive) #bar::before, .stage::after { display: none; }
@@ -1321,7 +1280,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
   #screen:not(:fullscreen,.immersive) #trackpad { background: none; }
   #screen:not(:fullscreen,.immersive) #inputBar {
-    background: none; margin: 0; min-width: 0; padding-inline: 26px 8px;
+    background: none; margin: 0; min-width: 0; padding-inline: max(32px,calc(var(--side-radius) * .55)) 8px;
     grid-template-columns: 44px minmax(0,1fr) 44px;
   }
   #inputBar .icon-button { width: 44px; min-width: 0; }
@@ -1397,7 +1356,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #pick { touch-action: pan-y; }
 .overlay-sheet[data-dragging] ~ .sheet-backdrop, #screen:has(.overlay-sheet[data-dragging]) .sheet-backdrop { transition: none; }
 @media(prefers-reduced-motion: reduce) {
-  .window-search-panel, .window-find, .overlay-sheet.is-shown { transition-duration: 0s; }
+  .window-find, .overlay-sheet.is-shown { transition-duration: 0s; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   button:enabled:active > :is(.ico,span), .quick-cap:enabled:active::before,
   .icon-button:enabled:active > .ico { transform: none; }
@@ -1464,15 +1423,9 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 .attachment .cancel-upload .base { opacity: .48; }
 .cancel-upload .received { stroke-dasharray: 100; stroke-linecap: round; transition: stroke-dashoffset 120ms linear; }
 
-#screen #overlaySheet .settings-choice-row { min-height: 58px; }
-#screen #overlaySheet .choice-seg button[aria-checked=true]::before { height: 3px; bottom: 3px; }
 #screen #overlaySheet .settings-value { margin-right: -6px; }
 #screen #control .ico { padding-right: 1px; }
 #screen #overlaySheet .settings-row { padding-inline: 16px 14px; }
-@container (max-width: 320px) {
-  #screen #overlaySheet .settings-choice-row { column-gap: 3px; }
-  #screen #overlaySheet .choice-seg button { padding-inline: 3px; }
-}
 #accountSheet .sh-body, #connectionSheet .sh-body {
   gap: 0; padding: 8px 14px 8px 16px; mask-image: linear-gradient(transparent,#000 10px);
 }
@@ -2092,7 +2045,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #panel .btn-sw:enabled:hover { background: var(--sheet-recess); opacity: 1; }
 }
 @media (hover: none), (pointer: coarse) {
-  #screen :is(.settings-row, .win-row, .history-row, .connection-line):enabled:active,
+  #screen :is(.settings-row, .win-row, .connection-line):enabled:active,
   #screen #choices .win-row:enabled:active,
   #screen #overlaySheet .settings-row:enabled:active,
   #panel .account-switch:enabled:active {
@@ -2189,7 +2142,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 .file-entry > span {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
 .file-entry + .file-entry:has(button[aria-label^="删除"]) {border-top:1px solid color-mix(in srgb,currentColor 9%,transparent)}
 .file-entry:has(button[aria-label^="删除"]) .thumb {display:none}
-.pin-app {padding:8px;font-size:18px}
 #shortcutSheet .card,#appearanceSheet .card,#shortcutSheet .shortcut-list>* {background:transparent;box-shadow:none;border:0}
 #shortcutSheet .shortcut-list>*+* {border-top:1px solid color-mix(in srgb,currentColor 8%,transparent);border-radius:0}
 #appearanceSheet .sh-body {padding-block:12px 24px}
@@ -2275,24 +2227,22 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #island[data-ratio] #ratioTools {opacity:1}
 #island:is([data-ratio=menu],[data-ratio=quick]) #ratioTools:not([inert]) button {pointer-events:auto}
 #ratioTools button {color:inherit;font:inherit;padding:0;background:none;height:44px;min-width:44px}
-#ratioTools [data-action=save] {font:18px system-ui;position:relative}
-#ratioTools [data-action=save][aria-label="已收藏"] {animation:star-in .26s var(--ease-spring)}
-@keyframes star-in {50%{transform:scale(1.22)}}
-#ratioTools [data-action=delete] {font:13px system-ui}
-#ratioTools [data-action=restore] svg {width:19px;height:19px}
-#ratioTools [data-action=restore] {display:grid;place-items:center;width:37px}
-#ratioTools > div {display:flex;align-items:center;padding-inline:5px;position:relative}
-#ratioTools > div:not(:first-child)::before {
-  content:"";position:absolute;left:-1px;width:2px;height:2px;border-radius:2px;background:currentColor;opacity:.34;
+#ratioTools [data-action=save] {font:19px system-ui;position:relative;margin-left:4px}
+#ratioTools [data-action=save]::before {
+  content:"";position:absolute;left:0;top:14px;width:1px;height:16px;background:currentColor;opacity:.22;
 }
-#ratioTools [data-action=restore]+div::before {height:10px;width:1px}
-#ratioTools [data-action=apply] {padding-inline:4px;opacity:.7;font:500 15px system-ui}
-#ratioTools [aria-pressed=true] {opacity:1;font-weight:680}
+#ratioTools [data-action=restore] svg {width:19px;height:19px}
+#ratioTools [data-action=restore] {display:grid;place-items:center}
+#ratioTools [data-action=apply] {
+  position:relative;isolation:isolate;width:var(--segment,62px);font:600 14px system-ui;
+  font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;gap:2px;
+}
+#ratioTools [data-favorite]::after {content:"★";font-size:8px;opacity:.65}
+#ratioTools [data-action=apply][aria-pressed=true]::before {
+  content:"";position:absolute;inset:8px 1px;border-radius:999px;background:currentColor;opacity:.19;z-index:-1;
+}
 #screen:has(#island[data-ratio=menu]) #bar .seam-tool {opacity:0;pointer-events:none}
-#ratioTools.tight > div {padding-inline:2px}
-#ratioTools.tight [data-action=apply] {font-size:13px;padding-inline:2px}
-#ratioTools.tight [data-action=restore] {width:30px}
+#ratioTools.tight [data-action=apply] {--segment:52px;font-size:12px}
 @media(prefers-reduced-motion:reduce){
-  .split-toggling,#searchCapsule {transition:none!important}
-  #screen #ratioTools [data-action=save] {animation:none}
+  #searchCapsule {transition:none!important}
 }

@@ -294,6 +294,7 @@ async function sendRequest(credentials, path, data, {csrf, challenge, replacemen
       throw error;
     }
     // Save after approval sets the session cookie, before the next request.
+    if (path === 'session') value.computerId=route[1];
     if (path === 'session' || (path === 'pair' && value.ok === true)) {
       if (credentials.revoked || (credentials.saved && store.get('nx-key:' + base) !== key))
         throw authorizationError({authorization:'ended'}, path);

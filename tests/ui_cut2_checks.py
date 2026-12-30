@@ -166,7 +166,7 @@ def mobile(b, out):
         p.mouse.move(x,y);p.mouse.down();p.mouse.move(x,y-195.55,steps=10);p.mouse.up()
         p.wait_for_timeout(340)
         p.screenshot(path=out/(theme+'-ratio-before.png'))
-        assert p.evaluate("()=>island.dataset.ratio==='quick'&&ratioTools.innerText.includes('1 : 1')")
+        assert p.evaluate("()=>island.dataset.ratio==='quick'&&ratioTools.innerText.includes('1:1')")
         p.evaluate("""async ()=>{
             clearInterval(pictures);window.checks=[];
             const start=performance.now();

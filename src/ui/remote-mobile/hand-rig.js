@@ -82,10 +82,6 @@ export function handPoints({side='left',pinch=0,extension=0,anchor=251}={}){
   const points=[...edge(-1),...palm.slice(1,-1),...edge(1).reverse()];
   return points.map(([x,y])=>[side==='right'?773-x*unit:251+x*unit,750+y*unit]);
 }
-export function handPath(options){
-  const points=handPoints(options);
-  return 'M'+points[0].join(' ')+'C'+points.slice(1).map(q=>q.join(' ')).join(' ')+'Z';
-}
 export function canvasPath(options){
   const points=handPoints(options), path=new Path2D();
   path.moveTo(...points[0]);
@@ -636,36 +632,4 @@ export function drawHand(ctx,h,{dark=false,width=ctx.canvas.width/Math.abs(ctx.g
   }
   ctx.stroke();
   ctx.restore();
-}
-
-/** Eye values can also be applied to .seam-eyes-gaze and .seam-eyes-lids. */
-export function drawFace(ctx,state,{width,center=width/2,seam,gap=32,dark=false,barY=seam+12}){
-  const e=state.eyes;
-  const w=Math.max(5,Math.min(7.5,gap*.37)),h=Math.min(10,gap*.50);
-  const spacing=w+Math.max(7,Math.min(gap*.5,10));
-  ctx.save();
-  ctx.globalAlpha*=e.opacity??1;
-  ctx.lineCap='round';
-  ctx.fillStyle=ctx.strokeStyle='#fafafa';
-  ctx.shadowColor='rgba(255,255,255,'+(.18+.21*e.light)+')';
-  ctx.shadowBlur=6*Math.abs(ctx.getTransform().a);
-  for(const side of [-1,1]){
-    const x=center+e.dx+side*spacing/2,y=seam-gap/2+e.dy;
-    const height=Math.max(1.4,h*e.lid*(1-e.blink)*(1-.72*e.smile));
-    const width=w+2.4*e.smile;
-    ctx.beginPath();ctx.lineWidth=Math.min(height,width);
-    if(height>width){
-      ctx.moveTo(x,y-(height-width)/2);ctx.lineTo(x,y+(height-width)/2);
-    }else{
-      const r=Math.max(.01,(width-height)/2);
-      ctx.moveTo(x-r,y+e.smile);ctx.quadraticCurveTo(x,y-3.5*e.smile,x+r,y+e.smile);
-    }
-    ctx.stroke();
-  }
-  ctx.restore();
-  if(!state.status){
-    ctx.save();ctx.globalAlpha*=e.opacity??1;ctx.beginPath();ctx.strokeStyle=dark?'#dadada':'#242424';ctx.lineCap='round';ctx.lineWidth=4;
-    ctx.moveTo(center-12,barY-state.mouth);ctx.quadraticCurveTo(center,barY+5*state.mouth,center+12,barY-state.mouth);
-    ctx.stroke();ctx.restore();
-  }
 }

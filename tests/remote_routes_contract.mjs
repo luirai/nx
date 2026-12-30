@@ -101,11 +101,12 @@ test('v2_restart_same_revision_no_deferred_reuse',()=>{
   }
 });
 test('pending tray artwork backs off, stops at five and cancels stale timers',()=>{
-  const jobs=new Map(),tray=[{id:'one'}];
-  const refresh=Function('trayApps','setTimeout','clearTimeout',`
-    const document={},page={},writable=true,suspended=false,requestWindows=()=>true,choices=[];
+  const jobs=new Map(),tray=[{id:'one'}],windows=[];
+  const update=Function('trayApps','choices','setTimeout','clearTimeout',`
+    const document={},page={},writable=true,suspended=false,requestWindows=()=>true;
     ${part(win,'  let iconTimer','  let moving=')}
-    return refreshArtwork;`)(tray,(fn,ms)=>{jobs.set(fn,ms);return fn},fn=>jobs.delete(fn));
+    return refreshArtwork;`)(tray,windows,(fn,ms)=>{jobs.set(fn,ms);return fn},fn=>jobs.delete(fn));
+  const refresh=(iconsPending,windowIconsPending)=>update({supported:true,iconsPending,windowIconsPending});
   for(const delay of [650,1300,2600,5200,10400]){
     refresh(true);refresh(true);
     assert.deepEqual([...jobs.values()],[delay]);
@@ -115,6 +116,11 @@ test('pending tray artwork backs off, stops at five and cancels stale timers',()
   tray[0].id='two';refresh(true);assert.deepEqual([...jobs.values()],[650]);
   refresh(false);assert.equal(jobs.size,0);
   refresh(true);tray[0].iconDataUrl='done';refresh(true);assert.equal(jobs.size,0);
+  windows.push({id:'window'});
+  delete tray[0].iconDataUrl;
+  refresh(true,false);assert.equal(jobs.size,0);
+  refresh(true,true);assert.deepEqual([...jobs.values()],[650]);
+  refresh(true,false);assert.equal(jobs.size,0);
 });
 test('near fireflies drift through all four edges without reversing',()=>{
   const surface=read('../src/ui/remote-mobile/surface.js');

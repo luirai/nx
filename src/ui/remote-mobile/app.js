@@ -79,7 +79,7 @@ async function api(path,data,signal){
     // A 403 can arrive before the control channel closes. Never let an
     // old request tear down a newer authenticated connection.
     if(e.terminal&&epoch===generation&&online){
-      disconnect(ws,false);
+      win.forgetArt();disconnect(ws,false);
       session=null;sessionWanted=false;
       connectionState(e);
     }
@@ -163,6 +163,12 @@ async function refreshStatus(afterWrite=false){
 }
 async function post(path,data){
   if(writing||!online||!session.write)return;
+  const sync=path==='notifications/toggle'?$('#syncHint'):null;
+  if(sync)sync.hidden=true;
+  function failed(message){
+    if(!sync)return note(message);
+    sync.hidden=false;sync.textContent=message;
+  }
   switching=!!data.id;
   const epoch=generation;
   writing=true;status(last);
@@ -172,15 +178,19 @@ async function post(path,data){
     if(epoch!==generation)throw Error('操作结果待核实');
     if(path==='providers/refresh'){
       if(!r.ok)note(failure(r,'刷新失败'));
-    }else if(r.error||!r.ok)note(failure(r));
+    }else if(r.error||!r.ok)failed(failure(r,sync?'电脑未能保存通知设置，请重试':'操作失败'));
     else if(data.id){
       if(!r.alreadyCurrent)requestedAccount={id:data.id,epoch};
       note(r.alreadyCurrent?'已是当前账号':'已受理切换');
     }
-  }catch(e){if(epoch===generation)note(failure(e,relay?'请确认操作结果':'操作失败'))}
+  }catch(e){
+    if(epoch===generation)failed(sync?(e.status===409?'电脑未能保存通知设置，请重试':'无法确认通知设置，请检查电脑连接'):failure(e,relay?'请确认操作结果':'操作失败'));
+  }
   switching=writing=false;
   if(epoch!==generation){if(last&&session)status(last);return}
   await refreshStatus(true);
+  if(sync&&sync.hidden&&epoch===generation&&last?.desktopControls?.notifications!==data.enabled)
+    failed('未能确认电脑的通知设置，请重新连接后再试');
 }
 function socket(path,hello={}){
   const s=relay?channel(path):new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+'/v2/'+path);
@@ -215,7 +225,7 @@ function listComputers(){
   const list=$('#otherComputers');
   list.replaceChildren();
   for(const {id,name} of pairedComputers()){
-    const row=el('paired-row'),open=button('connection-line','',()=>{
+    const row=el('paired-row'),open=button('connection-line','',async()=>{
       // Revalidate after a rescan or a removal in another tab. Navigate to
       // the approved slot without forwarding any of the current session.
       const path=computerPath(id);
@@ -232,12 +242,14 @@ function listComputers(){
         ws=null;
         addEventListener('pageshow',()=>location.reload(),{once:true});
       },{once:true});
-      location.assign(path);
+      await win.forgetArt();
+      if(computerPath(id)===path)location.assign(path);
     });
     open.setAttribute('aria-label','切换至 '+name);
     open.append(icon('desktop'),el('',name,'strong'),el('','已配对','small'));
     const remove=button('icon-button','',()=>{
       if(!confirm('从此浏览器移除「'+name+'」？再次连接需要重新扫码。'))return;
+      win.forgetArt(id);
       forgetComputer(id);
       listComputers();
     });
@@ -417,6 +429,7 @@ function connect(){
     if(m.status||m.stopped||m.note==='stopped')showWorkspace();
     if(m.stopped||m.note==='stopped'){
       session.write=false;
+      win.forgetArt();
       listRequests.reset();
       win.forgetDrafts();
       stoppedSession=session.csrf;sessionWanted=false;takeover=false;
@@ -438,7 +451,7 @@ function connect(){
     // Only /session can grant write access. A negative list can narrow it
     // immediately, including the account controls rendered below.
     if(m.type==='list'&&m.note==='readonly'){
-      win.forgetDrafts();
+      win.forgetDrafts();win.forgetArt();
       session.write=false;
       win.leave(true);
       if(!m.status&&last)status(last);
@@ -551,10 +564,12 @@ async function recover(){
     if(session&&session.csrf!==next.csrf){
       win.forgetDrafts();win.leave(true);takeover=false;
     }
+    win.preloadArt(next);
     unavailableSince=undefined;session=next;connect();
   }catch(e){
     if(!current())return;
     if(recovery===controller){clearTimeout(retry);recovery=null}
+    if(e.unpaired||e.terminal)win.forgetArt();
     if((e.unpaired||e.terminal) && attempt.ticket){
       sessionWanted=false;
       if(relay)useScanGrant(attempt.key);

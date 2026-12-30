@@ -340,7 +340,7 @@
         <button class="icon-button seam-tool" type="button" id="seamKeys" aria-controls="quickBar" aria-expanded="false" aria-label="快捷键"><i data-icon="shortcuts"></i></button>
         <button class="icon-button seam-tool" type="button" id="fullscreenEnter" aria-label="全屏"><i data-icon="full"></i></button>
         <div id="splitControl">
-          <div id="split" role="separator" tabindex="0" aria-label="竖拉调整分屏，双击切换比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas></div>
+          <div id="split" role="separator" tabindex="0" aria-label="拖动调整分屏，轻点选择窗口比例，横滑缩放画面，轻点复原或查看任务" aria-orientation="horizontal" aria-valuemin="55" aria-valuemax="100" aria-valuenow="100"><canvas id="zoomWave" aria-hidden="true"></canvas></div>
         </div>
       </nav>
       <div class="pad-field" id="trackpad" role="group" aria-label="触控板，轻点单击，双指轻点右键、稳按放大、滑动滚动，两侧下方也可滚动">
@@ -414,7 +414,8 @@
     <div class="sh-body sheet-content">
       <div class="settings-list">
         <button class="settings-row" data-open="appearanceSheet" aria-controls="appearanceSheet" aria-expanded="false"><i data-icon="theme"></i><span>外观</span><span class="settings-value"><span><span id="themeName"></span> · <span id="ambienceName"></span></span><i data-icon="next"></i></span></button>
-        <button class="settings-row" role="switch" aria-checked="false" id="systemNotify"><i data-icon="info"></i><span>系统通知</span><span class="settings-value">关</span></button>
+        <button class="settings-row" role="switch" aria-checked="false" id="systemNotify" hidden><i data-icon="bell"></i><span>系统通知</span><span class="settings-switch" aria-hidden="true"></span></button>
+        <div id="notifyHint" role="status" class="target-sub" hidden></div>
       <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="account"></i><span>账号接力</span><span class="settings-value"><span id="accountBadge"></span><i data-icon="next"></i></span></button>
@@ -460,6 +461,7 @@
       </section>
       <div class="connection-line"><i data-icon="network"></i>连接方式<span id="link"><span class="dot"></span><span>连接中</span></span></div>
       <div id="connectionControls"></div>
+      <div id="syncHint" class="target-sub" role="status" hidden></div>
       <div id="recentScroll" class="card connection-line" hidden><span>最近滚动</span><span id="scrollRate"></span></div>
       <button class="settings-row" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
     </div>

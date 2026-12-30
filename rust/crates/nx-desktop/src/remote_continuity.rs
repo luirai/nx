@@ -370,20 +370,18 @@ impl Continuity {
         names
             .into_iter()
             .filter_map(|name| {
-                let icon = icons
-                    .get(&name)
-                    .and_then(|images| best_png_url(images, per_app));
-                // Fingerprint the source before the inline byte budget chooses
-                // a smaller PNG or omits it. Never expose paths or package IDs.
+                // With no upgrade handle the inline PNG itself is final.
+                // Hash the exact variant selected by the per-application budget.
                 let id = tray_id(&name)?;
-                let source = identities
+                let image = icons
                     .get(&name)
-                    .map_or(id.as_str(), |v| v.app_key.as_str());
-                let bytes = icons
-                    .get(&name)
-                    .and_then(|images| images.first())
-                    .map_or(source.as_bytes(), Vec::as_slice);
-                let revision = nx_vault::sha256::hex(&nx_vault::sha256::sha256(bytes)[..12]);
+                    .and_then(|images| fitting_png(images, per_app));
+                let icon =
+                    image.map(|bytes| format!("data:image/png;base64,{}", base64::encode(bytes)));
+                let revision = image.map_or_else(
+                    || "missing".to_owned(),
+                    |bytes| nx_vault::sha256::hex(&nx_vault::sha256::sha256(bytes)[..12]),
+                );
                 Some(Json::object([
                     ("id", id.as_str().into()),
                     (
@@ -519,11 +517,14 @@ pub(crate) fn tray_icons_pending(rows: &[Json], pending: impl Fn(&str, &str) -> 
         .count()
 }
 fn best_png_url(images: &[Vec<u8>], data_url_budget: usize) -> Option<String> {
+    fitting_png(images, data_url_budget)
+        .map(|bytes| format!("data:image/png;base64,{}", base64::encode(bytes)))
+}
+fn fitting_png(images: &[Vec<u8>], data_url_budget: usize) -> Option<&Vec<u8>> {
     const PREFIX: &str = "data:image/png;base64,";
-    let fit = images.iter().find(|bytes| {
+    images.iter().find(|bytes| {
         !bytes.is_empty() && PREFIX.len() + bytes.len().div_ceil(3) * 4 <= data_url_budget
-    })?;
-    Some(format!("{PREFIX}{}", base64::encode(fit)))
+    })
 }
 
 fn locate(name: &str, details: &Details) -> Option<WindowId> {

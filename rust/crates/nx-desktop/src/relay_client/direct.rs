@@ -83,7 +83,9 @@ impl Peer {
                     self.media_channel = None;
                 }
                 // A replacement media channel can open before the old close arrives.
-                Ok(Output::Event(Event::ChannelClose(id))) if self.channel == Some(id) => return false,
+                Ok(Output::Event(Event::ChannelClose(id))) if self.channel == Some(id) => {
+                    return false
+                }
                 Err(_) => return false,
                 Ok(Output::Event(Event::ChannelData(data))) => {
                     if Some(data.id) != self.channel
@@ -99,10 +101,12 @@ impl Peer {
                         self.until = Instant::now() + Duration::from_secs(11);
                         if let Some(n) = message.int_at("probe").filter(|n| *n > 0) {
                             if self.media_channel.is_some()
-                                && self.reply(Json::object([
-                                    ("op", Json::from("beat")),
-                                    ("probe", Json::Int(n)),
-                                ])).is_err()
+                                && self
+                                    .reply(Json::object([
+                                        ("op", Json::from("beat")),
+                                        ("probe", Json::Int(n)),
+                                    ]))
+                                    .is_err()
                             {
                                 return false;
                             }
@@ -289,7 +293,9 @@ impl Session {
                         // Never replay gestures or queued input across a route change.
                         backup.inbox.clear();
                         if backup.write(br#"{"op":"switched"}"#).is_ok() {
-                            crate::remote_media_channel::trace_event(format_args!("route_replaced route=direct reason=standby_take"));
+                            crate::remote_media_channel::trace_event(format_args!(
+                                "route_replaced route=direct reason=standby_take"
+                            ));
                             self.frames = None;
                             self.peer = backup;
                             self.retiring = None;
@@ -377,7 +383,9 @@ impl Session {
                 Some("bye") => return Err(()),
                 Some("control") => {
                     let data = body.ok_or(())?;
-                    let reply = if data.str_at("type") == Some("art") && self.control.connection.is_some() {
+                    let reply = if matches!(data.str_at("type"), Some("art" | "artVersions"))
+                        && self.control.connection.is_some()
+                    {
                         self.control.art.chunk(data)
                     } else if data.str_at("type") == Some("windows") {
                         let mut list = control_list(mobile, desktop, now, &self.control.auth);
@@ -397,7 +405,8 @@ impl Session {
                         Some(list)
                     } else {
                         match &self.control.connection {
-                            Some(connection) => connection.reply(data)
+                            Some(connection) => connection
+                                .reply(data)
                                 .unwrap_or_else(|error| Some(connection.rejection(data, error))),
                             None => Some(self.control.auth.unavailable(data)),
                         }

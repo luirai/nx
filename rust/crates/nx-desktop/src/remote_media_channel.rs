@@ -31,6 +31,7 @@ pub(crate) struct ChannelLease {
     revoking: AtomicBool,
     taken_over: AtomicBool,
     close_status: OnceLock<Json>,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     route: OnceLock<&'static str>,
     media_slot: Mutex<(u64, Weak<AtomicBool>)>,
 }
@@ -42,6 +43,7 @@ impl ChannelLease {
             revoking: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
             close_status: OnceLock::new(),
+            wake: OnceLock::new(),
             route: OnceLock::new(),
             media_slot: Mutex::default(),
         }
@@ -51,9 +53,20 @@ impl ChannelLease {
         !self.revoking.load(Ordering::Acquire) && self.live.lock().is_ok_and(|live| *live)
     }
 
+    pub(crate) fn on_ready(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.wake.set(Box::new(wake));
+    }
+
+    fn notify(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
     pub(crate) fn revoke(&self) {
         self.revoking.store(true, Ordering::Release);
         *self.live.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        self.notify();
     }
 
     pub(crate) fn taken_over(&self) -> bool {
@@ -606,6 +619,7 @@ fn activation_failure(error: &io::Error) -> &'static str {
 // An explicit phone gesture may raise this binding once. Only the control
 // connection can complete the claim, after a new foreground paint.
 struct Activation {
+    selection_only: bool,
     #[cfg(windows)]
     raise: Option<nx_win::in_process::input::PendingRaise>,
     receipt: Json,
@@ -1512,10 +1526,10 @@ impl State {
             self.stop();
         } else if changed {
             // Only this specific transition is allowed to retain activation.
-            let restoring = active
-                .activation
-                .take()
-                .filter(|claim| claim.awaiting_focus() && visibility == "ready");
+            let restore_pending = visibility == "capture_wait" && active.restore_until.is_some();
+            let restoring = active.activation.take().filter(|claim| {
+                claim.awaiting_focus() && (visibility == "ready" || restore_pending)
+            });
             match visibility {
                 "ready" => active.target_park_until = None,
                 "protected" => {
@@ -2282,6 +2296,7 @@ impl State {
             active.input_paused = Some("capture_wait");
             active.next_at = now;
             active.activation = Some(Activation {
+                selection_only: false,
                 #[cfg(windows)]
                 raise: None,
                 receipt,
@@ -2332,6 +2347,7 @@ impl State {
         }
         let active = self.active.as_mut().unwrap();
         active.activation = Some(Activation {
+            selection_only: false,
             #[cfg(windows)]
             raise: None,
             receipt,
@@ -2342,6 +2358,73 @@ impl State {
         self.poll_activation(now)
     }
 
+    fn current_selection(&self, message: &Json) -> bool {
+        [
+            ("sessionRev", self.authority.session_rev),
+            ("targetRev", self.authority.target_rev),
+        ]
+        .into_iter()
+        .all(|(key, rev)| message.get(key).is_none() || message.int_at(key) == Some(rev as i64))
+    }
+
+    // A user selection may raise the verified target immediately. It carries
+    // no paint proof and can never complete an input claim.
+    fn raise_selection(&mut self, now: u64, reply: &mut Json) -> io::Result<()> {
+        let active = self.active.as_ref().ok_or(ErrorKind::PermissionDenied)?;
+        let window = active.window;
+        reply.set("activationHandled", true.into());
+        if self.authority.negotiated {
+            reply.set("sessionRev", Json::Int(self.authority.session_rev as i64));
+            reply.set("targetRev", Json::Int(self.authority.target_rev as i64));
+        }
+        if let Some(block) = self.permission(Some(window), false, now) {
+            block.publish(reply);
+            return Ok(());
+        }
+        if self.backend.verify_target(window).is_err() {
+            BlockReason::Target("identity_unknown").publish(reply);
+            return Ok(());
+        }
+        let previous = self.backend.foreground_owner();
+        let visibility = self.backend.target_visibility(window);
+        if visibility == "ready" && self.backend.target_focus(window) == Some(true) {
+            return Ok(());
+        }
+        let receipt = active.input_receipt();
+        if matches!(visibility, "minimized" | "hidden") {
+            match self.restore_checked(window, now) {
+                Ok("minimized" | "hidden") => {
+                    self.active.as_mut().unwrap().restore_until =
+                        Some(now + SELECT_RESTORE_GRACE_US);
+                }
+                Ok(_) => {}
+                Err(reason) => {
+                    BlockReason::from_code(reason).publish(reply);
+                    return Ok(());
+                }
+            }
+        }
+        let active = self.active.as_mut().unwrap();
+        active.target_visibility = visibility;
+        active.activation = Some(Activation {
+            selection_only: true,
+            #[cfg(windows)]
+            raise: None,
+            receipt,
+            deadline: now.saturating_add(SELECT_RESTORE_GRACE_US),
+            phase: ActivationPhase::Restore(previous),
+            reset_at: None,
+        });
+        if let Some(failure) = self.poll_activation(now)? {
+            BlockReason::from_code(diagnostics::code(
+                failure.str_at("blockReason").unwrap_or("activate_failed"),
+            ))
+            .publish(reply);
+        }
+        reply.set("inputReady", false.into());
+        Ok(())
+    }
+
     fn poll_activation(&mut self, now: u64) -> io::Result<Option<Json>> {
         let Some(active) = &mut self.active else {
             return Ok(None);
@@ -2350,7 +2433,7 @@ impl State {
             return Ok(None);
         };
         let window = active.window;
-        let was_hidden = active.target_visibility == "hidden";
+        let was_hidden = active.target_visibility == "hidden" || active.restore_until.is_some();
         if let Some(reason) = self.activation_block(window) {
             return Ok(Some(self.reject_activation(claim.receipt, reason)));
         }
@@ -2469,7 +2552,8 @@ impl State {
                                 !control.revoking.load(Ordering::Acquire)
                                     && !frames.revoking.load(Ordering::Acquire)
                             };
-                            match plan.start(previous, live) {
+                            let owner = self.control.as_ref().unwrap().1.clone();
+                            match plan.start_notifying(previous, live, move || owner.notify()) {
                                 Ok(task) => claim.raise = Some(task),
                                 Err(e) => {
                                     return Ok(Some(
@@ -2512,6 +2596,11 @@ impl State {
             active.next_at = ready;
             // A static WGC target can otherwise return its retained texture indefinitely.
             active.capture_reset = active.capture_reset.saturating_add(1);
+            if claim.selection_only {
+                // Leave the fresh sample fence in place for a passive, painted
+                // acquire. Never synthesize a claim or replay the selection.
+                return Ok(None);
+            }
             claim.phase = ActivationPhase::AwaitPaint;
             claim.deadline = ready.saturating_add(3_000_000);
             active.activation = Some(claim);
@@ -4205,9 +4294,20 @@ impl Connection {
         let now = state.now();
         let protected = state.paused() || !(state.desktop_available)();
         if !protected && activating {
-            if let Ok(Some(receipt)) =
+            let selection_only = state
+                .active
+                .as_ref()
+                .and_then(|a| a.activation.as_ref())
+                .is_some_and(|a| a.selection_only);
+            if let Ok(Some(mut receipt)) =
                 state.input_authorized(&self.lease, |state, now| state.poll_activation(now))
             {
+                if selection_only {
+                    // A selection has no claim_id. Report a failed asynchronous
+                    // raise against its media binding instead of a fictitious claim.
+                    receipt.set("type", "targetStatus".into());
+                    state.target_status(&mut receipt, false, now);
+                }
                 return Some(receipt);
             }
         }
@@ -4272,6 +4372,7 @@ impl Connection {
                 .and_then(Viewport::parse)
                 .filter(|_| hello.str_at("mediaFragments") == Some("frame-v1") && media_epoch != 0),
             hello.str_at("paintWindow") == Some("ordered-v1"),
+            (hello.bool_at("activate") == Some(true)).then_some(hello),
         )
     }
 
@@ -4281,7 +4382,7 @@ impl Connection {
         phone: bool,
         annex: Option<AnnexMode>,
     ) -> io::Result<Proof> {
-        self.attach_target(id, phone, annex, false, 0, false, None, false)
+        self.attach_target(id, phone, annex, false, 0, false, None, false, None)
     }
 
     fn attach_target(
@@ -4294,6 +4395,7 @@ impl Connection {
         local_pointer: bool,
         viewport: Option<Viewport>,
         paint_window: bool,
+        selection: Option<&Json>,
     ) -> io::Result<Proof> {
         let listed = self
             .hub
@@ -4303,6 +4405,16 @@ impl Connection {
             .find(|entry| window_id(entry.id) == id);
         let mut state = self.hub.lock();
         if !self.lease.live() || self.control || !state.permitted() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if selection.is_some_and(|msg| {
+            !state.current_selection(msg)
+                || listed.is_none()
+                || state
+                    .frames
+                    .as_ref()
+                    .is_none_or(|lease| !Arc::ptr_eq(lease, &self.lease))
+        }) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let target = listed
@@ -4380,7 +4492,18 @@ impl Connection {
         active.viewport = viewport;
         active.paint_window = paint_window && ordered && viewport.is_some();
         active.local_pointer = local_pointer;
-        if phone_selection {
+        if phone_selection && selection.is_some() && !active.window.is_display() {
+            let owner = state.control.as_ref().unwrap().1.clone();
+            state.input_authorized(&owner, |state, now| {
+                let mut status = response("targetStatus");
+                state.raise_selection(now, &mut status)?;
+                if let Some(reason) = status.str_at("blockReason") {
+                    state.revoke_input(diagnostics::code(reason));
+                }
+                Ok(())
+            })?;
+            owner.notify();
+        } else if phone_selection {
             state.restore_selected_window(now);
         }
         Ok(proof)
@@ -4476,16 +4599,31 @@ impl Connection {
             return Ok(Some(state.selection_reply(reply)));
         }
         let (annex, ordered) = (active.annex, active.ordered);
+        if message.bool_at("activate") == Some(true) && !state.current_selection(message) {
+            reply.set("error", "target_invalid".into());
+            return Ok(Some(state.selection_reply(reply)));
+        }
         state.revoke_input("switching");
         let now = state.now();
         match listed {
             Some(target) => match state.media.attach_view(target.id, now) {
                 Ok(proof) => {
+                    let raise =
+                        message.bool_at("activate") == Some(true) && !target.id.is_display();
                     state.rebind(target, proof, now, true, annex, ordered, epoch);
-                    state.restore_selected_window(now);
+                    if raise {
+                        state.input_authorized(&self.lease, |state, now| {
+                            state.raise_selection(now, &mut reply)
+                        })?;
+                    } else {
+                        state.restore_selected_window(now);
+                    }
                     reply.set("epoch", Json::Int(proof.session_epoch as i64));
                     reply.set("captureRecovery", Json::Bool(true));
-                    reply.set("capture_reset", Json::Int(0));
+                    reply.set(
+                        "capture_reset",
+                        Json::Int(state.active.as_ref().map_or(0, |a| a.capture_reset as i64)),
+                    );
                 }
                 Err(_) => {
                     state.stop();
@@ -10262,6 +10400,96 @@ pub(crate) mod tests {
             } else {
                 Err(ErrorKind::PermissionDenied.into())
             }
+        }
+    }
+
+    #[test]
+    fn initial_phone_choice_raises_once_even_after_carrier_replacement() {
+        let window = ActivationWindow::default();
+        let hub = MediaChannels::new(window.clone(), window.clone());
+        let control = hub
+            .connect("fixture", Arc::new(ChannelLease::new()), true)
+            .unwrap();
+        control.viewer_hello(&Json::object([("continuity", "v1".into())]));
+        for epoch in [1, 2] {
+            let frames = hub
+                .connect("fixture", Arc::new(ChannelLease::new()), false)
+                .unwrap();
+            let hello = Json::object([
+                ("windowId", window_id(WINDOW).into()),
+                ("media_epoch", Json::Int(epoch)),
+                ("activate", true.into()),
+            ]);
+            frames.attach_phone(&hello, None, true).unwrap();
+            assert_eq!(window.activations.load(Ordering::Acquire), 1);
+            assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_selection_cannot_raise_or_retire_the_current_binding() {
+        let window = ActivationWindow::default();
+        let hub = MediaChannels::new(window.clone(), window.clone());
+        let (control, _frames, _permit) = channels(&hub);
+        hub.lock().active.as_mut().unwrap().media_epoch = 1;
+        for key in ["sessionRev", "targetRev"] {
+            for invalid in [Json::Int(-1), Json::Null] {
+                let mut req = select(2, WINDOW, "stale");
+                req.set("activate", true.into());
+                req.set(key, invalid);
+                assert_eq!(
+                    control.reply(&req).unwrap().unwrap().str_at("error"),
+                    Some("target_invalid")
+                );
+                assert_eq!(hub.lock().active.as_ref().unwrap().media_epoch, 1);
+            }
+        }
+        assert_eq!(window.activations.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn selection_raises_once_before_paint_without_authorizing_input() {
+        for reason in [
+            "",
+            "local_input",
+            "elevated_window",
+            "identity_unknown",
+            "view_only",
+        ] {
+            let window = ActivationWindow::default();
+            let hub = MediaChannels::new(window.clone(), window.clone());
+            let (control, _frames, _permit) = channels(&hub);
+            hub.lock().active.as_mut().unwrap().media_epoch = 1;
+            window
+                .local
+                .store(reason == "local_input", Ordering::Release);
+            window
+                .elevated
+                .store(reason == "elevated_window", Ordering::Release);
+            window
+                .unknown
+                .store(reason == "identity_unknown", Ordering::Release);
+            hub.lock().viewer.view_only = reason == "view_only";
+            let mut req = select(2, WINDOW, "raise");
+            req.set("activate", true.into());
+            let reply = control.reply(&req).unwrap().unwrap();
+            assert_eq!(reply.bool_at("activationHandled"), Some(true));
+            assert_eq!(reply.str_at("blockReason").unwrap_or(""), reason);
+            assert_eq!(control.reply(&req).unwrap(), Some(reply));
+            assert!(control
+                .reply(&select(1, WINDOW, "stale"))
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                window.activations.load(Ordering::Acquire),
+                u64::from(reason.is_empty())
+            );
+            let state = hub.lock();
+            let active = state.active.as_ref().unwrap();
+            assert!(
+                active.activation.is_none() && active.lease.is_none() && active.presented.is_none()
+            );
+            assert_eq!(window.injections.load(Ordering::Acquire), 0);
         }
     }
 

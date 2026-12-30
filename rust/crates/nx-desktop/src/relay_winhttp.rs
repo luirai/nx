@@ -47,7 +47,14 @@ fn registered_relay_live() {
     let id = load_identity(&root, &origin).unwrap();
     probe(&origin, Some(&id)).unwrap();
     std::thread::sleep(Duration::from_millis(400));
-    let mut task = RelayTask::start(origin, id.host, id.secret, Default::default()).unwrap();
+    let mut task = RelayTask::start(
+        origin,
+        id.host,
+        id.secret,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
     let next = |task: &RelayTask| {
         let until = std::time::Instant::now() + Duration::from_secs(6);
         loop {
@@ -67,7 +74,12 @@ fn registered_relay_live() {
     task.pair(&mut mobile, 100).unwrap();
     let (name, card) = task.pair_ack.take().unwrap();
     let mut ack = next(&task);
-    if ack.as_array().and_then(|a| a.first()).and_then(Json::as_str) == Some("echo-v1") {
+    if ack
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Json::as_str)
+        == Some("echo-v1")
+    {
         ack = next(&task);
     }
     let fields = ack.as_array().unwrap();
@@ -157,8 +169,14 @@ impl LinkHealth {
     }
 
     fn record(&mut self, reason: &'static str, ms: u64) {
-        let Ok(mut events) = LINK_EVENTS.lock() else { return };
-        while events.len() >= 65536 || events.front().is_some_and(|e| e.at.elapsed().as_secs() >= 86400) {
+        let Ok(mut events) = LINK_EVENTS.lock() else {
+            return;
+        };
+        while events.len() >= 65536
+            || events
+                .front()
+                .is_some_and(|e| e.at.elapsed().as_secs() >= 86400)
+        {
             events.pop_front();
         }
         events.push_back(LinkEvent {
@@ -179,6 +197,21 @@ fn renew_due(now: u64, bound: u64, ttl: u64) -> bool {
 
 const WRITER_STOP_POLL: Duration = Duration::from_millis(50);
 const BACKPRESSURE_SLEEP_MS: u64 = 10;
+
+// The owner may change between panel and background operation.
+#[derive(Clone, Default)]
+pub(crate) struct MobileWake(Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>);
+impl MobileWake {
+    pub fn set(&self, notify: impl Fn() + Send + Sync + 'static) {
+        *self.0.lock().unwrap() = Some(Arc::new(notify));
+    }
+    pub(crate) fn notify(&self) {
+        let notify = self.0.lock().unwrap().clone();
+        if let Some(notify) = notify {
+            notify()
+        }
+    }
+}
 
 pub(crate) struct RelayTask {
     pub client: crate::relay_client::Client<crate::relay_client::FileCounters>,
@@ -232,10 +265,12 @@ impl RelayTask {
         host: String,
         credential: [u8; 32],
         counters: std::path::PathBuf,
+        wake: MobileWake,
     ) -> io::Result<Self> {
         use crate::relay_client::{encode, Client, FileCounters};
         use std::sync::mpsc;
-        let client = Client::new(origin.clone(), host.clone(), FileCounters(counters));
+        let mut client = Client::new(origin.clone(), host.clone(), FileCounters(counters));
+        client.wake = wake.clone();
         let mut auth = client.auth(&encode(&credential));
         if let Json::Array(fields) = &mut auth {
             fields.push(Json::from("echo-v1"));
@@ -249,7 +284,7 @@ impl RelayTask {
             .name("nx-relay-wss".into())
             .spawn(move || {
                 let _guard = WorkerAlive(worker_alive.clone());
-                let _ = run_worker(&endpoint, &auth, &worker_alive, inbound, outbound);
+                let _ = run_worker(&endpoint, &auth, &worker_alive, inbound, outbound, wake);
             })?;
         Ok(Self {
             client,
@@ -334,12 +369,16 @@ impl RelayTask {
                 return false;
             }
         }
-        let Ok(bytes) = crate::relay_client::entropy::<16>() else { return false };
+        let Ok(bytes) = crate::relay_client::entropy::<16>() else {
+            return false;
+        };
         let nonce = crate::relay_client::encode(&bytes);
         if self.health.pending.len() >= 16 {
             self.health.pending.pop_front();
         }
-        self.health.pending.push_back((nonce.clone(), std::time::Instant::now()));
+        self.health
+            .pending
+            .push_back((nonce.clone(), std::time::Instant::now()));
         self.send(Json::Array(vec![Json::from("echo"), Json::from(nonce)]))
     }
 
@@ -352,7 +391,8 @@ impl RelayTask {
         }
         if op == Some("bound") {
             if let Some(started) = self.health.started.take() {
-                self.health.record("rebound", started.elapsed().as_millis() as u64);
+                self.health
+                    .record("rebound", started.elapsed().as_millis() as u64);
             }
         }
         let echo = op == Some("echoed");
@@ -365,8 +405,11 @@ impl RelayTask {
                 self.health.missed = 0;
                 self.health.last_echo = Some(std::time::Instant::now());
             }
-        } else if op == Some("bound") && !self.health.echo
-            && value.is_some() && value == self.health.expected.as_deref() {
+        } else if op == Some("bound")
+            && !self.health.echo
+            && value.is_some()
+            && value == self.health.expected.as_deref()
+        {
             self.health.expected = None;
             self.health.missed = 0;
             self.health.last_echo = Some(std::time::Instant::now());
@@ -522,6 +565,7 @@ fn run_worker(
     alive: &Arc<ChannelLease>,
     inbound: std::sync::mpsc::SyncSender<Json>,
     outbound: std::sync::mpsc::Receiver<Outbound>,
+    wake: MobileWake,
 ) -> io::Result<()> {
     let mut wire = Wss::connect(origin)?;
     wire.send(auth)?;
@@ -535,6 +579,7 @@ fn run_worker(
         |record| socket.send_binary(&record.to_bytes().map_err(io::Error::other)?),
         || receive_record(socket, pending),
         || socket.shutdown(),
+        wake,
     )
 }
 
@@ -546,6 +591,7 @@ fn run_control(
     send: impl FnMut(&Json) -> io::Result<()> + Send,
     mut recv: impl FnMut() -> io::Result<Option<Json>>,
     shutdown: impl FnOnce() + Send,
+    wake: MobileWake,
 ) -> io::Result<()> {
     let frame_channels = Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
@@ -558,7 +604,7 @@ fn run_control(
                 shutdown();
                 result
             })?;
-        let result = read_inbound(alive, inbound, frames, &mut recv);
+        let result = read_inbound(alive, inbound, frames, &mut recv, wake);
         alive.revoke();
         let write_result = writer
             .join()
@@ -574,6 +620,7 @@ fn read_inbound(
     inbound: &mpsc::SyncSender<Json>,
     frame_channels: &FrameChannels,
     mut recv: impl FnMut() -> io::Result<Option<Json>>,
+    wake: MobileWake,
 ) -> io::Result<()> {
     while alive.live() {
         match recv() {
@@ -582,6 +629,7 @@ fn read_inbound(
                 if !enqueue_inbound(inbound, record, || alive.live()) {
                     break;
                 }
+                wake.notify();
             }
             Ok(None) => break,
             Err(error) if error.raw_os_error() == Some(12002) => (),
@@ -1244,13 +1292,17 @@ mod tests {
         for (path, flags) in [("/_relay/host", 0), ("/_relay/frames", media_socket::ASYNC)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
-            let route = Route::test_proxy(&format!("socks5h://{}", unavailable.local_addr().unwrap()));
+            let route =
+                Route::test_proxy(&format!("socks5h://{}", unavailable.local_addr().unwrap()));
             drop(unavailable);
             let port = listener.local_addr().unwrap().port();
             assert!(websocket_request_on(route, "127.0.0.1", port, path, flags, 0).is_err());
             assert_eq!(proxy::take_mode(), Some(proxy::Mode::Env));
             listener.set_nonblocking(true).unwrap();
-            assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
         }
     }
 
@@ -1302,10 +1354,7 @@ mod tests {
                     closed.send(()).unwrap();
                     peer.join().unwrap();
                     assert!(result.is_err());
-                    assert_eq!(
-                        proxy::take_mode(),
-                        Some(proxy::Mode::Env)
-                    );
+                    assert_eq!(proxy::take_mode(), Some(proxy::Mode::Env));
                 });
             }
         }
@@ -1402,6 +1451,7 @@ mod tests {
                     Ok(None)
                 },
                 || shutdown.send(()).unwrap(),
+                MobileWake::default(),
             )
         });
         let immediate = Duration::from_secs(1);
@@ -1472,10 +1522,18 @@ fn route_probe_is_single_shot_and_does_not_extend_slots() {
         link.health.record("host_reply", 1);
     }
     let events = LINK_EVENTS.lock().unwrap();
-    assert_eq!(events.iter().filter(|event| event.generation == link.health.generation).count(), 202);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.generation == link.health.generation)
+            .count(),
+        202
+    );
     drop(events);
     link.health.echo = true;
-    link.health.pending.push_back(("current".into(), std::time::Instant::now()));
+    link.health
+        .pending
+        .push_back(("current".into(), std::time::Instant::now()));
     link.health.missed = 2;
     assert!(link.heartbeat_reply(Some("echoed"), Some("old")));
     assert!(!link.heartbeat_reply(Some("bound"), Some("current")));
@@ -1487,13 +1545,18 @@ fn route_probe_is_single_shot_and_does_not_extend_slots() {
 #[test]
 fn delayed_echo_survives_newer_probe_but_replay_does_not() {
     let (mut link, _, receive) = RelayTask::test_link("fixture", "host");
-    link.client.ready(&Json::Array(vec![Json::from("ready"), Json::from(crate::relay_client::encode(&[0;16]))])).unwrap();
+    link.client
+        .ready(&Json::Array(vec![
+            Json::from("ready"),
+            Json::from(crate::relay_client::encode(&[0; 16])),
+        ]))
+        .unwrap();
     link.heartbeat_reply(Some("echo-v1"), None);
-    let mobile = crate::mobile_http::Mobile::new([0;32]);
+    let mobile = crate::mobile_http::Mobile::new([0; 32]);
     let mut old = None::<String>;
     for i in 0..7 {
         link.health.last_probe = None;
-        assert!(link.heartbeat(&mobile, 100+i*2));
+        assert!(link.heartbeat(&mobile, 100 + i * 2));
         let probe = receive(Duration::from_millis(100)).0;
         if let Some(nonce) = old {
             link.heartbeat_reply(Some("echoed"), Some(&nonce));
@@ -1506,6 +1569,6 @@ fn delayed_echo_survives_newer_probe_but_replay_does_not() {
     }
     for i in 1..=3 {
         link.health.last_probe = None;
-        assert_eq!(link.heartbeat(&mobile, 120+i*2), i < 3);
+        assert_eq!(link.heartbeat(&mobile, 120 + i * 2), i < 3);
     }
 }

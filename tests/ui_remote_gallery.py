@@ -19,34 +19,12 @@ def screen(page, folder, name, theme):
 def resume_states(browser):
     ctx,page,errors=setup(browser,'light')
     try:
-        page.evaluate("""async build=>{
-          const {render}=await import('/assets/'+build+'/control.js?v='+build);
-          window.testSummary=state=>{
-            render(state,false,()=>{},()=>{});
-            const detail=document.querySelector('#panel details[data-section=resume]');
-            detail.open=true;
-            return detail.querySelector('.relay-body').textContent;
-          };
-        }""",BUILD)
-        outcomes=[
-            ('unresolved','待核实','待核实'),('skipped','已跳过','跳过'),
-            ('superseded','已被新输入取代','被取代'),('delegated','已交由 Orca 接力','已委派'),
-            ('done','已完成','完成'),('failed','接续失败','失败'),
-            ('blocked','未发送','未发送'),('waiting','等待账号','等待'),
-        ]
-        def show(latest):
-            return page.evaluate('testSummary',dict(CATALOG['status'],resume=dict(enabled=True,latest=latest)))
-        assert '暂无接续记录' in show(None)
-        for key,label,count in outcomes:
-            value=show(dict(label=label,note='private',**{key:2}))
-            assert label in value and count+' 2' in value and 'private' not in value,(key,value)
-            assert ('已完成' in value)==(key=='done'),value
-        mixed={key:n for n,(key,_,_) in enumerate(outcomes,1)}
-        value=show(dict(label='正在接续',**mixed))
-        for key,_,count in outcomes:
-            assert count+' '+str(mixed[key]) in value,value
+        for latest in [None,dict(label='正在接续',waiting=2),dict(label='已完成',done=2)]:
+            status=dict(CATALOG['status'],resume=dict(enabled=True,latest=latest),desktopControls=dict(autoRelay=True))
+            page.evaluate('deliver',dict(CATALOG,status=status))
+            expect(page.locator('#panel [data-section=resume]')).to_have_count(0)
+            expect(page.locator('#settingsResume,#settingsAutoRelay')).to_have_count(2)
         assert not errors,errors
-        print('Resume summary: empty, 8 individual outcomes and mixed counts passed')
     finally:
         ctx.close()
 
@@ -65,13 +43,14 @@ def gallery(browser, folder, theme):
     try:
         page.evaluate("""mode=>{
           window.weatherPoints=[];
-          const ctx=CanvasRenderingContext2D.prototype,key=mode==='snow'?'arc':'moveTo',orig=ctx[key];
-          ctx[key]=function(x,y,...rest){
+          const ctx=CanvasRenderingContext2D.prototype,key=mode==='snow'?'arc':'drawImage',orig=ctx[key];
+          ctx[key]=function(...args){
             if(this.canvas.id==='seamScenery'&&weatherPoints.length<40000){
+              const [x,y]=key==='arc'?args:args.slice(1);
               const p=new DOMPoint(x,y).matrixTransform(this.getTransform());
               weatherPoints.push([p.x*this.canvas.clientWidth/this.canvas.width,p.y*this.canvas.clientHeight/this.canvas.height]);
             }
-            return orig.call(this,x,y,...rest)
+            return orig.apply(this,args)
           }
         }""",mode)
         page.locator('#homeSettings').tap()
@@ -122,9 +101,9 @@ def gallery(browser, folder, theme):
         screen(page,folder,'01-normal',theme)
         page.locator('#seamKeys').tap()
         expect(page.locator('#quickBar')).to_be_visible()
-        assert page.locator('#quickBar').evaluate('e=>e.scrollWidth>e.clientWidth&&e.offsetHeight<=40')
+        assert page.locator('#quickBar').evaluate('e=>e.scrollWidth>e.clientWidth&&e.offsetHeight===54')
         page.wait_for_timeout(380)
-        insets=page.evaluate("""()=>{
+        insets=page.evaluate("""async()=>{
           const inset=key=>{
             const range=document.createRange();
             range.selectNodeContents(key);
@@ -132,15 +111,21 @@ def gallery(browser, folder, theme):
             return [text.left-box.left,box.right-text.right];
           };
           const esc=document.querySelector('#keys .quick-cap');
-          return [inset(selectAll),inset(esc),quickBar.getBoundingClientRect().right-esc.getBoundingClientRect().right];
+          const padding=[inset(selectAll),inset(esc)];
+          const start=quickBar.scrollLeft;
+          esc.scrollIntoView({inline:'center',block:'nearest',behavior:'instant'});
+          await new Promise(requestAnimationFrame);
+          const rail=quickBar.getBoundingClientRect(),cap=esc.getBoundingClientRect();
+          quickBar.scrollLeft=start;
+          return [...padding, Math.min(rail.right-cap.right,cap.left-rail.left)];
         }""")
         gap=page.evaluate("""()=>{
           const center=el=>{const r=el.getBoundingClientRect();return r.top+r.height/2};
-          return [center(seamKeys)-center(seamMouth),center(seamFiles)-center(seamMouth),
-                  quickBar.getBoundingClientRect().top-seamKeys.getBoundingClientRect().bottom];
+          return [center(seamKeys)-center(quickBar),center(seamFiles)-center(quickBar),
+                  seamKeys.getBoundingClientRect().left-quickBar.getBoundingClientRect().right];
         }""")
         print(theme,'tool offsets and shortcut clearance',gap)
-        assert all(18<=v<=22 for v in gap[:2]) and 6<=gap[2]<=12,gap
+        assert all(abs(v)<.5 for v in gap[:2]) and abs(gap[2]-4)<.5,gap
         assert page.locator('#keys .quick-cap').first.evaluate("""key=>{
           const s=getComputedStyle(key,'::before'),ratio=parseFloat(s.borderRadius)/parseFloat(s.height);
           return ratio>=.28&&ratio<=.32;
@@ -154,7 +139,7 @@ def gallery(browser, folder, theme):
         expect(page.locator('#full,#privacyMode,#privacyCurtain')).to_have_count(0)
         expect(page.locator('#accountBadge')).to_have_text('日常工作')
         expect(page.locator('#routeBadge')).to_have_text('局域网')
-        expect(page.locator('#overlaySheet .settings-list > .settings-row')).to_have_count(5)
+        expect(page.locator('#overlaySheet .settings-list > .settings-row')).to_have_count(6)
         screen(page,folder,'05-settings',theme)
 
         def check_options(selector,labels):
@@ -162,7 +147,7 @@ def gallery(browser, folder, theme):
             rows=options.get_by_role('switch')
             expect(rows).to_have_text(labels)
             expect(options.locator('.target-sub,.settings-value')).to_have_count(0)
-            assert rows.evaluate_all("""a=>a.every(r=>r.offsetHeight===48)&&new Set(a.map(r=>
+            assert rows.evaluate_all("""a=>a.every(r=>r.offsetHeight===(r.closest('#panel')?54:48))&&new Set(a.map(r=>
               r.querySelector('.settings-switch').getBoundingClientRect().right)).size===1""")
             for n in range(len(labels)):
                 row=rows.nth(n)
@@ -183,12 +168,12 @@ def gallery(browser, folder, theme):
         groups=page.locator('#panel > .account-group')
         expect(groups).to_have_count(2)
         assert groups.evaluate_all('nodes=>nodes.every(e=>getComputedStyle(e).borderLeftWidth==="0px")')
-        assert page.locator('#panel summary').evaluate_all('nodes=>nodes.every(e=>+getComputedStyle(e).fontWeight<=500)')
+        assert page.locator('#panel summary').evaluate_all('nodes=>nodes.every(e=>+getComputedStyle(e).fontWeight===530)')
         assert page.locator('#panel').evaluate("""panel=>[...panel.querySelectorAll(
           '.acct-title,.relay-next,[data-section=accounts],#settingsAutoRelay,#settingsResume,[data-section=resume]'
         )].map(e=>e.id||e.dataset.section||e.className)""")==[
-            'acct-title','pool-item relay-next','accounts','settingsAutoRelay','settingsResume','resume']
-        expect(page.locator('#panel .account-group > details > summary')).to_have_text(['更多账号（1）','接续记录'])
+            'acct-title','pool-item relay-next','accounts','settingsAutoRelay','settingsResume']
+        expect(page.locator('#panel .account-group > details > summary')).to_have_text(['更多账号（1）'])
         expect(page.locator('#panel details[open],#accountSheet #scan,#accountSheet #permission')).to_have_count(0)
         screen(page,folder,'06-accounts',theme)
         more=page.locator('#panel [data-section=accounts]')
@@ -197,9 +182,7 @@ def gallery(browser, folder, theme):
         expect(more.locator('.confirm-bar')).to_contain_text('备用账号')
         more.locator('.btn-cfm-cancel').tap()
         more.locator('summary').tap()
-        page.locator('#panel [data-section=resume] summary').tap()
-        expect(page.locator('#panel [data-section=resume] .relay-body')).to_be_visible()
-        expect(page.locator('#panel [data-section=resume]')).to_contain_text('完成 2')
+        expect(page.locator('#panel [data-section=resume]')).to_have_count(0)
         check_options('#panel .relay-options',['自动接力','任务接续'])
         page.locator('#accountSheet [data-back]').tap()
         page.wait_for_timeout(420)
@@ -294,7 +277,7 @@ def gallery(browser, folder, theme):
           const ring=card.querySelector('.cancel-upload svg:last-child'),remove=card.querySelector('.remove-receipt .ico');
           const icon=thumb.querySelector('.ico'),name=thumb.querySelector('span'),photo=thumb.querySelector('canvas');
           const rect=remove?.getBoundingClientRect(),label=name.getBoundingClientRect();
-          return {size:[r.width,r.height,parseFloat(getComputedStyle(thumb).borderRadius)],
+          return {size:[+r.width.toFixed(3),+r.height.toFixed(3),parseFloat(getComputedStyle(thumb).borderRadius)],
             photo:photo&&getComputedStyle(photo).objectFit==='cover'&&center(photo)<.1&&
               photo.clientHeight===56&&photo.clientWidth===56&&photo.width===photo.height,
             ready:!!remove&&!ring&&rect.top>=r.top&&rect.right<=r.right&&rect.left>=r.right-18&&
@@ -314,7 +297,11 @@ def gallery(browser, folder, theme):
         page.locator('#files').tap()
         page.wait_for_timeout(500)
         expect(page.locator('#transferList .cancel-upload')).to_have_count(2)
-        assert page.locator('#transferList .thumb').evaluate_all("""a=>a.length===4&&a.every(e=>
+        # Completed rows use the compact delete action. Only active transfers
+        # retain a visible thumbnail and progress ring.
+        completed=page.locator('#transferList .file-entry:has(button[aria-label^="删除"]) .thumb')
+        assert completed.evaluate_all("a=>a.length===2&&a.every(e=>getComputedStyle(e).display==='none')")
+        assert page.locator('#transferList .thumb:visible').evaluate_all("""a=>a.length===2&&a.every(e=>
           e.clientWidth===40&&e.clientHeight===40&&getComputedStyle(e).borderRadius==='10px'&&
           (e.firstChild.tagName!=='CANVAS'||getComputedStyle(e.firstChild).objectFit==='cover'))""")
         assert page.evaluate("""async build=>{
@@ -329,9 +316,11 @@ def gallery(browser, folder, theme):
           });
           return new Set(types.map(e=>e.innerHTML)).size===7 && new Set(tones).size===7 &&
             fileIcon('x.XLSX').dataset.kind==='table' && fileIcon('x.doc').dataset.kind==='document' &&
-            fileIcon('x.7z').dataset.kind==='archive' && ['#attachments','#transferList'].every(sel=>
-              [...document.querySelectorAll(sel+' .thumb > .ico')].every((e,i)=>
-                e.innerHTML===types[sel==='#attachments'?i+1:i].innerHTML&&getComputedStyle(e).color===tones[sel==='#attachments'?i+1:i]));
+            fileIcon('x.7z').dataset.kind==='archive' && ['#attachments','#transferList'].every(sel=>{
+              const icons=[...document.querySelectorAll(sel+' .thumb > .ico')];
+              return icons.length===2&&icons.every((e,i)=>
+                e.innerHTML===types[i].innerHTML&&getComputedStyle(e).color===tones[i]);
+            });
         }""",BUILD)
         screen(page,folder,'08-attachment-list',theme)
         page.locator('#transferList .cancel-upload').first.tap()
@@ -347,6 +336,11 @@ def gallery(browser, folder, theme):
         expect(rings).to_have_count(0)
         held[0].abort()
         held[1].fulfill(json=dict(ok=True,name='湖畔.jpg',reference=r'D:\Inbox\湖畔.jpg'),headers={'X-NX':'2'})
+        # Cancelling in-flight uploads leaves the two completed receipts intact.
+        receipts=page.locator('#attachments .complete .remove-receipt')
+        expect(receipts).to_have_count(2)
+        receipts.last.tap()
+        receipts.first.tap()
         expect(page.locator('#attachments .attachment')).to_have_count(0)
         expect(page.locator('#transferList .file-entry')).to_have_count(2)
         expect(field).to_have_value(DRAFT)
@@ -381,7 +375,7 @@ def peel(browser,folder):
           const animate=Element.prototype.animate;
           Element.prototype.animate=function(...args){
             const a=animate.apply(this,args);
-            if(this===island){
+            if(this===islandShape){
               a.pause();framesToSample.push(a);
             }
             return a;

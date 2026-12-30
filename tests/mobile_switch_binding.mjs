@@ -22,7 +22,7 @@ function fixture(){
       continuity=false,viewOnly=false,resumePending=false,abandonedMediaEpoch=0,lastSelection,
       pendingVisibility,hostInputReady=true,inputReason='',retryInputAt=0,hostLocked=false,localTakeover=false,targetBlocked,exit,retiring=false,
       staleRebindUsed=false,focusRebindUsed=false;
-    let proofExpired=false,viewportKey,viewportTimer,hostInstance,sessionRev,statusSeq=-1,sceneRev,
+    let proofExpired=false,viewportKey,viewportTimer,hostInstance,sessionRev,selectionRevision,statusSeq=-1,sceneRev,
       wirePaused,hostPaused,leaseClaim,activeClaim;
     const scope=()=>({windowId:active,media_epoch:mediaEpoch,generation:captureEpoch});
     function retireMedia(){frames=selection=null;resetBinding()}
@@ -73,7 +73,22 @@ function fixture(){
   });
 }
 
-test('the selected window receives one explicit activation on its fresh capture only',()=>{
+test('selection requests foreground immediately, then only claims passively after paint',()=>{
+  const f=fixture();
+  f.select('b');
+  assert.equal(f.sent[0].type,'selectTarget');
+  assert.equal(f.sent[0].activate,true);
+  f.reply({...f.sent[0],type:'targetSelected',epoch:12,activationHandled:true,targetRev:7});
+  assert.equal(f.sent.length,1);
+  f.paint();
+  assert.equal(f.sent[1].type,'acquire');
+  assert.equal(f.sent[1].automatic,true);
+  assert.equal(f.sent[1].activate,undefined);
+  f.select('c');
+  assert.equal(f.sent.at(-1).targetRev,7);
+});
+
+test('a legacy host still receives one explicit activation on its fresh capture only',()=>{
   const f=fixture();
   f.select('b');
   f.paint();

@@ -451,6 +451,8 @@ use std::time::{Duration, Instant};
 /// Only owned messages cross the STA boundary. The service and all of its
 /// non-Send ports are constructed and shut down on the same worker.
 enum Command {
+    #[cfg(windows)]
+    MobileReady(Arc<std::sync::atomic::AtomicBool>),
     #[cfg(all(test, windows))]
     SlowSwitch(mpsc::Sender<()>),
     #[cfg(windows)]
@@ -605,6 +607,11 @@ fn business_loop(
                     .acquire(crate::panel_focus::BlurReason::Switch);
                 started.send(()).unwrap();
                 std::thread::sleep(Duration::from_secs(5));
+            }
+            #[cfg(windows)]
+            Ok(Command::MobileReady(pending)) => {
+                pending.store(false, Ordering::Release);
+                bridge.service_mut().poll_mobile();
             }
             #[cfg(windows)]
             Ok(Command::Ready) => bridge.service().register_installation(),
@@ -920,6 +927,8 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             let sender = Events(tx, shared.clone());
             let generation = self.generation;
             shared.generation.store(generation, Ordering::Release);
+            #[cfg(windows)]
+            let wake = commands.clone();
             let worker = std::thread::Builder::new()
                 .name("nx-service".into())
                 .spawn_scoped(scope, move || {
@@ -930,6 +939,15 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                             return (false, None);
                         }
                     };
+                    #[cfg(windows)]
+                    {
+                        let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        service.mobile_wake.set(move || {
+                            if !pending.swap(true, Ordering::AcqRel) {
+                                let _ = wake.send(Command::MobileReady(pending.clone()));
+                            }
+                        });
+                    }
                     let mut bridge = Bridge::new(service);
                     while bridge.navigation_generation() != generation {
                         bridge.begin_navigation();

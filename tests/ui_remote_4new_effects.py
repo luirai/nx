@@ -42,9 +42,9 @@ def measure(browser):
                   let leaks=0,diff=0,upper=0,lower=0;
                   for(const g of [normal,overlap,reveal]){
                     sky.setWorld(g,mode);
-                    sky.render(2,0,true);
+                    sky.render(2,0);
                     const a=pixels();
-                    sky.render(25,0,true);
+                    sky.render(25,0);
                     const b=pixels();
                     for(let i=0;i<a.length;i++)if(a[i]!==b[i])diff++;
                     sky.render(5.75);
@@ -65,7 +65,7 @@ def measure(browser):
                   return {leaks,diff,upper,lower,p95:+times.sort((a,b)=>a-b)[113].toFixed(3)};
                 }""", [BUILD, mode])
                 print(width, mode, result, flush=True)
-                assert result['leaks'] == result['diff'] == 0, result
+                assert result['leaks'] == 0 and result['diff'] > 0, result
                 assert min(result['upper'], result['lower']) > 0, result
                 timings[width, mode] = result['p95']
         assert max(timings.values()) < 2.5, timings
@@ -127,7 +127,7 @@ def captures(browser):
                     page.mouse.up()
                     page.wait_for_timeout(550)
                 page.emulate_media(reduced_motion='reduce')
-                page.wait_for_function('()=>seamScenery.hidden && !seamScenery.width')
+                page.wait_for_function('()=>!seamScenery.hidden && seamScenery.width>0')
             assert not errors, errors
         finally:
             context.close()
