@@ -1797,9 +1797,39 @@ pub(crate) fn recover_switch(
                     && credential_identity(&snapshot).is_ok_and(|target| target == identity)
             });
     if !origin_verified && !target_verified {
+        // Project restores never publish auth. Older journals contain only
+        // the original credential and the two workspace digests.
+        let projects_only = !pending
+            && !legacy_committed
+            && live.is_some()
+            && hash("origin_auth") == Some(live_hash)
+            && hash("workspace_before").is_some()
+            && hash("workspace_after").is_some()
+            && workspace_matches("workspace_after")
+            && matches!(
+                journal.stage.as_str(),
+                "workspace_backed_up"
+                    | "workspace_replaced"
+                    | "desktop_restart"
+                    | "recovery_needed"
+            )
+            && journal.hashes.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "origin_auth"
+                        | "workspace_before"
+                        | "workspace_after"
+                        | "workspace_times"
+                        | "projects_only"
+                )
+            })
+            && hash("projects_only").map_or(journal.hashes.len() == 3, |v| {
+                v == raw_digest(b"restore-projects")
+            });
         if legacy_committed
             || pending && !pending_rollback
             || !pending
+                && !projects_only
                 && (hash("replacement") != Some(live_hash)
                     || !matches!(
                         journal.stage.as_str(),
@@ -1815,7 +1845,9 @@ pub(crate) fn recover_switch(
             return Err(cannot_confirm());
         }
         let owner = AccountSwitch::new(store, process, clock, io);
-        let original = if hash("origin_auth") == Some("missing") {
+        let original = if projects_only {
+            live.clone()
+        } else if hash("origin_auth") == Some("missing") {
             None
         } else {
             let id = hash("backup_id")
@@ -1883,12 +1915,14 @@ pub(crate) fn recover_switch(
                 return Err(cannot_confirm());
             }
             owner.verify_writers_stopped(running)?;
-            io.restore_live(
-                store,
-                original.as_deref(),
-                live.as_deref(),
-                journal.times("live_times"),
-            )?;
+            if !projects_only {
+                io.restore_live(
+                    store,
+                    original.as_deref(),
+                    live.as_deref(),
+                    journal.times("live_times"),
+                )?;
+            }
             let restored = match io.read_raw(store.auth_path())? {
                 FileRead::Present(raw) => Some(raw),
                 FileRead::Missing => None,
@@ -2601,6 +2635,10 @@ impl<'a> SwitchTxn<'a> {
         }
         if let Some((before, after)) = &restore {
             self.workspace_times = host.io.file_times(self.workspace).ok();
+            self.journal
+                .set_hash("projects_only", Some(b"restore-projects"));
+            self.journal
+                .save_times("workspace_times", self.workspace_times);
             self.workspace_backup = Some(self.check_backup_path()?);
             self.workspace_hashes(before, after);
         }
@@ -3530,7 +3568,6 @@ impl<'a> SwitchTxn<'a> {
             failed,
         )
         .is_err()
-            && replace_credential
         {
             failure.recovery_needed = true;
             failure.rollback_complete = false;

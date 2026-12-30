@@ -605,7 +605,11 @@ impl SwitchIo for HookIo {
     ) -> Result<(), PublishError> {
         self.run("workspace_replace", || {
             self.inner
-                .replace_workspace(store, path, new_bytes, expected, before_publish)
+                .replace_workspace(store, path, new_bytes, expected, before_publish)?;
+            if self.fail_journal_stage.borrow().as_deref() == Some("crash:after_workspace_write") {
+                panic!("power interruption before journal update");
+            }
+            Ok(())
         })
     }
 
@@ -1572,6 +1576,69 @@ fn projects_only_late_failure_unwinds_workspace_and_desktop_without_auth() {
     assert!(failure.recovery_file.is_none());
     assert!(continuation_switches(&fixture.store).is_empty());
     fixture.assert_original_intact();
+}
+
+#[test]
+fn restore_projects_crash_recovers_workspace_only() {
+    for stage in [
+        "after_workspace_write",
+        "workspace_replaced",
+        "desktop_restart",
+    ] {
+        let f = build_fixture(stage, true, false);
+        let io = HookIo::new();
+        io.fail_journal_stage(&format!("crash:{stage}"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            restore_projects(
+                &f.store,
+                &FakeProcess::new(true),
+                &FakeClock::new(1_736_000_000),
+                &io,
+            )
+        }))
+        .is_err());
+        assert_ne!(
+            fs::read(f.workspace_path()).unwrap(),
+            *f.workspace_raw.as_ref().unwrap()
+        );
+        assert!(journal_requires_recovery(&f.store).unwrap());
+        let mut service = Service::with_ports(Ports {
+            process: Box::new(FakeProcess::new(stage == "desktop_restart")),
+            ..Ports::headless()
+        })
+        .with_store(f.store.clone());
+        for _ in 0..2 {
+            assert_eq!(
+                service
+                    .dispatch("recover_switch", &[])
+                    .unwrap()
+                    .bool_at("ok"),
+                Some(true)
+            );
+            f.assert_original_intact();
+            assert!(!journal_requires_recovery(&f.store).unwrap());
+            assert!(continuation_switches(&f.store).is_empty());
+        }
+    }
+}
+
+#[test]
+fn restore_projects_propagates_rollback_journal_failure() {
+    let f = build_fixture("projects-journal-failure", true, false);
+    let io = HookIo::new();
+    io.fail_after("workspace_replace");
+    io.fail_journal_stage("rolled_back");
+    let error = restore_projects(
+        &f.store,
+        &FakeProcess::new(true),
+        &FakeClock::new(1_736_000_000),
+        &io,
+    )
+    .unwrap_err();
+    assert!(error.recovery_needed);
+    assert!(!error.rollback_complete);
+    assert!(journal_requires_recovery(&f.store).unwrap());
+    f.assert_original_intact();
 }
 
 #[test]

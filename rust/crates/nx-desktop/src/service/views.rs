@@ -258,8 +258,7 @@ impl<'a> AccountView<'a> {
         if pending {
             row.set("quota_pending", true.into());
         }
-        // Keep the desktop's original scalar types (including null) and nested
-        // quota documents. Only typed window values can cross the mobile boundary.
+        // Preserve explicit nulls and scalar types, including textual balances.
 
         const QUOTA: &str = "ok err error_code plan windows credits credit_info credits_declared allowed limit_reached
             reject_reason banked_resets bucket other_buckets fetched_at attempted_at quota_sent_at paused locked
@@ -269,7 +268,25 @@ impl<'a> AccountView<'a> {
                 continue;
             };
             let public = match key {
-                "windows" | "credit_info" | "banked_resets" => Some(value.clone()),
+                "windows" | "credit_info" | "banked_resets" if value.is_null() => Some(Json::Null),
+                "windows" => Some(array(value, |w| {
+                    fields(w, "label duration_mins used resets_at", &[])
+                })),
+                "credit_info" => fields(value, "status balance", &[]),
+                "banked_resets" => fields(
+                    value,
+                    "available_count",
+                    &[("items", |items| {
+                        if items.is_null() {
+                            return Some(Json::Null);
+                        }
+                        items.as_array()?;
+                        Some(array(items, |item| {
+                            fields(item,
+                        "id title description reset_type status granted_at expires_at expires_known", &[])
+                        }))
+                    })],
+                ),
                 "other_buckets" => scalar(value).or_else(|| strings(value)),
                 _ => scalar(value),
             };
@@ -279,6 +296,33 @@ impl<'a> AccountView<'a> {
         }
         row
     }
+}
+
+#[test]
+fn nested_quota_fields_are_projected_at_every_level() {
+    let window = view! {label:"5h", duration_mins:300, used:23, resets_at:1900000000};
+    let credit = view! {status:"available", balance:"12.50"};
+    let item = view! {id:"abc", title:"Reset", description:"Quota", reset_type:"codexRateLimits",
+    status:"available", granted_at:1700000000, expires_at:Json::Null, expires_known:false};
+    let bank = view! {available_count:1, items:vec![item.clone()]};
+    let mut dirty_window = window.clone();
+    dirty_window.set("token", "private".into());
+    let mut dirty_credit = credit.clone();
+    dirty_credit.set("cookie", "private".into());
+    let mut dirty_item = item.clone();
+    dirty_item.set("unknown", "private".into());
+    let dirty_bank = view! {available_count:1, items:vec![dirty_item], refresh_token:"private"};
+    let source =
+        view! {windows:vec![dirty_window], credit_info:dirty_credit, banked_resets:dirty_bank};
+    let row = AccountView::new("test", &source).desktop(false);
+    assert_eq!(row.get("windows"), Some(&Json::Array(vec![window])));
+    assert_eq!(row.get("credit_info"), Some(&credit));
+    assert_eq!(row.get("banked_resets"), Some(&bank));
+    let source =
+        view! {credit_info:Json::Null, banked_resets:view!{available_count:0, items:Json::Null}};
+    let row = AccountView::new("test", &source).desktop(false);
+    assert_eq!(row.get("credit_info"), Some(&Json::Null));
+    assert_eq!(row.get("banked_resets"), source.get("banked_resets"));
 }
 
 pub(crate) struct StatusView<'a, A = &'a [Json]> {
