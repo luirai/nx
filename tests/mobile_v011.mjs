@@ -13,12 +13,15 @@ test('desktop pause and stop guard live devices, including a connection after po
     for(const live of ['idle','connected','late']){
       for(const consent of [false,true]){
         const window={NXComponents:{}};
-        runInNewContext(read('../views/remote.js'),{window,clearTimeout,setTimeout});
+        const document={querySelector(selector){
+          assert.equal(selector,'.inline-confirm [data-action="remote-cancel"]');
+          return {focus(){prompts++}};
+        }};
+        runInNewContext(read('../views/remote.js'),{window,document,clearTimeout,setTimeout});
         const remote=window.NXRemote;
         let prompts=0,changes=0;
         const ctx={
           active:()=>true,render(){},
-          confirm:async()=>{prompts++;return consent},
           api:async(method,op,payload)=>{
             if(op===action){
               if(live!=='idle'&&!payload?.confirmedDisconnect)return {confirmDisconnect:true};
@@ -28,7 +31,13 @@ test('desktop pause and stop guard live devices, including a connection after po
           }
         };
         await remote.enter(ctx);
-        await remote.handle({dataset:{action:'remote-'+action}},ctx);
+        const click=verb=>remote.handle({dataset:{action:'remote-'+verb}},ctx,document);
+        await click(action);
+        if(live!=='idle'){
+          assert.equal(changes,0);
+          await click(consent?'disconnect':'cancel');
+          if(!consent)await click('disconnect');
+        }
         assert.equal(prompts,live==='idle'?0:1);
         assert.equal(changes,live==='idle'||consent?1:0);
       }
