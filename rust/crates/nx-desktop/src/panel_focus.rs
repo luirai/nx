@@ -22,6 +22,7 @@ struct State {
     counts: [AtomicUsize; BlurReason::Update as usize + 1],
     revision: AtomicU64,
     exiting: AtomicBool,
+    session_ended: AtomicBool,
 }
 
 /// The STA checks these counters without waiting for the service or taking a lock.
@@ -49,7 +50,18 @@ impl BlurLeases {
     // dialog, or the service sees the exit and never enters its modal loop.
     pub(crate) fn native_dialog(&self) -> Option<BlurLease> {
         let lease = self.acquire(BlurReason::NativeDialog);
-        (!self.0.exiting.load(SeqCst)).then_some(lease)
+        (!self.0.exiting.load(SeqCst) && !self.session_ended()).then_some(lease)
+    }
+
+    // Unlike a user exit, a committed session end cannot be vetoed by an
+    // existing modal lease or rolled back when that lease is released.
+    #[cfg(windows)]
+    pub(crate) fn end_session(&self) -> bool {
+        !self.0.session_ended.swap(true, SeqCst)
+    }
+
+    pub(crate) fn session_ended(&self) -> bool {
+        self.0.session_ended.load(SeqCst)
     }
 
     #[cfg(windows)]

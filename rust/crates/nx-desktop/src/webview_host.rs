@@ -593,7 +593,11 @@ fn business_loop(
         })));
     let mut deadline = Instant::now();
     let mut uninstall_check = deadline;
-    while events.1.generation.load(Ordering::Acquire) != 0 && !bridge.service().is_quitting() {
+    let leases = bridge.service().blur_leases().clone();
+    while events.1.generation.load(Ordering::Acquire) != 0
+        && !leases.session_ended()
+        && !bridge.service().is_quitting()
+    {
         if Instant::now() >= deadline {
             let service = bridge.service_mut();
             #[cfg(windows)]
@@ -627,6 +631,9 @@ fn business_loop(
                 .1
                 .connected
                 .store(service.remote_connected(), Ordering::Release);
+            if leases.session_ended() {
+                break;
+            }
             service.deliver_notice(|message| events.notify(message));
             deadline = Instant::now() + Duration::from_millis(12);
             if service.is_quitting() {
@@ -634,6 +641,7 @@ fn business_loop(
             }
         }
         match commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            _ if leases.session_ended() => break,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break,
             #[cfg(all(test, windows))]
@@ -977,6 +985,8 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 }
             }
             let stop = Stop(shared.clone());
+            #[cfg(windows)]
+            let (cleaned, cleanup) = mpsc::channel();
             let sender = Events(tx, shared.clone());
             let generation = self.generation;
             shared.generation.store(generation, Ordering::Release);
@@ -998,13 +1008,18 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                         bridge.service().blur_leases().clone(),
                         bridge.service().setup_data(),
                     )));
-                    business_loop(bridge, rx, sender)
+                    let result = business_loop(bridge, rx, sender);
+                    #[cfg(windows)]
+                    let _ = cleaned.send(());
+                    result
                 })
                 .map_err(|e| WebViewError::new("activation_failed", e.to_string()))?;
             let (leases, setup) = startup
                 .recv()
                 .map_err(|_| WebViewError::new("activation_failed", "service stopped"))?
                 .map_err(|e| WebViewError::new("activation_failed", e))?;
+            #[cfg(windows)]
+            let _cleanup = window::watch_cleanup(cleanup);
             self.bridge.take();
             if initial.is_some() {
                 self.host.activate(leases);
@@ -1937,6 +1952,15 @@ fn private_health_fixture(with_tray: bool) {
             with_tray
         );
         assert!(runtime.host.healthy_panel(Some("old")).is_none());
+    }
+    if with_tray {
+        runtime
+            .host
+            .panel
+            .as_ref()
+            .unwrap()
+            .window
+            .verify_session_removal();
     }
     assert!(runtime.destroy().host_destroyed);
 }

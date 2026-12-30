@@ -8,6 +8,7 @@ use crate::shell::{
 use std::{
     cell::{Cell, RefCell},
     ptr::null_mut,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 #[repr(C)]
@@ -95,8 +96,44 @@ thread_local! {
  static ACTIONS: RefCell<std::collections::VecDeque<Action>> = const { RefCell::new(std::collections::VecDeque::new()) };
  static RESTART:Cell<u32>=const{Cell::new(0)};
  static PANEL_BLUR:RefCell<BlurLeases>=RefCell::new(BlurLeases::default());
+ static CLEANUP: Cell<Option<mpsc::Receiver<()>>> = const { Cell::new(None) };
  static POWER:Cell<Option<bool>>=const{Cell::new(None)};
  static PANEL_OPENED:Cell<bool>=const{Cell::new(false)};
+}
+
+const TRAY_ID: u32 = 1;
+const WM_ENDSESSION: u32 = 0x16;
+// Allow for the service's 750 ms input-release budget, never wait on join here.
+const SESSION_BUDGET: Duration = Duration::from_secs(1);
+
+pub(super) fn watch_cleanup(done: mpsc::Receiver<()>) -> impl Drop {
+    struct Watch;
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            CLEANUP.take();
+        }
+    }
+    CLEANUP.set(Some(done));
+    Watch
+}
+
+fn end_session(hwnd: Ptr) {
+    let deadline = Instant::now() + SESSION_BUDGET;
+    // Signal the service and close dialog admission even inside TrackPopupMenu.
+    if !PANEL_BLUR.with_borrow(BlurLeases::end_session) {
+        return;
+    }
+    // A nested message may interrupt a mutable Window borrow. NIM_DELETE only
+    // needs the icon key, so never borrow the live controller from the WndProc.
+    if !hwnd.is_null() {
+        TrayController::new(Win32TrayPort, hwnd as isize, TRAY_ID, "").destroy();
+        unsafe {
+            ShowWindow(hwnd, 0);
+        }
+    }
+    if let Some(done) = CLEANUP.take() {
+        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
 }
 
 pub(super) fn quota_environment() -> (Option<bool>, bool) {
@@ -108,7 +145,6 @@ enum Action {
     Open,
     Close,
     Stop,
-    EndSession,
     Readd,
     Blur(u64),
     Restyle(bool),
@@ -146,12 +182,9 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
         },
         WAKE => return 0,
         shell::WM_TRAY_SHOW => Open,
-        // Windows may cancel a pending logoff. Only a committed end bypasses
-        // normal user-exit guards and goes straight to the shutdown path.
-        0x16 => {
-            // WM_ENDSESSION
+        WM_ENDSESSION => {
             if w != 0 {
-                ACTIONS.with_borrow_mut(|q| q.push_front(EndSession));
+                end_session(h);
             }
             return 0;
         }
@@ -329,7 +362,7 @@ impl Window {
                 1,
                 null_mut(),
             );
-            let tray = TrayController::new(Win32TrayPort, hwnd as isize, 1, "nx");
+            let tray = TrayController::new(Win32TrayPort, hwnd as isize, TRAY_ID, "nx");
             PANEL_BLUR.with(|panel| *panel.borrow_mut() = blur_leases.clone());
             Ok(Self {
                 hwnd,
@@ -355,7 +388,7 @@ impl Window {
     pub fn position(&mut self) -> Bounds {
         let hwnd = self.hwnd as isize;
         if self.anchor.is_none() {
-            self.anchor = shell::win32::tray_icon_rect(hwnd, 1);
+            self.anchor = shell::win32::tray_icon_rect(hwnd, TRAY_ID);
         }
         let icon = self.anchor;
         self.dpi = shell::window_dpi(hwnd);
@@ -434,7 +467,9 @@ impl Window {
 
     pub fn show(&mut self) {
         if self.dependency_missing {
-            let _dialog = self.blur_leases.acquire(BlurReason::NativeDialog);
+            let Some(_dialog) = self.blur_leases.native_dialog() else {
+                return;
+            };
             unsafe {
                 MessageBoxW(self.hwnd, wide("无法打开 nx 面板。请重新安装完整的 nx 和 Microsoft Edge WebView2 运行时，然后重新启动 nx。").as_ptr(), wide("缺少 WebView2 组件").as_ptr(), 0x10010);
             }
@@ -466,7 +501,7 @@ impl Window {
         let Some(point) = shell::win32::cursor_pos() else {
             return Some(Open);
         };
-        let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
+        let _blur = self.blur_leases.native_dialog()?;
         // TrackPopupMenu runs a nested message loop, outside the window procedure.
         // Return a command instead of invoking the service reentrantly.
         unsafe {
@@ -500,12 +535,28 @@ impl Window {
         self.tray.notify(message, "nx")
     }
     pub fn tray_added(&self) -> bool {
-        self.tray.added()
+        !self.blur_leases.session_ended() && self.tray.added()
     }
 
     #[cfg(all(test, nx_static_webview))]
     pub(super) fn register_fixture_icon(&mut self) {
         self.tray.register();
+    }
+
+    #[cfg(all(test, nx_static_webview))]
+    pub(super) fn verify_session_removal(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        assert!(self.tray_added());
+        unsafe {
+            SendMessageW(self.hwnd, WM_ENDSESSION, 1, 0);
+        }
+        // A fresh NIM_ADD (not the modify fallback) proves this HWND/id was
+        // released synchronously, before any further pump or Window::drop.
+        let mut probe = TrayController::new(Win32TrayPort, self.hwnd as isize, TRAY_ID, "nx");
+        probe.register();
+        let added = probe.added();
+        probe.destroy();
+        assert!(added);
     }
 
     pub(super) fn activate(&mut self, leases: BlurLeases) {
@@ -516,18 +567,16 @@ impl Window {
     }
 
     pub fn update(&mut self, connected: &dyn Fn() -> bool) -> bool {
-        if !dispatch(true) {
+        if !dispatch(true) || self.blur_leases.session_ended() {
             return false;
         }
         let action = match next_action() {
-            Some(EndSession) => {
-                self.hide();
-                self.remove_tray();
-                return false;
-            }
             Some(Menu) => self.track_tray_popup(),
             other => other,
         };
+        if self.blur_leases.session_ended() {
+            return false;
+        }
         let action = action.and_then(|a| {
             guard_exit(a, &self.blur_leases).or_else(|| {
                 self.notify("请先完成当前操作或关闭对话框，再退出 nx");
@@ -536,7 +585,9 @@ impl Window {
         });
         if action == Some(Stop)
             && allow_exit(connected, || {
-                let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
+                let Some(_blur) = self.blur_leases.native_dialog() else {
+                    return false;
+                };
                 // MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND. Only IDYES exits.
                 unsafe {
                     MessageBoxW(
@@ -581,16 +632,19 @@ impl Window {
         }
         if self.focus.pending_hide().is_some_and(|p| now >= p.due_ms) {
             let observation =
-                shell::observe_tray(self.hwnd as isize, 1).unwrap_or_else(|| GuardObservation {
-                    now_ms: now,
-                    foreground_is_ours: shell::win32::foreground_window() == self.hwnd,
-                    ..Default::default()
+                shell::observe_tray(self.hwnd as isize, TRAY_ID).unwrap_or_else(|| {
+                    GuardObservation {
+                        now_ms: now,
+                        foreground_is_ours: shell::win32::foreground_window() == self.hwnd,
+                        ..Default::default()
+                    }
                 });
             if self.focus.confirm_hide(&observation) {
                 self.hide();
             }
         }
         if !cfg!(test)
+            && !self.blur_leases.session_ended()
             && (action == Some(Readd) || !self.tray.registered() && Instant::now() >= self.retry)
         {
             if action == Some(Readd) {
@@ -608,17 +662,13 @@ impl Window {
         }
         true
     }
-
-    fn remove_tray(&mut self) {
-        if self.tray.registered() {
-            self.tray.destroy();
-        }
-    }
 }
 impl Drop for Window {
     fn drop(&mut self) {
         PANEL_BLUR.with(|panel| *panel.borrow_mut() = BlurLeases::default());
-        self.remove_tray();
+        if self.tray.registered() && !self.blur_leases.session_ended() {
+            self.tray.destroy();
+        }
         unsafe {
             self.edges.clear();
             DestroyWindow(self.hwnd);
@@ -683,6 +733,58 @@ fn tray_order_and_stale_visibility() {
     assert_eq!(next_action(), Some(Open));
     assert_eq!(next_action(), Some(Menu));
     assert_eq!(next_action(), None);
+}
+
+#[test]
+fn end_session_stops_service_before_procedure_returns_without_update() {
+    use super::{business_loop, Bridge, Events, Service, Shared};
+    use std::sync::{atomic::Ordering, Arc};
+    let (tx, rx) = mpsc::channel();
+    let (init, leases) = mpsc::channel();
+    let (events, _replies) = mpsc::channel();
+    let (done, cleanup) = mpsc::channel();
+    let _watch = watch_cleanup(cleanup);
+    let (finished, observed) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let service = Service::new();
+        init.send(service.blur_leases().clone()).unwrap();
+        let shared = Arc::new(Shared::default());
+        shared.generation.store(1, Ordering::Release);
+        let (clean, _) = business_loop(Bridge::new(service), rx, Events(events, shared));
+        std::thread::sleep(Duration::from_millis(25));
+        finished.send(clean).unwrap();
+        let _ = done.send(());
+    });
+    let leases = leases.recv().unwrap();
+    PANEL_BLUR.set(leases.clone());
+    let menu = leases.native_dialog().unwrap();
+    procedure(null_mut(), WM_ENDSESSION, 0, 0);
+    assert!(!leases.session_ended());
+    assert!(leases.native_dialog().is_some());
+    let start = Instant::now();
+    procedure(null_mut(), WM_ENDSESSION, 1, 0);
+    let clean = observed.try_recv();
+    eprintln!("session cleanup in {:?}", start.elapsed());
+    drop(tx);
+    worker.join().unwrap();
+    assert_eq!(clean, Ok(true));
+    drop(menu);
+    assert!(leases.native_dialog().is_none());
+    assert_eq!(next_action(), None);
+    PANEL_BLUR.set(BlurLeases::default());
+}
+
+#[test]
+fn end_session_wait_is_bounded_with_a_blocked_worker() {
+    let (_blocked, cleanup) = mpsc::channel();
+    let _watch = watch_cleanup(cleanup);
+    let start = Instant::now();
+    procedure(null_mut(), WM_ENDSESSION, 1, 0);
+    procedure(null_mut(), WM_ENDSESSION, 1, 0);
+    let elapsed = start.elapsed();
+    eprintln!("session timeout in {elapsed:?}");
+    assert!((SESSION_BUDGET..SESSION_BUDGET + Duration::from_millis(500)).contains(&elapsed));
+    PANEL_BLUR.set(BlurLeases::default());
 }
 
 #[test]
@@ -751,12 +853,7 @@ fn slow_switch_does_not_block_tray_hwnd() {
     enqueue(Open);
     assert!(window.update(&|| false) && window.visible());
     assert!(window.generation() > generation);
-    procedure(window.hwnd, 0x16, 0, 0);
-    assert_eq!(next_action(), None);
-    enqueue(Open);
-    procedure(window.hwnd, 0x16, 1, 0);
-    assert!(!window.update(&|| panic!("session end should not prompt")));
-    assert!(!window.visible());
+    window.hide();
     drop(tx);
     assert!(worker.join().unwrap().0);
     assert!(!leases.suppressed());
