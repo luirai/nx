@@ -199,6 +199,9 @@ pub trait MediaBackend: Send + Sync {
     fn foreground_owner(&self) -> isize {
         0
     }
+    fn elevated_foreground(&self) -> bool {
+        false
+    }
     fn pin_scene(&self, _: Proof) -> bool {
         false
     }
@@ -586,6 +589,13 @@ fn wire_reason_for_client(negotiated_scene: bool, reason: &str) -> &str {
 }
 
 fn activation_failure(error: &io::Error) -> &'static str {
+    #[cfg(windows)]
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<nx_win::in_process::input::ElevatedForeground>())
+    {
+        return "elevated_window";
+    }
     match error.kind() {
         ErrorKind::WouldBlock | ErrorKind::ResourceBusy => "foreground_busy",
         ErrorKind::PermissionDenied => "foreground_locked",
@@ -596,6 +606,8 @@ fn activation_failure(error: &io::Error) -> &'static str {
 // An explicit phone gesture may raise this binding once. Only the control
 // connection can complete the claim, after a new foreground paint.
 struct Activation {
+    #[cfg(windows)]
+    raise: Option<nx_win::in_process::input::PendingRaise>,
     receipt: Json,
     deadline: u64,
     phase: ActivationPhase,
@@ -2270,6 +2282,8 @@ impl State {
             active.input_paused = Some("capture_wait");
             active.next_at = now;
             active.activation = Some(Activation {
+                #[cfg(windows)]
+                raise: None,
                 receipt,
                 phase: ActivationPhase::AwaitPaint,
                 reset_at: Some(now.saturating_add(if self.authority.negotiated {
@@ -2318,6 +2332,8 @@ impl State {
         }
         let active = self.active.as_mut().unwrap();
         active.activation = Some(Activation {
+            #[cfg(windows)]
+            raise: None,
             receipt,
             deadline: now.saturating_add(SELECT_RESTORE_GRACE_US),
             phase: ActivationPhase::Restore(previous),
@@ -2340,8 +2356,15 @@ impl State {
         }
         let visibility = self.backend.target_visibility(window);
         if now >= claim.deadline {
-            let reason = if matches!(claim.phase, ActivationPhase::AwaitFocus(_)) {
-                "activate_failed"
+            let reason = if let ActivationPhase::AwaitFocus(previous) = claim.phase {
+                if previous != 0
+                    && self.backend.foreground_owner() == previous
+                    && self.backend.elevated_foreground()
+                {
+                    "elevated_window"
+                } else {
+                    "activate_failed"
+                }
             } else if matches!(visibility, "minimized" | "hidden") {
                 visibility
             } else if self.authority.negotiated {
@@ -2376,6 +2399,35 @@ impl State {
             // One explicit request. Subsequent ticks inspect the foreground only.
             if let ActivationPhase::AwaitFocus(previous) = claim.phase {
                 let current = self.backend.foreground_owner();
+                #[cfg(windows)]
+                if let Some(task) = &claim.raise {
+                    // A new foreground HWND can be observable before the previous
+                    // owner returns from WM_ACTIVATE. Never grant while joined.
+                    if current != 0
+                        && current != previous
+                        && self.backend.target_focus(window) != Some(true)
+                    {
+                        return Ok(Some(self.reject_activation(claim.receipt, "focus_lost")));
+                    }
+                    let Some(result) = task.poll() else {
+                        self.active.as_mut().unwrap().activation = Some(claim);
+                        return Ok(None);
+                    };
+                    claim.raise = None;
+                    if let Err(error) = result {
+                        if error.kind() != ErrorKind::Interrupted {
+                            let reason = if error.kind() == ErrorKind::TimedOut
+                                && current == previous
+                                && self.backend.elevated_foreground()
+                            {
+                                "elevated_window"
+                            } else {
+                                activation_failure(&error)
+                            };
+                            return Ok(Some(self.reject_activation(claim.receipt, reason)));
+                        }
+                    }
+                }
                 if (current == 0 && previous != 0)
                     || self.backend.target_focus(window) != Some(true)
                 {
@@ -2403,8 +2455,32 @@ impl State {
                 }) {
                     if error.kind() == ErrorKind::Interrupted {
                         claim.phase = ActivationPhase::AwaitFocus(previous);
-                        // Start confirmation after the native operation returns.
-                        claim.deadline = self.now().saturating_add(600_000);
+                        // Includes process startup, any stuck WM_ACTIVATE and confirmation.
+                        // Dropping the claim also cancels its one-shot worker.
+                        claim.deadline = now.saturating_add(600_000);
+                        #[cfg(windows)]
+                        if let Some(plan) = error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<nx_win::in_process::input::RaisePlan>())
+                        {
+                            let control = self.control.as_ref().unwrap().1.clone();
+                            let frames = self.frames.as_ref().unwrap().clone();
+                            let live = move || {
+                                !control.revoking.load(Ordering::Acquire)
+                                    && !frames.revoking.load(Ordering::Acquire)
+                            };
+                            match plan.start(previous, live) {
+                                Ok(task) => claim.raise = Some(task),
+                                Err(e) => {
+                                    return Ok(Some(
+                                        self.reject_activation(
+                                            claim.receipt,
+                                            activation_failure(&e),
+                                        ),
+                                    ))
+                                }
+                            }
+                        }
                         self.record("activate", "pending", claim.receipt.int_at("claim_id"));
                         self.active.as_mut().unwrap().activation = Some(claim);
                         return Ok(None);
@@ -5786,6 +5862,9 @@ impl MediaBackend for Native {
     fn foreground_owner(&self) -> isize {
         nx_win::in_process::input::foreground_owner()
     }
+    fn elevated_foreground(&self) -> bool {
+        nx_win::in_process::input::foreground_class() == "elevated"
+    }
     fn physical_input(&self) -> bool {
         self.input_block() == Some("local_input")
     }
@@ -7262,6 +7341,7 @@ pub(crate) mod tests {
         samples: Arc<Mutex<Vec<Proof>>>,
         injections: Arc<AtomicU64>,
         foreground: Arc<AtomicU64>,
+        elevated_owner: Arc<AtomicBool>,
         busy: Arc<AtomicBool>,
         restores: Arc<AtomicU64>,
         activations: Arc<AtomicU64>,
@@ -7274,6 +7354,9 @@ pub(crate) mod tests {
         }
         fn foreground_owner(&self) -> isize {
             self.foreground.load(Ordering::Acquire) as isize
+        }
+        fn elevated_foreground(&self) -> bool {
+            self.elevated_owner.load(Ordering::Acquire)
         }
         fn windows(&self) -> io::Result<Vec<WindowEntry>> {
             Fixture.windows()
@@ -7335,6 +7418,13 @@ pub(crate) mod tests {
                 if self.delayed.load(Ordering::Acquire) {
                     return Err(ErrorKind::Interrupted.into());
                 }
+                #[cfg(windows)]
+                if self.elevated_foreground() && self.refused.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        nx_win::in_process::input::ElevatedForeground,
+                    ));
+                }
                 self.focused
                     .store(!self.refused.load(Ordering::Acquire), Ordering::Release);
             }
@@ -7394,6 +7484,15 @@ pub(crate) mod tests {
         (hub, window, control, frames, claim)
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "one-shot helper for native_static_phone"]
+    fn foreground_probe_helper() {
+        if std::env::var_os("NX_TEST_RAISE_HELPER").is_some() {
+            std::process::exit(nx_win::in_process::input::foreground_child() as i32);
+        }
+    }
+
     // Opt in only on an interactive test desktop. The test peer owns
     // the sole permissible HWND and carries packets over anonymous pipes.
     #[cfg(windows)]
@@ -7443,7 +7542,11 @@ pub(crate) mod tests {
             for scenario in ["normal", "capture", "held", "disabled", "locked"] {
                 writeln!(pipe, "{scenario}").unwrap();
                 assert_eq!(lines.next().unwrap().unwrap(), scenario);
-                let outcome = nx_win::in_process::input::acquire(entry.id, false);
+                let outcome = nx_win::in_process::input::probe_acquire(
+                    entry.id,
+                    false,
+                    "remote_media_channel::tests::foreground_probe_helper",
+                );
                 let result = match outcome {
                     Ok(()) => "activated",
                     Err(e) => activation_failure(&e),
@@ -7912,11 +8015,49 @@ pub(crate) mod tests {
         assert!(hub.lock().active.as_ref().unwrap().lease.is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn elevated_foreground_denial_preserves_protection_and_releases_channel_locks() {
+        for delayed in [false, true] {
+            let (hub, w, control, frames, claim) = activation_fixture();
+            w.foreground.store(10, Ordering::Release);
+            w.elevated_owner.store(true, Ordering::Release);
+            w.refused.store(true, Ordering::Release);
+            w.delayed.store(delayed, Ordering::Release);
+            let reply = control.reply(&claim).unwrap();
+            let denied = if delayed {
+                assert!(reply.is_none());
+                assert!(hub.state.try_lock().is_ok());
+                assert!(hub.input.try_lock().is_ok());
+                assert!(control.lease.live.try_lock().is_ok());
+                assert!(frames.lease.live.try_lock().is_ok());
+                hub.lock().test_now = Some(800_000);
+                control.pending_status().unwrap()
+            } else {
+                reply.unwrap()
+            };
+            assert_eq!(denied.str_at("blockReason"), Some("elevated_window"));
+            assert_eq!(denied.str_at("protection"), Some("elevated_window"));
+            assert_eq!(denied.str_at("protectionScope"), Some("target"));
+            assert_eq!(denied.bool_at("inputReady"), Some(false));
+            assert_ne!(denied.bool_at("mediaProtected"), Some(true));
+            assert_eq!(w.activations.load(Ordering::Acquire), 1);
+            assert_eq!(w.injections.load(Ordering::Acquire), 0);
+            assert!(hub.lock().active.as_ref().unwrap().activation.is_none());
+        }
+    }
+
     #[test]
     fn uipi_delayed_foreground_timeout_retires_intent() {
         let (hub, window, control, _frames, claim) = activation_fixture();
         window.delayed.store(true, Ordering::Release);
         assert!(control.reply(&claim).unwrap().is_none());
+        // Another connection can still access the media state, input guard
+        // and both lease locks while a native foreground claim is outstanding.
+        assert!(hub.state.try_lock().is_ok());
+        assert!(hub.input.try_lock().is_ok());
+        assert!(control.lease.live.try_lock().is_ok());
+        assert!(_frames.lease.live.try_lock().is_ok());
         hub.lock().test_now = Some(800_000);
         let result = control.pending_status().unwrap();
         assert_eq!(result.str_at("blockReason"), Some("activate_failed"));

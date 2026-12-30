@@ -457,6 +457,10 @@ fn run(args: &[String]) -> i32 {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.as_slice() == [nx_win::in_process::input::RAISE_MODE] {
+        return std::process::ExitCode::from(nx_win::in_process::input::foreground_child());
+    }
     if args
         .first()
         .is_some_and(|s| matches!(s.as_str(), "--health-only" | "--nx-recover"))

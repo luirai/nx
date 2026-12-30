@@ -314,9 +314,17 @@ fn raise_from_queue(
     }
 }
 
-// One bounded operation per explicit claim. No input is sent to either queue.
-// Let the channel recheck actual focus on later ticks, even when Windows
-// returned zero during a restore. Never reissue the raise or wait under lock.
+// Issue at most one foreground operation. Only the disposable child may
+// synchronously notify another GUI queue. The parent never waits on User32.
+#[derive(Debug)]
+pub struct ElevatedForeground;
+impl std::fmt::Display for ElevatedForeground {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("elevated foreground declined activation")
+    }
+}
+impl std::error::Error for ElevatedForeground {}
+
 fn request_focus(
     previous_class: &'static str,
     preflight: impl FnOnce() -> io::Result<()>,
@@ -332,11 +340,54 @@ fn request_focus(
     });
     if confirmed() {
         Ok(())
+    } else if !accepted && previous_class == "elevated" {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            ElevatedForeground,
+        ))
     } else {
         Err(io::ErrorKind::Interrupted.into())
     }
 }
 
+fn last_input() -> io::Result<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.dwTime)
+}
+
+// This value crosses the input guard as an Interrupted error. It grants
+// nothing: the channel still needs positive focus and a new presented frame.
+#[derive(Clone, Copy, Debug)]
+pub struct RaisePlan {
+    window: WindowId,
+    previous: isize,
+    input: u32,
+    generation: u64,
+    deadline: u64,
+}
+impl std::fmt::Display for RaisePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("foreground request pending")
+    }
+}
+impl std::error::Error for RaisePlan {}
+
+fn preflight(window: WindowId, previous: isize) -> io::Result<()> {
+    validate_target(window)?;
+    if super::Desktop::window_visibility(window)? != "ready" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    can_raise(previous)
+}
+
+/// Passive verification on the media thread. No attach, activation or wait.
 pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
     if physical::blocked() {
         return Err(io::ErrorKind::WouldBlock.into());
@@ -352,39 +403,301 @@ pub fn acquire(window: WindowId, automatic: bool) -> io::Result<()> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let focus = foreground(window);
-
     if automatic || focus.is_ok() {
         return focus;
     }
-    let previous = foreground_owner();
-    let class = recipient_class(previous);
-    let generation = physical::generation();
-    let preflight = || {
-        validate_target(window)?;
-        if super::Desktop::window_visibility(window)? != "ready" {
+    let plan = RaisePlan {
+        window,
+        previous: foreground_owner(),
+        input: last_input()?,
+        generation: physical::generation(),
+        deadline: crate::monotonic_qpc_us().saturating_add(500_000),
+    };
+    preflight(window, plan.previous)?;
+    TRACE.with_borrow_mut(|t| t.foreground = Some(recipient_class(plan.previous)));
+    Err(io::Error::new(io::ErrorKind::Interrupted, plan))
+}
+
+pub struct PendingRaise {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result: std::sync::mpsc::Receiver<io::Result<()>>,
+}
+impl Drop for PendingRaise {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+impl PendingRaise {
+    pub fn poll(&self) -> Option<io::Result<()>> {
+        use std::sync::mpsc::TryRecvError;
+        match self.result.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+pub const RAISE_MODE: &str = "--nx-foreground-once";
+const RAISED: u8 = 0;
+const UNCONFIRMED: u8 = 10;
+const ELEVATED: u8 = 11;
+const BUSY: u8 = 12;
+const REFUSED: u8 = 13;
+
+impl RaisePlan {
+    pub fn start(
+        self,
+        previous: isize,
+        live: impl Fn() -> bool + Send + 'static,
+    ) -> io::Result<PendingRaise> {
+        self.launch(previous, live, None)
+    }
+
+    fn launch(
+        self,
+        previous: isize,
+        live: impl Fn() -> bool + Send + 'static,
+        harness: Option<&'static str>,
+    ) -> io::Result<PendingRaise> {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        if self.previous != previous {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        can_raise(previous)
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let (tx, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("nx-foreground-watch".into())
+            .spawn(move || {
+                let allowed = || {
+                    !cancelled.load(Ordering::Acquire)
+                        && live()
+                        && physical::generation() == self.generation
+                        && !physical::blocked()
+                };
+                let _ = tx.send(self.supervise(allowed, harness));
+            })?;
+        Ok(PendingRaise { cancel, result })
+    }
+
+    fn supervise(self, live: impl Fn() -> bool, harness: Option<&str>) -> io::Result<()> {
+        use std::{
+            io::Write,
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+            time::Duration,
+        };
+        let check = || {
+            if crate::monotonic_qpc_us() >= self.deadline {
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            } else if !live() {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        #[cfg(test)]
+        let harness = harness.or(Some("in_process::input::tests::foreground_child"));
+        if let Some(test) = harness {
+            cmd.env("NX_TEST_RAISE_HELPER", "1")
+                .args(["--ignored", "--exact", test]);
+        } else {
+            cmd.arg(RAISE_MODE);
+        }
+        let mut child = cmd
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // No request bytes are sent until kill-on-close is armed. A crash or
+        // parent exit also tears down the child and Windows' input attachment.
+        let job = match kill_on_close(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                return Err(error);
+            }
+        };
+        check()?;
+        let w = self.window;
+        let mut pipe = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        writeln!(
+            pipe,
+            "{} {} {} {} {} {}",
+            w.hwnd, w.pid, w.created_filetime, self.previous, self.input, self.deadline
+        )?;
+        drop(pipe);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                check()?;
+                return match status.code() {
+                    Some(n) if n == i32::from(RAISED) => Ok(()),
+                    Some(n) if n == i32::from(UNCONFIRMED) => {
+                        Err(io::ErrorKind::Interrupted.into())
+                    }
+                    Some(n) if n == i32::from(ELEVATED) => Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        ElevatedForeground,
+                    )),
+                    Some(n) if n == i32::from(BUSY) => Err(io::ErrorKind::ResourceBusy.into()),
+                    Some(n) if n == i32::from(REFUSED) => {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                    _ => Err(io::Error::other("foreground helper failed")),
+                };
+            }
+            if let Err(error) = check() {
+                drop(job);
+                #[cfg(test)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                    assert_eq!(
+                        unsafe { WaitForSingleObject(child.as_raw_handle(), 200) },
+                        0,
+                        "stuck helper survived job close"
+                    );
+                }
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
+fn kill_on_close(child: &std::process::Child) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    // SAFETY: the unnamed job handle is not inheritable. Only our newly
+    // created subprocess, still blocked on its private pipe, is assigned.
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(handle);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        ) == 0
+            || AssignProcessToJobObject(handle, child.as_raw_handle()) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+fn read_plan() -> Option<RaisePlan> {
+    use std::io::Read;
+    let mut data = String::new();
+    std::io::stdin()
+        .lock()
+        .take(160)
+        .read_to_string(&mut data)
+        .ok()?;
+    let mut parts = data.split_whitespace();
+    let plan = RaisePlan {
+        window: WindowId {
+            hwnd: parts.next()?.parse().ok()?,
+            pid: parts.next()?.parse().ok()?,
+            created_filetime: parts.next()?.parse().ok()?,
+        },
+        previous: parts.next()?.parse().ok()?,
+        input: parts.next()?.parse().ok()?,
+        generation: 0,
+        deadline: parts.next()?.parse().ok()?,
     };
-    request_focus(
+    let remaining = plan.deadline.checked_sub(crate::monotonic_qpc_us())?;
+    (parts.next().is_none()
+        && remaining <= 500_000
+        && !plan.window.is_display()
+        && plan.previous != 0)
+        .then_some(plan)
+}
+
+/// Dedicated child entry. Never initialize the desktop application or its locks.
+pub fn foreground_child() -> u8 {
+    let Some(plan) = read_plan() else {
+        return REFUSED;
+    };
+    let RaisePlan {
+        window, previous, ..
+    } = plan;
+    let class = recipient_class(previous);
+    let check = || {
+        preflight(window, previous)?;
+        if foreground_owner() != previous
+            || last_input()? != plan.input
+            || crate::monotonic_qpc_us() >= plan.deadline
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    };
+    let result = request_focus(
         class,
-        preflight,
+        check,
         || {
             if unsafe { SetForegroundWindow(window.hwnd) } != 0 {
                 return true;
             }
-            // A zero return can also mean that hand-off is already underway.
             class == "ordinary"
                 && foreground_owner() == previous
                 && raise_from_queue(previous, window, || {
-                    recipient_class(previous) == "ordinary"
-                        && preflight().is_ok()
-                        && physical::generation() == generation
-                        && foreground_owner() == previous
+                    recipient_class(previous) == "ordinary" && check().is_ok()
                 })
         },
         || foreground(window).is_ok(),
-    )
+    );
+    match result {
+        Ok(()) => RAISED,
+        Err(e) if e.get_ref().is_some_and(|v| v.is::<ElevatedForeground>()) => ELEVATED,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => UNCONFIRMED,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy
+            ) =>
+        {
+            BUSY
+        }
+        _ => REFUSED,
+    }
+}
+
+/// Standalone libtest probes have no desktop main() to dispatch the helper.
+#[doc(hidden)]
+pub fn probe_acquire(
+    window: WindowId,
+    automatic: bool,
+    child_test: &'static str,
+) -> io::Result<()> {
+    let error = match acquire(window, automatic) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let Some(plan) = error.get_ref().and_then(|e| e.downcast_ref::<RaisePlan>()) else {
+        return Err(error);
+    };
+    let pending = plan.launch(plan.previous, || true, Some(child_test))?;
+    pending
+        .result
+        .recv_timeout(std::time::Duration::from_millis(550))
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    foreground(window)
 }
 
 pub(super) fn monitor(hwnd: isize) -> isize {
@@ -839,6 +1152,165 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "internal child entry for the private-desktop tests"]
+    fn foreground_child() {
+        use windows_sys::Win32::System::StationsAndDesktops::{OpenDesktopW, SetThreadDesktop};
+        if std::env::var_os("NX_TEST_RAISE_HELPER").is_none() {
+            return;
+        }
+        let Some(plan) = read_plan() else {
+            std::process::exit(1)
+        };
+        // Only the test binary can join this non-input desktop. Never switch it.
+        let name: Vec<_> = format!(
+            "nx-{}-{}\0",
+            if plan.input == 0 { "stall" } else { "raise" },
+            plan.window.pid
+        )
+        .encode_utf16()
+        .collect();
+        unsafe {
+            let desktop = OpenDesktopW(name.as_ptr(), 0, 0, 0x1ff);
+            assert!(!desktop.is_null());
+            assert_ne!(SetThreadDesktop(desktop), 0);
+            assert_eq!(
+                super::super::Desktop::identity(plan.window.hwnd).unwrap(),
+                plan.window
+            );
+            assert_eq!(
+                super::super::Desktop::identity(plan.previous).unwrap().pid,
+                plan.window.pid
+            );
+            assert_eq!(foreground_owner(), 0);
+            assert_eq!(SetForegroundWindow(plan.window.hwnd), 0);
+            raise_from_queue(plan.previous, plan.window, || true);
+            assert!(GetActiveWindow().is_null());
+        }
+        std::process::exit(0)
+    }
+
+    #[test]
+    fn blocked_deactivation_is_reaped_without_holding_the_caller_lock() {
+        use std::{
+            ptr::{null, null_mut},
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc, Mutex,
+            },
+            time::{Duration, Instant},
+        };
+        use windows_sys::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, RegisterClassW,
+                PM_REMOVE, WA_INACTIVE, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            },
+        };
+        static STALLED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn stall(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if msg == WM_ACTIVATE && w as u16 == WA_INACTIVE as u16 {
+                STALLED.store(true, Ordering::Release);
+                let limit = Instant::now() + Duration::from_secs(4);
+                while !RELEASE.load(Ordering::Acquire) && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        let name: Vec<_> = format!("nx-stall-{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let desktop =
+            unsafe { CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x1ff, null()) } as isize;
+        assert_ne!(desktop, 0);
+        let (ready, windows) = mpsc::channel();
+        let owner = std::thread::spawn(move || unsafe {
+            assert_ne!(SetThreadDesktop(desktop as _), 0);
+            let class = windows_sys::core::w!("NxStalledCover");
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpszClassName: class,
+                    lpfnWndProc: Some(stall),
+                    ..Default::default()
+                }),
+                0
+            );
+            let make = |name| {
+                let h = CreateWindowExW(
+                    0,
+                    name,
+                    null(),
+                    WS_VISIBLE | WS_OVERLAPPEDWINDOW,
+                    10,
+                    10,
+                    320,
+                    240,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                super::super::Desktop::identity(h as isize).unwrap()
+            };
+            let target = make(windows_sys::core::w!("STATIC"));
+            let cover = make(class);
+            assert_eq!(GetActiveWindow() as isize, cover.hwnd);
+            ready.send((target, cover.hwnd)).unwrap();
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !RELEASE.load(Ordering::Acquire) && Instant::now() < limit {
+                let mut msg = MSG::default();
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            DestroyWindow(cover.hwnd as _);
+            DestroyWindow(target.hwnd as _);
+        });
+        let (window, previous) = windows.recv_timeout(Duration::from_secs(2)).unwrap();
+        let lock = Mutex::new(());
+        let start = Instant::now();
+        let task = {
+            let _guard = lock.lock().unwrap();
+            RaisePlan {
+                window,
+                previous,
+                input: 0,
+                generation: physical::generation(),
+                deadline: crate::monotonic_qpc_us() + 500_000,
+            }
+            .start(previous, || true)
+            .unwrap()
+        };
+        let returned = start.elapsed();
+        let mut available = false;
+        let outcome = loop {
+            if STALLED.load(Ordering::Acquire) {
+                available = lock.try_lock().is_ok();
+            }
+            if let Some(r) = task.poll() {
+                break r;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                break Err(io::Error::other("watchdog stalled"));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let elapsed = start.elapsed();
+        RELEASE.store(true, Ordering::Release);
+        owner.join().unwrap();
+        unsafe {
+            CloseDesktop(desktop as _);
+        }
+        eprintln!("returned {returned:?}, blocked={}, lock available={available}, watchdog {elapsed:?}, {outcome:?}",STALLED.load(Ordering::Acquire));
+        assert!(available && returned < Duration::from_millis(200));
+        assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < Duration::from_millis(900));
+    }
+
+    #[test]
     fn background_queue_raises_covered_window_on_private_desktop() {
         use std::ptr::{null, null_mut};
         use windows_sys::Win32::{
@@ -879,21 +1351,28 @@ mod tests {
                 let mut cover = make();
                 for _ in 0..20 {
                     assert_eq!(GetActiveWindow() as isize, cover.hwnd);
-                    let thread = std::thread::spawn(move || {
-                        assert_ne!(SetThreadDesktop(desktop as _), 0);
-                        assert!(GetActiveWindow().is_null());
-                        assert_eq!(SetForegroundWindow(target.hwnd), 0);
-                        raise_from_queue(cover.hwnd, target, || true);
-                        assert!(GetActiveWindow().is_null());
-                    });
-                    while !thread.is_finished() {
+                    let task = RaisePlan {
+                        window: target,
+                        previous: cover.hwnd,
+                        input: 1,
+                        generation: physical::generation(),
+                        deadline: crate::monotonic_qpc_us() + 500_000,
+                    }
+                    .start(cover.hwnd, || true)
+                    .unwrap();
+                    let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        if let Some(done) = task.poll() {
+                            done.unwrap();
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < limit);
                         let mut msg = MSG::default();
                         if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                             DispatchMessageW(&msg);
                         }
                         std::thread::yield_now();
                     }
-                    thread.join().unwrap();
                     assert_eq!(GetActiveWindow() as isize, target.hwnd);
                     let mut above = GetWindow(cover.hwnd as _, GW_HWNDPREV);
                     while !above.is_null() && above as isize != target.hwnd {
@@ -917,7 +1396,7 @@ mod tests {
             (true, true, None),
             (true, false, Some(io::ErrorKind::Interrupted)),
             (false, true, None),
-            (false, false, Some(io::ErrorKind::Interrupted)),
+            (false, false, Some(io::ErrorKind::PermissionDenied)),
         ] {
             take_trace();
             let mut calls = 0;
@@ -930,6 +1409,14 @@ mod tests {
                 },
                 || focused,
             );
+            if !accepted && !focused {
+                assert!(result
+                    .as_ref()
+                    .unwrap_err()
+                    .get_ref()
+                    .unwrap()
+                    .is::<ElevatedForeground>());
+            }
             assert_eq!(result.err().map(|e| e.kind()), expected);
             let trace = take_trace();
             assert_eq!(calls, 1);
