@@ -437,9 +437,9 @@ impl Continuity {
                 .find(|name| tray_id(name).as_deref() == Some(id))
                 .ok_or("tray_unavailable")?;
             let before = backend.windows().map_err(|_| "tray_unavailable")?;
-            let known = details(backend, &before);
-            let label = tray_label(&name);
-            if let Some(window) = locate(label, &known) {
+            let (aumid, exe) = backend.tray_identity(&name);
+            let source = CatalogueIdentity::new(aumid, exe);
+            if let Some(window) = locate_tray(backend, source.as_ref(), &before) {
                 if !active() {
                     return Err("not_allowed");
                 }
@@ -454,9 +454,6 @@ impl Continuity {
                     _ => return Err("tray_unavailable"),
                 }
             }
-            if known.iter().any(|(_, other)| key(other) == key(label)) {
-                return Err("tray_unavailable");
-            }
             let active = Arc::new(active);
             let live = active.clone();
             backend
@@ -465,11 +462,13 @@ impl Continuity {
             let deadline = Instant::now() + Duration::from_millis(1400);
             while active() && Instant::now() < deadline {
                 let after = backend.windows().unwrap_or_default();
-                let fresh: Vec<_> = after
-                    .into_iter()
-                    .filter(|row| !before.iter().any(|old| old.id == row.id))
-                    .collect();
-                if let Some(window) = locate(label, &details(backend, &fresh)) {
+                let current = source.clone().or_else(|| {
+                    let (aumid, exe) = backend.tray_identity(&name);
+                    CatalogueIdentity::new(aumid, exe)
+                });
+                if let Some(window) = locate_tray(backend, current.as_ref(), &after)
+                    .filter(|id| !before.iter().any(|old| old.id == *id))
+                {
                     if backend.target_visibility(window) == "ready"
                         && backend.target_focus(window) != Some(false)
                     {
@@ -528,6 +527,35 @@ fn fitting_png(images: &[Vec<u8>], data_url_budget: usize) -> Option<&Vec<u8>> {
     images.iter().find(|bytes| {
         !bytes.is_empty() && PREFIX.len() + bytes.len().div_ceil(3) * 4 <= data_url_budget
     })
+}
+
+fn locate_tray(
+    backend: &dyn MediaBackend,
+    source: Option<&CatalogueIdentity>,
+    windows: &[WindowEntry],
+) -> Option<WindowId> {
+    let source = source?;
+    let (ids, shown): (Vec<_>, Vec<_>) = windows
+        .iter()
+        .filter_map(|row| {
+            let (aumid, exe) = backend.window_identity(row.id);
+            Some((row.id, CatalogueIdentity::new(aumid, exe)?))
+        })
+        .unzip();
+    // Check path ambiguity across the whole snapshot, including older windows.
+    if !represented(source, &shown) {
+        return None;
+    }
+    let exact = source.aumid.is_some() && shown.iter().any(|row| row.aumid == source.aumid);
+    let mut matches = ids.into_iter().zip(shown).filter(|(_, row)| {
+        if exact {
+            row.aumid == source.aumid
+        } else {
+            row.exe == source.exe
+        }
+    });
+    let (id, _) = matches.next()?;
+    matches.next().is_none().then_some(id)
 }
 
 fn locate(name: &str, details: &Details) -> Option<WindowId> {
@@ -827,18 +855,52 @@ mod tests {
     struct Tray {
         invoked: AtomicBool,
         ambiguous: bool,
+        other_package: Option<&'static str>,
     }
 
     impl MediaBackend for Tray {
+        fn tray_identity(&self, _: &str) -> (Option<String>, Option<String>) {
+            (
+                Some("vendor.flclash_123456789abcd!app".into()),
+                Some(r"d:\apps\flclash.exe".into()),
+            )
+        }
+
+        fn window_identity(&self, id: WindowId) -> (Option<String>, Option<String>) {
+            let (mut app, path) = self.tray_identity("");
+            if id != WINDOW {
+                app = Some("other.flclash_123456789abcd!app".into());
+            }
+            (app, path)
+        }
+
+        fn target_visibility(&self, id: WindowId) -> &'static str {
+            if id == WINDOW {
+                "ready"
+            } else {
+                self.other_package.unwrap()
+            }
+        }
+
+        fn restore_window(&self, _: WindowId) -> io::Result<&'static str> {
+            panic!("must not restore another package")
+        }
+
         fn windows(&self) -> io::Result<Vec<WindowEntry>> {
-            Ok(if self.invoked.load(Ordering::Acquire) {
-                vec![WindowEntry {
+            let mut rows = Vec::new();
+            if self.other_package.is_some() {
+                rows.push(WindowEntry {
+                    id: WindowId { hwnd: 18, ..WINDOW },
+                    title: "FlClash".into(),
+                });
+            }
+            if self.invoked.load(Ordering::Acquire) {
+                rows.push(WindowEntry {
                     id: WINDOW,
                     title: "A private window title".into(),
-                }]
-            } else {
-                vec![]
-            })
+                });
+            }
+            Ok(rows)
         }
 
         fn open(
@@ -856,6 +918,9 @@ mod tests {
         }
 
         fn tray_names(&self) -> Vec<String> {
+            if self.other_package.is_some() {
+                return vec!["FlClash - FlClash".into()];
+            }
             let mut names = vec!["FlClash".into(), "华为云盘".into()];
             if self.ambiguous {
                 names.push("flclash".into());
@@ -867,7 +932,14 @@ mod tests {
             BTreeMap::from([("FlClash".into(), vec![vec![1, 2, 3]])])
         }
 
-        fn invoke_tray(&self, _: String, allowed: Box<dyn Fn() -> bool + Send>) -> io::Result<()> {
+        fn invoke_tray(
+            &self,
+            name: String,
+            allowed: Box<dyn Fn() -> bool + Send>,
+        ) -> io::Result<()> {
+            if self.other_package.is_some() {
+                assert_eq!(name, "FlClash - FlClash");
+            }
             if !allowed() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -984,6 +1056,21 @@ mod tests {
 
     fn identity(id: Option<&str>, path: &str) -> CatalogueIdentity {
         CatalogueIdentity::new(id.map(str::to_owned), Some(path.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn same_label_other_package_never_returns_or_restores_before_raw_tray_invoke() {
+        let runtime = Arc::new(Continuity::default());
+        let id = tray_id("FlClash - FlClash").unwrap();
+        for visibility in ["ready", "minimized"] {
+            let tray = Tray {
+                other_package: Some(visibility),
+                ..Tray::default()
+            };
+            let reply = runtime.wake(&tray, &id, || true);
+            assert!(tray.invoked.load(Ordering::Acquire));
+            assert_eq!(reply.str_at("windowId"), Some(window_id(WINDOW).as_str()));
+        }
     }
 
     #[test]

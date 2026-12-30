@@ -191,6 +191,13 @@ pub trait CapturePipeline {
 }
 
 pub trait MediaBackend: Send + Sync {
+    /// Local AUMID and trusted executable path for tray wake matching only.
+    fn tray_identity(&self, _: &str) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
+    fn window_identity(&self, _: WindowId) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
     fn tray_names(&self) -> Vec<String> {
         Vec::new()
     }
@@ -6044,6 +6051,19 @@ struct NativePipeline {
 
 #[cfg(windows)]
 impl MediaBackend for Native {
+    fn tray_identity(&self, name: &str) -> (Option<String>, Option<String>) {
+        nx_win::in_process::RunningArtwork::tray_sources(&[name.to_owned()])
+            .get(name)
+            .map(|source| (source.aumid(), source.exe()))
+            .unwrap_or_default()
+    }
+
+    fn window_identity(&self, id: WindowId) -> (Option<String>, Option<String>) {
+        nx_win::in_process::RunningArtwork::window_source(id)
+            .map(|source| (source.aumid(), source.exe()))
+            .unwrap_or_default()
+    }
+
     fn tray_names(&self) -> Vec<String> {
         nx_win::in_process::tray::names().unwrap_or_default()
     }

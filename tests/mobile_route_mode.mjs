@@ -109,6 +109,22 @@ test('timeouts retire the active lane once, with 30s, 120s and 600s relay protec
   assert.equal(f.routeExit().count,1);
 });
 
+test('181 seconds offline cannot reset a lane that drops again after 301 ms',async()=>{
+  const f=fixture();
+  f.setRouteMode('wifi');
+  const api=f.connect();
+  await f.tick(301);
+  api.close('disconnect');
+  assert.equal(f.routeExit().count,1);
+  await f.tick(181000);
+  f.connect();
+  await f.tick(301);
+  assert.equal(f.directLabel(),'局域网直连');
+  f.peers.at(-1).control.onerror();
+  assert.equal(f.routeExit().count,2);
+  assert.equal(f.routeExit().until-f.routeExit().at,120000);
+});
+
 test('an early disconnect cannot erase previous failure history',async()=>{
   const f=fixture();
   f.setRouteMode('private');

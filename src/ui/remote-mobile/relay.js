@@ -340,10 +340,9 @@ function failedLane(lane,reason,active){
   const at=Date.now(),old=failures.get(lane);
   // An expired breaker admits one half-open attempt. A failed attempt
   // reopens it even after ten minutes on a perfectly healthy relay.
-  const consecutive=old&&(old.count>=2||at-old.at<=180000);
-  const count=consecutive?Math.min(3,old.count+1):1;
+  const count=Math.min(3,(old?.count||0)+1);
   const until=at+[0,30000,120000,600000][count];
-  failures.set(lane,{count,at,until});
+  failures.set(lane,{count,until});
   // Failure of an unused standby must not displace a healthy primary.
   if(active&&count===3)cloudUntil=until;
   lastExit={lane,reason,count,at,until};
