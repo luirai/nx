@@ -171,7 +171,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       return `<label class="setting-choice"><span>${label}</span><select class="control control--field control--small" data-relay-percent="${key}">${options}</select></label>`;
     };
     return main
-      +settingRow({key:'prefer_plus_over_pro',label:'优先消耗 Plus',scope:'Plus 余量至少 20% 时优先切回'},settings)
+      +settingRow({key:'prefer_plus_over_pro',label:'优先消耗 Plus'},settings)
       +settingRow({key:'balance_quota',label:'均衡 Pro 额度'},settings)
       +(settings.balance_quota?percent('pro_reserve_percent','Pro 保留线',0,95,80)
         +percent('balance_gap_percent','均衡差值',1,50,5):'');
