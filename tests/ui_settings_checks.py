@@ -6,13 +6,20 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
-('relay/balance-opt-in', 'open=relay-accounts&scenario=automation-on', r'''async()=>{
+('relay/balance-defaults', 'open=relay-accounts&scenario=automation-on', r'''async()=>{
       const toggle=()=>document.querySelector('[data-key="balance_quota"]');
-      if(toggle()?.getAttribute('aria-checked')!=='false')return false;
+      const percent=key=>document.querySelector('[data-relay-percent="'+key+'"]');
+      if(toggle()?.getAttribute('aria-checked')!=='true'||
+         document.querySelector('[data-key="prefer_plus_over_pro"]')?.getAttribute('aria-checked')!=='true'||
+         percent('pro_reserve_percent')?.value!=='80'||percent('balance_gap_percent')?.value!=='5')return false;
+      const reserve=percent('pro_reserve_percent');
+      reserve.value='0';
+      reserve.dispatchEvent(new Event('change',{bubbles:true}));
+      await new Promise(resolve=>setTimeout(resolve,100));
       toggle().click();
       await new Promise(resolve=>setTimeout(resolve,100));
       await NXPreview.refresh();
-      return NXDemo.state().settings.balance_quota===true && toggle().getAttribute('aria-checked')==='true';
+      return NXDemo.state().settings.pro_reserve_percent===0 && NXDemo.state().settings.balance_quota===false && toggle().getAttribute('aria-checked')==='false';
     }'''),
 ('relay/no-interruption-prompt', 'open=confirm&kind=relay', r'''async()=>{
       const real=NXDemo.call,calls=[];

@@ -15,7 +15,10 @@ function fixture(initial={a:false,b:false}){const state={...initial},writes=[],e
    assert.equal((await save({window_material:'solid'})).ok,true);
    assert.equal((await window.NXDemo.call('unimplemented')).ok,false);
    assert.equal((await window.NXDemo.call('set_early_anchor_account','work-01@example.com',1)).ok,false);
-   for(const patch of [{window_material:'mist'},{window_material:'glass',unknown:true},{auto_relay_excluded:[]},{notify_low:1},{query_timeout:0},{query_timeout:181},{resume_source_thread_id:''},{resume_message:'x'.repeat(201)},{resume_message:' message '},null]){
+   assert.equal((await save({prefer_plus_over_pro:false,pro_reserve_percent:0,balance_gap_percent:50})).ok,true);
+   assert.equal((await save({prefer_plus_over_pro:true,pro_reserve_percent:95,balance_gap_percent:1})).ok,true);
+   for(const patch of [{prefer_plus_over_pro:1},{pro_reserve_percent:96},{pro_reserve_percent:-1},
+     {balance_gap_percent:0},{balance_gap_percent:51},{balance_gap_percent:1.5},{window_material:'mist'},{window_material:'glass',unknown:true},{auto_relay_excluded:[]},{notify_low:1},{query_timeout:0},{query_timeout:181},{resume_source_thread_id:''},{resume_message:'x'.repeat(201)},{resume_message:' message '},null]){
      assert.equal((await save(patch)).ok,false);
      assert.equal(window.NXDemo.state().settings.window_material,'solid');
    }

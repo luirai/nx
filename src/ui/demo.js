@@ -111,6 +111,7 @@ window.NXDemo = (() => {
   function valid(key,value){
     if(!Object.hasOwn(schema.preferences,key))return false;
     if(Object.hasOwn(schema.choices,key))return schema.choices[key].includes(value);
+    if(Object.hasOwn(schema.ranges,key))return Number.isInteger(value)&&value>=schema.ranges[key][0]&&value<=schema.ranges[key][1];
     if(key==='query_timeout')return Number.isInteger(value)&&value>=schema.timeout_min&&value<=schema.timeout_max;
     if(key==='resume_message')return typeof value==='string'&&value.length>0&&Array.from(value).length<=schema.message_max&&
       !/^[\p{White_Space}]|[\p{White_Space}]$|\p{Cc}/u.test(value);
@@ -135,7 +136,19 @@ window.NXDemo = (() => {
   function snapshot(includeUsage){
     if(state.demo_connection_error)throw new Error('演示：本地服务暂时不可用');
     const rows=state.accounts.filter(a=>window.NXComponents.relayEligible(a,state.settings)&&a.windows?.length&&a.windows.every(w=>w.used<100&&w.resets_at>sec()));
-    state.relay_order=(state.demo_order||rows).map(a=>a.email);
+    const ordered=(state.demo_order||rows).slice(),s=state.settings;
+    const source=rows.find(a=>a.email===state.current);
+    state.relay_hint=s.relay_pick?'picked':'';
+    if(!s.relay_pick&&s.auto_relay&&source&&source.plan!=='plus'&&(s.prefer_plus_over_pro||s.balance_quota)){
+      const remaining=a=>Math.min(...a.windows.map(w=>100-w.used)),current=remaining(source);
+      const eligible=ordered.filter(a=>a!==source&&rows.includes(a)&&remaining(a)>=20);
+      const target=(s.prefer_plus_over_pro&&eligible.find(a=>a.plan==='plus'))||
+        (s.balance_quota&&eligible.find(a=>remaining(a)>=current+s.balance_gap_percent||
+          (a.plan==='plus'&&current<=s.pro_reserve_percent&&remaining(a)>current)));
+      if(target)ordered.unshift(...ordered.splice(ordered.indexOf(target),1));
+      state.relay_hint=target?'ready':'threshold';
+    }
+    state.relay_order=ordered.map(a=>a.email);
     const next=state.settings.relay_pick||state.relay_order.find(e=>e!==state.current&&!state.settings.auto_relay_excluded.includes(e));
     state.relay_email=next||null;
     state.auto_relay_email=state.settings.auto_relay_excluded.includes(state.current)?null:state.relay_email;

@@ -246,3 +246,53 @@ fn valid_alias(s: &str) -> bool {
                 )
         })
 }
+
+#[test]
+fn relay_preferences_round_trip_and_legacy_defaults() {
+    use super::{Ports, Store};
+    use nx_vault::settings::{read_state, RelayPolicy};
+    let root = std::env::temp_dir().join(format!("nx-policy-{}", nx_vault::random_hex(8)));
+    let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+    store.ensure_layout().unwrap();
+    let path = store.state_path();
+    store
+        .update_state(|state| {
+            state.set("settings", Json::object([("auto_relay", true.into())]));
+            Ok(())
+        })
+        .unwrap();
+    let load = || RelayPolicy::enabled(&settings_from_state(&read_state(&path).unwrap())).unwrap();
+    let old = load();
+    assert!(old.prefer_plus_over_pro && old.balance_quota);
+    assert_eq!((old.pro_reserve_percent, old.balance_gap_percent), (80, 5));
+    let mut service = Service::with_ports(Ports::headless()).with_store(store);
+    service
+        .save_preferences(
+            "set_preferences",
+            &[Json::object([
+                ("prefer_plus_over_pro", false.into()),
+                ("pro_reserve_percent", Json::Int(0)),
+                ("balance_gap_percent", Json::Int(12)),
+            ])],
+        )
+        .unwrap();
+    for (key, n) in [
+        ("balance_gap_percent", 0),
+        ("balance_gap_percent", 51),
+        ("pro_reserve_percent", -1),
+        ("pro_reserve_percent", 96),
+        ("prefer_plus_over_pro", 1),
+    ] {
+        assert!(service
+            .save_preferences("set_preferences", &[Json::object([(key, Json::Int(n))])])
+            .is_err());
+    }
+    let saved = load();
+    assert!(!saved.prefer_plus_over_pro);
+    assert_eq!(
+        (saved.pro_reserve_percent, saved.balance_gap_percent),
+        (0, 12)
+    );
+    drop(service);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -372,8 +372,9 @@
     const exhausted=data.accounts.filter(item=>item.email!==data.current);
     const waiting=exhausted.length>0&&exhausted.every(item=>displayWindows(item).some(w=>w.used>=100));
     if (!a) return `<button class="relay" data-action="refresh" ${disabled()}><span><strong class="relay-label">${icon('baton')}<span>等待可用接力账号</span></strong><small>${waiting?'等待额度恢复 · 点击刷新':'点击刷新账号额度'}</small></span>${icon('refresh')}</button>`;
+    const hint=({picked:'已指定',ready:'可交棒',threshold:'未达门槛'})[data.relay_hint];
     const choice=data.settings.relay_pick===a.email?'已指定一次，':'';
-    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，${choice}切换到${esc(name(a))}"><span><strong class="relay-label" title="${esc(name(a))}">${icon('baton')}<span>下一棒 · ${esc(name(a))}</span></strong><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
+    return `<button class="relay" data-action="relay" ${busy()||data.login||data.adding?'disabled':''} aria-label="下一棒，${choice}切换到${esc(name(a))}"><span><strong class="relay-label" title="${esc(name(a))}">${icon('baton')}<span>下一棒${hint?' · '+hint:''} · ${esc(name(a))}</span></strong><small>${esc(plan(a.plan))} · ${displayWindows(a).map(w=>`${esc(w.label)} 剩 ${remaining(w)}%`).join('　')}</small></span><span class="relay-arrow">${icon('arrow')}</span></button>`;
   }
   function accountRow(a) {
     return `<button class="row" data-action="detail" data-email="${esc(a.email)}">${avatar(a)}<span class="meta"><strong class="account-name" title="${esc(name(a))}">${esc(name(a))}</strong><small>${esc(plan(a.plan))}</small></span>${quotaColumns(a)}</button>`;
@@ -1474,6 +1475,10 @@
     if(ui.page==='add'&&sheet.querySelector('#provider-bind-form'))renderSheet();
   });
   app.addEventListener('change',async event=>{
+    if(event.target.matches('[data-relay-percent]')){
+      preferences.set(event.target.dataset.relayPercent,Number(event.target.value));
+      return;
+    }
     if(!event.target.matches('[data-provider-statement]'))return;
     closeStatementDialog();
     const file=event.target.files[0],account=ui.scope,ticket=navigation.ticket();

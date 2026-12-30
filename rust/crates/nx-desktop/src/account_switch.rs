@@ -2759,7 +2759,8 @@ impl<'a> AccountSwitch<'a> {
                             settings.bool_at("task_continuation") != Some(false)
                                 && settings.bool_at("auto_relay") == Some(true)
                                 && (!request.balance
-                                    || settings.bool_at("balance_quota") == Some(true))
+                                    || nx_vault::settings::RelayPolicy::enabled(&settings)
+                                        .is_some())
                                 && crate::desktop_resume::resumable_zero(
                                     self.store,
                                     now,

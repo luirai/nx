@@ -413,6 +413,7 @@ struct RelayView {
     accounts: Json,
     current: Option<String>,
     recommended: Json,
+    relay_hint: Json,
     automatic: Json,
     order: Json,
     updated: Json,
@@ -1243,6 +1244,7 @@ impl Service {
             accounts,
             current,
             recommended,
+            relay_hint,
             automatic,
             order,
             updated,
@@ -1357,6 +1359,7 @@ impl Service {
             ("relay_wait", self.relay_wait()),
             ("terminal_relay", self.terminal_relay()),
             ("relay_email", recommended),
+            ("relay_hint", relay_hint),
             ("auto_relay_email", automatic),
             ("relay_order", order),
             ("chatgpt_running", Json::Bool(self.chatgpt_running())),
@@ -4935,7 +4938,9 @@ impl Service {
             .filter(|row| row.bool_at("identity_verified") == Some(true))
             .filter_map(AccountQuota::from_json)
             .filter(|quota| {
-                origin_key.is_none() || quota.identity_key.as_deref() != origin_key.as_deref()
+                Some(quota.email.as_str()) == current
+                    || origin_key.is_none()
+                    || quota.identity_key.as_deref() != origin_key.as_deref()
             })
             .collect();
         let excluded: Vec<_> = self
@@ -5029,6 +5034,19 @@ impl Service {
                 }
             });
         let mut order = relay_candidates(&quotas, current, &[], now, None);
+        let proactive = nx_vault::settings::RelayPolicy::enabled(&self.settings)
+            .filter(|_| current.is_some_and(|email| !excluded.iter().any(|e| e == email)));
+        let early = proactive.and_then(|policy| {
+            automatic_targets(&quotas, current, &excluded, picked, Some(policy), now, None)
+                .into_iter()
+                .next()
+        });
+        if let Some(i) = order
+            .iter()
+            .position(|&i| Some(&quotas[i].email) == early.as_ref())
+        {
+            order[..=i].rotate_right(1);
+        }
         if let Some(pick) = picked {
             if let Some(i) = order.iter().position(|&i| quotas[i].email == pick) {
                 order[..=i].rotate_right(1);
@@ -5044,16 +5062,31 @@ impl Service {
         let automatic = current
             .filter(|e| !excluded.iter().any(|x| x == e))
             .and_then(|e| {
-                automatic_targets(&quotas, Some(e), &excluded, picked, false, now, None)
+                automatic_targets(&quotas, Some(e), &excluded, picked, None, now, None)
                     .into_iter()
                     .next()
             });
+        let automatic = early.clone().or(automatic);
+        let relay_hint = if picked.is_some() {
+            "picked"
+        } else if early.is_some() {
+            "ready"
+        } else if proactive.is_some()
+            && quotas.iter().any(|q| {
+                Some(q.email.as_str()) == current && q.relay_plan() == "pro" && q.paid_target(now)
+            })
+        {
+            "threshold"
+        } else {
+            ""
+        };
         let updated = rows
             .iter()
             .filter_map(|v| v.number_at("fetched_at"))
             .filter(|&ts| ts > 0.0 && ts <= now + 60.0)
             .max_by(f64::total_cmp);
         RelayView {
+            relay_hint: relay_hint.into(),
             recommended: recommended.map_or(Json::Null, Json::from),
             automatic: automatic.map_or(Json::Null, Json::from),
             order: Json::Array(

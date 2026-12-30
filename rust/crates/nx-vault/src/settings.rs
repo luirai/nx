@@ -13,11 +13,13 @@ const PANEL_SCHEMA: &str = r#"{
   "preferences": {
     "appearance":"system", "window_material":"glass", "autostart":false,
     "auto_relay":false, "balance_quota":true, "early_anchor":false,
+    "prefer_plus_over_pro":true, "pro_reserve_percent":80, "balance_gap_percent":5,
     "task_continuation":true, "resume_message":"继续", "notify_low":false,
     "notify_reset_expiry":true, "notify_credential":true, "query_timeout":45
   },
   "restricted":{"auto_relay_excluded":[], "early_anchor_accounts":[], "resume_source_thread_id":""},
   "choices":{"appearance":["system","light","dark"], "window_material":["glass","solid"]},
+  "ranges":{"pro_reserve_percent":[0,95],"balance_gap_percent":[1,50]},
   "timeout_min":5, "timeout_max":180, "message_max":200
 }"#;
 pub fn panel_schema() -> &'static Json {
@@ -94,6 +96,10 @@ pub fn valid_setting(key: &str, value: &Json) -> bool {
     let schema = panel_schema();
     if let Some(Json::Array(allowed)) = schema.get_path(&["choices", key]) {
         return allowed.contains(value);
+    }
+    if let Some(Json::Array(bounds)) = schema.get_path(&["ranges", key]) {
+        let range = bounds[0].as_i64().unwrap()..=bounds[1].as_i64().unwrap();
+        return value.as_i64().is_some_and(|n| range.contains(&n));
     }
     if key == "query_timeout" {
         return value.as_i64().is_some_and(|n| {
@@ -251,4 +257,28 @@ pub fn settings_from_state(state: &Json) -> Json {
 
 pub fn settings_to_state(state: &mut Json, settings: &Json) {
     state.set("settings", normalize_settings(settings));
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RelayPolicy {
+    pub prefer_plus_over_pro: bool,
+    pub balance_quota: bool,
+    pub pro_reserve_percent: u8,
+    pub balance_gap_percent: u8,
+}
+
+impl RelayPolicy {
+    pub fn enabled(settings: &Json) -> Option<Self> {
+        if settings.bool_at("auto_relay") != Some(true) {
+            return None;
+        }
+        let s = normalize_settings(settings);
+        let policy = Self {
+            prefer_plus_over_pro: s.bool_at("prefer_plus_over_pro")?,
+            balance_quota: s.bool_at("balance_quota")?,
+            pro_reserve_percent: s.get("pro_reserve_percent")?.as_i64()? as u8,
+            balance_gap_percent: s.get("balance_gap_percent")?.as_i64()? as u8,
+        };
+        (policy.prefer_plus_over_pro || policy.balance_quota).then_some(policy)
+    }
 }

@@ -260,7 +260,10 @@ impl AccountQuota {
     }
 }
 
+use crate::settings::RelayPolicy;
+
 pub fn balance_target(
+    policy: RelayPolicy,
     origin: &AccountQuota,
     target: &AccountQuota,
     now: f64,
@@ -277,9 +280,22 @@ pub fn balance_target(
     if origin.relay_plan() != "pro" {
         return false;
     }
-    let minimum_gap = 16.0;
     let next = rank_key(target);
-    next.floor >= 20.0 && next.floor - rank_key(origin).floor >= minimum_gap
+    if next.floor < 20.0 || origin.email == target.email {
+        return false;
+    }
+    if next.plus && policy.prefer_plus_over_pro {
+        return true;
+    }
+    let current = rank_key(origin).floor;
+    // Only Plus can use the smaller reserve step: it never hands back early.
+    // Every Pro-to-Pro edge strictly increases the bottleneck by at least one.
+    policy.balance_quota
+        && (next.floor >= current + f64::from(policy.balance_gap_percent)
+            || (next.plus
+                && policy.pro_reserve_percent > 0
+                && current <= f64::from(policy.pro_reserve_percent)
+                && next.floor > current))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -582,24 +598,28 @@ pub fn automatic_targets(
     current: Option<&str>,
     excluded: &[String],
     picked: Option<&str>,
-    balance: bool,
+    balance: Option<RelayPolicy>,
     now: f64,
     model_relay: Option<&ModelRelay>,
 ) -> Vec<String> {
     let origin = current.and_then(|email| accounts.iter().find(|account| account.email == email));
     let mut ranked = relay_candidates(accounts, current, excluded, now, model_relay);
-    if balance {
+    if let Some(policy) = balance {
         let Some(origin) = origin else {
             return Vec::new();
         };
         ranked.retain(|&index| {
             balance_target(
+                policy,
                 origin,
                 &accounts[index],
                 now,
                 model_relay.map(|relay| relay.available(&accounts[index], None, now)),
             )
         });
+    }
+    if balance.is_some_and(|policy| policy.prefer_plus_over_pro) {
+        ranked.sort_by_key(|&index| accounts[index].relay_plan() != "plus");
     }
     if let Some(picked) = picked.filter(|value| !value.is_empty()) {
         let selected: Vec<String> = ranked

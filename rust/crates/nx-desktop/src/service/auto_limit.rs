@@ -674,9 +674,10 @@ fn prepare_source(
             .as_ref()
             .is_some_and(|(digest, quota)| digest == &before.digest && near_limit(quota, now));
     // Cached percentages only authorize a preflight, never a switch.
+    let proactive = nx_vault::settings::RelayPolicy::enabled(&settings);
     let balance = event.is_none()
         && !cached_exhausted
-        && settings.bool_at("balance_quota") == Some(true)
+        && proactive.is_some()
         && state
             .last_balance_probe
             .is_none_or(|at| at.elapsed() >= COOLDOWN)
@@ -689,7 +690,9 @@ fn prepare_source(
                     && list.iter().any(|e| e == email)
                     && !excluded.iter().any(|e| e == email)
                     && source_quota(row, email, now).is_some_and(|q| {
-                        nx_vault::quota::balance_target(origin, &q, now as f64, None)
+                        proactive.is_some_and(|policy| {
+                            nx_vault::quota::balance_target(policy, origin, &q, now as f64, None)
+                        })
                     })
             })
         });
@@ -856,7 +859,19 @@ fn prepare_candidates<H: HttpPort + Sync>(
                 .then_some(quota)
         })
         .collect();
-    let ordered = relay_candidates(&known, Some(from), &work.excluded, now as f64, None);
+    let proactive = nx_vault::settings::RelayPolicy::enabled(&work.settings).filter(|_| {
+        work.fresh_zero_round.is_none()
+            && work.trigger.is_none()
+            && work.source.as_ref().is_some_and(|q| {
+                q.relay_plan() == "pro"
+                    && q.paid_target(now as f64)
+                    && q.relay_exhaustion().is_empty()
+            })
+    });
+    let mut ordered = relay_candidates(&known, Some(from), &work.excluded, now as f64, None);
+    if proactive.is_some_and(|p| p.prefer_plus_over_pro) {
+        ordered.sort_by_key(|&i| known[i].relay_plan() != "plus");
+    }
     let preferred = picked.or_else(|| ordered.first().map(|&index| known[index].email.as_str()));
     let mut trace: HashMap<_, _> = work
         .list
@@ -914,12 +929,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
         );
         return None;
     };
-    let balance = work.fresh_zero_round.is_none()
-        && work.trigger.is_none()
-        && work.settings.bool_at("balance_quota") == Some(true)
-        && source.relay_plan() == "pro"
-        && source.relay_exhaustion().is_empty()
-        && source.paid_target(now as f64);
+    let balance = proactive.is_some();
     let exhaustion = if balance {
         source.windows.clone()
     } else {
@@ -938,7 +948,7 @@ fn prepare_candidates<H: HttpPort + Sync>(
             Some(from),
             &work.excluded,
             picked,
-            balance,
+            proactive,
             SystemClock.now_unix() as f64,
             None,
         )
@@ -986,7 +996,9 @@ fn prepare_candidates<H: HttpPort + Sync>(
             }
         }
         if choose(&quotas).is_some_and(|email| {
-            preferred == Some(email.as_str()) || (!balance && work.fresh_zero_round.is_some())
+            picked == Some(email.as_str())
+                || (!balance
+                    && (preferred == Some(email.as_str()) || work.fresh_zero_round.is_some()))
         }) {
             break;
         }
@@ -2001,7 +2013,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nx-lite-{}", nx_vault::random_hex(8)));
         let store = Store::new(root.join("store"), root.join("codex")).unwrap();
         store.ensure_layout().unwrap();
-        let from = "lite@example.invalid";
+        let from = "amazlulu@example.invalid";
         let to = "plus@example.invalid";
         store.write_live_raw(auth(from).as_bytes()).unwrap();
         for email in [from, to] {
@@ -2014,7 +2026,7 @@ mod tests {
                     "settings",
                     Json::object([
                         ("auto_relay", true.into()),
-                        ("balance_quota", true.into()),
+                        ("balance_quota", false.into()),
                         ("task_continuation", enabled.into()),
                         ("resume_source_thread_id", CALLER.into()),
                     ]),
@@ -2026,7 +2038,7 @@ mod tests {
         let reset = now + 1800;
         let value = Json::parse(&format!(
             r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"{plan_type}","allowed":true,
-            "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":28,"resets_at":{reset}}}]}}"#
+            "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":23,"resets_at":{reset}}}]}}"#
         )).unwrap();
         let home = store.codex_home();
         let since = now - 60;
@@ -2084,9 +2096,9 @@ mod tests {
             work,
             &mut watcher.candidates,
             &watcher.cancelled,
-            &quota_reply_for_plan(to, reset, "plus", 0, 3),
+            &quota_reply_for_plan(to, reset, "plus", 0, 16),
         );
-        let plan = watcher.plan.as_ref().expect("weekly 72% to Plus 97%");
+        let plan = watcher.plan.as_ref().expect("weekly 77% to Plus 84%");
         assert!(plan.balance && plan.to == to && plan.trigger.is_none());
         assert_eq!(plan.settings.bool_at("task_continuation"), Some(enabled));
         watcher.schedule.due = Instant::now() + HOT;
@@ -2179,22 +2191,26 @@ mod tests {
         nx_vault::accounts::write_accounts(store.order_path(), &[from.into(), to.into()]).unwrap();
         let now = SystemClock.now_unix();
         let reset = now + 1800;
-        for (plan, target, enabled, used, expected) in [
-            ("pro", "pro", Some(false), 71, false),
-            ("prolite", "pro", Some(true), 45, false),
-            ("prolite", "plus", None, 50, false),
-            ("pro", "plus", None, 71, true),
-            ("pro", "prolite", None, 55, false),
-            ("pro", "pro", None, 56, true),
-            ("prolite", "pro", None, 56, true),
+        for (plan, target, enabled, prefer, used, target_used, expected) in [
+            ("pro", "pro", false, true, 71, 40, false),
+            ("prolite", "plus", true, true, 23, 16, true),
+            ("prolite", "plus", true, false, 23, 16, true),
+            ("pro", "plus", true, false, 15, 12, false),
+            ("pro", "plus", true, false, 23, 22, true),
+            ("pro", "plus", false, true, 1, 80, true),
+            ("pro", "plus", true, true, 23, 81, false),
+            ("pro", "plus", true, true, 23, 100, false),
+            ("pro", "prolite", true, true, 25, 23, false),
+            ("prolite", "pro", true, true, 23, 25, false),
+            ("pro", "pro", true, true, 25, 20, true),
+            ("prolite", "pro", true, true, 24, 20, false),
         ] {
             let mut settings = nx_vault::settings::normalize_settings(&Json::object([(
                 "auto_relay",
                 true.into(),
             )]));
-            if let Some(enabled) = enabled {
-                settings.set("balance_quota", enabled.into());
-            }
+            settings.set("balance_quota", enabled.into());
+            settings.set("prefer_plus_over_pro", prefer.into());
             let value = Json::parse(&format!(
                 r#"{{"email":"{from}","ok":true,"identity_verified":true,"plan":"{plan}","allowed":true,
                 "fetched_at":{now},"windows":[{{"duration_mins":10080,"used":{used},"resets_at":{reset}}}]}}"#
@@ -2215,7 +2231,7 @@ mod tests {
                 work,
                 &mut Candidates::new(),
                 &CancelFlag::default(),
-                &quota_reply_for_plan(to, reset, target, 20, 40),
+                &quota_reply_for_plan(to, reset, target, 0, target_used),
             );
             assert_eq!(plan.is_some_and(|p| p.balance && p.to == to), expected);
         }
