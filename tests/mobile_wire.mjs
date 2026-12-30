@@ -3,6 +3,14 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 
 const source=readFileSync(new URL('../src/ui/remote-mobile/window.js',import.meta.url),'utf8');
+test('fullscreen ratio is an icon-only control with an accessible name and tooltip',()=>{
+  const html=readFileSync(new URL('../src/ui/remote-mobile/index.html',import.meta.url),'utf8');
+  const button=html.match(/<button id="fullRatio"[^>]*>[\s\S]*?<\/button>/)[0];
+  assert.match(button,/aria-label="窗口比例"/);
+  assert.match(button,/title="窗口比例"/);
+  assert.match(button,/<svg [^>]*aria-hidden="true"/);
+  assert.equal(button.replace(/<[^>]+>/g,'').trim(),'');
+});
 const helpers=source.slice(source.indexOf('const standards='),source.indexOf('export function windows('));
 function ratioFixture(width,height){
   const element=()=>Object.assign(new EventTarget(),{

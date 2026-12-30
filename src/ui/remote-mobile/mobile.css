@@ -628,15 +628,11 @@ small { font-size: 12px; }
   display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; padding-right: 5px;
   border-right: 1px solid #fff3; margin-right: 4px;
 }
-#bar[data-expanded] :is(.full-app,#floatKeys,#exitFull) {
+#bar[data-expanded] :is(.full-app,#floatKeys,#fullRatio:not([hidden]),#exitFull) {
   display: grid; place-items: center; padding: 0; width: 43px; height: 43px; flex: none;
   border-radius: 50%; color: white;
 }
 #bar[data-expanded] #exitFull { order: 2; }
-#screen:is(:fullscreen,.immersive) #bar[data-expanded] #fullRatio:not([hidden]) {
-  display: block; flex: none; height: 44px; padding: 0 9px; border-radius: 22px;
-  color: white; font: 500 14px system-ui; white-space: nowrap;
-}
 #screen:is(:fullscreen,.immersive) #island[data-ratio] #islandShape {
   box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--bar-label) 32%,transparent), 0 3px 14px #0004;
 }
