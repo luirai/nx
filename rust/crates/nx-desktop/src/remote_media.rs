@@ -2,11 +2,9 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nx_media::{Keyframes, Quality, Tier};
-use nx_proto::{Frame, Input, Message, Proof, Stage};
-use nx_remote::{Lifecycle, SYNTHETIC};
+use nx_proto::{Frame, Input, Proof};
 use nx_transport::{FrameSender, Sender};
 pub use nx_win::{CaptureSource, VideoEncoder, WindowCatalog, WindowId};
-use nx_win::{SyntheticEncoder, SyntheticSource};
 
 use crate::remote_input::{Event, InputGuard};
 
@@ -14,7 +12,8 @@ pub(crate) const MAX_AGE_US: u64 = 1_000_000;
 
 pub struct RemoteMedia {
     epoch: u64,
-    session: Lifecycle<()>,
+    active: bool,
+    target_rev: u64,
     target: Option<WindowId>,
     input: Arc<Mutex<InputGuard>>,
     frames: FrameSender,
@@ -33,7 +32,8 @@ impl RemoteMedia {
     pub(crate) fn with_input(input: Arc<Mutex<InputGuard>>) -> Self {
         Self {
             epoch: 0,
-            session: Lifecycle::in_process(),
+            active: false,
+            target_rev: 0,
             target: None,
             input,
             frames: Sender::frames(MAX_AGE_US),
@@ -66,15 +66,10 @@ impl RemoteMedia {
             .checked_add(1)
             .ok_or(io::ErrorKind::InvalidInput)?;
         self.epoch = epoch;
-        self.session = Lifecycle::in_process();
         let target_rev = 1;
-        for message in [
-            Message::Hello(SYNTHETIC),
-            Message::AuthEpoch(epoch),
-            Message::TargetSwitch { epoch, target_rev },
-        ] {
-            self.lifecycle(message, now)?;
-        }
+        let _ = now;
+        self.target_rev = target_rev;
+        self.active = true;
         self.target = Some(target);
         Ok(Proof {
             session_epoch: epoch,
@@ -89,13 +84,11 @@ impl RemoteMedia {
         self.target = None;
         result?;
         let target_rev = self
-            .session
-            .target_rev()
-            .and_then(|revision| revision.checked_add(1))
+            .target_rev
+            .checked_add(1)
             .ok_or(io::ErrorKind::NotConnected)?;
-        let epoch = self.epoch;
-        self.lifecycle(Message::TargetSwitch { epoch, target_rev }, now)?;
-        self.epoch = self.session.epoch().ok_or(io::ErrorKind::NotConnected)?;
+        let _ = now;
+        self.target_rev = target_rev;
         self.target = Some(target);
         Ok(Proof {
             session_epoch: self.epoch,
@@ -110,9 +103,7 @@ impl RemoteMedia {
     }
 
     pub(crate) fn retire(&mut self) {
-        if self.session.active() {
-            let _ = self.lifecycle(Message::Revoke(self.epoch), 0);
-        }
+        self.active = false;
         self.target = None;
         self.reset_media();
     }
@@ -147,9 +138,9 @@ impl RemoteMedia {
     }
 
     pub fn submit(&mut self, frame: Frame, now: u64) -> bool {
-        if !self.session.active()
+        if !self.active
             || frame.proof.session_epoch != self.epoch
-            || Some(frame.proof.target_rev) != self.session.target_rev()
+            || frame.proof.target_rev != self.target_rev
             || frame.proof.seq <= self.last_submitted
             || frame.payload.len() > nx_proto::MAX_FRAME
             || now
@@ -169,10 +160,6 @@ impl RemoteMedia {
 
     pub(crate) fn next_windowed(&mut self, now: u64, depth: usize) -> Option<Frame> {
         let frame = self.frames.pop_window(now, depth)?;
-        if self.session.record_external_frame(&frame, now).is_err() {
-            self.frames.invalidate_reference();
-            return None;
-        }
         if frame.is_keyframe {
             self.keyframes.on_idr(now);
         }
@@ -188,16 +175,8 @@ impl RemoteMedia {
         if !self.frames.presented(proof) {
             return false;
         }
-        if authorizing && !self.session.pin_displayed(proof) {
-            return false;
-        }
         self.presented = authorizing.then_some(proof);
         true
-    }
-
-    fn lifecycle(&mut self, message: Message, now: u64) -> io::Result<Option<Message>> {
-        self.session
-            .handle(message, now, &mut SyntheticSource, &mut SyntheticEncoder)
     }
 
     pub(super) fn acquire_input_checked(
@@ -213,7 +192,7 @@ impl RemoteMedia {
     }
 
     pub fn active(&self) -> bool {
-        self.session.active()
+        self.active
     }
 
     pub fn release_input(&mut self) -> io::Result<()> {
@@ -273,7 +252,7 @@ impl RemoteMedia {
         &mut self,
         input: Input,
         event: Event,
-        now: u64,
+        _now: u64,
         paused: bool,
         verified: bool,
         channel_owned: bool,
@@ -286,18 +265,10 @@ impl RemoteMedia {
         let denied = io::ErrorKind::PermissionDenied;
         let scene = self.presented.ok_or(denied)?;
         if verified {
-            if !self.session.accept_verified_paint(input, now, scene) {
+            if scene != input.proof {
                 return Err(denied.into());
             }
-        } else if scene != input.proof
-            || !matches!(
-                self.lifecycle(Message::Input(input), now)?,
-                Some(Message::Ack {
-                    stage: Stage::InputExecuted,
-                    ..
-                })
-            )
-        {
+        } else if scene != input.proof {
             return Err(denied.into());
         }
         let pointer = matches!(event, Event::Move { .. });
