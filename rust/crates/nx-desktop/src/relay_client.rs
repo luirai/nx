@@ -260,6 +260,11 @@ pub fn save_identity(data_dir: &Path, identity: &RelayIdentity) -> Result<(), Re
     if path.try_exists().map_err(|_| Rejected)? {
         return Err(Rejected);
     }
+    replace_identity(data_dir, identity)
+}
+
+pub(crate) fn replace_identity(data_dir: &Path, identity: &RelayIdentity) -> Result<(), Rejected> {
+    let path = identity_path(data_dir, &identity.origin);
     nx_vault::credential::write_credential_bytes(&path, &identity.encode(), None)
         .map_err(|_| Rejected)
 }

@@ -5,7 +5,7 @@ relay.example.com {
         X-Content-Type-Options nosniff
         -Server
     }
-    @relay path / /h/* /_relay/host /_relay/frames
+    @relay path / /v2/invite/redeem /h/* /_relay/host /_relay/frames
     handle @relay {
         request_body {
             max_size 12288

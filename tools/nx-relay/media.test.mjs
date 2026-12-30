@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { get, request } from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'nx-media-test-'));
   const origin = 'https://fixture.invalid';
   const host = Buffer.alloc(16, 1).toString('base64url');
@@ -20,7 +20,7 @@ async function fixture(t) {
   const hosts = join(root, 'hosts.json');
   await writeFile(hosts, JSON.stringify({ [host]: createHash('sha256').update(secret).digest('base64url') }));
   const child = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], {
-    env: { ...process.env, NX_HOSTS: hosts, NX_ORIGIN: origin, NX_PORT: '0', NX_BIND: '127.0.0.1', NX_PUBLIC: root },
+    env: { ...process.env, ...options, NX_RELAY_INVITES_PATH:join(root,"invites.json"), NX_HOSTS: hosts, NX_ORIGIN: origin, NX_PORT: '0', NX_BIND: '127.0.0.1', NX_PUBLIC: root },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   const sockets = [];
@@ -52,7 +52,7 @@ async function fixture(t) {
     return { socket, closed, send: data => socket.send(data, { binary: true }),
       receive: () => inbox.length ? Promise.resolve(inbox.shift()) : new Promise(resolve => { waiter = resolve; }) };
   }
-  return {connect,host,secret,slot,port,origin};
+  return {connect,host,secret,slot,port,origin,root,hosts,child};
 }
 
 for (const [delay, echo] of [[900,true],[900,false],[2200,false],[0,false]]) {
@@ -191,7 +191,7 @@ const serverSource = readFileSync(new URL('./server.mjs', import.meta.url), 'utf
 test('protocol pong tolerates six seconds, expires silent peers and classifies limits', () => {
   let now = 0, tick, terminated = 0;
   const ws = { role:'control', alive:0, started:0, readyState:1, ping(){}, terminate(){terminated++} };
-  const env = { Buffer, randomBytes, performance, peers:[ws], rates:new Map(), hosts:new Map(), Date:{now:()=>now},
+  const env = { Buffer, randomBytes, performance, peers:[ws], failures:new Map(), rates:new Map(), hosts:new Map(), Date:{now:()=>now},
     setInterval(fn,ms){assert.equal(ms,5000);tick=fn;return {unref(){}}} };
   const slice = (a,b) => serverSource.slice(serverSource.indexOf(a),serverSource.indexOf(b,serverSource.indexOf(a)));
   runInNewContext(slice('class RateLimit','const slotEntry')+slice('const mediaQueueBytes','function send(')+
@@ -245,7 +245,7 @@ test('delayed legal control burst decrypts in order and excess fails explicitly'
 test('isolated control and frame rate failures preserve the host and classify closes',()=>{
   for(const frames of [false,true]){
     const sent=[],closed=[],events=[];
-    const host={ws:{readyState:1},seq:0,streams:new Map(),delivery:null};
+    const host={pool:{videos:0,controls:0,videoLimit:4,controlLimit:32,perHost:4},ws:{readyState:1},seq:0,streams:new Map(),delivery:null};
     if(frames)host.streams.set(0,{p:'test',cookie:true,phone:{},ready:true});
     const handlers={};
     const ws={once(){},on(k,fn){handlers[k]=fn},close:(...args)=>closed.push(args)};
@@ -309,4 +309,126 @@ test('ledger query crosses only a bound relay slot and preserves desktop authori
   send('echo',barrier);
   assert.deepEqual(await read(),['echoed',barrier]);
   assert.equal((await query(slot)).status,403);
+});
+
+async function invited(t, options) {
+  const f = await fixture(t, options);
+  const invites = join(f.root, 'invites.json');
+  function cli(...args) {
+    return execFileSync(process.execPath, [fileURLToPath(new URL('./invite.mjs', import.meta.url)), ...args],
+      {env:{...process.env,NX_HOSTS:f.hosts,NX_RELAY_INVITES_PATH:invites}, encoding:'utf8'}).trim();
+  }
+  function redeem(code) {
+    return new Promise((resolve,reject) => {
+      const req = request({host:'127.0.0.1', port:f.port, method:'POST', path:'/v2/invite/redeem',
+        headers:{Host:'fixture.invalid','Content-Type':'application/json'}}, res => {
+        let raw = '';
+        res.on('data', chunk => raw += chunk);
+        res.on('end', () => resolve({status:res.statusCode, ...raw && JSON.parse(raw)}));
+      });
+      req.on('error',reject);
+      req.end(JSON.stringify({code}));
+    });
+  }
+  async function login({hostId,secret}) {
+    const socket = await f.connect('/_relay/host','nx.relay.v1');
+    socket.send(JSON.stringify(['auth',hostId,secret]));
+    return socket;
+  }
+  return {...f,invites,cli,redeem,login};
+}
+
+test('single use is serialized, hashed, live and revoked by host ID', {timeout:10000}, async t => {
+  const f = await invited(t);
+  const [id,code] = f.cli('create','--label','visitor').split(' ');
+  const results = await Promise.all([f.redeem(code),f.redeem(code)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,403]);
+  const guest = results.find(r=>r.status===200);
+  assert.equal(guest.tier,'guest');
+  const listed = f.cli('list');
+  assert.equal(JSON.parse(listed).usedCount,1);
+  assert.ok(listed.includes(id) && listed.includes(guest.hostId));
+  const disk = await readFile(f.invites,'utf8') + await readFile(f.hosts,'utf8');
+  assert.ok(![code,guest.secret].some(v => (disk+listed).includes(v)));
+  const wrong = await f.login({...guest,hostId:f.host});
+  assert.equal((await wrong.closed)[0],1008);
+  const ws = await f.login(guest);
+  assert.equal(JSON.parse(await ws.receive())[0],'ready');
+  f.cli('revoke',guest.hostId,...process.platform==='win32'?[]:['--pid',String(f.child.pid)]);
+  await ws.closed;
+  assert.equal(JSON.parse(f.cli('list')).revoked,true);
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(f.hosts))),[f.host]);
+  assert.equal((await (await f.login(guest)).closed)[0],1008);
+});
+
+test('expired, revoked, malformed and wrong codes share a rolling failure budget', async t => {
+  const f = await invited(t);
+  const [id,code] = f.cli('create').split(' ');
+  const rows = JSON.parse(await readFile(f.invites));
+  rows[0].expiresAt = new Date(0).toISOString();
+  await writeFile(f.invites, JSON.stringify(rows));
+  assert.equal((await f.redeem(code)).status,403);
+  const [other,revoked] = f.cli('create').split(' ');
+  f.cli('revoke',other);
+  for (const value of [revoked, id, null, 'NX-AAAA-AAAA-AAAA-AAAA'])
+    assert.equal((await f.redeem(value)).status,403);
+  assert.equal((await f.redeem(f.cli('create').split(' ')[1])).status,429);
+});
+
+test('full guest registry, host, control and video pools leave VIP lanes available', {timeout:10000}, async t => {
+  const f = await invited(t,{NX_RELAY_GUEST_MAX_HOSTS:'3',NX_RELAY_GUEST_ONLINE:'2',
+    NX_RELAY_GUEST_CONTROLS:'2',NX_RELAY_GUEST_HOST_CONTROLS:'1',NX_RELAY_GUEST_VIDEOS:'1'});
+  const code = f.cli('create','--uses','4').split(' ')[1];
+  const guest = await f.redeem(code);
+  const second = await f.redeem(code);
+  const third = await f.redeem(code);
+  assert.equal((await f.redeem(code)).status,403);
+  async function video(identity) {
+    const ws = await f.login(identity);
+    const send = (...args) => ws.send(JSON.stringify(args));
+    const read = async () => JSON.parse(await ws.receive());
+    assert.equal((await read())[0],'ready');
+    send('bind',f.slot,60);
+    assert.equal((await read())[0],'bound');
+    const base = '/h/'+identity.hostId+'/'+f.slot+'/v2/';
+    const headers = {Origin:f.origin,Cookie:'__Host-nx_'+identity.hostId+'='+Buffer.alloc(71,4).toString('base64url')};
+    const control = await f.connect(base+'control',undefined,headers);
+    const [,id] = await read();
+    const context = Buffer.alloc(16,5);
+    send('data',id,context.toString('base64url'));
+    assert.deepEqual(await control.receive(),context);
+    if (identity === guest) assert.equal((await (await f.connect(base+'control',undefined,headers)).closed)[0],4009);
+    const phone = await f.connect(base+'frames',undefined,headers);
+    if (identity === second) {
+      assert.equal((await phone.closed)[0],4009);
+      return;
+    }
+    const [, , , , , token] = await read();
+    const frames = await f.connect('/_relay/frames','nx.relay.v1');
+    frames.send(JSON.stringify(['attach',token]));
+    frames.send(context);
+    assert.deepEqual(await phone.receive(),context);
+  }
+  await video(guest);
+  await video(second);
+  assert.equal((await (await f.login(third)).closed)[0],1013);
+  await video({hostId:f.host,secret:f.secret.toString('base64url')});
+  assert.equal((await f.redeem(f.cli('create','--tier','vip').split(' ')[1])).tier,'vip');
+});
+
+test('legacy object hashes default to VIP and unrelated reloads preserve connections', {timeout:8000}, async t => {
+  const f = await invited(t, {NX_RELAY_GUEST_ONLINE:'0'});
+  const rows = JSON.parse(await readFile(f.hosts));
+  rows[f.host] = {hash:rows[f.host],label:'owner'};
+  await writeFile(f.hosts,JSON.stringify(rows));
+  const code = f.cli('create','--uses','2').split(' ')[1];
+  assert.equal((await f.redeem(code)).status,200);
+  const ws = await f.login({hostId:f.host,secret:f.secret.toString('base64url')});
+  assert.equal(JSON.parse(await ws.receive())[0],'ready');
+  const guest = await f.redeem(code);
+  assert.equal((await (await f.login(guest)).closed)[0],1013);
+  f.cli('revoke',guest.hostId);
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(f.hosts))),[f.host]);
+  ws.send(JSON.stringify(['bind',f.slot,60]));
+  assert.equal(JSON.parse(await ws.receive())[0],'bound');
 });

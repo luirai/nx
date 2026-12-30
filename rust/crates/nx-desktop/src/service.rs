@@ -1578,6 +1578,7 @@ impl Service {
             | "install_update"
             | "uninstall_app" => Ok(self.maintenance_action(method, args)),
             "remote_connection" => Ok(self.remote_connection(args)),
+            "redeem_relay_invite" => Ok(self.redeem_relay_invite(args)),
             "get_data" => {
                 self.drain_provider_billing();
                 let initial = match args.first() {

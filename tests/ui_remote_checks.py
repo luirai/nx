@@ -160,7 +160,8 @@ def connection_checks(engine, palette, material='glass'):
     disclosure = page.get_by_role('button', name='部署说明')
     steps = page.locator('#relay-deployment-steps')
     assert disclosure.get_attribute('aria-expanded') == 'false' and not steps.is_visible()
-    page.click('[data-value=custom]')
+    assert page.locator('.connection-invite input[type=password]').is_visible()
+    assert page.locator('.connection-invite [data-value=redeem]').is_enabled()
     field = page.locator('[data-connection=url]')
     field.fill('https://relay.example.com')
     page.evaluate('NXPreview.refresh()')
@@ -380,7 +381,7 @@ def connection_checks(engine, palette, material='glass'):
 
 def configure_cloud(page):
     page.click('.remote-actions-row [data-action=connection-relay]')
-    page.click('.connection-page [data-value=custom]')
+    page.wait_for_selector('.connection-page [data-connection=url]')
     page.fill('[data-connection=url]', 'https://relay.example.com')
     page.click('.sheet-foot [data-value=save]')
     page.wait_for_selector('.sheet[data-page=remote]')

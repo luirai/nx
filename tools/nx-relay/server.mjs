@@ -1,6 +1,6 @@
-// Single-process relay. Only the operator's allowlist and fixed mobile assets are read.
+import { quota, readHosts, redeem } from './invite.mjs';
 import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, watchFile } from 'node:fs';
 import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -106,10 +106,15 @@ const hosts = new Map(),
   attachments = new Map(),
   rates = new Map(),
   peers = new Set();
-let pending = 0,
-  requests = 0,
-  videos = 0,
-  controls = 0;
+let pending = 0;
+const pools = {
+  vip: {online:16, httpLimit:128, videoLimit:4, controlLimit:32, perHost:4, videos:0, controls:0, requests:0},
+  guest: {
+    online:quota('ONLINE', 8, 16), httpLimit:16, videoLimit:quota('VIDEOS', 2, 16),
+    controlLimit:quota('CONTROLS', 16, 32), perHost:quota('HOST_CONTROLS', 2, 4),
+    hostVideos:quota('HOST_VIDEOS', 1, 1), videos:0, controls:0, requests:0,
+  },
+};
 const random = (n) => randomBytes(n).toString('base64url');
 function check(ok) {
   if (!ok) throw Error('invalid');
@@ -120,24 +125,22 @@ function bytes(s, n) {
   check(b.toString('base64url') === s && (!n || b.length === n));
   return b;
 }
-function registry() {
-  const rows = new Map(Object.entries(JSON.parse(readFileSync(NX_HOSTS, 'utf8'))));
-  for (const [id, sum] of rows) {
-    bytes(id, 16);
-    bytes(sum, 32);
+let allowed = readHosts();
+const hostHash = row => typeof row === 'string' ? row : row?.hash;
+function applyRegistry(next) {
+  for (const [id, h] of hosts) {
+    if (hostHash(next[id]) !== hostHash(allowed[id]) || pools[next[id]?.tier ?? 'vip'] !== h.pool) {
+      hosts.delete(id);
+      terminate(h.ws, 'registry');
+    }
   }
-  return rows;
+  allowed = next;
 }
-let allowed = registry();
-process.on('SIGHUP', () => {
-  try {
-    const next = registry();
-    for (const [id, h] of hosts) if (next.get(id) !== allowed.get(id)) terminate(h.ws, 'registry');
-    allowed = next;
-  } catch {
-    /* keep last valid registry */
-  }
-});
+function reload() {
+  try { applyRegistry(readHosts()); } catch { /* keep last valid registry */ }
+}
+process.on('SIGHUP', reload);
+watchFile(NX_HOSTS, {persistent:false, interval:500}, reload);
 const revokedSlots = new Map();
 class RateLimit extends Error {}
 function rate(key, limit, burst = limit) {
@@ -154,12 +157,14 @@ function rate(key, limit, burst = limit) {
   r.left--;
 }
 const slotEntry = /^\/h\/[\w-]{22}\/[\w-]{22}\/$/;
-function verify(req, upgrade = false) {
+function source(req) {
   const h = req.headers;
   for (const key of ['host', 'origin', 'cookie', 'x-nx-client-ip', 'sec-fetch-site', 'x-nx-box'])
     check((req.headersDistinct[key]?.length || 0) <= 1);
   check(h.host === new URL(origin).host);
-  const ip = h['x-nx-client-ip'] || req.socket.remoteAddress;
+  const peer = req.socket.remoteAddress;
+  const trusted = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer);
+  const ip = trusted && h['x-nx-client-ip'] || peer;
   check(isIP(ip));
   let key = ip;
   if (isIP(ip) === 6) {
@@ -168,6 +173,10 @@ function verify(req, upgrade = false) {
       b = right ? right.split(':') : [];
     key = [...a, ...Array(8 - a.length - b.length).fill('0'), ...b].slice(0, 4).join(':');
   }
+  return key;
+}
+function verify(req, upgrade = false) {
+  const h = req.headers, key = source(req);
   rate('all', 300);
   rate('ip' + key, 60);
   if (upgrade && ['/_relay/host', '/_relay/frames'].includes(req.url)) {
@@ -343,16 +352,16 @@ function finish(s, notify = true, reason) {
   clearTimeout(s.timer);
   observe(s.phone || s.hst.ws, 'finish', reason || (notify ? 'peer' : 'desktop'));
   if (s.res) {
-    requests--;
+    s.hst.pool.requests--;
     s.hst.http--;
     reply(s.res);
   } else {
     if (s.token) {
       attachments.delete(s.token);
-      videos--;
+      s.hst.pool.videos--;
       if(s.hst.delivery?.streamRev===s.id)s.hst.delivery=null;
       if (s.frame) terminate(s.frame, 'frame_end');
-    } else controls--;
+    } else s.hst.pool.controls--;
     s.phone.close(1013, reason);
   }
   if (notify && s.hst.ws.readyState === 1) record(s.hst.ws, 'close', s.id);
@@ -365,9 +374,40 @@ function stream(info, values, timeout) {
   s.timer = setTimeout(() => finish(s, true, 'open_timeout'), timeout);
   return s;
 }
+const failures = new Map();
+const windowMs = 600000;
+async function redeemRequest(req, res) {
+  const key = source(req);
+  check(!('origin' in req.headers) && !('cookie' in req.headers));
+  let n = 0, body = '';
+  for await (const chunk of req) {
+    n += chunk.length;
+    if (n > 256) break;
+    body += chunk.toString('latin1');
+  }
+  // Check and charge synchronously after body collection, including concurrent attempts.
+  const now = Date.now();
+  const attempts = (failures.get(key) || []).filter(t => now - t < windowMs);
+  if (attempts.length >= 5 || (!failures.has(key) && failures.size >= 4096))
+    return reply(res, 429, '', 'text/plain', {'Retry-After':'600'});
+  let data;
+  if (n <= 256 && /^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) {
+    try { data = JSON.parse(body); } catch { /* invalid */ }
+  }
+  let result;
+  try { result = data && Object.keys(data).length === 1 && redeem(data.code); }
+  catch { return reply(res, 503, ''); }
+  if (!result) {
+    failures.set(key, [...attempts, now]);
+    return reply(res, 403, '');
+  }
+  applyRegistry(result.hosts);
+  reply(res, 200, JSON.stringify(result.credential), 'application/json');
+}
 async function request(req, res) {
   res.setTimeout(15000, () => res.destroy());
   try {
+    if (req.url === '/v2/invite/redeem' && req.method === 'POST') return await redeemRequest(req, res);
     if (req.url === '/healthz' && req.method === 'GET') return complete ? reply(res, 200, 'ok') : reply(res, 503, 'invalid assets');
     const published = /^\/assets\/([a-f0-9]{12})\/([\w.-]+)(?:\?v=([a-f0-9]{12}))?$/.exec(req.url);
     if (req.method === 'GET' && published && published[2] !== 'index.html' && assets.has(published[2])) {
@@ -433,7 +473,7 @@ async function request(req, res) {
     const size = bytes(box).length;
     if (size > route.maxRelayEnvelopeBytes) return reply(res, 413, '');
     check(size >= 40);
-    if (hst.http >= 8 || requests >= 128) {
+    if (hst.http >= 8 || hst.pool.requests >= hst.pool.httpLimit) {
       observe(hst.ws,'503','busy');
       return reply(res,503,'','text/plain',{'X-NX-Status':'busy'});
     }
@@ -442,7 +482,7 @@ async function request(req, res) {
     if (path === 'v2/files/upload' && hst.ws.bufferedAmount > 192 * 1024) return reply(res);
     const s = stream(info, { res }, 12000);
     hst.http++;
-    requests++;
+    hst.pool.requests++;
     res.once('close', () => finish(s));
     // Android compatibility tokens can precede the platform marker by hundreds of bytes.
     const ua = req.headers['user-agent'] || '';
@@ -589,7 +629,7 @@ function authenticate(ws, req, key) {
       check(op === 'auth');
       bytes(id, 16);
       const hash = createHash('sha256').update(bytes(secret, 32)).digest();
-      const sum = allowed.get(id);
+      const sum = hostHash(allowed[id]);
       check(timingSafeEqual(hash, sum ? bytes(sum) : Buffer.alloc(32)) && sum);
       const bucket = rates.get('login' + key);
       if (bucket) bucket.left = Math.min(5, bucket.left + 1);
@@ -609,8 +649,10 @@ function authenticate(ws, req, key) {
         if(live||hosts.has(id)&&hosts.get(id)!==old)return ws.close(1013);
         if(hosts.get(id)===old){hosts.delete(id);terminate(old.ws,'superseded')}
       }
-      if (hosts.size >= 16) return ws.close(1013);
-      const h = { ws, id, nonces: new Map(), slots: new Map(), streams: new Map(), seq: 0, http: 0 };
+      if (hostHash(allowed[id]) !== sum) return ws.close(1008);
+      const pool = pools[allowed[id].tier ?? 'vip'];
+      if ([...hosts.values()].filter(h => h.pool === pool).length >= pool.online) return ws.close(1013);
+      const h = { ws, id, pool, nonces: new Map(), slots: new Map(), streams: new Map(), seq: 0, http: 0 };
       hosts.set(id, h);
       ws.on('message', (b, bin) => {
         try {
@@ -643,24 +685,24 @@ function mobile(ws, info) {
     if (hst.delivery && hst.delivery.owner!==owner) return ws.close(4009,'busy');
     if (!same.some(s=>!s.token&&s.ready&&s.cookie===cookie)) return ws.close(1013,'control_unavailable');
     if(hst.delivery)finish(hst.delivery.stream,true,'replaced');
-    if(videos>=4)return ws.close(4009,'busy');
-  } else if (same.filter((s) => s.path === path).length >= 2 || controls >= 32 ||
-      [...hst.streams.values()].filter((s) => s.phone && !s.token).length >= 4) {
+    if(hst.pool.hostVideos === 0 || hst.pool.videos >= hst.pool.videoLimit)return ws.close(4009,'busy');
+  } else if (same.filter((s) => s.path === path).length >= 2 || hst.pool.controls >= hst.pool.controlLimit ||
+      [...hst.streams.values()].filter((s) => s.phone && !s.token).length >= hst.pool.perHost) {
     return ws.close(4009, 'busy');
   }
   const token = frames ? random(32) : null;
   const s = stream(info, { phone: ws, token }, frames ? 15000 : 5000);
   if (frames) {
-    videos++;
+    hst.pool.videos++;
     hst.delivery={owner:sessionTag(hst.id,p,cookie),streamRev:s.id,stream:s};
     attachments.set(token, s);
-  } else controls++;
+  } else hst.pool.controls++;
   ws.once('close', () => finish(s));
   ws.on('message', (b, bin) => {
     try {
       check(bin && s.ready && hst.streams.has(s.id));
       // Painted receipts, wheel input and viewport events share one stream.
-      rate('control' + s.id + ':' + p, frames ? 60 : 96, frames ? 120 : 144);
+      rate('control' + hst.id + ':' + s.id + ':' + p, frames ? 60 : 96, frames ? 120 : 144);
       if (frames) send(s.frame, b);
       else record(hst.ws, 'data', s.id, b.toString('base64url'));
     } catch (error) {
@@ -673,7 +715,8 @@ const server = createServer(
   { maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 5000, connectionsCheckingInterval: 1000 },
   request,
 );
-server.maxConnections = 256;
+// Leave room for the full VIP pool even at the largest guest settings.
+server.maxConnections = 320;
 server.setTimeout(16000);
 const sockets = [12288, 131072, 262144].map(
   (maxPayload) => new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload }),
@@ -723,6 +766,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 setInterval(() => {
   const now = Date.now();
+  for (const [key, times] of failures) if (now - times.at(-1) >= windowMs) failures.delete(key);
   for (const [key, r] of rates) if (now - r.time > 60000) rates.delete(key);
   for (const h of hosts.values()) for (const [p, end] of h.slots) if (now >= end) unbind(h, p);
   for (const ws of peers)

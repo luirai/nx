@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 stage_release() {
-    install -m 644 server.mjs ../../contracts/routes.json package*.json nx-relay.service "$1/"
+    install -m 644 server.mjs invite.mjs ../../contracts/routes.json package*.json nx-relay.service "$1/"
     install -d "$1/public"
     install -m 644 ../../src/ui/tokens.css ../../src/ui/remote-mobile/index.html ../../src/ui/remote-mobile/mobile.css ../../src/ui/remote-mobile/*.js ../../src/ui/remote-mobile/manifest.webmanifest ../../src/ui/remote-mobile/nx-icon-*.png "$1/public/"
 }
@@ -36,11 +36,12 @@ else
     fi
     id nx-relay >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin nx-relay
     install -d -m 755 "$base" "$base/releases"
-    install -d -m 750 -g nx-relay "$base/etc"
+    install -d -m 1770 -g nx-relay "$base/etc"
     if [ ! -f "$base/etc/hosts.json" ]; then
         install -m 640 -g nx-relay /dev/null "$base/etc/hosts.json"
         echo '{}' > "$base/etc/hosts.json"
     fi
+    chown nx-relay:nx-relay "$base/etc/hosts.json"
     if [ ! -f "$base/etc/relay.env" ]; then
         install -m 640 -g nx-relay /dev/null "$base/etc/relay.env"
         echo "NX_ORIGIN=$1" > "$base/etc/relay.env"

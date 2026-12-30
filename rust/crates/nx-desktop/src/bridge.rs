@@ -310,6 +310,11 @@ pub const METHODS: &[MethodSpec] = &[
         &[opt_str("action", "status"), opt_null_obj("payload")],
     )
     .tracked(&[]),
+    method(
+        "redeem_relay_invite",
+        Guarded,
+        &[req_str("relay_url"), req_str("invite_code")],
+    ),
     method("launch_chatgpt", Guarded, &[]),
     method(
         "update_account_meta",

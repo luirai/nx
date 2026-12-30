@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
 from desktop_version import DESKTOP_VERSION as APP_VERSION
 RELAY = tuple('tools/nx-relay/'+name for name in (
-    'server.mjs','package.json','package-lock.json','README.md','install.sh',
+    'server.mjs','invite.mjs','package.json','package-lock.json','README.md','install.sh',
     'nx-relay.service','Caddyfile.example','nginx.example'))
 MOBILE_VENDOR = tuple('tools/mobile-vendor/'+name for name in (
     'package.json', 'package-lock.json', 'build.mjs', 'embla-carousel.LICENSE', 'README.md'))

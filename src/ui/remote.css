@@ -284,6 +284,8 @@ button.remote-refresh-btn {
 .connection-row small,.remote-config-link small,.private-status small,.connection-choice small {
   display:block; color:var(--muted); font-size:var(--font-small); margin-top:2px; line-height:1.4;
 }
+.connection-invite { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-3); align-items:center; padding-bottom:var(--space-4); }
+.connection-invite input { min-width:0; width:100%; }
 .connection-reset { justify-self:end; }
 .connection-field { display:grid; gap:var(--space-2); padding-block:var(--space-4); font-size:var(--font-small); color:var(--muted); }
 .connection-row+.connection-field,.connection-disclosure-body { border-top:var(--surface-edge-width) solid var(--line); }

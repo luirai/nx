@@ -503,6 +503,9 @@ fn argument_counts_types_and_null_defaults_are_enforced() {
         bridge::resolve_arguments(relay, &[Json::Null]).unwrap(),
         vec![Json::Null, Json::Null]
     );
+    let invite = bridge::method_spec("redeem_relay_invite").unwrap();
+    assert!(invite.remote_blocked && invite.mutating);
+    assert!(bridge::resolve_arguments(invite, &[Json::from("https://example.invalid")]).is_err());
     let remote = bridge::method_spec("remote_connection").expect("remote_connection");
     assert_eq!(
         bridge::resolve_arguments(remote, &[]).unwrap(),

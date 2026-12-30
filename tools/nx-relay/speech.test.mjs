@@ -23,6 +23,7 @@ async function fixture(t) {
   await cp(new URL('../../src/ui/remote-mobile/', import.meta.url), assets, { recursive: true });
   await copyFile(new URL('../../src/ui/tokens.css', import.meta.url), join(assets, 'tokens.css'));
   await copyFile(new URL('../../contracts/routes.json', import.meta.url), join(root, 'routes.json'));
+  await copyFile(new URL('./invite.mjs', import.meta.url), join(root, 'invite.mjs'));
   await writeFile(hosts, '{}');
   // Even a reused release directory containing legacy files must not serve them.
   const old = join(root, 'speech', 'cn-022-v1');

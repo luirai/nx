@@ -45,6 +45,8 @@ _wip/
 /artifacts/
 node_modules/
 /tools/nx-relay/hosts.json
+/tools/nx-relay/invites.json
+/tools/nx-relay/*.json.*.tmp
 /tools/nx-relay/config.json
 /data/remote/
 .pytest_cache/

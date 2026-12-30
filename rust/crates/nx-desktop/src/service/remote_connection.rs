@@ -1,6 +1,114 @@
 use super::*;
 
+fn invite_request(
+    origin: &str,
+    code: &str,
+) -> Result<crate::relay_client::RelayIdentity, &'static str> {
+    use crate::relay_client::{decode, RelayIdentity};
+    use curl::easy::{Easy, List};
+    use std::time::Duration;
+    const NETWORK: &str = "无法连接中继，请检查地址和网络";
+    const INVALID: &str = "邀请码无效、已过期或已用完";
+    const RESPONSE: &str = "中继返回的登记信息无效";
+    let body = serde_json::json!({"code":code}).to_string();
+    let mut raw = Vec::new();
+    let mut http = Easy::new();
+    let mut send = || -> Result<u32, curl::Error> {
+        http.url(&format!("{origin}/v2/invite/redeem"))?;
+        http.timeout(Duration::from_secs(10))?;
+        http.follow_location(false)?;
+        http.proxy("")?;
+        let mut headers = List::new();
+        headers.append("Content-Type: application/json")?;
+        http.http_headers(headers)?;
+        http.post_fields_copy(body.as_bytes())?;
+        {
+            let mut transfer = http.transfer();
+            transfer.write_function(|chunk| {
+                if raw.len() + chunk.len() > 4096 {
+                    return Ok(0);
+                }
+                raw.extend_from_slice(chunk);
+                Ok(chunk.len())
+            })?;
+            transfer.perform()?;
+        }
+        http.response_code()
+    };
+    match send().map_err(|_| NETWORK)? {
+        200 => (),
+        429 => return Err("请求过于频繁，请稍后再试"),
+        400..=499 => return Err(INVALID),
+        _ => return Err(NETWORK),
+    }
+    let data = Json::parse_bytes(&raw).map_err(|_| RESPONSE)?;
+    let host = data.str_at("hostId").ok_or(RESPONSE)?;
+    if decode(host).map_err(|_| RESPONSE)?.len() != 16
+        || !matches!(data.str_at("tier"), Some("vip" | "guest"))
+    {
+        return Err(RESPONSE);
+    }
+    let secret = decode(data.str_at("secret").ok_or(RESPONSE)?)
+        .map_err(|_| RESPONSE)?
+        .try_into()
+        .map_err(|_| RESPONSE)?;
+    Ok(RelayIdentity {
+        origin: origin.to_owned(),
+        host: host.to_owned(),
+        secret,
+    })
+}
+
 impl Service {
+    pub(super) fn redeem_relay_invite(&mut self, args: &[Json]) -> Json {
+        let raw = args
+            .first()
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .trim();
+        let code = args
+            .get(1)
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .trim();
+        let origin = crate::relay_client::canonical_origin(raw);
+        #[cfg(test)]
+        let origin = origin.or_else(|| {
+            let port = raw.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
+            (port != 0).then(|| format!("http://127.0.0.1:{port}"))
+        });
+        let Some(origin) = origin else {
+            return error_result("请输入有效的 HTTPS 中继地址");
+        };
+        if code.is_empty()
+            || code.len() > 64
+            || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return error_result("请输入有效的邀请码");
+        }
+        if self.ensure_mobile().is_none() || self.store.is_none() {
+            return error_result("无法读取本机远控设置");
+        }
+        let identity = match invite_request(&origin, &code.to_ascii_uppercase()) {
+            Ok(identity) => identity,
+            Err(message) => return error_result(message),
+        };
+        // Keep the production configuration path HTTPS-only even with a mock transport.
+        #[cfg(test)]
+        let identity = crate::relay_client::RelayIdentity {
+            origin: origin.replacen("http://", "https://", 1),
+            ..identity
+        };
+        if crate::relay_client::replace_identity(self.store.as_ref().unwrap().data_dir(), &identity)
+            .is_err()
+        {
+            return error_result("无法保存中继凭据，请检查数据目录权限");
+        }
+        let payload = view! { relay_url:identity.origin.as_str() };
+        self.relay_identity = Some(identity);
+        self.remote_connection(&[Json::from("configure-relay"), payload])
+    }
+
     pub(super) fn remote_connection(&mut self, args: &[Json]) -> Json {
         use crate::mobile_http::Mode;
         let action = args.first().and_then(Json::as_str).unwrap_or("status");
@@ -414,5 +522,95 @@ impl Service {
             pairingReady: enabled && (!self.mobile_listeners.is_empty() || relay_ready),
             deviceManagementReady: true, continuitySettings: self.remote_continuity.settings().json(),
         }
+    }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+    use crate::relay_client::{encode, identity_path, load_identity};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn redeem_relay_invite_rejects_unsafe_origins_and_empty_code() {
+        let mut service = Service::new();
+        for origin in [
+            "http://example.invalid",
+            "https://user@example.invalid",
+            "https://example.invalid/path",
+            "http://127.0.0.1:1@evil.invalid",
+        ] {
+            let result = service.redeem_relay_invite(&[Json::from(origin), Json::from("private")]);
+            assert!(result.str_at("error").unwrap().contains("HTTPS"));
+        }
+        assert_eq!(
+            service
+                .redeem_relay_invite(&[Json::from("https://example.invalid"), Json::from(" ")])
+                .bool_at("ok"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn redeem_relay_invite_http_and_protected_storage() {
+        let root = std::env::temp_dir().join(format!("nx-invite-{}", nx_vault::random_hex(8)));
+        let store = Store::new(root.join("store"), root.join("codex")).unwrap();
+        store.ensure_layout().unwrap();
+        let mut service = Service::new().with_store(store.clone());
+        let secret = encode(&[9; 32]);
+        let host = encode(&[3; 16]);
+        let code = "NX-ABCD-EFGH-JKLM-NPQR";
+        for (status, expected) in [(403, "无效"), (429, "频繁"), (302, "无法连接"), (200, "")]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let origin = format!("https://{addr}");
+            let body = if status == 200 {
+                serde_json::json!({"hostId":host,"secret":secret,"tier":"guest"}).to_string()
+            } else {
+                format!("{secret} {code}")
+            };
+            let mock = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.ends_with(b"}") {
+                    let n = conn.read(&mut buf).unwrap();
+                    assert!(n > 0 && request.len() < 4096);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                assert!(request.starts_with(b"POST /v2/invite/redeem HTTP/"));
+                assert!(request.ends_with(format!(r#"{{"code":"{code}"}}"#).as_bytes()));
+                write!(conn,"HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            });
+            let result = service
+                .dispatch(
+                    "redeem_relay_invite",
+                    &[Json::from(format!("http://{addr}")), Json::from(code)],
+                )
+                .unwrap();
+            mock.join().unwrap();
+            let output = result.to_compact().unwrap();
+            assert!(!output.contains(code) && !output.contains(&secret));
+            let path = identity_path(store.data_dir(), &origin);
+            if status == 200 {
+                assert_eq!(result.str_at("relay_url"), Some(origin.as_str()));
+                assert_eq!(load_identity(store.data_dir(), &origin).unwrap().host, host);
+                assert_eq!(
+                    load_identity(store.data_dir(), &origin).unwrap().secret,
+                    [9; 32]
+                );
+                let raw = std::fs::read(path).unwrap();
+                assert!(!raw.windows(secret.len()).any(|s| s == secret.as_bytes()));
+            } else {
+                assert!(result.str_at("error").unwrap().contains(expected));
+                assert!(!path.exists());
+            }
+        }
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

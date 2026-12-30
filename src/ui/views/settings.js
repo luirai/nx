@@ -169,7 +169,7 @@ window.NXConnection=(()=>{
   const deploymentSteps=`<ol class="relay-deployment">
     <li><strong class="section-heading">安装中继</strong><p class="section-note">在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>
       <code>sudo sh tools/nx-relay/install.sh https://relay.example.com</code></li>
-    <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 root:nx-relay、0640。</p>
+    <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 nx-relay:nx-relay、0600。</p>
       <code>sudo systemctl kill --kill-whom=main --signal=HUP nx-relay</code></li>
     <li><strong class="section-heading">配置入口</strong><p class="section-note">设置 DNS 和可信证书，按 nginx.example 配置 443 反代，仅开放 443。在中继主机运行下列命令，返回 ok 后扫码配对。</p>
       <code>curl -fsS http://127.0.0.1:18767/healthz</code></li>
@@ -185,7 +185,7 @@ window.NXConnection=(()=>{
       const savedPrivate=status.private;
       Object.assign(d,{loaded:true,autoPath:status.auto_path!==false,routes:status.routes||{},
         manual:!!savedPrivate,savedManual:!!savedPrivate,rows:adapters?.interfaces||[],url:status.relay_url||'',savedUrl:status.relay_url||'',
-        registration:status.registration,hasDefault:!!status.default_relay,custom:!!status.relay_url&&!status.using_default,
+        registration:status.registration,hasDefault:!!status.default_relay,custom:!status.default_relay||!!status.relay_url&&!status.using_default,
         id:savedPrivate?.id||'',port:savedPrivate?.port??8767,host:savedPrivate?.host||'',cidr:savedPrivate?.cidr||''});
       d.saved=fingerprint(d);
     }catch{d.result='无法读取连接设置';}
@@ -213,9 +213,13 @@ window.NXConnection=(()=>{
     const attrs=d.saving?'disabled':'';
     const cloud=page==='connection-relay';
     const content=cloud?`<article class="surface-card">
-      <div class="connection-row"><div><strong>自建中继</strong><small>${d.hasDefault?'可切换到本机登记的默认中继':'填写 HTTPS 中继地址'}</small></div>
-        <button class="switch" role="switch" aria-label="自建中继" aria-checked="${d.custom}" data-action="connection-action" data-value="custom"><i></i></button></div>
-      ${d.custom?`<label class="connection-field">中继地址${field(d,'url','中继地址','https://relay.example.com')}</label>`:''}
+      ${d.hasDefault?`<div class="connection-row"><strong>自建中继</strong>
+        <button class="switch" role="switch" aria-label="自建中继" aria-checked="${d.custom}" data-action="connection-action" data-value="custom"><i></i></button></div>`:''}
+      ${d.custom?`<label class="connection-field">中继地址${field(d,'url','中继地址','https://relay.example.com')}</label>
+      <div class="connection-invite">
+        <input type="password" class="field field--inline field--regular" aria-label="邀请码" autocomplete="off" maxlength="64" placeholder="邀请码">
+        ${button('redeem','邀请码接入','secondary',attrs)}
+      </div>`:''}
     </article>
     <article class="connection-row connection-registration surface-card"><strong>电脑登记信息</strong>
       ${button('copy',icon('copy')+'复制','secondary','aria-label="复制电脑登记信息"')}</article>
@@ -274,9 +278,14 @@ window.NXConnection=(()=>{
       d.result='请先保存自建中继地址';render();return;
     }
     const cloud=d.page==='connection-relay',test=value==='test',autoPath=value==='auto-path';
+    const redeem=cloud&&value==='redeem';
+    const input=redeem&&node.closest('.connection-invite').querySelector('input');
+    const code=input?input.value.trim():'';
+    if(input)input.value='';
     const reset=value==='reset';
     const payload=autoPath?{enabled:!d.autoPath}:cloud?(reset?{relay_url:'',profile:'custom'}:relayPayload(d)):privatePayload(d);
     if(!reset&&cloud&&d.custom&&!payload.relay_url)d.result='请输入 HTTPS 来源';
+    else if(redeem&&!code)d.result='请输入邀请码';
     else if(test&&cloud&&!d.custom&&!d.hasDefault)d.result='请先开启自建中继并填写地址';
     else if(!autoPath&&!cloud&&d.manual&&!d.rows.some(r=>r.id===d.id))d.result='请选择私网网卡';
     else if(!autoPath&&!cloud&&d.manual&&(!/^\d+$/.test(payload.port)||+payload.port<1||+payload.port>65535))
@@ -290,9 +299,10 @@ window.NXConnection=(()=>{
     d.result=test?'正在测试…':'正在保存…';render();
     const action=autoPath?'auto-path':(test?'test-':'configure-')+(cloud?'relay':'private');
     try{
-      const state=await api('remote_connection',action,payload);
+      const state=redeem?await api('redeem_relay_invite',payload.relay_url,code):await api('remote_connection',action,payload);
       if(rev!==d.revision)return;
-      if(state.error)d.result=state.error==='invalid_or_unavailable_private_route'||state.error==='private_route_unavailable'
+      if(redeem&&state.error)d.result=state.error;
+      else if(state.error)d.result=state.error==='invalid_or_unavailable_private_route'||state.error==='private_route_unavailable'
         ?'请检查私网网卡、端口、公布地址与远端 CIDR'
         :window.NXNotifications.failure(state,'连接设置失败');
       else if(autoPath&&typeof state.auto_path==='boolean'){

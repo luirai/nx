@@ -145,7 +145,7 @@ class PackageTests(unittest.TestCase):
                              'tests/ui_final_checks.py','tests/quota_columns_checks.cjs','src/ui/preferences.js','src/ui/views/editors.js','tools/test_resume_priority.ps1','tools/test_automatic_resume.ps1','rust/crates/nx-continuation/src/lib.rs','rust/crates/nx-desktop/src/lib.rs'):
                     self.assertIn(name,names)
                 self.assertFalse(any(n.startswith(('_data/','snapshots/','reference/','.git/','_wip/','docs/validation/')) for n in names))
-                for file in ('server.mjs','package.json','package-lock.json','README.md','install.sh',
+                for file in ('server.mjs','invite.mjs','package.json','package-lock.json','README.md','install.sh',
                              'nx-relay.service','Caddyfile.example','nginx.example'):
                     self.assertIn('tools/nx-relay/'+file,names)
                 self.assertFalse(any('node_modules/' in n or n.endswith('/hosts.json') for n in names))

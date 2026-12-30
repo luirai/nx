@@ -252,6 +252,7 @@ window.NXDemo = (() => {
       return ok;
     },
     get_data:snapshot, set_preferences:preferences, remote_connection:remoteFixture,
+    redeem_relay_invite:(url,code)=>url.startsWith('https://')&&code?remoteFixture('configure-relay',{relay_url:url}):{error:'请检查中继地址和邀请码'},
     set_auto_relay_account:(e,v)=>membership(e,v,true), set_early_anchor_account:(e,v)=>membership(e,v,false),
     set_relay_pick:pick, cancel_relay_pick(email){
         if(state.settings.relay_pick===email)state.settings.relay_pick=null;
