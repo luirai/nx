@@ -170,6 +170,82 @@ pub(super) fn replace(path: &Path, before: &Value, after: &Value) -> Result<()> 
     Link::open(path)?.target()?;
     require(bytes(path)? == *after)
 }
+pub(super) fn register(exe: &Path) -> Result<()> {
+    let _sta = Sta::new()?;
+    let dir = folder(&FOLDERID_Programs)?;
+    register_in(&dir, exe)
+}
+
+fn register_in(dir: &Path, exe: &Path) -> Result<()> {
+    let path = safe(&dir.join("nx.lnk"))?;
+    let legacy = safe(&dir.join("ChatGPTnx.lnk"))?;
+    let owned = |p: &Path| -> Result<bool> {
+        if !p.try_exists()? {
+            return Ok(false);
+        }
+        let link = Link::open(p)?;
+        let work = link.field(8)?;
+        Ok(link.target()?.eq_ignore_ascii_case(&exe.to_string_lossy())
+            && safe_args(&link.field(10)?, exe)
+            && (work.is_empty()
+                || work
+                    .trim_end_matches('\\')
+                    .eq_ignore_ascii_case(&exe.parent().unwrap().to_string_lossy())))
+    };
+    // MoveFileW fails if a different shortcut appeared in the meantime.
+    let publish =
+        |from: &Path| succeeded(unsafe { MoveFileW(wide(from).as_ptr(), wide(&path).as_ptr()) });
+    if path.try_exists()? {
+        require(owned(&path)?)?;
+        if owned(&legacy)? {
+            let before = bytes(&legacy)?;
+            require(owned(&legacy)? && bytes(&legacy)? == before)?;
+            fs::remove_file(legacy)?;
+        }
+        return Ok(());
+    }
+    if owned(&legacy)? {
+        return publish(&legacy);
+    }
+    let temp = safe(&dir.join(format!(".nx-{}.lnk", random_token()?)))?;
+    require(!temp.try_exists()?)?;
+    let link = Link::create()?;
+    hr(call!(link.link.0,20,i32,*const u16=>wide(exe).as_ptr()))?;
+    hr(call!(link.link.0,9,i32,*const u16=>wide(exe.parent().unwrap()).as_ptr()))?;
+    let result = (|| {
+        hr(call!(link.file.0,6,i32,*const u16=>wide(&temp).as_ptr(),i32=>0))?;
+        require(owned(&temp)?)?;
+        publish(&temp)
+    })();
+    if result.is_err() && safe(&temp)?.try_exists()? {
+        fs::remove_file(temp)?;
+    }
+    result
+}
+
+#[test]
+fn start_menu_creates_migrates_and_preserves_foreign_shortcuts() {
+    let _sta = Sta::new().unwrap();
+    let dir = std::env::temp_dir().join(random_token().unwrap());
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join(NAME);
+    fs::write(&exe, b"fixture").unwrap();
+    let path = dir.join("nx.lnk");
+    let legacy = dir.join("ChatGPTnx.lnk");
+    register_in(&dir, &exe).unwrap();
+    let before = bytes(&path).unwrap();
+    fs::rename(&path, &legacy).unwrap();
+    register_in(&dir, &exe).unwrap();
+    assert!(!legacy.exists());
+    assert_eq!(bytes(&path).unwrap(), before);
+    fs::copy(&path, &legacy).unwrap();
+    assert!(register_in(&dir, &dir.join("other.exe")).is_err());
+    assert!(legacy.is_file());
+    register_in(&dir, &exe).unwrap();
+    assert!(!legacy.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn scan(dir: &Path, depth: usize, list: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.try_exists()? {
         return Ok(());

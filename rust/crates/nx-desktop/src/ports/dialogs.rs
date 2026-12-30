@@ -58,6 +58,9 @@ extern "system" {
     fn CoTaskMemFree(p: *mut c_void);
 }
 pub fn choose(kind: &str, name: &str) -> Result<Vec<PathBuf>, PortError> {
+    // The service no longer runs inside WebView2's STA. Shell folder dialogs
+    // need their own balanced COM initialization on this calling thread.
+    let _sta = crate::webview_host::Apartment::new().map_err(|_| PortError::Unavailable)?;
     let mut buf = vec![0u16; 65535];
     let path = |s: &[u16]| PathBuf::from(OsString::from_wide(s));
     if kind == "folder" {

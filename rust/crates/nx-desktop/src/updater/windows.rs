@@ -332,6 +332,17 @@ fn reg(item: &Entry) -> Result<Option<Value>> {
 }
 fn set(item: &Entry, before: Option<&Value>, after: Option<&Value>) -> Result<()> {
     let (path, name) = key_name(item)?;
+    edit_key(
+        path,
+        matches!(item, Entry::Once(_)) && before.is_none(),
+        |key, _| {
+            require(check_owner(key, item, true)? && query(key, name)?.as_ref() == before)?;
+            write_value(key, name, after)
+        },
+    )
+}
+
+fn edit_key(path: &str, create: bool, edit: impl FnOnce(&Key, bool) -> Result<()>) -> Result<()> {
     let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
     // The comparison and mutation use the same KTM transaction. Never fall back
     // to a blind write if transactions are disabled or another writer wins.
@@ -342,7 +353,8 @@ fn set(item: &Entry, before: Option<&Value>, after: Option<&Value>) -> Result<()
         }
         let _tx = OwnedHandle::from_raw_handle(tx);
         let mut h = null_mut();
-        if matches!(item, Entry::Once(_)) && before.is_none() {
+        let mut disposition = 0;
+        if create {
             win(RegCreateKeyTransactedW(
                 HKEY_CURRENT_USER,
                 wide(path).as_ptr(),
@@ -352,7 +364,7 @@ fn set(item: &Entry, before: Option<&Value>, after: Option<&Value>) -> Result<()
                 access,
                 null(),
                 &mut h,
-                null_mut(),
+                &mut disposition,
                 tx,
                 null(),
             ))?;
@@ -368,7 +380,15 @@ fn set(item: &Entry, before: Option<&Value>, after: Option<&Value>) -> Result<()
             ))?;
         }
         let key = Key(h);
-        require(check_owner(&key, item, true)? && query(&key, name)?.as_ref() == before)?;
+        edit(&key, disposition == REG_CREATED_NEW_KEY)?;
+        drop(key);
+        succeeded(CommitTransaction(tx))
+    }
+}
+
+fn write_value(key: &Key, name: &str, after: Option<&Value>) -> Result<()> {
+    let h = key.0;
+    unsafe {
         if let Some(v) = after {
             require(matches!(v.kind, REG_SZ | REG_EXPAND_SZ) && !v.data.contains('\0'))?;
             let raw = wide(&v.data);
@@ -383,8 +403,7 @@ fn set(item: &Entry, before: Option<&Value>, after: Option<&Value>) -> Result<()
         } else {
             win(RegDeleteValueW(h, wide(name).as_ptr()))?;
         }
-        drop(key);
-        succeeded(CommitTransaction(tx))
+        Ok(())
     }
 }
 
@@ -567,6 +586,108 @@ pub(super) fn changes(
         }
     }
     Ok(list)
+}
+
+fn string_value(data: String) -> Value {
+    Value { kind: REG_SZ, data }
+}
+
+fn run_owned(value: &Value, exe: &Path) -> bool {
+    arguments(&value.data, exe).is_some_and(|a| safe_args(a, exe))
+}
+
+// None migrates an existing opt-in only. Both names are modified atomically,
+// and a different program's "nx" or a second installation is never replaced.
+pub(crate) fn autostart(exe: &Path, enable: Option<bool>) -> Result<()> {
+    const LEGACY: &str = "ChatGPTnx";
+    let name = crate::shell::AUTOSTART_VALUE;
+    if enable.is_none() && !reg(&Entry::Run(LEGACY.into()))?.is_some_and(|v| run_owned(&v, exe)) {
+        return Ok(());
+    }
+    edit_key(RUN, true, |key, _| {
+        let old = query(key, LEGACY)?.filter(|v| run_owned(v, exe));
+        let current = query(key, name)?;
+        if enable == Some(false) {
+            if current.is_some_and(|v| run_owned(&v, exe)) {
+                write_value(key, name, None)?;
+            }
+        } else if enable == Some(true) || old.is_some() {
+            if let Some(v) = current {
+                require(run_owned(&v, exe))?;
+            } else {
+                let command = old
+                    .clone()
+                    .unwrap_or_else(|| string_value(crate::shell::autostart_command(exe)));
+                write_value(key, name, Some(&command))?;
+            }
+        }
+        if old.is_some() {
+            write_value(key, LEGACY, None)?;
+        }
+        Ok(())
+    })
+}
+
+fn registration(exe: &Path) -> [(&'static str, String); 5] {
+    let quoted = crate::shell::autostart_command(exe);
+    [
+        ("DisplayName", "nx".into()),
+        ("DisplayVersion", crate::assets::PRODUCT_VERSION.into()),
+        (
+            "InstallLocation",
+            exe.parent().unwrap().to_string_lossy().into_owned(),
+        ),
+        ("DisplayIcon", format!("{quoted},0")),
+        ("UninstallString", format!("{quoted} --uninstall")),
+    ]
+}
+
+pub(crate) fn register_installation(exe: &Path) {
+    // Retain the legacy subkey so existing uninstallers and upgrade journals
+    // still identify this installation. Failed optional integrations retry on startup.
+    let _ = edit_key(UNINSTALL, true, |key, fresh| {
+        require(
+            fresh
+                || owns(
+                    exe,
+                    query(key, "InstallLocation")?,
+                    query(key, "UninstallString")?,
+                ),
+        )?;
+        for (name, text) in registration(exe) {
+            let value = string_value(text);
+            if query(key, name)?.as_ref() != Some(&value) {
+                write_value(key, name, Some(&value))?;
+            }
+        }
+        Ok(())
+    });
+    let _ = autostart(exe, None);
+    let _ = links::register(exe);
+}
+
+#[test]
+fn nx_registration_keeps_installation_and_command_ownership() {
+    let exe = Path::new(r"D:\Tools\ChatGPTnx\ChatGPTnx.exe");
+    let values = registration(exe);
+    let read = |name| {
+        values
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| string_value(v.clone()))
+    };
+    assert_eq!(read("DisplayName").unwrap().data, "nx");
+    assert_eq!(crate::shell::AUTOSTART_VALUE, "nx");
+    assert!(owns(exe, read("InstallLocation"), read("UninstallString")));
+    assert!(run_owned(
+        &string_value(crate::shell::autostart_command(exe)),
+        exe
+    ));
+    assert!(!run_owned(
+        &string_value(r#""D:\Other\nx.exe""#.into()),
+        exe
+    ));
+    assert!(!run_owned(&read("UninstallString").unwrap(), exe));
 }
 
 pub(crate) fn remove_owned(exe: &Path) -> Result<()> {

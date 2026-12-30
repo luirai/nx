@@ -1948,7 +1948,7 @@ pub(crate) mod win_desktop {
             if Instant::now() >= deadline {
                 return Err(PortError::Timeout);
             }
-            crate::webview_host::wait_for_desktop(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(150));
         }
     }
 
@@ -2067,7 +2067,7 @@ pub(crate) mod win_desktop {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            crate::webview_host::wait_for_desktop(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 }

@@ -1023,7 +1023,8 @@ fn async_operation_id_separates_acceptance_from_final_result_and_drops_stale() {
 #[test]
 fn retry_resume_task_matches_ui_dataset_string_revision() {
     let app = fs::read_to_string(src_ui().join("app.js")).expect("app.js");
-    assert!(app.contains("run('retry_resume_task',b.dataset.revision,val,true)"));
+    // The current UI queues directly. The optional legacy argument remains accepted by the bridge.
+    assert!(!app.contains("run('retry_resume_task',b.dataset.revision,val,true)"));
     assert!(app.contains("run('retry_resume_task',b.dataset.revision,val)"));
 
     let spec = bridge::method_spec("retry_resume_task").expect("retry_resume_task");

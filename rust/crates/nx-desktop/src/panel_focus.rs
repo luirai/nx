@@ -1,4 +1,7 @@
-use std::{cell::Cell, rc::Rc};
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+    Arc,
+};
 
 #[derive(Clone, Copy)]
 pub enum BlurReason {
@@ -16,13 +19,13 @@ pub enum BlurReason {
 
 #[derive(Default)]
 struct State {
-    counts: [Cell<usize>; BlurReason::Update as usize + 1],
-    revision: Cell<u64>,
+    counts: [AtomicUsize; BlurReason::Update as usize + 1],
+    revision: AtomicU64,
 }
 
-/// Shared by the desktop service and its owning window on the UI thread.
+/// The STA checks these counters without waiting for the service or taking a lock.
 #[derive(Clone, Default)]
-pub struct BlurLeases(Rc<State>);
+pub struct BlurLeases(Arc<State>);
 
 #[must_use]
 pub struct BlurLease {
@@ -33,7 +36,7 @@ pub struct BlurLease {
 impl BlurLeases {
     pub fn acquire(&self, reason: BlurReason) -> BlurLease {
         let count = &self.0.counts[reason as usize];
-        count.set(count.get() + 1);
+        count.fetch_add(1, SeqCst);
         self.advance();
         BlurLease {
             leases: self.clone(),
@@ -42,19 +45,19 @@ impl BlurLeases {
     }
 
     pub fn holds(&self, reason: BlurReason) -> bool {
-        self.0.counts[reason as usize].get() != 0
+        self.0.counts[reason as usize].load(SeqCst) != 0
     }
 
     pub fn suppressed(&self) -> bool {
-        self.0.counts.iter().any(|count| count.get() != 0)
+        self.0.counts.iter().any(|count| count.load(SeqCst) != 0)
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.0.revision.get()
+        self.0.revision.load(SeqCst)
     }
 
     fn advance(&self) {
-        self.0.revision.set(self.revision().wrapping_add(1));
+        self.0.revision.fetch_add(1, SeqCst);
     }
 
     pub(crate) fn sync(&self, slot: &mut Option<BlurLease>, reason: BlurReason, active: bool) {
@@ -71,7 +74,7 @@ impl BlurLeases {
 impl Drop for BlurLease {
     fn drop(&mut self) {
         let count = &self.leases.0.counts[self.reason as usize];
-        count.set(count.get() - 1);
+        count.fetch_sub(1, SeqCst);
         self.leases.advance();
     }
 }

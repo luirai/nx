@@ -2,7 +2,9 @@
 //! SystemBasicProcessInformation omits thread and timing data on recent Windows 11.
 //! https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation
 
-use super::{cli_in_session, current_session_id, toolhelp_processes_in_session, PortError, CLI_NAMES};
+use super::{
+    cli_in_session, current_session_id, toolhelp_processes_in_session, PortError, CLI_NAMES,
+};
 use std::ffi::{c_char, c_void};
 use std::mem::{size_of, size_of_val};
 
@@ -89,7 +91,9 @@ impl CliObserver {
                     };
                     return parse(bytes, names);
                 }
-                LENGTH_MISMATCH if buffer_size < MAX_SNAPSHOT_BYTES && used <= MAX_SNAPSHOT_BYTES => {
+                LENGTH_MISMATCH
+                    if buffer_size < MAX_SNAPSHOT_BYTES && used <= MAX_SNAPSHOT_BYTES =>
+                {
                     self.grow_storage((2 * buffer_size).max(used).min(MAX_SNAPSHOT_BYTES))?;
                 }
                 INVALID_CLASS => {
@@ -301,7 +305,10 @@ mod tests {
         assert_eq!(observer.candidates(CLI_NAMES), Some(vec![17]));
         assert_eq!(size_of_val(observer.storage.as_slice()), FOUR_MIB);
         let capacity = observer.storage.capacity() * size_of::<u64>();
-        assert!(capacity <= FOUR_MIB, "retained {capacity} bytes above the limit");
+        assert!(
+            capacity <= FOUR_MIB,
+            "retained {capacity} bytes above the limit"
+        );
     }
 
     #[test]
@@ -358,7 +365,8 @@ mod tests {
         let path = std::env::current_exe().unwrap();
         let names = [path.file_name().unwrap().to_str().unwrap()];
         let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::short_lived_process_is_seen_and_then_disappears_from_the_next_scan");
+        let test =
+            format!("{module}::short_lived_process_is_seen_and_then_disappears_from_the_next_scan");
         let mut child = Command::new(&path)
             .args(["--exact", &test])
             .env(CHILD, "1")

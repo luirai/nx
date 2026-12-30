@@ -23,7 +23,7 @@ extern "system" {
     fn CoInitializeEx(p: Ptr, mode: u32) -> i32;
     fn CoUninitialize();
 }
-pub(super) struct Apartment(PhantomData<Rc<()>>);
+pub(crate) struct Apartment(PhantomData<Rc<()>>);
 impl Apartment {
     pub fn new() -> Result<Self> {
         // SAFETY: balanced by Drop on this same thread.

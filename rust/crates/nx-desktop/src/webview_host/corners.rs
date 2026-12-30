@@ -130,6 +130,31 @@ impl Edges {
             }
         }
     }
+    pub fn reposition(&self, rect: crate::shell::Rect, radius: i32) {
+        for (i, &layer) in self.layers.iter().enumerate() {
+            let x = if i & 1 == 0 {
+                rect.left
+            } else {
+                rect.right - radius
+            };
+            let y = if i & 2 == 0 {
+                rect.top
+            } else {
+                rect.bottom - radius
+            };
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    layer,
+                    null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    0x15,
+                );
+            }
+        }
+    }
     pub fn visible(&self, show: bool) {
         for &layer in &self.layers {
             unsafe {

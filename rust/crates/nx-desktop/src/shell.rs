@@ -6,11 +6,8 @@
 //! without a live Explorer, registry hive or foreground window. The Windows
 //! implementations live at the bottom behind the same small traits.
 
+use crate::panel_focus::BlurLeases;
 use crate::ports::{Clock, SystemClock};
-use crate::{
-    panel_focus::{BlurLease, BlurLeases, BlurReason},
-    service::FocusGuard,
-};
 use std::fmt;
 use std::path::Path;
 
@@ -63,7 +60,7 @@ pub const NIN_BALLOONTIMEOUT: u32 = 0x0404;
 pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 pub const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-pub const AUTOSTART_VALUE: &str = "ChatGPTnx";
+pub const AUTOSTART_VALUE: &str = "nx";
 
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
@@ -378,12 +375,9 @@ impl std::error::Error for RegistryError {}
 
 /// Injectable HKCU access so tests never touch the real Run key.
 pub trait RegistryPort {
-    fn set_string(&mut self, key: &str, value_name: &str, value: &str)
+    fn configure_autostart(&mut self, executable: &Path, enable: bool)
         -> Result<(), RegistryError>;
-    fn delete_value(&mut self, key: &str, value_name: &str) -> Result<(), RegistryError>;
-    fn remove_install_registration(&mut self, _executable: &Path) -> Result<(), RegistryError> {
-        self.delete_value(AUTOSTART_KEY, AUTOSTART_VALUE)
-    }
+    fn remove_install_registration(&mut self, executable: &Path) -> Result<(), RegistryError>;
 }
 
 pub fn autostart_command(executable: &Path) -> String {
@@ -407,15 +401,7 @@ pub fn set_autostart(
     setting: &mut bool,
 ) -> AutostartResult {
     let previous = *setting;
-    let result = if enable {
-        registry.set_string(
-            AUTOSTART_KEY,
-            AUTOSTART_VALUE,
-            &autostart_command(executable),
-        )
-    } else {
-        registry.delete_value(AUTOSTART_KEY, AUTOSTART_VALUE)
-    };
+    let result = registry.configure_autostart(executable, enable);
     match result {
         Ok(()) => {
             *setting = enable;
@@ -486,14 +472,6 @@ pub fn tray_icon_flags(requested: u32, h_icon: Option<usize>) -> u32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayCallback {
-    None,
-    LeftClick,
-    RightClick,
-    BalloonClick,
-}
-
 pub struct TrayController<P: TrayPort> {
     port: P,
     hwnd: isize,
@@ -501,9 +479,7 @@ pub struct TrayController<P: TrayPort> {
     tip: String,
     registered: bool,
     added: bool,
-    version_set: bool,
-    retry_pending: bool,
-    taskbar_readds: u32,
+    icon: Option<usize>,
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -519,9 +495,7 @@ impl<P: TrayPort> TrayController<P> {
             tip: truncate_chars(&title.into(), 127),
             registered: false,
             added: false,
-            version_set: false,
-            retry_pending: false,
-            taskbar_readds: 0,
+            icon: None,
         }
     }
 
@@ -539,22 +513,6 @@ impl<P: TrayPort> TrayController<P> {
 
     pub fn added(&self) -> bool {
         self.registered && self.added
-    }
-
-    pub fn version_set(&self) -> bool {
-        self.version_set
-    }
-
-    pub fn retry_pending(&self) -> bool {
-        self.retry_pending
-    }
-
-    pub fn taskbar_readds(&self) -> u32 {
-        self.taskbar_readds
-    }
-
-    pub fn tip(&self) -> &str {
-        &self.tip
     }
 
     fn base_data(&self, flags: u32, h_icon: Option<usize>) -> TrayIconData {
@@ -593,34 +551,31 @@ impl<P: TrayPort> TrayController<P> {
         if added {
             let mut version = self.base_data(0, None);
             version.version = TRAY_VERSION;
-            self.version_set = self.port.notify_icon(TrayCommand::SetVersion, &version);
-            self.registered = true;
-            self.retry_pending = false;
-        } else {
-            self.registered = false;
-            self.version_set = false;
-            self.retry_pending = true;
+            self.port.notify_icon(TrayCommand::SetVersion, &version);
+            self.icon = h_icon;
         }
+        self.registered = added;
         added
-    }
-
-    pub fn retry_registration(&mut self) -> bool {
-        self.register()
     }
 
     pub fn taskbar_created(&mut self) -> bool {
         self.added = false;
-        self.taskbar_readds = self.taskbar_readds.saturating_add(1);
         self.register()
     }
 
-    pub fn update_tip(&mut self, title: &str) -> bool {
-        self.tip = truncate_chars(title, 127);
-        if !self.registered {
-            return false;
+    pub fn refresh_icon(&mut self) {
+        let Some(icon) = self.port.icon_handle().filter(|h| *h != 0) else {
+            return;
+        };
+        if self.registered && self.icon != Some(icon) {
+            let data = self.base_data(NIF_ICON, Some(icon));
+            if self.port.notify_icon(TrayCommand::Modify, &data) {
+                self.icon = Some(icon);
+            } else {
+                self.registered = false;
+                self.added = false;
+            }
         }
-        let data = self.base_data(NIF_TIP | NIF_SHOWTIP, None);
-        self.port.notify_icon(TrayCommand::Modify, &data)
     }
 
     pub fn notify(&mut self, message: &str, title: &str) -> bool {
@@ -630,54 +585,19 @@ impl<P: TrayPort> TrayController<P> {
         let mut data = self.base_data(NIF_INFO | NIF_SHOWTIP, None);
         data.info_title = Some(truncate_chars(title, 63));
         data.info = Some(truncate_chars(message, 255));
-        let accepted = self.port.notify_icon(TrayCommand::Modify, &data);
-        if !accepted {
-            data.info_title = None;
-            data.info = None;
-        }
-        accepted
+        self.port.notify_icon(TrayCommand::Modify, &data)
     }
 
     pub fn destroy(&mut self) -> bool {
         let data = self.base_data(0, None);
         let accepted = self.port.notify_icon(TrayCommand::Delete, &data);
         self.registered = false;
-        self.version_set = false;
-        self.retry_pending = false;
         accepted
-    }
-
-    pub fn handle_callback(&mut self, event: u32) -> TrayCallback {
-        match event & 0xFFFF {
-            WM_LBUTTONUP => TrayCallback::LeftClick,
-            WM_RBUTTONUP | WM_CONTEXTMENU => TrayCallback::RightClick,
-            NIN_BALLOONUSERCLICK => TrayCallback::BalloonClick,
-            NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => TrayCallback::None,
-            _ => TrayCallback::None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HideReason {
-    User,
-    Blur,
-    Focus,
-    Outside,
-    Complete,
-    Repair,
-}
-
-impl HideReason {
-    pub fn is_automatic(self) -> bool {
-        matches!(self, Self::Blur | Self::Focus | Self::Outside)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingHide {
-    pub token: u64,
-    pub revision: i64,
     pub display_generation: u64,
     pub due_ms: u64,
     lease_revision: u64,
@@ -690,22 +610,12 @@ pub struct GuardObservation {
     pub foreground_is_ours: bool,
 }
 
-/// Focus guard state machine. A blur arms a hide 150 ms in the future; the
-/// confirmation re-checks the display generation, guard revision, cursor over
-/// the tray, foreground ownership, switching/login/setup/dialog and the
-/// guarded UI flags before hiding.
+/// Confirm blur only if neither the display nor any protection lease changed.
 pub struct FocusGuardController {
     visible: bool,
     display_generation: u64,
-    hide_token: u64,
-    guard: FocusGuard,
     blur_leases: BlurLeases,
-    view_leases: [Option<BlurLease>; 3],
     pending: Option<PendingHide>,
-    last_hide_reason: Option<HideReason>,
-    hide_count: u64,
-    topmost_requested: bool,
-    last_shown_ms: u64,
 }
 
 impl Default for FocusGuardController {
@@ -723,15 +633,8 @@ impl FocusGuardController {
         Self {
             visible: false,
             display_generation: 0,
-            hide_token: 0,
-            guard: FocusGuard::default(),
             blur_leases,
-            view_leases: Default::default(),
             pending: None,
-            last_hide_reason: None,
-            hide_count: 0,
-            topmost_requested: false,
-            last_shown_ms: 0,
         }
     }
 
@@ -743,91 +646,23 @@ impl FocusGuardController {
         self.display_generation
     }
 
-    pub fn hide_token(&self) -> u64 {
-        self.hide_token
-    }
-
-    pub fn focus_guard(&self) -> FocusGuard {
-        self.guard
-    }
-
     pub fn pending_hide(&self) -> Option<PendingHide> {
         self.pending
     }
 
-    pub fn last_hide_reason(&self) -> Option<HideReason> {
-        self.last_hide_reason
-    }
-
-    pub fn hide_count(&self) -> u64 {
-        self.hide_count
-    }
-
-    pub fn topmost_requested(&self) -> bool {
-        self.topmost_requested
-    }
-
-    pub fn last_shown_ms(&self) -> u64 {
-        self.last_shown_ms
-    }
-
-    pub fn show(&mut self, now_ms: u64) -> u64 {
+    pub fn show(&mut self) {
         self.visible = true;
-        self.last_shown_ms = now_ms;
         self.display_generation = self.display_generation.wrapping_add(1);
-        self.hide_token = self.hide_token.wrapping_add(1);
         self.pending = None;
-        self.topmost_requested = true;
-        self.display_generation
     }
 
-    /// Explicitly hide. Automatic reasons are ignored while protected.
-    pub fn hide(&mut self, reason: HideReason) -> bool {
+    pub fn hide(&mut self) -> bool {
         if !self.visible {
             return false;
         }
         self.visible = false;
         self.display_generation = self.display_generation.wrapping_add(1);
-        self.hide_token = self.hide_token.wrapping_add(1);
         self.pending = None;
-        self.guard.add_account_open = false;
-        self.guard.credentials_expanded = false;
-        self.guard.remote_open = false;
-        self.view_leases = Default::default();
-        self.topmost_requested = false;
-        self.last_hide_reason = Some(reason);
-        self.hide_count = self.hide_count.saturating_add(1);
-        true
-    }
-
-    /// Update the guarded UI flags from the desktop bridge. Older revisions
-    /// are ignored; newer ones replace all flags and expire a stale pending
-    /// hide check through the revision comparison.
-    pub fn update_focus_guard(
-        &mut self,
-        add_account_open: bool,
-        credentials_expanded: bool,
-        revision: i64,
-        remote_open: bool,
-    ) -> bool {
-        if revision <= self.guard.revision {
-            return false;
-        }
-        self.guard.revision = revision;
-        let visible = self.visible;
-        self.guard.add_account_open = visible && add_account_open;
-        self.guard.credentials_expanded = visible && credentials_expanded;
-        self.guard.remote_open = visible && remote_open;
-        for (slot, (reason, active)) in self.view_leases.iter_mut().zip([
-            (BlurReason::AddAccount, self.guard.add_account_open),
-            (BlurReason::Credentials, self.guard.credentials_expanded),
-            (BlurReason::Remote, self.guard.remote_open),
-        ]) {
-            self.blur_leases.sync(slot, reason, active);
-        }
-        if self.guard.credentials_expanded {
-            self.topmost_requested = true;
-        }
         true
     }
 
@@ -843,8 +678,6 @@ impl FocusGuardController {
             return false;
         }
         self.pending = Some(PendingHide {
-            token: self.hide_token,
-            revision: self.guard.revision,
             display_generation: self.display_generation,
             due_ms: observation.now_ms.saturating_add(FOCUS_HIDE_DELAY_MS),
             lease_revision: self.blur_leases.revision(),
@@ -866,9 +699,7 @@ impl FocusGuardController {
         if !self.visible {
             return false;
         }
-        if pending.token != self.hide_token
-            || pending.revision != self.guard.revision
-            || pending.display_generation != self.display_generation
+        if pending.display_generation != self.display_generation
             || pending.lease_revision != self.blur_leases.revision()
         {
             return false;
@@ -876,31 +707,7 @@ impl FocusGuardController {
         if self.is_protected() || observation.cursor_over_tray || observation.foreground_is_ours {
             return false;
         }
-        self.hide(HideReason::Outside)
-    }
-
-    /// Apply an explicit hide request with the production protection rules.
-    pub fn request_hide(&mut self, reason: HideReason) -> bool {
-        if reason.is_automatic() && self.is_protected() {
-            return false;
-        }
-        if self.blur_leases.holds(BlurReason::Setup) {
-            // Only an explicit close ends the setup panel; it is handled by
-            // the close guard, never by a focus/style hide.
-            return false;
-        }
-        self.hide(reason)
-    }
-
-    /// Tray default action: click opens, click again hides.
-    pub fn toggle(&mut self, observation: &GuardObservation) -> bool {
-        if self.visible {
-            self.hide(HideReason::User);
-            false
-        } else {
-            self.show(observation.now_ms);
-            true
-        }
+        self.hide()
     }
 }
 
@@ -1159,19 +966,14 @@ pub struct Win32Registry;
 
 #[cfg(windows)]
 impl RegistryPort for Win32Registry {
-    fn set_string(
+    fn configure_autostart(
         &mut self,
-        key: &str,
-        value_name: &str,
-        value: &str,
+        executable: &Path,
+        enable: bool,
     ) -> Result<(), RegistryError> {
-        win32::registry_set_string(key, value_name, value)
+        crate::updater::windows::autostart(executable, Some(enable))
+            .map_err(|_| RegistryError::new("无法安全修改开机自启项"))
     }
-
-    fn delete_value(&mut self, key: &str, value_name: &str) -> Result<(), RegistryError> {
-        win32::registry_delete_value(key, value_name)
-    }
-
     fn remove_install_registration(&mut self, executable: &Path) -> Result<(), RegistryError> {
         win32::remove_install_registration(executable)
     }
@@ -1427,32 +1229,6 @@ pub(crate) mod win32 {
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn RegCreateKeyExW(
-            key: *mut c_void,
-            sub_key: *const u16,
-            reserved: u32,
-            class: *mut u16,
-            options: u32,
-            desired_access: u32,
-            security: *const c_void,
-            result: *mut *mut c_void,
-            disposition: *mut u32,
-        ) -> i32;
-        fn RegOpenKeyExW(
-            key: *mut c_void,
-            sub_key: *const u16,
-            options: u32,
-            desired_access: u32,
-            result: *mut *mut c_void,
-        ) -> i32;
-        fn RegSetValueExW(
-            key: *mut c_void,
-            value_name: *const u16,
-            reserved: u32,
-            value_type: u32,
-            data: *const u8,
-            data_size: u32,
-        ) -> i32;
         fn RegGetValueW(
             key: *mut c_void,
             subkey: *const u16,
@@ -1463,26 +1239,9 @@ pub(crate) mod win32 {
             size: *mut u32,
         ) -> i32;
 
-        fn RegDeleteValueW(key: *mut c_void, value_name: *const u16) -> i32;
-        fn RegCloseKey(key: *mut c_void) -> i32;
-    }
-
-    struct RegistryKey(*mut c_void);
-
-    impl Drop for RegistryKey {
-        fn drop(&mut self) {
-            // SAFETY: the handle came from RegCreateKeyExW/RegOpenKeyExW and is
-            // closed exactly once by this guard.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
     }
 
     const HKEY_CURRENT_USER: *mut c_void = (-2147483647_isize) as *mut c_void;
-    const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_SZ: u32 = 1;
-    const ERROR_FILE_NOT_FOUND: i32 = 2;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
@@ -1724,55 +1483,6 @@ pub(crate) mod win32 {
         unsafe { PostMessageW(hwnd, WM_TRAY_SHOW, 0, 0) != 0 }
     }
 
-    pub fn registry_set_string(
-        key: &str,
-        value_name: &str,
-        value: &str,
-    ) -> Result<(), RegistryError> {
-        let sub_key = wide_null(key);
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        let mut disposition = 0u32;
-        // SAFETY: strings are NUL-terminated; output pointers are valid stack
-        // storage; HKEY_CURRENT_USER is the documented predefined handle.
-        let result = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                sub_key.as_ptr(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                KEY_SET_VALUE,
-                std::ptr::null(),
-                &mut handle,
-                &mut disposition,
-            )
-        };
-        if result != 0 {
-            return Err(RegistryError::with_code(result.unsigned_abs()));
-        }
-        let _key = RegistryKey(handle);
-        let name = wide_null(value_name);
-        let data = wide_null(value);
-        let bytes =
-            u32::try_from(data.len() * 2).map_err(|_| RegistryError::new("value too long"))?;
-        // SAFETY: `_key` is open for writing, `name` is NUL-terminated and
-        // `data` is a valid UTF-16 buffer of `bytes` bytes.
-        let result = unsafe {
-            RegSetValueExW(
-                _key.0,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr().cast::<u8>(),
-                bytes,
-            )
-        };
-        if result != 0 {
-            return Err(RegistryError::with_code(result.unsigned_abs()));
-        }
-        Ok(())
-    }
-
     pub(crate) fn registry_string(key: &str, name: &str) -> Result<Option<String>, RegistryError> {
         let key = wide_null(key);
         let name = wide_null(name);
@@ -1807,35 +1517,6 @@ pub(crate) mod win32 {
     pub fn remove_install_registration(exe: &std::path::Path) -> Result<(), RegistryError> {
         crate::updater::windows::remove_owned(exe)
             .map_err(|_| RegistryError::new("cannot remove owned shell entries"))
-    }
-
-    pub fn registry_delete_value(key: &str, value_name: &str) -> Result<(), RegistryError> {
-        let sub_key = wide_null(key);
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `sub_key` is NUL-terminated and `handle` is writable storage.
-        let result = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                sub_key.as_ptr(),
-                0,
-                KEY_SET_VALUE,
-                &mut handle,
-            )
-        };
-        if result == ERROR_FILE_NOT_FOUND {
-            return Ok(());
-        }
-        if result != 0 {
-            return Err(RegistryError::with_code(result.unsigned_abs()));
-        }
-        let _key = RegistryKey(handle);
-        let name = wide_null(value_name);
-        // SAFETY: `_key` is open for writing and `name` is NUL-terminated.
-        let result = unsafe { RegDeleteValueW(_key.0, name.as_ptr()) };
-        if result == ERROR_FILE_NOT_FOUND || result == 0 {
-            return Ok(());
-        }
-        Err(RegistryError::with_code(result.unsigned_abs()))
     }
 }
 

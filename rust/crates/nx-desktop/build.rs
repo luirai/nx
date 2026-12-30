@@ -383,6 +383,10 @@ fn main() {
         println!("cargo:rustc-link-lib=version");
         println!("cargo:rustc-link-lib=oleaut32");
         println!("cargo:rustc-cfg=nx_static_webview");
+    } else if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("PROFILE").as_deref() == Ok("release")
+    {
+        fail("Windows release requires NX_WEBVIEW2_LIB pointing to WebView2LoaderStatic.lib");
     }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.join("../../..");

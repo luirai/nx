@@ -343,12 +343,13 @@ fn run(args: &[String]) -> i32 {
                     return 1;
                 };
                 let host = DynamicWebView2Host::new().with_profile(root.join("_wip/webview2"));
-                let mut runtime = WebViewRuntime::new(host, Service::for_setup(root.clone(), exe));
+                let mut runtime = WebViewRuntime::shell(host);
                 let result = runtime.start_for_cli(
                     &WebViewConfig {
                         hidden: false,
                         ..Default::default()
                     },
+                    || Ok(Service::for_setup(root.clone(), exe)),
                     None::<fn(&mut DynamicWebView2Host) -> std::io::Result<()>>,
                 );
                 let restart = runtime.restart_path();
@@ -399,23 +400,16 @@ fn run(args: &[String]) -> i32 {
                 port.release(handle);
                 return 1;
             };
-            let service = match installed_service(&root, &exe) {
-                Ok(service) => service,
-                Err(error) => {
-                    eprintln!("{error}");
-                    port.release(handle);
-                    return 1;
-                }
-            };
-
+            let service_exe = exe.clone();
             let host = DynamicWebView2Host::new().with_profile(root.join("_wip").join("webview2"));
-            let mut runtime = WebViewRuntime::new(host, service);
+            let mut runtime = WebViewRuntime::shell(host);
             let config = WebViewConfig {
                 hidden: !matches!(mode, lifecycle::StartupMode::Desktop { show: true }),
                 ..WebViewConfig::default()
             };
             let error = match runtime.start_for_cli(
                 &config,
+                || installed_service(&root, &service_exe),
                 Some(move |host: &mut DynamicWebView2Host| {
                     if let Some(launch) = ack {
                         launch.acknowledge(host)?;
@@ -451,17 +445,6 @@ fn run(args: &[String]) -> i32 {
                     Json::Bool(mode.starts_remote_control()),
                 ),
             ]));
-            if error.code == "webview2_unavailable"
-                && matches!(mode, lifecycle::StartupMode::Desktop { .. })
-            {
-                match desktop_service(&root) {
-                    Ok(mut service) => {
-                        let uninstall = root.join("_data").join(lifecycle::UNINSTALL_REQUEST);
-                        service.run_background_until(|| uninstall.exists());
-                    }
-                    Err(error) => eprintln!("{error}"),
-                }
-            }
             port.release(handle);
             1
         }

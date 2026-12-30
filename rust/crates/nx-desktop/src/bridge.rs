@@ -1268,8 +1268,8 @@ pub fn bridge_adapter_js() -> String {
   }} catch (_) {{
     window.__nxBridgeDestroy = destroy;
   }}
+  // A cancelled navigation fires beforeunload while the panel stays alive.
   window.addEventListener('pagehide', destroy);
-  window.addEventListener('beforeunload', destroy);
   const ready = () => {{
     try {{ window.dispatchEvent(new Event('pywebviewready')); }} catch (_) {{}}
   }};

@@ -951,6 +951,16 @@ impl Service {
         Ok(Self::with_ports(ports).with_store(store))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn register_installation(&self) {
+        if let Some(updates) = &self.updates {
+            let exe = &updates.borrow().executable;
+            if std::env::current_exe().ok().as_ref() == Some(exe) {
+                crate::updater::windows::register_installation(exe);
+            }
+        }
+    }
+
     pub fn with_maintenance(
         mut self,
         executable: std::path::PathBuf,

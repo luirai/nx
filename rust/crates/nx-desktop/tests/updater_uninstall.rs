@@ -1,5 +1,5 @@
 use nx_desktop::ports::{HttpRequest, HttpResponse};
-use nx_desktop::shell::{RegistryError, RegistryPort, AUTOSTART_KEY, AUTOSTART_VALUE};
+use nx_desktop::shell::{RegistryError, RegistryPort};
 use nx_desktop::uninstaller::{apply_committed, SystemFiles};
 use nx_desktop::updater::{
     self, ApplyPort, Candidate, Image, Launch, Outcome, ReleaseSource, Transaction, BINARY_LIMIT,
@@ -263,18 +263,23 @@ fn successful_update_ack_returns_exit_zero() {
     }
 
     let config = WebViewConfig::default();
-    let mut normal = WebViewRuntime::new(ReadyHost::default(), Service::new());
+    let mut normal = WebViewRuntime::shell(ReadyHost::default());
     assert_eq!(
         normal
-            .start_for_cli(&config, None::<fn(&mut ReadyHost) -> std::io::Result<()>>)
+            .start_for_cli(
+                &config,
+                || Ok(Service::new()),
+                None::<fn(&mut ReadyHost) -> std::io::Result<()>>
+            )
             .unwrap(),
         0
     );
     assert!(normal.host().0);
-    let mut runtime = WebViewRuntime::new(ReadyHost::default(), Service::new());
+    let mut runtime = WebViewRuntime::shell(ReadyHost::default());
     let exit = runtime
         .start_for_cli(
             &config,
+            || Ok(Service::new()),
             Some(|host: &mut ReadyHost| {
                 assert!(host.0);
                 Ok(())
@@ -283,10 +288,11 @@ fn successful_update_ack_returns_exit_zero() {
         .unwrap();
     assert_eq!(exit, 0);
 
-    let mut runtime = WebViewRuntime::new(DynamicWebView2Host::new(), Service::new());
+    let mut runtime = WebViewRuntime::shell(DynamicWebView2Host::new());
     let error = runtime
         .start_for_cli(
             &config,
+            || Ok(Service::new()),
             Some(|_: &mut DynamicWebView2Host| panic!("ACK without a live window")),
         )
         .unwrap_err();
@@ -579,13 +585,16 @@ fn reparse_batch_refused_before_image_changes() {
 }
 
 #[derive(Default)]
-struct Registry(Vec<(String, String)>);
+struct Registry(Vec<PathBuf>);
 impl RegistryPort for Registry {
-    fn set_string(&mut self, _: &str, _: &str, _: &str) -> std::result::Result<(), RegistryError> {
+    fn configure_autostart(&mut self, _: &Path, _: bool) -> std::result::Result<(), RegistryError> {
         unreachable!()
     }
-    fn delete_value(&mut self, key: &str, name: &str) -> std::result::Result<(), RegistryError> {
-        self.0.push((key.into(), name.into()));
+    fn remove_install_registration(
+        &mut self,
+        executable: &Path,
+    ) -> std::result::Result<(), RegistryError> {
+        self.0.push(executable.to_owned());
         Ok(())
     }
 }
@@ -630,7 +639,7 @@ fn uninstall_requires_matching_prepared_and_commit_and_obeys_keep() {
         run().unwrap();
         assert!(!batch.exists());
         assert!(!staging.exists());
-        assert_eq!(registry.0, [(AUTOSTART_KEY.into(), AUTOSTART_VALUE.into())]);
+        assert_eq!(registry.0, [exe.clone()]);
         assert!(!exe.exists());
         assert!(!fixture.install.join("_wip/runtime").exists());
         assert_eq!(fixture.install.exists(), keep);

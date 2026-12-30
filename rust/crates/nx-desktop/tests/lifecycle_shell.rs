@@ -12,12 +12,11 @@ use nx_desktop::panel_focus::{BlurLeases, BlurReason};
 use nx_desktop::service::Service;
 use nx_desktop::shell::{
     self, Appearance, AppearanceError, CloseAction, FocusGuardController, GuardObservation,
-    HideReason, HotkeyError, HotkeyPort, HotkeyRegistration, HotkeySpec, HotkeysController,
-    PanelView, Point, QuitAction, Rect, RegistryError, RegistryPort, ShellActivity, Size,
-    TrayCallback, TrayCommand, TrayController, TrayIconData, TrayPort, WindowMaterial,
-    AUTOSTART_KEY, AUTOSTART_VALUE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, NIF_ICON,
-    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SET_VERSION,
-    NIN_BALLOONUSERCLICK, TRAY_ICON_ID, TRAY_VERSION, WM_LBUTTONUP, WM_RBUTTONUP,
+    HotkeyError, HotkeyPort, HotkeyRegistration, HotkeySpec, HotkeysController, PanelView, Point,
+    QuitAction, Rect, RegistryError, RegistryPort, ShellActivity, Size, TrayCommand,
+    TrayController, TrayIconData, TrayPort, WindowMaterial, AUTOSTART_KEY, AUTOSTART_VALUE,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SET_VERSION, TRAY_ICON_ID, TRAY_VERSION,
     WS_EX_APPWINDOW_EXT, WS_EX_TOOLWINDOW_EXT,
 };
 use nx_desktop::webview_host::{
@@ -183,26 +182,29 @@ impl FakeRegistry {
 }
 
 impl RegistryPort for FakeRegistry {
-    fn set_string(
+    fn configure_autostart(
         &mut self,
-        key: &str,
-        value_name: &str,
-        value: &str,
+        executable: &Path,
+        enable: bool,
     ) -> Result<(), RegistryError> {
-        if self.fail_set {
+        if (enable && self.fail_set) || (!enable && self.fail_delete) {
             return Err(RegistryError::new("access denied"));
         }
-        self.writes
-            .push((key.to_owned(), value_name.to_owned(), value.to_owned()));
+        if enable {
+            self.writes.push((
+                AUTOSTART_KEY.into(),
+                AUTOSTART_VALUE.into(),
+                shell::autostart_command(executable),
+            ));
+        } else {
+            self.deletes
+                .push((AUTOSTART_KEY.into(), AUTOSTART_VALUE.into()));
+        }
         Ok(())
     }
 
-    fn delete_value(&mut self, key: &str, value_name: &str) -> Result<(), RegistryError> {
-        if self.fail_delete {
-            return Err(RegistryError::new("access denied"));
-        }
-        self.deletes.push((key.to_owned(), value_name.to_owned()));
-        Ok(())
+    fn remove_install_registration(&mut self, _: &Path) -> Result<(), RegistryError> {
+        unreachable!()
     }
 }
 
@@ -284,6 +286,7 @@ struct RecordingHost {
     scripts: Vec<String>,
     pumps: u32,
     handshake: bool,
+    missing: bool,
     destroyed: u32,
 }
 
@@ -295,6 +298,7 @@ impl RecordingHost {
             scripts: Vec::new(),
             pumps: 0,
             handshake: false,
+            missing: false,
             destroyed: 0,
         }
     }
@@ -302,9 +306,10 @@ impl RecordingHost {
 
 #[test]
 fn b1_second_show_failure_keeps_pumping() {
-    let mut runtime = WebViewRuntime::new(RecordingHost::new(), Service::new());
+    let mut runtime = WebViewRuntime::shell(RecordingHost::new());
     let outcome = runtime.start_for_cli(
         &WebViewConfig::default(),
+        || Ok(Service::new()),
         None::<fn(&mut RecordingHost) -> std::io::Result<()>>,
     );
     assert!(outcome.is_ok());
@@ -317,10 +322,11 @@ fn b1_second_show_failure_keeps_pumping() {
 fn b1_first_handshake_second_pump_is_isolated() {
     let mut host = RecordingHost::new();
     host.handshake = true;
-    let mut runtime = WebViewRuntime::new(host, Service::new());
+    let mut runtime = WebViewRuntime::shell(host);
     let mut acknowledged = false;
     let outcome = runtime.start_for_cli(
         &WebViewConfig::default(),
+        || Ok(Service::new()),
         Some(|host: &mut RecordingHost| {
             assert!(!host.needs_handshake());
             acknowledged = true;
@@ -337,7 +343,29 @@ fn b1_first_handshake_second_pump_is_isolated() {
     assert_eq!(runtime.host().documents.len(), 2);
 }
 
+#[test]
+fn missing_dependency_never_retries_or_acknowledges() {
+    let mut host = RecordingHost::new();
+    host.missing = true;
+    let mut runtime = WebViewRuntime::shell(host);
+    let result = runtime.start_for_cli(
+        &WebViewConfig::default(),
+        || Ok(Service::new()),
+        Some(|_: &mut RecordingHost| panic!("must not acknowledge a missing loader")),
+    );
+    assert_eq!(result, Ok(0));
+    assert_eq!(runtime.host().configs.len(), 1);
+    assert!(runtime.host().documents.is_empty());
+    assert_eq!(runtime.host().pumps, 5);
+}
+
 impl WebViewHost for RecordingHost {
+    fn dependency_missing(&self) -> bool {
+        self.missing
+    }
+    fn retry_requested(&self) -> bool {
+        self.missing
+    }
     fn needs_handshake(&self) -> bool {
         self.handshake && self.pumps < 4
     }
@@ -352,6 +380,9 @@ impl WebViewHost for RecordingHost {
 
     fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
         self.configs.push(config.clone());
+        if self.missing {
+            return Err(WebViewError::webview2_unavailable("missing loader"));
+        }
         Ok(())
     }
 
@@ -989,8 +1020,6 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     let mut tray = TrayController::new(RecordingTray::new(), 1234, TRAY_ICON_ID, "nx");
     assert!(tray.register());
     assert!(tray.registered());
-    assert!(tray.version_set());
-    assert!(!tray.retry_pending());
     assert_eq!(tray.port().events.len(), 2);
     assert_eq!(tray.port().events[0].0, TrayCommand::Add);
     assert_eq!(
@@ -1012,12 +1041,14 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     assert_eq!(TrayCommand::Delete.as_u32(), NIM_DELETE);
     assert_eq!(TrayCommand::SetVersion.as_u32(), NIM_SET_VERSION);
 
-    let long_title = "x".repeat(200);
-    assert!(tray.update_tip(&long_title));
-    let last = &tray.port().events.last().unwrap().1;
-    assert_eq!(last.flags, NIF_TIP | NIF_SHOWTIP);
-    assert_eq!(last.tip.chars().count(), 127);
-    assert_eq!(tray.tip().chars().count(), 127);
+    // An unchanged icon never issues an Explorer write.
+    tray.refresh_icon();
+    assert_eq!(tray.port().events.len(), 2);
+    tray.port_mut().icon = Some(0x1002);
+    tray.refresh_icon();
+    assert_eq!(tray.port().events.len(), 3);
+    assert_eq!(tray.port().events[2].0, TrayCommand::Modify);
+    assert_eq!(tray.port().events[2].1.flags, NIF_ICON);
 
     assert!(tray.notify("hello", "nx"));
     let last = &tray.port().events.last().unwrap().1;
@@ -1029,25 +1060,12 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     tray.port_mut().add_results.push_back(false);
     let before = tray.port().events.len();
     assert!(tray.taskbar_created());
-    assert_eq!(tray.taskbar_readds(), 1);
     assert_eq!(tray.port().events[before].0, TrayCommand::Add);
     assert_eq!(tray.port().events[before + 1].0, TrayCommand::Modify);
     assert_eq!(tray.port().events[before + 2].0, TrayCommand::SetVersion);
 
-    assert_eq!(tray.handle_callback(WM_LBUTTONUP), TrayCallback::LeftClick);
-    assert_eq!(tray.handle_callback(WM_RBUTTONUP), TrayCallback::RightClick);
-    assert_eq!(
-        tray.handle_callback(NIN_BALLOONUSERCLICK),
-        TrayCallback::BalloonClick
-    );
-    assert_eq!(
-        tray.handle_callback(shell::NIN_BALLOONTIMEOUT),
-        TrayCallback::None
-    );
-
     assert!(tray.destroy());
     assert!(!tray.registered());
-    assert!(!tray.version_set());
     assert_eq!(tray.port().events.last().unwrap().0, TrayCommand::Delete);
 
     // A failed registration marks retry-pending and succeeds on retry.
@@ -1056,10 +1074,8 @@ fn tray_registration_taskbar_readd_menu_and_callbacks() {
     failing.port_mut().modify_results.extend([false]);
     assert!(!failing.register());
     assert!(!failing.registered());
-    assert!(failing.retry_pending());
-    assert!(failing.retry_registration());
+    assert!(failing.register());
     assert!(failing.registered());
-    assert!(!failing.retry_pending());
 }
 
 #[test]
@@ -1067,7 +1083,7 @@ fn focus_guard_150ms_race_and_protection() {
     let leases = BlurLeases::default();
     let mut guard = FocusGuardController::with_blur_leases(leases.clone());
     assert!(!guard.visible());
-    guard.show(0);
+    guard.show();
     assert!(guard.visible());
     let generation = guard.display_generation();
 
@@ -1079,32 +1095,18 @@ fn focus_guard_150ms_race_and_protection() {
     assert!(guard.pending_hide().is_some());
     assert!(guard.confirm_hide(&obs(1_150)));
     assert!(!guard.visible());
-    assert_eq!(guard.last_hide_reason(), Some(HideReason::Outside));
-    assert_eq!(guard.hide_count(), 1);
     assert!(guard.display_generation() > generation);
 
     // A show() during the delay invalidates the pending hide.
-    guard.show(2_000);
+    guard.show();
     assert!(guard.arm_blur(&obs(2_000)));
-    guard.show(2_010);
+    guard.show();
     assert!(guard.pending_hide().is_none());
     assert!(!guard.confirm_hide(&obs(2_200)));
     assert!(guard.visible());
 
-    // A newer guard revision makes the armed confirmation stale.
-    guard.show(3_000);
-    assert!(guard.arm_blur(&obs(3_000)));
-    assert!(guard.update_focus_guard(false, false, 1, false));
-    assert!(!guard.confirm_hide(&obs(3_200)));
-    assert!(guard.visible());
-    // Stale/duplicate revisions do not overwrite state.
-    assert!(!guard.update_focus_guard(true, true, 1, true));
-    assert!(!guard.update_focus_guard(true, true, 0, true));
-    assert_eq!(guard.focus_guard().revision, 1);
-    assert!(!guard.focus_guard().add_account_open);
-
     // Cursor over the tray cancels the hide.
-    guard.show(4_000);
+    guard.show();
     assert!(guard.arm_blur(&obs(4_000)));
     let mut observation = obs(4_160);
     observation.cursor_over_tray = true;
@@ -1125,7 +1127,7 @@ fn focus_guard_150ms_race_and_protection() {
         BlurReason::NativeDialog,
         BlurReason::Setup,
     ] {
-        guard.show(5_000);
+        guard.show();
         let lease = leases.acquire(reason);
         assert!(!guard.arm_blur(&obs(5_000)));
         assert!(guard.pending_hide().is_none());
@@ -1140,54 +1142,20 @@ fn focus_guard_150ms_race_and_protection() {
         assert!(guard.visible());
     }
 
-    // remote_open guards both arming and confirmation through revision change.
-    guard.show(6_000);
-    assert!(guard.update_focus_guard(false, false, 2, true));
-    assert!(!guard.arm_blur(&obs(6_000)));
-    assert!(guard.focus_guard().remote_open);
-    assert!(guard.hide(HideReason::User));
-    guard.show(6_100);
-    assert!(guard.arm_blur(&obs(6_100)));
-    assert!(guard.update_focus_guard(false, false, 3, false));
-    assert!(!guard.confirm_hide(&obs(6_300)));
-
-    // add_account_open / credentials_expanded guard; credentials also topmost.
-    guard.show(7_000);
-    assert!(guard.update_focus_guard(true, false, 4, false));
-    assert!(!guard.arm_blur(&obs(7_000)));
-    guard.show(7_100);
-    assert!(guard.update_focus_guard(false, true, 5, false));
-    assert!(guard.topmost_requested());
-    assert!(!guard.arm_blur(&obs(7_100)));
-
-    // Hide clears visible guard flags (revision stays monotonic).
-    assert!(guard.hide(HideReason::User));
-    let state = guard.focus_guard();
-    assert_eq!(state.revision, 5);
-    assert!(!state.add_account_open);
-    assert!(!state.credentials_expanded);
-    assert!(!state.remote_open);
-    // Updates while hidden do not retain pressed flags.
-    assert!(guard.update_focus_guard(true, true, 6, true));
-    let state = guard.focus_guard();
-    assert!(!state.add_account_open);
-    assert!(!state.credentials_expanded);
-    assert!(!state.remote_open);
-
-    // Setup ignores automatic hides; explicit user hide also defers to close guard.
-    guard.show(8_000);
-    let setup = leases.acquire(BlurReason::Setup);
-    assert!(!guard.request_hide(HideReason::Blur));
-    assert!(!guard.request_hide(HideReason::User));
-    assert!(guard.visible());
-    drop(setup);
-    assert!(guard.request_hide(HideReason::User));
-    assert!(!guard.visible());
-    // Tray left-click toggles visibility.
-    assert!(guard.toggle(&obs(9_000)));
-    assert!(guard.visible());
-    assert!(!guard.toggle(&obs(9_100)));
-    assert!(!guard.visible());
+    // These are the same leases acquired by Service::set_panel_focus_guard.
+    for reason in [
+        BlurReason::Remote,
+        BlurReason::AddAccount,
+        BlurReason::Credentials,
+        BlurReason::Modal,
+    ] {
+        let lease = leases.acquire(reason);
+        assert!(!guard.arm_blur(&obs(6_000)));
+        drop(lease);
+        assert!(guard.arm_blur(&obs(6_100)));
+        drop(leases.acquire(reason));
+        assert!(!guard.confirm_hide(&obs(6_300)));
+    }
 }
 
 #[test]

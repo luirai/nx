@@ -12,7 +12,7 @@
 use crate::assets;
 use crate::bridge::{self, Bridge, BRIDGE_ADAPTER_MARKER, MAX_REQUEST_BYTES};
 use crate::panel_focus::BlurLeases;
-use crate::service::{Service, SwitchNoticeSink};
+use crate::service::{Service, SwitchNotice, SwitchNoticeSink};
 use nx_vault::json::Json;
 use std::fmt;
 use std::path::PathBuf;
@@ -20,6 +20,8 @@ use std::path::PathBuf;
 mod backdrop;
 #[cfg(windows)]
 mod com;
+#[cfg(windows)]
+pub(crate) use com::Apartment;
 #[cfg(windows)]
 mod corners;
 #[cfg(windows)]
@@ -29,10 +31,8 @@ mod native;
 #[cfg(windows)]
 mod window;
 
-#[cfg(windows)]
-pub(crate) fn wait_for_desktop(interval: std::time::Duration) {
-    window::wait_for_desktop(interval);
-}
+#[cfg(all(windows, not(any(debug_assertions, test, nx_static_webview))))]
+compile_error!("Set NX_WEBVIEW2_LIB for the Windows release build");
 
 pub const SYNTHETIC_ORIGIN: &str = "https://panel.invalid";
 pub const SYNTHETIC_URL: &str = "https://panel.invalid/";
@@ -156,7 +156,23 @@ pub struct HostedDocument {
 /// this trait; tests and policy checks use a recording host.
 pub trait WebViewHost {
     #[cfg(windows)]
-    fn poll_panel(&self, _service: &Service) {}
+    fn poll_panel(&self, _media: &crate::remote_media_channel::MediaChannels) {}
+    fn wake_window(&self) -> isize {
+        0
+    }
+    fn display_generation(&self) -> u64 {
+        0
+    }
+    fn switch_in_progress(&self) -> bool {
+        false
+    }
+    fn dependency_missing(&self) -> bool {
+        false
+    }
+    fn show_dependency_error(&mut self) {}
+    fn activate(&mut self, leases: BlurLeases) {
+        self.set_blur_leases(leases);
+    }
     fn set_blur_leases(&mut self, _leases: BlurLeases) {}
 
     fn panel_visible(&self) -> Option<bool> {
@@ -165,6 +181,12 @@ pub trait WebViewHost {
 
     fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
         None
+    }
+
+    fn switch_notice(&self, id: Option<&str>, notice: SwitchNotice) {
+        if let Some(sink) = self.switch_notice_sink() {
+            sink(id, notice);
+        }
     }
 
     fn notify(&mut self, _message: &str) -> bool {
@@ -191,12 +213,7 @@ pub trait WebViewHost {
     fn take_message(&mut self) -> Option<IncomingWebMessage> {
         None
     }
-    fn reply(
-        &mut self,
-        _reply: &WebMessageReply,
-        _service: &Service,
-        _method: &str,
-    ) -> Result<(), WebViewError> {
+    fn reply(&mut self, _reply: &PanelReply) -> Result<(), WebViewError> {
         Ok(())
     }
     fn needs_handshake(&self) -> bool {
@@ -449,7 +466,10 @@ pub struct DestroyReport {
 /// Runtime controller wiring the policy, bridge and native host together.
 pub struct WebViewRuntime<H: WebViewHost> {
     host: H,
-    bridge: Bridge,
+    // Only policy fixtures and the pre-commit health probe use an inline bridge.
+    bridge: Option<Bridge>,
+    resident: Option<Resident>,
+    restart: Option<PathBuf>,
     generation: u64,
     document: Option<DocumentKind>,
     host_created: bool,
@@ -461,19 +481,316 @@ pub struct WebViewRuntime<H: WebViewHost> {
 #[derive(Default)]
 struct PanelState {
     degraded: bool,
+    missing: bool,
     repairs: u8,
     handshake: Option<std::time::Instant>,
 }
 
+use std::sync::{
+    atomic::{AtomicIsize, AtomicU64, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
+
+/// Only owned messages cross the STA boundary. The service and all of its
+/// non-Send ports are constructed and shut down on the same worker.
+enum Command {
+    #[cfg(all(test, windows))]
+    SlowSwitch(mpsc::Sender<()>),
+    #[cfg(windows)]
+    Ready,
+    Request(IncomingWebMessage, u64),
+    Visibility(bool),
+    Navigate,
+    #[cfg(windows)]
+    Environment(Option<bool>, bool),
+}
+
+pub struct PanelReply {
+    message: WebMessageReply,
+    view: Option<crate::shell::PanelView>,
+    appearance: Option<(bool, bool)>,
+    delivered: bool,
+    hide: bool,
+}
+
+impl PanelReply {
+    fn new(message: WebMessageReply, response: &Json, method: &str, service: &Service) -> Self {
+        let result = response.get("result");
+        let ok = result.and_then(|r| r.bool_at("ok")) == Some(true);
+        let (theme, material) = service.appearance();
+        Self {
+            message,
+            view: crate::shell::PanelView::parse(service.view()),
+            appearance: (method == "native_appearance" && ok)
+                .then_some((theme == "dark", material == "glass")),
+            delivered: method == "get_data"
+                && result.and_then(|r| r.get("accounts")?.as_array()).is_some(),
+            hide: method == "hide"
+                && ok
+                && result.and_then(|r| r.bool_at("applied")) != Some(false),
+        }
+    }
+}
+
+enum Event {
+    Reply(u64, u64, PanelReply),
+    Switch(u64, Option<String>, SwitchNotice),
+    Balloon(String, mpsc::Sender<bool>),
+    Connected(bool),
+    Quit,
+}
+
+#[derive(Default)]
+struct Shared {
+    hwnd: AtomicIsize,
+    generation: AtomicU64,
+    display: AtomicU64,
+    #[cfg(windows)]
+    media: std::sync::Mutex<Option<crate::remote_media_channel::MediaChannels>>,
+}
+
+#[derive(Clone)]
+struct Events(mpsc::Sender<Event>, Arc<Shared>);
+impl Events {
+    fn post(&self, event: Event) {
+        if self.0.send(event).is_ok() {
+            #[cfg(windows)]
+            window::wake(self.1.hwnd.load(Ordering::Acquire));
+        }
+    }
+}
+
+struct Resident {
+    commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<Event>,
+    shared: Arc<Shared>,
+    setup: Option<Json>,
+    visible: Option<bool>,
+    connected: bool,
+    in_flight: usize,
+}
+
+fn business_loop(
+    mut bridge: Bridge,
+    commands: mpsc::Receiver<Command>,
+    events: Events,
+) -> (bool, Option<PathBuf>) {
+    let sink = events.clone();
+    bridge
+        .service_mut()
+        .set_switch_notice_sink(Some(Arc::new(move |id, notice| {
+            sink.post(Event::Switch(
+                sink.1.generation.load(Ordering::Acquire),
+                id.map(str::to_owned),
+                notice,
+            ));
+        })));
+    let mut connected = false;
+    let mut deadline = Instant::now();
+    while events.1.generation.load(Ordering::Acquire) != 0 && !bridge.service().is_quitting() {
+        if Instant::now() >= deadline {
+            let service = bridge.service_mut();
+            #[cfg(windows)]
+            {
+                if let Some(id) = window::take_hotkey() {
+                    service.handle_hotkey(id);
+                }
+                if crate::service::take_network_change() {
+                    service.mobile_environment_changed();
+                    service.quota_environment(None, true, false);
+                }
+            }
+            service.poll_updates();
+            service.poll_agents();
+            service.poll_bot_resume();
+            service.poll_mobile();
+            #[cfg(windows)]
+            if let Ok(mut slot) = events.1.media.try_lock() {
+                *slot = service.panel_media();
+            }
+            let remote = service.remote_connected();
+            if connected != remote {
+                connected = remote;
+                events.post(Event::Connected(remote));
+            }
+            service.deliver_notice(|message| {
+                let (tx, rx) = mpsc::channel();
+                events.post(Event::Balloon(message.into(), tx));
+                rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+            });
+            deadline = Instant::now() + Duration::from_millis(12);
+            if service.is_quitting() {
+                break;
+            }
+        }
+        match commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+            #[cfg(all(test, windows))]
+            Ok(Command::SlowSwitch(started)) => {
+                let _lease = bridge
+                    .service()
+                    .blur_leases()
+                    .acquire(crate::panel_focus::BlurReason::Switch);
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            #[cfg(windows)]
+            Ok(Command::Ready) => bridge.service().register_installation(),
+            Ok(Command::Visibility(visible)) => {
+                bridge.service_mut().set_panel_focus_visible(visible)
+            }
+            Ok(Command::Navigate) => {
+                bridge.begin_navigation();
+            }
+            #[cfg(windows)]
+            Ok(Command::Environment(power, opened)) => {
+                if power == Some(true) {
+                    bridge.service_mut().mobile_environment_changed();
+                }
+                bridge.service_mut().quota_environment(power, false, opened);
+            }
+            Ok(Command::Request(request, display)) => {
+                let generation = request.navigation_generation;
+                if generation != events.1.generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                let payload = Json::parse_bytes(&request.payload).ok();
+                let method = payload
+                    .as_ref()
+                    .and_then(|v| v.str_at("method"))
+                    .unwrap_or_default();
+                let stale = display != events.1.display.load(Ordering::Acquire);
+                let response = match payload.as_ref() {
+                    Some(v) if stale && matches!(method, "hide" | "set_panel_focus_guard") => {
+                        Json::object([
+                            ("id", v.get("id").cloned().unwrap_or(Json::Null)),
+                            (
+                                "result",
+                                Json::object([("ok", true.into()), ("applied", false.into())]),
+                            ),
+                        ])
+                    }
+                    Some(v) => bridge.dispatch_value(generation, v),
+                    None => bridge.dispatch_str(generation, ""),
+                };
+                let message = WebMessageReply {
+                    bytes: response
+                        .to_compact()
+                        .map(String::into_bytes)
+                        .unwrap_or_else(|_| {
+                            error_envelope("serialization_failed", "bridge reply failed")
+                        }),
+                };
+                events.post(Event::Reply(
+                    generation,
+                    display,
+                    PanelReply::new(message, &response, method, bridge.service()),
+                ));
+            }
+        }
+    }
+    events.post(Event::Quit);
+    let service = bridge.service_mut();
+    (service.shutdown(), service.restart_path())
+}
+
+impl Resident {
+    fn sync<H: WebViewHost>(
+        &mut self,
+        host: &mut H,
+        generation: u64,
+        degraded: bool,
+    ) -> Result<bool, WebViewError> {
+        let display = host.display_generation();
+        self.shared.display.store(display, Ordering::Release);
+        self.shared
+            .hwnd
+            .store(host.wake_window(), Ordering::Release);
+        let visible = host.panel_visible();
+        if self.visible != visible {
+            self.visible = visible;
+            let _ = self
+                .commands
+                .send(Command::Visibility(self.visible.unwrap_or(false)));
+        }
+        #[cfg(windows)]
+        {
+            let (power, opened) = window::quota_environment();
+            if power.is_some() || opened {
+                let _ = self.commands.send(Command::Environment(power, opened));
+            }
+            let media = self.shared.media.try_lock().ok().and_then(|m| m.clone());
+            if !degraded {
+                if let Some(media) = media {
+                    host.poll_panel(&media);
+                }
+            }
+        }
+        let start = Instant::now();
+        for _ in 0..32 {
+            match self.events.try_recv() {
+                Ok(Event::Reply(nav, epoch, mut reply)) if !degraded && nav == generation => {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                    if epoch != host.display_generation() {
+                        reply.hide = false;
+                    }
+                    host.reply(&reply)?;
+                }
+                Ok(Event::Switch(nav, id, notice)) if !degraded && nav == generation => {
+                    host.switch_notice(id.as_deref(), notice);
+                }
+                Ok(Event::Balloon(text, ack)) => {
+                    let _ = ack.send(host.notify(&text));
+                }
+                Ok(Event::Connected(value)) => self.connected = value,
+                Ok(Event::Quit) | Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
+                Err(mpsc::TryRecvError::Empty) => break,
+                _ => {}
+            }
+            if start.elapsed() >= Duration::from_millis(3) {
+                break;
+            }
+        }
+        while !degraded && self.in_flight < 32 && start.elapsed() < Duration::from_millis(3) {
+            let Some(request) = host.take_message() else {
+                break;
+            };
+            if request.is_main_frame
+                && request.origin == SYNTHETIC_ORIGIN
+                && request.document_kind == DocumentKind::Desktop
+                && request.navigation_generation == generation
+                && request.payload.len() <= MAX_REQUEST_BYTES
+            {
+                if self
+                    .commands
+                    .send(Command::Request(request, host.display_generation()))
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                self.in_flight += 1;
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl<H: WebViewHost> WebViewRuntime<H> {
+    #[cfg(test)]
     fn deliver(&mut self) -> Result<(), WebViewError> {
         self.deliver_mode(false)
     }
     fn deliver_mode(&mut self, health: bool) -> Result<(), WebViewError> {
+        if let Some(visible) = self.host.panel_visible() {
+            self.bridge
+                .as_mut()
+                .unwrap()
+                .service_mut()
+                .set_panel_focus_visible(visible);
+        }
         for _ in 0..32 {
-            if let Some(visible) = self.host.panel_visible() {
-                self.bridge.service_mut().set_panel_focus_visible(visible);
-            }
             let Some(request) = self.host.take_message() else {
                 break;
             };
@@ -486,17 +803,23 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 continue;
             }
             let reply = self.dispatch_web_message(&request);
-            self.host.reply(&reply, self.bridge.service(), method)?;
+            let response = reply.json().unwrap_or(Json::Null);
+            self.host.reply(&PanelReply::new(
+                reply,
+                &response,
+                method,
+                self.bridge.as_ref().unwrap().service(),
+            ))?;
         }
         Ok(())
     }
     pub fn start_for_cli(
         &mut self,
         config: &WebViewConfig,
+        activate: impl FnOnce() -> Result<Service, String> + Send,
         acknowledge: Option<impl FnOnce(&mut H) -> std::io::Result<()>>,
     ) -> Result<i32, WebViewError> {
-        let initial = self.begin_panel(config, false);
-        self.run_shell(config, initial, acknowledge)
+        self.run_shell(config, None, activate, acknowledge)
     }
 
     fn begin_panel(
@@ -507,6 +830,9 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         let mut state = PanelState::default();
         if let Err(error) = self.create(config).and_then(|_| self.load_panel(health)) {
             self.isolate_panel(&mut state, error)?;
+            if state.missing && !config.hidden {
+                self.host.show_dependency_error();
+            }
         }
         Ok(state)
     }
@@ -515,7 +841,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         let setup = if health {
             None
         } else {
-            self.bridge.service().setup_data()
+            self.resident.as_ref().and_then(|r| r.setup.clone())
         };
         self.navigate_desktop(setup.as_ref())?;
         Ok(())
@@ -538,9 +864,15 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             state.repairs = (state.repairs + 1).min(2);
         }
         state.degraded = true;
+        state.missing = self.host.dependency_missing();
         state.handshake = None;
-        self.bridge.service_mut().set_panel_focus_visible(false);
-        self.bridge.service_mut().set_switch_notice_sink(None);
+        if let Some(live) = &mut self.resident {
+            let _ = live.commands.send(Command::Visibility(false));
+            live.visible = Some(false);
+        } else if let Some(bridge) = &mut self.bridge {
+            bridge.service_mut().set_panel_focus_visible(false);
+            bridge.service_mut().set_switch_notice_sink(None);
+        }
         self.pending_promises.clear();
         self.next_generation();
         self.document = None;
@@ -559,9 +891,17 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         let step = (|| {
             if !self
                 .host
-                .pump_with_remote(!health && self.bridge.service().remote_connected())?
+                .pump_with_remote(self.resident.as_ref().is_some_and(|r| r.connected))?
             {
                 return Ok(false);
+            }
+            if let Some(live) = &mut self.resident {
+                if !live.sync(&mut self.host, self.generation, state.degraded)? {
+                    return Ok(false);
+                }
+            }
+            if state.missing {
+                return Ok(true);
             }
             if state.degraded {
                 if state.repairs >= 2 && self.host.retry_requested() {
@@ -572,19 +912,17 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                     state.degraded = false;
                     self.host_created = true;
                     self.created_config = Some(config.clone());
-                    self.bridge
-                        .service_mut()
-                        .set_switch_notice_sink(self.host.switch_notice_sink());
                     self.load_panel(health)?;
                 }
             } else {
                 if health {
                     self.deliver_mode(true)?;
-                } else {
-                    self.deliver()?;
                 }
                 if !self.host.needs_handshake() {
                     state.repairs = 0;
+                    state.handshake = None;
+                } else if self.resident.is_some() && self.host.switch_in_progress() {
+                    // A long transaction can delay get_data independently of renderer health.
                     state.handshake = None;
                 } else if state
                     .handshake
@@ -610,46 +948,121 @@ impl<H: WebViewHost> WebViewRuntime<H> {
         }
     }
 
-    fn run_activated(&mut self, state: PanelState) -> Result<i32, WebViewError> {
-        let config = self.created_config.clone().unwrap_or_default();
-        self.run_shell(
-            &config,
-            Ok(state),
-            None::<fn(&mut H) -> std::io::Result<()>>,
-        )
-    }
-
     fn run_shell(
         &mut self,
         config: &WebViewConfig,
-        initial: Result<PanelState, WebViewError>,
+        initial: Option<PanelState>,
+        activate: impl FnOnce() -> Result<Service, String> + Send,
         mut acknowledge: Option<impl FnOnce(&mut H) -> std::io::Result<()>>,
     ) -> Result<i32, WebViewError> {
-        let outcome = (|| {
-            let mut state = initial?;
-            while !self.bridge.service().is_quitting() {
-                if !state.degraded && !self.host.needs_handshake() {
-                    if let Some(ack) = acknowledge.take() {
-                        ack(self.host_mut())
-                            .map_err(|e| WebViewError::new("update_ack_failed", e.to_string()))?;
-                    }
-                }
-                self.poll_background();
-                if !self.pump_panel(&mut state, config, false)? {
-                    break;
+        std::thread::scope(|scope| {
+            let (commands, rx) = mpsc::channel();
+            let (tx, events) = mpsc::channel();
+            let (ready, startup) = mpsc::channel();
+            let shared = Arc::new(Shared::default());
+            // Also cancel the scoped worker if the UI unwinds while owning the sender.
+            struct Stop(Arc<Shared>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.generation.store(0, Ordering::Release);
                 }
             }
-            Ok(())
-        })();
-        let clean = self.bridge.service_mut().shutdown();
-        self.destroy();
-        outcome.map(|()| i32::from(!clean))
+            let stop = Stop(shared.clone());
+            let sender = Events(tx, shared.clone());
+            let generation = self.generation;
+            shared.generation.store(generation, Ordering::Release);
+            let worker = std::thread::Builder::new()
+                .name("nx-service".into())
+                .spawn_scoped(scope, move || {
+                    let service = match activate() {
+                        Ok(service) => service,
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return (false, None);
+                        }
+                    };
+                    let mut bridge = Bridge::new(service);
+                    while bridge.navigation_generation() != generation {
+                        bridge.begin_navigation();
+                    }
+                    let _ = ready.send(Ok((
+                        bridge.service().blur_leases().clone(),
+                        bridge.service().setup_data(),
+                    )));
+                    business_loop(bridge, rx, sender)
+                })
+                .map_err(|e| WebViewError::new("activation_failed", e.to_string()))?;
+            let (leases, setup) = startup
+                .recv()
+                .map_err(|_| WebViewError::new("activation_failed", "service stopped"))?
+                .map_err(|e| WebViewError::new("activation_failed", e))?;
+            self.bridge.take();
+            if initial.is_some() {
+                self.host.activate(leases);
+            } else {
+                self.host.set_blur_leases(leases);
+            }
+            self.resident = Some(Resident {
+                commands,
+                events,
+                shared,
+                setup,
+                visible: None,
+                connected: false,
+                in_flight: 0,
+            });
+            let outcome = (|| {
+                let mut state = match initial {
+                    Some(state) => state,
+                    None => self.begin_panel(config, false)?,
+                };
+                let mut ready = false;
+                loop {
+                    if !ready && !state.degraded && !self.host.needs_handshake() {
+                        if let Some(ack) = acknowledge.take() {
+                            ack(self.host_mut()).map_err(|e| {
+                                WebViewError::new("update_ack_failed", e.to_string())
+                            })?;
+                        }
+                        #[cfg(windows)]
+                        let _ = self
+                            .resident
+                            .as_ref()
+                            .unwrap()
+                            .commands
+                            .send(Command::Ready);
+                        ready = true;
+                    }
+                    if !self.pump_panel(&mut state, config, false)? {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            drop(stop);
+            self.resident.take();
+            let (clean, restart) = worker
+                .join()
+                .map_err(|_| WebViewError::new("service_failed", "service stopped"))?;
+            self.restart = restart;
+            self.destroy();
+            outcome.map(|()| i32::from(!clean))
+        })
     }
 
     pub fn new(host: H, service: Service) -> Self {
         Self {
+            bridge: Some(Bridge::new(service)),
+            ..Self::shell(host)
+        }
+    }
+
+    pub fn shell(host: H) -> Self {
+        Self {
             host,
-            bridge: Bridge::new(service),
+            bridge: None,
+            resident: None,
+            restart: None,
             generation: 1,
             document: None,
             host_created: false,
@@ -664,7 +1077,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
     }
 
     pub fn restart_path(&self) -> Option<std::path::PathBuf> {
-        self.bridge.service().restart_path()
+        self.restart.clone()
     }
     pub fn host_mut(&mut self) -> &mut H {
         &mut self.host
@@ -680,38 +1093,6 @@ impl<H: WebViewHost> WebViewRuntime<H> {
 
     pub fn is_destroyed(&self) -> bool {
         self.destroyed
-    }
-
-    /// Process queued mobile work on the same thread as bridge commands.
-    pub fn poll_background(&mut self) {
-        if !self.destroyed {
-            #[cfg(windows)]
-            {
-                let (power, opened) = window::quota_environment();
-                let changed = crate::service::take_network_change();
-                if power == Some(true) || changed && power != Some(false) {
-                    self.bridge.service_mut().mobile_environment_changed();
-                }
-                if power.is_some() || changed || opened {
-                    self.bridge
-                        .service_mut()
-                        .quota_environment(power, changed, opened);
-                }
-            }
-            #[cfg(windows)]
-            if let Some(id) = window::take_hotkey() {
-                self.bridge.service_mut().handle_hotkey(id)
-            }
-            self.bridge.service_mut().poll_updates();
-            self.bridge.service_mut().poll_agents();
-            self.bridge.service_mut().poll_bot_resume();
-            self.bridge.service_mut().poll_mobile();
-            #[cfg(windows)]
-            self.host.poll_panel(self.bridge.service());
-            self.bridge
-                .service_mut()
-                .deliver_notice(|message| self.host.notify(message));
-        }
     }
 
     pub fn created_config(&self) -> Option<&WebViewConfig> {
@@ -730,19 +1111,35 @@ impl<H: WebViewHost> WebViewRuntime<H> {
             ));
         }
         validate_webview_config(config)?;
-        self.host
-            .set_blur_leases(self.bridge.service().blur_leases().clone());
+        if let Some(bridge) = &self.bridge {
+            self.host
+                .set_blur_leases(bridge.service().blur_leases().clone());
+        }
         self.host.create(config)?;
-        self.bridge
-            .service_mut()
-            .set_switch_notice_sink(self.host.switch_notice_sink());
+        if let Some(bridge) = &mut self.bridge {
+            bridge
+                .service_mut()
+                .set_switch_notice_sink(self.host.switch_notice_sink());
+        }
         self.created_config = Some(config.clone());
         self.host_created = true;
         Ok(())
     }
 
     fn next_generation(&mut self) -> u64 {
-        self.generation = self.bridge.begin_navigation();
+        if let Some(live) = &mut self.resident {
+            self.generation = self.generation.wrapping_add(1);
+            live.shared
+                .generation
+                .store(self.generation, Ordering::Release);
+            live.in_flight = 0;
+            let _ = live.commands.send(Command::Navigate);
+        } else {
+            self.generation = self
+                .bridge
+                .as_mut()
+                .map_or(self.generation.wrapping_add(1), Bridge::begin_navigation);
+        }
         self.generation
     }
 
@@ -833,8 +1230,13 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 ),
             };
         }
+        let Some(bridge) = &mut self.bridge else {
+            return WebMessageReply {
+                bytes: error_envelope("bridge_unavailable", "bridge runs on service thread"),
+            };
+        };
         if message.navigation_generation != self.generation
-            || message.navigation_generation != self.bridge.navigation_generation()
+            || message.navigation_generation != bridge.navigation_generation()
         {
             return WebMessageReply {
                 bytes: error_envelope(
@@ -851,9 +1253,7 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 ),
             };
         }
-        let bytes = self
-            .bridge
-            .dispatch_bytes(message.navigation_generation, &message.payload);
+        let bytes = bridge.dispatch_bytes(message.navigation_generation, &message.payload);
         WebMessageReply { bytes }
     }
 
@@ -886,15 +1286,17 @@ impl<H: WebViewHost> WebViewRuntime<H> {
                 host_destroyed: false,
             };
         }
-        self.bridge.service_mut().shutdown();
+        if let Some(bridge) = &mut self.bridge {
+            bridge.service_mut().shutdown();
+        }
         self.destroyed = true;
         self.document = None;
         let rejected_promises = std::mem::take(&mut self.pending_promises);
         let mut destroy_script_ran = false;
         let mut host_destroyed = false;
-        if self.host_created {
-            let script = bridge_destroy_script();
-            destroy_script_ran = self.host.run_script(&script).is_ok();
+        if self.host_created || self.host.wake_window() != 0 {
+            destroy_script_ran =
+                self.host_created && self.host.run_script(&bridge_destroy_script()).is_ok();
             host_destroyed = self.host.destroy().is_ok();
             self.host_created = false;
         }
@@ -949,7 +1351,10 @@ impl DynamicWebView2Loader {
                 runtime_present: webview2_runtime_directory_present(),
             };
         }
+        #[cfg(any(debug_assertions, test))]
         let mut probe = probe_dynamic_loader(&self.library_name);
+        #[cfg(not(any(debug_assertions, test)))]
+        let mut probe = WebView2Probe::default();
         probe.runtime_present = webview2_runtime_directory_present();
         probe
     }
@@ -959,6 +1364,7 @@ impl DynamicWebView2Loader {
 pub struct DynamicWebView2Host {
     loader: DynamicWebView2Loader,
     probe: WebView2Probe,
+    missing_runtime: bool,
     #[cfg(windows)]
     panel: Option<native::Panel>,
     // Until a controller is completely configured the HWND and tray stay
@@ -977,18 +1383,7 @@ impl Default for DynamicWebView2Host {
 
 impl DynamicWebView2Host {
     pub fn new() -> Self {
-        let loader = DynamicWebView2Loader::default();
-        let probe = loader.probe();
-        Self {
-            loader,
-            probe,
-            profile: None,
-            blur_leases: BlurLeases::default(),
-            #[cfg(windows)]
-            panel: None,
-            #[cfg(windows)]
-            shell: None,
-        }
+        Self::with_loader_name(WEBVIEW2_LOADER_DLL)
     }
 
     pub fn with_loader_name(library_name: impl Into<String>) -> Self {
@@ -997,6 +1392,7 @@ impl DynamicWebView2Host {
         Self {
             loader,
             probe,
+            missing_runtime: false,
             profile: None,
             blur_leases: BlurLeases::default(),
             #[cfg(windows)]
@@ -1021,6 +1417,38 @@ impl DynamicWebView2Host {
 }
 
 impl WebViewHost for DynamicWebView2Host {
+    #[cfg(windows)]
+    fn show_dependency_error(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.show();
+        }
+    }
+    fn switch_in_progress(&self) -> bool {
+        self.blur_leases
+            .holds(crate::panel_focus::BlurReason::Switch)
+    }
+    fn dependency_missing(&self) -> bool {
+        self.missing_runtime || !self.probe.loader_present || !self.probe.entrypoint_present
+    }
+    #[cfg(windows)]
+    fn wake_window(&self) -> isize {
+        self.panel
+            .as_ref()
+            .map(|p| p.window.hwnd as isize)
+            .or_else(|| self.shell.as_ref().map(|w| w.hwnd as isize))
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    fn display_generation(&self) -> u64 {
+        self.panel.as_ref().map_or(0, |p| p.window.generation())
+    }
+    fn activate(&mut self, leases: BlurLeases) {
+        self.set_blur_leases(leases.clone());
+        #[cfg(windows)]
+        if let Some(panel) = self.panel.as_mut() {
+            panel.activate(leases);
+        }
+    }
     fn supports_panel_recovery(&self) -> bool {
         // A loader-only probe has no private profile or resident desktop.
         // Never create a tray or acknowledge an update on its behalf.
@@ -1031,10 +1459,9 @@ impl WebViewHost for DynamicWebView2Host {
         if let Some(p) = self.panel.as_mut() {
             p.isolate();
         } else {
-            if self.shell.is_none() {
-                self.shell = window::Window::new(self.blur_leases.clone()).ok();
-            }
+            let missing = self.dependency_missing();
             if let Some(window) = self.shell.as_mut() {
+                window.dependency_missing = missing;
                 window.hide();
             }
         }
@@ -1050,13 +1477,13 @@ impl WebViewHost for DynamicWebView2Host {
     #[cfg(windows)]
     fn retry_requested(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.retry_requested())
-            || self.shell.as_ref().is_some_and(|w| w.visible)
+            || self.shell.as_ref().is_some_and(|w| w.visible())
     }
 
     #[cfg(windows)]
-    fn poll_panel(&self, service: &Service) {
-        if let (Some(panel), Some(media)) = (self.panel.as_ref(), service.panel_media()) {
-            panel.poll_input(&media, !self.blur_leases.suppressed());
+    fn poll_panel(&self, media: &crate::remote_media_channel::MediaChannels) {
+        if let Some(panel) = self.panel.as_ref() {
+            panel.poll_input(media, !self.blur_leases.suppressed());
         }
     }
     fn set_blur_leases(&mut self, leases: BlurLeases) {
@@ -1069,14 +1496,24 @@ impl WebViewHost for DynamicWebView2Host {
     }
 
     #[cfg(windows)]
-    fn switch_notice_sink(&self) -> Option<SwitchNoticeSink> {
-        self.panel.as_ref().map(|panel| panel.switch_notice_sink())
+    fn switch_notice(&self, id: Option<&str>, notice: SwitchNotice) {
+        if let Some(panel) = &self.panel {
+            panel.switch_notice(id, notice);
+        }
     }
 
     fn create(&mut self, config: &WebViewConfig) -> Result<(), WebViewError> {
         validate_webview_config(config)?;
+        #[cfg(windows)]
+        if self.profile.is_some() && self.shell.is_none() {
+            self.shell = Some(
+                window::Window::new(self.blur_leases.clone())
+                    .map_err(|e| WebViewError::new("native_shell", e.detail))?,
+            );
+        }
         self.probe = self.loader.probe();
-        if !self.probe.loader_present || !self.probe.entrypoint_present {
+        self.missing_runtime = false;
+        if self.dependency_missing() {
             return Err(WebViewError::webview2_unavailable(format!(
                 "{} could not be loaded or does not export {WEBVIEW2_ENVIRONMENT_ENTRY}; \
                  the WebView2 SDK static loader/headers are not present in this build",
@@ -1088,13 +1525,10 @@ impl WebViewHost for DynamicWebView2Host {
             let dir = self.profile.as_deref().ok_or_else(|| {
                 WebViewError::webview2_unavailable("Missing private panel directory")
             })?;
-            self.panel = Some(native::Panel::new(
-                self.loader.library_name(),
-                dir,
-                config,
-                self.blur_leases.clone(),
-                &mut self.shell,
-            )?);
+            self.panel = Some(
+                native::Panel::new(self.loader.library_name(), dir, config, &mut self.shell)
+                    .inspect_err(|e| self.missing_runtime = e.code == "webview2_unavailable")?,
+            );
             Ok(())
         }
         #[cfg(not(windows))]
@@ -1142,10 +1576,7 @@ impl WebViewHost for DynamicWebView2Host {
     fn pump_with_remote(&mut self, connected: bool) -> Result<bool, WebViewError> {
         match &mut self.panel {
             Some(p) => p.pump(connected),
-            None => Ok(self
-                .shell
-                .as_mut()
-                .map_or_else(window::messages, |w| w.update(connected))),
+            None => Ok(self.shell.as_mut().is_some_and(|w| w.update(connected))),
         }
     }
     #[cfg(windows)]
@@ -1153,16 +1584,11 @@ impl WebViewHost for DynamicWebView2Host {
         self.panel.as_mut()?.take()
     }
     #[cfg(windows)]
-    fn reply(
-        &mut self,
-        reply: &WebMessageReply,
-        service: &Service,
-        method: &str,
-    ) -> Result<(), WebViewError> {
+    fn reply(&mut self, reply: &PanelReply) -> Result<(), WebViewError> {
         self.panel
             .as_mut()
             .ok_or_else(|| com::error("Panel closed"))?
-            .reply(reply, service, method)
+            .reply(reply)
     }
     #[cfg(windows)]
     fn needs_handshake(&self) -> bool {
@@ -1187,6 +1613,7 @@ fn webview2_runtime_directory_present() -> bool {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 fn probe_dynamic_loader(library_name: &str) -> WebView2Probe {
     #[cfg(windows)]
     {
@@ -1201,6 +1628,7 @@ fn probe_dynamic_loader(library_name: &str) -> WebView2Probe {
 
 #[cfg(windows)]
 mod win32 {
+    #[cfg(any(debug_assertions, test))]
     use super::{WebView2Probe, WEBVIEW2_ENVIRONMENT_ENTRY};
     use std::ffi::c_void;
 
@@ -1220,6 +1648,7 @@ mod win32 {
         pub(super) fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub fn probe_loader(library_name: &str) -> WebView2Probe {
         const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
         const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -1279,14 +1708,21 @@ impl WebViewRuntime<DynamicWebView2Host> {
     pub fn start_health(
         &mut self,
         health: crate::updater::Health,
-        activate: impl FnOnce() -> Result<Service, String>,
+        activate: impl FnOnce() -> Result<Service, String> + Send,
     ) -> Result<i32, WebViewError> {
         let failure = |e: std::io::Error| WebViewError::new("health_failed", e.to_string());
         let config = WebViewConfig {
             hidden: true,
             ..Default::default()
         };
+        self.bridge
+            .get_or_insert_with(|| Bridge::new(Service::new()));
         let mut state = self.begin_panel(&config, true)?;
+        if state.missing {
+            return Err(WebViewError::webview2_unavailable(
+                "WebView2 dependency missing",
+            ));
+        }
         let mut ping = false;
         let mut acknowledged = false;
         while health.pending().map_err(failure)? {
@@ -1322,15 +1758,12 @@ impl WebViewRuntime<DynamicWebView2Host> {
                 "missing acknowledgement",
             ));
         }
-        let mut service = activate().map_err(|e| WebViewError::new("activation_failed", e))?;
-        service.set_switch_notice_sink(self.host.switch_notice_sink());
-        self.host.set_blur_leases(service.blur_leases().clone());
-        #[cfg(windows)]
-        if let Some(panel) = self.host.panel.as_mut() {
-            panel.activate(service.blur_leases().clone())
-        }
-        *self.bridge.service_mut() = service;
-        self.run_activated(state)
+        self.run_shell(
+            &config,
+            Some(state),
+            activate,
+            None::<fn(&mut DynamicWebView2Host) -> std::io::Result<()>>,
+        )
     }
 }
 
@@ -1344,6 +1777,50 @@ impl crate::updater::Readiness for DynamicWebView2Host {
     fn bridge_and_app_ready(&mut self, _timeout: std::time::Duration) -> std::io::Result<bool> {
         self.window_ready(_timeout)
     }
+}
+
+#[cfg(all(test, windows, nx_static_webview))]
+#[test]
+#[ignore = "Requires an isolated D: WebView2 profile and a Windows shell"]
+fn private_resident_round_trip() {
+    let root = PathBuf::from(std::env::var_os("NX_PANEL_FIXTURE").expect("private profile"));
+    assert!(root.is_absolute() && root.to_string_lossy().starts_with("D:\\"));
+    let host = DynamicWebView2Host::new().with_profile(root.join("resident"));
+    let mut runtime = WebViewRuntime::shell(host);
+    let mut acknowledged = false;
+    let result = runtime.start_for_cli(
+        &WebViewConfig {
+            hidden: false,
+            ..Default::default()
+        },
+        || Ok(Service::new()),
+        Some(|host: &mut DynamicWebView2Host| {
+            let panel = host.panel.as_mut().unwrap();
+            assert!(panel.ready && panel.visible());
+            panel.window.hide();
+            panel.notify_visibility(false).unwrap();
+            panel.window.show();
+            let start = Instant::now();
+            while !panel.renderer_visible() {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                assert!(panel.pump(false).unwrap());
+            }
+            acknowledged = true;
+            unsafe {
+                assert_ne!(
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        panel.window.hwnd,
+                        crate::shell::WM_STOP,
+                        0,
+                        0
+                    ),
+                    0
+                );
+            }
+            Ok(())
+        }),
+    );
+    assert!(acknowledged && result == Ok(0));
 }
 
 #[cfg(all(test, windows, nx_static_webview))]
@@ -1475,7 +1952,7 @@ fn private_panel_round_trip() {
         })()"#,
             )
             .unwrap();
-        while runtime.bridge.service().hidden_reason() != Some("glass_verified") {
+        while runtime.bridge.as_ref().unwrap().service().hidden_reason() != Some("glass_verified") {
             assert!(Instant::now() < end, "host backdrop did not reach the page");
             assert!(runtime.host.pump().unwrap());
             runtime.deliver().unwrap();
@@ -1513,7 +1990,7 @@ fn private_panel_round_trip() {
     })()"#,
         )
         .unwrap();
-    while runtime.bridge.service().hidden_reason() != Some("round_trip") {
+    while runtime.bridge.as_ref().unwrap().service().hidden_reason() != Some("round_trip") {
         assert!(
             Instant::now() < end,
             "JavaScript did not receive the Rust reply"
@@ -1521,11 +1998,24 @@ fn private_panel_round_trip() {
         assert!(runtime.host.pump().unwrap());
         runtime.deliver().unwrap();
     }
+    let denied = runtime
+        .host
+        .panel
+        .as_ref()
+        .unwrap()
+        .observe_denied_navigation()
+        .unwrap();
     assert!(runtime
         .host
         .run_script("location.href='https://outside.invalid/'")
         .is_ok());
-    for _ in 0..12 {
+    // A pump that has work no longer waits. Wait for the cancellation itself
+    // so the next script is never submitted to an in-flight navigation.
+    while !denied.get() {
+        assert!(
+            Instant::now() < end,
+            "external navigation was not cancelled"
+        );
         assert!(runtime.host.pump().unwrap());
         runtime.deliver().unwrap();
     }
@@ -1533,7 +2023,7 @@ fn private_panel_round_trip() {
         .host
         .run_script("window.pywebview.api.hide('navigation_blocked')")
         .unwrap();
-    while runtime.bridge.service().hidden_reason() != Some("navigation_blocked") {
+    while runtime.bridge.as_ref().unwrap().service().hidden_reason() != Some("navigation_blocked") {
         assert!(
             Instant::now() < end,
             "external navigation replaced the trusted panel"
@@ -1577,7 +2067,14 @@ fn b1_activated_runtime_isolates_panel_failure() {
     let mut runtime = WebViewRuntime::new(Panel::default(), Service::new());
     runtime.create(&WebViewConfig::default()).unwrap();
     runtime.navigate_desktop(None).unwrap();
-    assert!(runtime.run_activated(PanelState::default()).is_ok());
+    assert!(runtime
+        .run_shell(
+            &WebViewConfig::default(),
+            Some(PanelState::default()),
+            || Ok(Service::new()),
+            None::<fn(&mut Panel) -> std::io::Result<()>>
+        )
+        .is_ok());
     assert_eq!(runtime.host().pumps, 5);
     assert_eq!(runtime.host().creates, 2);
 }

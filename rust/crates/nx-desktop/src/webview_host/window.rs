@@ -3,8 +3,7 @@
 use super::com::*;
 use crate::panel_focus::{BlurLeases, BlurReason};
 use crate::shell::{
-    self, FocusGuardController, GuardObservation, HideReason, PanelView, TrayController,
-    Win32TrayPort,
+    self, FocusGuardController, GuardObservation, PanelView, TrayController, Win32TrayPort,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -53,7 +52,7 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(menu: Ptr) -> i32;
     fn PostMessageW(hwnd: Ptr, msg: u32, w: usize, l: isize) -> i32;
-    fn PostQuitMessage(exit_code: i32);
+    fn IsIconic(hwnd: Ptr) -> i32;
     fn RegisterClassW(c: *const Class) -> u16;
     fn UnregisterClassW(name: *const u16, module: Ptr) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
@@ -93,10 +92,9 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Ptr;
 }
 thread_local! {
- static ACTION:Cell<u32>=const{Cell::new(0)};
+ static ACTIONS: RefCell<std::collections::VecDeque<Action>> = const { RefCell::new(std::collections::VecDeque::new()) };
  static RESTART:Cell<u32>=const{Cell::new(0)};
  static PANEL_BLUR:RefCell<BlurLeases>=RefCell::new(BlurLeases::default());
- static BLUR_REVISION:Cell<u64>=const{Cell::new(0)};
  static POWER:Cell<Option<bool>>=const{Cell::new(None)};
  static PANEL_OPENED:Cell<bool>=const{Cell::new(false)};
 }
@@ -104,25 +102,51 @@ thread_local! {
 pub(super) fn quota_environment() -> (Option<bool>, bool) {
     (POWER.take(), PANEL_OPENED.take())
 }
-const TOGGLE: u32 = 1;
-const OPEN: u32 = 2;
-const CLOSE: u32 = 4;
-const STOP: u32 = 8;
-const READD: u32 = 16;
-const BLUR: u32 = 32;
-const RESTYLE: u32 = 64;
-const MENU: u32 = 128;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Toggle(Option<shell::Point>),
+    Open,
+    Close,
+    Stop,
+    Readd,
+    Blur(u64),
+    Restyle(bool),
+    Menu,
+}
+use Action::*;
+
+fn enqueue(action: Action) {
+    ACTIONS.with_borrow_mut(|q| q.push_back(action));
+}
+
+fn next_action() -> Option<Action> {
+    ACTIONS.with_borrow_mut(|q| q.pop_front())
+}
+
+const WAKE: u32 = 0x8000 + 4;
+pub(super) fn wake(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as Ptr, WAKE, 0, 0);
+        }
+    }
+}
+
 extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
     let action = match m {
         shell::WM_TRAYCALLBACK => match l as u32 & 0xffff {
-            shell::WM_LBUTTONUP => TOGGLE,
-            shell::WM_RBUTTONUP | shell::WM_CONTEXTMENU => MENU,
-            shell::NIN_BALLOONUSERCLICK => OPEN,
-            _ => 0,
+            shell::WM_LBUTTONUP => Toggle((l as u32 >> 16 == 1).then_some(shell::Point {
+                x: w as i16 as i32,
+                y: (w >> 16) as i16 as i32,
+            })),
+            shell::WM_RBUTTONUP | shell::WM_CONTEXTMENU => Menu,
+            shell::NIN_BALLOONUSERCLICK => Open,
+            _ => return 0,
         },
-        shell::WM_TRAY_SHOW => OPEN,
-        shell::WM_STOP => STOP,
-        0x10 => CLOSE,
+        WAKE => return 0,
+        shell::WM_TRAY_SHOW => Open,
+        shell::WM_STOP => Stop,
+        0x10 => Close,
         0x218 => {
             match w {
                 4 => POWER.set(Some(false)),
@@ -131,23 +155,23 @@ extern "system" fn procedure(h: Ptr, m: u32, w: usize, l: isize) -> isize {
             }
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
-        0x1a | 0x31a | 0x31e | 0x2e0 => {
-            ACTION.set(ACTION.get() | RESTYLE);
+        0x1a | 0x31a | 0x31e | 0x2e0 | 0x7e => {
+            enqueue(Restyle(matches!(m, 0x1a | 0x31a | 0x2e0)));
             return unsafe { DefWindowProcW(h, m, w, l) };
         }
-        0x06 if w & 0xffff == 0 => PANEL_BLUR.with(|leases| {
-            let leases = leases.borrow();
-            if leases.suppressed() {
-                0
-            } else {
-                BLUR_REVISION.set(leases.revision());
-                BLUR
-            }
-        }),
-        _ if m != 0 && m == RESTART.get() => READD,
+        0x06 if w & 0xffff == 0 => {
+            PANEL_BLUR.with_borrow(|leases| {
+                let revision = leases.revision();
+                if !leases.suppressed() {
+                    enqueue(Blur(revision));
+                }
+            });
+            return 0;
+        }
+        _ if m != 0 && m == RESTART.get() => Readd,
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
     };
-    ACTION.set(ACTION.get() | action);
+    enqueue(action);
     0
 }
 
@@ -169,50 +193,42 @@ fn blur_leases_gate_native_activation_events() {
     let remote = leases.acquire(BlurReason::Remote);
     let switch = leases.acquire(BlurReason::Switch);
     procedure(null_mut(), 0x06, 0, 0);
-    assert_eq!(ACTION.replace(0), 0);
+    assert_eq!(next_action(), None);
     drop(switch);
     procedure(null_mut(), 0x06, 0, 0);
-    assert_eq!(ACTION.replace(0), 0);
+    assert_eq!(next_action(), None);
     drop(remote);
     procedure(null_mut(), 0x06, 0, 0);
-    assert_eq!(ACTION.replace(0), BLUR);
-    assert_eq!(BLUR_REVISION.get(), leases.revision());
+    assert_eq!(next_action(), Some(Blur(leases.revision())));
     PANEL_BLUR.with(|panel| *panel.borrow_mut() = BlurLeases::default());
 }
-thread_local! {static HOTKEY:std::cell::Cell<Option<i32>>=const{std::cell::Cell::new(None)};}
+// RegisterHotKey(NULL, ...) targets the thread that owns Service.
 pub(super) fn take_hotkey() -> Option<i32> {
-    HOTKEY.take()
-}
-
-pub(super) fn wait_for_desktop(interval: Duration) {
-    if !PANEL_BLUR.with(|leases| leases.borrow().holds(BlurReason::Switch)) {
-        std::thread::sleep(interval);
-        return;
-    }
-    // Dispatch native painting and WebView callbacks. The controller's inbox
-    // is drained by the outer loop after the credential transaction returns.
-    let deadline = Instant::now() + interval;
-    while Instant::now() < deadline {
-        if !messages() {
-            unsafe { PostQuitMessage(0) };
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            return;
-        }
+    unsafe {
+        let mut msg: Msg = std::mem::zeroed();
+        (PeekMessageW(&mut msg, -1isize as Ptr, 0x312, 0x312, 1) != 0 && msg.msg == 0x312)
+            .then_some(msg.w as i32)
     }
 }
 
 pub(super) fn messages() -> bool {
-    // SAFETY: MSG is filled by PeekMessageW before use; we dispatch only
-    // messages removed from this thread's queue.
+    dispatch(false)
+}
+
+fn dispatch(interactive: bool) -> bool {
+    // During COM initialization we must finish pumping before consuming actions.
     unsafe {
         let mut msg: Msg = std::mem::zeroed();
-        for _ in 0..96 {
-            if PeekMessageW(&mut msg, null_mut(), 0, 0, 1) == 0 {
+        for index in 0..96 {
+            if interactive && ACTIONS.with_borrow(|q| !q.is_empty()) {
                 break;
             }
-            if msg.msg == 0x312 && msg.hwnd.is_null() {
-                HOTKEY.set(Some(msg.w as i32));
-                continue;
+            if PeekMessageW(&mut msg, null_mut(), 0, 0, 1) == 0 {
+                if index == 0 && (!interactive || ACTIONS.with_borrow(|q| q.is_empty())) {
+                    MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 12, 0x04ff, 4);
+                    continue;
+                }
+                break;
             }
             if msg.msg == 0x12 {
                 return false;
@@ -220,10 +236,10 @@ pub(super) fn messages() -> bool {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 12, 0x04ff, 4);
     }
     true
 }
+
 pub(super) struct Window {
     pub hwnd: Ptr,
     module: Ptr,
@@ -234,7 +250,11 @@ pub(super) struct Window {
     pub view: PanelView,
     blur_leases: BlurLeases,
     focus: FocusGuardController,
-    pub visible: bool,
+    pub dependency_missing: bool,
+    anchor: Option<shell::Rect>,
+    pub rect: Option<shell::Rect>,
+    pub dpi: u32,
+    pub focus_requested: bool,
     pub restyle: bool,
     edges: super::corners::Edges,
     _network_changes: Option<crate::service::NetworkChanges>,
@@ -246,7 +266,7 @@ impl Window {
         } else {
             shell::TRAY_WINDOW_CLASS
         });
-        ACTION.set(0);
+        ACTIONS.with_borrow_mut(|q| q.clear());
         // SAFETY: class data and terminated names are valid through registration;
         // the owned HWND is destroyed before unregistering its class.
         unsafe {
@@ -259,7 +279,7 @@ impl Window {
                 instance: module,
                 icon: shell::win32::window_icon(),
                 cursor: null_mut(),
-                background: null_mut(),
+                background: 6usize as Ptr, // COLOR_WINDOW + 1, safe placeholder until the view is ready.
                 menu: std::ptr::null(),
                 name: name.as_ptr(),
             };
@@ -303,17 +323,29 @@ impl Window {
                 view: PanelView::Home,
                 focus: FocusGuardController::with_blur_leases(blur_leases.clone()),
                 blur_leases,
-                visible: false,
+                dependency_missing: false,
+                anchor: None,
+                rect: None,
+                dpi: 0,
+                focus_requested: false,
                 restyle: false,
                 edges: Default::default(),
                 _network_changes: (!cfg!(test)).then(crate::service::NetworkChanges::register),
             })
         }
     }
-    pub fn position(&self) -> Bounds {
+    pub fn position(&mut self) -> Bounds {
         let hwnd = self.hwnd as isize;
-        let icon = shell::win32::tray_icon_rect(hwnd, 1);
-        let cursor = shell::win32::cursor_pos().unwrap_or_default();
+        if self.anchor.is_none() {
+            self.anchor = shell::win32::tray_icon_rect(hwnd, 1);
+        }
+        let icon = self.anchor;
+        self.dpi = shell::window_dpi(hwnd);
+        let cursor = if icon.is_none() {
+            shell::win32::cursor_pos().unwrap_or_default()
+        } else {
+            shell::Point::default()
+        };
         let point = icon.unwrap_or(shell::Rect::new(
             cursor.x,
             cursor.y,
@@ -321,29 +353,31 @@ impl Window {
             cursor.y + 1,
         ));
         let (monitor, work) = shell::monitor_for_rect(point).unwrap_or((point, point));
-        let rect = shell::place_at_tray(
-            icon,
-            cursor,
-            work,
-            monitor,
-            self.view,
-            shell::window_dpi(hwnd),
-        );
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                (-1isize) as Ptr,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                0x10,
-            );
+        let rect = shell::place_at_tray(icon, cursor, work, monitor, self.view, self.dpi);
+        if self.rect != Some(rect) {
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    (-1isize) as Ptr,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                    0x10,
+                );
+            }
+            self.rect = Some(rect);
         }
         Bounds(0, 0, rect.width(), rect.height())
     }
+    pub fn move_edges(&self) {
+        if let Some(rect) = self.rect {
+            let r = ((16 * self.dpi + 48) / 96).max(1) as i32;
+            self.edges.reposition(rect, r);
+        }
+    }
     pub fn shape(&mut self, w: i32, h: i32, dark: bool, glass: bool) {
-        let r = ((16 * shell::window_dpi(self.hwnd as isize) + 48) / 96).max(1) as i32;
+        let r = ((16 * self.dpi + 48) / 96).max(1) as i32;
         let bgra = match (glass, dark) {
             (true, true) => [255, 237, 226, 59],
             (true, false) => [255, 255, 255, 196],
@@ -360,20 +394,44 @@ impl Window {
     pub fn check_layers(&self, visible: bool) {
         self.edges.check(visible);
     }
+    pub fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+    }
+    pub fn generation(&self) -> u64 {
+        self.focus.display_generation()
+    }
+
     pub fn hide(&mut self) {
-        self.focus.hide(HideReason::User);
+        self.focus.hide();
+        self.focus_requested = false;
         self.edges.visible(false);
-        self.visible = false;
         unsafe {
             ShowWindow(self.hwnd, 0);
         }
     }
 
     pub fn show(&mut self) {
-        self.focus.show(shell::observation_now_ms());
-        self.visible = true;
+        if self.dependency_missing {
+            let _dialog = self.blur_leases.acquire(BlurReason::NativeDialog);
+            unsafe {
+                MessageBoxW(self.hwnd, wide("无法打开 nx 面板。请重新安装完整的 nx 和 Microsoft Edge WebView2 运行时，然后重新启动 nx。").as_ptr(), wide("缺少 WebView2 组件").as_ptr(), 0x10010);
+            }
+            return;
+        }
+        self.focus.show();
+        self.focus_requested = true;
+        unsafe {
+            let minimized = IsIconic(self.hwnd) != 0;
+            if minimized || IsWindowVisible(self.hwnd) == 0 {
+                PANEL_OPENED.set(true);
+                ShowWindow(self.hwnd, if minimized { 9 } else { 5 });
+                self.edges.visible(true);
+            }
+            SetForegroundWindow(self.hwnd);
+        }
     }
-    fn track_tray_popup(&self) -> u32 {
+
+    fn track_tray_popup(&self) -> Option<Action> {
         let pinned = [
             BlurReason::Switch,
             BlurReason::Login,
@@ -383,7 +441,7 @@ impl Window {
         .into_iter()
         .any(|reason| self.blur_leases.holds(reason));
         let Some(point) = shell::win32::cursor_pos() else {
-            return OPEN;
+            return Some(Open);
         };
         let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
         // TrackPopupMenu runs a nested message loop, outside the window procedure.
@@ -391,7 +449,7 @@ impl Window {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
-                return OPEN;
+                return Some(Open);
             }
             let ok = AppendMenuW(menu, 0, 1, wide("打开 nx").as_ptr()) != 0
                 && AppendMenuW(
@@ -402,16 +460,16 @@ impl Window {
                 ) != 0;
             if !ok {
                 DestroyMenu(menu);
-                return OPEN;
+                return Some(Open);
             }
             SetForegroundWindow(self.hwnd);
             let id = TrackPopupMenu(menu, 0x102, point.x, point.y, 0, self.hwnd, null_mut());
             DestroyMenu(menu);
             PostMessageW(self.hwnd, 0, 0, 0);
             match id {
-                1 => OPEN,
-                2 if !pinned => STOP,
-                _ => 0,
+                1 => Some(Open),
+                2 if !pinned => Some(Stop),
+                _ => None,
             }
         }
     }
@@ -435,20 +493,20 @@ impl Window {
     }
 
     pub fn update(&mut self, connected: bool) -> bool {
-        if !messages() {
+        if !dispatch(true) {
             return false;
         }
-        let mut actions = ACTION.replace(0);
-        if actions & MENU != 0 && actions & STOP == 0 {
-            actions |= self.track_tray_popup();
-        }
-        self.restyle |= actions & RESTYLE != 0;
-        let guarded = guard_exit(actions, &self.blur_leases);
-        if actions & (CLOSE | STOP) != 0 && guarded & (CLOSE | STOP) == 0 {
-            self.notify("正在处理账号，请完成后再退出");
-        }
-        actions = guarded;
-        if actions & STOP != 0
+        let action = match next_action() {
+            Some(Menu) => self.track_tray_popup(),
+            other => other,
+        };
+        let action = action.and_then(|a| {
+            guard_exit(a, &self.blur_leases).or_else(|| {
+                self.notify("正在处理账号，请完成后再退出");
+                None
+            })
+        });
+        if action == Some(Stop)
             && allow_exit(connected, || {
                 let _blur = self.blur_leases.acquire(BlurReason::NativeDialog);
                 // MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND. Only IDYES exits.
@@ -464,51 +522,61 @@ impl Window {
         {
             return false;
         }
-        if cfg!(test) {
-            return true;
+        let now = shell::observation_now_ms();
+        match action {
+            Some(Open) => self.show(),
+            Some(Toggle(_)) if self.visible() => self.hide(),
+            Some(Toggle(point)) => {
+                self.show();
+                if point.is_some_and(|p| !self.anchor.is_some_and(|r| r.contains(p))) {
+                    self.anchor = None;
+                    self.restyle = true;
+                }
+            }
+            Some(Close) => self.hide(),
+            Some(Blur(revision)) if revision == self.blur_leases.revision() => {
+                self.focus.arm_blur(&GuardObservation {
+                    now_ms: now,
+                    ..Default::default()
+                });
+            }
+            Some(Restyle(icon)) => {
+                self.anchor = None;
+                self.restyle = true;
+                if icon && !cfg!(test) {
+                    self.tray.refresh_icon();
+                }
+            }
+            _ => {}
         }
-        if actions & READD != 0 {
-            self.tray.taskbar_created();
-        } else if actions & RESTYLE != 0 {
-            self.tray.register();
-        }
-        if !self.tray.registered() && Instant::now() >= self.retry {
-            self.tray.register();
-            self.retry = Instant::now() + Duration::from_secs(2);
-        }
-        let toggle = actions & TOGGLE != 0;
-        let showing = unsafe { IsWindowVisible(self.hwnd) } != 0;
-        let fallback = !self.tray.registered() && !self.fallback_shown;
-        self.fallback_shown |= fallback;
-        if actions & OPEN != 0 || toggle && !showing || fallback && !showing {
-            self.show();
-        } else if actions & CLOSE != 0 || toggle {
-            self.hide();
-        } else if actions & BLUR != 0 || self.focus.pending_hide().is_some() {
+        if self.focus.pending_hide().is_some_and(|p| now >= p.due_ms) {
             let observation =
                 shell::observe_tray(self.hwnd as isize, 1).unwrap_or_else(|| GuardObservation {
-                    now_ms: shell::observation_now_ms(),
+                    now_ms: now,
                     foreground_is_ours: shell::win32::foreground_window() == self.hwnd,
                     ..Default::default()
                 });
-            if actions & BLUR != 0 && BLUR_REVISION.get() == self.blur_leases.revision() {
-                self.focus.arm_blur(&observation);
-            }
             if self.focus.confirm_hide(&observation) {
                 self.hide();
             }
         }
-        true
-    }
-    pub fn reveal(&self) {
-        if self.visible && unsafe { IsWindowVisible(self.hwnd) } == 0 {
-            PANEL_OPENED.set(true);
-            unsafe {
-                ShowWindow(self.hwnd, 5);
-                self.edges.visible(true);
-                SetForegroundWindow(self.hwnd);
+        if !cfg!(test)
+            && (action == Some(Readd) || !self.tray.registered() && Instant::now() >= self.retry)
+        {
+            if action == Some(Readd) {
+                self.tray.taskbar_created();
+            } else {
+                self.tray.register();
+            }
+            self.retry = Instant::now() + Duration::from_secs(2);
+            self.anchor = None;
+            self.restyle = true;
+            if !self.tray.registered() && !self.fallback_shown && !self.visible() {
+                self.fallback_shown = true;
+                self.show();
             }
         }
+        true
     }
 }
 impl Drop for Window {
@@ -525,26 +593,113 @@ impl Drop for Window {
     }
 }
 
-fn guard_exit(actions: u32, leases: &BlurLeases) -> u32 {
-    if [BlurReason::Switch, BlurReason::Login]
-        .into_iter()
-        .any(|reason| leases.holds(reason))
-    {
-        actions & !(STOP | CLOSE)
-    } else if actions & CLOSE != 0 && leases.holds(BlurReason::Setup) {
-        (actions & !CLOSE) | STOP
-    } else {
-        actions
+fn guard_exit(action: Action, leases: &BlurLeases) -> Option<Action> {
+    match action {
+        Stop | Close if leases.holds(BlurReason::Switch) || leases.holds(BlurReason::Login) => None,
+        Close if leases.holds(BlurReason::Setup) => Some(Stop),
+        _ => Some(action),
     }
 }
+
 #[test]
 fn reliability_exit_guards() {
     let leases = BlurLeases::default();
-    assert_eq!(guard_exit(CLOSE, &leases), CLOSE);
+    assert_eq!(guard_exit(Close, &leases), Some(Close));
     let _setup = leases.acquire(BlurReason::Setup);
-    assert_ne!(guard_exit(CLOSE, &leases) & STOP, 0);
+    assert_eq!(guard_exit(Close, &leases), Some(Stop));
     for reason in [BlurReason::Switch, BlurReason::Login] {
         let _guard = leases.acquire(reason);
-        assert_eq!(guard_exit(STOP | CLOSE, &leases), 0);
+        assert_eq!(guard_exit(Stop, &leases), None);
+        assert_eq!(guard_exit(Close, &leases), None);
     }
+}
+
+#[test]
+fn tray_order_and_stale_visibility() {
+    for event in [
+        shell::WM_LBUTTONUP,
+        shell::WM_LBUTTONUP,
+        shell::NIN_BALLOONUSERCLICK,
+        shell::WM_RBUTTONUP,
+        shell::NIN_BALLOONTIMEOUT,
+    ] {
+        procedure(null_mut(), shell::WM_TRAYCALLBACK, 0, event as isize);
+    }
+    assert_eq!(next_action(), Some(Toggle(None)));
+    assert_eq!(next_action(), Some(Toggle(None)));
+    assert_eq!(next_action(), Some(Open));
+    assert_eq!(next_action(), Some(Menu));
+    assert_eq!(next_action(), None);
+}
+
+#[test]
+fn slow_switch_does_not_block_tray_hwnd() {
+    use super::{business_loop, Bridge, Command, Events, Service, Shared};
+    use std::sync::{mpsc, Arc};
+    let (tx, rx) = mpsc::channel();
+    let (started, wait) = mpsc::channel();
+    let (init, leases) = mpsc::channel();
+    let (events, _replies) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let service = Service::new();
+        init.send(service.blur_leases().clone()).unwrap();
+        let shared = Arc::new(Shared::default());
+        shared
+            .generation
+            .store(1, std::sync::atomic::Ordering::Release);
+        business_loop(Bridge::new(service), rx, Events(events, shared))
+    });
+    let leases = leases.recv().unwrap();
+    let mut window = Window::new(leases.clone()).unwrap();
+    window.position();
+    tx.send(Command::SlowSwitch(started)).unwrap();
+    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut measure = |expected| {
+        let start = Instant::now();
+        assert_ne!(
+            unsafe {
+                PostMessageW(
+                    window.hwnd,
+                    shell::WM_TRAYCALLBACK,
+                    0,
+                    shell::WM_LBUTTONUP as isize,
+                )
+            },
+            0
+        );
+        while window.visible() != expected {
+            assert!(window.update(false));
+            assert!(
+                start.elapsed() < Duration::from_millis(50),
+                "tray dispatch {:?}",
+                start.elapsed()
+            );
+        }
+        let elapsed = start.elapsed();
+        eprintln!("tray visible={expected} in {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(50));
+        assert!(leases.holds(BlurReason::Switch));
+    };
+    measure(true);
+    measure(false);
+    // A system hide can occur while JS still believes the panel is visible.
+    window.show();
+    unsafe {
+        ShowWindow(window.hwnd, 0);
+    }
+    enqueue(Toggle(None));
+    assert!(window.update(false) && window.visible());
+    unsafe {
+        ShowWindow(window.hwnd, 6);
+    }
+    enqueue(Open);
+    assert!(window.update(false) && window.visible());
+    let generation = window.generation();
+    enqueue(Open);
+    assert!(window.update(false) && window.visible());
+    assert!(window.generation() > generation);
+    window.hide();
+    drop(tx);
+    assert!(worker.join().unwrap().0);
+    assert!(!leases.suppressed());
 }
