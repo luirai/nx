@@ -488,16 +488,6 @@
       <a class="settings-row" href="https://github.com/luirai/nx" target="_blank" rel="noopener noreferrer">项目主页<span class="settings-value">GitHub ↗</span></a>
     </div>
   </section>
-  <section class="overlay-sheet" id="actionsSheet" role="dialog" aria-modal="true" aria-labelledby="actionTitle" hidden>
-    <div class="sh-handle"></div>
-    <header class="sh-head"><h2 id="actionTitle">更多操作</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
-    <div class="sh-body sheet-content">
-      <div class="card settings-list menu-nav">
-        <button class="settings-row fullscreen-settings" id="fullscreenSettings" data-open="overlaySheet" aria-expanded="false" aria-controls="overlaySheet"><i data-icon="settings"></i><span>设置</span></button>
-        <button class="settings-row" id="devicesButton" data-open="connectionSheet" aria-expanded="false" aria-controls="connectionSheet"><i data-icon="desktop"></i>电脑与连接</button>
-      </div>
-    </div>
-  </section>
   <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="pairTitle">添加电脑</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
@@ -554,7 +544,7 @@
         <div id="fullApps" aria-label="切换窗口"></div>
         <button id="fullRatio" hidden aria-controls="ratioTools" aria-label="窗口比例" title="窗口比例"><svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 11V8h4m4 8h4v-3"/></svg></button>
         <button id="exitFull" aria-label="退出全屏"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6"/></svg></button>
-        <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
+        <button class="icon-button" id="extras" data-open="overlaySheet" aria-label="设置" aria-haspopup="dialog" aria-controls="overlaySheet" aria-expanded="false"><i data-icon="settings"></i></button>
         <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
       </nav>
       <div id="ratioTools" inert hidden></div>

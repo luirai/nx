@@ -624,6 +624,7 @@ small { font-size: 12px; }
   display: block; width: 78px; height: 32px; min-height: 0; padding: 0;
   background: transparent; border: 0; box-shadow: none;
 }
+#dockGrip[aria-expanded=true]:focus-visible { outline: none; }
 #dockGrip::before { content: none; background: none; border: 0; box-shadow: none; }
 #screen:is(:fullscreen,.immersive) #island[data-state=rest] #islandShape {
   background: #ffffffbd; box-shadow: 0 0 0 1px #0002,0 1px 5px #0005;
@@ -634,11 +635,19 @@ small { font-size: 12px; }
   max-width: var(--island-max); padding: 5px 7px; color: white; touch-action: pan-x;
 }
 #islandMenu #fullApps {
-  display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; padding-right: 5px;
-  border-right: 1px solid #fff3; margin-right: 4px;
+  display: flex; flex: none; overflow-x: auto; scrollbar-width: none;
+  max-width: var(--apps-width); scroll-snap-type: x mandatory; overscroll-behavior-x: contain;
+  margin-right: 10px;
 }
+#islandMenu :is(#extras,#fullRatio) {
+  position: relative;
+}
+#islandMenu #fullRatio:not([hidden])::before, #islandMenu #fullRatio[hidden] ~ #extras::before {
+  content: ""; position: absolute; left: -5px; height: 32px; width: 1px; background: #fff3;
+}
+#islandMenu .full-app { scroll-snap-align: start; }
 #islandMenu :is(.full-app,#floatKeys,#extras,#fullRatio:not([hidden]),#exitFull) {
-  display: grid; place-items: center; padding: 0; width: 44px; height: 44px; flex: none;
+  display: grid; place-items: center; padding: 0; min-width: 0; width: var(--tool-width,44px); height: 44px; flex: none;
   border-radius: 50%; color: white;
 }
 #islandMenu .ico { width: 21px; height: 21px; }
@@ -965,7 +974,7 @@ small { font-size: 12px; }
 .key-chip { padding-inline: 10px; font-size: 13px; }
 #shortcutPreview { flex: 1; min-width: 0; padding-inline: 2px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 #clearShortcut, #saveShortcut { flex: none; }
-#screen:is(.landing,:fullscreen,.immersive) #shortcutSheet {
+#screen.landing #shortcutSheet {
   height: calc(94% - var(--safe-top)); border-radius: min(13vw,56px) min(13vw,56px) 0 0;
 }
 #shortcutSheet .sh-body { gap: 8px; }
@@ -1027,27 +1036,11 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:not(.landing,:fullscreen,.immersive) #sheetStack[style*="--sheet-clip"] .overlay-sheet {
   border-radius: 0;
 }
-#extras[aria-expanded="true"] { background: var(--surface-inset); }
-#screen:not(:fullscreen,.immersive) #fullscreenSettings { display: none; }
-#screen:is(:fullscreen,.immersive) #actionsSheet {
-  inset: var(--menu-y,0) auto auto var(--menu-x,0); width: min(270px,100% - var(--left) - var(--right));
-  transform-origin: var(--menu-pivot,center);
-  max-height: calc(100% - var(--safe-top) - var(--safe-bottom) - 20px);
-  gap: 0; padding: 4px 6px 8px; border-radius: 20px;
-}
-#screen:is(:fullscreen,.immersive) #actionsSheet .sh-handle { display: none; }
-#actionsSheet .sh-body { gap: 4px; }
-#actionsSheet .card { background: transparent; border: 0; border-radius: 0; }
-#actionsSheet .card + .card { padding-top: 4px; border-top: 1px solid var(--border-subtle); }
-#screen:is(:fullscreen,.immersive) #actionsSheet .menu-nav + .card { border: 0; padding-top: 0; }
-#actionsSheet .settings-row { border: 0; border-radius: 9px; min-height: 48px; padding: 0 14px; gap: 13px; }
-#actionsSheet .settings-row:focus-visible { outline-offset: -2px; }
-#actionsSheet .settings-row .ico { width: 22px; height: 22px; }
 @media (hover: hover) and (pointer: fine) {
-  #actionsSheet .settings-row:enabled:hover, #filmstripTray .win-row:enabled:hover { background: var(--sheet-recess); }
+  #filmstripTray .win-row:enabled:hover { background: var(--sheet-recess); }
 }
 @media (max-height: 375px) {
-  .overlay-sheet:not(#actionsSheet) {
+  .overlay-sheet {
     max-height: calc(100% - var(--safe-top) - 6px);
     padding-bottom: max(8px,var(--safe-bottom));
   }
@@ -1142,18 +1135,34 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   padding-bottom: max(10px,var(--safe-bottom)); container: controls / size;
 }
 #screen:not(.landing,:fullscreen,.immersive) .overlay-sheet .sh-body { flex: 1; }
-#screen:is(:fullscreen,.immersive) {
-  --fullscreen-settings-height: min(55%, 380px);
+/* One moving drawer. Nested pages share its stationary clipping edge. */
+#screen:is(:fullscreen,.immersive) { background: black; }
+#screen:is(:fullscreen,.immersive) #stage[data-scenery] { background: transparent; }
+#screen:is(:fullscreen,.immersive) .sheet-backdrop {
+  background: rgba(0,0,0,.44); transition: none;
 }
-#screen:is(:fullscreen,.immersive):has(.overlay-sheet.is-shown:not(#filmstripTray,#actionsSheet)) .stage {
-  height: calc(100% - var(--fullscreen-settings-height));
+#screen:is(:fullscreen,.immersive) #sheetStack {
+  inset: auto 0 0; height: min(480px,max(320px,56%),100% - var(--safe-top) - 12px);
+  overflow: clip; border-radius: var(--sheet-corners); clip-path: none;
+  --arc-inline: max(clamp(30px,8.5%,36px),var(--safe-start),var(--safe-end));
 }
-#screen:is(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray,#actionsSheet) {
-  inset: auto 0 0;
-  height: var(--fullscreen-settings-height);
-  max-height: none;
+#screen:is(:fullscreen,.immersive) #sheetStack:has(.overlay-sheet:not([hidden])) {
+  background: var(--paper);
 }
-#screen:is(:fullscreen,.immersive) .overlay-sheet:not(#filmstripTray,#actionsSheet) .sh-body { flex: 1; }
+#screen:is(:fullscreen,.immersive) #sheetStack .overlay-sheet {
+  inset: 0; min-height: 0; max-height: none; border-radius: 0;
+  padding: 0 var(--sheet-end) max(12px,var(--safe-bottom)) var(--sheet-start);
+}
+#screen:is(:fullscreen,.immersive) .overlay-sheet .sh-body { flex: 1; }
+#screen:is(:fullscreen,.immersive) #sheetStack #filmstripTray {
+  padding-top: calc(var(--arc-top) + var(--arc-size) + 10px);
+}
+#screen:is(:fullscreen,.immersive) #island { transition: opacity 140ms ease; }
+#screen:is(:fullscreen,.immersive):has(#work[inert]) #island:not(.is-search) { opacity: 0; }
+#screen:is(:fullscreen,.immersive):has(#work[inert]) #island:not(.is-search) * { pointer-events: none; }
+@media (max-height: 480px) {
+  #screen:is(:fullscreen,.immersive) #sheetStack { --sheet-corners: 42px 42px 0 0; }
+}
 #filmstripTray { padding-inline: 0; gap: 0; }
 #screen:not(:fullscreen,.immersive) #filmstripTray { bottom: var(--dock-height,70px); padding: 0; }
 #screen:not(:fullscreen,.immersive) #filmstripTray.searching { bottom: 0; }
@@ -1168,7 +1177,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen #overlaySheet .settings-row { min-height: 48px; border-bottom: 1px solid var(--border-subtle); }
 #overlaySheet [data-open="appearanceSheet"] { white-space: nowrap; flex-wrap: nowrap; }
 #appearanceSheet .sh-body, #aboutSheet .sh-body { display: block; }
-#appearanceSheet #ambience { display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; }
 :is(#appearanceSheet,#aboutSheet) .sh-head h2 { font-weight: 500; }
 #aboutSheet .about-brand { display: grid; justify-items: center; gap: 5px; padding: 24px 0 32px; color: var(--muted); font-size: 13px; }
 #aboutSheet .about-brand svg { width: 68px; height: 68px; background: #111; border-radius: 31.25%; box-shadow: 0 0 0 1px #ffffff30; }
@@ -1197,7 +1205,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 @keyframes mark-in { from { transform: scaleX(.2); opacity: .3; } }
 @keyframes reveal { from { opacity: .1; transform: translateY(14px); } }
 @keyframes fade-picture { from { opacity: 0; } }
-#inputBar, #screen:is(:fullscreen,.immersive) #kbdSheet:not([inert]), .attachment,
+#inputBar, .attachment,
 .window-filters:not([hidden]), #bar #quickBar:not([hidden]) #arrowKeys {
   animation: reveal var(--dur-sheet) var(--ease-spring);
 }
@@ -1463,18 +1471,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #connectionSheet .paired-row .icon-button .ico { width: 15px; height: 15px; stroke-width: 2.1; }
 #connectionSheet .route-heading { border: 0; flex-wrap: nowrap; }
 #routeOptions { padding: 0 0 14px; border-bottom: 1px solid var(--border-subtle); }
-#routeMode {
-  display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); padding: 3px;
-  border-radius: 14px; background: var(--sheet-recess); border: 1px solid color-mix(in srgb,var(--ink) 14%,transparent);
-}
-#routeMode [role=radio] {
-  min-width: 0; min-height: 40px; padding: 0; border: 1px solid transparent; border-radius: 10px;
-  color: var(--muted); background: transparent; font-size: 14px; white-space: nowrap;
-}
-#routeMode [aria-checked=true] {
-  color: var(--ink); font-weight: 600; background: var(--key);
-  border-color: color-mix(in srgb,var(--ink) 16%,transparent); box-shadow: 0 1px 3px #0001;
-}
 #connectionSheet #reconnectStage { border: 0; }
 #panel { gap: 18px; }
 #panel .account-group { min-width: 0; }
@@ -1891,19 +1887,19 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #appearanceSheet .section-label {
   color: var(--muted); font-weight: 450; margin: 16px 0 12px; font-size: 13px;
 }
-#appearanceSheet :is(#theme,#ambience) {
+.overlay-sheet [role=radiogroup] {
   display: grid; grid-template-columns: repeat(3,minmax(0,1fr));
   padding: 0; gap: 0; border: 0; background: transparent; flex: none;
 }
-#appearanceSheet #ambience { grid-template-columns: repeat(4,minmax(0,1fr)); row-gap: 6px; white-space: nowrap; }
-#appearanceSheet :is(#theme,#ambience) [role=radio] {
+.overlay-sheet :is(#ambience,#routeMode) { grid-template-columns: repeat(4,minmax(0,1fr)); row-gap: 6px; white-space: nowrap; }
+.overlay-sheet [role=radiogroup] [role=radio] {
   display: grid; place-items: center; justify-content: center; width: 100%; position: relative; padding: 0; margin: 0;
-  height: 46px; line-height: 1.25; font-size: 16px; font-weight: 400;
+  min-width: 0; height: 46px; line-height: 1.25; font-size: 16px; font-weight: 400;
   color: var(--muted); background: transparent; border: none; box-shadow: none;
 }
-#appearanceSheet :is(#theme,#ambience) [aria-checked=true] { color: var(--ink); font-weight: 580; }
-#appearanceSheet :is(#theme,#ambience) [role=radio]::after { content: none; }
-#appearanceSheet :is(#theme,#ambience) [aria-checked=true]::before {
+.overlay-sheet [role=radiogroup] [aria-checked=true] { color: var(--ink); font-weight: 580; }
+.overlay-sheet [role=radiogroup] [role=radio]::after { content: none; }
+.overlay-sheet [role=radiogroup] [aria-checked=true]::before {
   content: ""; position: absolute; bottom: 2px; width: 14px; height: 2px;
   background: currentColor; border-radius: 999px;
 }
@@ -2204,10 +2200,10 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   #screen #systemBar #pasteComputer { transition: none; }
 }
 
-#screen:has(#island[data-kind]:not([data-peel])) .overlay-sheet > .sh-head h2 {
+#screen:not(:fullscreen,.immersive):has(#island[data-kind]:not([data-peel])) .overlay-sheet > .sh-head h2 {
   translate: 0 12px;
 }
-#screen:has(#island[data-kind="host"]:not([data-peel])) .overlay-sheet > .sh-head h2 {
+#screen:not(:fullscreen,.immersive):has(#island[data-kind="host"]:not([data-peel])) .overlay-sheet > .sh-head h2 {
   translate: 0 23px;
 }
 #screen .overlay-sheet > .sh-head h2 { transition: translate 180ms ease; }

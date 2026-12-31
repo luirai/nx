@@ -602,7 +602,8 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   });
   function morphEditor(open){
     const split=$('split'),grip=split.getBoundingClientRect();
-    if(!docked()||reduced.matches||!grip.height||!sheet.offsetWidth){
+    const floating=screen.matches(':fullscreen,.immersive');
+    if(reduced.matches||!sheet.offsetWidth||(!floating&&(!docked()||!grip.height))){
       finishFolding();
       return;
     }
@@ -616,8 +617,10 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
     const start=`translate(${dx}px,${dy}px) scale(${(wide?5:23)/box.width},${(wide?23:5)/box.height})`;
     const timing={duration:open?330:260,fill:'both',direction:open?'normal':'reverse',
       easing:open?'cubic-bezier(.22,.76,.2,1)':'cubic-bezier(.32,0,.42,1)'};
-    const transition=morph=sheet.animate([{transform:start},{transform:'none'}],timing);
-    content=[field,tray.parentElement,$('systemBar')].map(child=>
+    const transition=morph=sheet.animate(floating?
+      [{transform:'translateY(14px)',opacity:0},{transform:'none',opacity:1}]:
+      [{transform:start},{transform:'none'}],timing);
+    content=floating?[]:[field,tray.parentElement,$('systemBar')].map(child=>
       child.animate([{opacity:0},{opacity:0,offset:.42},{opacity:1}],timing));
     transition.finished.then(()=>{
       if(morph!==transition)return;
@@ -647,7 +650,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
       clearTimeout(imeTimer);
       imeVisible=false;
       actor.patch({composer:true});
-      sheet.toggleAttribute('data-folding',!open&&docked()&&!reduced.matches);
+      sheet.toggleAttribute('data-folding',!open&&!screen.matches('.landing')&&!reduced.matches);
     }
     sheet.inert=!open;
     syncField();

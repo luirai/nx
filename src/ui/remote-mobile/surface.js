@@ -337,7 +337,8 @@ function dynamicPill(actor){
     const safe=number(screen,'--safe-top'),start=number(screen,'--safe-start'),end=number(screen,'--safe-end');
     if(full){
       const x=(screen.clientWidth+start-end)/2,y=Math.max(0,safe)+10;
-      return {box,full,wide:false,landing:false,safe,start,end,x,y,
+      const bounds={left:start,top:0,width:screen.clientWidth-start-end};
+      return {box,full,wide:false,landing:false,safe,start,end,x,y,bounds,
         max:Math.max(0,Math.floor(screen.clientWidth-start-end-24)),key:'full'};
     }
     const wide=landing?landscape.matches:isHorizontalSplit(work);
@@ -545,6 +546,11 @@ function dynamicPill(actor){
       width=Math.min(slot.max,number(island,'--ratio-width'));
       height=full?44:mode==='menu'?36:31;
     }else if(state==='menu'){
+      // Reserve the fixed tools and divider before allocating whole app cells.
+      const count=$('#fullRatio').hidden?3:4,room=slot.max-24;
+      const cell=Math.max(1,Math.min(44,Math.floor(room/(count+1))));
+      menu.style.setProperty('--tool-width',px(cell));
+      menu.style.setProperty('--apps-width',px(cell*(Math.floor(room/cell)-count)));
       constrain(slot);width=box(menu).width;height=54;content=menu;
     }
     // Normalize the expressive SVG stroke into the same surface's mask.
@@ -3201,7 +3207,8 @@ export function createSkyEngine(canvas, opts = {}) {
 function seamWorld(bar,measure,actor,previewPending,reboundState){
   const canvas=$('#seamScenery'),sky=createSkyEngine(canvas);
   const modes=$('#ambience'),key='nx-mobile-ambience';
-  let mode='stars',layoutBox,box,frame,last=0,time=0,scale,fade;
+  const stage=$('#stage');
+  let mode='stars',layoutBox,box,frame,last=0,time=0,scale,fade,skyTimer;
   const choices=segmentedChoice(modes,value=>{
     mode=value;
     try{localStorage.setItem(key,value)}catch{}
@@ -3225,6 +3232,9 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     const {wide,viewportWidth:width,viewportHeight:height,centerX:x,centerY:y,radius:r}=b;
     const left=wide?b.top:0,top=wide?b.paperTop:b.top;
     if(!(width>0&&height>0&&b.videoRight>b.videoLeft&&b.videoBottom>b.videoTop))return null;
+    if(b.full)return {width,height,dpr:1,
+      upper:{active:true,x:b.videoLeft,y:b.videoTop,w:b.videoRight-b.videoLeft,
+        h:b.videoBottom-b.videoTop,r:0}};
     return {width,height,wide,dpr:scale,
       upper:{active:!b.landing,x:b.videoLeft,y:b.videoTop,w:b.videoRight-b.videoLeft,
         h:b.videoBottom-b.videoTop,r:12},
@@ -3235,13 +3245,20 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
     const now=performance.now(),dt=last?min(50,now-last)*.001:0;
     last=now;time+=dt;
     sky.render(time,dt);
-    if(!frame)frame=actor.queue(paintSeam,true);
+    // No per-refresh island layout or high-DPR render loop over live video.
+    if(layoutBox.full)skyTimer=setTimeout(()=>{
+      skyTimer=0;
+      paintSeam();
+    },50);
+    else if(!frame)frame=actor.queue(paintSeam,true);
   }
   function paintSeam(){
     frame=0;
-    if(!box)return;
+    // A layout read may have promoted this frame to fullscreen after the
+    // actor took its queue snapshot. Never start a second timer from it.
+    if(!box||skyTimer)return;
     if(document.hidden)return layout(null);
-    if(layoutBox.landing)return draw();
+    if(layoutBox.full||layoutBox.landing)return draw();
     // The queued preview projects this frame from the pointer-down bounds.
     // Avoid drawing the previous frame or reading animated styles first.
     if(previewPending())return;
@@ -3266,14 +3283,17 @@ function seamWorld(bar,measure,actor,previewPending,reboundState){
   function layout(next,reset=false,stop=false){
     const prev=layoutBox;
     layoutBox=next;
-    const dpr=min(3,max(1,devicePixelRatio||1));
+    const dpr=next?.full?1:min(3,max(1,devicePixelRatio||1));
     const active=next&&mode!=='clean'&&!document.hidden;
     if(active&&box&&!reset&&scale===dpr&&Object.keys(next).every(k=>next[k]===prev[k])){
-      if(!frame)draw();
+      if(!frame&&!skyTimer)draw();
       return;
     }
+    clearTimeout(skyTimer);skyTimer=0;
+    if(next?.full){actor.drop(frame);frame=0}
     scale=dpr;
     box=active?geometry(next):null;
+    stage.toggleAttribute('data-scenery',!!(box&&next.full));
     if(!box){
       actor.drop(frame);frame=last=0;
       fade?.cancel();fade=null;
@@ -3310,6 +3330,7 @@ function seamEyes(actor,previewPending,reboundState){
   const mouth=$('#seamMouth path'),header=$('.c-top'),landingPanel=$('#windowHome');
   const landscape=matchMedia('(min-aspect-ratio: 23/20)');
   const sky=seamWorld(bar,measure,actor,previewPending,reboundState);
+  let fullContact;
   const refresh=$('#refresh'),home=$('#home'),trackpad=$('#trackpad'),focus=$('#focusReticle');
   let visible=false,dragging=false,wide,gap,centerX,centerY,tap,sleepTimer,shyTimer,asleep=false;
   let curve=0,current,last=0,flash,tracking,peekTimer,previousBlink=0;
@@ -3439,7 +3460,26 @@ function seamEyes(actor,previewPending,reboundState){
       }:null,false,true);
       reflectExpression();return;
     }
-    const anchor=screen.matches(':fullscreen,.immersive')?$('#dockGrip'):split;
+    if(screen.matches(':fullscreen,.immersive')){
+      visible=false;
+      eyes.classList.remove('is-visible');
+      bar.toggleAttribute('data-seam-hidden',true);
+      actor.patch({wide:false,invalid:true});
+      if(screen.hidden||document.hidden||fullContact?.moving||work.inert||work.matches('.split-dragging,[data-flight]')||
+          stage.matches('[data-magnified],[data-resizing]'))return sky.layout(null);
+      const plane=$('#plane'),motion=plane.getAnimations().find(a=>a.playState==='running');
+      if(motion){
+        motion.finished.then(queueLayout,queueLayout);
+        return sky.layout(null);
+      }
+      const p=stage.getBoundingClientRect(),v=plane.getBoundingClientRect();
+      const videoTop=Math.max(p.top,v.top),videoBottom=Math.min(p.bottom,v.bottom);
+      const videoLeft=Math.max(p.left,v.left),videoRight=Math.min(p.right,v.right);
+      const margin=Math.max(videoTop-p.top,p.bottom-videoBottom,videoLeft-p.left,p.right-videoRight);
+      return sky.layout(margin>=8?{full:true,viewportWidth:innerWidth,viewportHeight:innerHeight,
+        videoTop,videoBottom,videoLeft,videoRight}:null);
+    }
+    const anchor=split;
     const paper=bar.getBoundingClientRect(),picture=stage.getBoundingClientRect(),grip=anchor.getBoundingClientRect();
     const bounds=screen.getBoundingClientRect();
     const viewportWidth=innerWidth,viewportHeight=innerHeight;
@@ -3457,7 +3497,7 @@ function seamEyes(actor,previewPending,reboundState){
     const radius=Math.min(parseFloat(paperStyle.borderTopLeftRadius)||0,edgeLength/2);
     const aligned=wide?centerY>=picture.top&&centerY<=picture.bottom:centerX>=picture.left&&centerX<=picture.right;
     const available=grip.height>0&&aligned&&gap>=(wide?18:14)&&paperStyle.display!=='none'&&
-      !document.hidden&&!screen.hidden&&!screen.matches('.landing,:fullscreen,.immersive');
+      !document.hidden&&!screen.hidden;
     const inset=wide?0:archInset(paperStyle);
     actor.patch({wide,invalid:!available,width:bounds.width,height:bounds.height,
       radius,
@@ -3467,8 +3507,7 @@ function seamEyes(actor,previewPending,reboundState){
     bar.style.setProperty('--eyes-gap',gap+'px');
     bar.style.setProperty('--eyes-center',(centerX-paper.left)+'px');
     bar.style.setProperty('--eyes-top',(centerY-paper.top-11)+'px');
-    sky.layout((available||(!screen.hidden&&!document.hidden&&
-      !screen.matches(':fullscreen,.immersive')))&&radius>0?{
+    sky.layout(!screen.hidden&&!document.hidden&&radius>0?{
       videoTop:Math.max(video.top,picture.top),videoLeft:Math.max(video.left,picture.left),
         videoRight:Math.min(video.right,picture.right),paperTop:paper.top,videoBottom:Math.min(video.bottom,picture.bottom),
       wide,viewportWidth,viewportHeight,width:edgeLength,radius,inset,gap:gap+inset,centerX,centerY,
@@ -3489,7 +3528,8 @@ function seamEyes(actor,previewPending,reboundState){
   for(const node of [header,landingPanel,bar,stage,split,work,trackpad,$('#plane')])observer?.observe(node);
   const layout=new MutationObserver(queueLayout);
   layout.observe(screen,{attributeFilter:['class','hidden']});
-  layout.observe(work,{attributeFilter:['class']});
+  layout.observe(work,{attributeFilter:['class','inert','data-flight']});
+  layout.observe(stage,{attributeFilter:['data-magnified','data-resizing']});
   layout.observe($('#plane'),{attributeFilter:['style']});
   bar.addEventListener('seamlayout',queueLayout);
   const expressions=new MutationObserver(reflectExpression);
@@ -3518,12 +3558,24 @@ function seamEyes(actor,previewPending,reboundState){
   const inside=event=>Math.abs(event.clientX-centerX)<=(wide?gap/2:21)&&Math.abs(event.clientY-centerY)<=(wide?9:gap/2);
   screen.addEventListener('pointerdown',event=>{
     flash=tracking=null;activity();
+    if(event.isPrimary&&stage.contains(event.target)&&screen.matches(':fullscreen,.immersive'))
+      fullContact={id:event.pointerId};
     if(event.isPrimary&&event.button===0&&visible&&!reducedMotion.matches&&!dragging&&inside(event))
       tap={id:event.pointerId,x:event.clientX,y:event.clientY,t:event.timeStamp};
   },passive);
   screen.addEventListener('pointermove',event=>{
+    if(fullContact?.id===event.pointerId&&!fullContact.moving){
+      fullContact.moving=true;
+      sky.layout(null);
+    }
     if(tap?.id===event.pointerId&&Math.hypot(event.clientX-tap.x,event.clientY-tap.y)>4)tap=null;
   },passive);
+  function releaseContact(event){
+    if(fullContact&&(event.pointerId==null||event.pointerId===fullContact.id)){
+      fullContact=null;queueLayout();
+    }
+  }
+  for(const type of ['pointercancel','pointerup','blur'])addEventListener(type,releaseContact,passive);
   screen.addEventListener('pointercancel',()=>{tap=tracking=null;actor.redraw()},passive);
   screen.addEventListener('pointerup',event=>{
     if(tracking){tracking.until=performance.now()+450;actor.redraw()}

@@ -1,6 +1,5 @@
 import {announcePill,clearPill,motion,presence,spring,isHorizontalSplit,viewportOrientation} from './surface.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
-import {autoUpdate,computePosition,flip,offset,shift} from './vendor.js?v=__NXV__';
 const $=s=>document.querySelector(s);
 const clamp=(v,limit)=>Math.max(0,Math.min(limit,v));
 const bound=(v,max)=>Math.max(-max,Math.min(max,v));
@@ -1183,40 +1182,6 @@ export function viewport(send,discardMove,release,inputLease,changed,capabilitie
   }};
 }
 
-// Keep the actions next to the thumb, including when the floating toolbar
-// has been dragged to a different edge in fullscreen.
-function anchorActions(trigger,menu){
-  const page=$('#screen');
-  const side={top:'bottom',bottom:'top',left:'right',right:'left'};
-  let revision=0;
-  function position(){
-    const request=++revision;
-    const style=getComputedStyle(page);
-    const inset=name=>parseFloat(style.getPropertyValue(name))||0;
-    const options={boundary:page,padding:{top:Math.max(10,inset('--safe-top')),
-      bottom:Math.max(10,inset('--safe-bottom')),left:Math.max(10,inset('--safe-start')),
-      right:Math.max(10,inset('--safe-end'))}};
-    computePosition(trigger,menu,{
-      placement:trigger.id==='more'?'bottom-end':'bottom-start',middleware:[offset(8),
-        flip({...options,fallbackAxisSideDirection:'end'}),shift({...options,crossAxis:true})]
-    }).then(({x,y,placement})=>{
-      if(request!==revision)return;
-      const anchor=trigger.getBoundingClientRect(),box=page.getBoundingClientRect();
-      const edge=side[placement.split('-')[0]];
-      const pivot=edge==='top'||edge==='bottom'
-        ? clamp(anchor.left+anchor.width/2-box.left-x,menu.offsetWidth)+'px '+edge
-        : edge+' '+clamp(anchor.top+anchor.height/2-box.top-y,menu.offsetHeight)+'px';
-      // Floating coordinates only apply in fullscreen. Leaving fullscreen
-      // must never carry this menu's position into the control area.
-      menu.style.setProperty('--menu-x',Math.round(x)+'px');
-      menu.style.setProperty('--menu-y',Math.round(y)+'px');
-      menu.style.setProperty('--menu-pivot',pivot);
-    });
-  }
-  const stop=autoUpdate(trigger,menu,position);
-  return ()=>{revision++;stop()};
-}
-
 export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,actor){
   const page=$('#screen'),backdrop=$('.sheet-backdrop'),deck=$('#work'),header=$('.c-top');
   const sheetStack=$('#sheetStack'),homePanel=$('#windowHome');
@@ -1260,8 +1225,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const sizes=new ResizeObserver(measureDeck);
     for(const region of [deck,$('#stage'),$('#bar'),dockRow])sizes.observe(region);
   }else addEventListener('resize',measureDeck);
-  let dialog,opener,workspaceOpener,drag,suppressClick,unpin;
+  let dialog,opener,workspaceOpener,drag,suppressClick;
   function clipSheets(...sheets){
+    if(fullscreen())return;
     const shown=sheets.filter(sheet=>!sheet.hidden);
     // Use layout offsets so the silhouette stays fixed while both sheets slide.
     const top=Math.min(...shown.map(sheet=>sheet.offsetTop));
@@ -1273,7 +1239,8 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
   let activeMotion,releaseGesture;
   const childPose=(p,axis)=>`translate${axis}(${100*p}%)`;
-  const parentPose=p=>`translateX(${-28*(1-p)}%) scale(${.975+.025*p})`;
+  const parentPose=p=>fullscreen()?childPose(-.28*(1-p),'X'):
+    `translateX(${-28*(1-p)}%) scale(${.975+.025*p})`;
   function shadeOf(sheet){
     let shade=sheet.querySelector('.sheet-shade');
     if(!shade){
@@ -1300,12 +1267,46 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     });
   }
   reduced.addEventListener('change',finishMotion);
+  // Vertical travel belongs to the shell, independent of horizontal page changes.
+  let drawer;
+  function finishDrawer(){
+    if(!drawer)return;
+    const {animations,done}=drawer;
+    drawer=null;
+    for(const a of animations)a.cancel();
+    done?.();
+  }
+  reduced.addEventListener('change',finishDrawer);
+  function drawerProgress(){
+    if(drawer)return 1-Number(getComputedStyle(backdrop).opacity);
+  }
+  function moveDrawer(exiting,gesture,done,leaving){
+    const start=gesture?.progress??drawerProgress()??(exiting?0:1);
+    if(drawer){
+      if(drawer.done&&drawer.leaving!==dialog)drawer.leaving.hidden=true;
+      drawer.done=null;
+      finishDrawer();
+    }
+    if(reduced.matches||!sheetStack.animate){done?.();return}
+    const end=exiting?1:0,duration=Math.max(100,(exiting?260:330)*Math.sqrt(Math.abs(end-start)));
+    const samples=spring(start,end,gesture?.velocity||0,duration).map(p=>clamp(p,1));
+    const timing={duration,fill:'both'};
+    const animations=[
+      sheetStack.animate(samples.map(p=>({transform:childPose(p,'Y')})),timing),
+      backdrop.animate(samples.map(p=>({opacity:1-p})),timing)
+    ];
+    const run=drawer={animations,done,leaving};
+    Promise.allSettled(animations.map(a=>a.finished)).then(()=>{if(drawer===run)finishDrawer()});
+  }
   function slide(child,parent,exiting,gesture){
+    const resume=parent&&activeMotion?.child===child&&activeMotion.parent===parent?
+      new DOMMatrixReadOnly(getComputedStyle(child).transform).m41/Math.max(1,child.offsetWidth):null;
     finishMotion();
+    if(!parent&&fullscreen())return moveDrawer(exiting,gesture);
     child.hidden=false;
     if(parent)parent.hidden=false;
     const axis=parent||gesture?.axis==='x'?'X':'Y';
-    const start=gesture?.progress??(exiting?0:1),end=exiting?1:0;
+    const start=gesture?.progress??resume??(exiting?0:1),end=exiting?1:0;
     const duration=gesture?Math.max(160,Math.round(300*Math.sqrt(Math.abs(end-start))))
       :parent?exiting?290:340:exiting?260:330;
     const animations=[];
@@ -1406,20 +1407,29 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const hadDialog=!!dialog;
     if(dialog){
       endDrag();
-      unpin?.();unpin=null;
-      finishMotion();
+      if(!replacing)finishMotion();
       dialog.classList.remove('is-shown');dialog.inert=true;
-      if(!replacing)slide(dialog,null,true,releaseGesture);
+      const leaving=dialog,focus=workspaceOpener;
+      if(!replacing&&!fullscreen())slide(dialog,null,true,releaseGesture);
       dialog.dispatchEvent(new Event('sheetclose'));
       opener?.setAttribute('aria-expanded','false');
       dialog=null;
       if(!replacing){
         syncStack();
         parents.length=0;
-        presence(backdrop,false);
-        header.inert=deck.inert=false;
+        const unlock=()=>{
+          presence(backdrop,false);
+          header.inert=deck.inert=false;
+          if(restore===true)(focus?.id==='extras'?grip:focus)?.focus({preventScroll:true});
+        };
+        if(fullscreen()){
+          moveDrawer(true,releaseGesture,()=>{
+            leaving.hidden=true;
+            actor.patch({subpage:false});
+            unlock();
+          },leaving);
+        }else unlock();
       }
-      if(restore===true)workspaceOpener?.focus({preventScroll:true});
       opener=null;
       workspaceOpener=null;
     }
@@ -1452,7 +1462,6 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     dialog.hidden=false;dialog.inert=false;dialog.classList.add('is-shown');
     if(nested&&back)slide(outgoing,dialog,true,releaseGesture);
     else slide(dialog,outgoing,false);
-    if(id==='actionsSheet'&&fullscreen())unpin=anchorActions(from,dialog);
     opener?.setAttribute('aria-expanded','true');
     header.inert=deck.inert=true;
     if(id==='filmstripTray'){page.classList.add('choosing');film()}
@@ -1473,7 +1482,8 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   backdrop.onclick=event=>{
     // The dock remains visible under the picker. Activate the tapped control
     // in this gesture so mobile browsers can open the system keyboard.
-    const action=dialog?.id==='filmstripTray'&&['#keyboard','#more'].find(id=>{
+    if(!dialog)return;
+    const action=!fullscreen()&&dialog?.id==='filmstripTray'&&['#keyboard','#more'].find(id=>{
       const b=$(id).getBoundingClientRect();
       return event.clientX>=b.left&&event.clientX<b.right&&event.clientY>=b.top&&event.clientY<b.bottom;
     });
@@ -1526,6 +1536,11 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       else if(Math.abs(dx)>Math.abs(dy)*1.35||Math.abs(dy)>Math.abs(dx)*1.35){endDrag();return}
       else return;
       finishMotion();
+      d.surface=d.axis==='y'&&fullscreen()?sheetStack:d.sheet;
+      if(d.surface===sheetStack){
+        d.origin=drawerProgress()||0;
+        finishDrawer();
+      }
       d.sheet.dataset.dragging='';
       if(d.axis==='y')d.sheet.dataset.pulling='';
       if(d.axis==='x'&&parents.length){
@@ -1543,9 +1558,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       d.paint=0;
       const L=Math.min(168,.45*d.height);
       const distance=d.axis==='x'?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
-      d.progress=clamp(distance/Math.max(1,d.axis==='x'?d.width:d.height),1);
+      d.progress=clamp((d.origin||0)+distance/Math.max(1,d.axis==='x'?d.width:d.height),1);
       if(d.sheet.id==='filmstripTray'&&d.axis==='y')d.owner=actor.send({type:'sheet_drag',value:d.progress});
-      d.sheet.style.transform=childPose(d.progress,d.axis.toUpperCase());
+      d.surface.style.transform=childPose(d.progress,d.axis.toUpperCase());
       if(d.axis==='y')d.sheet.style.setProperty('--bar-stretch',Math.min(1,d.travel/72));
       if(d.parent){
         d.parent.style.transform=parentPose(d.progress);
@@ -1562,7 +1577,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     delete d.sheet.dataset.dragging;
     delete d.sheet.dataset.pulling;
     d.sheet.style.removeProperty('--bar-stretch');
-    d.sheet.style.removeProperty('transform');
+    d.surface.style.removeProperty('transform');
     backdrop.style.removeProperty('opacity');
     if(d.parent){
       d.parent.style.removeProperty('transform');
@@ -1584,7 +1599,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const L=Math.min(168,.45*d.height);
     d.travel=Math.max(0,travel);
     const distance=horizontal?d.travel:L?L*(1-Math.exp(-.68*d.travel/L)):0;
-    d.progress=clamp(distance/Math.max(1,horizontal?d.width:d.height),1);
+    d.progress=clamp((d.origin||0)+distance/Math.max(1,horizontal?d.width:d.height),1);
     const slope=horizontal?1:L?.68*Math.exp(-d.travel/L):0;
     d.velocity=time-at>100?0:Math.max(-5,Math.min(5,speed*1000*slope/(horizontal?d.width:d.height)));
     suppressClick=d.sheet;
@@ -1701,9 +1716,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       restoreScale?.();restoreScale=null;
     }
     if(wasFull===fullscreen())return;
+    finishDrawer();
     wasFull=fullscreen();expand(false);
     if(!wasFull){
-      unpin?.();unpin=null;
       if(!editor.inert)keyboard.toggle(false);
       if(restoreScale&&!flight)transition(false);
       measureDeck();
