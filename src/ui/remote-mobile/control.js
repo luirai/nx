@@ -159,8 +159,8 @@ function description(title,hint){
   return box;
 }
 function relayOptions({resume,desktopControls},write,post){
-  const section=el('card relay-options','','section'),connection=$('#connectionControls');
-  connection.replaceChildren();
+  const section=el('card relay-options','','section'),notifications=$('#connectionControls');
+  notifications.replaceChildren();
   function option(parent,id,title,path,enabled,symbol){
     // Older hosts can report automatic selection without accepting writes.
     if(typeof enabled!=='boolean')return;
@@ -182,7 +182,7 @@ function relayOptions({resume,desktopControls},write,post){
   }
   option(section,'settingsAutoRelay','自动接力','auto-relay/toggle',desktopControls?.autoRelay);
   option(section,'settingsResume','任务接续','resume/toggle',resume.enabled);
-  option(connection,'settingsNotifications','电脑通知同步到手机','notifications/toggle',desktopControls?.notifications,'bell');
+  option(notifications,'settingsNotifications','电脑通知同步到手机','notifications/toggle',desktopControls?.notifications,'bell');
   return section;
 }
 function candidate(other,next,write,revision,pending,post){

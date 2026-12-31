@@ -405,6 +405,7 @@ export function shortcuts(execute) {
     }
   }
   function done() {
+    $('restoreConfirm').hidden = true;
     editing = null;
     form.hidden = true;
     add.hidden = list.hidden = $('restore').hidden = false;
@@ -412,6 +413,7 @@ export function shortcuts(execute) {
     rows();
   }
   function edit(item) {
+    $('restoreConfirm').hidden = true;
     form.hidden = false;
     add.hidden = list.hidden = $('restore').hidden = true;
     manager.querySelector('.sh-body').scrollTop = 0;
@@ -453,8 +455,20 @@ export function shortcuts(execute) {
   phrase.oninput = preview;
   add.onclick = () => edit(null);
   $('clearShortcut').onclick = done;
-  $('restore').onclick = async () => {
-    if (confirm('恢复默认快捷键？现有自定义项将被替换。') && await save(makeDefaults)) done();
+  $('restore').onclick = () => {
+    $('restoreConfirm').hidden = false;
+    manager.querySelector('.sh-body').scrollTop = 0;
+    $('cancelRestore').focus({preventScroll: true});
+  };
+  $('cancelRestore').onclick = () => {
+    $('restoreConfirm').hidden = true;
+    $('restore').focus();
+  };
+  $('confirmRestore').onclick = async () => {
+    if (!$('restoreConfirm').hidden && await save(makeDefaults)) {
+      done();
+      $('restore').focus();
+    }
   };
   form.onsubmit = async e => {
     e.preventDefault();

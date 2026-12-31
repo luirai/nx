@@ -469,7 +469,8 @@ def check_settings(settings, remote):
             assert button.bounding_box()['width'] >= 40 and button.bounding_box()['height'] >= 40
         else:
             expect(button).to_be_hidden()
-    expect(settings.locator('[role="switch"]:visible')).to_have_id('systemNotify')
+    expect(settings.locator('#systemNotify')).to_be_visible()
+    expect(settings.locator('[role="switch"]:visible:not(#systemNotify,#settingsNotifications)')).to_have_count(0)
     expect(settings.locator('#viewOnly')).to_have_count(0)
 
 

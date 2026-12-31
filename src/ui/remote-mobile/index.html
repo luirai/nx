@@ -281,9 +281,9 @@
         <video id="scanPreview" playsinline muted></video>
         <div class="scan-frame" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
         <div class="scan-fallback" id="scanFallback">
+          <p id="scanMessage" role="status" hidden></p>
           <button id="startScan" type="button"><i data-icon="scan"></i><span>开启相机</span></button>
         </div>
-        <p id="scanMessage" aria-hidden="true" class="sr-only" hidden></p>
       </div>
   <div class="workspace">
     <header class="c-top">
@@ -417,6 +417,8 @@
       <div class="settings-list">
         <button class="settings-row" data-open="appearanceSheet" aria-controls="appearanceSheet" aria-expanded="false"><i data-icon="theme"></i><span>外观</span><span class="settings-value"><span><span id="themeName"></span> · <span id="ambienceName"></span></span><i data-icon="next"></i></span></button>
         <button class="settings-row" role="switch" aria-checked="false" id="systemNotify" hidden><i data-icon="bell"></i><span>系统通知</span><span class="settings-switch" aria-hidden="true"></span></button>
+      <div id="connectionControls"></div>
+      <div id="syncHint" class="target-sub" role="status" hidden></div>
       <button class="settings-row" id="shortcuts" data-open="shortcutSheet" aria-controls="shortcutSheet" aria-expanded="false"><i data-icon="shortcuts"></i><span>快捷键与短语</span><span class="settings-value"><span id="shortcutCount"></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="connectionSheet" aria-controls="connectionSheet" aria-expanded="false"><i data-icon="desktop"></i><span>电脑与连接</span><span class="settings-value"><span id="routeBadge" hidden></span><i data-icon="next"></i></span></button>
         <button class="settings-row" data-open="accountSheet" aria-controls="accountSheet" aria-expanded="false"><i data-icon="account"></i><span>账号接力</span><span class="settings-value"><span id="accountBadge"></span><i data-icon="next"></i></span></button>
@@ -460,7 +462,9 @@
         <div class="connection-line" id="currentComputer" aria-current="true"><i data-icon="desktop"></i><strong id="hubTitle">电脑</strong><small id="permission" hidden></small><i data-icon="check"></i></div>
         <div id="otherComputers"></div>
       </section>
-      <div class="connection-line route-heading"><i data-icon="network"></i>连接方式<span id="link"><span id="routeStatus" role="status">连接中</span></span></div>
+      <div class="connection-line route-heading"><i data-icon="network"></i>连接方式<span id="link"><span id="routeStatus" role="status">连接中</span></span>
+        <button type="button" class="icon-button" id="reconnectStage" aria-label="重新连接" title="重新连接"><i data-icon="refresh"></i></button>
+      </div>
       <div id="routeOptions" hidden>
         <div id="routeMode" role="radiogroup" aria-label="连接方式" aria-describedby="routeStatus">
           <button role="radio" data-value="auto" aria-checked="true">自动</button>
@@ -469,10 +473,7 @@
           <button role="radio" data-value="cloud" aria-checked="false">云中继</button>
         </div>
       </div>
-      <div id="connectionControls"></div>
-      <div id="syncHint" class="target-sub" role="status" hidden></div>
       <div id="recentScroll" class="card connection-line" hidden><span>最近滚动</span><span id="scrollRate"></span></div>
-      <button class="settings-row" id="reconnectStage"><i data-icon="refresh"></i>重新连接</button>
     </div>
   </section>
   <section class="overlay-sheet" id="aboutSheet" role="dialog" aria-modal="true" aria-labelledby="aboutTitle" hidden>
@@ -488,7 +489,7 @@
       <a class="settings-row" href="https://github.com/luirai/nx" target="_blank" rel="noopener noreferrer">项目主页<span class="settings-value">GitHub ↗</span></a>
     </div>
   </section>
-  <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" hidden>
+  <section class="overlay-sheet" id="pairSheet" role="dialog" aria-modal="true" aria-labelledby="pairTitle" aria-owns="pairCamera" hidden>
     <div class="sh-handle"></div>
     <header class="sh-head"><h2 id="pairTitle">添加电脑</h2><button class="sheet-dismiss" data-close aria-label="关闭">关闭</button></header>
     <div class="sh-body sheet-content pair-sheet-body">
@@ -500,8 +501,20 @@
   </section>
     <section class="overlay-sheet" id="shortcutSheet" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle" hidden>
       <div class="sh-handle"></div>
-      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2><button class="icon-button" id="newShortcut" aria-label="新增快捷项"><i data-icon="add"></i></button><button class="sheet-dismiss" data-close id="dismiss" aria-label="关闭">关闭</button></header>
+      <header class="sh-head"><h2 id="shortcutsTitle">快捷键与短语</h2>
+        <div class="settings-actions">
+          <button class="icon-button" id="restore" type="button" aria-label="恢复默认" title="恢复默认"><i data-icon="restore"></i></button>
+          <button class="icon-button" id="newShortcut" aria-label="新增快捷项"><i data-icon="add"></i></button>
+        </div>
+        <button class="sheet-dismiss" data-close id="dismiss" aria-label="关闭">关闭</button></header>
       <div class="sh-body sheet-content">
+          <div class="confirm-bar" id="restoreConfirm" hidden>
+            <span class="confirm-msg">恢复默认快捷键和短语？现有自定义项将被替换。</span>
+            <div class="confirm-btns">
+              <button type="button" class="btn-cfm-cancel" id="cancelRestore">取消</button>
+              <button type="button" class="btn-cfm-ok" id="confirmRestore">恢复默认</button>
+            </div>
+          </div>
           <div id="shortcutKind" class="seg shortcut-kinds" role="group" aria-label="快捷项类型">
             <button type="button" data-kind="keys" aria-pressed="true">组合键</button>
             <button type="button" data-kind="text" aria-pressed="false">快捷短语</button>
@@ -524,7 +537,6 @@
         </form>
         <p class="sr-only" aria-hidden="true" id="shortcutStatus" hidden></p>
         <div id="items" class="shortcut-list"></div>
-        <button id="restore">恢复默认</button>
       </div>
     </section>
   </div>

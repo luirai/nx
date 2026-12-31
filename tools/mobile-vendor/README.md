@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | [Floating UI DOM](https://floating-ui.com/docs/computePosition) | `viewport.js` | 「更多」跟随工具栏。菜单打开时用 autoUpdate、offset、flip、shift 定位，关闭时移除监听。 |
 | [Embla Carousel](https://github.com/davidjerleke/embla-carousel/tree/v8.6.0) | `shortcuts.js` | Fn 快捷键溢出时启动横向拖动与吸附，收起后释放实例。 |
+| [jsQR](../../src/ui/vendor/jsQR.js) | `surface.js` | 浏览器缺少原生二维码识别能力时，在本机识别相机画面。构建时复用仓库内的源码和 [Apache 2.0 许可](../../src/ui/vendor/jsQR.LICENSE)。 |
 | [NumberFlow](https://number-flow.barvian.me/vanilla) | `control.js`、`files.js` | 低额度提示、当前文件进度。切换账号、文件时重置数字，遵循系统减少动态效果偏好。 |
 
 长按反馈参考 [Scrolltide Decant](https://www.scrolltide.co/components/decant) 的进度提示思路，窗口入口与浮层参考 [Traced](https://www.navbar.gallery/navbar/traced) 的收展层次。两处视觉实现使用项目自己的图标、颜色和交互状态。
@@ -28,4 +29,5 @@ python -B -X utf8 tools/build_explorer.py
 python -B -X utf8 tools/sync_mobile_assets.py --check
 python -B -X utf8 tests/ui_remote_mobile_phase4.py
 python -B -X utf8 tests/ui_remote_shortcut_rail.py
+python -B -X utf8 tests/ui_remote_pair.py
 ```

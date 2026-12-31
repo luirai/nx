@@ -1226,8 +1226,36 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     for(const region of [deck,$('#stage'),$('#bar'),dockRow])sizes.observe(region);
   }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick;
+  const pair=$('#pairSheet'),camera=$('#pairCamera'),stage=$('#stage');
+  function placeCamera(){
+    if(camera.hidden)return;
+    const home=page.classList.contains('landing'),full=fullscreen();
+    const bounds=page.getBoundingClientRect(),r=(home?header:stage).getBoundingClientRect();
+    const bottom=full?bounds.top+sheetStack.offsetTop:r.bottom;
+    Object.assign(camera.style,{left:r.left-bounds.left+'px',top:r.top-bounds.top+'px',
+      width:r.width+'px',height:Math.max(0,Math.min(bounds.bottom,bottom)-r.top)+'px'});
+  }
+  const cameraSizes=window.ResizeObserver&&new ResizeObserver(placeCamera);
+  function showCamera(){
+    page.dataset.pairing='';
+    camera.hidden=false;
+    for(const node of [page,stage,header,sheetStack])cameraSizes?.observe(node);
+    addEventListener('resize',placeCamera);
+    placeCamera();
+  }
+  function hideCamera(){
+    cameraSizes?.disconnect();
+    removeEventListener('resize',placeCamera);
+    camera.hidden=true;
+    delete page.dataset.pairing;
+    pair.dispatchEvent(new Event('pairhidden'));
+  }
+  // Share the sheet's spring samples. The header owns the home seam, never the remote stage.
+  function cameraPose(p){
+    return {opacity:p,height:'calc(var(--home-height) * '+p+' + var(--camera-height) * '+(1-p)+')'};
+  }
   function clipSheets(...sheets){
-    if(fullscreen())return;
+    if(fullscreen()||homePanel.contains(sheetStack))return;
     const shown=sheets.filter(sheet=>!sheet.hidden);
     // Use layout offsets so the silhouette stays fixed while both sheets slide.
     const top=Math.min(...shown.map(sheet=>sheet.offsetTop));
@@ -1249,9 +1277,9 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     }
     return shade;
   }
-  function finishMotion(){
+  function finishMotion(continuing=false){
     if(!activeMotion)return;
-    const {animations,child,parent}=activeMotion;
+    const {animations,child,parent,unlock}=activeMotion;
     activeMotion=null;
     for(const animation of animations)animation.cancel();
     for(const node of [child,parent])if(node){
@@ -1259,6 +1287,8 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       node.hidden=!node.classList.contains('is-shown');
     }
     sheetStack.style.removeProperty('--sheet-clip');
+    if(child===pair&&continuing!==true&&!pair.classList.contains('is-shown'))hideCamera();
+    unlock?.();
     queueMicrotask(()=>{
       if(!activeMotion){
         syncStack();
@@ -1283,7 +1313,10 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   function moveDrawer(exiting,gesture,done,leaving){
     const start=gesture?.progress??drawerProgress()??(exiting?0:1);
     if(drawer){
-      if(drawer.done&&drawer.leaving!==dialog)drawer.leaving.hidden=true;
+      if(drawer.done&&drawer.leaving!==dialog){
+        drawer.leaving.hidden=true;
+        if(drawer.leaving===pair)hideCamera();
+      }
       drawer.done=null;
       finishDrawer();
     }
@@ -1295,13 +1328,17 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       sheetStack.animate(samples.map(p=>({transform:childPose(p,'Y')})),timing),
       backdrop.animate(samples.map(p=>({opacity:1-p})),timing)
     ];
+    if((leaving||dialog)===pair)
+      animations.push(camera.animate(samples.map(p=>({opacity:1-p})),timing));
     const run=drawer={animations,done,leaving};
     Promise.allSettled(animations.map(a=>a.finished)).then(()=>{if(drawer===run)finishDrawer()});
   }
   function slide(child,parent,exiting,gesture){
-    const resume=parent&&activeMotion?.child===child&&activeMotion.parent===parent?
-      new DOMMatrixReadOnly(getComputedStyle(child).transform).m41/Math.max(1,child.offsetWidth):null;
-    finishMotion();
+    const same=activeMotion?.child===child&&activeMotion.parent===parent;
+    const resume=same?(child===pair?1-Number(getComputedStyle(camera).opacity):
+      parent?new DOMMatrixReadOnly(getComputedStyle(child).transform).m41/Math.max(1,child.offsetWidth):null):null;
+    finishMotion(child===pair);
+    if(child===pair&&!exiting)showCamera();
     if(!parent&&fullscreen())return moveDrawer(exiting,gesture);
     child.hidden=false;
     if(parent)parent.hidden=false;
@@ -1321,6 +1358,10 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const animate=(node,pose)=>animations.push(node.animate(samples.map(p=>pose(clamp(p,1))),
       {duration,fill:'both'}));
     animate(child,p=>({transform:childPose(p,axis)}));
+    if(child===pair){
+      animate(camera,p=>({opacity:1-p}));
+      if(page.classList.contains('landing'))animate(header,cameraPose);
+    }
     if(parent){
       animate(parent,p=>({transform:parentPose(p)}));
       animate(shadeOf(parent),p=>({opacity:.12*(1-p)}));
@@ -1415,7 +1456,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
           animation.pause();
           animation.currentTime=time;
         }
-      }else if(!replacing)finishMotion();
+      }else if(!replacing&&dialog!==pair)finishMotion();
       dialog.classList.remove('is-shown');dialog.inert=true;
       const leaving=dialog,focus=workspaceOpener;
       if(!replacing&&!fullscreen())slide(dialog,null,true,releaseGesture);
@@ -1434,10 +1475,12 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
           moveDrawer(true,releaseGesture,()=>{
             finishMotion();
             leaving.hidden=true;
+            if(leaving===pair&&!camera.hidden)hideCamera();
             actor.patch({subpage:false});
             unlock();
           },leaving);
-        }else unlock();
+        }else if(leaving===pair&&activeMotion?.child===pair)activeMotion.unlock=unlock;
+        else unlock();
       }
       opener=null;
       workspaceOpener=null;
@@ -1512,7 +1555,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     if(!dialog||page.hidden||e.defaultPrevented||e.isComposing||e.keyCode===229)return;
     if(e.key==='Escape'){e.preventDefault();goBack()}
     if(e.key!=='Tab')return;
-    const stops=[...dialog.querySelectorAll('button, input, a[href]')]
+    const stops=[...(dialog===pair?[$('#startScan')]:[]),...dialog.querySelectorAll('button, input, a[href]')]
       .filter(el=>!el.disabled&&el.tabIndex>=0&&el.getClientRects().length);
     if(!stops.length)return;
     const edge=e.shiftKey?stops[0]:stops.at(-1);
@@ -1544,6 +1587,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       else if(dy>Math.abs(dx)*1.35&&d.atTop)d.axis='y';
       else if(Math.abs(dx)>Math.abs(dy)*1.35||Math.abs(dy)>Math.abs(dx)*1.35){endDrag();return}
       else return;
+      if(d.sheet===pair)d.origin=1-Number(getComputedStyle(camera).opacity);
       finishMotion();
       d.surface=d.axis==='y'&&fullscreen()?sheetStack:d.sheet;
       if(d.surface===sheetStack){
@@ -1570,6 +1614,10 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
       d.progress=clamp((d.origin||0)+distance/Math.max(1,d.axis==='x'?d.width:d.height),1);
       if(d.sheet.id==='filmstripTray'&&d.axis==='y')d.owner=actor.send({type:'sheet_drag',value:d.progress});
       d.surface.style.transform=childPose(d.progress,d.axis.toUpperCase());
+      if(d.sheet===pair){
+        camera.style.opacity=1-d.progress;
+        if(page.classList.contains('landing'))Object.assign(header.style,cameraPose(d.progress));
+      }
       if(d.axis==='y')d.sheet.style.setProperty('--bar-stretch',Math.min(1,d.travel/72));
       if(d.parent){
         d.parent.style.transform=parentPose(d.progress);
@@ -1587,6 +1635,11 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     delete d.sheet.dataset.pulling;
     d.sheet.style.removeProperty('--bar-stretch');
     d.surface.style.removeProperty('transform');
+    if(d.sheet===pair){
+      camera.style.removeProperty('opacity');
+      header.style.removeProperty('opacity');
+      header.style.removeProperty('height');
+    }
     backdrop.style.removeProperty('opacity');
     if(d.parent){
       d.parent.style.removeProperty('transform');

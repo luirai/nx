@@ -690,8 +690,8 @@ def shortcuts_and_quality(browser):
     fn_bar(page)
     expect(page.locator('#keys button').first).to_have_text('命令面板')
     page.locator('#manageShortcuts').tap()
-    page.once('dialog', lambda dialog: dialog.accept())
     page.locator('#restore').tap()
+    page.locator('#confirmRestore').tap()
     expect(page.locator('.chord').first).to_have_text('Esc')
 
     page.evaluate("key=>localStorage.setItem(key,'corrupted')", QUALITY_STORAGE)

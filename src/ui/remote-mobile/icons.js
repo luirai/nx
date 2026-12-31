@@ -36,6 +36,7 @@ const paths = {
   shortcuts: '<path d="M9 9V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3Z"/>',
   file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Z"/><path d="M13 3v7h7m-12 5h8"/>',
   more: '<g stroke="none" fill="currentColor"><circle cx="5" cy="12" r="2.35"/><circle cx="12" cy="12" r="2.35"/><circle cx="19" cy="12" r="2.35"/></g>',
+  restore: '<path d="M3 5v6h6M3.5 10a9 9 0 1 1 2 8"/><path d="M12 7v5l3 2"/>',
   refresh: '<path class="sync-action" d="M2.65 8.15 A6.4 6.4 0 0 1 14.57 5.85 L15.1 6.8 M15.1 4.6 V6.8 H12.9 M15.35 9.85 A6.4 6.4 0 0 1 3.43 12.15 L2.9 11.2 M2.9 13.4 V11.2 H5.1"/><path class="sync-loading" d="M15 9a6 6 0 1 1-6-6"/>',
   view: '<path d="M3 12s3-7 9-7 9 7 9 7-3 7-9 7-9-7-9-7Z"/><circle cx="12" cy="12" r="2.5"/>',
   full: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/>',

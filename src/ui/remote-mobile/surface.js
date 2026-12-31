@@ -1,3 +1,4 @@
+import {jsQR} from './vendor.js?v=__NXV__';
 import {createCharacter,updateCharacter,sampleCharacter,drawHand,mouthCurve,eyePair,pickerGrip} from './hand-rig.js?v=__NXV__';
 import {createNight,nightModes} from './ambience-night.js?v=__NXV__';
 import {icon} from './icons.js?v=__NXV__';
@@ -4570,19 +4571,33 @@ export function directory(select,command,actor,refreshCatalog=()=>{}){
 export function scanPairing(){
   const sheet=$('#pairSheet'),start=$('#startScan'),video=$('#scanPreview'),input=$('#pairLink'),
     message=$('#scanMessage'),camera=$('#pairCamera');
-  const canScan=()=>!!(window.BarcodeDetector&&navigator.mediaDevices?.getUserMedia);
-  let stream,sequence=0;
-  function state(value){if(camera)camera.dataset.state=value}
-  function stop(clear=true){
-    sequence++;
+  let stream,sequence=0,timer;
+  function state(value){camera.dataset.state=value}
+  function stop(leaving=false){
+    ++sequence;
+    clearTimeout(timer);
     stream?.getTracks().forEach(track=>track.stop());
-    stream=null;video.pause?.();video.srcObject=null;
-    state('idle');start.disabled=false;
-    if(clear){input.value='';message.hidden=true;clearPill('scan')}
+    stream=null;
+    video.pause();
+    if(leaving)return;
+    video.srcObject=null;
+    start.disabled=false;
+    state('idle');
   }
   function report(text){
     message.textContent=text;message.hidden=false;
-    announcePill({key:'scan',text});
+  }
+  function failed(error){
+    stop();state('fallback');
+    const reason={
+      NotAllowedError:'请在浏览器设置中允许相机权限',
+      SecurityError:'浏览器禁止此页面使用相机',
+      NotFoundError:'未找到相机，请粘贴配对链接',
+      NotReadableError:'相机可能被占用，请关闭其他相机应用后重试',
+      OverconstrainedError:'未找到可用相机',
+      AbortError:'相机已中断，请重试'
+    };
+    report(reason[error?.name]||'相机打开失败，请重试或粘贴配对链接');
   }
   function open(value){
     let url;
@@ -4596,60 +4611,84 @@ export function scanPairing(){
   }
   $('#scanForm').onsubmit=event=>{
     event.preventDefault();
-    if(!open(input.value))report('请使用电脑端生成的配对链接。');
+    if(!open(input.value)){stop();state('fallback');report('请使用电脑端生成的配对链接。')}
   };
   async function begin(){
-    const attempt=++sequence;
-    start.disabled=true;message.hidden=true;state('starting');
+    stop();
+    const attempt=sequence;
+    message.hidden=true;
+    if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){
+      state('fallback');
+      report(!window.isSecureContext?'请通过 HTTPS 打开页面，或粘贴配对链接':'浏览器不支持相机，请粘贴配对链接');
+      return;
+    }
+    start.disabled=true;state('starting');
     try{
-      if(!canScan())throw Error('unsupported');
-      const detector=new BarcodeDetector({formats:['qr_code']});
-      const camera=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
-      if(attempt!==sequence){camera.getTracks().forEach(track=>track.stop());return}
-      stream=camera;video.srcObject=camera;
-      camera.getVideoTracks()[0]?.addEventListener('ended',()=>{
-        if(attempt===sequence){stop(false);state('fallback')}
+      const media=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+      if(attempt!==sequence){media.getTracks().forEach(track=>track.stop());return}
+      stream=media;video.srcObject=media;
+      media.getVideoTracks()[0]?.addEventListener('ended',()=>{
+        if(attempt===sequence)failed({name:'AbortError'});
       },{once:true});
       await video.play();
       if(attempt!==sequence)return;
       state('scanning');
+      let detector,canvas,ctx;
+      const Native=window.BarcodeDetector;
+      try{
+        if(Native&&(!Native.getSupportedFormats||(await Native.getSupportedFormats()).includes('qr_code')))
+          detector=new Native({formats:['qr_code']});
+      }catch{} // Unsupported formats and partial implementations use the local decoder.
+      function decodeFrame(){
+        const w=video.videoWidth,h=video.videoHeight;
+        if(!w||!h||video.readyState<2)return;
+        const scale=Math.min(1,720/Math.max(w,h));
+        canvas??=document.createElement('canvas');
+        if(canvas.width!==Math.round(w*scale))canvas.width=Math.round(w*scale);
+        if(canvas.height!==Math.round(h*scale))canvas.height=Math.round(h*scale);
+        ctx??=canvas.getContext('2d',{willReadFrequently:true});
+        ctx.drawImage(video,0,0,canvas.width,canvas.height);
+        const frame=ctx.getImageData(0,0,canvas.width,canvas.height);
+        return jsQR(frame.data,frame.width,frame.height)?.data;
+      }
       const scan=async()=>{
         if(attempt!==sequence)return;
-        try{
-          const result=await detector.detect(video);
-          if(attempt!==sequence)return;
-          if(result.some(code=>open(code.rawValue)))return;
-        }catch{
-          if(attempt!==sequence)return;
-          stop();report('相机扫码不可用。请使用系统相机，或粘贴配对链接。');return;
+        if(detector){
+          try{
+            const result=await detector.detect(video);
+            if(attempt!==sequence||result.some(code=>open(code.rawValue)))return;
+          }catch{
+            if(attempt!==sequence)return;
+            detector=null;
+          }
         }
-        setTimeout(scan,180);
+        if(!detector){
+          try{
+            const value=decodeFrame();
+            if(value&&open(value))return;
+          }catch{
+            stop();state('fallback');report('无法识别二维码，请粘贴配对链接');return;
+          }
+        }
+        timer=setTimeout(scan,detector?180:250);
       };
       scan();
-    }catch{
-      if(attempt!==sequence)return;
-      stop(false);state('fallback');
+    }catch(error){
+      if(attempt===sequence)failed(error);
     }
   }
-  start.onclick=()=>{
-    if(start.disabled)return;
-    if(!canScan()){report('相机扫码不可用。请使用系统相机，或粘贴配对链接。');return}
-    begin();
-  };
-  const header=$('.c-top');
-  function placeCamera(){
-    const r=header.getBoundingClientRect(),page=$('#screen').getBoundingClientRect();
-    Object.assign(camera.style,{left:r.left-page.left+'px',top:r.top-page.top+'px',
-      width:r.width+'px',height:r.height+'px'});
-  }
-  const observer=window.ResizeObserver&&new ResizeObserver(placeCamera);
+  start.onclick=begin;
   sheet.addEventListener('sheetopen',()=>{
-    camera.hidden=false;observer?.observe(header);addEventListener('resize',placeCamera);placeCamera();
-    if(!canScan())start.setAttribute('aria-disabled','true');
-    else start.removeAttribute('aria-disabled');
-    stop(false);state('starting');begin();
+    camera.inert=false;
+    if(!document.hidden)begin();
   });
-  sheet.addEventListener('sheetclose',()=>{observer?.disconnect();removeEventListener('resize',placeCamera);camera.hidden=true;stop()});
-  addEventListener('pagehide',()=>stop(false));
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)stop(false)});
+  sheet.addEventListener('sheetclose',()=>{
+    camera.inert=true;
+    stop(true);
+  });
+  sheet.addEventListener('pairhidden',()=>{
+    stop();message.hidden=true;input.value='';
+  });
+  addEventListener('pagehide',()=>stop());
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
 }

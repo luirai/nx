@@ -139,6 +139,7 @@ def run_theme(browser, theme, out):
             page.click('#saveShortcut')
             assert page.locator('#keys button').last.text_content()=='Home'
             page.click('#restore')
+            page.click('#confirmRestore')
             assert page.locator('#keys button').count()==5
             page.click('#dismiss')
             page.evaluate("localStorage.setItem('chatgptnx.remote.shortcuts.v1','{')")

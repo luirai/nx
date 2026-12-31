@@ -131,7 +131,7 @@ small { font-size: 12px; }
 .c-top, #windowHome, #pick small, #pick .target-face .ico,
 #screen.landing :is(#work,#activeIcon,#pick .target-face,#deviceRoute) { display: none; }
 #screen.landing .c-top {
-  display: flex; align-items: center; color: #fff; flex: none; height: 35.5cqh;
+  display: flex; align-items: center; color: #fff; flex: none; --home-height: 35.5cqh; height: var(--home-height);
   padding: 0 max(19px,var(--safe-end)) 0 max(20px,var(--safe-start));
 }
 #screen.landing .workspace { max-width: 760px; }
@@ -162,12 +162,12 @@ small { font-size: 12px; }
   transition: background-color var(--dur-ui) var(--ease-standard), color var(--dur-ui) var(--ease-standard);
 }
 @container workspace (max-height: 530px) {
-  #screen.landing .c-top { height: clamp(60px,20cqh,96px); }
+  #screen.landing .c-top { --home-height: clamp(60px,20cqh,96px); }
   #nx-brand { width: 54px; height: 54px; }
 }
 @media (min-aspect-ratio: 23/20) {
   #screen.landing .workspace { flex-direction: row; max-width: none; column-gap: 32px; }
-  #screen.landing .c-top { position: relative; height: 100%; width: 36%; flex-direction: column; justify-content: center; gap: 24px; }
+  #screen.landing .c-top { position: relative; --home-height: 100%; --camera-height: 100%; height: 100%; width: 36%; flex-direction: column; justify-content: center; gap: 24px; }
   #home { flex-direction: column; max-width: 100%; }
   .home-actions { position: absolute; inset-block-start: 6px; inset-inline-end: max(12px,var(--safe-end)); margin: 0; }
   #screen.landing #windowHome { border-radius: var(--arch) 0 0 var(--arch); min-width: 0; padding-block: 0 10px; }
@@ -997,7 +997,7 @@ small { font-size: 12px; }
 .key-title:empty { display: none; }
 .shortcut-actions { grid-column: 1/-1; display: flex; justify-content: space-around; padding-bottom: 4px; }
 .shortcut-actions button:last-child { color: var(--danger); }
-#restore, .empty-shortcuts { font-size: 14px; color: var(--muted); justify-self: center; }
+.empty-shortcuts { font-size: 14px; color: var(--muted); justify-self: center; }
 #items:has(.empty-shortcuts) { display: grid; }
 @media (max-width: 345px) {
   .shortcut-fields { grid-template-columns: minmax(0,1fr); }
@@ -1471,7 +1471,16 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #connectionSheet .paired-row .icon-button .ico { width: 15px; height: 15px; stroke-width: 2.1; }
 #connectionSheet .route-heading { border: 0; flex-wrap: nowrap; }
 #routeOptions { padding: 0 0 14px; border-bottom: 1px solid var(--border-subtle); }
-#connectionSheet #reconnectStage { border: 0; }
+#connectionSheet #link { min-width: 0; }
+#routeStatus { overflow: hidden; text-overflow: ellipsis; }
+#connectionSheet #reconnectStage { flex: none; width: 44px; height: 44px; margin: 0 -12px 0 -10px; color: currentColor; }
+#reconnectStage .ico { width: 19px; height: 19px; }
+#connectionControls:empty { display: none; }
+#shortcutSheet .sh-head .settings-actions { display: flex; gap: 2px; right: 12px; }
+#shortcutSheet .sh-head:not(.sr-only):not(.window-actions) {
+  padding-inline: calc(2 * var(--arc-size) + 16px - var(--sheet-start));
+}
+#shortcutSheet .sh-head h2 { font-size: clamp(15px, 4.6vw, 18px); }
 #panel { gap: 18px; }
 #panel .account-group { min-width: 0; }
 #panel .account-group + .account-group { border-top: 1px solid var(--border-subtle); }
@@ -1521,7 +1530,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   display: none; position: absolute; z-index: 24; translate: -50% -50%; touch-action: none;
   box-sizing: content-box; width: 28px; height: 14px; padding: 10px 24px;
 }
-#screen.landing:not(:has(.overlay-sheet.is-shown)) > #homeGrip { display: block; }
+#screen.landing:not([data-pairing],:has(.overlay-sheet.is-shown)) > #homeGrip { display: block; }
 #screen:has(#island:is([data-kind],[data-folding])) #homeGrip { visibility: hidden; }
 
 /* ===== nx v0.1.1 ====================================================== */
@@ -1772,20 +1781,22 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   gap: 14px;
   min-height: 0;
 }
-#screen.landing:has(#pairCamera:not([hidden])) .c-top { visibility: hidden; }
+#screen.landing[data-pairing] #windowHome { z-index: 22; }
+#screen.landing[data-pairing] .c-top { opacity: 0; }
 @media (max-aspect-ratio: 23/20) {
-  #screen.landing:has(#pairCamera:not([hidden])) .c-top { height: min(65cqh,calc(100cqh - 202px)); }
+  #screen.landing .c-top { --camera-height: max(0px,min(65cqh,100cqh - 202px)); }
+  #screen.landing[data-pairing] .c-top { height: var(--camera-height); }
 }
 #pairCamera {
   position: absolute; z-index: 21; overflow: hidden; background: #101114; color: #fff;
   border-radius: 0 0 24px 24px;
 }
-#screen.landing:has(#pairCamera:not([hidden])) #windowHome { z-index: 22; }
+#screen:not(.landing) #pairCamera { border-radius: 5px; }
 @media (max-aspect-ratio: 23/20) {
-  #pairCamera { padding-bottom: var(--arch); box-sizing: content-box; }
-  #pairCamera #scanPreview { height: calc(100% + var(--arch)); }
-  #pairCamera #scanFallback { padding-bottom: var(--arch); }
-  #pairCamera .scan-frame { bottom: calc(var(--arch) - 30px); }
+  #screen.landing #pairCamera { padding-bottom: var(--arch); box-sizing: content-box; }
+  #screen.landing #pairCamera #scanPreview { height: calc(100% + var(--arch)); }
+  #screen.landing #pairCamera #scanFallback { padding-bottom: var(--arch); }
+  #screen.landing #pairCamera .scan-frame { bottom: calc(var(--arch) - 30px); }
 }
 #scanPreview {
   display: block;
@@ -1801,10 +1812,16 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   inset: 0;
   display: grid;
   place-items: center;
+  align-content: center;
+  gap: 10px;
   background: radial-gradient(120% 100% at 50% 20%, #1c1d22, #09090c 72%);
   transition: opacity var(--dur-ui) var(--ease-standard), visibility 0s;
 }
 #pairCamera[data-state="scanning"] #scanFallback { opacity: 0; visibility: hidden; }
+@media (max-height: 420px) {
+  #screen:is(:fullscreen,.immersive) #scanFallback { display: flex; align-items: center; justify-content: center; }
+}
+#scanMessage { margin: 0; padding-inline: 16px; text-align: center; color: white; font-size: 14px; }
 #startScan {
   display: inline-flex;
   align-items: center;
@@ -2185,7 +2202,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #island[data-narrow] #dynamicPill {visibility:hidden;pointer-events:none}
 #island[data-narrow] #islandShape {max-height:5px}
 #screen:has(#bar[data-rail]) #island * {pointer-events:none!important}
-#screen :is(#scanMessage,#fileStatus,#shortcutStatus) {display:none}
+#screen :is(#fileStatus,#shortcutStatus) {display:none}
 
 #screen #systemBar #pasteComputer {
   transition: opacity 160ms ease, transform 190ms ease;

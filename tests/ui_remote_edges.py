@@ -298,7 +298,6 @@ def notification_settings(browser):
         p.route('**/v2/status',lambda r:r.fulfill(json=status,headers={'X-NX':'2'}))
         p.route('**/v2/notifications/toggle',lambda r:r.fulfill(json={'ok':False,'error':'busy'},headers={'X-NX':'2'}))
         p.locator('#homeSettings').tap()
-        p.locator('#overlaySheet [data-open=connectionSheet]').tap()
         p.locator('#settingsNotifications').tap()
         p.wait_for_function('()=>!syncHint.hidden&&syncHint.innerText&&!settingsNotifications.disabled')
         assert p.locator('#settingsNotifications').get_attribute('aria-checked')=='true'
