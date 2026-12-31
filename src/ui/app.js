@@ -384,7 +384,7 @@
   const quotaOverviewContent=()=>window.NXViews.accounts(viewContext());
   function resumeKey(){
     const {id,phase}=data.resume;
-    const active=['switching','resuming','queued','waiting_account'].includes(phase);
+    const active=window.NXResumeDisplay.active(phase);
     if(active)return 'resume-progress:'+id;
     // Delayed verification can change the outcome of the same operation.
     const counts=['done','failed','blocked','unresolved','delegated','superseded','skipped'];

@@ -104,7 +104,7 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         self.assertNotIn('#home', feedback)
         self.assertIn('bottom:var(--status-dock-bottom,var(--toast-bottom-overlay))', feedback)
         app = (ROOT / 'src/ui/app.js').read_text(encoding='utf-8')
-        for marker in ("r.phase==='queued'", '暂无可用接力账号', "['switching','resuming','queued','waiting_account']"):
+        for marker in ("r.phase==='queued'", '暂无可用接力账号', "window.NXResumeDisplay.active(phase)"):
             self.assertIn(marker, app)
 
     def test_offline_explorer_matches_current_sources(self):

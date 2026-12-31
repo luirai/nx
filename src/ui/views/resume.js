@@ -33,7 +33,8 @@ window.NXResumeDisplay=(()=>{
     };
     return {text:join(parts.length>3?2:3),compact:join(1),detail:join(parts.length)};
   };
-  return {target,item,summary};
+  const active=phase=>['switching','resuming','queued','waiting_account'].includes(phase);
+  return {target,item,summary,active};
 })();
 
 /* Pure view: state in, HTML out. */
@@ -45,10 +46,10 @@ window.NXViews.resume = context => {
     const sessions=[...(ui.resumeDetails||[])].sort((a,b)=>b.updated_at-a.updated_at);
     if(!sessions.length)return '<div class="empty surface-card"><h3>暂无接续记录</h3></div>';
     const day=new Date();day.setHours(0,0,0,0);
-    const activePhases=['switching','resuming','queued','waiting_account'];
-    const groups=[['进行中',sessions.filter(s=>activePhases.includes(s.phase))],
-      ['今天',sessions.filter(s=>!activePhases.includes(s.phase)&&s.updated_at*1000>=day.getTime())],
-      ['近 7 天',sessions.filter(s=>!activePhases.includes(s.phase)&&s.updated_at*1000<day.getTime())]];
+    const {active}=window.NXResumeDisplay;
+    const groups=[['进行中',sessions.filter(s=>active(s.phase))],
+      ['今天',sessions.filter(s=>!active(s.phase)&&s.updated_at*1000>=day.getTime())],
+      ['近 7 天',sessions.filter(s=>!active(s.phase)&&s.updated_at*1000<day.getTime())]];
     const row=s=>{
       const {done,failed,delegated=0}=s;
       const expanded=ui.resumeExpanded.has(s.id);

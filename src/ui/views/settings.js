@@ -45,10 +45,9 @@ window.NXSettingsContent = (()=>{
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }
 
-  const activeResumePhases=new Set(['switching','resuming','queued','waiting_account']);
   function resumeClearControl(c) {
     const {ui,actionButton}=c;
-    if(!(ui.resumeDetails||[]).some(s=>!activeResumePhases.has(s.phase)))return '';
+    if(!(ui.resumeDetails||[]).some(s=>!window.NXResumeDisplay.active(s.phase)))return '';
     const confirming=ui.resumeClearConfirm||ui.resumeClearPending;
     return actionButton({content:confirming?'确认':'清理',action:'resume-clear',size:'small',
       tone:confirming?'danger':'neutral',confirmation:confirming,className:'resume-inline-clear',
