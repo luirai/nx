@@ -216,6 +216,8 @@ impl Mobile {
                     ("write", row.write.into()),
                     ("ledger", row.ledger.into()),
                     ("live", path.is_some().into()),
+                    ("active_route", path.map_or(Json::Null, |p| p.1.into())),
+                    ("active_transport", path.map_or(Json::Null, |p| p.2.into())),
                 ]));
             }
             // Legacy scalar fields describe just the selected grant. Never combine privileges.
@@ -310,14 +312,34 @@ impl Mobile {
         self.remove_grants(id, None)
     }
     pub(crate) fn remove_grants(&mut self, id: &str, grant: Option<&str>) -> bool {
-        if grant.is_none() && self.pending_removals.contains_key(id) {
+        self.remove_matching(id, grant, None)
+    }
+    pub(crate) fn revoke_mode(&mut self, id: &str, mode: &str) -> bool {
+        self.remove_matching(id, None, Some(mode))
+    }
+    fn remove_matching(&mut self, id: &str, grant: Option<&str>, mode: Option<&str>) -> bool {
+        if grant.is_none()
+            && self
+                .pending_removals
+                .get(id)
+                .is_some_and(|row| mode.is_none_or(|key| row.str_at("mode") == Some(key)))
+        {
             return self.save_devices();
         }
-        let matches = |row: &Session| row.device_id == id && grant.is_none_or(|key| key == row.id);
+        let matches = |row: &Session| {
+            row.device_id == id
+                && grant.is_none_or(|key| key == row.id)
+                && mode.is_none_or(|key| key == row.mode.name())
+        };
         let Some(row) = self.sessions.values().find(|r| matches(r)) else {
             return false;
         };
         let name = row.name.clone();
+        let retry = match (grant, mode) {
+            (Some(g), _) => format!("retry-{g}"),
+            (_, Some(key)) => format!("retry-{key}-{id}"),
+            _ => id.to_owned(),
+        };
         let mode = row.mode.name();
         // Dropping just these grants revokes their leases. Keep unrelated sessions alive.
         self.sessions.retain(|_, r| !matches(r));
@@ -334,7 +356,6 @@ impl Mobile {
             return true;
         }
         // Do not revive withdrawn grants, even if disk persistence failed.
-        let retry = grant.map_or_else(|| id.to_owned(), |g| format!("retry-{g}"));
         self.pending_removals.insert(
             retry.clone(),
             Json::object([
@@ -592,7 +613,21 @@ mod tests {
             .reserve_channel(Mode::Wifi, "lan", &lan, "control", 11)
             .unwrap();
         assert!(!readonly.write);
-        assert!(mobile.remove_grants(&phone, Some(&cloud)));
+        let snapshot = view(&mut mobile);
+        let relay = snapshot
+            .get("grants")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g.str_at("id") == Some(&cloud))
+            .unwrap();
+        assert_eq!(relay.str_at("route"), Some("cloud"));
+        assert_eq!(relay.str_at("active_route"), Some("private"));
+        assert_eq!(relay.str_at("active_transport"), Some("webrtc"));
+        assert!(!mobile.revoke_mode(&phone, ""));
+        assert!(mobile.revoke_mode(&phone, "relay"));
+        assert!(!mobile.revoke_mode(&phone, "relay"));
         assert!(!control.live() && readonly.live());
         assert_eq!(view(&mut mobile).bool_at("write"), Some(false));
         let row = mobile.sessions.values().find(|r| r.id == legacy).unwrap();
@@ -603,6 +638,10 @@ mod tests {
             assert_eq!(restored.write, row.write);
             assert_eq!(restored.browser, "Chrome");
         }
+        assert!(mobile.revoke_mode(&phone, "wifi"));
+        assert!(!readonly.live());
+        assert_eq!(mobile.sessions.len(), 1);
+        assert_eq!(view(&mut mobile).str_at("mode"), Some("tailscale"));
         mobile.issue(Mode::Wifi, "lan", None, 12).unwrap();
         assert!(mobile.target_ticket(&phone));
         assert!(!mobile.target_ticket(&phone));

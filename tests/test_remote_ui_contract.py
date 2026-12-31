@@ -36,9 +36,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')
         for marker in ('remote-qr-meta', 'remote-qr-timer', 'remote-qr-overlay', 'remote-power',
                        'remote-glass-panel', 'remote-devices', '暂无已配对设备',
-                       'remote-device-list', '批准为新设备','归并到已有设备','确认','添加线路', 'remote-sharing-stop', 'remote-confirmation', 'aria-describedby="remote-permissions"'):
+                       'remote-device-list', '允许','拒绝','确认','tabDevices', 'remote-sharing-stop', 'remote-confirmation', 'aria-describedby="remote-permissions"'):
             self.assertIn(marker, source)
-        for marker in ('remote-pin-code', 'remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
+        for marker in ('归并到已有设备','添加线路','remote-manage','remote-targets','showModal','remote-pin-code', 'remote-scrim', 'aria-modal="true"', 'remote-sharing-bar', 'remote-gear-btn', 'remote-devices-open', 'remote-devices-close', 'viewingDevices', 'remote-session', 'remote-desktop', 'remote-qr-badge'):
             self.assertNotIn(marker, source)
 
     def test_single_pair_copy_keeps_ticket_out_of_display(self):
@@ -76,9 +76,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ('var(--remote-qr-size)', '--qr-inset:var(--space-6)', 'padding:var(--qr-inset)'):
             self.assertIn(marker, card)
         self.assertEqual(view.count('class="remote-qr-card surface-card'), 2)
-        self.assertIn('border-radius:calc(var(--surface-radius) - var(--qr-inset))', slot)
-        self.assertIn('background: var(--remote-qr-bg)', slot)
-        self.assertIn('--remote-qr-bg: #ffffff', css)
+        self.assertIn('border-radius:var(--radius-control)', slot)
+        self.assertNotIn('background:', slot)
+        self.assertIn('url(#remote-qr-ink) invert(1)', css)
         self.assertNotIn('border:', card)
         self.assertNotIn('158px', css)
 

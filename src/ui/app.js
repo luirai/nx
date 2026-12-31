@@ -2230,7 +2230,7 @@
     function destination(button){
       if(!button||button.disabled||button.closest('[hidden],[inert]'))return;
       if(['quit','remote-stop','remote-toggle','remote-disconnect','remote-exit','remote-allow',
-          'remote-merge','remote-unbind','remote-confirm','uninstall-start'].includes(button.dataset.action))return;
+          'remote-confirm','uninstall-start'].includes(button.dataset.action))return;
       return ()=>button.click();
     }
     function publish(){

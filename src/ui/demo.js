@@ -13,6 +13,8 @@ window.NXDemo = (() => {
     continuitySettings:{notifications:false,notificationApps:['ChatGPT','Orca'],trayApps:[]},
     devices:[{id:'pad',device_id:'pad',write:false,ledger:true,name:'90pro',browser:'华为浏览器',mode:'relay',
       bound_routes:['cloud','lan'],grants:[{id:'a',route:'cloud',browser:'华为浏览器',write:false,ledger:true},{id:'b',route:'lan',browser:'Chrome',write:true}]},
+      {id:'local',name:'Mate 80',mode:'wifi',browser:'华为浏览器'},
+      {id:'cloud',name:'iPhone',mode:'relay',browser:'Safari'},
       {id:'phone',device_id:'phone',write:true,ledger:true,name:'iPad',browser:'Safari',mode:'tailscale',
       bound_routes:['private'],grants:[{id:'c',route:'private',browser:'Safari',write:true}]}],pair:null};
   let holdExpiredPair = false;
@@ -199,19 +201,17 @@ window.NXDemo = (() => {
     }
     if((email==='clear'||email==='pair')&&!force.automatic)remote.preferred_mode=force.mode;
     if (email==='close' || email==='clear' || (!holdExpiredPair && remote.pair?.expiresAt<=sec())) remote.pair=null;
-    if(email==='merge'||email==='unbind'){
-      const row=remote.devices.find(d=>d.id===force.deviceId);
-      if(email==='merge'){
-        const source=remote.devices.find(d=>d.id===force.sourceId);
-        row.grants.push(...source.grants);
-        remote.devices=remote.devices.filter(d=>d!==source);
-      }else row.grants=row.grants.filter(g=>g.id!==force.grantId);
-      row.bound_routes=[...new Set(row.grants.map(g=>g.route))];
-      if(!row.grants.length)remote.devices=remote.devices.filter(d=>d!==row);
-      else row.browser=row.grants[0].browser;
+    if(email==='revoke'){
+      const route={relay:'cloud',wifi:'lan',tailscale:'private'}[force.mode];
+      remote.devices=remote.devices.filter(device=>{
+        if(device.id!==force.deviceId)return true;
+        if(!device.grants)return device.mode!==force.mode;
+        device.grants=device.grants.filter(g=>g.route!==route);
+        device.bound_routes=[...new Set(device.grants.map(g=>g.route))];
+        return device.grants.length>0;
+      });
     }
     if (email==='rename') remote.devices=remote.devices.map(device=>device.id===force.deviceId?{...device,name:force.name}:device);
-    if (email==='revoke') remote.devices=remote.devices.filter(device=>device.id!==force.deviceId);
     return clone(remote);
 
   }

@@ -354,7 +354,7 @@ impl Service {
                     let ok = if action == "unbind" {
                         mobile.remove_grants(text("deviceId"), Some(text("grantId")))
                     } else {
-                        mobile.revoke(text("deviceId"))
+                        mobile.revoke_mode(text("deviceId"), text("mode"))
                     };
                     if !ok {
                         error = if mobile.removal_pending() {

@@ -34,7 +34,7 @@ window.NXRemote = (() => {
   let trayDiscovered = null, preferences=false, picker=false;
   const routeNames={cloud:'云中继',private:'私网',lan:'局域网'};
   const routeKeys={relay:'cloud',tailscale:'private',wifi:'lan'};
-  let manage='', target='', confirm=null;
+  let confirm=null;
   const methods = Object.entries(laneNames);
   const routeActions = {tailscale_disabled:['启用','enable-tailscale']};
 
@@ -117,17 +117,27 @@ window.NXRemote = (() => {
     return segmented({label:'选择连接方式', action:'remote-mode', options,
       value: mode || 'relay', className:'remote-routes', attrs:`data-disabled="${!state.enabled}"`, disabled});
   }
-  const pairedDevices=()=>state.devices.filter(d=>!d.retry);
-  function shortName(device) {
-    const same=pairedDevices().filter(d=>d.name===device.name);
-    return esc(device.name)+(same.length>1?' · '+esc(device.id.slice(-6)):'');
+  // A WebRTC upgrade changes the live path, never the pairing tab.
+  function tabDevices() {
+    const route=routeKeys[mode];
+    return state.devices.flatMap(device=>{
+      const grants=device.grants?.filter(g=>g.route===route);
+      if (!grants?.length) {
+        if (device.grants?.length) return [];
+        return device.mode===mode ? [device] : [];
+      }
+      const grant=grants.find(g=>g.id===state.sharing?.id)
+        || grants.find(g=>g.id===device.active_grant) || grants.find(g=>g.live) || grants[0];
+      const primary=grant.id===device.active_grant;
+      return [{...device,grants,browser:grant.browser,live:grant.live,
+        active_route:grant.active_route || (primary && device.active_route),
+        active_transport:grant.active_transport || (primary && device.active_transport)}];
+    });
   }
   function deviceMeta(device) {
     if(device.retry)return '<small class="remote-retry">保存失败，请再次移除</small>';
-    const routes=device.bound_routes||[routeKeys[device.mode]];
-    const labels=routes.map(key=>routeNames[key]).filter(Boolean).join('、');
     const active=routeNames[device.active_route];
-    const path=active?active+(device.active_transport==='webrtc'?'直连':''):labels;
+    const path=active?active+(device.active_transport==='webrtc'?'直连':''):laneNames[mode];
     const line=[device.browser,path].filter(Boolean).join(' · ');
     const dot=active||device.live?'<i class="remote-live" aria-label="在线"></i>':'';
     return line?`<small title="${esc(line)}">${dot}${esc(line)}</small>`:'';
@@ -135,28 +145,6 @@ window.NXRemote = (() => {
   function inlineConfirm(label,action,attrs='',note=''){
     return `<div class="inline-confirm">${note?`<span>${esc(note)}</span>`:''}
       ${command('取消','cancel')}${command('确认'+label,action,attrs,{tone:'danger'})}</div>`;
-  }
-  function deviceDetails(device,attr,usable){
-    if(manage!==device.id)return '';
-    const other=pairedDevices().filter(d=>d.id!==device.id);
-    const add=methods.filter(([key])=>!device.bound_routes?.includes(routeKeys[key])).map(([key,label])=>
-      command(label,'add-route',attr+` data-value="${key}"${usable&&state.enabled&&state.routes?.[key]==='ready'?'':' disabled'}`)).join('');
-    const grants=(device.grants||[]).map(g=>{
-      const name=[g.browser,routeNames[g.route],g.write?'':g.ledger?'只读账本':'仅查看额度'].filter(Boolean).join(' · ');
-      const same=device.grants.filter(r=>r.route===g.route).length>1;
-      const attrs=attr+` data-grant="${esc(g.id)}"`;
-      const label=esc(name)+(same?' · '+esc(g.id.slice(-6)):'');
-      const action=confirm?.grant===g.id?inlineConfirm('解绑','unbind',attrs):command('解绑','ask-unbind',attrs);
-      return `<div class="device-detail" data-key="${esc(g.id)}"><span>${label}</span>${action}</div>`;
-    }).join('');
-    const merge=other.map(d=>command(shortName(d),'ask-merge',attr+` data-source="${esc(d.id)}"`)).join('');
-    const source=other.find(d=>d.id===confirm?.source);
-    return `<div class="device-details">
-      ${add?`<div class="device-detail"><span>添加线路</span>${add}</div>`:''}
-      ${grants}
-      ${source?inlineConfirm('合并','merge',attr+` data-source="${esc(source.id)}"`,'将「'+source.name+'」并入「'+device.name+'」')
-        :merge?`<div class="device-detail"><span>合并其他设备</span>${merge}</div>`:''}
-    </div>`;
   }
   function deviceRow(device, usable, sharing=null) {
     const id=esc(device.id),attr=`data-device="${id}"`,disabled=usable?'':' disabled';
@@ -166,19 +154,17 @@ window.NXRemote = (() => {
       : removing===device.id ? inlineConfirm('移除','confirm',attr)
       : (device.retry?'':tool('edit','remote-rename','重命名 '+device.name,attr+disabled))
         +tool('trash','remote-revoke','移除 '+device.name,attr+disabled);
-    const toggle=!device.retry && stateName==='idle';
-    const tag=toggle?'button':'div';
-    const attrs=toggle?`type="button" data-action="remote-manage" ${attr}${disabled} title="管理线路" aria-expanded="${manage===device.id}"`:'';
     const copy=editing===device.id
       ? `<input class="field" id="remote-name" maxlength="64" aria-label="设备名称" value="${esc(device.name)}">`
       : `<span class="remote-identity"><strong title="${esc(device.name)}">${esc(device.name)}</strong>${deviceMeta(device)}</span>`;
     return `<li class="remote-device" data-key="${id}" ${freshDevice===device.id?'data-new="true"':''} ${sharing?'data-sharing="true"':''}>
-      <${tag} class="remote-device-copy" ${attrs}><span class="remote-device-icon">${icon('phone')}</span>${copy}</${tag}>
+      <div class="remote-device-copy"><span class="remote-device-icon">${icon('phone')}</span>${copy}</div>
       <div class="remote-device-actions" data-motion-identity="remote-actions:${id}:${stateName}">${buttons}</div>
-      ${deviceDetails(device,attr,usable)}</li>`;
+    </li>`;
   }
   function view(globalSettings=false) {
-    const {enabled, devices, sharing} = state;
+    const {enabled, sharing} = state;
+    const devices=tabDevices();
     const locked = running || !loaded || desktopStatus()==='switching' ? 'disabled' : '';
     const powerLabel = !loaded ? '正在读取远程连接状态'
       : enabled ? '远程连接已开启，点击暂停' : '远程连接已暂停，点击开启';
@@ -189,7 +175,7 @@ window.NXRemote = (() => {
     if(preferences)return {title:'远控设置',cls:'settings-body',headActions:'',backAction:globalSettings?'back':'remote-overview',
       body:continuitySettings(locked)};
     const base = {headActions, cls:'remote-body'};
-    const active = sharing?.id && devices.find(d=>d.id===sharing.id||d.grants?.some(g=>g.id===sharing.id));
+    const active = sharing?.id && devices.find(d=>d.grants?.length?d.grants.some(g=>g.id===sharing.id):d.id===sharing.id);
     const first = active ? deviceRow(active,state.deviceManagementReady&&!locked,sharing) : '';
     const rows = first + devices.filter(d=>d!==active).map(d=>deviceRow(d,state.deviceManagementReady&&!locked)).join('');
     const list = `<section class="remote-devices" aria-labelledby="remote-devices-title">
@@ -200,9 +186,8 @@ window.NXRemote = (() => {
       ${state.stopSave==='pending'?'<p class="section-note remote-stop-save" role="status">共享已停止，状态尚未保存。重试期间请勿重启。</p>':''}
       <ul class="remote-device-list surface-card">${rows||'<li class="remote-device remote-empty">暂无已配对设备</li>'}</ul>
     </section>`;
-    const assigned=devices.find(d=>d.id===target);
     const context=confirm?.disconnect?`<div class="surface-card remote-inline">${inlineConfirm(confirm.disconnect==='stop'?'停止':'暂停','disconnect','','手机已连接，继续将断开远控。')}</div>`
-      :assigned?`<div class="surface-card remote-inline">为「${shortName(assigned)}」添加${laneNames[mode]}${command('取消','untarget')}</div>`:'';
+      :'';
     return {...base, title:'远程连接', body:routeChoices(locked)+context+pairingPanel(locked)+list};
   }
 
@@ -249,21 +234,16 @@ window.NXRemote = (() => {
     const pending = pendingRequest();
     if (!pending) return '';
     const attr = 'data-device="'+esc(pending.id)+'" '+locked;
-    const permission = '允许手机读取额度和用量账本、查看并操控窗口和整个屏幕。';
-    const assigned=pairedDevices().find(d=>d.id===pending.device_id);
+    const permission = '可读取额度和用量账本、查看并操控窗口和整个屏幕。';
     if(pending.approved)return '<strong>等待手机完成配对…</strong>';
-    const targets=pending.device_id?'':pairedDevices().map(d=>
-      `<button type="button" data-action="remote-allow" data-target="${esc(d.id)}" aria-describedby="remote-permissions" ${attr}>${shortName(d)}</button>`).join('');
     return `<section class="remote-confirmation" role="group" aria-labelledby="remote-confirm-title">
       <h3 id="remote-confirm-title">${state.alert?'多次请求，请核对 · ':''}${esc(pending.ua||'未知设备')}</h3>
-      ${pending.browser?`<small>${esc(pending.browser)} · ${laneNames[mode]}</small>`:''}
-      <span class="sr-only" id="remote-permissions">${permission}</span>
+      <small>${esc(pending.browser||'未知浏览器')} · ${laneNames[mode]}</small>
+      <small id="remote-permissions">${permission}</small>
       <div class="remote-decisions">
         <button type="button" data-action="remote-deny" ${attr}>拒绝</button>
-        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" title="${permission}" ${attr}
-          data-target="${esc(pending.device_id||'')}">${assigned?'批准添加':'批准为新设备'}</button>
+        <button type="button" data-action="remote-allow" aria-describedby="remote-permissions" ${attr}>允许</button>
       </div>
-      ${assigned?`<small>添加至「${shortName(assigned)}」</small>`:targets?`<small>归并到已有设备</small><div class="remote-targets">${targets}</div>`:''}
     </section>`;
   }
 
@@ -351,6 +331,11 @@ window.NXRemote = (() => {
         ${icon('refresh')}${failed?'重新生成':'刷新二维码'}</button>`;
     return `<div class="remote-stage"><div class="remote-qr-wrap">
       <div class="remote-qr-card surface-card" data-motion-identity="remote-qr:${mode}" data-paused="${!state.enabled}" data-expired="${expired}" data-issuing="${state.enabled&&!pair&&!limit&&!ready}">
+        <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+          <filter id="remote-qr-ink" color-interpolation-filters="sRGB">
+            <feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -1 0 0 0 1"/>
+          </filter>
+        </svg>
         <div class="remote-qr-slot">${qr?`<img class="remote-qr-image" alt="配对二维码" src="${esc(qr)}">`:''}</div>
         <div class="remote-qr-overlay floating-surface" role="status" data-active="${!!overlay}" aria-hidden="${!overlay}">${overlay}</div>
       </div>
@@ -384,13 +369,11 @@ window.NXRemote = (() => {
     loaded=true;
     if(!mode)mode=Object.hasOwn(laneNames,next.preferred_mode)?next.preferred_mode:'relay';
     state = next;
-    if(target&&(!pairedDevices().some(d=>d.id===target)||!next.enabled||fresh))target='';
-    if(manage&&!pairedDevices().some(d=>d.id===manage)){manage='';confirm=null;}
     // Only retain a same-line image under its own confirmation or issuing overlay.
     const image = previousPair?.mode===mode ? previousPair : pendingImage;
     pendingImage = canPair() && !next.pair && (pendingRequest() || issuing()) && image?.mode===mode
       ? image : null;
-    if (!next.deviceManagementReady || !next.devices.some(d=>d.id===editing||d.id===removing)) {
+    if (!next.deviceManagementReady || !tabDevices().some(d=>d.id===editing||d.id===removing)) {
       editing=removing=null;
     }
     if (!fresh) return;
@@ -448,7 +431,7 @@ window.NXRemote = (() => {
   }
 
   function leave(api) {
-    preferences=picker=false;manage=target='';confirm=null;
+    preferences=picker=false;confirm=null;
     clearTimeout(pollTimer);
     ++generation;
     const close = state.pair || state.pending?.length || state.issuing || running;
@@ -491,7 +474,7 @@ window.NXRemote = (() => {
     root.querySelector('.inline-confirm [data-action="remote-cancel"]')?.focus();
   }
   function pairPayload(automatic=false){
-    return {mode,...(automatic?{automatic}:{}),...(target?{deviceId:target}:{})};
+    return {mode,...(automatic?{automatic}:{})};
   }
   function settings(open){preferences=open;picker=false;}
   function inSettings(){return preferences;}
@@ -500,35 +483,10 @@ window.NXRemote = (() => {
     const action = button.dataset.action.slice(7), id = button.dataset.device;
     if (running) return;
     error = '';
-    if(action==='manage'||action==='ask-unbind'||action==='ask-merge'){
-      const rows=action==='manage'&&!matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? [...root.querySelectorAll('.remote-device')]
-          .filter(row=>row.dataset.key===id||row.dataset.key===manage)
-          .map(row=>[row,row.offsetHeight]) : [];
-      for(const [row] of rows){
-        for(const animation of row.getAnimations())if(animation.id==='device-routes')animation.cancel();
-      }
-      editing=removing=null;
-      manage=action==='manage'&&manage===id?'':id;
-      confirm=action==='manage'?null:{grant:button.dataset.grant,source:button.dataset.source};
-      if(confirm)focusCancel(ctx,root);else ctx.render();
-      for(const [row,height] of rows){
-        if(!row.isConnected||height===row.offsetHeight)continue;
-        row.animate([{height:height+'px'},{height:row.offsetHeight+'px'}],
-          {id:'device-routes',duration:190,easing:'ease-out'});
-      }
-      return;
-    }
-    if(action==='unbind'||action==='merge'){
-      if(manage!==id||!confirm)return;
-      const {grant,source}=confirm;
-      if(action==='unbind'?!grant||grant!==button.dataset.grant:!source||source!==button.dataset.source)return;
-      return perform(ctx,action,{deviceId:id,...(grant?{grantId:grant}:{sourceId:source})});
-    }
     if(action==='auto-path')return perform(ctx,'auto-path',{enabled:state.auto_path===false});
     if(action==='preferences'||action==='overview'||action==='picker'){
       if(action==='picker')picker=!picker;
-      else {settings(action==='preferences');confirm=null;manage='';}
+      else {settings(action==='preferences');confirm=null;}
       ctx.render();
       const body=root.querySelector('.sheet-body');
       body?.scrollTo(0,0);
@@ -552,24 +510,21 @@ window.NXRemote = (() => {
       }
       return perform(ctx,'configure-continuity',settings);
     }
-    if (action==='allow'||action==='deny') return perform(ctx,action,{id,...(button.dataset.target?{deviceId:button.dataset.target}:{})});
+    if (action==='allow'||action==='deny') return perform(ctx,action,{id});
     if(action==='registration')return ctx.copy(button,state.registration);
     if (action==='stop'||action==='toggle'||action==='disconnect') {
       const verb=action==='disconnect'?confirm?.disconnect:action;
       if(!verb)return;
       if(action!=='disconnect'&&state.enabled&&(state.sharing||state.devices.some(d=>d.live))){
-        editing=removing=null;manage='';confirm={disconnect:verb};focusCancel(ctx,root);return;
+        editing=removing=null;confirm={disconnect:verb};focusCancel(ctx,root);return;
       }
-      if(verb==='toggle'){expiredPair=null;waitingForRoute=!state.enabled;target='';}
+      if(verb==='toggle'){expiredPair=null;waitingForRoute=!state.enabled;}
       return perform(ctx,verb,action==='disconnect'?{confirmedDisconnect:true}:null);
     }
-    if (action==='mode'||action==='add-route'||action==='untarget') {
-      const nextMode = action==='untarget'?mode:button.dataset.value;
-      if (!state.enabled || !methods.some(([id])=>id===nextMode)) return;
-      if (nextMode===mode&&action==='mode'&&!target)return;
-      target=action==='add-route'?id:'';
-      if(target)root.querySelector('.sheet-body')?.scrollTo(0,0);
-      manage='';confirm=null;
+    if (action==='mode') {
+      const nextMode = button.dataset.value;
+      if (!state.enabled || nextMode===mode || !Object.hasOwn(laneNames,nextMode)) return;
+      editing=removing=confirm=null;
       mode=nextMode;
       expiredPair=null;
       pendingImage=null;
@@ -597,7 +552,6 @@ window.NXRemote = (() => {
       return;
     }
     if (action==='rename' || action==='revoke' || action==='cancel') {
-      if(action!=='cancel'||!confirm)manage='';
       confirm=null;
       editing = action==='rename'?id:null;
       removing = action==='revoke'?id:null;
@@ -612,7 +566,7 @@ window.NXRemote = (() => {
     const name = root.querySelector('#remote-name')?.value.trim();
     if (action==='save' && !name) {ctx.notify('请输入设备名称',{tone:'error'});return;}
     const operation = action==='save'?'rename':action==='confirm'?'revoke':action;
-    const payload = ({save:{deviceId:id,name},confirm:{deviceId:id}})[action] ?? null;
+    const payload = ({save:{deviceId:id,name},confirm:{deviceId:id,mode}})[action] ?? null;
     await perform(ctx,operation,payload);
   }
 
@@ -632,7 +586,7 @@ window.NXRemote = (() => {
       const result = await request;
       if (epoch!==generation || !ctx.active()) return;
       if(result?.confirmDisconnect && (action==='toggle'||action==='stop')){
-        running=null;editing=removing=null;manage='';confirm={disconnect:action};focusCancel(ctx,document);return;
+        running=null;editing=removing=null;confirm={disconnect:action};focusCancel(ctx,document);return;
       }
       const {error:message,...next} = result;
       if(typeof next.enabled!=='boolean')throw Error(message);
@@ -644,7 +598,6 @@ window.NXRemote = (() => {
       error=inline || !message ? '' : window.NXNotifications.failure(result,'远程操作失败');
       if (!error) {
         editing=removing=null;confirm=null;
-        if(action==='merge'||action==='unbind')ctx.notify(action==='merge'?'设备已合并':'线路已解绑',{tone:'success'});
         if (action==='revoke'||action==='rename')
           ctx.notify(action==='revoke'?'已解除设备配对':'设备名称已更新',{tone:'success'});
       }

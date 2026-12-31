@@ -146,15 +146,19 @@ class PanelChecks(unittest.TestCase):
             self.assertEqual(anchors.evaluate_all(rects), before)
             p.locator('#home [data-action=remote]').click()
             expect(p.locator('.remote-confirmation')).to_be_visible()
+            self.assertTrue(p.locator('.remote-qr-overlay').evaluate('''overlay=>{
+                const card=getComputedStyle(overlay.parentElement), layer=getComputedStyle(overlay);
+                return card.borderRadius===layer.borderRadius && card.cornerShape===layer.cornerShape;
+            }'''))
             self.capture(p, f'{n:02}-remote-{theme}.png', 730)
             with self.subTest(theme=theme, issue='P1-3'):
                 self.assertTrue(p.locator('.remote-decisions button').evaluate_all("""buttons=>{
                   const [a,b]=buttons.map(e=>e.getBoundingClientRect());
                   return buttons.length===2 && a.top===b.top &&
                     buttons.every(e=>e.scrollWidth<=e.clientWidth) &&
-                    buttons[0].textContent==='拒绝' && buttons[1].textContent==='批准为新设备';
+                    buttons[0].textContent==='拒绝' && buttons[1].textContent==='允许';
                 }"""))
-                expect(p.locator('.remote-device').first).to_contain_text('华为浏览器 · 局域网')
+                expect(p.locator('.remote-device')).to_have_count(1)
                 expect(p.locator('.remote-device').last).to_contain_text('Safari · 云中继')
                 expect(p.locator('.remote-time-left svg')).to_have_attribute('viewBox', '0 0 18 18')
                 self.assertEqual(p.locator('.remote-qr-card').bounding_box()['height'], 176)
@@ -212,7 +216,7 @@ class PanelChecks(unittest.TestCase):
         expect(button).to_have_attribute('data-feedback-tone','error')
         self.assertTrue(button.locator('.control-feedback').evaluate("e=>e.innerHTML===NXComponents.icon('info')"))
 
-    def test_grouped_routes_and_cloud(self):
+    def test_tab_devices_and_cloud(self):
         for offset, theme in enumerate(('dark','light')):
             p = self.start(theme)
             p.set_viewport_size({'width': 352, 'height': 546})
@@ -224,7 +228,7 @@ class PanelChecks(unittest.TestCase):
                 remote.default_relay=remote.using_default=true;
                 remote.registration='{"fixture":"registration"}';
                 Object.assign(remote.devices[0],{name:'90pro',mode:'relay',bound_routes:['cloud','lan'],
-                  active_route:'lan',active_transport:'webrtc',grants:[
+                  active_grant:'first',active_route:'lan',active_transport:'webrtc',grants:[
                     {id:'first',browser:'华为浏览器',route:'cloud',write:true},
                     {id:'second',browser:'Chrome',route:'lan',write:false,ledger:true}]});
                 Object.assign(remote.devices[1],{name:'iPhone',bound_routes:['cloud']});
@@ -255,35 +259,31 @@ class PanelChecks(unittest.TestCase):
             expect(p.locator('.remote-device .inline-confirm')).to_have_text('取消确认移除')
             expect(p.locator('dialog[open]')).to_have_count(0)
             click('remote-cancel')
-            click('remote-manage')
-            expect(p.locator('.device-details')).to_be_visible()
-            if theme=='dark' and self.redesign:
-                p.set_viewport_size({'width':352,'height':620})
-                shot(9,'remote-device-expanded')
-                p.set_viewport_size({'width':352,'height':546})
-            click('remote-manage')
-            expect(p.locator('.device-details')).to_have_count(0)
-            click('remote-manage')
-            click('remote-ask-unbind')
-            click('remote-unbind')
-            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'phone','grantId':'first'})
-            click('remote-ask-merge')
-            click('remote-merge')
-            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'phone','sourceId':'pad'})
-            p.locator('[data-action=remote-manage]').last.click()
-            p.locator('[data-action=remote-add-route][data-value=wifi]').click()
-            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'pad','mode':'wifi'})
-            p.evaluate("remote.pending=[{id:'directed',mode:'wifi',ua:'Android',device_id:'pad'}]")
-            expect(p.locator('.remote-confirmation')).to_contain_text('添加至「iPhone」')
-            expect(p.locator('.remote-targets')).to_have_count(0)
+            expect(p.locator('[data-action=remote-manage],.device-details')).to_have_count(0)
+            def switch(mode, names):
+                p.locator(f'[data-action=remote-mode][data-value={mode}]').click()
+                expect(p.locator('.remote-identity strong')).to_have_text(names)
+                expect(p.locator('#remote-devices-title span')).to_have_text(f'{len(names)} 台')
+            switch('wifi', ['90pro'])
+            self.assertEqual(p.evaluate('lastRemote.data'), {'mode':'wifi'})
+            expect(p.locator('.remote-identity small')).to_have_text('Chrome · 局域网')
+            expect(p.locator('.remote-live')).to_have_count(0)
+            click('remote-revoke')
+            switch('tailscale', [])
+            expect(p.locator('.remote-empty')).to_be_visible()
+            switch('wifi', ['90pro'])
+            expect(p.locator('[data-action=remote-confirm]')).to_have_count(0)
+            click('remote-revoke')
+            click('remote-confirm')
+            self.assertEqual(p.evaluate('lastRemote'), {'action':'revoke','data':{'deviceId':'phone','mode':'wifi'}})
+            p.evaluate("remote.pending=[{id:'request',mode:'wifi',ua:'Android',browser:'Chrome'}]")
+            expect(p.locator('.remote-confirmation button')).to_have_text(['拒绝','允许'])
+            expect(p.locator('.remote-confirmation select,.remote-targets,[data-target]')).to_have_count(0)
+            expect(p.locator('#remote-permissions')).to_be_visible()
             click('remote-allow')
-            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'pad','id':'directed'})
-            p.evaluate("remote.pending=[]")
-            click('remote-untarget')
-            p.evaluate("remote.pending=[{id:'request',mode:'wifi',ua:'Android'}]")
-            p.locator('.remote-targets button').first.click()
-            self.assertEqual(p.evaluate('lastRemote.data'), {'deviceId':'phone','id':'request'})
+            self.assertEqual(p.evaluate('lastRemote.data'), {'id':'request'})
             p.evaluate('remote.pending=[]')
+            switch('relay', ['90pro','iPhone'])
             click('remote-preferences')
             expect(p.locator('.connection-lane')).to_have_count(3)
             p.locator('.status-notification').wait_for(state='hidden',timeout=6500)
@@ -345,7 +345,7 @@ class PanelChecks(unittest.TestCase):
             expect(p.locator('.status-notification')).to_be_visible()
             self.assertEqual(p.locator('.status-notification').evaluate('n=>getComputedStyle(n).borderRadius'),'16px')
             shot(7,'toast-radius')
-            p.evaluate("remote.sharing={id:'second',name:'phone',window:'Orca',control:true}")
+            p.evaluate("remote.sharing={id:'first',name:'phone',window:'Orca',control:true}")
             expect(p.locator('.remote-device[data-sharing]')).to_contain_text('华为浏览器 · 局域网直连')
             expect(p.locator('.remote-sharing-text')).to_contain_text('正在操控 Orca')
             expect(p.locator('.remote-device')).to_have_count(2)
