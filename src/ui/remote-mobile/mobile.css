@@ -1818,8 +1818,18 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   transition: opacity var(--dur-ui) var(--ease-standard), visibility 0s;
 }
 #pairCamera[data-state="scanning"] #scanFallback { opacity: 0; visibility: hidden; }
-@media (max-height: 420px) {
-  #screen:is(:fullscreen,.immersive) #scanFallback { display: flex; align-items: center; justify-content: center; }
+#screen #sheetStack #pairSheet:has(> #pairCamera) {
+  --viewfinder: 44%;
+  padding-left: calc(var(--viewfinder) + var(--sheet-gutter));
+}
+#screen #pairSheet > #pairCamera {
+  inset: 16px auto max(16px,var(--safe-bottom)) max(16px,var(--safe-start));
+  width: calc(var(--viewfinder) - max(16px,var(--safe-start)));
+  border-radius: 26px;
+}
+#pairSheet #scanMessage { text-wrap: balance; }
+#pairSheet:has(> #pairCamera) .sh-head > .icon-button[data-back] {
+  left: calc(var(--viewfinder) + 12px);
 }
 #scanMessage { margin: 0; padding-inline: 16px; text-align: center; color: white; font-size: 14px; }
 #startScan {

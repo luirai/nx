@@ -153,7 +153,7 @@ def transition(p, button, opening, home):
         }""")
 
 
-def motion(browser, mode):
+def motion(browser, mode, size=None):
     ctx, p, errors = setup(browser, 'dark', reduced_motion='no-preference')
     try:
         p.evaluate("""()=>{navigator.mediaDevices.getUserMedia=async()=>{throw Error()}}""")
@@ -165,6 +165,9 @@ def motion(browser, mode):
             p.evaluate("()=>{let id=1;setInterval(async()=>feed(await records({id:++id})),450)}")
             p.wait_for_timeout(580)
             if mode == 'full':
+                if size:
+                    p.set_viewport_size({'width': size[0], 'height': size[1]})
+                    p.wait_for_timeout(480)
                 p.tap('#fullscreenEnter')
                 p.wait_for_selector('#screen.immersive')
                 p.wait_for_timeout(460)
@@ -177,8 +180,30 @@ def motion(browser, mode):
             p.tap('#home')
         p.wait_for_timeout(480)
         button = '#homePair' if mode in ('home', 'wide') else '#scan'
+        if size:
+            shell = p.locator('#sheetStack').bounding_box()
         transition(p, button, True, home)
+        if size:
+            assert p.locator('#sheetStack').bounding_box() == shell
+            boxes = p.evaluate("""()=>{
+              const rect=n=>n.getBoundingClientRect(), shell=rect(sheetStack);
+              return [pairCamera,scanPreview,startScan,scanMessage,pairLink,pairSubmit,pairTitle,
+                pairSheet.querySelector('[data-back]')].map(n=>{
+                const r=rect(n), parent=rect(pairCamera.contains(n)?pairCamera:pairSheet);
+                return {id:n.id, width:r.width,height:r.height,visible:
+                  r.width>0&&r.height>0&&r.left>=Math.max(0,shell.left,parent.left)&&
+                  r.top>=Math.max(0,shell.top,parent.top)&&r.right<=Math.min(innerWidth,shell.right,parent.right)&&
+                  r.bottom<=Math.min(innerHeight,shell.bottom,parent.bottom)&&
+                  (n===scanPreview||n===pairCamera||n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))};
+              });
+            }""")
+            assert all(b['visible'] for b in boxes), (size, boxes)
+            assert min(boxes[0]['width'], boxes[0]['height']) >= 180, boxes
+            assert boxes[2]['height'] == 48 and boxes[4]['height'] == 50, boxes
+            expect(p.locator('#scanMessage')).to_contain_text('相机打开失败')
         transition(p, '#pairSheet [data-back]', False, home)
+        if size:
+            assert p.locator('#sheetStack').bounding_box() == shell
         p.tap(button)
         p.wait_for_timeout(65)
         before, after = p.evaluate("""()=>{
@@ -188,7 +213,7 @@ def motion(browser, mode):
         assert abs(before-after) < .03, (before, after)
         p.wait_for_selector('#pairCamera', state='hidden')
         assert not errors, errors
-        print(mode, 'entry, back and reversal passed')
+        print(mode, size or '', 'entry, back and reversal passed')
     finally:
         ctx.close()
 
@@ -252,3 +277,5 @@ if __name__ == '__main__':
             settings(browser, theme)
         for mode in ('home', 'nested', 'wide', 'remote', 'full'):
             motion(browser, mode)
+        for size in ((568, 320), (844, 390)):
+            motion(browser, 'full', size)

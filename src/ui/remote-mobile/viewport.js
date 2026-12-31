@@ -1227,9 +1227,23 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   }else addEventListener('resize',measureDeck);
   let dialog,opener,workspaceOpener,drag,suppressClick;
   const pair=$('#pairSheet'),camera=$('#pairCamera'),stage=$('#stage');
+  // In a short fullscreen viewport the drawer consumes almost all available height.
+  // Keep the viewfinder in the moving page so both columns share its clip and spring.
+  const cameraAnchor=camera.nextElementSibling;
+  function mountCamera(inside){
+    const host=inside?pair:page;
+    if(camera.parentNode===host)return;
+    const before=inside?pair.firstChild:cameraAnchor;
+    if(host.moveBefore)host.moveBefore(camera,before);
+    else host.insertBefore(camera,before);
+    for(const key of ['left','top','width','height'])camera.style.removeProperty(key);
+  }
   function placeCamera(){
     if(camera.hidden)return;
     const home=page.classList.contains('landing'),full=fullscreen();
+    const inside=full&&page.clientWidth>page.clientHeight&&sheetStack.offsetTop<160;
+    mountCamera(inside);
+    if(inside)return;
     const bounds=page.getBoundingClientRect(),r=(home?header:stage).getBoundingClientRect();
     const bottom=full?bounds.top+sheetStack.offsetTop:r.bottom;
     Object.assign(camera.style,{left:r.left-bounds.left+'px',top:r.top-bounds.top+'px',
@@ -1247,6 +1261,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     cameraSizes?.disconnect();
     removeEventListener('resize',placeCamera);
     camera.hidden=true;
+    mountCamera(false);
     delete page.dataset.pairing;
     pair.dispatchEvent(new Event('pairhidden'));
   }
@@ -1555,7 +1570,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     if(!dialog||page.hidden||e.defaultPrevented||e.isComposing||e.keyCode===229)return;
     if(e.key==='Escape'){e.preventDefault();goBack()}
     if(e.key!=='Tab')return;
-    const stops=[...(dialog===pair?[$('#startScan')]:[]),...dialog.querySelectorAll('button, input, a[href]')]
+    const stops=[...(dialog===pair&&!pair.contains(camera)?[$('#startScan')]:[]),...dialog.querySelectorAll('button, input, a[href]')]
       .filter(el=>!el.disabled&&el.tabIndex>=0&&el.getClientRects().length);
     if(!stops.length)return;
     const edge=e.shiftKey?stops[0]:stops.at(-1);

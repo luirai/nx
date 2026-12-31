@@ -291,9 +291,20 @@ def connection_and_dock(browser,theme):
         p.locator('#overlaySheet [data-open=connectionSheet]').tap()
         expect(p.locator('.route-heading #routeStatus')).to_have_text('局域网')
         assert p.evaluate("""()=>{
-            const row=link.parentElement;
-            return getComputedStyle(row).borderBottomWidth==='0px' &&
-              Math.abs(row.getBoundingClientRect().right-routeStatus.getBoundingClientRect().right)<1 &&
+            const row=link.parentElement, rect=n=>n.getBoundingClientRect();
+            const status=rect(routeStatus), button=rect(reconnectStage);
+            // This direct peer hides the relay-only selector. Measure its production layout.
+            const hidden=routeOptions.hidden;
+            routeOptions.hidden=false;
+            const cells=[...routeMode.querySelectorAll('[role=radio]')];
+            const flat=n=>getComputedStyle(n).borderWidth==='0px'&&getComputedStyle(n).boxShadow==='none';
+            const four=cells.length===4&&flat(routeMode)&&cells.every((n,i)=>flat(n)&&
+              Math.abs(rect(n).width-rect(routeMode).width/4)<1&&rect(n).top===rect(cells[0]).top&&
+              Math.abs(rect(n).left-rect(routeMode).left-i*rect(n).width)<1);
+            routeOptions.hidden=hidden;
+            return four&&getComputedStyle(row).borderBottomWidth==='0px'&&
+              link.nextElementSibling===reconnectStage&&button.width===44&&button.height===44&&
+              Math.abs(button.left-status.right)<1&&Math.abs(button.y+22-status.y-status.height/2)<1&&
               !routeOptions.contains(routeStatus);
         }""")
         p.locator('#connectionSheet .sh-head button').first.tap()
