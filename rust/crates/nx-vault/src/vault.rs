@@ -303,6 +303,9 @@ fn pairing_key_accepts_authenticator_delivery_and_plain_material() {
         "OTPAUTHAAAAAAAAA"
     );
     for material in [
+        "otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP",
+        "https://cards.example.invalid/get?secret=jbswy3dp%2Dehpk3pxp",
+        "https://cards.example.invalid/get/totp/jbswy3dp-ehpk3pxp",
         "otpauth://totp/Example%3Aalice?secret=JBSWY3DP%20EHPK3PXP&digits=6&period=30",
         "https://cards.example.test/redeem?secret=jbswy3dp%2Dehpk3pxp&source=card#code",
         "https://cards.example.test/redeem?secret=jbswy3dp+ehpk3pxp",

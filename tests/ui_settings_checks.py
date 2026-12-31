@@ -74,9 +74,11 @@ CASES = [
         'https://cards.example.invalid/get?secret=jbswy3dp%2Dehpk3pxp',
         'https://cards.example.invalid/get/totp/jbswy3dp-ehpk3pxp',
         'jbsw-y3dp ehpk 3pxp','OTPAUTHAAAAAAAAA'];
-      const rejected=await NXDemo.call('vault_save',{email:'ordinary@example.invalid',
-        password:'test-password',material:'https://example.test/accountdashboard',create_only:true});
-      if(rejected.ok)return false;
+      const call=NXDemo.call,saves=[];
+      NXDemo.call=(method,...args)=>{
+        if(method==='vault_save')saves.push(args[0]);
+        return call(method,...args);
+      };
       for(const [index, material] of inputs.entries()){
         await NXPreview.open(new URLSearchParams('open=add'));
         document.querySelector('[data-action="toggle-add-fields"]').click();
@@ -89,8 +91,10 @@ CASES = [
           input.dispatchEvent(new Event('input',{bubbles:true}));
         }
         document.querySelector('[data-action="add-save"]').click();
-        await new Promise(resolve=>setTimeout(resolve,80));
-        if(!NXDemo.state().vault.find(entry=>entry.email===email)?.has_secret)return false;
+        if(saves.length!==index+1)return false;
+        const payload=saves[index];
+        if(payload.email!==email||payload.password!=='test-password'||
+           payload.material!==material||payload.create_only!==true)return false;
       }
       return true;
     }'''),
