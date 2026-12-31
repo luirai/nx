@@ -38,18 +38,16 @@ class Baseline(unittest.TestCase):
             'v2/notifications/query', 'v2/notifications/resolve']
         http = [dict(path=p, method='POST', maxRelayEnvelopeBytes=10, maxRelayHttpBytes=10,
                      allowedStatus=[200], clients=['web', 'nx-hm'] if i < 11 else ['nx-hm'],
-                     carriers=['direct', 'relay'] if i < 6 else ['relay'])
+                     carriers=['direct', 'relay'] if i < 6 else ['relay'], directPath=p[3:] if i < 6 else None)
                 for i, p in enumerate(paths)]
         cls.routes = put(local, 'contracts/routes.json', json.dumps(dict(
             schema=1, http=http, ws=[dict(path='v2/control', carriers=['relay']), dict(path='v2/frames', carriers=['relay'], requiresControl=True)],
             relay=dict(allowedResultStatus=[200]))))
         put(local, 'tools/nx-relay/server.mjs', (ROOT / 'tools/nx-relay/server.mjs').read_text(encoding='utf8'))
-        dispatch = '\n'.join(f'Some("{p[3:]}") => "/{p}",' for p in paths[:6] + paths[-2:])
         keys = ['noticeFeedV1', 'ledgerV1', 'relayPreviewV1', 'fileUpload', 'uploadResume']
         desktop = keys + ('sustainedMouse extendedKeys customKeys middleButton xButtons '
                           'horizontalWheel fineWheel cumulativeWheel dragWheel multiClick').split()
         put(local, 'rust/crates/nx-desktop/src/mobile_http.rs',
-            f'fn direct_request() {dispatch} let input = Dispatch\n'
             f'"/v2/session" => {json.dumps(desktop)}\n"/v2/status" =>')
         clients = '\n'.join(repr(path[3:]) for path in paths)
         for name in ('app', 'control', 'relay'):

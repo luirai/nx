@@ -11,9 +11,8 @@ function part(source,from,to){
   assert.ok(start>=0&&end>start,from);
   return source.slice(start,end);
 }
-test('15 routes, distinct method, carrier and envelope contracts',()=>{
-  assert.equal(new Set([...routes.http,...routes.ws].map(r=>r.path)).size,15);
-  assert.equal(routes.http.length,13);
+test('Distinct method, carrier and envelope contracts',()=>{
+  assert.equal(new Set([...routes.http,...routes.ws].map(r=>r.path)).size,routes.http.length+routes.ws.length);
   for(const action of ['query','resolve']){
     const path='v2/notifications/'+action;
     assert.deepEqual(routes.http.find(r=>r.path===path),{

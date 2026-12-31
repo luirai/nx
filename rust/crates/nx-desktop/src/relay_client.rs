@@ -1318,22 +1318,7 @@ impl<C: Counters> Client<C> {
             .get_mut(name.as_str().ok_or(Rejected)?)
             .ok_or(Rejected)?;
         let path = format!("/{}", path.as_str().ok_or(Rejected)?);
-        let post = matches!(
-            path.as_str(),
-            "/v2/pair"
-                | crate::service::mobile_ledger::PATH
-                | "/v2/accounts/switch"
-                | "/v2/resume/toggle"
-                | "/v2/auto-relay/toggle"
-                | "/v2/notifications/query"
-                | "/v2/notifications/resolve"
-                | "/v2/notifications/toggle"
-                | "/v2/providers/refresh"
-                | crate::mobile_http::upload::PATH
-        );
-        if !post && !matches!(path.as_str(), "/v2/status" | "/v2/session" | "/v2/windows") {
-            return Err(Rejected);
-        }
+        let route = crate::mobile_http::http_route(&path).ok_or(Rejected)?;
         let (seq, purpose, request) = slot.request(&path, boxed.as_str().ok_or(Rejected)?)?;
         let [data, csrf, challenge] = request.as_array().ok_or(Rejected)? else {
             return Err(Rejected);
@@ -1342,15 +1327,7 @@ impl<C: Counters> Client<C> {
             return Err(Rejected);
         }
         self.counters.advance(&slot.name, seq)?;
-        let write = post
-            && !matches!(
-                path.as_str(),
-                "/v2/pair"
-                    | crate::service::mobile_ledger::PATH
-                    | "/v2/notifications/query"
-                    | "/v2/notifications/resolve"
-            );
-        let challenged = !write
+        let challenged = !route.challenge
             || slot
                 .challenge
                 .take()
@@ -1373,7 +1350,7 @@ impl<C: Counters> Client<C> {
                     mode: Mode::Relay,
                     origin: &self.origin,
                     path: &path,
-                    post,
+                    post: route.post,
                     data,
                     secret: secret.as_deref(),
                     csrf: csrf.as_str(),

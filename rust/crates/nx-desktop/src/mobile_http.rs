@@ -2725,22 +2725,117 @@ impl Dispatch<'_> {
         }
     }
 }
-fn endpoint(path: &str) -> Option<bool> {
-    match path {
-        "/v2/pair"
-        | ledger::PATH
-        | "/v2/accounts/switch"
-        | "/v2/resume/toggle"
-        | "/v2/auto-relay/toggle"
-        | "/v2/notifications/query"
-        | "/v2/notifications/resolve"
-        | "/v2/notifications/toggle"
-        | "/v2/providers/refresh"
-        | upload::PATH => Some(true),
-        "/v2/session" | "/v2/status" | "/v2/windows" | "/v2/control" | "/v2/frames" => Some(false),
-        _ => None,
+pub(crate) struct HttpRoute {
+    path: &'static str,
+    pub(crate) post: bool,
+    direct: Option<&'static str>,
+    pub(crate) challenge: bool,
+}
+
+const HTTP_ROUTES: &[HttpRoute] = &[
+    route("/v2/pair", true, None, false),
+    route("/v2/session", false, None, false),
+    route("/v2/status", false, Some("status"), false),
+    route("/v2/windows", false, Some("windows"), false),
+    route(ledger::PATH, true, None, false),
+    route("/v2/accounts/switch", true, None, true),
+    route("/v2/resume/toggle", true, Some("resume/toggle"), true),
+    route(
+        "/v2/auto-relay/toggle",
+        true,
+        Some("auto-relay/toggle"),
+        true,
+    ),
+    route(
+        "/v2/notifications/toggle",
+        true,
+        Some("notifications/toggle"),
+        true,
+    ),
+    // Accepted by the host even though clients do not advertise these direct routes.
+    route(
+        "/v2/notifications/query",
+        true,
+        Some("notifications/query"),
+        false,
+    ),
+    route(
+        "/v2/notifications/resolve",
+        true,
+        Some("notifications/resolve"),
+        false,
+    ),
+    route(
+        "/v2/providers/refresh",
+        true,
+        Some("providers/refresh"),
+        true,
+    ),
+    route(upload::PATH, true, None, true),
+];
+
+const fn route(
+    path: &'static str,
+    post: bool,
+    direct: Option<&'static str>,
+    challenge: bool,
+) -> HttpRoute {
+    HttpRoute {
+        path,
+        post,
+        direct,
+        challenge,
     }
 }
+
+pub(crate) fn http_route(path: &str) -> Option<&'static HttpRoute> {
+    HTTP_ROUTES.iter().find(|route| route.path == path)
+}
+
+fn endpoint(path: &str) -> Option<bool> {
+    match path {
+        "/v2/control" | "/v2/frames" => Some(false),
+        _ => http_route(path).map(|route| route.post),
+    }
+}
+
+#[test]
+fn http_routes_match_contract() {
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../contracts/routes.json")).unwrap();
+    let http = contract["http"].as_array().unwrap();
+    assert_eq!(http.len(), HTTP_ROUTES.len());
+    let mut paths = std::collections::HashSet::new();
+    for entry in http {
+        let path = entry["path"].as_str().unwrap();
+        assert!(paths.insert(path));
+        let route = http_route(&format!("/{path}")).unwrap();
+        assert_eq!(
+            entry["method"],
+            if route.post { "POST" } else { "GET" },
+            "{path}"
+        );
+        assert_eq!(entry["challenge"], route.challenge, "{path}");
+        let direct = entry["directPath"].as_str();
+        assert_eq!(
+            direct.is_some(),
+            entry["carriers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "direct")
+        );
+        let accepted = match path {
+            "v2/notifications/query" | "v2/notifications/resolve" => path.strip_prefix("v2/"),
+            _ => direct,
+        };
+        assert_eq!(route.direct, accepted, "{path}");
+    }
+    assert!(http_route("/v2/control").is_none());
+    assert_eq!(endpoint("/v2/control"), Some(false));
+    assert_eq!(endpoint("/v2/unknown"), None);
+}
+
 fn compact_revision(value: &mut Json) {
     if let Some(fields) = value.as_object_mut() {
         fields.retain(|(key, _)| !["readAt", "resetIn"].contains(&key.as_str()));
@@ -3279,23 +3374,18 @@ pub(crate) fn direct_request(
     }) else {
         return Response::error(403);
     };
-    let path = match msg.str_at("path") {
-        Some("status") => "/v2/status",
-        Some("windows") => "/v2/windows",
-        Some("resume/toggle") => "/v2/resume/toggle",
-        Some("auto-relay/toggle") => "/v2/auto-relay/toggle",
-        Some("notifications/query") => "/v2/notifications/query",
-        Some("notifications/resolve") => "/v2/notifications/resolve",
-        Some("notifications/toggle") => "/v2/notifications/toggle",
-        Some("providers/refresh") => "/v2/providers/refresh",
-        _ => return Response::error(404),
+    let Some(route) = msg
+        .str_at("path")
+        .and_then(|alias| HTTP_ROUTES.iter().find(|route| route.direct == Some(alias)))
+    else {
+        return Response::error(404);
     };
     let input = Dispatch {
         mode: Mode::Relay,
         origin: "",
         peer: slot,
-        path,
-        post: !matches!(path, "/v2/status" | "/v2/windows"),
+        path: route.path,
+        post: route.post,
         secret: None,
         csrf: msg.str_at("csrf"),
         ua: "",

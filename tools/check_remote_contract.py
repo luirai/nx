@@ -38,8 +38,8 @@ def baseline(read, mobile):
     contract = json.loads(read('contracts/routes.json'))
     http, ws = contract['http'], contract['ws']
     paths = {r['path'] for r in http + ws}
-    check(contract['schema'] == 1 and len(paths) == 15 and len(http) == 13 and len(ws) == 2,
-          'v018 route set')
+    check(contract['schema'] == 1 and len(paths) == len(http) + len(ws),
+          'unique route paths')
     server = read('tools/nx-relay/server.mjs')
     check(all('relay' in r['carriers'] for r in http + ws), 'relay carriers')
     check(all(key in server for key in ('contract.http', 'contract.ws', 'route.maxRelayHttpBytes',
@@ -55,11 +55,11 @@ def baseline(read, mobile):
           and all(429 not in r['allowedStatus'] for r in http), 'inner status')
 
     desk = read('rust/crates/nx-desktop/src/mobile_http.rs')
-    dispatch = between(desk, 'fn direct_request(', 'let input = Dispatch')
-    direct = set(re.findall(r'Some\("[^"]+"\) => "/(v2/[^"]+)"', dispatch))
-    declared = {r['path'] for r in http if 'direct' in r['carriers']}
-    check(len(declared) == 6 and direct - declared == EXCEPTIONS and not declared - direct,
-          'direct exception delta')
+    check(EXCEPTIONS <= {r['path'] for r in http if 'direct' not in r['carriers']},
+          'host-only direct exceptions')
+    for route in http:
+        check(('direct' in route['carriers']) == bool(route.get('directPath')),
+              'direct alias ' + route['path'])
 
     transport = mobile(ETS + 'net/Transport.ets')
     actions = mobile(ETS + 'net/Actions.ts')
