@@ -182,7 +182,7 @@ def geometry(browser, width, height, output):
             p.wait_for_function("()=>island.classList.contains('is-search')")
             p.locator("#searchClose").tap()
             p.wait_for_function("()=>!island.classList.contains('is-search')")
-            p.wait_for_timeout(250)
+            p.wait_for_selector('#island[data-state=notice]:not([data-morphing])')
             assert p.evaluate("""()=>{
               const a=islandShape.getBoundingClientRect(),b=document.querySelector('.window-find').getBoundingClientRect();
               return Math.max(b.left-a.right,a.top-b.bottom,b.top-a.bottom)>=8;
@@ -220,13 +220,13 @@ TRACE = """()=>{
   window.sampleIsland=t=>{
     try{
       if(!root.isConnected||root.parentElement!==screen||document.querySelectorAll('#island').length!==1||
-        fixed.some((n,i)=>!n||n.parentElement!==root||document.querySelectorAll(ids[i]).length!==1||
+        fixed.some((n,i)=>!n||n.parentElement!==([3,5].includes(i)?islandShape:root)||document.querySelectorAll(ids[i]).length!==1||
           document.querySelector(ids[i])!==n))throw Error('island identity');
       const [m,d,s,q,p,c]=fixed.map(rect),a=rect(root);
       const handle=screen.querySelector('.overlay-sheet.is-shown:not([inert]) > .sh-handle');
       const mode=root.dataset.ratio||'',kind=root.dataset.kind||'',fold=root.hasAttribute('data-folding');
       const search=root.classList.contains('is-search'),ratio=!ratioTools.hidden&&!kind&&!search&&!fold;
-      const anim=(ratio?root:search?searchCapsule:islandShape).getAnimations().find(a=>
+      const anim=islandShape.getAnimations().find(a=>
         [260,360].includes(a.effect.getTiming().duration)&&a.effect.getKeyframes()[0].width);
       if(anim&&!animations.has(anim))animations.set(anim,animations.size+1);
       const time=anim?.currentTime,keys=anim?.effect.getKeyframes().map(k=>[parseFloat(k.width),parseFloat(k.height)]);
@@ -290,15 +290,11 @@ TRACE = """()=>{
       if(!count&&!ball)seen.add('empty');
       if(id&&!f.reduced&&ratio){
         const open=!!mode,u=Math.min(1,Math.max(0,time/(open?360:260)));
-        const cut=open?.69:.45,side=+(u>=cut);
-        const v=(u-(side?cut:0))/(side?1-cut:cut);
-        const value=open?(side?ease(v,.34,0,.28,1):ease(v,.22,.85,.36,1)):
-          (side?ease(v,.22,1,.36,1):ease(v,.34,.04,.62,1));
-        f.progress=open?(side?1:value):(side?.45+.55*value:.45*value);
+        const value=f.progress=ease(u,.26,.68,.32,1);
         if(u>0&&u<1)intermediate[id]=(intermediate[id]||0)+1;
         if(f.seek!=null)near(i,'seek time',time,360*f.seek,.01);
         if(old?.id===id&&time<old.time-.01&&f.seek!==0)errors.push([i,'time reversed',time,old.time]);
-        for(let j=0;j<2;j++)near(i,'keyframe '+j,a[j+2],keys[side][j]+value*(keys[side+1][j]-keys[side][j]));
+        for(let j=0;j<2;j++)near(i,'keyframe '+j,a[j+2],keys[0][j]+value*(keys[1][j]-keys[0][j]));
       }
       if(ratio){
         const target=wide?[pad[0],pad[1]-pad[3]/2+22]:[control[0],control[1]-control[3]/2+f.arc];
@@ -464,7 +460,7 @@ def coanchor(browser, width, height, reduced):
         if not reduced:
             p.evaluate("""async()=>{
               await tick();
-              const anim=island.getAnimations().find(a=>a.effect.getTiming().duration===360);
+              const anim=islandShape.getAnimations().find(a=>a.effect.getTiming().duration===360);
               if(!anim)throw Error('missing ratio clock');
               anim.pause();
               for(const fraction of [0,.25,.45,.69,.9,1]){
@@ -551,7 +547,7 @@ def coanchor(browser, width, height, reduced):
             scene('motion')
             p.emulate_media(reduced_motion='no-preference')
             p.evaluate("island.dispatchEvent(new Event('ratio-menu'))")
-            p.wait_for_function("()=>island.getAnimations().some(a=>a.currentTime>0)")
+            p.wait_for_function("()=>islandShape.getAnimations().some(a=>a.currentTime>0)")
             p.emulate_media(reduced_motion='reduce')
             p.evaluate('tick(3)')
             assert p.evaluate("!island.getAnimations({subtree:true}).length")

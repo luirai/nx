@@ -1636,14 +1636,13 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   let restoreScale,flight,press;
   reduced.addEventListener('change',()=>{if(reduced.matches)flight?.finish()});
   addEventListener('orientationchange',()=>flight?.finish());
+  const island=$('#island'),menu=$('#islandMenu');
   function expand(open){
-    if(open===bar.hasAttribute('data-expanded'))return;
-    bar.toggleAttribute('data-expanded',open);
-    if(!open&&fullscreen()&&!reduced.matches){
-      grip.animate([{opacity:.3,transform:'scaleX(1.8)'},{opacity:1,transform:'none'}],
-        {duration:185,easing:'ease-out'});
-    }
+    if(open&&(!fullscreen()||island.hasAttribute('data-kind')))return;
+    if(open===island.hasAttribute('data-menu'))return;
+    island.toggleAttribute('data-menu',open);
     grip.setAttribute('aria-expanded',String(open));
+    island.dispatchEvent(new Event('dockchange'));
   }
   function transition(enter){
     flight?.cancel();
@@ -1712,32 +1711,38 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
   }
   document.addEventListener('fullscreenchange',syncDock);
   new MutationObserver(syncDock).observe(page,{attributeFilter:['class','hidden']});
-  grip.onclick=()=>expand(!bar.hasAttribute('data-expanded'));
+  grip.onclick=()=>expand(!island.hasAttribute('data-menu'));
+  island.addEventListener('dockback',()=>expand(true));
   function suppress(evt){evt.stopImmediatePropagation()}
-  bar.addEventListener('pointerdown',e=>{
-    bar.removeEventListener('click',suppress,true);
-    if(!fullscreen()||!e.isPrimary||e.button!==0)return;
-    press={id:e.pointerId,y:e.clientY};
-    e.target.setPointerCapture(e.pointerId);
-  });
-  bar.addEventListener('pointerup',e=>{
-    if(press?.id!==e.pointerId)return;
-    const dy=e.clientY-press.y;
-    press=null;
-    if(Math.abs(dy)<9)return;
-    expand(dy>0);
-    bar.addEventListener('click',suppress,{capture:true,once:true});
-    setTimeout(()=>bar.removeEventListener('click',suppress,true),350);
-  });
-  bar.addEventListener('pointercancel',()=>press=null);
-  bar.addEventListener('click',e=>{
-    if(e.composedPath().includes($('#fullApps'))||e.target.closest('#floatKeys,#fullRatio'))expand(false);
+  for(const target of [grip,island]){
+    target.addEventListener('pointerdown',e=>{
+      target.removeEventListener('click',suppress,true);
+      if(!fullscreen()||!e.isPrimary||e.button!==0||island.hasAttribute('data-kind'))return;
+      press={id:e.pointerId,y:e.clientY};
+      e.target.setPointerCapture(e.pointerId);
+    });
+    target.addEventListener('pointerup',e=>{
+      if(press?.id!==e.pointerId)return;
+      const dy=e.clientY-press.y;
+      press=null;
+      if(Math.abs(dy)<9)return;
+      island.dispatchEvent(new Event('ratioclose'));
+      expand(dy>0);
+      target.addEventListener('click',suppress,{capture:true,once:true});
+      setTimeout(()=>target.removeEventListener('click',suppress,true),350);
+    });
+    target.addEventListener('pointercancel',()=>press=null);
+  }
+  menu.addEventListener('click',e=>{
+    if(e.target.closest('button')&&!e.target.closest('#fullRatio'))expand(false);
   });
   page.addEventListener('pointerdown',e=>{
-    if(!fullscreen()||!bar.hasAttribute('data-expanded')||bar.contains(e.target))return;
+    if(!fullscreen()||!island.hasAttribute('data-menu')||island.contains(e.target)||grip.contains(e.target))return;
     expand(false);
     e.stopPropagation();
   },true);
-  new MutationObserver(()=>expand(false)).observe($('#island'),{attributeFilter:['data-kind']});
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')expand(false)});
+  island.addEventListener('ratiochange',()=>{if(island.dataset.ratio)expand(false)});
+  new MutationObserver(()=>{if(island.dataset.kind)expand(false)}).observe(island,{attributeFilter:['data-kind']});
   return {close};
 }

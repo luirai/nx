@@ -294,7 +294,7 @@ def visual(browser, theme):
     expect(page.locator('#dockGrip')).to_have_attribute('aria-expanded', 'true')
     expect(page.locator('#floatKeys')).to_be_enabled()
     expect(page.locator('#split')).to_be_hidden()
-    expect(page.locator('#bar #exitFull')).to_be_visible()
+    expect(page.locator('#islandMenu #exitFull')).to_be_visible()
     expect(page.locator('#fullApps .full-app')).to_have_count(4)
     page.locator('#floatKeys').tap()
     expect(page.locator('#kbdSheet')).to_be_visible()

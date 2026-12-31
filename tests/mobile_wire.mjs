@@ -16,7 +16,7 @@ function ratioFixture(width,height){
   const element=()=>Object.assign(new EventTarget(),{
     dataset:{},style:{setProperty(){},getPropertyValue:()=> '360px'},classList:{remove(){},add(){}},
     matches:()=>false,contains(target){return this===target},setAttribute(){},toggleAttribute(){},append(){},
-    replaceChildren(...nodes){this.nodes=nodes}
+    prepend(node){this.nodes.unshift(node)},replaceChildren(...nodes){this.nodes=nodes}
   });
   const elements=new Map(),$=id=>{
     if(!elements.has(id))elements.set(id,element());
@@ -56,7 +56,8 @@ for(const [w,h] of [[390,844],[844,390]])test('fullscreen ratio uses the stage a
   assert.equal(f.button.hidden,false);
   f.split();assert.equal(f.mode(),undefined);
   f.open();assert.equal(f.mode(),'menu');
-  f.tap('save');
+  f.tap('back');assert.equal(f.mode(),undefined);assert.deepEqual(f.sent,[]);
+  f.open();f.tap('save');
   assert.deepEqual(f.sent.pop(),{action:'save_app_ratio',ratioRevision:0,appKey:'app',w:900,h:1400});
   f.tap('apply');
   assert.deepEqual(f.sent.pop(),{action:'apply_ratio',geometryRev:3,w,h});

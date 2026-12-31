@@ -33,23 +33,25 @@ def check(browser, theme, folder):
         initial = width()
         page.evaluate("""()=>{
           window.samples=[];
-          function sample(t){
+          // Sample after the production ResizeObserver has fitted the plane.
+          // RAF runs before observer delivery and sees the preceding frame.
+          const probe=new ResizeObserver(()=>{
+            const t=performance.now();
             if(work.classList.contains('split-dragging')){
               const a=stage.getBoundingClientRect(),b=plane.getBoundingClientRect();
               samples.push([t,a.width,b.width,b.height,stage.offsetWidth]);
             }
-            requestAnimationFrame(sample);
-          }
-          requestAnimationFrame(sample);
+          });
+          probe.observe(stage);
         }""")
         drag(-102)
         moved = width()
         assert abs(initial-moved-102)<1, (initial, moved)
         frames = page.evaluate('samples')
         assert len(set(f[1] for f in frames))>=8, frames
-        assert all(abs(a-b)<1 and abs(b-1.6*h)<1 and abs(a-css)<1 for _,a,b,h,css in frames)
+        assert all(abs(a-b)<1 and abs(b-1.6*h)<1 and abs(a-css)<1 for _,a,b,h,css in frames), frames
         times = [b[0]-a[0] for a,b in zip(frames,frames[1:])]
-        print('drag RAF ms median/max', median(times), max(times), 'frames',len(frames))
+        print('drag resize ms median/max', median(times), max(times), 'frames',len(frames))
         before = loc('#plane').bounding_box()
         page.mouse.up()
         page.wait_for_timeout(350)
@@ -58,8 +60,8 @@ def check(browser, theme, folder):
         print(theme, initial, moved, jump)
         assert jump<1 and abs(width()-moved)<1
         page.evaluate("""()=>{window.hits=[];
-          const ctx=seamScenery.getContext('2d'),translate=ctx.translate.bind(ctx);
-          ctx.translate=(x,y)=>{hits.push([x,y]);translate(x,y)};
+          const ctx=seamScenery.getContext('2d'),arc=ctx.arc.bind(ctx);
+          ctx.arc=(x,y,...args)=>{hits.push([x,y]);arc(x,y,...args)};
           document.querySelector('#ambience [data-value=rain]').click()}""")
         rect = loc('#plane').bounding_box()
         page.wait_for_function('y=>hits.some(p=>Math.abs(p[1]-y)<1)',arg=rect['y'])
@@ -72,7 +74,7 @@ def check(browser, theme, folder):
         host.control_socket.send(json.dumps(dict(type='hostNotification', id='edge', app='Orca',
                                                 body='任务已完成', windowId='chrome')))
         expect(loc('#dynamicPill')).to_be_visible()
-        page.wait_for_timeout(460)
+        page.wait_for_selector('#island[data-state=notice]:not([data-morphing])')
         shot('17-landscape-split')
         page.evaluate("""async()=>{
           const frame=()=>new Promise(requestAnimationFrame), rect=e=>e.getBoundingClientRect();
@@ -95,7 +97,8 @@ def check(browser, theme, folder):
           function record(){sizes.push(stage.getBoundingClientRect().width);requestAnimationFrame(record)}
           record()}""")
         drag(280)
-        page.evaluate('sizes.length=0')
+        # Start the flight trace at release, excluding the last held drag frame.
+        page.evaluate("()=>window.addEventListener('pointerup',()=>sizes.length=0,{capture:true,once:true})")
         page.mouse.up()
         page.wait_for_timeout(520)
         sizes = page.evaluate('sizes')
@@ -104,8 +107,11 @@ def check(browser, theme, folder):
         host.control_socket.send(json.dumps(dict(type='hostNotification', id='full', app='Orca',
                                                 body='预览已就绪', windowId='chrome')))
         expect(loc('#dynamicPill')).to_be_visible()
-        page.wait_for_timeout(420)
+        page.wait_for_selector('#island[data-state=notice]:not([data-morphing])')
         bubble = loc('#dynamicPill').bounding_box()
+        assert page.evaluate('''()=>island.dataset.state==='notice'&&
+            Math.abs(islandShape.getBoundingClientRect().top-10)<1&&
+            getComputedStyle(dockGrip,'::before').content==='none' ''')
         assert bubble['y']<=12 and abs(bubble['x']+bubble['width']/2-422)<1
 
         def swipe(y, end):

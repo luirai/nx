@@ -308,11 +308,11 @@ function dynamicPill(actor){
   const editor=$('#kbdSheet'),stageNode=$('#stage');
   const composing=()=>editor.matches(':not([inert]),[data-folding]')&&!screen.matches('.landing,:fullscreen,.immersive');
   const entries=new Map();
-  let current,timer,press,morph,contentMotion,reveal,fit;
+  let current,timer,press,motion,contentMotion,fit;
 
   const work=$('#work'),control=$('#splitControl'),header=$('.c-top'),homeGrip=$('#homeGrip');
   const mouth=$('#seamMouth'),dot=island.querySelector('.grip-unread'),tools=$('#ratioTools');
-  const capsule=$('#searchCapsule'),eyes=$('#seamEyes');
+  const capsule=$('#searchCapsule'),eyes=$('#seamEyes'),curvePath=mouth.querySelector('path');
   const panels=[...screen.querySelectorAll('.overlay-sheet')];
   const handles=panels.map(panel=>panel.querySelector(':scope > .sh-handle')).filter(Boolean);
   const landscape=matchMedia('(min-aspect-ratio: 23/20)');
@@ -321,7 +321,8 @@ function dynamicPill(actor){
   const mid=r=>r.left+r.width/2;
   const px=n=>n+'px';
   const smooth=()=>!reducedMotion.matches&&!document.hidden;
-  let last,travel,ratioMotion,ratioFade,turn,searchMotion;
+  const menu=$('#islandMenu');
+  let last,travel,departure;
   // All measurements below are in the screen's padding-box coordinates.
   function measure(){
     const page=screen.getBoundingClientRect();
@@ -335,11 +336,9 @@ function dynamicPill(actor){
     const full=screen.matches(':fullscreen,.immersive'),landing=screen.classList.contains('landing');
     const safe=number(screen,'--safe-top'),start=number(screen,'--safe-start'),end=number(screen,'--safe-end');
     if(full){
-      // The split is display:none here. The dock keeps its layout even while
-      // the notice replaces its ink. An open toolbar has no resting grip.
-      const grip=box(dockGrip),ready=grip.width&&grip.height&&!bar.hasAttribute('data-expanded');
-      return {box,full,wide:false,landing:false,grip,bounds:box(screen),safe,start,end,
-        x:ready?mid(grip):screen.clientWidth/2,y:ready?grip.top+grip.height/2:safe+16};
+      const x=(screen.clientWidth+start-end)/2,y=Math.max(0,safe)+10;
+      return {box,full,wide:false,landing:false,safe,start,end,x,y,
+        max:Math.max(0,Math.floor(screen.clientWidth-start-end-24)),key:'full'};
     }
     const wide=landing?landscape.matches:isHorizontalSplit(work);
     const rim=box(bar),grip=box(split),sheet=box(home),track=box(pad);
@@ -358,12 +357,11 @@ function dynamicPill(actor){
     return {box,owner,reference,handle,landing,wide,full,rim,grip,bounds,safe,start,end,
       x:mid(reference),y:reference.top+reference.height/2};
   }
-  function ratioSlot({wide,box,start,end,full,safe}){
-    if(full){
-      const max=Math.max(0,Math.floor(screen.clientWidth-start-end-24));
-      island.style.setProperty('--ratio-max',px(max));
-      // Keep ratio controls below the dock, independent of notice motion.
-      return {x:(screen.clientWidth+start-end)/2,y:safe+32+22+6,max};
+  function ratioSlot(g){
+    const {wide,box,start,end}=g;
+    if(g.full){
+      island.style.setProperty('--ratio-max',px(g.max));
+      return g;
     }
     const base=box(wide?pad:control),x=mid(base);
     const y=base.top+(wide?22:number(control,'--arc-top')+number(control,'--arc-size')/2);
@@ -378,12 +376,7 @@ function dynamicPill(actor){
     island.toggleAttribute('data-peel',writing);
     island.toggleAttribute('data-peel-left',writing&&wide);
     island.toggleAttribute('data-compact',writing&&!wide&&Math.min(rim.top-14,box(eyes).top-12)-safe<68);
-    if(full){
-      // The collapsed toolbar is only 78px wide. Size text against the
-      // usable viewport on both sides of the actual grip instead.
-      const room=Math.min(g.x-start,screen.clientWidth-end-g.x)-12;
-      return {x:g.x,y:Math.max(safe+8,g.y-8),max:Math.floor(2*room),key:'full'};
-    }
+    if(full)return g;
     if(writing){
       if(wide){
         const stage=box(stageNode),x=mid(stage);
@@ -418,48 +411,84 @@ function dynamicPill(actor){
   function constrain(slot){
     island.style.setProperty('--island-max',px(Math.max(0,slot.max)));
   }
-  // Solve the time coordinate of each WAAPI easing segment. Only the
-  // offset changes with progress. The moving reference is never filtered.
-  function ease(t,x1,y1,x2,y2){
-    if(t<=0||t>=1)return Math.min(1,Math.max(0,t));
-    const curve=(u,a,b)=>3*u*(1-u)*((1-u)*a+u*b)+u**3;
-    let lo=0,hi=1;
-    for(let i=0;i<18;i++){
-      const u=(lo+hi)/2;
-      if(curve(u,x1,x2)<t)lo=u;else hi=u;
-    }
-    return curve((lo+hi)/2,y1,y2);
-  }
-  function progress(animation,closing=false){
-    const t=animation?.effect.getComputedTiming().progress??1;
-    if(!closing)return ease(t/.69,.22,.85,.36,1);
-    return t<.45?.45*ease(t/.45,.34,.04,.62,1):.45+.55*ease((t-.45)/.55,.22,1,.36,1);
-  }
-  function expand(initial,width,height,radius,max){
-    return [{...initial,easing:'cubic-bezier(.22,.85,.36,1)'},
-      {...outline(Math.min(width*1.018,max),height*1.018,radius),offset:.69,easing:'cubic-bezier(.34,0,.28,1)'},
-      outline(width,height,radius)];
-  }
-  const collapse=initial=>[{...initial,easing:'cubic-bezier(.34,.04,.62,1)'},
-    {...outline(49,8,'8px'),offset:.45,easing:'cubic-bezier(.22,1,.36,1)'},rest];
   function retireRatio(){
-    ratioMotion?.cancel();ratioFade?.cancel();ratioMotion=ratioFade=null;
     tools.hidden=tools.inert=true;
     tools.replaceChildren();
   }
   island.addEventListener('ratiolayout',()=>ratioSlot(measure()));
   island.addEventListener('ratiochange',position);
-  function ratioFrame(mode,slot,changed){
-    if(!changed)return;
-    const initial=outline(last?.width||23,last?.height||5,'999px');
-    const opacity=mode?'0':last?.opacity||'0';
-    ratioMotion?.cancel();ratioFade?.cancel();
-    if(!smooth()){if(!mode)retireRatio();return}
-    const frames=mode?expand(initial,Math.min(slot.max,number(island,'--ratio-width')),mode==='menu'?36:31,'999px',slot.max):collapse(initial);
-    ratioMotion=island.animate(frames,{duration:mode?360:260});
-    ratioFade=tools.animate(mode?[{opacity:0},{opacity:1}]:[{opacity},{opacity:0}],
-      {duration:mode?125:95,fill:'backwards'});
-    ratioMotion.finished.then(position,()=>{});
+  island.addEventListener('dockchange',position);
+
+  // One layout box, one timeline. Read the live outline before cancelling a
+  // flight, including its material when reversing a glass-to-grip transition.
+  const outline=(width,height,radius)=>({width:px(width),height:px(height),borderRadius:px(radius)});
+  const material=style=>({backgroundColor:style.backgroundColor,boxShadow:style.boxShadow,
+    backdropFilter:style.backdropFilter});
+  function morph(g,state,slot,pivot,width,height,content){
+    const target=outline(width,height,state==='notice'&&current.kind==='host'?22:Math.min(width,height)/2);
+    const key=[state,slot.key,g.full,g.wide,pivot,island.dataset.ratio].join('/');
+    const changed=last?.key!==key||state==='notice'&&last.entry!==current||
+      state!=='rest'&&(last.width!==width||last.height!==height);
+    let old,initial;
+    if(changed){
+      old=g.box(shape);
+      const style=getComputedStyle(shape);
+      initial={...outline(old.width,old.height,parseFloat(style.borderTopLeftRadius)),...material(style)};
+      const outgoing=last?.content;
+      const alpha=outgoing&&getComputedStyle(outgoing).opacity;
+      motion?.cancel();contentMotion?.cancel();fit?.cancel();departure?.cancel();
+      if(smooth()&&outgoing!==content&&(outgoing===menu||outgoing===tools)&&!outgoing.hidden){
+        departure=outgoing.animate([{opacity:alpha},{opacity:0}],{duration:90,fill:'forwards'});
+        departure.onfinish=()=>{
+          if(outgoing===menu&&menu.inert)menu.hidden=true;
+        };
+      }else if(content!==menu)menu.hidden=true;
+      motion=travel=null;
+      island.dataset.state=state;
+      island.dataset.pivot=['top','center','bottom'][pivot*2];
+      island.toggleAttribute('data-morphing',false);
+    }
+    Object.assign(shape.style,target);
+    if(changed&&last&&smooth()&&last.full===g.full){
+      const duration=state==='rest'?260:360;
+      const timing={duration,easing:'cubic-bezier(.26,.68,.32,1)'};
+      island.toggleAttribute('data-morphing',true);
+      motion=shape.animate([initial,{...target,...material(getComputedStyle(shape))}],timing);
+      travel={dx:mid(old)-slot.x,dy:old.top+pivot*old.height-slot.y,axis:last.axis};
+      if(content){
+        contentMotion=content.animate([{opacity:0},{opacity:1}],
+          {duration:145,delay:65,fill:'backwards',easing:'ease-out'});
+        if(content===pill){
+          const scale=Math.min(1,old.width/width,old.height/height);
+          fit=pill.firstChild.animate([{transform:'scale('+scale+')'},{transform:'none'}],timing);
+        }
+      }
+      motion.finished.then(position,()=>{});
+    }
+    const active=motion&&['paused','running'].includes(motion.playState);
+    const remaining=active?1-(motion.effect.getComputedTiming().progress??1):0;
+    if(!active){
+      island.removeAttribute('data-morphing');
+      if(island.hasAttribute('data-folding')){
+        island.removeAttribute('data-folding');
+        actor.patch({pill:false});
+      }
+      // Keep the inert ratio slot until the unread dot completes its orbit.
+      if(!island.dataset.ratio&&!tools.hidden)retireRatio();
+    }
+    // Apply only the residual displacement to today's live anchor. Moving
+    // sheets, keyboard and split drags therefore never lag a frame behind.
+    const ax=slot.x+(travel?.dx||0)*remaining,ay=slot.y+(travel?.dy||0)*remaining;
+    if(slot.limit){
+      const max=Math.min(slot.max,slot.limit(ay));
+      island.toggleAttribute('data-narrow',max<96&&remaining>0);
+      constrain({max:max<96&&remaining>0?23:max});
+    }else island.removeAttribute('data-narrow');
+    island.style.transform='translate3d('+px(ax)+','+px(ay)+',0)';
+    const vertical=g.wide&&state!=='ratio'?1:0;
+    const axis=vertical+((travel?.axis??vertical)-vertical)*remaining;
+    last={key,full:g.full,entry:current,width,height,axis,slot:slot.key,content};
+    return axis;
   }
   function moving(nodes){
     const seen=new Set();
@@ -488,87 +517,65 @@ function dynamicPill(actor){
     if(pulling)island.style.setProperty('--bar-stretch',number(handle,'--bar-stretch'));
     else if(!work.classList.contains('split-dragging'))island.style.removeProperty('--bar-stretch');
 
-    const search=island.classList.contains('is-search'),folding=island.hasAttribute('data-folding');
-    const mode=island.dataset.ratio,ratio=!tools.hidden&&!search&&!current&&!folding;
-    if(!ratio&&!tools.hidden)retireRatio();
-    const peelBottom=()=>island.matches('[data-peel]:not([data-peel-left])');
-    let slot={x,y,key:'rest'},clock;
-    if(search){
-      slot=searchSlot(g);
-      constrain(slot);
-      if(last?.key!=='search'&&smooth()){
-        searchMotion?.cancel();
-        searchMotion=capsule.animate(expand(outline(last?.width||23,last?.height||5,'999px'),
-          slot.max,number(capsule,'--arc-size'),'999px',slot.max),{duration:360});
-      }
-      clock=searchMotion;
-    }else if(current){
-      slot=statusSlot(g);clock=morph;
-      if(!current.persistent&&last?.entry===current&&last.key!==slot.key&&last.key!=='search'){
+    const search=island.classList.contains('is-search'),mode=island.dataset.ratio;
+    const state=search?'search':current?'notice':mode?'ratio':
+      g.full&&island.hasAttribute('data-menu')?'menu':'rest';
+    menu.inert=state!=='menu';
+    if(!menu.inert)menu.hidden=false;
+    const ratio=state==='ratio';
+    if(!ratio&&!tools.hidden&&state==='notice')retireRatio();
+    const guide=box(mouth),full=g.full;
+    let slot=full?g:{x,y,key:'rest'},pivot=full?0:.5,content;
+    let width=full?42:guide.width*(wide?5/14:23/28),height=full?5:guide.height*(wide?23/28:5/14);
+    if(state==='search'){
+      slot=searchSlot(g);constrain(slot);pivot=0;
+      width=slot.max;height=box(capsule).height;content=capsule;
+    }else if(state==='notice'){
+      slot=statusSlot(g);
+      if(!current.persistent&&last?.entry===current&&last.slot!==slot.key&&last.slot!=='search'){
         dismiss();return resolveIsland();
       }
-      updateHitArea(current);
-      constrain(slot);
-    }else if(folding){
-      slot={x,y:y+(peelBottom()?2.5:-2.5),key:'fold'};clock=morph;
+      pivot=island.matches('[data-peel]:not([data-peel-left])')?1:0;
+      updateHitArea(current);constrain(slot);
+      // The mask scales with the reveal. Measure its untransformed layout.
+      const mask=getComputedStyle(pill.firstChild);
+      width=parseFloat(mask.width);height=parseFloat(mask.height);content=pill;
     }else if(ratio){
-      if(mode){
-        slot=ratioSlot(g);
-        slot.key=mode+':'+Math.min(slot.max,number(island,'--ratio-width'));
-      }else slot.key='close';
-      ratioFrame(mode,slot,last?.key!==slot.key);
-      clock=ratioMotion;
-      if(!mode&&(!smooth()||!clock||clock.playState==='finished')){
-        retireRatio();slot.key='rest';clock=null;
-      }
+      slot=ratioSlot(g);content=tools;
+      width=Math.min(slot.max,number(island,'--ratio-width'));
+      height=full?44:mode==='menu'?36:31;
+    }else if(state==='menu'){
+      constrain(slot);width=box(menu).width;height=54;content=menu;
     }
-    const key=slot.key,bottom=!search&&peelBottom();
-    const centered=!search&&!current&&!folding;
-    const pivot=centered?.5:bottom?1:0;
-    if(last?.key!==key||last?.full!==g.full||last?.wide!==wide||last?.pivot!==pivot){
-      travel?.aux?.cancel();travel=null;
-      if(last&&smooth()&&key!=='rest'){
-        const aux=!clock||clock.playState==='finished'?island.animate([{},{}],{duration:360}):null;
-        const notice=g.full&&(current||folding)&&!search;
-        const fromDock=notice&&(!last.full||last.key==='rest');
-        travel={dx:notice?0:last.x-slot.x,
-          dy:(fromDock?y-2.5:last.y+(pivot-last.pivot)*last.height)-slot.y,
-          clock:aux||clock,aux,closing:folding||key==='close'};
-      }
+    // Normalize the expressive SVG stroke into the same surface's mask.
+    // Its quadratic control point moves 5t below the ends (sagitta 2.5t).
+    const smile=state==='rest'&&!full&&!island.hasAttribute('data-folding')?Number(mouth.dataset.smile)||0:0;
+    island.toggleAttribute('data-smile',smile>0);
+    if(smile>0){
+      const depth=5+2.5*smile;
+      if(wide)width*=depth/5;else height*=depth/5;
+      const transform=(wide?'translate(1 0) rotate(90) ':'')+
+        'scale('+(1/23)+' '+(1/depth)+') translate(-2.5 '+(smile-4.5)+')';
+      curvePath.setAttribute('transform',transform);
     }
-    const remaining=travel&&smooth()?1-progress(travel.clock,travel.closing):0;
-    const ax=slot.x+(travel?.dx||0)*remaining,ay=slot.y+(travel?.dy||0)*remaining;
-    if(slot.limit){
-      const max=Math.min(slot.max,slot.limit(ay));
-      island.toggleAttribute('data-narrow',max<96&&remaining>0);
-      constrain({max:max<96&&remaining>0?23:max});
-    }else island.removeAttribute('data-narrow');
-    island.style.transform='translate3d('+px(ax)+','+px(ay)+',0)';
-
-    const ink=box(search?capsule:shape);
-    const vertical=wide&&!mode?1:0;
-    if(last&&last.vertical!==vertical){
-      turn?.aux?.cancel();
-      const aux=smooth()&&clock?.playState!=='running'?island.animate([{},{}],{duration:360}):null;
-      turn=smooth()?{from:last.axis,clock:aux||clock,aux,closing:key==='close'}:null;
+    const axis=morph(g,state,slot,pivot,width,height,content);
+    const resting=state==='rest'&&!full&&!island.hasAttribute('data-morphing');
+    shape.style.opacity=resting?(owner&&!island.hasAttribute('data-muted')?getComputedStyle(mouth).opacity:'0'):'';
+    if(state!=='notice'){
+      delete island.dataset.peel;delete island.dataset.peelLeft;delete island.dataset.compact;
     }
-    const axis=turn&&smooth()?turn.from+(vertical-turn.from)*progress(turn.clock,turn.closing):vertical;
-    const length=!tools.hidden?ink.width:(wide?box(mouth).height:box(mouth).width)*23/28;
+    const length=!tools.hidden?box(shape).width:(wide?guide.height:guide.width)*23/28;
     const distance=Math.max(20,length/2+8);
     dot.style.transform='translate('+px((1-axis)*distance)+','+px(axis*distance)+')';
     dot.style.setProperty('--second-x',px(7*(1-axis)));
     dot.style.setProperty('--second-y',px(7*axis));
-    last={key,full:g.full,wide,pivot,entry:current,x:ax,y:ay,width:ink.width,height:ink.height,axis,vertical,
-      opacity:tools.hidden?'0':getComputedStyle(tools).opacity};
-    if(mode&&mode!=='drag')tools.inert=Number(last.opacity)===0;
-    if([clock,travel?.clock,turn?.clock].some(a=>a?.playState==='running')||
+    if(ratio&&mode!=='drag')tools.inert=Number(getComputedStyle(tools).opacity)===0;
+    if(motion?.playState==='running'||
         moving([bar,work,control,split,pad,editor,home,header,handle,stageNode])||
         mouth.getAnimations().some(a=>a.playState==='running'&&(!a.animationName||deck.length)))position();
   }
   actor.bindIsland(resolveIsland);
-  const rest={width:'23px',height:'5px',borderRadius:'999px'};
-  const outline=(width,height,radius)=>({width:width+'px',height:height+'px',borderRadius:radius});
-  function fold(initial,accepted){
+  function fold(accepted){
     const body=pill.querySelector('.pill-body');
     if(!body)return;
     // Keep the departing text inside the shrinking outline. The live button
@@ -585,13 +592,6 @@ function dynamicPill(actor){
       {duration:100,easing:'ease-out',fill:'both'});
     fade.finished.then(()=>ghost.remove(),()=>ghost.remove());
     island.toggleAttribute('data-folding',true);
-    const closing=morph=shape.animate(collapse(initial),{duration:260,fill:'both'});
-    closing.finished.then(()=>{
-      if(morph!==closing)return;
-      island.removeAttribute('data-folding');
-      closing.cancel();delete island.dataset.peel;delete island.dataset.peelLeft;position();
-      actor.patch({pill:false});
-    },()=>{});
   }
   function present(accepted=false){
     position();
@@ -602,29 +602,27 @@ function dynamicPill(actor){
     const next=highest(all);
     status.textContent=next?.text||'';
     if(next===current)return;
-    const old=measure().box(shape),previous=current;
-    const initial=outline(old.width,old.height,getComputedStyle(shape).borderRadius);
+    const previous=current;
     current=next;press=null;
     clearTimeout(timer);
-    shape.querySelector('.pill-body')?.remove();
+    shape.querySelector(':scope > .pill-body')?.remove();
     island.removeAttribute('data-folding');
     pill.querySelector('#resumeInput,#focusZoom,#secondaryHint')?.removeAttribute('id');
-    morph?.cancel();
     if(!next){
       if(!previous||!smooth()){
         delete island.dataset.peel;delete island.dataset.peelLeft;
       }
       const anchor=screen.matches(':fullscreen,.immersive')?dockGrip:split;
       if(document.activeElement===pill&&anchor.offsetHeight)anchor.focus({preventScroll:true});
-      if(previous&&!reducedMotion.matches&&!document.hidden)fold(initial,accepted);
-      contentMotion?.cancel();reveal?.cancel();fit?.cancel();
+      if(previous&&!reducedMotion.matches&&!document.hidden)fold(accepted);
+      contentMotion?.cancel();fit?.cancel();
       status.textContent='';
       pill.inert=pill.hidden=true;
       if(!island.hasAttribute('data-folding'))actor.patch({pill:false});
       delete island.dataset.kind;delete bar.dataset.pillMood;
       return;
     }
-    contentMotion?.cancel();reveal?.cancel();fit?.cancel();
+    contentMotion?.cancel();fit?.cancel();
     actor.patch({pill:true});
     island.dataset.kind=next.kind;
     if(!island.classList.contains('is-search'))constrain(statusSlot(measure()));
@@ -655,30 +653,6 @@ function dynamicPill(actor){
     else delete bar.dataset.pillMood;
     if(rich)actor.send({type:'notify_peel',value:-.75});
     if(!next.persistent)timer=setTimeout(dismiss,rich?5200:2750);
-    if(!reducedMotion.matches){
-      pill.style.opacity='0';
-      actor.queue(()=>{
-        if(current!==next||reducedMotion.matches)return;
-        const box=measure().box(mask),radius=getComputedStyle(pill).borderRadius;
-        pill.style.removeProperty('opacity');
-        // The same top edge and solid ink persist from the 23 × 5 resting bar
-        // through expansion, slight overshoot, interruption and return.
-        const frames=expand(initial,box.width,box.height,rich?'23px':radius,number(island,'--island-max'));
-        morph=shape.animate(frames,{duration:360});
-        // Fit both the icon and copy inside the growing surface throughout the
-        // reveal. Keep the full button hit area available on frame one.
-        fit=mask.animate(frames.map(({width,height,offset,easing,transform})=>({
-          transform:`${transform||'translate(0,0)'} scale(${Math.min(1,parseFloat(width)/box.width,parseFloat(height)/box.height)})`,
-          offset,easing
-        })),{duration:360});
-        const timing={duration:185,delay:76,fill:'backwards',easing:'cubic-bezier(.22,.6,.35,1)'};
-        contentMotion=pill.animate([{opacity:0},{opacity:1}],timing);
-        reveal=body.animate([
-          {transform:'scale(.94)',filter:'blur(4px)'},
-          {transform:'none',filter:'blur(0)'}
-        ],timing);
-      },true);
-    }
   }
   function updateHitArea(entry){
     const passive=entry.persistent===true&&!entry.onActivate;
@@ -712,7 +686,8 @@ function dynamicPill(actor){
     present();
   }
   screen.addEventListener('pointerdown',event=>{
-    if(current?.kind!=='host'||island.contains(event.target)||editor.contains(event.target)||!event.isPrimary)return;
+    if(!current||island.contains(event.target)||editor.contains(event.target)||!event.isPrimary)return;
+    if(current.kind!=='host'&&!screen.matches(':fullscreen,.immersive'))return;
     dismiss();
   },true);
   island.addEventListener('pillannounce',({detail})=>{
@@ -739,7 +714,7 @@ function dynamicPill(actor){
   });
   function accept(event){
     const entry=current;
-    for(const a of [reveal,fit])if(a?.playState==='running'||a?.playState==='paused')a.finish();
+    for(const a of [fit])if(a?.playState==='running'||a?.playState==='paused')a.finish();
     if(entry?.kind==='host')consume();
     entry?.onActivate?.(entry.kind==='host'?pill.querySelector('.pill-icon'):event);
     if(current===entry&&entry&&!entry.persistent){
@@ -752,7 +727,7 @@ function dynamicPill(actor){
   pill.onpointerdown=e=>{
     if(e.isPrimary&&e.button===0){
       if(composing())e.preventDefault();
-      for(const animation of [morph,contentMotion,reveal,fit]){
+      for(const animation of [motion,contentMotion,fit]){
         if(!animation||!['running','paused'].includes(animation.playState))continue;
         animation.updatePlaybackRate(3);
         animation.play();
@@ -787,9 +762,10 @@ function dynamicPill(actor){
     position();
     if(!reducedMotion.matches)return;
     for(const animation of island.getAnimations({subtree:true}))animation.cancel();
-    travel=turn=null;
+    travel=null;
+    if(menu.inert)menu.hidden=true;
     island.removeAttribute('data-folding');
-    shape.querySelector('.pill-body')?.remove();
+    shape.querySelector(':scope > .pill-body')?.remove();
     pill.style.removeProperty('opacity');
     if(!island.dataset.ratio)retireRatio();
     if(!current){
@@ -808,7 +784,7 @@ function dynamicPill(actor){
       'data-folding','data-pulling','data-dragging','data-activity','data-rail']});
   }
   changes.observe(island,{attributeFilter:['class','data-ratio']});
-  resize?.observe(pill);
+  resize?.observe(pill);resize?.observe(menu);
   for(const type of ['transitionrun','transitionend','transitioncancel','animationstart','animationend','animationcancel'])
     screen.addEventListener(type,e=>{if(references.includes(e.target))position()});
   addEventListener('resize',position);
@@ -816,7 +792,6 @@ function dynamicPill(actor){
   island.addEventListener('searchchange',position);
   island.addEventListener('searchchange',()=>{
     pill.inert=pill.hidden||island.classList.contains('is-search');
-    if(!island.classList.contains('is-search'))searchMotion?.cancel();
   });
   window.visualViewport?.addEventListener('resize',position);
   window.visualViewport?.addEventListener('scroll',position);
@@ -3399,10 +3374,15 @@ function seamEyes(actor,previewPending,reboundState){
       eyes.style.transition=opacity?'none':'';
     }
     const mouthOpacity=e.mouthOpacity==null?opacity:String(e.mouthOpacity);
-    if(mouth.parentNode.style.opacity!==mouthOpacity)mouth.parentNode.style.opacity=mouthOpacity;
+    if(mouth.parentNode.style.opacity!==mouthOpacity){
+      mouth.parentNode.style.opacity=mouthOpacity;
+      actor.positionIsland();
+    }
     if(value!==curve){
       curve=value;
       mouth.setAttribute('d',mouthCurve(curve));
+      mouth.parentNode.dataset.smile=curve;
+      actor.positionIsland();
     }
     const busy=mode!=='idle'&&mode!=='gaze';
     if(busy!==eyes.classList.contains('directed'))eyes.classList.toggle('directed',busy);

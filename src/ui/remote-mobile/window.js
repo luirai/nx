@@ -1781,7 +1781,12 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     ratioTools.inert=mode==='drag'||!island.dataset.ratio;
     ratioTools.hidden=false;
     ratioTools.classList.remove('tight');
+    const back=fullscreen()?controlButton('‹','back',()=>{
+      closeRatio();island.dispatchEvent(new Event('dockback'));
+    }):null;
+    back?.setAttribute('aria-label','返回全屏菜单');
     ratioTools.replaceChildren(...nodes);
+    if(back)ratioTools.prepend(back);
     island.dataset.ratio=mode;
     const max=parseFloat(island.style.getPropertyValue('--ratio-max'));
     if(mode==='menu'&&ratioTools.offsetWidth+16>max){
@@ -1794,6 +1799,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
         more.setAttribute('aria-label','下一组比例');
         function page(){
           ratioTools.replaceChildren(more);
+          if(back)ratioTools.prepend(back);
           if(star)ratioTools.append(star);
           for(let i=0;i<nodes.length;i++){
             const node=nodes[start];
@@ -1968,6 +1974,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
     if(full!==wasFull||full&&fullRatio.hidden)closeRatio();
     wasFull=full;
   }
+  island.addEventListener('ratioclose',closeRatio);
   fullRatio.onclick=()=>{
     if(!fullscreen()||!resizable())return;
     if(island.dataset.ratio)closeRatio();
@@ -1979,7 +1986,7 @@ export function windows(socket,command,note,requestWindows,reconnectControl,uplo
   blockRatio.observe(page,{attributeFilter:['class']});
   blockRatio.observe($('#kbdSheet'),{attributeFilter:['inert']});
   document.addEventListener('pointerdown',e=>{
-    if(ratioTools.contains(e.target)||arcs.includes(e.target)||fullRatio.contains(e.target))return;
+    if(island.contains(e.target)||arcs.includes(e.target))return;
     if(fullscreen()&&island.dataset.ratio&&resizeStage.contains(e.target))e.stopPropagation();
     if(resizePending)resizePending.show=false;
     closeRatio();

@@ -342,40 +342,34 @@ small { font-size: 12px; }
   }
 }
 @keyframes taskPulse { 50% { scale: 1.13 1.06; opacity: .68; } }
-#seamMouth path { fill: none; stroke: var(--bar-ink); stroke-width: 5; stroke-linecap: round; }
+/* The SVG supplies expression and stretch geometry only. */
+#seamMouth path { fill: none; stroke: white; stroke-width: 5; stroke-linecap: round; }
 
 .overlay-sheet > .sh-handle::before { content: none; }
 #island:not([data-owner]) :is(#seamMouth,.grip-unread),
 #island:is([data-muted],[data-kind],[data-folding],.is-search) :is(#seamMouth,.grip-unread),
 #island:has(#ratioTools:not([hidden])) #seamMouth { visibility: hidden; }
 #island {
-  position: absolute; z-index: 25; left: 0; top: 0; width: 23px; height: 5px;
-  translate: -50% -50%; pointer-events: none; isolation: isolate; overflow: visible;
-  --island-radius: 999px;
+  position: absolute; z-index: 25; left: 0; top: 0; width: max-content;
+  translate: -50% -50%; pointer-events: none; isolation: isolate;
+  --island-radius: 999px; --ink-height: 30px;
 }
-#island:is([data-kind],[data-folding],.is-search) {
-  translate: -50% 0; width: max-content; height: auto; --ink-height: 30px;
-}
-#island[data-kind=host] { --ink-height: 100%; }
-#island:is([data-kind],[data-folding],.is-search) #seamMouth { top: 2.5px; }
-#island[data-peel]:not([data-peel-left]) #seamMouth { top: auto; bottom: 2.5px; translate: -50% 50%; }
-#island[data-peel]:not([data-peel-left]) :is(#islandShape,.pill-mask) {
-  top: auto; bottom: 0; transform-origin: 50% 100%;
-}
-#island:is([data-kind],[data-folding]):not(.is-search),
-#island:is([data-kind],[data-folding]) :is(#islandShape,#dynamicPill,.pill-mask,.pill-body) {
-  max-width: var(--island-max,292px);
-}
-#island[data-kind="host"] { --island-radius: 22px; }
+#island:not([data-state]) { visibility: hidden; }
+#island[data-pivot=top] { translate: -50% 0; }
+#island[data-pivot=bottom] { translate: -50% -100%; }
+#island[data-kind=host] { --ink-height: 100%; --island-radius: 22px; }
+#island[data-kind] :is(#dynamicPill,.pill-mask,.pill-body) { max-width: var(--island-max,292px); }
 #islandShape {
-  position: absolute; inset: 0 auto auto 50%; translate: -50% 0;
-  width: 23px; height: 5px; transform-origin: 50% 0;
-  border-radius: var(--island-radius); z-index: -1;
+  position: relative; width: 23px; height: 5px; border-radius: 2.5px;
+  background: var(--bar-ink); overflow: hidden;
 }
-#island[data-kind] #islandShape { width: 100%; height: var(--ink-height); }
-#island:is([data-kind],[data-folding]) #islandShape {
-  background: var(--bar-ink); box-shadow: var(--island-shadow, none); overflow: hidden;
-}
+#island[data-smile] #islandShape { mask: url(#mouthMask); border-radius: 0 !important; }
+#island[data-state=notice] #islandShape { box-shadow: var(--island-shadow, none); }
+#island[data-state=search] #islandShape { box-shadow: 0 2px 10px #0003, inset 0 1px 0 #ffffff38; }
+/* Keep the outer 44px hit regions available across the seam. */
+#screen:not(:fullscreen,.immersive) #island[data-state=ratio]:not([data-morphing]) #islandShape { overflow: visible; }
+#island[data-pivot=bottom] #dynamicPill { top: auto; bottom: 0; }
+#island[data-pivot=bottom] .pill-mask { transform-origin: 50% 100%; }
 #island .pill-body {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   padding: 0 11px; width: 100%; min-width: 0; height: 100%; pointer-events: none;
@@ -389,6 +383,7 @@ small { font-size: 12px; }
 }
 #island .pill-body.rich { gap: 10px; padding: 5px 14px 5px 10px; justify-content: start; text-align: start; }
 #dynamicPill {
+  position: absolute; left: 50%; top: 0; translate: -50% 0;
   display: flex; justify-content: center; align-items: center; gap: 6px;
   width: max-content; min-width: min(96px,var(--island-max,292px));
   max-width: var(--island-max,292px); max-height: 62px; height: 44px; min-height: 44px;
@@ -621,44 +616,39 @@ small { font-size: 12px; }
 #screen:is(:fullscreen,.immersive) #plane { border-radius: 0; }
 #screen:is(:fullscreen,.immersive) #dynamicPill[data-passive] { pointer-events: auto; }
 #screen:is(:fullscreen,.immersive) #bar {
-  position: absolute; inset: max(0px,var(--safe-top)) auto auto 50%; translate: -50% 0;
-  z-index: 8; margin: 0; display: flex; justify-content: center; height: 32px;
-  max-width: calc(100% - 2 * max(var(--left),var(--right))); color: white;
+  position: absolute; top: max(0px,var(--safe-top));
+  left: calc((100% + var(--safe-start) - var(--safe-end)) / 2); translate: -50% 0;
+  z-index: 8; margin: 0; display: flex; width: 78px; height: 32px;
 }
 #screen:is(:fullscreen,.immersive) #dockGrip {
-  display: grid; place-items: center; width: 78px; height: 32px; padding: 0; background: transparent;
+  display: block; width: 78px; height: 32px; min-height: 0; padding: 0;
+  background: transparent; border: 0; box-shadow: none;
 }
-#dockGrip::before {
-  content: ""; width: 42px; height: 4px; border-radius: 4px; background: #ffffff9e;
-  box-shadow: 0 0 0 1px #0002,0 1px 5px #0006;
+#dockGrip::before { content: none; background: none; border: 0; box-shadow: none; }
+#screen:is(:fullscreen,.immersive) #island[data-state=rest] #islandShape {
+  background: #ffffffbd; box-shadow: 0 0 0 1px #0002,0 1px 5px #0005;
 }
-#screen:is(:fullscreen,.immersive) #bar[data-expanded] {
-  top: calc(var(--safe-top) + 8px); height: 54px; padding: 5px 7px; border-radius: 28px;
-  touch-action: pan-x; transform-origin: center top;
+#islandMenu {
+  position: absolute; top: 50%; left: 50%; translate: -50% -50%;
+  display: flex; align-items: center; height: 54px; width: max-content;
+  max-width: var(--island-max); padding: 5px 7px; color: white; touch-action: pan-x;
 }
-@media(prefers-reduced-motion:no-preference) {
-  #bar[data-expanded] { animation: open-dock 220ms var(--ease-standard); }
-}
-@keyframes open-dock { from { opacity: .2; transform: translateY(-6px) scale(.76); } }
-/* Keep the dock's hit box and layout stable until the ink has folded home. */
-#screen:is(:fullscreen,.immersive):has(#island[data-folding]) #dockGrip::before { opacity: 0; }
-#screen:is(:fullscreen,.immersive) #island[data-folding] { width: 23px; height: 5px; }
-#screen:is(:fullscreen,.immersive) #bar[data-expanded] #dockGrip,
-#screen:is(:fullscreen,.immersive):has(#island[data-kind]) #bar { visibility: hidden; position: absolute; }
-#bar[data-expanded] #fullApps {
+#islandMenu #fullApps {
   display: flex; min-width: 0; overflow-x: auto; scrollbar-width: none; padding-right: 5px;
   border-right: 1px solid #fff3; margin-right: 4px;
 }
-#bar[data-expanded] :is(.full-app,#floatKeys,#fullRatio:not([hidden]),#exitFull) {
-  display: grid; place-items: center; padding: 0; width: 43px; height: 43px; flex: none;
+#islandMenu :is(.full-app,#floatKeys,#extras,#fullRatio:not([hidden]),#exitFull) {
+  display: grid; place-items: center; padding: 0; width: 44px; height: 44px; flex: none;
   border-radius: 50%; color: white;
 }
-#bar[data-expanded] #exitFull { order: 2; }
-#screen:is(:fullscreen,.immersive) #bar[data-expanded],
-#screen:is(:fullscreen,.immersive) #island:has(#ratioTools:not([hidden])) #islandShape {
+#islandMenu .ico { width: 21px; height: 21px; }
+#islandMenu #exitFull { order: 2; }
+#screen:is(:fullscreen,.immersive) #island:is([data-state=menu],[data-state=ratio]) #islandShape {
   background: #101010dc; backdrop-filter: blur(18px) saturate(135%);
   box-shadow: 0 3px 18px #0004,inset 0 0 0 1px #ffffff26;
+  pointer-events: auto; touch-action: pan-x;
 }
+#ratioTools [data-action=back] { font: 28px/1 system-ui; padding-bottom: 4px; }
 #screen:is(:fullscreen,.immersive) #ratioTools { color: white; }
 .full-app[aria-pressed=true] { background: #ffffff38; }
 #fullApps .win-icon { width: 28px; height: 28px; filter: grayscale(1); }
@@ -1106,7 +1096,8 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
     top: var(--grip-center,50cqh); translate: 0 -50%; width: 24px; height: 68px;
   }
   #split { cursor: ew-resize; --bar-ink: #cfcfcf; }
-  #island:not([data-kind],[data-folding]) #seamMouth { rotate: 90deg; --bar-ink: #cfcfcf; }
+  #seamMouth { rotate: 90deg; }
+  #screen:not(:fullscreen,.immersive) #island[data-state=rest] #islandShape { background: #cfcfcf; }
   #dynamicPill[data-passive] { pointer-events: auto; }
   #trackpad { grid-area: 3/2; margin-left: 0; }
   .kbd-sheet { grid-area: 4/2; margin: 0; max-height: calc(100cqh - 32px); border-radius: 20px; }
@@ -1277,7 +1268,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #screen:not(:fullscreen,.immersive) #work:has(#kbdSheet:is(:not([inert]),[data-folding])) #splitControl,
 #screen:not(:fullscreen,.immersive):has(#kbdSheet:is(:not([inert]),[data-folding])) #seamMouth { visibility: hidden; }
 #work:has(#kbdSheet:not([inert])) #trackpad:not([data-edge-scroll]) .edge-wheel { opacity: .46; }
-#island[data-peel]:not(.is-search,[data-peel-left]) { translate: -50% -100%; transform-origin: 50% 100%; }
 #island[data-peel] #islandShape {
   box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--bar-label) 28%,transparent), 0 4px 16px #0003;
 }
@@ -1704,35 +1694,12 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 #filmstripTray.searching #choices { padding-top: 0; }
 
 #searchCapsule {
-  position: absolute;
-  left: 50%;
-  top: 0;
-  translate: -50% 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: var(--bar-length);
-  height: var(--bar-thickness);
-  padding: 0;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--bar-ink);
-  color: var(--bar-label);
-  opacity: 0;
-  pointer-events: none;
-  z-index: 26;
-  transform-origin: 50% 0;
-  box-shadow: 0 2px 10px #0003, inset 0 1px 0 rgb(255 255 255 / .22);
-  transition: opacity 140ms ease-out;
+  position: absolute; left: 50%; top: 50%; translate: -50% -50%;
+  display: flex; align-items: center; gap: 8px; width: var(--island-max);
+  height: var(--arc-size); padding-left: 14px; color: var(--bar-label);
+  opacity: 0; pointer-events: none;
 }
-#island.is-search #searchCapsule {
-  width: min(var(--island-max, 300px), 330px);
-  height: var(--arc-size);
-  padding: 0 0 0 14px;
-  opacity: 1;
-  pointer-events: auto;
-}
-#island.is-search #islandShape,
+#island.is-search #searchCapsule { opacity: 1; pointer-events: auto; }
 #island.is-search #dynamicPill {
   opacity: 0 !important;
   visibility: hidden !important;
@@ -2097,7 +2064,6 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 
 /* Anchor the capsule to the upper end of the seam. */
 #island[data-peel-left] {
-  translate: -50% 0;
   transform-origin: 50% 0;
 }
 #island[data-peel-left] #islandShape {
@@ -2216,7 +2182,7 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
   }
 }
 
-#island[data-kind="host"]:has(#dynamicPill[data-deck]) #islandShape {
+#screen:not(:fullscreen,.immersive) #island[data-kind="host"]:has(#dynamicPill[data-deck]) #islandShape {
   box-shadow:0 6px 0 -2px color-mix(in srgb,var(--bar-label) 30%,transparent),0 12px 0 -5px color-mix(in srgb,var(--bar-label) 18%,transparent);
 }
 
@@ -2252,20 +2218,13 @@ number-flow { font-variant-numeric: tabular-nums; line-height: 1.2; }
 }
 
 #screen:has(#island[data-ratio]) #bar #fullscreenEnter { opacity:0; pointer-events:none; }
-#island[data-ratio]:not([data-kind],[data-folding],.is-search) {
-  width:min(var(--ratio-width),var(--ratio-max));height:31px;
-}
-#island[data-ratio=menu]:not([data-kind],[data-folding],.is-search) {height:36px}
-#island:not([data-kind],[data-folding],.is-search):has(#ratioTools:not([hidden])) #islandShape {
-  background:var(--bar-ink);width:100%;height:100%;
-}
 #ratioTools {
   position:absolute;top:50%;left:50%;translate:-50% -50%;width:max-content;
   display:flex;align-items:center;justify-content:center;white-space:nowrap;
   font:600 14px/18px Consolas,monospace;font-variant-numeric:tabular-nums;
   color:var(--bar-label);opacity:0;min-width:0;
 }
-#island[data-ratio] #ratioTools {opacity:1}
+#island[data-state=ratio][data-ratio] #ratioTools {opacity:1}
 #island:is([data-ratio=menu],[data-ratio=quick]) #ratioTools:not([inert]) button {pointer-events:auto}
 #ratioTools button {color:inherit;font:inherit;padding:0;background:none;height:44px;min-width:44px}
 #ratioTools [data-action=save] {font:19px system-ui;position:relative;margin-left:4px}

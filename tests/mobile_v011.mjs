@@ -74,11 +74,12 @@ test('all top controls share one arc slot and the wide fullscreen action',()=>{
 });
 
 test('search lives in the island and never competes with a notification',()=>{
-  const island=html.slice(html.indexOf('<div id="island">'),html.indexOf('</div>',html.indexOf('<div id="islandShape"')));
+  const island=html.slice(html.indexOf('<div id="island">'),html.indexOf('<button id="dynamicPill"'));
   assert.ok(island.includes('id="searchCapsule"')&&island.includes('id="windowSearch"'),island);
   assert.equal(html.match(/id="windowSearch"/g)?.length,1);
   assert.match(css,/#island\.is-search #searchCapsule \{/);
-  assert.match(css,/#island\.is-search #islandShape,\s*#island\.is-search #dynamicPill \{/);
+  assert.ok(island.indexOf('id="islandShape"')<island.indexOf('id="searchCapsule"'));
+  assert.doesNotMatch(css,/#island\.is-search #islandShape,/);
   assert.match(surface,/island\.classList\.toggle\('is-search',open\)/);
   assert.match(surface,/island\.addEventListener\('searchchange',position\)/);
   assert.ok(!surface.includes('searchPanel.inert'));

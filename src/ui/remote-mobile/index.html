@@ -337,12 +337,7 @@
         <div id="seamEyes" aria-hidden="true">
           <div class="seam-eyes-gaze"><div class="seam-eyes-expression"><div class="seam-eyes-lids"><span></span><span></span></div></div></div>
         </div>
-        <button id="dockGrip" aria-label="切换应用与全屏工具" aria-expanded="false" aria-controls="fullApps"></button>
-        <div id="fullApps" aria-label="切换窗口"></div>
-        <button id="fullRatio" hidden aria-controls="ratioTools" aria-label="窗口比例" title="窗口比例"><svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 11V8h4m4 8h4v-3"/></svg></button>
-        <button id="exitFull" aria-label="退出全屏"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6"/></svg></button>
-        <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
-        <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
+        <button id="dockGrip" aria-label="切换应用与全屏工具" aria-expanded="false" aria-controls="islandMenu"></button>
         <button class="icon-button seam-tool" type="button" id="seamFiles" data-open="filesSheet" aria-controls="filesSheet" aria-expanded="false" aria-label="附件"><i data-icon="fileAdd"></i></button>
         <button class="icon-button seam-tool" type="button" id="seamKeys" aria-controls="quickBar" aria-expanded="false" aria-label="快捷键"><i data-icon="shortcuts"></i></button>
         <button class="icon-button seam-tool" type="button" id="fullscreenEnter" aria-label="全屏"><i data-icon="full"></i></button>
@@ -550,16 +545,25 @@
   <input id="fileInput" type="file" multiple hidden>
   <div id="homeGrip" aria-hidden="true"></div>
   <div id="island">
-    <svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true"><path d="M5 7 Q14 7 23 7"/></svg>
+    <svg id="seamMouth" viewBox="0 0 28 14" aria-hidden="true">
+      <mask id="mouthMask" maskContentUnits="objectBoundingBox"><path d="M5 7 Q14 7 23 7"/></mask>
+    </svg>
     <span class="grip-unread" aria-hidden="true" data-count="0"></span>
-    <div id="searchCapsule" inert aria-hidden="true">
-      <i data-icon="search"></i>
-      <input id="windowSearch" type="text" role="searchbox" inputmode="search" enterkeyhint="search" autocomplete="off" aria-label="搜索窗口" placeholder="搜窗口…">
-      <button id="searchClose" type="button" aria-label="关闭搜索"><i data-icon="close"></i></button>
+    <div id="islandShape">
+      <nav id="islandMenu" aria-label="全屏工具" inert hidden>
+        <div id="fullApps" aria-label="切换窗口"></div>
+        <button id="fullRatio" hidden aria-controls="ratioTools" aria-label="窗口比例" title="窗口比例"><svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 11V8h4m4 8h4v-3"/></svg></button>
+        <button id="exitFull" aria-label="退出全屏"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6"/></svg></button>
+        <button class="icon-button" id="extras" data-open="actionsSheet" aria-label="更多操作" aria-controls="actionsSheet" aria-expanded="false"><i data-icon="more"></i></button>
+        <button class="icon-button" id="floatKeys" aria-label="键盘" aria-controls="kbdSheet" aria-expanded="false"><i data-icon="keyboard"></i></button>
+      </nav>
+      <div id="ratioTools" inert hidden></div>
+      <div id="searchCapsule" inert aria-hidden="true">
+        <i data-icon="search"></i>
+        <input id="windowSearch" type="text" role="searchbox" inputmode="search" enterkeyhint="search" autocomplete="off" aria-label="搜索窗口" placeholder="搜窗口…">
+        <button id="searchClose" type="button" aria-label="关闭搜索"><i data-icon="close"></i></button>
+      </div>
     </div>
-    <div id="islandShape" aria-hidden="true">
-    </div>
-    <div id="ratioTools" inert hidden></div>
     <button id="dynamicPill" type="button" hidden></button>
     <span id="pillStatus" class="sr-only" role="status"></span>
   </div>

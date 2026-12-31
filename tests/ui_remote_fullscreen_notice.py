@@ -47,14 +47,14 @@ def check_notice(page, screenshot=None):
         points = frames['samples']
         assert frames['reads']==0 and abs(x-422)<1 and 0<y<32, frames
         assert all(abs(cx-x)<1 and 0<cy<40 for cx,cy in points), frames
-        assert abs(points[0 if opening else -2][1]-y)<1, frames
+        assert abs(points[0 if opening else -2][1]-12.5)<1, frames
         if opening:
             assert page.locator('#dynamicPill .pill-label').evaluate(
                 'el=>el.clientWidth>=el.scrollWidth && el.clientWidth>90')
             if screenshot:
                 page.screenshot(path=screenshot)
         else:
-            assert abs(points[-1][1]-y)<1, frames
+            assert abs(points[-1][1]-12.5)<1, frames
 
 
 if __name__ == '__main__':

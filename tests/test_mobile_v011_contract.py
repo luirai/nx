@@ -102,7 +102,8 @@ class MobileV011Contracts(unittest.TestCase):
         self.assertIn('id="windowSearch"', island)
         self.assertEqual(html.count('id="windowSearch"'), 1)
         self.assertIn('#island.is-search #searchCapsule', css)
-        self.assertIn('#island.is-search #islandShape,\n#island.is-search #dynamicPill', css)
+        self.assertLess(island.index('id="islandShape"'), island.index('id="searchCapsule"'))
+        self.assertNotIn('#island.is-search #islandShape,', css)
         self.assertIn('island.classList.toggle(\'is-search\',open)', read('src/ui/remote-mobile/surface.js'))
         self.assertIn("island.addEventListener('searchchange',position)", read('src/ui/remote-mobile/surface.js'))
 

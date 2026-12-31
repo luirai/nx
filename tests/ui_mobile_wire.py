@@ -315,9 +315,9 @@ def connection_and_dock(browser,theme):
             getComputedStyle(jumpBack,'::after').width==='1px'""")
         p.locator('#fullscreenEnter').tap()
         p.locator('#dockGrip').tap()
-        p.wait_for_selector('#bar[data-expanded]')
+        p.wait_for_selector('#island[data-state=menu]:not([data-morphing])')
         glass="e=>[getComputedStyle(e).backgroundColor,getComputedStyle(e).backdropFilter]"
-        menu=p.locator('#bar').evaluate(glass)
+        menu=p.locator('#islandShape').evaluate(glass)
         p.locator('#fullRatio').tap()
         p.wait_for_selector('#island[data-ratio=menu]')
         assert menu==p.locator('#islandShape').evaluate(glass) and 'blur(' in menu[1]
