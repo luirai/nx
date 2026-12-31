@@ -152,7 +152,17 @@ def history(browser):
         page.wait_for_timeout(2600)
         shot(page,'08-attachments-history.png')
         assert page.locator('#transferList .file-entry > span').last.evaluate(
-            "n=>n.textContent.includes('…')&&n.textContent.endsWith('.pdf')&&getComputedStyle(n).webkitLineClamp==='2'")
+            """n=>{
+              const range=document.createRange();range.selectNodeContents(n);
+              const lines=[...range.getClientRects()].filter(r=>r.width>0);
+              return n.textContent==='项目进展与下阶段工作计划汇总报告（内部讨论修订版）2026年12月29日.pdf'
+                &&!n.textContent.includes('…')&&n.textContent.endsWith('.pdf')
+                &&getComputedStyle(n).webkitLineClamp==='2'
+                &&lines.length>=2&&lines[0].width>=n.clientWidth*.9;
+            }""")
+        assert page.locator('#transferList .thumb:visible').evaluate_all(
+            "a=>a.length===3&&a.every(e=>e.clientWidth===40&&e.clientHeight===40"
+            "&&getComputedStyle(e).borderRadius==='10px')")
         page.locator('#transferList button[aria-label^="删除"]').first.tap()
         expect(page.locator('#transferList .file-entry')).to_have_count(2)
         assert not errors,errors

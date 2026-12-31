@@ -7,7 +7,7 @@ const root=new URL('../src/ui/remote-mobile/',import.meta.url);
 const read=name=>readFileSync(new URL(name,root),'utf8').replaceAll('\r\n','\n');
 const css=read('mobile.css'),surface=read('surface.js'),viewport=read('viewport.js');
 const html=read('index.html'),hand=read('hand-rig.js');
-const night=read('ambience-night.js'),mobileWindow=read('window.js');
+const night=read('ambience-night.js'),mobileWindow=read('window.js'),keyboard=read('keyboard.js');
 
 test('desktop pause and stop guard live devices, including a connection after polling',async()=>{
   for(const action of ['toggle','stop']){
@@ -291,4 +291,12 @@ test('landing queries choose the nearest upward rim across both windows',()=>{
   assert.ok(Math.abs(result.seam.dist-14)<1e-9);
   assert.ok(result.seam.ny < -0.99);
   assert.equal(result.side,null);
+});
+
+test('buffer marks keep the ambience behind them and history names wrap before the two-line clamp',()=>{
+  assert.ok(css.includes('#stage:has(#hint:not([hidden])) {background:transparent}'));
+  assert.ok(!css.includes('.file-entry:has(button[aria-label^="删除"]) .thumb'));
+  assert.ok(css.includes('width: 40px; height: 40px; aspect-ratio: 1;'));
+  assert.ok(keyboard.includes('name.textContent=item.name;'));
+  assert.ok(!keyboard.includes('item.name.length>35'));
 });

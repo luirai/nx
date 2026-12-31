@@ -297,11 +297,11 @@ def gallery(browser, folder, theme):
         page.locator('#files').tap()
         page.wait_for_timeout(500)
         expect(page.locator('#transferList .cancel-upload')).to_have_count(2)
-        # Completed rows use the compact delete action. Only active transfers
-        # retain a visible thumbnail and progress ring.
+        # Completed rows keep the compact delete action and reuse the same
+        # preview thumbnail as active transfers.
         completed=page.locator('#transferList .file-entry:has(button[aria-label^="删除"]) .thumb')
-        assert completed.evaluate_all("a=>a.length===2&&a.every(e=>getComputedStyle(e).display==='none')")
-        assert page.locator('#transferList .thumb:visible').evaluate_all("""a=>a.length===2&&a.every(e=>
+        assert completed.evaluate_all("a=>a.length===2&&a.every(e=>getComputedStyle(e).display!=='none')")
+        assert page.locator('#transferList .thumb:visible').evaluate_all("""a=>a.length===4&&a.every(e=>
           e.clientWidth===40&&e.clientHeight===40&&getComputedStyle(e).borderRadius==='10px'&&
           (e.firstChild.tagName!=='CANVAS'||getComputedStyle(e.firstChild).objectFit==='cover'))""")
         assert page.evaluate("""async build=>{

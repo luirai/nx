@@ -82,7 +82,7 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
         }
         const name=document.createElement('span');
         name.title=item.name;
-        name.textContent=item.name.length>35?item.name.slice(0,19)+'…'+item.name.slice(-15):item.name;
+        name.textContent=item.name;
         if(parent===history)row.append(thumb,name);
         else{
           if(item.preview)name.className='sr-only';

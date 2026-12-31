@@ -8,6 +8,27 @@ def notice(page):
     page.wait_for_timeout(480)
 
 
+def buffering(browser):
+    context, page, errors = setup(browser, 'dark', reduced_motion='no-preference')
+    try:
+        page.locator('#screen.landing #choices [data-target=editor]').tap()
+        page.wait_for_function('()=>!!window.hello')
+        page.locator('#stage').evaluate("stage=>stage.setAttribute('data-magnified','')")
+        page.wait_for_function("()=>!hint.hidden&&!seamScenery.hidden&&seamScenery.width>0")
+        assert page.evaluate("""()=>{
+          const s=getComputedStyle(document.querySelector('#stage')), h=getComputedStyle(hint);
+          return s.backgroundColor==='rgba(0, 0, 0, 0)'&&h.display!=='none'&&
+            h.visibility==='visible'&&h.opacity==='1'&&h.color==='rgb(255, 255, 255)';
+        }""")
+        page.evaluate("async()=>feed(await records({id:1}))")
+        page.wait_for_function("()=>hint.hidden")
+        page.locator('#stage').evaluate("stage=>stage.setAttribute('data-magnified','')")
+        assert page.evaluate("()=>getComputedStyle(document.querySelector('#stage')).backgroundColor==='rgb(10, 10, 10)'")
+        assert not errors, errors
+    finally:
+        context.close()
+
+
 def run(browser):
     context, page, errors = setup(browser, 'light', reduced_motion='no-preference')
     try:
@@ -206,6 +227,7 @@ def desktop(browser):
 
 if __name__ == '__main__':
     with browser_session(CHROME) as browser:
+        buffering(browser)
         run(browser)
         desktop(browser)
         delayed_switch(browser)
