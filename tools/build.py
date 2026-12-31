@@ -16,32 +16,28 @@ BUILD_ROOT = Path(os.environ.get('NX_BUILD_ROOT', ROOT / '_wip' / 'build')).reso
 RESOURCES = BUILD_ROOT / 'resources'
 sys.path.insert(0, str(ROOT / 'tools' / 'build_assets'))
 sys.path.insert(0, str(ROOT / 'tools'))
-from design import PANEL_CONFIG as CONFIG
 from version import APP_VERSION
 from desktop_version import DESKTOP_VERSION
-from account_meta import ALIAS_LIMIT
 from screen_catalog import CASES
 
-STYLES = ('tokens.css', 'common.css', 'feedback.css', 'material.css', 'remote.css')
-SCRIPTS = ('material.js', 'usage.js', 'agent-marks.js', 'components.js', 'runtime.js', 'remote-mobile/notifications.js', 'preferences.js', 'feedback.js', 'views/accounts.js', 'views/resume.js', 'views/usage.js', 'views/settings.js', 'views/editors.js', 'views/onboarding.js', 'views/data-transfer.js', 'views/remote.js', 'motion.js', 'range-motion.js', 'local-motion.js', 'disclosure.js', 'vault.js', 'binding.js', 'app.js')
-
-
-SETTINGS = ROOT/'rust/crates/nx-vault/src/settings.rs'
+PANEL = ROOT/'tools/build_assets/panel.json'
+ASSETS = json.loads(PANEL.read_text(encoding='utf-8'))
+CONFIG = ASSETS['config']
+SETTINGS = ROOT/'rust/crates/nx-vault/src/settings.json'
 
 
 def panel_schema():
-    raw = SETTINGS.read_text(encoding='utf-8').split('const PANEL_SCHEMA: &str = r#"', 1)[1]
-    return json.loads(raw.split('"#;', 1)[0])
+    return json.loads(SETTINGS.read_text(encoding='utf-8'))
 
 
 def ui_source_digest():
     """One fingerprint for capture and gallery, including injected native policy."""
     # Path ordering folds case on Windows but not on Linux (jsQR.js vs jsQR.LICENSE).
     sources = sorted((ROOT / 'src/ui').rglob('*'), key=lambda path: path.parts) + [
-        SETTINGS, ROOT/'tools/screen_catalog.py', ROOT/'tools/build_assets/design.py',
-        ROOT/'tools/build_assets/version.py', ROOT/'tools/build_assets/account_meta.py',
+        SETTINGS, ROOT/'tools/screen_catalog.py', PANEL,
+        ROOT/'tools/build_assets/version.py',
         ROOT/'src/assets/nx-mark.svg', ROOT/'tools/build.py']
-    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest', '.rs'}
+    text_extensions = {'.css', '.html', '.js', '.license', '.py', '.svg', '.webmanifest', '.json'}
     digest = hashlib.sha256()
     for path in sources:
         if not path.is_file():
@@ -54,11 +50,11 @@ def ui_source_digest():
 
 
 def panel(*, demo=False, proposal=None):
-    cfg = {**CONFIG, 'settings':panel_schema(), 'demo': demo, 'version': DESKTOP_VERSION if demo else APP_VERSION, 'limits': {'alias': ALIAS_LIMIT}}
+    cfg = {**CONFIG, 'settings':panel_schema(), 'demo': demo, 'version': DESKTOP_VERSION if demo else APP_VERSION, 'limits': {'alias': ASSETS['alias_limit']}}
     width,height=CONFIG['sizes']['home']
     if proposal: raise ValueError('Only the maintained product layout is supported')
-    css = f':root{{--panel-width:{width}px;--panel-height:{height}px;--list-page-size:{CONFIG["list_page_size"]};}}\n'+ '\n'.join((UI / name).read_text(encoding='utf-8') for name in STYLES)
-    files = (['demo-qr-images.js', 'demo-authenticator.js', 'demo.js', 'data-preview.js'] if demo else []) + list(SCRIPTS) + (['preview.js'] if demo else [])
+    css = f':root{{--panel-width:{width}px;--panel-height:{height}px;--list-page-size:{CONFIG["list_page_size"]};}}\n'+ '\n'.join((UI / name).read_text(encoding='utf-8') for name in ASSETS['styles'])
+    files = (['demo-qr-images.js', 'demo-authenticator.js', 'demo.js', 'data-preview.js'] if demo else []) + ASSETS['scripts'] + (['preview.js'] if demo else [])
     js = '\n'.join((UI / f).read_text(encoding='utf-8') for f in files)
     if not demo and ('@example.com' in js or 'function seed(' in js):
         raise RuntimeError('demonstration data leaked into production panel')

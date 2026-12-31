@@ -9,19 +9,7 @@ use std::path::Path;
 
 // Also embedded in NX_CONFIG by the native and offline panel builders.
 // Only the preferences object is writable through set_preferences.
-const PANEL_SCHEMA: &str = r#"{
-  "preferences": {
-    "appearance":"system", "window_material":"glass", "autostart":false,
-    "auto_relay":false, "balance_quota":true, "early_anchor":false,
-    "prefer_plus_over_pro":true, "pro_reserve_percent":80, "balance_gap_percent":5,
-    "task_continuation":true, "resume_message":"继续", "notify_low":false,
-    "notify_reset_expiry":true, "notify_credential":true, "query_timeout":45
-  },
-  "restricted":{"auto_relay_excluded":[], "early_anchor_accounts":[], "resume_source_thread_id":""},
-  "choices":{"appearance":["system","light","dark"], "window_material":["glass","solid"]},
-  "ranges":{"pro_reserve_percent":[0,95],"balance_gap_percent":[1,50]},
-  "timeout_min":5, "timeout_max":180, "message_max":200
-}"#;
+const PANEL_SCHEMA: &str = include_str!("settings.json");
 pub fn panel_schema() -> &'static Json {
     static SCHEMA: std::sync::LazyLock<Json> =
         std::sync::LazyLock::new(|| Json::parse(PANEL_SCHEMA).unwrap());

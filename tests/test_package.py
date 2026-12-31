@@ -128,7 +128,7 @@ class PackageTests(unittest.TestCase):
                 for source in (ROOT/'rust/crates').rglob('*'):
                     if source.is_file() and source.suffix in {'.rs','.toml','.js'}:
                         self.assertIn(source.relative_to(ROOT).as_posix(),names)
-                for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','tools/build_assets/design.py',
+                for name in ('build.cmd','LICENSE','README.en.md','src/assets/nx.ico','tools/build_assets/panel.json', 'tools/build_assets/mobile.json', 'rust/crates/nx-vault/src/settings.json',
                              'tools/build_assets/remote_assets.py','src/ui/runtime.js',
                              'src/ui/views/settings.js','tests/runtime_checks.cjs',
                              'version.json','contracts/routes.json','tests/fixtures/remote_cut2_vectors.json',

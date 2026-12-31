@@ -21,11 +21,11 @@ from remote_assets import FILES, source_digest
 
 UI = ROOT / 'src/ui'
 REMOTE = UI / 'remote-mobile'
-ASSETS = ROOT / 'tools/build_assets/remote_assets.py'
+ASSETS = ROOT / 'tools/build_assets/mobile.json'
 RELAY = ROOT / 'tools/nx-relay/server.mjs'
 HEX = rb'[0-9a-f]{64}'
 PINS = (
-    (ASSETS, rb"SOURCE_SHA256\s*=\s*'", rb"'"),
+    (ASSETS, rb'"source_sha256"\s*:\s*"', rb'"'),
     (RELAY, rb"source\.digest\('hex'\)\s*===\s*'", rb"'"),
 )
 

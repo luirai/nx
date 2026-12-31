@@ -1,0 +1,29 @@
+{
+  "files": [
+    "index.html",
+    "tokens.css",
+    "mobile.css",
+    "app.js",
+    "relay.js",
+    "control.js",
+    "window.js",
+    "media.js",
+    "rtc.js",
+    "viewport.js",
+    "surface.js",
+    "ambience-night.js",
+    "hand-rig.js",
+    "keyboard.js",
+    "icons.js",
+    "shortcuts.js",
+    "files.js",
+    "notifications.js",
+    "vendor.js",
+    "manifest.webmanifest",
+    "nx-icon-32.png",
+    "nx-icon-180.png",
+    "nx-icon-192.png",
+    "nx-icon-512.png"
+  ],
+  "source_sha256": "cefee86ae41cd3aac248b771dfb1b0e6b02acf9c218e4e96621b4ab3727ac5e2"
+}

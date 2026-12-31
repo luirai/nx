@@ -41,7 +41,7 @@ class MobileAssetTests(unittest.TestCase):
         pins = tuple((root / path.name, prefix, suffix) for path, prefix, suffix in sync.PINS)
         paths = [path for path, _, _ in pins]
         original = (
-            b"SOURCE_SHA256 = '" + b'a' * 64 + b"'",
+            b'"source_sha256": "' + b'a' * 64 + b'"',
             b"source.digest('hex') === '" + b'a' * 64 + b"'",
         )
         for path, content in zip(paths, original):
@@ -62,7 +62,7 @@ class MobileAssetTests(unittest.TestCase):
         write_bytes = Path.write_bytes
 
         def partial_write(path, data):
-            if path.name.startswith('.remote_assets.py.'):
+            if path.name.startswith('.mobile.json.'):
                 write_bytes(path, data[:10])
                 raise OSError('injected partial write')
             return write_bytes(path, data)

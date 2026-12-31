@@ -1,10 +1,7 @@
 //! Build-time asset generation for the native desktop shell.
 //!
-//! The official desktop styles/scripts are read from `tools/build.py` in order
-//! and concatenated into one production HTML document. The mobile asset list
-//! comes from `tools/build_assets/remote_assets.py`; each file is embedded with its raw
-//! SHA-256 digest and the reviewed LF-normalized source pin is verified. Any
-//! missing or unsafe asset fails the build.
+//! Desktop and mobile inputs live in tools/build_assets/*.json.
+//! Verify the reviewed LF-normalized mobile pin before embedding assets.
 
 use nx_vault::json::Json;
 use std::env;
@@ -44,188 +41,14 @@ fn read_bytes(path: &Path, what: &str) -> Vec<u8> {
     })
 }
 
-fn parse_python_tuple(source: &str, name: &str, source_path: &Path) -> Vec<String> {
-    let needle = format!("{name} = (");
-    let start = source.find(&needle).unwrap_or_else(|| {
-        fail(format!(
-            "{name} tuple not found in {}",
-            source_path.display()
-        ))
-    }) + needle.len();
-    let end = source[start..].find(')').unwrap_or_else(|| {
-        fail(format!(
-            "unterminated {name} tuple in {}",
-            source_path.display()
-        ))
-    }) + start;
-    let body = &source[start..end];
-    let mut values = Vec::new();
-    let mut chars = body.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '\'' || character == '"' {
-            let quote = character;
-            let mut value = String::new();
-            loop {
-                match chars.next() {
-                    Some(next) if next == quote => break,
-                    Some(next) => value.push(next),
-                    None => fail(format!(
-                        "unterminated string in {name} tuple in {}",
-                        source_path.display()
-                    )),
-                }
-            }
-            values.push(value);
-        }
-    }
-    if values.is_empty() {
-        fail(format!(
-            "{name} tuple is empty in {}",
-            source_path.display()
-        ));
-    }
-    values
-}
-
-fn parse_string_constant(source: &str, name: &str, source_path: &Path) -> String {
-    let needle = format!("{name} =");
-    let start = source.find(&needle).unwrap_or_else(|| {
-        fail(format!(
-            "{name} constant not found in {}",
-            source_path.display()
-        ))
-    }) + needle.len();
-    let rest = source[start..].trim_start();
-    let mut chars = rest.chars();
-    let quote = match chars.next() {
-        Some('\'') => '\'',
-        Some('"') => '"',
-        _ => fail(format!(
-            "{name} in {} is not a quoted string",
-            source_path.display()
-        )),
-    };
-    let mut value = String::new();
-    for character in chars {
-        if character == quote {
-            return value;
-        }
-        value.push(character);
-    }
-    fail(format!(
-        "unterminated {name} constant in {}",
-        source_path.display()
-    ))
-}
-
-fn parse_int_constant(source: &str, name: &str, source_path: &Path) -> i64 {
-    let needle = format!("{name} =");
-    let start = source.find(&needle).unwrap_or_else(|| {
-        fail(format!(
-            "{name} constant not found in {}",
-            source_path.display()
-        ))
-    }) + needle.len();
-    let digits: String = source[start..]
-        .trim_start()
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().unwrap_or_else(|_| {
-        fail(format!(
-            "{name} in {} is not an integer",
-            source_path.display()
-        ))
-    })
-}
-
-fn parse_py_string_field(source: &str, key: &str, source_path: &Path) -> String {
-    let needle = format!("'{key}':");
-    let start = source.find(&needle).unwrap_or_else(|| {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' not found in {}",
-            source_path.display()
-        ))
-    }) + needle.len();
-    let rest = source[start..].trim_start();
-    let mut chars = rest.chars();
-    let quote = chars
-        .next()
-        .filter(|character| *character == '\'' || *character == '"')
-        .unwrap_or_else(|| {
-            fail(format!(
-                "PANEL_CONFIG field '{key}' in {} is not a string",
-                source_path.display()
-            ))
-        });
-    let mut value = String::new();
-    for character in chars {
-        if character == quote {
-            return value;
-        }
-        value.push(character);
-    }
-    fail(format!(
-        "unterminated PANEL_CONFIG field '{key}' in {}",
-        source_path.display()
-    ))
-}
-
-fn parse_py_int_field(source: &str, key: &str, source_path: &Path) -> i64 {
-    let needle = format!("'{key}':");
-    let start = source.find(&needle).unwrap_or_else(|| {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' not found in {}",
-            source_path.display()
-        ))
-    }) + needle.len();
-    let digits: String = source[start..]
-        .trim_start()
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().unwrap_or_else(|_| {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' in {} is not an integer",
-            source_path.display()
-        ))
-    })
-}
-
-fn parse_py_pair_field(source: &str, key: &str, source_path: &Path) -> (i64, i64) {
-    let needle = format!("'{key}': [");
-    let start = source.find(&needle).unwrap_or_else(|| {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' not found in {}",
-            source_path.display()
-        ))
-    }) + needle.len();
-    let end = source[start..].find(']').unwrap_or_else(|| {
-        fail(format!(
-            "unterminated PANEL_CONFIG field '{key}' in {}",
-            source_path.display()
-        ))
-    }) + start;
-    let parts: Vec<&str> = source[start..end].split(',').map(str::trim).collect();
-    if parts.len() != 2 {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' in {} is not a pair",
-            source_path.display()
-        ));
-    }
-    let first = parts[0].parse::<i64>().unwrap_or_else(|_| {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' in {} has an invalid width",
-            source_path.display()
-        ))
-    });
-    let second = parts[1].parse::<i64>().unwrap_or_else(|_| {
-        fail(format!(
-            "PANEL_CONFIG field '{key}' in {} has an invalid height",
-            source_path.display()
-        ))
-    });
-    (first, second)
+fn files(data: &Json, key: &str) -> Vec<String> {
+    data.get(key)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap().to_owned())
+        .collect()
 }
 
 fn safe_relative(name: &str) -> bool {
@@ -392,19 +215,8 @@ fn main() {
     let root = manifest_dir.join("../../..");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let ui_dir = root.join("src/ui");
-    let build_py = root.join("tools/build.py");
-    let remote_assets_py = root.join("tools/build_assets/remote_assets.py");
-    let design_py = root.join("tools/build_assets/design.py");
-    let account_meta_py = root.join("tools/build_assets/account_meta.py");
-
-    for path in [&build_py, &remote_assets_py, &design_py, &account_meta_py] {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
-
-    let build_source = read_text(&build_py, "build script");
-    let remote_source = read_text(&remote_assets_py, "mobile asset manifest");
-    let design_source = read_text(&design_py, "panel design");
-    let account_meta_source = read_text(&account_meta_py, "account metadata");
+    let panel = Json::parse(include_str!("../../../tools/build_assets/panel.json")).unwrap();
+    let mobile = Json::parse(include_str!("../../../tools/build_assets/mobile.json")).unwrap();
 
     println!("cargo:rerun-if-env-changed=NX_BRIDGE");
     println!("cargo:rerun-if-env-changed=NX_UPDATE_TRUST");
@@ -416,13 +228,12 @@ fn main() {
     println!("cargo:rustc-env=NX_RELEASE_EPOCH={epoch}");
     println!("cargo:rustc-env=NX_BUILD_NUMBER={build}");
     desktop_resources(&root, &out_dir, &version, epoch, build);
-    let alias_limit = parse_int_constant(&account_meta_source, "ALIAS_LIMIT", &account_meta_py);
 
-    let styles: Vec<String> = parse_python_tuple(&build_source, "STYLES", &build_py)
+    let styles: Vec<String> = files(&panel, "styles")
         .into_iter()
         .filter(|name| !DEMO_ASSETS.contains(&name.as_str()))
         .collect();
-    let scripts: Vec<String> = parse_python_tuple(&build_source, "SCRIPTS", &build_py)
+    let scripts: Vec<String> = files(&panel, "scripts")
         .into_iter()
         .filter(|name| !DEMO_ASSETS.contains(&name.as_str()))
         .collect();
@@ -435,42 +246,22 @@ fn main() {
         }
     }
 
-    let panel_id = parse_py_string_field(&design_source, "id", &design_py);
-    let panel_name = parse_py_string_field(&design_source, "name", &design_py);
-    let panel_mode = parse_py_string_field(&design_source, "mode", &design_py);
-    let panel_background = parse_py_string_field(&design_source, "background", &design_py);
-    let panel_radius = parse_py_int_field(&design_source, "radius", &design_py);
-    let list_page_size = parse_py_int_field(&design_source, "list_page_size", &design_py);
-    let home_size = parse_py_pair_field(&design_source, "home", &design_py);
-    let workspace_size = parse_py_pair_field(&design_source, "workspace", &design_py);
-    let config = Json::object([
-        ("id", Json::from(panel_id)),
-        ("name", Json::from(panel_name)),
-        ("mode", Json::from(panel_mode)),
-        ("background", Json::from(panel_background)),
-        ("radius", Json::Int(panel_radius)),
-        ("list_page_size", Json::Int(list_page_size)),
-        (
-            "sizes",
-            Json::object([
-                (
-                    "home",
-                    Json::Array(vec![Json::Int(home_size.0), Json::Int(home_size.1)]),
-                ),
-                (
-                    "workspace",
-                    Json::Array(vec![
-                        Json::Int(workspace_size.0),
-                        Json::Int(workspace_size.1),
-                    ]),
-                ),
-            ]),
-        ),
-        ("settings", nx_vault::settings::panel_schema().clone()),
-        ("demo", Json::Bool(false)),
-        ("version", Json::from(version.clone())),
-        ("limits", Json::object([("alias", Json::Int(alias_limit))])),
-    ]);
+    let mut config = panel.get("config").unwrap().clone();
+    let home = config
+        .get_path(&["sizes", "home"])
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let width = home[0].as_i64().unwrap();
+    let height = home[1].as_i64().unwrap();
+    let list_page_size = config.int_at("list_page_size").unwrap();
+    config.set("settings", nx_vault::settings::panel_schema().clone());
+    config.set("demo", Json::Bool(false));
+    config.set("version", Json::from(version.clone()));
+    config.set(
+        "limits",
+        Json::object([("alias", panel.get("alias_limit").unwrap().clone())]),
+    );
     let config_json = escape_inline_json(
         &config
             .to_compact()
@@ -485,8 +276,8 @@ fn main() {
     }
     let css = format!(
         ":root{{--panel-width:{}px;--panel-height:{}px;--list-page-size:{};}}\n{}",
-        home_size.0,
-        home_size.1,
+        width,
+        height,
         list_page_size,
         style_texts.join("\n")
     );
@@ -518,8 +309,8 @@ fn main() {
     fs::write(out_dir.join("panel.html"), html.as_bytes())
         .unwrap_or_else(|error| fail(format!("failed to write generated panel HTML: {error}")));
 
-    let mobile_files = parse_python_tuple(&remote_source, "FILES", &remote_assets_py);
-    let mobile_pin = parse_string_constant(&remote_source, "SOURCE_SHA256", &remote_assets_py);
+    let mobile_files = files(&mobile, "files");
+    let mobile_pin = mobile.str_at("source_sha256").unwrap();
     if mobile_pin.len() != 64 || !mobile_pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         fail(format!("invalid mobile source pin: {mobile_pin}"));
     }

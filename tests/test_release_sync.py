@@ -13,7 +13,7 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PINS = ('tools/build_assets/remote_assets.py', 'tools/nx-relay/server.mjs')
+PINS = ('tools/build_assets/mobile.json', 'tools/nx-relay/server.mjs')
 MOBILE = 'src/ui/remote-mobile/'
 
 
@@ -66,8 +66,8 @@ other: {versionName: "0.0.1"},
         commit(cls.hm)
         for pattern in (*PINS, 'tools/release_sync.py', 'tools/sync_mobile_assets.py',
                         'tools/build*.py', 'tools/desktop_version.py', 'tools/screen_catalog.py',
-                        'tools/templates/explorer.html', 'tools/build_assets/*.py', 'src/assets/nx-mark.svg',
-                        'rust/crates/nx-vault/src/settings.rs', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/*/Cargo.toml',
+                        'tools/templates/explorer.html', 'tools/build_assets/*.py', 'tools/build_assets/panel.json', 'src/assets/nx-mark.svg',
+                        'rust/crates/nx-vault/src/settings.json', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/*/Cargo.toml',
                         'preview.cmd', 'ChatGPTnx-v*.html', 'version.json'):
             for src in ROOT.glob(pattern):
                 dest = cls.local / src.relative_to(ROOT)

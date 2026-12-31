@@ -162,47 +162,6 @@ fn literal_calls_in(text: &str, marker: &str, output: &mut HashSet<String>) {
     }
 }
 
-fn parse_python_tuple(source: &str, name: &str) -> Vec<String> {
-    let needle = format!("{name} = (");
-    let start = source.find(&needle).expect("tuple") + needle.len();
-    let end = source[start..].find(')').expect("tuple end") + start;
-    let body = &source[start..end];
-    let mut values = Vec::new();
-    let mut chars = body.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '\'' || character == '"' {
-            let quote = character;
-            let mut value = String::new();
-            loop {
-                match chars.next() {
-                    Some(next) if next == quote => break,
-                    Some(next) => value.push(next),
-                    None => panic!("unterminated tuple string"),
-                }
-            }
-            values.push(value);
-        }
-    }
-    values
-}
-
-fn parse_string_constant(source: &str, name: &str) -> String {
-    let needle = format!("{name} =");
-    let start = source.find(&needle).expect("constant") + needle.len();
-    let rest = source[start..].trim_start();
-    let mut chars = rest.chars();
-    let quote = chars.next().expect("quote");
-    assert!(quote == '\'' || quote == '"');
-    let mut value = String::new();
-    for character in chars {
-        if character == quote {
-            return value;
-        }
-        value.push(character);
-    }
-    panic!("unterminated constant");
-}
-
 #[test]
 fn demo_preference_keys_match_vault() {
     let html = include_str!(concat!(env!("OUT_DIR"), "/panel.html"));
@@ -1392,7 +1351,6 @@ fn read_only_state_methods_and_unimplemented_unavailable_contract() {
 
 #[test]
 fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
-    let root = repo_root();
     let record = (
         PRODUCT_VERSION,
         env!("NX_RELEASE_EPOCH").parse::<u32>().unwrap(),
@@ -1407,9 +1365,10 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
         }
     );
 
-    let build_source = fs::read_to_string(root.join("tools/build.py")).expect("tools/build.py");
-    let styles = parse_python_tuple(&build_source, "STYLES");
-    let scripts = parse_python_tuple(&build_source, "SCRIPTS");
+    let panel: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tools/build_assets/panel.json")).unwrap();
+    let styles: Vec<String> = serde_json::from_value(panel["styles"].clone()).unwrap();
+    let scripts: Vec<String> = serde_json::from_value(panel["scripts"].clone()).unwrap();
     let html = assets::desktop_html();
     assert!(html.starts_with("<!doctype html>\n"));
     assert!(html.contains("<title>nx</title>"));
@@ -1486,10 +1445,10 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
     assert!(hostile_html.contains("\\u0026"));
     assert!(hostile_html.contains("\\u003c\\u003e"));
 
-    let remote_source = fs::read_to_string(root.join("tools/build_assets/remote_assets.py"))
-        .expect("remote_assets.py");
-    let files = parse_python_tuple(&remote_source, "FILES");
-    let pin = parse_string_constant(&remote_source, "SOURCE_SHA256");
+    let mobile: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tools/build_assets/mobile.json")).unwrap();
+    let files: Vec<String> = serde_json::from_value(mobile["files"].clone()).unwrap();
+    let pin = mobile["source_sha256"].as_str().unwrap();
     let manifest = assets::mobile_assets();
     assert_eq!(manifest.len(), files.len());
     assert_eq!(assets::MOBILE_SOURCE_PIN, pin);
@@ -1498,7 +1457,7 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
         assets::mobile_manifest()
             .get("source_digest")
             .and_then(Json::as_str),
-        Some(pin.as_str())
+        Some(pin)
     );
     let mut digest_inputs: Vec<(&str, Vec<u8>)> = Vec::new();
     for (asset, expected_name) in manifest.iter().zip(files.iter()) {

@@ -16,6 +16,7 @@ MOBILE_VENDOR = tuple('tools/mobile-vendor/'+name for name in (
     'package.json', 'package-lock.json', 'build.mjs', 'embla-carousel.LICENSE', 'README.md'))
 TOP = RELAY + MOBILE_VENDOR + ('README.md', 'README.en.md', 'USAGE.md', 'CHANGELOG.md', 'LICENSE', '.gitignore', 'accounts.sample.txt',
        'version.json', 'build.cmd', 'setup.cmd', 'start.cmd', 'preview.cmd',
+       'tools/build_assets/panel.json', 'tools/build_assets/mobile.json', 'rust/crates/nx-vault/src/settings.json',
        'contracts/routes.json', 'src/ui/remote-mobile/manifest.webmanifest',
        'tests/fixtures/remote_cut2_vectors.json', 'tests/remote_routes_contract.mjs', 'tests/remote_wss_player.mjs',
        'requirements-browser.txt', 'docs/DESIGN.md', 'src/ui/vendor/jsQR.LICENSE', f'ChatGPTnx-v{APP_VERSION}.html',

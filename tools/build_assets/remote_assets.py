@@ -1,10 +1,10 @@
 import hashlib
+import json
+from pathlib import Path
 
-FILES = ('index.html','tokens.css','mobile.css','app.js','relay.js','control.js','window.js','media.js','rtc.js','viewport.js','surface.js','ambience-night.js','hand-rig.js','keyboard.js','icons.js','shortcuts.js','files.js','notifications.js','vendor.js','manifest.webmanifest','nx-icon-32.png','nx-icon-180.png','nx-icon-192.png','nx-icon-512.png')
-
-# Reviewed source pin shared with tools/nx-relay/server.mjs. The delivery
-# version and SRI are derived later and cannot detect truncated source files.
-SOURCE_SHA256 = 'cefee86ae41cd3aac248b771dfb1b0e6b02acf9c218e4e96621b4ab3727ac5e2'
+MOBILE = json.loads(Path(__file__).with_name('mobile.json').read_text(encoding='utf-8'))
+FILES = tuple(MOBILE['files'])
+SOURCE_SHA256 = MOBILE['source_sha256']
 
 
 def source_digest(files):
@@ -18,6 +18,5 @@ def source_digest(files):
 
 
 if __name__ == '__main__':
-    from pathlib import Path
     ui = Path(__file__).resolve().parents[1]/'ui'
     print(source_digest({n:(ui/('' if n=='tokens.css' else 'remote-mobile')/n).read_bytes() for n in FILES}))

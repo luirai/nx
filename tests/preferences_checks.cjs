@@ -6,8 +6,7 @@ async function check(name,run){await run();results.push({name,passed:true});}
 function fixture(initial={a:false,b:false}){const state={...initial},writes=[],errors=[],renders=[];let settled=0;const writer=context.window.NXPreferences.create({read:k=>state[k],project:(k,v,target=state)=>target[k]=v,write:(k,v)=>new Promise((resolve,reject)=>writes.push({k,v,resolve,reject})),changed:()=>renders.push({...state}),failed:e=>errors.push(e.message??e.error),settled:()=>settled++});return {state,writes,errors,renders,writer,get settled(){return settled}};}
 (async()=>{
  await check('demo/material-and-invalid-patches',async()=>{
-   const source=fs.readFileSync(path.join(__dirname,'../rust/crates/nx-vault/src/settings.rs'),'utf8');
-   const settings=JSON.parse(source.split('const PANEL_SCHEMA: &str = r#"')[1].split('"#;')[0]);
+   const settings=require('../rust/crates/nx-vault/src/settings.json');
    const window={NX_CONFIG:{settings},NXDemoQR:{reset(){}},NX_PREVIEW_QUERY:''};
    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/ui/demo.js'),'utf8'),{window,URLSearchParams});
    const save=patch=>window.NXDemo.call('set_preferences',patch);
