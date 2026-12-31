@@ -42,7 +42,7 @@ window.NXDemo = (() => {
     return {rows,device_usage:{...rows[0],platform:'antigravity'},available:{codex:true,...Object.fromEntries(rows.map(r=>[r.platform,true]))},
       stats:{codex:{tokens:'180000',models:[],costs:[]},codex_accounts:{}},costs:[]};
   }
-  const nextVersion=()=>{if(window.NX_CONFIG.version==="2.4.6")return "0.1.8";const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
+  const nextVersion=()=>{if(window.NX_CONFIG.version==="2.4.6")return "0.1.9";const parts=window.NX_CONFIG.version.split('.').map(Number);parts[2]=(parts[2]||0)+1;return parts.join('.');};
   function isolated(kind,email,phase='waiting',message='等待登录'){
     state.login={mode:'isolated',kind,email,phase};
     state.login_progress={status:phase,message};

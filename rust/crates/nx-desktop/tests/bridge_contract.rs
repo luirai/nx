@@ -1403,7 +1403,7 @@ fn embedded_desktop_html_and_mobile_digest_table_are_complete() {
         if option_env!("NX_BRIDGE").is_some() {
             ("2.4.6", 1, 246)
         } else {
-            (env!("CARGO_PKG_VERSION"), 2, 9)
+            (env!("CARGO_PKG_VERSION"), 2, 10)
         }
     );
 

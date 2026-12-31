@@ -1,4 +1,4 @@
-# nx 0.1.8 纯 Rust 桌面端 + Node 云中继
+# nx 0.1.9 纯 Rust 桌面端 + Node 云中继
 
 工作区使用 Rust 2021，桌面端由 `crates/nx-desktop/Cargo.toml` 定义，使用内嵌 WebView2 界面。公网接力由线上 Node 服务 `tools/nx-relay/server.mjs` 提供。
 

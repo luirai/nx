@@ -23,7 +23,7 @@
 <p>
   <a href="https://github.com/luirai/nx/releases/latest/download/ChatGPTnx.exe"><b>下载 nx</b></a>
   &nbsp;·&nbsp;
-  <a href="ChatGPTnx-v0.1.8.html">离线演示（免安装看界面）</a>
+  <a href="ChatGPTnx-v0.1.9.html">离线演示（免安装看界面）</a>
   &nbsp;·&nbsp;
   <a href="USAGE.md">使用说明</a>
   &nbsp;·&nbsp;
@@ -181,7 +181,7 @@ nx 的界面不是「能用就行」的工具皮，是一套完整的设计系�
 - **手机端**：顶弧槽位与灵动搜索、双向全屏入口、星云氛围，横屏排版与分屏拖拽按拇指活动区设计。
 - **动效有分寸**：按压 120ms、界面 220ms、抽屉 300ms，弹簧曲线统一；尊重系统的减少动态效果设置。
 - **状态不跳版**：提示条、倒计时、二维码过期遮罩全部原位呈现，出现和消失不改变滚动范围；返回页面恢复展开状态、滚动位置与焦点。
-- **离线演示与真机同源**：[离线演示页](ChatGPTnx-v0.1.8.html) 与桌面面板共用同一套界面组件，免安装即可切换浅深色体验全部界面。
+- **离线演示与真机同源**：[离线演示页](ChatGPTnx-v0.1.9.html) 与桌面面板共用同一套界面组件，免安装即可切换浅深色体验全部界面。
 
 <div align="center">
 
@@ -230,6 +230,6 @@ cargo build --locked --release -p nx-desktop
 
 <div align="center">
 
-[下载最新版](https://github.com/luirai/nx/releases/latest) · [离线演示](ChatGPTnx-v0.1.8.html) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/luirai/nx/issues) · [MIT 许可](LICENSE)
+[下载最新版](https://github.com/luirai/nx/releases/latest) · [离线演示](ChatGPTnx-v0.1.9.html) · [使用说明](USAGE.md) · [自托管云中继](tools/nx-relay/README.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/luirai/nx/issues) · [MIT 许可](LICENSE)
 
 </div>
