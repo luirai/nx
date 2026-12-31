@@ -690,6 +690,18 @@ export function keyboard(send,can,note,transfer,typing,canType,requestDraftFrame
   let consumed;
   document.addEventListener('pointerdown',e=>{
     if(e.isPrimary)consumed=undefined;
+    // An inert editor is skipped by hit testing. Shield its moving bounds
+    // until finishFolding hides it, without re-enabling the IME or buttons.
+    if(sheet.hasAttribute('data-folding')&&screen.matches(':fullscreen,.immersive')&&
+        e.target.closest('#work')){
+      const r=sheet.getBoundingClientRect();
+      if(e.clientX>=r.left&&e.clientX<r.right&&e.clientY>=r.top&&e.clientY<r.bottom){
+        consumed=e.pointerId;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+    }
     if(sheet.inert||sheet.contains(e.target)||e.target.closest('#floatKeys,#resumeInput,#island[data-peel],#filesSheet'))return;
     if(e.target.closest('#work')&&!e.target.closest('button,[data-open]')){
       consumed=e.pointerId;

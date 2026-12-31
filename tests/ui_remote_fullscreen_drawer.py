@@ -224,6 +224,63 @@ def check(browser, output):
         page.set_viewport_size(dict(width=844, height=390))
         settled()
         menu()
+        tap('#floatKeys')
+        settled()
+        page.keyboard.press('Escape')
+        point = page.evaluate("""()=>{
+          const a=kbdSheet.getAnimations()[0];
+          a.pause();a.currentTime=48;
+          const r=kbdSheet.getBoundingClientRect();
+          if(!kbdSheet.inert||Number(getComputedStyle(kbdSheet).opacity)<.8)throw Error('fold timing');
+          return [r.x+r.width*.8,r.y+r.height/2];
+        }""")
+        counts = '()=>[padHits,commands.filter(m=>m.type==="tap").length]'
+        before = page.evaluate(counts)
+        page.touchscreen.tap(*point)
+        page.evaluate('kbdSheet.getAnimations()[0].play()')
+        settled()
+        assert page.evaluate(counts) == before, (before, page.evaluate(counts))
+        assert page.evaluate('kbdSheet.offsetHeight===0&&!kbdSheet.hasAttribute("data-folding")')
+        page.touchscreen.tap(*point)
+        settled()
+        assert page.evaluate(counts) == [n+1 for n in before], (before, page.evaluate(counts))
+        print('keyboard taps during/after fold 0/1', flush=True)
+        for back in (False, True):
+            menu()
+            tap('#extras')
+            settled()
+            tap('#overlaySheet [data-open=appearanceSheet]')
+            if back:
+                settled()
+                tap('#appearanceSheet [data-back]')
+            page.evaluate("""()=>{
+              const shade=document.querySelector('.sheet-backdrop');
+              window.exitFrames=[];
+              function sample(){
+                const c=appearanceSheet.getBoundingClientRect(),p=overlaySheet.getBoundingClientRect();
+                exitFrames.push([c.x,p.x,c.y,c.width,p.width,work.inert]);
+              }
+              shade.addEventListener('click',()=>{
+                sample();
+                requestAnimationFrame(function frame(){
+                  if(shade.hidden)return;
+                  sample();requestAnimationFrame(frame);
+                });
+              },{capture:true,once:true});
+            }""")
+            page.wait_for_timeout(55)
+            page.touchscreen.tap(422, 24)
+            settled()
+            frames = page.evaluate('exitFrames')
+            x, parent, top = frames[0][:3]
+            assert len(frames) >= 3 and 20 < x < 824 and frames[-1][2] > top+200, frames
+            assert all(abs(cx-x)<1 and abs(px-parent)<1 and cw and pw and locked
+                       for cx, px, _, cw, pw, locked in frames), frames
+            assert page.evaluate("""()=>!work.inert&&overlaySheet.hidden&&appearanceSheet.hidden&&
+                document.querySelector('.sheet-backdrop').hidden&&
+                !sheetStack.getAnimations({subtree:true}).length""")
+            print('drawer exit', 'back' if back else 'push', len(frames), 'frames', x, flush=True)
+        menu()
         shot('09-fs-margin-ambience-landscape')
         tap('#extras')
         settled()

@@ -1407,7 +1407,15 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
     const hadDialog=!!dialog;
     if(dialog){
       endDrag();
-      if(!replacing)finishMotion();
+      // Hold both pages and their shade at the last painted position while
+      // the fullscreen shell leaves. A pending pause alone can advance a frame.
+      if(!replacing&&fullscreen()&&activeMotion?.parent){
+        for(const animation of activeMotion.animations){
+          const time=animation.currentTime;
+          animation.pause();
+          animation.currentTime=time;
+        }
+      }else if(!replacing)finishMotion();
       dialog.classList.remove('is-shown');dialog.inert=true;
       const leaving=dialog,focus=workspaceOpener;
       if(!replacing&&!fullscreen())slide(dialog,null,true,releaseGesture);
@@ -1424,6 +1432,7 @@ export function tools(cancel,film,keyboard,showSearch,leaveRemote,returnRemote,a
         };
         if(fullscreen()){
           moveDrawer(true,releaseGesture,()=>{
+            finishMotion();
             leaving.hidden=true;
             actor.patch({subpage:false});
             unlock();
