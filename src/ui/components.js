@@ -166,18 +166,20 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   function autoRelaySetting(settings) {
     const main=settingRow(automation[0],settings);
     if(!settings.auto_relay)return main;
-    const percent=(key,label,min,max,fallback)=>{
+    const {ranges,preferences}=window.NX_CONFIG.settings;
+    const percent=(key,label)=>{
+      const [min,max]=ranges[key];
       const options=Array.from({length:max-min+1},(_,i)=>{
         const n=i+min;
-        return `<option value="${n}" ${n===(settings[key]??fallback)?'selected':''}>${n?n+'%':'关'}</option>`;
+        return `<option value="${n}" ${n===(settings[key]??preferences[key])?'selected':''}>${n?n+'%':'关'}</option>`;
       }).join('');
       return `<label class="setting-choice"><span>${label}</span><select class="control control--field control--small" data-relay-percent="${key}">${options}</select></label>`;
     };
     return main
       +settingRow({key:'prefer_plus_over_pro',label:'优先消耗 Plus'},settings)
       +settingRow({key:'balance_quota',label:'均衡 Pro 额度'},settings)
-      +(settings.balance_quota?percent('pro_reserve_percent','Pro 保留线',0,95,80)
-        +percent('balance_gap_percent','均衡差值',1,50,5):'');
+      +(settings.balance_quota?percent('pro_reserve_percent','Pro 保留线')
+        +percent('balance_gap_percent','均衡差值'):'');
   }
   const taskContinuationSetting = settings => settingRow(automation[1],settings);
   function notificationSettings(settings) {

@@ -1743,8 +1743,8 @@
       case 'resume-message':show('resume-message');break;
       case 'save-resume-message':{
         const message=$('#resume-message').value.trim();
-        if(!message||[...message].length>200||!/^\P{C}+$/u.test(message)){
-          fieldError('#resume-message','请输入 1–200 个可显示字符，不能换行');break;
+        if(!message||[...message].length>config.settings.message_max||!/^\P{C}+$/u.test(message)){
+          fieldError('#resume-message',`请输入 1–${config.settings.message_max} 个可显示字符，不能换行`);break;
         }
         await saveInline(b,{id:'resume-message',key:'message',method:'set_preferences',args:[{resume_message:message}],value:message,
           commit:()=>{data.settings.resume_message=message;},clear:()=>{ui.messageDraft=null;}});

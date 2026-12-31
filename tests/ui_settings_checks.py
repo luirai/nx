@@ -6,6 +6,23 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
 from browser_session import browser_session,demo_html
 
 CASES = [
+('settings/schema', 'scenario=automation-on', r'''()=>{
+      const schema=NX_CONFIG.settings;
+      schema.message_max=120;
+      schema.ranges.pro_reserve_percent=[0,50];
+      schema.ranges.balance_gap_percent=[3,9];
+      schema.choices.appearance.reverse();
+      schema.choices.window_material.reverse();
+      document.querySelector('[data-action="settings"]').click();
+      const values=key=>[...document.querySelectorAll('[data-key="'+key+'"]')].map(b=>b.dataset.value).join();
+      const count=key=>document.querySelector('[data-relay-percent="'+key+'"]').options.length;
+      const input=document.querySelector('#resume-message');
+      input.value='字'.repeat(121);
+      document.querySelector('[data-action="save-resume-message"]').click();
+      return input.maxLength===120&&document.querySelector('#form-error').textContent.includes('1–120')
+        &&count('pro_reserve_percent')===51&&count('balance_gap_percent')===7
+        &&values('appearance')==='dark,light,system'&&values('window_material')==='solid,glass';
+    }'''),
 ('relay/balance-defaults', 'open=relay-accounts&scenario=automation-on', r'''async()=>{
       const toggle=()=>document.querySelector('[data-key="balance_quota"]');
       const percent=key=>document.querySelector('[data-relay-percent="'+key+'"]');

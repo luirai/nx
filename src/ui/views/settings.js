@@ -41,7 +41,7 @@ window.NXSettingsContent = (()=>{
   }
   function message(c) {
     return '<p class="section-note resume-scope-note">支持桌面端、Codex 终端与 Orca 对话</p>'
-      +window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:200,visibleLabel:true})
+      +window.NXEditors.row({id:'resume-message',label:'接续消息',value:String(c.ui.messageDraft??c.data.settings.resume_message).replace(/\r\n?|\n/g,' '),action:'save-resume-message',max:c.config.settings.message_max,visibleLabel:true})
       +'<span id="form-error" class="field-feedback" role="alert"></span>';
   }
 
@@ -97,8 +97,10 @@ window.NXSettingsContent = (()=>{
 window.NXViews.settings = c => {
   const {data,ui,settingsGroup,systemSettings,autoRelaySetting,taskContinuationSetting,notificationSettings,segmented,link}=c;
   const x=window.NXSettingsContent,n=data.accounts.filter(a=>window.NXComponents.relayEligible(a,data.settings)).length;
-  const options=[['system','系统'],['light','浅色'],['dark','深色']];
-  const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options,value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:[['glass','磨砂玻璃'],['solid','纯色']],value:data.settings.window_material||'glass',className:'compact'}),options.find(([v])=>v===data.settings.appearance)?.[1]||'系统');
+  const {choices,preferences}=c.config.settings;
+  const labels={system:'系统',light:'浅色',dark:'深色',glass:'磨砂玻璃',solid:'纯色'};
+  const option=value=>[value,labels[value]];
+  const appearance=x.disclosure(c,'appearance','外观',segmented({label:'外观',action:'pref',key:'appearance',options:choices.appearance.map(option),value:data.settings.appearance,className:'compact'})+segmented({label:'窗口材质',action:'pref',key:'window_material',options:choices.window_material.map(option),value:data.settings.window_material||preferences.window_material,className:'compact'}),labels[data.settings.appearance]||labels[preferences.appearance]);
   const body=settingsGroup('系统',systemSettings(data.settings)+appearance+link('远控设置','connection')+x.disclosure(c,'notifications','本机提醒',notificationSettings(data.settings)))
     +settingsGroup('接力与接续',x.disclosure(c,'relay','自动接力',autoRelaySetting(data.settings)+x.relayNotice(c)+x.relay(c),data.settings.auto_relay?`${n} 个账号`:'未开启')
       +x.disclosure(c,'early-anchor','接力预热',x.earlyAnchor(c),data.settings.early_anchor?`${data.accounts.filter(a=>a.plan==='plus'&&(data.settings.early_anchor_accounts||[]).includes(a.email)).length} 个账号`:'未开启')
