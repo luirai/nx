@@ -307,8 +307,9 @@ def visual(browser, theme):
     expect(page.locator('#floatKeys')).to_have_attribute('aria-expanded', 'false')
     expect(page.locator('#systemText')).not_to_be_focused()
     expect(page.locator('#fnKey')).to_have_attribute('aria-expanded', 'false')
-    if page.locator('#exitFull').is_hidden():
+    if page.locator('#dockGrip').get_attribute('aria-expanded') != 'true':
         page.locator('#dockGrip').tap()
+    expect(page.locator('#islandMenu')).to_be_visible()
     page.locator('#exitFull').tap()
     expect(page.locator('#inputBar')).to_be_visible()
 
