@@ -179,6 +179,39 @@ class PanelChecks(unittest.TestCase):
                 expect(power).to_be_focused()
                 expect(p.locator('.inline-confirm')).not_to_be_visible()
 
+    def check_copy(self, button, label):
+        expect(button).to_have_attribute('title', label)
+        expect(button).to_have_attribute('aria-label', label)
+        expect(button).to_have_text('')
+        self.assertTrue(button.evaluate("""b=>{
+            const svg=b.querySelector(':scope > svg');
+            return b.matches('.tool.control--small.control--icon') && b.offsetWidth===32 && b.offsetHeight===32
+                && svg.getBoundingClientRect().width===19 && svg.outerHTML===NXComponents.icon('copy');
+        }"""))
+        button.click()
+        expect(button).to_have_attribute('data-feedback-tone', 'success')
+        overlay=button.locator('.control-feedback')
+        expect(overlay).to_be_visible()
+        self.assertTrue(overlay.evaluate("e=>e.innerHTML===NXComponents.icon('check')"))
+
+    def test_relay_error_registration(self):
+        p = self.start('dark')
+        p.evaluate("""()=>{
+            remote.pending=[]; remote.pair=null; remote.routes.relay='relay_offline';
+            remote.relay_url='https://relay.example.com'; remote.registration='{"fixture":"registration"}';
+        }""")
+        p.locator('.status-dismiss').click()
+        p.locator('#home [data-action=remote]').click()
+        button=p.locator('[data-action=remote-registration]')
+        self.check_copy(button,'复制电脑登记信息')
+        self.assertEqual(p.evaluate('lastCopy'),'{"fixture":"registration"}')
+        expect(button.locator('.control-feedback')).to_have_count(0)
+        expect(button).to_have_attribute('aria-label','复制电脑登记信息')
+        p.evaluate("window.pywebview.api.copy_text=async()=>({ok:false})")
+        button.click()
+        expect(button).to_have_attribute('data-feedback-tone','error')
+        self.assertTrue(button.locator('.control-feedback').evaluate("e=>e.innerHTML===NXComponents.icon('info')"))
+
     def test_grouped_routes_and_cloud(self):
         for offset, theme in enumerate(('dark','light')):
             p = self.start(theme)
@@ -260,21 +293,29 @@ class PanelChecks(unittest.TestCase):
             p.locator('[data-value=disclosure]').click()
             p.set_viewport_size({'width':352,'height':770})
             shot(5,'cloud-relay')
-            p.locator('[data-value=prompt]').click()
+            expect(p.locator('.connection-page button.tool.control--icon')).to_have_count(5)
+            expect(p.get_by_role('button',name='复制',exact=True)).to_have_count(0)
+            self.check_copy(p.locator('[data-value=copy]'),'复制电脑登记信息')
+            self.assertEqual(p.evaluate('lastCopy'),'{"fixture":"registration"}')
+            self.check_copy(p.locator('[data-value=prompt]'),'复制 AI 部署提示词')
             prompt=p.evaluate('lastCopy')
+            self.assertTrue(prompt.startswith('请在我授权的 Linux'))
+            self.assertTrue(prompt.endswith('最后提醒我在桌面扫码批准。'))
+            self.assertNotIn('#pair=',prompt)
             for keyword in ('{"fixture":"registration"}','/v2/invite/redeem','X-NX-Client-IP',
                             'SIGHUP','invite.mjs','/healthz','tools/nx-relay/install.sh'):
                 self.assertIn(keyword,prompt)
             expect(p.locator('.relay-command')).to_have_count(3)
-            for block in p.locator('.relay-command').all():
+            labels=('复制安装命令','复制重载命令','复制健康检查命令')
+            for block,label in zip(p.locator('.relay-command').all(),labels):
                 self.assertTrue(block.locator('code').evaluate("""e=>{
                     const s=getComputedStyle(e);
                     return s.whiteSpace==='nowrap' && s.textOverflow==='ellipsis' && s.overflow==='hidden'
                       && e.parentElement.scrollWidth<=e.parentElement.clientWidth;
                 }"""))
-                block.locator('button').click()
+                self.check_copy(block.locator('button'),label)
                 self.assertEqual(p.evaluate('lastCopy'),block.locator('code').inner_text())
-                expect(block.locator('.control-feedback')).to_contain_text('已复制')
+                self.assertIn(p.evaluate('lastCopy'),prompt)
             expect(p.locator('.relay-heading [data-value=reset]')).to_have_text('清除')
             height=p.locator('.relay-main').bounding_box()['height']
             p.locator('[data-value=reset]').click()

@@ -90,6 +90,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     const classes=['control',size==='regular'?'':`control--${size}`,tone==='primary'?'primary':tone==='danger'?'control--danger':'',confirmation?'control--confirmation':'',iconOnly?'control--icon':'',className].filter(Boolean).join(' ');
     return `<button type="button" class="${classes}" data-action="${esc(action)}"${label?` aria-label="${esc(label)}"`:''}${title?` title="${esc(title)}"`:''} ${attrs}>${content}</button>`;
   }
+  const copyTool=(action,label,attrs='')=>actionButton({
+    action,content:icon('copy'),label,title:label,attrs,size:'small',iconOnly:true,className:'tool'
+  });
   const listPageSize=window.NX_CONFIG.list_page_size;
   function settingsGroup(label,content) {
     return `<section class="settings-section"><h3 class="section-heading">${esc(label)}</h3><div class="settings-list">${content}</div></section>`;
@@ -260,6 +263,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     return `<div class="transfer-entry"><input class="field" type="password" id="${esc(id)}" value="${esc(value)}"
       aria-label="${esc(label)}" placeholder="${esc(label)}" autocomplete="${autocomplete}" spellcheck="false">${eye}</div>`;
   }
-  return {secretField, esc, icon, tool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
+  return {secretField, esc, icon, tool, copyTool, link, settingsGroup, actionButton, pagination, pagedList, listPageSize, selectionButton, switchButton, segmented, systemSettings, autoRelaySetting, taskContinuationSetting,
           notificationSettings, progressTrack, quotaSummary, quotaColumns, remaining, displayWindows, historicalWindow, quotaStatus, quotaPlaceholder, readableQuota, planKey, planLabel, relayPlan, relayEligible, accountName, accountChoice, creditValue, brandMark, avatar, accountIdentity};
 })();

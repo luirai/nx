@@ -28,6 +28,9 @@ class RemoteDesktopPageContracts(unittest.TestCase):
         for marker in ('复制电脑登记信息','复制 AI 部署提示词','invite.mjs','X-NX-Client-IP','/v2/invite/redeem','手动扫码直连','测试连接','高级选项'):
             self.assertIn(marker,settings)
         self.assertNotIn('<select', settings[settings.index('window.NXConnection='):])
+        self.assertIn("copyTool('remote-registration','复制电脑登记信息',locked)",main)
+        self.assertNotIn('.relay-command',(ROOT/'src/ui/feedback.js').read_text(encoding='utf-8'))
+        self.assertNotIn('.relay-command .control',(ROOT/'src/ui/remote.css').read_text(encoding='utf-8'))
 
     def test_scan_and_devices_share_one_view(self):
         source = (ROOT / 'src/ui/views/remote.js').read_text(encoding='utf-8')

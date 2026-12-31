@@ -407,10 +407,6 @@ button.remote-config-link {
 .relay-heading .connection-reset { color:var(--muted); background:transparent; box-shadow:none; border:0; min-width:0; padding-inline:6px; }
 .relay-heading .connection-reset:hover { color:var(--ink); }
 .relay-confirm > span { flex-basis:100%; }
-.relay-prompt { width:100%; margin-block:var(--space-4) var(--space-2); }
 .relay-command { display:flex; min-width:0; align-items:center; gap:var(--space-2);
   padding:var(--space-3); margin-top:var(--space-2); background:var(--surface-field);
   border:var(--surface-stroke); border-radius:var(--radius-control); }
-.relay-command .control { flex:none; width:60px; font-size:var(--font-small); }
-.relay-command .control-feedback { padding:0; gap:3px; font-size:var(--font-small); }
-.relay-command .control-feedback .icon { display:none; }

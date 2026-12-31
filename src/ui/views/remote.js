@@ -1,6 +1,6 @@
 'use strict';
 window.NXRemote = (() => {
-  const {esc, icon, tool, actionButton, segmented} = window.NXComponents;
+  const {esc, icon, tool, copyTool, actionButton, segmented} = window.NXComponents;
   const desktopLabels = {
     connecting:['正在读取设备',''],
     switching:['正在切换账号',''],
@@ -318,7 +318,7 @@ window.NXRemote = (() => {
       : routeLabels[reason] || (relay?routeLabels.relay_offline:mode==='wifi'?routeLabels.wifi_unavailable:routeLabels.private_offline);
     let actions;
     if (relay) {
-      actions = (state.registration?command('复制登记信息','registration',locked):'')
+      actions = (state.registration?copyTool('remote-registration','复制电脑登记信息',locked):'')
         +command('重新连接','pair',locked,primary);
     } else actions = (routeActions[reason]?command(...routeActions[reason],locked):'')+command('重新检测','check',locked,primary);
     return panel(relay?'globe':'desktop',title,'<p>'+esc(hint)+'</p>'+(mode!=='wifi' && reason!=='ready'?settings:''),actions);

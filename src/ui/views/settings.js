@@ -170,8 +170,10 @@ window.NXConnection=(()=>{
     'sudo systemctl kill --kill-whom=main --signal=HUP nx-relay',
     'curl -fsS http://127.0.0.1:18767/healthz'
   ];
-  const snippet=i=>`<div class="relay-command"><code>${commands[i]}</code>${button('command-'+i,'复制','secondary control--small',`aria-label="复制第 ${i+1} 步命令"`)}</div>`;
-  const deploymentSteps=`${button('prompt',icon('copy')+'复制 AI 部署提示词','primary relay-prompt')}
+  const copyButton=(value,label)=>window.NXComponents.copyTool('connection-action',label,`data-value="${value}"`);
+  const commandLabels=['复制安装命令','复制重载命令','复制健康检查命令'];
+  const snippet=i=>`<div class="relay-command"><code>${commands[i]}</code>${copyButton('command-'+i,commandLabels[i])}</div>`;
+  const deploymentSteps=`<div class="connection-row"><strong>AI 部署提示词</strong>${copyButton('prompt','复制 AI 部署提示词')}</div>
     <ol class="relay-deployment">
     <li><strong class="section-heading">安装中继</strong><p class="section-note">在 Linux（systemd）准备 Node 22、npm、curl、ss 和 runuser。在源码根目录执行，替换示例域名。</p>${snippet(0)}</li>
     <li><strong class="section-heading">登记电脑</strong><p class="section-note">保存中继地址，将电脑登记信息合入 /opt/nx-relay/etc/hosts.json，保持 nx-relay:nx-relay、0600。</p>${snippet(1)}</li>
@@ -238,7 +240,7 @@ ${commands[2]}
       ${confirmation}
     </article>
     <article class="connection-row connection-registration surface-card"><strong>电脑登记信息</strong>
-      ${button('copy',icon('copy')+'复制','secondary','aria-label="复制电脑登记信息"')}</article>
+      ${copyButton('copy','复制电脑登记信息')}</article>
     ${disclosure(d,'relay-deployment-steps','部署说明',deploymentSteps)}`:privateContent(d);
     return {title,body:`<section class="connection-page ${cloud?'':'private-settings'}" ${d.saving?'inert':''}>${content}</section>`,
       foot:`${feedback}${cloud||d.manual?button('test','测试连接','secondary',d.testing?'disabled':attrs):''}${button('save',d.saving?'正在保存…':'保存','primary',attrs)}`};
